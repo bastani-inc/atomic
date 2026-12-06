@@ -243,7 +243,10 @@ function sameFrame(
 function rowKeysOf(component: Component, count: number): string[] | undefined {
 	const key = component.paintedRowKey;
 	if (key === undefined) return undefined;
-	return Array.from({ length: count }, (_, row) => key.call(component, row) ?? "");
+	// A plain loop: a view the host scrolls sends thousands of rows a frame.
+	const keys = new Array<string>(count);
+	for (let row = 0; row < count; row++) keys[row] = key.call(component, row) ?? "";
+	return keys;
 }
 
 function jsonResult(value: object | boolean | null | number | string | undefined): JsonValue | undefined {
@@ -782,7 +785,7 @@ export class EngineCustomUiService {
 		)
 			return;
 		record.lastFrame = { lines: [...lines], scrollRequest, rowKeys, viewport: viewportKey };
-		this.sendFrame(componentId, requestId, record, lines);
+		this.sendFrame(componentId, requestId, record, lines, rowKeys);
 	}
 
 	private rendersWithoutFailure(componentId: string, record: ActiveComponent): boolean {
@@ -810,9 +813,14 @@ export class EngineCustomUiService {
 		}
 	}
 
-	private sendFrame(componentId: string, requestId: number, record: ActiveComponent, lines: string[]): void {
+	private sendFrame(
+		componentId: string,
+		requestId: number,
+		record: ActiveComponent,
+		lines: string[],
+		rowKeys = rowKeysOf(record.component, lines.length),
+	): void {
 		const scrollRequest = (record.component as ScrollableWidgetComponent).getScrollRequest?.();
-		const rowKeys = rowKeysOf(record.component, lines.length);
 		const viewport = this.viewportFrame(record);
 		// A document the host scrolls is shown at the host's height; it is never placed by a layout.
 		const layout =

@@ -7,6 +7,7 @@
 import { firstSubagentAttempt, latestSubagentAttempt } from "../../../core/tasks/completion.js";
 import type { TaskId } from "../../../core/tasks/contracts.js";
 import type { TaskViewSource } from "../../../core/tasks/task-view-source.js";
+import type { HostViewportSpec, HostViewportState } from "../../interactive-engine/host-viewport.ts";
 import type { TranscriptFrameLayout } from "../../interactive-engine/transcript-frame-layout.ts";
 import type { TaskTranscriptEnvironment } from "../components/task-transcript-page.ts";
 import { TaskAgentTranscriptPage } from "../components/task-transcript-page.ts";
@@ -39,6 +40,8 @@ export interface LocalAgentViewOptions {
 	readonly isDismissed?: (taskId: TaskId) => boolean;
 	/** Changes beyond the task list that can make it gone, such as a dismissal; answers the unsubscribe. */
 	readonly watch?: (listener: () => void) => () => void;
+	/** The screen that shows the transcript scrolls it itself: frames carry every row (the isolated engine's host). */
+	readonly hostScroll?: boolean;
 }
 
 function renderSettingsKey(env: TaskTranscriptEnvironment): string {
@@ -108,6 +111,16 @@ export class AgentTranscriptView implements AgentTranscriptComponent {
 		return this.page.viewFrameLayout();
 	}
 
+	/** What the screen that scrolls the transcript itself may do with the frame rendered last. */
+	hostViewport(): HostViewportSpec | undefined {
+		return this.page.hostViewport();
+	}
+
+	/** Where that screen's reader is, before a key or click it sends is handled. */
+	onHostViewport(state: HostViewportState): void {
+		this.page.onHostViewport(state);
+	}
+
 	invalidate(): void {
 		this.page.invalidate();
 	}
@@ -151,7 +164,7 @@ export class LocalAgentViewPort implements AgentViewPort {
 			requestRender,
 			options.reportLate ?? ((reason) => env.notify?.(reason)),
 			// Here `/tasks` opens the main chat's list; a released subagent's newest shell opens with its own key.
-			{ keptTasks: "openWaited" },
+			{ keptTasks: "openWaited", hostScroll: options.hostScroll === true },
 		);
 		this.transcript = new AgentTranscriptView(this.page, env, options.rows ?? (() => 24));
 		this.current = this.readStatus();

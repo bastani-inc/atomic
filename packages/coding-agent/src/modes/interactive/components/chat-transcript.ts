@@ -8,12 +8,12 @@ import {
 	Spacer,
 	stripTerminalSequences,
 	truncateToWidth,
-	visibleWidth,
 	type WheelScrollLines,
 } from "@bastani/atomic-tui";
 import { colorEnvironment } from "../theme/color-utils.ts";
 import { isUserPromptRow } from "./jump-to-latest.ts";
 import { disposeRenderer as disposeComponent } from "./renderer-disposal.js";
+import { paintScrollbar, SCROLLBAR_HIDE_DELAY_MS, SCROLLBAR_THUMB, SCROLLBAR_TRACK } from "./scrollbar.ts";
 import { type ClickExpandableBlock, clickUnit, isClickExpandableBlock } from "./transcript-block-clicks.ts";
 import { WheelScrollAccelerator } from "./wheel-scroll-accelerator.ts";
 
@@ -289,15 +289,21 @@ export class ChatTranscriptComponent<TEntry extends ChatTranscriptEntryLike> imp
 		return this.measuredRows;
 	}
 
-	/** The entry whose block the last draw at `width` put on row `row`, and the row within that block. */
-	paintedEntryAt(width: number, row: number): { readonly entry: TEntry; readonly row: number } | undefined {
+	/**
+	 * The entry whose block the last draw at `width` put on row `row`, the row within that block, and the rows the
+	 * block has.
+	 */
+	paintedEntryAt(
+		width: number,
+		row: number,
+	): { readonly entry: TEntry; readonly row: number; readonly rows: number } | undefined {
 		const painted = this.paintedLayout;
 		if (!this.supportsRowWindow || row < 0 || painted === undefined || painted.width !== width) return undefined;
 		const index = indexAtOrBefore(painted.starts, row);
 		const block = painted.blocks[index];
 		const start = painted.starts[index] ?? 0;
 		if (block === undefined || row - start >= block.lines.length) return undefined;
-		return { entry: block.entry, row: row - start };
+		return { entry: block.entry, row: row - start, rows: block.lines.length };
 	}
 
 	/**
@@ -602,12 +608,9 @@ function leadsWithSpacer(component: Component, body: readonly string[]): boolean
 
 /** Alt+wheel moves this many wheel steps at once, as the main transcript does. */
 export const ALT_WHEEL_SCROLL_MULTIPLIER = 5;
-/** How long an `"auto"` scrollbar stays visible after the last scroll. */
-export const SCROLLBAR_HIDE_DELAY_MS = 1000;
+export { SCROLLBAR_HIDE_DELAY_MS };
+
 const OSC133_PROMPT_START = /^\x1b\]133;A(?:;[^\x07\x1b]*)?(?:\x07|\x1b\\)/;
-const SCROLLBAR_THUMB = "┃";
-const SCROLLBAR_TRACK = "│";
-const SCROLLBAR_CELL_RESET = "\x1b[0m\x1b]8;;\x07";
 const PINNED_PROMPT_SCAN_ROWS = 64;
 const MAX_PINNED_PROMPT_SCAN_ROWS = 16_384;
 
@@ -646,6 +649,27 @@ export interface PaintedViewportWindow {
 	readonly headRows: number;
 	/** Rows at the bottom of the frame that are not stack rows: the jump-to-latest row. */
 	readonly footRows: number;
+}
+
+/**
+ * What a viewport whose position a host owns draws besides its rows (`setHostOwned`): what its own frame would draw
+ * over them, for the host to draw from its position.
+ */
+export interface HostScrollDecorations {
+	/** Each user prompt: its first row, how many rows later its text is, and how it looks pinned above the top. */
+	readonly pins: readonly { readonly row: number; readonly offset: number; readonly line: string }[];
+	/** The jump to the latest row, drawn while the reader is above the end. */
+	readonly away: readonly string[];
+	/** Rows that start a message (an OSC 133 mark), where the previous and next prompt keys stop. */
+	readonly marks: readonly number[];
+	readonly scrollbar?: { readonly mode: "always" | "auto"; readonly thumb: string; readonly track: string };
+}
+
+/** A position a viewport asks its host for: a row at the top, or the end. Each new request has a higher version. */
+export interface HostScrollRequest {
+	readonly version: number;
+	readonly row?: number;
+	readonly end?: true;
 }
 
 export interface WheelReport {
@@ -692,6 +716,22 @@ export class ScrollableComponentViewport implements Component {
 	private wheelLines: WheelScrollLines = "auto";
 	private lastScrollAt = Number.NEGATIVE_INFINITY;
 	private scrollbarHideTimer: ReturnType<typeof setTimeout> | undefined;
+	/**
+	 * A host owns the position (#7111): `render` draws every row, the reader's position is what the host last reported,
+	 * and a scroll here asks the host for a position instead of moving.
+	 */
+	private hostOwned = false;
+	private hostRequest: { readonly row: number } | { readonly end: true } | undefined;
+	private hostRequestVersion = 0;
+	private hostDecorations: HostScrollDecorations = { pins: [], away: [], marks: [] };
+	/** The rows the last render for the host drew, as rendered and as sent, so the next one redoes only what changed. */
+	private hostRows: { readonly raw: readonly string[]; readonly sent: readonly string[] } = { raw: [], sent: [] };
+	/** What the last render for the host read of its prompt rows: each row's text, and each text's pinned look. */
+	private hostPinLines: {
+		readonly width: number;
+		readonly texts: Map<string, string | null>;
+		readonly lines: Map<string, string>;
+	} = { width: 0, texts: new Map(), lines: new Map() };
 
 	constructor(keybindings?: unknown, options: ScrollableComponentViewportOptions = {}) {
 		const candidate = keybindings as Partial<Pick<KeybindingsManager, "matches">> | undefined;
@@ -733,7 +773,7 @@ export class ScrollableComponentViewport implements Component {
 		const ranges = this.lastComponentSegments[index];
 		if (!ranges) return false;
 		let top = this.lastComponentRowCounts.slice(0, index).reduce((a, b) => a + b, 0);
-		const { start, contentRows } = this.lastPaint;
+		const { start, contentRows } = this.readerWindow(this.lastPaint);
 		for (const seg of ranges) {
 			const end = top + seg.rows;
 			if (top >= start + contentRows) break;
@@ -749,7 +789,7 @@ export class ScrollableComponentViewport implements Component {
 		const index = this.components.indexOf(component);
 		const ranges = this.lastComponentSegments[index] ?? [];
 		let top = this.lastComponentRowCounts.slice(0, index).reduce((a, b) => a + b, 0);
-		const { start, contentRows } = this.lastPaint;
+		const { start, contentRows } = this.readerWindow(this.lastPaint);
 		const painted: unknown[] = [];
 		for (const seg of ranges) {
 			const end = top + seg.rows;
@@ -774,6 +814,10 @@ export class ScrollableComponentViewport implements Component {
 	}
 
 	scrollToBottom(): void {
+		if (this.hostOwned) {
+			this.askHost({ end: true });
+			return;
+		}
 		const previous = this.scrollFromBottom;
 		this.pinnedToTop = false;
 		this.pendingScrollRow = undefined;
@@ -788,6 +832,10 @@ export class ScrollableComponentViewport implements Component {
 	}
 
 	scrollBy(deltaRows: number): void {
+		if (this.hostOwned) {
+			this.askHost({ row: Math.max(0, Math.min(this.maxScroll, this.readerStart() + deltaRows)) });
+			return;
+		}
 		// Positive deltas move toward newer content; negative deltas move up
 		// into older history. Store the offset from the sticky bottom so new
 		// streaming output can keep following when the offset is zero.
@@ -818,6 +866,10 @@ export class ScrollableComponentViewport implements Component {
 	scrollTo(row: number): void {
 		const previous = this.scrollFromBottom;
 		const requestedRow = Number.isNaN(row) ? 0 : Math.max(0, Math.floor(row));
+		if (this.hostOwned) {
+			this.askHost({ row: requestedRow });
+			return;
+		}
 		this.pinnedToTop = false;
 		this.pendingScrollRow = requestedRow;
 		const target = Math.min(this.maxScroll, requestedRow);
@@ -893,6 +945,7 @@ export class ScrollableComponentViewport implements Component {
 	}
 
 	render(width: number): string[] {
+		if (this.hostOwned) return this.renderForHost(width);
 		const scrollbar = this.scrollbarMode();
 		const contentWidth = this.contentWidth(width, scrollbar);
 		const componentRows = this.measureComponentRows(contentWidth);
@@ -1002,13 +1055,13 @@ export class ScrollableComponentViewport implements Component {
 
 	/** The first stack row the last frame drew, for holding the view where it is. */
 	firstVisibleRow(): number | undefined {
-		return this.lastPaint?.start;
+		return this.lastPaint === undefined ? undefined : this.readerWindow(this.lastPaint).start;
 	}
 
-	/** Where the last frame drew the stack's rows; undefined before a frame was drawn. */
+	/** Where the last frame drew the stack's rows; undefined before a frame was drawn, and while a host owns the position. */
 	paintedWindow(): PaintedViewportWindow | undefined {
 		const paint = this.lastPaint;
-		if (paint === undefined) return undefined;
+		if (paint === undefined || this.hostOwned) return undefined;
 		return {
 			rows: paint.rows,
 			firstRow: paint.start,
@@ -1021,6 +1074,8 @@ export class ScrollableComponentViewport implements Component {
 	/** Stop the scrollbar timer and release the last frame's hit-test and anchor state. */
 	dispose(): void {
 		this.lastPaint = undefined;
+		this.hostRows = { raw: [], sent: [] };
+		this.hostPinLines = { width: 0, texts: new Map(), lines: new Map() };
 		this.lastComponentSegments = [];
 		this.lastComponentRowCounts = [];
 		this.components = [];
@@ -1030,6 +1085,195 @@ export class ScrollableComponentViewport implements Component {
 
 	invalidate(): void {
 		for (const component of this.components) component.invalidate();
+		// A prompt's pinned look follows the theme the next render draws with.
+		this.hostPinLines = { width: 0, texts: new Map(), lines: new Map() };
+	}
+
+	/**
+	 * Let a host own the position, or take it back. While the host owns it, `render` draws every row and the reader is
+	 * where `hostScrolled` last said. Handing it over asks the host for the position this viewport had (the end when it
+	 * followed); taking it back keeps the position the host last reported.
+	 */
+	setHostOwned(owned: boolean): void {
+		if (owned === this.hostOwned) return;
+		this.hostOwned = owned;
+		if (!owned) {
+			this.hostRequest = undefined;
+			return;
+		}
+		const pending = this.pinnedToTop ? 0 : this.pendingScrollRow;
+		this.pendingScrollRow = undefined;
+		this.askHost(
+			pending !== undefined
+				? { row: pending }
+				: this.scrollFromBottom === 0
+					? { end: true }
+					: { row: this.readerStart() },
+			this.pinnedToTop,
+		);
+	}
+
+	/**
+	 * Where the host's reader is: `top` is the first row shown, `away` whether they are above the end, `moved` whether
+	 * they moved since the host last said. A move withdraws a position asked for and not yet sent: it was asked before
+	 * this move was known, and must not undo it.
+	 */
+	hostScrolled(top: number, away: boolean, moved: boolean): void {
+		if (!this.hostOwned) return;
+		if (moved) {
+			this.pinnedToTop = false;
+			this.hostRequest = undefined;
+		}
+		const wasFollowing = this.scrollFromBottom === 0;
+		this.scrollFromBottom = away ? Math.max(1, this.maxScroll - Math.max(0, top)) : 0;
+		const following = this.scrollFromBottom === 0;
+		if (following !== wasFollowing) this.options.observeFollowing?.(following);
+		this.noteNearEdges();
+	}
+
+	/** What the last render drew besides its rows, for the host that owns the position. */
+	decorationsForHost(): HostScrollDecorations {
+		return this.hostDecorations;
+	}
+
+	/** The position this viewport asked the host for since the last call, resolved against the last render. */
+	takeHostRequest(): HostScrollRequest | undefined {
+		const request = this.hostRequest;
+		this.hostRequest = undefined;
+		if (request === undefined) return undefined;
+		return "end" in request
+			? { version: this.hostRequestVersion, end: true }
+			: { version: this.hostRequestVersion, row: Math.min(this.maxScroll, request.row) };
+	}
+
+	/** Ask the host for a position; any other scroll ends Ctrl+Home's hold on the first row. */
+	private askHost(request: { readonly row: number } | { readonly end: true }, pinnedToTop = false): void {
+		this.pinnedToTop = pinnedToTop;
+		this.pendingScrollRow = undefined;
+		this.hostRequest = request;
+		this.hostRequestVersion++;
+	}
+
+	/** The first row the reader sees. */
+	private readerStart(): number {
+		return Math.max(0, this.maxScroll - this.scrollFromBottom);
+	}
+
+	/** The rows the reader sees: the last frame's, or the host's from its last report. */
+	private readerWindow(paint: NonNullable<typeof this.lastPaint>): { start: number; contentRows: number } {
+		return this.hostOwned ? { start: this.readerStart(), contentRows: this.visibleRows } : paint;
+	}
+
+	/** Read earlier or later rows when the reader is within a screen of either end. */
+	private noteNearEdges(): void {
+		const start = this.readerStart();
+		if (start < this.visibleRows) this.options.onNearTop?.();
+		if (!this.pinnedToTop && this.maxScroll - start < this.visibleRows) this.options.onNearBottom?.();
+	}
+
+	/**
+	 * Every row, for a host that owns the position: the reader's position follows the rows they read as rows change,
+	 * as a frame here keeps them, until the host says where it is.
+	 */
+	private renderForHost(width: number): string[] {
+		const scrollbar = this.scrollbarMode();
+		const contentWidth = this.contentWidth(width, scrollbar);
+		const componentRows = this.measureComponentRows(contentWidth);
+		const rowCounts = componentRows.map((rows) => rows.rowCount);
+		const lineCount = rowCounts.reduce((sum, count) => sum + count, 0);
+		const maxScroll = Math.max(0, lineCount - this.visibleRows);
+		const segments = componentRows.map((rows) => rows.segments);
+		if (this.scrollFromBottom > 0 && this.lastWidth === contentWidth) {
+			const anchorRow = Math.max(0, this.maxScroll - this.scrollFromBottom);
+			const shift = rowsShiftedAboveAnchor(
+				{ rowCounts: this.lastComponentRowCounts, segments: this.lastComponentSegments },
+				{ rowCounts, segments },
+				anchorRow,
+			);
+			this.scrollFromBottom = Math.max(1, maxScroll - Math.max(0, Math.min(maxScroll, anchorRow + shift)));
+		}
+		// Ctrl+Home holds the first row while earlier rows come in: ask again for the first row of the new rows.
+		if (this.pinnedToTop && maxScroll > 0 && lineCount !== this.lastLineCount) this.askHost({ row: 0 }, true);
+		this.lastLineCount = lineCount;
+		this.lastComponentRowCounts = rowCounts;
+		this.lastComponentSegments = segments;
+		this.lastWidth = contentWidth;
+		this.maxScroll = maxScroll;
+		this.clampScroll();
+		this.lastPaint = { start: 0, pinRows: 0, contentRows: lineCount, rows: lineCount, lineCount };
+		const rows = this.renderVisibleRows(componentRows, 0, lineCount);
+		const marks: number[] = [];
+		for (let row = 0; row < rows.length; row++) {
+			const line = rows[row]!;
+			if (line.startsWith("\x1b]133;A") && OSC133_PROMPT_START.test(line)) marks.push(row);
+		}
+		this.hostDecorations = {
+			pins: this.pinsOf(rows, contentWidth),
+			away: this.visibleRows > 1 ? (this.options.followIndicator?.render(width).slice(0, 1) ?? []) : [],
+			marks,
+			...(scrollbar === "hidden" ? {} : { scrollbar: { mode: scrollbar, ...this.scrollbarCells() } }),
+		};
+		this.options.observeFollowing?.(this.scrollFromBottom === 0);
+		this.noteNearEdges();
+		return this.sentRows(rows);
+	}
+
+	/**
+	 * `rows` as sent, without terminal controls. A transcript changes at its ends (a reply growing, earlier rows read):
+	 * the rows it begins and ends with as the last render did are reused, and only those between are cleaned again.
+	 */
+	private sentRows(rows: readonly string[]): string[] {
+		const { raw, sent } = this.hostRows;
+		const shorter = Math.min(raw.length, rows.length);
+		let head = 0;
+		while (head < shorter && raw[head] === rows[head]) head++;
+		let tail = 0;
+		while (tail < shorter - head && raw[raw.length - 1 - tail] === rows[rows.length - 1 - tail]) tail++;
+		const result = new Array<string>(rows.length);
+		for (let row = 0; row < head; row++) result[row] = sent[row]!;
+		for (let row = head; row < rows.length - tail; row++) result[row] = withoutTerminalControl(rows[row]!);
+		for (let row = rows.length - tail; row < rows.length; row++) result[row] = sent[row - rows.length + raw.length]!;
+		this.hostRows = { raw: rows, sent: result };
+		return result;
+	}
+
+	/** Each user prompt in `rows`, with how far below it its text is and its look pinned above the top. */
+	private pinsOf(rows: readonly string[], contentWidth: number): HostScrollDecorations["pins"] {
+		const style = this.options.pinnedPrompt;
+		if (!style) return [];
+		// The rows are the same strings from one render to the next: what was read of them is kept for the next.
+		const kept = this.hostPinLines.width === contentWidth ? this.hostPinLines : undefined;
+		const texts = new Map<string, string | null>();
+		const lines = new Map<string, string>();
+		this.hostPinLines = { width: contentWidth, texts, lines };
+		const textOf = (row: string) => {
+			let text = kept?.texts.get(row) ?? texts.get(row);
+			if (text === undefined) text = firstPromptTextRow([row]) ?? null;
+			texts.set(row, text);
+			return text ?? undefined;
+		};
+		const pinned = (text: string) => {
+			const line = kept?.lines.get(text) ?? lines.get(text) ?? truncateToWidth(style(text), contentWidth, "");
+			lines.set(text, line);
+			return line;
+		};
+		const pins: { row: number; offset: number; line: string }[] = [];
+		for (let row = 0; row < rows.length; row++) {
+			if (!isUserPromptRow(rows[row] ?? "")) continue;
+			let text: string | undefined;
+			let at = row;
+			// The prompt's text, before the next prompt starts; a prompt without one pins nothing above its rows.
+			for (; at < rows.length && (at === row || !isUserPromptRow(rows[at] ?? "")); at++) {
+				text = textOf(rows[at] ?? "");
+				if (text !== undefined) break;
+			}
+			pins.push(
+				text === undefined
+					? { row, offset: Number.MAX_SAFE_INTEGER, line: "" }
+					: { row, offset: at - row, line: pinned(text) },
+			);
+		}
+		return pins;
 	}
 
 	private measureComponentRows(width: number): ComponentRows[] {
@@ -1138,27 +1382,19 @@ export class ScrollableComponentViewport implements Component {
 		scrollbar: ScrollViewScrollbar,
 		position: { readonly lineCount: number; readonly start: number; readonly maxScroll: number },
 	): string[] {
-		const track = rows.length;
-		if (width < 2 || !this.scrollbarVisible(scrollbar, position.lineCount, track)) return [...rows];
-		const thumbHeight = Math.max(
-			Math.min(2, track),
-			Math.min(track, Math.round((track * track) / Math.max(1, position.lineCount))),
-		);
-		const thumbTop =
-			position.maxScroll === 0 ? 0 : Math.round((position.start / position.maxScroll) * (track - thumbHeight));
+		if (width < 2 || !this.scrollbarVisible(scrollbar, position.lineCount, rows.length)) return [...rows];
+		return paintScrollbar(rows, width, position, this.scrollbarCells());
+	}
+
+	/** The thumb and track cells as this viewport styles them. */
+	private scrollbarCells(): { readonly thumb: string; readonly track: string } {
 		// The default colors are off with NO_COLOR or FORCE_COLOR=0; the viewport may paint before any theme loads.
 		const plain = colorEnvironment().off;
 		const thumbStyle =
 			this.options.scrollbarThumbStyle ?? ((text: string) => (plain ? text : `\x1b[37m${text}\x1b[39m`));
 		const trackStyle =
 			this.options.scrollbarTrackStyle ?? ((text: string) => (plain ? text : `\x1b[90m${text}\x1b[39m`));
-		const cellWidth = width - 1;
-		return rows.map((row, index) => {
-			const cell = truncateToWidth(row, cellWidth, "");
-			const padding = " ".repeat(Math.max(0, cellWidth - visibleWidth(cell)));
-			const thumb = index >= thumbTop && index < thumbTop + thumbHeight;
-			return `${cell}${padding}${SCROLLBAR_CELL_RESET}${thumb ? thumbStyle(SCROLLBAR_THUMB) : trackStyle(SCROLLBAR_TRACK)}`;
-		});
+		return { thumb: thumbStyle(SCROLLBAR_THUMB), track: trackStyle(SCROLLBAR_TRACK) };
 	}
 
 	private pinnedPromptRow(componentRows: ComponentRows[], start: number): string | undefined {

@@ -521,6 +521,8 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 			rows: () => tui?.terminal.rows ?? 24,
 			isDismissed: (id) => dismissedAgentPanelItems(session).has(`task:${id}`),
 			watch: (listener) => subscribeAgentPanel(session, listener),
+			// The host scrolls the transcript itself: its scroll keys never wait for this engine (#7111).
+			hostScroll: true,
 		});
 		if (port === undefined) return undefined;
 		const release = port.retain();

@@ -1,3 +1,4 @@
+import { paintScrollbar, SCROLLBAR_HIDE_DELAY_MS } from "../interactive/components/scrollbar.ts";
 import { frameChange } from "./frame-change.ts";
 
 /**
@@ -10,10 +11,41 @@ import { frameChange } from "./frame-change.ts";
  * below them (notes, hints, a form). Body rows name what they draw with their row key: a run of rows with one key is an
  * item. A component with a cursor also draws each item the cursor can stand on as it looks selected, right after the
  * item, in rows keyed {@link SELECTED_ROW_PREFIX} + the item's key: those rows show only while the cursor is on it.
+ *
+ * A chat's transcript adds what its own viewport draws over the rows it scrolls: `away` rows (the jump to the latest
+ * row) below the body, shown only while the reader is above the end, and pinned rows (a prompt the reader scrolled
+ * past, kept above the top), keyed with {@link pinnedRowKey}.
  */
 
 /** Starts the key of a row that draws an item as it looks under the cursor. */
 export const SELECTED_ROW_PREFIX = "\u0001";
+
+/** Starts the key of a row that draws an item pinned above the scrolled rows. */
+export const PINNED_ROW_PREFIX = "\u0003";
+
+/**
+ * The key of a row that draws item `itemKey` pinned above the scrolled rows. It shows while the reader is above the end,
+ * the item is the last one with a pinned row that starts at or above the top row, and the top row is more than `offset`
+ * rows past the item's first row. A transcript pins a prompt this way once its text row has scrolled out of view.
+ */
+export function pinnedRowKey(itemKey: string, offset: number): string {
+	return `${PINNED_ROW_PREFIX}${offset}:${itemKey}`;
+}
+
+/** A pinned row's item and offset, when `key` is exactly a {@link pinnedRowKey}. */
+function parsePinnedRowKey(key: string): { readonly item: string; readonly offset: number } | undefined {
+	const match = /^\u0003(0|[1-9]\d*):(.+)$/su.exec(key);
+	const offset = match === null ? Number.NaN : Number(match[1]);
+	return match === null || !Number.isSafeInteger(offset) ? undefined : { item: match[2]!, offset };
+}
+
+/** Starts the key of a row that marks where an item starts a section the reader can jump between (a message). */
+export const MARK_ROW_PREFIX = "\u0004";
+
+/** The key of a row that marks item `itemKey` as a place the previous and next mark moves stop at. Its text is unused. */
+export function markRowKey(itemKey: string): string {
+	return `${MARK_ROW_PREFIX}${itemKey}`;
+}
 
 /** How the component's rows split into the rows the host scrolls and the rows it keeps in place. */
 export interface HostViewportShape {
@@ -21,6 +53,11 @@ export interface HostViewportShape {
 	readonly head: number;
 	/** Rows at the bottom of the frame drawn below the scrolled rows. */
 	readonly foot: number;
+	/**
+	 * Rows just above the foot drawn only while the reader is above the end, over the last scrolled rows shown (a
+	 * transcript's jump to its latest row). They never change where the reader is.
+	 */
+	readonly away?: number;
 }
 
 /** An item of the body: a run of rows with one key. */
@@ -33,6 +70,13 @@ export interface ViewItem {
 	readonly selected?: readonly number[];
 }
 
+/** An item's pinned row: the item's first body row, how far past it the top must be, and the frame row drawing it. */
+export interface ViewPin {
+	readonly first: number;
+	readonly offset: number;
+	readonly row: number;
+}
+
 /** A frame's rows as the host shows them: what is fixed, what scrolls, and the items the scrolled rows draw. */
 export interface ViewDocument {
 	readonly lines: readonly string[];
@@ -40,6 +84,12 @@ export interface ViewDocument {
 	/** Frame rows of the head and the foot. */
 	readonly head: readonly number[];
 	readonly foot: readonly number[];
+	/** Frame rows shown above the foot while the reader is above the end. */
+	readonly away: readonly number[];
+	/** Pinned rows, by their item's first body row. */
+	readonly pins: readonly ViewPin[];
+	/** First body rows of the marked items, in order. */
+	readonly marks: readonly number[];
 	/** Frame rows of the body, in order, without the rows that draw an item selected. */
 	readonly body: readonly number[];
 	readonly items: readonly ViewItem[];
@@ -62,16 +112,29 @@ export function viewDocument(
 ): ViewDocument {
 	const head = Math.max(0, Math.min(shape.head, lines.length));
 	const foot = Math.max(0, Math.min(shape.foot, lines.length - head));
+	const away = Math.max(0, Math.min(shape.away ?? 0, lines.length - head - foot));
+	const bodyEnd = lines.length - foot - away;
 	const body: number[] = [];
 	const items: ViewItem[] = [];
 	const selected = new Map<string, number[]>();
+	const pinned: { readonly item: string; readonly offset: number; readonly row: number }[] = [];
+	const marked: string[] = [];
 	let run: { key: string; first: number; count: number } | undefined;
 	const close = () => {
 		if (run && run.key !== "") items.push({ ...run });
 		run = undefined;
 	};
-	for (let row = head; row < lines.length - foot; row++) {
+	for (let row = head; row < bodyEnd; row++) {
 		const key = rowKeys?.[row] ?? "";
+		const pin = key.startsWith(PINNED_ROW_PREFIX) ? parsePinnedRowKey(key) : undefined;
+		if (pin !== undefined) {
+			pinned.push({ ...pin, row });
+			continue;
+		}
+		if (key.startsWith(MARK_ROW_PREFIX) && key.length > MARK_ROW_PREFIX.length) {
+			marked.push(key.slice(MARK_ROW_PREFIX.length));
+			continue;
+		}
 		if (key.startsWith(SELECTED_ROW_PREFIX)) {
 			const item = key.slice(SELECTED_ROW_PREFIX.length);
 			const rows = selected.get(item) ?? [];
@@ -91,14 +154,32 @@ export function viewDocument(
 		const rows = selected.get(item.key);
 		return rows ? { ...item, selected: rows } : item;
 	});
+	const itemAt = new Map(withSelected.map((item, index) => [item.key, index]));
+	const pins: ViewPin[] = [];
+	for (const pin of pinned) {
+		const index = itemAt.get(pin.item);
+		if (index !== undefined) pins.push({ first: withSelected[index]!.first, offset: pin.offset, row: pin.row });
+	}
+	pins.sort((left, right) => left.first - right.first);
+	const marks = [
+		...new Set(
+			marked.flatMap((item) => {
+				const index = itemAt.get(item);
+				return index === undefined ? [] : [withSelected[index]!.first];
+			}),
+		),
+	].sort((left, right) => left - right);
 	return {
 		lines,
 		rowKeys,
 		head: Array.from({ length: head }, (_, row) => row),
 		foot: Array.from({ length: foot }, (_, row) => lines.length - foot + row),
+		away: Array.from({ length: away }, (_, row) => bodyEnd + row),
+		pins,
+		marks,
 		body,
 		items: withSelected,
-		itemAt: new Map(withSelected.map((item, index) => [item.key, index])),
+		itemAt,
 	};
 }
 
@@ -106,6 +187,8 @@ export function viewDocument(
 export interface PaintedViewport {
 	readonly lines: string[];
 	readonly rows: number[];
+	/** Painted rows from the head on that show scrolled rows (a pinned row among them); the away rows and foot follow. */
+	readonly scrolled?: number;
 }
 
 /** The body rows the viewport shows in `height` rows once the head and foot have theirs. */
@@ -113,12 +196,31 @@ export function bodyHeight(document: ViewDocument, height: number): number {
 	return Math.max(0, height - document.head.length - document.foot.length);
 }
 
+/** The pinned row shown above `top`: the last item pinned at or above it, once `top` is past its offset. */
+function pinAt(document: ViewDocument, top: number): ViewPin | undefined {
+	let low = 0;
+	let high = document.pins.length;
+	while (low < high) {
+		const middle = (low + high) >>> 1;
+		if (document.pins[middle]!.first <= top) low = middle + 1;
+		else high = middle;
+	}
+	const pin = document.pins[low - 1];
+	return pin !== undefined && top - pin.first > pin.offset ? pin : undefined;
+}
+
 export function paintHostViewport(document: ViewDocument, position: ViewportPosition, height: number): PaintedViewport {
 	const rows: number[] = [...document.head];
 	const shown = bodyHeight(document, height);
-	const top = Math.max(0, Math.min(position.top, document.body.length - shown));
+	const last = Math.max(0, document.body.length - shown);
+	const top = Math.max(0, Math.min(position.top, last));
+	// Above the end, the away rows take the last rows shown, and a pinned row the first (as the chat's viewport does).
+	const away = top < last && shown > 1 ? document.away.slice(0, shown - 1) : [];
+	const pin = top < last && top > 0 && shown - away.length > 2 ? pinAt(document, top) : undefined;
+	if (pin !== undefined) rows.push(pin.row);
+	const content = shown - away.length - (pin === undefined ? 0 : 1);
 	const cursor = cursorItem(document, position.cursor);
-	for (let row = top; row < Math.min(document.body.length, top + shown); row++) {
+	for (let row = top; row < Math.min(document.body.length, top + content); row++) {
 		const selected = cursor?.selected;
 		const within = cursor === undefined ? -1 : row - cursor.first;
 		rows.push(
@@ -127,8 +229,9 @@ export function paintHostViewport(document: ViewDocument, position: ViewportPosi
 				: document.body[row]!,
 		);
 	}
-	rows.push(...document.foot);
-	return withoutCutImages({ lines: rows.map((row) => document.lines[row] ?? ""), rows }, document);
+	const scrolled = rows.length - document.head.length;
+	rows.push(...away, ...document.foot);
+	return withoutCutImages({ lines: rows.map((row) => document.lines[row] ?? ""), rows, scrolled }, document);
 }
 
 /** The item the cursor stands on, when the document has it. */
@@ -147,6 +250,8 @@ export type HostViewportMove =
 	| "pageDown"
 	| "top"
 	| "bottom"
+	| "previousMark"
+	| "nextMark"
 	| "cursorUp"
 	| "cursorDown"
 	| "cursorPageUp"
@@ -204,6 +309,15 @@ export function moveHostViewport(
 			return ends.before ? undefined : scrollBy(-top);
 		case "bottom":
 			return ends.after ? undefined : scrollBy(last - top);
+		case "previousMark":
+		case "nextMark": {
+			// The nearest mark above or below the top row. With none there, the move goes to the engine when it has rows
+			// on that side it did not send (an earlier message may be among them), and nowhere otherwise.
+			const up = move === "previousMark";
+			const target = up ? document.marks.findLast((row) => row < top) : document.marks.find((row) => row > top);
+			if (target !== undefined) return scrollBy(target - top);
+			return (up ? ends.before : ends.after) ? undefined : { ...position, top };
+		}
 		default:
 			return moveCursor(document, { ...position, top }, shown, move, ends);
 	}
@@ -220,7 +334,16 @@ function moveCursor(
 	shown: number,
 	move: Exclude<
 		HostViewportMove,
-		"lineUp" | "lineDown" | "halfPageUp" | "halfPageDown" | "pageUp" | "pageDown" | "top" | "bottom"
+		| "lineUp"
+		| "lineDown"
+		| "halfPageUp"
+		| "halfPageDown"
+		| "pageUp"
+		| "pageDown"
+		| "top"
+		| "bottom"
+		| "previousMark"
+		| "nextMark"
 	>,
 	ends: HostViewportEnds,
 ): ViewportPosition | undefined {
@@ -283,10 +406,11 @@ function rowAfter(row: number, change: RowsChange): number {
 
 /** The change between two frames, as far as the rows they begin and end with say; all rows when nothing is kept. */
 function changeBetween(previous: ViewDocument, next: ViewDocument): RowsChange {
-	const change = frameChange(
-		{ lines: previous.lines, rowKeys: previous.rowKeys },
-		{ lines: next.lines, rowKeys: next.rowKeys },
-	);
+	// Keys renamed throughout (a transcript names its rows anew when a block expands) say nothing kept: the rows'
+	// text still says which rows changed.
+	const change =
+		frameChange({ lines: previous.lines, rowKeys: previous.rowKeys }, { lines: next.lines, rowKeys: next.rowKeys }) ??
+		frameChange({ lines: previous.lines, rowKeys: undefined }, { lines: next.lines, rowKeys: undefined });
 	return change
 		? { at: change.splice.at, remove: change.splice.remove, insert: change.lines.length }
 		: { at: 0, remove: previous.lines.length, insert: next.lines.length };
@@ -396,6 +520,17 @@ export interface HostViewportSpec extends HostViewportShape, HostViewportEnds {
 	/** Rows a wheel step scrolls, or `"auto"` to follow the wheel's speed; the host leaves the wheel alone without it. */
 	readonly wheel?: number | "auto";
 	readonly request?: HostViewportRequest;
+	/**
+	 * A scrollbar in the last column of the scrolled rows: always, or for a moment after the reader's position changes
+	 * (`auto`, as the chat's setting says). `thumb` and `track` are the styled cells.
+	 */
+	readonly scrollbar?: HostViewportScrollbar;
+}
+
+export interface HostViewportScrollbar {
+	readonly mode: "always" | "auto";
+	readonly thumb: string;
+	readonly track: string;
 }
 
 /** The spec as a frame carries it: its request names the host's move it was made after (see {@link HostViewportState}). */
@@ -437,6 +572,8 @@ const MOVES: readonly HostViewportMove[] = [
 	"pageDown",
 	"top",
 	"bottom",
+	"previousMark",
+	"nextMark",
 	"cursorUp",
 	"cursorDown",
 	"cursorPageUp",
@@ -463,14 +600,22 @@ export function parseHostViewportFrame(value: unknown): HostViewportFrame | unde
 		if (Array.isArray(ids) && ids.every((id) => typeof id === "string")) keys[move] = ids as string[];
 	}
 	const height = count(record.height);
+	const away = count(record.away);
 	const wheel = record.wheel === "auto" ? "auto" : count(record.wheel);
 	const request = record.request as Record<string, unknown> | undefined;
 	const version = count(request?.version);
 	const seen = count(request?.seen);
+	const scrollbar = record.scrollbar as Record<string, unknown> | undefined;
 	return {
 		head,
 		foot,
 		keys,
+		...(away === undefined || away === 0 ? {} : { away }),
+		...((scrollbar?.mode === "always" || scrollbar?.mode === "auto") &&
+		typeof scrollbar.thumb === "string" &&
+		typeof scrollbar.track === "string"
+			? { scrollbar: { mode: scrollbar.mode, thumb: scrollbar.thumb, track: scrollbar.track } }
+			: {}),
 		...(height === undefined ? {} : { height }),
 		...(record.fill === true ? { fill: true as const } : {}),
 		...(record.follow === true ? { follow: true } : {}),
@@ -540,6 +685,7 @@ function requestedPosition(
  * and what it last told the engine.
  */
 export class HeldViewport {
+	private readonly now: () => number;
 	private spec: HostViewportFrame | undefined;
 	private document: ViewDocument = NO_DOCUMENT;
 	private position: ViewportPosition = { top: 0, end: false };
@@ -549,6 +695,12 @@ export class HeldViewport {
 	private requestVersion = -1;
 	/** The state last told to the engine. */
 	private told: string | undefined;
+	/** When the reader's position last moved, for an `auto` scrollbar. */
+	private scrolledAt = Number.NEGATIVE_INFINITY;
+
+	constructor(now: () => number = () => performance.now()) {
+		this.now = now;
+	}
 
 	/** Whether the frame held lets the host own the viewport. */
 	get active(): boolean {
@@ -601,29 +753,76 @@ export class HeldViewport {
 		if (request !== undefined && request.version > this.requestVersion) {
 			this.requestVersion = request.version;
 			// Made before the engine saw the reader's latest move, it would undo that move.
-			if (request.seen === this.seq) this.position = requestedPosition(next, this.position, request, height, spec);
+			if (request.seen === this.seq) {
+				this.position = requestedPosition(next, this.position, request, height, spec);
+				this.scrolledAt = this.now();
+			}
 		}
 		this.spec = spec;
 		this.document = next;
 	}
 
-	/** The rows to paint in `rows`: the head, the reader's scrolled rows (filled to the height when asked), the foot. */
-	/** Frame rows of what it paints; -1 for a blank row that fills the height. */
-	paint(rows: number): PaintedViewport {
+	/**
+	 * The rows to paint in `rows`: the head, the reader's scrolled rows (filled to the height when asked), the away rows
+	 * and the foot, with the scrollbar in the last of `width` columns when it shows. Frame rows of what it paints; -1 for
+	 * a blank row that fills the height.
+	 */
+	paint(rows: number, width = 0): PaintedViewport {
 		const height = this.height(rows);
-		const painted = paintHostViewport(this.document, this.position, height);
-		if (this.spec?.fill !== true) return painted;
-		const missing = height - painted.lines.length;
-		if (missing <= 0) return painted;
-		const at = painted.lines.length - this.document.foot.length;
-		return {
-			lines: [
-				...painted.lines.slice(0, at),
-				...Array.from({ length: missing }, () => ""),
-				...painted.lines.slice(at),
-			],
-			rows: [...painted.rows.slice(0, at), ...Array.from({ length: missing }, () => -1), ...painted.rows.slice(at)],
-		};
+		let painted = paintHostViewport(this.document, this.position, height);
+		const missing = this.spec?.fill === true ? height - painted.lines.length : 0;
+		if (missing > 0) {
+			const at = this.document.head.length + (painted.scrolled ?? 0);
+			painted = {
+				lines: [
+					...painted.lines.slice(0, at),
+					...Array.from({ length: missing }, () => ""),
+					...painted.lines.slice(at),
+				],
+				rows: [
+					...painted.rows.slice(0, at),
+					...Array.from({ length: missing }, () => -1),
+					...painted.rows.slice(at),
+				],
+				scrolled: (painted.scrolled ?? 0) + missing,
+			};
+		}
+		return this.withScrollbar(painted, height, width);
+	}
+
+	/** Whether the scrollbar shows over `track` scrolled rows now. */
+	private scrollbarShows(track: number): boolean {
+		const scrollbar = this.spec?.scrollbar;
+		if (scrollbar === undefined) return false;
+		if (scrollbar.mode === "always") return track > 0;
+		return this.document.body.length > track && this.now() - this.scrolledAt < SCROLLBAR_HIDE_DELAY_MS;
+	}
+
+	private withScrollbar(painted: PaintedViewport, height: number, width: number): PaintedViewport {
+		const scrollbar = this.spec?.scrollbar;
+		const track = painted.scrolled ?? 0;
+		if (scrollbar === undefined || width < 2 || !this.scrollbarShows(track)) return painted;
+		const at = this.document.head.length;
+		const shown = bodyHeight(this.document, height);
+		const last = Math.max(0, this.document.body.length - shown);
+		const bar = paintScrollbar(
+			painted.lines.slice(at, at + track),
+			width,
+			{
+				lineCount: this.document.body.length,
+				start: Math.max(0, Math.min(this.position.top, last)),
+				maxScroll: last,
+			},
+			scrollbar,
+		);
+		return { ...painted, lines: [...painted.lines.slice(0, at), ...bar, ...painted.lines.slice(at + track)] };
+	}
+
+	/** When an `auto` scrollbar shown now hides, so the host paints again then; undefined when none shows. */
+	scrollbarHidesAt(): number | undefined {
+		if (this.spec?.scrollbar?.mode !== "auto") return undefined;
+		const hidesAt = this.scrolledAt + SCROLLBAR_HIDE_DELAY_MS;
+		return hidesAt > this.now() ? hidesAt : undefined;
 	}
 
 	/**
@@ -639,6 +838,7 @@ export class HeldViewport {
 				: scrollHostViewport(this.document, this.position, height, move.rows, this.spec);
 		if (next === undefined) return false;
 		if (next.top !== this.position.top || next.end !== this.position.end || next.cursor !== this.position.cursor) {
+			if (next.top !== this.position.top) this.scrolledAt = this.now();
 			this.position = next;
 			this.seq++;
 		}
@@ -710,7 +910,7 @@ function kittyImageRows(line: string): number | undefined {
  * would draw over the foot, so its row is shown blank, as the image is not shown at all, until it fits.
  */
 function withoutCutImages(painted: PaintedViewport, document: ViewDocument): PaintedViewport {
-	const bodyEnd = painted.rows.length - document.foot.length;
+	const bodyEnd = document.head.length + (painted.scrolled ?? painted.rows.length - document.head.length);
 	let lines: string[] | undefined;
 	for (let row = document.head.length; row < bodyEnd; row++) {
 		const line = painted.lines[row]!;
@@ -720,5 +920,5 @@ function withoutCutImages(painted: PaintedViewport, document: ViewDocument): Pai
 		lines ??= [...painted.lines];
 		lines[row] = "";
 	}
-	return lines === undefined ? painted : { lines, rows: painted.rows };
+	return lines === undefined ? painted : { ...painted, lines };
 }
