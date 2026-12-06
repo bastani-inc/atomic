@@ -67,7 +67,15 @@ export interface CodeFacts {
 	/** Variables the repository's build and maintenance scripts read or set; a contributor guide may name them. */
 	readonly scriptEnvVars: ReadonlySet<string>;
 	/** Build outputs a doc may name though a fresh checkout lacks them: path pattern (`*` is one folder) -> the command that creates it. */
-	readonly generatedPaths: ReadonlyMap<string, { readonly command: string; readonly line: number }>;
+	readonly generatedPaths: ReadonlyMap<
+		string,
+		{
+			readonly command: string;
+			readonly line: number;
+			/** The folders in the checkout the pattern names, each `*` replaced by an existing folder, such as `packages/ai/dist`. */
+			readonly instances?: readonly string[];
+		}
+	>;
 	/** The root .gitignore's patterns. */
 	readonly gitignore: readonly string[];
 	/** ATOMIC_ variables read through getEnvValue and its kin, which also read the legacy PI_ name. */
@@ -816,19 +824,88 @@ function isGeneratedPath(facts: CodeFacts, target: string): boolean {
 	);
 }
 
+/** A .gitignore glob as a regular expression: `*` and `?` stay within a folder, `**` spans folders. */
+function gitignoreGlob(glob: string): string {
+	let out = "";
+	for (let at = 0; at < glob.length; at++) {
+		if (glob.startsWith("**/", at)) {
+			out += "(?:.*/)?";
+			at += 2;
+		} else if (glob.startsWith("/**", at) && at + 3 === glob.length) {
+			out += "(?:/.*)?";
+			at += 2;
+		} else if (glob.startsWith("**", at)) {
+			out += ".*";
+			at += 1;
+		} else if (glob[at] === "*") out += "[^/]*";
+		else if (glob[at] === "?") out += "[^/]";
+		else if (glob[at] === "[") {
+			const end = glob.indexOf("]", at + 1);
+			if (end < 0) out += "\\[";
+			else {
+				out += `[${glob
+					.slice(at + 1, end)
+					.replace(/^!/, "^")
+					.replace(/\\/g, "\\\\")}]`;
+				at = end;
+			}
+		} else out += escapeRegExp(glob[at]!);
+	}
+	return out;
+}
+
+/**
+ * True when the root .gitignore's rules ignore the folder `target`. A folder is ignored when the last rule that matches
+ * it ignores it (`!` re-includes), or when a folder above it is ignored, which a later `!` can't undo. A rule with a
+ * slash before its end matches from the root; one without matches a name at any depth. Folder-level .gitignore files
+ * aren't read.
+ */
+function gitignores(rules: readonly string[], target: string): boolean {
+	const compiled = rules
+		.map((raw) => {
+			const negated = raw.startsWith("!");
+			const rule = (negated ? raw.slice(1) : raw.replace(/^\\/, "")).replace(/\/$/, "");
+			const anchored = rule.includes("/");
+			const pattern = new RegExp(`${anchored ? "^" : "(?:^|/)"}${gitignoreGlob(rule.replace(/^\//, ""))}$`);
+			return { negated, pattern, empty: rule === "" };
+		})
+		.filter((rule) => !rule.empty);
+	const segments = target.split("/");
+	for (let depth = 1; depth <= segments.length; depth++) {
+		const folder = segments.slice(0, depth).join("/");
+		let ignored = false;
+		for (const rule of compiled) if (rule.pattern.test(folder)) ignored = !rule.negated;
+		if (ignored) return true;
+	}
+	return false;
+}
+
+/** The folders to check for a listed pattern: those in the checkout, those a `!` rule names, and a new one. */
+function generatedPathCandidates(facts: CodeFacts, pattern: string, instances: readonly string[]): string[] {
+	const matches = new RegExp(`^${pattern.split("*").map(escapeRegExp).join("[^/]+")}$`);
+	const negated = facts.gitignore
+		.filter((rule) => rule.startsWith("!"))
+		.map((rule) => rule.slice(1).replace(/^\//, "").replace(/\/$/, ""))
+		.filter((rule) => matches.test(rule));
+	return [...new Set([...instances, ...negated, pattern.replaceAll("*", "sample-package")])];
+}
+
 /** Each listed build output is a path .gitignore ignores, and the command that creates it exists. */
 function checkGeneratedPaths(context: Context): void {
 	const { facts } = context;
-	const ignored = facts.gitignore.map((pattern) => pattern.replace(/^\//, "").replace(/\/$/, ""));
-	for (const [pattern, { command, line }] of facts.generatedPaths) {
-		const name = pattern.slice(pattern.lastIndexOf("/") + 1);
-		if (!ignored.some((entry) => entry === pattern || (!entry.includes("/") && entry === name))) {
+	for (const [pattern, { command, line, instances = [] }] of facts.generatedPaths) {
+		const missed = generatedPathCandidates(facts, pattern, instances).find(
+			(folder) => !gitignores(facts.gitignore, folder),
+		);
+		if (missed !== undefined) {
 			report(
 				context,
 				GENERATED_PATHS_FILE,
 				line,
 				"generated path",
-				`\`${pattern}\` isn't in .gitignore, so it isn't a build output. Add it to .gitignore if a build creates it, or remove it here.`,
+				missed === pattern
+					? `\`${pattern}\` isn't in .gitignore, so it isn't a build output. Add it to .gitignore if a build creates it, or remove it here.`
+					: `\`${pattern}\` covers \`${missed}\`, which .gitignore doesn't ignore. Ignore it, narrow the pattern, or remove it here.`,
 			);
 		}
 		const script = /^npm run ([\w:.-]+)(?:\s+--workspace[= ]([@\w/.-]+))?/.exec(command);
@@ -1684,9 +1761,25 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		for (const name of [...scan.reads.keys(), ...scan.names]) scriptEnvVars.add(name);
 	}
 	const generatedText = text(GENERATED_PATHS_FILE);
-	const generatedPaths = new Map<string, { command: string; line: number }>();
+	const generatedPaths = new Map<string, { command: string; line: number; instances: string[] }>();
 	for (const [pattern, command] of Object.entries(JSON.parse(generatedText || "{}") as Record<string, string>)) {
-		generatedPaths.set(pattern, { command, line: lineAt(generatedText, generatedText.indexOf(`"${pattern}"`)) });
+		// Each `*` stands for a folder that exists, so `packages/*/dist` names every package's dist.
+		let instances = [""];
+		for (const segment of pattern.split("/")) {
+			instances = instances.flatMap((prefix) => {
+				if (segment !== "*") return [prefix ? `${prefix}/${segment}` : segment];
+				const full = path.join(repoRoot, prefix);
+				if (!existsSync(full)) return [];
+				return readdirSync(full, { withFileTypes: true })
+					.filter((entry) => entry.isDirectory())
+					.map((entry) => (prefix ? `${prefix}/${entry.name}` : entry.name));
+			});
+		}
+		generatedPaths.set(pattern, {
+			command,
+			line: lineAt(generatedText, generatedText.indexOf(`"${pattern}"`)),
+			instances: pattern.includes("*") ? instances.sort() : [],
+		});
 	}
 	const gitignore = text(".gitignore")
 		.split("\n")

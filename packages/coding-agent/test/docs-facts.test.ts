@@ -510,6 +510,44 @@ describe("docs facts check", () => {
 			);
 		});
 
+		it("reads .gitignore rules the way Git applies them to a build output and the folders above it", () => {
+			const ignoredBy = (gitignore: string[], generatedPaths = codeFacts.generatedPaths) =>
+				checkDocs(facts({ ...codeFacts, gitignore, generatedPaths }), []).filter(
+					(finding) => finding.check === "generated path",
+				).length === 0;
+			assert.equal(ignoredBy(["dist/", "binaries/"]), true, "a rule by name matches at any depth");
+			assert.equal(ignoredBy(["packages/*/dist/", "packages/coding-agent/binaries/"]), true);
+			assert.equal(ignoredBy(["**/dist", "/packages/**/binaries/"]), true, "** spans folders");
+			assert.equal(ignoredBy(["packages/"]), true, "an ignored folder ignores what's inside");
+			assert.equal(ignoredBy(["/dist/", "binaries/"]), false, "a leading slash anchors the rule to the root");
+			assert.equal(
+				ignoredBy(["packages/coding-agent/dist/", "binaries/"]),
+				false,
+				"one package's dist isn't every package's",
+			);
+			assert.equal(ignoredBy(["dist/", "binaries/", "!packages/*/dist/"]), false, "a later negation re-includes it");
+			assert.equal(ignoredBy(["!dist/", "dist/", "binaries/"]), true, "the last matching rule wins");
+			assert.equal(
+				ignoredBy(["packages/*/dist/", "!packages/preview/dist/", "binaries/"]),
+				false,
+				"a negation for one package's output is an exception the wildcard can't cover",
+			);
+			const preview = new Map([["packages/preview/dist", { command: "npm run build", line: 2 }]]);
+			assert.equal(
+				ignoredBy(["packages/preview/", "!packages/preview/dist/"], preview),
+				true,
+				"a negation can't re-include a folder whose parent is ignored",
+			);
+			const web = new Map([
+				["packages/*/dist", { command: "npm run build", line: 2, instances: ["packages/web/dist"] }],
+			]);
+			assert.equal(
+				ignoredBy(["packages/[a-v]*/dist/"], web),
+				false,
+				"every real folder the pattern covers is checked",
+			);
+		});
+
 		it("lets contributor docs, but not user docs, name a variable that only a build script reads", () => {
 			const contributing: DocFile = {
 				path: "CONTRIBUTING.md",
@@ -937,7 +975,10 @@ describe("docs facts check on a small repository", () => {
 		const real = collectCodeFacts(root);
 		assert.ok(real.scriptEnvVars.has("ATOMIC_FIXTURE_BUILD_FORCE"));
 		assert.ok(!real.envReads.has("ATOMIC_FIXTURE_BUILD_FORCE"), "a build script isn't the shipped source");
-		assert.deepEqual([...real.generatedPaths], [["packages/*/dist", { command: "npm run build", line: 2 }]]);
+		assert.deepEqual(
+			[...real.generatedPaths],
+			[["packages/*/dist", { command: "npm run build", line: 2, instances: ["packages/coding-agent/dist"] }]],
+		);
 		assert.deepEqual(real.gitignore, ["node_modules/", "packages/*/dist/"]);
 	});
 
