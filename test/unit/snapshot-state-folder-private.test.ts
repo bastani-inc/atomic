@@ -11,7 +11,7 @@ import {
 	rmSync,
 	symlinkSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
@@ -363,17 +363,22 @@ describe("snapshot state folders are private to this account", () => {
 		assert.equal((await readChainMarker(looseState))?.chain ?? "none", "none");
 	});
 
-	test("a state folder in the user's own folders is accepted, as Atomic's default folder is", async () => {
-		const base = darwin
-			? join(homedir(), "Library", "Caches")
-			: posix
-				? homedir()
-				: (process.env.LOCALAPPDATA ?? homedir());
-		const imageDir = join(tempRoot(base), "images");
-		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
-		await writeChainMarker(stateDir, marker(imageDir));
-		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
-	});
+	// Namespace's Windows runner runs the tests as SYSTEM with another account's profile in its environment, and that
+	// account can change the profile, so it isn't this account's own folder there.
+	test.skipIf(!posix && userInfo().username.toUpperCase() === "SYSTEM")(
+		"a state folder in the user's own folders is accepted, as Atomic's default folder is",
+		async () => {
+			const base = darwin
+				? join(homedir(), "Library", "Caches")
+				: posix
+					? homedir()
+					: (process.env.LOCALAPPDATA ?? homedir());
+			const imageDir = join(tempRoot(base), "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		},
+	);
 
 	test.skipIf(!linuxAcls)(
 		"on Linux, a folder the user's private group can write is refused when its access control list names other accounts",
