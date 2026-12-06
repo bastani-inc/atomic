@@ -107,6 +107,7 @@ const PROBE_KEY = ".atomic-probe";
 const EMPTY_SHA256_HEX = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const S3_MD5_HEX_PATTERN = /^[0-9a-f]{32}$/u;
 const S3_MULTIPART_ETAG_PATTERN = /^[0-9a-f]{32}-\d+$/u;
+const S3_COMPOSITE_SHA256_PATTERN = /^[A-Za-z0-9+/=]+-\d+$/u;
 const AWS_CRED_REFRESH_MARGIN_MS = 5 * 60_000;
 
 interface AwsResolvedCredentials {
@@ -331,13 +332,95 @@ function isExpiredAuthS3Error(error: unknown, credManager?: HostCredentialManage
 	return false;
 }
 
+/** True only when the server says it does not support a checksum header; any other answer keeps checksums on. */
 function isChecksumUnsupportedError(error: unknown): boolean {
 	const err = error as S3HttpError | undefined;
 	const status = err?.statusCode;
-	if (status !== 400 && status !== 501) return false;
 	const code = (err?.errorCode ?? "").toLowerCase();
 	const msg = String(err?.message ?? "").toLowerCase();
-	return code === "notimplemented" || msg.includes("checksum") || msg.includes("x-amz-checksum-sha256");
+	if (code === "baddigest" || code === "invaliddigest" || code === "xamzcontentchecksummismatch") return false;
+	if (msg.includes("mismatch") || msg.includes("does not match") || msg.includes("incorrect")) return false;
+	if (status === 501 || code === "notimplemented") return true;
+	if (status !== 400) return false;
+	return (
+		msg.includes("checksum") &&
+		(msg.includes("not supported") || msg.includes("unsupported") || msg.includes("not implemented"))
+	);
+}
+
+/** An UploadPart rejected the checksum header after CreateMultipartUpload accepted the checksum algorithm. */
+class PartChecksumRejectedError extends Error {}
+
+/** The CompleteMultipartUpload error codes S3 documents; any other code is treated as InternalError. */
+const COMPLETE_ERROR_CODES: ReadonlySet<string> = new Set([
+	"ConditionalRequestConflict",
+	"EntityTooSmall",
+	"InternalError",
+	"InvalidPart",
+	"InvalidPartOrder",
+	"InvalidRequest",
+	"MalformedXML",
+	"NoSuchUpload",
+	"PreconditionFailed",
+	"SlowDown",
+]);
+
+/** The opaque text of a strong ETag, compared case-sensitively; undefined for a missing or weak (`W/`) ETag. */
+function strongEtag(etag: string | undefined): string | undefined {
+	const trimmed = etag?.trim();
+	if (trimmed === undefined || trimmed.startsWith("W/")) return undefined;
+	const opaque = trimmed.replace(/^"(.*)"$/u, "$1");
+	return opaque.length > 0 ? opaque : undefined;
+}
+
+/** True when two strong ETags name the same object version. */
+function sameS3Version(a: string | undefined, b: string | undefined): boolean {
+	const left = strongEtag(a);
+	return left !== undefined && left === strongEtag(b);
+}
+
+/** The text of the first element with this local name, whatever its namespace prefix. */
+function extractXmlLocalTag(xml: string, localName: string): string | undefined {
+	const match = new RegExp(
+		`<(?:[A-Za-z_][\\w.-]*:)?${localName}(?:\\s[^>]*)?>([\\s\\S]*?)<\\/(?:[A-Za-z_][\\w.-]*:)?${localName}>`,
+		"u",
+	).exec(xml);
+	return match ? unescapeXml(match[1]!) : undefined;
+}
+
+/** The local name of an XML document's root element, or undefined when the text starts with no element. */
+function xmlRootLocalName(text: string): string | undefined {
+	return /^\s*(?:<\?xml[^>]*\?>\s*)?(?:<!--[\s\S]*?-->\s*)*<(?:[A-Za-z_][\w.-]*:)?([A-Za-z_][\w.-]*)[\s/>]/u.exec(
+		text,
+	)?.[1];
+}
+
+/**
+ * S3 can answer CompleteMultipartUpload with HTTP 200 and an `<Error>` document. Anything but a
+ * `<CompleteMultipartUploadResult>` is raised like the HTTP error it stands for: a lost conditional create is a
+ * precondition failure, a server error or an unrecognized answer is retried.
+ */
+function throwUnlessCompleteResult(text: string): void {
+	const root = xmlRootLocalName(text);
+	if (root === "CompleteMultipartUploadResult") return;
+	const listedCode = root === "Error" ? extractXmlLocalTag(text, "Code") : undefined;
+	const errorCode = listedCode !== undefined && COMPLETE_ERROR_CODES.has(listedCode) ? listedCode : "InternalError";
+	// The service's own message text stays out of the error: it isn't needed to classify the answer.
+	const err = new Error(
+		root === "Error"
+			? `CompleteMultipartUpload answered HTTP 200 with error ${errorCode}`
+			: "CompleteMultipartUpload answered HTTP 200 without a CompleteMultipartUploadResult",
+	) as S3HttpError;
+	(err as { statusCode?: number }).statusCode =
+		errorCode === "PreconditionFailed"
+			? 412
+			: errorCode === "SlowDown"
+				? 503
+				: errorCode === "InternalError"
+					? 500
+					: 400;
+	(err as { errorCode?: string }).errorCode = errorCode;
+	throw err;
 }
 
 async function* webStreamToAsyncIterable(stream: ReadableStream<Uint8Array> | null): AsyncIterable<Uint8Array> {
@@ -980,7 +1063,10 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				cause: error,
 			});
 		}
-		if (status === 400 && (code === "BadDigest" || code === "InvalidDigest")) {
+		if (
+			status === 400 &&
+			(code === "BadDigest" || code === "InvalidDigest" || code === "XAmzContentChecksumMismatch")
+		) {
 			return new SnapshotStoreError({
 				code: "corrupt",
 				storageUrl: this.url,
@@ -1294,7 +1380,8 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 						...raw,
 						sseAlgorithm: raw.sseAlgorithm ?? putSseAlgo,
 						sseCustomerAlgorithm: raw.sseCustomerAlgorithm ?? putSseCust,
-						checksumSha256Base64: raw.checksumSha256Base64 ?? putChecksumSha256,
+						checksumSha256Base64:
+							raw.checksumSha256Base64 ?? (sameS3Version(raw.etag, putEtag) ? putChecksumSha256 : undefined),
 					};
 
 		const verified = await this.checkRawIntegrity(
@@ -1303,6 +1390,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			bytes.byteLength,
 			expectedSha256,
 			expectedMd5Hex,
+			undefined,
 			undefined,
 			signal,
 		);
@@ -1336,8 +1424,8 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			});
 		}
 
-		const finalEtag = mergedRaw?.etag ?? putEtag;
-		await this.verifiedMemo.record(key, expectedSha256, bytes.byteLength, finalEtag);
+		const finalEtag = verified.etag;
+		await this.verifiedMemo.record(key, expectedSha256, bytes.byteLength, verified.etag);
 		return {
 			created: true,
 			bytes: bytes.byteLength,
@@ -1366,20 +1454,34 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		allowRepair: boolean,
 		signal?: AbortSignal,
 	): Promise<SnapshotPutIfAbsentResult> {
-		const initRes = await this.sendS3TextRequest(
-			"createMultipartUpload",
-			key,
-			"POST",
-			this.buildObjectUrl(fullKey, { uploads: "" }),
-			{
+		let useMultipartSha256 = !this.checksumHeaderUnsupported;
+		const initiateMultipart = (withSha256Algorithm: boolean) =>
+			this.sendS3TextRequest("createMultipartUpload", key, "POST", this.buildObjectUrl(fullKey, { uploads: "" }), {
 				headers: {
 					"content-type": contentType,
 					"x-amz-meta-sha256": expectedSha256,
+					...(withSha256Algorithm ? { "x-amz-checksum-algorithm": "SHA256" } : {}),
 					...this.sseHeaders(),
 				},
 				signal,
-			},
-		);
+			});
+
+		let initRes: { readonly headers: Headers; readonly text: string };
+		if (useMultipartSha256) {
+			try {
+				initRes = await initiateMultipart(true);
+			} catch (error) {
+				if (isChecksumUnsupportedError((error as { cause?: unknown } | undefined)?.cause ?? error)) {
+					this.checksumHeaderUnsupported = true;
+					useMultipartSha256 = false;
+					initRes = await initiateMultipart(false);
+				} else {
+					throw error;
+				}
+			}
+		} else {
+			initRes = await initiateMultipart(false);
+		}
 		const initXml = initRes.text;
 		const uploadId = extractXmlTag(initXml, "UploadId");
 		if (!uploadId) {
@@ -1394,8 +1496,12 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			});
 		}
 
-		const completedParts = new Map<number, { readonly partNumber: number; readonly etag: string }>();
+		const completedParts = new Map<
+			number,
+			{ readonly partNumber: number; readonly etag: string; readonly checksumSha256?: string }
+		>();
 		const partMd5s: Uint8Array[] = [];
+		const partSha256s: Uint8Array[] = [];
 		const hash = createHash("sha256");
 		let totalBytes = 0;
 		let anyPartOpaqueEtag = isOpaqueS3EtagHeaders(
@@ -1422,6 +1528,8 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					if (hasPartError) break;
 					hash.update(chunk.data);
 					partMd5s.push(chunk.md5Bytes);
+					const partShaRaw = useMultipartSha256 ? createHash("sha256").update(chunk.data).digest() : undefined;
+					if (partShaRaw !== undefined) partSha256s.push(partShaRaw);
 					totalBytes += chunk.data.byteLength;
 
 					if (completedParts.has(chunk.partNumber)) continue;
@@ -1432,6 +1540,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					if (hasPartError) break;
 
 					const capturedChunk = chunk;
+					const partShaBase64 = partShaRaw?.toString("base64");
 					const task = (async () => {
 						try {
 							const uploaded = await this.uploadPartWithAmbiguousResume(
@@ -1439,12 +1548,14 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 								fullKey,
 								uploadId,
 								capturedChunk,
+								partShaBase64,
 								uploadAbort.signal,
 							);
 							if (uploaded.opaque) anyPartOpaqueEtag = true;
 							completedParts.set(capturedChunk.partNumber, {
 								partNumber: capturedChunk.partNumber,
 								etag: uploaded.etag,
+								checksumSha256: uploaded.checksumSha256,
 							});
 						} catch (err) {
 							if (!hasPartError) {
@@ -1486,10 +1597,25 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				: `${compositeHash.digest("hex")}-${partMd5s.length}`;
 
 			const sortedParts = [...completedParts.values()].sort((a, b) => a.partNumber - b.partNumber);
+			const allPartsHaveSha256 =
+				useMultipartSha256 && sortedParts.length > 0 && sortedParts.every((p) => p.checksumSha256 !== undefined);
+			let expectedCompositeChecksumSha256: string | undefined;
+			if (allPartsHaveSha256) {
+				const compositeShaHash = createHash("sha256");
+				for (const digest of partSha256s) compositeShaHash.update(digest);
+				expectedCompositeChecksumSha256 = `${compositeShaHash.digest("base64")}-${partSha256s.length}`;
+			}
 			const completeXml =
 				`<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>` +
 				sortedParts
-					.map((p) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${escapeXml(p.etag)}</ETag></Part>`)
+					.map(
+						(p) =>
+							`<Part><PartNumber>${p.partNumber}</PartNumber><ETag>${escapeXml(p.etag)}</ETag>` +
+							(allPartsHaveSha256 && p.checksumSha256 !== undefined
+								? `<ChecksumSHA256>${escapeXml(p.checksumSha256)}</ChecksumSHA256>`
+								: "") +
+							`</Part>`,
+					)
 					.join("") +
 				`</CompleteMultipartUpload>`;
 
@@ -1497,12 +1623,18 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			let doneSseAlgo: string | undefined;
 			let doneSseCust: string | undefined;
 			let doneChecksumSha256: string | undefined;
+			let completeAnswered = false;
 			try {
-				const doneRes = await this.sendS3TextRequest(
+				const doneRes = await this.sendS3RequestWithBody(
 					"completeMultipartUpload",
 					key,
 					"POST",
 					this.buildObjectUrl(fullKey, { uploadId }),
+					async (res) => {
+						const text = await res.text();
+						throwUnlessCompleteResult(text);
+						return { headers: res.headers, text };
+					},
 					{
 						headers: {
 							"content-type": "application/xml",
@@ -1516,7 +1648,11 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				doneEtag = extractXmlTag(doneRes.text, "ETag") ?? doneRes.headers.get("etag") ?? undefined;
 				doneSseAlgo = doneRes.headers.get("x-amz-server-side-encryption") ?? undefined;
 				doneSseCust = doneRes.headers.get("x-amz-server-side-encryption-customer-algorithm") ?? undefined;
-				doneChecksumSha256 = doneRes.headers.get("x-amz-checksum-sha256") ?? undefined;
+				doneChecksumSha256 =
+					extractXmlTag(doneRes.text, "ChecksumSHA256") ??
+					doneRes.headers.get("x-amz-checksum-sha256") ??
+					undefined;
+				completeAnswered = true;
 			} catch (completeErr) {
 				// If attempt 0 finalized the upload and then dropped mid-XML response, the retry sees
 				// 404 NoSuchUpload. Fall through to headRaw + checkRawIntegrity to confirm commit!
@@ -1533,7 +1669,9 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 							...raw,
 							sseAlgorithm: raw.sseAlgorithm ?? doneSseAlgo ?? (anyPartOpaqueEtag ? "aws:kms" : undefined),
 							sseCustomerAlgorithm: raw.sseCustomerAlgorithm ?? doneSseCust,
-							checksumSha256Base64: raw.checksumSha256Base64 ?? doneChecksumSha256,
+							checksumSha256Base64:
+								raw.checksumSha256Base64 ??
+								(sameS3Version(raw.etag, doneEtag) ? doneChecksumSha256 : undefined),
 						};
 
 			const verified = await this.checkRawIntegrity(
@@ -1543,6 +1681,12 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				expectedSha256,
 				undefined,
 				expectedCompositeEtag,
+				expectedCompositeChecksumSha256 === undefined
+					? undefined
+					: {
+							value: expectedCompositeChecksumSha256,
+							ownLayout: completeAnswered && sameS3Version(mergedRaw?.etag, doneEtag),
+						},
 				signal,
 			);
 			if (!verified.ok) {
@@ -1579,8 +1723,8 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				});
 			}
 
-			const finalEtag = mergedRaw?.etag ?? doneEtag;
-			await this.verifiedMemo.record(key, expectedSha256, totalBytes, finalEtag);
+			const finalEtag = verified.etag;
+			await this.verifiedMemo.record(key, expectedSha256, totalBytes, verified.etag);
 			return {
 				created: true,
 				bytes: totalBytes,
@@ -1590,6 +1734,32 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			};
 		} catch (error) {
 			await this.abortMultipartBestEffort(fullKey, uploadId);
+			if (error instanceof PartChecksumRejectedError) {
+				this.checksumHeaderUnsupported = true;
+				if (isReplayableByteSource(source)) {
+					return this.putMultipartVerified(
+						key,
+						fullKey,
+						source,
+						expectedSha256,
+						expectedSize,
+						contentType,
+						condition,
+						allowRepair,
+						signal,
+					);
+				}
+				throw new SnapshotStoreError({
+					code: "unreachable",
+					storageUrl: this.url,
+					key,
+					operation: "uploadPart",
+					summary: `S3 accepted SHA-256 checksums when the multipart upload of "${key}" started, then rejected them on a part`,
+					hint: "The upload was cancelled. Retry the save: later uploads to this endpoint are sent without checksums.",
+					retryable: true,
+					cause: error.cause,
+				});
+			}
 			throw error;
 		}
 	}
@@ -1606,8 +1776,9 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		fullKey: string,
 		uploadId: string,
 		chunk: SourceChunk,
+		partSha256Base64: string | undefined,
 		signal?: AbortSignal,
-	): Promise<{ readonly etag: string; readonly opaque: boolean }> {
+	): Promise<{ readonly etag: string; readonly opaque: boolean; readonly checksumSha256?: string }> {
 		const expectedPartMd5Hex = Buffer.from(chunk.md5Bytes).toString("hex");
 		let lastFailureWasAmbiguous = false;
 
@@ -1632,12 +1803,20 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 							const pNum = Number(extractXmlTag(pBlock, "PartNumber") ?? 0);
 							const pSize = Number(extractXmlTag(pBlock, "Size") ?? -1);
 							const pEtag = extractXmlTag(pBlock, "ETag");
+							const pChecksum = extractXmlTag(pBlock, "ChecksumSHA256");
 							if (pNum === chunk.partNumber && pSize === chunk.data.byteLength && pEtag) {
+								if (
+									partSha256Base64 !== undefined &&
+									pChecksum !== undefined &&
+									pChecksum !== partSha256Base64
+								) {
+									continue;
+								}
 								const stripped = stripEtagQuotes(pEtag);
 								const looksLikeMd5 = stripped !== undefined && S3_MD5_HEX_PATTERN.test(stripped);
 								const opaque = this.options.s3?.kmsKeyId !== undefined || !looksLikeMd5;
 								if (opaque || stripped === expectedPartMd5Hex) {
-									return { etag: pEtag, opaque };
+									return { etag: pEtag, opaque, checksumSha256: pChecksum ?? partSha256Base64 };
 								}
 							}
 						}
@@ -1647,29 +1826,66 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				}
 
 				try {
-					const partRes = await this.sendS3Request(
-						"uploadPart",
-						key,
-						"PUT",
-						this.buildObjectUrl(fullKey, {
-							partNumber: String(chunk.partNumber),
-							uploadId,
-						}),
-						{
-							headers: {
-								"content-md5": chunk.md5Base64,
-								"content-type": "application/octet-stream",
+					const sendPart = (includeSha256Header: boolean) =>
+						this.sendS3Request(
+							"uploadPart",
+							key,
+							"PUT",
+							this.buildObjectUrl(fullKey, {
+								partNumber: String(chunk.partNumber),
+								uploadId,
+							}),
+							{
+								headers: {
+									"content-md5": chunk.md5Base64,
+									"content-type": "application/octet-stream",
+									...(includeSha256Header && partSha256Base64 !== undefined
+										? { "x-amz-checksum-sha256": partSha256Base64 }
+										: {}),
+								},
+								body: chunk.data,
+								maxRetries: 0,
+								signal,
 							},
-							body: chunk.data,
-							maxRetries: 0,
-							signal,
-						},
-					);
+						);
+
+					let partRes: Response;
+					try {
+						partRes = await sendPart(partSha256Base64 !== undefined);
+					} catch (partErr) {
+						if (
+							partSha256Base64 !== undefined &&
+							isChecksumUnsupportedError((partErr as { cause?: unknown } | undefined)?.cause ?? partErr)
+						) {
+							throw new PartChecksumRejectedError("UploadPart rejected the SHA-256 checksum header", {
+								cause: partErr,
+							});
+						}
+						throw partErr;
+					}
+
 					const partEtag = partRes.headers.get("etag") ?? undefined;
 					const partSse = partRes.headers.get("x-amz-server-side-encryption") ?? undefined;
 					const partSseCust = partRes.headers.get("x-amz-server-side-encryption-customer-algorithm") ?? undefined;
+					const returnedPartSha256 = partRes.headers.get("x-amz-checksum-sha256") ?? undefined;
 					// Decide ETag opacity from response SSE headers, not solely from config kmsKeyId.
 					const partOpaque = isOpaqueS3EtagHeaders(partSse, partSseCust, this.options.s3?.kmsKeyId);
+
+					if (
+						partSha256Base64 !== undefined &&
+						returnedPartSha256 !== undefined &&
+						returnedPartSha256 !== partSha256Base64
+					) {
+						throw new SnapshotStoreError({
+							code: "corrupt",
+							storageUrl: this.url,
+							key,
+							operation: "uploadPart",
+							summary: `S3 part ${chunk.partNumber} of "${key}" came back with a different SHA-256 checksum than the one sent (${partSha256Base64})`,
+							hint: "Part upload corrupted in transit; aborting multipart upload.",
+							retryable: false,
+						});
+					}
 
 					const strippedPartEtag = stripEtagQuotes(partEtag);
 					if (
@@ -1699,7 +1915,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 							retryable: false,
 						});
 					}
-					return { etag: partEtag, opaque: partOpaque };
+					return { etag: partEtag, opaque: partOpaque, checksumSha256: partSha256Base64 };
 				} catch (error) {
 					if (
 						error instanceof SnapshotStoreError &&
@@ -1753,7 +1969,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	): Promise<SnapshotPutIfAbsentResult> {
 		if (size > S3_SINGLE_PUT_MAX_BYTES) {
 			throw new SnapshotStoreError({
-				code: "invalid-key",
+				code: "size-limit-exceeded",
 				storageUrl: this.url,
 				key,
 				operation: "putIfAbsent",
@@ -1998,7 +2214,8 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 							...raw,
 							sseAlgorithm: raw.sseAlgorithm ?? putSseAlgo,
 							sseCustomerAlgorithm: raw.sseCustomerAlgorithm ?? putSseCust,
-							checksumSha256Base64: raw.checksumSha256Base64 ?? putChecksumSha256,
+							checksumSha256Base64:
+								raw.checksumSha256Base64 ?? (sameS3Version(raw.etag, putEtag) ? putChecksumSha256 : undefined),
 						};
 			const verified = await this.checkRawIntegrity(
 				key,
@@ -2006,6 +2223,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				size,
 				expectedSha256,
 				md5Hex ?? streamMd5Actual,
+				undefined,
 				undefined,
 				signal,
 			);
@@ -2020,8 +2238,8 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					retryable: false,
 				});
 			}
-			const finalEtag = mergedRaw?.etag ?? putEtag;
-			await this.verifiedMemo.record(key, expectedSha256, size, finalEtag);
+			const finalEtag = verified.etag;
+			await this.verifiedMemo.record(key, expectedSha256, size, verified.etag);
 			return {
 				created: true,
 				bytes: size,
@@ -2048,38 +2266,69 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		}
 	}
 
+	/** Composite MD5 ETag of the source with this part size, or undefined unless the source is exactly the expected bytes. */
 	private async computeSourceCompositeEtag(
 		source: SnapshotByteSource,
 		expectedSize: number,
+		expectedSha256: string,
 		partBytes: number,
 		signal?: AbortSignal,
 	): Promise<string | undefined> {
 		if (!isReplayableByteSource(source)) return undefined;
 		const composite = createHash("md5");
+		const whole = createHash("sha256");
 		let partCount = 0;
 		let total = 0;
 		for await (const chunk of iterateSourceChunks(source, partBytes, signal)) {
 			composite.update(chunk.md5Bytes);
+			whole.update(chunk.data);
 			partCount += 1;
 			total += chunk.data.byteLength;
 		}
-		if (total !== expectedSize || partCount === 0) return undefined;
+		if (total !== expectedSize || partCount === 0 || whole.digest("hex") !== expectedSha256) return undefined;
 		return `${composite.digest("hex")}-${partCount}`;
 	}
 
+	/** Composite SHA-256 checksum of the source with this part size, or undefined unless the source is exactly the expected bytes. */
+	private async computeSourceCompositeChecksumSha256(
+		source: SnapshotByteSource,
+		expectedSize: number,
+		expectedSha256: string,
+		partBytes: number,
+		signal?: AbortSignal,
+	): Promise<string | undefined> {
+		if (!isReplayableByteSource(source)) return undefined;
+		const composite = createHash("sha256");
+		const whole = createHash("sha256");
+		let partCount = 0;
+		let total = 0;
+		for await (const chunk of iterateSourceChunks(source, partBytes, signal)) {
+			composite.update(createHash("sha256").update(chunk.data).digest());
+			whole.update(chunk.data);
+			partCount += 1;
+			total += chunk.data.byteLength;
+		}
+		if (total !== expectedSize || partCount === 0 || whole.digest("hex") !== expectedSha256) return undefined;
+		return `${composite.digest("base64")}-${partCount}`;
+	}
+
+	/** MD5 of the source, or undefined unless the source is exactly the expected bytes. */
 	private async computeSourceMd5Hex(
 		source: SnapshotByteSource,
 		expectedSize: number,
+		expectedSha256: string,
 		signal?: AbortSignal,
 	): Promise<string | undefined> {
 		if (!isReplayableByteSource(source)) return undefined;
 		const md5 = createHash("md5");
+		const whole = createHash("sha256");
 		let total = 0;
 		for await (const chunk of iterateSourceChunks(source, 1024 * 1024, signal)) {
 			md5.update(chunk.data);
+			whole.update(chunk.data);
 			total += chunk.data.byteLength;
 		}
-		if (total !== expectedSize) return undefined;
+		if (total !== expectedSize || whole.digest("hex") !== expectedSha256) return undefined;
 		return md5.digest("hex");
 	}
 
@@ -2135,8 +2384,9 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		expectedSha256: string,
 		expectedMd5Hex: string | undefined,
 		expectedCompositeEtag: string | undefined,
+		expectedCompositeChecksum: { readonly value: string; readonly ownLayout: boolean } | undefined,
 		signal?: AbortSignal,
-	): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+	): Promise<{ readonly ok: true; readonly etag?: string } | { readonly ok: false; readonly reason: string }> {
 		if (raw === undefined) {
 			return { ok: false, reason: "object missing after upload" };
 		}
@@ -2146,21 +2396,39 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		if (raw.metadataSha256 !== undefined && raw.metadataSha256 !== expectedSha256) {
 			return {
 				ok: false,
-				reason: `metadata sha256 mismatch (stored ${raw.metadataSha256}, expected ${expectedSha256})`,
+				reason: `the stored sha256 metadata differs from the expected ${expectedSha256}`,
 			};
 		}
 
-		// Decide whether ETag is MD5 from response SSE headers, never solely from config kmsKeyId.
+		// A server-validated SHA-256 checksum (full-object, or multipart composite `<base64>-<parts>`) verifies the
+		// object without a read-back, including on SSE-KMS, DSSE-KMS and SSE-C buckets.
 		const expectedSha256Base64 = sha256HexToBase64(expectedSha256);
 		if (raw.checksumSha256Base64 !== undefined) {
-			if (raw.checksumSha256Base64 !== expectedSha256Base64) {
-				return {
-					ok: false,
-					reason: `x-amz-checksum-sha256 mismatch (stored ${raw.checksumSha256Base64}, expected ${expectedSha256Base64})`,
-				};
-			}
-			if (raw.metadataSha256 === expectedSha256) {
-				return { ok: true };
+			const isCompositeReturned = S3_COMPOSITE_SHA256_PATTERN.test(raw.checksumSha256Base64);
+			if (isCompositeReturned) {
+				if (expectedCompositeChecksum !== undefined) {
+					if (raw.checksumSha256Base64 === expectedCompositeChecksum.value) {
+						if (raw.metadataSha256 === expectedSha256) {
+							return { ok: true, etag: raw.etag };
+						}
+					} else if (expectedCompositeChecksum.ownLayout) {
+						return {
+							ok: false,
+							reason: `the stored composite x-amz-checksum-sha256 differs from the expected ${expectedCompositeChecksum.value}`,
+						};
+					}
+					// An object uploaded with another part size has another composite for the same bytes; read back below.
+				}
+			} else {
+				if (raw.checksumSha256Base64 !== expectedSha256Base64) {
+					return {
+						ok: false,
+						reason: `the stored x-amz-checksum-sha256 differs from the expected ${expectedSha256Base64}`,
+					};
+				}
+				if (raw.metadataSha256 === expectedSha256) {
+					return { ok: true, etag: raw.etag };
+				}
 			}
 		}
 
@@ -2170,7 +2438,10 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		if (!isOpaque && cleanEtag !== undefined) {
 			if (S3_MD5_HEX_PATTERN.test(cleanEtag) && expectedMd5Hex !== undefined) {
 				if (cleanEtag !== expectedMd5Hex) {
-					return { ok: false, reason: `ETag MD5 mismatch (stored ${cleanEtag}, expected ${expectedMd5Hex})` };
+					return {
+						ok: false,
+						reason: `the stored ETag differs from the expected MD5 ${expectedMd5Hex}`,
+					};
 				}
 				confirmedByEtag = true;
 			} else if (S3_MULTIPART_ETAG_PATTERN.test(cleanEtag) && expectedCompositeEtag !== undefined) {
@@ -2183,7 +2454,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		if (!confirmedByEtag || raw.metadataSha256 === undefined) {
 			return this.verifyExistingBytesStreaming(key, expectedSize, expectedSha256, signal);
 		}
-		return { ok: true };
+		return { ok: true, etag: raw.etag };
 	}
 
 	private async verifyOrRepairExistingAfterConflict(
@@ -2232,10 +2503,11 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		const md5HexExpected =
 			expectedMd5Hex ??
 			(!isOpaque && cleanEtag !== undefined && S3_MD5_HEX_PATTERN.test(cleanEtag)
-				? await this.computeSourceMd5Hex(source, expectedSize, signal)
+				? await this.computeSourceMd5Hex(source, expectedSize, expectedSha256, signal)
 				: undefined);
 
 		let compositeExpected = expectedCompositeEtag;
+		const expectedPartBytes = this.effectivePartBytes(expectedSize);
 		if (
 			compositeExpected === undefined &&
 			!isOpaque &&
@@ -2245,13 +2517,42 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		) {
 			const dash = cleanEtag.lastIndexOf("-");
 			const partCount = Number(cleanEtag.slice(dash + 1));
-			const expectedPartBytes = this.effectivePartBytes(expectedSize);
 			if (
 				Number.isSafeInteger(partCount) &&
 				partCount > 0 &&
 				Math.ceil(expectedSize / expectedPartBytes) === partCount
 			) {
-				compositeExpected = await this.computeSourceCompositeEtag(source, expectedSize, expectedPartBytes, signal);
+				compositeExpected = await this.computeSourceCompositeEtag(
+					source,
+					expectedSize,
+					expectedSha256,
+					expectedPartBytes,
+					signal,
+				);
+			}
+		}
+
+		let compositeChecksumExpected: { readonly value: string; readonly ownLayout: false } | undefined;
+		if (
+			raw.checksumSha256Base64 !== undefined &&
+			S3_COMPOSITE_SHA256_PATTERN.test(raw.checksumSha256Base64) &&
+			raw.size === expectedSize
+		) {
+			const dash = raw.checksumSha256Base64.lastIndexOf("-");
+			const partCount = Number(raw.checksumSha256Base64.slice(dash + 1));
+			if (
+				Number.isSafeInteger(partCount) &&
+				partCount > 0 &&
+				Math.ceil(expectedSize / expectedPartBytes) === partCount
+			) {
+				const value = await this.computeSourceCompositeChecksumSha256(
+					source,
+					expectedSize,
+					expectedSha256,
+					expectedPartBytes,
+					signal,
+				);
+				if (value !== undefined) compositeChecksumExpected = { value, ownLayout: false };
 			}
 		}
 
@@ -2262,14 +2563,15 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			expectedSha256,
 			md5HexExpected,
 			compositeExpected,
+			compositeChecksumExpected,
 			signal,
 		);
 		if (verified.ok) {
-			await this.verifiedMemo.record(key, expectedSha256, expectedSize, raw.etag);
+			await this.verifiedMemo.record(key, expectedSha256, expectedSize, verified.etag);
 			return {
 				created: false,
 				bytes: raw.size,
-				etag: raw.etag,
+				etag: verified.etag,
 				lastModified: raw.lastModified,
 				storeNow: raw.storeNow,
 			};
@@ -2322,13 +2624,14 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 						expectedSha256,
 						md5HexExpected,
 						expectedCompositeEtag,
+						compositeChecksumExpected,
 						signal,
 					);
 					if (reCheck.ok && reRaw !== undefined) {
 						return {
 							created: false,
 							bytes: reRaw.size,
-							etag: reRaw.etag,
+							etag: reCheck.etag,
 							lastModified: reRaw.lastModified,
 							storeNow: reRaw.storeNow,
 						};
