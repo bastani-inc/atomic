@@ -304,6 +304,19 @@ export abstract class RpcClientApi {
 			}),
 		);
 	}
+	/** Gets the saved version of the files at a conversation entry, or `null` when nothing was saved by then. */
+	async getSavedFiles(entryId: string): Promise<import("../../core/snapshots/types.js").SavedFilesAtEntry | null> {
+		const data = this.data<{ saved: import("../../core/snapshots/types.js").SavedFilesAtEntry | null }>(
+			await this.request({ type: "get_saved_files", entryId }),
+		);
+		return data.saved;
+	}
+	/** Restores a saved version's files into the session's worktree in place, saving the current files first. */
+	async restoreFiles(options: {
+		readonly generation: number;
+	}): Promise<import("../../core/snapshots/types.js").RestoreFilesReport> {
+		return this.data(await this.request({ type: "restore_files", generation: options.generation }));
+	}
 	async forkSnapshot(options: {
 		readonly fromChain?: string;
 		readonly newChain?: boolean;
@@ -380,8 +393,17 @@ export abstract class RpcClientApi {
 	): Promise<{ cancelled: boolean; notices?: readonly RpcResumeNotice[] }> {
 		return this.data(await this.request({ type: "switch_session", sessionId, cwdOverride, sessionDirectory }));
 	}
-	async fork(entryId: string): Promise<{ text: string; cancelled: boolean }> {
-		return this.data(await this.request({ type: "fork", entryId }));
+	async fork(
+		entryId: string,
+		options: { readonly restoreFiles?: boolean } = {},
+	): Promise<{ text: string; cancelled: boolean } & import("./rpc-types.js").RpcFilesRestoreOutcome> {
+		return this.data(
+			await this.request({
+				type: "fork",
+				entryId,
+				...(options.restoreFiles === true ? { restoreFiles: true } : {}),
+			}),
+		);
 	}
 	async clone(): Promise<{ cancelled: boolean }> {
 		return this.data(await this.request({ type: "clone" }));

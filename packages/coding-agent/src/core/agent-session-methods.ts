@@ -13,6 +13,7 @@ import type { DetachedToolCall, DetachedToolResult, ToolDetachmentPolicy } from 
 import type { PersistenceFailure, UnsavedInput } from "./agent-session-persistence-failures.ts";
 import type { PendingPostToolCompactionGuard } from "./agent-session-post-tool-compaction.ts";
 import type { RecordedToolLoadout } from "./agent-session-state.ts";
+import type { NavigateTreeOptions, NavigateTreeResult } from "./agent-session-tree.ts";
 import type {
 	AgentSessionEvent,
 	AgentSessionEventListener,
@@ -59,7 +60,7 @@ import type { PathMetadata } from "./package-manager.ts";
 import type { PromptTemplate } from "./prompt-templates.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
 import type { WorktreeRootMapping } from "./resume/path-mapping.ts";
-import type { BranchSummaryEntry, SessionEntry, SessionManager, SessionSummaryEntry } from "./session-manager.ts";
+import type { SessionEntry, SessionManager, SessionSummaryEntry } from "./session-manager.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import type { NormalizedBuildSystemPromptOptions } from "./system-prompt.ts";
 import type { ToolStatusReport } from "./tool-status.js";
@@ -484,10 +485,7 @@ export interface AgentSessionMethodSurface extends AgentSessionQueuePauseControl
 	_flushPendingBashMessages(): Promise<void>;
 
 	setSessionName(name: string): Promise<void>;
-	navigateTree(
-		targetId: string,
-		options?: { summarize?: boolean; customInstructions?: string; replaceInstructions?: boolean; label?: string },
-	): Promise<{ editorText?: string; cancelled: boolean; aborted?: boolean; summaryEntry?: BranchSummaryEntry }>;
+	navigateTree(targetId: string, options?: NavigateTreeOptions): Promise<NavigateTreeResult>;
 	getUserMessagesForForking(): Array<{ entryId: string; text: string }>;
 	_extractUserMessageText(content: string | Array<{ type: string; text?: string }>): string;
 
