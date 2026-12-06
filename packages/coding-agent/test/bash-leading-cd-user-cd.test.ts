@@ -69,8 +69,8 @@ function bashTool() {
 	const run = async (command: string) =>
 		text(await tool.execute("bash", { command }, undefined, undefined, {} as ExtensionContext));
 	/** The text bash prints for `command` as written, from the sandbox, with the same startup files. */
-	const asWritten = (command: string) => {
-		const env = environment();
+	const asWritten = (command: string, extra: NodeJS.ProcessEnv = {}) => {
+		const env = { ...environment(), ...extra };
 		setup?.applyEnvironment(env);
 		const result = spawnSync("/bin/bash", ["-c", `${setup?.prefix}\n${command}`], {
 			env,
@@ -114,6 +114,39 @@ describe.runIf(process.platform !== "win32")("a leading cd when the startup file
 		await bash.dispose();
 	});
 
+	test("the user's cd gets the argument and the starting folder it gets in a terminal", async () => {
+		// A cd that takes only relative folders, and reports where it starts from and the previous folder.
+		bashrc(
+			[
+				"cd() {",
+				'  case "$1" in /*) echo "absolute $1 refused"; return 8 ;; esac',
+				`  echo "from $PWD, previously \${OLDPWD-unset}, to $1"`,
+				'  builtin cd "$@"',
+				"}",
+				"",
+			].join("\n"),
+		);
+		const saved = process.env.OLDPWD;
+		process.env.OLDPWD = join(sandbox, "proj20");
+		try {
+			const bash = bashTool();
+			const command = "cd sub && pwd";
+
+			const output = await bash.run(command);
+
+			assert.equal(output, bash.asWritten(command, { OLDPWD: join(sandbox, "proj20") }));
+			assert.equal(
+				output,
+				`from ${sandbox}, previously ${join(sandbox, "proj20")}, to sub\n${join(sandbox, "sub")}\n`,
+			);
+			assert.equal(bash.seen.cwd, join(sandbox, "sub"));
+			await bash.dispose();
+		} finally {
+			if (saved === undefined) delete process.env.OLDPWD;
+			else process.env.OLDPWD = saved;
+		}
+	});
+
 	test("the spawn hook sees the same folder with or without a cd definition", async () => {
 		bashrc('cd() { builtin cd "$@"; }\n');
 		const withCd = bashTool();
@@ -126,7 +159,7 @@ describe.runIf(process.platform !== "win32")("a leading cd when the startup file
 
 		assert.equal(withCd.seen.cwd, join(sandbox, "sub"));
 		assert.equal(withoutCd.seen.cwd, join(sandbox, "sub"));
-		assert.ok(withCd.seen.command.endsWith(`\ncd '${join(sandbox, "sub")}'; pwd`), withCd.seen.command);
+		assert.ok(withCd.seen.command.endsWith(" && cd sub; pwd"), withCd.seen.command);
 	});
 
 	test("without a cd definition, the command and folder are what they were", async () => {

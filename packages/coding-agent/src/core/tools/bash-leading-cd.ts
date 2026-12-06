@@ -7,8 +7,6 @@ export interface LeadingCdSpawnContext {
 	command: string;
 	cwd: string;
 	env: NodeJS.ProcessEnv;
-	/** What ended the `cd`: `&&`, or `;`. */
-	separator: "&&" | ";";
 }
 
 // Bash splits words on blanks only; a newline ends the `cd` command itself.
@@ -34,7 +32,6 @@ interface ParsedLeadingCd {
 	readonly nextCommand: string;
 	readonly rawPath: string;
 	readonly expandsHome: boolean;
-	readonly separator: "&&" | ";";
 }
 
 function parseLeadingCd(command: string): ParsedLeadingCd | undefined {
@@ -63,18 +60,13 @@ function parseLeadingCd(command: string): ParsedLeadingCd | undefined {
 	}
 	if (!isPlainPath(expandsHome ? `.${rawPath}` : rawPath)) return undefined;
 	while (isBlank(command[index])) index++;
-	let separator: ParsedLeadingCd["separator"];
-	if (command.startsWith("&&", index)) {
-		separator = "&&";
-		index += 2;
-	} else if (command[index] === ";") {
-		separator = ";";
-		index++;
-	} else return undefined;
+	if (command.startsWith("&&", index)) index += 2;
+	else if (command[index] === ";") index++;
+	else return undefined;
 	while (isBlank(command[index]) || command[index] === "\n") index++;
 	const nextCommand = command.slice(index);
 	if (!nextCommand || /^[;&|)]/.test(nextCommand)) return undefined;
-	return { nextCommand, rawPath, expandsHome, separator };
+	return { nextCommand, rawPath, expandsHome };
 }
 
 function finishLeadingCd(
@@ -87,7 +79,7 @@ function finishLeadingCd(
 	const directory = parsed.expandsHome
 		? resolvePath(homedir(), `.${parsed.rawPath}`)
 		: resolvePath(cwd, parsed.rawPath);
-	return { command: parsed.nextCommand, cwd: directory, env, separator: parsed.separator };
+	return { command: parsed.nextCommand, cwd: directory, env };
 }
 
 /**
@@ -109,10 +101,12 @@ export async function stripLeadingCdCommandAsync(
 }
 
 /**
- * The command of `context` with a `cd` to its own directory in front, for startup files that define `cd`: the command
- * still starts in that directory, and the user's `cd` (nvm's `cdnvm`, a `cd` function) runs there as in a terminal.
+ * `command` as written, run from `cwd`, for startup files that define `cd`: the shell starts in the leading `cd`'s
+ * folder, which every check of the command's folder sees, goes back to `cwd` with the builtin, and then runs the
+ * command, so the user's `cd` (nvm's `cdnvm`, a `cd` function) gets its own argument from the folder and with the
+ * previous folder it would have in a terminal.
  */
-export function withLeadingCd(context: LeadingCdSpawnContext, dialect?: "posix" | "powershell"): string {
-	const directory = dialect === "powershell" ? powerShellQuote(context.cwd) : posixQuote(context.cwd);
-	return `cd ${directory}${context.separator === ";" ? ";" : " &&"} ${context.command}`;
+export function runFromStartingFolder(cwd: string, command: string, dialect?: "posix" | "powershell"): string {
+	if (dialect === "powershell") return `Set-Location -LiteralPath ${powerShellQuote(cwd)}; ${command}`;
+	return `__atomic_oldpwd=\${OLDPWD-}; __atomic_had=\${OLDPWD+1}; builtin cd -- ${posixQuote(cwd)} && { if [ -n "$__atomic_had" ]; then OLDPWD=$__atomic_oldpwd; else unset OLDPWD; fi; unset __atomic_oldpwd __atomic_had; } && ${command}`;
 }
