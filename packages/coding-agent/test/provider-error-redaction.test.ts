@@ -81,6 +81,8 @@ interface Observed {
 describe("provider error text never shows the request's credentials (#7062)", () => {
 	let tempDir: string;
 	let session: AgentSession | undefined;
+	/** The test's model runtime: its catalog refreshes read the agent directory until they settle. */
+	let runtime: ReturnType<typeof getModelRuntime> | undefined;
 
 	beforeEach(() => {
 		tempDir = mkdtempSync(join(tmpdir(), "atomic-provider-error-redaction-"));
@@ -90,6 +92,8 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 		// The session writes to its agent directory, this temporary one, until dispose() resolves.
 		await session?.dispose();
 		session = undefined;
+		await runtime?.whenRegistrationRefreshesSettled();
+		runtime = undefined;
 		vi.restoreAllMocks();
 		removeTempDirectory(tempDir);
 	});
@@ -135,6 +139,7 @@ describe("provider error text never shows the request's credentials (#7062)", ()
 		}
 		const registry = await createModelRegistry(authStorage, modelsPath);
 		const modelRuntime = getModelRuntime(registry);
+		runtime = modelRuntime;
 		if (options.nativeFailure !== undefined)
 			modelRuntime.registerNativeProvider(failingProvider(options.nativeFailure));
 		const model = options.nativeFailure === undefined ? registry.find("example", "test-model") : NATIVE_MODEL;
