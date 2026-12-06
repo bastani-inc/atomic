@@ -455,7 +455,7 @@ Prepared repository bases are shared across sessions for the same repository and
 - **URL:** `snapshots.baseStorage`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `--base-storage URL` / `--snapshots-base-storage URL`, or SDK `snapshots.baseStorage`.
 - **Optional separate credential (host-only, forbidden in `settings.json`):** `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `--base-credential-file PATH` / `--snapshots-base-credential-file PATH`, or SDK `snapshots.baseCredentialFile` / `snapshots.baseCredential`.
 
-When `snapshots.baseStorage` is set, Atomic downloads and verifies prepared bases from `baseStorage` while writing session chunks, manifests, and chain heads to `snapshots.storage`. With client-side encryption enabled (`snapshots.encryption.mode: "aes-256-gcm"`), `snapshots.baseStorage` is read using the same encryption key as the snapshots—prepare its bases with that key, because sessions with different keys can't share one base store (see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)).
+When `snapshots.baseStorage` is set, Atomic downloads and verifies prepared bases from `baseStorage` while writing session diffs, manifests, and chain heads to `snapshots.storage`. With client-side encryption enabled (`snapshots.encryption.mode: "aes-256-gcm"`), `snapshots.baseStorage` is read using the same encryption key as the snapshots—prepare its bases with that key, because sessions with different keys can't share one base store (see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)).
 
 ### Trust model for storage write access
 
@@ -469,7 +469,7 @@ Follow these access boundaries:
 
 ### What stays visible with client-side encryption
 
-When `snapshots.encryption.mode` is `"aes-256-gcm"`, Atomic encrypts snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before uploading—and rejects plaintext base descriptors with no fallback.
+When `snapshots.encryption.mode` is `"aes-256-gcm"`, Atomic encrypts snapshot diff objects, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before uploading—and rejects plaintext base descriptors with no fallback.
 
 Chain heads (`heads/CHAIN_ID.json`) stay plaintext so cloud conditional compare-and-swap fencing works directly without a separate coordinator. As other encrypted object-store snapshot tools (such as restic and kopia) document, anyone who can read the storage location can still see:
 
@@ -541,7 +541,7 @@ Server-side encryption (SSE) is on by default on every cloud provider:
 
 ### Opt in to client-side encryption
 
-To encrypt snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before they leave the machine, opt in to AES-256-GCM client-side encryption (when enabled, Atomic rejects plaintext base descriptors with no fallback; chain heads remain plaintext—see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)):
+To encrypt snapshot diff objects, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before they leave the machine, opt in to AES-256-GCM client-side encryption (when enabled, Atomic rejects plaintext base descriptors with no fallback; chain heads remain plaintext—see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)):
 
 1. Generate a 256-bit key and save it with owner-only permissions:
 

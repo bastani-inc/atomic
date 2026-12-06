@@ -112,7 +112,7 @@ Measured on a 4-vCPU Linux VM (`Standard_D4ds_v5`) with an XFS (`reflink=1`) dat
 | `init` (clone cached base + mount) | 0.7–1.7 s | 0 B (local reflink clone) |
 | `save` (small edits) | 1.2–5.1 s | ~3.5 MB |
 | `save` (136 MB of new build output) | 1.2–5.1 s | ~140 MB |
-| `restore` on a fresh VM (warm base cache) | ~3.1 s | Changed 8 MiB chunks only |
+| `restore` on a fresh VM (warm base cache) | ~3.1 s | Changed blocks only |
 | `restore` on a fresh VM (cold base cache) | 38–58 s | Compact base + changed chunks |
 
 ## 8. Not covered

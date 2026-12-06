@@ -6,7 +6,7 @@ description: "Share Atomic sessions and Intercom across machines, teams, or CI w
 
 Use PostgreSQL when multiple machines need to share sessions and Intercom messages—such as a team, a CI fleet, or one person working across several computers. Every joined machine sees the same sessions and can message agents on other joined machines. For one person on one machine, keep the zero-setup [local SQLite](/storage/sqlite) store.
 
-PostgreSQL stores conversations, Intercom messages, and small worktree snapshot pointers. Worktree snapshot data itself (prepared bases, chunked diffs, manifests, and chain heads) lives in external object storage (`snapshots.storage`), never in PostgreSQL. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+PostgreSQL stores conversations, Intercom messages, and small worktree snapshot pointers. Worktree snapshot data itself (prepared bases, diffs, manifests, and chain heads) lives in external object storage (`snapshots.storage`), never in PostgreSQL. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
 **Requirements:**
 
