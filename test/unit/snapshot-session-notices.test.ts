@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -25,13 +34,17 @@ import {
 	baseMetadataObjectKey,
 	initSnapshotWorktree,
 	prepareSnapshotBase,
+	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
+	BLOCK,
 	createMockMount,
 	createSnapshotSandbox,
 	IMAGE_BYTES,
+	prepareTestBase,
 	removeSnapshotSandboxes,
 	snapshotSettings,
+	writeImageBlock,
 } from "../helpers/snapshot-image-fixtures.js";
 
 const tempDirs: string[] = [];
@@ -309,6 +322,58 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 			notice,
 		);
 		assert.match(notice, /`atomic snapshots restore --chain CHAIN_ID --into /u);
+	});
+
+	test("a session reopened in a worktree a stopped save left detached mounts it again and says so once, as a restore does", async () => {
+		const sandbox = createSnapshotSandbox("atomic-snap-open-detached-");
+		cleanups.push(removeSnapshotSandboxes);
+		const mock = createMockMount();
+		const settings = snapshotSettings(sandbox, mock.controller);
+		const common = { snapshots: settings, agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const cwd = sandbox.mount("a");
+		const chain = "chain-open";
+		const init = await initSnapshotWorktree({ cwd, baseId: prepared.base.baseId, chain, ...common });
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xaa);
+		const saved = await saveSnapshot({ cwd, chain, ...common });
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		// The stand-in mount shows the image's files in the folder while it is mounted and keeps them aside while not.
+		const held = join(sandbox.root, "image-files");
+		mkdirSync(held);
+		const mount = mock.controller.mount.bind(mock.controller);
+		mock.controller.mount = async (context) => {
+			await mount(context);
+			for (const name of readdirSync(held)) renameSync(join(held, name), join(context.mountPoint, name));
+		};
+		writeFileSync(join(cwd, "unsaved.txt"), "not saved yet");
+		writeImageBlock(init.imagePath, BLOCK * 7, 0x77);
+		// A save detached the image and was killed before it mounted it again: the folder is empty and unmounted.
+		for (const name of readdirSync(cwd)) renameSync(join(cwd, name), join(held, name));
+		mock.mounted.delete(cwd);
+
+		const created = await createAgentSession({
+			cwd,
+			agentDir: sandbox.agentDir,
+			sessionManager: SessionManager.inMemory(cwd),
+			noTools: "all",
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			snapshots: settings,
+		});
+		cleanups.push(() => created.session.dispose());
+		assert.ok(created.snapshotRestore?.status === "current", JSON.stringify(created.snapshotRestore));
+		assert.deepEqual(created.snapshotRestore.mountedAgain, { unsavedChanges: true });
+		assert.equal(mock.mounted.get(cwd), init.imagePath);
+		assert.equal(readFileSync(join(cwd, "unsaved.txt"), "utf8"), "not saved yet");
+
+		const events = snapshotEvents(created.session);
+		announceSessionSnapshots(created.session);
+		announceSessionSnapshots(created.session);
+		assert.deepEqual(
+			events.map((event) => (event.type === "snapshot_restored" ? event.notice : event.type)),
+			[
+				`Mounted ${cwd} again; its unsaved changes are kept (changes since generation 1 of chain ${chain}, base ${prepared.base.baseId}).`,
+			],
+		);
 	});
 
 	test("snapshots off: the session opens without a notice and nothing is written", async () => {
