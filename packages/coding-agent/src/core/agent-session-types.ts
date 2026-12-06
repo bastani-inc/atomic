@@ -323,7 +323,7 @@ export interface AgentSessionConfig {
 	/** SDK-level blockdiff snapshot options overriding settings.json and env vars for this session. */
 	snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
 	/** The outcome of the worktree snapshot restore that ran while the session opened, and the line to show about it. */
-	snapshotOpening?: import("./agent-session-snapshots.ts").SessionSnapshotsOpening;
+	snapshotOpening?: import("./agent-session-snapshots.js").SessionSnapshotsOpening;
 }
 
 export interface ExtensionBindings {

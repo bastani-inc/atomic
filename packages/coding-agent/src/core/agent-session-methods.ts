@@ -722,7 +722,7 @@ export interface AgentSessionInternalSurface extends AgentSessionMethodSurface, 
 	_turnStopReason: string | undefined;
 	_snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
 	_rpcSnapshotsOverride?: import("./snapshots/types.js").SnapshotSdkOptions;
-	readonly _snapshotNotices: import("./agent-session-snapshots.ts").SessionSnapshotNotices;
+	readonly _snapshotNotices: import("./agent-session-snapshots.js").SessionSnapshotNotices;
 	readonly _reissuedToolCallIds: Set<string>;
 	_lastAssistantToolResults: AgentMessage[];
 	_lastActivityOutcome: AgentActivityOutcome;

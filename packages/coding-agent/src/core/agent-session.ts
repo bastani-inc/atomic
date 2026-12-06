@@ -335,7 +335,7 @@ class AgentSessionBase {
 	protected _cacheWarmer?: import("./cache-warmer.ts").CacheWarmer;
 	protected _snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
 	protected _rpcSnapshotsOverride?: import("./snapshots/types.js").SnapshotSdkOptions;
-	protected readonly _snapshotNotices: import("./agent-session-snapshots.ts").SessionSnapshotNotices;
+	protected readonly _snapshotNotices: import("./agent-session-snapshots.js").SessionSnapshotNotices;
 	readonly snapshots: import("./snapshots/types.js").AgentSessionSnapshotsHandle;
 	get cacheWarmingStatus(): import("./cache-warmer.ts").CacheWarmingStatus | undefined {
 		return this._cacheWarmer?.status;
