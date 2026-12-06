@@ -1,17 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
-	chmodSync,
-	chownSync,
-	lstatSync,
-	mkdirSync,
-	mkdtempSync,
-	readdirSync,
-	readFileSync,
-	realpathSync,
-	rmSync,
-	symlinkSync,
-} from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -93,42 +82,6 @@ function refusalOf(error: unknown, folder: string): SnapshotError {
 const posix = process.platform !== "win32";
 const darwin = process.platform === "darwin";
 
-/** Account and group entries from the local files, to find a private and a shared group for this user. */
-function localGroups(): { readonly privateGid?: number; readonly sharedGid?: number } {
-	if (!posix || typeof process.getuid !== "function" || typeof process.getgroups !== "function") return {};
-	try {
-		const rows = (file: string) =>
-			readFileSync(file, "utf8")
-				.split("\n")
-				.map((line) => line.split(":"))
-				.filter((fields) => fields.length >= 4);
-		const accounts = rows("/etc/passwd");
-		const groups = rows("/etc/group");
-		const uid = process.getuid();
-		const own = accounts.find((fields) => Number(fields[2]) === uid);
-		const name = own?.[0];
-		const members = (gid: number) =>
-			(groups.find((fields) => Number(fields[2]) === gid)?.[3] ?? "").split(",").filter((m) => m.trim() !== "");
-		const primaryOfOthers = (gid: number) =>
-			accounts.some((fields) => Number(fields[2]) !== uid && Number(fields[3]) === gid);
-		const primary = own ? Number(own[3]) : undefined;
-		const privateGid =
-			primary !== undefined &&
-			groups.some((fields) => Number(fields[2]) === primary) &&
-			members(primary).length === 0 &&
-			!primaryOfOthers(primary)
-				? primary
-				: undefined;
-		const sharedGid = process
-			.getgroups()
-			.find((gid) => gid !== primary && (members(gid).some((m) => m !== name) || primaryOfOthers(gid)));
-		return { privateGid, sharedGid };
-	} catch {
-		return {};
-	}
-}
-const groupsHere = localGroups();
-
 function hasCommand(command: string): boolean {
 	try {
 		execFileSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" });
@@ -137,7 +90,7 @@ function hasCommand(command: string): boolean {
 		return false;
 	}
 }
-const linuxAcls = process.platform === "linux" && groupsHere.privateGid !== undefined && hasCommand("setfacl");
+const linuxAcls = process.platform === "linux" && hasCommand("setfacl");
 
 /** A Windows security descriptor as the reader returns it: SDDL entries paired with their resolved SIDs, in order. */
 function windowsSecurity(ownerSid: string, dacl: string, sids: readonly string[]): WindowsDirectorySecurity {
@@ -335,33 +288,44 @@ describe("snapshot state folders are private to this account", () => {
 		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
 	});
 
-	test.skipIf(groupsHere.privateGid === undefined)(
-		"a folder only the user's own private group can write is accepted, as Debian and Ubuntu create them",
+	test.skipIf(!posix)(
+		"a group-writable state folder is refused even for the user's own group, and the suggested chmod g-w fixes it",
 		async () => {
 			const imageDir = join(tempRoot(), "images");
 			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
 			await writeChainMarker(stateDir, marker(imageDir));
-			for (const folder of [imageDir, stateDir]) {
-				chownSync(folder, process.getuid!(), groupsHere.privateGid!);
-				chmodSync(folder, 0o775);
-			}
+			// What a shell with umask 002 (the Ubuntu default) makes, in the user's own primary group.
+			chmodSync(stateDir, 0o775);
+			const refusal = refusalOf(await refusalFrom(readChainMarker(stateDir)), stateDir);
+			assert.match(
+				refusal.message,
+				/because it is group-writable \(mode 0775; a shell with umask 002, the Ubuntu default, creates folders like this\)/u,
+			);
+			const command = /Fix it with: (.*)$/u.exec(refusal.message)?.[1];
+			assert.equal(command, `chmod g-w '${stateDir}'`);
+			execFileSync("/bin/sh", ["-c", command!]);
 			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
 		},
 	);
 
-	test.skipIf(groupsHere.sharedGid === undefined)(
-		"a folder a group shared with other accounts can write is refused",
+	test.skipIf(!posix)(
+		"a group-writable folder above the state folder is refused unless it is sticky, before anything is created",
 		async () => {
-			const imageDir = join(tempRoot(), "images");
+			const shared = join(tempRoot(), "shared");
+			mkdirSync(shared);
+			chmodSync(shared, 0o775);
+			const imageDir = join(shared, "images");
 			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
-			await writeChainMarker(stateDir, marker(imageDir));
-			chownSync(stateDir, process.getuid!(), groupsHere.sharedGid!);
-			chmodSync(stateDir, 0o775);
-			const error = await readChainMarker(stateDir).then(
-				() => undefined,
-				(caught: unknown) => caught,
+			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), shared);
+			assert.match(
+				refusal.message,
+				/above it is group-writable and not sticky \(mode 0775; a shell with umask 002/u,
 			);
-			assert.match(refusalOf(error, stateDir).message, /other accounts can write it \(mode 0775\)/u);
+			assert.match(refusal.message, /Fix it with: chmod g-w /u);
+			assert.deepEqual(readdirSync(shared), []);
+			chmodSync(shared, 0o1775);
+			await writeChainMarker(stateDir, marker(imageDir));
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
 		},
 	);
 
@@ -456,38 +420,19 @@ describe("snapshot state folders are private to this account", () => {
 	);
 
 	test.skipIf(!linuxAcls)(
-		"on Linux, a folder the user's private group can write is refused when its access control list names other accounts",
+		"on Linux, an access control entry that lets another account write refuses the state folder, and chmod g-w fixes it",
 		async () => {
 			const imageDir = join(tempRoot(), "images");
 			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
 			await writeChainMarker(stateDir, marker(imageDir));
-			for (const folder of [imageDir, stateDir]) {
-				chownSync(folder, process.getuid!(), groupsHere.privateGid!);
-				chmodSync(folder, 0o775);
-			}
+			// A named entry shows as group write: the folder's group bits are the ACL's mask.
 			execFileSync("setfacl", ["-m", "u:65534:rwx", stateDir]);
 			const refusal = refusalOf(await refusalFrom(readChainMarker(stateDir)), stateDir);
-			assert.match(refusal.message, /its access control list names other accounts or groups/u);
+			assert.match(refusal.message, /because it is group-writable \(mode 0770;/u);
 			const command = /Fix it with: (.*)$/u.exec(refusal.message)?.[1];
 			assert.ok(command, refusal.message);
 			execFileSync("/bin/sh", ["-c", command]);
 			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
-		},
-	);
-
-	test.skipIf(!linuxAcls)(
-		"on Linux, a folder above that the user's private group can write is refused, before anything is created, when its access control list names other groups",
-		async () => {
-			const shared = join(tempRoot(), "shared");
-			mkdirSync(shared);
-			chownSync(shared, process.getuid!(), groupsHere.privateGid!);
-			chmodSync(shared, 0o775);
-			execFileSync("setfacl", ["-m", "g:65534:rwx", shared]);
-			const imageDir = join(shared, "images");
-			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
-			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), shared);
-			assert.match(refusal.message, /above it names other accounts or groups/u);
-			assert.deepEqual(readdirSync(shared), []);
 		},
 	);
 

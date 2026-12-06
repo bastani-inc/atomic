@@ -203,19 +203,20 @@ async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotErro
 			`Fix it with: sudo chown "$(id -u)" ${shellWord(path)} && chmod go-w ${shellWord(path)}`,
 		);
 	}
-	const groupWriteIsPrivate = (st.mode & 0o020) !== 0 && uid !== undefined && (await isUserPrivateGroup(st.gid, uid));
-	if ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate)) {
+	const mode = (st.mode & 0o777).toString(8).padStart(4, "0");
+	if ((st.mode & 0o002) !== 0) {
 		return notPrivate(
 			path,
-			`other accounts can write it (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")})`,
+			`other accounts can write it (mode ${mode})`,
 			`Fix it with: chmod go-w ${shellWord(path)}`,
 		);
 	}
-	if (groupWriteIsPrivate) {
-		const hidden = await hiddenGroupGrants(path);
-		if (hidden !== undefined) {
-			return notPrivate(path, `its access control list ${hidden}`, `Fix it with: chmod g-w ${shellWord(path)}`);
-		}
+	if ((st.mode & 0o020) !== 0) {
+		return notPrivate(
+			path,
+			`it is group-writable (mode ${mode}; ${UMASK_002_NOTE})`,
+			`Fix it with: chmod g-w ${shellWord(path)}`,
+		);
 	}
 	if (process.platform === "darwin") {
 		const grant = await macosAclGrant(path, true);
@@ -346,25 +347,20 @@ async function posixFolderAboveRefusal(
 		);
 	}
 	if (st.isSymbolicLink()) return undefined;
-	const sticky = (st.mode & 0o1000) !== 0;
-	const groupWriteIsPrivate = (st.mode & 0o020) !== 0 && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
-	const othersCanWrite = (st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate);
-	if (othersCanWrite && !sticky) {
-		return notPrivate(
-			path,
-			`other accounts can write ${which} (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}), so they could rename or replace it`,
-			`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
-		);
-	}
-	if (groupWriteIsPrivate && !sticky) {
-		const hidden = await hiddenGroupGrants(folder);
-		if (hidden !== undefined) {
+	const mode = (st.mode & 0o777).toString(8).padStart(4, "0");
+	switch (folderAboveProblem(st.mode, st.uid, uid)) {
+		case "others-can-write":
 			return notPrivate(
 				path,
-				`the access control list of ${which} ${hidden}`,
+				`other accounts can write ${which} (mode ${mode}), so they could rename or replace it`,
+				`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+			);
+		case "group-can-write":
+			return notPrivate(
+				path,
+				`${which} is group-writable and not sticky (mode ${mode}; ${UMASK_002_NOTE}), so the other members of its group could rename or replace it`,
 				`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
 			);
-		}
 	}
 	if (process.platform === "darwin") {
 		const grant = await macosAclGrant(folder, false);
@@ -458,22 +454,6 @@ async function hasExtendedAttribute(folder: string, name: string): Promise<boole
 		throw new Error("this build of Atomic can't read extended attributes; reinstall Atomic");
 	}
 	return binding.hasExtendedAttribute(folder, name);
-}
-
-/**
- * Linux shows an access control list's mask, not the owning group's rights, in a folder's group bits, so named user
- * and group entries can let other accounts write a folder whose bits look like the user's private group's. Says what
- * such entries on `folder` allow (or that they couldn't be checked), or returns `undefined` when it has none.
- */
-async function hiddenGroupGrants(folder: string): Promise<string | undefined> {
-	if (process.platform !== "linux") return undefined;
-	let extended: boolean;
-	try {
-		extended = await hasExtendedAttribute(folder, "system.posix_acl_access");
-	} catch (error) {
-		return `could not be read (${error instanceof Error ? error.message : String(error)})`;
-	}
-	return extended ? "names other accounts or groups, and its group bits let them write" : undefined;
 }
 
 const ZFS = 0x2fc12fc1;
@@ -698,8 +678,8 @@ async function overlayLayerRefusal(
 
 /**
  * Why another account could add a name to `folder` (its lstat `st`), even where the sticky bit stops it renaming
- * others' names, or `undefined` when none can: it is writable by other accounts or a group that isn't the user's own,
- * or that group's write hides access control entries. A read-only file system lets nobody add names through the mount.
+ * others' names, or `undefined` when none can: it is writable by other accounts or by its group (also the user's own
+ * private group; see {@link folderAboveProblem}). A read-only file system lets nobody add names through the mount.
  */
 async function addsNamesRefusal(
 	path: string,
@@ -708,24 +688,22 @@ async function addsNamesRefusal(
 	which: string,
 ): Promise<SnapshotError | undefined> {
 	if (READ_ONLY_LINUX_FILE_SYSTEMS.has((await statfs(folder)).type)) return undefined;
-	const uid = process.getuid?.();
-	const groupWriteIsPrivate =
-		(st.mode & 0o020) !== 0 && uid !== undefined && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
-	if ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate)) {
+	const mode = (st.mode & 0o7777).toString(8).padStart(4, "0");
+	if ((st.mode & 0o002) !== 0) {
 		return notPrivate(
 			path,
-			`other accounts can add entries to ${which} (mode ${(st.mode & 0o7777).toString(8).padStart(4, "0")})`,
+			`other accounts can add entries to ${which} (mode ${mode})`,
 			`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
 		);
 	}
-	const hidden = groupWriteIsPrivate ? await hiddenGroupGrants(folder) : undefined;
-	return hidden === undefined
-		? undefined
-		: notPrivate(
-				path,
-				`the access control list of ${which} ${hidden}`,
-				`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
-			);
+	if ((st.mode & 0o020) !== 0) {
+		return notPrivate(
+			path,
+			`the other members of its group can add entries to ${which}, which is group-writable (mode ${mode}; ${UMASK_002_NOTE})`,
+			`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+		);
+	}
+	return undefined;
 }
 
 /** A macOS access control entry granting another account a right to change a folder, as `ls -le` prints it. */
@@ -793,51 +771,26 @@ async function macosAclGrant(folder: string, itself: boolean): Promise<MacosAclG
 	return undefined;
 }
 
-const privateGroupAnswers = new Map<string, boolean>();
+/** Why a group-writable folder exists at all, for the refusal that names it. */
+const UMASK_002_NOTE = "a shell with umask 002, the Ubuntu default, creates folders like this";
+
+/** Why a folder fails {@link folderAboveProblem}'s rule. */
+export type FolderPermissionProblem = "owned-by-another" | "others-can-write" | "group-can-write";
 
 /**
- * True when `gid` is `uid`'s own private group, as on Debian and Ubuntu where each user gets a group of the same name
- * and the default umask leaves new folders group-writable: it is `uid`'s primary group, it lists no members, and no
- * other account has it as its primary group. Judged from /etc/passwd and /etc/group (the rule Debian's OpenSSH applies
- * to StrictModes); a group known only to a directory service is not treated as private.
+ * The permission rule every folder above a state folder must meet, and every folder on the way to a blockdiff output
+ * (`folder_problem` in crates/blockdiff/src/output_folder.rs; test/fixtures/folder-permission-vectors.txt holds the
+ * cases both are tested on): owned by this account (`me`) or root, and writable by other accounts or by the other
+ * members of its group only when it is sticky. A group-writable folder is refused even when the group is the account's
+ * own private group: telling that nobody else is in a group would mean trusting every source of group membership the
+ * system has, and `chmod g-w` fixes such a folder.
  */
-async function isUserPrivateGroup(gid: number, uid: number): Promise<boolean> {
-	const key = `${uid}:${gid}`;
-	const known = privateGroupAnswers.get(key);
-	if (known !== undefined) return known;
-	let answer = false;
-	try {
-		const [passwd, group] = await Promise.all([readFile("/etc/passwd", "utf8"), readFile("/etc/group", "utf8")]);
-		answer = isUserPrivateGroupIn(passwd, group, uid, gid);
-	} catch {
-		answer = false;
-	}
-	privateGroupAnswers.set(key, answer);
-	return answer;
-}
-
-/** A user or group ID field: decimal digits only, or `undefined`. */
-function decimalId(field: string | undefined): number | undefined {
-	return field !== undefined && /^\d+$/u.test(field) ? Number(field) : undefined;
-}
-
-/**
- * `isUserPrivateGroup`'s rule on the text of /etc/passwd and /etc/group. blockdiff's output-folder check
- * (crates/blockdiff/src/output_folder.rs) applies the same rule; test/fixtures/user-private-group-vectors.txt holds the
- * cases both are tested on.
- */
-export function isUserPrivateGroupIn(passwd: string, group: string, uid: number, gid: number): boolean {
-	const lines = (text: string) => text.split(/\r?\n/u).map((line) => line.split(":"));
-	const accounts = lines(passwd).filter((fields) => fields.length >= 4);
-	const own = accounts.find((fields) => decimalId(fields[2]) === uid);
-	const listed = lines(group).find((fields) => fields.length >= 4 && decimalId(fields[2]) === gid);
-	return (
-		own !== undefined &&
-		decimalId(own[3]) === gid &&
-		listed !== undefined &&
-		listed[3]!.trim() === "" &&
-		!accounts.some((fields) => decimalId(fields[2]) !== uid && decimalId(fields[3]) === gid)
-	);
+export function folderAboveProblem(mode: number, owner: number, me: number): FolderPermissionProblem | undefined {
+	if (owner !== 0 && owner !== me) return "owned-by-another";
+	if ((mode & 0o1000) !== 0) return undefined;
+	if ((mode & 0o002) !== 0) return "others-can-write";
+	if ((mode & 0o020) !== 0) return "group-can-write";
+	return undefined;
 }
 
 /** Makes a folder this call created private, in the steps `windowsFix` gives (see there why they are separate runs). */

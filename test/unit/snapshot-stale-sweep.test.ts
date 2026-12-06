@@ -86,6 +86,9 @@ describe.skipIf(process.platform === "win32")("sweeping stale temporary files in
 		const withFolder = `${stale}${randomUUID()}`;
 		mkdirSync(join(images, withFolder, "copy.img"), { recursive: true });
 		writeFileSync(join(images, withFolder, "copy.img", "inside.txt"), "yours");
+		// A single temporary image file of the same prefix is unlinked, never removed as a folder.
+		const file = `${stale}${randomUUID()}.tmp`;
+		writeFileSync(join(images, file), "stale copy");
 		const victim = join(base, "victim");
 		mkdirSync(victim, { mode: 0o700 });
 		writeFileSync(join(victim, "copy.img"), "yours");
@@ -102,5 +105,6 @@ describe.skipIf(process.platform === "win32")("sweeping stale temporary files in
 		assert.ok(existsSync(join(images, withFolder, "copy.img", "inside.txt")));
 		assert.deepEqual(readdirSync(victim), ["copy.img"], "the sweep followed a link named like a copy folder");
 		assert.ok(!existsSync(join(images, onlyCopy)));
+		assert.ok(!existsSync(join(images, file)));
 	});
 });

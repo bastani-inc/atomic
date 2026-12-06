@@ -20,10 +20,10 @@ pub enum BlockdiffError {
 	BaseHashMismatch { expected: String, actual: String },
 	/// A source file has unsafe or unsupported extent flags (for example `DELALLOC` or `DATA_INLINE`).
 	UnsafeFileState { offset: u64, flag: &'static str, message: &'static str },
-	/// Another account could rename or replace the output's temporary file or the output: `folder`, the folder it is
-	/// written in or one above it, breaks the output-folder rule. `problem` says how (for example "can be changed by
-	/// other accounts (mode 0777) and isn't sticky"), and `fix`, when there is one, the command that fixes it.
-	UnsafeOutputFolder { folder: PathBuf, output: PathBuf, problem: String, fix: Option<String> },
+	/// The folder an output is written in, or one above it (`folder`), doesn't meet the output-folder rule, so another
+	/// account could rename or replace the output or its temporary file. `problem` says how (for example "can be changed
+	/// by other accounts (mode 0777) and isn't sticky"), and `fix` is the sentence that says what to do.
+	UnsafeOutputFolder { folder: PathBuf, output: PathBuf, problem: String, fix: String },
 	/// Invalid arguments supplied by the caller.
 	InvalidInput { reason: String },
 	/// An operating system or filesystem I/O failure.
@@ -87,22 +87,13 @@ impl fmt::Display for BlockdiffError {
 			Self::UnsafeFileState { offset, flag, message } => {
 				write!(f, "Unsafe file state: extent at offset {offset:#x} has {flag} flag. {message}.")
 			},
-			Self::UnsafeOutputFolder { folder, output, problem, fix } => {
-				write!(
-					f,
-					"Atomic won't write '{}': the folder '{}' {problem}, so another account could move or replace the \
-					 files Atomic writes under it. ",
-					output.display(),
-					folder.display()
-				)?;
-				match fix {
-					Some(fix) => write!(f, "Fix it with: {fix}, or choose another folder."),
-					None => write!(
-						f,
-						"Choose a folder you own instead, in folders that you or root own all the way up."
-					),
-				}
-			},
+			Self::UnsafeOutputFolder { folder, output, problem, fix } => write!(
+				f,
+				"Atomic won't write '{}': the folder '{}' {problem}, so another account could move or replace the files \
+				 Atomic writes under it. {fix}.",
+				output.display(),
+				folder.display()
+			),
 			Self::InvalidInput { reason } => write!(f, "Invalid input: {reason}"),
 			Self::Io { context, source } => write!(f, "{context}: {source}"),
 		}

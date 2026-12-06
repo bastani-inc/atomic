@@ -1219,9 +1219,9 @@ async function restoreSnapshotAttempt(
 		// Step 2: download all chunks in parallel, verify every chunk, and reassemble ONE `BDIFFv1\0`
 		// on the same filesystem as `targetImagePath` so `blockdiffApply` uses `copy_file_range` reflinks.
 		await ensurePrivateStateFolder(stateDir);
-		await mkdir(dirname(targetImagePath), { recursive: true });
+		await mkdir(dirname(targetImagePath), { recursive: true, mode: 0o700 });
 		const tmpRoot = join(dirname(targetImagePath), ".atomic-restore-tmp");
-		await mkdir(tmpRoot, { recursive: true });
+		await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 		tempDir = await mkdtemp(join(tmpRoot, `wake-${await tempOwnerName()}-`));
 
 		const reassembledBdiffPath = join(tempDir, "reassembled.bdiff");
@@ -2187,7 +2187,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		//    with SHA-256 verification and publish through `publishSnapshot` (manifest last, post-manifest
 		//    re-stamp, gen-1 `If-None-Match` head CAS).
 		await ensurePrivateStateFolder(targetConfig.imageDir);
-		await mkdir(tmpRoot, { recursive: true });
+		await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 		await sweepStalePidTempEntries(tmpRoot, "fork-");
 		tempDir = await mkdtemp(join(tmpRoot, `fork-${await tempOwnerName()}-`));
 

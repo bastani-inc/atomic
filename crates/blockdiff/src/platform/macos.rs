@@ -591,6 +591,10 @@ mod tests {
 				std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
 			));
 			fs::create_dir_all(&dir).unwrap();
+			// Private, whatever the umask: output folders other members of its group can write are refused.
+			#[cfg(unix)]
+			std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+				.unwrap();
 			Self(dir)
 		}
 	}
@@ -857,16 +861,18 @@ mod tests {
 	}
 
 	#[test]
-	fn a_clone_for_a_restore_is_a_new_file_of_its_own_beside_the_target_that_goes_with_it() {
+	fn a_clone_for_a_restore_stays_in_a_private_folder_beside_the_target_until_it_is_published() {
 		use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 		let dir = TempDir::new("clone-beside");
 		if !on_apfs(&dir.0) {
 			return;
 		}
+		let real = fs::canonicalize(&dir.0).unwrap();
+		// A base other accounts could write: its clone must still be openable by nobody else until it is made 0600.
 		let base = dir.0.join("base.img");
 		fs::write(&base, vec![3u8; 8 * BLOCK_SIZE as usize]).unwrap();
-		fs::set_permissions(&base, fs::Permissions::from_mode(0o444)).unwrap();
+		fs::set_permissions(&base, fs::Permissions::from_mode(0o666)).unwrap();
 		let base_file = File::open(&base).unwrap();
 		let listing = || {
 			let mut names: Vec<String> = fs::read_dir(&dir.0)
@@ -878,9 +884,13 @@ mod tests {
 		};
 
 		let kept = TempOutput::clone_next_to(&base_file, &dir.0.join("kept.img"), "apply").unwrap();
-		assert_eq!(kept.path().parent().unwrap(), fs::canonicalize(&dir.0).unwrap());
-		let name = kept.path().file_name().unwrap().to_string_lossy().into_owned();
-		assert!(name.starts_with(".blockdiff-apply-"), "{name}");
+		let staging = kept.path().parent().unwrap().to_path_buf();
+		assert_eq!(staging.parent().unwrap(), real);
+		let name = staging.file_name().unwrap().to_string_lossy().into_owned();
+		assert!(name.starts_with(".blockdiff-apply-") && name.ends_with(".dir"), "{name}");
+		let folder = fs::symlink_metadata(&staging).unwrap();
+		assert!(folder.file_type().is_dir());
+		assert_eq!(folder.mode() & 0o7777, 0o700);
 		let st = fs::symlink_metadata(kept.path()).unwrap();
 		assert!(st.file_type().is_file());
 		assert_eq!(st.mode() & 0o777, 0o600);

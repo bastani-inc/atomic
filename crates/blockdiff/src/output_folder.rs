@@ -1,23 +1,30 @@
 //! Which folders an output may be written in.
 //!
-//! Every output is made under a temporary name in its folder and published (renamed or linked into place), reopened
+//! Every output is made in a private staging folder inside its folder, then published (renamed or linked into place)
 //! or removed by name. Those steps resolve the folder's path again, so the folder and every folder above it must be
-//! ones no other account can change: then nobody else can rename, replace or remove the temporary file, the output, or
-//! any folder on the way between the check and the last step, and no `dirfd`/`*at` pinning is needed. The rule, for
-//! the folder itself and each folder above it on its real path (links resolved first):
+//! ones no other account can change. The path is resolved once (`canonicalize`), then checked one folder at a time
+//! from `/` down to the output's folder. Each must be:
 //!
-//! - it is owned by this account or by root;
-//! - other accounts can't write it, or it is sticky (only an entry's owner, the folder's owner or root can then rename
-//!   or remove an entry, `inode(7)`), as `/tmp` is;
-//! - the other members of its group can't write it, or it is sticky, or its group is this account's own private group
-//!   (the same rule as the state-folder check in `private-state.ts`, with shared cases in
-//!   `test/fixtures/user-private-group-vectors.txt`);
-//! - no access control entry lets another account change it: on Linux a named user or group entry of the access ACL
-//!   (and, for the folder itself, the default ACL) that can write; on macOS an allow entry giving another account a
+//! - a real folder (not a link or another kind of file);
+//! - on a local file system whose permissions this machine enforces (on Linux a known local `statfs` type, as the
+//!   TypeScript state-folder check accepts; on macOS an APFS or HFS+ volume marked local), not a network or userspace
+//!   one, where a server or daemon decides who can write;
+//! - owned by this account or by root;
+//! - not writable by other accounts unless it is sticky (only an entry's owner, the folder's owner or root can then
+//!   rename or remove an entry, `inode(7)`), as `/tmp` is;
+//! - not writable by the other members of its group unless it is sticky. There is no exception for an account's own
+//!   private group: telling that nobody else is in a group would mean trusting every source of group membership the
+//!   system has (files, systemd, LDAP, SSSD), and `chmod g-w` fixes such a folder. A shell with umask 002 (the Ubuntu
+//!   default) creates folders like that; Atomic creates its own with mode 0700;
+//! - not opened to another account by an access control entry: on Linux a named user or group entry of the access ACL
+//!   (and, for the output's folder, the default ACL) that can write; on macOS an allow entry giving another account a
 //!   right to add, delete, change the ACL or take ownership (entries that only pass to new folders don't count for a
 //!   folder above).
 //!
-//! Windows relies on the exclusive create and the checks of the file opened; the folder is used as given there.
+//! Checking from the top down is what makes the answer hold: once a folder passes, no other account can rename,
+//! replace or remove what is in it, so the next folder down is the one the path reaches, and stays so through the
+//! last step. A folder that turned into a link or a file after the path was resolved is refused. Windows relies on the
+//! exclusive create and the checks of the file opened; the folder is used as given there.
 
 use std::path::{Path, PathBuf};
 
@@ -28,34 +35,11 @@ use crate::error::BlockdiffError;
 /// change.
 #[cfg(unix)]
 pub(crate) fn checked_output_folder(final_path: &Path) -> Result<PathBuf, BlockdiffError> {
-	use std::os::unix::fs::MetadataExt;
-
 	let parent = crate::atomic_file::parent_dir_of(final_path);
 	let folder = std::fs::canonicalize(parent).map_err(|err| {
 		BlockdiffError::io(format!("Failed to find the folder '{}'", parent.display()), err)
 	})?;
-	// SAFETY: `geteuid` has no preconditions.
-	let me = unsafe { libc::geteuid() };
-	let mut groups = PrivateGroups::default();
-	for (depth, current) in folder.ancestors().enumerate() {
-		let itself = depth == 0;
-		let st = std::fs::symlink_metadata(current).map_err(|err| {
-			BlockdiffError::io(format!("Failed to check the folder '{}'", current.display()), err)
-		})?;
-		let acl = read_acl(current, itself).map_err(|err| {
-			unsafe_folder(
-				current,
-				final_path,
-				format!("has an access control list Atomic couldn't read ({err})"),
-				None,
-			)
-		})?;
-		let facts = FolderFacts { mode: st.mode(), owner: st.uid(), group: st.gid(), acl };
-		if let Some(problem) = folder_problem(&facts, me, &mut |gid| groups.is_private(me, gid)) {
-			let (text, fix) = problem.describe(current);
-			return Err(unsafe_folder(current, final_path, text, fix));
-		}
-	}
+	check_from_root(&folder, final_path, &mut inspect_folder)?;
 	Ok(folder)
 }
 
@@ -64,23 +48,181 @@ pub(crate) fn checked_output_folder(final_path: &Path) -> Result<PathBuf, Blockd
 	Ok(crate::atomic_file::parent_dir_of(final_path).to_path_buf())
 }
 
+/// What one folder on the way is, as `inspect` reads it: the facts the rule needs, or why it can't be judged.
 #[cfg(unix)]
-fn unsafe_folder(
+type Inspected = Result<FolderFacts, FolderProblem>;
+
+/// Checks `folder` and every folder above it, from `/` down, reading each with `inspect` (`itself` is true for
+/// `folder`). Stops at the first folder that fails, naming it.
+#[cfg(unix)]
+fn check_from_root(
 	folder: &Path,
 	output: &Path,
-	problem: String,
-	fix: Option<String>,
-) -> BlockdiffError {
-	BlockdiffError::UnsafeOutputFolder {
-		folder: folder.to_path_buf(),
-		output: output.to_path_buf(),
-		problem,
-		fix,
+	inspect: &mut dyn FnMut(&Path, bool) -> Result<Inspected, BlockdiffError>,
+) -> Result<(), BlockdiffError> {
+	// SAFETY: `geteuid` has no preconditions.
+	let me = unsafe { libc::geteuid() };
+	let chain: Vec<&Path> = folder.ancestors().collect();
+	for current in chain.into_iter().rev() {
+		let problem = match inspect(current, current == folder)? {
+			Ok(facts) => folder_problem(&facts, me),
+			Err(problem) => Some(problem),
+		};
+		if let Some(problem) = problem {
+			let (text, fix) = problem.describe(current);
+			return Err(BlockdiffError::UnsafeOutputFolder {
+				folder: current.to_path_buf(),
+				output: output.to_path_buf(),
+				problem: text,
+				fix,
+			});
+		}
 	}
+	Ok(())
 }
 
+/// Reads one folder on the way: that it is a real folder on a trusted file system, then its owner, mode and ACL.
 #[cfg(unix)]
+fn inspect_folder(path: &Path, itself: bool) -> Result<Inspected, BlockdiffError> {
+	use std::os::unix::fs::MetadataExt;
+
+	let st = std::fs::symlink_metadata(path).map_err(|err| {
+		BlockdiffError::io(format!("Failed to check the folder '{}'", path.display()), err)
+	})?;
+	if !st.file_type().is_dir() {
+		return Ok(Err(FolderProblem::NotAFolder));
+	}
+	match foreign_file_system(path) {
+		Ok(None) => {},
+		Ok(Some(why)) => return Ok(Err(FolderProblem::ForeignFileSystem(why))),
+		Err(err) => {
+			return Ok(Err(FolderProblem::ForeignFileSystem(format!("can't be checked ({err})"))));
+		},
+	}
+	let acl = match read_acl(path, itself) {
+		Ok(acl) => acl,
+		Err(err) => return Ok(Err(FolderProblem::UnreadableAcl(err.to_string()))),
+	};
+	Ok(Ok(FolderFacts { mode: st.mode(), owner: st.uid(), group: st.gid(), acl }))
+}
+
+/// Why the permissions this machine shows can't tell who may change the folder at `path`, or `None` when they can.
+#[cfg(target_os = "linux")]
+fn foreign_file_system(path: &Path) -> std::io::Result<Option<String>> {
+	use std::ffi::CString;
+	use std::os::unix::ffi::OsStrExt;
+
+	let c_path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+	// SAFETY: `statfs` is plain data, so all zeroes is a valid value for the call to fill in.
+	let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+	// SAFETY: the path is NUL-terminated and `info` is a valid, writable `statfs` that outlives the call.
+	if unsafe { libc::statfs(c_path.as_ptr(), &mut info) } != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	Ok(linux_file_system_problem(info.f_type as u32).or_else(|| {
+		// ZFS built with NFSv4 ACLs keeps access rules its permission bits don't describe.
+		let nfs4 = info.f_type as u32 == linux_fs::ZFS
+			&& ["system.nfs4_acl", "system.nfs4_acl_xdr"]
+				.iter()
+				.any(|name| read_xattr(path, name).map_or(true, |value| value.is_some()));
+		nfs4.then(|| {
+			"has an NFSv4 access control list, which its permissions don't describe".to_string()
+		})
+	}))
+}
+
+/// Linux `statfs` types (`f_type`) whose access rules the permission bits and POSIX ACLs describe in full, checked
+/// by this machine's kernel: the list the TypeScript state-folder check (`private-state.ts`) accepts.
+#[cfg(target_os = "linux")]
+mod linux_fs {
+	pub const ZFS: u32 = 0x2fc1_2fc1;
+	pub const LOCAL: [u32; 12] = [
+		0x7371_7368, // SquashFS (read-only)
+		0xe0f5_e1e2, // EROFS (read-only)
+		0x9660,      // ISO 9660 (read-only)
+		0xef53,      // ext2/3/4
+		0x5846_5342, // XFS
+		0x9123_683e, // btrfs
+		0x0102_1994, // tmpfs
+		0x8584_58f6, // ramfs
+		0xf2f5_2010, // F2FS
+		0xca45_1a4e, // bcachefs
+		0x794c_7630, // overlayfs
+		ZFS,
+	];
+	/// Names for the file systems a folder is most likely refused for, as `mount` shows them, with their article.
+	pub const NAMES: [(u32, &str); 14] = [
+		(0x6969, "an NFS"),
+		(0xff53_4d42, "a CIFS"),
+		(0xfe53_4d42, "an SMB"),
+		(0x517b, "an SMB"),
+		(0x6573_5546, "a FUSE"),
+		(0x0102_1997, "a 9p"),
+		(0x00c3_6400, "a Ceph"),
+		(0x5346_414f, "an AFS"),
+		(0x6b41_4653, "an AFS"),
+		(0xf15f, "an eCryptfs"),
+		(0x4d44, "a FAT"),
+		(0x2011_bab0, "an exFAT"),
+		(0x7366_746e, "an NTFS"),
+		(0x0187, "an autofs"),
+	];
+}
+
+/// Why a Linux file system of `statfs` type `kind` doesn't keep the permissions checked here, or `None` when it does.
+#[cfg(target_os = "linux")]
+fn linux_file_system_problem(kind: u32) -> Option<String> {
+	if linux_fs::LOCAL.contains(&kind) {
+		return None;
+	}
+	Some(match linux_fs::NAMES.iter().find(|(known, _)| *known == kind) {
+		Some((_, name)) => {
+			format!(
+				"is on {name} file system, where the permissions Atomic can see don't decide who can change it"
+			)
+		},
+		None => {
+			format!("is on a file system Atomic doesn't know to be a local disk (type 0x{kind:x})")
+		},
+	})
+}
+
+/// Why the folder at `path` is on a file system whose permissions this Mac doesn't enforce, or `None`: it must be an
+/// APFS or HFS+ volume marked local (`MNT_LOCAL`).
+#[cfg(target_os = "macos")]
+fn foreign_file_system(path: &Path) -> std::io::Result<Option<String>> {
+	use std::ffi::{CStr, CString};
+	use std::os::unix::ffi::OsStrExt;
+
+	let c_path = CString::new(path.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+	// SAFETY: `statfs` is plain data, so all zeroes is a valid value for the call to fill in.
+	let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+	// SAFETY: the path is NUL-terminated and `info` is a valid, writable `statfs` that outlives the call.
+	if unsafe { libc::statfs(c_path.as_ptr(), &mut info) } != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	// SAFETY: the kernel NUL-terminates `f_fstypename` within its 16 bytes.
+	let name = unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) }.to_string_lossy().into_owned();
+	Ok(macos_file_system_problem(&name, info.f_flags & (libc::MNT_LOCAL as u32) != 0))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_file_system_problem(name: &str, local: bool) -> Option<String> {
+	if !local {
+		return Some(format!("is on a file system that isn't a local disk ({name})"));
+	}
+	(name != "apfs" && name != "hfs").then(|| {
+		format!("is on a file system that doesn't keep the permissions Atomic checks ({name})")
+	})
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn foreign_file_system(_path: &Path) -> std::io::Result<Option<String>> {
+	Ok(None)
+}
+
 /// What decides whether another account can change a folder.
+#[cfg(unix)]
 #[derive(Debug, Clone)]
 pub(crate) struct FolderFacts {
 	pub mode: u32,
@@ -89,8 +231,8 @@ pub(crate) struct FolderFacts {
 	pub acl: Acl,
 }
 
-#[cfg(unix)]
 /// The access control entries of a folder that matter here.
+#[cfg(unix)]
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Acl {
 	/// Linux: whether the owning group can write (the access ACL's group entry under its mask), when the folder has an
@@ -100,8 +242,8 @@ pub(crate) struct Acl {
 	pub grants: Vec<AclGrant>,
 }
 
-#[cfg(unix)]
 /// One access control entry letting `who` change the folder.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AclGrant {
 	pub who: AclAccount,
@@ -121,24 +263,22 @@ pub(crate) enum AclAccount {
 	Unknown,
 }
 
+/// Why another account could change a folder, or why that can't be told.
 #[cfg(unix)]
-/// Why another account could change a folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FolderProblem {
+	NotAFolder,
+	ForeignFileSystem(String),
+	UnreadableAcl(String),
 	OwnedByAnother { owner: u32 },
 	OthersCanWrite { mode: u32 },
 	GroupCanWrite { mode: u32, group: u32 },
 	AclGrant(AclGrant),
 }
 
+/// The first reason another account could change a folder with `facts`, for the account `me`.
 #[cfg(unix)]
-/// The first reason another account could change a folder with `facts`, for the account `me`; `private_group` says
-/// whether a group is `me`'s own private group.
-pub(crate) fn folder_problem(
-	facts: &FolderFacts,
-	me: u32,
-	private_group: &mut dyn FnMut(u32) -> bool,
-) -> Option<FolderProblem> {
+pub(crate) fn folder_problem(facts: &FolderFacts, me: u32) -> Option<FolderProblem> {
 	let mode = facts.mode & 0o7777;
 	let sticky = mode & 0o1000 != 0;
 	if facts.owner != me && facts.owner != 0 {
@@ -149,7 +289,7 @@ pub(crate) fn folder_problem(
 			return Some(FolderProblem::OthersCanWrite { mode });
 		}
 		let group_can_write = facts.acl.group_can_write.unwrap_or(mode & 0o020 != 0);
-		if group_can_write && !private_group(facts.group) {
+		if group_can_write {
 			return Some(FolderProblem::GroupCanWrite { mode, group: facts.group });
 		}
 	}
@@ -159,8 +299,7 @@ pub(crate) fn folder_problem(
 		.iter()
 		.find(|grant| match grant.who {
 			AclAccount::User(uid) => uid != me && uid != 0,
-			AclAccount::Group(gid) => !private_group(gid),
-			AclAccount::Unknown => true,
+			AclAccount::Group(_) | AclAccount::Unknown => true,
 		})
 		.cloned()
 		.map(FolderProblem::AclGrant)
@@ -168,25 +307,39 @@ pub(crate) fn folder_problem(
 
 #[cfg(unix)]
 impl FolderProblem {
-	/// What is wrong with `folder`, and the command that fixes it when one does.
-	pub(crate) fn describe(&self, folder: &Path) -> (String, Option<String>) {
+	/// What is wrong with `folder`, and the sentence that says how to fix it.
+	pub(crate) fn describe(&self, folder: &Path) -> (String, String) {
 		let quoted = crate::error::shell_word(&folder.to_string_lossy());
+		let fix_with = |command: String| format!("Fix it with: {command}, or choose another folder");
 		match self {
+			Self::NotAFolder => (
+				"is not a folder (a link or another kind of file is at its path now)".to_string(),
+				"Run the command again, or choose another folder".to_string(),
+			),
+			Self::ForeignFileSystem(why) => {
+				(why.clone(), "Choose a folder on a local disk instead".to_string())
+			},
+			Self::UnreadableAcl(err) => (
+				format!("has an access control list Atomic couldn't read ({err})"),
+				"Choose another folder".to_string(),
+			),
 			Self::OwnedByAnother { owner } => (
 				format!(
 					"is owned by another account (uid {owner}), which can rename or replace anything in it"
 				),
-				None,
+				"Choose a folder you own instead, in folders that you or root own all the way up"
+					.to_string(),
 			),
 			Self::OthersCanWrite { mode } => (
 				format!("can be changed by other accounts (mode {mode:04o}) and isn't sticky"),
-				Some(format!("chmod o-w {quoted} (or chmod +t {quoted} to keep it shared)")),
+				fix_with(format!("chmod o-w {quoted} (or chmod +t {quoted} to keep it shared)")),
 			),
 			Self::GroupCanWrite { mode, group } => (
 				format!(
-					"can be changed by the other members of its group (gid {group}, mode {mode:04o}) and isn't sticky"
+					"is group-writable and not sticky (mode {mode:04o}, group {group}; a shell with umask 002, the Ubuntu \
+					 default, creates folders like this)"
 				),
-				Some(format!("chmod g-w {quoted} (or chmod +t {quoted} to keep it shared)")),
+				fix_with(format!("chmod g-w {quoted}")),
 			),
 			Self::AclGrant(grant) => {
 				let who = match grant.who {
@@ -196,68 +349,11 @@ impl FolderProblem {
 				};
 				(
 					format!("has an access control entry giving {who} {}", grant.rights),
-					Some(format!("{} {quoted}", grant.remove)),
+					fix_with(format!("{} {quoted}", grant.remove)),
 				)
 			},
 		}
 	}
-}
-
-#[cfg(unix)]
-/// Answers, per run, whether a group is this account's own private group, from `/etc/passwd` and `/etc/group`.
-#[derive(Default)]
-struct PrivateGroups {
-	files: Option<Option<(String, String)>>,
-}
-
-#[cfg(unix)]
-impl PrivateGroups {
-	fn is_private(&mut self, me: u32, gid: u32) -> bool {
-		let files = self.files.get_or_insert_with(|| {
-			Some((
-				std::fs::read_to_string("/etc/passwd").ok()?,
-				std::fs::read_to_string("/etc/group").ok()?,
-			))
-		});
-		files.as_ref().is_some_and(|(passwd, group)| is_user_private_group(passwd, group, me, gid))
-	}
-}
-
-#[cfg(unix)]
-fn decimal(field: &str) -> Option<u32> {
-	if field.is_empty() || !field.bytes().all(|byte| byte.is_ascii_digit()) {
-		return None;
-	}
-	field.parse().ok()
-}
-
-#[cfg(unix)]
-/// Whether `gid` is `uid`'s own private group, as on Debian and Ubuntu: `uid`'s primary group in `passwd`, listed in
-/// `group` with no members, and no other account's primary group. The same rule as `isUserPrivateGroupIn` in
-/// `private-state.ts`; `test/fixtures/user-private-group-vectors.txt` holds the cases both are tested on.
-pub(crate) fn is_user_private_group(passwd: &str, group: &str, uid: u32, gid: u32) -> bool {
-	let accounts: Vec<Vec<&str>> = passwd
-		.lines()
-		.map(|line| line.split(':').collect::<Vec<_>>())
-		.filter(|f| f.len() >= 4)
-		.collect();
-	let Some(own) = accounts.iter().find(|fields| decimal(fields[2]) == Some(uid)) else {
-		return false;
-	};
-	if decimal(own[3]) != Some(gid) {
-		return false;
-	}
-	let Some(listed) = group
-		.lines()
-		.map(|line| line.split(':').collect::<Vec<_>>())
-		.find(|fields| fields.len() >= 4 && decimal(fields[2]) == Some(gid))
-	else {
-		return false;
-	};
-	listed[3].trim().is_empty()
-		&& !accounts
-			.iter()
-			.any(|fields| decimal(fields[2]) != Some(uid) && decimal(fields[3]) == Some(gid))
 }
 
 /// Linux ACL tags (`<linux/posix_acl.h>`) and the write bit.
@@ -497,71 +593,47 @@ mod tests {
 		FolderFacts { mode, owner, group: ME, acl: Acl::default() }
 	}
 
-	fn problem(facts: &FolderFacts, private: bool) -> Option<FolderProblem> {
-		folder_problem(facts, ME, &mut |_| private)
+	fn problem(facts: &FolderFacts) -> Option<FolderProblem> {
+		folder_problem(facts, ME)
 	}
 
 	#[test]
-	fn the_user_private_group_rule_matches_the_shared_cases() {
-		let cases = include_str!("../../../test/fixtures/user-private-group-vectors.txt");
+	fn the_permission_rule_matches_the_shared_cases() {
+		let cases = include_str!("../../../test/fixtures/folder-permission-vectors.txt");
 		let mut checked = 0;
-		let mut lines = cases.lines();
-		while let Some(line) = lines.next() {
-			let Some(header) = line.strip_prefix("case ") else {
-				continue;
+		for line in cases.lines().filter(|line| !line.starts_with('#') && !line.trim().is_empty()) {
+			let [name, mode, owner, expect] = line.split_whitespace().collect::<Vec<_>>()[..] else {
+				panic!("malformed case: {line}");
 			};
-			let fields: Vec<&str> = header.split(' ').collect();
-			let value = |key: &str| {
-				fields
-					.iter()
-					.find_map(|field| field.strip_prefix(key))
-					.unwrap_or_else(|| panic!("{header}: {key}"))
+			let owner = match owner {
+				"me" => ME,
+				"root" => 0,
+				"other" => ME + 1,
+				_ => panic!("{name}: owner {owner}"),
 			};
-			let (uid, gid) = (value("uid=").parse().unwrap(), value("gid=").parse().unwrap());
-			let expect = value("expect=") == "true";
-			let (mut passwd, mut group) = (String::new(), String::new());
-			for body in lines.by_ref().take_while(|body| *body != "end") {
-				if let Some(rest) = body.strip_prefix("passwd ") {
-					passwd.push_str(rest);
-					passwd.push('\n');
-				} else if let Some(rest) = body.strip_prefix("group ") {
-					group.push_str(rest);
-					group.push('\n');
-				}
-			}
-			assert_eq!(is_user_private_group(&passwd, &group, uid, gid), expect, "{}", fields[0]);
+			let found = match problem(&facts(0o40000 | u32::from_str_radix(mode, 8).unwrap(), owner)) {
+				None => "ok",
+				Some(FolderProblem::OwnedByAnother { .. }) => "owned-by-another",
+				Some(FolderProblem::OthersCanWrite { .. }) => "others-can-write",
+				Some(FolderProblem::GroupCanWrite { .. }) => "group-can-write",
+				Some(other) => panic!("{name}: {other:?}"),
+			};
+			assert_eq!(found, expect, "{name}");
 			checked += 1;
 		}
-		assert!(checked >= 10, "only {checked} cases");
+		assert!(checked >= 12, "only {checked} cases");
 	}
 
 	#[test]
-	fn a_folder_is_refused_when_another_account_owns_it_even_if_sticky() {
-		assert_eq!(problem(&facts(0o41777, 0), false), None, "/tmp");
-		assert_eq!(problem(&facts(0o40755, ME), false), None);
+	fn a_group_writable_folder_names_the_fix_and_why_it_exists() {
+		let (text, fix) =
+			FolderProblem::GroupCanWrite { mode: 0o775, group: ME }.describe(Path::new("/srv/vms"));
 		assert_eq!(
-			problem(&facts(0o41777, 1001), false),
-			Some(FolderProblem::OwnedByAnother { owner: 1001 })
+			text,
+			"is group-writable and not sticky (mode 0775, group 1000; a shell with umask 002, the Ubuntu default, \
+			 creates folders like this)"
 		);
-		assert_eq!(
-			problem(&facts(0o40755, 1001), false),
-			Some(FolderProblem::OwnedByAnother { owner: 1001 })
-		);
-	}
-
-	#[test]
-	fn a_folder_others_or_other_group_members_can_write_must_be_sticky() {
-		assert_eq!(
-			problem(&facts(0o40777, ME), false),
-			Some(FolderProblem::OthersCanWrite { mode: 0o777 })
-		);
-		assert_eq!(
-			problem(&facts(0o40775, ME), false),
-			Some(FolderProblem::GroupCanWrite { mode: 0o775, group: ME })
-		);
-		assert_eq!(problem(&facts(0o40775, ME), true), None, "the account's own private group");
-		assert_eq!(problem(&facts(0o41775, ME), false), None, "sticky");
-		assert_eq!(problem(&facts(0o41777, ME), false), None, "sticky");
+		assert_eq!(fix, "Fix it with: chmod g-w /srv/vms, or choose another folder");
 	}
 
 	#[test]
@@ -573,24 +645,17 @@ mod tests {
 			..facts(0o40775, ME)
 		};
 		let other = grant(AclAccount::User(1001));
-		assert_eq!(problem(&with(vec![other.clone()]), false), Some(FolderProblem::AclGrant(other)));
+		assert_eq!(problem(&with(vec![other.clone()])), Some(FolderProblem::AclGrant(other)));
 		assert_eq!(
-			problem(&with(vec![grant(AclAccount::User(ME)), grant(AclAccount::User(0))]), false),
+			problem(&with(vec![grant(AclAccount::User(ME)), grant(AclAccount::User(0))])),
 			None
 		);
-		let group = grant(AclAccount::Group(1002));
-		assert_eq!(
-			problem(&with(vec![group.clone()]), false),
-			Some(FolderProblem::AclGrant(group.clone()))
-		);
-		assert_eq!(problem(&with(vec![group]), true), None, "the account's own private group");
+		let group = grant(AclAccount::Group(ME));
+		assert_eq!(problem(&with(vec![group.clone()])), Some(FolderProblem::AclGrant(group)));
 		let unknown = grant(AclAccount::Unknown);
-		assert_eq!(
-			problem(&with(vec![unknown.clone()]), true),
-			Some(FolderProblem::AclGrant(unknown))
-		);
+		assert_eq!(problem(&with(vec![unknown.clone()])), Some(FolderProblem::AclGrant(unknown)));
 		// With an access ACL, the group bits show its mask: the owning group's own entry decides.
-		assert_eq!(problem(&with(vec![]), false), None);
+		assert_eq!(problem(&with(vec![])), None);
 	}
 
 	#[cfg(target_os = "linux")]
@@ -645,10 +710,17 @@ mod tests {
 			Self(path)
 		}
 
+		/// Makes `name` (and any folder on the way, with mode 0700) inside the scratch folder, with `mode`.
 		fn folder(&self, name: &str, mode: u32) -> PathBuf {
 			use std::os::unix::fs::PermissionsExt;
-			let path = self.0.join(name);
-			std::fs::create_dir_all(&path).unwrap();
+			let mut path = self.0.clone();
+			for part in Path::new(name).components() {
+				path.push(part);
+				if !path.exists() {
+					std::fs::create_dir(&path).unwrap();
+					std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+				}
+			}
 			std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
 			path
 		}
@@ -675,7 +747,9 @@ mod tests {
 	#[test]
 	fn tmp_home_and_a_project_folder_are_accepted() {
 		let home = std::env::var_os("HOME").map(PathBuf::from).expect("HOME");
-		for folder in [PathBuf::from("/tmp"), home, PathBuf::from(env!("CARGO_MANIFEST_DIR"))] {
+		let scratch = Scratch::new("project");
+		let project = scratch.folder("project/src", 0o755);
+		for folder in [PathBuf::from("/tmp"), home, project] {
 			assert_eq!(refusal(&folder.join("out.img")), None, "{}", folder.display());
 			let temp =
 				crate::atomic_file::TempOutput::create_named_next_to(&folder.join("out.img"), "probe")
@@ -714,22 +788,12 @@ mod tests {
 
 	#[cfg(unix)]
 	#[test]
-	fn a_group_writable_folder_is_accepted_only_for_this_accounts_private_group() {
-		use std::os::unix::fs::MetadataExt;
+	fn a_group_writable_folder_is_refused_unless_it_is_sticky() {
 		let scratch = Scratch::new("group");
 		let folder = scratch.folder("project", 0o775);
-		let gid = std::fs::metadata(&folder).unwrap().gid();
-		// SAFETY: `geteuid` has no preconditions.
-		let me = unsafe { libc::geteuid() };
-		let private = PrivateGroups::default().is_private(me, gid);
-		let refused = refusal(&folder.join("out.img"));
-		if private || me == 0 {
-			assert_eq!(refused, None);
-		} else {
-			let (at, problem) = refused.expect("a group with other members can write it");
-			assert_eq!(at, std::fs::canonicalize(&folder).unwrap());
-			assert!(problem.contains("can be changed by the other members of its group"), "{problem}");
-		}
+		let (at, problem) = refusal(&folder.join("out.img")).expect("refused");
+		assert_eq!(at, std::fs::canonicalize(&folder).unwrap());
+		assert!(problem.starts_with("is group-writable and not sticky"), "{problem}");
 		let sticky = scratch.folder("sticky", 0o1775);
 		assert_eq!(refusal(&sticky.join("out.img")), None);
 	}
@@ -817,5 +881,99 @@ mod tests {
 			.status()
 			.unwrap();
 		assert_eq!(refusal(&denied.join("out.img")), None);
+	}
+
+	#[test]
+	fn the_folders_are_checked_from_the_root_down_and_one_that_is_no_longer_a_folder_is_refused() {
+		let scratch = Scratch::new("walk");
+		let leaf = scratch.folder("a/b/c", 0o700);
+		let real = std::fs::canonicalize(&leaf).unwrap();
+		let mut seen = Vec::new();
+		check_from_root(&real, &real.join("out.img"), &mut |path, itself| {
+			seen.push((path.to_path_buf(), itself));
+			inspect_folder(path, itself)
+		})
+		.unwrap();
+		let expected: Vec<(PathBuf, bool)> = real
+			.ancestors()
+			.collect::<Vec<_>>()
+			.into_iter()
+			.rev()
+			.map(|path| (path.to_path_buf(), path == real))
+			.collect();
+		assert_eq!(seen, expected);
+
+		// After a folder passes, the one below it is read next: one replaced by a link, or by a file, is refused.
+		let parent = real.parent().unwrap().to_path_buf();
+		for replacement in ["link", "file"] {
+			let refused = check_from_root(&real, &real.join("out.img"), &mut |path, itself| {
+				let read = inspect_folder(path, itself);
+				if path == parent {
+					std::fs::rename(&real, parent.join("moved")).unwrap();
+					if replacement == "link" {
+						std::os::unix::fs::symlink(parent.join("moved"), &real).unwrap();
+					} else {
+						std::fs::write(&real, b"not a folder").unwrap();
+					}
+				}
+				read
+			})
+			.expect_err("refused");
+			match refused {
+				BlockdiffError::UnsafeOutputFolder { folder, problem, .. } => {
+					assert_eq!(folder, real, "{replacement}");
+					assert!(problem.starts_with("is not a folder"), "{replacement}: {problem}");
+				},
+				other => panic!("{replacement}: {other}"),
+			}
+			std::fs::remove_file(&real).unwrap();
+			std::fs::rename(parent.join("moved"), &real).unwrap();
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_folder_on_a_file_system_whose_permissions_this_machine_does_not_enforce_is_refused() {
+		assert_eq!(linux_file_system_problem(0x5846_5342), None, "XFS");
+		assert_eq!(linux_file_system_problem(0xef53), None, "ext4");
+		assert_eq!(linux_file_system_problem(0x0102_1994), None, "tmpfs");
+		assert_eq!(
+			linux_file_system_problem(0x6969).as_deref(),
+			Some(
+				"is on an NFS file system, where the permissions Atomic can see don't decide who can change it"
+			)
+		);
+		assert_eq!(
+			linux_file_system_problem(0x6573_5546).as_deref(),
+			Some(
+				"is on a FUSE file system, where the permissions Atomic can see don't decide who can change it"
+			)
+		);
+		// procfs, a file system Atomic doesn't know as a local disk, refused through the native check.
+		let (folder, problem) = refusal(Path::new("/proc/out.img")).expect("refused");
+		assert_eq!(folder, Path::new("/proc"));
+		assert!(
+			problem.starts_with("is on a file system Atomic doesn't know to be a local disk"),
+			"{problem}"
+		);
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_folder_on_a_file_system_whose_permissions_this_mac_does_not_enforce_is_refused() {
+		assert_eq!(macos_file_system_problem("apfs", true), None);
+		assert_eq!(macos_file_system_problem("hfs", true), None);
+		assert_eq!(
+			macos_file_system_problem("smbfs", false).as_deref(),
+			Some("is on a file system that isn't a local disk (smbfs)")
+		);
+		assert_eq!(
+			macos_file_system_problem("msdos", true).as_deref(),
+			Some("is on a file system that doesn't keep the permissions Atomic checks (msdos)")
+		);
+		// devfs, refused through the native check.
+		let (folder, problem) = refusal(Path::new("/dev/out.img")).expect("refused");
+		assert_eq!(folder, Path::new("/dev"));
+		assert!(problem.contains("(devfs)"), "{problem}");
 	}
 }

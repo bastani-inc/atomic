@@ -1,0 +1,24 @@
+# Cases for the permission rule every folder on the way to a snapshot state folder (private-state.ts,
+# folderAboveProblem) and to a blockdiff output (crates/blockdiff/src/output_folder.rs, folder_problem) must meet, so the
+# two can't drift: owned by this account or root, and writable by other accounts or by the other members of its group
+# only when it is sticky. A group-writable folder is refused even when the group is the account's own private group
+# (as a shell with umask 002 makes them). Access control lists, file systems and links are checked separately.
+#
+# Each line: NAME MODE OWNER EXPECT. MODE is octal permission bits; OWNER is "me", "root" or "other" (another account);
+# EXPECT is "ok", "owned-by-another", "others-can-write" or "group-can-write".
+
+private-0700 0700 me ok
+plain-0755 0755 me ok
+root-owned-0755 0755 root ok
+tmp-root-owned-sticky 1777 root ok
+sticky-of-mine 1777 me ok
+sticky-group-writable 1775 me ok
+user-private-group-0775 0775 me group-can-write
+group-writable-0770 0770 me group-can-write
+root-owned-group-writable 0775 root group-can-write
+others-writable-0757 0757 me others-can-write
+world-writable-0777 0777 me others-can-write
+root-owned-world-writable 0777 root others-can-write
+sticky-of-another-account 1777 other owned-by-another
+another-accounts-0755 0755 other owned-by-another
+another-accounts-0700 0700 other owned-by-another
