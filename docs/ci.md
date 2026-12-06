@@ -51,6 +51,8 @@ The limits are based on recent CI test times, checked against per-file duration 
 
 `storage-conformance` runs the [storage matrix](../test/integration/storage-conformance-matrix.test.ts) with a PostgreSQL service container, in addition to SQLite, together with the multi-node resume tests that need PostgreSQL. A PgBouncer container in transaction mode sits in front of PostgreSQL at `ATOMIC_TEST_PGBOUNCER_URL`. The Intercom outbox claim order and race tests run through it as well as directly. `ATOMIC_TEST_STORAGE_BACKENDS_REQUIRED=1` makes missing server configuration fail instead of skipping coverage. See [`test/helpers/storage-backends.ts`](../test/helpers/storage-backends.ts) for local configuration.
 
+The same job starts Azurite, MinIO, and `fake-gcs-server` for the snapshot storage suites. The conformance suite runs with the PostgreSQL tests. The fault-injection suite runs in a later step on its own. Its 1 GiB round trips load the runner's disk and CPU for about two minutes. PostgreSQL tests that time their transactions, such as the 100 ms budget for a snapshot collection delete batch in [`storage-postgres-snapshot-collection-locks.test.ts`](../test/integration/storage-postgres-snapshot-collection-locks.test.ts), went over budget only while those transfers ran.
+
 ### macOS test dispatch
 
 Every pull request runs the root unit and integration suites on macOS. The coding-agent suite and the native Rust tests do not run there, so a maintainer can run specific tests on the chosen branch. Pick `unit`, `integration`, or `agent` and provide space-separated `.test.ts` paths from that project's directory: `test/unit/`, `test/integration/`, or `packages/coding-agent/test/`.
