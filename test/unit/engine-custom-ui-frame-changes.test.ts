@@ -106,6 +106,43 @@ describe("a frame sent as a change", () => {
 		}
 	});
 
+	test("as hunks sends only the first and last rows when those are the rows that changed", () => {
+		const before = { lines: Array.from({ length: 200 }, (_, index) => `row ${index}`), rowKeys: undefined };
+		const lines = before.lines.slice();
+		lines[0] = "first, changed";
+		lines[199] = "last, changed";
+		const change = frameChange(before, { lines, rowKeys: undefined }, { hunks: true });
+		assert.deepEqual(change?.hunks, [
+			{ at: 0, remove: 1, count: 1 },
+			{ at: 199, remove: 1, count: 1 },
+		]);
+		assert.deepEqual(change?.lines, ["first, changed", "last, changed"]);
+		assert.equal(frameChange(before, { lines, rowKeys: undefined }), undefined, "one splice keeps no row: whole");
+	});
+
+	test("works on frames with more rows than a call takes arguments", () => {
+		const rows = 200_000;
+		const held = { lines: Array.from({ length: rows }, (_, index) => `row ${index}`), rowKeys: undefined };
+		const lastChanged = applyFrameChange(held, {
+			hunks: [{ at: rows - 1, remove: 1, count: 1 }],
+			lines: ["last, changed"],
+			rowKeys: undefined,
+		});
+		assert.equal(lastChanged?.lines.length, rows);
+		assert.equal(lastChanged?.lines.at(-1), "last, changed");
+		// Every row but the first and last changes: the change is long, and both directions handle it.
+		const next = {
+			lines: held.lines.map((line, index) => (index === 0 || index === rows - 1 ? line : `${line}+`)),
+			rowKeys: undefined,
+		};
+		for (const hunks of [true, false]) {
+			const change = frameChange(held, next, { hunks });
+			assert.ok(change);
+			assert.equal(change.lines.length, rows - 2);
+			assert.deepEqual(applyFrameChange(held, change)?.lines, next.lines);
+		}
+	});
+
 	test("whose hunks overlap or do not account for its rows is dropped", () => {
 		const message = (hunks: object[], lines: string[]) =>
 			parseInteractiveEngineMessage(
