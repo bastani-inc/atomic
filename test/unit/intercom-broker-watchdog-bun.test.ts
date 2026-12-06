@@ -6,6 +6,7 @@ import {
 	type RecordedProcess,
 	recordProcess,
 	signalRecordedProcess,
+	stillRuns,
 	waitUntilGone,
 } from "../helpers/recorded-process.js";
 import {
@@ -197,7 +198,22 @@ setInterval(() => {
 		void child.exited.then(() => {
 			exitedAt = performance.now();
 		});
-		await waitUntil(() => exitedAt !== undefined, WATCHDOG_EXIT_BUDGET_MS);
+		try {
+			await waitUntil(() => exitedAt !== undefined, WATCHDOG_EXIT_BUDGET_MS);
+		} catch (error) {
+			// Which of the two failed: the watchdog did not end the broker, or the broker ended and its pipes did not close
+			// (a process it started holds them). Its log says whether the watchdog fired; its output whether it started.
+			const recorded = ownedBrokers.get(child.pid);
+			const running = recorded === undefined ? "unknown" : (await stillRuns(recorded)) ? "still running" : "gone";
+			const watchdogLog = fileExistsSync(getBrokerWatchdogLogPath())
+				? readTextSync(getBrokerWatchdogLogPath(), "utf8")
+				: "(no watchdog log: it never fired)";
+			throw new Error(
+				`${runtime.name} broker ${child.pid} not seen exiting ${WATCHDOG_EXIT_BUDGET_MS} ms after its main thread blocked; ` +
+					`process ${running}, exit code ${child.exitCode ?? "none"}; watchdog log: ${watchdogLog.trim()}; output:\n${output()}`,
+				{ cause: error },
+			);
+		}
 		await waitUntil(() => !before.isConnected(), STARTUP_BUDGET_MS);
 		assert.notEqual(await child.exited, 0);
 		const diagnostic = readTextSync(getBrokerWatchdogLogPath(), "utf8");
