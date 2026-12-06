@@ -5,6 +5,7 @@ import {
 	DELIVERED_MESSAGE_MAX_ENTRIES,
 	DeliveredMessageCache,
 } from "../../packages/intercom/broker/delivered-message-cache.js";
+import { PAUSED_LIVE_RECIPIENT_TARGET } from "../../packages/intercom/broker/ended-child-wakes.js";
 import { PendingQuestionIndex } from "../../packages/intercom/broker/pending-question-index.js";
 import { RecipientReceipts } from "../../packages/intercom/broker/recipient-receipts.js";
 import { releasedReservationKey } from "../../packages/intercom/broker/released-children.js";
@@ -1749,6 +1750,74 @@ test("a retry of an ask that reached its recipient hears its reply target, then 
 		);
 		assert.deepEqual(await retried(message("plain"), { resolveReplyTarget: true, attemptId: "attempt-3" }), [
 			{ type: "delivered", messageId: "plain", attemptId: "attempt-3" },
+		]);
+	} finally {
+		cache.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a sender that asked to wake an ended recipient hears queued, once the record is durable, when the recipient saved the message while its turn is paused", async () => {
+	const { mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const dir = mkdtempSync(join(tmpdir(), "intercom-paused-saved-"));
+	const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+	try {
+		const senderSocket = {} as net.Socket;
+		const sender = session("sender", "sender", senderSocket);
+		const recipient: BrokerConnectedSession = {
+			...session("recipient-id", "recipient", {} as net.Socket),
+			acknowledgesReceipt: true,
+		};
+		const sessions = new Map([
+			[sender.info.id, sender],
+			[recipient.info.id, recipient],
+		]);
+		const receipts = new RecipientReceipts<BrokerConnectedSession>();
+		const answers: BrokerMessage[] = [];
+		/** Sends `id`, has the recipient confirm it saved it while paused, and returns what the sender heard. */
+		const pausedSave = async (id: string, wakeEndedRecipient: boolean) => {
+			answers.length = 0;
+			handleBrokerSend(
+				senderSocket,
+				{
+					type: "send",
+					to: "recipient",
+					message: message(id),
+					attemptId: `attempt-${id}`,
+					...(wakeEndedRecipient ? { wakeEndedRecipient } : {}),
+				},
+				sender.info.id,
+				sessions,
+				cache,
+				(socket, outgoing) => {
+					if (socket === senderSocket) answers.push(outgoing);
+					return true;
+				},
+				new SupervisorChannelCache(),
+				new PendingQuestionIndex(),
+				undefined,
+				undefined,
+				receipts,
+			);
+			await cache.durable();
+			assert.equal(receipts.settle(id, deliveryTargetIdentity(recipient), recipient, true), true);
+			assert.deepEqual(answers, [], "nothing is answered before the record that it arrived is durable");
+			await cache.durable();
+			return [...answers];
+		};
+		assert.deepEqual(await pausedSave("woken", true), [
+			{
+				type: "queued",
+				messageId: "woken",
+				attemptId: "attempt-woken",
+				target: PAUSED_LIVE_RECIPIENT_TARGET,
+				position: 1,
+			},
+		]);
+		assert.deepEqual(await pausedSave("plain", false), [
+			{ type: "delivered", messageId: "plain", attemptId: "attempt-plain" },
 		]);
 	} finally {
 		cache.close();
