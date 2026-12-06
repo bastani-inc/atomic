@@ -1111,9 +1111,10 @@ export class TaskSubscription {
 	#lease: native.SubscriptionLease;
 	#launches: LaunchMetadata;
 	#resource = new AsyncResource("TaskSubscription");
+	/** The subscription's one timer: its periodic check, or the drain a wake asked for until that drain has run. */
 	#timer?: ReturnType<typeof setTimeout>;
-	/** A drain a wake asked for, held until {@link WAKE_DRAIN_SPACING_MS} after the last drain. */
-	#wakeTimer?: ReturnType<typeof setTimeout>;
+	/** A drain a wake asked for is held until {@link WAKE_DRAIN_SPACING_MS} after the last drain. */
+	#wakeScheduled = false;
 	#lastDrainAt = Number.NEGATIVE_INFINITY;
 	#queue: C.NativeEvent[] = [];
 	#epoch = 0;
@@ -1183,17 +1184,22 @@ export class TaskSubscription {
 	}
 	/** Callback payloads are authentic hints, or none when the journal already dropped the event; only the journal/snapshot is authoritative. */
 	wake(_hint: native.NativeEvent | null): void {
-		if (this.#disposed || this.#wakeTimer) return;
+		if (this.#disposed || this.#wakeScheduled) return;
 		const wait = this.#lastDrainAt + WAKE_DRAIN_SPACING_MS - performance.now();
 		if (wait <= 0) {
 			this.#resource.runInAsyncScope(() => this.drain());
 			return;
 		}
-		this.#wakeTimer = setTimeout(() => {
-			this.#wakeTimer = undefined;
+		// The held drain takes the periodic check's place, so a subscription never holds more than one timer.
+		this.#wakeScheduled = true;
+		if (this.#timer) clearTimeout(this.#timer);
+		this.#timer = setTimeout(() => {
+			this.#timer = undefined;
+			this.#wakeScheduled = false;
 			this.#resource.runInAsyncScope(() => this.drain());
+			this.#arm();
 		}, wait);
-		this.#wakeTimer.unref();
+		this.#timer.unref();
 	}
 	#arm(): void {
 		if (this.#disposed || this.#timer) return;
@@ -1280,8 +1286,6 @@ export class TaskSubscription {
 		this.#disposed = true;
 		if (this.#timer) clearTimeout(this.#timer);
 		this.#timer = undefined;
-		if (this.#wakeTimer) clearTimeout(this.#wakeTimer);
-		this.#wakeTimer = undefined;
 		this.#native.disposeSubscription(this.#lease);
 		if (clear) this.#queue = [];
 		this.#next?.({ done: true, value: undefined });
