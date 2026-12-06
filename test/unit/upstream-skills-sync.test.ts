@@ -113,7 +113,7 @@ const agentDesktopUpstream = {
 	ref: "refs/tags/v1.4.0",
 	treeSha: "b509439767dfc7cb042a658b69bb21147bc3cfcc",
 } as const;
-const agentDesktopSkillBodySha256 = "a2cf8711f8a567c78287ef22f144af785113864d096b95be276c2ee51566505d";
+const agentDesktopSkillBodySha256 = "48079f0b3d15023318449febb77bad252f81bea7bb51bdb922c48572c0d8c2fa";
 const agentDesktopUpstreamSkillBodySha256 = "b609eee11bdc31680ff90909edcbabda55dcaf65a5b1e339c3e9e94177a3842a";
 
 // pbakaus/impeccable authoritative `.pi/skills/impeccable` distribution:
@@ -1000,13 +1000,23 @@ describe("synced upstream skill trees", () => {
 		assert.match(adaptation, /ask before running `agent-desktop permissions --guide`/u);
 		assert.match(adaptation, /do not run `npx skills add`/u);
 		assert.match(adaptation, /`agent-desktop sandbox create` only when the user explicitly asks/u);
-		const acrossCallsStart = body.indexOf("In Atomic, an app that a bash or PowerShell call launches");
+		// Atomic's adaptations after the fast path: on Windows, focus the control before `type` or `press`
+		// (agent-desktop's Windows keyboard input never moves focus), then the across-calls paragraph.
+		const acrossCallsStart = body.indexOf("On Windows, `type` and `press` don't choose which control");
 		const acrossCallsEnd = body.indexOf("If an action reports `data.surfaces`");
 		assert.ok(
 			acrossCallsStart > end && acrossCallsEnd > acrossCallsStart,
 			"lost Atomic's agent-desktop across-calls paragraph",
 		);
 		const acrossCalls = body.slice(acrossCallsStart, acrossCallsEnd);
+		assert.match(acrossCalls, /run `focus '<ref>' --headed` on the intended control first, then `type` or `press`/u);
+		assert.match(acrossCalls, /where headed mode is already allowed/u);
+		assert.match(acrossCalls, /Headless, write the value with `set-value` instead/u);
+		assert.ok(
+			acrossCalls.indexOf("On Windows, `type`") <
+				acrossCalls.indexOf("In Atomic, an app that a bash or PowerShell call launches"),
+			"the Windows focus paragraph comes before the across-calls paragraph",
+		);
 		assertAcrossCallsPattern(acrossCalls, "agent-desktop launch <program>");
 		assert.match(acrossCalls, /Apps that `launch` opens on macOS survive/u);
 		assert.equal(
