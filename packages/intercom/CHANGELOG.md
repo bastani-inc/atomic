@@ -4,6 +4,10 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+### Fixed
+
+- With brokers on several machines sharing storage, the sends a sender's broker held for a released subagent are handed to it in the order they were held. When the subagent came back while that broker was checking its held sends, a later held send could be handed on before an earlier one, such as an ask overtaking the message sent just before it ([#7124](https://github.com/bastani-inc/atomic/pull/7124))
+
 ## [0.10.32-alpha.1] - 2026-12-06
 
 ### Fixed

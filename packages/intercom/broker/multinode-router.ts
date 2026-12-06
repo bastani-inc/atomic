@@ -66,6 +66,7 @@ import {
 	type ReleasedAskRecord,
 	type RestoringReservation,
 	type RestoringReservationLease,
+	type RestoringReservationReadResult,
 	type RestoringReservationRenewResult,
 	reservationKeyFor,
 	returnAddressOf,
@@ -596,6 +597,12 @@ interface SendProgress {
 	scheduledFireAt?: number;
 	stopReporting?: () => void;
 }
+
+/** What a check of the holds does with the sends held for one reservation. */
+type HoldDecision =
+	| { readonly kind: "keep" }
+	| { readonly kind: "refuse"; readonly reason: string }
+	| { readonly kind: "dispatch" };
 
 interface TrackedHold {
 	readonly messageId: string;
@@ -5827,29 +5834,13 @@ export class MultiNodeRouter {
 		try {
 			do {
 				state.again = false;
+				// Each reservation is read once a pass, for the earliest hold that reaches it, also through a supersession:
+				// the sends held for one child are handed on in the order they were held. A later hold that read a
+				// reservation again could find it taken after an earlier hold found it still reserved, and be sent before
+				// it (#4326).
+				const reads = new Map<string, RestoringReservationReadResult>();
 				for (const hold of [...this.holds.values()]) {
-					let key = hold.reservationKey;
-					let decision:
-						| { readonly kind: "keep" }
-						| { readonly kind: "refuse"; readonly reason: string }
-						| { readonly kind: "dispatch" } = {
-						kind: "keep",
-					};
-					for (let hop = 0; hop < MAX_SUPERSEDED_HOPS; hop++) {
-						const read = await this.state.reservations.read(key);
-						if (read.status === "active") {
-							decision =
-								read.reservation.gone === undefined ? { kind: "keep" } : { kind: "refuse", reason: read.reservation.gone };
-						} else if (read.status === "ended" && read.end.outcome === "superseded") {
-							key = read.end.by;
-							continue;
-						} else if (read.status === "ended" && read.end.outcome === "released" && read.end.refusal !== undefined) {
-							decision = { kind: "refuse", reason: read.end.refusal };
-						} else if (read.status !== "invalid") {
-							decision = { kind: "dispatch" };
-						}
-						break;
-					}
+					const decision = await this.holdDecision(hold.reservationKey, reads);
 					if (decision.kind === "keep" || this.holds.get(hold.messageId) !== hold) continue;
 					this.holds.delete(hold.messageId);
 					clearTimeout(hold.timer);
@@ -5867,6 +5858,34 @@ export class MultiNodeRouter {
 		} finally {
 			this.checkingHolds = undefined;
 		}
+	}
+
+	/**
+	 * Whether the sends held for `reservationKey` stay held, are refused, or are handed on, following supersessions. A
+	 * reservation already in `reads` is not read again.
+	 */
+	private async holdDecision(
+		reservationKey: string,
+		reads: Map<string, RestoringReservationReadResult>,
+	): Promise<HoldDecision> {
+		let key = reservationKey;
+		for (let hop = 0; hop < MAX_SUPERSEDED_HOPS; hop++) {
+			let read = reads.get(key);
+			if (read === undefined) {
+				read = await this.state.reservations.read(key);
+				reads.set(key, read);
+			}
+			if (read.status === "active")
+				return read.reservation.gone === undefined ? { kind: "keep" } : { kind: "refuse", reason: read.reservation.gone };
+			if (read.status === "ended" && read.end.outcome === "superseded") {
+				key = read.end.by;
+				continue;
+			}
+			if (read.status === "ended" && read.end.outcome === "released" && read.end.refusal !== undefined)
+				return { kind: "refuse", reason: read.end.refusal };
+			return read.status === "invalid" ? { kind: "keep" } : { kind: "dispatch" };
+		}
+		return { kind: "keep" };
 	}
 
 	// ---------------------------------------------------------------------------------------------------------
