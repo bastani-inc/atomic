@@ -360,6 +360,8 @@ const processDirectories = new Map<string, Promise<string | SessionSpillError>>(
 const usedProcessDirectories = new Set<string>();
 /** Store directories this thread created and has not removed. */
 const openDirectories = new Set<string>();
+/** How many times a store's directory is made when a concurrent close removes the process directory around it. */
+const CREATE_DIRECTORY_ATTEMPTS = 3;
 
 /** The process directory under `agentDir`, created once; one that could not be created is tried again next time. */
 function processDirectory(agentDir: string): Promise<string | SessionSpillError> {
@@ -556,15 +558,21 @@ export function releasedHistoryFiles(agentDir: string): SessionHistoryFiles {
 			}
 			if (parent instanceof SessionSpillError) return parent;
 			const path = join(parent, randomBytes(6).toString("hex"));
-			try {
-				// Recursive: the process directory goes when this thread's last store closes, and comes back with the next.
-				await mkdir(path, { recursive: true, mode: SESSION_TEMP_DIR_MODE });
-			} catch (cause) {
-				return new SessionSpillError(
-					"spill-dir-refused",
-					{ directory: path, errno: getErrnoCode(cause) },
-					{ cause },
-				);
+			for (let attempt = 1; ; attempt++) {
+				try {
+					// Recursive: the process directory goes when this thread's last store closes, and comes back with the next.
+					await mkdir(path, { recursive: true, mode: SESSION_TEMP_DIR_MODE });
+					break;
+				} catch (cause) {
+					// That close can remove the process directory while this creates the store's directory in it: the
+					// recursive mkdir then fails with ENOENT, and making both again succeeds.
+					if (getErrnoCode(cause) === "ENOENT" && attempt < CREATE_DIRECTORY_ATTEMPTS) continue;
+					return new SessionSpillError(
+						"spill-dir-refused",
+						{ directory: path, errno: getErrnoCode(cause) },
+						{ cause },
+					);
+				}
 			}
 			openDirectories.add(path);
 			return historyDirectory(path);
