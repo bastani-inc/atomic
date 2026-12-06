@@ -366,7 +366,7 @@ Each entry is one of two shapes:
 - `status: "loading"`: a subscription login, such as a ChatGPT or Claude sign-in, whose usage `get_usage` can check. Entries of this shape carry only `provider`, `name`, `current`, and `status`; send `get_usage` with the `provider` for the figures.
 - `status: "unavailable"`: a login with no usage to check, with `reason` and `message` from the [report fields](/guides/subscription-usage#json-rpc-and-sdk-report-fields): `"api_key"` (billed per token; `availability` is `"available"`), `"unsupported"` (the provider doesn't report subscription usage), or `"not_signed_in"`.
 
-The account of the session's current provider comes first and has `current: true`; the rest are sorted by `name`, then `provider`. An error response with `success: false` and `"Could not read subscription accounts."` means Atomic couldn't read the logins.
+Atomic lists the account of the session's current provider first, with `current: true`, and sorts the rest by `name`, then `provider`. An error response with `success: false` and `"Could not read subscription accounts."` means Atomic couldn't read the logins.
 
 #### get_messages
 
