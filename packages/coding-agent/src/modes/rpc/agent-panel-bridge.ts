@@ -1372,6 +1372,11 @@ export async function showAgentPanel(
 						}
 						if (id === undefined) return undefined;
 						try {
+							// As before a key, the rows first: a click on a row that has left does nothing.
+							if (dirty) {
+								dirty = false;
+								refreshRows();
+							}
 							focus.click(id);
 							syncTick();
 						} catch (error) {

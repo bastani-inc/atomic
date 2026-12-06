@@ -84,6 +84,8 @@ interface PanelPipe {
 	/** What the host paints now, without escape codes, once it has the frames it asked for. */
 	paint(): Promise<string[]>;
 	key(data: string): Promise<boolean | undefined>;
+	/** A single left click on painted row `y` of the host's last paint. */
+	click(y: number): void;
 	/** Hold the host's commands until released, as an engine busy with other work does. */
 	hold(on: boolean): void;
 	settle(): Promise<void>;
@@ -193,6 +195,21 @@ async function panelPipe(initial: AgentPanelItem[]): Promise<PanelPipe> {
 			return host!.render(100).map((line) => stripVTControlCharacters(line).trimEnd());
 		},
 		key: (data) => (host as unknown as { handleInput(data: string): Promise<boolean | undefined> }).handleInput(data),
+		click: (y) =>
+			void host!.handleMouse?.({
+				type: "click",
+				button: "left",
+				x: 4,
+				y,
+				screenX: 4,
+				screenY: y,
+				width: 100,
+				height: 12,
+				shift: false,
+				alt: false,
+				ctrl: false,
+				clickCount: 1,
+			}),
 		hold(on) {
 			holding = on;
 			if (!on) for (const command of held.splice(0)) service.handleLine(serializeInteractiveEngineFrame(command));
@@ -622,6 +639,32 @@ describe("the focused agent panel the host moves the cursor in", () => {
 				painted.some((line) => line.includes(`${at(3, 50)} `) && line.includes("↓ 4.9k tokens")),
 				painted.join("\n"),
 			);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a click on a row that left while the panel waits for its next refresh opens nothing", async () => {
+		const rows = runs(6);
+		const p = await panelPipe(rows);
+		try {
+			const painted = await p.paint();
+			const target = at(2, 6);
+			const y = painted.findIndex((line) => line.includes(` ${target} `));
+			assert.ok(y > 0);
+			// A change right after a refresh waits for the next one; the row leaves in that wait.
+			p.set(rows.map((row) => ({ ...row })));
+			await sleep(5);
+			p.set(rows.filter((row) => row.id !== `run:${target}`));
+			let closed = false;
+			void p.closed.then(() => {
+				closed = true;
+			});
+			p.click(y);
+			// Opening a row closes the panel first, and then opens the row.
+			await Promise.race([p.closed, sleep(200)]);
+			assert.equal(closed, false, "the click acted on a row that had left");
+			assert.deepEqual(p.opened, []);
 		} finally {
 			p.dispose();
 		}
