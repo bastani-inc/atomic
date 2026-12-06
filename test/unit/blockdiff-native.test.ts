@@ -64,7 +64,8 @@ describe("blockdiff native bindings", () => {
 		assert.equal(typeof cap.platform, "string");
 		assert.equal(typeof cap.fsType, "string");
 
-		if (process.platform === "darwin" || process.platform === "win32") {
+		// Windows diffs by content; macOS reads block addresses only on APFS.
+		if (process.platform === "win32" || (process.platform === "darwin" && cap.fsType !== "apfs")) {
 			assert.equal(cap.recommendedEngine, "content");
 			assert.equal(cap.blockMap, false);
 		}
