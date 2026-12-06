@@ -421,6 +421,7 @@ describe("synced upstream skill trees", () => {
 					"show-me",
 					"skill-creator",
 					"teach",
+					"technical-documentation",
 					"why",
 					"workflow",
 				]) {
@@ -739,6 +740,78 @@ describe("synced upstream skill trees", () => {
 		assert.match(
 			readFileSync(join(skillRoot, "SKILL.md"), "utf8"),
 			/^\[ \] Expected values are independent literals, not recomputed from the code\r?$/mu,
+		);
+	});
+
+	test("ships wondelai/skills v1.8.0's technical-documentation unchanged apart from its frontmatter", () => {
+		// wondelai/skills v1.8.0 (commit 6621b1f32cca2b9b17d7a18c076bf6e7da83f8a6) and main at
+		// 436074a61568d7805e94607bdedec4a73784a6da hold the same `technical-documentation` tree. The SHA-256 values are
+		// those of the upstream files; SKILL.md's is of its body after the frontmatter, and of its description line.
+		const skillRoot = join(subagentSkills, "technical-documentation");
+		const upstreamReferences: ReadonlyArray<readonly [path: string, sha256: string]> = [
+			["references/api-reference.md", "1164305e47f6529dd43e76ddb156a5e23f981bb37a037c7039672e1fd8e6f9c1"],
+			["references/audit-checklist.md", "37d0811a13cefa72dc679c0e0206be99d81400f056e0ff82e39be749d4dc25e6"],
+			["references/document-types.md", "47434f123364451b20477d3c7c27d605b810d2d835192832beccdebff63c3157"],
+			["references/procedures-and-code.md", "16f711fcf319a1d7e4c8c4eb80b153c6544d79968c424ba88b408fa0b8cfd88f"],
+			["references/release-notes.md", "7d7acd79ff831194c8e5b8264ea482348abde06d21d053f237b71d6c031263ae"],
+			["references/structure-and-formatting.md", "fb55457ae495de63682b73418772d6dcdce1010064d9a12426091edf0ac85f20"],
+			["references/voice-and-words.md", "e47bf0e1913d280e7a129df4938bde797e727b404f0acc88fa8192d8525a31d7"],
+		];
+		const files = ["LICENSE.txt", "SKILL.md", ...upstreamReferences.map(([path]) => path)];
+		assert.deepEqual(collectFiles(skillRoot, [], skillRoot).sort(), files);
+		for (const [path, expected] of upstreamReferences) {
+			assert.equal(
+				sha256(canonicalText(readFileSync(join(skillRoot, path)))),
+				expected,
+				`${path} drifted from upstream`,
+			);
+		}
+		const { frontmatter, body } = splitFrontmatter(canonicalText(readFileSync(join(skillRoot, "SKILL.md"))));
+		assert.equal(
+			sha256(body),
+			"2dec20774fbe372181cf1e429e20b348cab794f88e6eb729775cb915ffb4fb59",
+			"technical-documentation SKILL.md body drifted from upstream",
+		);
+		const frontmatterLines = frontmatter.split("\n");
+		assert.equal(
+			sha256(frontmatterLines.find((line) => line.startsWith("description: ")) ?? ""),
+			"881f3a3f8052e5a8b49e34ca3cb4d19e9d8926fcb4bd103d287e195b7a022c9a",
+			"technical-documentation keeps upstream's description",
+		);
+		assert.match(frontmatter, /^name: technical-documentation$/mu);
+		assert.match(frontmatter, /^license: MIT\. LICENSE\.txt has complete terms$/mu);
+		for (const [key, value] of [
+			["author", "wondelai"],
+			["github-repo", "https://github.com/wondelai/skills"],
+			["github-path", "technical-documentation"],
+			["github-ref", "refs/tags/v1.8.0"],
+			["github-tree-sha", "805147787c403254d0b78af680494a4d4da283b3"],
+		] as const) {
+			assert.ok(frontmatterLines.includes(`    ${key}: ${value}`), key);
+		}
+		assert.doesNotMatch(frontmatter, /^\s*(?:internal|hidden|disable-model-invocation):/mu, "bundled for users");
+		// MIT from wondelai/skills, which adapted Google's CC BY 4.0 style guide and courses.
+		const license = canonicalText(readFileSync(join(skillRoot, "LICENSE.txt")));
+		assert.match(license, /^Copyright \(c\) 2025 Wondel\.ai sp\. z o\.o\.$/mu);
+		assert.equal(license.match(/^Permission is hereby granted, free of charge/gmu)?.length, 1);
+		assert.match(license, /Google LLC/u);
+		assert.match(license, /https:\/\/creativecommons\.org\/licenses\/by\/4\.0\//u);
+		assert.match(license, /6621b1f32cca2b9b17d7a18c076bf6e7da83f8a6/u);
+		assertRegularTree(skillRoot);
+		assert.deepEqual(
+			trackedModes("packages/subagents/skills/technical-documentation"),
+			files.map((path) => `100644 packages/subagents/skills/technical-documentation/${path}`),
+		);
+		assert.deepEqual(
+			packedPaths(join(root, "packages/subagents"))
+				.filter((path) => path.startsWith("skills/technical-documentation/"))
+				.sort(),
+			files.map((path) => `skills/technical-documentation/${path}`),
+		);
+		assert.equal(
+			existsSync(join(root, ".agents/skills/technical-documentation")),
+			false,
+			"the repository uses the bundled copy instead of a second dev copy",
 		);
 	});
 

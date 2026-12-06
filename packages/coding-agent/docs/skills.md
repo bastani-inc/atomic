@@ -120,7 +120,7 @@ To share a skill directory at the project level, add a relative path to `.atomic
 ```
 
 <Note>
-To load, filter, or override skills programmatically from Node.js—or to disable the 20 bundled `@bastani/subagents` skills (`builtins: { subagents: false }`) or keep them without exposing the `subagent` tool (`excludedTools: ["subagent"]`)—see [SDK skills](/sdk/reference#skills).
+To load, filter, or override skills programmatically from Node.js—or to disable the 21 bundled `@bastani/subagents` skills (`builtins: { subagents: false }`) or keep them without exposing the `subagent` tool (`excludedTools: ["subagent"]`)—see [SDK skills](/sdk/reference#skills).
 </Note>
 
 ## How skills work
@@ -241,7 +241,7 @@ Ask `/skill:workflow` to help design a workflow skill, explain how orchestration
 
 ## Bundled skills
 
-Atomic ships 21 bundled skills: 20 from `@bastani/subagents` and `intercom` from `@bastani/intercom`. The model can load any bundled skill automatically when a task matches, or you can invoke it directly with `/skill:<name>`.
+Atomic ships 22 bundled skills: 21 from `@bastani/subagents` and `intercom` from `@bastani/intercom`. The model can load any bundled skill automatically when a task matches, or you can invoke it directly with `/skill:<name>`.
 
 The following table lists every bundled skill:
 
@@ -265,6 +265,7 @@ The following table lists every bundled skill:
 | `subagent` | Auto or `/skill:subagent` (parent only) | Delegate focused work to built-in or custom subagents in single, parallel, or forked runs. |
 | `tdd` | Auto or `/skill:tdd` | Follow red-green-refactor test-driven development and audit existing test suites. |
 | `teach` | Auto or `/skill:teach` | Combine `how` and `why` analysis to explain a change or subsystem plainly. |
+| `technical-documentation` | Auto or `/skill:technical-documentation` | Write, review, or audit developer docs (READMEs, guides, tutorials, API references, CLI help, and release notes) with Google's developer documentation style guide. |
 | `tmux` | Auto or `/skill:tmux` | Control `tmux` (or `psmux` on Windows) sessions, windows, and panes for interactive CLIs. |
 | `why` | Auto or `/skill:why` | Investigate design rationale, regressions, and tradeoffs across Git, issues, docs, and MCPs. |
 | `workflow` | Auto or `/skill:workflow` | Explain or organize multi-step work, and convert earlier workflows into reusable skills. |

@@ -172,6 +172,7 @@ describe("coding-agent builtin resources", () => {
 				"subagent",
 				"tdd",
 				"teach",
+				"technical-documentation",
 				"tmux",
 				"why",
 			]) {
