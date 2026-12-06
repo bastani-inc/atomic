@@ -51,6 +51,7 @@ test.runIf(process.platform !== "win32")(
 		// Killed while it keeps appending: the appends it had not reported may or may not be stored.
 		child.kill("SIGKILL");
 		await child.exited;
+		assert.equal(child.signalCode, "SIGKILL", "the child was killed, not ended on its own");
 		assert.ok(session !== undefined, "the child named its session");
 		assert.ok(saved.length >= SAVED_BEFORE_KILL, `the child reported ${saved.length} appends`);
 		assert.ok(saved.some((item) => item.kind === "progress") && saved.some((item) => item.kind === "completion"));

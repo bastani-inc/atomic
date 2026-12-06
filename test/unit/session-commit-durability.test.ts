@@ -72,7 +72,15 @@ test("a SQLite session store saves the user's messages and task completion recor
 		await manager.appendCustomEntry("task-completion-intent", { completionId: "c1" }),
 		...(await manager.appendCustomEntries([{ customType: "task-completion-ack", data: { completionId: "c1" } }])),
 	];
-	const lowered = sent.filter((request) => /synchronous\s*=\s*(?!full\b|2\b)/i.test(request));
+	// Every setting of the level, `synchronous=…` or `synchronous(…)`, with or without a schema or spaces: only FULL (2)
+	// and EXTRA (3) wait for the disk on every commit.
+	const settings = sent.flatMap((request) =>
+		[...request.matchAll(/synchronous\s*(?:=|\()\s*\\?["']?\s*([a-z0-9]+)/gi)].map((match) =>
+			match[1]!.toLowerCase(),
+		),
+	);
+	assert.ok(settings.length > 0, "the connection sets its level when it opens");
+	const lowered = settings.filter((value) => !["full", "extra", "2", "3"].includes(value));
 	assert.deepEqual(lowered, [], "no request lowers the sync level");
 	const resting = await database.get<{ synchronous: number }>("PRAGMA synchronous");
 	assert.equal(Number(resting?.synchronous), FULL);
