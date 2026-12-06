@@ -569,16 +569,17 @@ async function joinStorage(
 export async function runStorageCommand(args: readonly string[], options: StorageCommandOptions): Promise<number> {
 	const log = options.log ?? ((line: string) => console.log(line));
 	const error = options.error ?? ((line: string) => console.error(line));
-	let command: StorageCommand;
 	try {
-		command = parseStorageCommand(args);
-	} catch (caught) {
-		if (!(caught instanceof StorageCommandError)) throw caught;
-		// A usage mistake: an unknown command or option, or a missing or malformed argument.
-		error(caught.message);
-		return 2;
-	}
-	try {
+		let command: StorageCommand;
+		try {
+			command = parseStorageCommand(args);
+		} catch (caught) {
+			if (!(caught instanceof StorageCommandError)) throw caught;
+			// A usage mistake: an unknown command or option, or a missing or malformed argument. A storage setting the
+			// arguments name that is not valid, such as a URL with a password in it, fails as other errors do.
+			error(caught.message);
+			return 2;
+		}
 		if (command.kind === "help") {
 			log(HELP);
 			return 0;

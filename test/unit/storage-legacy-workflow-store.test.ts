@@ -262,7 +262,7 @@ describe("a 0.9.90 store with workflow runs", () => {
 			const expected = await storage(args(unknown));
 			const actual = await storage(args(removed));
 			const label = args(removed).join(" ");
-			assert.equal(expected.code, 1, label);
+			assert.equal(expected.code, 2, label);
 			assert.equal(actual.code, expected.code, label);
 			assert.equal(actual.out, expected.out.replaceAll(unknown, removed), label);
 			assert.equal(actual.err, expected.err.replaceAll(unknown, removed), label);

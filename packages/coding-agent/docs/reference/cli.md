@@ -492,7 +492,7 @@ atomic intercom upgrade                                              # Replace a
 
 ### Storage commands
 
-Every `atomic storage` command exits `2` on a usage mistake, such as an unknown command or option, or a missing or malformed argument, after it prints what is wrong.
+Every `atomic storage` command exits `2` on a usage mistake, such as an unknown command or option, or a missing or malformed argument, after it prints what is wrong. A storage setting in the arguments that is not valid, such as a URL with a password in it, exits `1`, as other failures do.
 
 The storage subcommands do the following:
 
