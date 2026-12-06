@@ -32,6 +32,59 @@ Follow these rules when editing code in this repository:
 
 Run the checks that cover your change before opening a pull request. Start with `npm run check` and `npm run test:unit`. For broader changes, run `npm run test:all` for the root unit and integration suites.
 
+If you change a doc, or a setting, flag, environment variable, RPC command, or slash command that a doc describes, also [check the docs against the code](#check-docs-against-the-code).
+
+### Check docs against the code
+
+The docs facts check fails when a doc names a setting, `atomic` command or flag, environment variable, RPC command, slash command, extension event, keybinding, npm script, or repository path that the code doesn't have. It also fails when the code has a setting, environment variable, RPC command, or extension event that no doc names. It checks flags in `atomic` commands, in code blocks and inline code, and in the first column of tables headed **Option** or **Flag** in the CLI reference and `packages/coding-agent/README.md`, or anywhere else when the sentence before the table names an `atomic` command. It reads files as text and needs no build or network.
+
+Before you begin, install Bun 1.4.5 or later, as [Atomic development setup](DEV_SETUP.md) describes.
+
+1. From the repository root, run the docs checks:
+
+   ```bash
+   npm run docs:check --workspace=@bastani/atomic
+   ```
+
+   This runs the changelog mirror check, the link check, and the docs facts check. To run only the docs facts check, run `bun run scripts/check-docs-facts.ts` from `packages/coding-agent`.
+
+2. Fix each problem the check prints. Each line names the file and line, the check, the name that doesn't match, and the closest known name when there is one. For example, a misspelled flag in the CLI reference's options table prints:
+
+   ```text
+   packages/coding-agent/docs/reference/cli.md:127: [flag] `--no-toolz` is not parsed by any atomic command. Did you mean `--no-tools`?
+   ```
+
+   Fix the doc when it's wrong, and fix the code when it lacks what the doc describes. A problem about a name that no doc mentions points at the code that defines or reads the name.
+
+3. Run the command again, and confirm that it prints `Docs facts check passed`.
+
+CI runs the same command in the `static-checks` job, which `test (all platforms)` requires, and shows each problem as an annotation on its line.
+
+#### Allow a deliberate exception
+
+When the code can't show a name, add the name to `packages/coding-agent/scripts/docs-facts-exceptions.json` under its category, with the reason as its value. For example, the following entry allows a variable name that the reader chooses in a storage sample:
+
+```json
+{
+	"env": {
+		"ATOMIC_DB_PASSWORD": "An example name for the environment variable a storage adapter's secret reads; the reader chooses it."
+	}
+}
+```
+
+The following table describes each category:
+
+| Category | Use it for |
+| --- | --- |
+| `env` | A variable a doc names that the source never reads or sets, such as a name the reader chooses |
+| `internalEnv` | A variable the source reads that users don't set, such as one Atomic passes to its own child processes |
+| `undocumentedSettings` | A settings key that `settings.md` leaves out on purpose |
+| `slashCommands` | A slash command a doc names that isn't built in, such as one an example extension registers |
+| `commands` | An `atomic` command or action that the CLI accepts but the check doesn't find in its help text or dispatch code |
+| `flags` | A flag no parser reads, such as one an example extension registers |
+
+Each entry needs a reason and must still hide a problem. When a change to the code or the docs makes an entry unnecessary, the check reports it as stale; remove it.
+
 ### Per-test timeouts
 
 The root Vitest projects share the 30-second `TEST_TIMEOUT_MS` in [`test/helpers/test-timeout.ts`](test/helpers/test-timeout.ts). Don't duplicate it or set a platform-specific default. Override it only for tests that must do expensive work, such as launching the CLI, and pass a named constant as the third argument. Don't raise a timeout to silence a CI warning.

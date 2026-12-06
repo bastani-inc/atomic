@@ -153,7 +153,7 @@ npm run docs:check --workspace=@bastani/atomic
 
 The first command updates `packages/coding-agent/docs/changelog.mdx`. Review and commit it with the notes. Release pull requests may change package changelogs and this generated page, but no other files.
 
-When the page is current, `docs:check` prints `changelog.mdx matches CHANGELOG.md.` and checks the site's links. If the page is out of date, run the first command again instead of editing it by hand. Do the same if a docs change moves or removes a page that a release summary links to, and commit the regenerated page if it changes.
+When the page is current, `docs:check` prints `changelog.mdx matches CHANGELOG.md.`, checks the site's links, and checks that the docs name only settings, commands, and variables the code has (see [Check docs against the code](../CONTRIBUTING.md#check-docs-against-the-code)). If the page is out of date, run the first command again instead of editing it by hand. Do the same if a docs change moves or removes a page that a release summary links to, and commit the regenerated page if it changes.
 
 The site uses the files on `main`, so new notes can appear before the release is available on npm and GitHub. If publication fails, follow the [release recovery steps](#recovering-a-failed-publication). If the release is abandoned, open a pull request to revert both the notes and the generated page. Do not move or delete a release tag.
 

@@ -4,6 +4,8 @@ sidebarTitle: "Settings"
 description: "Reference for every option in global and project settings.json files, including model scoping, fallbacks, retries, tools, and storage."
 ---
 
+This reference is for anyone who configures Atomic with `settings.json`. It lists every key with its type, default, and effect.
+
 Atomic reads JSON settings from two scopes, with trusted project settings overriding global settings:
 
 | Location | Scope |
@@ -58,7 +60,7 @@ See [Choose a model](/models/choose-a-model) for everyday model selection, [Mode
 | `modelThinkingLevels` | object | unset | Per-model startup thinking levels keyed by `"provider/modelId"` |
 | `hideThinkingBlock` | boolean | `false` | Hide thinking blocks in the terminal UI; does not hide visible progress updates |
 | `anthropicThinkingDisplay` | `"updates"` or `"summarized"` | `"updates"` on supported direct Claude models | See [Claude progress updates and reasoning summaries](#claude-progress-updates-and-reasoning-summaries) |
-| `thinkingBudgets` | object | unset | Custom token budgets per thinking level (native on Anthropic, Google, and Bedrock; OpenAI-compatible when `compat.thinkingTokenBudgetField` or `supportsThinkingTokenBudget` is set) |
+| `thinkingBudgets` | object | unset | Token budget for each thinking level, keyed `minimal`, `low`, `medium`, and `high` (numbers of tokens); a level you leave out keeps the provider's default. Anthropic, Google, and Bedrock models use these budgets natively; OpenAI-compatible servers use them when `compat.thinkingTokenBudgetField` or `supportsThinkingTokenBudget` is set. See [thinkingBudgets](#thinkingbudgets) |
 | `showCacheMissNotices` | boolean | `false` | Show notices for significant prompt-cache misses, billed compaction or branch summaries, and provider recovery diagnostics (such as dropped Anthropic thinking blocks), including on resume |
 | `cacheWarming` | `"off" \| "streaming" \| "idle"` | `"idle"` | Keep eligible prompt caches warm during runs (`"streaming"`, up to 60 min after the starting request) or up to 30 min between runs (`"idle"`). `"off"` disables. Refreshes incur provider cost. Global setting only |
 
@@ -188,6 +190,8 @@ Selects the classifier model used for `decide()` and for `structured_output` cal
 See [Structured decisions](/sdk/structured-decisions), [Classifier models](/models#use-classifier-models), [Local classification](/llama-cpp#classification), and [TypeSafe Jev](/providers#typesafe-jev).
 
 ### thinkingBudgets
+
+Set a budget, in tokens, for any of the four levels:
 
 ```json
 {

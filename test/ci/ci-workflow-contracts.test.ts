@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "vitest";
+import { parse } from "yaml";
 import {
 	canonicalReleaseBaseRef,
 	parseReleaseBaseTrailers,
@@ -461,4 +462,22 @@ test("suite entry points remain available without a pre-push hook", async () => 
 	for (const script of ["test:unit", "test:integration", "test:ci-contracts"]) {
 		assert.ok(manifest.scripts[script], `missing script: ${script}`);
 	}
+});
+
+test("the required check fails when the docs name a setting, flag, variable or command the code lacks", async () => {
+	const manifest = await readJson<{ scripts: Record<string, string> }>(
+		join(root, "packages/coding-agent/package.json"),
+	);
+	assert.match(manifest.scripts["docs:check"] ?? "", /&& bun run scripts\/check-docs-facts\.ts$/u);
+
+	const workflow = parse(await readText(join(root, ".github/workflows/test.yml"))) as {
+		jobs: Record<
+			string,
+			{ name?: string; needs?: string[]; steps?: { run?: string; "working-directory"?: string }[] }
+		>;
+	};
+	const docsCheck = workflow.jobs["static-checks"]?.steps?.find((step) => step.run === "npm run docs:check");
+	assert.equal(docsCheck?.["working-directory"], "packages/coding-agent", "static-checks runs docs:check");
+	const required = Object.values(workflow.jobs).find((job) => job.name?.includes("'test (all platforms)'"));
+	assert.ok(required?.needs?.includes("static-checks"), "test (all platforms) waits for static-checks");
 });
