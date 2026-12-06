@@ -117,7 +117,13 @@ import {
 	releasedReservationKey,
 	validateReleasedChildFrame,
 } from "./released-children.js";
-import { boundedReleaseReasons, type HeldSend, RestoringRecipients, type RestoringRecipientWake } from "./restoring-recipients.js";
+import {
+	boundedReleaseReasons,
+	type HeldSend,
+	type RestoringRecipientAdmission,
+	RestoringRecipients,
+	type RestoringRecipientWake,
+} from "./restoring-recipients.js";
 import {
 	DepartedChildren,
 	departureKey,
@@ -2369,7 +2375,7 @@ class IntercomBroker {
    * #3760: a send to a subagent its owner is restoring is held, by whichever sender, instead of failing with
    * `Session not found`; a send to one its owner reported gone gets the gone refusal.
    */
-  private readonly holdForRestoringRecipient: RestoringRecipientHold = ({ socket, from, clientMessage, target, messageId, attemptId, answersAsk }) => {
+  private readonly holdForRestoringRecipient: RestoringRecipientHold = ({ socket, from, clientMessage, target, messageId, attemptId, answersAsk, behindHeldOnly }) => {
     const held: HeldSend = {
       socket,
       senderId: from.info.id,
@@ -2379,6 +2385,14 @@ class IntercomBroker {
       ...(from.registrationReturnAddress === undefined ? {} : { senderReturnAddress: from.registrationReturnAddress }),
     };
     const sender = holdSenderOf(from, answersAsk);
+    if (behindHeldOnly === true) {
+      // #4326: the recipient is live: only a send of this sender still held for it keeps this one behind, on the same
+      // reservation. Nothing is woken, queued for a wake or held for a departed child.
+      const behind = this.restoringRecipients.admitBehind(target, sender, held, clientMessage.awaitRestoringRecipient === true);
+      if (behind === undefined) return false;
+      this.answerRestoringAdmission(held, behind);
+      return true;
+    }
     // #5999: a send that asks to wake a subagent its owner resumes for a message is queued for it, before anything else
     // (the hold of a paused child, or of one starting) would hold its sender.
     const wakeSender = answersAsk === undefined && sendWakesEndedRecipient(clientMessage) ? wakeSenderOf(from) : undefined;
@@ -2386,12 +2400,18 @@ class IntercomBroker {
     const admission = this.restoringRecipients.admit(target, sender, held, clientMessage.awaitRestoringRecipient === true);
     if (admission.kind === "none")
       return this.holdForDepartedChild(held, target, sender, clientMessage.awaitRestoringRecipient === true, wakeSender);
+    this.answerRestoringAdmission(held, admission);
+    return true;
+  };
+
+  /** Tells the sender of `held` whether it is held for a restoring recipient, or refused, and asks for the wake due. */
+  private answerRestoringAdmission(held: HeldSend, admission: Exclude<RestoringRecipientAdmission, { kind: "none" }>): void {
+    const { socket, messageId, attemptId } = held;
     if (admission.kind === "refused" && admission.error !== undefined) this.failHeldSendWith(held, admission.error);
     else if (admission.kind === "refused") this.failHeldSend(held, admission.reason, admission.reasonCode);
     else writeMessageIfOpen(socket, { type: "send_held", messageId, ...(attemptId === undefined ? {} : { attemptId }), timeoutMs: admission.timeoutMs });
     if (admission.kind === "held" && admission.wake !== undefined) this.wakeRestoringRecipientOwner(admission.wake);
-    return true;
-  };
+  }
 
   /**
    * #4751: a reply to an ask of a released subagent whose call no longer waits for it is delivered like any other send

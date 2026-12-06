@@ -44,6 +44,53 @@ test("a send held for a subagent that does not come back within 20 seconds is to
 	assert.deepEqual(recipients.consume("capability"), [], "an expired send is never delivered later as well");
 });
 
+test("a send to a recipient that is back is held behind its sender's send still held for it, on the reservation that holds that send, and wakes nobody (#4326)", () => {
+	const recipients = new RestoringRecipients(() => {});
+	recipients.reserve("capability-b", "owner-b", "child-b", "default", ["helper"], { wake: true });
+	const first = recipients.admit("helper", sender("sender"), send("first", "sender", "helper"), true);
+	assert.equal(first.kind, "held");
+	assert.notEqual(first.kind === "held" ? first.wake : undefined, undefined, "the first held send asks for the wake");
+	// Another reservation answers to the same name, and now comes first for a send that finds nothing held.
+	recipients.reserve("capability-a", "owner-a", "child-a", "default", ["helper"]);
+	recipients.reserve("capability-b", "owner-b", "child-b", "default", ["helper"], {
+		wake: true,
+		replaceAliases: true,
+	});
+	assert.equal(recipients.admit("helper", sender("other"), send("other-1", "other", "helper"), true).kind, "held");
+
+	assert.deepEqual(recipients.admitBehind("helper", sender("sender"), send("second", "sender", "helper"), true), {
+		kind: "held",
+		timeoutMs: 20_000,
+	});
+	assert.equal(
+		recipients.admitBehind("helper", sender("third"), send("third-1", "third", "helper"), true),
+		undefined,
+		"a sender with nothing held is not held",
+	);
+	assert.deepEqual(
+		recipients.consume("capability-b").map((held) => held.messageId),
+		["first", "second"],
+	);
+	assert.deepEqual(
+		recipients.consume("capability-a").map((held) => held.messageId),
+		["other-1"],
+	);
+});
+
+test("a send held behind its sender's held send is refused, not delivered past it, when its client cannot wait or the reservation is full (#4326)", () => {
+	const recipients = new RestoringRecipients(() => {});
+	recipients.reserve("capability", "owner", CHILD, "default", []);
+	assert.equal(recipients.admit(CHILD, sender("sender"), send("first", "sender"), true).kind, "held");
+	const impatient = recipients.admitBehind(CHILD, sender("sender"), send("impatient", "sender"), false);
+	assert.equal(impatient?.kind, "refused");
+	assert.match(impatient?.kind === "refused" ? impatient.reason : "", /still being restored.*try again/);
+	for (let index = 1; index < 256; index++) {
+		assert.equal(recipients.admit(CHILD, sender("sender"), send(`held-${index}`, "sender"), true).kind, "held");
+	}
+	assert.equal(recipients.admitBehind(CHILD, sender("sender"), send("one-too-many", "sender"), true)?.kind, "refused");
+	assert.equal(recipients.consume("capability").length, 256);
+});
+
 test("only senders that could reach the restored subagent, or its owner, are held for it (#3760)", () => {
 	const recipients = new RestoringRecipients(() => {});
 	recipients.reserve("capability", "owner", CHILD, "lane-group", []);
