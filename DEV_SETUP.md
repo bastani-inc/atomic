@@ -7,15 +7,16 @@ This guide is for contributors setting up a local checkout to build, run, and te
 Before you clone and build Atomic, confirm you have the following tools installed:
 
 - [Node.js](https://nodejs.org) 24.20.0 or later for npm and most tests. CI runs the newest Node.js release that satisfies `engines.node` in the root `package.json`.
-- [Bun](https://bun.sh) 1.4.5 or later to run the CLI from source, typecheck, and run TypeScript scripts.
+- [Bun](https://bun.sh) 1.4.5 or later to run the CLI from source, typecheck, and run TypeScript scripts. On Linux, its installer needs `unzip`.
 - Stable [Rust](https://rustup.rs) with `cargo` on your `PATH` to build the native bindings.
+- A C compiler and linker for the native bindings: `build-essential` on Debian or Ubuntu, the Xcode Command Line Tools on macOS, or the Visual Studio C++ Build Tools on Windows.
 
 ## Install
 
-Clone the repository (or your fork), then install dependencies from the workspace root:
+Clone the repository (or your fork; use `git@github.com:bastani-inc/atomic.git` if you clone over SSH), then install dependencies from the workspace root:
 
 ```bash
-git clone git@github.com:bastani-inc/atomic.git
+git clone https://github.com/bastani-inc/atomic.git
 cd atomic
 npm ci --ignore-scripts
 ```
@@ -48,11 +49,62 @@ Build the CLI, compiled dependencies, and native bindings from the workspace roo
 npm run build
 ```
 
-This command fetches model catalogs as needed. Run it before starting the CLI or running tests, and again after pulling package or Rust changes.
+Run it before you start the CLI or run tests, and again after you pull changes, switch branches, or run `npm ci`. It fetches model catalogs as needed and runs only the steps whose inputs or outputs changed.
+
+The command works over any earlier build. When it can't reuse the last build of the Atomic package, for example after `npm ci` or after you check out a commit that removes a source file, it empties that package's `dist` folder and builds it from scratch. No file of an earlier build stays in it.
 
 The native bindings build with only the Rust flags in the repository's `.cargo/config.toml`. Your own cargo configuration, such as `target-cpu=native` in `~/.cargo/config.toml`, and `RUSTFLAGS` don't apply, so a binding you build runs on every machine of its platform. Each build writes a record beside the binding in `packages/natives/native`, such as `atomic_natives.linux-x64-gnu.node.build.json`, and `scripts/build-binaries.sh` packs a binding into a release archive only when that record shows that the checkout's current sources and the repository's Rust flags built it.
 
-If a workspace package or native binding is missing, rerun `npm run build` rather than reinstalling dependencies. Use `npm run build -- --force` to rebuild every step.
+To rebuild every step, run `npm run build -- --force`. A forced build also builds the Atomic package from an empty `dist` folder.
+
+### Confirm the build
+
+1. Run `npm run build` again. Every step reports that it's up to date:
+
+   ```text
+   [build] schema: up to date
+   ...
+   [build] atomic: up to date
+   ```
+
+2. Run the compiled CLI:
+
+   ```bash
+   node packages/coding-agent/dist/cli.js --version
+   ```
+
+   It prints the package version, `0.0.0` on `main`.
+
+### Fix a failed build
+
+Find what you see in the following list, and apply its fix:
+
+- `cannot remove packages/coding-agent/dist`: a program has a file in that folder open, such as an Atomic you started with `node packages/coding-agent/dist/cli.js`. Stop that program, then run `npm run build` again.
+- `Failed to build Atomic native bindings`: the lines above it name the cause. For `` linker `cc` not found `` or another compiler error, install a C compiler and linker. If `cargo` isn't found, install stable Rust (see [Before you begin](#before-you-begin)). Then run `npm run build` again.
+- A workspace package or native binding is missing when you run the CLI or tests: run `npm run build` again rather than reinstalling dependencies.
+- Any other failure that a second `npm run build` doesn't fix: run `npm run build -- --force`.
+
+### Build a release archive
+
+To build the standalone archive for this machine the way a release builds it, run:
+
+```bash
+./scripts/build-binaries.sh --skip-deps --platform PLATFORM
+```
+
+Replace `PLATFORM` with this machine's platform: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `windows-x64`, or `windows-arm64`, or `linux-x64-musl` or `linux-arm64-musl` on a musl-based Linux such as Alpine. The musl archives also need `patchelf`. The script builds every package from an empty `dist`, and builds this machine's native binding unless its last build used the same sources. It writes the archive to the `binaries` folder of `packages/coding-agent`.
+
+The script refuses a platform other than this machine's, because it can't tell which sources a native binding staged for that platform came from. To pack bindings you built from this checkout on the other platforms, copy each one with its `.build.json` record to `packages/natives/native/` and add `--use-staged-natives`. The script then packs those bindings, after checking that each record shows this checkout's sources and the repository's Rust flags built it.
+
+To confirm the archive runs on Linux or macOS, extract it and print its version:
+
+```bash
+mkdir -p /tmp/atomic-archive
+tar -xzf packages/coding-agent/binaries/atomic-PLATFORM.tar.gz -C /tmp/atomic-archive
+/tmp/atomic-archive/atomic/atomic --version
+```
+
+It prints the package version, `0.0.0` on `main`.
 
 ## Run from source
 

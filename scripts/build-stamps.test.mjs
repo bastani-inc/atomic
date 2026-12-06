@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { BUILD_STEPS, MODEL_CATALOG_MAX_AGE_MS, shouldForce, stepInputs } from "./build.mjs";
-import { decideStep, fingerprintOutputs, hashInputs, readStamp, writeStamp } from "./build-stamps.mjs";
+import { decideStep, fingerprintOutputs, hashInputs, listInputFiles, readStamp, writeStamp } from "./build-stamps.mjs";
 
 function workspace(t) {
 	const directory = mkdtempSync(join(tmpdir(), "atomic-build-stamps-"));
@@ -24,12 +24,25 @@ function builtStep(root, inputs, outputs) {
 	const inputHash = hashInputs(root, inputs);
 	return {
 		inputHash,
-		stamp: { version: 1, inputHash, outputHash: fingerprintOutputs(root, outputs).hash, builtAt: Date.now() },
+		stamp: {
+			version: 2,
+			inputHash,
+			inputFiles: listInputFiles(root, inputs),
+			outputHash: fingerprintOutputs(root, outputs).hash,
+			builtAt: Date.now(),
+		},
 	};
 }
 
-function decide(root, inputs, outputs, stamp, force = false) {
-	return decideStep({ force, stamp, inputHash: hashInputs(root, inputs), outputs: fingerprintOutputs(root, outputs) });
+function decide(root, inputs, outputs, stamp, force = false, missingState = undefined) {
+	return decideStep({
+		force,
+		stamp,
+		inputHash: hashInputs(root, inputs),
+		inputFiles: listInputFiles(root, inputs),
+		outputs: fingerprintOutputs(root, outputs),
+		missingState,
+	});
 }
 
 test("an unchanged step is up to date and keeps incremental state", (t) => {
@@ -40,7 +53,7 @@ test("an unchanged step is up to date and keeps incremental state", (t) => {
 	assert.deepEqual(decide(root, ["src"], ["dist"], stamp), { reason: undefined, incremental: true });
 });
 
-test("editing, adding or deleting an input file reruns the step incrementally", (t) => {
+test("editing or adding an input file reruns the step incrementally", (t) => {
 	const root = workspace(t);
 	write(root, "src/a.ts", "a");
 	write(root, "dist/a.js", "a");
@@ -50,10 +63,33 @@ test("editing, adding or deleting an input file reruns the step incrementally", 
 	assert.deepEqual(decide(root, ["src"], ["dist"], stamp), { reason: "inputs changed", incremental: true });
 	write(root, "src/a.ts", "a");
 	write(root, "src/nested/b.ts", "b");
-	assert.equal(decide(root, ["src"], ["dist"], stamp).reason, "inputs changed");
-	rmSync(join(root, "src/nested"), { recursive: true });
-	rmSync(join(root, "src/a.ts"));
-	assert.equal(decide(root, ["src"], ["dist"], stamp).reason, "inputs changed");
+	assert.deepEqual(decide(root, ["src"], ["dist"], stamp), { reason: "inputs changed", incremental: true });
+});
+
+test("removing an input file the last build read reruns the step from scratch, also when another file takes its place", (t) => {
+	const root = workspace(t);
+	write(root, "src/a.ts", "a");
+	write(root, "src/old.ts", "old");
+	write(root, "dist/a.js", "a");
+	const { stamp } = builtStep(root, ["src"], ["dist"]);
+
+	rmSync(join(root, "src/old.ts"));
+	assert.deepEqual(decide(root, ["src"], ["dist"], stamp), { reason: "src/old.ts was removed", incremental: false });
+	// A rename, as a checkout of another commit makes: the compiled file of src/old.ts would stay in dist.
+	write(root, "src/new.ts", "old");
+	assert.deepEqual(decide(root, ["src"], ["dist"], stamp), { reason: "src/old.ts was removed", incremental: false });
+});
+
+test("missing incremental state of a step's tools reruns it from scratch", (t) => {
+	const root = workspace(t);
+	write(root, "src/a.ts", "a");
+	write(root, "dist/a.js", "a");
+	const { stamp } = builtStep(root, ["src"], ["dist"]);
+	const state = "pkg/node_modules/.cache/split/state.json";
+	assert.deepEqual(decide(root, ["src"], ["dist"], stamp, false, state), {
+		reason: `missing build state ${state}`,
+		incremental: false,
+	});
 });
 
 test("input hashes follow content, not modification times", (t) => {
@@ -102,10 +138,28 @@ test("a deleted, rewritten or added output reruns the step from scratch", (t) =>
 	rmSync(join(root, "dist/b.js"));
 	assert.deepEqual(decide(root, ["src"], ["dist"], stamp), changed);
 	write(root, "dist/b.js", "b");
-	utimesSync(join(root, "dist/b.js"), new Date(0), new Date(0));
-	assert.deepEqual(decide(root, ["src"], ["dist"], stamp), changed);
 	write(root, "dist/extra.js", "extra");
 	assert.deepEqual(decide(root, ["src"], ["dist"], stamp), changed);
+});
+
+test("outputs are compared by content: a same-size file with the old modification time still reruns the step", (t) => {
+	const root = workspace(t);
+	write(root, "src/a.ts", "a");
+	write(root, "dist/a.js", "compiled from one commit");
+	const builtAt = new Date("2026-01-01T00:00:00Z");
+	utimesSync(join(root, "dist/a.js"), builtAt, builtAt);
+	const { stamp } = builtStep(root, ["src"], ["dist"]);
+
+	// What `cp -p`, tar or rsync -t leave: another build's file, same size, same time.
+	write(root, "dist/a.js", "compiled from other commit");
+	utimesSync(join(root, "dist/a.js"), builtAt, builtAt);
+	assert.deepEqual(decide(root, ["src"], ["dist"], stamp), {
+		reason: "outputs changed since the last build",
+		incremental: false,
+	});
+	// The same bytes written again, with a new time, are the same output.
+	write(root, "dist/a.js", "compiled from one commit");
+	assert.deepEqual(decide(root, ["src"], ["dist"], stamp), { reason: undefined, incremental: true });
 });
 
 test("a missing or empty output directory reruns the step from scratch", (t) => {
@@ -129,11 +183,12 @@ test("a missing, unreadable or older stamp reruns the step from scratch, and for
 
 	write(root, "cache/step.stamp.json", "{not json");
 	assert.equal(readStamp(stampPath), undefined);
-	write(root, "cache/step.stamp.json", JSON.stringify({ version: 0, inputHash: "x", outputHash: "y" }));
-	assert.equal(readStamp(stampPath), undefined);
+	write(root, "cache/step.stamp.json", JSON.stringify({ version: 1, inputHash: "x", outputHash: "y", builtAt: 0 }));
+	assert.equal(readStamp(stampPath), undefined, "a stamp whose outputs were fingerprinted by modification time");
 
-	const { inputHash, stamp } = builtStep(root, ["src"], ["dist"]);
-	writeStamp(stampPath, { inputHash, outputHash: stamp.outputHash, builtAt: stamp.builtAt });
+	const { stamp } = builtStep(root, ["src"], ["dist"]);
+	const { version: _, ...fields } = stamp;
+	writeStamp(stampPath, fields);
 	assert.deepEqual(readStamp(stampPath), stamp);
 	assert.deepEqual(decide(root, ["src"], ["dist"], stamp, true), { reason: "forced", incremental: false });
 });
@@ -144,16 +199,18 @@ test("a fetched snapshot is reused within its maximum age and refreshed once it 
 	write(root, "data/catalog.json", "{}");
 	const { inputHash, stamp } = builtStep(root, ["scripts"], ["data"]);
 	const outputs = fingerprintOutputs(root, ["data"]);
+	const { inputFiles } = stamp;
 	const maxAgeMs = MODEL_CATALOG_MAX_AGE_MS;
-	const at = (ageMs) => decideStep({ force: false, stamp, inputHash, outputs, maxAgeMs, now: stamp.builtAt + ageMs });
+	const at = (ageMs) =>
+		decideStep({ force: false, stamp, inputHash, inputFiles, outputs, maxAgeMs, now: stamp.builtAt + ageMs });
 
 	assert.deepEqual(at(maxAgeMs), { reason: undefined, incremental: true });
 	assert.deepEqual(at(maxAgeMs + 1), { reason: "older than 24 h", incremental: true, stale: true });
 	assert.equal(at(-1).stale, true, "a stamp dated in the future, after the clock moved back, is stale");
 	const { builtAt: _, ...withoutTime } = stamp;
-	assert.equal(decideStep({ force: false, stamp: withoutTime, inputHash, outputs, maxAgeMs }).stale, true);
+	assert.equal(decideStep({ force: false, stamp: withoutTime, inputHash, inputFiles, outputs, maxAgeMs }).stale, true);
 	assert.equal(
-		decideStep({ force: false, stamp, inputHash, outputs, now: stamp.builtAt + 365 * maxAgeMs }).reason,
+		decideStep({ force: false, stamp, inputHash, inputFiles, outputs, now: stamp.builtAt + 365 * maxAgeMs }).reason,
 		undefined,
 	);
 });

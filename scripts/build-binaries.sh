@@ -1,15 +1,24 @@
 #!/usr/bin/env bash
 #
-# Build @bastani/atomic binaries for all platforms locally.
-# Mirrors .github/workflows/publish.yml binary build.
+# Build the @bastani/atomic release archives, as .github/workflows/publish.yml does. On your machine, build the one for
+# its own platform: ./scripts/build-binaries.sh --skip-deps --platform linux-x64
 #
 # Usage:
-#   ./scripts/build-binaries.sh [--skip-deps] [--skip-install] [--skip-package-build] [--offline-model-data] [--skip-windows] [--platform <platform>]
+#   ./scripts/build-binaries.sh [--help] [--skip-deps] [--skip-install] [--skip-package-build] [--use-staged-natives] [--offline-model-data] [--skip-windows] [--platform <platform>]
+#
+# Every package dist this script builds starts empty, so an archive never carries a file an earlier build left. The
+# native binding for this machine comes from the `natives` step of `npm run build`, which rebuilds it unless its last
+# build used these sources. An archive for another platform needs that platform's binding, with its .build.json record,
+# staged in packages/natives/native and --use-staged-natives; without it, the script refuses before it builds anything.
+# Every binding it packs needs a record showing these sources and the repository's own Rust flags built it.
 #
 # Options:
 #   --skip-deps          Skip installing cross-platform native bindings
 #   --skip-install       Reuse dependencies installed by the caller
 #   --skip-package-build Reuse packages/coding-agent/dist built by the caller
+#   --use-staged-natives Pack the native bindings staged in packages/natives/native, for every platform, each once the
+#                        .build.json record beside it checks out (CI stages them from this run's native builds); the
+#                        host's binding is built only when none is staged
 #   --offline-model-data Build @bastani/atomic-ai with bundled model data instead of refreshing it
 #   --skip-windows       Build every default platform except the Windows targets
 #   --platform <name>    Build only for specified platform
@@ -47,6 +56,7 @@ cd -- "$(dirname -- "$0")/.."
 SKIP_DEPS=false
 SKIP_INSTALL=false
 SKIP_PACKAGE_BUILD=false
+USE_STAGED_NATIVES=false
 OFFLINE_MODEL_DATA=false
 SKIP_WINDOWS=false
 PLATFORM=""
@@ -89,6 +99,10 @@ while [[ $# -gt 0 ]]; do
             SKIP_PACKAGE_BUILD=true
             shift
             ;;
+        --use-staged-natives)
+            USE_STAGED_NATIVES=true
+            shift
+            ;;
         --offline-model-data)
             OFFLINE_MODEL_DATA=true
             shift
@@ -101,8 +115,13 @@ while [[ $# -gt 0 ]]; do
             PLATFORM="$2"
             shift 2
             ;;
+        -h|--help)
+            sed -n '2,/^set -euo pipefail/{s/^# \{0,1\}//;/^set -euo pipefail/d;p;}' "$0"
+            exit 0
+            ;;
         *)
-            echo "Unknown option: $1"
+            echo "Unknown option: $1" >&2
+            echo "Run $0 --help to see the options." >&2
             exit 1
             ;;
     esac
@@ -125,19 +144,6 @@ if [[ "$SKIP_WINDOWS" == "true" && "$PLATFORM" == windows-* ]]; then
     exit 1
 fi
 
-if [[ -n "$PLATFORM" ]]; then
-    PLATFORMS=("$PLATFORM")
-else
-    PLATFORMS=(darwin-arm64 darwin-x64 linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl windows-x64 windows-arm64)
-    if [[ "$SKIP_WINDOWS" == "true" ]]; then
-        non_windows_platforms=()
-        for candidate_platform in "${PLATFORMS[@]}"; do
-            [[ "$candidate_platform" == windows-* ]] || non_windows_platforms+=("$candidate_platform")
-        done
-        PLATFORMS=("${non_windows_platforms[@]}")
-    fi
-fi
-
 atomic_native_filename() {
     case "$1" in
         darwin-arm64) echo "atomic_natives.darwin-arm64.node" ;;
@@ -152,7 +158,52 @@ atomic_native_filename() {
     esac
 }
 
+# This host as a --platform name, or empty on an unknown host.
+host_platform=""
+case "$(uname -s)" in
+    Linux) host_os="linux" ;;
+    Darwin) host_os="darwin" ;;
+    MINGW* | MSYS* | CYGWIN*) host_os="windows" ;;
+    *) host_os="" ;;
+esac
+case "$(uname -m)" in
+    x86_64 | amd64) host_arch="x64" ;;
+    aarch64 | arm64) host_arch="arm64" ;;
+    *) host_arch="" ;;
+esac
+if [[ -n "$host_os" && -n "$host_arch" ]]; then
+    host_platform="$host_os-$host_arch"
+    if [[ "$host_os" == linux ]] && ldd --version 2>&1 | grep -qi musl; then
+        host_platform="$host_platform-musl"
+    fi
+fi
+
+if [[ -n "$PLATFORM" ]]; then
+    PLATFORMS=("$PLATFORM")
+else
+    PLATFORMS=(darwin-arm64 darwin-x64 linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl windows-x64 windows-arm64)
+    if [[ "$SKIP_WINDOWS" == "true" ]]; then
+        non_windows_platforms=()
+        for candidate_platform in "${PLATFORMS[@]}"; do
+            [[ "$candidate_platform" == windows-* ]] || non_windows_platforms+=("$candidate_platform")
+        done
+        PLATFORMS=("${non_windows_platforms[@]}")
+    fi
+fi
+# Refuse before any build: only this host's binding is built here, so another platform's would be whatever is staged.
+if [[ "$USE_STAGED_NATIVES" == "false" ]]; then
+    for target_platform in "${PLATFORMS[@]}"; do
+        [[ "$target_platform" == "$host_platform" ]] && continue
+        echo "Cannot build the $target_platform archive on this ${host_platform:-unknown} host: this script builds only this host's native binding, and cannot tell which sources a binding staged in packages/natives/native/$(atomic_native_filename "$target_platform") was built from." >&2
+        echo "Build the archive on $target_platform, or stage that platform's binding built from this checkout, with its .build.json record, and pass --use-staged-natives." >&2
+        exit 1
+    done
+fi
+
 build_forked_packages() {
+    # Each dist starts empty: tsc never removes the file it compiled from a source that is gone.
+    npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry --workspace=@bastani/atomic-ai \
+        --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core --workspace=@bastani/atomic-codemode run clean
     echo "==> Building @bastani/atomic-schema and @bastani/atomic-telemetry..."
     npm --workspace=@bastani/atomic-schema --workspace=@bastani/atomic-telemetry run build
     if [[ "$OFFLINE_MODEL_DATA" == "true" ]]; then
@@ -225,11 +276,14 @@ else
     echo "==> Skipping cross-platform native bindings (--skip-deps)"
 fi
 
-if compgen -G "packages/natives/native/*.node" >/dev/null; then
-    echo "==> Using existing Atomic native binding artifacts..."
+if [[ "$USE_STAGED_NATIVES" == "true" ]] && compgen -G "packages/natives/native/*.node" >/dev/null; then
+    echo "==> Using the staged Atomic native bindings (--use-staged-natives):"
+    ls -l packages/natives/native/*.node
 else
-    echo "==> Building Atomic native bindings for host platform..."
-    npm --workspace=@bastani/atomic-natives run build
+    # The natives step of `npm run build` keeps a stamp of the sources and the binding it built, so it rebuilds the
+    # binding unless its last build used these sources and left these bytes.
+    echo "==> Building the Atomic native binding for this host from these sources..."
+    node --input-type=module -e 'const { build, BUILD_STEPS } = await import("./scripts/build.mjs"); build({ force: false, steps: BUILD_STEPS.filter((step) => step.name === "natives") });'
 fi
 
 # Before anything is bundled or an earlier run's archives removed: each binding to pack must have a build record showing
@@ -247,7 +301,8 @@ if [[ "$SKIP_PACKAGE_BUILD" == "false" ]]; then
     # The binaries bundle the compiled modules: the npm package's split (build:split) is not part of them; `npm pack`
     # splits the package and then writes the files its startup loads (dist/startup-files.json) and the stages it loads
     # them in (dist/startup-stages) again, from the split files. The declarations step only lists what the package
-    # leaves out.
+    # leaves out. dist starts empty, as the archives copy whole folders of it.
+    npm run clean
     npm run build:tsc
     npm run build:declarations
     npm run build:assets
@@ -265,7 +320,6 @@ echo "==> Building binaries..."
 rm -rf binaries
 mkdir -p binaries
 
-
 shared_app_dir="binaries/.app"
 rm -rf "$shared_app_dir"
 mkdir -p "$shared_app_dir"
@@ -281,22 +335,7 @@ bun build --target=bun --format=cjs --minify-syntax --external mupdf --external=
 # is generated by this host's Bun, so only the platform this host runs gets it; every other archive keeps the plain
 # app.js. The bytecode build differs from the plain one only in its `@bytecode` pragma.
 host_bytecode_platform=""
-case "$(uname -s)" in
-    Linux) host_os="linux" ;;
-    Darwin) host_os="darwin" ;;
-    MINGW* | MSYS* | CYGWIN*) host_os="windows" ;;
-    *) host_os="" ;;
-esac
-case "$(uname -m)" in
-    x86_64 | amd64) host_arch="x64" ;;
-    aarch64 | arm64) host_arch="arm64" ;;
-    *) host_arch="" ;;
-esac
-if [[ -n "$host_os" && -n "$host_arch" ]]; then
-    host_platform="$host_os-$host_arch"
-    if [[ "$host_os" == linux ]] && ldd --version 2>&1 | grep -qi musl; then
-        host_platform="$host_platform-musl"
-    fi
+if [[ -n "$host_platform" ]]; then
     for candidate_platform in "${PLATFORMS[@]}"; do
         [[ "$candidate_platform" == "$host_platform" ]] && host_bytecode_platform="$host_platform"
     done
