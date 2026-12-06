@@ -1,7 +1,6 @@
 {
 	"modules": {
 		"@bastani/atomic": {
-			"dist/cli/blockdiff-command.js": "The blockdiff CLI command, removed before any stable release.",
 			"dist/core/worktree-snapshot/blob-store.js": "Legacy git-patch worktree snapshot blob store removed in 0.11.0.",
 			"dist/core/worktree-snapshot/errors.js": "Legacy git-patch worktree snapshot error module removed in 0.11.0.",
 			"dist/core/worktree-snapshot/session-index-reset.js": "Legacy git-patch worktree snapshot index reset removed in 0.11.0.",
