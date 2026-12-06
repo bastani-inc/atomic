@@ -1,5 +1,6 @@
 // MUST stay first: ESM evaluates static dependencies before the importer's body, so this is the
 // only position from which the stderr cap covers the other modules' own initialization.
+import { trace } from "./scratch-trace.js";
 import "./bounded-stderr-install.js";
 // MUST stay second: it announces the broker's pid before the rest of the module graph loads (see start-announcement.ts).
 import "./announce-on-import.js";
@@ -1949,6 +1950,7 @@ class IntercomBroker {
 
   /** Route one send or ask frame, as received or again after a restoring subagent's hold ends (#3760). */
   private dispatchSend(socket: net.Socket, clientMessage: SendClientMessage, senderId: string | null): void {
+    trace("broker.dispatchSend", { id: (clientMessage as { message?: { id?: string } }).message?.id, to: clientMessage.to, senderId });
     // Durable wake queue: a send to a subagent an earlier broker kept messages for waits until they are taken up again, so
     // a sender's later message never overtakes its earlier ones. Sends to other sessions never wait.
     if (typeof clientMessage.to === "string" && this.endedQueue.restorePhase !== "idle" && this.endedQueue.restorePhase !== "ready") {
@@ -2935,6 +2937,7 @@ class IntercomBroker {
     targetSessionId?: string,
   ): void {
     const clientMessage = send.clientMessage as HeldSend["clientMessage"] & { message: Message };
+    trace("broker.dispatchQueuedForWake", { id: clientMessage.message.id, childName, targetSessionId });
     const message: Message = isHeldWhilePaused(send)
       ? { ...clientMessage.message, heldWhilePaused: true }
       : clientMessage.message;

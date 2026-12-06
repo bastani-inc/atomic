@@ -1,3 +1,4 @@
+import { trace } from "./scratch-trace.js";
 import { OFFLINE_SESSION_TARGET } from "./held-reply-targets.js";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
@@ -4465,9 +4466,13 @@ export class MultiNodeRouter {
 			}
 		}
 		if (this.closed) return;
+		trace("route", { id: request.message.id, from: request.from.info.id, target: request.target, seq: ticket.seq });
 		if (await this.routeReleasedReply(request, undefined, ticket)) return;
 		if (this.closed) return;
-		if (await this.holdBehindEarlierHold(request, ticket)) return;
+		if (await this.holdBehindEarlierHold(request, ticket)) {
+			trace("route.heldBehindEarlier", { id: request.message.id });
+			return;
+		}
 		if (this.closed) return;
 		const from = request.from;
 		const leases = this.state.leases;
@@ -4574,6 +4579,7 @@ export class MultiNodeRouter {
 			}
 			if (resolved !== undefined) {
 				const subject = presenceOf(resolved);
+				trace("route.presence", { id: request.message.id, holder: resolved.holderId, identity: subject.targetIdentity });
 				await this.deliverThroughOutbox(
 					request,
 					{
@@ -4599,11 +4605,18 @@ export class MultiNodeRouter {
 				return;
 			}
 			if (!request.supervisorSend && !request.requirePendingReply && request.expectedRecipientId === undefined) {
-				if (await this.holdForRemoteReservation(request, ticket)) return;
+				if (await this.holdForRemoteReservation(request, ticket)) {
+					trace("route.reservation", { id: request.message.id });
+					return;
+				}
 				if (this.closed) return;
 				this.markRoutingProgress(request);
 			}
 			const known = await this.resolveKnownSession(request);
+			trace("route.known", {
+				id: request.message.id,
+				known: known === undefined || known === "answered" ? known ?? "none" : known.targetIdentity,
+			});
 			if (this.closed) return;
 			this.markRoutingProgress(request);
 			if (known === "answered") return;
@@ -5508,6 +5521,13 @@ export class MultiNodeRouter {
 			},
 			{ targetIdentity: target.identity, originBrokerId: this.brokerId, digest, frame, ...offlineHost(target.hostBrokerId) },
 		);
+		trace("outbox.enqueue", {
+			id: message.id,
+			identity: target.identity,
+			host: target.hostBrokerId,
+			status: enqueued.status,
+			sequence: (enqueued as { row?: { sequence?: unknown } }).row?.sequence,
+		});
 		this.markRoutingProgress(request);
 		if (enqueued.status === "conflict") {
 			this.failConflict(request);
@@ -5720,7 +5740,9 @@ export class MultiNodeRouter {
 		attemptId: string | undefined,
 		identity: string,
 	): Promise<void> {
-		this.host.write(socket, queuedFrame(messageId, attemptId, await this.queuePosition(identity, messageId)));
+		const queuedAt = await this.queuePosition(identity, messageId);
+		trace("answer.queued", { id: messageId, via: "write", identity, position: queuedAt });
+		this.host.write(socket, queuedFrame(messageId, attemptId, queuedAt));
 	}
 
 	/** #4896: counted, not listed: a send to a busy recipient never reads its whole queue to learn its place. */
@@ -5752,6 +5774,7 @@ export class MultiNodeRouter {
 		const queued: Waiter = { ...waiter, queued: true, timer: undefined, capTimer: undefined, holdCheck: undefined };
 		this.armWaiter(queued, DELIVERED_MESSAGE_TTL_MS);
 		this.setWaiter(queued);
+		trace("answer.queued", { id: queued.messageId, via: "settle", identity: queued.targetIdentity, position });
 		this.host.write(queued.socket, queuedFrame(queued.messageId, queued.attemptId, position));
 		void this.wakeReleasedRecipient(queued).catch((error: Error) => this.report(error));
 		return true;
@@ -5936,6 +5959,7 @@ export class MultiNodeRouter {
 		reasonCode: DeliveryFailureReasonCode,
 	): void {
 		const { message } = request;
+		trace("hold", { id: message.id, reservationKey, childName });
 		const previous = this.holds.get(message.id);
 		if (previous !== undefined) clearTimeout(previous.timer);
 		const timer = setTimeout(() => void this.expireHold(message.id), RESTORING_RECIPIENT_HOLD_MS);
@@ -5976,6 +6000,7 @@ export class MultiNodeRouter {
 			reservationSender(from),
 			BROKER_LEASE_STALE_AFTER_MS,
 		);
+		trace("reservation.lookup", { id: message.id, status: lookup.status });
 		if (lookup.status === "none" || lookup.status === "invalid") return false;
 		const reservation = lookup.reservation;
 		if (lookup.status === "gone") {
@@ -6009,6 +6034,7 @@ export class MultiNodeRouter {
 		if (result.status === "duplicate" && (await this.state.heldSends.drop(message.id)).status === "dropped") {
 			result = await this.state.heldSends.hold(held);
 		}
+		trace("reservation.hold", { id: message.id, count, status: result.status, wake: reservation.wake });
 		this.markRoutingProgress(request);
 		if (result.status !== "held") return true;
 		// #4488: a released child is parked while its owner releases it, then made wakeable, and its owner's broker looks
@@ -6090,6 +6116,7 @@ export class MultiNodeRouter {
 						}
 						const sender = this.host.sessions.get(hold.senderId);
 						if (sender?.socket === hold.socket) {
+							trace("hold.handOn", { id: hold.messageId });
 							this.handedOn.add(hold.clientMessage);
 							this.host.dispatch(hold.socket, hold.clientMessage, hold.senderId);
 						}
@@ -6212,6 +6239,11 @@ export class MultiNodeRouter {
 		}
 		this.heldIdentities.delete(identity);
 		if (claimed.status !== "claimed") return;
+		trace("claim", {
+			identity,
+			session: recipient.info.id,
+			rows: claimed.rows.map(({ row }) => [row.messageId, (row as { sequence?: unknown }).sequence]),
+		});
 		for (let index = 0; index < claimed.rows.length; index++) {
 			const { row, claim } = claimed.rows[index]!;
 			const session = this.localSessionFor(identity);
@@ -6273,6 +6305,7 @@ export class MultiNodeRouter {
 			this.inflight.get(row.messageId)?.finishOpening?.();
 			this.inflight.set(row.messageId, inflight);
 			const delivery = messageFrameFor(session, frame.from, frame.message, frame.channel);
+			trace("deliver.outbox", { id: row.messageId, session: session.info.id });
 			this.host.writeConfirmed(session.socket, delivery, (written) => {
 				if (this.inflight.get(row.messageId) !== inflight) {
 					inflight.finishOpening?.();
