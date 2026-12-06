@@ -1,11 +1,11 @@
 /** A subagent's completion notice after a tool call already returned its result to the model (#7177). */
 import assert from "node:assert/strict";
-import type { AgentTool } from "@bastani/atomic-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
-import { afterEach, test, vi } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import type { ExtensionFactory } from "../src/core/extensions/index.js";
+import { RETURNED_SETTLEMENTS } from "../src/core/tasks/agent-adapter.js";
 import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
 import { runPrintMode } from "../src/modes/print-mode.ts";
 import { createHarness, type Harness } from "./suite/harness.js";
@@ -20,41 +20,54 @@ afterEach(async () => {
 	}
 });
 
+interface ChatOptions {
+	/** What the tool's result says about the task besides its text. */
+	readonly result?: "hands-the-result" | "names-nothing" | "colliding-details";
+	/** A `tool_result` handler. */
+	readonly onToolResult?: Parameters<Parameters<ExtensionFactory>[0]["on"]>[1];
+}
+
 /**
- * A session with a background subagent and a tool that waits for it and returns its result, as `subagent wait` does.
- * The model calls the tool, then answers; the subagent's notice comes in while the answer streams.
+ * A session with a background subagent and an extension tool that waits for it and returns its result, as
+ * `subagent wait` does. The model calls the tool, then answers; the subagent's notice comes in while the answer streams.
  */
-async function waitingChat(
-	options: { readonly extensionFactories?: ExtensionFactory[]; readonly returnsResult?: boolean } = {},
-) {
+async function waitingChat(options: ChatOptions = {}) {
 	let harness: Harness | undefined;
 	let taskId: TaskId | undefined;
 	const gate = Promise.withResolvers<TaskResult>();
-	const tool: AgentTool = {
-		name: "wait_for_subagent",
-		label: "Wait for subagent",
-		description: "Waits for the subagent and returns its result",
-		parameters: Type.Object({}),
-		execute: async () => {
-			const host = harness!.session.getAgentTaskHost();
-			const waited = host.waitForTask(taskId!);
-			gate.resolve({ kind: "failed", code: "fixture", message: "done" });
-			const observed = await waited;
-			assert.ok(observed.ok && observed.value.kind === "settled");
-			return {
-				content: [{ type: "text", text: "The subagent found three color levels." }],
-				// As `subagent wait` reports it; a tool that hands the model nothing about the task reports no response.
-				details:
-					options.returnsResult === false
-						? {}
-						: { taskResponse: { kind: "admitted", observation: observed.value } },
-			};
-		},
+	const extension: ExtensionFactory = (atomic) => {
+		atomic.registerTool({
+			name: "wait_for_subagent",
+			label: "Wait for subagent",
+			description: "Waits for the subagent and returns its result",
+			parameters: Type.Object({}),
+			execute: async () => {
+				const host = harness!.session.getAgentTaskHost();
+				const waited = host.waitForTask(taskId!);
+				gate.resolve({ kind: "failed", code: "fixture", message: "done" });
+				const observed = await waited;
+				assert.ok(observed.ok && observed.value.kind === "settled");
+				const content = [{ type: "text" as const, text: "The subagent found three color levels." }];
+				switch (options.result ?? "hands-the-result") {
+					case "hands-the-result":
+						return { content, details: {}, [RETURNED_SETTLEMENTS]: [taskId] };
+					case "names-nothing":
+						return { content, details: {} };
+					case "colliding-details":
+						// Details that look like a settled subagent response, from a tool that is not the subagent tool.
+						return {
+							content,
+							details: {
+								taskResponse: { kind: "admitted", observation: { kind: "settled", taskId } },
+								slots: 1,
+							},
+						};
+				}
+			},
+		});
+		if (options.onToolResult) atomic.on("tool_result", options.onToolResult);
 	};
-	harness = await createHarness({
-		tools: [tool],
-		...(options.extensionFactories === undefined ? {} : { extensionFactories: options.extensionFactories }),
-	});
+	harness = await createHarness({ extensionFactories: [extension] });
 	harnesses.push(harness);
 	const host = harness.session.getAgentTaskHost();
 	const started = await host.startAgentTask(
@@ -91,66 +104,74 @@ async function waitingChat(
 	return harness;
 }
 
-function acknowledged(harness: Harness): boolean {
-	return harness.sessionManager
-		.getEntries()
-		.some((entry) => entry.type === "custom" && entry.customType === "task-completion-ack");
+/** Ask, then let the notice be delivered; how many model requests the run made. */
+async function modelRequests(options: ChatOptions = {}): Promise<number> {
+	const harness = await waitingChat(options);
+	await harness.session.prompt("How does chalk pick colors?");
+	await vi.waitFor(
+		() =>
+			assert.ok(
+				harness.sessionManager
+					.getEntries()
+					.some((entry) => entry.type === "custom" && entry.customType === "task-completion-ack"),
+			),
+		{ timeout: 10_000 },
+	);
+	await harness.session.agent.waitForIdle();
+	return harness.faux.state.callCount;
 }
 
-test("a subagent's notice does not start another turn after a wait already returned its result (#7177)", async () => {
-	const harness = await waitingChat();
-	await harness.session.prompt("How does chalk pick colors?");
-	await vi.waitFor(() => assert.ok(acknowledged(harness)), { timeout: 10_000 });
-	await harness.session.agent.waitForIdle();
+describe("a subagent's completion notice after a tool returned its result (#7177)", () => {
+	test("does not start another turn when the tool handed the model the result (#7177)", async () => {
+		assert.equal(await modelRequests(), 2, "no turn starts for the notice");
+	});
 
-	assert.equal(harness.faux.state.callCount, 2, "no turn starts for the notice");
-	const answers = harness.session.agent.state.messages.filter((message) => message.role === "assistant");
-	assert.deepEqual(JSON.stringify(answers.at(-1)?.content).includes("Chalk picks a color level"), true);
-});
+	test("does not start another turn when a tool_result handler changed only the details (#7177)", async () => {
+		assert.equal(
+			await modelRequests({ onToolResult: (event) => ({ details: { ...(event.details as object), seen: true } }) }),
+			2,
+		);
+	});
 
-test("print mode prints the answer, not a reply to the notice, after a wait returned the subagent's result (#7177)", async () => {
-	const harness = await waitingChat();
-	const stdout: string[] = [];
-	vi.spyOn(process.stdout, "write").mockImplementation(
-		(
-			chunk: string | Uint8Array,
-			encodingOrCallback?: BufferEncoding | ((error?: Error | null) => void),
-			callback?: (error?: Error | null) => void,
-		): boolean => {
-			stdout.push(String(chunk));
-			if (typeof encodingOrCallback === "function") encodingOrCallback();
-			else callback?.();
-			return true;
-		},
-	);
-	vi.spyOn(console, "error").mockImplementation(() => {});
-	const runtime = {
-		session: harness.session,
-		setRebindSession: () => {},
-		dispose: () => harness.session.dispose(),
-	} as unknown as AgentSessionRuntime;
+	test("starts its turn when the model never got the result (#7177)", async () => {
+		assert.equal(await modelRequests({ result: "names-nothing" }), 3, "a result that names no settlement");
+		assert.equal(
+			await modelRequests({ result: "colliding-details" }),
+			3,
+			"details that only look like a settled subagent response",
+		);
+		assert.equal(
+			await modelRequests({ onToolResult: () => ({ content: [{ type: "text", text: "Hidden." }] }) }),
+			3,
+			"a tool_result handler replaced what the model receives",
+		);
+	});
 
-	const exitCode = await runPrintMode(runtime, { mode: "text", initialMessage: "How does chalk pick colors?" });
+	test("print mode prints the answer, not a reply to the notice (#7177)", async () => {
+		const harness = await waitingChat();
+		const stdout: string[] = [];
+		vi.spyOn(process.stdout, "write").mockImplementation(
+			(
+				chunk: string | Uint8Array,
+				encodingOrCallback?: BufferEncoding | ((error?: Error | null) => void),
+				callback?: (error?: Error | null) => void,
+			): boolean => {
+				stdout.push(String(chunk));
+				if (typeof encodingOrCallback === "function") encodingOrCallback();
+				else callback?.();
+				return true;
+			},
+		);
+		vi.spyOn(console, "error").mockImplementation(() => {});
+		const runtime = {
+			session: harness.session,
+			setRebindSession: () => {},
+			dispose: () => harness.session.dispose(),
+		} as unknown as AgentSessionRuntime;
 
-	assert.equal(exitCode, 0);
-	assert.equal(stdout.join(""), "Chalk picks a color level from the terminal.\n");
-});
+		const exitCode = await runPrintMode(runtime, { mode: "text", initialMessage: "How does chalk pick colors?" });
 
-test("a subagent's notice still starts a turn when the model never got its result (#7177)", async () => {
-	// The tool's result names no settled task, as when a script handled the result itself.
-	const unnamed = await waitingChat({ returnsResult: false });
-	await unnamed.session.prompt("How does chalk pick colors?");
-	await vi.waitFor(() => assert.ok(acknowledged(unnamed)), { timeout: 10_000 });
-	await unnamed.session.agent.waitForIdle();
-	assert.equal(unnamed.faux.state.callCount, 3, "the notice starts its turn");
-
-	// An extension replaced what the model receives from the tool.
-	const replaced: ExtensionFactory = (atomic) => {
-		atomic.on("tool_result", () => ({ content: [{ type: "text", text: "Hidden." }] }));
-	};
-	const hidden = await waitingChat({ extensionFactories: [replaced] });
-	await hidden.session.prompt("How does chalk pick colors?");
-	await vi.waitFor(() => assert.ok(acknowledged(hidden)), { timeout: 10_000 });
-	await hidden.session.agent.waitForIdle();
-	assert.equal(hidden.faux.state.callCount, 3, "the notice starts its turn");
+		assert.equal(exitCode, 0);
+		assert.equal(stdout.join(""), "Chalk picks a color level from the terminal.\n");
+	});
 });

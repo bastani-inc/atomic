@@ -339,39 +339,56 @@ export function taskToolResult(response: ModelSingleResponse, host?: AgentTaskHo
 	};
 }
 
+/** The key a tool result names the settlements it hands the model under; Atomic's task host reads it (#7177). */
+const RETURNED_SETTLEMENTS = Symbol.for("atomic.tool-result.returned-settlements.v1");
+
+/**
+ * `result`, naming the settlements in `settled` that it hands the model, so their completion notices start no turn
+ * of their own: the model already has their results (#7177).
+ */
+export function handingSettlements<T extends object>(result: T, settled: readonly SettledTaskOutput[]): T {
+	if (settled.length === 0) return result;
+	return Object.assign(result, { [RETURNED_SETTLEMENTS]: settled.map((entry) => entry.taskId) });
+}
+
 /** A launch result whose settled `output:<taskId>` references are resolved into readable text. */
 export async function taskToolResultWithOutput(
 	response: ModelSingleResponse,
 	host?: AgentTaskHost,
 ): Promise<SubagentToolResult> {
 	const result = taskToolResult(response, host);
-	const outputText = await settledTaskOutputText(host, settledOutputsFromResponse(response));
+	const settled = settledOutputsFromResponse(response);
+	const outputText = await settledTaskOutputText(host, settled);
 	if (!outputText) return result;
-	return {
-		...result,
-		content: [{ type: "text", text: `${subagentTaskResponseText(response)}${outputText}` }],
-	};
+	return handingSettlements(
+		{ ...result, content: [{ type: "text", text: `${subagentTaskResponseText(response)}${outputText}` }] },
+		settled,
+	);
 }
 
 export async function parallelTaskToolResultWithOutput(
 	response: ModelParallelResponse,
 	host?: AgentTaskHost,
 ): Promise<SubagentToolResult> {
-	return {
-		content: [
-			{
-				type: "text",
-				text: `${subagentTaskResponseText(response)}${await settledTaskOutputText(host, settledOutputsFromResponse(response))}`,
+	const settled = settledOutputsFromResponse(response);
+	return handingSettlements(
+		{
+			content: [
+				{
+					type: "text",
+					text: `${subagentTaskResponseText(response)}${await settledTaskOutputText(host, settled)}`,
+				},
+			],
+			details: {
+				mode: "parallel",
+				results: [],
+				taskResponse: response,
+				taskRecords: taskResponseRecords(response, host),
 			},
-		],
-		details: {
-			mode: "parallel",
-			results: [],
-			taskResponse: response,
-			taskRecords: taskResponseRecords(response, host),
+			...(parallelResponseNeverStarted(response) ? { isError: true } : {}),
 		},
-		...(parallelResponseNeverStarted(response) ? { isError: true } : {}),
-	};
+		settled,
+	);
 }
 
 /** Report a rejected slot's current worktree state separately from the host response and any sibling's output. */

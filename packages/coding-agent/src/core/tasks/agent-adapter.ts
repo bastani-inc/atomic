@@ -45,28 +45,16 @@ const outsideAnySession = AsyncLocalStorage.snapshot();
 
 /** Internal trusted-host seam. Bind actual host identity, never model-supplied scope. */
 /**
- * The tasks a tool result's details report settled, as a subagent launch or wait puts them in `taskResponse`
- * (`ModelSingleResponse` or `ModelParallelResponse`); none for any other details.
+ * @internal The key under which a tool result names the task settlements it hands the model, as the subagent tool's
+ * `wait` and launch results do (#7177). It is a symbol: no tool's ordinary details can carry it, and it never reaches
+ * the transcript or RPC. A copy of the result made with spread keeps it.
  */
-export function settledTaskIdsInToolDetails(details: unknown): C.TaskId[] {
-	const response = (details as { taskResponse?: unknown } | undefined)?.taskResponse;
-	if (response === null || typeof response !== "object") return [];
-	const outcomes: unknown[] =
-		(response as { kind?: unknown }).kind === "parallel"
-			? (((response as { slots?: unknown }).slots as { outcome?: unknown }[] | undefined) ?? []).map(
-					(slot) => slot?.outcome,
-				)
-			: [response];
-	return outcomes.flatMap((outcome) => {
-		const observation = (outcome as { kind?: unknown; observation?: unknown } | undefined)?.observation as
-			| { kind?: unknown; taskId?: unknown }
-			| undefined;
-		return (outcome as { kind?: unknown } | undefined)?.kind === "admitted" &&
-			observation?.kind === "settled" &&
-			typeof observation.taskId === "string"
-			? [observation.taskId as C.TaskId]
-			: [];
-	});
+export const RETURNED_SETTLEMENTS = Symbol.for("atomic.tool-result.returned-settlements.v1");
+
+/** The settlements `result` names under {@link RETURNED_SETTLEMENTS}; none when it names none. */
+export function returnedSettlementsOf(result: object): C.TaskId[] {
+	const taskIds = (result as Record<symbol, unknown>)[RETURNED_SETTLEMENTS];
+	return Array.isArray(taskIds) ? taskIds.filter((taskId): taskId is C.TaskId => typeof taskId === "string") : [];
 }
 
 /** How many returned settlements a host remembers until their notices arrive (#7177). */

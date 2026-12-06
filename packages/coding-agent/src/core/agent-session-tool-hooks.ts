@@ -23,7 +23,7 @@ import {
 	holdToolsUntilBuilt,
 } from "./resume/blueprint/barrier.ts";
 import { sessionBlobOutput } from "./session-tool-output.ts";
-import { settledTaskIdsInToolDetails } from "./tasks/agent-adapter.js";
+import { returnedSettlementsOf } from "./tasks/agent-adapter.js";
 import { isToolDeclarationHidden, projectToolLoadout } from "./tool-loadout.js";
 import { redirectOversizedToolResult } from "./tools/oversized-tool-result.js";
 import { projectTransformedPrompt, toolChangeSupport, transformedPromptOwner } from "./transformed-system-prompt.ts";
@@ -281,10 +281,10 @@ async function finalizeReportedResult(
 		persist: releasedStage === true ? sessionBlobOutput(session.sessionManager, toolCall.id) : undefined,
 		maxResultSizeChars: session.getToolDefinition(toolCall.name)?.maxResultSizeChars,
 	});
-	// The model receives this call's own result, unchanged: a settled subagent result in it needs no notice turn (#7177).
-	if (hookResult?.content === undefined && redirectReplacement === undefined)
-		for (const taskId of settledTaskIdsInToolDetails(finalResult.details))
-			session._agentTaskHost?.noteSettlementReturned(taskId);
+	// The model receives the content this call's tool returned, unchanged: a settlement that content hands the model
+	// needs no notice turn (#7177).
+	if (hookContent === result.content && redirectReplacement === undefined)
+		for (const taskId of returnedSettlementsOf(result)) session._agentTaskHost?.noteSettlementReturned(taskId);
 	return redirectReplacement
 		? { ...redirectReplacement, structuredContent: finalResult.structuredContent, usage: finalResult.usage }
 		: resultReplacement;
