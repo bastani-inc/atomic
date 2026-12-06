@@ -22,7 +22,7 @@ Ordinary commands execute sequentially in FIFO order, while interrupts, `extensi
 | **Slash commands** | [`get_commands`](#get_commands), [`get_command_completions`](#get_command_completions) |
 
 <Note>
-Several additional commands on the internal TypeScript `RpcCommand` union (`list_usage_accounts`, `open_task_inspector`, `open_agent_panel`, `set_stop_all_notice`, `agent_view_*`, `get_task_prompts`, `set_viewed_agent`, and `start_pending_recovery_restore`) are internal to Atomic's interactive TUI engine and either reject with `"requires an interactive host"` or aren't intended for standalone RPC clients.
+Several additional commands on the internal TypeScript `RpcCommand` union (`open_task_inspector`, `open_agent_panel`, `set_stop_all_notice`, `agent_view_*`, `get_task_prompts`, `set_viewed_agent`, and `start_pending_recovery_restore`) are internal to Atomic's interactive TUI engine and either reject with `"requires an interactive host"` or aren't intended for standalone RPC clients.
 </Note>
 
 ### Prompting
