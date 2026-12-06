@@ -61,6 +61,7 @@ async function startSession(): Promise<{ status: () => Promise<ToolResult>; noti
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => undefined,
 		events: createEventBus(),
 	};

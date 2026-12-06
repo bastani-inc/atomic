@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { Jiti, JitiResolveOptions } from "jiti";
 import { createSessionCwdMatcherAsync } from "../../utils/canonical-path.ts";
 import { pathExists } from "../../utils/path-exists.ts";
+import { noteAtomicCredentialVariable } from "../atomic-credential-variables.ts";
 import { abortSnapshotCollectionsOn, runningSnapshotCollectionsOn } from "../worktree-snapshot/blob-store.ts";
 import type { SqliteDatabase, SqliteValue } from "./database.js";
 import {
@@ -338,6 +339,14 @@ async function readSecret(
 }
 
 /**
+ * Mark every variable the selection's `secrets` read as Atomic's own credential, so shell commands never get it: also
+ * the adapter's `liveSecrets`, which nothing reads until the adapter first asks.
+ */
+function noteSecretVariables(selection: Extract<StorageSelection, { kind: "adapter" }>): void {
+	for (const ref of Object.values(selection.secrets ?? {})) if ("env" in ref) noteAtomicCredentialVariable(ref.env);
+}
+
+/**
  * The adapter's options with every `secrets` reference resolved, as the provider passes them to its hooks. Names in
  * `liveSecrets` (the adapter's own `liveSecrets`) are left out: the adapter reads them through `context.secret`.
  */
@@ -346,6 +355,7 @@ export async function resolveAdapterOptions(
 	context: StorageOpenContext,
 	liveSecrets: readonly string[] = [],
 ): Promise<AdapterOptions> {
+	noteSecretVariables(selection);
 	const options = { ...selection.options };
 	for (const [name, ref] of Object.entries(selection.secrets ?? {})) {
 		if (liveSecrets.includes(name)) {
@@ -366,6 +376,7 @@ export function adapterOpenContext(
 	selection: Extract<StorageSelection, { kind: "adapter" }>,
 	context: StorageOpenContext,
 ): StorageOpenContext {
+	noteSecretVariables(selection);
 	return {
 		...context,
 		secret: async (name) => {

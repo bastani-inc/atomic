@@ -4,6 +4,7 @@ import { availableParallelism, constants, setPriority, uptime } from "node:os";
 import { win32 } from "node:path";
 import { startupNodeOptions } from "@bastani/atomic-codemode/node-options";
 import { getAgentDir, isBunBinary, VERSION } from "../config.js";
+import { removeAtomicCredentials } from "../core/atomic-credential-variables.ts";
 import { isAbsoluteWindowsPath, resolveSafeWindowsKillCwdLexical, windowsDriveRoot } from "./windows-cwd.js";
 
 /** Options that make Node run code of the user's in every process it starts: a preload or a module loader. */
@@ -115,7 +116,7 @@ export function startStartupPrefetch(packageDir: string): void {
 			cwd: readerCwd,
 			stdio: ["pipe", "ignore", "ignore"],
 			windowsHide: true,
-			env: { ...process.env, UV_THREADPOOL_SIZE: readerThreads(), NODE_OPTIONS: "" },
+			env: removeAtomicCredentials({ ...process.env, UV_THREADPOOL_SIZE: readerThreads(), NODE_OPTIONS: "" }),
 		});
 		// Below Atomic's own priority: where the files are already in memory, and there are few CPUs, reading them would
 		// otherwise take CPU time from Atomic's own start.

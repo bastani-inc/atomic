@@ -263,6 +263,7 @@ async function startCurrentSession(name: string): Promise<{
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		async sendMessage(message: { content?: unknown }) {
 			record(message);
 		},

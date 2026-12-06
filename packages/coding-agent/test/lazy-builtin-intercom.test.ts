@@ -46,6 +46,7 @@ function startRunner(
 			sendMessages: () => {},
 			sendUserMessage: () => {},
 			appendEntry: async () => {},
+			appendEntries: async () => {},
 			setSessionName: async (name: string) => {
 				options.sessionNames?.push(name);
 			},
@@ -375,6 +376,7 @@ describe("lazy builtin intercom", () => {
 				sendMessages: () => {},
 				sendUserMessage: () => {},
 				appendEntry: async () => {},
+				appendEntries: async () => {},
 				setSessionName: async () => {},
 				getSessionName: () => undefined,
 				setLabel: async () => {},
@@ -464,6 +466,7 @@ describe("lazy builtin intercom", () => {
 					sendMessages: () => {},
 					sendUserMessage: () => {},
 					appendEntry: async () => {},
+					appendEntries: async () => {},
 					setSessionName: async () => {},
 					getSessionName: () => undefined,
 					setLabel: async () => {},

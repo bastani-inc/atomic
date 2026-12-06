@@ -89,6 +89,9 @@ function startHeavy() {
 		registerCommand() {},
 		registerShortcut() {},
 		registerMessageRenderer() {},
+		async appendEntries(entries: readonly { customType: string }[]) {
+			for (const { customType } of entries) await this.appendEntry(customType);
+		},
 		async appendEntry(customType: string) {
 			if (released) throw new Error("This extension ctx is stale after session replacement or reload.");
 			appended.push(customType);

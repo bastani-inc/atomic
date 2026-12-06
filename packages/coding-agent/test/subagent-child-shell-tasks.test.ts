@@ -351,11 +351,10 @@ test("a failed own notice in a mixed batch never repeats the child's notice (#53
 	await release(parent, own);
 	await gateHit.promise;
 	await release(parent, shell);
-	const internal = parent as unknown as import("../src/core/agent-session-methods.ts").AgentSessionInternalSurface;
-	await vi.waitFor(() => assert.equal(internal._taskCompletionOutbox?.pending.length, 2), { timeout: 10000 });
+	// The child's notice goes on while the parent's own notice is still being saved (#7111).
+	await vi.waitFor(() => assert.equal(completionNotices(child, shell), 1), { timeout: 10000 });
 	gate.resolve();
 	await vi.waitFor(() => assert.ok(failures >= 1), { timeout: 10000 });
-	await vi.waitFor(() => assert.equal(completionNotices(child, shell), 1), { timeout: 10000 });
 	await vi.waitFor(() => assert.ok(acknowledgedBy(parent, shell)), { timeout: 10000 });
 	// The own notice whose save failed goes again without anyone asking for another flush (#7111).
 	await vi.waitFor(() => assert.ok(acknowledgedBy(parent, own)), { timeout: 10000 });

@@ -662,14 +662,10 @@ parentPort.on("message", (msg) => {
 			// evaluateLineBatch of history-session.ts, on one batch of lines.
 			const matchBatch = (lines) => {
 				if (!request.literal) {
-					const joined = lines.join("\\n");
-					const safeText = request.engine === "native-only" ? joined.replaceAll("\\0", "\\ufffd") : joined;
-					if (!safeText.includes("\\0")) {
-						try {
-							const result = native.search(safeText, request.nativeOptions);
-							if (result && !result.error) return result.matches.map((match) => match.lineNumber - 1);
-						} catch {}
-					}
+					try {
+						const result = native.search(lines.join("\\n"), request.nativeOptions);
+						if (result && !result.error) return result.matches.map((match) => match.lineNumber - 1);
+					} catch {}
 					if (request.engine === "native-only") return [];
 				}
 				// The "lines" request's matching.

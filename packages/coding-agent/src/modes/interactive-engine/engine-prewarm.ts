@@ -12,6 +12,7 @@ import { basename } from "node:path";
 import type { Readable } from "node:stream";
 import { setLongTimeout } from "@bastani/atomic-timers";
 import { ENV_AGENT_DIR, ENV_STARTUP_BENCHMARK, ENV_TIMING, getAgentDir, getEnvValue, VERSION } from "../../config.js";
+import { atomicCredentialsIn } from "../../core/atomic-credential-variables.ts";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { engineCompileCacheWarmupEnv } from "../../utils/compile-cache-deferral.ts";
 import { INTERACTIVE_ENGINE_PREWARM_FLAG } from "../../utils/interactive-engine-bootstrap.ts";
@@ -57,7 +58,12 @@ export function engineLaunch(options: EngineLaunchOptions): EngineLaunch {
 		command: options.runtimeExecutable ?? "bun",
 		args: [...(options.runtimeArgs ?? []), ...(options.cliPath ? [options.cliPath] : [])],
 		cwd: options.cwd ?? process.cwd(),
-		env: definedEnvironment(scrubInteractiveEngineEnv(createChildProcessEnvironment(options.env))),
+		env: definedEnvironment(
+			scrubInteractiveEngineEnv({
+				...createChildProcessEnvironment(options.env),
+				...atomicCredentialsIn({ ...process.env, ...options.env }),
+			}),
+		),
 		detached: options.interactiveEngine && process.platform !== "win32",
 	};
 }

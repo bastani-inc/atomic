@@ -19,6 +19,8 @@ import { TEST_TIMEOUT_MS } from "../helpers/test-timeout.js";
 
 /** Host cleanup and git worktree state have no event to await; poll them within the test's own budget. */
 const STATE_POLL = { timeout: TEST_TIMEOUT_MS, interval: 10 };
+// About 45 git processes per run; on loaded Windows CI: p99 19.5 s, 4 of 2,248 runs over 30 s, tail ~2.4x rarer per 5 s.
+const WORKTREE_RELEASE_TIMEOUT_MS = 60_000;
 
 type Tool = {
 	execute(
@@ -50,6 +52,9 @@ function fixture(wait: { kind: "background" } | undefined, owned = true, resourc
 			"commit.gpgsign=false",
 			"-c",
 			"core.hooksPath=/dev/null",
+			// A commit otherwise starts a detached `git maintenance run --auto`: one more process start per test.
+			"-c",
+			"maintenance.auto=false",
 			"-c",
 			"user.name=Test Fixture",
 			"-c",
@@ -135,6 +140,7 @@ function fixture(wait: { kind: "background" } | undefined, owned = true, resourc
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		sendMessage(value: { details: { message: Message } }) {
 			surfaced.push(value.details.message);
 			changed();
@@ -288,6 +294,7 @@ function fixture(wait: { kind: "background" } | undefined, owned = true, resourc
 				registered = tool;
 			},
 			async appendEntry() {},
+			async appendEntries() {},
 		};
 		if (kind === "intercom")
 			registerIntercomTool(
@@ -634,105 +641,113 @@ test("admission does not execute a queued child cancelled before capacity is ava
 
 for (const wait of [undefined, { kind: "background" }] as const) {
 	for (const stop of ["queued", "session-close"] as const) {
-		test(`parallel ${wait?.kind ?? "default"} ${stop} releases yielded worktrees without starting cancelled children`, async () => {
-			const current = fixture(wait, true, { worktree: true });
-			const originalWorktrees = current.git("worktree", "list", "--porcelain");
-			const originalBranches = current.git("branch", "--format=%(refname)");
-			try {
-				await current.start();
-				const child = current.childTool("intercom");
-				assert.equal((await child.execute({ action: "send", to: "parent-id", message: "yield" })).isError, false);
-				const response = (await current.launch).details?.taskResponse;
-				assert.equal(response?.kind, "parallel");
-				if (response?.kind !== "parallel") assert.fail("parallel observation required");
-				assert.equal(response.slots.length, 3);
-				assert.ok(
-					response.slots.every(
-						({ outcome }) => outcome.kind === "admitted" && outcome.observation.kind === "yielded",
-					),
-				);
-				const worktrees = current.git("worktree", "list", "--porcelain");
-				assert.equal(worktrees.split("\n").filter((line) => line.startsWith("worktree ")).length, 4);
-				const queued = current.snapshot()[2]!;
-				assert.equal(queued.execution.kind, "queued");
-				if (stop === "queued") {
-					assert.notEqual((await current.kill(queued.ref.taskId)).isError, true);
+		test(
+			`parallel ${wait?.kind ?? "default"} ${stop} releases yielded worktrees without starting cancelled children`,
+			async () => {
+				const current = fixture(wait, true, { worktree: true });
+				const originalWorktrees = current.git("worktree", "list", "--porcelain");
+				const originalBranches = current.git("branch", "--format=%(refname)");
+				try {
+					await current.start();
+					const child = current.childTool("intercom");
 					assert.equal(
-						current.git("worktree", "list", "--porcelain"),
-						worktrees,
-						"live siblings still own their worktrees",
+						(await child.execute({ action: "send", to: "parent-id", message: "yield" })).isError,
+						false,
 					);
-					await current.finish(0);
-					assert.equal(
-						current.git("worktree", "list", "--porcelain"),
-						worktrees,
-						"last live sibling prevents batch cleanup",
+					const response = (await current.launch).details?.taskResponse;
+					assert.equal(response?.kind, "parallel");
+					if (response?.kind !== "parallel") assert.fail("parallel observation required");
+					assert.equal(response.slots.length, 3);
+					assert.ok(
+						response.slots.every(
+							({ outcome }) => outcome.kind === "admitted" && outcome.observation.kind === "yielded",
+						),
 					);
-					assert.equal(current.optionsByIndex.get(1)!.signal?.aborted, false);
-					await current.finish(1);
+					const worktrees = current.git("worktree", "list", "--porcelain");
+					assert.equal(worktrees.split("\n").filter((line) => line.startsWith("worktree ")).length, 4);
+					const queued = current.snapshot()[2]!;
+					assert.equal(queued.execution.kind, "queued");
+					if (stop === "queued") {
+						assert.notEqual((await current.kill(queued.ref.taskId)).isError, true);
+						assert.equal(
+							current.git("worktree", "list", "--porcelain"),
+							worktrees,
+							"live siblings still own their worktrees",
+						);
+						await current.finish(0);
+						assert.equal(
+							current.git("worktree", "list", "--porcelain"),
+							worktrees,
+							"last live sibling prevents batch cleanup",
+						);
+						assert.equal(current.optionsByIndex.get(1)!.signal?.aborted, false);
+						await current.finish(1);
+						await vi.waitFor(
+							() =>
+								assert.ok(
+									current
+										.snapshot()
+										.every((task) => task.execution.kind === "settled" && task.cleanup.kind === "reaped"),
+								),
+							STATE_POLL,
+						);
+						assert.deepEqual(current.effects, [0, 1]);
+					} else {
+						const confirmations = Promise.all(
+							current.snapshot().map((task) => current.host.waitForTask(task.ref.taskId)),
+						);
+						const closed = await current.host.close(stop);
+						assert.ok(closed.ok);
+						assert.equal(closed.value.tasks.length, 3);
+						for (const task of closed.value.tasks) {
+							if (task.execution.kind === "settled") {
+								assert.equal(task.execution.result.kind, "cancelled");
+								assert.equal(task.cleanup.kind, "reaped");
+							} else {
+								// These three children all use temporary worktrees. A pending batch sweep
+								// cannot keep this session open or report a reaped child on its behalf.
+								assert.equal(task.decision, "already-finishing");
+								assert.equal(task.execution.kind, "cancelling");
+								assert.notEqual(task.cleanup.kind, "reaped");
+							}
+						}
+						for (const observation of await confirmations) {
+							assert.ok(observation.ok && observation.value.kind === "settled");
+							assert.ok(
+								observation.value.result.kind === "cancelled" &&
+									observation.value.result.cause === "owner-close",
+							);
+						}
+						assert.deepEqual(current.effects, []);
+					}
+					assert.deepEqual(
+						current.starts,
+						[0, 1],
+						"cancelled queued child must never execute, even after capacity opens",
+					);
 					await vi.waitFor(
 						() =>
-							assert.ok(
-								current
-									.snapshot()
-									.every((task) => task.execution.kind === "settled" && task.cleanup.kind === "reaped"),
+							assert.equal(
+								current.git("worktree", "list", "--porcelain"),
+								originalWorktrees,
+								"all clean child worktrees must be removed",
 							),
 						STATE_POLL,
 					);
-					assert.deepEqual(current.effects, [0, 1]);
-				} else {
-					const confirmations = Promise.all(
-						current.snapshot().map((task) => current.host.waitForTask(task.ref.taskId)),
+					await vi.waitFor(
+						() =>
+							assert.equal(
+								current.git("branch", "--format=%(refname)"),
+								originalBranches,
+								"child branches must be removed too",
+							),
+						STATE_POLL,
 					);
-					const closed = await current.host.close(stop);
-					assert.ok(closed.ok);
-					assert.equal(closed.value.tasks.length, 3);
-					for (const task of closed.value.tasks) {
-						if (task.execution.kind === "settled") {
-							assert.equal(task.execution.result.kind, "cancelled");
-							assert.equal(task.cleanup.kind, "reaped");
-						} else {
-							// These three children all use temporary worktrees. A pending batch sweep
-							// cannot keep this session open or report a reaped child on its behalf.
-							assert.equal(task.decision, "already-finishing");
-							assert.equal(task.execution.kind, "cancelling");
-							assert.notEqual(task.cleanup.kind, "reaped");
-						}
-					}
-					for (const observation of await confirmations) {
-						assert.ok(observation.ok && observation.value.kind === "settled");
-						assert.ok(
-							observation.value.result.kind === "cancelled" && observation.value.result.cause === "owner-close",
-						);
-					}
-					assert.deepEqual(current.effects, []);
+				} finally {
+					await current.close();
 				}
-				assert.deepEqual(
-					current.starts,
-					[0, 1],
-					"cancelled queued child must never execute, even after capacity opens",
-				);
-				await vi.waitFor(
-					() =>
-						assert.equal(
-							current.git("worktree", "list", "--porcelain"),
-							originalWorktrees,
-							"all clean child worktrees must be removed",
-						),
-					STATE_POLL,
-				);
-				await vi.waitFor(
-					() =>
-						assert.equal(
-							current.git("branch", "--format=%(refname)"),
-							originalBranches,
-							"child branches must be removed too",
-						),
-					STATE_POLL,
-				);
-			} finally {
-				await current.close();
-			}
-		});
+			},
+			WORKTREE_RELEASE_TIMEOUT_MS,
+		);
 	}
 }

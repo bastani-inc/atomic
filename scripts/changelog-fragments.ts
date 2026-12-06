@@ -221,7 +221,15 @@ export function checkFragments(root: string): {
  * Moves every fragment into its package's `## [Unreleased]` and deletes it; returns the moved paths. Every changelog is
  * worked out before anything is written, so a fragment or changelog `check` refuses leaves every file as it was.
  */
-export function collectFragments(root: string): string[] {
+/** The file calls collect makes to replace a changelog; a caller can pass its own to see how a failed one is handled. */
+export interface CollectFiles {
+	readonly writeFile: (path: string, text: string) => void;
+	readonly rename: (from: string, to: string) => void;
+}
+
+const nodeFiles: CollectFiles = { writeFile: (path, text) => writeFileSync(path, text), rename: renameSync };
+
+export function collectFragments(root: string, files: CollectFiles = nodeFiles): string[] {
 	const { fragments, collected, problems } = checkFragments(root);
 	if (problems.length > 0) throw new FragmentError(problems.join("\n"));
 	const moved: string[] = [];
@@ -232,8 +240,8 @@ export function collectFragments(root: string): string[] {
 		const changelogPath = join(root, "packages", name, "CHANGELOG.md");
 		const staged = `${changelogPath}.collect-${process.pid}`;
 		try {
-			writeFileSync(staged, text);
-			renameSync(staged, changelogPath);
+			files.writeFile(staged, text);
+			files.rename(staged, changelogPath);
 		} finally {
 			rmSync(staged, { force: true });
 		}

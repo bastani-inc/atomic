@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { readdir, readlink, realpath, stat } from "node:fs/promises";
 import { sep } from "node:path";
 import { findHelperExecutableAsync } from "../../utils/helper-command.ts";
+import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 
 export async function processesWorkIn(path: string, platform: NodeJS.Platform = process.platform): Promise<boolean> {
 	let target: string;
@@ -62,7 +63,7 @@ async function openFilesInside(inside: (link: string) => boolean): Promise<boole
 		execFile(
 			lsof,
 			["-w", "-n", "-P", "-u", uid, "-F", "n"],
-			{ encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024 * 1024 },
+			{ encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024 * 1024, env: removeAtomicCredentials(process.env) },
 			(error, stdout) => {
 				if (error !== null || stdout === "") {
 					resolve(true);

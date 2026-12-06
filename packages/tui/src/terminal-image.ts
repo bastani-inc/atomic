@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
+import { childProcessEnvironment } from "./child-process-environment.ts";
 import type { TerminalColorMode } from "./colors.ts";
 import { getTuiEnvValue } from "./env.ts";
 import { findHelperExecutableAsync } from "./executable-path.ts";
@@ -71,7 +72,7 @@ function probeTmuxHyperlinks(): boolean {
 				execFile(
 					tmux,
 					["display-message", "-p", "#{client_termfeatures}"],
-					{ encoding: "utf8", timeout: 250 },
+					{ encoding: "utf8", timeout: 250, env: childProcessEnvironment() },
 					(error, termfeatures) => {
 						tmuxForwardsHyperlinks =
 							!error &&

@@ -244,6 +244,7 @@ async function startSession(): Promise<Session> {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => undefined,
 		events,
 	};

@@ -145,7 +145,7 @@ See auth.ts:142-156.
 
 The reply hint is enabled by default and points to `intercom({ action: "reply", ... })` so recipients don't have to reconstruct raw sender or message IDs. Idle recipients start a new turn immediately. How a busy recipient handles an incoming message depends on `delivery` (default `"steer"`, which arrives after current tool calls finish without cancelling work). Attachment contents appear in the agent-visible body, and messages save in Atomic session history.
 
-Recipients save each message to their session before the sender receives `delivered`. If a recipient closes or crashes before showing a saved message, reopening that session recovers the message in arrival order.
+Recipients save each message to their session before the sender receives `delivered`. A recipient saves the messages that arrive during a save together in its next write, in arrival order, so a busy recipient keeps up with its senders. A save that fails is tried again before any later message is saved. If it keeps failing, the recipient reconnects, and Intercom sends the unsaved messages again in their original order. If a recipient closes or crashes before showing a saved message, reopening that session recovers the message in arrival order.
 
 For `send` and `ask`, the following `delivery` values control how a busy recipient handles the message:
 

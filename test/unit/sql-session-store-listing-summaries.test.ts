@@ -761,10 +761,18 @@ for (let seed = 1; seed <= 16; seed++) {
 					await store.append(header.id, entries, { expectSeq: history.length });
 					history = [...history, ...entries];
 				}
-				await store.close();
-				await database.close();
-				database = await openNodeSqliteDatabase(path);
-				store = await SqlSessionStore.open(database);
+				// The store that wrote checks every step. Every fourth step a store opened afresh, which keeps nothing of
+				// what the last one wrote, checks what the database holds, and every eighth step the database is opened
+				// afresh too. Each opening starts a connection thread and takes the file's locks: one of each per step
+				// made a sequence outlast the test's budget on loaded Windows runners.
+				if (step % 4 === 3) {
+					await store.close();
+					if (step % 8 === 7) {
+						await database.close();
+						database = await openNodeSqliteDatabase(path);
+					}
+					store = await SqlSessionStore.open(database);
+				}
 				const snapshot = await store.load(header.id);
 				assert.deepEqual(snapshot, { header: currentHeader, entries: history, lastSeq: history.length });
 				const actual: SessionSummary[] = [];

@@ -406,6 +406,7 @@ export class ExtensionRunner {
 		this.runtime.sendUserMessage = actions.sendUserMessage;
 		boundExtensionRuntimes.add(this.runtime);
 		this.runtime.appendEntry = actions.appendEntry;
+		this.runtime.appendEntries = actions.appendEntries;
 		this.runtime.setSessionName = actions.setSessionName;
 		this.runtime.getSessionName = actions.getSessionName;
 		this.runtime.setLabel = actions.setLabel;

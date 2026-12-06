@@ -152,3 +152,123 @@ describe("atomic intercom upgrade (#4538)", () => {
 		assert.equal(newer.out.at(-1), "Protocol: 2-3");
 	});
 });
+
+describe("atomic intercom status --json", () => {
+	test("prints a running broker as the storage status broker object", async () => {
+		const broker = control(
+			{ status: "not-running" },
+			{
+				state: "running",
+				report: {
+					pid: 4242,
+					sessions: 3,
+					storage: { digest: "d1", source: "settings" },
+					multiNode: { status: "off" },
+					protocol: { min: 1, max: 2 },
+				},
+			},
+		).control;
+		const { code, out, err } = await intercom(["status", "--json"], broker);
+		assert.equal(code, 0, err.join("\n"));
+		assert.deepEqual(JSON.parse(out.join("\n")), {
+			state: "running",
+			pid: 4242,
+			sessions: 3,
+			matchesCurrent: false,
+			source: "settings",
+			multiNode: { status: "off" },
+			multiNodeLine: "off",
+			protocol: { min: 1, max: 2 },
+		});
+	});
+
+	test("prints only the documented fields of what a broker reports", async () => {
+		const report = {
+			pid: 4242,
+			sessions: 1,
+			storage: { digest: "d1", source: "env", url: "postgres://user:secret@db.example/atomic" },
+			multiNode: {
+				status: "on",
+				reason: "2 peers live",
+				adapter: "@bastani/atomic-storage-postgres",
+				prefix: "team_",
+				peers: ["node-b", { url: "postgres://user:secret@db.example/atomic" }],
+				connection: "postgres://user:secret@db.example/atomic",
+			},
+			protocol: { min: 1, max: 2, digest: "d1" },
+		} as unknown as Extract<BrokerQuery, { state: "running" }>["report"];
+		const broker: IntercomBrokerControl = {
+			...control({ status: "not-running" }, { state: "running", report }).control,
+			describeMultiNodeStatus: (multiNode) => `${multiNode.status}, ${multiNode.peers?.length ?? 0} peer(s)`,
+		};
+		const { code, out } = await intercom(["status", "--json"], broker);
+		assert.equal(code, 0);
+		assert.doesNotMatch(out.join("\n"), /secret|d1/);
+		assert.deepEqual(JSON.parse(out.join("\n")), {
+			state: "running",
+			pid: 4242,
+			sessions: 1,
+			matchesCurrent: false,
+			source: "env",
+			multiNode: {
+				status: "on",
+				reason: "2 peers live",
+				adapter: "@bastani/atomic-storage-postgres",
+				prefix: "team_",
+				peers: ["node-b"],
+			},
+			multiNodeLine: "on, 1 peer(s)",
+			protocol: { min: 1, max: 2 },
+		});
+	});
+
+	test("prints a stopped broker", async () => {
+		const { code, out } = await intercom(["status", "--json"], control({ status: "not-running" }).control);
+		assert.equal(code, 0);
+		assert.deepEqual(JSON.parse(out.join("\n")), { state: "stopped" });
+	});
+
+	test("prints why the broker couldn't be asked and exits 1", async () => {
+		const out: string[] = [];
+		const err: string[] = [];
+		const code = await runIntercomCommand(["status", "--json"], {
+			agentDir,
+			log: (line) => out.push(line),
+			error: (line) => err.push(line),
+			loadControl: async () => {
+				throw new Error("the bundled Intercom package is missing");
+			},
+		});
+		assert.equal(code, 1);
+		assert.deepEqual(JSON.parse(out.join("\n")), {
+			state: "unknown",
+			error: "the bundled Intercom package is missing",
+		});
+		assert.deepEqual(err, []);
+	});
+
+	test("reports a broker it may not ask as unknown and exits 1, in JSON and in text", async () => {
+		const denied = "Can't open the Intercom broker socket /run/broker.sock (EACCES): another account owns it";
+		const broker: IntercomBrokerControl = {
+			...control({ status: "not-running" }).control,
+			queryIntercomBroker: async () => {
+				throw new Error(denied);
+			},
+		};
+		const json = await intercom(["status", "--json"], broker);
+		assert.equal(json.code, 1);
+		assert.deepEqual(JSON.parse(json.out.join("\n")), { state: "unknown", error: denied });
+		const text = await intercom(["status"], broker);
+		assert.equal(text.code, 1);
+		assert.deepEqual(text.err, [`Error: ${denied}`]);
+	});
+
+	test("help lists the exit codes and keeps the upgrade line installers look for", async () => {
+		const { code, out } = await intercom(["--help"], control({ status: "not-running" }).control);
+		assert.equal(code, 0);
+		const lines = out.join("\n").split("\n");
+		assert.ok(lines.some((line) => line.trim() === "atomic intercom upgrade"));
+		assert.ok(lines.includes("  2  The command or one of its arguments was invalid."));
+		assert.ok(lines.includes("  atomic intercom status --json"));
+	});
+});

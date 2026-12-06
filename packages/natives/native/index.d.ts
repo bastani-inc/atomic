@@ -1078,6 +1078,8 @@ export interface PtyStartOptions {
   shellArgs?: Array<string>
   commandTransport?: string
   closeStdinAfterCommand?: boolean
+  /** False starts the shell with `env` alone, nothing inherited from this process beside it. */
+  inheritEnv?: boolean
 }
 
 /**
