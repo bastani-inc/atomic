@@ -39,12 +39,12 @@ export const ENDED_QUEUE_HANDED_OVER = "ended-queue-handed-over";
  */
 export const BROKER_COMMIT_FAILS_FOR_ENV = "ATOMIC_INTERCOM_BROKER_COMMIT_FAILS_FOR";
 
-let commitFaultTaken = false;
+const commitFaultsTaken = new Set<string>();
 
-/** Whether the commit that will hold `messageId`'s record fails: true once, when a test asked for it. */
+/** Whether the commit that will hold `messageId`'s record fails: true once per message, when a test asked for it. */
 export function takeCommitFault(messageId: string): boolean {
-	if (commitFaultTaken || process.env[BROKER_COMMIT_FAILS_FOR_ENV] !== messageId) return false;
-	commitFaultTaken = true;
+	if (commitFaultsTaken.has(messageId) || process.env[BROKER_COMMIT_FAILS_FOR_ENV] !== messageId) return false;
+	commitFaultsTaken.add(messageId);
 	return true;
 }
 
