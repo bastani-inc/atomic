@@ -246,6 +246,13 @@ describe("atomic storage and atomic intercom arguments", () => {
 			[jsonRestart.code, jsonRestart.err],
 			[2, 'Unknown option --json for "atomic intercom restart". Usage: atomic intercom restart'],
 		);
+		const jsonRestartThenExtra = await run((log, error) =>
+			runIntercomCommand(["restart", "--json", "extra"], { agentDir, log, error }),
+		);
+		assert.deepEqual(
+			[jsonRestartThenExtra.code, jsonRestartThenExtra.err],
+			[2, 'Unknown option --json for "atomic intercom restart". Usage: atomic intercom restart'],
+		);
 	});
 });
 
