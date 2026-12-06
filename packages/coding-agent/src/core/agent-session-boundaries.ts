@@ -59,10 +59,34 @@ export function finalizeProjectedMessages(
 	messages: AgentMessage[],
 	requestTransform?: (messages: AgentMessage[]) => AgentMessage[],
 ): AgentMessage[] {
-	// Unique ids first: deferral and repair pair results with calls by id (#5056).
-	const repaired = repairUniquifiedMessages(session, uniquifyToolCallIds(messages));
-	if (requestTransform) return requestTransform(repaired);
-	return session._contextProjectionTransform ? session._contextProjectionTransform(repaired) : repaired;
+	return finalizeMessages(messages, {
+		repairTrailing: !session.isStreaming,
+		inFlightToolCallIds: session._reissuedToolCallIds,
+		transform: requestTransform ?? sessionProjectionTransform(session),
+	});
+}
+
+/** The session's projection transform, called on the session as its method. */
+function sessionProjectionTransform(session: AgentSession): ((messages: AgentMessage[]) => AgentMessage[]) | undefined {
+	const transform = session._contextProjectionTransform;
+	return transform === undefined ? undefined : (messages) => transform.call(session, messages);
+}
+
+/** What finalizing projected messages reads from the session. */
+interface FinalizeInputs {
+	readonly repairTrailing: boolean;
+	readonly inFlightToolCallIds: ReadonlySet<string>;
+	readonly transform: ((messages: AgentMessage[]) => AgentMessage[]) | undefined;
+}
+
+function finalizeMessages(messages: AgentMessage[], inputs: FinalizeInputs): AgentMessage[] {
+	// Unique ids first: deferral and repair pair results with calls by id (#5056). While a run is active the loop owns
+	// pairing for the in-flight tool batch.
+	const repaired = repairOrphanToolResults(deferMessagesInterleavedWithToolBatch(uniquifyToolCallIds(messages)), {
+		repairTrailing: inputs.repairTrailing,
+		inFlightToolCallIds: inputs.inFlightToolCallIds,
+	});
+	return inputs.transform ? inputs.transform(repaired) : repaired;
 }
 
 /** Refresh the public finalized transcript from the canonical session projection. */
@@ -184,6 +208,7 @@ export async function _dispatchTurnEndBoundary(
 			outcome: this._lastActivityOutcome,
 		},
 		async (entries) => await this._buildBoundaryContext(entries, "turn_end"),
+		() => this._sessionBoundaryContextOnDemand("turn_end"),
 	);
 	await this._commitBoundaryDrafts(boundary.entries);
 	if (boundary.continue && !(await this._buildBoundaryContext([], "turn_end")).canContinue) {
@@ -286,28 +311,66 @@ export async function _buildBoundaryContext(
 ): Promise<BoundaryContextPreview> {
 	// With no drafts to preview the session is its own preview: copying its whole branch for every handler of every
 	// turn cost a supervisor time in proportion to all it had done, not to the turn (#5186).
-	const projection =
-		drafts.length === 0
-			? this.sessionManager.buildSessionProjection()
-			: (await this._createBoundaryPreviewManager(drafts)).buildSessionProjection();
-	const contextMessages = finalizeProjectedMessages(this, projection.messages);
-	const pendingMessages = this._getPendingBoundaryMessages();
+	if (drafts.length === 0) return this._sessionBoundaryContextOnDemand(boundary)();
+	const projection = (await this._createBoundaryPreviewManager(drafts)).buildSessionProjection();
+	return boundaryPreview(projection, boundaryPreviewInputs(this), boundary);
+}
+
+/**
+ * The preview of the session as it is now, without drafts, built when first asked for. Everything it shows besides the
+ * transcript is read now, and the transcript's branch is kept as it is now, so a later first read shows the session as
+ * it was here, also after a compaction: a handler's preview is the one its event started with, whenever it reads it.
+ */
+export function _sessionBoundaryContextOnDemand(
+	this: AgentSession,
+	boundary: BoundaryKind,
+): () => BoundaryContextPreview {
+	const project = this.sessionManager.deferBranchProjection();
+	const inputs = boundaryPreviewInputs(this);
+	let built: BoundaryContextPreview | undefined;
+	return () => {
+		built ??= boundaryPreview(project(), inputs, boundary);
+		return built;
+	};
+}
+
+/** What a boundary preview reads from the session besides its transcript. */
+interface BoundaryPreviewInputs extends FinalizeInputs {
+	readonly pendingMessages: AgentMessage[];
+	readonly pendingCustomContext: boolean;
+	readonly hasQueuedMessages: boolean;
+}
+
+function boundaryPreviewInputs(session: AgentSession): BoundaryPreviewInputs {
+	return {
+		pendingMessages: session._getPendingBoundaryMessages(),
+		pendingCustomContext: session._pendingCustomMessages.length > 0,
+		hasQueuedMessages: session.agent.hasQueuedMessages(),
+		repairTrailing: !session.isStreaming,
+		inFlightToolCallIds: new Set(session._reissuedToolCallIds),
+		transform: sessionProjectionTransform(session),
+	};
+}
+
+function boundaryPreview(
+	projection: ReturnType<SessionManager["buildSessionProjection"]>,
+	inputs: BoundaryPreviewInputs,
+	boundary: BoundaryKind,
+): BoundaryContextPreview {
+	const contextMessages = finalizeMessages(projection.messages, inputs);
 	const llmMessages = convertToLlm(contextMessages);
 	const finalRole = llmMessages[llmMessages.length - 1]?.role;
 	const hasNonSystemContext = llmMessages.some((message) => message.role !== "system");
 	const contextCanContinue = hasNonSystemContext && finalRole !== "assistant";
-	const pendingCustomContext = this._pendingCustomMessages.length > 0;
 	return {
 		contextEntries: projection.entries,
 		contextMessages,
 		llmMessages,
-		pendingMessages,
+		pendingMessages: inputs.pendingMessages,
 		canContinue:
 			contextCanContinue ||
-			pendingCustomContext ||
-			(boundary === "turn_end"
-				? this.agent.hasQueuedMessages()
-				: finalRole === "assistant" && this.agent.hasQueuedMessages()),
+			inputs.pendingCustomContext ||
+			(boundary === "turn_end" ? inputs.hasQueuedMessages : finalRole === "assistant" && inputs.hasQueuedMessages),
 	};
 }
 
@@ -404,6 +467,7 @@ export async function _runBeforeSettleBoundary(this: AgentSession): Promise<bool
 		const result = await this._extensionRunner.emitBoundary(
 			{ type: "agent_before_settle", outcome: this._lastActivityOutcome },
 			async (entries) => await this._buildBoundaryContext(entries, "agent_before_settle"),
+			() => this._sessionBoundaryContextOnDemand("agent_before_settle"),
 		);
 		await this._commitBoundaryDrafts(result.entries);
 		await this._flushPendingCustomMessages(true);
@@ -433,6 +497,7 @@ export const agentSessionBoundaryMethods = {
 	_createBoundaryPreviewManager,
 	_getPendingBoundaryMessages,
 	_buildBoundaryContext,
+	_sessionBoundaryContextOnDemand,
 	_commitBoundaryDrafts,
 	_reportInvalidBoundaryContinuation,
 	_findPersistedMessageEntryId,
