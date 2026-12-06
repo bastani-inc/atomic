@@ -114,6 +114,21 @@ describe("history:// search context shows each line once", () => {
 		}
 	});
 
+	it("shows each line once past the tenth match of one session, which fills its page with matches", async () => {
+		const many = Array.from({ length: 15 }, (_, index) =>
+			entry(index + 1, "user", `needle ${index + 1}\nafter ${index + 1}`),
+		);
+		await memory.create({ ...header, id: "many" }, many);
+		const lines = await search(memory, "history://sessions/many", 0, 6);
+		assert.equal(lines.filter((line) => /^history:\/\/sessions\/many:\d+: needle /.test(line)).length, 15);
+		assert.deepEqual(
+			lines.filter((line) => /^history:\/\/sessions\/many-\d+- needle /.test(line)),
+			[],
+			"no matching line is shown as context",
+		);
+		assert.equal(new Set(lines).size, lines.length, "no line is shown twice");
+	});
+
 	it("shows a matching line past the searched entries as context, since no match shows it", async () => {
 		for (const [name, store] of stores())
 			assert.deepEqual(
