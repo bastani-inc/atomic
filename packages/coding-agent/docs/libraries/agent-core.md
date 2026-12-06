@@ -152,7 +152,7 @@ The following table summarizes the three turn lifecycle hooks:
 | Hook | When it runs | Return shape | Use it for |
 | --- | --- | --- | --- |
 | `prepareRequest` | Immediately before every conversational provider request (including the first), after pending messages emit; doesn't poll queues. | `AgentRequestUpdate` (`{ context?, model?, thinkingLevel? }`) or `undefined` | Installing canonical persisted context, model, or thinking level for the request. |
-| `finishTurn` | After the assistant message and all tool results finalize, before `turn_end` (runs on normal, error, and aborted responses). | `{ action: "continue" } \| { action: "end" } \| undefined` | Stopping a run immediately after `turn_end` without polling queues (`"end"`), or guaranteeing one more request on a normal response (`"continue"`). |
+| `finishTurn` | After the assistant message and all tool results finalize, before `turn_end` (runs on normal, error, and aborted responses). | `{ action: "continue" } \| { action: "end" } \| undefined` | Stopping a run immediately after `turn_end` without polling queues (`"end"`), or guaranteeing one more request on a normal response (`"continue"`), except after a run of identical failed calls (see [Repeated failures](#repeated-failures)). |
 | `prepareNextTurn` / `prepareNextTurnWithContext` | After `turn_end` only when the loop starts another turn, immediately before the next turn begins. | `AgentLoopTurnUpdate` (`{ context?, messages?, model?, thinkingLevel? }`) or `undefined` | Swapping context, model, or thinking level, or appending lifecycle-emitted `messages` between turns (for example, post-turn compaction). |
 
 The following example configures all three hooks on an `Agent`:
@@ -182,7 +182,7 @@ agent.prepareNextTurnWithContext = async (turn, signal) => {
 
 On `Agent`, `prepareNextTurnWithContext(turn, signal)` receives the completed turn's `PrepareNextTurnContext` (`{ message, toolResults, context, newMessages }`) and takes precedence over `prepareNextTurn(signal)` if both are set. On low-level `agentLoop()`, `AgentLoopConfig.prepareNextTurn(context)` always receives `PrepareNextTurnContext`.
 
-On `finishTurn`, returning `{ action: "continue" }` on a normal response guarantees one more provider request (satisfied by tool results, steering, or follow-up scheduling when present, or a context-only request otherwise). Error and aborted responses remain hard exits, and the loop ignores their `finishTurn` decisions. Don't return `{ action: "continue" }` unconditionally or the loop runs indefinitely.
+On `finishTurn`, returning `{ action: "continue" }` on a normal response guarantees one more provider request (satisfied by tool results, steering, or follow-up scheduling when present, or a context-only request otherwise). Error and aborted responses remain hard exits, and the loop ignores their `finishTurn` decisions. A turn whose tool calls include the 25th identical failure in a row also ends the run, whatever `finishTurn` returns; see [Repeated failures](#repeated-failures). Don't return `{ action: "continue" }` unconditionally or the loop runs indefinitely.
 
 <Note>
 **Migrating from `shouldStopAfterTurn`:** Replace the removed `shouldStopAfterTurn` hook with `finishTurn`, returning `undefined` on `error` or `aborted` responses and `{ action: "end" }` when you want the run to stop after `turn_end`.
