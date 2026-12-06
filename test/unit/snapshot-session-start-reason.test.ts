@@ -185,6 +185,24 @@ describe("the reason an extension sees when a session opens in a snapshot worktr
 		assert.deepEqual(reopened.reasons, ["resume"]);
 	});
 
+	test("a reopened session is still a resume when its extensions load after it opens, as in the terminal UI", async () => {
+		const ws = newWorkspace("atomic-start-reason-deferred-");
+		await initWorktree(ws);
+		const first = await openSession(ws, { snapshots: ws.snapshots, sessionManager: SessionManager.inMemory(ws.cwd) });
+		writeFileSync(join(ws.cwd, "server.js"), "console.log('dev server');\n");
+		assert.equal((await first.session.snapshots.save({ reason: "manual" })).saved, true);
+		await first.session.dispose();
+		openSessions.splice(openSessions.indexOf(first.session), 1);
+
+		const reopened = await openSession(ws, {
+			snapshots: ws.snapshots,
+			sessionManager: await sessionWithHistory(ws.cwd),
+		});
+		await reopened.session.reload({ reason: "startup" });
+
+		assert.deepEqual(reopened.reasons, ["resume", "resume"]);
+	});
+
 	test("a new session in the same worktree starts as a startup", async () => {
 		const ws = newWorkspace("atomic-start-reason-new-");
 		await initWorktree(ws);

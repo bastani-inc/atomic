@@ -1157,9 +1157,8 @@ async function reloadOwnedGeneration(
 			this,
 			this._extensionRunner,
 			this._resourceLoader,
-			reason === "startup" && this._sessionStartEvent.engineRestart
-				? { type: "session_start", reason, engineRestart: true }
-				: { type: "session_start", reason },
+			// The session's own start (a wake from a snapshot is a resume), however its extensions load.
+			reason === "startup" ? this._sessionStartEvent : { type: "session_start", reason },
 		);
 		if (this._disposed) throw hostInputError("SessionClosed");
 		this._rebuildSystemPrompt(this.getActiveToolNames());
@@ -1272,9 +1271,8 @@ async function reloadOwnedGeneration(
 			this,
 			candidateRunner,
 			resourceTransaction.loader,
-			reason === "startup" && this._sessionStartEvent.engineRestart
-				? { type: "session_start", reason, engineRestart: true }
-				: { type: "session_start", reason },
+			// The session's own start (a wake from a snapshot is a resume), however its extensions load.
+			reason === "startup" ? this._sessionStartEvent : { type: "session_start", reason },
 		);
 		if (this._disposed) throw hostInputError("SessionClosed");
 		const preparedResources = resourceTransaction.prepareCommit?.();
