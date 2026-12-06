@@ -33,6 +33,7 @@ import {
 	type SessionStore,
 	SettingsManager,
 	type Skill,
+	type SkillCatalog,
 	type SubagentIntercomIdentity,
 	sliceHead,
 	spanElapsedMs,
@@ -1507,43 +1508,96 @@ function settledTranscript(
 	return withArchivedPages(source, sessionFile, sessionId, store, unsaved);
 }
 
-/** One copy of each skill every settled child keeps, however many children loaded it. */
-const settledSkills = new Map<string, Skill>();
+/** One copy of each skill every settled child keeps, however many children loaded it, with the number naming it. */
+const settledSkills = new Map<string, { readonly skill: Skill; readonly id: number }>();
+
+/**
+ * `value` and everything reachable from it, frozen. Settled children share their commands, so a caller that could
+ * change one child's would change every child's that has the same ones.
+ */
+function frozen<T>(value: T): T {
+	if (typeof value !== "object" || value === null || Object.isFrozen(value)) return value;
+	Object.freeze(value);
+	for (const field of Object.values(value)) frozen(field);
+	return value;
+}
 
 /**
  * A copy of `skill` no other string pins: a skill's name is a slice of its whole SKILL.md text, so keeping the skill a
  * child loaded would keep the file. The copy is shared by every settled child that loaded the same skill.
  */
-function settledSkill(skill: Skill): Skill {
+function settledSkill(skill: Skill): { readonly skill: Skill; readonly id: number } {
 	const key = JSON.stringify(skill);
 	let kept = settledSkills.get(key);
 	if (kept === undefined) {
-		kept = JSON.parse(key) as Skill;
+		kept = { skill: frozen(JSON.parse(key) as Skill), id: settledSkills.size };
 		settledSkills.set(key, kept);
 	}
 	return kept;
 }
 
 /**
+ * The commands settled children keep, one object for every child whose commands are the same, for as long as a task
+ * still holds it. Children of one session load the same skills, templates and extension commands, and a catalog built
+ * for each of them cost a long-running session about 22 KiB a finished child (#5186).
+ */
+const sharedSettledCommands = new Map<string, WeakRef<TranscriptCommands>>();
+const forgetSettledCommands = new FinalizationRegistry<string>((key) => {
+	if (sharedSettledCommands.get(key)?.deref() === undefined) sharedSettledCommands.delete(key);
+});
+
+/**
  * The commands a settled child keeps: its skills' names, descriptions and sources, copied once for every child. A
  * skill's name is a slice of its whole SKILL.md text, so keeping the catalog itself would keep every skill file the
- * child loaded (#5186). Its prompt templates and extension commands are copied the same way.
+ * child loaded (#5186). Its prompt templates and extension commands are copied the same way. Children whose commands
+ * are the same share one frozen copy.
+ *
+ * The catalog is built as the child settles, as a catalog built for it then would be: a skill's selector and candidate
+ * id depend on where its path resolves, which can change while its record stays the same. So two children share a copy
+ * only when their built catalogs name the same skills with the same candidate ids and selectors, the inputs everything
+ * else a catalog answers is derived from.
  */
 async function settledCommands(commands: TranscriptCommands): Promise<TranscriptCommands> {
+	const candidates = commands.skills.candidates.map((candidate) => settledSkill(candidate.skill));
 	const winners = commands.skills.commands.flatMap((command) =>
 		command.name === command.skill.name ? [settledSkill(command.skill)] : [],
 	);
-	const copied = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
-	return {
-		cwd: commands.cwd,
-		skills: await buildSkillCatalogAsync(
-			commands.skills.candidates.map((candidate) => settledSkill(candidate.skill)),
-			winners,
-		),
-		skillCommandsEnabled: commands.skillCommandsEnabled,
-		...(commands.promptTemplates === undefined ? {} : { promptTemplates: copied(commands.promptTemplates) }),
-		...(commands.extensionCommands === undefined ? {} : { extensionCommands: copied(commands.extensionCommands) }),
+	const built = await buildSkillCatalogAsync(
+		candidates.map((kept) => kept.skill),
+		winners.map((kept) => kept.skill),
+	);
+	const skillIds = new Map([...candidates, ...winners].map((kept) => [kept.skill, kept.id]));
+	const promptTemplates =
+		commands.promptTemplates === undefined ? undefined : JSON.stringify(commands.promptTemplates);
+	const extensionCommands =
+		commands.extensionCommands === undefined ? undefined : JSON.stringify(commands.extensionCommands);
+	const key = JSON.stringify([
+		commands.cwd,
+		commands.skillCommandsEnabled,
+		built.candidates.map((candidate) => [skillIds.get(candidate.skill), candidate.id, candidate.selector]),
+		built.commands.map((command) => [command.name, command.candidateId, skillIds.get(command.skill)]),
+		promptTemplates ?? null,
+		extensionCommands ?? null,
+	]);
+	const shared = sharedSettledCommands.get(key)?.deref();
+	if (shared !== undefined) return shared;
+	const skills: SkillCatalog = {
+		candidates: built.candidates,
+		commands: built.commands,
+		// What a selector resolves to is frozen too: it can hold the catalog's own lists of candidates.
+		resolve: (selector) => frozen(built.resolve(selector)),
+		modelSkills: () => built.modelSkills(),
 	};
+	const settled: TranscriptCommands = frozen({
+		cwd: commands.cwd,
+		skills,
+		skillCommandsEnabled: commands.skillCommandsEnabled,
+		...(promptTemplates === undefined ? {} : { promptTemplates: JSON.parse(promptTemplates) }),
+		...(extensionCommands === undefined ? {} : { extensionCommands: JSON.parse(extensionCommands) }),
+	});
+	sharedSettledCommands.set(key, new WeakRef(settled));
+	forgetSettledCommands.register(settled, key);
+	return settled;
 }
 
 function releasedIntercomId(manager: SessionManager): { intercomId: string } | Record<string, never> {
