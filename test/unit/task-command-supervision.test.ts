@@ -234,9 +234,22 @@ test.runIf(pipeGrows)("a command that exits with a megabyte still in its pipe ha
 	const owner = supervisor.openTaskOwner(supervisor.bindHostSession(scope), scope);
 	assert.ok(owner.ok);
 	try {
-		// Exits 3, writing nothing, if its pipe cannot hold the payload after all. Otherwise it writes the payload and
-		// exits at once, without the interpreter's teardown, so the loop has as little time as can be to read it first.
-		const script = `import fcntl, os; fcntl.fcntl(1, ${F_SETPIPE_SZ}, 1 << 20) >= ${PIPE_BYTES} or os._exit(3); v = memoryview(b"y" * ${PIPE_BYTES})\nwhile v: v = v[os.write(1, v):]\nos._exit(0)`;
+		// Exits 3, writing nothing, if its pipe cannot be made to hold the payload after all: the resize is refused or
+		// gives less. Otherwise it writes the payload and exits at once, without the interpreter's teardown, so the loop
+		// has as little time as can be to read it first.
+		const script = [
+			"import fcntl, os",
+			"try:",
+			`    ok = fcntl.fcntl(1, ${F_SETPIPE_SZ}, 1 << 20) >= ${PIPE_BYTES}`,
+			"except OSError:",
+			"    ok = False",
+			"if not ok:",
+			"    os._exit(3)",
+			`v = memoryview(b"y" * ${PIPE_BYTES})`,
+			"while v:",
+			"    v = v[os.write(1, v):]",
+			"os._exit(0)",
+		].join("\n");
 		const task = await supervisor.startCommandTask(
 			owner.value,
 			{ kind: "command", command: `exec python3 -c '${script}'`, terminal: { kind: "pipe" } },

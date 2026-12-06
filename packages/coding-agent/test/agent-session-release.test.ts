@@ -258,10 +258,12 @@ describe("work in flight when a release begins (#7111)", () => {
 		const store = new MemorySessionStore(undefined, releasedHistoryFiles(agentDir));
 		const append = store.append.bind(store);
 		const releaseSession = store.releaseSession.bind(store);
-		/** A save held in the store until the release writes the history out, or until it lets it go on. */
+		/** A save held in the store until the test lets it go on. */
 		type HeldSave = { entered: PromiseWithResolvers<void>; go: PromiseWithResolvers<void>; landed: boolean };
 		let nextSave: HeldSave | undefined;
 		let held: HeldSave | undefined;
+		/** Whether the held save had landed when the close told extensions it shut down, and when it wrote the history out. */
+		let landedAtShutdown: boolean | undefined;
 		let landedAtSpill: boolean | undefined;
 		store.append = async (...args: Parameters<MemorySessionStore["append"]>) => {
 			const save = nextSave;
@@ -276,11 +278,8 @@ describe("work in flight when a release begins (#7111)", () => {
 			return appended;
 		};
 		store.releaseSession = async (sessionId: string) => {
-			// The boundary that matters: whether the held save had landed when the history is written out.
-			if (held && landedAtSpill === undefined) {
-				landedAtSpill = held.landed;
-				held.go.resolve();
-			}
+			if (held && landedAtSpill === undefined) landedAtSpill = held.landed;
+			held?.go.resolve();
 			return releaseSession(sessionId);
 		};
 		let extension!: ExtensionAPI;
@@ -289,6 +288,10 @@ describe("work in flight when a release begins (#7111)", () => {
 			extensionFactories: [
 				(pi: ExtensionAPI) => {
 					extension = pi;
+					pi.on("session_shutdown", () => {
+						if (held && landedAtShutdown === undefined) landedAtShutdown = held.landed;
+						held?.go.resolve();
+					});
 				},
 			],
 		});
@@ -296,22 +299,39 @@ describe("work in flight when a release begins (#7111)", () => {
 		created.setResponses([fauxAssistantMessage("hello")]);
 		await created.session.prompt("hi");
 		const sessionId = created.session.sessionId;
+		// The close's last step before it waits for the session's active work. Once it has run and the close's
+		// continuation has run too, a close that waits is waiting for the held save, and one that does not has already
+		// told extensions it shut down (its steps from here to that event take no timer or I/O).
+		const summaryStopped = Promise.withResolvers<void>();
+		const closing = internal(created.session);
+		const stopSummary = closing.abortSessionSummary.bind(closing);
+		closing.abortSessionSummary = () => {
+			stopSummary();
+			summaryStopped.resolve();
+		};
 		const NOTE_BYTES = 100_000;
 		const save: HeldSave = { entered: Promise.withResolvers(), go: Promise.withResolvers(), landed: false };
 		nextSave = save;
 		const saving = extension.appendEntry("late-note", { text: "n".repeat(NOTE_BYTES) });
 		await save.entered.promise;
 		const releasing = created.session.release();
-		// A release that waits for the save never writes the history out while it is held, so the save goes on after a
-		// while; one that does not wait reaches the write first. Which one this is, is read at that write, not timed.
-		const fallback = setTimeout(() => save.go.resolve(), 1_000);
+		await summaryStopped.promise;
+		await new Promise((resolve) => setImmediate(resolve));
+		save.go.resolve();
+		// A failure bound only: a release that never finishes fails here instead of hanging the suite.
+		let bound: ReturnType<typeof setTimeout> | undefined;
 		try {
-			await releasing;
-			await saving;
+			await Promise.race([
+				Promise.all([releasing, saving]),
+				new Promise((_, reject) => {
+					bound = setTimeout(() => reject(new Error("the release did not finish")), 30_000);
+				}),
+			]);
 		} finally {
-			clearTimeout(fallback);
+			clearTimeout(bound);
 		}
 
+		assert.equal(landedAtShutdown, true, "the close told extensions it shut down only after the save had landed");
 		assert.equal(landedAtSpill, true, "the release wrote the history out only after the save had landed");
 		const bytes = store.historyBytes();
 		assert.ok(bytes.inMemory < NOTE_BYTES, `${bytes.inMemory} bytes of the released session stay in memory`);
