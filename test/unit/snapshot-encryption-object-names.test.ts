@@ -17,8 +17,10 @@ import {
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
 import { dataObjectKey, manifestObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+import { verifySnapshotManifests } from "../../packages/coding-agent/src/core/snapshot-storage/verify.js";
+import { loadBaseRefFromStore } from "../../packages/coding-agent/src/core/snapshots/base-image.js";
 import { loadImageManifestV3 } from "../../packages/coding-agent/src/core/snapshots/capture.js";
-import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
+import { baseMetadataObjectKey, SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 async function filesUnder(root: string): Promise<string[]> {
 	const out: string[] = [];
@@ -235,6 +237,76 @@ describe("client-side encrypted snapshot storage names objects without revealing
 		await assert.rejects(
 			() => loadImageManifestV3(other, "snap-x", sha),
 			isSetting([writer.keyFingerprint, other.keyFingerprint]),
+		);
+	});
+
+	it("names the setting to change when a base record is read without its key, or with another key, never damage", async () => {
+		const root = join(tempDir, "store");
+		const writer = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(16));
+		const baseId = `base-${"a".repeat(32)}`;
+		const record = bytes(JSON.stringify({ version: 1, baseId }));
+		await writer.putIfAbsent(baseMetadataObjectKey(baseId), record, {
+			sha256: sha256Bytes(record),
+			size: record.byteLength,
+		});
+		const other = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(17));
+		for (const [reader, fingerprints] of [
+			[new LocalSnapshotObjectStore(root), [writer.keyFingerprint]],
+			[other, [writer.keyFingerprint, other.keyFingerprint]],
+		] as const) {
+			const error = await loadBaseRefFromStore(reader, baseId).then(
+				() => undefined,
+				(caught: unknown) => caught as { code?: string; message: string },
+			);
+			assert.equal(error?.code, "invalid-setting");
+			for (const fingerprint of fingerprints) assert.match(error!.message, new RegExp(fingerprint, "u"));
+			assert.match(error!.message, /ATOMIC_SNAPSHOTS_ENCRYPTION_KEY/u);
+			assert.doesNotMatch(error!.message, /new chain|damaged|not valid JSON/u);
+		}
+	});
+
+	it("stops collection and verification on the key setting, deleting nothing, when storage is read without its key or with another", async () => {
+		const root = join(tempDir, "store");
+		const writer = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(18));
+		const live = bytes("a chunk a saved snapshot uses");
+		await publishSnapshot(writer, {
+			snapshotId: "snap-live",
+			blobs: [{ sha256: sha256Bytes(live), size: live.byteLength, source: live }],
+			manifestBytes: bytes(JSON.stringify({ version: 2, files: [{ path: "a", blobSha256: sha256Bytes(live) }] })),
+			graceSeconds: 3600,
+		});
+		const before = await filesUnder(root);
+		const other = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(19));
+		const isSetting = (error: unknown) =>
+			error instanceof SnapshotStoreError &&
+			error.code === "invalid-setting" &&
+			error.message.includes(writer.keyFingerprint);
+		for (const reader of [new LocalSnapshotObjectStore(root), other]) {
+			await assert.rejects(
+				() => collectSnapshotStoreGarbage(reader, { graceSeconds: 0, noActiveWriters: true }),
+				isSetting,
+			);
+			await assert.rejects(() => verifySnapshotManifests(reader), isSetting);
+		}
+		assert.deepEqual(await filesUnder(root), before);
+	});
+
+	it("still calls a manifest damaged under the right key damage", async () => {
+		const root = join(tempDir, "store");
+		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(20));
+		const manifest = bytes(JSON.stringify({ version: 3 }));
+		const sha = sha256Bytes(manifest);
+		await store.putIfAbsent(manifestObjectKey("snap-x"), manifest, { sha256: sha, size: manifest.byteLength });
+		const path = join(root, "manifests", "snap-x.json");
+		const stored = await readFile(path);
+		stored[stored.byteLength - 1] ^= 0xff;
+		await writeFile(path, stored);
+		await assert.rejects(
+			() => loadImageManifestV3(store, "snap-x", sha),
+			(error: unknown) =>
+				error instanceof SnapshotError &&
+				error.code === "corrupt" &&
+				/does not match the checksum/u.test(error.message),
 		);
 	});
 

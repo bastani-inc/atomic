@@ -21,6 +21,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { readWithoutKeyRefusal } from "./encryption.js";
 import { SnapshotStoreError } from "./errors.js";
 import { sleepAbortable } from "./retry.js";
 import { sha256Bytes } from "./stream-utils.js";
@@ -203,10 +204,29 @@ export async function forgetManifest(
 }
 
 /**
+ * Refuses an object that client-side encryption wrote, read from a store opened without it: the collector stops on
+ * the setting to change, deleting nothing, instead of reporting the object as damaged.
+ */
+function refuseReadWithoutKey(raw: Uint8Array, storageUrl: string, key: string, operation: string): void {
+	const refusal = readWithoutKeyRefusal(raw, storageUrl);
+	if (refusal === undefined) return;
+	throw new SnapshotStoreError({
+		code: "invalid-setting",
+		storageUrl,
+		key,
+		operation,
+		summary: refusal.summary,
+		hint: refusal.hint,
+		retryable: false,
+	});
+}
+
+/**
  * Extracts every referenced `data/sha256/<2-hex>/<64-hex>` key from a snapshot manifest JSON.
  * Walks known manifest reference fields defensively so every schema version's live blobs are marked.
  */
 export function extractManifestDataKeys(manifestBytes: Uint8Array, storageUrl = "", key = ""): Set<string> {
+	refuseReadWithoutKey(manifestBytes, storageUrl, key, "parseManifest");
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(new TextDecoder().decode(manifestBytes));
@@ -292,6 +312,7 @@ export function extractManifestDataKeys(manifestBytes: Uint8Array, storageUrl = 
  * stops before deleting anything a base may still need.
  */
 function extractBaseCompactKey(recordBytes: Uint8Array, storageUrl = "", key = ""): string {
+	refuseReadWithoutKey(recordBytes, storageUrl, key, "parseBaseRecord");
 	const corrupt = (summary: string, cause?: unknown): SnapshotStoreError =>
 		new SnapshotStoreError({
 			code: "corrupt",

@@ -32,6 +32,7 @@ import {
 	publishSnapshot,
 	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,
+	readWithoutKeyRefusal,
 	type SnapshotConfigResolutionInput,
 	type SnapshotObjectStore,
 	type SnapshotRemovedSettingNotice,
@@ -599,17 +600,11 @@ function corruptManifestError(
  * damage. Names the key ID the manifest was written with when it says one.
  */
 function refuseEncryptedManifest(raw: Uint8Array, storageUrl: string): void {
-	const magic = new TextDecoder().decode(raw.subarray(0, 6));
-	if (magic !== "ATENC2" && magic !== "ATENC1") return;
-	const keyId =
-		magic === "ATENC2" && raw.byteLength >= 16 ? Buffer.from(raw.subarray(8, 16)).toString("hex") : undefined;
+	const refusal = readWithoutKeyRefusal(raw, storageUrl);
+	if (refusal === undefined) return;
 	throw new SnapshotError({
 		code: "invalid-setting",
-		message:
-			`Snapshot storage ${storageUrl} is encrypted with client-side encryption` +
-			`${keyId === undefined ? "" : ` (key ID ${keyId})`}, but snapshot encryption isn't on here. ` +
-			"Set the key it was written with in ATOMIC_SNAPSHOTS_ENCRYPTION_KEY, or set snapshots.encryption.mode to " +
-			'"aes-256-gcm" with snapshots.encryption.keyFile.',
+		message: `${refusal.summary}. ${refusal.hint}`,
 		retryable: false,
 	});
 }
