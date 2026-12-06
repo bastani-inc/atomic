@@ -432,7 +432,7 @@ Prepared repository bases are shared across sessions for the same repository and
 - **URL:** `snapshots.baseStorage`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `--base-storage URL` / `--snapshots-base-storage URL`, or SDK `snapshots.baseStorage`.
 - **Optional separate credential (host-only, forbidden in `settings.json`):** `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `--base-credential-file PATH` / `--snapshots-base-credential-file PATH`, or SDK `snapshots.baseCredentialFile` / `snapshots.baseCredential`.
 
-When `snapshots.baseStorage` is set, Atomic downloads and verifies prepared bases from `baseStorage` while writing session chunks, manifests, and chain heads to `snapshots.storage`.
+When `snapshots.baseStorage` is set, Atomic downloads and verifies prepared bases from `baseStorage` while writing session chunks, manifests, and chain heads to `snapshots.storage`. With client-side encryption enabled (`snapshots.encryption.mode: "aes-256-gcm"`), `snapshots.baseStorage` is read using the same encryption key as the snapshots—prepare its bases with that key, because sessions with different keys can't share one base store (see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)).
 
 ### Trust model for storage write access
 
@@ -456,6 +456,8 @@ Chain heads (`heads/CHAIN_ID.json`) stay plaintext so cloud conditional compare-
 - **Chain and generation structure:** Which chains exist, how many generations each chain has, and when saves occur.
 
 Client-side encryption applies only to objects stored in snapshot storage—not the local mounted worktree, active disk images (`snapshots.imageDir`), cached prepared base images (`snapshots.baseCacheDir`), or the local read-through object cache (`snapshots.cacheDir`, which stores plaintext verified objects). Protect the machine's local storage with full-disk encryption and OS permissions (and set `snapshots.cacheMaxBytes` to `0` if you want to disable the local object cache).
+
+A separate base store (`snapshots.baseStorage`) is read with the same client-side encryption key as the snapshots, so prepare its bases with that key. Sessions with different keys can't share one base store: a base prepared without client-side encryption, or with another key, is refused with a message directing you to re-prepare it with `atomic snapshots base create` (or use a base store prepared with that key), and is never read as plaintext.
 
 ### Rotate prefix-scoped credential files
 
