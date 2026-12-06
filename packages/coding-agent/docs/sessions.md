@@ -266,7 +266,7 @@ Key `history://` rules:
 When a `history://` read or search runs longer than 10 seconds (for example against a large or remote PostgreSQL database), Atomic moves it to the background automatically, shows a live status line such as `Search(history-3) · continues in background`, and delivers a completion notice when finished:
 
 - **Two-minute limit:** A background history task runs for at most **2 minutes** from the start of its tool call, shared by every `history://` URL that call names. It then returns what it found, with a `continue with` URL for each URL it didn't finish. Atomic doesn't read a URL that the call reaches after the limit: its line says `the time budget ran out before this search started` and gives its `continue with` URL. It ends sooner when it finishes, when it reaches one of the caps above (also returning a `continue with` URL), when you stop it with `kill`, or when the session closes or reloads.
-- **Separate concurrency pool:** A session runs up to **4** active history tasks at once (separate from the 64 background shell commands) and retains the 16 most recently finished history results for late waits.
+- **Separate concurrency pool:** A session runs up to **4** active history tasks at once (separate from the [shell command slots](/background-tasks#shell-command-slots)) and retains the 16 most recently finished history results for late waits.
 
 For tool `wait` options and `kill({ id })`, see [Background history searches](/background-tasks#background-history-searches) and [Background tasks reference](/background-tasks/reference).
 
