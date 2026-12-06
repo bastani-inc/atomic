@@ -33,6 +33,7 @@ import {
 	open,
 	readdir,
 	readFile,
+	readlink,
 	realpath,
 	rename,
 	rm,
@@ -3129,27 +3130,52 @@ export function windowsRefuseNewEntriesScript(mountPoint: string, imagePath?: st
 		`$mp = ${psEscapeSingle(mountPoint)}`,
 		`$img = ${psEscapeSingle(imagePath ?? "")}`,
 		"function Kind { $item = Get-Item -LiteralPath $mp -Force -ErrorAction SilentlyContinue; if (-not $item) { return 'missing' }; if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { if ($item.Attributes -band [System.IO.FileAttributes]::Directory) { return 'folder' }; return 'file' }; $part = @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') } })[0]; if (-not $part) { return 'link' }; if (-not $img) { return 'other-volume' }; $location = (Get-Disk -Number $part.DiskNumber -ErrorAction SilentlyContinue).Location; if ($location -and [System.IO.Path]::GetFullPath($location) -ieq [System.IO.Path]::GetFullPath($img)) { return 'mounted' }; return 'other-volume' }",
+		// The folder's own access rules (the DACL, `D:`, as icacls saves them for the folder itself), in their order: the
+		// refusal counts when a deny for everyone set on the folder itself (not inherited, not only for what it holds)
+		// comes before any rule that lets anyone at all add files or folders there (whoever it names may be the program
+		// writing).
+		"function Mask([string]$rights) { if ($rights -match '^0x') { $m = [Convert]::ToInt32($rights.Substring(2), 16); if ($m -band 0x50000000) { $m = $m -bor 6 }; return $m }; $m = 0; foreach ($r in [regex]::Matches($rights, '..')) { switch ($r.Value) { 'DC' { $m = $m -bor 2 } 'LC' { $m = $m -bor 4 } 'FA' { $m = $m -bor 6 } 'FW' { $m = $m -bor 6 } 'GA' { $m = $m -bor 6 } 'GW' { $m = $m -bor 6 } } }; return $m }",
+		"function Refused { $saved = Join-Path ([System.IO.Path]::GetTempPath()) ('atomic-rules-' + [guid]::NewGuid().ToString('N') + '.txt'); & icacls.exe $mp /save $saved /L 2>&1 | Out-Null; $sddl = ''; if (Test-Path -LiteralPath $saved) { $sddl = Get-Content -LiteralPath $saved -Raw -Encoding Unicode; Remove-Item -LiteralPath $saved -Force -ErrorAction SilentlyContinue }; $dacl = [regex]::Match($sddl, 'D:[A-Z]*((?:\\([^)]*\\))*)'); if (-not $dacl.Success) { return $false }; foreach ($ace in [regex]::Matches($dacl.Groups[1].Value, '\\(([A-Z]+);([A-Z]*);([^;]*);[^;]*;[^;]*;([^;)]*)\\)')) { $type = $ace.Groups[1].Value; $flags = @([regex]::Matches($ace.Groups[2].Value, '..') | ForEach-Object { $_.Value }); $mask = Mask $ace.Groups[3].Value; $sid = $ace.Groups[4].Value; if ($type -eq 'A' -and $flags -notcontains 'IO' -and ($mask -band 6)) { return $false }; if ($type -eq 'D' -and @('WD', 'S-1-1-0') -contains $sid -and $flags -notcontains 'ID' -and $flags -notcontains 'IO' -and (($mask -band 6) -eq 6)) { return $true } }; return $false }",
 		"$before = Kind",
 		"if ($before -eq 'missing') { 'NOT_DENIED' + [char]9 + 'the folder isn''t there'; exit 0 }",
 		"if ($before -eq 'file') { 'NOT_DENIED' + [char]9 + 'it is a file, not a folder, so Atomic left it alone'; exit 0 }",
 		"if ($before -eq 'link') { 'NOT_DENIED' + [char]9 + 'it is a link, so Atomic left it alone'; exit 0 }",
 		"if ($before -eq 'other-volume') { 'NOT_DENIED' + [char]9 + 'a volume Atomic didn''t mount there is mounted at it, so Atomic left it alone'; exit 0 }",
-		"$out = & icacls.exe $mp /deny '*S-1-1-0:(OI)(CI)(WD,AD)' /L 2>&1 | Out-String",
+		// Set only when the folder doesn't refuse new entries yet, so the rule isn't added again at every mount or detach.
+		"if (Refused) { 'DENIED'; exit 0 }",
+		// icacls's own words: an error line PowerShell wraps in an error record is taken by its message alone.
+		"$out = (& icacls.exe $mp /deny '*S-1-1-0:(OI)(CI)(WD,AD)' /L 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } } | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.Trim() }) -join ' '",
 		"$code = $LASTEXITCODE",
 		"if ((Kind) -ne $before) { 'NOT_DENIED' + [char]9 + 'it turned into a link, or something else, while Atomic set its rules'; exit 0 }",
-		"$saved = Join-Path ([System.IO.Path]::GetTempPath()) ('atomic-rules-' + [guid]::NewGuid().ToString('N') + '.txt')",
-		"& icacls.exe $mp /save $saved /L 2>&1 | Out-Null",
-		"$sddl = ''; if (Test-Path -LiteralPath $saved) { $sddl = Get-Content -LiteralPath $saved -Raw -Encoding Unicode; Remove-Item -LiteralPath $saved -Force -ErrorAction SilentlyContinue }",
-		// Only the folder's own access rules (the DACL, `D:`), in their order: the deny counts when it is set on the
-		// folder itself (not inherited, not only for what the folder holds) and no rule before it lets anyone at all add
-		// files or folders there (whoever it names may be the program writing).
-		"$denied = $false",
-		"$dacl = [regex]::Match($sddl, 'D:[A-Z]*((?:\\([^)]*\\))*)')",
-		"function Mask([string]$rights) { if ($rights -match '^0x') { $m = [Convert]::ToInt32($rights.Substring(2), 16); if ($m -band 0x50000000) { $m = $m -bor 6 }; return $m }; $m = 0; foreach ($r in [regex]::Matches($rights, '..')) { switch ($r.Value) { 'DC' { $m = $m -bor 2 } 'LC' { $m = $m -bor 4 } 'FA' { $m = $m -bor 6 } 'FW' { $m = $m -bor 6 } 'GA' { $m = $m -bor 6 } 'GW' { $m = $m -bor 6 } } }; return $m }",
-		"if ($dacl.Success) { foreach ($ace in [regex]::Matches($dacl.Groups[1].Value, '\\(([A-Z]+);([A-Z]*);([^;]*);[^;]*;[^;]*;([^;)]*)\\)')) { $type = $ace.Groups[1].Value; $flags = @([regex]::Matches($ace.Groups[2].Value, '..') | ForEach-Object { $_.Value }); $mask = Mask $ace.Groups[3].Value; $sid = $ace.Groups[4].Value; $everyone = @('WD', 'S-1-1-0') -contains $sid; if ($type -eq 'A' -and $flags -notcontains 'IO' -and ($mask -band 6)) { break }; if ($type -eq 'D' -and $everyone -and $flags -notcontains 'ID' -and $flags -notcontains 'IO' -and (($mask -band 6) -eq 6)) { $denied = $true; break } } }",
-		// Only when this icacls run set it: an older refusal still in the rules says nothing about this one.
-		"if ($denied -and $code -eq 0) { 'DENIED' } else { 'NOT_DENIED' + [char]9 + ('icacls exited ' + $code + ': ' + (($out -split \"`r?`n\" | Where-Object { $_.Trim() }) -join ' ')) }",
+		// Only when this icacls run set it and the folder's own rules then show it.
+		"if ($code -eq 0 -and (Refused)) { 'DENIED' } else { 'NOT_DENIED' + [char]9 + ('icacls exited ' + $code + ': ' + $out) }",
 	].join("; ");
+}
+
+/**
+ * Why a worktree can't be mounted at `mountPoint` because something other than a folder is there: a link (on Windows a
+ * junction or symbolic link), which the mount would cover while writes could still reach where it points, or a file.
+ * `undefined` for a folder, or nothing, there.
+ */
+export async function mountFolderKindRefusal(mountPoint: string): Promise<SnapshotError | undefined> {
+	const st = await lstat(mountPoint).catch(() => undefined);
+	if (st === undefined || st.isDirectory()) return undefined;
+	if (st.isSymbolicLink()) {
+		const pointsAt = await readlink(mountPoint)
+			.then((target) => target.replace(/^\\\\\?\\/u, "").replace(/(?<=[^:\\/])[\\/]+$/u, ""))
+			.catch(() => "another folder");
+		const removeLink = process.platform === "win32" ? `cmd /c rmdir "${mountPoint}"` : `rm "${mountPoint}"`;
+		return new SnapshotError({
+			code: "target-not-empty",
+			message: `"${mountPoint}" is a link (a junction or symbolic link) to "${pointsAt}", so Atomic won't mount a worktree there. Remove the link itself (\`${removeLink}\`), which leaves "${pointsAt}" as it is, or choose another folder.`,
+			retryable: false,
+		});
+	}
+	return new SnapshotError({
+		code: "target-not-empty",
+		message: `"${mountPoint}" is a file, not a folder, so Atomic won't mount a worktree there. Move it aside or choose another folder.`,
+		retryable: false,
+	});
 }
 
 /** What a person reads when Windows wouldn't make the worktree folder refuse new files (see `unprotectedWorktreeFolder`). */
@@ -3223,6 +3249,8 @@ function createWindowsMountController(): SnapshotMountController {
 		if (unprotected !== undefined) noteUnprotectedFolder(mountPoint, unprotected);
 	};
 	const prepareFolder = async (mountPoint: string): Promise<void> => {
+		const kind = await mountFolderKindRefusal(mountPoint);
+		if (kind !== undefined) throw kind;
 		try {
 			if ((await stat(mountPoint)).isDirectory()) return;
 		} catch {

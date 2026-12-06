@@ -62,6 +62,21 @@ describe("atomic snapshots save --force", () => {
 		return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
 	};
 
+	it("gives a Windows folder that wouldn't refuse new files in the JSON report, and as a warning otherwise", async () => {
+		const unprotectedFolder = { folder: "C:\\work\\repo", reason: "icacls exited 5: Access is denied." };
+		saves.outcomes.push({ ...SAVED, unprotectedFolder });
+		const json = await run(["save", "--json"]);
+		assert.equal(json.code, 0);
+		assert.deepEqual(JSON.parse(json.stdout).unprotectedFolder, unprotectedFolder);
+
+		saves.outcomes.push({ ...SAVED, unprotectedFolder });
+		const text = await run(["save"]);
+		assert.equal(
+			text.stderr,
+			'Warning: Windows wouldn\'t make "C:\\work\\repo" refuse new files while the worktree is detached (icacls exited 5: Access is denied.), so a program can still write there while a save has it detached; the save then keeps what it finds beside the worktree and says so.',
+		);
+	});
+
 	it("warns once that programs using the worktree will fail their writes, then saves with force", async () => {
 		saves.outcomes.push(SAVED);
 
