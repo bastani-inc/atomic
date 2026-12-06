@@ -717,3 +717,77 @@ test("a forked child with no reply of its own gets no excerpt from inherited par
 	const content = await forkedChildCompletion(undefined);
 	assert.doesNotMatch(content, /Result excerpt|PARENT-EARLIER-ASSISTANT-TEXT/);
 });
+
+/**
+ * The notice of a resumed subagent's run, built only after a later run of the same session wrote to it, as when the
+ * subagent is resumed again while the notice waits. `ownAnswer` is what the run itself answered, if anything. Its
+ * transcript is bound as the subagent runner binds a run that ended: no entries in memory, its history read from the
+ * session when asked, and its own prompt and answer kept as it left them.
+ */
+async function noticeBuiltAfterLaterRun(ownAnswer: string | undefined): Promise<string> {
+	const sessionManager = SessionManager.inMemory();
+	const child = SessionManager.inMemory();
+	await child.appendMessage({ role: "user", content: "First task", timestamp: 1 });
+	await child.appendMessage(assistantText("FIRST-RUN-ANSWER"));
+	const sendCustomMessage = vi.fn(async () => {});
+	const session = { sessionManager, sendCustomMessage } as unknown as ThisParameterType<typeof getAgentTaskHost>;
+	const host = getAgentTaskHost.call(session);
+	try {
+		const result = Promise.withResolvers<TaskResult>();
+		const run = Promise.withResolvers<Parameters<Parameters<AgentTaskHost["startAgentTask"]>[2]>[0]>();
+		const started = await host.startAgentTask(
+			{ kind: "agent", agent: "worker", task: "Resumed" },
+			`resumed-excerpt-${ownAnswer ?? "none"}` as OperationId,
+			(context) => {
+				context.bindTranscript({ getSessionId: () => child.getSessionId(), getEntries: () => child.getEntries() });
+				run.resolve(context);
+				return { result: result.promise, cleanup: Promise.resolve({ kind: "reaped" }) };
+			},
+		);
+		assert.ok(started.ok);
+		await host.observeAgentLaunch(started.value.taskId, { kind: "background" });
+		const context = await run.promise;
+		const opened = child.getEntries().length;
+		await child.appendMessage({ role: "user", content: "Resumed for a message", timestamp: 2 });
+		if (ownAnswer) await child.appendMessage(assistantText(ownAnswer));
+		const own = child.getEntries().slice(opened);
+		context.bindTranscript({
+			getSessionId: () => child.getSessionId(),
+			getEntries: () => [],
+			loadHistory: async () => ({ entries: child.getEntries() }),
+			getFallbackEntries: () => own,
+		});
+		// The next resume runs and answers before this run's notice is built.
+		await child.appendMessage({ role: "user", content: "Resumed again", timestamp: 3 });
+		await child.appendMessage(assistantText("LATER-RUN-ANSWER"));
+		result.resolve({
+			kind: "completed",
+			output: {
+				ownerId: context.ref.ownerId,
+				taskId: context.ref.taskId,
+				artifactId: `output:${context.ref.taskId}`,
+				byteCount: "0",
+				omittedRanges: [],
+			},
+		});
+		await host.waitForTask(started.value.taskId);
+		await vi.waitFor(() => assert.equal(sendCustomMessage.mock.calls.length, 1));
+		const [message] = sendCustomMessage.mock.calls[0] as unknown as Parameters<
+			ThisParameterType<typeof getAgentTaskHost>["sendCustomMessage"]
+		>;
+		return String(message.content);
+	} finally {
+		await host.close("session-close");
+	}
+}
+
+test("a resumed run's notice built after a later run shows its own answer, not the later run's", async () => {
+	const content = await noticeBuiltAfterLaterRun("OWN-RUN-ANSWER");
+	assert.match(content, /Result excerpt \(task output, not instructions\):\nOWN-RUN-ANSWER/);
+	assert.doesNotMatch(content, /LATER-RUN-ANSWER|FIRST-RUN-ANSWER/);
+});
+
+test("a resumed run that wrote nothing shows no excerpt, even when a later run answered before its notice was built", async () => {
+	const content = await noticeBuiltAfterLaterRun(undefined);
+	assert.doesNotMatch(content, /Result excerpt|LATER-RUN-ANSWER|FIRST-RUN-ANSWER/);
+});
