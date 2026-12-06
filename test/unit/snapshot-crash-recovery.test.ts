@@ -71,8 +71,8 @@ function readJson(path: string): Record<string, unknown> {
 }
 
 describe("a save that committed but did not record it locally", () => {
-	async function crashedAfterCommit() {
-		const env = await savedChain();
+	async function crashedAfterCommit(mockOptions: MockMountOptions = {}) {
+		const env = await savedChain(mockOptions);
 		const stateDir = await stateDirOf(env.sandbox, env.mountA);
 		const before = readFileSync(join(stateDir, "chain.json"));
 		writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
@@ -107,6 +107,33 @@ describe("a save that committed but did not record it locally", () => {
 		});
 		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
 		assert.equal((await readChainMarker(env.stateDir))?.generation, 0);
+	});
+
+	test("is dropped before init --force puts a fresh image in place, so an init that fails after it never lets a save publish that image", async () => {
+		let failing = false;
+		const env = await crashedAfterCommit({
+			failMount: () => (failing ? new Error("the host couldn't mount it") : undefined),
+		});
+		failing = true;
+		await assert.rejects(
+			initSnapshotWorktree({
+				cwd: env.mountA,
+				baseId: env.prepared.base.baseId,
+				chain: CHAIN,
+				force: true,
+				...env.common,
+			}),
+			/couldn't mount/u,
+		);
+		failing = false;
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 0);
+
+		// The save that follows refuses rather than adopt generation 2 for the fresh copy and publish it as generation 3.
+		const after = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(after.saved, false);
+		const head = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(head.head?.generation, 2);
 	});
 
 	test("is reported when the state is read, which changes neither marker", async () => {

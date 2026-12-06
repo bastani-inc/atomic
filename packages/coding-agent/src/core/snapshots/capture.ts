@@ -1651,13 +1651,39 @@ export async function initSnapshotWorktreeInternal(
 		// controller or mount helper owns its image bytes.
 		const builtInController =
 			(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper;
+		const initMarker: WorktreeChainMarker = {
+			version: 2,
+			worktreeId,
+			chain,
+			...(config.storage ? { storageUrl: config.storage } : {}),
+			generation: 0,
+			snapshotId: "",
+			manifestSha256: "",
+			baseId: base.baseId,
+			baseRawSha256: base.rawSha256,
+			imagePath,
+			mountPoint,
+			imageFormat: format,
+			imageBytes: base.imageBytes,
+			updatedAt: new Date().toISOString(),
+		};
+		// Before the image path holds the fresh copy, nothing may still describe the image it replaces: a pending marker
+		// of a save that stopped before recording its generation, or the chain marker. Otherwise an init that stops after
+		// the copy is in place (a failed mount, a crash) would leave a later save adopting that generation for the copy.
+		const supersedeMarkers = async (): Promise<void> => {
+			await clearPendingSaveMarker(stateDir);
+			await writeChainMarker(stateDir, initMarker);
+		};
 		try {
 			if (builtInController) await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain });
 			// The image path never has another image replaced by surprise: one there (an earlier init, or a file that
 			// appeared meanwhile) is kept unless the caller forces a fresh copy of the base.
 			if (options.force === true) {
+				await supersedeMarkers();
 				await renameNewFile(stagedImagePath, imagePath, options.signal);
-			} else if (!(await publishNewFile(stagedImagePath, imagePath, options.signal))) {
+			} else if (await publishNewFile(stagedImagePath, imagePath, options.signal)) {
+				await supersedeMarkers();
+			} else {
 				throw new SnapshotError({
 					code: "chain-conflict",
 					message:
@@ -1691,24 +1717,8 @@ export async function initSnapshotWorktreeInternal(
 			inBackground: listingBeforeMount.inBackground,
 			cancel: listingBeforeMount.cancel,
 		});
-		// A save that stopped before it recorded its generation here left a pending marker for the image this init
-		// replaced: it no longer describes this worktree, so no later save or restore adopts it.
-		await clearPendingSaveMarker(stateDir);
-
 		await writeChainMarker(stateDir, {
-			version: 2,
-			worktreeId,
-			chain,
-			...(config.storage ? { storageUrl: config.storage } : {}),
-			generation: 0,
-			snapshotId: "",
-			manifestSha256: "",
-			baseId: base.baseId,
-			baseRawSha256: base.rawSha256,
-			imagePath,
-			mountPoint,
-			imageFormat: format,
-			imageBytes: base.imageBytes,
+			...initMarker,
 			...(imageStamp ? { imageStamp } : {}),
 			...listingFields,
 			imageGeneration: 0,

@@ -534,41 +534,70 @@ export async function writeChainMarker(stateDir: string, marker: WorktreeChainMa
 	const previous = await readChainMarker(stateDir).catch(() => undefined);
 	await writeJsonAtomic(chainMarkerPath(stateDir), marker);
 	const current: unknown = marker.backgroundListing?.readId;
+	// Nothing is removed while a marker that may name a listing can't be read: it could name the one removed.
+	const named = await listingReadsNamed(stateDir);
+	if (named === undefined) return;
 	// The listing the replaced marker named is retired once the new marker is in place (until then, say when a save
 	// fails before it writes its marker, it stays current), and a read of this process still running for it keeps nothing.
-	const previousRead: unknown = previous?.backgroundListing?.readId;
 	// A save stopped between writing the chain marker and clearing its pending marker leaves both naming one listing:
 	// that listing stays while the pending marker names it, and a later write's sweep removes it once nothing does.
-	const pendingRead = (await readPendingSaveMarker(stateDir).catch(() => undefined))?.backgroundListing?.readId;
+	const previousRead: unknown = previous?.backgroundListing?.readId;
 	if (
 		typeof previousRead === "string" &&
 		READ_ID_PATTERN.test(previousRead) &&
 		previousRead !== current &&
-		previousRead !== pendingRead
+		!named.has(previousRead)
 	) {
 		if (listingReadsInFlight.has(listingReadKey(stateDir, previousRead))) {
 			retiredListingReads.add(listingReadKey(stateDir, previousRead));
 		}
 		await unlink(backgroundListingPath(stateDir, previousRead)).catch(() => {});
 	}
-	// A read in another process that ended after its marker was replaced leaves a file nothing reads: one that old is
-	// removed.
+	// A read in another process that ended after its marker was replaced leaves a file nothing reads: one that old, which
+	// neither marker names, is removed. Only a save, restore or init that holds the worktree's lock writes either marker,
+	// so they can't change while this runs.
 	const names = await readdir(stateDir).catch(() => [] as string[]);
 	for (const name of names) {
 		if (!name.startsWith(BACKGROUND_LISTING_PREFIX) || !name.endsWith(".json")) continue;
 		const readId = name.slice(BACKGROUND_LISTING_PREFIX.length, -".json".length);
-		if (!READ_ID_PATTERN.test(readId) || readId === current) continue;
+		if (!READ_ID_PATTERN.test(readId) || readId === current || named.has(readId)) continue;
 		const st = await lstat(join(stateDir, name)).catch(() => undefined);
 		if (st === undefined || !st.isFile() || Date.now() - st.mtimeMs < ORPHAN_LISTING_AGE_MS) continue;
-		// Nor one that a save's pending marker (which a restart adopts) or the marker in place names right before it goes.
-		// The pending marker is read first: adopting it writes the chain marker before it clears the pending one, so a
-		// listing that moves from one to the other is seen in at least one of the two reads.
-		const pending = await readPendingSaveMarker(stateDir).catch(() => undefined);
-		if (pending?.backgroundListing?.readId === readId) continue;
-		const inPlace = await readChainMarker(stateDir).catch(() => undefined);
-		if (inPlace?.backgroundListing?.readId === readId) continue;
 		await unlink(join(stateDir, name)).catch(() => {});
 	}
+}
+
+/**
+ * The background listing reads the pending save marker and the chain marker name, read from their files as they are
+ * (a marker that is otherwise malformed may still name one); `undefined` when either file exists but can't be read or
+ * parsed, or the state folder isn't private, so a cleanup can't tell which listings are still named.
+ */
+async function listingReadsNamed(stateDir: string): Promise<Set<string> | undefined> {
+	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
+	const named = new Set<string>();
+	for (const path of [pendingSaveMarkerPath(stateDir), chainMarkerPath(stateDir)]) {
+		let raw: string;
+		try {
+			raw = await readFile(path, "utf8");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+			return undefined;
+		}
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(raw);
+		} catch {
+			return undefined;
+		}
+		if (parsed === null || typeof parsed !== "object") return undefined;
+		const listing: unknown = (parsed as { backgroundListing?: unknown }).backgroundListing;
+		if (listing === undefined || listing === null) continue;
+		if (typeof listing !== "object") return undefined;
+		const readId: unknown = (listing as { readId?: unknown }).readId;
+		if (typeof readId !== "string") return undefined;
+		named.add(readId);
+	}
+	return named;
 }
 
 export async function readPendingSaveMarker(stateDir: string): Promise<WorktreeChainMarker | undefined> {
