@@ -1,4 +1,4 @@
-//! A copy-on-write clone of a file on macOS (`clonefile(2)`).
+//! A copy-on-write clone of a file on macOS (`fclonefileat(2)`).
 //!
 //! Node's `fs.copyFile` with `COPYFILE_FICLONE_FORCE` fails with `ENOSYS` on macOS, and runtimes differ in how they
 //! clone there, so a worktree snapshot clones its disk images through this binding: the clone shares every block of the
@@ -6,105 +6,179 @@
 
 use napi_derive::napi;
 
-/// Why `cloneFile` could not make a clone.
+/// What `cloneFile` did: the clone was made from the regular file it reports, or it failed for the reason given.
 #[napi(object)]
-pub struct CloneFileFailure {
-	/// The cause as an error name, such as `ENOTSUP` (the volume can't clone), `EXDEV` (another volume), `EEXIST`, or
-	/// `ENOSYS` off macOS.
-	pub code: String,
-	pub message: String,
+pub struct CloneFileOutcome {
+	/// Set when no clone was made: the cause as an error name, such as `ENOTSUP` (the volume can't clone), `EXDEV`
+	/// (another volume), `EEXIST` (`destination` exists), `ELOOP` (`source` is a link), `EFTYPE` (`source` isn't a
+	/// regular file), or `ENOSYS` off macOS.
+	pub code: Option<String>,
+	/// What failed, for messages; set with `code`.
+	pub message: Option<String>,
+	/// The cloned source file's device and inode numbers, in decimal, when the clone was made.
+	pub device: Option<String>,
+	pub inode: Option<String>,
+	/// The clone's size in bytes, when it was made.
+	pub size: Option<f64>,
 }
 
-/// Creates `destination` as an APFS clone of `source`, owned by the caller, on a worker thread, and resolves to
-/// nothing, or to why it failed. `destination` must not exist, and a link at `source` is not followed.
+/// Creates `destination` as an APFS clone of the regular file at `source`, on a worker thread. A link at `source` is
+/// refused, `destination` must not exist, and the clone is the caller's own. The source is opened once and cloned
+/// through that descriptor, and the clone is checked to be a regular file whose size lies between the source's size
+/// just before and just after the clone (a live disk image can grow meanwhile).
 #[napi(js_name = "cloneFile")]
-pub async fn clone_file(
-	source: String,
-	destination: String,
-) -> napi::Result<Option<CloneFileFailure>> {
+pub async fn clone_file(source: String, destination: String) -> napi::Result<CloneFileOutcome> {
 	#[cfg(target_os = "macos")]
 	{
-		let failure = napi::tokio::task::spawn_blocking(move || {
-			clone_file_now(&source, &destination).err().map(|error| CloneFileFailure {
-				code: errno_name(error.raw_os_error()).to_string(),
-				message: format!("clonefile '{source}' to '{destination}': {error}"),
-			})
+		napi::tokio::task::spawn_blocking(move || match macos::clone(&source, &destination) {
+			Ok(cloned) => CloneFileOutcome {
+				code: None,
+				message: None,
+				device: Some(cloned.device.to_string()),
+				inode: Some(cloned.inode.to_string()),
+				size: Some(cloned.size as f64),
+			},
+			Err((code, error)) => CloneFileOutcome {
+				code: Some(code.to_string()),
+				message: Some(format!("cloning '{source}' to '{destination}': {error}")),
+				device: None,
+				inode: None,
+				size: None,
+			},
 		})
 		.await
-		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))?;
-		Ok(failure)
+		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))
 	}
 	#[cfg(not(target_os = "macos"))]
 	{
 		let _ = (source, destination);
-		Ok(Some(CloneFileFailure {
-			code: "ENOSYS".to_string(),
-			message: "cloneFile is only supported on macOS".to_string(),
-		}))
+		Ok(CloneFileOutcome {
+			code: Some("ENOSYS".to_string()),
+			message: Some("cloneFile is only supported on macOS".to_string()),
+			device: None,
+			inode: None,
+			size: None,
+		})
 	}
 }
 
 #[cfg(target_os = "macos")]
-fn clone_file_now(source: &str, destination: &str) -> std::io::Result<()> {
-	/// `<sys/clonefile.h>`: don't follow a link at the source, and make the clone the caller's own.
-	const CLONE_NOFOLLOW: u32 = 0x0001;
+mod macos {
+	use std::ffi::CString;
+	use std::fs::{File, OpenOptions};
+	use std::io;
+	use std::os::fd::AsRawFd;
+	use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+	/// `<sys/clonefile.h>`: the clone is the caller's own, not the source owner's.
 	const CLONE_NOOWNERCOPY: u32 = 0x0002;
-	let nul = |_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte");
-	let source = std::ffi::CString::new(source).map_err(nul)?;
-	let destination = std::ffi::CString::new(destination).map_err(nul)?;
-	// SAFETY: both paths are NUL-terminated and outlive the call.
-	if unsafe {
-		libc::clonefile(source.as_ptr(), destination.as_ptr(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)
-	} == 0
-	{
-		Ok(())
-	} else {
-		Err(std::io::Error::last_os_error())
-	}
-}
 
-#[cfg(target_os = "macos")]
-fn errno_name(errno: Option<i32>) -> &'static str {
-	match errno {
-		Some(libc::ENOTSUP) => "ENOTSUP",
-		Some(libc::EOPNOTSUPP) => "EOPNOTSUPP",
-		Some(libc::EXDEV) => "EXDEV",
-		Some(libc::EEXIST) => "EEXIST",
-		Some(libc::ENOENT) => "ENOENT",
-		Some(libc::EACCES) => "EACCES",
-		Some(libc::EPERM) => "EPERM",
-		Some(libc::ENOSPC) => "ENOSPC",
-		Some(libc::EDQUOT) => "EDQUOT",
-		Some(libc::EROFS) => "EROFS",
-		Some(libc::EINVAL) => "EINVAL",
-		Some(libc::ENOTDIR) => "ENOTDIR",
-		Some(libc::EISDIR) => "EISDIR",
-		_ => "EIO",
+	pub struct Cloned {
+		pub device: u64,
+		pub inode: u64,
+		pub size: u64,
+	}
+
+	fn open_no_follow(path: &str) -> io::Result<File> {
+		OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
+	}
+
+	pub fn clone(source: &str, destination: &str) -> Result<Cloned, (&'static str, io::Error)> {
+		let failed = |error: io::Error| (errno_name(error.raw_os_error()), error);
+		let source_file = open_no_follow(source).map_err(failed)?;
+		let before = source_file.metadata().map_err(failed)?;
+		if !before.file_type().is_file() {
+			return Err(("EFTYPE", io::Error::other("the source is not a regular file")));
+		}
+		let c_destination = CString::new(destination)
+			.map_err(|_| ("EINVAL", io::Error::other("the destination contains a NUL byte")))?;
+		// SAFETY: `source_file` is open and `c_destination` is NUL-terminated; `AT_FDCWD` resolves it as `open` does.
+		let rc = unsafe {
+			libc::fclonefileat(
+				source_file.as_raw_fd(),
+				libc::AT_FDCWD,
+				c_destination.as_ptr(),
+				CLONE_NOOWNERCOPY,
+			)
+		};
+		if rc != 0 {
+			return Err(failed(io::Error::last_os_error()));
+		}
+		let after = source_file.metadata().map_err(failed)?;
+		let clone = open_no_follow(destination).and_then(|file| file.metadata()).map_err(failed)?;
+		if !clone.file_type().is_file() || clone.len() < before.len() || clone.len() > after.len() {
+			return Err((
+				"EIO",
+				io::Error::other(format!(
+					"the clone is not a regular file of the source's size ({} bytes, source {}..{} bytes)",
+					clone.len(),
+					before.len(),
+					after.len()
+				)),
+			));
+		}
+		Ok(Cloned { device: before.dev(), inode: before.ino(), size: clone.len() })
+	}
+
+	pub fn errno_name(errno: Option<i32>) -> &'static str {
+		match errno {
+			Some(libc::ENOTSUP) => "ENOTSUP",
+			Some(libc::EOPNOTSUPP) => "EOPNOTSUPP",
+			Some(libc::EXDEV) => "EXDEV",
+			Some(libc::EEXIST) => "EEXIST",
+			Some(libc::ENOENT) => "ENOENT",
+			Some(libc::ELOOP) => "ELOOP",
+			Some(libc::EACCES) => "EACCES",
+			Some(libc::EPERM) => "EPERM",
+			Some(libc::ENOSPC) => "ENOSPC",
+			Some(libc::EDQUOT) => "EDQUOT",
+			Some(libc::EROFS) => "EROFS",
+			Some(libc::EINVAL) => "EINVAL",
+			Some(libc::ENOTDIR) => "ENOTDIR",
+			Some(libc::EISDIR) => "EISDIR",
+			_ => "EIO",
+		}
 	}
 }
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-	use super::*;
+	use std::os::unix::fs::MetadataExt;
+
+	use super::macos::clone;
 
 	#[test]
-	fn clones_a_file_and_names_why_a_clone_fails() {
+	fn clones_a_regular_file_and_refuses_links_and_existing_destinations() {
 		let dir = std::env::temp_dir().join(format!("atomic-clone-file-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(&dir).unwrap();
 		let source = dir.join("source");
-		let clone = dir.join("clone");
+		let copy = dir.join("clone");
 		std::fs::write(&source, b"blocks").unwrap();
-		clone_file_now(&source.to_string_lossy(), &clone.to_string_lossy()).unwrap();
-		assert_eq!(std::fs::read(&clone).unwrap(), b"blocks");
+		let cloned = clone(&source.to_string_lossy(), &copy.to_string_lossy()).unwrap();
+		let source_meta = std::fs::metadata(&source).unwrap();
+		assert_eq!(
+			(cloned.device, cloned.inode, cloned.size),
+			(source_meta.dev(), source_meta.ino(), 6)
+		);
+		assert_eq!(std::fs::read(&copy).unwrap(), b"blocks");
 
-		let exists = clone_file_now(&source.to_string_lossy(), &clone.to_string_lossy()).unwrap_err();
-		assert_eq!(errno_name(exists.raw_os_error()), "EEXIST");
-		let missing = clone_file_now(
-			&dir.join("missing").to_string_lossy(),
-			&dir.join("other").to_string_lossy(),
-		)
-		.unwrap_err();
-		assert_eq!(errno_name(missing.raw_os_error()), "ENOENT");
+		std::fs::write(dir.join("kept"), b"someone else's").unwrap();
+		let (code, _) =
+			clone(&source.to_string_lossy(), &dir.join("kept").to_string_lossy()).err().unwrap();
+		assert_eq!(code, "EEXIST");
+		assert_eq!(std::fs::read(dir.join("kept")).unwrap(), b"someone else's");
+
+		let link = dir.join("link");
+		std::os::unix::fs::symlink(&source, &link).unwrap();
+		let (code, _) =
+			clone(&link.to_string_lossy(), &dir.join("from-link").to_string_lossy()).err().unwrap();
+		assert_eq!(code, "ELOOP");
+		assert!(!dir.join("from-link").exists());
+
+		let (code, _) =
+			clone(&dir.to_string_lossy(), &dir.join("from-folder").to_string_lossy()).err().unwrap();
+		assert_eq!(code, "EFTYPE");
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

@@ -14,6 +14,7 @@ import {
 	rmSync,
 	statfsSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
@@ -416,6 +417,18 @@ describe("turn-end saves on macOS", () => {
 			);
 			const clones = () =>
 				readdirSync(join(root, "images")).filter((name) => name.startsWith(".atomic-checkpoint-"));
+			assert.deepEqual(clones(), []);
+
+			// A link to the shown image is not the image: it is refused, not followed.
+			const link = join(root, "images", "link.sparseimage");
+			symlinkSync(shown, link);
+			await assert.rejects(
+				controller.checkpoint!({ ...context, imagePath: link }),
+				(error: unknown) =>
+					error instanceof SnapshotError &&
+					error.code === "not-mounted" &&
+					/not a regular file/u.test(error.message),
+			);
 			assert.deepEqual(clones(), []);
 
 			writeFileSync(join(mountPoint, "note.txt"), "flushed before the clone\n");

@@ -523,19 +523,28 @@ export type Cleanup =
   | { kind: 'failed'; resources: Array<ResourceFailure> }
 
 /**
- * Creates `destination` as an APFS clone of `source`, owned by the caller, on a worker thread, and resolves to
- * nothing, or to why it failed. `destination` must not exist, and a link at `source` is not followed.
+ * Creates `destination` as an APFS clone of the regular file at `source`, on a worker thread. A link at `source` is
+ * refused, `destination` must not exist, and the clone is the caller's own. The source is opened once and cloned
+ * through that descriptor, and the clone is checked to be a regular file whose size lies between the source's size
+ * just before and just after the clone (a live disk image can grow meanwhile).
  */
-export declare function cloneFile(source: string, destination: string): Promise<CloneFileFailure | null>
+export declare function cloneFile(source: string, destination: string): Promise<CloneFileOutcome>
 
-/** Why `cloneFile` could not make a clone. */
-export interface CloneFileFailure {
+/** What `cloneFile` did: the clone was made from the regular file it reports, or it failed for the reason given. */
+export interface CloneFileOutcome {
   /**
-   * The cause as an error name, such as `ENOTSUP` (the volume can't clone), `EXDEV` (another volume), `EEXIST`, or
-   * `ENOSYS` off macOS.
+   * Set when no clone was made: the cause as an error name, such as `ENOTSUP` (the volume can't clone), `EXDEV`
+   * (another volume), `EEXIST` (`destination` exists), `ELOOP` (`source` is a link), `EFTYPE` (`source` isn't a
+   * regular file), or `ENOSYS` off macOS.
    */
-  code: string
-  message: string
+  code?: string
+  /** What failed, for messages; set with `code`. */
+  message?: string
+  /** The cloned source file's device and inode numbers, in decimal, when the clone was made. */
+  device?: string
+  inode?: string
+  /** The clone's size in bytes, when it was made. */
+  size?: number
 }
 
 /** Closes a live descriptor issued by `mountHelperRequest`. Other numbers are ignored. */

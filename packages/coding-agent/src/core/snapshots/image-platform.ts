@@ -127,18 +127,28 @@ export interface QuickImageCopyProbe {
 const quickCopyProbeCache = new Map<string, QuickImageCopyProbe>();
 const NO_REFLINK_ERROR_CODES = new Set(["EOPNOTSUPP", "ENOTSUP", "EXDEV", "EINVAL", "ENOSYS", "ENOTTY"]);
 
+/** Device and inode numbers of a file. */
+interface FileIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+}
+
 /**
- * Creates `destination` as a copy-on-write copy of `source` that shares all of its blocks, or fails with the cause's
- * `code`: a reflink copy (`COPYFILE_FICLONE_FORCE`) on Linux, and an APFS clone (`clonefile`) on macOS, where Node's
- * `copyFile` can't clone.
+ * Creates `destination`, which must not exist, as a copy-on-write copy of `source` that shares all of its blocks, or
+ * fails with the cause's `code` (`EEXIST` when `destination` exists, and then leaves it alone): a reflink copy
+ * (`COPYFILE_FICLONE_FORCE`) on Linux, and an APFS clone of the regular file at `source` (never a link) on macOS, where
+ * Node's `copyFile` can't clone. On macOS it returns which file was cloned.
  */
-async function cloneNewFile(source: string, destination: string): Promise<void> {
+async function cloneNewFile(source: string, destination: string): Promise<FileIdentity | undefined> {
 	if (process.platform !== "darwin") {
 		await copyFile(source, destination, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
-		return;
+		return undefined;
 	}
-	const failure = await loadNativeBlockdiff().cloneFile(source, destination);
-	if (failure) throw Object.assign(new Error(failure.message), { code: failure.code });
+	const cloned = await loadNativeBlockdiff().cloneFile(source, destination);
+	if (cloned.code !== undefined || cloned.device === undefined || cloned.inode === undefined) {
+		throw Object.assign(new Error(cloned.message ?? `cloning "${source}" failed`), { code: cloned.code ?? "EIO" });
+	}
+	return { dev: BigInt(cloned.device), ino: BigInt(cloned.inode) };
 }
 
 async function nearestExistingDir(dir: string): Promise<string> {
@@ -562,7 +572,9 @@ export async function renameNewFile(from: string, to: string, signal?: AbortSign
 
 /**
  * Clones `srcPath` to `destPath` atomically, preferring zero-copy CoW reflink (`COPYFILE_FICLONE`)
- * when supported by the host filesystem so XFS `reflink=1` / btrfs share 100% of extents.
+ * when supported by the host filesystem so XFS `reflink=1` / btrfs share 100% of extents, and an APFS
+ * clone on macOS. The copy is made under a new name that only this call creates, its mode is set through
+ * a descriptor opened without following links, and a failed call removes only what it created.
  */
 export async function cloneImageReflinkOrCopy(
 	srcPath: string,
@@ -572,54 +584,82 @@ export async function cloneImageReflinkOrCopy(
 		readonly mode?: number;
 		/** Stops a full copy partway (the partial copy is removed); a reflink copy is too quick to need it. */
 		readonly signal?: AbortSignal;
+		/**
+		 * The file the clone must come from. A clone that reports another file (on macOS, where the clone names its
+		 * source) is refused, so a path swapped after the caller checked it is never copied.
+		 */
+		readonly expectSource?: FileIdentity;
 	} = {},
 ): Promise<{ readonly usedReflink: boolean }> {
 	await mkdir(dirname(destPath), { recursive: true });
 	const tmpPath = join(dirname(destPath), `.atomic-clone-${await tempOwnerName()}-${randomUUID()}.tmp`);
 	let usedReflink = false;
+	let created = false;
 	try {
 		try {
-			await cloneNewFile(srcPath, tmpPath);
+			const cloned = await cloneNewFile(srcPath, tmpPath);
+			created = true;
 			usedReflink = true;
+			if (
+				options.expectSource !== undefined &&
+				cloned !== undefined &&
+				(cloned.dev !== options.expectSource.dev || cloned.ino !== options.expectSource.ino)
+			) {
+				throw new SnapshotError({
+					code: "not-mounted",
+					message: `"${srcPath}" was replaced by another file while it was being copied; nothing was saved.`,
+					retryable: true,
+				});
+			}
 		} catch (reflinkErr) {
-			if (options.requireReflink) {
+			if (created || options.requireReflink || (reflinkErr as NodeJS.ErrnoException).code === "EEXIST") {
 				throw reflinkErr;
 			}
-			await unlink(tmpPath).catch(() => {});
 			// Preserve sparse holes on non-reflink filesystems (ext4, XFS reflink=0, tmpfs, APFS, NTFS)
-			// so a 20 GiB sparse image never balloons to 20 GiB of zero blocks on disk or RAM.
+			// so a 20 GiB sparse image never balloons to 20 GiB of zero blocks on disk or RAM. The copy goes into a file
+			// this call creates first, so it never writes over a file it didn't create.
+			await (await open(tmpPath, "wx", 0o600)).close();
+			created = true;
 			let copiedSparse = false;
 			if (process.platform === "linux") {
 				const cp = await runCommandAsync("cp", ["--sparse=always", "--reflink=auto", srcPath, tmpPath], {
 					...(options.signal ? { signal: options.signal } : {}),
 				}).catch(() => undefined);
 				options.signal?.throwIfAborted();
-				if (cp && cp.exitCode === 0) {
-					copiedSparse = true;
-				} else {
-					await unlink(tmpPath).catch(() => {});
-				}
+				copiedSparse = cp?.exitCode === 0;
 			}
 			if (!copiedSparse) {
 				await copyFileSparsePortable(srcPath, tmpPath, options.signal);
 			}
 		}
 		if (process.platform !== "win32") {
-			await chmod(tmpPath, options.mode ?? 0o600);
+			const handle = await open(tmpPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+			try {
+				if (!(await handle.stat()).isFile()) throw new Error(`"${tmpPath}" is not the copy this save made`);
+				await handle.chmod(options.mode ?? 0o600);
+			} finally {
+				await handle.close();
+			}
 		}
 		await renameNewFile(tmpPath, destPath, options.signal);
 		return { usedReflink };
 	} catch (error) {
-		await unlink(tmpPath).catch(() => {});
+		if (created) await unlink(tmpPath).catch(() => {});
 		throw error;
 	}
 }
 
+/** Copies `srcPath` into `dstPath`, an empty file the caller created, writing only the blocks that aren't all zeros. */
 async function copyFileSparsePortable(srcPath: string, dstPath: string, signal?: AbortSignal): Promise<void> {
 	const src = await open(srcPath, "r");
 	try {
 		const st = await src.stat();
-		const dst = await open(dstPath, "wx", 0o600);
+		const dst = await open(
+			dstPath,
+			process.platform === "win32"
+				? fsConstants.O_WRONLY | fsConstants.O_TRUNC
+				: fsConstants.O_WRONLY | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW,
+		);
 		try {
 			await dst.truncate(st.size);
 			const buf = Buffer.allocUnsafe(1024 * 1024);
@@ -3498,11 +3538,25 @@ function createMacOsMountController(): SnapshotMountController {
 			await loadNativeBlockdiff().syncVolume(context.mountPoint);
 			await fdatasyncFile(context.imagePath);
 			context.signal?.throwIfAborted();
+			// The image is copied only as the regular file just checked: a link, or a file swapped in after this check, is
+			// refused (the clone reports which file it cloned).
+			const image = await lstat(context.imagePath, { bigint: true });
+			if (!image.isFile()) {
+				throw new SnapshotError({
+					code: "not-mounted",
+					message: `The worktree image "${context.imagePath}" is not a regular file; nothing was saved.`,
+					retryable: false,
+				});
+			}
 			const clonePath = join(
 				dirname(context.imagePath),
 				`.atomic-checkpoint-${await tempOwnerName()}-${randomUUID()}.sparseimage`,
 			);
-			await cloneImageReflinkOrCopy(context.imagePath, clonePath, { requireReflink: true, mode: 0o400 });
+			await cloneImageReflinkOrCopy(context.imagePath, clonePath, {
+				requireReflink: true,
+				mode: 0o400,
+				expectSource: { dev: image.dev, ino: image.ino },
+			});
 			return { clonePath, handle: { clonePath } satisfies MacOsCheckpointHandle };
 		},
 
