@@ -678,6 +678,11 @@ export interface FileSystemOf {
    * on Windows, not a network drive or share.
    */
   local: boolean
+  /**
+   * True when it is mounted to ignore ownership (`MNT_IGNORE_OWNERSHIP` on macOS, Finder's "Ignore ownership on this
+   * volume"), so every file reads as owned by whoever looks; always false on Windows.
+   */
+  ignoresOwnership: boolean
 }
 
 /** Resolved filesystem entry kind for glob filters and match metadata. */

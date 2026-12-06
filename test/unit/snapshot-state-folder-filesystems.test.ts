@@ -366,6 +366,31 @@ test.skipIf(process.platform !== "darwin")(
 	},
 );
 
+test.skipIf(process.platform !== "darwin")(
+	"on macOS, a state folder on a volume mounted to ignore ownership is refused before anything is created",
+	async () => {
+		const root = tempRoot();
+		const image = join(root, "owners-off.dmg");
+		execFileSync("hdiutil", ["create", "-size", "32m", "-fs", "APFS", "-volname", "ATOMICOWNERS", image], {
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		const mount = join(root, "mnt");
+		mkdirSync(mount);
+		// Finder's "Ignore ownership on this volume": every file reads as owned by whoever looks.
+		execFileSync("hdiutil", ["attach", "-nobrowse", "-owners", "off", "-mountpoint", mount, image], {
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		mounts.push(mount);
+		const imageDir = join(mount, "images");
+		const message = await refusalFrom(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			mount,
+		);
+		assert.match(message, /above it is on a volume that ignores ownership/u);
+		assert.ok(!readdirSync(mount).includes("images"), "a folder was created on the refused volume");
+	},
+);
+
 test.skipIf(process.platform !== "win32")(
 	"on Windows, a state folder on a network share is refused before Atomic opens anything there",
 	async () => {

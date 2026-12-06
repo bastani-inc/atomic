@@ -7,8 +7,9 @@
 //!
 //! - a real folder (not a link or another kind of file);
 //! - on a local file system whose permissions this machine enforces (on Linux a known local `statfs` type, as the
-//!   TypeScript state-folder check accepts; on macOS an APFS or HFS+ volume marked local), not a network or userspace
-//!   one, where a server or daemon decides who can write;
+//!   TypeScript state-folder check accepts, with an overlay's visible layer folders checked as it checks them; see
+//!   [`overlay`]; on macOS an APFS or HFS+ volume marked local and not mounted to ignore ownership), not a network or
+//!   userspace one, where a server or daemon decides who can write;
 //! - owned by this account or by root;
 //! - not writable by other accounts unless it is sticky (only an entry's owner, the folder's owner or root can then
 //!   rename or remove an entry, `inode(7)`), as `/tmp` is;
@@ -99,6 +100,10 @@ fn inspect_folder(path: &Path, itself: bool) -> Result<Inspected, BlockdiffError
 			return Ok(Err(FolderProblem::ForeignFileSystem(format!("can't be checked ({err})"))));
 		},
 	}
+	#[cfg(target_os = "linux")]
+	if let Some(problem) = overlay::problem(path, itself) {
+		return Ok(Err(problem));
+	}
 	let acl = match read_acl(path, itself) {
 		Ok(acl) => acl,
 		Err(err) => return Ok(Err(FolderProblem::UnreadableAcl(err.to_string()))),
@@ -106,9 +111,9 @@ fn inspect_folder(path: &Path, itself: bool) -> Result<Inspected, BlockdiffError
 	Ok(Ok(FolderFacts { mode: st.mode(), owner: st.uid(), group: st.gid(), acl }))
 }
 
-/// Why the permissions this machine shows can't tell who may change the folder at `path`, or `None` when they can.
+/// The Linux `statfs` type (`f_type`) of the file system holding `path`.
 #[cfg(target_os = "linux")]
-fn foreign_file_system(path: &Path) -> std::io::Result<Option<String>> {
+fn file_system_type(path: &Path) -> std::io::Result<u32> {
 	use std::ffi::CString;
 	use std::os::unix::ffi::OsStrExt;
 
@@ -119,9 +124,16 @@ fn foreign_file_system(path: &Path) -> std::io::Result<Option<String>> {
 	if unsafe { libc::statfs(c_path.as_ptr(), &mut info) } != 0 {
 		return Err(std::io::Error::last_os_error());
 	}
-	Ok(linux_file_system_problem(info.f_type as u32).or_else(|| {
+	Ok(info.f_type as u32)
+}
+
+/// Why the permissions this machine shows can't tell who may change the folder at `path`, or `None` when they can.
+#[cfg(target_os = "linux")]
+fn foreign_file_system(path: &Path) -> std::io::Result<Option<String>> {
+	let kind = file_system_type(path)?;
+	Ok(linux_file_system_problem(kind).or_else(|| {
 		// ZFS built with NFSv4 ACLs keeps access rules its permission bits don't describe.
-		let nfs4 = info.f_type as u32 == linux_fs::ZFS
+		let nfs4 = kind == linux_fs::ZFS
 			&& ["system.nfs4_acl", "system.nfs4_acl_xdr"]
 				.iter()
 				.any(|name| read_xattr(path, name).map_or(true, |value| value.is_some()));
@@ -203,22 +215,241 @@ fn foreign_file_system(path: &Path) -> std::io::Result<Option<String>> {
 	}
 	// SAFETY: the kernel NUL-terminates `f_fstypename` within its 16 bytes.
 	let name = unsafe { CStr::from_ptr(info.f_fstypename.as_ptr()) }.to_string_lossy().into_owned();
-	Ok(macos_file_system_problem(&name, info.f_flags & (libc::MNT_LOCAL as u32) != 0))
+	Ok(macos_file_system_problem(
+		&name,
+		info.f_flags & (libc::MNT_LOCAL as u32) != 0,
+		info.f_flags & (libc::MNT_IGNORE_OWNERSHIP as u32) != 0,
+	))
 }
 
+/// Why a macOS volume of file system `name` doesn't keep the permissions checked here: it must be local, APFS or
+/// HFS+, and not mounted to ignore ownership (Finder's "Ignore ownership on this volume", `MNT_IGNORE_OWNERSHIP`),
+/// where every file reads as owned by whoever looks.
 #[cfg(target_os = "macos")]
-fn macos_file_system_problem(name: &str, local: bool) -> Option<String> {
+fn macos_file_system_problem(name: &str, local: bool, ignores_ownership: bool) -> Option<String> {
 	if !local {
 		return Some(format!("is on a file system that isn't a local disk ({name})"));
 	}
-	(name != "apfs" && name != "hfs").then(|| {
-		format!("is on a file system that doesn't keep the permissions Atomic checks ({name})")
+	if name != "apfs" && name != "hfs" {
+		return Some(format!(
+			"is on a file system that doesn't keep the permissions Atomic checks ({name})"
+		));
+	}
+	ignores_ownership.then(|| {
+		"is on a volume that ignores ownership (\"Ignore ownership on this volume\" in Finder's Get Info), so who \
+		 owns it means nothing"
+			.to_string()
 	})
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn foreign_file_system(_path: &Path) -> std::io::Result<Option<String>> {
 	Ok(None)
+}
+
+/// Overlayfs layers, as the TypeScript state-folder check (`overlayLayerRefusal` in `private-state.ts`) checks them.
+///
+/// The owner and mode of a folder on overlayfs are only the merged view's: whoever can write one of the overlay's
+/// layer folders can change it all the same. When `/proc/self/mountinfo` names the overlay's layers by absolute paths
+/// visible here (on a host), the folder's counterpart in each layer, and every folder above that, must pass the rule
+/// for a folder above, and the first counterpart that exists (the folder's own, or the nearest folder above a missing
+/// one) must let no other account add entries, sticky or not. When the layers aren't visible here (in a container),
+/// the merged view's permissions are what can be checked; whoever controls the container engine can still change the
+/// folder, as the snapshot guide says. Overlays nested in layers are followed, at most 8 deep.
+#[cfg(target_os = "linux")]
+mod overlay {
+	use std::path::{Path, PathBuf};
+
+	use super::{FolderFacts, FolderProblem, folder_problem, foreign_file_system};
+
+	pub const OVERLAYFS: u32 = 0x794c_7630;
+	/// SquashFS, EROFS and ISO 9660: read-only, so nobody adds entries through the mount.
+	const READ_ONLY: [u32; 3] = [0x7371_7368, 0xe0f5_e1e2, 0x9660];
+
+	/// An overlay mount as `/proc/self/mountinfo` lists it.
+	#[derive(Debug, Clone, PartialEq, Eq)]
+	pub struct Mount {
+		pub mount_point: PathBuf,
+		pub root: PathBuf,
+		pub layers: Vec<PathBuf>,
+	}
+
+	/// `text` with mountinfo's octal escapes (`\040` for a space) turned back into characters.
+	fn unescape(text: &str) -> String {
+		let bytes = text.as_bytes();
+		let mut out = Vec::with_capacity(bytes.len());
+		let mut index = 0;
+		while index < bytes.len() {
+			if bytes[index] == b'\\'
+				&& index + 3 < bytes.len()
+				&& bytes[index + 1..index + 4].iter().all(|digit| (b'0'..=b'7').contains(digit))
+			{
+				let value = bytes[index + 1..index + 4]
+					.iter()
+					.fold(0u32, |acc, digit| acc * 8 + u32::from(digit - b'0'));
+				out.push(value as u8);
+				index += 4;
+			} else {
+				out.push(bytes[index]);
+				index += 1;
+			}
+		}
+		String::from_utf8_lossy(&out).into_owned()
+	}
+
+	/// The overlay mounts in mountinfo `text`, with their lower, data-only and upper layer folders: the same reading
+	/// as `overlayMounts` in `private-state.ts`.
+	pub fn mounts(text: &str) -> Vec<Mount> {
+		let mut found = Vec::new();
+		for line in text.lines() {
+			let Some(separator) = line.find(" - ") else {
+				continue;
+			};
+			let fields: Vec<&str> = line[..separator].split(' ').collect();
+			let mut after = line[separator + 3..].split(' ');
+			let (kind, _source, options) = (after.next(), after.next(), after.next().unwrap_or(""));
+			if kind != Some("overlay") || fields.len() < 5 {
+				continue;
+			}
+			let mut layers = Vec::new();
+			for option in options.split(',') {
+				let (key, value) = option.split_once('=').unwrap_or((option, ""));
+				match key {
+					// Colons separate layers ("::" before data-only ones). A colon inside a folder's name shows as
+					// "\134:" (an escaped "\:"), so split before unescaping, then turn "\:" back into ":".
+					"lowerdir" => {
+						let mut start = 0;
+						for (at, _) in value.match_indices(':') {
+							if value[..at].ends_with("\\134") {
+								continue;
+							}
+							if at > start {
+								layers.push(PathBuf::from(unescape(&value[start..at]).replace("\\:", ":")));
+							}
+							start = at + 1;
+						}
+						if start < value.len() {
+							layers.push(PathBuf::from(unescape(&value[start..]).replace("\\:", ":")));
+						}
+					},
+					"lowerdir+" | "datadir+" | "upperdir" => layers.push(PathBuf::from(unescape(value))),
+					_ => {},
+				}
+			}
+			found.push(Mount {
+				mount_point: PathBuf::from(unescape(fields[4])),
+				root: PathBuf::from(unescape(fields[3])),
+				layers,
+			});
+		}
+		found
+	}
+
+	/// Why the overlay layers behind the folder `real` (on overlayfs; `itself` for the output's folder) let another
+	/// account change it, read from this process's mountinfo.
+	pub fn problem(real: &Path, itself: bool) -> Option<FolderProblem> {
+		match super::file_system_type(real) {
+			Ok(OVERLAYFS) => {},
+			Ok(_) => return None,
+			Err(err) => return Some(FolderProblem::CantCheck(err.to_string())),
+		}
+		let text = match std::fs::read_to_string("/proc/self/mountinfo") {
+			Ok(text) => text,
+			Err(err) => return Some(FolderProblem::CantCheck(format!("its overlay layers: {err}"))),
+		};
+		layer_problem(real, itself, &mounts(&text), &mut Vec::new()).map(|(layer_folder, problem)| {
+			FolderProblem::OverlayLayer { layer_folder, problem: Box::new(problem) }
+		})
+	}
+
+	/// The layer folder behind `real` that fails, and how, given the overlay `mounts`; `checking` holds the overlays
+	/// already being followed.
+	pub fn layer_problem(
+		real: &Path,
+		itself: bool,
+		mounts: &[Mount],
+		checking: &mut Vec<PathBuf>,
+	) -> Option<(PathBuf, FolderProblem)> {
+		use std::os::unix::fs::MetadataExt;
+
+		let mount = mounts
+			.iter()
+			.filter(|mount| real.starts_with(&mount.mount_point))
+			.max_by_key(|mount| mount.mount_point.as_os_str().len())?;
+		if checking.contains(&mount.mount_point) {
+			return None;
+		}
+		if checking.len() >= 8 {
+			return Some((
+				real.to_path_buf(),
+				FolderProblem::CantCheck("overlays nested too deep".to_string()),
+			));
+		}
+		checking.push(mount.mount_point.clone());
+		let inside = mount.root.join(real.strip_prefix(&mount.mount_point).ok()?);
+		let inside = inside.strip_prefix("/").unwrap_or(&inside).to_path_buf();
+		// SAFETY: `geteuid` has no preconditions.
+		let me = unsafe { libc::geteuid() };
+		for layer in &mount.layers {
+			if !layer.is_absolute()
+				|| !std::fs::symlink_metadata(layer).is_ok_and(|st| st.file_type().is_dir())
+			{
+				continue;
+			}
+			let mut missing = false;
+			let mut first = true;
+			let mut counterpart = layer.join(&inside);
+			loop {
+				match std::fs::symlink_metadata(&counterpart) {
+					Err(err) if first && err.kind() == std::io::ErrorKind::NotFound => missing = true,
+					Err(err) => return Some((counterpart, FolderProblem::CantCheck(err.to_string()))),
+					Ok(st) => {
+						let link = st.file_type().is_symlink();
+						if first && (missing || itself) && !link {
+							let read_only = super::file_system_type(&counterpart)
+								.is_ok_and(|kind| READ_ONLY.contains(&kind));
+							let mode = st.mode() & 0o7777;
+							if !read_only && mode & 0o022 != 0 {
+								return Some((counterpart, FolderProblem::OthersCanAddEntries { mode }));
+							}
+						}
+						first = false;
+						if !link {
+							match foreign_file_system(&counterpart) {
+								Ok(None) => {},
+								Ok(Some(why)) => {
+									return Some((counterpart, FolderProblem::ForeignFileSystem(why)));
+								},
+								Err(err) => {
+									return Some((counterpart, FolderProblem::CantCheck(err.to_string())));
+								},
+							}
+						}
+						let facts = FolderFacts {
+							// A link's own mode means nothing: only who owns it counts, as for the TypeScript check.
+							mode: if link { 0o40755 } else { st.mode() },
+							owner: st.uid(),
+							group: st.gid(),
+							acl: Default::default(),
+						};
+						if let Some(problem) = folder_problem(&facts, me) {
+							return Some((counterpart, problem));
+						}
+						if !link
+							&& super::file_system_type(&counterpart).is_ok_and(|kind| kind == OVERLAYFS)
+							&& let Some(found) = layer_problem(&counterpart, false, mounts, checking)
+						{
+							return Some(found);
+						}
+					},
+				}
+				if !counterpart.pop() {
+					break;
+				}
+			}
+		}
+		None
+	}
 }
 
 /// What decides whether another account can change a folder.
@@ -268,11 +499,33 @@ pub(crate) enum AclAccount {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FolderProblem {
 	NotAFolder,
+	/// A folder that can't be looked at (`lstat` failed), such as an overlay layer folder.
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+	CantCheck(String),
+	/// Other accounts, or the other members of its group, can add entries to it, sticky or not: a folder of an overlay's
+	/// layer, where a name added behind the merged folder shows in it.
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+	OthersCanAddEntries {
+		mode: u32,
+	},
+	/// The folder of an overlay's layer behind this one fails the rule: whoever can change it can change this folder.
+	#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+	OverlayLayer {
+		layer_folder: PathBuf,
+		problem: Box<FolderProblem>,
+	},
 	ForeignFileSystem(String),
 	UnreadableAcl(String),
-	OwnedByAnother { owner: u32 },
-	OthersCanWrite { mode: u32 },
-	GroupCanWrite { mode: u32, group: u32 },
+	OwnedByAnother {
+		owner: u32,
+	},
+	OthersCanWrite {
+		mode: u32,
+	},
+	GroupCanWrite {
+		mode: u32,
+		group: u32,
+	},
 	AclGrant(AclGrant),
 }
 
@@ -312,6 +565,25 @@ impl FolderProblem {
 		let quoted = crate::error::shell_word(&folder.to_string_lossy());
 		let fix_with = |command: String| format!("Fix it with: {command}, or choose another folder");
 		match self {
+			Self::CantCheck(err) => {
+				(format!("can't be checked ({err})"), "Choose another folder".to_string())
+			},
+			Self::OthersCanAddEntries { mode } => (
+				format!(
+					"lets other accounts or the other members of its group add entries (mode {mode:04o})"
+				),
+				fix_with(format!("chmod go-w {quoted}")),
+			),
+			Self::OverlayLayer { layer_folder, problem } => {
+				let (text, fix) = problem.describe(layer_folder);
+				(
+					format!(
+						"is on an overlay whose layer folder '{}' behind it {text}",
+						layer_folder.display()
+					),
+					fix,
+				)
+			},
 			Self::NotAFolder => (
 				"is not a folder (a link or another kind of file is at its path now)".to_string(),
 				"Run the command again, or choose another folder".to_string(),
@@ -961,19 +1233,191 @@ mod tests {
 	#[cfg(target_os = "macos")]
 	#[test]
 	fn a_folder_on_a_file_system_whose_permissions_this_mac_does_not_enforce_is_refused() {
-		assert_eq!(macos_file_system_problem("apfs", true), None);
-		assert_eq!(macos_file_system_problem("hfs", true), None);
+		assert_eq!(macos_file_system_problem("apfs", true, false), None);
+		assert_eq!(macos_file_system_problem("hfs", true, false), None);
 		assert_eq!(
-			macos_file_system_problem("smbfs", false).as_deref(),
+			macos_file_system_problem("smbfs", false, false).as_deref(),
 			Some("is on a file system that isn't a local disk (smbfs)")
 		);
 		assert_eq!(
-			macos_file_system_problem("msdos", true).as_deref(),
+			macos_file_system_problem("msdos", true, false).as_deref(),
 			Some("is on a file system that doesn't keep the permissions Atomic checks (msdos)")
+		);
+		assert!(
+			macos_file_system_problem("apfs", true, true)
+				.is_some_and(|problem| problem.starts_with("is on a volume that ignores ownership")),
+			"an external APFS volume mounted to ignore ownership"
 		);
 		// devfs, refused through the native check.
 		let (folder, problem) = refusal(Path::new("/dev/out.img")).expect("refused");
 		assert_eq!(folder, Path::new("/dev"));
 		assert!(problem.contains("(devfs)"), "{problem}");
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_folder_on_a_volume_mounted_to_ignore_ownership_is_refused() {
+		use std::process::Command;
+		let scratch = Scratch::new("owners-off");
+		let image = scratch.0.join("owners-off.dmg");
+		let created = Command::new("hdiutil")
+			.args(["create", "-size", "32m", "-fs", "APFS", "-volname", "ATOMICOWNERS"])
+			.arg(&image)
+			.output()
+			.unwrap();
+		assert!(created.status.success(), "{}", String::from_utf8_lossy(&created.stderr));
+		let mount = scratch.folder("mnt", 0o700);
+		// Finder's "Ignore ownership on this volume": every file reads as owned by whoever looks.
+		let attached = Command::new("hdiutil")
+			.args(["attach", "-nobrowse", "-owners", "off", "-mountpoint"])
+			.arg(&mount)
+			.arg(&image)
+			.output()
+			.unwrap();
+		assert!(attached.status.success(), "{}", String::from_utf8_lossy(&attached.stderr));
+		let refused = refusal(&mount.join("out.img"));
+		let _ = Command::new("hdiutil").args(["detach", "-force"]).arg(&mount).output();
+		let (folder, problem) = refused.expect("refused");
+		assert_eq!(folder, std::fs::canonicalize(&scratch.0).unwrap().join("mnt"));
+		assert!(problem.starts_with("is on a volume that ignores ownership"), "{problem}");
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn overlay_mounts_are_read_as_the_shared_cases_say() {
+		let cases = include_str!("../../../test/fixtures/overlay-mountinfo-vectors.txt");
+		let mut checked = 0;
+		let mut lines = cases.lines();
+		while let Some(line) = lines.next() {
+			let Some(name) = line.strip_prefix("case ") else {
+				continue;
+			};
+			let (mut text, mut expected) = (String::new(), Vec::new());
+			for body in lines.by_ref().take_while(|body| *body != "end") {
+				if let Some(rest) = body.strip_prefix("line ") {
+					text.push_str(rest);
+					text.push('\n');
+				} else if let Some(rest) = body.strip_prefix("mount ") {
+					expected.push(rest.split('|').map(str::to_string).collect::<Vec<_>>());
+				}
+			}
+			let found: Vec<Vec<String>> = overlay::mounts(&text)
+				.into_iter()
+				.map(|mount| {
+					[mount.mount_point, mount.root]
+						.into_iter()
+						.chain(mount.layers)
+						.map(|path| path.to_string_lossy().into_owned())
+						.collect()
+				})
+				.collect();
+			assert_eq!(found, expected, "{name}");
+			checked += 1;
+		}
+		assert!(checked >= 8, "only {checked} cases");
+	}
+
+	/// An overlay mounted at `base/merged` from `base/lower` and `base/upper`, as mountinfo would list it.
+	#[cfg(target_os = "linux")]
+	fn overlay_at(base: &Path, lower: &Path) -> Vec<overlay::Mount> {
+		overlay::mounts(&format!(
+			"61 22 0:52 / {} rw - overlay overlay rw,lowerdir={},upperdir={},workdir={}\n",
+			base.join("merged").display(),
+			lower.display(),
+			base.join("upper").display(),
+			base.join("work").display()
+		))
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn an_overlay_is_judged_by_its_visible_layer_folders_as_the_state_folder_check_does() {
+		let scratch = Scratch::new("overlay");
+		let base = std::fs::canonicalize(&scratch.0).unwrap();
+		let lower = scratch.folder("lower", 0o755);
+		scratch.folder("upper", 0o755);
+		let mounts = overlay_at(&base, &lower);
+		let merged_images = base.join("merged").join("images");
+		let check = |itself| overlay::layer_problem(&merged_images, itself, &mounts, &mut Vec::new());
+
+		// Private layer folders: accepted, also where the folder is missing from a layer.
+		assert_eq!(check(true), None);
+
+		// The folder's counterpart in a lower layer anyone can add to (sticky 1777): refused, naming that folder.
+		let lower_images = scratch.folder("lower/images", 0o1777);
+		assert_eq!(
+			check(true),
+			Some((lower_images.clone(), FolderProblem::OthersCanAddEntries { mode: 0o1777 }))
+		);
+		// For a folder above the output's folder, sticky is enough.
+		assert_eq!(check(false), None);
+		std::fs::remove_dir(&lower_images).unwrap();
+
+		// Missing from the lower layer, whose folder above anyone can add to: refused at that folder.
+		use std::os::unix::fs::PermissionsExt;
+		std::fs::set_permissions(&lower, std::fs::Permissions::from_mode(0o1777)).unwrap();
+		assert_eq!(
+			check(false),
+			Some((lower.clone(), FolderProblem::OthersCanAddEntries { mode: 0o1777 }))
+		);
+
+		// A layer folder other accounts can write, not sticky: refused, naming it.
+		std::fs::set_permissions(&lower, std::fs::Permissions::from_mode(0o777)).unwrap();
+		scratch.folder("lower/images", 0o755);
+		assert_eq!(
+			check(false),
+			Some((lower.clone(), FolderProblem::OthersCanWrite { mode: 0o777 }))
+		);
+		std::fs::set_permissions(&lower, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+		// Layers that aren't visible here, as in a container, or named by a relative path: the merged folder's own
+		// permissions are what can be checked.
+		let hidden = overlay::mounts(&format!(
+			"61 22 0:52 / {} rw - overlay overlay rw,lowerdir=l:{},upperdir={},workdir=/w\n",
+			base.join("merged").display(),
+			base.join("not-here").display(),
+			base.join("also-not-here").display()
+		));
+		assert_eq!(overlay::layer_problem(&merged_images, true, &hidden, &mut Vec::new()), None);
+
+		// A path no overlay holds is none of this check's business.
+		assert_eq!(
+			overlay::layer_problem(&base.join("elsewhere"), true, &mounts, &mut Vec::new()),
+			None
+		);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_layer_folder_whose_name_holds_a_colon_is_checked_under_its_full_name() {
+		let scratch = Scratch::new("overlay-colon");
+		let base = std::fs::canonicalize(&scratch.0).unwrap();
+		let lower = scratch.folder("lo:w", 0o777);
+		let mounts = overlay::mounts(&format!(
+			"61 22 0:52 / {} rw - overlay overlay rw,lowerdir={}\\134:w,upperdir={},workdir=/w\n",
+			base.join("merged").display(),
+			base.join("lo").display(),
+			base.join("upper").display()
+		));
+		assert_eq!(
+			overlay::layer_problem(&base.join("merged"), false, &mounts, &mut Vec::new()),
+			Some((lower, FolderProblem::OthersCanWrite { mode: 0o777 }))
+		);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn an_overlay_layer_refusal_names_the_layer_folder_and_its_fix() {
+		let problem = FolderProblem::OverlayLayer {
+			layer_folder: PathBuf::from("/var/lib/lower"),
+			problem: Box::new(FolderProblem::OthersCanWrite { mode: 0o777 }),
+		};
+		let (text, fix) = problem.describe(Path::new("/merged"));
+		assert_eq!(
+			text,
+			"is on an overlay whose layer folder '/var/lib/lower' behind it can be changed by other accounts (mode \
+			 0777) and isn't sticky"
+		);
+		assert!(fix.starts_with("Fix it with: chmod o-w /var/lib/lower "), "{fix}");
 	}
 }

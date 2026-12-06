@@ -514,11 +514,13 @@ const MACOS_FILE_SYSTEMS = new Set(["apfs", "hfs"]);
 const WINDOWS_FILE_SYSTEMS = new Set(["NTFS", "ReFS"]);
 
 interface NativeFileSystemBinding {
-	fileSystemOf?: (path: string) => Promise<{ name: string; local: boolean }>;
+	fileSystemOf?: (path: string) => Promise<{ name: string; local: boolean; ignoresOwnership?: boolean }>;
 }
 
 /** The file system holding `folder` on macOS or Windows, through Atomic's native module. */
-async function nativeFileSystemOf(folder: string): Promise<{ name: string; local: boolean }> {
+async function nativeFileSystemOf(
+	folder: string,
+): Promise<{ name: string; local: boolean; ignoresOwnership?: boolean }> {
 	const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as NativeFileSystemBinding;
 	if (typeof binding.fileSystemOf !== "function") {
 		throw new Error("this build of Atomic can't read file systems; reinstall Atomic");
@@ -538,7 +540,7 @@ function isNetworkSharePath(path: string): boolean {
  * "is on an NFS file system".
  *
  * - Linux: the statfs type must be a local file system Atomic knows (and ZFS must carry no NFSv4 access control list).
- * - macOS: the file system must be marked local and be APFS or HFS+.
+ * - macOS: the file system must be marked local, be APFS or HFS+, and not be mounted to ignore ownership.
  * - Windows: the folder's volume must be a local drive (not a network drive or share) formatted NTFS or ReFS.
  */
 async function foreignFileSystem(folder: string): Promise<string | undefined> {
@@ -561,7 +563,7 @@ async function foreignFileSystem(folder: string): Promise<string | undefined> {
 	}
 	if (process.platform !== "darwin" && process.platform !== "win32") return undefined;
 	if (isNetworkSharePath(folder)) return "is on a network share";
-	const { name, local } = await nativeFileSystemOf(folder);
+	const { name, local, ignoresOwnership } = await nativeFileSystemOf(folder);
 	if (!local) {
 		return process.platform === "win32"
 			? `is on a network drive${name === "" ? "" : ` (${name})`}`
@@ -570,11 +572,14 @@ async function foreignFileSystem(folder: string): Promise<string | undefined> {
 	if (!(process.platform === "win32" ? WINDOWS_FILE_SYSTEMS : MACOS_FILE_SYSTEMS).has(name)) {
 		return `is on a file system that doesn't keep the permissions Atomic checks (${name})`;
 	}
+	if (ignoresOwnership === true) {
+		return 'is on a volume that ignores ownership ("Ignore ownership on this volume" in Finder\'s Get Info), so who owns it means nothing';
+	}
 	return undefined;
 }
 
 /** An overlay mount as /proc/self/mountinfo lists it: where it is mounted, the folder of it mounted there, its layers. */
-interface OverlayMount {
+export interface OverlayMount {
 	mountPoint: string;
 	root: string;
 	layers: string[];
@@ -585,8 +590,12 @@ function unescapeMountInfo(text: string): string {
 	return text.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 }
 
-/** The overlay mounts in mountinfo `text`, with their lower, data-only and upper layer folders. */
-function overlayMounts(text: string): OverlayMount[] {
+/**
+ * The overlay mounts in mountinfo `text`, with their lower, data-only and upper layer folders. blockdiff's output-folder
+ * check (`overlay::mounts` in crates/blockdiff/src/output_folder.rs) reads them the same way;
+ * test/fixtures/overlay-mountinfo-vectors.txt holds the cases both are tested on.
+ */
+export function overlayMounts(text: string): OverlayMount[] {
 	const mounts: OverlayMount[] = [];
 	for (const line of text.split("\n")) {
 		const separator = line.indexOf(" - ");
