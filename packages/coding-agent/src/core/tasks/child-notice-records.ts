@@ -1,8 +1,9 @@
 import { reportDebugAsync } from "../debug.ts";
 import { acquireLiveSessionClaim } from "../session-claims.js";
 import { writeInProcess } from "../session-in-process-writers.ts";
-import { openStoredSession, type SessionManager } from "../session-manager-core.ts";
+import type { SessionManager } from "../session-manager-core.ts";
 import { SessionDeletedError } from "../session-manager-errors.js";
+import { openStoredSession } from "../session-manager-stored-open.ts";
 import { SessionNotFoundError } from "../storage/session/errors.js";
 import { MemorySessionStore } from "../storage/session/memory-session-store.js";
 import type { SessionStore } from "../storage/session/types.js";
