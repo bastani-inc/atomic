@@ -2163,6 +2163,9 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			err: [],
 		});
 
+		// An edit, as a mounted worktree takes it: a file changes in the folder and its blocks in the image. The in-process
+		// controller doesn't back the folder with the image, so the test makes both changes.
+		writeFileSync(join(ws.cwd, "edited.txt"), "edited\n");
 		writeImageBlock(a.imagePath, 4096 * 2, 0x71);
 		assert.deepEqual(await cli(ws, ["head"], { env }), {
 			code: 1,
