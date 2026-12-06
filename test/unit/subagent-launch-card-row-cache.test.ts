@@ -18,8 +18,11 @@ import { taskRecord } from "../helpers/task-record.js";
 // What draws the row again: an invalidation, and anything the row looks different under that its values do not name.
 
 const savedKeys = getKeybindings();
+const savedNoColor = process.env.NO_COLOR;
 let draws: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
+	// Colour on, whatever the run was started with: the NO_COLOR case turns it off itself.
+	delete process.env.NO_COLOR;
 	initTheme("dark");
 	setKeybindings(new KeybindingsManager());
 	vi.useFakeTimers({ toFake: ["Date"] });
@@ -30,7 +33,8 @@ afterEach(() => {
 	vi.restoreAllMocks();
 	setKeybindings(savedKeys);
 	setTheme("dark", false);
-	delete process.env.NO_COLOR;
+	if (savedNoColor === undefined) delete process.env.NO_COLOR;
+	else process.env.NO_COLOR = savedNoColor;
 });
 
 /** A collapsed launch card of one background child, built as the engine builds it for each frame. */
