@@ -234,37 +234,38 @@ describe("indexing a session's history", () => {
 		assert.ok(elapsed[0]! >= 0 && elapsed[0]! <= took, `${elapsed[0]} ms of ${took} ms`);
 	});
 
-	it("asks the store for at most 256 entries at a time, as stored JSON, with its signal when it has one", async () => {
-		await create("pages", users(300));
+	it("asks the store for at most 1,024 entries at a time, as stored JSON, with its signal when it has one", async () => {
+		await create("pages", users(1_100));
 		const signal = new AbortController().signal;
 		const withSignal = recording(store);
 		await indexSessionHistory(withSignal.store, "pages", { signal });
 		assert.deepEqual(withSignal.reads[0], {
 			fromSeq: 1,
-			toSeq: 256,
-			maxChars: 65_536,
+			toSeq: 1_024,
+			maxChars: 262_144,
 			largeEntryBytes: 262_144,
 			skipTypes: ["custom", "worktree_snapshot"],
 			raw: true,
 			signal,
 		});
-		await create("unsignalled", users(300));
+		await create("unsignalled", users(1_100));
 		const unsignalled = recording(store);
 		await indexSessionHistory(unsignalled.store, "unsignalled");
 		assert.deepEqual(unsignalled.reads[0], {
 			fromSeq: 1,
-			toSeq: 256,
-			maxChars: 65_536,
+			toSeq: 1_024,
+			maxChars: 262_144,
 			largeEntryBytes: 262_144,
 			skipTypes: ["custom", "worktree_snapshot"],
 			raw: true,
 		});
-		assert.equal(await indexedSeq("unsignalled"), 300);
+		assert.equal(await indexedSeq("unsignalled"), 1_100);
 	});
 
 	it("passes its signal and its lease to every write, and neither when it has none", async () => {
-		await create("leased", users(300));
-		await create("plain", users(300));
+		// Two pages each: 1,024 entries, then 76.
+		await create("leased", users(1_100));
+		await create("plain", users(1_100));
 		assert.equal(await store.searchIndex!.claimBackfill!("holder", 60_000), true);
 		const signal = new AbortController().signal;
 		const leased = recording(store);
@@ -328,7 +329,7 @@ describe("indexing a session's history", () => {
 	});
 
 	it("stops, keeping what it wrote, when its signal aborts while a page is read", async () => {
-		await create("interrupted", users(300));
+		await create("interrupted", users(1_100));
 		const controller = new AbortController();
 		const interrupting = recording(store, {
 			readEntryRange: (own, sessionId, query) => {
@@ -340,11 +341,11 @@ describe("indexing a session's history", () => {
 		assert.deepEqual(await indexSessionHistory(interrupting.store, "interrupted", { signal: controller.signal }), {
 			sessionId: "interrupted",
 			outcome: "stopped",
-			indexedSeq: 256,
-			lastSeq: 300,
-			addedEntries: 256,
+			indexedSeq: 1_024,
+			lastSeq: 1_100,
+			addedEntries: 1_024,
 		});
-		assert.equal(await indexedSeq("interrupted"), 256);
+		assert.equal(await indexedSeq("interrupted"), 1_024);
 	});
 
 	it("indexes the entries of a store that returns them parsed instead of as stored JSON", async () => {

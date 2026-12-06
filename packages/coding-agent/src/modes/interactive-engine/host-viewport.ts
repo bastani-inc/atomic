@@ -1,5 +1,5 @@
 import { paintScrollbar, SCROLLBAR_HIDE_DELAY_MS } from "../interactive/components/scrollbar.ts";
-import { frameChange } from "./frame-change.ts";
+import { type FrameHunk, frameChange } from "./frame-change.ts";
 
 /**
  * Viewports the host owns for engine components (#7111). A component that answers `hostViewport()` sends every row it
@@ -19,6 +19,15 @@ import { frameChange } from "./frame-change.ts";
 
 /** Starts the key of a row that draws an item as it looks under the cursor. */
 export const SELECTED_ROW_PREFIX = "\u0001";
+
+/**
+ * The keys of a head row and a foot row the host shows only while body items are hidden above, and below, the scrolled
+ * rows shown, such as `↑ 3 more`. They take no scrolled rows. A document that fills its height never shows them.
+ */
+export const OVERFLOW_ABOVE_ROW = "\u0002above";
+export const OVERFLOW_BELOW_ROW = "\u0002below";
+/** Stands once in an overflow row's text, outside any escape sequence, for the count of items hidden there. */
+export const OVERFLOW_COUNT = "\u0002";
 
 /** Starts the key of a row that draws an item pinned above the scrolled rows. */
 export const PINNED_ROW_PREFIX = "\u0003";
@@ -81,9 +90,17 @@ export interface ViewPin {
 export interface ViewDocument {
 	readonly lines: readonly string[];
 	readonly rowKeys: readonly string[] | undefined;
-	/** Frame rows of the head and the foot. */
+	/** Frame rows of the head and the foot, without the rows that draw a head item selected and the overflow rows. */
 	readonly head: readonly number[];
 	readonly foot: readonly number[];
+	/**
+	 * The items of the head (a run of head rows with one key), which never scroll: `first` counts in `head`. The cursor
+	 * stands on those drawn selected too, before any body item.
+	 */
+	readonly headItems: readonly ViewItem[];
+	/** The frame rows keyed {@link OVERFLOW_ABOVE_ROW} in the head and {@link OVERFLOW_BELOW_ROW} in the foot. */
+	readonly above?: number;
+	readonly below?: number;
 	/** Frame rows shown above the foot while the reader is above the end. */
 	readonly away: readonly number[];
 	/** Pinned rows, by their item's first body row. */
@@ -103,6 +120,50 @@ export interface ViewportPosition {
 	readonly end: boolean;
 	/** The key of the item the cursor stands on. */
 	readonly cursor?: string;
+}
+
+/**
+ * The head's rows: those painted when no head item is selected, its items (runs of rows with one key) with the rows
+ * that draw them selected, and its overflow row.
+ */
+function headOf(
+	rowKeys: readonly string[] | undefined,
+	rows: number,
+): { head: number[]; headItems: ViewItem[]; above?: number } {
+	const head: number[] = [];
+	const items: ViewItem[] = [];
+	const selected = new Map<string, number[]>();
+	let above: number | undefined;
+	let run: { key: string; first: number; count: number } | undefined;
+	const close = () => {
+		if (run && run.key !== "") items.push({ ...run });
+		run = undefined;
+	};
+	for (let row = 0; row < rows; row++) {
+		const key = rowKeys?.[row] ?? "";
+		if (key === OVERFLOW_ABOVE_ROW && above === undefined) {
+			above = row;
+			close();
+			continue;
+		}
+		if (key.startsWith(SELECTED_ROW_PREFIX)) {
+			const item = key.slice(SELECTED_ROW_PREFIX.length);
+			selected.set(item, [...(selected.get(item) ?? []), row]);
+			continue;
+		}
+		if (run?.key !== key) {
+			close();
+			run = { key, first: head.length, count: 0 };
+		}
+		run.count++;
+		head.push(row);
+	}
+	close();
+	const headItems = items.map((item) => {
+		const rows = selected.get(item.key);
+		return rows ? { ...item, selected: rows } : item;
+	});
+	return { head, headItems, ...(above === undefined ? {} : { above }) };
 }
 
 export function viewDocument(
@@ -169,11 +230,21 @@ export function viewDocument(
 			}),
 		),
 	].sort((left, right) => left - right);
+	const top = headOf(rowKeys, head);
+	const footRows: number[] = [];
+	let below: number | undefined;
+	for (let row = lines.length - foot; row < lines.length; row++) {
+		if (rowKeys?.[row] === OVERFLOW_BELOW_ROW && below === undefined) below = row;
+		else footRows.push(row);
+	}
 	return {
 		lines,
 		rowKeys,
-		head: Array.from({ length: head }, (_, row) => row),
-		foot: Array.from({ length: foot }, (_, row) => lines.length - foot + row),
+		head: top.head,
+		foot: footRows,
+		headItems: top.headItems,
+		...(top.above === undefined ? {} : { above: top.above }),
+		...(below === undefined ? {} : { below }),
 		away: Array.from({ length: away }, (_, row) => bodyEnd + row),
 		pins,
 		marks,
@@ -209,35 +280,79 @@ function pinAt(document: ViewDocument, top: number): ViewPin | undefined {
 	return pin !== undefined && top - pin.first > pin.offset ? pin : undefined;
 }
 
-export function paintHostViewport(document: ViewDocument, position: ViewportPosition, height: number): PaintedViewport {
-	const rows: number[] = [...document.head];
+/** `rows[at]`, or the row drawing it selected when `cursor` is the item there. */
+function rowUnder(rows: readonly number[], at: number, cursor: ViewItem | undefined): number {
+	const within = cursor === undefined ? -1 : at - cursor.first;
+	const selected = cursor?.selected;
+	return selected !== undefined && within >= 0 && within < cursor!.count ? (selected[within] ?? rows[at]!) : rows[at]!;
+}
+
+/** How many body items are hidden entirely above, and below, the `shown` body rows from `top`. */
+function hiddenItems(document: ViewDocument, top: number, shown: number): { above: number; below: number } {
+	const end = top + shown;
+	let above = 0;
+	let below = 0;
+	for (const item of document.items) {
+		if (item.first + item.count <= top) above++;
+		else if (item.first >= end) below++;
+	}
+	return { above, below };
+}
+
+/** An overflow row's text with its count in. */
+function overflowLine(line: string, count: number): string {
+	return line.replace(OVERFLOW_COUNT, String(count));
+}
+
+/**
+ * The head (a head item under the cursor drawn selected), the `↑` overflow row while items are hidden above, the
+ * scrolled rows (with the pinned row and away rows of a transcript), the `+` overflow row while items are hidden below,
+ * and the foot. `overflow` false leaves the overflow rows out (a document that fills its height).
+ */
+export function paintHostViewport(
+	document: ViewDocument,
+	position: ViewportPosition,
+	height: number,
+	overflow = true,
+): PaintedViewport {
+	const headCursor = headItemOf(document, position.cursor);
+	const rows: number[] = document.head.map((_, at) => rowUnder(document.head, at, headCursor));
 	const shown = bodyHeight(document, height);
 	const last = Math.max(0, document.body.length - shown);
 	const top = Math.max(0, Math.min(position.top, last));
 	// Above the end, the away rows take the last rows shown, and a pinned row the first (as the chat's viewport does).
 	const away = top < last && shown > 1 ? document.away.slice(0, shown - 1) : [];
 	const pin = top < last && top > 0 && shown - away.length > 2 ? pinAt(document, top) : undefined;
-	if (pin !== undefined) rows.push(pin.row);
 	const content = shown - away.length - (pin === undefined ? 0 : 1);
-	const cursor = cursorItem(document, position.cursor);
-	for (let row = top; row < Math.min(document.body.length, top + content); row++) {
-		const selected = cursor?.selected;
-		const within = cursor === undefined ? -1 : row - cursor.first;
-		rows.push(
-			selected !== undefined && within >= 0 && within < cursor!.count
-				? (selected[within] ?? document.body[row]!)
-				: document.body[row]!,
-		);
+	const hidden = overflow ? hiddenItems(document, top, Math.min(content, document.body.length - top)) : undefined;
+	const counted = new Map<number, string>();
+	if (document.above !== undefined && hidden !== undefined && hidden.above > 0) {
+		rows.push(document.above);
+		counted.set(document.above, overflowLine(document.lines[document.above] ?? "", hidden.above));
 	}
+	if (pin !== undefined) rows.push(pin.row);
+	const cursor = cursorItem(document, position.cursor);
+	for (let row = top; row < Math.min(document.body.length, top + content); row++)
+		rows.push(rowUnder(document.body, row, cursor));
 	const scrolled = rows.length - document.head.length;
+	if (document.below !== undefined && hidden !== undefined && hidden.below > 0) {
+		rows.push(document.below);
+		counted.set(document.below, overflowLine(document.lines[document.below] ?? "", hidden.below));
+	}
 	rows.push(...away, ...document.foot);
-	return withoutCutImages({ lines: rows.map((row) => document.lines[row] ?? ""), rows, scrolled }, document);
+	const lines = rows.map((row) => counted.get(row) ?? document.lines[row] ?? "");
+	return withoutCutImages({ lines, rows, scrolled }, document);
 }
 
-/** The item the cursor stands on, when the document has it. */
+/** The body item the cursor stands on, when the document has it. */
 function cursorItem(document: ViewDocument, key: string | undefined): ViewItem | undefined {
 	const index = key === undefined ? undefined : document.itemAt.get(key);
 	return index === undefined ? undefined : document.items[index];
+}
+
+/** The head item the cursor stands on, when the document has it. */
+function headItemOf(document: ViewDocument, key: string | undefined): ViewItem | undefined {
+	return key === undefined ? undefined : document.headItems.find((item) => item.key === key);
 }
 
 /** Moves the host makes itself, when the component names a key for them. */
@@ -268,6 +383,12 @@ export interface HostViewportEnds {
 	readonly after?: boolean;
 }
 
+/** How far a cursor page moves. */
+export interface HostViewportCursorPage {
+	/** The items a cursor page moves past, such as `/tasks`' ten; one screen of rows without it. */
+	readonly cursorPage?: number;
+}
+
 /** A page: the rows shown less two, at least four (as the transcript's viewport pages). */
 function pageRows(shown: number): number {
 	return Math.max(4, shown - 2);
@@ -286,7 +407,7 @@ export function moveHostViewport(
 	position: ViewportPosition,
 	height: number,
 	move: HostViewportMove,
-	ends: HostViewportEnds = {},
+	ends: HostViewportEnds & HostViewportCursorPage = {},
 ): ViewportPosition | undefined {
 	const shown = bodyHeight(document, height);
 	const last = Math.max(0, document.body.length - shown);
@@ -325,7 +446,12 @@ export function moveHostViewport(
 
 /** The items the cursor can stand on: those the component drew selected too. */
 function selectableItems(document: ViewDocument): ViewItem[] {
-	return document.items.filter((item) => item.selected !== undefined);
+	return [...document.headItems, ...document.items].filter((item) => item.selected !== undefined);
+}
+
+/** Where `item` is for a page move: its first body row, or just above the body for a head item. */
+function pageRow(document: ViewDocument, item: ViewItem): number {
+	return document.headItems.includes(item) ? -1 : item.first;
 }
 
 function moveCursor(
@@ -345,29 +471,37 @@ function moveCursor(
 		| "previousMark"
 		| "nextMark"
 	>,
-	ends: HostViewportEnds,
+	ends: HostViewportEnds & HostViewportCursorPage,
 ): ViewportPosition | undefined {
 	const items = selectableItems(document);
 	if (items.length === 0) return undefined;
 	const at = position.cursor === undefined ? -1 : items.findIndex((item) => item.key === position.cursor);
 	let next: ViewItem | undefined;
 	// The first or last item, or a page past the rows held, is among the rows the component did not send: its move.
-	if (move === "cursorFirst") next = ends.before ? undefined : items[0];
+	if (move === "cursorFirst") next = ends.before && !document.headItems.includes(items[0]!) ? undefined : items[0];
 	else if (move === "cursorLast") next = ends.after ? undefined : items.at(-1);
 	else if (at < 0) next = undefined;
 	else if (move === "cursorDown") next = items[at + 1];
 	else if (move === "cursorUp") next = items[at - 1];
-	else if (move === "cursorPageDown") {
-		const target = items[at]!.first + shown;
+	else if (ends.cursorPage !== undefined) {
+		// A page of items: it stops at the first or last item, unless the component has more beyond it.
+		const target = at + (move === "cursorPageDown" ? ends.cursorPage : -ends.cursorPage);
+		const past = target < 0 ? ends.before : target >= items.length ? ends.after : false;
+		next = past ? undefined : items[Math.max(0, Math.min(items.length - 1, target))];
+	} else if (move === "cursorPageDown") {
+		const target = pageRow(document, items[at]!) + shown;
 		const later = items.slice(at + 1);
 		next =
 			ends.after && target >= document.body.length
 				? undefined
-				: (later.filter((item) => item.first <= target).at(-1) ?? later[0]);
+				: (later.filter((item) => pageRow(document, item) <= target).at(-1) ?? later[0]);
 	} else {
-		const target = items[at]!.first - shown;
+		const target = pageRow(document, items[at]!) - shown;
 		const earlier = items.slice(0, at);
-		next = ends.before && target < 0 ? undefined : (earlier.find((item) => item.first >= target) ?? earlier.at(-1));
+		next =
+			ends.before && target < 0
+				? undefined
+				: (earlier.find((item) => pageRow(document, item) >= target) ?? earlier.at(-1));
 	}
 	// Off either end: the component decides what that does (close the list, read more).
 	if (next === undefined) return undefined;
@@ -382,6 +516,8 @@ function showItem(
 	shown: number,
 	ends: HostViewportEnds,
 ): ViewportPosition {
+	// A head item is always shown: the body stays where it is.
+	if (document.headItems.includes(item)) return position;
 	const last = Math.max(0, document.body.length - shown);
 	let top = position.top;
 	if (item.first < top || item.count > shown) top = item.first;
@@ -395,6 +531,17 @@ export interface RowsChange {
 	readonly at: number;
 	readonly remove: number;
 	readonly insert: number;
+}
+
+/** The rows `hunks` replaced, as one run from the first hunk's rows to the last's: the rows between count as replaced. */
+export function rowsChangeOf(hunks: readonly FrameHunk[]): RowsChange {
+	const first = hunks[0];
+	const last = hunks.at(-1);
+	if (first === undefined || last === undefined) return { at: 0, remove: 0, insert: 0 };
+	const remove = last.at + last.remove - first.at;
+	let insert = remove;
+	for (const hunk of hunks) insert += hunk.count - hunk.remove;
+	return { at: first.at, remove, insert };
 }
 
 /** Where frame row `row` of the frame before `change` is in the frame after it: a replaced row's place is `at`. */
@@ -411,9 +558,7 @@ function changeBetween(previous: ViewDocument, next: ViewDocument): RowsChange {
 	const change =
 		frameChange({ lines: previous.lines, rowKeys: previous.rowKeys }, { lines: next.lines, rowKeys: next.rowKeys }) ??
 		frameChange({ lines: previous.lines, rowKeys: undefined }, { lines: next.lines, rowKeys: undefined });
-	return change
-		? { at: change.splice.at, remove: change.splice.remove, insert: change.lines.length }
-		: { at: 0, remove: previous.lines.length, insert: next.lines.length };
+	return change ? rowsChangeOf(change.hunks) : { at: 0, remove: previous.lines.length, insert: next.lines.length };
 }
 
 /** The first body row at or after frame row `row`, or the body's length when none is. */
@@ -489,12 +634,13 @@ function rebaseCursor(
 ): string | undefined {
 	const selectable = selectableItems(next);
 	if (selectable.length === 0) return undefined;
-	const kept = cursor === undefined ? undefined : next.itemAt.get(cursor);
-	if (kept !== undefined && next.items[kept]!.selected !== undefined) return cursor;
+	if (cursor !== undefined && selectable.some((item) => item.key === cursor)) return cursor;
 	const was = cursor === undefined ? undefined : previous.itemAt.get(cursor);
 	if (was === undefined) return selectable[0]!.key;
+	// A body item's place is in the body: the cursor goes to a body item there, into the head only when none is left.
 	const row = bodyRowAtOrAfter(next, rowAfter(previous.body[previous.items[was]!.first]!, changed()));
-	return (selectable.find((item) => item.first >= row) ?? selectable.at(-1)!).key;
+	const body = selectable.filter((item) => !next.headItems.includes(item));
+	return (body.find((item) => item.first >= row) ?? body.at(-1) ?? selectable.at(-1)!).key;
 }
 
 /** A position the component asks the host for: a row at the top, an item under the cursor, or the end. */
@@ -510,15 +656,18 @@ export interface HostViewportRequest {
 }
 
 /** What a component that lets the host own its viewport answers from `hostViewport()`. */
-export interface HostViewportSpec extends HostViewportShape, HostViewportEnds {
+export interface HostViewportSpec extends HostViewportShape, HostViewportEnds, HostViewportCursorPage {
 	/** The rows the component shows at most; the rows the host gives it by default. */
 	readonly height?: number;
 	/** Blank rows fill the scrolled rows to the height, so the foot keeps the bottom rows (a chat's form). */
 	readonly fill?: true;
 	/** The keys of each move the host makes itself: keybinding ids (`tui.select.up`) or key names (`pageUp`). */
 	readonly keys: Readonly<Partial<Record<HostViewportMove, readonly string[]>>>;
-	/** Rows a wheel step scrolls, or `"auto"` to follow the wheel's speed; the host leaves the wheel alone without it. */
-	readonly wheel?: number | "auto";
+	/**
+	 * Rows a wheel step scrolls, `"auto"` to follow the wheel's speed, or `"cursor"` to move the cursor one item a step,
+	 * as a list's own wheel does; the host leaves the wheel alone without it.
+	 */
+	readonly wheel?: number | "auto" | "cursor";
 	readonly request?: HostViewportRequest;
 	/**
 	 * A scrollbar in the last column of the scrolled rows: always, or for a moment after the reader's position changes
@@ -563,6 +712,23 @@ export function hostViewportOf(component: object): HostViewportSpec | undefined 
 	return (component as Partial<HostViewportComponent>).hostViewport?.();
 }
 
+/** The engine TUIs of components the host shows, each with whether its host owns viewports. */
+const hostViewportTuis = new WeakMap<object, () => boolean>();
+
+/** Mark `tui` as the engine TUI of a component the host shows; `owns` says whether that host owns viewports now. */
+export function registerHostViewportTui(tui: object, owns: () => boolean): void {
+	hostViewportTuis.set(tui, owns);
+}
+
+/**
+ * Whether the host can own the viewport of the component `tui` draws for: only for an engine component whose host says
+ * so when it asks for frames. A component that answers `hostViewport()` draws its whole document only then, and the
+ * rows that fit otherwise: in the TUI of the process it runs in, and for a host that does not say so.
+ */
+export function hostOwnsViewport(tui: object): boolean {
+	return hostViewportTuis.get(tui)?.() === true;
+}
+
 const MOVES: readonly HostViewportMove[] = [
 	"lineUp",
 	"lineDown",
@@ -601,7 +767,8 @@ export function parseHostViewportFrame(value: unknown): HostViewportFrame | unde
 	}
 	const height = count(record.height);
 	const away = count(record.away);
-	const wheel = record.wheel === "auto" ? "auto" : count(record.wheel);
+	const cursorPage = count(record.cursorPage);
+	const wheel = record.wheel === "auto" || record.wheel === "cursor" ? record.wheel : count(record.wheel);
 	const request = record.request as Record<string, unknown> | undefined;
 	const version = count(request?.version);
 	const seen = count(request?.seen);
@@ -617,6 +784,7 @@ export function parseHostViewportFrame(value: unknown): HostViewportFrame | unde
 			? { scrollbar: { mode: scrollbar.mode, thumb: scrollbar.thumb, track: scrollbar.track } }
 			: {}),
 		...(height === undefined ? {} : { height }),
+		...(cursorPage === undefined || cursorPage === 0 ? {} : { cursorPage }),
 		...(record.fill === true ? { fill: true as const } : {}),
 		...(record.follow === true ? { follow: true } : {}),
 		...(record.before === true ? { before: true } : {}),
@@ -674,8 +842,7 @@ function requestedPosition(
 		const top = Math.min(document.items[topIndex]!.first, last);
 		next = { ...next, top, end: ends.follow === true && top >= last };
 	}
-	const cursorIndex = request.cursor === undefined ? undefined : document.itemAt.get(request.cursor);
-	const cursor = cursorIndex === undefined ? undefined : document.items[cursorIndex]!;
+	const cursor = cursorItem(document, request.cursor) ?? headItemOf(document, request.cursor);
 	if (cursor?.selected !== undefined) next = showItem(document, { ...next, cursor: cursor.key }, cursor, shown, ends);
 	return next;
 }
@@ -769,7 +936,8 @@ export class HeldViewport {
 	 */
 	paint(rows: number, width = 0): PaintedViewport {
 		const height = this.height(rows);
-		let painted = paintHostViewport(this.document, this.position, height);
+		// A document that fills its height never paints more than it: it shows no overflow rows.
+		let painted = paintHostViewport(this.document, this.position, height, this.spec?.fill !== true);
 		const missing = this.spec?.fill === true ? height - painted.lines.length : 0;
 		if (missing > 0) {
 			const at = this.document.head.length + (painted.scrolled ?? 0);

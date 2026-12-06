@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { drainPendingOAuthRotations, OAUTH_REFRESH_LOCK_HOLD_MS, OAUTH_REFRESH_TIMEOUT_MS } from "@bastani/atomic-ai";
 import { test, vi } from "vitest";
 import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.js";
 import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.js";
+import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
+import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import {
+	type StoredUsage,
 	setUsageObservationStore,
 	UsageObservationStore,
+	usageObservationStore,
 } from "../../packages/coding-agent/src/core/storage/session/usage-observations.js";
 import { loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
 import { getFixtureModel } from "../helpers/catalog-model-fixtures.js";
@@ -213,6 +218,248 @@ test("a stalled usage write may fail after the model has returned successfully (
 		rejectWrite.resolve();
 		await f.store.drain();
 		await f.close();
+	}
+});
+
+/** `database`, where every `transaction` and `batch` call made while `slow()` holds starts `delayMs` late. */
+function slowWrites(database: SqliteDatabase, slow: () => boolean, delayMs: number): SqliteDatabase {
+	return new Proxy(database, {
+		get(target, key) {
+			const value = Reflect.get(target, key, target) as unknown;
+			if (typeof value !== "function") return value;
+			if ((key !== "transaction" && key !== "batch") || !slow()) return value.bind(target);
+			return async (...args: unknown[]) => {
+				await new Promise((resolve) => setTimeout(resolve, delayMs));
+				return value.apply(target, args);
+			};
+		},
+	});
+}
+
+const observedUsage: StoredUsage = {
+	observedAt: Date.parse("2025-02-01T10:00:00Z"),
+	details: { windows: [{ label: "Session", usedPercent: 37, durationSeconds: 18_000, resetsAt: null }] },
+};
+
+test("closing the session store keeps a usage observation whose first write is slow (#6849)", async () => {
+	const root = makeTempDirectory("atomic-usage-close-");
+	const path = join(root, "session.sqlite");
+	const database = await openNodeSqliteDatabase(path);
+	let slow = false;
+	try {
+		const store = await SqlSessionStore.open(slowWrites(database, () => slow, 400));
+		// Each of the observation's two commits, the table's first and the row's, is answered 400 ms late.
+		slow = true;
+		usageObservationStore(store)?.enqueue("openai", async () => ["account-key", observedUsage]);
+		await store.close();
+	} finally {
+		await database.close();
+	}
+	const reopened = await openNodeSqliteDatabase(path);
+	try {
+		assert.deepEqual(await new UsageObservationStore(reopened).read("account-key"), observedUsage);
+	} finally {
+		await reopened.close();
+		removeTempDirectory(root);
+	}
+});
+
+test("closing the session store also keeps a usage observation queued while it waits (#6849)", async () => {
+	const root = makeTempDirectory("atomic-usage-close-");
+	const path = join(root, "session.sqlite");
+	const database = await openNodeSqliteDatabase(path);
+	let slow = false;
+	try {
+		const writing = Promise.withResolvers<void>();
+		const store = await SqlSessionStore.open(
+			slowWrites(
+				database,
+				() => {
+					if (slow) writing.resolve();
+					return slow;
+				},
+				400,
+			),
+		);
+		slow = true;
+		const usage = usageObservationStore(store);
+		usage?.enqueue("openai", async () => ["first-account", observedUsage]);
+		const closed = store.close();
+		await writing.promise;
+		// A response that arrives while the session closes and its first observation is still being saved.
+		usage?.enqueue("openai-codex", async () => ["second-account", { ...observedUsage, observedAt: 2 }]);
+		await closed;
+	} finally {
+		await database.close();
+	}
+	const reopened = await openNodeSqliteDatabase(path);
+	try {
+		const stored = new UsageObservationStore(reopened);
+		assert.deepEqual(
+			[await stored.read("first-account"), await stored.read("second-account")],
+			[observedUsage, { ...observedUsage, observedAt: 2 }],
+		);
+	} finally {
+		await reopened.close();
+		removeTempDirectory(root);
+	}
+});
+
+test("closing the session store does not wait out a usage write the store refuses (#6849)", async () => {
+	const root = makeTempDirectory("atomic-usage-close-");
+	const database = await openNodeSqliteDatabase(join(root, "session.sqlite"));
+	let down = false;
+	const refusing = new Proxy(database, {
+		get(target, key) {
+			const value = Reflect.get(target, key, target) as unknown;
+			if (typeof value !== "function") return value;
+			if ((key === "transaction" || key === "batch") && down)
+				return async () => {
+					throw new Error("database is locked");
+				};
+			return value.bind(target);
+		},
+	});
+	const warning = vi.spyOn(process, "emitWarning");
+	try {
+		const store = await SqlSessionStore.open(refusing);
+		down = true;
+		usageObservationStore(store)?.enqueue("openai", async () => ["account-key", observedUsage]);
+		const started = performance.now();
+		await store.close();
+		const closedAfterMs = performance.now() - started;
+		assert.ok(closedAfterMs < 5_000, `close waited ${closedAfterMs} ms`);
+		assert.deepEqual(
+			warning.mock.calls.filter(([, options]) => JSON.stringify(options).includes("ATOMIC_USAGE_NOT_SAVED")),
+			[],
+		);
+	} finally {
+		warning.mockRestore();
+		await database.close();
+		removeTempDirectory(root);
+	}
+});
+
+/** `database`, where every statement and transaction stays pending forever: a store that stopped answering. */
+function stuckDatabase(database: SqliteDatabase): SqliteDatabase {
+	return new Proxy(database, {
+		get(target, key) {
+			const value = Reflect.get(target, key, target) as unknown;
+			if (typeof value !== "function") return value;
+			return ["exec", "run", "get", "all", "transaction", "batch"].includes(String(key))
+				? () => new Promise(() => {})
+				: value.bind(target);
+		},
+	});
+}
+
+const debugModule = "../../packages/coding-agent/src/core/debug.ts";
+
+test("closing stops waiting for a usage write that never finishes after 5 seconds and warns once (#6849)", async () => {
+	const root = makeTempDirectory("atomic-usage-close-");
+	const database = await openNodeSqliteDatabase(join(root, "session.sqlite"));
+	const store = new UsageObservationStore(stuckDatabase(database));
+	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", root);
+	vi.stubEnv("ATOMIC_DEBUG", "1");
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		store.enqueue("openai", async () => ["account-key", observedUsage]);
+		let drained = false;
+		const drain = store.drain().then(() => {
+			drained = true;
+		});
+		await vi.advanceTimersByTimeAsync(4_999);
+		assert.equal(drained, false);
+		assert.equal(warning.mock.calls.length, 0);
+		await vi.advanceTimersByTimeAsync(1);
+		await drain;
+		assert.equal(warning.mock.calls.length, 1);
+		const [message, options] = warning.mock.calls[0]!;
+		assert.deepEqual(options, { code: "ATOMIC_USAGE_NOT_SAVED" });
+		assert.match(String(message), /^Subscription usage figures may not be saved: node-sqlite at .*session\.sqlite/);
+		// Atomic's own processes do not print process warnings, so the debug log records it too, soon after.
+		vi.useRealTimers();
+		await vi.waitFor(async () => {
+			const records = (await readFile(join(root, "atomic-debug.log"), "utf8"))
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line) as { area: string; event: string; data: Record<string, unknown> });
+			assert.deepEqual(
+				records.map(({ area, event, data }) => [area, event, data.adapter, data.waitedMs]),
+				[["storage", "usage-not-saved", "node-sqlite", 5_000]],
+			);
+		});
+	} finally {
+		vi.useRealTimers();
+		vi.unstubAllEnvs();
+		warning.mockRestore();
+		await database.close();
+		removeTempDirectory(root);
+	}
+});
+
+test("closing does not wait for a debug log that cannot take the record of an unsaved usage write (#6849)", async () => {
+	const root = makeTempDirectory("atomic-usage-close-");
+	const database = await openNodeSqliteDatabase(join(root, "session.sqlite"));
+	const store = new UsageObservationStore(stuckDatabase(database));
+	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	const reportDebugAsync = vi.fn(() => new Promise<void>(() => {}));
+	vi.doMock(debugModule, () => ({ reportDebugAsync }));
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		store.enqueue("openai", async () => ["account-key", observedUsage]);
+		let drained = false;
+		const drain = store.drain().then(() => {
+			drained = true;
+		});
+		await vi.advanceTimersByTimeAsync(5_000);
+		assert.equal(drained, true, "close waited for the debug log");
+		await drain;
+		vi.useRealTimers();
+		await vi.waitFor(() => assert.equal(reportDebugAsync.mock.calls.length, 1));
+		assert.deepEqual(reportDebugAsync.mock.calls[0], [
+			"storage",
+			"usage-not-saved",
+			{ adapter: "node-sqlite", location: database.descriptor.location, waitedMs: 5_000 },
+		]);
+	} finally {
+		vi.useRealTimers();
+		vi.doUnmock(debugModule);
+		warning.mockRestore();
+		await database.close();
+		removeTempDirectory(root);
+	}
+});
+
+test("closing finishes when the debug output cannot load for an unsaved usage write (#6849)", async () => {
+	const root = makeTempDirectory("atomic-usage-close-");
+	const database = await openNodeSqliteDatabase(join(root, "session.sqlite"));
+	const store = new UsageObservationStore(stuckDatabase(database));
+	const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => unhandled.push(reason);
+	process.on("unhandledRejection", onUnhandled);
+	vi.doMock(debugModule, () => {
+		throw new Error("debug output unavailable");
+	});
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		store.enqueue("openai", async () => ["account-key", observedUsage]);
+		const drain = store.drain();
+		await vi.advanceTimersByTimeAsync(5_000);
+		await drain;
+		assert.equal(warning.mock.calls.length, 1);
+		vi.useRealTimers();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.deepEqual(unhandled, []);
+	} finally {
+		vi.useRealTimers();
+		vi.doUnmock(debugModule);
+		process.off("unhandledRejection", onUnhandled);
+		warning.mockRestore();
+		await database.close();
+		removeTempDirectory(root);
 	}
 });
 

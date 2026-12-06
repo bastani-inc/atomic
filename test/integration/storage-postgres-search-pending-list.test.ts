@@ -186,6 +186,35 @@ describe.skipIf(postgresSkipReason !== undefined)("PostgreSQL search index pendi
 	);
 
 	it(
+		"a write past 262,144 characters, written in parts, starts the background merge too",
+		async () => {
+			await withPostgresDatabase(async (scope) => {
+				const owner = await scope.open();
+				const store = await SqlSessionStore.open(owner, { prefix: PREFIX });
+				await owner.exec("CREATE EXTENSION IF NOT EXISTS pgstattuple");
+				await owner.exec(`ALTER TABLE ${PREFIX}session_search_entries SET (autovacuum_enabled = false)`);
+				await createSession(store, "large", 1);
+				// Two parts of 140,000 characters: more than one write's 262,144, so each part is written in a transaction of
+				// its own, and the first already adds more than the 131,072 characters that start a merge.
+				const part = () => Array.from({ length: 35 }, noisyText).join("");
+				const index = store.searchIndex;
+				assert.ok(index, "the store keeps a search index");
+				assert.equal(
+					await index.extend("large", FORMAT, 0, 1, [{ seq: 1, parts: [part(), part()], wholeParts: true }]),
+					true,
+				);
+				const deadline = Date.now() + 60_000;
+				while ((await pendingList(owner)).pages > 0) {
+					assert.ok(Date.now() < deadline, "the background merge emptied the list");
+					await new Promise((resolve) => setTimeout(resolve, 100));
+				}
+				await store.close();
+			});
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
 		"a new store records its search tuning in the request that creates its tables, and a runtime role checks an unrecorded index's owner once per process",
 		async () => {
 			const runtime = `atomic_pending_${randomBytes(4).toString("hex")}`;

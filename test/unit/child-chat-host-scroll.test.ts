@@ -235,6 +235,8 @@ interface ChatPipe {
 	key(data: string): Promise<void>;
 	/** Let the engine finish what it started (reads, repaints) and send its frames. */
 	settle(): Promise<void>;
+	/** Hold the host's reports of where its reader is, as a slow link would; turning it off sends the held ones. */
+	holdReports(held: boolean): void;
 	dispose(): void;
 }
 
@@ -246,6 +248,7 @@ async function chatPipe(source: TaskViewSource): Promise<ChatPipe> {
 	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
 	const listeners: Array<(message: InteractiveEngineMessage) => void> = [];
 	const commands: InteractiveEngineCommand[] = [];
+	let heldReports: InteractiveEngineCommand[] | undefined;
 	const service = new EngineCustomUiService((line) => {
 		const message = parseInteractiveEngineMessage(line);
 		assert.ok(message, "the engine sends messages the host can read");
@@ -259,7 +262,8 @@ async function chatPipe(source: TaskViewSource): Promise<ChatPipe> {
 		},
 		sendEngineCommand: (command) => {
 			commands.push(command);
-			service.handleLine(serializeInteractiveEngineFrame(command));
+			if (heldReports !== undefined && command.type === "engine_custom_scroll") heldReports.push(command);
+			else service.handleLine(serializeInteractiveEngineFrame(command));
 		},
 	};
 	const ui: RemoteComponentUI = {
@@ -310,6 +314,11 @@ async function chatPipe(source: TaskViewSource): Promise<ChatPipe> {
 			await settle();
 		},
 		settle,
+		holdReports: (held) => {
+			const reports = heldReports ?? [];
+			heldReports = held ? reports : undefined;
+			if (!held) for (const report of reports) service.handleLine(serializeInteractiveEngineFrame(report));
+		},
 		dispose: () => {
 			mounted.close();
 			controller.dispose();
@@ -425,6 +434,45 @@ describe("a subagent chat the host scrolls, between the engine and the host", ()
 			assert.equal(sentKeys(p).length, 0);
 			for (let press = 0; press < 12; press++) await p.key(PAGE_UP);
 			assert.match(p.paint().join("\n"), /M-70\b/, "the reader scrolls into the rows read");
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a page the reader moved onto stays when an older page arrives before the host has told the engine of the move", async () => {
+		const reads: (string | undefined)[] = [];
+		const oldest = Promise.withResolvers<TaskViewResult<TaskTranscriptView>>();
+		const source = transcriptOnlySource({
+			readTaskTranscript: (_id, cursor) => {
+				reads.push(cursor);
+				// Pages of a saved transcript, which the chat keeps only around its reader.
+				if (cursor === undefined || cursor === "latest")
+					return { ok: true, value: { messages: messages(100, 130), nextCursor: "p1", savedWindow: true } };
+				if (cursor === "p1")
+					return {
+						ok: true,
+						value: { messages: messages(70, 100), nextCursor: "p0", newerCursor: "latest", savedWindow: true },
+					};
+				return oldest.promise;
+			},
+			followTaskTranscript: () => undefined,
+		});
+		const p = await chatPipe(source);
+		try {
+			for (let presses = 0; presses < 40 && !reads.includes("p0"); presses++) await p.key(PAGE_UP);
+			assert.deepEqual(reads, [undefined, "p1", "p0"], "the reader neared the top of the second page");
+			// The reader pages back across the second page to the latest one before the host's reports reach the engine.
+			p.holdReports(true);
+			const onLatest = () => /M-12\d\b/.test(p.paint().join("\n"));
+			for (let press = 0; press < 20 && !onLatest(); press++) await p.key(PAGE_DOWN);
+			assert.ok(onLatest(), "the reader is on the latest page");
+			const shown = p.paint();
+			oldest.resolve({ ok: true, value: { messages: messages(40, 70), newerCursor: "p1", savedWindow: true } });
+			await p.settle();
+			assert.deepEqual(p.paint(), shown, "the page under the reader stays while the engine reads the oldest one");
+			p.holdReports(false);
+			await p.settle();
+			assert.deepEqual(p.paint(), shown, "and once the engine knows where the reader is");
 		} finally {
 			p.dispose();
 		}

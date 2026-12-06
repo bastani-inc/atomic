@@ -74,6 +74,8 @@ export interface BashReplayOptions {
 	readonly isolate: boolean;
 	/** For definitions captured from zsh: the zsh that runs a zsh function, and its replay file. */
 	readonly zsh?: { readonly shell: string; readonly replayFile: string };
+	/** The file of the deferred functions (see {@link deferredBashFunctions}), sourced on the first call of one. */
+	readonly deferredFunctionsFile?: string;
 }
 
 function definitionLine(definition: string, isolate: boolean): string {
@@ -386,6 +388,79 @@ export function replayedBashFunctions(definitions: ShellDefinitions): ShellFunct
 	return definitions.functions.filter((fn) => kept.has(fn.name));
 }
 
+/**
+ * The replayed bash functions a command defines only when one of them is first called: those whose names start with
+ * `_` that no alias and no function without a leading `_` names, and that neither read the call stack nor call a
+ * function that does. Tab completion and prompt frameworks define hundreds
+ * of these (git's `_git_*`, oh-my-bash's `_omb_*`), which commands rarely call, often by a computed name
+ * (`"_git_$command"`). Deferring them keeps each command's start short; any call still runs the function's own body.
+ */
+export function deferredBashFunctions(definitions: ShellDefinitions): ShellFunction[] {
+	const replayed = replayedBashFunctions(definitions);
+	const named = new Set<string>();
+	for (const text of [
+		...replayed.filter((fn) => !fn.name.startsWith("_")).map((fn) => fn.definition),
+		...definitions.aliases.map((alias) => alias.value),
+	])
+		for (const word of text.match(FUNCTION_NAME_WORD) ?? []) named.add(word);
+	// A call-stack reader stays defined. So does every function that calls, by name, one that reads past its own
+	// caller: deferred, that function's first call would put its stub's frame among the callers the reader reads. A
+	// reader of only `$FUNCNAME` or `${FUNCNAME[1]}` sees the same names either way. A computed call isn't seen.
+	const words = new Map(replayed.map((fn) => [fn.name, new Set(fn.definition.match(FUNCTION_NAME_WORD) ?? [])]));
+	const deep = replayed.filter((fn) => READS_CALL_STACK.test(fn.definition.replace(OWN_FRAMES, "")));
+	const stackBound = new Set(deep.map((fn) => fn.name));
+	for (let grew = true; grew; ) {
+		grew = false;
+		for (const fn of replayed) {
+			if (stackBound.has(fn.name)) continue;
+			if ([...(words.get(fn.name) ?? [])].some((word) => word !== fn.name && stackBound.has(word))) {
+				stackBound.add(fn.name);
+				grew = true;
+			}
+		}
+	}
+	return replayed.filter(
+		(fn) =>
+			fn.name.startsWith("_") &&
+			!named.has(fn.name) &&
+			!stackBound.has(fn.name) &&
+			!READS_CALL_STACK.test(fn.definition),
+	);
+}
+
+/**
+ * A function that reads the call stack: its first call runs under its stub, one frame deeper, so `${FUNCNAME[1]}` would
+ * name the stub instead of its caller. oh-my-bash's delayed aliases redefine their caller by that name.
+ */
+const READS_CALL_STACK = /\b(?:FUNCNAME|BASH_SOURCE|BASH_LINENO|caller)\b/;
+
+/** Reads of a function's own name and its caller's, which a deferred caller's stub doesn't change. */
+const OWN_FRAMES = /\$\{FUNCNAME(?:\[[01]\])?\}|\$FUNCNAME\b(?!\[)/g;
+
+/**
+ * The name of the loader each deferred function's stub calls, which removes itself and then defines every deferred
+ * function: `__atomic_load_functions`, lengthened until no function of the startup files has it.
+ */
+function deferredLoaderName(definitions: ShellDefinitions): string {
+	const taken = new Set(definitions.functions.map((fn) => fn.name));
+	let name = "__atomic_load_functions";
+	while (taken.has(name)) name += "_";
+	return name;
+}
+
+/**
+ * The file a command sources when it first calls a deferred function: their definitions, read with extglob on as the
+ * other functions are, which replace the stubs.
+ */
+export function renderDeferredBashFunctions(definitions: ShellDefinitions, options: { isolate: boolean }): string {
+	return [
+		"shopt -q extglob || { __atomic_extglob_off=1; shopt -s extglob; }",
+		...deferredBashFunctions(definitions).map((fn) => definitionLine(fn.definition, options.isolate)),
+		`[ -z "$\{__atomic_extglob_off-}" ] || shopt -u extglob; unset __atomic_extglob_off`,
+		"",
+	].join("\n");
+}
+
 /** The file bash sources before each command. */
 export function renderBashReplay(definitions: ShellDefinitions, options: BashReplayOptions): string {
 	const lines = ["unalias -a", "shopt -s expand_aliases"];
@@ -393,7 +468,19 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 		// A function the startup files defined with extglob on can use its patterns even if they turned it off later:
 		// extglob matters when bash reads a definition, so it is on while the functions are defined.
 		lines.push("shopt -s extglob 2>/dev/null");
-		for (const fn of replayedBashFunctions(definitions)) lines.push(definitionLine(fn.definition, options.isolate));
+		const file = options.deferredFunctionsFile;
+		const deferred = new Set(file === undefined ? [] : deferredBashFunctions(definitions).map((fn) => fn.name));
+		const loader = deferredLoaderName(definitions);
+		for (const fn of replayedBashFunctions(definitions))
+			lines.push(
+				deferred.has(fn.name)
+					? // `${1+"$@"}`: bash before 4.4 calls "$@" without arguments unbound under `set -u`.
+						definitionLine(`${fn.name}() { ${loader} && ${fn.name} \${1+"$@"}; }`, options.isolate)
+					: definitionLine(fn.definition, options.isolate),
+			);
+		// The loader removes itself first: a stub its file does not replace then fails, instead of calling itself.
+		if (file !== undefined && deferred.size > 0)
+			lines.push(`${loader}() { unset -f ${loader}; . ${posixQuote(file)} 2>/dev/null; }`);
 		const on = definitions.options.filter((option) => option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		const off = definitions.options.filter((option) => !option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		if (on.length > 0) lines.push(`shopt -s ${on.map((option) => option.name).join(" ")} 2>/dev/null`);

@@ -126,8 +126,9 @@ The following table lists the output, concurrency, and retention limits for back
 | Shell live preview buffer | `1 MiB` (`1,048,576` B) | Bounds live preview memory while full output spools to disk. |
 | Shell foreground spill threshold | `8 MiB` (`8,388,608` B) | Spills large foreground output cleanly without unbounded memory growth. |
 | Shell disk output cap | `5 GiB` (`5,368,709,120` B) | Cancels runaway-output shells automatically with cause `"output-limit"` (`"output limit reached"`). |
-| Concurrent shell commands per session | `64` | Refuses new launches until a command finishes or stops (includes subagent shells; excludes stopping shells). |
-| Concurrent `history://` tasks per session | `4` | Refuses new history scans until one finishes or stops; separate from the 64-shell limit. |
+| Shell commands running at once | Four per CPU, at least 32 (`tasks.maxShellCommands`); one session or subagent runs at most half (`tasks.maxShellCommandsPerSession`) | Queues new launches, which start by themselves when a command ends (counts every session's and subagent's shells; excludes stopping shells). See [Shell command slots](/background-tasks#shell-command-slots). |
+| Shell commands queued per session | `1,024` | Refuses a launch past it with a message saying how to free room. |
+| Concurrent `history://` tasks per session | `4` | Refuses new history scans until one finishes or stops; separate from the shell command slots. |
 | Background `history://` task time | 2 minutes from the start of its tool call, shared by every `history://` URL that call names | Stops the task with what it found and a `continue with` URL for each URL it didn't finish. |
 | Finished tasks retained per session | `256` (`FINISHED_TASK_RETENTION`) | Evicts the oldest finished task after its completion notice is delivered. Deletes evicted shell output files and keeps conversation notices and saved subagent sessions. |
 | Finished tasks kept while notices wait | `1,024` | Evicts the oldest finished task even before its completion notice is delivered, so notices that are never delivered can't keep records and output files. |

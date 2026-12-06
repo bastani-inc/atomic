@@ -14,15 +14,25 @@
  * while it follows the latest text, before the scroll samples.
  * Both are timed by the chunk of terminal output that drew them. The event-loop delay of the host and the engine over
  * each window comes from `loop-monitor.mjs`, preloaded into every Atomic process; `--profile-dir` also writes a CPU
- * profile of each process per window (take latencies from a run without it).
+ * profile of each process per window, and `--memory-file` records each process's memory at the end of each window (take
+ * latencies from a run without either).
  *
  *   bun run scripts/perf/view-latency/benchmark.ts --scroll --subagents 100 --shells 0 \
  *     --entries 800 --rows 28 --keys 40 --key-interval-ms 35 --delta-interval-ms 120 \
  *     --deltas-per-turn 30 --warmup-ms 3500 --label before --out /tmp/viewlat-before.json
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	benchEnvironment,
@@ -53,6 +63,7 @@ interface Options {
 	readonly views: readonly ViewName[];
 	readonly out: string | undefined;
 	readonly profileDir: string | undefined;
+	readonly memoryFile: string | undefined;
 	readonly keep: boolean;
 	readonly scroll: boolean;
 }
@@ -129,6 +140,7 @@ const VALUES = [
 	"views",
 	"out",
 	"profile-dir",
+	"memory-file",
 ] as const;
 
 const USAGE = `Usage: bun run scripts/perf/view-latency/benchmark.ts [options]
@@ -153,11 +165,37 @@ Options:
   --label TEXT              Name of the run in its results (default run)
   --out FILE                Also write the results as JSON to FILE
   --profile-dir DIR         Write a CPU profile of each process per view window to DIR
+  --memory-file FILE        Append each process's memory at the end of each window to FILE, before and after a forced
+                            full garbage collection
   --keep                    Keep the run's temporary folder
   -h, --help                Show this help
 `;
 
 class UsageError extends Error {}
+
+/**
+ * Where a path leads on disk: the real path of its deepest folder that exists, then the rest of it. The path is not
+ * normalized first, so `..` after a linked folder leads where the disk takes it, and two spellings of one file through
+ * a linked folder come out equal before the file exists. The benchmark creates, checks and writes each output at this
+ * one path.
+ */
+function diskPath(path: string): string {
+	let existing = isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`;
+	const rest: string[] = [];
+	while (!existsSync(existing) && dirname(existing) !== existing) {
+		rest.unshift(basename(existing));
+		existing = dirname(existing);
+	}
+	return join(realpathSync.native(existing), ...rest);
+}
+
+/** Whether two paths name one file: the same place on disk, or, when both exist, the same file under another name. */
+function sameFile(a: string, b: string): boolean {
+	if (diskPath(a) === diskPath(b)) return true;
+	if (!existsSync(a) || !existsSync(b)) return false;
+	const [first, second] = [statSync(a), statSync(b)];
+	return first.dev === second.dev && first.ino === second.ino;
+}
 
 function parseOptions(argv: readonly string[]): Options | "help" {
 	if (argv.includes("-h") || argv.includes("--help")) return "help";
@@ -185,6 +223,14 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		return parsed;
 	};
 	const scroll = flags.has("scroll");
+	const given = (name: "out" | "memory-file" | "profile-dir") => {
+		const value = values.get(name);
+		return value === undefined ? undefined : diskPath(value);
+	};
+	const out = given("out");
+	const memoryFile = given("memory-file");
+	if (out !== undefined && memoryFile !== undefined && sameFile(out, memoryFile))
+		throw new UsageError("--out and --memory-file need different files");
 	const views = (values.get("views") ?? (scroll ? "main,panel-list,tasks,subagent" : "main,subagent,panel,tasks"))
 		.split(",")
 		.map((view) => {
@@ -206,8 +252,9 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		rows: number("rows", 48),
 		warmupMs: number("warmup-ms", 8_000),
 		views,
-		out: values.get("out"),
-		profileDir: values.get("profile-dir"),
+		out,
+		profileDir: given("profile-dir"),
+		memoryFile,
 		keep: flags.has("keep"),
 		scroll,
 	};
@@ -645,11 +692,17 @@ async function main(): Promise<void> {
 	const windowFile = join(root, "window");
 	const loopFile = join(root, "loop.jsonl");
 	if (options.profileDir) mkdirSync(options.profileDir, { recursive: true });
+	if (options.memoryFile) {
+		mkdirSync(dirname(options.memoryFile), { recursive: true });
+		writeFileSync(options.memoryFile, "");
+	}
 	const env = benchEnvironment(dirs, {
 		NODE_OPTIONS: `--import=${pathToFileURL(join(scriptDir, "loop-monitor.mjs")).href}`,
 		VIEWLAT_WINDOW_FILE: windowFile,
 		VIEWLAT_LOOP_FILE: loopFile,
-		...(options.profileDir ? { VIEWLAT_PROFILE_DIR: resolve(options.profileDir) } : {}),
+		// Empty when off, so a value inherited from the benchmark's own environment can't turn either on.
+		VIEWLAT_PROFILE_DIR: options.profileDir ?? "",
+		VIEWLAT_MEMORY_FILE: options.memoryFile ?? "",
 	});
 	const screen = new BenchScreen(options.cols, options.rows);
 	const pty = startPty({
@@ -704,8 +757,15 @@ async function main(): Promise<void> {
 		results,
 	};
 	const text = `${JSON.stringify(summary, null, 2)}\n`;
-	if (options.out) writeFileSync(options.out, text);
 	process.stdout.write(`VIEWLAT-RESULT ${JSON.stringify(summary)}\n`);
+	// Checked again now that the memory file exists: another letter case on a case-insensitive disk only shows here.
+	if (options.out && options.memoryFile && sameFile(options.out, options.memoryFile)) {
+		process.stderr.write(
+			`--out ${options.out} is the --memory-file, so the summary was not written to it; it is in the VIEWLAT-RESULT line. Give --out a file of its own.\n`,
+		);
+		process.exit(1);
+	}
+	if (options.out) writeFileSync(options.out, text);
 	process.exit(0);
 }
 

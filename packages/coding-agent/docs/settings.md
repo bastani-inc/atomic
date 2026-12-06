@@ -457,6 +457,8 @@ On Windows, write JSON paths with forward slashes or escaped backslashes:
 | --- | --- | --- | --- |
 | `tasks.heartbeatMs` | number | `900000` | Task heartbeat interval in ms (`0` disables; minimum `60000`; invalid values fall back to default; per-call `heartbeatMs` overrides). See [Heartbeat sampling and batching](/background-tasks/reference#heartbeat-sampling-and-batching) |
 | `tasks.heartbeatWakesIdleSession` | boolean | `true` | Wake an Esc-interrupted idle session immediately on heartbeat (`false` waits for your next message) |
+| `tasks.maxShellCommands` | integer | four per CPU, at least 32 | Shell commands Atomic runs at once across its sessions and subagents (at least `1`). A command launched past the limit waits in a queue and starts by itself when one ends. Unset, the default also stays within one-eighth of the open-file limit and one-quarter of the process limit on Linux. When sessions that share one Atomic process set different values, the smallest applies. See [Shell command slots](/background-tasks#shell-command-slots) |
+| `tasks.maxShellCommandsPerSession` | integer | half of `tasks.maxShellCommands` | Shell commands one session, or one subagent, runs at once (at least `1`, at most `tasks.maxShellCommands`), so commands that never end can't hold every slot |
 
 ```json
 { "tasks": { "heartbeatMs": 1800000 } }

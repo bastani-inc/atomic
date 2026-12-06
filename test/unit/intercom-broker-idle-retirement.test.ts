@@ -8,7 +8,7 @@ import { afterEach, test } from "vitest";
 import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
 import { getBrokerPidPath, getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
 import { getJitiCliPath } from "../../packages/intercom/broker/spawn.js";
-import { sleep } from "../helpers/runtime.ts";
+import { removeTempDirectory, sleep } from "../helpers/runtime.ts";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
 const extensionDir = join(repoRoot, "packages/intercom");
@@ -31,14 +31,16 @@ afterEach(async () => {
 	while (fixtures.length > 0) {
 		const fixture = fixtures.pop();
 		if (!fixture) continue;
+		// The broker keeps its files in the agent directory open until it has exited, and Windows refuses to remove an
+		// open file: wait for the exit itself, then remove the directory with the retries Windows needs once it lets go.
 		if (fixture.broker.exitCode === null && fixture.broker.signalCode === null) {
 			const exited = new Promise<void>((resolveExit) => {
 				fixture.broker.once("exit", () => resolveExit());
 			});
 			fixture.broker.kill("SIGTERM");
-			await Promise.race([exited, sleep(1_000)]);
+			await exited;
 		}
-		rmSync(fixture.agentDir, { recursive: true, force: true });
+		removeTempDirectory(fixture.agentDir);
 		brokerStdout.delete(fixture.broker);
 	}
 });

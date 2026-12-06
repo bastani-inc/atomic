@@ -734,14 +734,14 @@ describe("mcp CLI secret redaction", () => {
 			["add", "bad1", "--url", "https://mcp.example.com/mcp", `--oauth-client-secret=${eqSecret}`],
 			{ agentDir },
 		);
-		assert.equal(addEqFail.exitCode, 1);
+		assert.equal(addEqFail.exitCode, 2);
 		assertNoSecretLeaked(addEqFail, [eqSecret]);
 
 		const addPairFail = await runCli(
 			["add", "bad2", "--url", "https://mcp.example.com/mcp", "--header", `Authorization Bearer ${badPairSecret}`],
 			{ agentDir },
 		);
-		assert.equal(addPairFail.exitCode, 1);
+		assert.equal(addPairFail.exitCode, 2);
 		assertNoSecretLeaked(addPairFail, [badPairSecret]);
 
 		const removeOk = await runCli(["remove", "sentry"], { agentDir });
@@ -1016,7 +1016,7 @@ describe("mcp CLI secret redaction", () => {
 		];
 		for (const [args, secret] of cases) {
 			const res = await runCli(args, { agentDir });
-			assert.equal(res.exitCode, 1, args.join(" "));
+			assert.equal(res.exitCode, 2, args.join(" "));
 			assertNoSecretLeaked(res, [secret]);
 		}
 	});

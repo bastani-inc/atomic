@@ -5,6 +5,31 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { PROTECTED_RECONCILIATION_CUSTOM_TYPE } from "../../src/core/agent-session-persistent-custom-messages.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
+/** Fail, once, the store write that carries the batch's cards. */
+function failFirstBatchWrite(harness: Harness): void {
+	const store = harness.sessionManager.getSessionStore();
+	const append = store.append.bind(store);
+	let failed = false;
+	vi.spyOn(store, "append").mockImplementation(async (...args) => {
+		const carriesBatch = args[1].some(
+			(entry) => entry.type === "custom_message" && entry.customType.startsWith("batch-"),
+		);
+		if (carriesBatch && !failed) {
+			failed = true;
+			throw new Error("SQLITE_BUSY");
+		}
+		return append(...args);
+	});
+}
+
+function batchCards(harness: Harness): string[] {
+	return harness.sessionManager
+		.getEntries()
+		.flatMap((entry) =>
+			entry.type === "custom_message" && entry.customType.startsWith("batch-") ? [entry.customType] : [],
+		);
+}
+
 describe("AgentSession custom-message batch admission", () => {
 	const harnesses: Harness[] = [];
 
@@ -12,36 +37,22 @@ describe("AgentSession custom-message batch admission", () => {
 		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 	});
 
-	it.each([false, true])("retries a partially saved batch once while paused=%s (#5342)", async (paused) => {
+	it.each([false, true])("retries a batch whose card write failed once while paused=%s (#5342)", async (paused) => {
 		const harness = await createHarness();
 		harnesses.push(harness);
 		harness.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("noted")));
 		if (paused) harness.session.pauseQueuedMessages();
-		const append = harness.sessionManager.appendCustomMessageEntry.bind(harness.sessionManager);
-		let writes = 0;
-		vi.spyOn(harness.sessionManager, "appendCustomMessageEntry").mockImplementation(async (...args) => {
-			if (args[0].startsWith("batch-") && ++writes === 2) throw new Error("SQLITE_BUSY");
-			return append(...args);
-		});
+		failFirstBatchWrite(harness);
 		const messages = [
 			{ customType: "batch-a", content: "first result", display: true },
 			{ customType: "batch-b", content: "second result", display: true },
 		];
 		const options = { triggerTurn: true, persistWhenStreaming: true, stageAdmissionKeys: ["batch-a", "batch-b"] };
 		await expect(harness.session.sendCustomMessages(messages, options)).rejects.toThrow("SQLITE_BUSY");
-		if (!paused) {
-			await vi.waitFor(() =>
-				expect(
-					harness.sessionManager
-						.getEntries()
-						.filter(
-							(entry) =>
-								entry.type === "custom_message" && entry.customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE,
-						),
-				).toHaveLength(1),
-			);
-		}
 		await harness.session.agent.waitForIdle();
+		// The batch's cards share one write: the failed write saved neither, so neither reached the model.
+		expect(batchCards(harness)).toEqual([]);
+		expect(harness.faux.state.callCount).toBe(0);
 		await harness.session.sendCustomMessages(messages, options);
 		if (paused) {
 			await harness.session.resumeQueuedMessages();
@@ -75,11 +86,22 @@ describe("AgentSession custom-message batch admission", () => {
 		harnesses.push(harness);
 		harness.setResponses([fauxAssistantMessage("read the first result")]);
 		harness.session.pauseQueuedMessages();
+		// The batch's first card is saved already, as a version that saved a batch's cards one at a time left it.
+		await harness.sessionManager.appendCustomMessageEntry(
+			"batch-a",
+			"first result",
+			true,
+			undefined,
+			true,
+			{ delivery: "steer" },
+			"batch-a",
+		);
 		const entered = Promise.withResolvers<void>();
 		const fail = Promise.withResolvers<void>();
-		const append = harness.sessionManager.appendCustomMessageEntry.bind(harness.sessionManager);
-		vi.spyOn(harness.sessionManager, "appendCustomMessageEntry").mockImplementation(async (...args) => {
-			if (args[0] === "batch-b") {
+		const store = harness.sessionManager.getSessionStore();
+		const append = store.append.bind(store);
+		vi.spyOn(store, "append").mockImplementation(async (...args) => {
+			if (args[1].some((entry) => entry.type === "custom_message" && entry.customType === "batch-b")) {
 				entered.resolve();
 				await fail.promise;
 				throw new Error("SQLITE_BUSY");
@@ -91,7 +113,7 @@ describe("AgentSession custom-message batch admission", () => {
 				{ customType: "batch-a", content: "first result", display: true },
 				{ customType: "batch-b", content: "second result", display: true },
 			],
-			{ triggerTurn: true, persistWhenStreaming: true },
+			{ triggerTurn: true, persistWhenStreaming: true, stageAdmissionKeys: ["batch-a", "batch-b"] },
 		);
 		const rejected = expect(delivery).rejects.toThrow("SQLITE_BUSY");
 		try {

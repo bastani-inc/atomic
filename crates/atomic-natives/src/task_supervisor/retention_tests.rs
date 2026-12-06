@@ -573,7 +573,9 @@ fn a_read_only_watcher_that_never_drains_keeps_no_finished_task_7111() {
 	let (a, o) = owner();
 	let (reader, _) = a.watch_with(&o, None, false).unwrap();
 	let (lease, _) = a.watch(&o, None).unwrap();
-	let tasks: Vec<_> = (0..FINISHED_TASK_RETENTION + 8)
+	// Enough finished tasks that their events outgrow the journal before the reader drains.
+	let count = FINISHED_TASK_RETENTION * 4;
+	let tasks: Vec<_> = (0..count)
 		.map(|index| {
 			let task = finished(&a, &o, &format!("op-{index}"));
 			a.drain(&lease).unwrap();
@@ -582,7 +584,13 @@ fn a_read_only_watcher_that_never_drains_keeps_no_finished_task_7111() {
 		.collect();
 	a.drain(&lease).unwrap();
 	assert_eq!(retained_ids(&a, &o).len(), FINISHED_TASK_RETENTION, "the reader holds nothing back");
-	assert!(tasks[..8].iter().all(|task| a.task_ref(task).unwrap_err().code == "TaskEvicted"));
+	assert!(
+		tasks[..count - FINISHED_TASK_RETENTION].iter().all(|task| a
+			.task_ref(task)
+			.unwrap_err()
+			.code
+			== "TaskEvicted")
+	);
 	let caught_up = a.drain(&reader).unwrap();
 	assert!(caught_up.reset, "the reader catches up through a snapshot of what is kept");
 	assert_eq!(caught_up.snapshot.unwrap().tasks.len(), FINISHED_TASK_RETENTION);

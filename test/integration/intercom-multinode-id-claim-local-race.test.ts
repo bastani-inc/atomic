@@ -60,19 +60,25 @@ test(
 			returning.catch(() => {});
 			// Its binding write has kept the id; before that write answers, another session of it asks for the id here.
 			await vi.waitFor(() => assert.ok(existsSync(`${marker}.selected`)), WAIT);
-			const other = await harness.connect("a", "other", {
+			const asking = harness.connect("a", "other", {
 				group: "two",
 				returnAddress: original.returnAddress,
 				preferredSessionId: id,
 				connectTimeoutMs: BROKER_CONNECT_TIMEOUT_MS,
 			});
-			assert.notEqual(other.sessionId, id, "the id is the returning session's");
+			asking.catch(() => {});
+			// Once that other session's claim of the id has been written, the returning session's binding write answers. The
+			// other session goes on asking for the id until its own claim gives up, which can outlast what the returning
+			// session's registration waits for that write: its answer does not wait for that.
+			await vi.waitFor(() => assert.ok(existsSync(`${marker}.contended`)), WAIT);
 			writeFileSync(`${marker}.resume`, "");
 
 			const back = await returning;
 			assert.ok(performance.now() - started < BROKER_CONNECT_TIMEOUT_MS, "answered within its client's own wait");
 			assert.equal(back.sessionId, id);
 			writeFileSync(`${marker}.allow-fresh`, "");
+			const other = await asking;
+			assert.notEqual(other.sessionId, id, "the id is the returning session's");
 			await vi.waitFor(
 				async () => assert.ok((await watcher.client.listSessions()).some((session) => session.id === id)),
 				WAIT,

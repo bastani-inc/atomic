@@ -7,7 +7,7 @@ import { HistoryTaskRegistry } from "../src/core/tools/history-tasks.js";
 import { createPowerShellToolDefinition } from "../src/core/tools/powershell.js";
 import { createReadToolDefinition } from "../src/core/tools/read.js";
 import { createSearchToolDefinition } from "../src/core/tools/search.js";
-import { showsAsWait } from "../src/core/tools/wait-args.js";
+import { prepareWaitAction, showsAsWait, type WaitActionSpec } from "../src/core/tools/wait-args.js";
 
 type Args = Record<string, unknown>;
 
@@ -123,6 +123,8 @@ describe('a call with a stray action: "wait" and no task ID runs as the call it 
 		const isHistoryTask = (id: string) => /^history-\d+$/.test(id);
 		assert.equal(showsAsWait({ action: "wait", id: "task-1", pattern: "TODO" }, "pattern", isHistoryTask), false);
 		assert.equal(showsAsWait({ action: "wait" }, "path"), true);
+		// Arguments that haven't parsed into an object yet, as while a call streams, show as the call.
+		for (const args of [undefined, null, '{"comm', []]) assert.equal(showsAsWait(args, "command"), false);
 	});
 });
 
@@ -265,5 +267,130 @@ describe("a call that names neither its work nor a task says what each needs (#7
 
 	test("a call without its required field", () => {
 		assert.match(rejection(read, {}), /^Invalid read call: path is required\. /);
+	});
+});
+
+describe("a refusal names each real problem once, joined in one sentence (#7188)", () => {
+	const shellWaitUsage =
+		'Use { action: "wait", id: "TASK_ID" } with an optional budgetMs in milliseconds to wait for a command that continued in the background, where TASK_ID is the task ID it returned. Wait for a subagent with subagent, and for a background history:// read or search with that tool.';
+
+	test("a call with a valid wait and no command says only that the command is missing", () => {
+		assert.equal(
+			rejection(bash, { wait: { kind: "background" } }),
+			`Invalid shell command: command is required. Pass command to start a new call. ${shellWaitUsage}`,
+		);
+	});
+
+	test("a call with neither a command nor a valid wait names both problems", () => {
+		assert.equal(
+			rejection(bash, { wait: "soon" }),
+			`Invalid shell command: command is required; wait must be { kind: "background" }, { kind: "foreground" }, or { budgetMs: 50 }. Pass command to start a new call. ${shellWaitUsage}`,
+		);
+	});
+
+	test("a wait with neither an id nor a valid budget names both problems", () => {
+		assert.equal(
+			rejection(read, { action: "wait", budgetMs: -1 }),
+			'Invalid read wait: id is required; budgetMs must be a finite non-negative number or a plain decimal string such as "50". Use { action: "wait", id: "TASK_ID" } with an optional budgetMs in milliseconds to wait for a history:// read or search that continued in the background, where TASK_ID is the task ID it returned. It waits for nothing else: wait for a shell command with bash or powershell, for a subagent with subagent, or end your turn and continue when a completion notice arrives. To start a new call instead, leave out action, id and budgetMs and pass path.',
+		);
+	});
+});
+
+describe("a wait-mode error says how to start new work only for a tool that has some (#7188)", () => {
+	const spec: WaitActionSpec = {
+		waitLabel: "job wait",
+		exampleTaskId: "TASK_ID",
+		waitTarget: "a job you started",
+		otherWaits: "Wait for anything else with its own tool.",
+	};
+	const usage =
+		'Use { action: "wait", id: "TASK_ID" } with an optional budgetMs in milliseconds to wait for a job you started, where TASK_ID is the task ID it returned. Wait for anything else with its own tool.';
+	function message(args: Args, waitSpec: WaitActionSpec): string {
+		try {
+			prepareWaitAction(args, waitSpec);
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		}
+		assert.fail(`prepareWaitAction accepted ${JSON.stringify(args)}`);
+	}
+
+	test("a tool without call fields ends the error with how to wait", () => {
+		assert.equal(message({ action: "wait" }, spec), `Invalid job wait: id is required. ${usage}`);
+		assert.equal(
+			message({ action: "wait" }, { ...spec, toolName: "job" }),
+			`Invalid job wait: id is required. ${usage}`,
+		);
+	});
+
+	test("a tool with nothing else to wait with ends the error where the wait usage ends", () => {
+		const withoutOtherWaits =
+			'Invalid job wait: id is required. Use { action: "wait", id: "TASK_ID" } with an optional budgetMs in milliseconds to wait for a job you started, where TASK_ID is the task ID it returned.';
+		for (const otherWaits of ["", "  "]) {
+			assert.equal(message({ action: "wait" }, { ...spec, otherWaits }), withoutOtherWaits);
+		}
+		assert.equal(
+			message({ action: "wait" }, { ...spec, otherWaits: "", callKeys: ["task"] }),
+			`${withoutOtherWaits} To start new work instead, leave out action, id and budgetMs and pass task.`,
+		);
+	});
+
+	test("a tool with call fields names them, whether or not it has a name", () => {
+		const start = "To start new work instead, leave out action, id and budgetMs and pass task or tasks.";
+		for (const waitSpec of [
+			{ ...spec, callKeys: ["task", "tasks"] },
+			{ ...spec, callKeys: ["task", "tasks"], toolName: "job" },
+		]) {
+			assert.equal(message({ action: "wait" }, waitSpec), `Invalid job wait: id is required. ${usage} ${start}`);
+		}
+	});
+});
+
+describe("the schema a model reads says which fields a call needs and which only a wait takes (#7188)", () => {
+	type Property = { description?: string; type?: string; properties?: Record<string, Property> };
+	const properties = (tool: ToolDefinition) =>
+		(tool.parameters as { properties: Record<string, Property> }).properties;
+
+	test("each tool's main field is required to run it, and left out only to wait", () => {
+		for (const [tool, key] of [
+			[bash, "command"],
+			[powershell, "command"],
+			[read, "path"],
+			[search, "pattern"],
+		] as const) {
+			const field = properties(tool)[key];
+			assert.equal(field?.type, "string", `${tool.name}.${key}`);
+			assert.match(
+				field?.description ?? "",
+				/required (?:to run one|for every (?:read|search))/i,
+				`${tool.name}.${key}`,
+			);
+			assert.match(
+				field?.description ?? "",
+				/leave it out only to wait for a .* \(action "wait"\)\.$/i,
+				`${tool.name}.${key}`,
+			);
+		}
+	});
+
+	test("action, id and budgetMs are for waits only, and a strict provider may send them as null", () => {
+		for (const tool of [bash, powershell, read, search]) {
+			const fields = properties(tool);
+			assert.match(fields.action?.description ?? "", /^Leave out \(or null\) /, `${tool.name}.action`);
+			assert.match(
+				fields.id?.description ?? "",
+				/^Only with action "wait": .* Leave out \(or null\) otherwise\.$/,
+				`${tool.name}.id`,
+			);
+			assert.match(
+				fields.budgetMs?.description ?? "",
+				/^Only with action "wait"[,;] .*leave out \(or null\) otherwise\. /,
+				`${tool.name}.budgetMs`,
+			);
+			assert.match(
+				fields.wait?.properties?.budgetMs?.description ?? "",
+				/Only for foreground; with background, leave it out or use 0\.$/,
+				`${tool.name}.wait.budgetMs`,
+			);
+		}
 	});
 });

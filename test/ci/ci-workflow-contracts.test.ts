@@ -39,7 +39,11 @@ test("every test suite entry point resolves to one shared per-test timeout", asy
 		default: { test?: { projects?: { test?: { name?: string; testTimeout?: number } }[] } };
 	};
 	const projects = config.default.test?.projects ?? [];
-	assert.equal(projects.length, 4, "one vitest project per suite directory, plus the interactive event-loop gate");
+	assert.equal(
+		projects.length,
+		5,
+		"one vitest project per suite directory, plus the interactive event-loop gate and the integration files that pack and install builds",
+	);
 
 	const budgets = new Set<number>();
 	for (const script of ["test:unit", "test:integration", "test:ci-contracts"]) {
@@ -515,6 +519,17 @@ test("contributors, CI and the release build use the one Rust release rust-toolc
 	};
 	const install = blueprint.initialize.find((step) => step.uses?.includes("dtolnay/rust-toolchain"));
 	assert.equal(install?.with?.toolchain, release, "the blueprint installs the release rust-toolchain.toml pins");
+});
+
+test("the repository blueprint installs dependencies through scripts/install-deps.mjs, never npm install or npm ci", async () => {
+	// In a worktree whose node_modules links into the main checkout, npm would install into the main checkout's
+	// packages; install-deps.mjs reruns worktree-setup.mjs there instead.
+	const blueprint = parse(await readText(join(root, ".atomic", "blueprint.yaml"))) as {
+		maintenance: { name: string; run?: string }[];
+	};
+	const runs = blueprint.maintenance.map((step) => step.run ?? "");
+	assert.ok(runs.includes("node scripts/install-deps.mjs"), runs.join("\n"));
+	for (const run of runs) assert.doesNotMatch(run, /\bnpm\s+(?:install|i|ci)\b/, run);
 });
 
 test("a job that installs Rust only when the native binding cache misses packs the restored binding instead of building it", async () => {

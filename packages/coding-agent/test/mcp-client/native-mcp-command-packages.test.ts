@@ -146,7 +146,7 @@ describe("atomic mcp with servers that installed packages declare", () => {
 		);
 
 		expect(await run(["login", "-l", "issues"], agentDir, { credentials: credentials() })).toEqual({
-			exitCode: 1,
+			exitCode: 2,
 			output: `MCP server "issues" is declared by package ${issues}, not in the project; omit --local.`,
 		});
 		expect(await run(["logout", "issues"], agentDir, { credentials: credentials() })).toEqual({
@@ -236,7 +236,7 @@ describe("atomic mcp with servers that installed packages declare", () => {
 		expect(listed.output).not.toMatch(controls);
 
 		const local = await run(["login", "spawned", "-l"], agentDir);
-		expect(local.exitCode).toBe(1);
+		expect(local.exitCode).toBe(2);
 		expect(local.output).toContain("declared by package");
 		expect(local.output).toContain("tools-red");
 		expect(local.output).not.toMatch(controls);
@@ -324,7 +324,7 @@ describe("atomic mcp add --oauth-scope and --tool-exposure", () => {
 		];
 		for (const [args, message] of cases) {
 			const result = await add(args);
-			expect(result.exitCode, args.join(" ")).toBe(1);
+			expect(result.exitCode, args.join(" ")).toBe(2);
 			expect(result.output, args.join(" ")).toContain(message);
 			expect(result.config, args.join(" ")).toBeUndefined();
 		}

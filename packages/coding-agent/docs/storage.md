@@ -361,7 +361,7 @@ Long sessions, large pasted logs, and inline images work across every session st
 Search indexing limits differ by search surface:
 
 - **`/resume` picker search** indexes up to **65,536 characters** (64K UTF-16 code units) per user or assistant message so session listings stay compact.
-- **`history://` search** indexes entries up to **8,388,608 characters** (8M characters) across rendered content and scans any larger entry directly on demand. An entry longer than **65,536 characters** (UTF-16 code units), such as a long tool output, is indexed in parts of 1,048,576 characters rather than 4,096, so the index holds each distinct three-character sequence of it once per large part instead of once per small one.
+- **`history://` search** indexes entries of up to **8,388,608 characters** (8M characters) of rendered text, and a search reads any larger entry directly. The index splits an entry longer than **65,536 characters** (UTF-16 code units), such as a long tool output, into parts of 262,144 characters, so it holds each distinct three-character sequence of the entry once per part. The part size is how the index divides a long entry, not a limit on what you can store or search.
 
 If a single database value still exceeds the backend's limit (~1 GB per value on local SQLite and PostgreSQL), the write fails with `StoragePayloadTooLargeError` (not retryable). Reduce the value size or raise the limit on a custom backend.
 

@@ -1,4 +1,5 @@
 import { createTimeoutSignal } from "@bastani/atomic-timers";
+import { warnDeprecation } from "../../utils/deprecation.js";
 import { asyncScope } from "../async-scope.ts";
 import type { SessionEntry } from "../session-manager-types.ts";
 import type {
@@ -102,6 +103,18 @@ export type BudgetStop = "byte" | "row" | "scan" | "time";
 
 /** Set once a pattern worker could not load the native search engine: batches then stay on this thread. */
 let nativeWorkerUnavailable = false;
+
+/**
+ * Keeps every later batch on this thread, as a pattern worker could not load the native search engine, and says so
+ * once, with the path the workers were given (#7111).
+ */
+function nativeWorkerFailed(): void {
+	nativeWorkerUnavailable = true;
+	warnDeprecation(
+		`History searches match on the engine's own thread: a pattern worker could not load the native search engine from ${nativeSearchBindingPath() ?? "@bastani/atomic-natives"}.`,
+		{ level: "warning" },
+	);
+}
 
 /**
  * The window over which this thread's native matching is measured, and the share of it the matching of all history
@@ -1176,7 +1189,7 @@ function matchMultilineNative(
 	const maxStartLine = lineNumberAt(newlines, Math.max(0, firstEntryChars - 1));
 	const multiline = normalized.flags.includes("m");
 	const flagPrefix = `(?${normalized.flags.includes("s") ? "s" : ""}${multiline ? "m" : "-m"})`;
-	const native = loadNativeSearchBinding()?.search?.(text.replaceAll("\0", "\ufffd"), {
+	const native = loadNativeSearchBinding()?.search?.(text, {
 		pattern: `${flagPrefix}${normalized.pattern}`,
 		ignoreCase,
 		multiline: true,
@@ -1354,6 +1367,8 @@ class SessionSearcher {
 	/** The candidates of the index's current page that a pattern worker matched (`prematchCandidates`). */
 	private readonly prematched = new Map<number, PrematchedEntry>();
 	private matchRequest: EntryMatchRequest | undefined;
+	/** The matching lines of the entries of the page being searched, and of those its context lines have reached. */
+	private readonly matchLines = new Map<number, readonly number[]>();
 
 	constructor(search: SessionSearchRequest) {
 		this.search = search;
@@ -1571,11 +1586,13 @@ class SessionSearcher {
 				const byIndex = new Map(found.map((each) => [each.index, each]));
 				items.forEach(({ seq }, index) => {
 					const lines = byIndex.get(index)?.lines;
+					const matched = byIndex.get(index)?.matched ?? [];
 					this.prematched.set(seq, {
 						entry: lineCounts[index]! > 0 && lines !== undefined ? smallRenderedEntry(seq, lines) : null,
-						matched: byIndex.get(index)?.matched ?? [],
+						matched,
 						chars: chars[index]!,
 					});
+					this.matchLines.set(seq, matched);
 				});
 			}
 			// A candidate the read passed over without returning it is one the store skips: it has no lines.
@@ -1651,13 +1668,14 @@ class SessionSearcher {
 			return undefined;
 		}
 		if ("unavailable" in outcome) {
-			nativeWorkerUnavailable = true;
+			nativeWorkerFailed();
 			return undefined;
 		}
 		return outcome;
 	}
 
 	private async searchIndexed(pos: number, end: number): Promise<SearchStep> {
+		this.matchLines.clear();
 		const { place, prefilter, budget } = this.search;
 		const capEnd = this.firstMore !== undefined ? Math.min(end, this.firstMore.seq + EXTRA_COUNT_SEQS) : end;
 		const through = Math.min(capEnd, this.coverage!.indexedSeq);
@@ -1704,6 +1722,7 @@ class SessionSearcher {
 						? await this.matchSingleEntryLines(loaded)
 						: { lines: [...prematched.matched], chars: prematched.chars };
 				if (matched === "timedOut") return this.timeoutOnEntry(seq);
+				this.matchLines.set(seq, matched.lines);
 				if (matched.lines.length > 0) {
 					const units: EntryMatchUnit[] = matched.lines.map((line) => ({
 						startLine: line,
@@ -1794,6 +1813,7 @@ class SessionSearcher {
 	}
 
 	private async scanPage(pos: number, end: number): Promise<SearchStep> {
+		this.matchLines.clear();
 		const { budget } = this.search;
 		const capEnd = this.firstMore !== undefined ? Math.min(end, this.firstMore.seq + EXTRA_COUNT_SEQS) : end;
 		if (pos > capEnd) return { next: end + 1 };
@@ -1857,6 +1877,7 @@ class SessionSearcher {
 		} else {
 			budget.takeRows(page.throughSeq - pos + 1);
 			const pageMatches = await this.matchBatchEntries(rendered);
+			for (const entry of rendered) this.matchLines.set(entry.seq, pageMatches.bySeq.get(entry.seq) ?? []);
 			for (const entry of rendered) {
 				const matched = pageMatches.bySeq.get(entry.seq);
 				if (matched !== undefined && matched.length > 0) {
@@ -1946,6 +1967,7 @@ class SessionSearcher {
 			for (let s = prev + 1; s < seq; s++) this.rememberEntry(s, null);
 			prev = seq;
 			scanned += chars[index]!;
+			this.matchLines.set(seq, byIndex.get(index)?.matched ?? []);
 			const lines = byIndex.get(index)?.lines;
 			if (lineCounts[index] === 0) this.rememberEntry(seq, null);
 			else if (lines !== undefined) {
@@ -2034,39 +2056,38 @@ class SessionSearcher {
 	private async evaluateLineBatch(lines: readonly string[]): Promise<readonly number[] | "timedOut"> {
 		const { request, budget } = this.search;
 		if (!request.literal) {
-			const joined = lines.join("\n");
-			const safeText = this.engine === "native-only" ? joined.replaceAll("\0", "\ufffd") : joined;
-			if (!safeText.includes("\0")) {
-				const options: NativeTextSearchOptions = {
-					pattern: this.normalized.pattern,
-					ignoreCase: this.ignoreCase,
-					multiline: false,
-					contextBefore: 0,
-					contextAfter: 0,
-				};
-				const nativePath =
-					this.nativeOffThread || engineMatchShareSpent(performance.now()) ? nativeSearchBindingPath() : undefined;
-				const offThread =
-					nativePath === undefined || nativeWorkerUnavailable
-						? undefined
-						: await this.matchOnWorker(safeText, options, nativePath);
-				if (offThread !== undefined && "timedOut" in offThread) return "timedOut";
-				if (offThread !== undefined && "lineNumbers" in offThread)
-					return offThread.lineNumbers.map((lineNumber) => lineNumber - 1);
-				if (offThread !== undefined && "unavailable" in offThread) nativeWorkerUnavailable = true;
-				if (offThread === undefined || "unavailable" in offThread) {
-					try {
-						const started = performance.now();
-						const native = loadNativeSearchBinding()?.search?.(safeText, options);
-						const elapsed = performance.now() - started;
-						engineMatchMs += elapsed;
-						// A pattern this slow on this thread is matched on a pattern worker from the next batch on.
-						if (elapsed > NATIVE_ON_THREAD_MS) this.nativeOffThread = true;
-						if (native && !native.error) {
-							return native.matches.map((match) => match.lineNumber - 1);
-						}
-					} catch {}
-				}
+			// The whole batch goes to the native engine as it is, a NUL too, so each line matches the same whatever
+			// the lines beside it hold.
+			const text = lines.join("\n");
+			const options: NativeTextSearchOptions = {
+				pattern: this.normalized.pattern,
+				ignoreCase: this.ignoreCase,
+				multiline: false,
+				contextBefore: 0,
+				contextAfter: 0,
+			};
+			const nativePath =
+				this.nativeOffThread || engineMatchShareSpent(performance.now()) ? nativeSearchBindingPath() : undefined;
+			const offThread =
+				nativePath === undefined || nativeWorkerUnavailable
+					? undefined
+					: await this.matchOnWorker(text, options, nativePath);
+			if (offThread !== undefined && "timedOut" in offThread) return "timedOut";
+			if (offThread !== undefined && "lineNumbers" in offThread)
+				return offThread.lineNumbers.map((lineNumber) => lineNumber - 1);
+			if (offThread !== undefined && "unavailable" in offThread) nativeWorkerFailed();
+			if (offThread === undefined || "unavailable" in offThread) {
+				try {
+					const started = performance.now();
+					const native = loadNativeSearchBinding()?.search?.(text, options);
+					const elapsed = performance.now() - started;
+					engineMatchMs += elapsed;
+					// A pattern this slow on this thread is matched on a pattern worker from the next batch on.
+					if (elapsed > NATIVE_ON_THREAD_MS) this.nativeOffThread = true;
+					if (native && !native.error) {
+						return native.matches.map((match) => match.lineNumber - 1);
+					}
+				} catch {}
 			}
 			if (this.engine === "native-only") return [];
 		}
@@ -2538,7 +2559,10 @@ class SessionSearcher {
 				span = LOOKAHEAD_PAGE_SEQS;
 				continue;
 			}
+			// A line the search shows as a match is shown once, as a match, with context of its own, as grep does.
+			const nextMatch = await this.firstShownMatchLine(nextEntry);
 			for (let line = 0; line < nextEntry.lineCount && needed > 0; line++) {
+				if (line === nextMatch) return rows;
 				rows.push({
 					seq: nextSeq,
 					line,
@@ -2548,6 +2572,25 @@ class SessionSearcher {
 			}
 		}
 		return rows;
+	}
+
+	/**
+	 * The first line of `entry` that this search will show as a match after the one it is showing, or `undefined`. An
+	 * entry outside the searched ranges, or past the matches the search shows, has none; a multi-line search's matches
+	 * are not lines, so it has none either.
+	 */
+	private async firstShownMatchLine(entry: RenderedEntry): Promise<number | undefined> {
+		const { maxMatches } = this.search;
+		if (this.multiline || (maxMatches !== undefined && this.shown + 1 >= maxMatches)) return undefined;
+		if (!this.segments().some((range) => range.start <= entry.seq && entry.seq <= range.end)) return undefined;
+		let lines = this.matchLines.get(entry.seq);
+		if (lines === undefined) {
+			const matched = await this.matchSingleEntryLines(entry);
+			if (matched === "timedOut") return undefined;
+			lines = matched.lines;
+			this.matchLines.set(entry.seq, lines);
+		}
+		return lines[0];
 	}
 
 	private finish(

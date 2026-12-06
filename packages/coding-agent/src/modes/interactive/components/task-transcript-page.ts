@@ -1758,8 +1758,10 @@ export class TaskAgentTranscriptPage implements TaskTranscriptPage {
 		};
 		if (edge === "older") this.savedPages.unshift(shown);
 		else this.savedPages.push(shown);
-		// Keep the viewport and an adjacent page. A tall screen can span more: never evict a painted row.
-		while (this.savedPages.length > 2) {
+		// Keep the viewport and an adjacent page. A tall screen can span more: never evict a painted row. A host that
+		// scrolls the chat itself says where its reader is only after a move: keep one page more, which a reader would
+		// have to cross as well before the report reached the engine.
+		while (this.savedPages.length > (this.hostScroll ? 3 : 2)) {
 			const far = edge === "older" ? this.savedPages.at(-1)! : this.savedPages[0]!;
 			if (far.visible()) break;
 			if (edge === "older") this.savedPages.pop();

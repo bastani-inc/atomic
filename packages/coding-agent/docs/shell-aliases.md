@@ -18,13 +18,13 @@ print("hello")
 PY
 ```
 
-The first command of a session waits while your shell reads its startup files. If your shell takes longer than 10 seconds, Atomic stops it and runs commands without your definitions. Atomic reads the files once per session, so a change to a startup file applies after you start a new session with `/new` or restart Atomic.
+Once a model turn has run for a quarter of a second, your shell starts reading its startup files, if it hasn't already this session, so they usually load while the model answers. A command that runs before they finish waits for the rest. If your shell takes longer than 10 seconds, Atomic stops it and runs commands without your definitions. Atomic reads the files once per session, so a change to a startup file applies after you start a new session with `/new` or restart Atomic.
 
 ### What commands get
 
 Commands get the following definitions from your startup files:
 
-- **Aliases and functions:** every alias and function your startup files define, except aliases that would prompt (see [An alias would prompt or behaves differently than you expect](#an-alias-would-prompt-or-behaves-differently-than-you-expect)) and Tab completion's own functions, the ones `complete -F` names, when no other function or alias names them.
+- **Aliases and functions:** every alias and function your startup files define, except aliases that would prompt (see [An alias would prompt or behaves differently than you expect](#an-alias-would-prompt-or-behaves-differently-than-you-expect)) and Tab completion's own functions, the ones `complete -F` names, when no other function or alias names them. Functions whose names start with `_` that no alias and no function without a leading `_` calls by name, such as completion and prompt helpers, are defined on their first call, unless they read the call stack (`FUNCNAME`, `caller`) or call a function that does; until then `type` and `declare -f` show a short stub for them. A function that reads the call stack and is reached only by a computed name (`"_${name}_helper"`) can see one extra frame on that first call.
 - **Shell options:** options that change how bash reads a command, such as `extglob`, `globstar`, or `nullglob`, and builtins turned off with `enable -n`. From zsh, every option your startup files change, except options about how the shell started, job control, and line editing.
 - **`PATH`:** the directories your startup files put on `PATH` come first, followed by the directories already on the command's `PATH`, so Atomic's own tools stay reachable. In PowerShell, `PSModulePath` is merged the same way.
 - **Environment variables:** variables your startup files set, change, or remove, such as `NVM_DIR` or `JAVA_HOME`, so functions that need them work as in your terminal. On native Windows, the `bash` tool takes only `PATH` from Git Bash.
@@ -177,7 +177,7 @@ To stop the note without fixing the startup file, set `"loadShellStartupFiles": 
 
 ### The first command of a session is slow
 
-The first command waits while your shell reads its startup files, for at most 10 seconds. Tools that set themselves up at shell start, such as version managers, can take seconds. Skip the parts commands don't need with an `ATOMIC_SESSION_ID` check.
+Your shell starts reading its startup files during the first model turn that runs for a quarter of a second. The first command waits for whatever is left, for at most 10 seconds in all. A `!` command you run before that turn waits for all of it. Tools that set themselves up at shell start, such as version managers, can take seconds. Skip the parts commands don't need with an `ATOMIC_SESSION_ID` check.
 
 ### An alias would prompt or behaves differently than you expect
 

@@ -21,8 +21,10 @@ const SHORT_DETACH_MS = 50;
 const LINGER_GRACE_MS = 20_000;
 /** How long an ended task's settling and a queued worktree capture each wait at most: what they would pin exit for. */
 const SETTLE_WAIT_PIN_MS = 10_000;
-/** Maximum acceptable process-exit linger for the 2 s remote-port frame timer regression test. */
+/** Half of the remote port's 2 s first-frame timer (FIRST_FRAME_TIMEOUT_MS): what it would pin exit for. */
 const MAX_REMOTE_PORT_LINGER_MS = 1_000;
+/** Half of the remote port's 250 ms panel first-frame timer (PANEL_FIRST_FRAME_TIMEOUT_MS). */
+const MAX_REMOTE_PANEL_LINGER_MS = 125;
 /** Large grace window used to prove idle and clean-abort processes do not wait for grace before exiting. */
 const LONG_GRACE_MS = 60_000;
 
@@ -76,7 +78,6 @@ async function runScript(
 	readonly stdout: string;
 	readonly stderr: string;
 	readonly elapsedMs: number;
-	readonly exitedWallMs: number;
 }> {
 	const dir = makeTempDirectory("atomic-sdk-abort-exit-");
 	tempDirs.push(dir);
@@ -98,17 +99,16 @@ async function runScript(
 		readStreamText(child.stdout),
 		readStreamText(child.stderr),
 	]);
-	return { exitCode, stdout, stderr, elapsedMs: performance.now() - startedAt, exitedWallMs: Date.now() };
+	return { exitCode, stdout, stderr, elapsedMs: performance.now() - startedAt };
 }
 
 /**
  * Fails when the process lingered after the end of its script for half or more of `pinMs`, how long the timer a
- * regression would leave holding it runs for. A process that exits at once lingers only for its own teardown, which a
- * loaded Windows runner has stretched to 1.7 s; one that waits for the timer lingers for all of `pinMs`. Half of it tells
- * the two apart whatever the runner adds.
+ * regression would leave holding it runs for. A process that exits at once lingers for a millisecond or so; one that
+ * waits for the timer lingers for all of `pinMs`.
  */
 function assertExitNotPinned(
-	run: { readonly stdout: string; readonly stderr: string; readonly exitedWallMs: number },
+	run: { readonly stdout: string; readonly stderr: string },
 	pinMs: number,
 	what: string,
 ): void {
@@ -116,15 +116,25 @@ function assertExitNotPinned(
 	assert.ok(lingerMs < pinMs / 2, `${what} lingered ${lingerMs} ms; a timer holding it would take ${pinMs} ms`);
 }
 
-/** Milliseconds the process lingered after printing `EXIT_AT:<epochMs>` at the end of its script. */
-function exitLingerMs(run: {
-	readonly stdout: string;
-	readonly stderr: string;
-	readonly exitedWallMs: number;
-}): number {
-	const match = /EXIT_AT:(\d+)/.exec(run.stdout);
-	assert.ok(match, `expected EXIT_AT marker in stdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
-	return Math.max(0, run.exitedWallMs - Number(match[1]));
+/**
+ * Ends a child's script: it prints when its script ended, and from its exit event how long after that the process still
+ * ran. A timer or handle that holds the process delays that event by as long as it runs. The operating system's
+ * teardown afterwards, and the parent noticing the exit, do not count: measured from the parent, they took over 1 s on
+ * loaded Windows runners.
+ */
+const EXIT_MARK = `{
+	const { writeSync: writeExitMark } = await import("node:fs");
+	const exitMarkAt = Date.now();
+	process.on("exit", () => writeExitMark(1, "EXIT_DRAINED_MS:" + (Date.now() - exitMarkAt) + "\\n"));
+	console.log("EXIT_AT:" + exitMarkAt);
+}`;
+
+/** Milliseconds the process still ran after its script ended, as its own exit event measured (see {@link EXIT_MARK}). */
+function exitLingerMs(run: { readonly stdout: string; readonly stderr: string }): number {
+	assert.match(run.stdout, /EXIT_AT:\d+/, `expected EXIT_AT marker in stdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
+	const drained = /EXIT_DRAINED_MS:(\d+)/.exec(run.stdout);
+	assert.ok(drained, `expected the exit event's EXIT_DRAINED_MS in stdout:\n${run.stdout}\nstderr:\n${run.stderr}`);
+	return Number(drained[1]);
 }
 
 function sdkStuckAbortScript(options: {
@@ -214,7 +224,7 @@ if (${JSON.stringify(options.mode)} === "idle") {
 	void session.prompt("go");
 	await started.promise;
 	void session.abort();
-	console.log("EXIT_AT:" + Date.now());
+	${EXIT_MARK}
 } else if (
 	${JSON.stringify(options.mode)} === "observe-then-abort" ||
 	${JSON.stringify(options.mode)} === "observe-catch-then-abort"
@@ -527,7 +537,7 @@ armToolAbortGraceTimer(owner, ${LONG_GRACE_MS}, () => console.log("SHOULD_NOT_HO
 releaseToolAbortGraceTimers(owner);
 armToolAbortGraceTimer(owner, ${LONG_GRACE_MS}, () => console.log("SHOULD_NOT_HOLD_EXIT_2"));
 console.log("RELEASED_GRACE_EXITED");
-console.log("EXIT_AT:" + Date.now());
+${EXIT_MARK}
 `,
 				{},
 				{ sourceTs: true },
@@ -696,7 +706,7 @@ const { session } = await createAgentSession({
 });
 await session.prompt("go");
 await session.dispose();
-console.log("EXIT_AT:" + Date.now());
+${EXIT_MARK}
 `,
 				{ ATOMIC_TOOL_ABORT_GRACE_MS: String(LINGER_GRACE_MS) },
 			);
@@ -754,7 +764,7 @@ const { session } = await createAgentSession({
 void session.prompt("go").catch(() => {});
 await started.promise;
 void session.abort();
-console.log("EXIT_AT:" + Date.now());
+${EXIT_MARK}
 `;
 				const wrapped =
 					runtime === "bun"
@@ -852,7 +862,7 @@ void source.sendTaskMessage(taskId, "follow up").catch(() => {});
 await new Promise((resolve) => setTimeout(resolve, 30));
 fixture.store.dispose();
 await fixture.supervisor.close?.();
-console.log("EXIT_AT:" + Date.now());
+${EXIT_MARK}
 `,
 				{},
 				{ sourceTs: true },
@@ -894,7 +904,7 @@ new RemoteComponentController(
 );
 void openRemoteAgentViewPort(runtime, "t1", { width: 80, rows: 16 }).catch(() => {});
 await new Promise((resolve) => setTimeout(resolve, 20));
-console.log("EXIT_AT:" + Date.now());
+${EXIT_MARK}
 `,
 				{},
 				{ sourceTs: true },
@@ -936,7 +946,7 @@ const controller = new RemoteComponentController(
 void openRemoteAgentViewPort(runtime, "t1", { width: 80, rows: 16 }, { panel: true }).catch(() => {});
 await new Promise((resolve) => setTimeout(resolve, 20));
 controller.dispose();
-console.log("EXIT_AT:" + Date.now());
+${EXIT_MARK}
 `,
 				{},
 				{ sourceTs: true },
@@ -944,7 +954,7 @@ console.log("EXIT_AT:" + Date.now());
 			assert.equal(panelShutdown.exitCode, 0, `stderr:\n${panelShutdown.stderr}\nstdout:\n${panelShutdown.stdout}`);
 			const panelLingerMs = exitLingerMs(panelShutdown);
 			assert.ok(
-				panelLingerMs < 200,
+				panelLingerMs < MAX_REMOTE_PANEL_LINGER_MS,
 				`openRemoteAgentViewPort panel timer lingered ${panelLingerMs} ms after controller.dispose()`,
 			);
 		},

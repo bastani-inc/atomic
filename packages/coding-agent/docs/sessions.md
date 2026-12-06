@@ -257,7 +257,7 @@ Key `history://` rules:
 - **Clean terminal text:** Reads and searches strip terminal color and escape codes from tool output automatically without modifying saved sessions, while leaving user and assistant text unchanged.
 - **Output caps and continuations:** Every `history://` call caps output at **40,000 bytes** and scans at most **250,000 entries**, and a search stops once it has matched **32 MiB** of entry text in one call, after it finishes the page or index match it is on (entries the search index rules out cost nothing). A call that reaches any of these limits stops with a `continue with` URL (multi-session list continuations expire after 60 seconds). A single-session search's stop line names the entries it searched, such as `searched entries 1-480 of 9000`, `searched entries 1-479 of 9000 and part of entry 480` when it stopped among one entry's matches, or `searched no entries from entry 1 of 9000` when the store didn't answer in time. Multi-line regex patterns match across up to 16,384 characters or 256 entries.
 - **Shared engine thread:** History reads and searches run on the engine's main thread in slices of about 2 ms. A call that has used its slice, or whose store read has returned, waits in one first-come line with every other history call in the process, and one waiting call goes on per event-loop turn. The terminal and other sessions get a turn between any two of those slices, however many history calls run. Three kinds of work run outside the line: a store decoding the page it answers, the step a call takes when a pattern worker answers it, and the first slice of a call that has just started.
-- **Pattern worker:** A single-line search of a SQLite or PostgreSQL session store sends each page of entries to a pattern worker as stored JSON. The worker turns the entries into text lines and matches them. The engine's thread receives only the numbers of the matching lines and the text of the entries the search may show. A search of an indexed session sends each page of the index's candidates to the worker the same way. The engine's thread still turns entries into lines and matches them itself for a page with an entry over 256 KB, a multi-line pattern, another store, or a worker that can't load the native search engine. When a search's time runs out while the worker is matching lines that start in one entry, the search reports that entry as not searched and continues after it, as it does on the engine's thread. When the time runs out before the worker starts on the page, or after it has matched every line, the search reports no entry and continues from the start of the page.
+- **Pattern worker:** A single-line search of a SQLite or PostgreSQL session store sends each page of entries to a pattern worker as stored JSON. The worker turns the entries into text lines and matches them. The engine's thread receives only the numbers of the matching lines and the text of the entries the search may show. A search of an indexed session sends each page of the index's candidates to the worker the same way. The engine's thread still turns entries into lines and matches them itself for a page with an entry over 256 KB, a multi-line pattern, another store, or a worker that can't load the native search engine. In that last case Atomic shows one warning that names the path the worker tried: see [Fix history searches that match on the engine's thread](#history-searches-on-the-engine-thread). When a search's time runs out while the worker is matching lines that start in one entry, the search reports that entry as not searched and continues after it, as it does on the engine's thread. When the time runs out before the worker starts on the page, or after it has matched every line, the search reports no entry and continues from the start of the page.
 - **Pattern matching:** The native search engine keeps the last 32 regex patterns it built, so a search builds its pattern once rather than for every page, candidate, or session it matches. When the engine's thread matches lines itself and one 64 KB batch takes it more than 0.5 ms, for example a word boundary (`\b`) on text that isn't all ASCII, the search sends its later batches to a pattern worker. Once the matching of all searches together has taken a tenth of the engine's thread in the current second, every batch goes to a pattern worker for the rest of that second. A batch that no pattern worker can take is matched on the engine's thread.
 - **Offline SQLite search:** Run a read-only regex search against a local SQLite session file from your shell without taking writer locks: `atomic storage search-session <sqlite-file> <session-id> <pattern> [cursor]`, where `[cursor]` is the `?cursor=` value of a stop line's `continue with` URL. See [CLI reference](/reference/cli#storage-and-intercom-commands).
 
@@ -266,9 +266,34 @@ Key `history://` rules:
 When a `history://` read or search runs longer than 10 seconds (for example against a large or remote PostgreSQL database), Atomic moves it to the background automatically, shows a live status line such as `Search(history-3) · continues in background`, and delivers a completion notice when finished:
 
 - **Two-minute limit:** A background history task runs for at most **2 minutes** from the start of its tool call, shared by every `history://` URL that call names. It then returns what it found, with a `continue with` URL for each URL it didn't finish. Atomic doesn't read a URL that the call reaches after the limit: its line says `the time budget ran out before this search started` and gives its `continue with` URL. It ends sooner when it finishes, when it reaches one of the caps above (also returning a `continue with` URL), when you stop it with `kill`, or when the session closes or reloads.
-- **Separate concurrency pool:** A session runs up to **4** active history tasks at once (separate from the 64 background shell commands) and retains the 16 most recently finished history results for late waits.
+- **Separate concurrency pool:** A session runs up to **4** active history tasks at once (separate from the [shell command slots](/background-tasks#shell-command-slots)) and retains the 16 most recently finished history results for late waits.
 
 For tool `wait` options and `kill({ id })`, see [Background history searches](/background-tasks#background-history-searches) and [Background tasks reference](/background-tasks/reference).
+
+### Fix history searches that match on the engine's thread {#history-searches-on-the-engine-thread}
+
+When a pattern worker can't load the native search engine, Atomic matches history searches on the engine's own thread for the rest of the process, which slows the terminal while many searches run. Atomic shows this warning once:
+
+```text
+History searches match on the engine's own thread: a pattern worker could not load the native search engine from PATH_FROM_WARNING.
+```
+
+`PATH_FROM_WARNING` is where the pattern worker tried to load the engine from. In a native install it's the `node_modules/@bastani/atomic-natives` folder next to the `atomic` executable, or a file in that folder.
+
+To fix it:
+
+1. Check that the path the warning names exists, where `PATH_FROM_WARNING` is the path from the warning:
+
+   ```bash
+   ls -- 'PATH_FROM_WARNING'
+   ```
+
+   In PowerShell, run `Test-Path -LiteralPath 'PATH_FROM_WARNING'`. The quotes keep a path with spaces whole, and `-LiteralPath` keeps brackets in it literal.
+
+2. If the path is missing or its folder is empty, repair the install: rerun the [native installer](/getting-started/installation#release-archive), which replaces missing or damaged files. If you unpacked a release archive yourself, unpack the whole archive again. If a package manager installed Atomic, reinstall it with that package manager.
+3. Restart Atomic in every terminal where it runs. A running engine keeps matching on its own thread until its process ends, even after the install is repaired.
+
+If the path exists and the warning appears again after a restart, report it with the warning text and the output of `atomic --version`.
 
 ### The history search index {#history-search-index}
 
@@ -278,7 +303,7 @@ A search also reads the entries that the index doesn't cover yet, so a lack of c
 
 #### How the index stays current {#how-the-index-stays-current}
 
-- **New entries:** An interactive Atomic session indexes each entry it saves about a tenth of a second after it saves it. When many sessions save at once, as subagents do, it indexes them in turns: each turn indexes what one session held when its turn started, so a session that keeps saving doesn't hold up the others. A session's first turn comes ahead of the others, but at most every other turn, so a new session is indexed soon even while many others save, and a session far behind still goes on every second turn. Sessions that `atomic -p`, RPC, or the SDK run don't index what they save: the catch-up in an interactive session indexes those entries later, or run `atomic storage index` after a batch of scripted runs.
+- **New entries:** An interactive Atomic session indexes each entry it saves about a tenth of a second after it saves it. When many sessions save at once, as subagents do, it indexes them in turns: each turn indexes what one session held when its turn started, so a session that keeps saving doesn't hold up the others. A session's first turn comes ahead of the others, but at most every other turn, so a new session is indexed soon even while many others save, and a session far behind still goes on every second turn. One exception: when the session next in line is the one that just had its first turn, as a session far behind is, another new session goes first, so two first turns can come in a row. Sessions that `atomic -p`, RPC, or the SDK run don't index what they save: the catch-up in an interactive session indexes those entries later, or run `atomic storage index` after a batch of scripted runs.
 - **Older sessions:** One interactive Atomic session at a time catches up the sessions that the index doesn't cover yet, the most recently modified first. A lease in the store decides which session does this, so on a shared PostgreSQL database one session across all machines does it. After a restart, the catch-up continues where it stopped.
 - **Your session, far behind:** When a session that saves entries is far behind in the index, as an old session you resume is, it's indexed 4,096 entries per turn, in turn with the other sessions that save, until it catches up. It doesn't wait for the catch-up of older sessions.
 - **PostgreSQL roles:** The owner role creates the lease's table when it opens the database or runs `atomic storage migrate`. Until then, sessions that connect with a runtime role index only the entries they save.
@@ -311,11 +336,16 @@ The catch-up paces itself by cost, as PostgreSQL's autovacuum does. It adds up t
 | `CATCH_UP_COST_PER_KIB` | 1 | What indexing 1,024 characters of search text costs. |
 | `CATCH_UP_COST_LIMIT` | 200 | How much the catch-up spends before it sleeps. |
 | `CATCH_UP_COST_DELAY_MS` | 200 | How long it sleeps each time, in milliseconds. |
+| `CATCH_UP_IDLE_COST_DELAY_MS` | 50 | How long it sleeps each time while your session has saved nothing for 30 seconds, in milliseconds: the catch-up prefers idle moments. |
 | `CATCH_UP_LATE_MS` | 20 | A sleep that ends this many milliseconds late means your session's event loop is busy. |
 | `CATCH_UP_BUSY_LOAD` | 0.75 | A one-minute load average per CPU at or above this means the machine is busy. Windows reports no load average. |
 | `CATCH_UP_MAX_BACKOFF` | 32 | The most the catch-up multiplies its sleeps by while your session or the machine is busy. |
 
+Each write adds about 262,144 characters of search text, and one part of a long entry with its 512-character overlap can make it 262,656. That's a target for the size of one write, not a limit on what the index holds.
+
 While your session or the machine is busy, the catch-up doubles its sleeps after each one, up to 32 times as long. After each sleep that ends on time on a quieter machine, it halves them again. It also waits until your session has saved nothing for a second.
+
+To watch the catch-up, run `atomic storage index status` a few seconds apart while it reports less than 100% (a few minutes apart on a large history). While a session catches up, the second line reads `Background indexing: an Atomic session is indexing the rest now.`, and the count of entries indexed goes up. On a history of a few thousand entries the catch-up can finish in seconds. If it reads `Background indexing: paused`, the session that catches up is busy saving entries, and the catch-up goes on once that session pauses.
 
 #### Check and complete the index {#check-the-index}
 

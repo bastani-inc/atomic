@@ -192,10 +192,10 @@ export const HISTORY_HELP = [
 	"  history://sessions/<id>:N-M         entries N to M of one session",
 	'Search any of them with the search tool, e.g. paths "history://sessions" or "history://"; a session match',
 	"is labelled with its URL and entry number, which reads back with :N-N, and context lines may cross neighbouring",
-	"entries. A search covers one page of records (25 by default; on a store with a search index, sessions the index",
-	"shows cannot match are passed over without counting) and shows at most 10 matches per session, or as many as fit",
-	"when it searches one session; a read or search that stops early says what it covered and the ?cursor= URL that",
-	"continues it.",
+	"entries, each line shown once. A search covers one page of records (25 by default; on a store with a search index,",
+	"sessions the index shows cannot match are passed over without counting) and shows at most 10 matches per session,",
+	"or as many as fit when it searches one session; a read or search that stops early says what it covered and the",
+	"?cursor= URL that continues it.",
 	"Sessions of other projects appear only with ?project=all or ?project=<dir>; use that only when the user asks.",
 ].join("\n");
 

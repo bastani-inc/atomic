@@ -302,6 +302,127 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("a helper called by a computed name loads on its first call, with the output and exit code of its own body", async () => {
+		bashrc(['_x_helper() { echo computed "$@"; return 3; }', `pick() { "_$\{1}_helper" "$\{@:2}"; }`, ""].join("\n"));
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const probe = 'pick x a b; echo "status $?"';
+
+		const result = runWith(setup, probe);
+
+		assert.equal(result.output, "computed a b\nstatus 3\n");
+		assert.equal(result.output, interactiveOutput(probe));
+		await files.dispose();
+	});
+
+	test("the first call of a helper defines every deferred helper, once, and nothing an alias or a command names is deferred", async () => {
+		bashrc(
+			[
+				"_a() { echo a; }",
+				"_b() { echo b; }",
+				'run() { "_$1"; }',
+				"_named() { echo named; }",
+				"uses() { _named; }",
+				"_aliased() { echo aliased; }",
+				"alias al=_aliased",
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		const deferred = (name: string) => `declare -f ${name} | grep -c __atomic_load_functions`;
+
+		const result = runWith(
+			setup,
+			[
+				deferred("_b"),
+				deferred("_named"),
+				deferred("_aliased"),
+				"run a",
+				deferred("_b"),
+				"declare -F __atomic_load_functions || echo loader-gone",
+				"run b",
+			].join("; "),
+		);
+
+		assert.equal(result.output, "1\n0\n0\na\n0\nloader-gone\nb\n");
+		await files.dispose();
+	});
+
+	test("a deferred helper loads under set -u with extglob already on, and a startup function named like the loader changes nothing", async () => {
+		bashrc(
+			[
+				"shopt -s extglob",
+				"_a() { echo a; }",
+				'run() { "_$1"; }',
+				"__atomic_load_functions() { echo not-atomic; }",
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, 'FUNCNEST=20; set -u; run a; echo "status $?"');
+		const probe = "__atomic_load_functions; run a; __atomic_load_functions";
+		const theirs = runWith(setup, probe);
+
+		assert.equal(result.output, "a\nstatus 0\n");
+		assert.equal(theirs.output, "not-atomic\na\nnot-atomic\n");
+		assert.equal(theirs.output, interactiveOutput(probe));
+		await files.dispose();
+	});
+
+	test("a helper that reads its caller's name from FUNCNAME is defined up front, as oh-my-bash's delayed aliases need", async () => {
+		bashrc(
+			[
+				// As oh-my-bash's _omb_util_alias_delayed__init: it redefines the function that called it.
+				`_delayed() { local name=$\{FUNCNAME[1]}; eval "function $name { echo \\"$name ran\\"; }"; "$name"; }`,
+				"_init_a() { _delayed; }",
+				"_init_b() { _delayed; }",
+				"alias a=_init_a",
+				"alias b=_init_b",
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "a; b");
+
+		assert.equal(result.output, "_init_a ran\n_init_b ran\n");
+		assert.equal(result.output, interactiveOutput("a; b"));
+		await files.dispose();
+	});
+
+	test("a helper that calls a call-stack reader by name is defined up front too, so the reader sees its real callers", async () => {
+		bashrc(
+			[`_leaf() { echo "$\{FUNCNAME[2]}"; }`, "_outer() { _leaf; }", "_top() { _outer; }", "alias t=_top", ""].join(
+				"\n",
+			),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "t");
+
+		assert.equal(result.output, "_top\n");
+		assert.equal(result.output, interactiveOutput("t"));
+		await files.dispose();
+	});
+
+	test("a deferred helper whose definitions are gone fails once, without calling itself again", async () => {
+		bashrc(["_a() { echo a; }", 'run() { "_$1"; }', ""].join("\n"));
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+		for (const name of readdirSync(sessionTemp))
+			if (name.startsWith("shell-startup-functions.sh")) rmSync(join(sessionTemp, name));
+
+		const result = runWith(setup, 'run a; echo "status $?"; run a; echo "status $?"');
+
+		assert.equal(result.output, "status 1\nstatus 127\n__atomic_load_functions: command not found\n");
+		await files.dispose();
+	});
+
 	test("what startup files print never reaches a command's output", async () => {
 		bashrc('echo "rc stdout SECRET-MARKER"\necho "rc stderr SECRET-MARKER" >&2\nalias hi="echo hi"\n');
 		const files = startupFiles();

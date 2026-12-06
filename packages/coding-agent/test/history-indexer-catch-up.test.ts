@@ -245,6 +245,15 @@ async function advance(ms: number, step = ms, each?: () => void): Promise<void> 
 	}
 }
 
+/**
+ * This process saves to the session "saving" at 3.9 s: when the catch-up starts at 5 s a second without saves has
+ * passed, so it goes on, but 30 s have not, so it sleeps 200 ms per 200 of cost, not the 50 ms it sleeps while this
+ * process saves nothing.
+ */
+function savedBefore(fake: FakeStore): void {
+	fake.save("saving", 2);
+}
+
 /** Lets every settled promise run on, without moving the clock. */
 async function settle(): Promise<void> {
 	await vi.advanceTimersByTimeAsync(0);
@@ -341,38 +350,48 @@ describe("the catch-up of older sessions", () => {
 		);
 	});
 
-	it("writes 200 entries each 200 ms, and backs off while the machine is busy unless told not to", async () => {
-		const writesAt = async (loadavg: number[], options: HistoryIndexingOptions) => {
+	it("writes 200 entries each 200 ms within 30 s of a save, each 50 ms otherwise, and backs off while the machine is busy unless told not to", async () => {
+		const writesAt = async (loadavg: number[], options: HistoryIndexingOptions, saved = true) => {
 			machine.loadavg = loadavg;
 			const fake = new FakeStore();
 			for (const sessionId of ["a", "b", "c", "d"]) fake.add(sessionId, 200);
+			fake.add("saving", 0);
 			start(fake, { backfill: true, ...options });
-			await advance(10_000);
+			await advance(3_900);
+			if (saved) savedBefore(fake);
+			await advance(6_100);
 			await indexing!.stop();
 			indexing = undefined;
-			return fake.writes.map((write) => write.at);
+			return fake.writes.filter((write) => write.lease !== undefined).map((write) => write.at);
 		};
 		assert.deepEqual(await writesAt([0, 0, 0], {}), [5_000, 5_200, 5_400, 5_600]);
 		// A one-minute load average of 8 on 8 CPUs is busy: each sleep doubles.
 		assert.deepEqual(await writesAt([8, 8, 8], {}), [5_000, 5_200, 5_600, 6_400]);
 		assert.deepEqual(await writesAt([8, 8, 8], { backOffWhenBusy: false }), [5_000, 5_200, 5_400, 5_600]);
+		assert.deepEqual(await writesAt([0, 0, 0], {}, false), [5_000, 5_050, 5_100, 5_150]);
 	});
 
-	it("reads the list of sessions behind a page at a time, 200 ms apart", async () => {
+	it("reads the list of sessions behind a page at a time, 200 ms apart within 30 s of a save", async () => {
 		const fake = new FakeStore();
 		for (const sessionId of ["a", "b", "c"]) fake.add(sessionId, 2);
+		fake.add("saving", 0);
 		fake.backlogPageSize = 1;
 		start(fake, { backfill: true });
-		await advance(6_000);
+		await advance(3_900);
+		savedBefore(fake);
+		await advance(2_100);
 		assert.deepEqual(fake.backlogReads, [5_000, 5_200, 5_400]);
 	});
 
 	it("renews its lease every 15 s while its pass goes on, and gives it up when the pass ends", async () => {
 		const fake = new FakeStore();
 		for (let index = 0; index < 100; index++) fake.add(`s${String(index).padStart(3, "0")}`, 200);
+		fake.add("saving", 0);
 		start(fake, { backfill: true });
-		await advance(30_000, 100);
-		assert.equal(fake.writes.length, 100);
+		await advance(3_900);
+		savedBefore(fake);
+		await advance(26_100, 100);
+		assert.equal(fake.writes.filter((write) => write.lease !== undefined).length, 100);
 		assert.equal(fake.writes.at(-1)!.at, 24_800);
 		assert.deepEqual(fake.renewals, [20_000]);
 		assert.deepEqual(fake.releases, [25_000], "after the sleep that follows the last write");

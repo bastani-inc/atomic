@@ -185,7 +185,7 @@ export class OwnerTaskStore {
 		const subscription = watched.value;
 		this.subscription = subscription;
 		this.reconcile(subscription.snapshot, []);
-		subscription.onReconcile = (snapshot, events) => this.reconcile(snapshot, events);
+		subscription.onReconcile = (snapshot, events, reset) => this.reconcile(snapshot, events, reset === true);
 		void this.observe(subscription);
 		return { ok: true, value: undefined };
 	}
@@ -217,13 +217,19 @@ export class OwnerTaskStore {
 		this.panelRevisionValue++;
 		this.notify();
 	}
-	private reconcile(snapshot: OwnerSnapshot, events: readonly NativeEvent[]): void {
+	/**
+	 * `reset` when the drain read the owner's tasks again from a snapshot, as one whose events the journal had already
+	 * dropped does: a snapshot holds no activity reports, so a task that may have reported since is marked as missing
+	 * some (#7111).
+	 */
+	private reconcile(snapshot: OwnerSnapshot, events: readonly NativeEvent[], reset = false): void {
 		if (
 			this.current &&
 			(snapshot.ownerId !== this.current.ownerId || snapshot.generation !== this.current.generation)
 		)
 			throw new Error("StaleGeneration: cannot replace a task owner projection");
 		if (this.current && BigInt(snapshot.cursor.sequence) <= BigInt(this.current.cursor.sequence)) return;
+		const missedActivity = reset && this.current !== undefined;
 		this.current = snapshot;
 		const priorSize = this.records.size;
 		let existingSeen = 0;
@@ -233,6 +239,7 @@ export class OwnerTaskStore {
 		for (const task of snapshot.tasks) {
 			const previous = this.records.get(task.ref.taskId);
 			if (previous !== undefined) existingSeen++;
+			if (missedActivity && previous?.execution.kind !== "settled") this.omittedActivity.add(task.ref.taskId);
 			if (previous === task) continue;
 			if (
 				previous === undefined ||
@@ -325,6 +332,8 @@ export class OwnerTaskStore {
 					followBottom: true,
 				});
 		}
+		// Every event of the drain, also those the event reader has not taken yet: a reader that falls behind is reset.
+		for (const event of events) this.retainActivity(event, false);
 		if (existingSeen < priorSize) this.forgetEvicted(snapshot);
 		this.notify();
 	}
@@ -363,16 +372,18 @@ export class OwnerTaskStore {
 			await new Promise<void>((resolve) => setImmediate(resolve));
 		}
 	}
-	private retainActivity(event: NativeEvent): void {
+	/** Keeps a drained event's activity or background move, once; nothing for a task the store no longer holds. */
+	private retainActivity(event: NativeEvent, notify = true): void {
 		if (event.payload.kind === "host-observation-changed" && isBackground(event.payload.observation)) {
-			if (!this.backgroundIds.has(event.payload.ref.taskId)) {
-				this.panelRevisionValue++;
-			}
-			this.backgroundIds.add(event.payload.ref.taskId);
-			this.notify();
+			const id = event.payload.ref.taskId;
+			if (!this.records.has(id) || this.backgroundIds.has(id)) return;
+			this.panelRevisionValue++;
+			this.backgroundIds.add(id);
+			if (notify) this.notify();
 		}
 		if (event.payload.kind !== "task-activity") return;
 		const id = event.payload.ref.taskId;
+		if (!this.records.has(id)) return;
 		const sequence = BigInt(event.cursor.sequence);
 		if (sequence <= (this.activityCursors.get(id) ?? -1n)) return;
 		this.activityCursors.set(id, sequence);
@@ -393,7 +404,7 @@ export class OwnerTaskStore {
 		}
 		this.activity.set(id, kept);
 		this.activityCopies.delete(id);
-		this.notifyActivity();
+		if (notify) this.notifyActivity();
 	}
 	/**
 	 * Activity reports arrive in bursts, one per streamed delta of every running task, and a listener such as the agent

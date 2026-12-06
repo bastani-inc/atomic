@@ -1,0 +1,3 @@
+### Fixed
+
+- With many subagents running, task views no longer drop a subagent's recent activity when one task-journal drain brings hundreds of events, as when many finished tasks are evicted together. A reader of a task watcher's events now gets every event of a drain, however many, and is reset only when it leaves a drain's events unread past the next one, which bounds what it holds to two drains. A task store keeps the activity of every drain even when its event reader falls behind. When the store has to read its tasks again from a snapshot, which holds no activity, the panel of each task that was still running says "Earlier activity omitted" instead of silently missing reports ([#7111](https://github.com/bastani-inc/atomic/issues/7111))

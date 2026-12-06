@@ -65,6 +65,7 @@ import type { SlashCommandInfo } from "./slash-commands.js";
 import { createSyntheticSourceInfo } from "./source-info.ts";
 import { migrateDecisionModelSettings } from "./structured-output/resolver.js";
 import { notifyAgentPanelSourceHubRebound } from "./tasks/agent-panel-source.ts";
+import { dispatchCommandSlots } from "./tasks/supervisor.js";
 import { timeStep } from "./timings.ts";
 import { activatesOnRegistration, isRegisteredToolAllowed, isToolActivatable } from "./tool-selection.ts";
 import { defaultToolSelectionFor } from "./tools/index.js";
@@ -1131,6 +1132,8 @@ async function reloadOwnedGeneration(
 			},
 		);
 		await this.settingsManager.reload();
+		// A raised `tasks.maxShellCommands` starts queued shell commands now, not at the next launch or end.
+		dispatchCommandSlots();
 		resetApiProviders();
 		await this._resourceLoader.reload();
 		const powerShellAvailable = await isPowerShellAvailableAsync();
