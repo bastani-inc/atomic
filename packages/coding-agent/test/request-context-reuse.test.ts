@@ -339,7 +339,17 @@ async function randomOperation(next: Random, manager: SessionManager, time: () =
 	}
 }
 
-describe("a session's model projection, extended after appends", () => {
+describe("a session's request projection, extended after appends", () => {
+	it("gives each reader its own card, while each request keeps the same one", async () => {
+		const manager = SessionManager.inMemory();
+		await manager.appendMessage({ role: "user", content: "ask", timestamp: 1 });
+		await manager.appendCustomMessageEntry("notice", "original", true);
+		const card = () => manager.buildSessionContext().messages.at(-1) as { content: unknown };
+		card().content = "changed by a reader";
+		expect(card().content).toBe("original");
+		expect(manager.buildRequestProjection().messages.at(-1)).toBe(manager.buildRequestProjection().messages.at(-1));
+	});
+
 	it("projects every session exactly as projecting its whole branch again", async () => {
 		for (let seed = 1; seed <= 60; seed++) {
 			const next = random(seed * 104729);
@@ -349,7 +359,7 @@ describe("a session's model projection, extended after appends", () => {
 			for (let step = 0; step < 50; step++) {
 				await randomOperation(next, manager, time);
 				const context = `seed ${seed} step ${step}`;
-				const projected = manager.buildSessionProjection();
+				const projected = manager.buildRequestProjection();
 				expect(shape(projected), context).toBe(shape(projectAgain(manager)));
 				// A caller's changes to the lists it gets are its own.
 				projected.messages.push({ role: "user", content: "pushed by a caller", timestamp: 0 });
@@ -357,7 +367,7 @@ describe("a session's model projection, extended after appends", () => {
 				projected.entries.pop();
 				if (projected.model) projected.model.modelId = "changed by a caller";
 				if (next() < 0.3)
-					expect(shape(manager.buildSessionProjection()), context).toBe(shape(projectAgain(manager)));
+					expect(shape(manager.buildRequestProjection()), context).toBe(shape(projectAgain(manager)));
 			}
 		}
 	});

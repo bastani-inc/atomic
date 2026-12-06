@@ -49,7 +49,9 @@ export function _projectFinalizedMessages(this: AgentSession): AgentMessage[] {
 }
 
 function projectSessionMessages(session: AgentSession): AgentMessage[] {
-	const projection = session.sessionManager.buildSessionProjection();
+	const manager = session.sessionManager;
+	// The request's own projection, whose cards and summaries stay the same objects from one request to the next.
+	const projection = manager.buildRequestProjection?.() ?? manager.buildSessionProjection();
 	for (const entry of projection.entries) {
 		for (const message of entry.messages) session._entryIdsByMessage.set(message, entry.sourceEntry.id);
 	}

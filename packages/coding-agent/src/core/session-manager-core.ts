@@ -2654,8 +2654,23 @@ export class SessionManager {
 
 	/** Project the current leaf and its compaction boundary. Transcript rows keep the content shown before model-only edits. */
 	buildSessionProjection(purpose: "model" | "transcript" = "model", leafId = this.leafId): SessionProjection {
-		const current = purpose === "model" && leafId !== null && leafId === this.leafId;
-		const extended = current ? this.extendHeldModelProjection() : undefined;
+		return this.projectBranch(purpose, leafId, false);
+	}
+
+	/**
+	 * @internal The model projection of the active leaf for the session's next request, extended from the previous
+	 * request's when entries were only appended since. Its lists are the caller's own, but the messages it made rather
+	 * than took from an entry (cards, summaries, edited messages) are the same objects from one request to the next,
+	 * so the work done on them carries over: a caller must not change them. A public read
+	 * (`buildSessionProjection`) makes them anew.
+	 */
+	buildRequestProjection(): SessionProjection {
+		return this.projectBranch("model", this.leafId, this.leafId !== null);
+	}
+
+	/** The projection of `leafId`; `held` reads and keeps the model projection the next request extends. */
+	private projectBranch(purpose: "model" | "transcript", leafId: string | null, held: boolean): SessionProjection {
+		const extended = held ? this.extendHeldModelProjection() : undefined;
 		if (extended) return extended;
 		let visible = false;
 		const projection = buildSessionProjection(
@@ -2671,7 +2686,7 @@ export class SessionManager {
 			this.recoveryState,
 		);
 		if (leafId === this.leafId) this.projectedEdits = { leafId, visible };
-		if (current) {
+		if (held && leafId !== null) {
 			this.modelProjections.set(this.fileEntries, {
 				length: this.fileEntries.length,
 				header: this.fileEntries[0],
