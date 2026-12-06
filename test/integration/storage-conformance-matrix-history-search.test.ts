@@ -16,6 +16,7 @@ import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
  * backend: a store that refuses the page read makes the search read each entry alone, as it did, and both must answer
  * every search, and every continuation of it, with the same text: the same matches in the same order, cut at the same
  * place by the same budget, with the same cursor. So must a store that ignores `seqs` and returns the whole range.
+ * A word most entries hold is read in order with the entries around it, not by name; a rare word is read by name.
  */
 
 useTemporaryAgentDir();
@@ -23,6 +24,10 @@ useTemporaryAgentDir();
 const PROJECT = "/projects/read-ahead";
 const BASE = Date.parse("2026-11-20T00:00:00.000Z");
 const WORDS = ["alpha", "beta", "gamma", "delta", "needle", "haystack", "kappa", "omega", "Needle", "sigma"];
+/** Words a few entries in a hundred hold: the index names few enough of them that a search reads them by name. */
+const RARE_WORDS = ["zircon", "Zircon", "basalt"];
+/** The share of words that are rare. */
+const RARE_SHARE = 0.01;
 const SESSIONS = 3;
 const QUERIES = 16;
 /** How many continuations of one search are followed. */
@@ -42,7 +47,10 @@ function random(seed: number): () => number {
 function sessionEntries(next: () => number, count: number): SessionEntry[] {
 	const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
 	const words = (n: number) =>
-		Array.from({ length: n }, () => `${pick(WORDS)}${next() < 0.3 ? Math.floor(next() * 9) : ""}`);
+		Array.from(
+			{ length: n },
+			() => `${pick(next() < RARE_SHARE ? RARE_WORDS : WORDS)}${next() < 0.3 ? Math.floor(next() * 9) : ""}`,
+		);
 	const entries: SessionEntry[] = [];
 	for (let index = 0; index < count; index++) {
 		const id = `e${index + 1}`;
@@ -169,8 +177,9 @@ for (const backend of storageBackends) {
 						sessionEntries(next, 120 + Math.floor(next() * 140)),
 					);
 				}
-				const ahead = counting(sql);
-				const alone = counting(readingOneAtATime(sql));
+				// Rare words and common words count their reads apart: only a rare word's candidates are read by name.
+				const rare = { ahead: counting(sql), alone: counting(readingOneAtATime(sql)) };
+				const common = { ahead: counting(sql), alone: counting(readingOneAtATime(sql)) };
 				const whole = ignoringSeqs(sql);
 				const router = (store: SessionStore, bytes: number, rows: number) =>
 					createHistoryRouter({
@@ -184,7 +193,10 @@ for (const backend of storageBackends) {
 				let cut = 0;
 				for (const id of ids) {
 					for (let query = 0; query < QUERIES; query++) {
-						const word = WORDS[Math.floor(next() * WORDS.length)]!;
+						const rareWord = next() < 0.5;
+						const words = rareWord ? RARE_WORDS : WORDS;
+						const { ahead, alone } = rareWord ? rare : common;
+						const word = words[Math.floor(next() * words.length)]!;
 						const request: InternalSearchRequest = {
 							pattern: next() < 0.3 ? `${word}\\d` : word,
 							ignoreCase: next() < 0.3,
@@ -211,14 +223,17 @@ for (const backend of storageBackends) {
 						}
 					}
 				}
-				// Not vacuous: searches were cut by their budgets and continued, and reading ahead read less often.
+				// Not vacuous: searches were cut by their budgets and continued, rare words were read ahead by name, and read
+				// less often than one at a time, and common words were read in order, not by name.
 				assert.ok(cut > 10, `${cut} of ${compared} searches were cut`);
-				assert.ok(ahead.reads.ahead > 0, "no entries were read ahead");
-				const oneAtATime = alone.reads.all - alone.reads.ahead;
+				assert.ok(rare.ahead.reads.ahead > 0, "no entries were read ahead");
+				const oneAtATime = rare.alone.reads.all - rare.alone.reads.ahead;
 				assert.ok(
-					ahead.reads.all * 2 < oneAtATime,
-					`${ahead.reads.all} reads ahead against ${oneAtATime} one at a time`,
+					rare.ahead.reads.all * 2 < oneAtATime,
+					`${rare.ahead.reads.all} reads ahead against ${oneAtATime} one at a time`,
 				);
+				assert.ok(common.ahead.reads.all > 0, "no common word was searched");
+				assert.equal(common.ahead.reads.ahead, 0, "a common word's candidates were read by name");
 				await sql.close();
 			} finally {
 				await scope.close();
