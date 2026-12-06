@@ -190,8 +190,16 @@ for (const name of ["bash", "powershell"] as const) {
 			const newId = await start(session);
 			assert.notEqual(newId, id);
 			await release(session, newId);
-			const next = await tool(session, name).execute("new", { action: "wait", id: newId, budgetMs: 10000 });
-			assert.equal((next.details as BashToolDetails).exitCode, 7);
+			// The first shell's notice can reach the session during this wait, and a message for the session releases a
+			// wait without stopping the command: wait again until it settles.
+			let next = await tool(session, name).execute("new", { action: "wait", id: newId, budgetMs: 10000 });
+			for (let round = 1; round < 5 && (next.details as BashToolDetails).observation?.kind !== "settled"; round++)
+				next = await tool(session, name).execute(`new-${round}`, { action: "wait", id: newId, budgetMs: 10000 });
+			assert.equal(
+				(next.details as BashToolDetails).exitCode,
+				7,
+				JSON.stringify((next.details as BashToolDetails).observation),
+			);
 		} finally {
 			await session.dispose();
 			harness.cleanup();
