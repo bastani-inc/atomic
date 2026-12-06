@@ -550,6 +550,21 @@ describe("the chat's viewport while the host owns its position", () => {
 		assert.equal(view.firstVisibleRow(), 40, "and the viewport takes the reader's position, never its own request");
 	});
 
+	test("a pinned prompt takes the look of the theme the chat draws after an invalidation", () => {
+		let mark = "old";
+		const lines = [`${USER_PROMPT_ZONE_START}asked`, ...Array.from({ length: 30 }, (_, row) => `row ${row}`)];
+		const view = new ScrollableComponentViewport(undefined, { pinnedPrompt: (text) => `${mark} ${text}` });
+		view.setComponents([{ render: () => lines, invalidate() {} }]);
+		view.setVisibleRows(10);
+		view.setHostOwned(true);
+		view.render(40);
+		assert.equal(view.decorationsForHost().pins[0]?.line, "old asked");
+		mark = "new";
+		view.invalidate();
+		view.render(40);
+		assert.equal(view.decorationsForHost().pins[0]?.line, "new asked");
+	});
+
 	test("Ctrl+Home asks for the first row again as earlier rows arrive, until the reader moves", () => {
 		let rows = 100;
 		const view = new ScrollableComponentViewport(undefined, {});

@@ -1085,6 +1085,8 @@ export class ScrollableComponentViewport implements Component {
 
 	invalidate(): void {
 		for (const component of this.components) component.invalidate();
+		// A prompt's pinned look follows the theme the next render draws with.
+		this.hostPinLines = { width: 0, texts: new Map(), lines: new Map() };
 	}
 
 	/**
