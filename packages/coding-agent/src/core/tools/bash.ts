@@ -4,18 +4,14 @@ import { constants as osConstants } from "node:os";
 import { resolve as resolvePath } from "node:path";
 import type { AgentTool } from "@bastani/atomic-agent-core";
 import { type Static, Type } from "@bastani/atomic-ai/utils/typebox/index";
-import { Container, Text } from "@bastani/atomic-tui";
 import { APP_NAME, getEnvValue } from "../../config.js";
-import { slashCommandHint } from "../../modes/interactive/components/nav-keys.ts";
-import { TASK_MARKS } from "../../modes/interactive/components/task-marks.ts";
-import { theme } from "../../modes/interactive/theme/theme.js";
 import {
 	createChildProcessEnvironment,
 	isChildProcessExitStatusUnknownError,
 	waitForChildProcess,
 } from "../../utils/child-process.ts";
 import { getShellConfigAsync, getShellEnvAsync, spawnShellProcess } from "../../utils/shell.ts";
-import type { ExtensionContext, ToolDefinition, ToolRenderResultOptions } from "../extensions/types.ts";
+import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import {
 	applyShellEnvironmentPolicy,
 	type ShellEnvironmentPolicy,
@@ -37,30 +33,19 @@ import {
 	waitForSupervisedCommand,
 } from "./bash-pty-native.js";
 import { applyBashSessionEnvironment, snapshotBashSessionEnvironment } from "./bash-session-environment.ts";
-import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
+import { type OwnBlockRendererKey, withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { withEndedProcessesNote } from "./ended-processes-note.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
-import {
-	getTextOutput,
-	invalidArgText,
-	linkPath,
-	startToolTimer,
-	str,
-	type ToolTimerState,
-	toolTimerText,
-} from "./render-utils.ts";
 import { expandShellInternalUrls, type InternalResourceContext } from "./resource-selectors.ts";
 import { invalidateNativeSearchCache } from "./search-native.ts";
 import { startShellDeadline } from "./shell-deadline.ts";
 import { ShellTimeoutError } from "./shell-errors.ts";
-import { addShellOutputPreview, formatTruncationNotice, rebuildShellWaitResult } from "./shell-task-render.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult } from "./truncate.ts";
 import {
 	isPlainObject,
 	observationWaitSchema,
 	prepareWaitableToolInput,
-	showsAsWait,
 	TASK_ID_PLACEHOLDER,
 	waitBudgetSchema,
 } from "./wait-args.js";
@@ -432,80 +417,11 @@ const BASH_UPDATE_THROTTLE_MS = 100;
 /** Told to the model when its commands get what the user's shell startup files define. */
 const BASH_SHELL_STARTUP_DESCRIPTION =
 	" Commands get the aliases, functions and PATH from the user's shell startup files (unless the user turned that off), as in the user's own terminal; run `command NAME` to skip an alias or function. Aliases that would prompt, such as rm='rm -i', are not loaded.";
-function formatBashCall(
-	args: { command?: string; timeout?: number | null; action?: string | null; id?: string | null } | undefined,
-	prompt: string,
-): string {
-	if (showsAsWait(args, "command"))
-		return theme.fg("toolTitle", theme.bold(`${prompt} wait ${str(args?.id) || "..."}`));
-	const command = str(args?.command);
-	const timeout = typeof args?.timeout === "number" ? args.timeout : undefined;
-	const timeoutSuffix = timeout !== undefined ? theme.fg("muted", ` (timeout ${timeout}s)`) : "";
-	const commandDisplay = command === null ? invalidArgText(theme) : command ? command : theme.fg("toolOutput", "...");
-	return theme.fg("toolTitle", theme.bold(`${prompt} ${commandDisplay}`)) + timeoutSuffix;
-}
-function rebuildBashResultRenderComponent(
-	component: Container,
-	result: {
-		content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
-		details?: BashToolDetails;
-	},
-	options: ToolRenderResultOptions,
-	showImages: boolean,
-	timerText: string | undefined,
-	cwd: string,
-): void {
-	component.clear();
-	let output = getTextOutput(result, showImages).trim();
-	const observation = result.details?.observation;
-	if (observation?.kind === "yielded") {
-		const receiptAt = output.lastIndexOf(STILL_RUNNING(observation.taskId));
-		if (receiptAt >= 0) output = output.slice(0, receiptAt).trimEnd();
-		component.addChild(
-			new Text(
-				`${theme.fg(TASK_MARKS.shell.color, TASK_MARKS.shell.glyph)} ${theme.fg("accent", "Continued in background")}`,
-				0,
-				0,
-			),
-		);
-		component.addChild(
-			new Text(
-				theme.fg(
-					"dim",
-					`${slashCommandHint("/tasks to inspect output or stop")}${options.expanded ? ` · ${observation.taskId}` : ""}`,
-				),
-				0,
-				0,
-			),
-		);
-	}
-	const truncation = result.details?.truncation;
-	const fullOutputPath = result.details?.fullOutputPath;
-	if (!options.isPartial && truncation?.truncated && fullOutputPath && output.endsWith("]")) {
-		const footerStart = output.lastIndexOf("\n\n[");
-		if (footerStart !== -1 && output.slice(footerStart).includes(fullOutputPath)) {
-			output = output.slice(0, footerStart).trimEnd();
-		}
-	}
-	if (output) addShellOutputPreview(component, output, options.expanded);
-	if (truncation?.truncated || fullOutputPath) {
-		const warnings: string[] = [];
-		if (truncation?.truncated) warnings.push(formatTruncationNotice(truncation));
-		if (fullOutputPath) warnings.push("Full output:");
-		component.addChild(new Text(`\n${theme.fg("warning", `[${warnings.join(". ")}]`)}`, 0, 0));
-		// The path gets a line of its own so word wrap never splits it at a space beside its label, and a link so a
-		// path wider than the terminal still opens (and copies) whole.
-		if (fullOutputPath) {
-			component.addChild(new Text(theme.fg("warning", linkPath(fullOutputPath, fullOutputPath, cwd)), 0, 0));
-		}
-	}
-	if (timerText) component.addChild(new Text(`\n${theme.fg("muted", timerText)}`, 0, 0));
-}
 export function createBashToolDefinition(
 	cwd: string,
 	options?: BashToolOptions,
 	presentation: ShellToolPresentation = BASH_SHELL_PRESENTATION,
-): ToolDefinition<typeof bashSchema, BashToolDetails | undefined, ToolTimerState> {
+): ToolDefinition<typeof bashSchema, BashToolDetails | undefined> {
 	const defaultOps =
 		options?.operations ??
 		createLocalBashOperations({ shellPath: options?.shellPath, taskOwner: options?.taskOwner });
@@ -516,7 +432,8 @@ export function createBashToolDefinition(
 		typeof sessionTempDirOption === "function" ? sessionTempDirOption() : sessionTempDirOption;
 	const toolName = presentation.toolName ?? "bash";
 	const prepareInput = createShellInputPreparer(toolName);
-	const definition: ToolDefinition<typeof bashSchema, BashToolDetails | undefined, ToolTimerState> = {
+	// The shared tool-block renderers draw this tool's calls and results (see withBuiltinToolBlockRenderers).
+	const definition: Omit<ToolDefinition<typeof bashSchema, BashToolDetails | undefined>, OwnBlockRendererKey> = {
 		name: "bash",
 		concurrency: (args) => (args.pty === true ? "exclusive" : "shared"),
 		detachable: (args) => args.action === "wait" && args.budgetMs == null,
@@ -815,32 +732,6 @@ export function createBashToolDefinition(
 				invalidateNativeSearchCache();
 				clearUpdateTimer();
 			}
-		},
-		renderCall(args, _theme, context) {
-			startToolTimer(context);
-			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			text.setText(formatBashCall(args, presentation.prompt));
-			return text;
-		},
-		renderResult(result, options, _theme, context) {
-			// A command yielded to the background is still running, so its row reports how long it was observed.
-			const finalLabel = result.details?.observation?.kind === "yielded" ? "Observed for" : "Took";
-			const timerText = toolTimerText(context, options.isPartial, finalLabel);
-			const component = (context.lastComponent as Container | undefined) ?? new Container();
-			const waited =
-				showsAsWait(context.args, "command") &&
-				rebuildShellWaitResult(component, result, options, {
-					showImages: context.showImages,
-					isError: context.isError,
-					taskId: context.args.id,
-					timerText,
-					cwd: context.cwd,
-				});
-			if (!waited) {
-				rebuildBashResultRenderComponent(component, result, options, context.showImages, timerText, context.cwd);
-			}
-			component.invalidate();
-			return component;
 		},
 	};
 	return withBuiltinToolBlockRenderers(definition, presentation.toolName ?? "bash");

@@ -16,7 +16,6 @@ import {
 import { withResolvingFileMutationQueue } from "./file-mutation-queue.ts";
 import { EditInputError, EditTargetError, FileToolAbortedError } from "./file-tool-errors.ts";
 import { resolveToCwdAsync } from "./path-utils.ts";
-import { type EditRenderState, editRenderers } from "./renderers/edit.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const replaceEditSchema = Type.Object(
@@ -146,11 +145,9 @@ function validateEditInput(input: EditToolInput): { path: string; edits: Edit[] 
 export function createEditToolDefinition(
 	cwd: string,
 	options?: EditToolOptions,
-): ToolDefinition<typeof editSchema, EditToolDetails | undefined, EditRenderState> {
+): ToolDefinition<typeof editSchema, EditToolDetails | undefined> {
 	const ops = options?.operations ?? defaultEditOperations;
-	return withBuiltinToolBlockRenderers<
-		ToolDefinition<typeof editSchema, EditToolDetails | undefined, EditRenderState>
-	>({
+	return withBuiltinToolBlockRenderers<ToolDefinition<typeof editSchema, EditToolDetails | undefined>>({
 		name: "edit",
 		label: "edit",
 		// Atomic: same-message ordering. A later call in one assistant message waits for this edit.
@@ -161,7 +158,6 @@ export function createEditToolDefinition(
 		promptGuidelines: [...editToolSystemPromptContribution.guidelines],
 		parameters: editSchema,
 		constrainedSampling: { type: "json_schema", strict: "prefer" },
-		renderShell: "self",
 		prepareArguments: prepareEditArguments,
 		async execute(_toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, ctx?: ExtensionContext) {
 			const { path, edits } = validateEditInput(input);
@@ -232,7 +228,6 @@ export function createEditToolDefinition(
 				},
 			);
 		},
-		...editRenderers,
 	});
 }
 
