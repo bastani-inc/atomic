@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, the panic messages `setPanicOutput("buffer")` kept are printed to standard error when a panic in a destructor, while another panic unwinds, ends the process. The C++ runtime ends such a process before Rust reports the panic as one that cannot unwind, so the messages were lost ([#7132](https://github.com/bastani-inc/atomic/pull/7132))
+
 ## [0.10.32-alpha.1] - 2026-12-06
 
 ### Added
