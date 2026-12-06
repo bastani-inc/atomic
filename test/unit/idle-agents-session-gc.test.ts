@@ -79,7 +79,9 @@ test(
 		for (let turn = 0; turn < 20 && woken.length < CHILDREN; turn++)
 			await new Promise((resolve) => setImmediate(resolve));
 		assert.equal(woken.length, CHILDREN, "the live operations were real: each result woke its child");
-		assert.deepEqual({ created: tracked.created, stillReachable }, { created: 4 * CHILDREN, stillReachable: 0 });
+		// Each child: the session its launch created, which its run starts on without opening it again (#7133), its agent
+		// session and its last entry.
+		assert.deepEqual({ created: tracked.created, stillReachable }, { created: 3 * CHILDREN, stillReachable: 0 });
 	},
 	CHILD_LOAD_TIMEOUT_MS,
 );
@@ -156,8 +158,9 @@ test(
 		assert.equal(env.answers.length, CHILDREN, "every call is still a live operation");
 		await collectEverythingTracked(tracked);
 		assert.deepEqual(
+			// Each child: its launched session (its run starts on it, #7133), its agent session and its last entry.
 			{ created: tracked.created, stillReachable: tracked.created - tracked.collected() },
-			{ created: 4 * CHILDREN, stillReachable: 0 },
+			{ created: 3 * CHILDREN, stillReachable: 0 },
 		);
 	},
 	CHILD_LOAD_TIMEOUT_MS,
@@ -188,7 +191,7 @@ test(
 		await collectEverythingTracked(tracked);
 		assert.deepEqual(
 			{ created: tracked.created, stillReachable: tracked.created - tracked.collected() },
-			{ created: 4 * SHELL_CHILDREN, stillReachable: 0 },
+			{ created: 3 * SHELL_CHILDREN, stillReachable: 0 },
 		);
 	},
 	CHILD_LOAD_TIMEOUT_MS,
