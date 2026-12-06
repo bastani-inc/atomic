@@ -544,6 +544,15 @@ export async function readVhdxIdentity(imagePath: string): Promise<VhdxIdentity>
 	}
 }
 
+/**
+ * The order the two GPT copies are written in, so that an interruption at any point leaves one whole copy: a torn
+ * primary is repaired first while the backup is the only whole copy; otherwise the backup goes first, as the primary
+ * is the copy Windows reads.
+ */
+export function gptWriteOrder(primaryWhole: boolean): readonly ("primary" | "backup")[] {
+	return primaryWhole ? ["backup", "primary"] : ["primary", "backup"];
+}
+
 function carries(read: GptRead, target: VhdxIdentityTarget): boolean {
 	return (
 		read.valid &&
@@ -581,22 +590,18 @@ export async function setVhdxIdentity(
 		await writeAt(handle, HEADER_OFFSETS[1 - layout.current.slot]!, header);
 		await handle.datasync();
 
-		// Backup copy first: if this stops part way, the primary copy is still whole, and the next call completes it.
-		const newBackup = rewritten(
-			source,
-			{ myLba: backup.lba, alternateLba: primary.lba, entriesLba: backup.entriesLba },
-			target,
-		);
-		await writePieces(handle, backup.copy!.entriesPieces, newBackup.entries);
-		await writePieces(handle, backup.copy!.headerPieces, newBackup.header);
-		await handle.datasync();
-		const newPrimary = rewritten(
-			source,
-			{ myLba: primary.lba, alternateLba: backup.lba, entriesLba: primary.entriesLba },
-			target,
-		);
-		await writePieces(handle, primary.copy!.entriesPieces, newPrimary.entries);
-		await writePieces(handle, primary.copy!.headerPieces, newPrimary.header);
+		for (const which of gptWriteOrder(primary.valid)) {
+			const copy = which === "primary" ? primary : backup;
+			const other = which === "primary" ? backup : primary;
+			const next = rewritten(
+				source,
+				{ myLba: copy.lba, alternateLba: other.lba, entriesLba: copy.entriesLba },
+				target,
+			);
+			await writePieces(handle, copy.copy!.entriesPieces, next.entries);
+			await writePieces(handle, copy.copy!.headerPieces, next.header);
+			await handle.datasync();
+		}
 		const id = Buffer.alloc(16);
 		writeGuid(id, 0, target.virtualDiskId);
 		await writeAt(handle, layout.virtualDiskIdOffset, id);
