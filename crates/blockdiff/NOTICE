@@ -1,5 +1,15 @@
 LicenseRef-blockdiff — Third-Party Provenance Notice for crates/blockdiff
 
+Credit: this code comes from Cognition's blockdiff, which Cognition built for the VM
+disk snapshots behind Devin and released as open source. Cognition's post "Blockdiff:
+How we built our own file format for VM disk snapshots"
+(https://cognition.com/blog/blockdiff) says:
+
+  "We made it open-source here: https://github.com/CognitionAI/blockdiff"
+
+and that "we're open-sourcing our implementation today". Atomic vendors it at commit
+8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c.
+
 This file is the notice referenced by `LicenseRef-blockdiff`.
 
 This crate is derived from CognitionAI/blockdiff:
