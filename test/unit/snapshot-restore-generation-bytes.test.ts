@@ -14,7 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	initSnapshotWorktree,
 	listSnapshotGenerations,
@@ -23,6 +23,7 @@ import {
 	rollbackSnapshot,
 	SnapshotError,
 	type SnapshotMountController,
+	type SnapshotRestoreProgress,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { checkpointOfCopy, releaseCheckpointCopy } from "../helpers/snapshot-image-fixtures.js";
@@ -249,5 +250,36 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 				"--new-chain` to save this worktree as generation 1 of a new chain, or move your local changes aside and run " +
 				"`atomic snapshots restore` to switch to generation 4.",
 		);
+	}, 120_000);
+
+	test("a restore reports no progress once it has returned", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-restore-progress-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const a = machineIn(root, store, "a");
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+		const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+		writeBlock(init.imagePath, 1, 0x11);
+		const saved = await saveSnapshot({ ...a, chain: "c1" });
+		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+
+		// Its progress repeats on a timer while it runs, which stops when it returns.
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+		try {
+			const events: SnapshotRestoreProgress[] = [];
+			const restored = await restoreSnapshot({
+				...machineIn(root, store, "b"),
+				chain: "c1",
+				onProgress: (progress) => events.push(progress),
+			});
+			assert.equal(restored.status, "restored");
+			const reported = events.length;
+			assert.ok(reported > 0);
+			vi.advanceTimersByTime(60_000);
+			assert.equal(events.length, reported);
+		} finally {
+			vi.useRealTimers();
+		}
 	}, 120_000);
 });
