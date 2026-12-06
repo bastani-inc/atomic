@@ -166,15 +166,64 @@ fn build_regex_matcher(
 	pattern: &str,
 	ignore_case: bool,
 	multiline: bool,
+	dfa_bytes: Option<usize>,
 ) -> std::result::Result<grep_regex::RegexMatcher, grep_regex::Error> {
 	// CRLF mode makes multi-line `^` and `$` treat `\r\n` as a line end, like ripgrep's `--crlf`. It also sets a
 	// `\r\n` line terminator, which the searcher would reject as a mismatch with its own `\n`, so that is cleared.
-	RegexMatcherBuilder::new()
-		.case_insensitive(ignore_case)
-		.multi_line(multiline)
-		.crlf(true)
-		.line_terminator(None)
-		.build(pattern)
+	let mut builder = RegexMatcherBuilder::new();
+	builder.case_insensitive(ignore_case).multi_line(multiline).crlf(true).line_terminator(None);
+	if let Some(bytes) = dfa_bytes {
+		builder.dfa_size_limit(bytes);
+	}
+	builder.build(pattern)
+}
+
+/// Patterns whose built matchers [`cached_matcher`] keeps, most recently used last.
+const CACHED_MATCHERS: usize = 32;
+
+/// The most memory a kept matcher's lazy DFA may hold on each thread that uses it. A matcher built for one search
+/// frees its DFA when the search ends, so [`build_matcher`] lets it grow as large as ripgrep does; a kept one would hold
+/// it until it is evicted.
+const CACHED_MATCHER_DFA_BYTES: usize = 2 << 20;
+
+type MatcherKey = (String, bool, bool);
+
+static MATCHERS: std::sync::Mutex<
+	std::collections::VecDeque<(MatcherKey, grep_regex::RegexMatcher)>,
+> = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// [`build_matcher`], keeping the last [`CACHED_MATCHERS`] matchers built. Building a pattern with Unicode classes,
+/// such as `\d`, can take half a millisecond, more than matching it against 64 KB of text; a history search matches
+/// the same pattern against batch after batch, on the engine's thread and on pattern workers alike (#7111). A pattern
+/// that fails to build is built again on each call, so its error stays the same.
+pub fn cached_matcher(
+	pattern: &str,
+	ignore_case: bool,
+	multiline: bool,
+) -> Result<grep_regex::RegexMatcher> {
+	let mut cache = MATCHERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+	if let Some(at) = cache.iter().position(|((cached, case, lines), _)| {
+		cached == pattern && *case == ignore_case && *lines == multiline
+	}) {
+		let entry = cache.remove(at).expect("position is in range");
+		let matcher = entry.1.clone();
+		cache.push_back(entry);
+		return Ok(matcher);
+	}
+	drop(cache);
+	let matcher =
+		build_sized_matcher(pattern, ignore_case, multiline, Some(CACHED_MATCHER_DFA_BYTES))?;
+	let mut cache = MATCHERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+	// Another thread may have built the same pattern meanwhile: keep one of them.
+	if !cache.iter().any(|((cached, case, lines), _)| {
+		cached == pattern && *case == ignore_case && *lines == multiline
+	}) {
+		if cache.len() >= CACHED_MATCHERS {
+			cache.pop_front();
+		}
+		cache.push_back(((pattern.to_owned(), ignore_case, multiline), matcher.clone()));
+	}
+	Ok(matcher)
 }
 
 pub fn build_matcher(
@@ -182,15 +231,24 @@ pub fn build_matcher(
 	ignore_case: bool,
 	multiline: bool,
 ) -> Result<grep_regex::RegexMatcher> {
+	build_sized_matcher(pattern, ignore_case, multiline, None)
+}
+
+fn build_sized_matcher(
+	pattern: &str,
+	ignore_case: bool,
+	multiline: bool,
+	dfa_bytes: Option<usize>,
+) -> Result<grep_regex::RegexMatcher> {
 	let sanitized = sanitize_braces(pattern);
-	match build_regex_matcher(sanitized.as_ref(), ignore_case, multiline) {
+	match build_regex_matcher(sanitized.as_ref(), ignore_case, multiline, dfa_bytes) {
 		Ok(matcher) => Ok(matcher),
 		Err(err) => {
 			let message = err.to_string();
 			if message.contains("unclosed group") || message.contains("unopened group") {
 				let escaped = escape_unescaped_parentheses(sanitized.as_ref());
 				if escaped.as_ref() != sanitized.as_ref() {
-					return build_regex_matcher(escaped.as_ref(), ignore_case, multiline)
+					return build_regex_matcher(escaped.as_ref(), ignore_case, multiline, dfa_bytes)
 						.map_err(|retry_err| Error::from_reason(format!("Regex error: {retry_err}")));
 				}
 			}
@@ -243,5 +301,40 @@ mod tests {
 			escape_unescaped_parentheses("fetchAnthropicProvider()").as_ref(),
 			r"fetchAnthropicProvider\(\)"
 		);
+	}
+
+	// #7111: a history search matches one pattern against batch after batch; building it again each time cost more
+	// than the match.
+	#[test]
+	fn cached_matchers_match_as_built_ones_and_keep_each_options_own() {
+		use grep_matcher::Matcher;
+		let text = b"Total 1234567 items\nno digits here";
+		for (pattern, ignore_case) in [(r"\d{7}", false), (r"TOTAL", true), (r"TOTAL", false)] {
+			let built = super::build_matcher(pattern, ignore_case, true).unwrap();
+			let cached = super::cached_matcher(pattern, ignore_case, true).unwrap();
+			let again = super::cached_matcher(pattern, ignore_case, true).unwrap();
+			assert_eq!(
+				cached.find(text).unwrap(),
+				built.find(text).unwrap(),
+				"{pattern} {ignore_case}"
+			);
+			assert_eq!(
+				again.find(text).unwrap(),
+				built.find(text).unwrap(),
+				"{pattern} {ignore_case}"
+			);
+		}
+		assert!(super::cached_matcher("TOTAL", false, true).unwrap().find(text).unwrap().is_none());
+		assert!(super::cached_matcher("TOTAL", true, true).unwrap().find(text).unwrap().is_some());
+		for _ in 0..2 {
+			let error = super::cached_matcher("[z-a]", false, true).map(|_| ()).unwrap_err();
+			assert!(error.to_string().contains("Regex error"), "{error}");
+		}
+		for index in 0..super::CACHED_MATCHERS * 2 {
+			let pattern = format!("x{index}y");
+			let matcher = super::cached_matcher(&pattern, false, true).unwrap();
+			assert!(matcher.is_match(format!("ax{index}yb").as_bytes()).unwrap());
+		}
+		assert!(super::MATCHERS.lock().unwrap().len() <= super::CACHED_MATCHERS);
 	}
 }

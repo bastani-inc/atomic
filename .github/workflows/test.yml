@@ -1006,6 +1006,8 @@ jobs:
               exit 1
             }
           done
+          # The binary loads the native search engine and its worker script differently from the source build.
+          bun run scripts/smoke-history-pattern-worker.ts "$smoke_dir/atomic/atomic"
           # Run from a clean temp cwd so repo-local config (e.g. .mcp.json)
           # can't leak into the smoke run and hang startup.
           work_dir="$RUNNER_TEMP/atomic-binary-smoke-cwd"

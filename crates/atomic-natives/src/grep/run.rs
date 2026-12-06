@@ -20,7 +20,7 @@ use super::{
 		resolve_type_filter,
 	},
 	output::{aggregate_parallel_results, push_content_matches, to_public_match},
-	pattern::build_matcher,
+	pattern::{build_matcher, cached_matcher},
 	walk::{run_parallel_search, run_streaming_grep},
 };
 use crate::{fs_cache, glob_util, task};
@@ -60,7 +60,7 @@ pub(super) fn search_sync(content: &[u8], options: SearchOptions) -> SearchResul
 	let mode = parse_output_mode(options.mode);
 	// Line anchors, as in ripgrep: `$` matches before a line's `\n` or `\r\n`. Only the searcher's
 	// `multiline` setting decides whether a match may span lines.
-	let matcher = match build_matcher(&options.pattern, ignore_case, true) {
+	let matcher = match cached_matcher(&options.pattern, ignore_case, true) {
 		Ok(matcher) => matcher,
 		Err(err) => return empty_search_result(Some(err.to_string())),
 	};

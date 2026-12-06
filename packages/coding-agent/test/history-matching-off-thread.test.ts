@@ -18,6 +18,12 @@ import {
 import { cpuMs } from "./helpers/event-loop-turns.js";
 
 const PROJECT = resolve("/projects/matching-off-thread");
+/** Calls of the native engine compared with one pattern and with a new pattern each. */
+const CALLS = 200;
+/** Searches run together, as a swarm of subagents runs them. */
+const SEARCHES_AT_ONCE = 300;
+/** A pattern whose batches stay slow on the text of {@link withSlowSession} even once it is built. */
+const SLOW_PATTERN = "\\w+\\b \\d{7}q";
 const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 
 function seeded(seed: number): () => number {
@@ -66,6 +72,25 @@ const PATTERNS = [
 ];
 
 describe("history:// pattern matching off the engine thread (#7111)", () => {
+	it("matches one pattern against batch after batch for a fraction of building it each time", () => {
+		const native = loadNativeSearchBinding();
+		assert.ok(native?.search, "the native search engine is installed");
+		const text = "lorem ipsum dolor 12345 sit amet\n".repeat(120);
+		const timed = (pattern: (call: number) => string) => {
+			const started = performance.now();
+			for (let call = 0; call < CALLS; call++)
+				native.search(text, { pattern: pattern(call), multiline: false, contextBefore: 0, contextAfter: 0 });
+			return performance.now() - started;
+		};
+		// Patterns with Unicode classes, as `\d` is, take longest to build.
+		const fresh = timed((call) => `amet${call}\\d{3}`);
+		const repeated = timed(() => "amet\\d{3}");
+		assert.ok(
+			repeated * 4 < fresh,
+			`${CALLS} calls took ${repeated.toFixed(1)} ms with one pattern, ${fresh.toFixed(1)} ms with a new one each`,
+		);
+	});
+
 	it("gives exactly the line numbers the engine thread gives, for the same text and pattern", async () => {
 		const native = loadNativeSearchBinding();
 		const nativePath = nativeSearchBindingPath();
@@ -107,13 +132,15 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 		const store = await SqlSessionStore.open(raw);
 		try {
-			// 150 entries of 2,000 lines; entries 40 and 140 hold the only line the pattern matches.
+			// 150 entries of 2,000 lines; entries 40 and 140 hold the only line the pattern matches. The text is not all
+			// ASCII, so the pattern's word boundary keeps the regex engine off its fast path: each batch stays slow even
+			// once the pattern is built.
 			await store.create(
 				{ id: "slow", version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
 				Array.from({ length: 150 }, (_, index) =>
 					message(
 						index + 1,
-						`${index + 1 === 40 || index + 1 === 140 ? "code 1234567q\n" : ""}${"lorem ipsum dolor 12345\n".repeat(2_000)}`,
+						`${index + 1 === 40 || index + 1 === 140 ? "code 1234567q\n" : ""}${"lörem ipsum dolor 12345\n".repeat(2_000)}`,
 					),
 				),
 			);
@@ -125,7 +152,7 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 			await run(
 				async (signal) =>
 					(await router.search!("history://sessions/slow", {
-						pattern: "\\d{7}q",
+						pattern: SLOW_PATTERN,
 						ignoreCase: false,
 						literal: false,
 						contextBefore: 0,
@@ -139,6 +166,46 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}
+
+	it("sends batches to a worker once many searches together take their share of the engine thread", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-history-off-thread-share-"));
+		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const store = await SqlSessionStore.open(raw);
+		const sent = vi.spyOn(Worker.prototype, "postMessage");
+		try {
+			// One short entry: each search matches a single batch, so no search reaches a second batch that its own
+			// first one could send to a worker.
+			await store.create(
+				{ id: "busy", version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
+				[message(1, "lorem ipsum dolor 12345 sit amet\n".repeat(40))],
+			);
+			const router = createHistoryRouter({
+				cwd: PROJECT,
+				sessionStore: () => withoutSearchIndex(store),
+				budget: { timeMs: 120_000 },
+			});
+			// Each search has its own pattern, as searches for different words do, so each builds its pattern anew.
+			const search = async (_: unknown, index: number) =>
+				(await router.search!("history://sessions/busy", {
+					pattern: `dolor ${index}\\d+ \\w*amet`,
+					ignoreCase: false,
+					literal: false,
+					contextBefore: 0,
+					contextAfter: 0,
+				})) ?? "";
+			const outputs = await Promise.all(Array.from({ length: SEARCHES_AT_ONCE }, search));
+			assert.ok(outputs.every((output) => !output.includes("history://sessions/busy:1:")));
+			const offThread = sent.mock.calls.filter(
+				([message]) => (message as { op?: string } | undefined)?.op === "native-lines",
+			).length;
+			assert.ok(offThread > 0, `all ${SEARCHES_AT_ONCE} searches were matched on the engine thread`);
+		} finally {
+			sent.mockRestore();
+			await store.close();
+			await raw.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 120_000);
 
 	const SLOW_MATCHES = [
 		"history://sessions/slow:40: code 1234567q",

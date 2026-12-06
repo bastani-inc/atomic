@@ -65,8 +65,10 @@ export const MAX_MATCHES_PER_SESSION = 10;
 const SLICE_MS = 2;
 /**
  * The longest a batch of lines may take the native search engine on this thread before the search matches its later
- * batches on a pattern worker. Literal and simple patterns take a hundredth of it on 64 KB; patterns with Unicode classes,
- * such as `\d`, can take several milliseconds, which every other history call and session would wait for.
+ * batches on a pattern worker. Once built, most patterns take a twentieth of it on 64 KB. Building a pattern with
+ * Unicode classes, such as `\d`, takes about 1.5 ms, which the native engine pays once for the last 32 patterns it
+ * built; a pattern it can't run on its fast path, such as a word boundary on text that isn't all ASCII, still takes
+ * milliseconds on every batch, which every other history call and session would wait for.
  */
 const NATIVE_ON_THREAD_MS = 0.5;
 const PROGRESS_FLOOR_MS = 250;
@@ -100,6 +102,27 @@ export type BudgetStop = "byte" | "row" | "scan" | "time";
 
 /** Set once a pattern worker could not load the native search engine: batches then stay on this thread. */
 let nativeWorkerUnavailable = false;
+
+/**
+ * The window over which this thread's native matching is measured, and the share of it the matching of all history
+ * searches together may take. A search's batches can each stay under {@link NATIVE_ON_THREAD_MS}, and a search can end
+ * after one batch, which is also the one that builds its pattern; hundreds of searches at once still kept the
+ * engine's thread matching for a large share of its time (#7111). Once their matching passes this share of a window,
+ * every search's batches go to a pattern worker for the rest of it, whatever their pattern.
+ */
+const ENGINE_MATCH_WINDOW_MS = 1_000;
+const ENGINE_MATCH_SHARE = 0.1;
+let engineMatchWindowStart = Number.NEGATIVE_INFINITY;
+let engineMatchMs = 0;
+
+/** Whether the native matching on this thread has used up its share of the current window. */
+function engineMatchShareSpent(now: number): boolean {
+	if (now - engineMatchWindowStart >= ENGINE_MATCH_WINDOW_MS) {
+		engineMatchWindowStart = now;
+		engineMatchMs = 0;
+	}
+	return engineMatchMs >= ENGINE_MATCH_WINDOW_MS * ENGINE_MATCH_SHARE;
+}
 
 export class HistoryDeadlineError extends Error {
 	constructor() {
@@ -1812,7 +1835,8 @@ class SessionSearcher {
 					contextBefore: 0,
 					contextAfter: 0,
 				};
-				const nativePath = this.nativeOffThread ? nativeSearchBindingPath() : undefined;
+				const nativePath =
+					this.nativeOffThread || engineMatchShareSpent(performance.now()) ? nativeSearchBindingPath() : undefined;
 				const offThread =
 					nativePath === undefined || nativeWorkerUnavailable
 						? undefined
@@ -1825,8 +1849,10 @@ class SessionSearcher {
 					try {
 						const started = performance.now();
 						const native = loadNativeSearchBinding()?.search?.(safeText, options);
+						const elapsed = performance.now() - started;
+						engineMatchMs += elapsed;
 						// A pattern this slow on this thread is matched on a pattern worker from the next batch on.
-						if (performance.now() - started > NATIVE_ON_THREAD_MS) this.nativeOffThread = true;
+						if (elapsed > NATIVE_ON_THREAD_MS) this.nativeOffThread = true;
 						if (native && !native.error) {
 							return native.matches.map((match) => match.lineNumber - 1);
 						}
