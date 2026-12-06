@@ -48,6 +48,7 @@ const ENTER = "\r";
 const WHEEL_UP = "\x1b[<64;10;5M";
 const WHEEL_DOWN = "\x1b[<65;10;5M";
 const LEFT = "\x1b[D";
+const ESC = "\x1b";
 
 let previousKeys: ReturnType<typeof getKeybindings>;
 
@@ -361,6 +362,28 @@ describe("/tasks list a host scrolls", () => {
 			await tasks.key(DOWN);
 			assert.equal(tasks.inputs(), 1, "only x went to the engine");
 			assert.doesNotMatch((await tasks.painted()).join("\n"), /Press x again/);
+		} finally {
+			await tasks.dispose();
+		}
+	});
+
+	test("Esc right after Enter goes to the engine right behind it, before Enter's answer comes back", async () => {
+		const tasks = await isolated(new FakeOwnerTaskStore(shells(5)));
+		try {
+			// The engine has not answered Enter (it opens a page) when Esc comes: Esc must not wait for that answer, or it
+			// would land after the page opened instead of cancelling it.
+			tasks.holdFrames(true);
+			const keys = tasks.mounts[0]!.component;
+			void keys.handleInput(ENTER);
+			void keys.handleInput(ESC);
+			// A move behind them still waits for Enter's answer: it may land where Enter leads.
+			void keys.handleInput(DOWN);
+			await flush();
+			const sent = tasks.commands.flatMap((command) =>
+				command.type === "engine_custom_input" ? [command.data] : [],
+			);
+			assert.deepEqual(sent, [ENTER, ESC]);
+			tasks.holdFrames(false);
 		} finally {
 			await tasks.dispose();
 		}
