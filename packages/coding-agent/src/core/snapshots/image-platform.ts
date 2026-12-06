@@ -2431,11 +2431,26 @@ async function moveEntriesAside(folder: string, names: readonly string[], aside:
 	return stuck;
 }
 
-/** Makes the folder next to the worktree at `mountPoint` that keeps what was written while it was detached. */
-async function newAsideFolder(mountPoint: string): Promise<string> {
-	const aside = join(dirname(mountPoint), `.${basename(mountPoint)}.written-while-detached-${Date.now()}`);
-	await mkdir(aside, { recursive: true, mode: 0o700 });
-	return aside;
+/**
+ * The folder next to a worktree that keeps what a save found written into the worktree's folder while it was
+ * detached: new, with a name nobody can guess, and only this user's (`top`), with one new subfolder (`1`, `2`, ...)
+ * per look, so an entry found again on a later look never replaces the one found earlier.
+ */
+interface AsideFolders {
+	readonly top: string;
+	readonly passes: readonly string[];
+}
+
+/** `aside` with a new subfolder for one more look (and `aside` made first, when there is none yet). */
+async function withAsidePass(
+	mountPoint: string,
+	aside: AsideFolders | undefined,
+): Promise<{ readonly aside: AsideFolders; readonly pass: string }> {
+	const top =
+		aside?.top ?? (await mkdtemp(join(dirname(mountPoint), `.${basename(mountPoint)}.written-while-detached-`)));
+	const pass = join(top, String((aside?.passes.length ?? 0) + 1));
+	await mkdir(pass, { mode: 0o700 });
+	return { aside: { top, passes: [...(aside?.passes ?? []), pass] }, pass };
 }
 
 /**
@@ -2444,43 +2459,43 @@ async function newAsideFolder(mountPoint: string): Promise<string> {
  * land while it moves). `undefined` when the folder was empty. Throws when an entry can't be moved, or the folder
  * keeps filling: the image must not be mounted over it.
  */
-async function setAsideBareEntries(mountPoint: string): Promise<string | undefined> {
-	let aside: string | undefined;
-	for (let pass = 0; pass < SET_ASIDE_PASSES; pass++) {
+async function setAsideBareEntries(mountPoint: string): Promise<AsideFolders | undefined> {
+	let aside: AsideFolders | undefined;
+	for (let look = 0; look < SET_ASIDE_PASSES; look++) {
 		const names = await readdir(mountPoint).catch((error: NodeJS.ErrnoException) => {
 			if (error.code === "ENOENT") return [];
 			throw error;
 		});
 		if (names.length === 0) return aside;
-		aside ??= await newAsideFolder(mountPoint);
-		const stuck = await moveEntriesAside(mountPoint, names, aside);
+		const next = await withAsidePass(mountPoint, aside);
+		aside = next.aside;
+		const stuck = await moveEntriesAside(mountPoint, names, next.pass);
 		if (stuck.length > 0) {
 			throw new Error(
-				`${stuck.length === 1 ? "an entry was" : `${stuck.length} entries were`} written into the folder while the image was detached and couldn't be moved aside (${stuck.slice(0, 5).join(", ")}): move them out of "${mountPoint}" first, since mounting the image hides them${pass > 0 || names.length > stuck.length ? `; the others are in "${aside}"` : ""}`,
+				`${stuck.length === 1 ? "an entry was" : `${stuck.length} entries were`} written into the folder while the image was detached and couldn't be moved aside (${stuck.slice(0, 5).join(", ")}): move them out of "${mountPoint}" first, since mounting the image hides them${look > 0 || names.length > stuck.length ? `; the others are in "${aside.top}"` : ""}`,
 			);
 		}
 	}
 	throw new Error(
-		`something keeps writing into the folder while the image is detached: stop it, then move what is in "${mountPoint}" out of it, since mounting the image hides it; what was there before is in "${aside}"`,
+		`something keeps writing into the folder while the image is detached: stop it, then move what is in "${mountPoint}" out of it, since mounting the image hides it; what was there before is in "${aside?.top}"`,
 	);
 }
 
 /**
  * After the image is mounted again, moves what is under the mount (`under`: the folder under it, reached through a
  * handle opened before mounting) into the folder next to the worktree: a write that landed between the last look and
- * the mount. An entry that can't be moved is copied there, so it reaches the worktree all the same. Returns that
- * folder, made when first needed.
+ * the mount, as one more look. An entry that can't be moved is copied there, so it reaches the worktree all the same.
  */
 async function setAsideLateEntries(
 	under: string,
 	mountPoint: string,
-	aside: string | undefined,
-): Promise<string | undefined> {
+	aside: AsideFolders | undefined,
+): Promise<AsideFolders | undefined> {
 	const names = await readdir(under).catch(() => []);
 	if (names.length === 0) return aside;
-	const folder = aside ?? (await newAsideFolder(mountPoint));
-	for (const name of await moveEntriesAside(under, names, folder)) {
-		await cp(join(under, name), join(folder, name), {
+	const next = await withAsidePass(mountPoint, aside);
+	for (const name of await moveEntriesAside(under, names, next.pass)) {
+		await cp(join(under, name), join(next.pass, name), {
 			recursive: true,
 			preserveTimestamps: true,
 			verbatimSymlinks: true,
@@ -2488,7 +2503,7 @@ async function setAsideLateEntries(
 			force: false,
 		}).catch(() => {});
 	}
-	return folder;
+	return next.aside;
 }
 
 /**
@@ -2581,15 +2596,29 @@ async function mountKeepingDetachedWrites(
 		await under?.close();
 	}
 	if (aside === undefined) return undefined;
+	// With one look, entries are named inside its subfolder; with several, by subfolder and name, in look order.
+	const single = aside.passes.length === 1;
+	const named = (look: number, path: string) => (single ? path : `${look + 1}/${path}`);
+	const keptIn = (entries: string[]) => ({ folder: single ? aside.passes[0]! : aside.top, entries });
 	if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
-		return { moved: 0, keptIn: { folder: aside, entries: await readdir(aside) } };
+		const entries = await Promise.all(
+			aside.passes.map(async (pass, look) => (await readdir(pass)).map((name) => named(look, name))),
+		);
+		return { moved: 0, keptIn: keptIn(entries.flat()) };
 	}
-	const { moved, stayed } = await mergeIntoWorktree(aside, context.mountPoint);
+	let moved = 0;
+	const stayed: string[] = [];
+	for (const [look, pass] of aside.passes.entries()) {
+		const merged = await mergeIntoWorktree(pass, context.mountPoint);
+		moved += merged.moved;
+		stayed.push(...merged.stayed.map((path) => named(look, path)));
+		if (merged.stayed.length === 0) await rm(pass, { recursive: true, force: true });
+	}
 	if (stayed.length === 0) {
-		await rm(aside, { recursive: true, force: true });
+		await rm(aside.top, { recursive: true, force: true });
 		return { moved };
 	}
-	return { moved, keptIn: { folder: aside, entries: stayed } };
+	return { moved, keptIn: keptIn(stayed) };
 }
 
 /** Windows' refusals to detach a worktree that something uses without Windows naming any program. */
