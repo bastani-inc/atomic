@@ -333,7 +333,7 @@ atomic snapshots on --storage "file://$HOME/atomic-snapshots"
 atomic snapshots status --check
 ```
 
-On Windows, use `file:///C:/Users/USERNAME/atomic-snapshots` (replace `USERNAME` with your Windows user name). Avoid placing a local snapshot directory inside a cloud-synced folder or on a slow network share when an object store is available.
+On Windows, use `file:///C:/Users/USERNAME/atomic-snapshots` (replace `USERNAME` with your Windows user name). Avoid placing a local snapshot directory inside a cloud-synced folder or on a slow network share when an object store is available. Snapshot storage may live on a network share (an NFS or SMB mount used through `file://`); only `snapshots.imageDir`, where the active worktree images and their markers live, must be on a local disk.
 
 ## Configure snapshot storage across every surface
 

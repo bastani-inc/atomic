@@ -515,7 +515,7 @@ The following table lists every supported `snapshots.*` setting in `settings.jso
 | `snapshots.compression` | `"zstd" \| "none"` | `"zstd"` | Per-chunk compression for diff chunks and compact base images (`"zstd"` level 1 or `"none"`). |
 | `snapshots.keepGenerations` | integer | None (unlimited) | Optional maximum number of generations retained per chain (minimum `1`). When unset, every generation of a live chain is retained. |
 | `snapshots.baseCacheDir` | string | `~/.atomic/agent/snapshot-bases` | Local directory for verified read-only (`0444`) prepared base images and stat stamps. Place on the same reflink-capable filesystem as `snapshots.imageDir`. |
-| `snapshots.imageDir` | string | `~/.atomic/agent/snapshot-images` | Local directory for active sparse worktree disk images, `mounts.json`, and local chain and restore markers. |
+| `snapshots.imageDir` | string | `~/.atomic/agent/snapshot-images` | Local directory for active sparse worktree disk images, `mounts.json`, and local chain and restore markers. It and every folder above it must be on a local disk; a network share is refused (`state-folder-not-private`). |
 | `snapshots.mountHelper` | string | None | Optional Unix domain socket path (Linux and macOS) or Windows named pipe path for a privileged host mount helper speaking Atomic's JSON-line protocol. |
 | `snapshots.cacheDir` | string | `~/.atomic/agent/snapshot-cache` (cloud) | Local read-through cache directory for verified cloud snapshot objects (isolated per storage location, endpoint, and encryption key). |
 | `snapshots.cacheMaxBytes` | integer | `536870912` (512 MiB) | Maximum size of the local read-through object cache in bytes (`0` disables disk caching). |
