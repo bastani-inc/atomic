@@ -4,7 +4,9 @@ sidebarTitle: "Environment variables"
 description: "Reference for Atomic environment variables, value parsing rules, web access and proxy variables, storage overrides, terminal controls, and subprocess metadata."
 ---
 
-Atomic reads environment variables for configuration, provider credentials, web access, proxies, terminal overrides, and subprocess context. When an `ATOMIC_*` variable and its legacy `PI_*` alias are both set, `ATOMIC_*` takes precedence (for example, `ATOMIC_NO_PTY=0` overrides `PI_NO_PTY=1`).
+This reference lists the environment variables Atomic reads and sets, along with their value-parsing rules, precedence, and legacy aliases. Use it to configure CLI, CI, container, proxy, storage, and diagnostic overrides. For provider API keys and cloud authentication variables, see [Model providers](/providers#environment-variables-or-auth-file); for persistent JSON configuration, see [Settings](/settings).
+
+When an `ATOMIC_*` variable and its legacy `PI_*` alias are both set, `ATOMIC_*` takes precedence (for example, `ATOMIC_NO_PTY=0` overrides `PI_NO_PTY=1`).
 
 <Note>
 **Empty-string `PI_*` fallback exception:** For most variables, an explicit empty string (`""`) counts as set and stops fallback to `PI_*`. Two variables are exceptions—setting `ATOMIC_CACHE_RETENTION=""` or `ATOMIC_OAUTH_CALLBACK_HOST=""` falls through to `PI_CACHE_RETENTION` or `PI_OAUTH_CALLBACK_HOST` when set.
@@ -16,14 +18,17 @@ Variables follow strict parsing rules based on their category:
 
 | Rule | Accepted values | Variables |
 | --- | --- | --- |
-| Exact `"1"` only | Only `"1"` enables (`"true"` and `"yes"` do not) | `ATOMIC_DEBUG`, `ATOMIC_TIMING`, `ATOMIC_REDUCED_MOTION`, `ATOMIC_EXPERIMENTAL`, `ATOMIC_NO_PTY`, `ATOMIC_HARDWARE_CURSOR`, `ATOMIC_CLEAR_ON_SHRINK`, `ATOMIC_CLIPBOARD_OSC52`, `ATOMIC_ALLOW_BROWSER_COOKIES`, `ATOMIC_ALLOW_PRIVATE_URL_READS`, `ATOMIC_TUI_DEBUG`, `ATOMIC_TUI_DEBUG_REDRAW`, `HERDR_ENV` |
+| Exact `"1"` only | Only `"1"` enables (`"true"` and `"yes"` don't) | `ATOMIC_DEBUG`, `ATOMIC_TIMING`, `ATOMIC_REDUCED_MOTION`, `ATOMIC_EXPERIMENTAL`, `ATOMIC_NO_PTY`, `ATOMIC_HARDWARE_CURSOR`, `ATOMIC_CLEAR_ON_SHRINK`, `ATOMIC_CLIPBOARD_OSC52`, `ATOMIC_ALLOW_BROWSER_COOKIES`, `ATOMIC_ALLOW_PRIVATE_URL_READS`, `ATOMIC_TUI_DEBUG`, `ATOMIC_TUI_DEBUG_REDRAW`, `HERDR_ENV` |
 | Truthy flag | `"1"`, `"true"`, or `"yes"` (case-insensitive) | `ATOMIC_OFFLINE` (`"0"`/`"false"` keep online), `ATOMIC_SKIP_VERSION_CHECK` (`"0"`/`"false"` keep enabled), `ATOMIC_STARTUP_BENCHMARK`, `ATOMIC_TELEMETRY` (any other defined value including `"0"`, `"false"`, `"no"`, or `""` disables version-adoption pings and provider attribution headers for OpenRouter, NVIDIA, and OpenCode) |
 | Explicit boolean | `"1"`/`"true"` or `"0"`/`"false"` (case-insensitive, trimmed; other values ignored) | `ATOMIC_INTERCOM_JOIN_AT_STARTUP` |
+| Strict boolean | `"1"`/`"true"`/`"on"`/`"yes"` or `"0"`/`"false"`/`"off"`/`"no"` (case-insensitive, trimmed; `""` treated as unset; other values fail with `SnapshotConfigError`) | `ATOMIC_SNAPSHOTS` |
 | Any defined value | Any value, including `""` (unset instead of setting to `"0"`) | `NO_COLOR`, `NODE_DISABLE_COMPILE_CACHE` |
-| Exact `"0"` to disable | Exact `"0"` disables (`ATOMIC_EVENT_LOOP_BLOCK_STACKS` is trimmed; `ATOMIC_TASK_CGROUP` is not) | `ATOMIC_EVENT_LOOP_BLOCK_STACKS`, `ATOMIC_TASK_CGROUP` |
+| Exact `"0"` to disable | Exact `"0"` disables (`ATOMIC_EVENT_LOOP_BLOCK_STACKS` is trimmed; `ATOMIC_TASK_CGROUP` isn't) | `ATOMIC_EVENT_LOOP_BLOCK_STACKS`, `ATOMIC_TASK_CGROUP` |
 | Numeric | Positive or non-negative numbers per variable; invalid or negative values fall back to the default (or disable stall logging for `ATOMIC_EVENT_LOOP_BLOCK_MS`) | `ATOMIC_TUI_ESC_TIMEOUT`, `ATOMIC_EVENT_LOOP_BLOCK_MS`, `ATOMIC_HEAP_MB`, `ATOMIC_STDIN_TIMEOUT_MS`, `ATOMIC_TOOL_ABORT_GRACE_MS`, `ATOMIC_CODEMODE_MAX_WORKERS` |
 
 ## Core and session variables
+
+The following variables control the agent directory, network behavior, model catalog, telemetry, and core tool overrides:
 
 | Atomic variable | Legacy alias | Accepted values and behavior |
 | --- | --- | --- |
@@ -34,7 +39,7 @@ Variables follow strict parsing rules based on their category:
 | `ATOMIC_SHARE_VIEWER_URL` | `PI_SHARE_VIEWER_URL` | Base URL of the viewer that `/share` links open (default `https://bastani.ai/session/`; the gist ID is appended after `#`) |
 | `ATOMIC_SKIP_VERSION_CHECK` | `PI_SKIP_VERSION_CHECK` | `1`, `true`, or `yes` (case-insensitive) skips automatic startup version checks; `0` and `false` keep checks enabled. Explicit self-update still checks |
 | `ATOMIC_SELF_UPDATE_COMMAND` | `PI_SELF_UPDATE_COMMAND` | Command `atomic update` runs to update Atomic itself, split on whitespace, with `{packageName}`, `{version}`, and `{installSpec}` placeholders. Takes precedence over `selfUpdateCommand`. See [Custom update command](/reference/cli#custom-update-command) |
-| `ATOMIC_TELEMETRY` | `PI_TELEMETRY` | `1`/`true`/`yes` enables version-adoption pings; any other defined value (including `0`, `false`, `no`, or `""`) disables pings and disables provider attribution headers for OpenRouter, NVIDIA, and OpenCode. Does not disable update checks |
+| `ATOMIC_TELEMETRY` | `PI_TELEMETRY` | `1`/`true`/`yes` enables version-adoption pings; any other defined value (including `0`, `false`, `no`, or `""`) disables pings and disables provider attribution headers for OpenRouter, NVIDIA, and OpenCode. Doesn't disable update checks |
 | `ATOMIC_OAUTH_CALLBACK_HOST` | `PI_OAUTH_CALLBACK_HOST` | Bind host for the local OAuth callback server during `/login` (default `127.0.0.1`). An empty string falls through to `PI_OAUTH_CALLBACK_HOST` |
 | `ATOMIC_PACKAGE_DIR` | `PI_PACKAGE_DIR` | Override package asset directory (useful for Nix or Guix store paths) |
 | `ATOMIC_TODO_PATH` | `PI_TODO_PATH` | Override directory used by the built-in `todo` tool (default `.atomic/todos`) |
@@ -44,16 +49,22 @@ Variables follow strict parsing rules based on their category:
 
 ## Web access and proxy variables
 
-### Web search and content fetching
+Use these variables to configure built-in web search providers and outbound HTTP or HTTPS proxies.
+
+### Web search and content fetch variables
+
+The following variables configure credentials and cookie access for `web_search` and content fetches:
 
 | Variable | Accepted values and behavior |
 | --- | --- |
 | `EXA_API_KEY` | API key for Exa web search in `web_search`; overrides `exaApiKey` in `~/.atomic/web-search.json`. See [Web access](/web-access) |
 | `PERPLEXITY_API_KEY` | API key for Perplexity web search in `web_search`; overrides `perplexityApiKey` in `~/.atomic/web-search.json`. See [Web access](/web-access) |
 | `GEMINI_API_KEY` | API key for Google Gemini model requests and Gemini API web search and video analysis. See [Web access](/web-access) and [Model providers](/providers#environment-variables-or-auth-file) |
-| `ATOMIC_ALLOW_BROWSER_COOKIES` | Exact `1` allows Gemini Web browser cookie reading without setting `allowBrowserCookies: true` in `~/.atomic/web-search.json` ([Web access](/web-access)). Setting `0` does not override `web-search.json` |
+| `ATOMIC_ALLOW_BROWSER_COOKIES` | Exact `1` allows Gemini Web browser cookie reading without setting `allowBrowserCookies: true` in `~/.atomic/web-search.json` ([Web access](/web-access)). Setting `0` doesn't override `web-search.json` |
 
 ### Proxy variables
+
+The following variables control outbound proxy routing and bypass rules:
 
 | Variable | Accepted values and behavior |
 | --- | --- |
@@ -87,7 +98,7 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 | `ATOMIC_INTERCOM_GROUP` | `PI_INTERCOM_GROUP` | Static home Intercom group for this session. See [Intercom reference](/intercom/reference#configuration) |
 | `ATOMIC_INTERCOM_JOIN_AT_STARTUP` | `PI_INTERCOM_JOIN_AT_STARTUP` | `1`/`true` or `0`/`false` (case-insensitive, trimmed) overrides whether interactive sessions join Intercom at startup regardless of Intercom config |
 | `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` | None | Comma-separated allowlist of configuration layers to read for worktree snapshots (`env`, `flags` or `cli`, `sdk`, `rpc`, `project`, `user` or `global`). Set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` on hosts to ignore project and global `settings.json` files completely |
-| `ATOMIC_SNAPSHOTS` | None | `1`/`true`/`on`/`yes` or `0`/`false`/`off`/`no` requests worktree snapshots on or off (default off; overridden by `--snapshots` / `--no-snapshots` and SDK/RPC). Snapshots are effectively on only when valid snapshot storage is also configured |
+| `ATOMIC_SNAPSHOTS` | None | `1`/`true`/`on`/`yes` or `0`/`false`/`off`/`no` (case-insensitive, trimmed; `""` treated as unset; other values fail with `SnapshotConfigError`) requests worktree snapshots on or off (default off; overridden by `--snapshots` / `--no-snapshots` and SDK/RPC). Snapshots are effectively on only when valid snapshot storage is also configured |
 | `ATOMIC_SNAPSHOTS_STORAGE` | None | Worktree snapshot storage URL (`az://`, `abfss://`, `https://ACCOUNT.blob.core.windows.net/...`, `https://ACCOUNT.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Never put credentials in this URL. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage) |
 | `ATOMIC_SNAPSHOTS_BASE_STORAGE` | None | Optional separate credential-free snapshot storage URL for shared read-only prepared repository bases |
 | `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` | None | Path to a host-rotated JSON file holding prefix-scoped snapshot credentials (`azure-sas`, `aws-session`, or `gcs-token`). Disables the ambient cloud credential chain when set |
@@ -95,8 +106,8 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 | `ATOMIC_SNAPSHOTS_CHAIN` | None | Snapshot chain identifier for worktrees shared across multiple sessions (overrides session-ID and local-marker defaults) |
 | `ATOMIC_SNAPSHOTS_ENGINE` | None | Diff engine override (`auto`, `metadata-only`, or `content`) |
 | `ATOMIC_SNAPSHOTS_COMPRESSION` | None | Per-chunk compression override (`zstd` default or `none`) |
-| `ATOMIC_SNAPSHOTS_BASE_CACHE_DIR` | None | Local directory for verified read-only prepared base images (default `~/.atomic/agent/snapshot-bases`) |
-| `ATOMIC_SNAPSHOTS_IMAGE_DIR` | None | Local directory for active sparse worktree disk images and local chain and restore markers (default `~/.atomic/agent/snapshot-images`) |
+| `ATOMIC_SNAPSHOTS_BASE_CACHE_DIR` | None | Local directory for verified read-only prepared base images (default `<agentDir>/snapshot-bases`, `~/.atomic/agent/snapshot-bases` by default) |
+| `ATOMIC_SNAPSHOTS_IMAGE_DIR` | None | Local directory for active sparse worktree disk images and local chain and restore markers (default `<agentDir>/snapshot-images`, `~/.atomic/agent/snapshot-images` by default) |
 | `ATOMIC_SNAPSHOTS_MOUNT_HELPER` | None | Unix domain socket path (Linux and macOS) or Windows named pipe path for an out-of-process privileged host mount helper |
 | `ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR` | None | The mount helper's images folder. With a mount helper, a worktree image must be `FOLDER/IMAGE_ID.img`, and Atomic sends the helper only `IMAGE_ID` |
 | `ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR` | None | The mount helper's slots folder. With a mount helper, a worktree is mounted at `FOLDER/SLOT.root`, and Atomic sends the helper only `SLOT` |
@@ -112,6 +123,8 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 </Warning>
 
 ## Terminal and display variables
+
+The following variables control terminal colors, animations, cursor behavior, input timing, and inline rendering:
 
 | Variable | Legacy alias | Accepted values and behavior |
 | --- | --- | --- |
@@ -131,9 +144,11 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 
 ## Diagnostics and performance
 
+The following variables control debug logging, startup profiling, memory limits, process spawning, and tool timeouts:
+
 | Variable | Legacy alias | Accepted values and behavior |
 | --- | --- | --- |
-| `ATOMIC_DEBUG` | `PI_DEBUG` | Exact `1` turns on [debug mode](/development#debugging) for this run (same as `--debug`; footer shows a `debug` badge). `ATOMIC_DEBUG=0` does not override `debug: true` in settings |
+| `ATOMIC_DEBUG` | `PI_DEBUG` | Exact `1` turns on [debug mode](/development#debugging) for this run (same as `--debug`; footer shows a `debug` badge). `ATOMIC_DEBUG=0` doesn't override `debug: true` in settings |
 | `ATOMIC_TIMING` | `PI_TIMING` | Exact `1` prints startup timings to stderr and resume timings for `atomic --session` ([Save and inspect snapshots](/worktree-snapshots#inspecting-snapshots)) |
 | `ATOMIC_STARTUP_BENCHMARK` | `PI_STARTUP_BENCHMARK` | `1`, `true`, or `yes` (case-insensitive) launches interactive mode, measures startup until the editor is ready for input, exits cleanly, and prints the timings. Fails with `StartupBenchmarkConfigError` (`unsupported-mode`) in print (`-p`), JSON (`--mode json`), or standalone RPC (`--mode rpc`) modes |
 | `ATOMIC_STARTUP_TRACE` | `PI_STARTUP_TRACE` | File path to append JSONL startup milestones (process start, first paint, session ready, first provider request) with timestamps, and how long each step that `ATOMIC_TIMING` prints took, across the terminal UI and background session process |
@@ -148,7 +163,7 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 | `ATOMIC_STDIN_TIMEOUT_MS` | `PI_STDIN_TIMEOUT_MS` | Milliseconds a print-mode run (`-p`, `--mode json`) waits for the first piped byte or EOF before starting with a prompt argument (default `2000`, `0` waits until EOF; invalid values fall back to `2000`). See [Modes](/reference/cli#modes) |
 | `ATOMIC_TOOL_ABORT_GRACE_MS` | None | Milliseconds (digits only) an interrupted tool call may keep running before the turn moves on with `Operation aborted` (default `10000`, `0` stops waiting immediately; invalid values fall back to `10000`). See [Message queue](/usage#message-queue) |
 | `ATOMIC_CODEMODE_MAX_WORKERS` | `PI_CODEMODE_MAX_WORKERS` | Positive integer maximum live codemode workers per Atomic process (default `2`, each capped at 256 MiB; invalid values fall back to `2`). Extra scripts queue until a slot opens. See [Codemode](/codemode) |
-| `ATOMIC_HOST_SPAWN` | None | Set to `child-process` to launch helper processes (`rg`, `fd`, worktree setup, and standalone shell commands) through standard Node child spawning instead of Atomic's native spawner. Useful for troubleshooting process-spawning issues on Linux or Windows |
+| `ATOMIC_HOST_SPAWN` | None | Set to `child-process` on Linux to launch helper processes (`rg`, `fd`, worktree setup, and standalone shell commands) through standard Node child spawning instead of Atomic's native spawner (macOS and Windows always use standard Node child spawning). Useful for troubleshooting process-spawning issues on Linux |
 | `ATOMIC_TASK_CGROUP` | None | Exact `0` disables Linux cgroup v2 process-tree containment for background shell tasks. See [Lifetime, retention, and process cleanup](/background-tasks/reference#lifetime-retention-and-cleanup) |
 | `NODE_COMPILE_CACHE` | None | Override the directory for Node's persistent compile cache, enabled automatically on Node.js to speed up startup. On Windows, a cold default cache warms in a background helper during interactive runs; setting `NODE_COMPILE_CACHE` lets Node write it on exit instead |
 | `NODE_DISABLE_COMPILE_CACHE` | None | Any defined value (including empty string `""`) prevents Node from enabling the compile cache |
@@ -212,10 +227,10 @@ See [CLI environment variables](/reference/cli#environment-variables) and [RPC d
 
 Atomic sets `AI_AGENT=atomic` for itself and every subprocess it launches, replacing any caller-supplied value without mutating the caller's environment object. Scripts can inspect it to detect an Atomic-owned invocation.
 
-During subagent worktree cleanup, Atomic sets `ATOMIC_SUBAGENT_WORKTREE_PHASE=finishing` on its own Git invocations (and clears any inherited value on other Git calls) so custom Git hooks or filters do not wait on that child's terminal notification. See [Subagents](/subagents).
+During subagent worktree cleanup, Atomic sets `ATOMIC_SUBAGENT_WORKTREE_PHASE=finishing` on its own Git invocations (and clears any inherited value on other Git calls) so custom Git hooks or filters don't wait on that child's terminal notification. See [Subagents](/subagents).
 
 ## Retired workflow variables
 
-Unset `ATOMIC_WORKFLOWS_JOURNAL`, `ATOMIC_WORKFLOW_JOURNAL_PATH`, and `ATOMIC_WORKFLOW_ARTIFACT_DIR` when upgrading from 0.9.x. Atomic inspects `ATOMIC_WORKFLOWS_JOURNAL` and `ATOMIC_WORKFLOW_JOURNAL_PATH` only when checking whether a custom agent directory should adopt an existing parent storage home; otherwise they are unused and existing files are left untouched. `ATOMIC_WORKFLOW_ARTIFACT_DIR`, `ATOMIC_WORKFLOW_DEBUG`, and `ATOMIC_DEBUG_POOLED_WATCH` are ignored; use `ATOMIC_DEBUG=1` for current diagnostics.
+Unset `ATOMIC_WORKFLOWS_JOURNAL`, `ATOMIC_WORKFLOW_JOURNAL_PATH`, and `ATOMIC_WORKFLOW_ARTIFACT_DIR` when upgrading from 0.9.x. Atomic inspects `ATOMIC_WORKFLOWS_JOURNAL` and `ATOMIC_WORKFLOW_JOURNAL_PATH` only when checking whether a custom agent directory should adopt an existing parent storage home; otherwise they are unused and existing files are left untouched. `ATOMIC_WORKFLOW_ARTIFACT_DIR`, `ATOMIC_WORKFLOW_DEBUG`, and `ATOMIC_DEBUG_POOLED_WATCH` are ignored; use `ATOMIC_DEBUG=1` for diagnostics.
 
 Unlike these ignored 0.9.x workflow variables, the removed libSQL team variables (`ATOMIC_PROFILE`, `ATOMIC_TEAM_URL`, `ATOMIC_TEAM_TOKEN`, `ATOMIC_TEAM_TOKEN_FILE`, `ATOMIC_TEAM_PREFIX`) hard-fail startup; see [Storage and team variables](#storage-and-team-variables).
