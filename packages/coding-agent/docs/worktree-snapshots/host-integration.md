@@ -203,7 +203,7 @@ The scan reads the disk only. A sleep save (`--sleep`, see [Save and restore a m
 
 ### Scan a base for secrets
 
-`host publish --scan-secrets-file PATH` takes the same file as a save, with the same rules (see [Scan a save for secrets](#scan-a-save-for-secrets)): `{"values": ["..."]}`, mode `0600` on Linux and macOS, owned by you, not a link, and each value at least 8 bytes. Atomic reads the file first, so a file it can't use refuses with `invalid-setting` before the store or the helper is asked anything. A relative path is read from the folder you run the command in.
+`host publish --scan-secrets-file PATH` takes the same file as a save, with the same rules (see [Scan a save for secrets](#scan-a-save-for-secrets)). Atomic reads the file first, so a file it can't use refuses with `invalid-setting` before the store or the helper is asked anything. A relative path is read from the folder you run the command in.
 
 Before anything is stored, Atomic reads every byte of the image through the helper's descriptor, holes included, and looks for each value in every form a save's scan looks for (see [Scan a save for secrets](#scan-a-save-for-secrets)). When a listed value appears anywhere in the image, the publish refuses with `secret-in-diff`: nothing is uploaded, and no base record is written or answered, even for bytes published before without a scan. The message names the value's position in the list, the encoding it was found in, and its byte offset, never the value.
 
