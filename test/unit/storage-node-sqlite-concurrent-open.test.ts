@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { mkdirSync, symlinkSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterAll, afterEach, beforeAll, test } from "vitest";
+import {
+	bunExecutable,
+	decodeStream,
+	makeTempDirectory,
+	moduleDir,
+	readStreamText,
+	removeTempDirectory,
+	type SpawnedProcess,
+	spawnProcess,
+	spawnSyncCollect,
+} from "../helpers/runtime.js";
+
+const fixture = join(moduleDir(import.meta.url), "../fixtures/sqlite-store-open-child.ts");
+const repoRoot = resolve(import.meta.dirname, "../..");
+const directories: string[] = [];
+const running: SpawnedProcess[] = [];
+
+/** Downloading SQLite on a cold cache and compiling it, under CI load. */
+const LIBRARY_BUILD_TIMEOUT_MS = 300_000;
+/**
+ * On macOS the binary loads the SQLite it ships in `lib/libsqlite3.dylib` (`useBundledSqlite`), not the system's, and
+ * its locks behave differently: the children load the same library, built as the release builds it, from this
+ * directory. Elsewhere Bun's own SQLite is the one the binary runs.
+ */
+let binaryDir: string | undefined;
+
+beforeAll(() => {
+	if (process.platform !== "darwin") return;
+	binaryDir = makeTempDirectory("atomic-store-open-sqlite-");
+	const built = spawnSyncCollect(
+		[
+			"bash",
+			join(repoRoot, "scripts/build-macos-sqlite.sh"),
+			process.arch === "arm64" ? "arm64" : "x64",
+			join(binaryDir, "lib", "libsqlite3.dylib"),
+		],
+		{ cwd: repoRoot, timeout: LIBRARY_BUILD_TIMEOUT_MS },
+	);
+	assert.equal(built.exitCode, 0, built.stderr.toString());
+}, LIBRARY_BUILD_TIMEOUT_MS);
+
+afterAll(() => {
+	if (binaryDir !== undefined) removeTempDirectory(binaryDir);
+});
+
+afterEach(async () => {
+	for (const child of running.splice(0)) {
+		child.kill();
+		await child.exited.catch(() => {});
+	}
+	for (const directory of directories.splice(0)) removeTempDirectory(directory);
+});
+
+interface Child {
+	/** Resolves once the child has printed `line`; fails with its output if it exits first. */
+	waitFor(line: string): Promise<void>;
+	send(line: string): void;
+	/** Ends the child's stdin and resolves with how it exited and what it printed. */
+	finish(): Promise<{ readonly code: number; readonly output: string }>;
+}
+
+/** Starts one process of `sqlite-store-open-child.ts` under Bun, the runtime Atomic ships on, with its SQLite. */
+function startChild(args: readonly string[]): Child {
+	const child = spawnProcess([bunExecutable(), fixture, ...args], {
+		env: { ...process.env, ATOMIC_TEST_SQLITE_BINARY_DIR: binaryDir },
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	running.push(child);
+	const stderr = readStreamText(child.stderr);
+	const reader = decodeStream(child.stdout!).getReader();
+	let stdout = "";
+	let ended = false;
+	const read = async (): Promise<boolean> => {
+		if (ended) return false;
+		const { done, value } = await reader.read();
+		if (done) ended = true;
+		else stdout += value;
+		return !done;
+	};
+	return {
+		async waitFor(line) {
+			while (!stdout.split("\n").includes(line)) {
+				if (!(await read())) {
+					const code = await child.exited;
+					assert.fail(`the child exited with ${code} before it printed "${line}":\n${stdout}${await stderr}`);
+				}
+			}
+		},
+		send(line) {
+			child.stdin!.write(`${line}\n`);
+		},
+		async finish() {
+			child.stdin!.end();
+			while (await read()) {}
+			const code = await child.exited;
+			return { code, output: `${stdout}${await stderr}` };
+		},
+	};
+}
+
+function tempDirectory(): string {
+	const directory = makeTempDirectory("atomic-store-open-");
+	directories.push(directory);
+	return directory;
+}
+
+/** A store path whose directory is reached through a symbolic link, as `/tmp` is on macOS. */
+function linkedStorePath(): string {
+	const directory = tempDirectory();
+	mkdirSync(join(directory, "real"));
+	symlinkSync(join(directory, "real"), join(directory, "link"), process.platform === "win32" ? "junction" : "dir");
+	return join(directory, "link", "store.sqlite");
+}
+
+function count(path: string, table: string): number {
+	const database = new DatabaseSync(path, { readOnly: true });
+	try {
+		return Number((database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count);
+	} finally {
+		database.close();
+	}
+}
+
+const PROCESSES = 8;
+const ROUNDS = 8;
+
+test("processes that open a new store at the same moment all open it and create its tables once", async () => {
+	for (let round = 1; round <= ROUNDS; round++) {
+		const path = linkedStorePath();
+		const children = Array.from({ length: PROCESSES }, () => startChild(["create", path]));
+		await Promise.all(children.map((child) => child.waitFor("ready")));
+		for (const child of children) child.send("go");
+		const results = await Promise.all(children.map((child) => child.finish()));
+		const failed = results.filter((result) => result.code !== 0 || !result.output.includes("done"));
+		assert.deepEqual(
+			failed.map((result) => result.output),
+			[],
+			`round ${round}: ${failed.length} of ${PROCESSES} opens of a new store failed`,
+		);
+		assert.equal(count(path, "items"), PROCESSES, `round ${round}: every process added its row`);
+		assert.equal(count(path, "creations"), 1, `round ${round}: one process created the tables`);
+	}
+});
+
+test("opening a store keeps the write lock another connection of the same process holds on its file", async () => {
+	const path = join(tempDirectory(), "store.sqlite");
+	const child = startChild(["hold", path]);
+	await child.waitFor("opening");
+	// The child's own connection is in the middle of a write: another process can neither write nor take over its
+	// journal.
+	const other = new DatabaseSync(path);
+	try {
+		other.exec("PRAGMA busy_timeout = 0");
+		let began = false;
+		try {
+			other.exec("BEGIN IMMEDIATE");
+			began = true;
+			other.exec("ROLLBACK");
+		} catch (error) {
+			assert.equal((error as { errcode?: unknown }).errcode, 5, String(error));
+		}
+		assert.equal(began, false, "another process took the write lock the child's connection holds");
+	} finally {
+		other.close();
+	}
+	child.send("go");
+	const { code, output } = await child.finish();
+	assert.equal(code, 0, output);
+	assert.equal(output, "opening\n1\n");
+});
+
+/** A store in WAL mode with an `items` table holding one row, made and closed by this process. */
+function storeWithOneRow(): string {
+	const path = join(tempDirectory(), "store.sqlite");
+	const database = new DatabaseSync(path);
+	database.exec("PRAGMA journal_mode = WAL; CREATE TABLE items (pid INTEGER NOT NULL); INSERT INTO items VALUES (0)");
+	database.close();
+	return path;
+}
+
+/**
+ * Whether this process can take the store for itself, as offline chunk maintenance does before it rewrites the file
+ * (`withOfflineSnapshotFile`): it can only while no other process has the store open.
+ */
+function takesStoreForItself(path: string): boolean {
+	const other = new DatabaseSync(path);
+	try {
+		other.exec("PRAGMA busy_timeout = 0; PRAGMA locking_mode = EXCLUSIVE");
+		try {
+			other.exec("BEGIN EXCLUSIVE; COMMIT");
+			return true;
+		} catch (error) {
+			assert.equal((error as { errcode?: unknown }).errcode, 5, String(error));
+			return false;
+		}
+	} finally {
+		other.close();
+	}
+}
+
+for (const how of ["open", "wrap"] as const) {
+	const opening = how === "open" ? "opens its store again" : "wraps a connection to its store";
+	test(`a process that ${opening} still has it open: no other process can take the store for itself`, async () => {
+		const path = storeWithOneRow();
+		const child = startChild(["reopen", path, how]);
+		await child.waitFor("reopened");
+		assert.equal(takesStoreForItself(path), false, "another process took the store the child has open");
+		child.send("go");
+		const { code, output } = await child.finish();
+		assert.equal(code, 0, output);
+		assert.equal(takesStoreForItself(path), true, "the store is free once the child closed it");
+	});
+}
