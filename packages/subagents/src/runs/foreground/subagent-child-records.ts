@@ -1296,14 +1296,21 @@ export function readSubagentChildRecords(
 	ownerSessionId?: string,
 ): Map<string, SubagentChildRecord> {
 	const records = new Map<string, SubagentChildRecord>();
-	for (const entry of entries) {
-		if (!isSubagentChildRecord(entry)) continue;
-		const data = entry.data as SubagentChildRecord;
-		if (ownerSessionId !== undefined && data.owner?.sessionId !== ownerSessionId) continue;
-		const previous = records.get(data.childId);
-		records.set(data.childId, visibleWorktreeRecord(previous ? mergeSubagentChildRecord(previous, data) : data));
-	}
+	for (const entry of entries) foldSubagentChildRecord(records, entry, ownerSessionId);
 	return records;
+}
+
+/** Folds one more entry into `records`, as {@link readSubagentChildRecords} folds each entry in turn. */
+export function foldSubagentChildRecord(
+	records: Map<string, SubagentChildRecord>,
+	entry: SessionEntry,
+	ownerSessionId?: string,
+): void {
+	if (!isSubagentChildRecord(entry)) return;
+	const data = entry.data as SubagentChildRecord;
+	if (ownerSessionId !== undefined && data.owner?.sessionId !== ownerSessionId) return;
+	const previous = records.get(data.childId);
+	records.set(data.childId, visibleWorktreeRecord(previous ? mergeSubagentChildRecord(previous, data) : data));
 }
 
 /** Resolve a child by its child id (`<runId>:<index>`), launch task id, or original intercom name. */
