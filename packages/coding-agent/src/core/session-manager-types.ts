@@ -412,6 +412,13 @@ export interface SessionInfo {
 
 export type SessionListProgress = (loaded: number, total: number, partialSessions?: readonly SessionInfo[]) => void;
 
+/** @internal Where a session's held history stood: see `SessionManager.getHistoryRevision()`. */
+export interface SessionHistoryRevision {
+	readonly entries: readonly FileEntry[];
+	readonly length: number;
+	readonly leafId: string | null;
+}
+
 export type ReadonlySessionManager = Pick<
 	SessionManager,
 	| "getCwd"

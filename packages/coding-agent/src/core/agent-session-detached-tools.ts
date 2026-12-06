@@ -17,6 +17,7 @@ import { readableDetachedOutput } from "./detached-tool-output.ts";
 import { type ErrorFieldValue, serializeErrorCause } from "./error-contract.ts";
 import type { ExtensionToolContext } from "./extensions/context-types.ts";
 import { sessionGenerationClosing, trackSessionWork } from "./session-lifecycle-work.ts";
+import type { SessionHistoryRevision } from "./session-manager-types.ts";
 import { MAX_TOOL_DETACHMENT_AFTER_MS, ToolDetachmentError } from "./tool-detachment-errors.ts";
 import {
 	abandonedToolResult,
@@ -761,16 +762,37 @@ interface DetachableCall {
 	readonly work: DetachableWork;
 }
 
-/**
- * The last assistant message of the transcript when it issued tool calls and nothing but results follows it, and the
- * ids of its calls that have no result yet. Any later user or assistant message means a later turn already moved past
- * the calls: only a transcript that ends on the turn is waiting.
- */
-function trailingToolTurn(session: AgentSession): {
+interface TrailingToolTurn {
 	readonly assistant: AssistantMessage | undefined;
 	readonly awaiting: ReadonlySet<string>;
 	readonly entryId?: string;
-} {
+}
+
+/** Each session's last {@link TrailingToolTurn}, with the session manager and the point of its history it was read at. */
+const trailingTurns = new WeakMap<
+	object,
+	{ readonly manager: object; revision: SessionHistoryRevision; readonly turn: TrailingToolTurn }
+>();
+
+/**
+ * The last assistant message of the transcript when it issued tool calls and nothing but results follows it, and the
+ * ids of its calls that have no result yet. Any later user or assistant message means a later turn already moved past
+ * the calls: only a transcript that ends on the turn is waiting. Custom entries add no message, so while only they
+ * were appended, as when finished tasks save their notices' intents, the last answer still holds (#7111).
+ */
+function trailingToolTurn(session: AgentSession): TrailingToolTurn {
+	const manager = session.sessionManager;
+	const cached = trailingTurns.get(session);
+	if (cached?.manager === manager && manager.onlyCustomEntriesAppendedSince(cached.revision)) {
+		cached.revision = manager.getHistoryRevision();
+		return cached.turn;
+	}
+	const turn = readTrailingToolTurn(session);
+	trailingTurns.set(session, { manager, revision: manager.getHistoryRevision(), turn });
+	return turn;
+}
+
+function readTrailingToolTurn(session: AgentSession): TrailingToolTurn {
 	const none = { assistant: undefined, awaiting: new Set<string>() };
 	const projection = session.sessionManager.buildSessionProjection();
 	const messages = projectedMessages(projection);
