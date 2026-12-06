@@ -853,7 +853,8 @@ describe("atomic snapshots command line rough edges", () => {
 
 		const refused = await cli(ws, ["restore", "--chain", "c1"], { cwd: cwdB, env });
 		assert.equal(refused.code, 1);
-		assert.match(refused.err.join("\n"), /restore --force/);
+		assert.match(refused.err.join("\n"), /`atomic snapshots restore --chain c1 --force`/);
+		assert.doesNotMatch(refused.err.join("\n"), /force: true/);
 
 		const forced = await cli(ws, ["restore", "--chain", "c1", "--force"], { cwd: cwdB, env });
 		assert.equal(forced.code, 0, forced.err.join("\n"));

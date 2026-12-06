@@ -326,6 +326,30 @@ export function endQuietlyWhenReaderCloses(stream: NodeJS.WritableStream & { des
 	});
 }
 
+/**
+ * Engine messages serve the SDK too: they offer `--force (force: true)` and suggest a bare
+ * `atomic snapshots restore --force`. On the command line, name only the flag, and only for a command that takes it,
+ * and suggest the command that was run, with `--force`.
+ */
+function commandLineText(message: string, typedArgs: readonly string[]): string {
+	const subcommand = typedArgs[0] ?? "";
+	let text =
+		subcommand === "save" || subcommand === "restore" || subcommand === "rollback"
+			? message.replace(/ \(force: true(?: in the SDK)?\)/gu, "")
+			: message
+					.replace(/,? or pass --force \(force: true(?: in the SDK)?\) to [^.]*\./gu, ".")
+					.replace(/ ?Pass --force \(force: true\) to [^.]*\./gu, "");
+	if (subcommand === "restore" || subcommand === "rollback") {
+		const forced = typedArgs.includes("--force") ? typedArgs : [...typedArgs, "--force"];
+		const rerun = [
+			`${APP_NAME} snapshots`,
+			...forced.filter((arg) => arg !== "--json").map((arg) => quoteShellWord(arg)),
+		];
+		text = text.replaceAll("`atomic snapshots restore --force`", `\`${rerun.join(" ")}\``);
+	}
+	return text;
+}
+
 export async function runSnapshotsCommand(args: readonly string[], context: SnapshotsCommandContext): Promise<number> {
 	const out = context.stdout ?? ((line: string) => console.log(line));
 	const errOut = context.stderr ?? ((line: string) => console.error(line));
@@ -337,7 +361,7 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 			cwd = resolve(context.cwd, parseFlagValue(args, worktreeAt, "--worktree"));
 			commandArgs = [...args.slice(0, worktreeAt), ...args.slice(worktreeAt + 2)];
 		}
-		return await runSnapshotsSubcommand(commandArgs, { ...context, cwd });
+		return await runSnapshotsSubcommand(commandArgs, { ...context, cwd }, args);
 	} catch (error) {
 		if (error instanceof SnapshotsUsageError) {
 			const message = `${error.message}. Run "${APP_NAME} snapshots --help" for usage.`;
@@ -345,19 +369,34 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 			else errOut(`Error: ${message}`);
 			return 2;
 		}
-		if (args.includes("--json")) out(JSON.stringify({ error: errorPayload(error) }, null, 2));
-		else errOut(`Error: ${errorPayload(error).message}`);
+		const payload = errorPayload(error);
+		const message = commandLineText(payload.message, args);
+		if (args.includes("--json")) out(JSON.stringify({ error: { ...payload, message } }, null, 2));
+		else errOut(`Error: ${message}`);
 		return 1;
 	}
 }
 
-async function runSnapshotsSubcommand(args: readonly string[], context: SnapshotsCommandContext): Promise<number> {
+async function runSnapshotsSubcommand(
+	args: readonly string[],
+	context: SnapshotsCommandContext,
+	typedArgs: readonly string[],
+): Promise<number> {
 	const out = context.stdout ?? ((line: string) => console.log(line));
 	const errOut = context.stderr ?? ((line: string) => console.error(line));
 	const subcommand = args[0];
+	const cliText = (message: string): string => commandLineText(message, typedArgs);
+	/** JSON output, with every `message` in command-line words. */
+	const cliJson = (value: unknown): string =>
+		JSON.stringify(
+			value,
+			(key, field: unknown) => (key === "message" && typeof field === "string" ? cliText(field) : field),
+			2,
+		);
 	const reportFailure = (error: unknown, asJson: boolean): number => {
-		if (asJson) out(JSON.stringify({ error: errorPayload(error) }, null, 2));
-		else errOut(`Error: ${errorPayload(error).message}`);
+		const payload = errorPayload(error);
+		if (asJson) out(cliJson({ error: payload }));
+		else errOut(`Error: ${cliText(payload.message)}`);
 		return 1;
 	};
 
@@ -1031,7 +1070,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 					...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
 				},
 			});
-			if (asJson) out(JSON.stringify(res, null, 2));
+			if (asJson) out(cliJson(res));
 			else out(`initialized worktree on chain ${res.chain} from base ${res.base.baseId} at ${res.mountPoint}`);
 			return 0;
 		} catch (error) {
@@ -1148,7 +1187,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 		}
 		if (asJson) {
-			out(JSON.stringify(report, null, 2));
+			out(cliJson(report));
 			return report.saved ? 0 : 1;
 		}
 		if (report.saved && report.unchanged) {
@@ -1173,7 +1212,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			if (report.lowDiskSpace) errOut(`Warning: ${lowDiskSpaceNotice(report.lowDiskSpace)}`);
 			return 0;
 		}
-		errOut(`Error (${report.error.code}): ${report.error.message}`);
+		errOut(`Error (${report.error.code}): ${cliText(report.error.message)}`);
 		return 1;
 	}
 
@@ -1230,7 +1269,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			return 0;
 		}
 		if (asJson) {
-			out(JSON.stringify(report, null, 2));
+			out(cliJson(report));
 		} else if (report.saved) {
 			out(
 				`head: saved (chain ${report.chain}, generation ${report.generation}, snapshot ${report.snapshotId ?? "none"})`,
@@ -1289,7 +1328,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				},
 			});
 			if (asJson) {
-				out(JSON.stringify(listed, null, 2));
+				out(cliJson(listed));
 			} else if (listed.generations.length === 0) {
 				out(`no generations found on chain ${listed.chain}`);
 			} else {
@@ -1411,7 +1450,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				},
 			});
 			if (asJson) {
-				out(JSON.stringify(report, null, 2));
+				out(cliJson(report));
 				return report.status === "conversation-only" ? 1 : 0;
 			}
 			if (report.status === "restored") {
@@ -1422,7 +1461,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 			errOut(
 				report.status === "conversation-only"
-					? `Error (${report.error?.code ?? report.why}): ${report.message}`
+					? `Error (${report.error?.code ?? report.why}): ${cliText(report.message)}`
 					: `Rollback status: ${report.status}`,
 			);
 			return 1;
@@ -1534,7 +1573,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				},
 			});
 			if (asJson) {
-				out(JSON.stringify(forked, null, 2));
+				out(cliJson(forked));
 			} else {
 				out(
 					`forked ${forked.forkedFrom.chain} gen ${forked.forkedFrom.generation} -> new chain ${forked.chain} (${forked.snapshotId} in ${formatDuration(forked.ms)})`,
@@ -1640,7 +1679,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 						...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 					},
 				});
-				if (asJson) out(JSON.stringify(forked, null, 2));
+				if (asJson) out(cliJson(forked));
 				else
 					out(
 						`forked ${forked.forkedFrom.chain} gen ${forked.forkedFrom.generation} -> new chain ${forked.chain} (${forked.snapshotId})`,
@@ -1680,7 +1719,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			},
 		});
 		if (asJson) {
-			out(JSON.stringify(report, null, 2));
+			out(cliJson(report));
 			return report.status === "conversation-only" ? 1 : 0;
 		}
 		switch (report.status) {
@@ -1710,7 +1749,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				out(`no snapshots found${report.chain ? ` for chain ${report.chain}` : ""}`);
 				return 0;
 			case "conversation-only":
-				errOut(`Error (${report.error?.code ?? report.why}): ${report.message}`);
+				errOut(`Error (${report.error?.code ?? report.why}): ${cliText(report.message)}`);
 				return 1;
 		}
 	}

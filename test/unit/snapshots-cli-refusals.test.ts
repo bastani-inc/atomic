@@ -128,6 +128,22 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
 	};
 
+	/** How each command words the engine's force advice: only its own flag, and the command that was run. */
+	const onCommandLine: Readonly<Record<string, (message: string) => string>> = {
+		restore: (message) =>
+			message
+				.replace(" (force: true in the SDK)", "")
+				.replace("`atomic snapshots restore --force`", "`atomic snapshots restore --chain c1 --force`"),
+		rollback: (message) =>
+			message
+				.replace(" (force: true in the SDK)", "")
+				.replace(
+					"`atomic snapshots restore --force`",
+					"`atomic snapshots rollback --chain c1 --generation 1 --force`",
+				),
+		init: (message) => message.replace(", or pass --force (force: true in the SDK) to mount over it anyway.", "."),
+	};
+
 	for (const command of [
 		["restore", "--chain", "c1"],
 		["rollback", "--chain", "c1", "--generation", "1"],
@@ -136,18 +152,39 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		for (const refusal of THROWN_REFUSALS) {
 			it(`${command[0]} refused with ${refusal.code}: one plain line, or a JSON error object, and exit 1`, async () => {
 				restore.outcome = new SnapshotError({ code: refusal.code, message: refusal.message });
+				const expected = onCommandLine[command[0]!]!(refusal.message);
 				const plain = await run(command);
 				assert.equal(plain.code, 1);
 				assert.equal(plain.stdout, "");
-				assert.equal(plain.stderr, `Error: ${refusal.message}`);
+				assert.equal(plain.stderr, `Error: ${expected}`);
+				assert.doesNotMatch(plain.stderr, /force: true/u);
 
 				const json = await run([...command, "--json"]);
 				assert.equal(json.code, 1);
 				assert.equal(json.stderr, "");
-				assert.deepEqual(JSON.parse(json.stdout), { error: { code: refusal.code, message: refusal.message } });
+				assert.deepEqual(JSON.parse(json.stdout), { error: { code: refusal.code, message: expected } });
 			});
 		}
 	}
+
+	it("the unsaved-edits refusal of a rollback gives that rollback with --force, from the worktree it named", async () => {
+		const worktree = join(tempDir, "my worktree");
+		restore.outcome = {
+			status: "conversation-only",
+			why: "kept",
+			message:
+				'Local worktree image "/images/wt-1/worktree.img" has unsaved changes or belongs to another state; keeping local files unchanged. Run `atomic snapshots fork --new-chain` to save local edits on a new chain, or `atomic snapshots restore --force` (force: true) to discard local edits and restore.',
+		};
+		const refused = await run(["rollback", "--generation", "1", "--worktree", worktree]);
+		assert.equal(refused.code, 1);
+		assert.ok(
+			refused.stderr.endsWith(
+				`or \`atomic snapshots rollback --generation 1 --worktree "${worktree}" --force\` to discard local edits and restore.`,
+			),
+			refused.stderr,
+		);
+		assert.doesNotMatch(refused.stderr, /force: true/u);
+	});
 
 	for (const refusal of REPORTED_REFUSALS) {
 		it(`restore that comes back conversation-only (${refusal.why}) says why and exits 1`, async () => {
