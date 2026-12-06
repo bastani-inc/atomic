@@ -154,10 +154,9 @@ if (toolCalls.length > 0) {
   console.log("After tool execution:", continuation.content);
 }
 
-console.log(
-  `Total tokens: ${finalMessage.usage.input} in, ${finalMessage.usage.output} out`,
-);
-console.log(`Cost: $${finalMessage.usage.cost.total.toFixed(4)}`);
+const { input, output, cost } = finalMessage.usage;
+console.log(`Total tokens: ${input} in, ${output} out`);
+console.log(`Cost: $${cost.total.toFixed(4)}`);
 ```
 
 ### Run a non-streaming completion
@@ -238,7 +237,9 @@ To keep bundles small, import only the provider factories you need so your bundl
 
 ```typescript
 import { createModels } from "@bastani/atomic-ai";
-import { amazonBedrockProvider } from "@bastani/atomic-ai/providers/amazon-bedrock";
+import {
+  amazonBedrockProvider,
+} from "@bastani/atomic-ai/providers/amazon-bedrock";
 import { anthropicProvider } from "@bastani/atomic-ai/providers/anthropic";
 import { openaiProvider } from "@bastani/atomic-ai/providers/openai";
 import { openrouterProvider } from "@bastani/atomic-ai/providers/openrouter";
@@ -269,10 +270,12 @@ const models = builtinModels();
 Model reads are synchronous and return the last-known lists from registered providers:
 
 ```typescript
-const providers = models.getProviders();          // Registered Provider objects
-const provider = models.getProvider("anthropic"); // Single provider
+// Registered Provider objects and single-provider lookup
+const providers = models.getProviders();
+const provider = models.getProvider("anthropic");
 
-const all = models.getModels();                   // Every chat model across providers
+// Every chat model across providers
+const all = models.getModels();
 const anthropicModels = models.getModels("anthropic");
 const model = models.getModel("anthropic", "claude-sonnet-4-6");
 
@@ -299,7 +302,7 @@ const availableImages = await models.getAvailableOfType("image");
 const everything = models.getAllModels(); // AnyModel[]
 ```
 
-Each model's `type` decides which operation accepts it: chat models (`type` omitted or `"chat"`) run with `stream()`, `"image"` models run with `generateImages()`, and `"classifier"` models run with `classify()`. Narrow mixed lists with `isModelType()` or read the effective type with `getModelType()` instead of checking `model.type` directly:
+Each model's `type` decides which operation accepts it: chat models (`type` omitted or `"chat"`) run with `stream()`, `"image"` models run with `generateImages()`, `"classifier"` models run with `classify()`, and `"compactor"` models represent dedicated remote compaction endpoints (such as Morph) excluded from chat selection. Narrow mixed lists with `isModelType()` or read the effective type with `getModelType()` instead of checking `model.type` directly:
 
 ```typescript
 import { isModelType } from "@bastani/atomic-ai";
@@ -342,7 +345,8 @@ import {
   getBuiltinProviders,
 } from "@bastani/atomic-ai/providers/all";
 
-const mini = getBuiltinModel("openai", "gpt-4o-mini"); // Model<"openai-responses">
+// Typed as Model<"openai-responses">
+const mini = getBuiltinModel("openai", "gpt-4o-mini");
 const flux = getBuiltinImageModel("openrouter", "black-forest-labs/flux.2-pro");
 const jev = getBuiltinClassifierModel("typesafe", "jev-latest");
 const providers = getBuiltinProviders();
@@ -392,8 +396,10 @@ const providerAuth = await models.getAuth(model.provider);
 const modelAuth = await models.getAuth(model);
 
 if (modelAuth) {
-  console.log(`Configured from ${modelAuth.source}`); // For example, "ANTHROPIC_API_KEY" or "OAuth"
-  console.log(modelAuth.auth.headers); // Provider auth headers merged with model.headers
+  // Source label, for example "ANTHROPIC_API_KEY" or "OAuth"
+  console.log(`Configured from ${modelAuth.source}`);
+  // Provider auth headers merged with model.headers
+  console.log(modelAuth.auth.headers);
 } else {
   console.log("Not configured");
 }
@@ -410,7 +416,7 @@ A provider can reuse another provider's stored API key instead of requiring a se
 
 ### Transform request headers
 
-`Models.stream()`, `complete()`, `streamSimple()`, and `completeSimple()` accept a `Models`-only `transformHeaders` callback that runs once after provider auth, `model.headers`, and explicit `options.headers` merge, right before provider dispatch:
+Every `Models` request method (`stream()`, `complete()`, `streamSimple()`, `completeSimple()`, `fetchDeferred()`, `cancelDeferred()`, `generateImages()`, and `classify()`) accepts a `Models`-only `transformHeaders` callback that runs once after provider auth, `model.headers`, and explicit `options.headers` merge, right before provider dispatch:
 
 ```typescript
 const response = await models.completeSimple(model, context, {
@@ -425,17 +431,28 @@ const response = await models.completeSimple(model, context, {
 Headers merge case-insensitively in this exact order:
 
 ```text
-provider auth headers -> model.headers -> explicit options.headers -> transformHeaders -> Provider.stream*()
+provider auth headers -> model.headers -> explicit options.headers
+  -> transformHeaders -> provider request
 ```
 
 Returning `null` for a header suppresses lower-level defaults that support deletion. Use `transformHeaders` instead of calling `getAuth(model)` before streaming so auth resolves only once.
 
-To see the credentials a request is sent with, without changing it, pass `observeRequestAuth`. Every `Models` request method takes it, including `classify()` and `generateImages()`. It runs once, after `transformHeaders`, with copies of the request's final `apiKey`, `headers` (the model's own `headers` included), and `env`. Use it, for example, to remove those values from the request's error text:
+### Inspect resolved request auth
+
+To inspect the credentials sent with a request without modifying the request, pass `observeRequestAuth`. Every `Models` request method accepts `observeRequestAuth`, including `classify()` and `generateImages()`. The callback runs once, after `transformHeaders`, with copies of the request's final `apiKey`, `headers` (including the model's own `headers`), and `env`. Mutating those copies doesn't change the outgoing request. Use `observeRequestAuth`, for example, to redact credentials from error text:
 
 ```typescript
+import type { ModelsRequestAuth } from "@bastani/atomic-ai";
+
 let sent: ModelsRequestAuth = {};
-const result = await models.classify(model, context, { observeRequestAuth: (auth) => (sent = auth) });
-if (result.errorMessage && sent.apiKey) console.error(result.errorMessage.replaceAll(sent.apiKey, "[redacted]"));
+const result = await models.classify(classifierModel, classifierContext, {
+  observeRequestAuth: (auth) => {
+    sent = auth;
+  },
+});
+if (result.errorMessage && sent.apiKey) {
+  console.error(result.errorMessage.replaceAll(sent.apiKey, "[redacted]"));
+}
 ```
 
 ### Set client identity and attribution
@@ -511,10 +528,10 @@ Built-in providers read these environment variables in Node.js (in browsers, pas
 
 | Provider | Environment variable(s) |
 | --- | --- |
-| OpenAI (plus `openai-images`, `openai-decisions`) | `OPENAI_API_KEY` |
+| OpenAI (plus `openai-api`, `openai-images`, `openai-decisions`) | `OPENAI_API_KEY` |
 | Ant Ling | `ANT_LING_API_KEY` |
 | Azure | `AZURE_OPENAI_API_KEY` plus `AZURE_OPENAI_BASE_URL` or `AZURE_OPENAI_RESOURCE_NAME`. Optional: `AZURE_OPENAI_API_VERSION` (default `v1`), `AZURE_OPENAI_DEPLOYMENT_NAME_MAP`. |
-| Anthropic | `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, or workload identity federation (`ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, plus optional `ANTHROPIC_SERVICE_ACCOUNT_ID`, `ANTHROPIC_WORKSPACE_ID`). |
+| Anthropic (`anthropic`, `anthropic-api`) | `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`, or workload identity federation (`ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, plus optional `ANTHROPIC_SERVICE_ACCOUNT_ID`, `ANTHROPIC_WORKSPACE_ID`). `anthropic-api` uses `ANTHROPIC_API_KEY` only. |
 | TypeSafe | `TYPESAFE_API_KEY` |
 | DeepSeek | `DEEPSEEK_API_KEY` |
 | NVIDIA NIM | `NVIDIA_API_KEY` |
@@ -723,7 +740,10 @@ for await (const event of stream) {
 
   if (event.type === "toolcall_end") {
     // Arguments are complete here, though not yet validated
-    console.log(`Tool completed: ${event.toolCall.name}`, event.toolCall.arguments);
+    console.log(
+      `Tool completed: ${event.toolCall.name}`,
+      event.toolCall.arguments,
+    );
   }
 }
 ```
@@ -949,7 +969,7 @@ The following table lists every OpenAI Images option:
 | `outputCompression` | `output_compression` | Integer `0`–`100`, for `jpeg` and `webp` output only. |
 | `frameCount` | `frame_count` | GIF frame count, integer `2`–`16` (`OPENAI_IMAGES_LIMITS.gifFrameCount`; API defaults to `9`). Requires `outputFormat: "gif"`. |
 | `frameDurationMs` | `frame_duration_ms` | Milliseconds per GIF frame, integer `20`–`2000` (API rounds to 10 ms and defaults to `200`). Requires `outputFormat: "gif"`. |
-| `svg` | `svg` | `{ model, reasoning?: { effort } }` for `outputFormat: "svg"`. When `svg` is omitted and the API replies that `svg.model` is required, `@bastani/atomic-ai` retries once with `DEFAULT_SVG_AUTHOR_MODEL` (`"gpt-6.1-sol"`); if the API then rejects `svg` as unsupported, it retries once more without `svg` (at most 3 requests total). An explicit `svg` (from the caller or an `onPayload` hook) is never replaced or dropped. |
+| `svg` | `svg` | `{ model, reasoning?: { effort } }` for `outputFormat: "svg"`. When `svg` is omitted and the API replies that `svg.model` is required, `@bastani/atomic-ai` retries once with `DEFAULT_SVG_AUTHOR_MODEL` (`"gpt-6.1-sol"`); if the API then rejects `svg` as unsupported, it retries once more without `svg` (at most three requests total). An explicit `svg` (from the caller or an `onPayload` hook) is never replaced or dropped. |
 | `complexity` | `complexity` | `low`, `medium`, or `high`: planning depth before rendering. GPT Image 2.6 only (API defaults to `high`). |
 | `moderation` | `moderation` | `auto` or `low`. |
 | `safetyIdentifier` | `safety_identifier` | Stable, hashed end-user identifier of at most 128 characters. |
@@ -973,7 +993,9 @@ await models.generateImages(
     input: [
       {
         type: "text",
-        text: "Recolor the vase inside the red circle to cobalt blue. Remove the circle.",
+        text:
+          "Recolor the vase inside the red circle to cobalt blue. " +
+          "Remove the circle.",
       },
       { type: "image", data: kitchenBase64, mimeType: "image/webp" },
       {
@@ -1097,11 +1119,13 @@ Built-in catalog entries set `compat` explicitly so they keep the right format b
 
 ### Run local chat models as classifiers on `llama.cpp`
 
-The `llama-cpp-classify` API turns any chat model served by `llama-server` into a classifier by reading next-token log-probabilities over single-token labels (letters for up to 62 choices, `Yes`/`No` for booleans, digits for up to 10 score levels) while reusing the server's prompt cache across questions. Set `model.baseUrl` to the server URL (trailing `/v1` is ignored) and pass a `temperature` greater than `1` to soften overconfident raw probabilities:
+The `llama-cpp-classify` API turns any chat model served by `llama-server` into a classifier by reading next-token log-probabilities over single-token labels (letters and digits for up to 62 choices, `Yes`/`No` for booleans, digits for up to 10 score levels) while reusing the server's prompt cache across questions. Set `model.baseUrl` to the server URL (trailing `/v1` is ignored) and pass a `temperature` greater than `1` to soften overconfident raw probabilities:
 
 ```typescript
 import { createProvider } from "@bastani/atomic-ai";
-import { llamaCppClassifyApi } from "@bastani/atomic-ai/api/llama-cpp-classify.lazy";
+import {
+  llamaCppClassifyApi,
+} from "@bastani/atomic-ai/api/llama-cpp-classify.lazy";
 
 const provider = createProvider({
   id: "local-llama",
@@ -1220,7 +1244,7 @@ Every `AssistantMessage` includes a `stopReason` field describing how generation
 
 `AssistantMessage` can also include `responseId` when the underlying API provides an upstream response or message ID; don't assume every provider sets it.
 
-## Error handling and debugging
+## Handle and debug errors {#error-handling-and-debugging}
 
 With a `Models` collection, failures after returning a stream (including auth failures, failed OAuth refreshes, unknown providers, cancellations, and tool validation errors) never throw; instead, the stream emits an `error` event and `stream.result()` resolves with `stopReason: "error"` or `"aborted"`. (Direct calls to raw API modules' `streamSimple()` throw synchronously when required auth is missing.)
 
@@ -1299,7 +1323,9 @@ Use `createProvider()` to connect local inference servers (Ollama, vLLM, LM Stud
 
 ```typescript
 import { createModels, createProvider, type Model } from "@bastani/atomic-ai";
-import { openAICompletionsApi } from "@bastani/atomic-ai/api/openai-completions.lazy";
+import {
+  openAICompletionsApi,
+} from "@bastani/atomic-ai/api/openai-completions.lazy";
 
 const ollamaModel: Model<"openai-completions"> = {
   id: "llama-3.1-8b",
@@ -1335,8 +1361,12 @@ For authenticated proxies, use `envApiKeyAuth(displayName, envVars)` (stored cre
 
 ```typescript
 import { createProvider, envApiKeyAuth } from "@bastani/atomic-ai";
-import { anthropicMessagesApi } from "@bastani/atomic-ai/api/anthropic-messages.lazy";
-import { openAIResponsesApi } from "@bastani/atomic-ai/api/openai-responses.lazy";
+import {
+  anthropicMessagesApi,
+} from "@bastani/atomic-ai/api/anthropic-messages.lazy";
+import {
+  openAIResponsesApi,
+} from "@bastani/atomic-ai/api/openai-responses.lazy";
 
 const gateway = createProvider({
   id: "my-gateway",
@@ -1469,17 +1499,25 @@ interface OpenAICompletionsCompat {
   supportsStore?: boolean;
   supportsDeveloperRole?: boolean;
   supportsReasoningEffort?: boolean;
-  supportsTemperature?: boolean;        // False omits temperature and samplingParams temperature/top_p/top_k
-  supportsForcedToolChoice?: boolean;   // False rejects forced tool_choice ("required" or named function)
-  supportsUsageInStreaming?: boolean;   // stream_options.include_usage (default: true)
-  supportsFinishReason?: boolean;       // False infers stop/toolUse at stream end (default: true)
-  supportsStrictMode?: boolean;         // Strict JSON-schema tools (default: false)
-  supportsOpenAIGrammarTools?: boolean; // OpenAI custom Lark/regex grammar tools (default: false)
+  // False omits temperature and samplingParams temperature/top_p/top_k
+  supportsTemperature?: boolean;
+  // False rejects forced tool_choice ("required" or named function)
+  supportsForcedToolChoice?: boolean;
+  // stream_options.include_usage (default: true)
+  supportsUsageInStreaming?: boolean;
+  // False infers stop/toolUse at stream end (default: true)
+  supportsFinishReason?: boolean;
+  // Strict JSON-schema tools (default: false)
+  supportsStrictMode?: boolean;
+  // OpenAI custom Lark/regex grammar tools (default: false)
+  supportsOpenAIGrammarTools?: boolean;
   supportsMidConvoSystemMessages?: boolean;
   supportsMidConvoToolAdditions?: boolean;
-  sendSessionAffinityHeaders?: boolean; // Default: true for OpenRouter, false otherwise
+  // Default: true for OpenRouter, false otherwise
+  sendSessionAffinityHeaders?: boolean;
   sessionAffinityFormat?: "openai" | "openai-nosession" | "openrouter";
-  sendIdempotencyKey?: boolean;         // Stable Idempotency-Key across retries (default: false)
+  // Stable Idempotency-Key across retries (default: false)
+  sendIdempotencyKey?: boolean;
   promptCacheKeyMode?: "auto" | "enabled" | "disabled";
   supportsLongCacheRetention?: boolean;
   maxTokensField?: "max_completion_tokens" | "max_tokens";
@@ -1572,7 +1610,8 @@ import {
   fauxToolCall,
 } from "@bastani/atomic-ai";
 
-const faux = fauxProvider({ tokensPerSecond: 50 }); // tokensPerSecond is optional
+// tokensPerSecond is optional
+const faux = fauxProvider({ tokensPerSecond: 50 });
 
 const models = createModels();
 models.setProvider(faux.provider);
@@ -1638,7 +1677,11 @@ const multiModel = fauxProvider({
 models.setProvider(multiModel.provider);
 const thinker = multiModel.getModel("faux-thinker");
 
-console.log(thinker?.reasoning, faux.getPendingResponseCount(), faux.state.callCount);
+console.log(
+  thinker?.reasoning,
+  faux.getPendingResponseCount(),
+  faux.state.callCount,
+);
 ```
 
 `fauxProvider()` follows these behaviors:
@@ -1825,7 +1868,8 @@ For single-file Node.js ECMAScript module (ESM) bundles where an SDK dependency 
 
 ```bash
 esbuild app.js --bundle --platform=node --format=esm \
-  --banner:js='import { createRequire } from "module";const require = createRequire(import.meta.url);' \
+  --banner:js='import { createRequire } from "module";
+const require = createRequire(import.meta.url);' \
   --outfile=app.bundle.js
 ```
 
@@ -1834,7 +1878,9 @@ This banner applies only to Node.js bundles, not browsers or Cloudflare Workers.
 To include Amazon Bedrock inside a standalone single-file Node.js bundle, register the Bedrock module explicitly (this bundles the AWS SDK):
 
 ```typescript
-import { setBedrockProviderModule } from "@bastani/atomic-ai/api/bedrock-converse-stream.lazy";
+import {
+  setBedrockProviderModule,
+} from "@bastani/atomic-ai/api/bedrock-converse-stream.lazy";
 import { bedrockProviderModule } from "@bastani/atomic-ai/bedrock-provider";
 
 setBedrockProviderModule(bedrockProviderModule);
@@ -1843,7 +1889,9 @@ setBedrockProviderModule(bedrockProviderModule);
 For code-split Node.js bundles (`esbuild --splitting` or `bun build --splitting`) that keep Bedrock and OAuth flows inside the build yet lazily loaded, register the literal dynamic-import loaders (Node.js-only; never import into browser bundles):
 
 ```typescript
-import { registerLazyBedrockProvider } from "@bastani/atomic-ai/lazy-bedrock-provider";
+import {
+  registerLazyBedrockProvider,
+} from "@bastani/atomic-ai/lazy-bedrock-provider";
 import { registerLazyOAuthFlows } from "@bastani/atomic-ai/lazy-oauth";
 
 registerLazyBedrockProvider();
@@ -1875,7 +1923,8 @@ models.setProvider(anthropicProvider());
 await models.login("anthropic", "oauth", {
   prompt: async (p) => {
     // p.type: "text" | "secret" | "select" | "manual_code"
-    // manual_code races a local callback server; p.signal aborts when the callback wins
+    // manual_code races a local callback server; p.signal aborts when the
+    // callback wins
     return await askUser(p.message);
   },
   notify: (event) => {
@@ -1956,7 +2005,7 @@ Override the API version with `AZURE_OPENAI_API_VERSION` (default `v1`). Deploym
 
 ### OpenAI and Codex
 
-OpenAI Codex requires a ChatGPT subscription with model access. Prompt caching turns on automatically when `sessionId` is set unless `cacheRetention` is `"none"`. Set `transport` to `"sse"`, `"websocket"`, or `"auto"` for Codex Responses transport selection; pooled WebSocket connections with `sessionId` and caching expire after 5 minutes of inactivity. Call `cleanupSessionResources(sessionId)` when done with a Codex session so pooled WebSocket connections don't keep the Node.js process alive.
+OpenAI Codex requires a ChatGPT subscription with model access. Prompt caching turns on automatically when `sessionId` is set unless `cacheRetention` is `"none"`. Set `transport` to `"sse"`, `"websocket"`, `"websocket-cached"`, or `"auto"` for Codex Responses transport selection; pooled WebSocket connections with `sessionId` and caching expire after 5 minutes of inactivity. Call `cleanupSessionResources(sessionId)` when done with a Codex session so pooled WebSocket connections don't keep the Node.js process alive.
 
 The following table shows reasoning levels for GPT-6.1 and GPT-6.2 models across `openai`, `azure`, and `openai-codex`:
 
@@ -1975,9 +2024,9 @@ If GitHub Copilot returns `"The requested model is not supported"`, enable the m
 3. Select the model marked with a warning icon.
 4. Click **Enable**. The model becomes available to your GitHub Copilot requests.
 
-### Fireworks deferred tools
+### Fireworks {#fireworks-deferred-tools}
 
-Fireworks models on `anthropic-messages` support native deferred tool loading. Keep your discovery tool in `context.tools`; after a discovery tool result, append a chronological `SystemMessage` with `toolsAdded` (and `toolsRemoved` when tools drop out). Name the discovery tool `ToolSearch` or `tool_search` to enable Fireworks prompt-prefix deferral (other names serialize correctly without prefix deferral). Set `model.compat.supportsToolReferences: false` to send standard tool schemas instead. This applies only to Fireworks Anthropic Messages models, not Chat Completions.
+Fireworks serves most catalog models on `anthropic-messages` (`https://api.fireworks.ai/inference`) and serves `glm-` and `kimi-k3` models on `openai-completions` (`https://api.fireworks.ai/inference/v1`). Fireworks `anthropic-messages` models enable `sendSessionAffinityHeaders` (for `x-session-affinity` prompt-cache routing) and `allowEmptySignature`, and disable `supportsEagerToolInputStreaming`, `supportsCacheControlOnTools`, and `supportsLongCacheRetention`. When you append mid-conversation `SystemMessage` entries with `toolsAdded` or `toolsRemoved`, Fireworks `anthropic-messages` models fold the active tools into standard top-level `tools` schemas regardless of discovery tool name.
 
 ## Migrate from the legacy global API {#migrating-from-the-old-global-api}
 
