@@ -422,6 +422,91 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 	});
 });
 
+describe("a restore never moves an image an earlier restore names aside unless it is that restore's own, unchanged", () => {
+	/** Worktree B's image moved to `backup`, as a crashed restore leaves it, with `marker` changes to what it records. */
+	async function crashedAside(
+		backupAt: (imagePath: string) => string,
+		change: { readonly originalStamp?: "missing"; readonly asFolder?: boolean } = {},
+	) {
+		const env = await behindHeadWorktree();
+		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		const originalStamp = await readBackingFileStamp(env.imageB);
+		const backup = backupAt(env.imageB);
+		mkdirSync(dirname(backup), { recursive: true });
+		if (change.asFolder === true) {
+			mkdirSync(backup);
+			renameSync(env.imageB, join(backup, "image"));
+		} else {
+			renameSync(env.imageB, backup);
+		}
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-crashed",
+			generation: 2,
+			targetImagePath: env.imageB,
+			backupImagePath: backup,
+			phase: "swapping",
+			...(change.originalStamp === "missing" ? {} : { originalStamp }),
+			originalClean: true,
+			startedAt: new Date().toISOString(),
+		});
+		return { env, backup };
+	}
+
+	async function refusal(env: Awaited<ReturnType<typeof behindHeadWorktree>>): Promise<string> {
+		const error = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }).then(
+			() => assert.fail("the restore went ahead"),
+			(caught: unknown) => caught,
+		);
+		assert.ok(error instanceof SnapshotError && error.code === "chain-conflict", String(error));
+		return error.message;
+	}
+
+	const name = (imagePath: string, body: string) => `.atomic-restore-prev-${body}${extname(imagePath)}`;
+
+	test("one in another folder, or not named as a restore names its backup, is refused and left where it is", async () => {
+		for (const backupAt of [
+			(imagePath: string) => join(dirname(imagePath), "elsewhere", name(imagePath, `1-${randomUUID()}`)),
+			(imagePath: string) => join(dirname(imagePath), `.atomic-restore-PREV-1-${randomUUID()}${extname(imagePath)}`),
+			(imagePath: string) => join(dirname(imagePath), `.atomic-restore-prev-1-${randomUUID()}.bak`),
+			(imagePath: string) => join(dirname(imagePath), name(imagePath, "my backup")),
+		]) {
+			const { env, backup } = await crashedAside(backupAt);
+			const message = await refusal(env);
+			assert.equal(
+				message,
+				`An earlier restore into "${env.imageB}" names "${backup}" as the image it moved aside, but it isn't where or how ` +
+					`a restore of this image names its backup; nothing was moved or deleted. Check that file: move it back to ` +
+					`"${env.imageB}" if it holds your work, or delete it, then retry.`,
+			);
+			assert.equal(existsSync(backup), true);
+		}
+	});
+
+	test("a folder at the name a backup would have is refused as not a regular file", async () => {
+		const { env } = await crashedAside(
+			(imagePath) => join(dirname(imagePath), name(imagePath, `1-${randomUUID()}`)),
+			{
+				asFolder: true,
+			},
+		);
+		assert.match(await refusal(env), /, but it isn't a regular file; nothing was moved or deleted\./u);
+	});
+
+	test("a backup its restore recorded no stamp of is refused as not the image that restore moved aside", async () => {
+		const { env, backup } = await crashedAside(
+			(imagePath) => join(dirname(imagePath), name(imagePath, `1-${randomUUID()}`)),
+			{ originalStamp: "missing" },
+		);
+		assert.match(
+			await refusal(env),
+			/, but it isn't the image that restore moved aside, unchanged; nothing was moved or deleted\./u,
+		);
+		assert.equal(existsSync(backup), true);
+	});
+});
+
 describe("a restore records as saved only what the restored generation holds", () => {
 	test("a write that lands as the restored worktree mounts keeps a later in-place rollback from replacing it", async () => {
 		let writeOnMount = false;
