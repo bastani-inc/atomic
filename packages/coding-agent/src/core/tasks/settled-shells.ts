@@ -14,11 +14,13 @@ export const SETTLED_SHELL_OUTPUT_BUDGET = 1024 * COMMAND_DETAIL_TAIL_BYTES;
 /**
  * What each shell's completion notice needs, read when the shell settles, for the notices still waiting. Under load a
  * notice can be built after the owner has removed the finished task, so it reads these instead. They stay in memory
- * only: past the budget the oldest are dropped first, and their notices read the task as before. A shell that ran in
- * the foreground is remembered as such: its tool call returned its result, so it has no notice.
+ * only. Past the budget the shells that settled last are dropped first: the owner removes its oldest finished tasks
+ * first and keeps the newest, so those notices can still read the task as before. A shell that ran in the foreground
+ * is remembered as such: its tool call returned its result, so it has no notice.
  */
 export class SettledShells {
 	readonly #budget: number;
+	/** In the order the shells settled. */
 	readonly #reads = new Map<string, Promise<SettledShell | undefined>>();
 	readonly #sizes = new Map<string, number>();
 	readonly #foreground = new Set<string>();
@@ -76,9 +78,10 @@ export class SettledShells {
 	}
 
 	#trim(): void {
-		for (const completionId of this.#sizes.keys()) {
+		if (this.#size <= this.#budget) return;
+		for (const completionId of [...this.#reads.keys()].reverse()) {
+			if (this.#sizes.has(completionId)) this.#drop(completionId);
 			if (this.#size <= this.#budget) return;
-			this.#drop(completionId);
 		}
 	}
 }

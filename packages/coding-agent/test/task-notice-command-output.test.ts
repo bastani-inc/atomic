@@ -187,18 +187,28 @@ function shell(title: string, text: string): SettledShell {
 	return { title, output: { text, omissions: [] } };
 }
 
-test("waiting shell notices keep the newest outputs within the memory budget, dropping the oldest first", async () => {
-	const shells = new SettledShells(20);
-	shells.keep("first", Promise.resolve(shell("a", "123456789")));
-	await Promise.resolve();
-	shells.keep("second", Promise.resolve(shell("b", "123456789")));
-	await Promise.resolve();
-	shells.keep("third", Promise.resolve(shell("c", "123456789")));
-	await vi.waitFor(() => assert.equal(shells.read("first"), undefined));
+test.each([
+	["in the order they settled", [0, 1, 2]],
+	["in the reverse order", [2, 1, 0]],
+	["out of order", [1, 2, 0]],
+] as const)(
+	"past the memory budget, the shells that settled last keep nothing when their reads finish %s",
+	async (_order, resolveOrder) => {
+		const shells = new SettledShells(20);
+		const reads = [0, 1, 2].map(() => Promise.withResolvers<SettledShell>());
+		for (const [index, read] of reads.entries()) shells.keep(`settled-${index}`, read.promise);
+		for (const index of resolveOrder) {
+			reads[index]!.resolve(shell(`t${index}`, "12345678"));
+			await reads[index]!.promise;
+			await Promise.resolve();
+		}
+		await vi.waitFor(() => assert.equal(shells.size, 2));
 
-	assert.deepEqual(await shells.read("second"), shell("b", "123456789"));
-	assert.deepEqual(await shells.read("third"), shell("c", "123456789"));
-});
+		assert.deepEqual(await shells.read("settled-0"), shell("t0", "12345678"));
+		assert.deepEqual(await shells.read("settled-1"), shell("t1", "12345678"));
+		assert.equal(shells.read("settled-2"), undefined);
+	},
+);
 
 test("a delivered shell notice lets go of its output, and a failed read keeps nothing", async () => {
 	const shells = new SettledShells();
