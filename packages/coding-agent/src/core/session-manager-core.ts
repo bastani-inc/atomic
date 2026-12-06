@@ -236,6 +236,13 @@ interface SessionOpenHold {
 	marker?: { readonly sessionId: string; readonly store: SessionStore; readonly release: () => Promise<void> };
 }
 
+/**
+ * The session manager's own save of a changed display name; see `SessionManager[saveSessionNameIfChanged]`. A global
+ * symbol, which callers look up by its key instead of importing it: a process updated in place keeps the session
+ * manager module it already loaded, which has neither this export nor the method, and its callers then save every name.
+ */
+const saveSessionNameIfChanged = Symbol.for("@bastani/atomic/session-manager/save-session-name-if-changed@1");
+
 async function withPriorAnswer(store: SessionStore, resume: SelectedWindow): Promise<SelectedWindow> {
 	const selected = resume.deferredChildren
 		? await (await import("./storage/session/child-reader.js")).resolveDeferredChildren(store, resume)
@@ -2411,6 +2418,19 @@ export class SessionManager {
 			if (snapshot) latest.set(root, snapshot);
 		}
 		return latest;
+	}
+
+	/**
+	 * Saves `name` as the session's display name unless the session already has it, deciding behind the session's earlier
+	 * writes. Resolves whether it saved an entry (#7133).
+	 */
+	[saveSessionNameIfChanged](name: string): Promise<boolean> {
+		return this.runMutation(async () => {
+			const trimmed = name.trim();
+			if (trimmed !== "" && trimmed === this.getSessionName()) return false;
+			await this._appendEntry(createSessionInfoEntry(name, this.byId, this.leafId));
+			return true;
+		});
 	}
 
 	/** Append a session info entry (e.g., display name). Returns entry id. */

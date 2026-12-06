@@ -537,7 +537,7 @@ atomic.registerEntryRenderer("status-card", (entry, { expanded }, theme) => {
 
 ### atomic.setSessionName(name) / atomic.getSessionName()
 
-Sets (`Promise<void>`) or gets (`string | undefined`) the session display name shown in `/resume` and the session selector.
+Sets (`Promise<void>`) or gets (`string | undefined`) the session display name shown in `/resume` and the session selector. Setting the name the session already has saves nothing and fires no `session_info_changed` event.
 
 ### atomic.setLabel(entryId, label)
 

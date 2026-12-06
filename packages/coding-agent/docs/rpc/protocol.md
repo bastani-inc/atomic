@@ -1735,7 +1735,7 @@ Response:
 
 #### set_session_name
 
-Set a display name for the current session. Empty or whitespace-only names fail with `"Session name cannot be empty"`.
+Set a display name for the current session. Empty or whitespace-only names fail with `"Session name cannot be empty"`. Setting the name the session already has succeeds and saves nothing.
 
 ```json
 {"type": "set_session_name", "name": "my-feature-work"}

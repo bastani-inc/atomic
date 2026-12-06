@@ -408,7 +408,7 @@ Session metadata such as the display name set by `/name`, `--name` / `-n`, or `a
 {"type":"session_info","id":"k1l2m3n4","parentId":"j0k1l2m3","timestamp":"2024-12-03T14:35:00.000Z","name":"Refactor auth module"}
 ```
 
-The session selector displays `name` instead of the first message when set. Appending a `session_info` entry with an empty `name` clears the display name durably. Use `getSessionNameState()` or the `hasName` flag on `SessionInfo` to distinguish a never-named session (`{ hasName: false }`) from a cleared one (`{ hasName: true }`); `getSessionName()` returns `undefined` in both cases.
+The session selector displays `name` instead of the first message when set. Setting the name the session already has writes no new entry. Appending a `session_info` entry with an empty `name` clears the display name durably. Use `getSessionNameState()` or the `hasName` flag on `SessionInfo` to distinguish a never-named session (`{ hasName: false }`) from a cleared one (`{ hasName: true }`); `getSessionName()` returns `undefined` in both cases.
 
 ### SessionSummaryEntry
 
