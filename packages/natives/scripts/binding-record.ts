@@ -9,10 +9,9 @@
  * sources (run this file with the bindings to check: `bun packages/natives/scripts/binding-record.ts FILE...`).
  */
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { basename } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { hashInputs } from "../../../scripts/build-stamps.mjs";
 import { NATIVE_SOURCES } from "./native-sources.mjs";
 
 /** The repository's root directory. */
@@ -79,9 +78,31 @@ export function pinnedRustEnv(env: NodeJS.ProcessEnv, flags: readonly string[]):
 	return { ...rest, RUSTFLAGS: flags.join(" ") };
 }
 
-/** The digest of the sources a binding is built from. */
+/** Directories under the sources that hold no source: build output, dependencies and Git's own files. */
+const SKIPPED_DIRECTORIES = new Set([".git", "node_modules", "target", "dist"]);
+
+/**
+ * The digest of the sources a binding is built from: each file's path and content, with CRLF line ends read as LF, so a
+ * Windows checkout, where Git writes CRLF, and a Linux one of the same commit agree.
+ */
 export function nativeSourcesDigest(root = repoRoot): string {
-	return hashInputs(root, NATIVE_SOURCES);
+	const hash = createHash("sha256");
+	const visit = (relative: string): void => {
+		const absolute = join(root, relative);
+		if (!existsSync(absolute)) {
+			hash.update(`${relative}\0<missing>\n`);
+			return;
+		}
+		if (statSync(absolute).isDirectory()) {
+			for (const entry of readdirSync(absolute).sort())
+				if (!SKIPPED_DIRECTORIES.has(entry)) visit(`${relative}/${entry}`);
+			return;
+		}
+		const content = readFileSync(absolute).toString("latin1").replaceAll("\r\n", "\n");
+		hash.update(`${relative}\0${createHash("sha256").update(content, "latin1").digest("hex")}\n`);
+	};
+	for (const source of NATIVE_SOURCES) visit(source);
+	return hash.digest("hex");
 }
 
 const sha256 = (file: string) => createHash("sha256").update(readFileSync(file)).digest("hex");

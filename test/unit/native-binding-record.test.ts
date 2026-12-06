@@ -84,3 +84,26 @@ test("a binding without a record, with other bytes than its record describes, or
 	const misnamed = built("atomic_natives.linux-x64-gnu.node", "aarch64-unknown-linux-gnu", []);
 	assert.match(check(misnamed).stderr, /the record beside atomic_natives\.linux-x64-gnu\.node is for/u);
 });
+
+test("a checkout with CRLF line ends, as Git writes on Windows, gives the sources the digest of the same LF sources", () => {
+	const directory = mkdtempSync(join(tmpdir(), "atomic-native-sources-"));
+	directories.push(directory);
+	const digest = () => {
+		const result = spawnSyncCollect(
+			[
+				bunExecutable(),
+				"-e",
+				`import { nativeSourcesDigest } from ${JSON.stringify(recordScript)};\nconsole.log(nativeSourcesDigest(${JSON.stringify(directory)}));`,
+			],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+		assert.equal(result.exitCode, 0, result.stderr.toString());
+		return result.stdout.toString().trim();
+	};
+	writeFileSync(join(directory, "Cargo.toml"), '[workspace]\nmembers = ["crates/*"]\n');
+	const lf = digest();
+	writeFileSync(join(directory, "Cargo.toml"), '[workspace]\r\nmembers = ["crates/*"]\r\n');
+	assert.equal(digest(), lf);
+	writeFileSync(join(directory, "Cargo.toml"), '[workspace]\nmembers = ["crates/a"]\n');
+	assert.notEqual(digest(), lf);
+});

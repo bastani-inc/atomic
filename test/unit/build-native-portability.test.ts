@@ -32,8 +32,8 @@ function stageBuildScript(stage: string) {
 		mkdirSync(dirname(destination), { recursive: true });
 		copyFileSync(join(root, "packages/natives", file), destination);
 	}
-	// The repository files the build reads beside the package: the cargo configuration and the stamp hashing.
-	for (const file of [".cargo/config.toml", "scripts/build-stamps.mjs"]) {
+	// The repository file the build reads beside the package: its cargo configuration.
+	for (const file of [".cargo/config.toml"]) {
 		mkdirSync(dirname(join(stage, file)), { recursive: true });
 		copyFileSync(join(root, file), join(stage, file));
 	}
