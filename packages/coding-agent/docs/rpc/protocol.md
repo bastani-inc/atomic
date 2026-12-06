@@ -6,12 +6,12 @@ description: "Reference for every Atomic RPC command, streamed event, structured
 
 ## Commands
 
-Ordinary commands execute sequentially in FIFO order, while interrupts, `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `stop_all_background`) bypass the queue immediately. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
+Ordinary commands execute sequentially in FIFO order, while interrupts, `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `stop_all_background`) bypass the queue immediately. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
 
 | Category | Commands |
 | --- | --- |
 | **Prompting & queue** | [`prompt`](#prompt), [`steer`](#steer), [`follow_up`](#follow_up), [`abort`](#abort), [`clear_queue`](#clear_queue), [`pause_queued_messages`](#pause_queued_messages), [`resume_queued_messages`](#resume_queued_messages), [`set_steering_mode`](#set_steering_mode), [`set_follow_up_mode`](#set_follow_up_mode) |
-| **State & tasks** | [`get_state`](#get_state), [`get_usage`](#get_usage), [`get_messages`](#get_messages), [`get_tools`](#get_tools), [`stop_all_background`](#stop_all_background) |
+| **State & tasks** | [`get_state`](#get_state), [`list_usage_accounts`](#list_usage_accounts), [`get_usage`](#get_usage), [`get_messages`](#get_messages), [`get_tools`](#get_tools), [`stop_all_background`](#stop_all_background) |
 | **Models & auth** | [`set_model`](#set_model), [`cycle_model`](#cycle_model), [`set_scoped_models`](#set_scoped_models), [`get_available_models`](#get_available_models), [`login_provider`](#login_provider), [`cancel_login_provider`](#cancel_login_provider), [`save_provider_credential`](#save_provider_credential), [`logout_provider`](#logout_provider), [`refresh_models`](#refresh_models) |
 | **Thinking** | [`set_thinking_level`](#set_thinking_level), [`cycle_thinking_level`](#cycle_thinking_level), [`get_available_thinking_levels`](#get_available_thinking_levels) |
 | **Compaction & retry** | [`compact`](#compact), [`set_auto_compaction`](#set_auto_compaction), [`set_compaction_model`](#set_compaction_model), [`set_decision_model`](#set_decision_model), [`abort_compaction`](#abort_compaction), [`abort_branch_summary`](#abort_branch_summary), [`set_auto_retry`](#set_auto_retry), [`abort_retry`](#abort_retry) |
@@ -251,7 +251,43 @@ Key fields on `data`:
 - `compactionReason` / `compactionStartedAt`: present only while `isCompacting` is `true`, reporting why compaction started and its start timestamp in Unix epoch milliseconds.
 - `projectTrusted`: current project trust state (`true` or `false`; omitted while undecided). `pendingProjectResourcesTrusted` appears only during deferred interactive-engine startup while trust is pending.
 - `resourceErrors` / `resourceWarnings`: extension load failures and warnings from the last startup or reload.
-- `snapshots`: requested and effective worktree snapshot configuration (`{ on, active, source, storage?, storageType?, storageSource, chain?, chainSource?, engine, credential?: { type, expiresAt?, source }, last?: { snapshotId, savedAt, generation, baseId?, engine? }, configError?: { code, message }, lastCheck?: { ok, code?, message, at } }`). `on` is the requested setting; `active` is `true` only when `on` is `true` and valid storage is configured. `lastCheck` is the outcome of the session's last storage check (from `set_snapshots`) or save, with `at` as an ISO 8601 time: a failed save or check records its `code` and `message`, and a later successful save or check replaces it with `ok: true`. It never changes `active`. Secrets are never included.
+- `snapshots`: requested and effective worktree snapshot configuration (`RpcSnapshotsState`):
+  - `on` (`boolean`): requested snapshot switch.
+  - `active` (`boolean`): `true` only when `on` is `true` and valid storage is configured.
+  - `source`, `storageSource`, `chainSource?` (`"rpc" | "sdk" | "cli" | "env" | "project" | "global" | "default"`): setting provenance.
+  - `storage?` (`string`), `storageType?` (`"azure" | "s3" | "gcs" | "local"`), `chain?` (`string`), `engine` (`string`).
+  - `credential?` (`{ type: string, expiresAt?: string, source: "file" | "sdk" | "rpc" }`): non-secret credential metadata.
+  - `last?` (`{ snapshotId: string, savedAt: string, generation: number, baseId?: string, engine?: string }`): last saved snapshot.
+  - `configError?` (`{ code: SnapshotErrorCode, message: string }`): present when snapshot settings don't resolve.
+  - `lastCheck?` (`{ ok: boolean, code?: string, message: string, at: string }`): outcome of the session's last storage check (from `set_snapshots`) or save, with `at` as an ISO 8601 UTC timestamp. A failed save or check records `ok: false`, its `code`, and its `message`, and a later successful save or check replaces it with `ok: true`. Absent until a check or save runs; never changes `active`. Secrets are never included.
+
+Example `data.snapshots` field on `get_state` after a successful save:
+
+```json
+{
+  "on": true,
+  "active": true,
+  "source": "rpc",
+  "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a",
+  "storageType": "azure",
+  "storageSource": "rpc",
+  "chain": "workspace-1",
+  "chainSource": "rpc",
+  "engine": "auto",
+  "last": {
+    "snapshotId": "snap-01j...",
+    "savedAt": "2026-12-06T04:12:00.000Z",
+    "generation": 2,
+    "baseId": "base-9f2a...",
+    "engine": "metadata-only"
+  },
+  "lastCheck": {
+    "ok": true,
+    "message": "Saved generation 2 on chain workspace-1.",
+    "at": "2026-12-06T04:12:00.000Z"
+  }
+}
+```
 - `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but couldn't read, one message each.
 - `resourceOverlaps`: array of `{ resourceType: "tool" | "command" | "prompt" | "flag" | "shortcut", name: string, bundled: SourceInfo, inherited: SourceInfo }` diagnostics when a bundled resource overlaps an inherited one.
 - `resourceExtensions`: loaded extension descriptors (`{ path: string, sourceInfo?: SourceInfo, hidden: boolean }`).
@@ -293,7 +329,47 @@ Supported options:
 - `persist` (optional boolean, default `false`): when `true`, saves `snapshots.on` (removing any leftover 0.10.x `snapshots.enabled` key), `storage`, and `chain` to `settings.json` in `scope` (`"global"` or `"project"`).
 - `scope` (optional `"global" | "project"`): target settings file when `persist` is `true`.
 
-Returns `data` matching `get_state.snapshots`, plus `check` when snapshots are active afterwards. For `check`, Atomic writes and reads back one test object in the storage, as `atomic snapshots status --check` does, waiting at most 15 seconds, and reports `{ ok, code?, message, latencyMs? }`, where `code` says why the check failed (for example `credentials-missing`, `access-denied`, `storage-not-found`, or `unreachable`). A failed check doesn't change `active` or `configError`, here or in later `get_state.snapshots` replies: they describe the settings, and the next save tries the storage again, so storage that refuses now (for example while a new access grant reaches the storage service) can accept a later save. Until then, saves fail with the same code. Invalid URLs, inline secrets, unsupported fields (such as `encryption`, which must be configured through `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `settings.json`, or the SDK before the session starts), or enabling snapshots without a configured `storage` URL fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+Returns `data` (`RpcSetSnapshotsResult`) matching `get_state.snapshots`, plus `check` when snapshots are active afterward:
+
+- `check?` (`{ ok: boolean, code?: string, message: string, latencyMs?: number }`): present when `active` is `true`. Atomic writes and reads back one test object in storage, as `atomic snapshots status --check` does, waiting at most 15 seconds. When the check fails, `ok` is `false` and `code` names the reason (for example `"credentials-missing"`, `"access-denied"`, `"storage-not-found"`, or `"unreachable"`).
+- `lastCheck?` (`{ ok: boolean, code?: string, message: string, at: string }`): updated with the outcome of `check` (`at` is an ISO 8601 UTC timestamp) and preserved on later `get_state.snapshots` replies until the next check or save.
+
+A failed `check` doesn't change `active` or `configError`, here or in later `get_state.snapshots` replies: they describe the settings, and the next save tries the storage again, so storage that refuses during the check (for example while an access grant propagates) can accept a later save. Until then, saves fail with the same code.
+
+Example response when settings are valid (`active: true`) but the storage check is refused:
+
+```json
+{
+  "type": "response",
+  "command": "set_snapshots",
+  "success": true,
+  "data": {
+    "on": true,
+    "active": true,
+    "source": "rpc",
+    "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a",
+    "storageType": "azure",
+    "storageSource": "rpc",
+    "chain": "workspace-1",
+    "chainSource": "rpc",
+    "engine": "auto",
+    "check": {
+      "ok": false,
+      "code": "access-denied",
+      "message": "Storage rejected writing the test object (HTTP 403).",
+      "latencyMs": 142
+    },
+    "lastCheck": {
+      "ok": false,
+      "code": "access-denied",
+      "message": "Storage rejected writing the test object (HTTP 403).",
+      "at": "2026-12-06T04:10:00.000Z"
+    }
+  }
+}
+```
+
+Invalid URLs, inline secrets, unsupported fields (such as `encryption`, which must be configured through `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `settings.json`, or the SDK before the session starts), or enabling snapshots without a configured `storage` URL fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
 #### save_snapshot
 
@@ -377,6 +453,25 @@ Supported options and response:
 - `generation` / `snapshotId` (optional): specific source generation or snapshot ID to fork.
 - `chain` (optional string): target chain ID (mints a random `chain-HEX` ID when omitted).
 - Returns `data` matching `ForkSnapshotReport`.
+
+#### list_usage_accounts
+
+List configured provider accounts visible to `get_usage` without making network requests. Runs on the concurrent control lane.
+
+Example request:
+
+```json
+{
+  "id": "u-1",
+  "type": "list_usage_accounts",
+  "subscriptionsOnly": true
+}
+```
+
+Supported options and response:
+
+- `subscriptionsOnly` (optional boolean, default `false`): when `true`, return only subscription-backed accounts (excluding pay-per-token API keys).
+- Returns `data: { accounts: UsageRow[] }`.
 
 #### get_usage
 
