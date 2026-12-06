@@ -154,6 +154,8 @@ function parentIdentity(parent: ParentContext): ParentIdentity {
 export interface TestSessionOptions {
 	readonly output?: string;
 	readonly promptLogPath?: string;
+	/** The task's prompt fails before its turn starts, as a refused prompt does. */
+	readonly promptFailsBeforeTurn?: boolean;
 	/** Hold a test prompt open until the caller releases the supplied promise. */
 	readonly promptGate?: Promise<void>;
 	/** Match AgentSession.abort() settling an active prompt without throwing. */
@@ -1062,13 +1064,15 @@ function createTestSession(sessionManager: SessionManager, spec: ChildSpec): Age
 		},
 		// An empty prompt stands in for a turn its notices start: it reads what the session saved, and saves no message.
 		prompt: (text: string) =>
-			runTurn(async () => {
-				if (text === "") return;
-				if (testOptions.promptLogPath)
-					await appendFile(testOptions.promptLogPath, `${text}\n---PROMPT---\n`, "utf8");
-				await sessionManager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
-				userMessages += 1;
-			}),
+			testOptions.promptFailsBeforeTurn && text !== ""
+				? Promise.reject(new Error("The prompt was refused before its turn started."))
+				: runTurn(async () => {
+						if (text === "") return;
+						if (testOptions.promptLogPath)
+							await appendFile(testOptions.promptLogPath, `${text}\n---PROMPT---\n`, "utf8");
+						await sessionManager.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+						userMessages += 1;
+					}),
 		// As a real session continues the turn that waited on detached calls: it saves their results first, each as its
 		// call's result, and reports them saved; then the turn goes on and answers, and its queued messages follow.
 		resumeDetachedTurn: async (
@@ -3543,10 +3547,12 @@ export class SubagentControlRuntime {
 							...(admitted.spec.resumeTaskFallback ? { startTurnOnly: true } : {}),
 						});
 						// Its task is dispatched once its agent starts; a prompt that settles first, refused or handled by an
-						// extension, ends dispatch too.
+						// extension, ends dispatch too. Only a turn that started ends its start as running: a prompt that settled
+						// without one leaves where its start was until the attempt settles.
 						void prompting.then(markTaskDispatched, markTaskDispatched);
 						await beforeStartDeadline(taskDispatched);
-						startBudget.end();
+						if (turnStartedBeforeTask) startBudget.end();
+						else startBudget.abandon();
 						try {
 							await prompting;
 						} finally {
@@ -3763,7 +3769,8 @@ export class SubagentControlRuntime {
 				finishElapsedSpan(elapsedSpan, taskHooks, finalProgress);
 				admitted.spec.onElapsedSpanChanged?.();
 			}
-			startBudget.end();
+			// A start still under way here failed or was stopped before its first turn: it is never reported as running.
+			startBudget.abandon();
 			// End reply capability before asynchronous cleanup or extension invalidation.
 			executionEnded.abort();
 			signals.abort.removeEventListener("abort", abortListener);

@@ -958,15 +958,10 @@ export async function runAgentTask(input: {
 				const { dispatchedAt } = elapsedSpan;
 				let startText: string | undefined;
 				let lastStartStep: SubagentStartProgress["step"] | undefined;
-				let startAttempt = 1;
-				// The start attempt that launched the child's session, once one has.
-				let launchedAttempt: number | undefined;
+				// The runner reports `undefined` only once a turn started; a start that failed keeps its last step until the
+				// task settles (the `finally` below clears it).
 				const reportStart = (progress: SubagentStartProgress | undefined) => {
-					if (progress !== undefined) startAttempt = progress.attempt;
-					// A start that ends before its attempt launched the child's session failed: its last step stands until the
-					// task settles (the `finally` below clears it), so status never calls a child that has not run a turn running.
-					if (progress !== undefined || launchedAttempt === startAttempt || lastStartStep === "dispatching-task")
-						recordSubagentStartProgress(context.ref.taskId, progress);
+					recordSubagentStartProgress(context.ref.taskId, progress);
 					// A start ends started only once its task was dispatched; one that failed earlier keeps its last step.
 					if (progress === undefined && lastStartStep !== "dispatching-task") return;
 					lastStartStep = progress?.step;
@@ -1077,7 +1072,6 @@ export async function runAgentTask(input: {
 									recordChild("running");
 								},
 								bindChildLaunch: (launch) => {
-									launchedAttempt = startAttempt;
 									childLaunch = {
 										...(launch.model ? { launchModel: launch.model } : {}),
 										...(launch.thinking ? { launchThinkingLevel: launch.thinking } : {}),

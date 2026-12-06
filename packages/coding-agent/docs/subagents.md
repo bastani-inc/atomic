@@ -183,7 +183,7 @@ Every `subagent` launch runs in the background and returns immediately with each
 - `childId` (for example `1a2b3c4d:0`) is the subagent's permanent ID. Store it and use it for `status`, `pause`, `quit`, and `resume`.
 - `taskId` (for example `task-1-0-2`) names one run of the subagent and is what `wait` takes. Resuming, waking, or restoring the subagent starts a new run with a new `taskId`; read the current one from `status` before you wait again.
 - `intercomTarget` (for example `subagent-codebase-analyzer-1a2b3c4d-1`) is its Intercom address. Use it verbatim when messaging a subagent, never a `taskId`.
-- `intercomGroup` is the Intercom group it joined. After `group: true`, the launching session isn't in that group (see [Message subagents in another group](/orchestration#message-subagents-in-another-group)). When it's absent, the subagent joined the launching session's own home group.
+- `intercomGroup` is the Intercom group it joined. After `group: true`, the launching session isn't in that group (see [Message subagents in another group](/orchestration#message-subagents-in-another-group)). When `intercomTarget` is present and `intercomGroup` is absent, the subagent joined the launching session's own home group. A subagent without `intercomTarget` has no Intercom.
 
 Subagents return their results directly. Atomic doesn't infer acceptance gates, so put required tests, commands, or evidence checks directly in the task prompt.
 

@@ -134,9 +134,17 @@ export class SessionStartBudget {
 		this.enter(waiting ? "awaiting-admission" : "creating-session");
 	}
 
-	/** The start is over, started or failed: its budget no longer runs. */
+	/** The start is over and the child runs: its budget no longer runs. */
 	end(): void {
 		this.stop(true);
+	}
+
+	/**
+	 * The start ended without its first turn, failed or stopped: its budget no longer runs, and where it was stays
+	 * reported until its task settles, so it is never shown as running. A start that already ended is left as it is.
+	 */
+	abandon(): void {
+		this.stop(false);
 	}
 
 	/** Stop the budget; a start that ran out of it is not over, so its progress stays where it stalled. */

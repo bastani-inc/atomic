@@ -1,6 +1,6 @@
 ### Added
 
-- A subagent launch and `status` report the Intercom group each subagent joined as `intercomGroup` (when it's absent, the subagent joined your session's own home group), and a direct launch also reports its `childId`. `status` with a child ID lists the subagent's state, current task ID, Intercom target, and group, and its resume call when it can be resumed. It answers while the subagent starts and after you reopen the session, and calls a subagent that hasn't run its first turn `starting` ([#7388](https://github.com/bastani-inc/atomic/pull/7388)).
+- A subagent launch and `status` report the Intercom group each subagent joined as `intercomGroup` (a subagent with an Intercom target but no `intercomGroup` joined your session's own home group), and a direct launch also reports its `childId`. `status` with a child ID lists the subagent's state, current task ID, Intercom target, and group, and its resume call when it can be resumed. It answers while the subagent starts and after you reopen the session, and calls a subagent that hasn't run its first turn `starting` ([#7388](https://github.com/bastani-inc/atomic/pull/7388)).
 
 ### Changed
 
