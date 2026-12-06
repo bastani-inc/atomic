@@ -199,4 +199,55 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 		assert.equal((await listSnapshotGenerations({ ...b, chain: "c1" })).head?.generation, 2);
 		assert.equal(existsSync(b.cwd), false, "nothing was mounted");
 	}, 120_000);
+
+	test("an older generation published as the head after another save moved it is refused, naming the new head", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-generation-raced-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const a = machineIn(root, store, "a");
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+		const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+		for (let generation = 1; generation <= 2; generation += 1) {
+			writeBlock(init.imagePath, generation, 0x10 + generation);
+			const saved = await saveSnapshot({ ...a, chain: "c1" });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		}
+
+		// While machine B mounts generation 1 to publish it as the head, machine A saves generations 3 and 4.
+		const b = machineIn(root, store, "b");
+		const controller = b.snapshots.mountController;
+		const mount = controller.mount.bind(controller);
+		let raced = false;
+		controller.mount = async (request) => {
+			await mount(request);
+			if (raced) return;
+			raced = true;
+			for (let generation = 3; generation <= 4; generation += 1) {
+				writeBlock(init.imagePath, generation, 0x10 + generation);
+				const saved = await saveSnapshot({ ...a, chain: "c1" });
+				assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+			}
+		};
+		const error = await restoreSnapshot({ ...b, chain: "c1", generation: 1 }).then(
+			() => assert.fail("the restore published over the new head"),
+			(caught: unknown) => caught,
+		);
+		const listed = await listSnapshotGenerations({ ...a, chain: "c1" });
+		assert.equal(listed.head?.generation, 4);
+		assert.ok(error instanceof SnapshotError, String(error));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.conflict, "head-advanced");
+		assert.deepEqual([error.headGeneration, error.expectedGeneration], [4, 2]);
+		assert.equal(error.retryable, false);
+		assert.equal(error.headUpdatedAt, listed.head?.updatedAt);
+		assert.equal(
+			error.message,
+			`The head of chain "c1" is generation 4 (updated ${listed.head?.updatedAt}), but the worktree at ${b.cwd} is at ` +
+				"generation 2: another save, restore or rollback of the chain, on this machine or another, moved the head since. " +
+				'Your local changes are untouched in this worktree and were not saved to "c1". Run `atomic snapshots fork ' +
+				"--new-chain` to save this worktree as generation 1 of a new chain, or move your local changes aside and run " +
+				"`atomic snapshots restore` to switch to generation 4.",
+		);
+	}, 120_000);
 });
