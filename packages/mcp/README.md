@@ -65,9 +65,9 @@ atomic mcp login <server> [-l] [--timeout <seconds>]
 atomic mcp logout <server> [-l]
 ```
 
-Common `atomic mcp add` options include `-l`/`--local`, `--env <KEY=VALUE>`, `--cwd <dir>`, `--header <KEY=VALUE>`, `--bearer-token-env-var <NAME>`, `--oauth-client-id <id>`, `--oauth-client-secret <secret>`, `--oauth-callback-port <port>`, `--oauth-client-name <name>`, `--exposure <mode>`, and `--description <text>`.
+Common `atomic mcp add` options include `-l`/`--local`, `--env <KEY=VALUE>`, `--cwd <dir>`, `--header <KEY=VALUE>`, `--bearer-token-env-var <NAME>`, `--oauth-client-id <id>`, `--oauth-client-secret <secret>`, `--oauth-callback-port <port>`, `--oauth-client-name <name>`, `--oauth-scope <scopes>`, `--exposure <mode>`, repeatable `--tool-exposure <TOOL=MODE>`, and `--description <text>`.
 
-`atomic mcp list` connects to enabled servers and exits with status `1` if any entry is invalid or any enabled server fails to connect. CLI sign-in opens the browser and waits up to 300 seconds by default. Run `atomic mcp --help` for every option.
+`atomic mcp list` connects to enabled servers, including those that installed packages declare, and exits with status `1` if any entry is invalid or any enabled server fails to connect. CLI sign-in opens the browser and waits up to 300 seconds by default. Run `atomic mcp --help` for every option.
 
 ## Configuration
 
@@ -102,11 +102,13 @@ export default function (atomic: ExtensionAPI) {
 }
 ```
 
+An extension can call a tool of a server it registers, or that its package declares, with [`atomic.callMcpTool()`](https://docs.bastani.ai/extensions/api-reference#atomic-callmcptool-server-tool-args-options). The call goes through the session's own connection and sign-in. An extension can't call a server from your `mcp.json` unless the global `mcp.json` grants its package access with `extensionAccess` (see [Let an extension call a server you configured](https://docs.bastani.ai/mcp-servers#let-an-extension-call-a-server-you-configured)).
+
 ## Tools and resources
 
 MCP tools use names such as `mcp__github__search_code`. Collisions after identifier normalization receive deterministic hash suffixes, so call names returned by discovery instead of constructing them manually.
 
-The default exposure is [`codemode`](https://docs.bastani.ai/codemode): scripts discover tools through `searchTools()`, `describeTool()`, and `ALL_TOOLS`, then call them. `deferred` tools become declared after `tool_search` loads a match (`codemode-deferred` is accepted as an alias). `direct` tools are declared immediately; `hidden` tools are unreachable. `toolExposure` overrides the server's default (exact names win over patterns, and among patterns the first match wins).
+The default exposure is [`codemode`](https://docs.bastani.ai/codemode): scripts discover tools through `searchTools()`, `describeTool()`, and `ALL_TOOLS`, then call them. `deferred` tools become declared after `tool_search` loads a match (`codemode-deferred` is accepted as an alias). `direct` tools are declared immediately. The model can't reach `hidden` tools, but an extension allowed to call the server still can, with [`atomic.callMcpTool()`](https://docs.bastani.ai/extensions/api-reference#atomic-callmcptool-server-tool-args-options). `toolExposure` overrides the server's default (exact names win over patterns, and among patterns the first match wins).
 
 Atomic activates `codemode` automatically for codemode servers and `tool_search` for deferred servers. An explicit `-codemode` in `defaultTools` or `--tools` prevents MCP from activating codemode; omission from a plain `defaultTools` list doesn't. Set `"autoEnableCodemode": false` beside `mcpServers` to disable automatic activation without removing codemode from the defaults (a project value overrides your global value).
 
