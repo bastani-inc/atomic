@@ -311,11 +311,16 @@ The catch-up paces itself by cost, as PostgreSQL's autovacuum does. It adds up t
 | `CATCH_UP_COST_PER_KIB` | 1 | What indexing 1,024 characters of search text costs. |
 | `CATCH_UP_COST_LIMIT` | 200 | How much the catch-up spends before it sleeps. |
 | `CATCH_UP_COST_DELAY_MS` | 200 | How long it sleeps each time, in milliseconds. |
+| `CATCH_UP_IDLE_COST_DELAY_MS` | 50 | How long it sleeps each time while your session has saved nothing for 30 seconds, in milliseconds: the catch-up prefers idle moments. |
 | `CATCH_UP_LATE_MS` | 20 | A sleep that ends this many milliseconds late means your session's event loop is busy. |
 | `CATCH_UP_BUSY_LOAD` | 0.75 | A one-minute load average per CPU at or above this means the machine is busy. Windows reports no load average. |
 | `CATCH_UP_MAX_BACKOFF` | 32 | The most the catch-up multiplies its sleeps by while your session or the machine is busy. |
 
+Each write adds about 262,144 characters of search text, and one part of a long entry with its 512-character overlap can make it 262,656. That's a target for the size of one write, not a limit on what the index holds.
+
 While your session or the machine is busy, the catch-up doubles its sleeps after each one, up to 32 times as long. After each sleep that ends on time on a quieter machine, it halves them again. It also waits until your session has saved nothing for a second.
+
+To watch the catch-up, run `atomic storage index status` a few seconds apart while it reports less than 100% (a few minutes apart on a large history). While a session catches up, the second line reads `Background indexing: an Atomic session is indexing the rest now.`, and the count of entries indexed goes up. On a history of a few thousand entries the catch-up can finish in seconds. If it reads `Background indexing: paused`, the session that catches up is busy saving entries, and the catch-up goes on once that session pauses.
 
 #### Check and complete the index {#check-the-index}
 

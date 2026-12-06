@@ -10,6 +10,8 @@ import { availableParallelism, loadavg } from "node:os";
 export const CATCH_UP_COST_LIMIT = 200;
 /** How long the catch-up sleeps after each {@link CATCH_UP_COST_LIMIT} it spends, before any back-off. */
 export const CATCH_UP_COST_DELAY_MS = 200;
+/** As {@link CATCH_UP_COST_DELAY_MS}, while its own session is idle: the catch-up prefers idle moments. */
+export const CATCH_UP_IDLE_COST_DELAY_MS = 50;
 /** What indexing one entry costs. */
 export const CATCH_UP_COST_PER_ENTRY = 1;
 /** What indexing 1,024 characters of search text costs. */
@@ -52,18 +54,19 @@ export function machineLoadPerCpu(): number {
 export class CatchUpPacer {
 	private readonly sleep: (ms: number) => Promise<number>;
 	private readonly load: () => number;
+	private readonly idle: () => boolean;
 	/** What the writes since the last sleep cost. */
 	private spent = 0;
 	private backoff = 1;
 
-	constructor(sleep: (ms: number) => Promise<number>, load: () => number = machineLoadPerCpu) {
+	constructor(
+		sleep: (ms: number) => Promise<number>,
+		load: () => number = machineLoadPerCpu,
+		idle: () => boolean = () => false,
+	) {
 		this.sleep = sleep;
 		this.load = load;
-	}
-
-	/** The multiple of {@link CATCH_UP_COST_DELAY_MS} the next sleep uses for each {@link CATCH_UP_COST_LIMIT} spent. */
-	get currentBackoff(): number {
-		return this.backoff;
+		this.idle = idle;
 	}
 
 	async spend(cost: number): Promise<void> {
@@ -71,7 +74,8 @@ export class CatchUpPacer {
 		if (this.spent < CATCH_UP_COST_LIMIT) return;
 		const limits = Math.floor(this.spent / CATCH_UP_COST_LIMIT);
 		this.spent -= limits * CATCH_UP_COST_LIMIT;
-		const planned = limits * CATCH_UP_COST_DELAY_MS * this.backoff;
+		const delay = this.idle() ? CATCH_UP_IDLE_COST_DELAY_MS : CATCH_UP_COST_DELAY_MS;
+		const planned = limits * delay * this.backoff;
 		const took = await this.sleep(planned);
 		this.backoff = nextCatchUpBackoff(this.backoff, took - planned, this.load());
 	}
