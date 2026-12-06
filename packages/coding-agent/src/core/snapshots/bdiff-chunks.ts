@@ -833,7 +833,10 @@ export async function writeBucket(
 			layer,
 			context.scratchDir,
 			async (bytes, rawOffset) => {
-				// Map this piece of the layer's bytes to image offsets, then to places in the bucket's bytes.
+				// Map this piece of the layer's bytes to image offsets, then to places in the bucket's bytes. Spans that
+				// follow each other in both the piece and the bucket's bytes are written together, so a layer holding the
+				// bucket's own ranges takes one write per piece however many ranges it has.
+				const spans: { from: number; length: number; to: number }[] = [];
 				let li = rangeIndexAt(rawSpans, rawOffset);
 				let done = 0;
 				while (done < bytes.byteLength && li < layer.ranges.length) {
@@ -849,17 +852,20 @@ export async function writeBucket(
 						const end = Math.min(imageEnd, br.offset + br.length);
 						if (start < end) {
 							const from = done + (start - (lr.offset + inRange));
-							await writeAllAt(
-								output,
-								bytes.subarray(from, from + (end - start)),
-								destOffset + bucketStarts[bi]! + (start - br.offset),
-							);
+							const to = destOffset + bucketStarts[bi]! + (start - br.offset);
+							const last = spans[spans.length - 1];
+							if (last && last.from + last.length === from && last.to + last.length === to)
+								last.length += end - start;
+							else spans.push({ from, length: end - start, to });
 						}
 						imageAt = Math.max(imageAt, end);
 						bi += 1;
 					}
 					done += take;
 					li += 1;
+				}
+				for (const span of spans) {
+					await writeAllAt(output, bytes.subarray(span.from, span.from + span.length), span.to);
 				}
 			},
 			context.signal,
