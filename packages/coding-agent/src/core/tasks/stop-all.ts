@@ -12,6 +12,8 @@ export interface StopAllBackgroundOutcome {
 export async function stopAllBackgroundWork(session: object): Promise<StopAllBackgroundOutcome> {
 	const failures: string[] = [];
 	const store = getOwnerTaskStore(session);
+	// The store applies task events in batches; take in the ones already sent, so a shell started moments ago stops too.
+	store?.drain();
 	const source = store === undefined ? undefined : ownerTaskViewSource(store);
 	// Everything this session's owner runs stops, the shells its subagents launched there included.
 	const live = (store?.ownerBackgroundTasks ?? []).filter(

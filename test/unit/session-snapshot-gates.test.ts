@@ -235,6 +235,8 @@ async function startBackgroundShell(
 	await session.prompt("start a long build in the background");
 	const store = getOwnerTaskStore(session);
 	assert.ok(store, "the session owns background tasks");
+	// The store takes in task events in batches; read it as of now.
+	store.drain();
 	const running = store.ownerBackgroundTasks.filter(
 		(task) => task.kind === "command" && task.execution.kind === "running",
 	);
@@ -516,6 +518,27 @@ describe("session snapshots at turn end, on save and on close", () => {
 
 		await session.snapshots.save({ stopBackgroundWork: true });
 		assert.equal(await settledCause(store, taskId), "user");
+	});
+
+	test("a save that asks to stop background work stops a shell started moments before it", async () => {
+		const ws = newWorkspace("atomic-session-stop-fresh-background-");
+		const { session, faux } = await openSession(ws, { shell: true });
+		faux.setResponses([
+			fauxAssistantMessage([fauxToolCall(SHELL_TOOL, { command: LONG_SLEEP, wait: { kind: "background" } })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("started"),
+		]);
+		await session.prompt("start a long build in the background");
+		// The save comes straight after the shell started, before anything else reads the session's task list.
+		await session.snapshots.save({ stopBackgroundWork: true });
+
+		const store = getOwnerTaskStore(session);
+		assert.ok(store, "the session owns background tasks");
+		store.drain();
+		const shells = store.ownerBackgroundTasks.filter((task) => task.kind === "command");
+		assert.equal(shells.length, 1);
+		assert.equal(await settledCause(store, shells[0]!.ref.taskId), "user");
 	});
 
 	test("close with snapshots set to save stops background shells itself before the session closes them", async () => {
