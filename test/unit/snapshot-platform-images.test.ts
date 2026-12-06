@@ -634,6 +634,32 @@ describe("detaching a macOS worktree image", () => {
 				);
 			});
 			assert.equal(readFileSync(calls, "utf8"), "");
+
+			// Stopped while the attach runs: whatever it attached at the private folder is detached, then the abort stands.
+			writeFileSync(calls, "");
+			const midway = new AbortController();
+			await withFakeTools(
+				root,
+				{ hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then sleep 5; fi; exit 0` },
+				async () => {
+					setTimeout(() => midway.abort(new Error("caller stopped midway")), 300);
+					await assert.rejects(
+						detachedImageShowsListing(
+							imagePath,
+							"apfs-sparseimage",
+							marker.worktreeListingDigest,
+							marker.imageStamp,
+							midway.signal,
+						),
+						/caller stopped midway/u,
+					);
+				},
+			);
+			const stoppedCalls = readFileSync(calls, "utf8").trim().split("\n");
+			const stoppedFolder = stoppedCalls[0]!.split(" ")[5]!;
+			assert.deepEqual(stoppedCalls.slice(1), [`detach -force ${stoppedFolder}`]);
+			assert.equal(existsSync(stoppedFolder), false);
+
 			assert.equal(
 				await detachedImageShowsListing(
 					imagePath,

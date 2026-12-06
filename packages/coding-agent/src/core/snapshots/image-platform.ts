@@ -2106,14 +2106,22 @@ export async function attachImageReadOnly(
 	signal?: AbortSignal,
 ): Promise<() => Promise<void>> {
 	if (format === "apfs-sparseimage") {
-		const res = await runCommandAsync(
-			"hdiutil",
-			["attach", "-readonly", "-nobrowse", "-noverify", "-mountpoint", folder, imagePath],
-			{ signal },
-		);
+		// An attach that failed or was stopped part way (an abort kills the command) may still have attached: detach
+		// whatever this private folder shows, not tied to the caller's signal, before reporting the failure.
+		const undoPartialAttach = () => runCommandAsync("hdiutil", ["detach", "-force", folder]).catch(() => undefined);
+		let res: CommandResult;
+		try {
+			res = await runCommandAsync(
+				"hdiutil",
+				["attach", "-readonly", "-nobrowse", "-noverify", "-mountpoint", folder, imagePath],
+				{ signal },
+			);
+		} catch (error) {
+			await undoPartialAttach();
+			throw error;
+		}
 		if (res.exitCode !== 0) {
-			// An attach that was stopped part way may still have attached: detach whatever this private folder shows.
-			await runCommandAsync("hdiutil", ["detach", "-force", folder]).catch(() => undefined);
+			await undoPartialAttach();
 			throw new Error(
 				`hdiutil attach -readonly failed for "${imagePath}": ${res.stderr.trim() || res.stdout.trim()}`,
 			);
@@ -2136,8 +2144,18 @@ export async function attachImageReadOnly(
 				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `${script}; exit 0`],
 				{ signal: abort },
 			);
-		const res = await powershell(windowsAttachReadOnlyScript(imagePath, folder), signal);
+		// As on macOS, a failed or stopped attach is undone before the failure is reported.
+		const undoPartialAttach = () =>
+			powershell(windowsDetachReadOnlyScript(imagePath, folder)).catch(() => undefined);
+		let res: CommandResult;
+		try {
+			res = await powershell(windowsAttachReadOnlyScript(imagePath, folder), signal);
+		} catch (error) {
+			await undoPartialAttach();
+			throw error;
+		}
 		if (res.exitCode !== 0) {
+			await undoPartialAttach();
 			throw new Error(`Read-only attach failed for "${imagePath}": ${res.stderr.trim() || res.stdout.trim()}`);
 		}
 		return async () => {
