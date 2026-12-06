@@ -8,6 +8,7 @@ import type { VerbatimCompactionDetails } from "../../packages/coding-agent/src/
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { formatTaskCompletion } from "../../packages/coding-agent/src/core/tasks/completion.js";
 import type { Sequence, TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
+import { terminalChildAskRefusal } from "../../packages/intercom/recipient-purpose.js";
 import type { PeerResumeOutcome, PeerResumeRequest } from "../../packages/intercom/session-recovery.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
 import { INTERCOM_BRIDGE_MARKER } from "../../packages/subagents/src/intercom/intercom-bridge.js";
@@ -776,6 +777,25 @@ async function completedChild(h: Harness, runId: string): Promise<SubagentChildR
 	await settled(h, resumedTaskId(await h.call({ action: "resume", id: record.childId, message: "wrap up" })));
 	return h.waitForLatest(record.childId, (candidate) => candidate.terminalStatus === "ok");
 }
+
+test("the call an ask refusal names for a finished subagent works from a parent without a UI, by its Intercom name", async () => {
+	const h = harness();
+	const completed = await completedChild(h, "refusal-calls");
+	const name = completed.intercomTarget!;
+	// The call exactly as the refusal names it, made as a print-mode parent makes it.
+	const calls = [...terminalChildAskRefusal(name).matchAll(/subagent\((\{[^)]*\})\)/g)].map((match) => match[1]!);
+	assert.deepEqual(calls, [`{ action: "resume", id: ${JSON.stringify(name)}, message: "<your message>" }`]);
+	const { ctx } = startupContext(h, { hasUI: false });
+	const resumed = await createSubagentExecutor(h.deps).execute(
+		"refusal-call",
+		{ action: "resume", id: name, message: "one more thing" },
+		new AbortController().signal,
+		undefined,
+		ctx,
+	);
+	assert.notEqual(resumed.isError, true, text(resumed));
+	await settled(h, resumedTaskId(resumed));
+});
 
 test("resume of a completed child after relaunch answers at admission, before any sibling save finishes (#5560)", async () => {
 	const h = harness();
