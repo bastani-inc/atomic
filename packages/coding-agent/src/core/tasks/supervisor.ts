@@ -897,89 +897,131 @@ function reportReceipt(value: native.ReportReceipt): C.ReportReceipt {
 		throw new Error("Invalid report disposition");
 	return { reportId: value.reportId, cursor: cursor(value.cursor), disposition: value.disposition };
 }
-/** Projection only: native ordering remains the sole lifecycle authority. */
-function applyEvent(current: C.OwnerSnapshot, value: C.NativeEvent, launches: LaunchMetadata): C.OwnerSnapshot {
-	const next: C.OwnerSnapshot = { ...current, tasks: [...current.tasks], cursor: value.cursor };
-	const change = value.payload;
-	if (change.kind === "owner-closing") {
-		next.state = "closing";
-		next.tasks = next.tasks.map((task) =>
-			task.execution.kind === "settled" ? task : { ...task, attention: { kind: "none" } },
-		);
-		return next;
-	}
-	if (change.kind === "owner-closed") {
-		next.state = "closed";
-		return next;
-	}
-	if (change.kind === "task-admitted") {
-		next.tasks.push(change.task);
-		return next;
-	}
-	const index = next.tasks.findIndex((task) => task.ref.taskId === change.ref.taskId);
-	if (index < 0) throw new Error("Native delta references a task absent from its snapshot");
-	if (change.kind === "task-evicted") {
-		next.tasks.splice(index, 1);
-		return next;
-	}
-	const task: C.TaskRecord = { ...next.tasks[index] };
-	switch (change.kind) {
-		case "task-started":
-			task.execution = { kind: "running" };
-			break;
-		case "host-observation-changed":
-			task.observation = change.observation;
-			if (change.observation.kind === "background" && change.observation.reason !== "not-observed")
-				task.wasBackground = true;
-			break;
-		case "task-cancelling":
-			task.execution = { kind: "cancelling", cause: change.cause };
-			break;
-		case "task-settled":
-			task.execution = { kind: "settled", result: change.result };
-			task.attention = { kind: "none" };
-			if (change.result.output !== undefined) task.output = change.result.output;
-			break;
-		case "cleanup-changed":
-			task.cleanup = change.cleanup;
-			break;
-		case "task-activity": {
-			const activity = change.activity.change;
-			switch (activity.kind) {
-				case "action":
-					task.currentAction = { tool: activity.tool, text: activity.text };
-					if (task.attention.kind === "no-recent-activity") task.attention = { kind: "none" };
-					break;
-				case "model":
-					task.model = activity.model;
-					task.thinking = activity.thinking;
-					break;
-				case "metrics":
-					task.metrics = {
-						...task.metrics,
-						...(activity.elapsedMs === undefined ? {} : { elapsedMs: activity.elapsedMs }),
-						...(activity.toolCount === undefined ? {} : { toolCount: activity.toolCount }),
-						...(activity.tokenCount === undefined ? {} : { tokenCount: activity.tokenCount }),
-					};
-					break;
-				case "attention-set":
-					task.attention = activity.attention;
-					break;
-				case "attention-clear":
-					if (task.attention.kind === "input-needed" && task.attention.requestId === activity.requestId)
-						task.attention = { kind: "none" };
-					break;
-				case "output":
-					break;
+/** Tasks a drain finds by searching its records before it indexes them. */
+const INDEXED_LOOKUPS = 32;
+/**
+ * Projection only: native ordering remains the sole lifecycle authority. Applies the events of one drain past the
+ * projection's cursor to one copy of its task list, finding each task through an index, so a drain costs one pass over
+ * the records however many events it carries (#7111).
+ */
+function applyEvents(
+	current: C.OwnerSnapshot,
+	events: readonly C.NativeEvent[],
+	launches: LaunchMetadata,
+): C.OwnerSnapshot {
+	let state = current.state;
+	let last = current.cursor;
+	let tasks: (C.TaskRecord | undefined)[] | undefined;
+	let positions: Map<string, number> | undefined;
+	let lookups = 0;
+	let evicted = false;
+	for (const value of events) {
+		if (BigInt(value.cursor.sequence) <= BigInt(last.sequence)) continue;
+		last = value.cursor;
+		tasks ??= [...current.tasks];
+		const list = tasks;
+		const change = value.payload;
+		if (change.kind === "owner-closing") {
+			state = "closing";
+			for (let at = 0; at < list.length; at++) {
+				const task = list[at];
+				if (task !== undefined && task.execution.kind !== "settled")
+					list[at] = { ...task, attention: { kind: "none" } };
 			}
-			break;
+			continue;
 		}
-		case "wait-started":
-		case "wait-yielded":
-			break;
+		if (change.kind === "owner-closed") {
+			state = "closed";
+			continue;
+		}
+		if (change.kind === "task-admitted") {
+			list.push(change.task);
+			positions?.set(change.task.ref.taskId, list.length - 1);
+			continue;
+		}
+		// A drain of a few events finds them by search; one of many indexes the records once.
+		if (positions === undefined && ++lookups > INDEXED_LOOKUPS) {
+			positions = new Map();
+			for (let at = 0; at < list.length; at++) {
+				const task = list[at];
+				if (task !== undefined) positions.set(task.ref.taskId, at);
+			}
+		}
+		const index =
+			positions?.get(change.ref.taskId) ?? list.findIndex((task) => task?.ref.taskId === change.ref.taskId);
+		if (index < 0) throw new Error("Native delta references a task absent from its snapshot");
+		if (change.kind === "task-evicted") {
+			// Removed once, after the whole drain: positions stay valid meanwhile.
+			list[index] = undefined;
+			positions?.delete(change.ref.taskId);
+			evicted = true;
+			continue;
+		}
+		const task: C.TaskRecord = { ...list[index]! };
+		switch (change.kind) {
+			case "task-started":
+				task.execution = { kind: "running" };
+				break;
+			case "host-observation-changed":
+				task.observation = change.observation;
+				if (change.observation.kind === "background" && change.observation.reason !== "not-observed")
+					task.wasBackground = true;
+				break;
+			case "task-cancelling":
+				task.execution = { kind: "cancelling", cause: change.cause };
+				break;
+			case "task-settled":
+				task.execution = { kind: "settled", result: change.result };
+				task.attention = { kind: "none" };
+				if (change.result.output !== undefined) task.output = change.result.output;
+				break;
+			case "cleanup-changed":
+				task.cleanup = change.cleanup;
+				break;
+			case "task-activity": {
+				const activity = change.activity.change;
+				switch (activity.kind) {
+					case "action":
+						task.currentAction = { tool: activity.tool, text: activity.text };
+						if (task.attention.kind === "no-recent-activity") task.attention = { kind: "none" };
+						break;
+					case "model":
+						task.model = activity.model;
+						task.thinking = activity.thinking;
+						break;
+					case "metrics":
+						task.metrics = {
+							...task.metrics,
+							...(activity.elapsedMs === undefined ? {} : { elapsedMs: activity.elapsedMs }),
+							...(activity.toolCount === undefined ? {} : { toolCount: activity.toolCount }),
+							...(activity.tokenCount === undefined ? {} : { tokenCount: activity.tokenCount }),
+						};
+						break;
+					case "attention-set":
+						task.attention = activity.attention;
+						break;
+					case "attention-clear":
+						if (task.attention.kind === "input-needed" && task.attention.requestId === activity.requestId)
+							task.attention = { kind: "none" };
+						break;
+					case "output":
+						break;
+				}
+				break;
+			}
+			case "wait-started":
+			case "wait-yielded":
+				break;
+		}
+		list[index] = timedRecord(task, launches);
 	}
-	next.tasks[index] = timedRecord(task, launches);
-	return next;
+	if (tasks === undefined) return current;
+	return {
+		...current,
+		state,
+		cursor: last,
+		tasks: evicted ? tasks.filter((task): task is C.TaskRecord => task !== undefined) : (tasks as C.TaskRecord[]),
+	};
 }
 /**
  * Every quarantined cleanup a drain shows, in its events first: a quarantine confirmed again before the drain is gone
@@ -1090,10 +1132,7 @@ export class TaskSubscription {
 		}
 		const events = drained.value.events.map((value) => event(value, this.#launches));
 		if (drained.value.snapshot) this.#snapshot = snapshot(drained.value.snapshot, this.#launches);
-		for (const value of events) {
-			if (BigInt(value.cursor.sequence) > BigInt(this.#snapshot.cursor.sequence))
-				this.#snapshot = applyEvent(this.#snapshot, value, this.#launches);
-		}
+		this.#snapshot = applyEvents(this.#snapshot, events, this.#launches);
 		this.#cursor = cursor(drained.value.cursor);
 		this.#snapshot = { ...this.#snapshot, cursor: this.#cursor };
 		const overflow = this.#queue.length + events.length > MAX_PENDING_EVENTS;
@@ -2136,11 +2175,11 @@ export class TaskSupervisor {
 			return undefined;
 		}
 		if (drained.value.snapshot) index.snapshot = snapshot(drained.value.snapshot, state.launches);
-		for (const value of drained.value.events) {
-			const applied = event(value, state.launches);
-			if (BigInt(applied.cursor.sequence) > BigInt(index.snapshot.cursor.sequence))
-				index.snapshot = applyEvent(index.snapshot, applied, state.launches);
-		}
+		index.snapshot = applyEvents(
+			index.snapshot,
+			drained.value.events.map((value) => event(value, state.launches)),
+			state.launches,
+		);
 		return index.snapshot;
 	}
 	#disposeRecordIndex(state: OwnerState): void {

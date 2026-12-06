@@ -110,11 +110,12 @@ impl State {
 			payload,
 		};
 		let bytes = format!("{event:?}").len();
-		self.journal.push_back((self.sequence, bytes, event));
+		self.journal.push_back((self.sequence, bytes, oi, event));
 		self.journal_bytes += bytes;
 		while self.journal_bytes > JOURNAL_BYTES {
-			if let Some((sequence, bytes, _)) = self.journal.pop_front() {
-				self.evicted_through = sequence;
+			if let Some((sequence, bytes, owner, _)) = self.journal.pop_front() {
+				// Only a watcher of the owner whose event went needs a snapshot to catch up (#7111).
+				self.owners[owner].journal_evicted_through = sequence;
 				self.journal_bytes -= bytes;
 			}
 		}
@@ -166,15 +167,15 @@ impl Actor {
 			.get(&lease.index)
 			.filter(|sub| sub.cap == lease.cap)
 			.ok_or_else(|| fail("OwnerClosed"))?;
-		let reset = sub.cursor < s.evicted_through || sub.failed;
+		let reset = sub.cursor < s.owners[oi].journal_evicted_through || sub.failed;
 		let failed = sub.failed;
 		let events = if reset {
 			vec![]
 		} else {
 			s.journal
 				.iter()
-				.filter(|(seq, _, event)| *seq > sub.cursor && event.owner_id == lease.cap.owner_id())
-				.map(|(_, _, event)| event.clone())
+				.filter(|(seq, _, owner, _)| *seq > sub.cursor && *owner == oi)
+				.map(|(_, _, _, event)| event.clone())
 				.collect()
 		};
 		let snapshot = reset.then(|| s.snapshot(oi));

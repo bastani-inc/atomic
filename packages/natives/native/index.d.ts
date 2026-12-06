@@ -166,7 +166,8 @@ export declare class TaskSupervisor {
   taskSettlement(task: TaskLease): {ok:true,value:SettlementReceipt}|{ok:false,error:TaskFailure}
   /**
    * Keeps a task's record past the finished-task retention until released, while an open owner's host still
-   * reads it, for example to build its completion notice. A closing owner's holds no longer count.
+   * reads it, for example to build its completion notice. A closing owner's holds no longer count, and an owner
+   * with 1024 finished tasks evicts its oldest even while held.
    */
   retainTaskRecord(task: TaskLease): {ok:true,value:undefined}|{ok:false,error:TaskFailure}
   /** Ends a retainTaskRecord hold. Releasing a task the owner already evicted is a no-op. */
@@ -185,7 +186,8 @@ export declare class TaskSupervisor {
   /**
    * Trims a closed owner's finished records to the 256-task retention once its host has drained every settlement
    * the close made, without waiting for its other watchers. Until then a closed owner keeps every settlement its
-   * watchers have not processed. An owner that is not closed is left alone.
+   * watchers have not processed. The closed owner trimmed before it then keeps none, nor their output files, so
+   * closed owners keep 256 finished tasks at most between them. An owner that is not closed is left alone.
    */
   trimClosedTaskOwner(owner: OwnerLease): {ok:true,value:undefined}|{ok:false,error:TaskFailure}
   /** Seals synchronously, then awaits independent runner cleanup acknowledgements. */

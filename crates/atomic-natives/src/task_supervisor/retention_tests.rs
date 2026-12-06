@@ -1,5 +1,5 @@
 use super::*;
-use retention::FINISHED_TASK_RETENTION;
+use retention::{FINISHED_TASK_HOLD_LIMIT, FINISHED_TASK_RETENTION};
 
 fn owner() -> (Arc<Actor>, OwnerLease) {
 	let actor = Actor::new();
@@ -7,6 +7,10 @@ fn owner() -> (Arc<Actor>, OwnerLease) {
 	let host = actor.bind(scope.clone());
 	let owner = actor.open(&host, scope).unwrap();
 	(actor, owner)
+}
+fn another_owner(actor: &Actor, session: &str) -> OwnerLease {
+	let scope = OwnerScope::Session { session_id: session.into() };
+	actor.open(&actor.bind(scope.clone()), scope).unwrap()
 }
 fn intent() -> AgentIntent {
 	AgentIntent {
@@ -51,7 +55,7 @@ fn evicted_events(actor: &Actor) -> usize {
 	state
 		.journal
 		.iter()
-		.filter(|(_, _, event)| matches!(event.payload, TaskEvent::TaskEvicted { .. }))
+		.filter(|(_, _, _, event)| matches!(event.payload, TaskEvent::TaskEvicted { .. }))
 		.count()
 }
 fn failure() -> Vec<ResourceFailure> {
@@ -439,4 +443,97 @@ fn holds_refuse_unknown_tasks_and_ignore_evicted_ones_4385() {
 	let foreign =
 		TaskLease { cap: Cap { environment: first.cap.environment + 1, ..first.cap.clone() } };
 	assert_eq!(a.release_record(&foreign).unwrap_err().code, "UnknownTask");
+}
+
+#[test]
+fn held_tasks_past_the_hold_limit_are_evicted_oldest_first_without_a_release_7111() {
+	let (a, o) = owner();
+	let (lease, _) = a.watch(&o, None).unwrap();
+	let tasks: Vec<_> = (0..FINISHED_TASK_HOLD_LIMIT + 10)
+		.map(|index| {
+			let (task, runner) = running(&a, &o, &format!("op-{index}"));
+			a.retain_record(&task).unwrap();
+			finish(&a, &runner);
+			a.drain(&lease).unwrap();
+			task
+		})
+		.collect();
+	a.drain(&lease).unwrap();
+	assert_eq!(
+		retained_ids(&a, &o).len(),
+		FINISHED_TASK_HOLD_LIMIT,
+		"no hold is ever released, yet the owner keeps at most the hold limit"
+	);
+	for task in &tasks[..10] {
+		assert_eq!(a.task_ref(task).unwrap_err().code, "TaskEvicted", "the oldest go first");
+	}
+	assert!(tasks[10..].iter().all(|task| a.task_ref(task).is_ok()));
+	for task in &tasks[10..] {
+		a.release_record(task).unwrap();
+	}
+	assert_eq!(
+		retained_ids(&a, &o).len(),
+		FINISHED_TASK_RETENTION,
+		"released, they trim to the retention"
+	);
+	a.dispose_subscription(&lease);
+}
+
+#[test]
+fn a_closed_owner_keeps_no_finished_tasks_once_a_later_close_is_trimmed_7111() {
+	let (a, first) = owner();
+	let owners: Vec<_> = std::iter::once(first)
+		.chain((1..4).map(|index| another_owner(&a, &format!("retention-{index}"))))
+		.collect();
+	let mut tasks = Vec::new();
+	for (index, o) in owners.iter().enumerate() {
+		tasks.push(finished(&a, o, &format!("op-{index}")));
+		a.begin_close(o).unwrap();
+		a.trim_closed(o).unwrap();
+		a.trim_closed(o).unwrap();
+		assert!(
+			a.task_ref(&tasks[index]).is_ok(),
+			"the latest closed owner keeps its finished tasks"
+		);
+		if index > 0 {
+			assert_eq!(
+				a.task_ref(&tasks[index - 1]).unwrap_err().code,
+				"TaskEvicted",
+				"the owner closed before it keeps none"
+			);
+		}
+	}
+	let kept: usize = owners.iter().map(|o| a.close_receipt(o).unwrap().unwrap().tasks.len()).sum();
+	assert_eq!(kept, 1, "closed owners keep the latest one's finished tasks only");
+}
+
+#[test]
+fn another_owners_burst_of_events_does_not_reset_an_idle_owners_watcher_7111() {
+	let (a, idle) = owner();
+	finished(&a, &idle, "idle-task");
+	let busy = another_owner(&a, "busy");
+	let (lease, _) = a.watch(&idle, None).unwrap();
+	assert!(!a.drain(&lease).unwrap().reset);
+	for index in 0..FINISHED_TASK_RETENTION * 2 {
+		finished(&a, &busy, &format!("busy-{index}"));
+	}
+	let busy_watch = a.watch(&busy, None).unwrap().0;
+	assert!(
+		a.state.lock().unwrap().owners[busy.cap.owner].journal_evicted_through > 0,
+		"the busy owner's events overflowed the journal"
+	);
+	let drained = a.drain(&lease).unwrap();
+	assert!(!drained.reset, "the idle owner lost no event, so its watcher needs no snapshot");
+	assert!(drained.snapshot.is_none());
+	assert!(drained.events.is_empty());
+	finished(&a, &idle, "idle-again");
+	let drained = a.drain(&lease).unwrap();
+	assert!(!drained.reset);
+	assert_eq!(
+		drained.events.iter().filter(|event| event.owner_id == idle.cap.owner_id()).count(),
+		drained.events.len()
+	);
+	assert!(!drained.events.is_empty(), "its own new events still arrive");
+	a.dispose_subscription(&lease);
+	a.dispose_subscription(&busy_watch);
 }

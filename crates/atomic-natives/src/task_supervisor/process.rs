@@ -3542,6 +3542,40 @@ mod tests {
 	}
 
 	#[test]
+	fn a_closed_owner_removes_its_commands_output_files_once_a_later_close_is_trimmed_7111() {
+		let (actor, owner) = command_owner();
+		for index in 0..3 {
+			actor
+				.start_command(&owner, pipe_intent("printf kept"), format!("close-{index}").into())
+				.unwrap();
+		}
+		let commands: Vec<_> = actor.state.lock().unwrap().owners[0]
+			.tasks
+			.iter()
+			.map(|task| task.command.clone().unwrap())
+			.collect();
+		for command in &commands {
+			assert!(command.join_until(Instant::now() + PROCESS_SHUTDOWN_GRACE));
+		}
+		let paths: Vec<_> =
+			commands.iter().map(|command| command.output.lock().unwrap().path.clone()).collect();
+		drop(commands);
+		actor.begin_close(&owner).unwrap();
+		actor.trim_closed(&owner).unwrap();
+		let kept = paths.iter().filter(|path| path.exists()).count();
+		let scope = OwnerScope::Session { session_id: "pipe-test-next".into() };
+		let next = actor.open(&actor.bind(scope.clone()), scope).unwrap();
+		actor.begin_close(&next).unwrap();
+		actor.trim_closed(&next).unwrap();
+		let left = paths.iter().filter(|path| path.exists()).count();
+		for path in &paths {
+			let _ = std::fs::remove_file(path);
+		}
+		assert_eq!(kept, 3, "the latest closed owner keeps its finished commands' output");
+		assert_eq!(left, 0, "a later close removes every output file of the owner closed before it");
+	}
+
+	#[test]
 	fn released_empty_spool_is_removed_3313() {
 		let path = std::env::temp_dir().join(format!("atomic-output-empty-{}", std::process::id()));
 		let mut store = OutputStore::new(path, 4, 8, 20);

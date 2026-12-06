@@ -212,7 +212,7 @@ To change the global default, set [`tasks.heartbeatMs`](/settings#tasks) in `set
 Background tasks belong to the session that launched them and don't cross between sessions:
 
 - **Closing a session.** Background shells stop with their process trees when the session closes and don't auto-restart on resume. Running subagents stay resumable and relaunch automatically when you reopen the launching session.
-- **Retention.** Each session keeps its **256** most recently finished tasks in `/tasks` alongside all active tasks. Older finished tasks are evicted from `/tasks` after their completion notices are delivered; conversation notices stay intact and subagent sessions remain resumable with `resume`, while evicted shell output files are deleted.
+- **Retention.** Each session keeps its **256** most recently finished tasks in `/tasks` alongside all active tasks. Older finished tasks are evicted from `/tasks` after their completion notices are delivered; conversation notices stay intact and subagent sessions remain resumable with `resume`, while evicted shell output files are deleted. A session never keeps more than **1,024** finished tasks, even when some completion notices are still waiting to be delivered. After a session closes or reloads, only the most recently closed session keeps its finished tasks and their output files.
 - **Cleanup details and SDK contracts.** For Linux cgroup v2 containment (`ATOMIC_TASK_CGROUP=0`), unconfirmed teardown timeouts, and SDK error types, see [Lifetime, retention, and process cleanup](/background-tasks/reference#lifetime-retention-and-cleanup).
 
 ## Troubleshoot background tasks

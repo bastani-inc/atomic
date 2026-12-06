@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import * as native from "@bastani/atomic-natives";
 import { test } from "vitest";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
@@ -30,6 +32,10 @@ const agentIntent = { kind: "agent" as const, agent: "worker", task: "work" };
 const failed = { kind: "failed" as const, code: "Done", message: "done" };
 /** An agent task whose runner the test reports for and releases. */
 const HELD = "held";
+/** Finished tasks an owner keeps however many of them its host holds for completion notices never delivered. */
+const FINISHED_TASK_HOLD_LIMIT = 1_024;
+/** Finished shell commands of a session that closes, each with an output file while its record is kept. */
+const CLOSED_SESSION_COMMANDS = 24;
 
 type NativeResult<T> = { ok: true; value: T } | { ok: false; error: native.TaskFailure };
 function ok<T>(result: NativeResult<T>): T {
@@ -410,5 +416,123 @@ test("a host keeps a finished task it retains past the retention until it releas
 		host.releaseTaskRecord(held);
 	} finally {
 		await host.close("session-close");
+	}
+});
+
+test("finished tasks whose completion notices are never delivered stop pinning records past the hold limit (#7111)", async () => {
+	const h = await harness({ dispatch: false });
+	try {
+		const total = FINISHED_TASK_HOLD_LIMIT + 32;
+		const tasks: TaskLease[] = [];
+		for (let index = 0; index < total; index++) {
+			const task = await h.start(`held-${index}`);
+			value(h.supervisor.retainTaskRecord(task));
+			tasks.push(task);
+		}
+		for (const task of tasks) value(await h.supervisor.cancelTask(task, "user"));
+		await h.converge(() => h.notices.length === total && h.store.tasks.length === FINISHED_TASK_HOLD_LIMIT);
+		assert.deepEqual(
+			h.store.tasks.map((task) => task.ref.taskId),
+			tasks.slice(-FINISHED_TASK_HOLD_LIMIT).map((task) => idOf(h, task)),
+			"no hold was ever released, and only the oldest held tasks went",
+		);
+		for (const task of tasks.slice(0, 32))
+			assert.equal(refusal(h.supervisor.lookupTask(h.owner, idOf(h, task) as C.TaskId)).code, "TaskEvicted");
+		for (const task of tasks) h.supervisor.releaseTaskRecord(task);
+		await h.converge(() => h.store.tasks.length === FINISHED_TASK_RETENTION);
+	} finally {
+		await h.close();
+	}
+});
+
+test.runIf(process.platform !== "win32")(
+	"a closed session's finished shell commands leave no output files once a later session closes (#7111)",
+	async () => {
+		const supervisor = new TaskSupervisor();
+		const open = () => {
+			const scope: C.OwnerScope = { kind: "session", sessionId: randomUUID() };
+			const host = supervisor.bindHostSession({
+				scope,
+				authorizeLaunch() {},
+				createRunner() {
+					throw new Error("command must not launch an agent runner");
+				},
+			});
+			return value(supervisor.openTaskOwner(host, scope));
+		};
+		const ids: string[] = [];
+		const outputFiles = () =>
+			readdirSync(tmpdir()).filter((name) =>
+				ids.some((id) => name.startsWith(`atomic-command-${process.pid}-${id}.`)),
+			).length;
+		const first = open();
+		try {
+			for (let index = 0; index < CLOSED_SESSION_COMMANDS; index++) {
+				const task = value(
+					await supervisor.startCommandTask(
+						first,
+						{ kind: "command", command: "printf kept", terminal: { kind: "pipe" } },
+						`command-${index}` as C.OperationId,
+					),
+				);
+				ids.push(supervisor.taskReference(task).taskId);
+				assert.equal(value(await supervisor.waitForTask(task, CONVERGE_TIMEOUT_MS)).kind, "settled");
+			}
+		} finally {
+			value(await supervisor.closeTaskOwner(first, "session-close"));
+		}
+		assert.equal(outputFiles(), CLOSED_SESSION_COMMANDS, "the session closed last keeps its commands' output");
+		value(await supervisor.closeTaskOwner(open(), "session-close"));
+		assert.equal(outputFiles(), 0, "a session closed before the last one kept its commands' output files");
+	},
+);
+
+test("a busy session's task events do not make an idle session's watcher read every record again (#7111)", () => {
+	const actor = new native.TaskSupervisor();
+	const open = () => {
+		const scope: native.OwnerScope = { kind: "session", sessionId: randomUUID() };
+		return ok(actor.openTaskOwner(actor.bindHostSession(scope), scope));
+	};
+	const idle = open();
+	const busy = open();
+	finishNative(actor, idle, "idle-task");
+	const watch = ok(actor.watchOwnerTasks(idle, () => {}));
+	assert.equal(ok(actor.drainOwnerTasks(watch.lease)).reset, false);
+	for (let index = 0; index < FINISHED_TASK_RETENTION; index++) finishNative(actor, busy, `busy-${index}`);
+	const drained = ok(actor.drainOwnerTasks(watch.lease));
+	assert.equal(drained.reset, false, "the idle session lost no event, so its watcher needs no snapshot");
+	assert.equal(drained.snapshot, undefined);
+	assert.deepEqual(drained.events, []);
+	const idleId = finishNative(actor, idle, "idle-again");
+	const next = ok(actor.drainOwnerTasks(watch.lease));
+	assert.equal(next.reset, false);
+	assert.ok(next.events.some((event) => event.taskId === idleId));
+	actor.disposeSubscription(watch.lease);
+});
+
+test("one drain of many events leaves the records a fresh snapshot shows (#7111)", async () => {
+	const h = await harness({ dispatch: false });
+	const watch = value(h.supervisor.watchOwnerTasks(h.owner));
+	try {
+		const tasks: TaskLease[] = [];
+		for (let index = 0; index < 64; index++) tasks.push(await h.start(`burst-${index}`));
+		const fresh = () => {
+			const snapshot = value(h.supervisor.watchOwnerTasks(h.owner));
+			snapshot.dispose();
+			return snapshot.snapshot.tasks.map((task) => [task.ref.taskId, task.execution.kind, task.cleanup.kind]);
+		};
+		for (let round = 0; round < 8; round++) {
+			// Each round cancels some tasks and starts others, all inside one drain.
+			for (const task of tasks.splice(0, 6)) void h.supervisor.cancelTask(task, "user");
+			for (let index = 0; index < 4; index++) tasks.push(await h.start(`round-${round}-${index}`));
+			watch.drain();
+			assert.deepEqual(
+				watch.snapshot.tasks.map((task) => [task.ref.taskId, task.execution.kind, task.cleanup.kind]),
+				fresh(),
+			);
+		}
+	} finally {
+		watch.dispose();
+		await h.close();
 	}
 });
