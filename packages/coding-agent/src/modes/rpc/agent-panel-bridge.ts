@@ -34,9 +34,10 @@ import {
 	latestSubagentAttempts,
 	supersededSettledAttempts,
 } from "../../core/tasks/completion.js";
-import type { TaskId, TaskRecord } from "../../core/tasks/contracts.js";
+import type { NativeTaskRef, TaskId, TaskRecord } from "../../core/tasks/contracts.js";
 import { taskClockOf, taskClockRunning } from "../../core/tasks/live-elapsed.js";
 import { getOwnerTaskStore, type OwnerTaskStore } from "../../core/tasks/owner-store.js";
+import { taskStoppedForResume } from "../../core/tasks/task-resumer.js";
 import { launchedTaskViewSource, ownerTaskViewSource } from "../../core/tasks/task-view-source.js";
 import { withAgentPanelReturn } from "../interactive/agent-panel-return.js";
 import { type AgentViewBridge, agentViewBridge } from "../interactive/agent-view/agent-view-bridge.ts";
@@ -111,7 +112,24 @@ type PanelRankCache = PanelRanking & {
 	readonly requested: TaskId | undefined;
 	/** Preview sequence number active when this was ranked, or undefined for committed state. */
 	readonly previewSeq: number | undefined;
+	/**
+	 * The released subagents, and whether each was stopped when this was ranked: their resumer stops one with no new
+	 * record or revision.
+	 */
+	readonly released: readonly (readonly [NativeTaskRef, boolean])[];
 };
+
+/** The released subagents among `tasks`, and whether their resumer stopped each. */
+function releasedStops(tasks: readonly TaskRecord[]): (readonly [NativeTaskRef, boolean])[] {
+	const released: (readonly [NativeTaskRef, boolean])[] = [];
+	for (const task of tasks) {
+		if (task.execution.kind !== "settled") continue;
+		const result = task.execution.result;
+		if (result.kind === "cancelled" && result.released !== undefined)
+			released.push([task.ref, taskStoppedForResume(task.ref)]);
+	}
+	return released;
+}
 
 interface PanelRanking {
 	readonly rows: AgentPanelRow[];
@@ -275,7 +293,7 @@ function currentPanelItem(store: OwnerTaskStore | undefined, row: AgentPanelRow)
 /**
  * Whether `row` still shows its task as it is, but for the time: its task still has the record it was derived from. A
  * task's record is replaced when it changes, never changed in place, and what a row shows from outside its record
- * changes only with the panel's revision.
+ * changes only with the panel's revision or a released subagent's stop, which end the ranking this row came from.
  */
 function derivedFromCurrent(store: OwnerTaskStore | undefined, row: AgentPanelRow): boolean {
 	const from = derivedFrom.get(row);
@@ -316,7 +334,8 @@ function rankPanelSession(
 		cached.bridge === bridge &&
 		cached.requested === requested &&
 		cached.previewSeq === previewSeq &&
-		sameIds(cached.dismissed, dismissed)
+		sameIds(cached.dismissed, dismissed) &&
+		cached.released.every(([ref, stopped]) => taskStoppedForResume(ref) === stopped)
 	) {
 		const end = Math.min(cached.rows.length, start + limit);
 		if (end <= start) return rankingOf(cached);
@@ -343,6 +362,7 @@ function rankPanelSession(
 	const extItems = agentPanelExtensionItems(session, state.onSourceError);
 	const source = store === undefined ? undefined : ownerTaskViewSource(store);
 	const tasks = source?.backgroundTasks ?? [];
+	const released = releasedStops(tasks);
 	// A resumed or woken subagent is listed as its latest attempt only.
 	const superseded = tasks.length === 0 ? new Set<TaskId>() : supersededSettledAttempts(tasks);
 	// The subagent the screen shows stays listed while it is shown, finished or not; its own shells are listed under it.
@@ -506,6 +526,7 @@ function rankPanelSession(
 		bridge,
 		requested,
 		previewSeq,
+		released,
 		rows,
 		counts: panelCounts,
 		main,
