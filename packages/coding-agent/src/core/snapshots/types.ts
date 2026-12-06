@@ -66,6 +66,7 @@ export type SnapshotErrorCode =
 	| "storage-not-found"
 	| "request-rejected"
 	| "no-space"
+	| "missing-tool"
 	| "io";
 
 /** Storage problems that mean nothing can be saved until the storage settings change. */

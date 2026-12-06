@@ -49,6 +49,7 @@ Before turning worktree snapshots on, confirm you have:
 - Atomic 0.11.0 or later installed on every machine that saves or restores snapshots.
 - An explicit snapshot storage location (Azure Blob Storage or Azure Data Lake Storage Gen2 (ADLS Gen2), Amazon S3 or an S3-compatible store, Google Cloud Storage, or a local `file://` directory).
 - Mount permissions for your operating system: root (`sudo -n`) or `snapshots.mountHelper` on Linux, an Administrator shell or `snapshots.mountHelper` on Windows, or standard unprivileged `hdiutil` on macOS.
+- On Linux, `git` and the `xfsprogs` package (`mkfs.xfs` and `xfs_repair`), which minimal images such as containers often leave out. Install them with `sudo apt-get install -y git xfsprogs` (Debian, Ubuntu) or `sudo dnf install -y git xfsprogs` (Fedora, RHEL). A container also needs a loop device and the `CAP_SYS_ADMIN` capability, for example `docker run --privileged`.
 
 ## Turn snapshots on
 

@@ -151,7 +151,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		assert.deepEqual(calls(), [["mount", "-o", "loop,nouuid,nosuid,nodev,noatime", imagePath, mountPoint]]);
 	});
 
-	test("reports refused privileged commands as privilege errors and other failures as io", async () => {
+	test("reports refused privileged commands as privilege errors, a tool sudo can't find as missing-tool, and other failures as io", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const dir = makeTempDir();
 		const controller = createDefaultMountController("linux");
@@ -176,6 +176,14 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 				denial,
 			);
 		}
+		respond("mount", { code: 1, stderr: "sudo: mount: command not found\n" });
+		await assert.rejects(
+			controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+			snapshotErrorWith(
+				"missing-tool",
+				"Atomic needs `mount` (from the util-linux package) to mount worktree images, and it isn't installed or isn't on PATH. Install it with `sudo apt-get install -y util-linux` (Debian, Ubuntu) or `sudo dnf install -y util-linux` (Fedora, RHEL), then run the command again.",
+			),
+		);
 		respond("mount", { code: 32, stderr: "mount: wrong fs type\n" });
 		await assert.rejects(
 			controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),

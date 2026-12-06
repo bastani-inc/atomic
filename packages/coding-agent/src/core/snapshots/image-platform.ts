@@ -259,6 +259,60 @@ export function formatBytesHuman(bytes: number): string {
 	return `${bytes} B`;
 }
 
+/** The package each Linux tool Atomic runs for snapshots comes in, and what Atomic runs it for. */
+const LINUX_TOOL_PACKAGES: Readonly<Record<string, { readonly pkg: string; readonly use: string }>> = {
+	"mkfs.xfs": { pkg: "xfsprogs", use: "to make worktree disk images" },
+	xfs_repair: { pkg: "xfsprogs", use: "to check a worktree image before it is saved" },
+	git: { pkg: "git", use: "to check out the repository into a base image" },
+	mount: { pkg: "util-linux", use: "to mount worktree images" },
+	umount: { pkg: "util-linux", use: "to detach worktree images" },
+	fsfreeze: { pkg: "util-linux", use: "to pause a worktree while it is saved" },
+};
+
+/**
+ * The refusal for a tool Atomic runs for snapshots that isn't installed (or isn't on PATH), naming the tool, its
+ * package and, on Linux, the commands that install it.
+ */
+export function missingToolError(command: string, cause?: unknown): SnapshotError {
+	const tool = command.split(/[\\/]/u).at(-1) ?? command;
+	const known = LINUX_TOOL_PACKAGES[tool];
+	const what = known
+		? `\`${tool}\` (from the ${known.pkg} package) ${known.use}`
+		: `\`${tool}\` for worktree snapshots`;
+	const install =
+		known && process.platform === "linux"
+			? `Install it with \`sudo apt-get install -y ${known.pkg}\` (Debian, Ubuntu) or \`sudo dnf install -y ${known.pkg}\` (Fedora, RHEL), then run the command again.`
+			: "Install it, or add the folder that holds it to PATH, then run the command again.";
+	return new SnapshotError({
+		code: "missing-tool",
+		message: `Atomic needs ${what}, and it isn't installed or isn't on PATH. ${install}`,
+		retryable: false,
+		...(cause !== undefined ? { cause } : {}),
+	});
+}
+
+/** The error for `command` that couldn't start: `missing-tool` when it isn't installed, else `io`. */
+async function spawnFailure(
+	command: string,
+	err: NodeJS.ErrnoException,
+	cwd: string | undefined,
+): Promise<SnapshotError> {
+	// A folder to run in that doesn't exist fails with ENOENT too.
+	const cwdExists =
+		cwd === undefined ||
+		(await stat(cwd).then(
+			() => true,
+			() => false,
+		));
+	if (err.code === "ENOENT" && cwdExists) return missingToolError(command, err);
+	return new SnapshotError({
+		code: "io",
+		message: `Failed to execute "${command}": ${err.message}`,
+		retryable: false,
+		cause: err,
+	});
+}
+
 export async function runCommandAsync(
 	command: string,
 	args: readonly string[],
@@ -293,14 +347,7 @@ export async function runCommandAsync(
 
 		child.once("error", (err) => {
 			options.signal?.removeEventListener("abort", onAbort);
-			rejectPromise(
-				new SnapshotError({
-					code: "io",
-					message: `Failed to execute "${command}": ${err.message}`,
-					retryable: false,
-					cause: err,
-				}),
-			);
+			void spawnFailure(command, err, options.cwd).then(rejectPromise);
 		});
 		child.once("close", (code) => {
 			options.signal?.removeEventListener("abort", onAbort);
@@ -774,6 +821,9 @@ async function runLinuxPrivileged(
 
 /** The error for a privileged Linux command that failed with `detail`. */
 function linuxCommandFailure(action: string, detail: string, cause?: unknown): SnapshotError {
+	// `sudo -n TOOL` reports a tool that isn't installed this way rather than with ENOENT.
+	const notFound = /^sudo: ([\w.+-]+): command not found/mu.exec(detail)?.[1];
+	if (notFound !== undefined) return missingToolError(notFound, cause);
 	if (/operation not permitted|permission denied|must be superuser|a password is required/iu.test(detail)) {
 		return linuxPrivilegesError(action, detail);
 	}
@@ -1653,7 +1703,7 @@ async function xfsRepairReport(
 		signal,
 		...(viaFd ? { inheritFds: [target.fd] } : {}),
 	}).catch((error) => {
-		if (signal?.aborted) throw error;
+		if (signal?.aborted || (error instanceof SnapshotError && error.code === "missing-tool")) throw error;
 		throw new SnapshotError({
 			code: "io",
 			message:

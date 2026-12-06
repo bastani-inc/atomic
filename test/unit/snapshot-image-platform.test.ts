@@ -212,10 +212,25 @@ describe("running helper commands", () => {
 		assert.equal(res.exitCode, 1);
 	});
 
-	test("turns a command that cannot start into an io error", async () => {
+	test("turns a command that isn't installed into missing-tool, and one that can't start into an io error", async () => {
+		await assert.rejects(
+			runCommandAsync(node, ["-e", ""], { cwd: join(makeTempDir(), "gone") }),
+			snapshotErrorWith("io", /^Failed to execute ".*": /u),
+			"a folder to run in that doesn't exist isn't a missing tool",
+		);
 		await assert.rejects(
 			runCommandAsync("atomic-command-that-does-not-exist", ["x"]),
-			snapshotErrorWith("io", /^Failed to execute "atomic-command-that-does-not-exist": /u),
+			snapshotErrorWith(
+				"missing-tool",
+				/^Atomic needs `atomic-command-that-does-not-exist` for worktree snapshots/u,
+			),
+		);
+		if (process.platform === "win32") return;
+		const notExecutable = join(makeTempDir(), "not-executable");
+		writeFileSync(notExecutable, "#!/bin/sh\n", { mode: 0o600 });
+		await assert.rejects(
+			runCommandAsync(notExecutable, []),
+			snapshotErrorWith("io", /^Failed to execute ".*not-executable": /u),
 		);
 	});
 
