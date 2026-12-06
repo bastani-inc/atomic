@@ -1082,8 +1082,9 @@ export interface SavedFilesAtEntry {
 	/** When that version was saved, as an ISO 8601 time. */
 	readonly savedAt: string;
 	/**
-	 * True when it is also the last version saved where the conversation is now, so restoring would change nothing. False
-	 * while a restore of files that stopped part way is unfinished, since the files are then partly from another version.
+	 * True when the worktree's files were last saved as this version, so restoring it would change nothing but edits
+	 * made since. False while a restore of files that stopped part way is unfinished, since the files are then partly
+	 * from another version.
 	 */
 	readonly isCurrent: boolean;
 }
