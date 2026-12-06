@@ -611,6 +611,39 @@ describe("making a live worktree hold an earlier version's files in place", () =
 	);
 
 	test.skipIf(!unprivileged)(
+		"an entry that must go back to a folder that can no longer be opened is kept in the private folder too",
+		async () => {
+			const earlier = folder("atomic-files-earlier-");
+			const live = folder("atomic-files-live-");
+			mkdirSync(join(earlier, "logs"));
+			write(join(live, "logs/extra.log"), "made before the save\n");
+			chmodSync(join(live, "logs/extra.log"), 0o644);
+
+			let report: Awaited<ReturnType<typeof makeTreeMatch>>;
+			try {
+				report = await makeTreeMatch(earlier, live, {
+					saved: savedCopy(live),
+					keep: () => false,
+					check: async (privateFolder) => {
+						chmodSync(asideByContent(live, privateFolder, "made before the save\n"), 0o444);
+						// Nobody may open the folder now, Atomic included.
+						chmodSync(join(live, "logs"), 0o000);
+						return true;
+					},
+				});
+			} finally {
+				chmodSync(join(live, "logs"), 0o755);
+			}
+
+			assert.ok(report.kept.includes("logs/extra.log"));
+			assert.ok(report.keptIn !== undefined);
+			const keptCopy = join(live, report.keptIn, "kept/logs/extra.log");
+			assert.equal(readFileSync(keptCopy, "utf8"), "made before the save\n");
+			chmodSync(keptCopy, 0o644);
+		},
+	);
+
+	test.skipIf(!unprivileged)(
 		"a file that can't be moved out of the way (its folder is read-only) stays and is reported, and the rest goes on",
 		async () => {
 			const earlier = folder("atomic-files-earlier-");
