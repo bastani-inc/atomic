@@ -672,13 +672,16 @@ parentPort.on("message", (msg) => {
 					}
 					if (request.engine === "native-only") return [];
 				}
-				const re = request.literal ? undefined : new RegExp(request.pattern, request.flags);
-				const needle = request.ignoreCase ? request.pattern.toLowerCase() : request.pattern;
+				// The "lines" request's matching.
+				const re = !request.literal
+					? new RegExp(request.pattern, request.flags)
+					: request.ignoreCase
+						? literalRegExp(request.pattern, "iu")
+						: undefined;
 				const hits = [];
 				for (let i = 0; i < lines.length; i++) {
 					const line = lines[i];
-					const hit = re ? re.test(line) : (request.ignoreCase ? line.toLowerCase() : line).includes(needle);
-					if (hit) hits.push(i);
+					if (re ? re.test(line) : line.includes(request.pattern)) hits.push(i);
 				}
 				return hits;
 			};
