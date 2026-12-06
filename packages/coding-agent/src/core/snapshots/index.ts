@@ -147,6 +147,7 @@ export {
 	registerMountBinding,
 	resolveWorktreeStateDir,
 	restoreMarkerPath,
+	settleListingReads,
 	type WorktreeChainMarker,
 	type WorktreeIdentitySettings,
 	type WorktreeRestoreMarker,

@@ -2707,23 +2707,7 @@ export async function attachImageReadOnly(
 	if (format === "xfs-raw" && process.platform === "linux") {
 		// A read-only loop device: nothing, not even the file system's own log, writes the image. An image whose log still
 		// needs replaying is refused, and the caller falls back to its stricter rule.
-		const undoPartialAttach = () =>
-			runLinuxPrivileged("umount", [folder], `unmount "${folder}"`, undefined, "/").catch(() => undefined);
-		try {
-			await runLinuxPrivileged(
-				"mount",
-				["-o", "loop,ro,nouuid,nosuid,nodev,noexec,noatime", imagePath, folder],
-				`attach "${imagePath}" read-only at "${folder}"`,
-				signal,
-				"/",
-			);
-		} catch (error) {
-			if (await isLinuxMountPointMounted(folder).catch(() => false)) await undoPartialAttach();
-			throw error;
-		}
-		return async () => {
-			await runLinuxPrivileged("umount", [folder], `unmount the read-only attach of "${imagePath}"`, undefined, "/");
-		};
+		return await attachLinuxLoop(imagePath, folder, "ro", signal);
 	}
 	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
 }
@@ -2847,6 +2831,46 @@ async function mayStillRun(pid: number, started: string): Promise<boolean> {
 }
 
 /**
+ * Attaches the private copy of a Linux worktree image at `copyPath` (one only the caller opens, see
+ * stageLinuxImageCopy) read-write at `folder`, so XFS first replays the copy's log, as the next mount of the image it
+ * was copied from does: a copy of a paused worktree, or of an image saved from one, holds a log that still needs
+ * replaying, which a read-only attach refuses. The caller only reads the files. Returns the function that detaches it.
+ */
+export async function attachPrivateLinuxCopy(
+	copyPath: string,
+	folder: string,
+	signal?: AbortSignal,
+): Promise<() => Promise<void>> {
+	return await attachLinuxLoop(copyPath, folder, "rw", signal);
+}
+
+async function attachLinuxLoop(
+	imagePath: string,
+	folder: string,
+	access: "ro" | "rw",
+	signal?: AbortSignal,
+): Promise<() => Promise<void>> {
+	const what = access === "ro" ? "read-only" : "private copy";
+	const undoPartialAttach = () =>
+		runLinuxPrivileged("umount", [folder], `unmount "${folder}"`, undefined, "/").catch(() => undefined);
+	try {
+		await runLinuxPrivileged(
+			"mount",
+			["-o", `loop,${access === "ro" ? "ro," : ""}nouuid,nosuid,nodev,noexec,noatime`, imagePath, folder],
+			access === "ro" ? `attach "${imagePath}" read-only at "${folder}"` : `attach "${imagePath}" at "${folder}"`,
+			signal,
+			"/",
+		);
+	} catch (error) {
+		if (await isLinuxMountPointMounted(folder).catch(() => false)) await undoPartialAttach();
+		throw error;
+	}
+	return async () => {
+		await runLinuxPrivileged("umount", [folder], `unmount the ${what} attach of "${imagePath}"`, undefined, "/");
+	};
+}
+
+/**
  * A private quick (reflink) copy of the Linux worktree image at `imagePath`, made in a new listing staging folder
  * beside it (see LISTING_STAGING_PREFIX in markers.ts), whose path this returns; `undefined` where the folder can't make
  * a quick copy. Nothing else opens the copy, so it keeps exactly what the image held when it was copied.
@@ -2899,8 +2923,10 @@ export async function detachStaleListingAttach(staging: string): Promise<void> {
 		.filter((mount) => mount?.mountPoint === folder);
 	if (mounts.length !== 1) return;
 	const mount = mounts[0]!;
-	// A log replay mounts its own private copy read-write; anything else mounted here must be read-only.
-	const ownCopyReadWrite = basename(path).startsWith(".atomic-logclean-");
+	// A log replay, or a listing read of the folder's own private copy, mounts that copy read-write; anything else
+	// mounted here must be read-only.
+	const ownCopyReadWrite =
+		basename(path).startsWith(".atomic-logclean-") || expected === resolve(listingStagingCopy(path));
 	if (
 		(!ownCopyReadWrite && !mount.options.split(",").includes("ro")) ||
 		mount.fsType !== "xfs" ||

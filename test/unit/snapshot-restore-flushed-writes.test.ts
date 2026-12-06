@@ -23,6 +23,7 @@ import {
 	mountFolderOlderThanRestore,
 	prepareTestBase,
 	readImageSlice,
+	recordFilesOf,
 	removeSnapshotSandboxes,
 	type SnapshotSandbox,
 	snapshotSettings,
@@ -64,6 +65,8 @@ describe("restore re-checks the worktree right before replacing it", () => {
 		await mountFolderOlderThanRestore(mountB);
 		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		// A stand-in for a worktree whose files Atomic has a record of (a host's controller records none).
+		await recordFilesOf(await stateDirOf(env.sandbox, mountB), mountB);
 		writeImageBlock(env.imageA, BLOCK * 7, 0xc7);
 		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
 		env.hooks.onUnmount = (mountPoint, imagePath) => {
@@ -96,6 +99,8 @@ describe("restore re-checks the worktree right before replacing it", () => {
 		await mountFolderOlderThanRestore(mountB);
 		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		// A stand-in for a worktree whose files Atomic has a record of (a host's controller records none).
+		await recordFilesOf(await stateDirOf(env.sandbox, mountB), mountB);
 		writeImageBlock(env.imageA, BLOCK * 7, 0xc7);
 		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
 		env.hooks.onUnmount = (mountPoint, imagePath) => {

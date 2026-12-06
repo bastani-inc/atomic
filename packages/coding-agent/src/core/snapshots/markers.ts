@@ -431,6 +431,16 @@ export function recordBackgroundListing(
 	});
 }
 
+/**
+ * Waits until every listing read this process runs in the background has settled and kept what it found. A process
+ * that ends while one still runs loses that listing, and the next save of the worktree then runs in full.
+ */
+export async function settleListingReads(): Promise<void> {
+	while (listingReadsInFlight.size > 0) {
+		await Promise.all([...listingReadsInFlight.values()].map((read) => read.settled));
+	}
+}
+
 /** The chain marker fields that record a generation's listing. */
 export type ListingMarkerFields = Pick<
 	WorktreeChainMarker,

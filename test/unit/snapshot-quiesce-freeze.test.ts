@@ -46,10 +46,15 @@ import {
 import {
 	isSnapshotError,
 	readBackingFileStamp,
+	resolveWorktreeStateDir,
 	turnEndSnapshotSupport,
 	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
-import { sweepStaleImageTempFiles, tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import {
+	settleListingReads,
+	sweepStaleImageTempFiles,
+	tempOwnerTag,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { readWorktreeListing } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
 const tempDirs: string[] = [];
@@ -864,7 +869,7 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 
 describe("cleaning up after a process was killed while it read a copy's listing", () => {
 	test.skipIf(!canMountXfs)(
-		"detaches only the read-only image its folder names, then removes the copy and its folder; anything else stays",
+		"detaches only the image its folder names (read-only, or its own copy read-write), then removes the copy and its folder; anything else stays",
 		async () => {
 			const root = makeTempDir("atomic-sweep-listing-", xfsRoot);
 			const tag = await tempOwnerTag();
@@ -872,19 +877,31 @@ describe("cleaning up after a process was killed while it read a copy's listing"
 			const named = join(root, `.atomic-listing-4194399-${tag}-x`);
 			const otherImage = join(root, `.atomic-listing-4194398-${tag}-y`);
 			const tmpfs = join(root, `.atomic-listing-4194397-${tag}-z`);
-			for (const staging of [named, otherImage, tmpfs]) {
+			// Its own private copy, attached read-write so its log was replayed.
+			const ownCopy = join(root, `.atomic-listing-4194396-${tag}-w`);
+			// Another image in the folder, attached read-write: only the folder's own copy may be.
+			const writable = join(root, `.atomic-listing-4194395-${tag}-v`);
+			for (const staging of [named, otherImage, tmpfs, ownCopy, writable]) {
 				mkdirSync(join(staging, "mnt"), { recursive: true, mode: 0o700 });
 			}
-			for (const staging of [named, otherImage]) {
+			const attached = [
+				[named, "copy.img", "ro,"],
+				[otherImage, "copy.img", "ro,"],
+				[ownCopy, "copy.img", ""],
+				[writable, "other.img", ""],
+			] as const;
+			for (const [staging, file, access] of attached) {
 				await controller.createImage!({
-					imagePath: join(staging, "copy.img"),
+					imagePath: join(staging, file),
 					sizeBytes: 512 * 1024 * 1024,
 					format: "xfs-raw",
 				});
-				const attach = ["-n", "mount", "-o", "loop,ro,nouuid,nosuid,nodev,noexec,noatime"];
-				assert.equal(spawnSync("sudo", [...attach, join(staging, "copy.img"), join(staging, "mnt")]).status, 0);
+				const attach = ["-n", "mount", "-o", `loop,${access}nouuid,nosuid,nodev,noexec,noatime`];
+				assert.equal(spawnSync("sudo", [...attach, join(staging, file), join(staging, "mnt")]).status, 0);
 			}
 			writeFileSync(join(named, "image"), join(named, "copy.img"));
+			writeFileSync(join(ownCopy, "image"), join(ownCopy, "copy.img"));
+			writeFileSync(join(writable, "image"), join(writable, "other.img"));
 			// Names another image than the one attached there.
 			writeFileSync(join(otherImage, "image"), join(root, "worktree.img"));
 			assert.equal(
@@ -895,10 +912,16 @@ describe("cleaning up after a process was killed while it read a copy's listing"
 			try {
 				await sweepStaleImageTempFiles([root], { reclaimStaleAttach: detachStaleListingAttach });
 				assert.equal(existsSync(named), false, "the named copy was detached and removed");
+				assert.equal(
+					existsSync(ownCopy),
+					false,
+					"the folder's own copy, attached read-write, was detached and removed",
+				);
 				assert.ok(existsSync(join(otherImage, "copy.img")), "a copy the record doesn't name stays attached");
 				assert.ok(existsSync(join(tmpfs, "mnt")), "another kind of mount stays where it is");
+				assert.ok(existsSync(join(writable, "other.img")), "another image attached read-write stays attached");
 			} finally {
-				for (const staging of [named, otherImage, tmpfs]) {
+				for (const staging of [named, otherImage, tmpfs, ownCopy, writable]) {
 					spawnSync("sudo", ["-n", "umount", join(staging, "mnt")], { stdio: "ignore" });
 				}
 			}
@@ -1113,9 +1136,9 @@ describe("a folder that changes while a save gets ready to pause it", () => {
 	});
 });
 
-describe("a save of a real XFS worktree mounts no copy of it", () => {
+describe("a save of a real XFS worktree mounts no copy of it for a check", () => {
 	test.skipIf(!canMountXfs)(
-		"a turn-end save and a release save run no xfs_repair and mount nothing but the worktree itself",
+		"a turn-end save and a release save run no xfs_repair, and mount only the worktree and, to read its listing, a private copy in a private folder beside the image",
 		async () => {
 			const root = makeTempDir("atomic-no-copy-mount-", xfsRoot);
 			const agentDir = join(root, "agent");
@@ -1178,6 +1201,7 @@ describe("a save of a real XFS worktree mounts no copy of it", () => {
 				});
 				assert.equal(released.saved, true, released.saved ? "" : released.error.message);
 			} finally {
+				await settleListingReads();
 				process.env.PATH = savedPath;
 				spawnSync("sudo", ["-n", "umount", mountA], { stdio: "ignore" });
 			}
@@ -1189,10 +1213,19 @@ describe("a save of a real XFS worktree mounts no copy of it", () => {
 			const mounts = commands
 				.map((line) => line.split(" "))
 				.filter((words) => words.includes("mount"))
-				.map((words) => words.at(-1));
+				.map((words) => [words.at(-2), words.at(-1)]);
+			// A listing staging folder (`.atomic-listing-*`) inside the image folder, mounting the copy it holds.
+			const listingCopy = (source: string | undefined, target: string | undefined) =>
+				target?.startsWith(`${snapshots.imageDir}/`) === true &&
+				/\/\.atomic-listing-[^/]+\/mnt$/u.test(target) &&
+				source === join(dirname(target), "copy.img");
 			assert.ok(
-				mounts.every((target) => target === mountA),
-				`a save mounted something other than the worktree: ${JSON.stringify(commands)}`,
+				mounts.every(([source, target]) => target === mountA || listingCopy(source, target)),
+				`a save mounted something other than the worktree and its listing copy: ${JSON.stringify(commands)}`,
+			);
+			assert.ok(
+				mounts.some(([source, target]) => listingCopy(source, target)),
+				"the turn-end save read its copy's listing",
 			);
 		},
 	);
@@ -1305,8 +1338,12 @@ describe("an idle worktree on a real XFS mount", () => {
 			});
 			writeFileSync(join(mountA, "work.txt"), "first\n");
 
-			const save = () =>
-				saveSnapshot({ cwd: mountA, chain: "idle", reason: "turn-end", snapshots, agentDir, env: {} });
+			// Each save is started once the listing the previous one reads in the background is kept; one started while
+			// it is still read saves in full.
+			const save = async () => {
+				await settleListingReads();
+				return await saveSnapshot({ cwd: mountA, chain: "idle", reason: "turn-end", snapshots, agentDir, env: {} });
+			};
 			const first = await save();
 			assert.equal(first.saved, true, first.saved ? "" : first.error.message);
 			if (!first.saved) throw new Error("unreachable");
@@ -1330,6 +1367,100 @@ describe("an idle worktree on a real XFS mount", () => {
 			unmount();
 		}
 	});
+});
+
+describe("the listing a save records before its process ends", () => {
+	const setUp = async (prefix: string) => {
+		const root = makeTempDir(prefix, xfsRoot);
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		const mountA = join(root, "mnt-a");
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(join(root, "store")).toString(),
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes: 512 * 1024 * 1024,
+		};
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ snapshots }));
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: snapshots.imageSizeBytes,
+			setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		await initSnapshotWorktree({
+			cwd: mountA,
+			baseId: prepared.base.baseId,
+			chain: "ends",
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		await settleListingReads();
+		return { root, agentDir, mountA, snapshots };
+	};
+
+	test.skipIf(!canMountXfs)(
+		"from the command line: the command ends once the listing is kept, so the next save with nothing changed stores nothing",
+		async () => {
+			const { root, agentDir, mountA } = await setUp("atomic-cli-listing-");
+			const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
+			const save = async () => {
+				const out: string[] = [];
+				const err: string[] = [];
+				const code = await runSnapshotsCommand(["save", "--worktree", mountA, "--json"], {
+					cwd: root,
+					agentDir,
+					env: {},
+					stdout: (line) => out.push(line),
+					stderr: (line) => err.push(line),
+				});
+				assert.equal(code, 0, err.join("\n"));
+				return JSON.parse(out.join("\n")) as { generation: number; unchanged?: boolean; uploadedBytes: number };
+			};
+			try {
+				writeFileSync(join(mountA, "work.txt"), "first\n");
+				const first = await save();
+				// Nothing else waits for the read the first command started, as when each save is its own process.
+				const second = await save();
+				assert.equal(second.unchanged, true);
+				assert.equal(second.generation, first.generation);
+				assert.equal(second.uploadedBytes, 0);
+			} finally {
+				await settleListingReads();
+				spawnSync("sudo", ["-n", "umount", mountA], { stdio: "ignore" });
+			}
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
+		"a release save that keeps the worktree mounted, the last of a session, records the listing before it returns",
+		async () => {
+			const { agentDir, mountA, snapshots } = await setUp("atomic-release-listing-");
+			try {
+				writeFileSync(join(mountA, "work.txt"), "first\n");
+				const saved = await saveSnapshot({
+					cwd: mountA,
+					chain: "ends",
+					reason: "release",
+					keepMounted: true,
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+				const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, mountA);
+				const marker = JSON.parse(readFileSync(join(stateDir, "chain.json"), "utf8")) as Record<string, unknown>;
+				assert.equal(marker.backgroundListing, undefined);
+				assert.match(String(marker.worktreeListingDigest), /^[0-9a-f]{64}$/u);
+			} finally {
+				await settleListingReads();
+				spawnSync("sudo", ["-n", "umount", mountA], { stdio: "ignore" });
+			}
+		},
+	);
 });
 
 describe("mounting worktree images on Linux", () => {

@@ -10,6 +10,7 @@ import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
 	attachImageReadOnly,
+	attachPrivateLinuxCopy,
 	imageAttachedAnywhere,
 	isStillAttachedError,
 	type SavedContentListing,
@@ -39,8 +40,9 @@ function osOfImageFormat(format: WorktreeImageFormat): NodeJS.Platform {
 }
 
 /**
- * Attaches `imagePath` read-only at the `mnt` folder of the staging folder `staging`, reads its listing and detaches it,
- * then removes the staging folder (with any copy in it). `undefined` when the image can't be attached or read. Throws
+ * Attaches `imagePath` at the `mnt` folder of the staging folder `staging` (read-only, or, for the folder's own private
+ * copy, read-write so its log is replayed), reads its listing and detaches it, then removes the staging folder (with any
+ * copy in it). `undefined` when the image can't be attached or read. Throws
  * the caller's abort reason when it stops, and a still-attached error (see stillAttachedError) when the detach isn't
  * confirmed; the staging folder then stays, so a later sweep can't remove a copy that is still attached.
  */
@@ -57,7 +59,10 @@ async function readListingInStaging(
 		await mkdir(folder, { mode: 0o700 });
 		// Names the one image a later sweep may detach here, should this process be killed while it is attached.
 		await writeFile(listingStagingImageRecord(staging), resolve(imagePath), { mode: 0o600, flag: "wx" });
-		const detach = await attachImageReadOnly(imagePath, format, folder, signal);
+		const detach =
+			imagePath === listingStagingCopy(staging)
+				? await attachPrivateLinuxCopy(imagePath, folder, signal)
+				: await attachImageReadOnly(imagePath, format, folder, signal);
 		listing = await readWorktreeListing(folder, { os: osOfImageFormat(format), signal }).catch((error: unknown) => {
 			failure = error;
 			return undefined;
