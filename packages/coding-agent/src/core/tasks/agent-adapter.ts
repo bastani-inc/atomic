@@ -327,6 +327,36 @@ export class AgentTaskHost {
 		return this.supervisor.retireUnstartedCommands(this.owner);
 	}
 
+	/**
+	 * This owner as a holder whose authority can end first sees it: every use runs `check` first and throws what it throws,
+	 * also a use of its `ownerBinding` owner. An extension generation holds its session's owner this way, so the owner
+	 * outlives a reload while what the retired generation kept of it stops working.
+	 */
+	boundTo(check: () => void): AgentTaskHost {
+		const bound: AgentTaskHost = Object.create(this);
+		const checked =
+			<A extends unknown[], R>(operation: (...args: A) => R) =>
+			(...args: A): R => {
+				check();
+				return operation(...args);
+			};
+		Object.defineProperties(bound, {
+			owner: { value: this.supervisor.deriveOwnerLease(this.owner, check) },
+			// What changes the owner's own state changes it on the owner, not on this view of it.
+			updateBinding: {
+				value: checked((binding: Omit<AgentTaskHostBinding, "scope">) => this.updateBinding(binding)),
+			},
+			pauseTasks: { value: checked(() => this.pauseTasks()) },
+			resumeTasks: { value: checked(() => this.resumeTasks()) },
+			yieldTaskWaits: { value: checked((reason: C.YieldReason) => this.yieldTaskWaits(reason)) },
+			clearSessionHeartbeatState: {
+				value: checked((sessionId: string) => this.clearSessionHeartbeatState(sessionId)),
+			},
+			close: { value: checked((cause: C.OwnerCloseCause) => this.close(cause)) },
+		});
+		return bound;
+	}
+
 	/** Marks `taskId` as stopped by a reload of the owning session, so its notice says so if it ends cancelled. */
 	noteReloadStop(taskId: C.TaskId): void {
 		const task = this.resolveTask(taskId);

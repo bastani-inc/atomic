@@ -8,7 +8,6 @@ import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { afterEach, describe, test, vi } from "vitest";
 import type { AgentSessionInternalSurface } from "../src/core/agent-session-methods.js";
-import { replaceSessionTaskOwner } from "../src/core/agent-session-tasks.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
 import {
@@ -310,19 +309,23 @@ describe("a restored completion notice describes its own task, not a new one tha
 	for (const mode of ["foreground", "background"] as const) {
 		test(`a new ${mode} shell with the restored task's id leaves the restored notice whole and shown once (#5047)`, async () => {
 			const manager = SessionManager.inMemory();
-			const harness = await createHarness({ sessionManager: manager });
-			const session = harness.session as unknown as AgentSessionInternalSurface;
+			const earlier = await createHarness({ sessionManager: manager });
+			let harness: Awaited<ReturnType<typeof createHarness>> | undefined;
 			try {
 				// A restarted process restarts its counters: the next owner gets the ids an earlier process's owner had.
-				const [, environment, owner] = /^owner-(\d+)-(\d+)$/.exec(ownerIdOf(session)) ?? [];
+				const [, environment, owner] =
+					/^owner-(\d+)-(\d+)$/.exec(ownerIdOf(earlier.session as unknown as AgentSessionInternalSurface)) ?? [];
 				const nextOwner = `${environment}-${Number(owner) + 1}`;
+				await earlier.session.dispose();
 				await manager.appendCustomEntry("task-completion-intent", {
 					...intent,
 					ownerId: `owner-${nextOwner}`,
 					taskId: `task-${nextOwner}-0`,
 					result: { kind: "failed", code: "fixture", message: "OLD TASK FAILED: tests red" },
 				});
-				replaceSessionTaskOwner(session);
+				// The session reopens in the restarted process.
+				harness = await createHarness({ sessionManager: manager });
+				const session = harness.session as unknown as AgentSessionInternalSurface;
 				assert.equal(ownerIdOf(session), `owner-${nextOwner}`);
 				const commandOwner = session._getCommandTaskOwner()!;
 				const started = await commandOwner.supervisor.startCommandTask(
@@ -368,7 +371,8 @@ describe("a restored completion notice describes its own task, not a new one tha
 				assert.match(text, /OLD TASK FAILED: tests red/);
 				assert.doesNotMatch(text, /NEW TASK OUTPUT|new unrelated command/);
 			} finally {
-				await harness.cleanup();
+				await harness?.cleanup();
+				await earlier.cleanup();
 			}
 		});
 	}

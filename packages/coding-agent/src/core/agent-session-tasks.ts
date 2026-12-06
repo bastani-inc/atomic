@@ -560,20 +560,21 @@ export async function closeSessionTasks(this: AgentSession): Promise<void> {
 
 /**
  * A reload keeps this session's task owner: its shells run on and stay waitable and killable by their ids, though nothing
- * launches until the reloaded session opens. Commands still waiting for a shell-command slot never start, and the
- * session's subagents stop, quit so they stay resumable or cancelled when they cannot be. Background history reads end,
- * as they do at close. The notices of the tasks this stops reach the reloaded session.
- *
- * Runs in the reload's first synchronous step, so no waiting command starts meanwhile, and before the reloading
- * extensions are sealed, since a subagent quits through the extension that launched it.
+ * launches until the reloaded session opens. `retiring` is its commands that wait for a slot, which the reload stops in
+ * its first synchronous step. The session's subagents stop too: quit so they stay resumable, or cancelled when they cannot
+ * be. Background history reads end, as they do at close. The notices of the tasks this stops reach the reloaded session.
  */
-export async function stopSessionTasksForReload(session: AgentSession): Promise<void> {
+export async function stopSessionTasksForReload(
+	session: AgentSession,
+	retiring: Promise<void> | undefined,
+): Promise<void> {
 	const host = session._agentTaskHost;
-	const retiring = host?.retireUnstartedCommands();
 	const history = session._historyTasks;
 	session._historyTasks = undefined;
 	session._parentCommandTaskOwner?.unbind(session.sessionManager.getSessionId());
-	await Promise.all([retiring, history?.close(), host && stopAgentTasksForReload(host)]);
+	// A subagent quits through the extension that launched it, whose input the reload sealed: as its cleanup.
+	const runner = session._extensionRunner;
+	await Promise.all([retiring, history?.close(), host && runner.runCleanup(() => stopAgentTasksForReload(host))]);
 }
 
 async function stopAgentTasksForReload(host: AgentTaskHost): Promise<void> {

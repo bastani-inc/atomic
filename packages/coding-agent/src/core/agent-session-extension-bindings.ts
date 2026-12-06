@@ -845,10 +845,12 @@ async function reloadAdmitted(this: AgentSession, options?: AgentSessionReloadOp
 	try {
 		abortSessionWork(this);
 		this.abortBash();
-		// The task owner outlives the reload: its shells run on. Stopping its other tasks starts in this synchronous step.
-		await stopSessionTasksForReload(this);
 		this._extensionRunner.sealHostInput();
+		// The task owner outlives the reload: its shells run on. In this first synchronous step, its commands that wait
+		// for a slot are stopped, so none starts while the session reloads.
+		const retiring = this._agentTaskHost?.retireUnstartedCommands();
 		if (this.isStreaming || this._activePromptCount > 0) await this.abort();
+		await stopSessionTasksForReload(this, retiring);
 		// A notice delivered as the reload began finishes first; later ones wait for the reloaded session.
 		await this._taskCompletionOutbox?.flush();
 		await drainSessionWork(this, true);

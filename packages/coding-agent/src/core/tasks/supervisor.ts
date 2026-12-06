@@ -340,7 +340,10 @@ type SlotClaim = {
 	deferred: boolean;
 	/** A deferred command's start was asked for once its slot and its task were both there. */
 	released: boolean;
-	/** A deferred command's process was let run. */
+	/**
+	 * A deferred command was let go to run: its worker spawns its process, which can appear a moment later. That decision
+	 * is its start; a reload after it lets it run, as it does a command whose launch got a slot and whose spawn is under way.
+	 */
 	started: boolean;
 	/** The owner's session reloaded before this deferred command started: it never starts (see `retireUnstartedCommands`). */
 	retired: boolean;
@@ -408,6 +411,8 @@ const environment = {
 	ownerIds: new Map<C.OwnerId, OwnerLease>(),
 	/** Every open owner, whose host's settings set the shell-command slot limits. */
 	openOwners: new Set<OwnerState>(),
+	/** What each owner capability made by `deriveOwnerLease` checks before every use. */
+	ownerChecks: new WeakMap<OwnerLease, () => void>(),
 	/** One set of shell-command slots for the whole process: every owner's and every subagent's shells. */
 	commandSlots: new CommandSlotQueue<SlotClaim>(commandSlotLimits),
 };
@@ -1491,6 +1496,18 @@ export class TaskSupervisor {
 		Object.freeze(host);
 		this.#hosts.set(host, { native: this.#native.bindHostSession(binding.scope), binding });
 		return host;
+	}
+	/**
+	 * Another capability for the same owner that runs `check` before every use and throws what it throws, for a holder
+	 * whose authority can end before the owner does.
+	 */
+	deriveOwnerLease(owner: OwnerLease, check: () => void): OwnerLease {
+		const state = this.#owner(owner);
+		const derived = new OwnerCapability();
+		Object.freeze(derived);
+		this.#owners.set(derived, state);
+		environment.ownerChecks.set(derived, check);
+		return derived;
 	}
 	openTaskOwner(host: HostSession, scope: C.OwnerScope): C.Result<OwnerLease, C.OwnerError> {
 		const state = this.#host(host);
@@ -2703,6 +2720,7 @@ export class TaskSupervisor {
 	#owner(owner: OwnerLease): OwnerState {
 		const state = this.#owners.get(owner);
 		if (!state) throw new TypeError("Foreign owner capability");
+		environment.ownerChecks.get(owner)?.();
 		return state;
 	}
 	#task(task: TaskLease): TaskState {

@@ -640,12 +640,13 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 #### Reload lifecycle and resource ownership {#reload-lifecycle-and-resource-ownership}
 
 - **Transactional vs. ordinary reload:** When `/reload` (or `session.reload()`) runs transactionally, Atomic loads and initializes the next extension generation before retiring the previous one. If the reload fails, the previous generation stays active; in an ordinary (non-transactional) reload, failure leaves extensions unloaded. Both clean up newly acquired resources and report cleanup failures through an `AggregateError` tagged with `code: "ShutdownFailed"`.
-- **Background tasks across reload:** `session.reload()` reloads settings and extensions, not processes. It keeps the session's task owner, so `ctx.getAgentTaskHost()` returns the same owner before and after the reload:
+- **Background tasks across reload:** `session.reload()` reloads settings and extensions, not processes. It keeps the session's task owner, so the reloaded generation's `ctx.getAgentTaskHost()` reaches the tasks started before the reload:
   - Background shells keep running. The `bash`, `powershell`, and `kill` tools take the task IDs they had before the reload, and completion notices arrive after the reload.
   - While the reload runs, the owner refuses new launches, including a subagent's shells, with `Task owner is closed`.
   - A shell command still queued for a slot never starts. It settles as `{ kind: "cancelled", cause: "owner-close", reload: true }`.
   - Each running subagent is quit through the extension that launched it, the way `subagent({ action: "quit", id })` quits it. It settles with `cause: "quit"` and `reload: true` and stays resumable. A subagent that no extension quits is cancelled with `cause: "owner-close"` and `reload: true`.
   - Background `history-N` tasks are cancelled.
+  - A task owner that an extension got from `ctx.getAgentTaskHost()` before the reload, and the owner in its `ownerBinding`, refuse every use after it with the same stale-context error as the rest of that extension's old context. Get the owner again from the reloaded generation's context.
 - **Publishing state safely on reload:** Acquire shared resources in `session_start` (or register `session_shutdown` immediately if acquired earlier). To avoid leaking partial state when a reload rolls back, wrap side effects (such as emitting a "ready" event or registering global handles) with `publishExtensionContextEffect(ctx, effect)` — it runs only if the reload succeeds (`"start"` phase after the old generation retires, or `"commit"` phase synchronously right before the swap). Register synchronous teardown for when a generation retires with `registerExtensionContextRetirementEffect(ctx, dispose)`. Never cache `ctx.ui` across reloads.
 
 ```typescript
