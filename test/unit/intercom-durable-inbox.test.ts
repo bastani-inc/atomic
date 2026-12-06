@@ -177,6 +177,29 @@ test("messages that arrive together while each save is slow are all confirmed wi
 	);
 }, 30_000);
 
+test("an arriving message is settled unsaved, not left waiting, when reading the session to save it fails", async () => {
+	const acks: string[] = [];
+	let stale = true;
+	const inbox = new DurableInbox({
+		durable: () => true,
+		entries: () => {
+			if (!stale) return [];
+			stale = false;
+			throw new Error("This extension ctx is stale after session replacement or reload.");
+		},
+		appendHandled: async () => {},
+		append: async () => {},
+	});
+	const settled = await Promise.race([
+		inbox.receive(peer, message("stale"), undefined, () => acks.push("stale")),
+		new Promise<"still waiting">((resolveWait) => setTimeout(() => resolveWait("still waiting"), 1_000)),
+	]);
+	assert.equal(settled, "unsaved");
+	assert.equal(acks.length, 0, "a message that was not saved is not confirmed");
+	assert.equal(await inbox.receive(peer, message("later"), undefined, () => acks.push("later")), "fresh");
+	assert.equal(acks.join(), "later", "the inbox goes on saving what arrives after");
+});
+
 test("a message is shown once by id whichever of the idle flush, foreground detach or terminal barrier takes it (#3761)", () => {
 	const consumed = new Set<string>();
 	const queue = new InboundIdleQueue(() => consumed);
