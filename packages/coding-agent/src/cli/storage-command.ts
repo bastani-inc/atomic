@@ -123,7 +123,7 @@ Commands:
            finishes that work now. Sessions stay usable meanwhile; Ctrl+C stops it, keeping what it
            indexed, and the next run goes on from there. Progress goes to stderr.
            index status: show how much of the history the index covers and whether a running Atomic
-           session is catching it up. JSONL and in-memory storage keep no index.
+           session is indexing the rest. JSONL and in-memory storage keep no index.
 
 Options:
   --json                status, index: print the result as JSON
@@ -1055,7 +1055,7 @@ const INDEX_PROGRESS_MS = 10_000;
 /**
  * `atomic storage index`: indexes every session the history search index does not cover through its last entry, most
  * recently modified first. Ctrl+C stops it after the write in progress; what it wrote stays. `atomic storage index
- * status` shows the coverage and whether a running Atomic session is catching it up.
+ * status` shows the coverage and whether a running Atomic session is indexing the rest.
  */
 async function indexHistory(
 	command: Extract<StorageCommand, { kind: "index" }>,
@@ -1088,7 +1088,7 @@ async function indexHistory(
 				return 0;
 			}
 			log(`${coverageLine(summary)} Sessions of one entry are not counted.`);
-			if (backfill === "running") log("Background indexing: an Atomic session is catching up the rest.");
+			if (backfill === "running") log("Background indexing: an Atomic session is indexing the rest.");
 			else if (summary.completeSessions < summary.sessions)
 				log(`Background indexing: not running. Run \`${APP_NAME} storage index\` to index the rest now.`);
 			return 0;

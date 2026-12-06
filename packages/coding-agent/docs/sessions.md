@@ -271,12 +271,12 @@ For tool `wait` options and `kill({ id })`, see [Background history searches](/b
 
 ### The history search index {#history-search-index}
 
-On SQLite and PostgreSQL, a search of a session that the history search index covers reads only the entries that can match, so it stays fast however long the session is. A search reads every entry the index does not cover yet.
+On SQLite and PostgreSQL storage, Atomic keeps a search index of your session history, so a `history://` search reads only the entries that can match, however long the session is. A search reads every entry that the index doesn't cover yet. This section explains how the index stays current and how you check or complete its coverage. JSONL and in-memory storage keep no index.
 
-- **New entries:** An interactive Atomic session indexes the entries it saves about a tenth of a second after saving them.
-- **Older sessions:** One interactive Atomic session per store catches up the sessions the index does not cover yet, most recently modified first. It works in short steps, rests four times as long as each step took, and waits while its own session is saving entries. It goes on from where it stopped after a restart.
-- **Check coverage:** `atomic storage index status` shows how much of the history the index covers and whether a session is catching it up.
-- **Finish now:** `atomic storage index` indexes everything left at full speed. Sessions stay usable while it runs, and Ctrl+C stops it; the next run goes on from where it stopped.
+- **New entries:** An interactive Atomic session indexes the entries it saves about a tenth of a second after it saves them.
+- **Older sessions:** One interactive Atomic session per store indexes the sessions that the index doesn't cover yet, the most recently modified first. It works in short steps, rests four times as long as each step took, and waits while its own session saves entries. After a restart, it continues where it stopped.
+- **Coverage:** `atomic storage index status` shows how much of your history the index covers and whether a session is indexing the rest.
+- **Index the rest at once:** `atomic storage index` indexes everything left at full speed. Your sessions stay usable while it runs. Press Ctrl+C to stop it; the next run continues where it stopped.
 
 See [CLI reference](/reference/cli#storage-commands) for the options and output.
 
