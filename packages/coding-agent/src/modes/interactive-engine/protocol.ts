@@ -376,6 +376,12 @@ export interface SelectionFrameFields {
 
 /** The most document rows a host asks an engine for in one selection read. */
 export const MAX_SELECTION_READ_ROWS = 100_000;
+/** The most text, in UTF-16 code units, a host takes in one answer to a selection read. */
+export const MAX_SELECTION_READ_CHARS = 32 * 1024 * 1024;
+/** The most changes a frame's selection rows say the document went through; more are not sent, or not taken. */
+export const MAX_SELECTION_STEP_CHANGES = 4096;
+/** The most runs of rows a frame's selection rows name. */
+const MAX_SELECTION_ROW_RUNS = 100_000;
 
 export type InteractiveEngineCommand =
 	| { type: "engine_project_trust_start"; componentId: string; kind: "select" | "confirm" | "input"; title: string }
@@ -965,9 +971,7 @@ export function parseInteractiveEngineMessage(line: string): InteractiveEngineMe
 						type: value.type,
 						componentId: value.componentId,
 						readId: value.readId,
-						...(Array.isArray(value.lines) && value.lines.every((line) => typeof line === "string")
-							? { lines: value.lines as string[] }
-							: {}),
+						...selectionReadLines(value.lines),
 					}
 				: undefined;
 		case "engine_custom_input_result":
@@ -1122,9 +1126,9 @@ function rowTriple(value: unknown): SelectionRowChangeFields | undefined {
 		: undefined;
 }
 
-/** `value`'s triples, when every one of them is one. */
-function rowTriples(value: unknown): SelectionRowChangeFields[] | undefined {
-	if (!Array.isArray(value)) return undefined;
+/** `value`'s triples, when every one of them is one and there are at most `limit`. */
+function rowTriples(value: unknown, limit: number): SelectionRowChangeFields[] | undefined {
+	if (!Array.isArray(value) || value.length > limit) return undefined;
 	const triples: SelectionRowChangeFields[] = [];
 	for (const entry of value) {
 		const triple = rowTriple(entry);
@@ -1134,21 +1138,36 @@ function rowTriples(value: unknown): SelectionRowChangeFields[] | undefined {
 	return triples;
 }
 
+/** The rows of an answer to a selection read, when they are strings within the read's budget; anything else is none. */
+function selectionReadLines(value: JsonValue | undefined): { lines?: string[] } {
+	if (!Array.isArray(value) || value.length > MAX_SELECTION_READ_ROWS) return {};
+	let chars = 0;
+	for (const line of value) {
+		if (typeof line !== "string") return {};
+		chars += line.length;
+		if (chars > MAX_SELECTION_READ_CHARS) return {};
+	}
+	return { lines: value as string[] };
+}
+
 /** A frame's selection rows when they are whole; anything else is none, and the host holds screen cells there. */
 function selectionFrameField(value: JsonValue | undefined): { selection?: SelectionFrameFields } {
 	if (value === undefined || !isJsonObject(value)) return {};
-	const rows = rowTriples(value.rows);
+	const rows = rowTriples(value.rows, MAX_SELECTION_ROW_RUNS);
 	if (!isCellCount(value.version) || !isCellCount(value.x) || !isCellCount(value.width) || rows === undefined)
 		return {};
+	// Changes past the budget, or unreadable ones, are dropped: the host then starts the document's rows over.
 	let steps: SelectionRowChangeFields[][] | undefined;
-	if (Array.isArray(value.steps)) {
+	if (Array.isArray(value.steps) && value.steps.length <= MAX_SELECTION_STEP_CHANGES) {
 		steps = [];
+		let budget = MAX_SELECTION_STEP_CHANGES;
 		for (const step of value.steps) {
-			const changes = rowTriples(step);
+			const changes = rowTriples(step, budget);
 			if (changes === undefined) {
 				steps = undefined;
 				break;
 			}
+			budget -= changes.length;
 			steps.push(changes);
 		}
 	}

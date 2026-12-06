@@ -4,17 +4,19 @@ import {
 	getKeybindings,
 	Input,
 	isHintActivation,
-	lineRowChanges,
 	matchesKey,
 	type SelectionRows,
-	SelectionRowVersions,
-	stackSelectionRows,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
 } from "@bastani/atomic-tui";
+import {
+	lineRowChanges,
+	SelectionRowVersions,
+	stackSelectionRows,
+} from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import {
 	type AgentPanelAnswerOptions,

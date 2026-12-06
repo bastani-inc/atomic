@@ -29,7 +29,7 @@ import {
 	type ScrollbarGeometry,
 } from "./layout.ts";
 import { getLayoutNode } from "./layout-node.ts";
-import { mapSelectionRow, type SelectionRows, selectionRowsOf } from "./selection-rows.ts";
+import { mapSelectionRow, type SelectionRows, selectionRowsOf } from "./selection-rows/index.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	deleteAllKittyImages,
@@ -2671,12 +2671,15 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			}
 			return lines;
 		};
+		// The rows on screen now, taken with the geometry that says where they are: a read that fails later must not
+		// take text from a frame painted since.
+		const onScreen = drawn();
 		const fromRead = (read: readonly string[] | undefined): Map<number, string> => {
-			if (read === undefined || read.length !== end.row - start.row + 1) return drawn();
+			if (read === undefined || read.length !== end.row - start.row + 1) return onScreen;
 			return new Map(read.map((line, offset) => [start.row + offset, line]));
 		};
 		const read = rows.read(start.row, end.row);
-		if (read instanceof Promise) return read.then(fromRead, () => drawn()).then(compose);
+		if (read instanceof Promise) return read.then(fromRead, () => onScreen).then(compose);
 		return compose(fromRead(read));
 	}
 

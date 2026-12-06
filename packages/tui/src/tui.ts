@@ -6,7 +6,7 @@ import { performance } from "node:perf_hooks";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import { type HintAction, hintKeyInput, runAsHintActivation, stripHintMarkers } from "./clickable-hints.ts";
 import { isKeyRelease, matchesKey } from "./keys.ts";
-import type { SelectionRows } from "./selection-rows.ts";
+import type { SelectionRows } from "./selection-rows/index.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	parseOscColorResponse,

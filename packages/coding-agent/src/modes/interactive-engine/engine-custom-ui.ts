@@ -2,12 +2,10 @@ import { randomUUID } from "node:crypto";
 import {
 	type Component,
 	isKeyRelease,
-	mapSelectionRow,
 	type OverlayHandle,
 	type OverlayOptions,
 	runAsHintActivation,
 	type SelectionRows,
-	selectionRowsOf,
 	type Terminal,
 	type TUI,
 	TuiMainScreen,
@@ -15,6 +13,7 @@ import {
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 } from "@bastani/atomic-tui";
+import { mapSelectionRange, selectionRowsOf } from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import { getAgentDir } from "../../config.js";
 import { runCallback, runSynchronousCallback } from "../../core/callback-activity.ts";
 import type { HostCustomUiState, HostCustomUiStateListener } from "../../core/extensions/index.js";
@@ -42,6 +41,7 @@ import {
 	type InteractiveEngineMessage,
 	isJsonValue,
 	type JsonValue,
+	MAX_SELECTION_STEP_CHANGES,
 	parseInteractiveEngineCommand,
 	type SelectionFrameFields,
 	type SelectionRowChangeFields,
@@ -860,7 +860,12 @@ export class EngineCustomUiService {
 		}
 		if (rows === undefined) return undefined;
 		const sent = record.selectionVersion;
-		const steps = sent === undefined || sent === rows.version ? undefined : rows.changes(sent);
+		const changes = sent === undefined || sent === rows.version ? undefined : rows.changes(sent);
+		// Too many changes to send say nothing the host keeps: it starts the document's rows over.
+		const steps =
+			changes !== undefined && changes.reduce((count, step) => count + step.length, 0) <= MAX_SELECTION_STEP_CHANGES
+				? changes
+				: undefined;
 		return {
 			version: rows.version,
 			x: rows.x,
@@ -895,16 +900,15 @@ export class EngineCustomUiService {
 			rows = undefined;
 		}
 		const steps = rows?.changes(read.version);
-		const from = steps === undefined ? undefined : mapSelectionRow(read.from, steps);
-		const to = steps === undefined ? undefined : mapSelectionRow(read.to, steps);
-		// Rows added or removed between the two ends since make other rows: the host's selection no longer holds them.
-		if (rows === undefined || from === undefined || to === undefined || to - from !== read.to - read.from) {
+		// A row of the range removed, or rows put inside it, since: the rows there now are not the rows the host holds.
+		const range = steps === undefined ? undefined : mapSelectionRange(read.from, read.to, steps);
+		if (rows === undefined || range === undefined) {
 			answer();
 			return;
 		}
 		let lines: ReturnType<SelectionRows["read"]>;
 		try {
-			lines = rows.read(from, to);
+			lines = rows.read(range.from, range.to);
 		} catch {
 			lines = undefined;
 		}

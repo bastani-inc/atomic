@@ -1,6 +1,10 @@
 /**
  * The rows of a document a component scrolls itself, for fullscreen text selection.
  *
+ * This module has a directory of its own so that code importing it by path (`dist/selection-rows/index.js`) finds it
+ * after an in-place update: a process that loaded an earlier version of this package keeps that version's index, which
+ * lacks these names, and Bun finds a new file only in a directory that is new too.
+ *
  * A `ScrollView` lets the renderer see which content row each screen row shows. A component that keeps its own
  * scroll position and draws only the rows in view (a subagent transcript, a shell's output) hides that, so a
  * selection made over it would hold screen rows, and the highlight would stay where it was drawn while other text
@@ -62,8 +66,36 @@ export function mapSelectionRow(row: number, steps: readonly (readonly Selection
 	return mapped;
 }
 
+/**
+ * Where rows `from` through `to` are after each list of `steps` in turn, when every one of them is still there and no
+ * row came between them: undefined when a change removed a row of the range or put rows inside it.
+ */
+export function mapSelectionRange(
+	from: number,
+	to: number,
+	steps: readonly (readonly SelectionRowChange[])[],
+): { readonly from: number; readonly to: number } | undefined {
+	let first = from;
+	let last = to;
+	for (const changes of steps) {
+		for (const change of changes) {
+			const removesInside = change.remove > 0 && change.at <= last && change.at + change.remove > first;
+			const insertsInside = change.insert > 0 && change.at > first && change.at <= last;
+			if (removesInside || insertsInside) return undefined;
+		}
+		const nextFirst = mapSelectionRowOnce(first, changes);
+		const nextLast = mapSelectionRowOnce(last, changes);
+		if (nextFirst === undefined || nextLast === undefined) return undefined;
+		first = nextFirst;
+		last = nextLast;
+	}
+	return { from: first, to: last };
+}
+
 /** Versions to keep: a selection maps its rows at least once per frame, so a few versions cover the frames between. */
 const KEPT_VERSIONS = 64;
+/** Changes to keep across those versions: older versions are forgotten first, and a version with more starts over. */
+const KEPT_CHANGES = 4096;
 
 let lastVersion = 0;
 
@@ -86,6 +118,8 @@ export class SelectionRowVersions {
 	private base = this.current;
 	/** The kept steps, oldest first: each version and the lists of changes that made it from the one before. */
 	private steps: { readonly version: number; readonly changes: readonly (readonly SelectionRowChange[])[] }[] = [];
+	/** The changes the kept steps hold in all. */
+	private kept = 0;
 
 	get version(): number {
 		return this.current;
@@ -98,9 +132,20 @@ export class SelectionRowVersions {
 
 	/** The rows changed as each list of `steps` says in turn, as one new version. */
 	recordSteps(steps: readonly (readonly SelectionRowChange[])[]): void {
+		const count = changeCount(steps);
+		if (count > KEPT_CHANGES) {
+			this.reset();
+			return;
+		}
 		this.current = nextSelectionVersion();
 		this.steps.push({ version: this.current, changes: steps });
-		if (this.steps.length > KEPT_VERSIONS) this.base = this.steps.shift()?.version ?? this.current;
+		this.kept += count;
+		while (this.steps.length > KEPT_VERSIONS || this.kept > KEPT_CHANGES) {
+			const oldest = this.steps.shift();
+			if (oldest === undefined) break;
+			this.kept -= changeCount(oldest.changes);
+			this.base = oldest.version;
+		}
 	}
 
 	/** The rows were renumbered without a record: no earlier version maps to this one. */
@@ -108,6 +153,7 @@ export class SelectionRowVersions {
 		this.current = nextSelectionVersion();
 		this.base = this.current;
 		this.steps = [];
+		this.kept = 0;
 	}
 
 	changes(version: number): readonly (readonly SelectionRowChange[])[] | undefined {
@@ -116,6 +162,12 @@ export class SelectionRowVersions {
 		if (from === 0 && version !== this.base) return undefined;
 		return this.steps.slice(from).flatMap((step) => step.changes);
 	}
+}
+
+function changeCount(steps: readonly (readonly SelectionRowChange[])[]): number {
+	let count = 0;
+	for (const changes of steps) count += changes.length;
+	return count;
 }
 
 /** A run of rows drawn for one item, such as a transcript entry: rows with one identity. */

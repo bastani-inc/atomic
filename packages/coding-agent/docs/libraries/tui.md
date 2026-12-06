@@ -347,6 +347,7 @@ The following helpers build and forward selection rows:
 | `segmentRowChanges(previous, next)` | Computes the changes between two lists of `{ id, rows }` items, such as transcript entries, so a selection keeps an item's rows when items are added or removed around it. |
 | `lineRowChanges(previous, next)` | Computes the changes between two lists of rendered lines from the lines both begin and end with. |
 | `mapSelectionRow(row, steps)` | Returns where `row` is after `steps`, or `undefined` when a change removed it. |
+| `mapSelectionRange(from, to, steps)` | Returns where rows `from` through `to` are after `steps`, or `undefined` when a change removed a row of the range or put rows inside it. |
 | `stackSelectionRows(inner, top, length, x)` and `placeSelectionRows(inner, length, innerRow, x)` | Report a child's selection rows from a component that draws the child among rows of its own. |
 
 The following example shows a log view that scrolls its own lines and reports them:

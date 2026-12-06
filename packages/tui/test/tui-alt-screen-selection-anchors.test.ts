@@ -7,7 +7,7 @@ import {
 	type SelectionRows,
 	SelectionRowVersions,
 	segmentRowChanges,
-} from "../src/selection-rows.ts";
+} from "../src/selection-rows/index.ts";
 import type { Component, TuiMouseEvent, TuiMouseEventResult } from "../src/tui.ts";
 import { TuiAltScreen } from "../src/tui-alt-screen.ts";
 import { stripTerminalSequences } from "../src/utils.ts";
@@ -202,7 +202,7 @@ describe("TuiAltScreen selection over scrolled content (#7379)", () => {
 			assert.strictEqual(await tui.copyActiveSelectionToClipboard(), true);
 			return copied[0];
 		};
-		return { terminal, tui, view, rowOf, copy };
+		return { terminal, tui, view, rowOf, copy, copied };
 	}
 
 	for (const overlay of [false, true]) {
@@ -275,6 +275,38 @@ describe("TuiAltScreen selection over scrolled content (#7379)", () => {
 			assert.ok(!marked.has(0), "the pinned title row");
 			assert.ok(!marked.has(7), "the hint row");
 			assert.deepStrictEqual([...marked.values()], ["51", "52", "53", "54", "55", "56"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("copies the rows the screen showed when the copy began if the component's read fails after a repaint (#7379)", async () => {
+		const { terminal, tui, view, rowOf, copied } = await viewer();
+		let fail: (lines: undefined) => void = () => {};
+		const rowsOf = view.selectionRows.bind(view);
+		view.selectionRows = () => ({
+			...rowsOf(),
+			read: () =>
+				new Promise<undefined>((resolve) => {
+					fail = resolve;
+				}),
+		});
+		try {
+			view.top = 85;
+			tui.requestRender();
+			await terminal.waitForRender();
+			terminal.sendInput(press(2, rowOf("88")));
+			terminal.sendInput(drag(3, rowOf("89")));
+			terminal.sendInput(release(3, rowOf("89")));
+			await terminal.waitForRender();
+			const copying = tui.copyActiveSelectionToClipboard();
+			view.top = 30;
+			tui.showOverlay(new Text("cover", 0, 0), { anchor: "top-left", width: "100%" });
+			tui.requestRender();
+			await terminal.waitForRender();
+			fail(undefined);
+			assert.strictEqual(await copying, true);
+			assert.deepStrictEqual(copied, ["88\n89"], "the rows drawn when the copy began, not what is drawn there now");
 		} finally {
 			tui.stop();
 		}

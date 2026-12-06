@@ -3,12 +3,8 @@
  * (`LocalAgentViewPort`) and draws its transcript as a remote component the host paints where its main transcript is;
  * this proxy carries the status the engine reports for the view, and the view's commands.
  */
-import {
-	placeSelectionRows,
-	type SelectionRows,
-	type TuiMouseEvent,
-	type TuiMouseEventResult,
-} from "@bastani/atomic-tui";
+import type { SelectionRows, TuiMouseEvent, TuiMouseEventResult } from "@bastani/atomic-tui";
+import { placeSelectionRows } from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import type { TaskId } from "../../../core/tasks/contracts.js";
 import {
 	type RemoteTranscriptMount,

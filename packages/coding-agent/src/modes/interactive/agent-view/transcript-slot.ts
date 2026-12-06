@@ -3,15 +3,14 @@ import {
 	type Component,
 	isKeyRelease,
 	isViewportTUI,
-	placeSelectionRows,
 	type SelectionRows,
-	selectionRowsOf,
 	stripHintMarkers,
 	Text,
 	type TuiMouseEvent,
 	type TuiMouseEventResult,
 	VStack,
 } from "@bastani/atomic-tui";
+import { placeSelectionRows, selectionRowsOf } from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import { promptSlotDrewLive } from "../components/prompt-slot.ts";
 import { TRANSCRIPT_JUMP_TO_END_URL } from "../components/transcript-follow-indicator.ts";
 import { type InteractiveModeBase, isFullscreenViewportAction } from "../interactive-mode-base.ts";

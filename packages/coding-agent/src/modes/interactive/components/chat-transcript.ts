@@ -3,18 +3,20 @@ import {
 	type Container,
 	getKeybindings,
 	type KeybindingsManager,
-	lineRowChanges,
 	matchesKey,
 	type ScrollViewScrollbar,
 	type SelectionRowChange,
 	type SelectionRows,
-	SelectionRowVersions,
 	Spacer,
-	segmentRowChanges,
 	stripTerminalSequences,
 	truncateToWidth,
 	type WheelScrollLines,
 } from "@bastani/atomic-tui";
+import {
+	lineRowChanges,
+	SelectionRowVersions,
+	segmentRowChanges,
+} from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import { colorEnvironment } from "../theme/color-utils.ts";
 import { isUserPromptRow } from "./jump-to-latest.ts";
 import { disposeRenderer as disposeComponent } from "./renderer-disposal.js";

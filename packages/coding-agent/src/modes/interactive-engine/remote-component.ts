@@ -7,7 +7,6 @@ import {
 	type OverlayHandle,
 	type OverlayOptions,
 	type SelectionRows,
-	SelectionRowVersions,
 	stripHintMarkers,
 	type TUI,
 	type TuiMode,
@@ -15,6 +14,7 @@ import {
 	type TuiMouseEventResult,
 } from "@bastani/atomic-tui";
 import { registerKittyImageLines } from "@bastani/atomic-tui/dist/kitty-image-lines/index.js";
+import { SelectionRowVersions } from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import type { ExtensionUIContext } from "../../core/extensions/index.js";
 import type { WidgetScrollRequest, WidgetScrollState } from "../../core/extensions/ui-types.js";
 import { copyToClipboard } from "../../utils/clipboard.js";
