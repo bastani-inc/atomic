@@ -1,7 +1,7 @@
 import { setLongTimeout } from "@bastani/atomic-timers";
 import type { AgentSessionInternalSurface } from "../agent-session-methods.ts";
 import { reportDebugAsync } from "../debug.ts";
-import type { SessionStore } from "../storage/session/types.js";
+import type { BuiltInSessionStore } from "../storage/session/types.js";
 import { LEGACY_SWEEP_QUIET_WINDOW_MS } from "./legacy-cleanup.js";
 import { existingStoreSweepState, storeSweepState } from "./legacy-sweep-stores.js";
 
@@ -38,7 +38,7 @@ export async function cancelPendingLegacySweep(session: AgentSessionInternalSurf
 	}
 }
 
-function scheduleStoreBackgroundSweep(store: SessionStore, delayMs = backgroundSweepDelayMs): void {
+function scheduleStoreBackgroundSweep(store: BuiltInSessionStore, delayMs = backgroundSweepDelayMs): void {
 	if (typeof store.sweepLegacyBackground !== "function") return;
 	const state = storeSweepState(store);
 	if (state.closed || state.timer !== undefined || state.inFlight !== undefined) return;

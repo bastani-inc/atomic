@@ -150,6 +150,7 @@ import {
 } from "./storage/session/session-resume.js";
 import { findMostRecentResumable, isBetterMostRecentCandidate } from "./storage/session/session-summary.js";
 import type {
+	BuiltInSessionStore,
 	OversizedSessionEntry,
 	SessionBlob,
 	SessionForkRow,
@@ -2441,14 +2442,15 @@ export class SessionManager {
 	}
 
 	sweepLegacySnapshots(): Promise<LegacySqlSweepResult | undefined> {
-		if (!this.isPersisted() || typeof this.store.sweepLegacySession !== "function") {
+		const store: BuiltInSessionStore = this.store;
+		if (!this.isPersisted() || typeof store.sweepLegacySession !== "function") {
 			return Promise.resolve(undefined);
 		}
 		return this.runMutation(async () => {
-			if (!this.isPersisted() || this.deletedFromStore || typeof this.store.sweepLegacySession !== "function") {
+			if (!this.isPersisted() || this.deletedFromStore || typeof store.sweepLegacySession !== "function") {
 				return undefined;
 			}
-			const result = await this.store.sweepLegacySession(this.sessionId);
+			const result = await store.sweepLegacySession(this.sessionId);
 			if (result.epoch !== undefined) {
 				this.historyEpoch = result.epoch;
 			}

@@ -18,6 +18,7 @@ import {
 	supportsPreferResumable,
 } from "./session-summary.js";
 import type {
+	BuiltInSessionStore,
 	ForkArchiveSource,
 	OversizedSessionEntry,
 	SessionBlob,
@@ -58,8 +59,8 @@ const DELETED_TABLE = "session_legacy_deleted";
  * records its ID so a legacy copy of it is not listed again. Listing reads a large legacy
  * session only from its two ends, so its cost does not grow with the size of the history.
  */
-export class LegacySessionStore implements SessionStore {
-	private readonly inner: SessionStore;
+export class LegacySessionStore implements BuiltInSessionStore {
+	private readonly inner: BuiltInSessionStore;
 	private readonly legacyDirectory: string;
 	private readonly databasePath: string;
 	private legacy?: Promise<JsonlSessionStore | undefined>;
@@ -77,14 +78,17 @@ export class LegacySessionStore implements SessionStore {
 	readonly readChildCatalogCut?: SessionStore["readChildCatalogCut"];
 	readonly readSelectedPage?: SessionStore["readSelectedPage"];
 	readonly readScanPage?: SessionStore["readScanPage"];
-	readonly sweepLegacySession?: SessionStore["sweepLegacySession"];
-	readonly sweepLegacyBackground?: SessionStore["sweepLegacyBackground"];
+	readonly sweepLegacySession?: BuiltInSessionStore["sweepLegacySession"];
+	readonly sweepLegacyBackground?: BuiltInSessionStore["sweepLegacyBackground"];
 	readonly listPage?: SessionStore["listPage"];
 	readonly matchSessions?: SessionStore["matchSessions"];
 	/** Legacy sessions found in the database or deleted: neither is ever undone (a deletion is recorded for good). */
 	private readonly settledLegacy = new Set<string>();
 
-	constructor(inner: SessionStore, options: { readonly legacyDirectory: string; readonly databasePath: string }) {
+	constructor(
+		inner: BuiltInSessionStore,
+		options: { readonly legacyDirectory: string; readonly databasePath: string },
+	) {
 		this.inner = inner;
 		setUsageObservationStore(this, usageObservationStore(inner));
 		this.legacyDirectory = options.legacyDirectory;
