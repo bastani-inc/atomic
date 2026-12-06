@@ -242,6 +242,22 @@ function findGenerationRecord(
 	return found;
 }
 
+/** A generation or snapshot asked for by name on a chain that has no snapshots in this storage. */
+function notFoundOnEmptyChain(
+	target: { readonly generation?: number; readonly snapshotId?: string },
+	chain: string,
+): SnapshotError {
+	const label =
+		target.generation !== undefined ? `Generation ${target.generation}` : `Snapshot "${target.snapshotId}"`;
+	return new SnapshotError({
+		code: "generation-not-found",
+		message:
+			`${label} does not exist on chain "${chain}", which has no snapshots in this storage. Check the chain ID and ` +
+			"snapshots.storage; `atomic snapshots list --chain CHAIN_ID` lists a chain's generations.",
+		retryable: false,
+	});
+}
+
 export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	readonly defaultChain?: string;
 	readonly cli?: SnapshotSdkOptions;
@@ -567,6 +583,9 @@ async function restoreSnapshotAttempt(
 
 		const headState = await store.getHead(chain, { signal: options.signal });
 		if (!headState) {
+			if (requestedSpecific) {
+				throw notFoundOnEmptyChain({ generation: options.generation, snapshotId: options.snapshotId }, chain);
+			}
 			if (options.hadLegacySnapshots) {
 				return {
 					status: "conversation-only",
@@ -1943,6 +1962,12 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		// 2. Read source chain head & resolve target generation manifest.
 		const sourceHead = await sourceStore.getHead(options.fromChain, { signal: options.signal });
 		if (!sourceHead) {
+			if (options.generation !== undefined || options.snapshotId !== undefined) {
+				throw notFoundOnEmptyChain(
+					{ generation: options.generation, snapshotId: options.snapshotId },
+					options.fromChain,
+				);
+			}
 			throw new SnapshotError({
 				code: "base-unavailable",
 				message: `Source chain "${options.fromChain}" has no snapshots to fork.`,

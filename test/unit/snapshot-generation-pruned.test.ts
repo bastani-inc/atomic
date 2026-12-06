@@ -9,6 +9,7 @@ import {
 	initSnapshotWorktree,
 	listSnapshotGenerations,
 	prepareSnapshotBase,
+	restoreSnapshot,
 	rollbackSnapshot,
 	type SnapshotMountController,
 	saveSnapshot,
@@ -139,4 +140,40 @@ describe("rolling back or forking to a generation the chain does not have", () =
 			});
 		}
 	}, 120_000);
+});
+
+describe("a generation of a chain that has no snapshots", () => {
+	test("restore, rollback and fork of one are generation-not-found, and a plain restore finds nothing", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-empty-chain-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const notFound = (label: string) =>
+			`${label} does not exist on chain "empty", which has no snapshots in this storage. Check the chain ID ` +
+			"and snapshots.storage; `atomic snapshots list --chain CHAIN_ID` lists a chain's generations.";
+
+		const refusals: [string, () => Promise<unknown>][] = [
+			["Generation 99", () => restoreSnapshot({ ...machineIn(root, store, "a"), chain: "empty", generation: 99 })],
+			[
+				'Snapshot "snap-missing"',
+				() => restoreSnapshot({ ...machineIn(root, store, "b"), chain: "empty", snapshotId: "snap-missing" }),
+			],
+			["Generation 99", () => rollbackSnapshot({ ...machineIn(root, store, "c"), chain: "empty", to: 99 })],
+			[
+				"Generation 99",
+				() => forkSnapshot({ ...machineIn(root, store, "d"), fromChain: "empty", generation: 99, chain: "c2" }),
+			],
+		];
+		for (const [label, run] of refusals) {
+			await assert.rejects(run, (error: unknown) => {
+				assert.ok(error instanceof SnapshotError, String(error));
+				assert.equal(error.code, "generation-not-found", error.message);
+				assert.equal(error.message, notFound(label));
+				return true;
+			});
+		}
+
+		const plain = await restoreSnapshot({ ...machineIn(root, store, "e"), chain: "empty" });
+		assert.equal(plain.status, "none");
+	});
 });
