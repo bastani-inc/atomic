@@ -7,6 +7,8 @@
  * Intercom broker, its storage, and workload identity it signs in to a provider with).
  */
 
+import { getConfigValueEnvVarNames, isLegacyEnvVarNameConfigValue } from "./resolve-config-value.ts";
+
 /** Where the variables a command gets start from: everything, the platform's core variables, or nothing. */
 export type ShellEnvironmentInherit = "all" | "core" | "none";
 
@@ -102,6 +104,15 @@ const configuredCredentialVariables = new Set<string>();
 /** Note that Atomic read a credential of its own from the variable `name`, so commands never get it. */
 export function noteAtomicCredentialVariable(name: string): void {
 	configuredCredentialVariables.add(name.toUpperCase());
+}
+
+/**
+ * Note every variable a credential setting reads (`${NAME}`, `$NAME`, or a legacy bare `NAME`), as Atomic loads the
+ * setting, so shell commands never get it.
+ */
+export function noteConfiguredCredential(value: string): void {
+	for (const name of getConfigValueEnvVarNames(value)) noteAtomicCredentialVariable(name);
+	if (isLegacyEnvVarNameConfigValue(value)) noteAtomicCredentialVariable(value);
 }
 
 /** Whether `name` is one of Atomic's own credentials. Names compare ignoring case, as Windows compares them. */

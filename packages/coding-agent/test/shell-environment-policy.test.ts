@@ -11,8 +11,10 @@ import {
 	withoutAtomicCredentials,
 } from "../src/core/shell-environment-policy.ts";
 import { adapterOpenContext } from "../src/core/storage/provider.ts";
+import { createMcpExtension } from "../src/extensions/mcp/index.ts";
 import { McpOAuthCredentialStore } from "../src/extensions/mcp/oauth.ts";
 import { createDefaultTransport, McpServerConnection } from "../src/extensions/mcp/runtime.ts";
+import { createTestUiContext } from "./mcp-client/native-test-ui.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 
 describe("shell environment policy, as Codex builds it", () => {
@@ -130,6 +132,40 @@ describe("credentials Atomic is configured to read from the environment", () => 
 			PATH: "/usr/bin",
 		});
 		void connection.close();
+	});
+
+	test("an MCP client secret variable is kept out as soon as mcp.json loads, before any server starts", async () => {
+		const extension = createMcpExtension({
+			loadConfig: () => ({
+				servers: [
+					{
+						name: "not-started",
+						source: "test",
+						config: {
+							url: "http://127.0.0.1:9/mcp",
+							enabled: false,
+							oauth: { clientId: "atomic", clientSecret: `$\{SHELL_POLICY_EARLY_MCP_CRED}` },
+						},
+					},
+				],
+				errors: [],
+			}),
+			credentials: new McpOAuthCredentialStore(new InMemoryAuthStorageBackend()),
+			createTransport: () => {
+				throw new Error("no server starts in this test");
+			},
+		});
+		const started = await createHarness({ initialActiveToolNames: [], extensionFactories: [extension] });
+		try {
+			await started.session.bindExtensions({ uiContext: createTestUiContext({ notify: () => {} }) });
+
+			assert.deepEqual(withoutAtomicCredentials({ PATH: "/usr/bin", SHELL_POLICY_EARLY_MCP_CRED: "c" }, "linux"), {
+				PATH: "/usr/bin",
+			});
+		} finally {
+			await started.session.dispose();
+			started.cleanup();
+		}
 	});
 
 	test("a storage secret variable stays out of commands before the adapter first reads it", () => {
