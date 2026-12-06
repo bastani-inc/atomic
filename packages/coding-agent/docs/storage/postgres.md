@@ -356,7 +356,7 @@ All major managed PostgreSQL services work with the roles in [Set up the databas
 ### Azure
 
 - **Azure Database for PostgreSQL Flexible Server:** Connect to `SERVER.postgres.database.azure.com:5432`, where `SERVER` is the server name (TLS is trusted automatically). Run role setup as a member of `azure_pg_admin` (if using `schema: "public"`, also run `GRANT CREATE ON SCHEMA public TO atomic_owner;`). On General Purpose / Memory Optimized tiers, enable built-in PgBouncer (`pgbouncer.enabled`, port 6432) and point `listenUrl` at port 5432. Allow `PG_TRGM` in `azure.extensions` and run `atomic storage migrate` for indexed history search. Note smaller tiers like Burstable B1ms allow only 50 connections (with 15 reserved for admins).
-- **Azure HorizonDB (preview, PostgreSQL 17):** Connect to the read/write endpoint (`CLUSTER.rw.ID.REGION.horizondb.azure.com:5432`, with your cluster's name, ID, and region); read-only endpoints are unsupported because Atomic writes on open. Wake-ups work on the read/write endpoint. Allow `pg_trgm` in the compute pool's parameter group, then run `atomic storage migrate`.
+- **Azure HorizonDB (preview, PostgreSQL 17):** Connect to the read/write endpoint (`<cluster>.rw.<id>.<region>.horizondb.azure.com:5432`); read-only endpoints are unsupported because Atomic writes on open. Wake-ups work on the read/write endpoint. Allow `pg_trgm` in the compute pool's parameter group, then run `atomic storage migrate`.
 - Both support Microsoft Entra ID with `--auth azure`.
 
 ### Amazon RDS and Aurora
@@ -395,7 +395,7 @@ Map the cloud identity to a PostgreSQL role and grant it the runtime privileges 
 
 See [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres) for full SDK options.
 
-## Tune for many concurrent agents {#tuning-for-many-concurrent-agents}
+## Tuning for many concurrent agents
 
 Write parallelism scales with each process's connection pool: writes to different sessions run concurrently on separate connections, while writes to the same session serialize. This section covers client-side Atomic settings; for server memory, autovacuum, and monitoring, see [Server tuning](/storage/postgres/tuning).
 
