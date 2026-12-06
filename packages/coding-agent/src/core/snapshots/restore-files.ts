@@ -69,7 +69,10 @@ export interface RestoreFilesReport {
 	readonly previousGeneration: number;
 	/** The version saved from the result, when one was saved. */
 	readonly savedGeneration?: number;
-	/** Paths (relative, with `/`) that don't match the restored version, at most 50. */
+	/**
+	 * Paths (relative, with `/`) that don't match the restored version, at most 50, as the last comparison (right after
+	 * the result was saved) found them. A change made after that isn't in it.
+	 */
 	readonly differences: readonly string[];
 	/**
 	 * A folder at the top of the worktree (relative, with `/`) where Atomic kept files it replaced instead of deleting
@@ -78,8 +81,9 @@ export interface RestoreFilesReport {
 	 */
 	readonly keptIn?: string;
 	/**
-	 * Programs that started using the worktree while its files were restored, as `name (pid N)`. What they write may not
-	 * match the restored version, so the status is `restored-with-differences` when there are any.
+	 * Programs that started using the worktree while its files were restored, as `name (pid N)`, as found once the files
+	 * were restored and compared. What they write may not match the restored version, so the status is
+	 * `restored-with-differences` when there are any.
 	 */
 	readonly programs: readonly string[];
 	readonly ms: number;

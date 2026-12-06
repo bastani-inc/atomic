@@ -313,8 +313,9 @@ interface MovedAside {
 /**
  * Makes `dest` hold exactly the entries of `source` (paths, types, contents, permissions, modification times and link
  * targets), removing what `source` lacks. A regular file with the same size, modification time, permissions and bytes
- * is left alone. An entry `keep` keeps, or one that changes while this runs, is left as it is and reported in `kept`
- * (a folder with everything inside it). `check` runs once the files match, before the entries moved out of the way
+ * is left alone. An entry `keep` keeps, or one this pass sees change while it works on it, is left as it is and
+ * reported in `kept` (a folder with everything inside it). A change made after this pass handled a path isn't in
+ * `kept`: the caller finds it by comparing the result (see `treeDifferences`). `check` runs once the files match, before the entries moved out of the way
  * are compared again and removed; it receives the name of the private folder at the top of `dest`, which a tree walk
  * it makes should skip. Throws on the first failure; what it changed until then stays changed, and the entries moved
  * out of the way are put back or removed as after `check`.
