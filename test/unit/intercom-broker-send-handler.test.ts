@@ -1599,3 +1599,99 @@ test("a send whose delivery record could not be saved is not forwarded, and its 
 	assert.equal(answer?.type, "delivery_failed");
 	assert.match(answer?.type === "delivery_failed" ? answer.reason : "", /was not sent; send it again/);
 });
+
+test("a retry of a send that reached its recipient hears delivered only once the record of its arrival is durable", async () => {
+	const { mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const dir = mkdtempSync(join(tmpdir(), "intercom-retry-durable-"));
+	const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+	try {
+		const senderSocket = {} as net.Socket;
+		const recipientSocket = {} as net.Socket;
+		const sender = session("sender", "sender", senderSocket);
+		const recipient = session("recipient", "recipient", recipientSocket);
+		const sessions = new Map([
+			[sender.info.id, sender],
+			[recipient.info.id, recipient],
+		]);
+		const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+		const send = () =>
+			handleBrokerSend(
+				senderSocket,
+				{ type: "send", to: "recipient", message: message("retried") },
+				sender.info.id,
+				sessions,
+				cache,
+				(socket, outgoing) => {
+					writes.push({ socket, message: outgoing });
+					return true;
+				},
+				new SupervisorChannelCache(),
+				new PendingQuestionIndex(),
+			);
+		const delivered = () =>
+			writes.filter(({ socket, message: frame }) => socket === senderSocket && frame.type === "delivered").length;
+		send();
+		await cache.durable();
+		assert.equal(
+			writes.filter(({ socket }) => socket === recipientSocket).length,
+			1,
+			"the first attempt reached the recipient",
+		);
+		// The record that it arrived waits for its commit; a retry now finds it, but may not answer from it yet.
+		send();
+		assert.equal(delivered(), 0, "no attempt hears delivered before the record of its arrival is durable");
+		await cache.durable();
+		assert.equal(delivered(), 2);
+		assert.equal(writes.filter(({ socket }) => socket === recipientSocket).length, 1, "the retry is not sent again");
+	} finally {
+		cache.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a retry whose earlier attempt's record could not be saved is told the outcome is uncertain, not to send it again", async () => {
+	class UnsavedRecords extends DeliveredMessageCache {
+		failing = false;
+		override durable(): Promise<void> | undefined {
+			return this.failing ? Promise.reject(new Error("disk I/O error")) : undefined;
+		}
+	}
+	const cache = new UnsavedRecords();
+	const senderSocket = {} as net.Socket;
+	const recipientSocket = {} as net.Socket;
+	const sender = session("sender", "sender", senderSocket);
+	const recipient = session("recipient", "recipient", recipientSocket);
+	const sessions = new Map([
+		[sender.info.id, sender],
+		[recipient.info.id, recipient],
+	]);
+	const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+	const send = () =>
+		handleBrokerSend(
+			senderSocket,
+			{ type: "send", to: "recipient", message: message("earlier") },
+			sender.info.id,
+			sessions,
+			cache,
+			(socket, outgoing) => {
+				writes.push({ socket, message: outgoing });
+				return true;
+			},
+			new SupervisorChannelCache(),
+			new PendingQuestionIndex(),
+		);
+	send();
+	cache.failing = true;
+	send();
+	await new Promise((resolve) => setImmediate(resolve));
+	const answers = writes.filter(({ socket }) => socket === senderSocket).map(({ message: frame }) => frame);
+	assert.equal(answers[0]?.type, "delivered", "the first attempt was delivered");
+	assert.equal(answers[1]?.type, "delivery_failed");
+	assert.match(
+		answers[1]?.type === "delivery_failed" ? answers[1].reason : "",
+		/may or may not have arrived; check with the recipient/,
+	);
+	assert.equal(writes.filter(({ socket }) => socket === recipientSocket).length, 1);
+});

@@ -9,7 +9,11 @@ import {
 	resolveSessionTargetByHostSessionId,
 	sessionTargetFailureReason,
 } from "../session-target.js";
-import { DELIVERY_NOT_RECORDED_REASON, DeliveredMessageCache } from "./delivered-message-cache.js";
+import {
+	DELIVERY_NOT_CONFIRMED_REASON,
+	DELIVERY_NOT_RECORDED_REASON,
+	DeliveredMessageCache,
+} from "./delivered-message-cache.js";
 import { type ReceiptSender, type RecipientReceipts, UNCERTAIN_RECEIPT_REASON } from "./recipient-receipts.js";
 import { buildMessageSendSignature } from "./send-signature.js";
 import { SupervisorChannelCache } from "./supervisor-channel.js";
@@ -872,8 +876,25 @@ export function handleBrokerSend(
 	const deliveredMatch = deliveredMessages.lookupForTarget(message.id, signature, targetIdentity);
 	// #3761: a recipient that confirms saves ignores a copy it already saved, so a reserved message is sent again.
 	const confirmsSaves = target.acknowledgesReceipt === true && receipts !== undefined;
+	// Nothing decided on the delivery authority's record goes out before the record is durable: a broker that stops
+	// first forwarded nothing, so the sender's retry is delivered once (the writes of one turn share one sync).
+	const afterDurable = (then: () => void, failed: () => void): void => {
+		const durable = typeof deliveredMessages.durable === "function" ? deliveredMessages.durable() : undefined;
+		if (durable === undefined) then();
+		else durable.then(then, failed);
+	};
+	// An earlier attempt may have reached the recipient: when its record is not durable, the outcome is uncertain.
+	const notConfirmed = (): void => {
+		write(socket, {
+			type: "delivery_failed",
+			messageId: message.id,
+			attemptId,
+			reason: DELIVERY_NOT_CONFIRMED_REASON,
+			outcomeUnknown: true,
+		});
+	};
 	if (requirePendingReply && deliveredMatch === "match") {
-		write(socket, { type: "delivered", messageId: message.id, attemptId });
+		afterDurable(() => write(socket, { type: "delivered", messageId: message.id, attemptId }), notConfirmed);
 		return;
 	}
 	if (requirePendingReply && deliveredMatch === "conflict") {
@@ -1041,10 +1062,12 @@ export function handleBrokerSend(
 			}
 			if (!deliveredMessages.isQuestionAnswered(message.id))
 				pendingQuestions.record(fromSession.info.id, target.info.id, message.id);
-			if (clientMessage.resolveReplyTarget === true && attemptId !== undefined)
-				write(socket, { type: "question_target", messageId: message.id, attemptId, sessionId: target.info.id });
 		}
-		write(socket, { type: "delivered", messageId: message.id, attemptId });
+		afterDurable(() => {
+			if (message.expectsReply === true && clientMessage.resolveReplyTarget === true && attemptId !== undefined)
+				write(socket, { type: "question_target", messageId: message.id, attemptId, sessionId: target.info.id });
+			write(socket, { type: "delivered", messageId: message.id, attemptId });
+		}, notConfirmed);
 		return;
 	}
 	if (deliveredMatch === "conflict") {
@@ -1089,13 +1112,6 @@ export function handleBrokerSend(
         ...(requirePendingReply ? { reasonCode: "session_not_found" as const } : {}),
       });
     };
-	// Nothing decided on the delivery authority's record goes out before the record is durable: a broker that stops
-	// first forwarded nothing, so the sender's retry is delivered once (the writes of one turn share one sync).
-	const afterDurable = (then: () => void, failed: () => void): void => {
-		const durable = typeof deliveredMessages.durable === "function" ? deliveredMessages.durable() : undefined;
-		if (durable === undefined) then();
-		else durable.then(then, failed);
-	};
 	const notRecorded = (): void => {
 		write(socket, {
 			type: "delivery_failed",
@@ -1139,7 +1155,7 @@ export function handleBrokerSend(
 			if (message.expectsReply === true && clientMessage.resolveReplyTarget === true && attemptId !== undefined)
 				write(socket, { type: "question_target", messageId: message.id, attemptId, sessionId: target.info.id });
 			write(socket, { type: "delivered", messageId: message.id, attemptId });
-		}, notRecorded);
+		}, notConfirmed);
 		return;
 	}
 	if (reservation !== "recorded" && !(reservation === "uncertain" && confirmsSaves)) {
@@ -1177,7 +1193,7 @@ export function handleBrokerSend(
 			type: "delivery_failed",
 			messageId: message.id,
 			attemptId: senderAttemptId,
-			reason: "Intercom could not durably confirm the forwarded operation; refusing a possibly unsafe retry",
+			reason: DELIVERY_NOT_CONFIRMED_REASON,
 			outcomeUnknown: true,
 		});
 		return;
@@ -1187,7 +1203,7 @@ export function handleBrokerSend(
 			type: "delivery_failed",
 			messageId: message.id,
 			attemptId: senderAttemptId,
-			reason: "Intercom could not durably confirm the forwarded operation; refusing a possibly unsafe retry",
+			reason: DELIVERY_NOT_CONFIRMED_REASON,
 			outcomeUnknown: true,
 			...(accepted === "conflict" ? { reasonCode: "message_id_conflict" as const } : {}),
 		});
@@ -1235,7 +1251,8 @@ export function handleBrokerSend(
             type: "delivery_failed",
             messageId: message.id,
             attemptId: senderAttemptId,
-            reason: "Intercom could not durably confirm the forwarded operation; refusing a possibly unsafe retry",
+            reason: DELIVERY_NOT_CONFIRMED_REASON,
+            outcomeUnknown: true,
           }),
       );
     };
@@ -1308,8 +1325,9 @@ export function handleBrokerSend(
     }
     finishDelivery(target, senderWaiting);
 	};
-	// A reservation whose record never became durable was rolled back: nothing went out, and a retry is delivered once.
-	afterDurable(forward, notRecorded);
+	// A new reservation whose record never became durable was rolled back: nothing went out, and the message can be sent
+	// again. A reserved one sent again (to a recipient that confirms saves) may have reached it before.
+	afterDurable(forward, reservation === "recorded" ? notRecorded : notConfirmed);
     return;
   }
 	if (resolution.kind === "not_found" && visibleCandidates.some((info) => !isAgentRecipient(info) && info.name?.toLowerCase() === trimmedTo.toLowerCase())) {
