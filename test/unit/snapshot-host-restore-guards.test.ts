@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -306,5 +306,49 @@ describe("init settings from command-line flags", () => {
 			},
 		});
 		assert.equal(res.chain, "flag-chain");
+	});
+});
+
+/** Makes every folder and file under `dir` read-only, so any write to that storage fails. */
+function freeze(dir: string, mode: { readonly dirs: number; readonly files: number }): void {
+	for (const entry of readdirSync(dir, { withFileTypes: true })) {
+		const path = join(dir, entry.name);
+		if (entry.isDirectory()) freeze(path, mode);
+		else chmodSync(path, mode.files);
+	}
+	chmodSync(dir, mode.dirs);
+}
+
+describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)("read-only storage", () => {
+	test("an ordinary wake and an init with --head-must-be 0 write nothing to storage", async () => {
+		const env = await twoGenerations();
+		freeze(env.sandbox.storeDir, { dirs: 0o555, files: 0o444 });
+		try {
+			const woke = await restoreSnapshotInternal({
+				cwd: env.sandbox.mount("b"),
+				chain: CHAIN,
+				generation: 2,
+				headMustBe: 2,
+				expectGeneration: 2,
+				...env.common,
+			});
+			assert.equal(woke.status, "restored", JSON.stringify(woke));
+			const fresh = await initSnapshotWorktree({
+				cwd: env.sandbox.mount("c"),
+				baseId: env.prepared.base.baseId,
+				chain: "fresh-chain",
+				headMustBe: 0,
+				expectGeneration: 0,
+				...env.common,
+			});
+			assert.equal(fresh.chain, "fresh-chain");
+			assert.equal(statSync(env.sandbox.storeDir).mode & 0o777, 0o555);
+			// The same storage refuses a save, which has to write.
+			writeImageBlock(woke.status === "restored" ? woke.imagePath : "", BLOCK * 9, 0xee);
+			const save = await saveSnapshot({ cwd: env.sandbox.mount("b"), chain: CHAIN, ...env.common });
+			assert.equal(save.saved, false);
+		} finally {
+			freeze(env.sandbox.storeDir, { dirs: 0o755, files: 0o644 });
+		}
 	});
 });
