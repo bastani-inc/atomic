@@ -290,8 +290,6 @@ export async function settledTaskOutputText(
 	signal?: AbortSignal,
 ): Promise<string> {
 	if (!host || settled.length === 0) return "";
-	// This result reaches the model now: the task's completion notice need not start a turn for it (#7177).
-	for (const entry of settled) host.noteSettlementReturned?.(entry.taskId);
 	const records = ownerTaskRecords(new Set(settled.map((entry) => entry.taskId)), host);
 	const sections = await Promise.all(
 		settled.map(async (entry) => {

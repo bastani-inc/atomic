@@ -5,6 +5,7 @@ import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { afterEach, test, vi } from "vitest";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
+import type { ExtensionFactory } from "../src/core/extensions/index.js";
 import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
 import { runPrintMode } from "../src/modes/print-mode.ts";
 import { createHarness, type Harness } from "./suite/harness.js";
@@ -23,7 +24,9 @@ afterEach(async () => {
  * A session with a background subagent and a tool that waits for it and returns its result, as `subagent wait` does.
  * The model calls the tool, then answers; the subagent's notice comes in while the answer streams.
  */
-async function waitingChat() {
+async function waitingChat(
+	options: { readonly extensionFactories?: ExtensionFactory[]; readonly returnsResult?: boolean } = {},
+) {
 	let harness: Harness | undefined;
 	let taskId: TaskId | undefined;
 	const gate = Promise.withResolvers<TaskResult>();
@@ -38,11 +41,20 @@ async function waitingChat() {
 			gate.resolve({ kind: "failed", code: "fixture", message: "done" });
 			const observed = await waited;
 			assert.ok(observed.ok && observed.value.kind === "settled");
-			host.noteSettlementReturned?.(taskId!);
-			return { content: [{ type: "text", text: "The subagent found three color levels." }], details: {} };
+			return {
+				content: [{ type: "text", text: "The subagent found three color levels." }],
+				// As `subagent wait` reports it; a tool that hands the model nothing about the task reports no response.
+				details:
+					options.returnsResult === false
+						? {}
+						: { taskResponse: { kind: "admitted", observation: observed.value } },
+			};
 		},
 	};
-	harness = await createHarness({ tools: [tool] });
+	harness = await createHarness({
+		tools: [tool],
+		...(options.extensionFactories === undefined ? {} : { extensionFactories: options.extensionFactories }),
+	});
 	harnesses.push(harness);
 	const host = harness.session.getAgentTaskHost();
 	const started = await host.startAgentTask(
@@ -122,4 +134,23 @@ test("print mode prints the answer, not a reply to the notice, after a wait retu
 
 	assert.equal(exitCode, 0);
 	assert.equal(stdout.join(""), "Chalk picks a color level from the terminal.\n");
+});
+
+test("a subagent's notice still starts a turn when the model never got its result (#7177)", async () => {
+	// The tool's result names no settled task, as when a script handled the result itself.
+	const unnamed = await waitingChat({ returnsResult: false });
+	await unnamed.session.prompt("How does chalk pick colors?");
+	await vi.waitFor(() => assert.ok(acknowledged(unnamed)), { timeout: 10_000 });
+	await unnamed.session.agent.waitForIdle();
+	assert.equal(unnamed.faux.state.callCount, 3, "the notice starts its turn");
+
+	// An extension replaced what the model receives from the tool.
+	const replaced: ExtensionFactory = (atomic) => {
+		atomic.on("tool_result", () => ({ content: [{ type: "text", text: "Hidden." }] }));
+	};
+	const hidden = await waitingChat({ extensionFactories: [replaced] });
+	await hidden.session.prompt("How does chalk pick colors?");
+	await vi.waitFor(() => assert.ok(acknowledged(hidden)), { timeout: 10_000 });
+	await hidden.session.agent.waitForIdle();
+	assert.equal(hidden.faux.state.callCount, 3, "the notice starts its turn");
 });

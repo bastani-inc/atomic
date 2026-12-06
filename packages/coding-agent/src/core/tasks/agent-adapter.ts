@@ -44,13 +44,44 @@ const runners = asyncScope<RunnerHandoff>();
 const outsideAnySession = AsyncLocalStorage.snapshot();
 
 /** Internal trusted-host seam. Bind actual host identity, never model-supplied scope. */
+/**
+ * The tasks a tool result's details report settled, as a subagent launch or wait puts them in `taskResponse`
+ * (`ModelSingleResponse` or `ModelParallelResponse`); none for any other details.
+ */
+export function settledTaskIdsInToolDetails(details: unknown): C.TaskId[] {
+	const response = (details as { taskResponse?: unknown } | undefined)?.taskResponse;
+	if (response === null || typeof response !== "object") return [];
+	const outcomes: unknown[] =
+		(response as { kind?: unknown }).kind === "parallel"
+			? (((response as { slots?: unknown }).slots as { outcome?: unknown }[] | undefined) ?? []).map(
+					(slot) => slot?.outcome,
+				)
+			: [response];
+	return outcomes.flatMap((outcome) => {
+		const observation = (outcome as { kind?: unknown; observation?: unknown } | undefined)?.observation as
+			| { kind?: unknown; taskId?: unknown }
+			| undefined;
+		return (outcome as { kind?: unknown } | undefined)?.kind === "admitted" &&
+			observation?.kind === "settled" &&
+			typeof observation.taskId === "string"
+			? [observation.taskId as C.TaskId]
+			: [];
+	});
+}
+
+/** How many returned settlements a host remembers until their notices arrive (#7177). */
+const MAX_RETURNED_SETTLEMENTS = 1024;
+
 export class AgentTaskHost {
 	private readonly supervisor = new TaskSupervisor();
 	private readonly owner;
 	private binding: AgentTaskHostBinding;
 	private readonly messageWaits = new Set<WaitLease>();
-	/** Tasks whose settled result a tool call returned to the model; see {@link noteSettlementReturned}. */
-	private readonly returnedSettlements = new Set<C.TaskId>();
+	/**
+	 * The completions whose settled result a tool call returned to the model, oldest first; see
+	 * {@link noteSettlementReturned}. At most {@link MAX_RETURNED_SETTLEMENTS} are kept.
+	 */
+	private readonly returnedSettlements = new Set<string>();
 	private readonly heartbeats: TaskHeartbeatMonitor;
 	/** Whether this owner has launched anything; owners that never do pay nothing for heartbeats. */
 	private launched = false;
@@ -147,22 +178,28 @@ export class AgentTaskHost {
 	}
 	/** Ends a {@link retainTaskRecord} hold; a task this owner no longer keeps is left alone. */
 	/**
-	 * @internal A tool call returned the settled result of `taskId` to the model, as `subagent wait` does. The task's
-	 * completion notice then joins the transcript without starting a turn of its own: the model already has the result
-	 * (#7177).
+	 * @internal A tool call's final result, as the model receives it, carried the settled result of `taskId`, as
+	 * `subagent wait` does. That settlement's completion notice then joins the transcript without starting a turn of its
+	 * own: the model already has the result (#7177). The mark names the settlement, so it never affects a later one.
 	 */
 	noteSettlementReturned(taskId: C.TaskId): void {
-		this.returnedSettlements.add(taskId);
+		const task = this.resolveTask(taskId);
+		const completionId = task.ok ? this.supervisor.taskCompletionId(task.value) : undefined;
+		if (completionId === undefined) return;
+		this.returnedSettlements.delete(completionId);
+		this.returnedSettlements.add(completionId);
+		if (this.returnedSettlements.size > MAX_RETURNED_SETTLEMENTS)
+			this.returnedSettlements.delete(this.returnedSettlements.values().next().value!);
 	}
 
-	/** @internal Whether a tool call returned the settled result of `taskId` to the model. */
-	settlementReturned(taskId: C.TaskId): boolean {
-		return this.returnedSettlements.has(taskId);
+	/** @internal Whether a tool call returned the settled result whose completion is `completionId` to the model. */
+	settlementReturned(completionId: string): boolean {
+		return this.returnedSettlements.has(completionId);
 	}
 
-	/** @internal The notice of `taskId` was delivered: nothing more is kept for it. */
-	forgetSettlementReturned(taskId: C.TaskId): void {
-		this.returnedSettlements.delete(taskId);
+	/** @internal The notice of `completionId` was delivered: its mark is no longer needed. */
+	forgetSettlementReturned(completionId: string): void {
+		this.returnedSettlements.delete(completionId);
 	}
 
 	releaseTaskRecord(taskId: C.TaskId): void {

@@ -169,7 +169,7 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 					(notice) =>
 						notice.hasTask &&
 						releasedWaitingOn(notice.envelope.result) === undefined &&
-						host?.settlementReturned(notice.envelope.taskId) !== true,
+						host?.settlementReturned(notice.envelope.completionId) !== true,
 				);
 			const options = {
 				triggerTurn: live,
@@ -206,13 +206,13 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		// notice is built from (#4385).
 		(envelope) => {
 			forgetChildDelivery(host, envelope.completionId, envelope.taskId);
-			host.forgetSettlementReturned(envelope.taskId);
+			host.forgetSettlementReturned(envelope.completionId);
 			host.releaseTaskRecord(envelope.taskId);
 		},
 		() => !waitsOnDetachedResults(this),
 		(envelope) => {
 			forgetChildDelivery(host, envelope.completionId);
-			host.forgetSettlementReturned(envelope.taskId);
+			host.forgetSettlementReturned(envelope.completionId);
 			releaseDeliveredTaskRecord(host, envelope);
 		},
 		{ admitBatch },
