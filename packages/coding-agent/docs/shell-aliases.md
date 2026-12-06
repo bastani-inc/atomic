@@ -58,11 +58,12 @@ PowerShell profiles run under your own execution policy, as in your terminal: a 
 
 Commands run in bash by default. When your login shell is zsh, Atomic carries your zsh definitions over:
 
-- **Aliases:** zsh aliases become bash aliases.
-- **Functions:** each zsh function becomes a bash function that starts zsh, loads your definitions there, and runs the function with its arguments. Completion functions, whose names start with `_`, are left out.
+- **Aliases:** zsh aliases become bash aliases. zsh's `nocorrect` and `noglob` at the start of an alias are dropped, so `alias cp='nocorrect cp'` runs `cp`. An alias for a command only zsh has, such as `alias say='print -r --'`, runs in zsh. If you turned off zsh's `ALIASES` option, bash gets no aliases either.
+- **Functions:** each zsh function becomes a bash function that starts zsh, loads your definitions there, and runs the function with its arguments. Because the function runs in its own zsh, a `cd` or `export` inside it doesn't change the rest of the command. Completion functions, whose names start with `_`, are left out.
+- **Names bash keeps:** a zsh function or alias named after a bash builtin or keyword, such as a `cd` wrapper, isn't carried over, so `cd build && rm -rf out` still runs in `build`.
 - **Global and suffix aliases:** zsh global aliases (`alias -g`) and suffix aliases (`alias -s`) have no bash form, so bash commands can't use them.
 
-If you set [`shellPath`](/settings#shell) to zsh, commands run in zsh itself and get every definition, global and suffix aliases included.
+Arguments of a `noglob` alias still expand as file patterns in bash, so quote a pattern you pass to it. If you set [`shellPath`](/settings#shell) to zsh, commands run in zsh itself and get every definition, global and suffix aliases included.
 
 ## Confirm that your aliases load
 
