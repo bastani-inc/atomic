@@ -533,16 +533,33 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		assert.ok(unmountScript.includes("Dismount-DiskImage -ImagePath $img"), unmountScript);
 	});
 
-	test("asks PowerShell whether a folder is mounted and treats failures as not mounted", async () => {
+	test("asks PowerShell whether a folder is mounted, and says it can't tell when PowerShell fails", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const controller = createDefaultMountController("win32");
 		respond("powershell.exe", { stdout: "MOUNTED\n" });
 		assert.equal(await controller.isMounted!("C:\\work\\tree\\\\"), true);
 		assert.ok(lastScript().includes("$target = 'C:\\work\\tree'"));
+		assert.ok(!lastScript().includes("SilentlyContinue"), "an error is never read as nothing mounted");
 		respond("powershell.exe", { stdout: "\n" });
 		assert.equal(await controller.isMounted!("C:\\work\\tree"), false);
+		respond("powershell.exe", { code: 5, stdout: "UNKNOWN\tThe RPC server is unavailable.\n" });
+		await assert.rejects(
+			controller.isMounted!("C:\\work\\tree"),
+			snapshotErrorWith(
+				"io",
+				`Windows couldn't tell whether a worktree image is mounted at "C:\\work\\tree": The RPC server is unavailable.`,
+				true,
+			),
+		);
 		respond("powershell.exe", { code: 1, stdout: "MOUNTED", stderr: "boom" });
-		assert.equal(await controller.isMounted!("C:\\work\\tree"), false);
+		await assert.rejects(
+			controller.isMounted!("C:\\work\\tree"),
+			snapshotErrorWith(
+				"io",
+				`Windows couldn't tell whether a worktree image is mounted at "C:\\work\\tree": boom`,
+				true,
+			),
+		);
 	});
 
 	test("a shell that isn't elevated is told at once to run as Administrator or use a mount helper", async () => {

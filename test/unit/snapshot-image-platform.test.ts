@@ -1120,6 +1120,90 @@ describe("quiescing an image for a save", () => {
 		);
 	});
 
+	test("a worktree that shows as mounted only a moment after it was mounted again saves", async () => {
+		const { context } = setup();
+		let mounted = true;
+		let answersSinceMount = 1;
+		const settling: SnapshotMountController = {
+			mount: async () => {
+				mounted = true;
+				answersSinceMount = 0;
+			},
+			unmount: async () => {
+				mounted = false;
+			},
+			// Right after a mount the system may not list it yet (Windows registers the folder a moment later).
+			isMounted: async () => mounted && answersSinceMount++ > 0,
+		};
+		const outcome = await withQuiescedImage(
+			settling,
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+			async () => "diffed",
+		);
+		assert.equal(outcome.value, "diffed");
+		assert.equal(outcome.liveStillMounted, true);
+	});
+
+	test("a worktree that still isn't shown as mounted after the diff says the diff finished, and what to do", async () => {
+		const { context } = setup();
+		let mounted = true;
+		const neverShown: SnapshotMountController = {
+			mount: async () => {},
+			unmount: async () => {
+				mounted = false;
+			},
+			isMounted: async () => mounted,
+		};
+		await assert.rejects(
+			withQuiescedImage(
+				neverShown,
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+				async () => "diffed",
+			),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "not-mounted" &&
+				error.message.startsWith(
+					`Nothing was saved: the diff finished, but the worktree image "${context.imagePath}" isn't mounted at "${context.mountPoint}" again (it still didn't show as mounted after 2 seconds). The image still holds every change. `,
+				),
+		);
+	});
+
+	test("a worktree whose mount can't be checked after the diff says why", async () => {
+		const { context } = setup();
+		let mounted = true;
+		let checksSinceMount: number | undefined;
+		const unsure: SnapshotMountController = {
+			mount: async () => {
+				checksSinceMount = 0;
+			},
+			unmount: async () => {
+				mounted = false;
+			},
+			isMounted: async () => {
+				if (checksSinceMount === undefined) return mounted;
+				checksSinceMount++;
+				throw new Error("Get-Partition: the RPC server is unavailable");
+			},
+		};
+		await assert.rejects(
+			withQuiescedImage(
+				unsure,
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+				async () => "diffed",
+			),
+			(error) =>
+				isSnapshotError(error) &&
+				error.message.startsWith(
+					`Nothing was saved: the diff finished, but the worktree image "${context.imagePath}" isn't mounted at "${context.mountPoint}" again (checking failed: Get-Partition: the RPC server is unavailable). `,
+				),
+		);
+		assert.ok((checksSinceMount ?? 0) > 1, "it checked again before deciding");
+	});
+
 	test("a failure right after the detach, before the diff, mounts the worktree again", async () => {
 		for (const keepMountedAfterSave of [true, false]) {
 			const { context, calls } = setup();
