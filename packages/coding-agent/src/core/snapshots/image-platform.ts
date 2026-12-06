@@ -2860,7 +2860,7 @@ function createMacOsMountController(): SnapshotMountController {
 						: "");
 				throw new SnapshotError({
 					code: "busy",
-					message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried ${attempts} times over ${waitedSeconds(attempts)} seconds).${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files). (${detail})`,
+					message: `Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried ${attempts} times over ${waitedSeconds(attempts)} seconds).${holders} Close shells or editors inside the worktree or run \`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files). (${detail})`,
 					retryable: true,
 				});
 			}

@@ -185,7 +185,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		const worktree = join(tempDir, "wt");
 		restore.outcome = new SnapshotError({
 			code: "chain-conflict",
-			message: `"${worktree}" already holds generation 3 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain\` in that folder to keep them on a new chain, or \`atomic snapshots restore --force --into "${worktree}"\` (force: true) to discard them and restore generation 3.`,
+			message: `"${worktree}" already holds generation 3 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain\` in that folder to keep them on a new chain, or \`atomic snapshots restore --force --into ${worktree}\` (force: true) to discard them and restore generation 3.`,
 		});
 		const refused = await run(["rollback", "--generation", "3", "--worktree", worktree]);
 		assert.equal(refused.code, 1);
@@ -196,6 +196,24 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			refused.stderr,
 		);
 		assert.doesNotMatch(refused.stderr, /snapshots restore --force|force: true/u);
+	});
+
+	it("a refused restore over a folder whose name has shell characters suggests a command that quotes it, with `$&` kept literal", async () => {
+		const worktree = join(tempDir, 'wt "a" $& `b` $(c)');
+		const quotedByEngine =
+			process.platform === "win32" ? `'${worktree}'` : `"${worktree.replace(/(["\\$`])/gu, "\\$1")}"`;
+		restore.outcome = new SnapshotError({
+			code: "chain-conflict",
+			message: `"${worktree}" already holds generation 2 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain\` in that folder to keep them on a new chain, or \`atomic snapshots restore --force --into ${quotedByEngine}\` (force: true) to discard them and restore generation 2.`,
+		});
+		const refused = await run(["restore", "--chain", "c1", "--into", worktree]);
+		assert.equal(refused.code, 1);
+		const expected =
+			process.platform === "win32"
+				? `or \`atomic snapshots restore --chain c1 --into '${worktree}' --force\` to discard them and restore generation 2.`
+				: `or \`atomic snapshots restore --chain c1 --into "${tempDir}/wt \\"a\\" \\$& \\\`b\\\` \\$(c)" --force\` to discard them and restore generation 2.`;
+		assert.ok(refused.stderr.endsWith(expected), refused.stderr);
+		assert.doesNotMatch(refused.stderr, /force: true/u);
 	});
 
 	it("the unsaved-edits refusal of a rollback gives that rollback with --force, from the worktree it named", async () => {

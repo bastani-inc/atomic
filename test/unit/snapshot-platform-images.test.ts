@@ -32,6 +32,7 @@ import { afterEach, describe, test, vi } from "vitest";
 import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
+	quoteShellWord,
 	readBackingFileStamp,
 	windowsAttachReadOnlyScript,
 	windowsCreateImageScript,
@@ -501,7 +502,7 @@ describe("detaching a macOS worktree image", () => {
 							assert.ok(error.message.includes("nvim (pid 4242), zsh (pid 4343)"), error.message);
 							assert.ok(error.message.includes("tried 4 times over 7 seconds"), error.message);
 							assert.ok(
-								error.message.includes(`atomic snapshots save --worktree "${mountPoint}"`),
+								error.message.includes(`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}`),
 								error.message,
 							);
 							return true;

@@ -19,6 +19,7 @@ import {
 	createDefaultMountController,
 	isSnapshotError,
 	isUnnamedHolderRefusal,
+	quoteShellWord,
 	runCommandAsync,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
@@ -504,7 +505,7 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 
 describe.skipIf(process.platform === "win32")("macOS mount controller commands", () => {
 	const advice = (mountPoint: string) =>
-		`Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files).`;
+		`Close shells or editors inside the worktree or run \`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files).`;
 
 	test("creates case-sensitive sparse images and attaches and detaches them with hdiutil", async () => {
 		assert.equal(await fakesAnswer(), true);

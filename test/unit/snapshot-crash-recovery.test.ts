@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
-import { readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import { quoteShellWord, readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	imageExtensionForFormat,
 	initSnapshotWorktree,
@@ -354,7 +354,7 @@ describe("an explicit restore of a worktree that already holds the head", () => 
 				error.code === "chain-conflict" &&
 				error.message.includes("has unsaved changes; nothing was restored") &&
 				error.message.includes("`atomic snapshots fork --new-chain`") &&
-				error.message.includes(`\`atomic snapshots restore --force --into "${env.mountA}"\``),
+				error.message.includes(`\`atomic snapshots restore --force --into ${quoteShellWord(env.mountA)}\``),
 		);
 		assert.equal(readFileSync(join(env.mountA, "unsaved.txt"), "utf8"), "edit");
 		assert.equal(readImageSlice(env.imageA, BLOCK * 4)[0], 0x55);

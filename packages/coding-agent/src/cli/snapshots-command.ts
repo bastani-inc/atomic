@@ -312,6 +312,12 @@ function commandFromOutside(
 }
 
 /**
+ * A folder as the engine writes it into a suggested command (`quoteShellWord`): a POSIX double-quoted word, a
+ * PowerShell single-quoted word, or a bare word.
+ */
+const ENGINE_QUOTED_WORD = String.raw`(?:"(?:[^"\\]|\\.)*"|'(?:[^'\u2018-\u201b]|['\u2018-\u201b]{2})*'|[^\s\x60'"]+)`;
+
+/**
  * A refusal to detach the worktree for `fork --new-chain`, in fork's words: the engine's busy text suggests saving,
  * and `save --force`, which fork doesn't take. When the shell running fork is inside the worktree, it gives the fork
  * command to run from outside instead.
@@ -321,7 +327,7 @@ function forkBusyError(error: SnapshotError, args: readonly string[], worktree: 
 		.replace(/ ?To detach anyway, run `atomic snapshots save --force`: [^.]*\./u, "")
 		.replace(/; to detach anyway, run `atomic snapshots save --force` \([^)]*\)/u, "")
 		.replace(
-			/run `atomic snapshots save --worktree "[^"]*"` from outside the worktree/u,
+			new RegExp(String.raw`run \x60atomic snapshots save --worktree ${ENGINE_QUOTED_WORD}\x60 from outside the worktree`, "u"),
 			"fork it from outside the worktree",
 		)
 		.replace("then save again.", "then run the fork again.");
@@ -411,7 +417,12 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 			`${APP_NAME} snapshots`,
 			...forced.filter((arg) => arg !== "--json").map((arg) => quoteShellWord(arg)),
 		];
-		text = text.replace(/`atomic snapshots restore --force(?: --into "[^"`]*")?`/gu, `\`${rerun.join(" ")}\``);
+		// A callback keeps `$` sequences in the suggested command literal.
+		const suggested = `\`${rerun.join(" ")}\``;
+		text = text.replace(
+			new RegExp(String.raw`\x60atomic snapshots restore --force(?: --into ${ENGINE_QUOTED_WORD})?\x60`, "gu"),
+			() => suggested,
+		);
 	}
 	return text;
 }
