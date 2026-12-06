@@ -28,12 +28,15 @@ import { fileURLToPath } from "node:url";
 import { startPty } from "../view-latency/pty.js";
 import { BenchScreen } from "../view-latency/screen.js";
 import {
+	compactionRequired,
 	countIntercomLoss,
 	countNotices,
+	DEFAULT_BOUNDS,
 	type Evidence,
 	EXPECTED_FAILURES,
 	exitCodeOf,
 	type HeapSample,
+	heapFromMinuteFor,
 	judge,
 	type NoticeReport,
 	outcomeOf,
@@ -69,6 +72,9 @@ Options:
                     folder, or an earlier smoke's --out, which the smoke empties first
   --children N      Background subagents to keep running, 1-200 (default 20)
   --minutes N       Length of the run in minutes, 6-120 (default 10)
+  --context-window N  The scripted model's context window in tokens, 32768-10000000 (default 65536). The model
+                    reports about one token per 4 bytes of each request, and Atomic compacts a session's context
+                    as it nears the window. With 200000 or fewer, the main session must compact at least once
   --seed N          Seed for the imported history and the model's choices, 0-2147483647 (default 1)
   --keep            Keep the run's temporary folder (the Atomic home and the imported sessions)
   -h, --help        Show this help
@@ -79,6 +85,7 @@ interface Options {
 	readonly out: string;
 	readonly children: number;
 	readonly minutes: number;
+	readonly contextWindow: number;
 	readonly seed: number;
 	readonly keep: boolean;
 }
@@ -95,7 +102,7 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 			keep = true;
 			continue;
 		}
-		if (!["--bin", "--out", "--children", "--minutes", "--seed"].includes(arg))
+		if (!["--bin", "--out", "--children", "--minutes", "--context-window", "--seed"].includes(arg))
 			throw new UsageError(`Unknown argument: ${arg}`);
 		const value = argv[index + 1];
 		if (value === undefined || value.startsWith("--")) throw new UsageError(`${arg} needs a value`);
@@ -118,6 +125,7 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		out: resolve(out),
 		children: integer("children", 20, 1, 200),
 		minutes: integer("minutes", 10, 6, 120),
+		contextWindow: integer("context-window", 65_536, 32_768, 10_000_000),
 		seed: integer("seed", 1, 0, 2 ** 31 - 1),
 		keep,
 	};
@@ -316,8 +324,11 @@ function writeAgentConfiguration(port: number): void {
 							reasoning: false,
 							input: ["text"],
 							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-							contextWindow: 20_000_000,
+							contextWindow: options.contextWindow,
 							maxTokens: 4096,
+							// Each request then names its session, so the model knows a subagent whose context a
+							// compaction cleared, task included.
+							compat: { promptCacheKeyMode: "enabled" },
 						},
 					],
 				},
@@ -335,7 +346,6 @@ function writeAgentConfiguration(port: number): void {
 			quietStartup: true,
 			collapseChangelog: true,
 			sessionSummary: { enabled: false },
-			compaction: { enabled: false },
 			enableInstallTelemetry: false,
 			cacheWarming: "off",
 		}),
@@ -526,6 +536,10 @@ try {
 			progressNotDelivered: window.progressNotDelivered,
 			progressNotDeliveredSamples: window.progressNotDeliveredSamples,
 			intercomFaults: server.faults,
+			mainSessionRequestKB: {
+				last: Math.round(server.parentRequestBytes.last / 1024),
+				max: Math.round(server.parentRequestBytes.max / 1024),
+			},
 			totals: server.totals,
 		});
 		const live = server.liveChildren(60_000);
@@ -572,9 +586,16 @@ for (let round = 0; round < 3; round++) {
 }
 
 let notices: NoticeReport | { error: string };
+let compactions: { parent: number; children: number } | undefined;
 try {
 	const sessions = readSessionStore();
 	notices = countNotices(sessions.children, sessions.parent, endedAt, SHELL_DONE, CHILD_FINISHED);
+	const count = (entries: readonly StoredEntry[]): number =>
+		entries.filter((entry) => entry.type === "compaction").length;
+	compactions = {
+		parent: count(sessions.parent),
+		children: sessions.children.reduce((sum, entries) => sum + count(entries), 0),
+	};
 } catch (error) {
 	notices = { error: String(error).slice(0, 500) };
 }
@@ -615,7 +636,12 @@ const evidence: Evidence = {
 		shells: server.totals.shells,
 		searches: server.totals.searches,
 		broadcasts: server.totals.broadcasts,
+		parentCompactions: compactions?.parent ?? 0,
+		compactionRequired: compactionRequired(options.contextWindow),
+		childCompactions: compactions?.children ?? 0,
+		parentRequestBytes: { ...server.parentRequestBytes },
 	},
+	children: options.children,
 	engineStarts,
 	notices,
 	steer,
@@ -636,7 +662,8 @@ const evidence: Evidence = {
 			.filter((ms): ms is number => ms !== null),
 	},
 };
-const results = judge(evidence);
+const heapFromMinute = heapFromMinuteFor(options.minutes);
+const results = judge(evidence, { ...DEFAULT_BOUNDS, heapFromMinute });
 writeFileSync(
 	join(out, "report.json"),
 	`${JSON.stringify(
@@ -659,7 +686,7 @@ writeFileSync(
 	renderSummary(results, EXPECTED_FAILURES, {
 		heading: "Delivery smoke",
 		lines: [
-			`Atomic ${version}, ${options.children} background subagents, ${options.minutes} minutes, seed ${options.seed}.`,
+			`Atomic ${version}, ${options.children} background subagents, ${options.minutes} minutes, a ${options.contextWindow.toLocaleString("en-US")}-token context window, heap judged from minute ${heapFromMinute}, seed ${options.seed}.`,
 			"Each check's bounds and what it measures: scripts/perf/delivery-smoke/README.md.",
 		],
 	}),
