@@ -251,8 +251,11 @@ describe("leftovers of crashed processes", () => {
 			renameSync(join(env.sandbox.storeDir, ...chunkKey.split("/")), join(env.sandbox.root, "parked-chunk"));
 
 			if (marker === "bound") {
-				const settled = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
-				assert.equal(settled.status, "current");
+				// The image is put back; with no record of its files, the explicit restore then refuses rather than call it current.
+				await assert.rejects(
+					restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
+					(error) => isSnapshotError(error) && error.code === "chain-conflict",
+				);
 				assert.deepEqual(readFileSync(woke.imagePath), original);
 				assert.equal(existsSync(aside), false);
 				assert.equal(await readRestoreMarker(stateDir), undefined);

@@ -306,15 +306,21 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.deepEqual(readImageSlice(wokeB.imagePath, 4096 * 120), Buffer.alloc(4096, 0xbb));
 		assert.deepEqual(readImageSlice(wokeB.imagePath, 4096 * 50), Buffer.alloc(4096, 0x00));
 
-		// Second restore on VM B reports "current".
-		const currentB = await restoreSnapshot({
+		// Opening a session on VM B again reports "current". An explicit restore refuses: nothing records the files the
+		// host's controller mounted, so it can't tell unsaved edits from none.
+		const currentB = await restoreSnapshotInternal({
 			cwd: mountB,
 			chain: "planner-1",
+			allowOverwrite: false,
 			snapshots,
 			agentDir,
 			env: {},
 		});
 		assert.equal(currentB.status, "current");
+		await assert.rejects(
+			restoreSnapshot({ cwd: mountB, chain: "planner-1", snapshots, agentDir, env: {} }),
+			(error) => isSnapshotError(error) && error.code === "chain-conflict",
+		);
 
 		// VM B saves a new edit -> advances head to generation 2.
 		writeImageBlock(wokeB.imagePath, 4096 * 6, 0xee);
