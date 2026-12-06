@@ -662,7 +662,7 @@ jobs:
         shell: bash
         env:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
-        run: ./scripts/build-binaries.sh --skip-install --offline-model-data --platform windows-x64
+        run: ./scripts/build-binaries.sh --use-staged-natives --skip-install --offline-model-data --platform windows-x64
       - name: Smoke Windows release archive
         shell: pwsh
         run: |
@@ -705,7 +705,7 @@ jobs:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
         run: |
           mv packages/coding-agent/binaries/atomic-windows-x64.zip "$RUNNER_TEMP/atomic-windows-x64.zip"
-          ./scripts/build-binaries.sh --skip-install --skip-package-build --offline-model-data --platform windows-arm64
+          ./scripts/build-binaries.sh --use-staged-natives --skip-install --skip-package-build --offline-model-data --platform windows-arm64
           mv "$RUNNER_TEMP/atomic-windows-x64.zip" packages/coding-agent/binaries/
       - name: Upload Windows release archives
         uses: namespace-actions/upload-artifact@f6ccaacc655aec41b93af180d1d7eef21af862d2 # v1.0.3
@@ -785,7 +785,7 @@ jobs:
       - name: Build Linux musl archive
         env:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
-        run: ./scripts/build-binaries.sh --skip-deps --platform "${{ matrix.platform }}"
+        run: ./scripts/build-binaries.sh --use-staged-natives --skip-deps --platform "${{ matrix.platform }}"
       - name: Smoke real musl release archive on stock Alpine
         run: ./scripts/test-musl-release-archive.sh "packages/coding-agent/binaries/atomic-${{ matrix.platform }}.tar.gz" "${{ matrix.platform }}"
       - name: Load the musl native binding under musl libc
@@ -886,7 +886,7 @@ jobs:
         env:
           BUN_INSTALL_CACHE_DIR: ${{ runner.temp }}/bun-compile-targets
           ATOMIC_MACOS_SQLITE_DIR: build/sqlite
-        run: ./scripts/build-binaries.sh --skip-install --offline-model-data --skip-windows
+        run: ./scripts/build-binaries.sh --use-staged-natives --skip-install --offline-model-data --skip-windows
       - name: Validate package metadata and prepare payload
         env:
           VERSION: ${{ needs.integrity.outputs.version }}

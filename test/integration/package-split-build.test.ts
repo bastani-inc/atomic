@@ -11,6 +11,7 @@ import { afterAll, test } from "vitest";
 import { parseNpmPackOutput } from "../helpers/npm-pack.js";
 import {
 	compiledPackage,
+	copyTree,
 	createInstalledLayoutScope,
 	dist,
 	LAYOUT_TIMEOUT_MS,
@@ -198,7 +199,7 @@ test(
 );
 
 test(
-	"a split build whose build state is gone, as after a fresh npm ci, is refused with the file and the command that rebuilds it",
+	"a split build whose build state is gone, as after a fresh npm ci, is refused with the file, the reason and the command that rebuilds it",
 	() => {
 		const { nodeModules } = installedLayout();
 		const build = join(dirname(nodeModules), "state-gone");
@@ -208,8 +209,12 @@ test(
 		fs.rmSync(join(build, "node_modules", ".cache", "atomic-split-dist"), { recursive: true, force: true });
 		const again = split();
 		assert.notEqual(again.status, 0);
-		assert.match(again.stderr, /dist\/cli\.js is an earlier split's output/);
-		assert.match(again.stderr, /run `npm run build`/);
+		assert.match(again.stderr, /dist\/cli\.js holds an earlier split's output, not compiled code/);
+		assert.match(again.stderr, /atomic-split-dist, which is gone, as after `npm ci`/);
+		assert.match(
+			again.stderr,
+			/Run `npm run build` from the repository root: it removes packages\/coding-agent\/dist and builds it from the sources\./,
+		);
 	},
 	LAYOUT_TIMEOUT_MS,
 );
@@ -278,6 +283,104 @@ test(
 		const over = split();
 		assert.equal(over.status, 0, over.stderr);
 		assert.deepEqual(decisions(), expected);
+	},
+	LAYOUT_TIMEOUT_MS,
+);
+
+test(
+	"a module an earlier release imports on demand counts as kept only while its source is, whatever an earlier build left in dist",
+	() => {
+		const { nodeModules } = installedLayout();
+		const build = join(dirname(nodeModules), "source-gone");
+		compiledPackage(build);
+		// A checkout of a commit without the module: its source is gone, and the file tsc compiled from it before stays.
+		const removed = "cli/list-models";
+		// compiledPackage links src to the repository's sources; move the link aside (never through it) for a copy.
+		fs.renameSync(join(build, "src"), join(build, "src-linked"));
+		copyTree(
+			join(packageDir, "src"),
+			join(build, "src"),
+			(path) => path !== join(packageDir, "src", `${removed}.ts`),
+		);
+		assert.ok(fs.existsSync(join(build, "dist", `${removed}.js`)), "the compiled file of the removed source stays");
+		const result = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
+		assert.notEqual(result.status, 0, "the split bundled a module whose source is gone");
+		assert.match(
+			result.stderr,
+			new RegExp(`imports dist/${removed}(?:\\.impl)?\\.js on demand, and no module of this package compiles to`),
+		);
+	},
+	LAYOUT_TIMEOUT_MS,
+);
+
+test(
+	"a split over an earlier split leaves only the shared files it writes",
+	() => {
+		const { nodeModules } = installedLayout();
+		const build = join(dirname(nodeModules), "shared-leftovers");
+		compiledPackage(build);
+		const split = () => spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
+		const shared = join(build, "dist", "_shared");
+		const first = split();
+		assert.equal(first.status, 0, first.stderr);
+		const written = fs.readdirSync(shared).sort();
+		// A chunk an earlier split named for code that changed since, with its map.
+		fs.writeFileSync(join(shared, "p0-cli-AAAAAAAA.js"), "export const earlier = 1;\n");
+		fs.writeFileSync(join(shared, "p0-cli-AAAAAAAA.js.map"), "{}\n");
+		const again = split();
+		assert.equal(again.status, 0, again.stderr);
+		assert.deepEqual(fs.readdirSync(shared).sort(), written);
+	},
+	LAYOUT_TIMEOUT_MS,
+);
+
+test(
+	"a split over an earlier split, after one module was compiled again, writes what a split of a fresh compile writes",
+	() => {
+		const { nodeModules } = installedLayout();
+		const split = (build: string) => {
+			const result = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
+			assert.equal(result.status, 0, result.stderr);
+		};
+		const module = join("core", "agent-session.js");
+		const edited = (compiled: string) =>
+			compiled.replace(/^\/\/# sourceMappingURL=.*$/m, 'globalThis.atomicSplitRevision = "edited";\n$&');
+		/** Each file of the build's dist by its digest. */
+		const files = (build: string) => {
+			const root = join(build, "dist");
+			return Object.fromEntries(
+				fs
+					.readdirSync(root, { recursive: true })
+					.map((file) => String(file))
+					.filter((file) => fs.statSync(join(root, file)).isFile())
+					.sort()
+					.map((file) => [
+						file,
+						createHash("sha256")
+							.update(fs.readFileSync(join(root, file)))
+							.digest("hex"),
+					]),
+			);
+		};
+
+		// An incremental build: the split removed the bundled modules, and tsc emits only the edited one again.
+		const incremental = join(dirname(nodeModules), "incremental");
+		compiledPackage(incremental);
+		const compiled = fs.readFileSync(join(incremental, "dist", module), "utf8");
+		split(incremental);
+		assert.equal(fs.existsSync(join(incremental, "dist", module)), false, "the split removed the bundled module");
+		fs.writeFileSync(join(incremental, "dist", module), edited(compiled));
+		const savedMap = join(incremental, "node_modules", ".cache", "atomic-split-dist", "compiled", `${module}.map`);
+		fs.copyFileSync(savedMap, join(incremental, "dist", `${module}.map`));
+		split(incremental);
+
+		// A full build of the same sources: tsc emits every module, and the split runs once.
+		const full = join(dirname(nodeModules), "full");
+		compiledPackage(full);
+		fs.writeFileSync(join(full, "dist", module), edited(compiled));
+		split(full);
+
+		assert.deepEqual(files(incremental), files(full));
 	},
 	LAYOUT_TIMEOUT_MS,
 );
