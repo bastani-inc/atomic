@@ -1765,3 +1765,66 @@ test("a send whose recipient leaves the sender's group while its delivery record
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+for (const change of ["registration", "reach"] as const)
+	test(`a retry that may have reached its recipient already is told the outcome is unknown when the recipient's ${change === "registration" ? "registration is replaced" : "groups leave the sender's reach"} while its record commits`, async () => {
+		const { mkdtempSync, rmSync } = await import("node:fs");
+		const { tmpdir } = await import("node:os");
+		const { join } = await import("node:path");
+		const { setSessionGroups } = await import("../../packages/intercom/broker/group-membership.js");
+		const dir = mkdtempSync(join(tmpdir(), "intercom-send-uncertain-"));
+		const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+		try {
+			const senderSocket = {} as net.Socket;
+			const recipientSocket = {} as net.Socket;
+			const sender = session("sender", "sender", senderSocket, "stable-sender");
+			const recipient: BrokerConnectedSession = {
+				...session("recipient", "recipient", recipientSocket, "stable-recipient"),
+				acknowledgesReceipt: true,
+			};
+			const sessions = new Map<string, BrokerConnectedSession>([
+				[sender.info.id, sender],
+				[recipient.info.id, recipient],
+			]);
+			const retried = message("retried", "maybe delivered already");
+			const signature = buildMessageSendSignature("recipient", retried, "stable-sender");
+			// The earlier attempt's record: it may have been forwarded, and its recipient never confirmed it.
+			assert.equal(cache.reserve(retried.id, signature, Date.now(), deliveryTargetIdentity(recipient)), "recorded");
+			await cache.durable();
+			const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+			handleBrokerSend(
+				senderSocket,
+				{ type: "send", to: "recipient", message: retried },
+				sender.info.id,
+				sessions,
+				cache,
+				(socket, outgoing) => {
+					writes.push({ socket, message: outgoing });
+					return true;
+				},
+				new SupervisorChannelCache(),
+				new PendingQuestionIndex(),
+				undefined,
+				undefined,
+				new RecipientReceipts<BrokerConnectedSession>(10_000, 20),
+			);
+			if (change === "registration") sessions.set(recipient.info.id, { ...recipient, socket: {} as net.Socket });
+			else setSessionGroups(recipient.info, new Set(["elsewhere"]));
+			await cache.durable();
+			assert.deepEqual(
+				writes.filter(({ message: frame }) => frame.type === "message"),
+				[],
+				"the retry is not written to the recipient",
+			);
+			const answer = writes.find(({ socket }) => socket === senderSocket)?.message;
+			assert.equal(answer?.type, "delivery_failed", JSON.stringify(answer));
+			assert.equal(
+				answer?.type === "delivery_failed" ? answer.outcomeUnknown : undefined,
+				true,
+				"the earlier attempt may have arrived, so the sender is not told to send it again",
+			);
+		} finally {
+			cache.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});

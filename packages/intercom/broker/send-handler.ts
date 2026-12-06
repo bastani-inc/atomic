@@ -1185,19 +1185,32 @@ export function handleBrokerSend(
 	// record is durable, since a session can leave a group meanwhile without ending its connection.
 	const allowedByReach = !bypass && !crossesGroups;
 	const forward = (): void => {
+	// An earlier attempt of an uncertain reservation may have reached the recipient: a send refused here is not one
+	// the sender can safely send again, so its outcome stays unknown.
+	const mayHaveArrived = reservation === "uncertain";
 	if (sessions.get(target.info.id) !== target) {
 		// The recipient's registration ended or was replaced while the record was saved: nothing is written to it.
-		failDelivery();
+		if (mayHaveArrived)
+			write(socket, {
+				type: "delivery_failed",
+				messageId: message.id,
+				attemptId,
+				reason: "Intercom cannot prove whether this reserved operation reached its recipient; refusing redelivery",
+				outcomeUnknown: true,
+			});
+		else failDelivery();
 		return;
 	}
 	if (allowedByReach && !reachesSession(fromSession, target.info)) {
 		if (reservation === "recorded") deliveredMessages.forget(message.id, signature);
-		if (message.replyTo !== undefined) pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
+		if (message.replyTo !== undefined && !mayHaveArrived)
+			pendingQuestions.unmarkReplied(fromSession.info.id, target.info.id, message.replyTo);
 		write(socket, {
 			type: "delivery_failed",
 			messageId: message.id,
 			attemptId,
 			reason: fromSession.reach !== undefined ? outsideReachReason(fromSession.reach) : "Target session is in a different intercom group",
+			...(mayHaveArrived ? { outcomeUnknown: true as const } : {}),
 		});
 		return;
 	}
