@@ -2,14 +2,19 @@
  * Snapshot state folders (the snapshot image folder and each worktree's folder inside it) hold the markers that
  * decide which disk image a save reads and a restore replaces, so another account able to write them could point
  * Atomic at any file this user can reach. Like OpenSSH with `~/.ssh`, Atomic creates these folders private to this
- * account and refuses to trust one that another account owns or can write. It never changes the permissions of a
- * folder it did not create; the error names the folder and the command that fixes it.
+ * account and refuses to trust one that another account owns or can write, or could rename or replace through a
+ * folder above it. It never changes the permissions of a folder it did not create; the error names the folder and the
+ * command that fixes it. Anything it cannot check, it refuses.
  */
 
 import { execFile } from "node:child_process";
+import type { Stats } from "node:fs";
 import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
+import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { createModuleRequire } from "../../utils/module-require.js";
 import {
+	evaluateWindowsDirectoryAbove,
 	readWindowsDirectorySecurityAsync,
 	verifyWindowsDirectorySecurityAsync,
 } from "../tools/windows-directory-security.ts";
@@ -20,6 +25,15 @@ const PRIVATE_FOLDER_MODE = 0o700;
 /** Principals a private folder may grant access to besides the user: SYSTEM, Administrators, CREATOR OWNER, OWNER RIGHTS. */
 const TRUSTED_WINDOWS_SIDS = new Set(["S-1-5-18", "S-1-5-32-544", "S-1-3-0", "S-1-3-4"]);
 
+const ABOVE_FIX = "Choose a snapshot folder under your home folder (set snapshots.imageDir).";
+
+/**
+ * Folders whose permissions were read and found safe, mapped to their identity (device, file ID, creation and change
+ * time) then. Only this user, root or an administrator can change such a folder's permissions, so it is not read again
+ * while it is the same folder and unchanged.
+ */
+const foundSafe = new Map<string, string>();
+
 /** `value` as one POSIX shell word: single-quoted, each single quote written as '\''. */
 function shellWord(value: string): string {
 	return `'${value.replace(/'/gu, "'\\''")}'`;
@@ -28,6 +42,10 @@ function shellWord(value: string): string {
 /** `value` as one PowerShell argument: single-quoted, each single quote doubled. */
 function powershellWord(value: string): string {
 	return `'${value.replace(/'/gu, "''")}'`;
+}
+
+function errorCode(error: unknown): string {
+	return (error as NodeJS.ErrnoException)?.code ?? String(error);
 }
 
 function notPrivate(folder: string, problem: string, fix: string): SnapshotError {
@@ -40,9 +58,26 @@ function notPrivate(folder: string, problem: string, fix: string): SnapshotError
 	});
 }
 
+/** The refusal for a folder on the way to `path` (or `path` itself) that Atomic could not look at. */
+function cannotCheck(path: string, folder: string, error: unknown): SnapshotError {
+	const which = folder === path ? "it" : `the folder "${folder}" above it`;
+	return notPrivate(
+		path,
+		`Atomic couldn't check who can change ${which} (${errorCode(error)})`,
+		`Check that you can open "${folder}", or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+	);
+}
+
+/** Access for this user, SYSTEM and Administrators, as icacls takes it, inherited by everything inside. */
+function privateGrants(currentSid: string): string[] {
+	return [currentSid, "S-1-5-18", "S-1-5-32-544"].map((sid) => `*${sid}:(OI)(CI)F`);
+}
+
 /**
- * A PowerShell command that makes `folder` private: it takes ownership when another account owns it, drops inherited
- * entries and every entry that grants another account access, then grants only this user, SYSTEM and Administrators.
+ * PowerShell commands that make `folder` private: take ownership when another account owns it, grant this user,
+ * SYSTEM and Administrators, stop inheriting, then remove every other account's entries. Each step is its own icacls
+ * run: one run that stops inheriting and grants leaves inherited entries in place, as explicit copies, on a folder
+ * made at the top of C:\, whose entries are not marked as passed down automatically.
  */
 async function windowsFix(folder: string): Promise<string> {
 	const security = await readWindowsDirectorySecurityAsync(folder).catch(() => undefined);
@@ -53,32 +88,31 @@ async function windowsFix(folder: string): Promise<string> {
 	const others = [
 		...new Set(security.accessRules.filter((rule) => rule.allow && !trusted(rule.sid)).map((r) => r.sid)),
 	];
+	const icacls = `icacls ${powershellWord(folder)}`;
 	const commands: string[] = [];
 	if (!trusted(security.ownerSid)) {
-		commands.push(`icacls ${powershellWord(folder)} /setowner ${powershellWord(`*${security.currentSid}`)}`);
+		commands.push(`${icacls} /setowner ${powershellWord(`*${security.currentSid}`)}`);
 	}
-	commands.push(
-		[
-			`icacls ${powershellWord(folder)} /inheritance:r`,
-			...(others.length > 0 ? [`/remove:g ${others.map((sid) => powershellWord(`*${sid}`)).join(" ")}`] : []),
-			`/grant:r ${[security.currentSid, "S-1-5-18", "S-1-5-32-544"].map((sid) => powershellWord(`*${sid}:(OI)(CI)F`)).join(" ")}`,
-		].join(" "),
-	);
+	commands.push(`${icacls} /grant:r ${privateGrants(security.currentSid).map(powershellWord).join(" ")}`);
+	commands.push(`${icacls} /inheritance:r`);
+	if (others.length > 0)
+		commands.push(`${icacls} /remove:g ${others.map((sid) => powershellWord(`*${sid}`)).join(" ")}`);
 	return `Fix it in PowerShell with: ${commands.join("; ")}`;
 }
 
 /**
- * Throws `state-folder-not-private` unless `folder` is a real folder (not a link) that this account owns and no other
- * account can write. Returns false when the folder does not exist. Nothing is created or changed.
+ * Throws `state-folder-not-private` unless `folder` is a real folder (not a link) that this account owns, that no
+ * other account can write, and that no other account could rename or replace through a folder above it. Returns false
+ * when the folder does not exist. Nothing is created or changed.
  */
 export async function assertPrivateStateFolder(folder: string): Promise<boolean> {
 	const path = resolve(folder);
-	let st: Awaited<ReturnType<typeof lstat>>;
+	let st: Stats;
 	try {
 		st = await lstat(path);
 	} catch (error) {
-		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return false;
-		throw error;
+		if (errorCode(error) === "ENOENT") return false;
+		throw cannotCheck(path, path, error);
 	}
 	if (st.isSymbolicLink() || !st.isDirectory()) {
 		throw notPrivate(path, "it is not a real folder", "Move it aside and let Atomic create the folder again.");
@@ -86,11 +120,19 @@ export async function assertPrivateStateFolder(folder: string): Promise<boolean>
 	if (process.platform === "win32") {
 		const refusal = await verifyWindowsDirectorySecurityAsync(path);
 		if (refusal !== undefined) throw notPrivate(path, refusal, await windowsFix(path));
-		return true;
+	} else {
+		const refusal = await posixFolderRefusal(path, st);
+		if (refusal !== undefined) throw refusal;
 	}
-	const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+	await assertFoldersAboveKeepPath(path, false);
+	return true;
+}
+
+/** Why the POSIX folder `path` (with `st` its lstat) is not private to this account, or `undefined` when it is. */
+async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotError | undefined> {
+	const uid = process.getuid?.();
 	if (uid !== undefined && st.uid !== uid) {
-		throw notPrivate(
+		return notPrivate(
 			path,
 			`it is owned by another account (uid ${st.uid}, not ${uid})`,
 			`Fix it with: sudo chown "$(id -u)" ${shellWord(path)} && chmod go-w ${shellWord(path)}`,
@@ -98,51 +140,260 @@ export async function assertPrivateStateFolder(folder: string): Promise<boolean>
 	}
 	const groupWriteIsPrivate = (st.mode & 0o020) !== 0 && uid !== undefined && (await isUserPrivateGroup(st.gid, uid));
 	if ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate)) {
-		throw notPrivate(
+		return notPrivate(
 			path,
 			`other accounts can write it (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")})`,
 			`Fix it with: chmod go-w ${shellWord(path)}`,
 		);
 	}
-	if (uid !== undefined) await assertAncestorsKeepPath(path, uid);
-	return true;
+	if (groupWriteIsPrivate) {
+		const hidden = await hiddenGroupGrants(path);
+		if (hidden !== undefined) {
+			return notPrivate(path, `its access control list ${hidden}`, `Fix it with: chmod g-w ${shellWord(path)}`);
+		}
+	}
+	if (process.platform === "darwin") {
+		const grant = await macosAclGrant(path, st, true);
+		if (grant !== undefined) {
+			return notPrivate(
+				path,
+				`its access control list ${grant.text}`,
+				grant.index === undefined
+					? `Fix it with: chmod -N ${shellWord(path)}`
+					: `Fix it with: chmod -a# ${grant.index} ${shellWord(path)}`,
+			);
+		}
+	}
+	return undefined;
 }
 
 /**
  * Refuses a state folder that another account could swap out by renaming or replacing a folder above it, as OpenSSH
- * checks the folders above a key file: every folder on the way to it, as written and as resolved, must belong to this
- * account or root and be writable by no other account, unless it is a sticky folder such as /tmp, where nobody else
- * can rename or remove what this account made. A link on the way must belong to this account or root.
+ * checks the folders above a key file: every folder on the way to it, as written and as resolved. With `creating`,
+ * the folders nearest `path` may not exist yet (they are the ones about to be created); any other folder that can't
+ * be looked at is refused.
+ *
+ * - POSIX: each folder must belong to this account or root and be writable by no other account, unless it is a sticky
+ *   folder such as /tmp, where nobody else can rename or remove what this account made. A link on the way must belong
+ *   to this account or root. On macOS, no access control entry may give another account a right to change it.
+ * - Windows: no other account may own a folder on the way, rename or delete it, rename or delete what it holds, or
+ *   change its permissions. A link on the way is refused: Windows reads the permissions of where it points, not its own.
  */
-async function assertAncestorsKeepPath(path: string, uid: number): Promise<void> {
-	const resolvedParent = await realpath(dirname(path)).catch(() => dirname(path));
-	for (const start of new Set([dirname(path), resolvedParent])) {
-		for (let folder = start; ; folder = dirname(folder)) {
-			const st = await lstat(folder).catch(() => undefined);
-			if (st !== undefined) {
-				if (st.uid !== 0 && st.uid !== uid) {
-					throw notPrivate(
-						path,
-						`the folder "${folder}" above it belongs to another account (uid ${st.uid}), which could replace it`,
-						"Choose a snapshot folder under your home folder (set snapshots.imageDir), or have that folder's owner hand it to you or to root.",
-					);
-				}
-				const sticky = (st.mode & 0o1000) !== 0;
-				const groupWriteIsPrivate =
-					(st.mode & 0o020) !== 0 && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
-				const othersCanWrite = (st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate);
-				if (!st.isSymbolicLink() && othersCanWrite && !sticky) {
-					throw notPrivate(
-						path,
-						`other accounts can write the folder "${folder}" above it (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}), so they could rename or replace it`,
-						`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
-					);
-				}
+async function assertFoldersAboveKeepPath(path: string, creating: boolean): Promise<void> {
+	const folders = new Map<string, Stats>();
+	let nearest: string | undefined;
+	for (let folder = dirname(path); ; folder = dirname(folder)) {
+		try {
+			folders.set(folder, await lstat(folder));
+			nearest ??= folder;
+		} catch (error) {
+			if (!(creating && nearest === undefined && errorCode(error) === "ENOENT"))
+				throw cannotCheck(path, folder, error);
+		}
+		if (dirname(folder) === folder) break;
+	}
+	let resolved: string;
+	try {
+		resolved = await realpath(nearest!);
+	} catch (error) {
+		throw cannotCheck(path, nearest!, error);
+	}
+	for (let folder = resolved; ; folder = dirname(folder)) {
+		if (!folders.has(folder)) {
+			try {
+				folders.set(folder, await lstat(folder));
+			} catch (error) {
+				throw cannotCheck(path, folder, error);
 			}
-			const parent = dirname(folder);
-			if (parent === folder) break;
+		}
+		if (dirname(folder) === folder) break;
+	}
+	const refusals = await Promise.all(
+		[...folders].map(([folder, st]) =>
+			(process.platform === "win32" ? windowsFolderAboveRefusal : posixFolderAboveRefusal)(path, folder, st).catch(
+				(error: unknown) => cannotCheck(path, folder, error),
+			),
+		),
+	);
+	const refusal = refusals.find((found) => found !== undefined);
+	if (refusal !== undefined) throw refusal;
+}
+
+async function posixFolderAboveRefusal(path: string, folder: string, st: Stats): Promise<SnapshotError | undefined> {
+	const uid = process.getuid?.();
+	if (uid === undefined) return undefined;
+	if (st.uid !== 0 && st.uid !== uid) {
+		return notPrivate(
+			path,
+			`the folder "${folder}" above it belongs to another account (uid ${st.uid}), which could replace it`,
+			"Choose a snapshot folder under your home folder (set snapshots.imageDir), or have that folder's owner hand it to you or to root.",
+		);
+	}
+	if (st.isSymbolicLink()) return undefined;
+	const sticky = (st.mode & 0o1000) !== 0;
+	const groupWriteIsPrivate = (st.mode & 0o020) !== 0 && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
+	const othersCanWrite = (st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate);
+	if (othersCanWrite && !sticky) {
+		return notPrivate(
+			path,
+			`other accounts can write the folder "${folder}" above it (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}), so they could rename or replace it`,
+			`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+		);
+	}
+	if (groupWriteIsPrivate && !sticky) {
+		const hidden = await hiddenGroupGrants(folder);
+		if (hidden !== undefined) {
+			return notPrivate(
+				path,
+				`the access control list of the folder "${folder}" above it ${hidden}`,
+				`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+			);
 		}
 	}
+	if (process.platform === "darwin") {
+		const grant = await macosAclGrant(folder, st, false);
+		if (grant !== undefined) {
+			const sudo = st.uid === 0 && uid !== 0 ? "sudo " : "";
+			return notPrivate(
+				path,
+				`the access control list of the folder "${folder}" above it ${grant.text}`,
+				`Fix it with: ${sudo}${grant.index === undefined ? "chmod -N" : `chmod -a# ${grant.index}`} ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+			);
+		}
+	}
+	return undefined;
+}
+
+async function windowsFolderAboveRefusal(path: string, folder: string, st: Stats): Promise<SnapshotError | undefined> {
+	if (st.isSymbolicLink()) {
+		const target = await realpath(folder).catch(() => undefined);
+		return notPrivate(
+			path,
+			`the folder "${folder}" above it is a link, and Windows can't tell Atomic who may replace a link`,
+			target === undefined
+				? "Set snapshots.imageDir to a path without links."
+				: `Set snapshots.imageDir to a path without links, such as one under "${target}".`,
+		);
+	}
+	const identity = `${st.dev}:${st.ino}:${st.birthtimeMs}:${st.ctimeMs}`;
+	if (foundSafe.get(folder) === identity) return undefined;
+	const security = await readWindowsDirectorySecurityAsync(folder);
+	if (security === undefined) {
+		return notPrivate(path, `Atomic couldn't read who can change the folder "${folder}" above it`, ABOVE_FIX);
+	}
+	const right = evaluateWindowsDirectoryAbove(security, dirname(folder) === folder);
+	if (right === undefined) {
+		foundSafe.set(folder, identity);
+		return undefined;
+	}
+	const at = `the folder "${folder}" above it`;
+	switch (right.kind) {
+		case "unverified":
+			return notPrivate(path, `Atomic couldn't verify who can change ${at}`, ABOVE_FIX);
+		case "owner":
+			return notPrivate(
+				path,
+				`${at} belongs to another account (${right.sid}), which could rename or replace what it holds`,
+				`${ABOVE_FIX} Or, as an administrator, make Administrators its owner in PowerShell with: icacls ${powershellWord(folder)} /setowner ${powershellWord("*S-1-5-32-544")}`,
+			);
+		default: {
+			const action =
+				right.kind === "delete"
+					? `rename or delete ${at}`
+					: right.kind === "delete-child"
+						? `rename or delete the folders in ${at}`
+						: `change the permissions of ${at}`;
+			return notPrivate(
+				path,
+				`another account (${right.sid}) can ${action}`,
+				`${ABOVE_FIX} Or remove that account's access in PowerShell (as an administrator if the folder isn't yours) with: icacls ${powershellWord(folder)} /inheritance:d; icacls ${powershellWord(folder)} /remove:g ${powershellWord(`*${right.sid}`)}`,
+			);
+		}
+	}
+}
+
+interface NativeAclBinding {
+	hasExtendedPosixAcl?: (path: string) => Promise<boolean>;
+}
+
+/**
+ * Linux shows an access control list's mask, not the owning group's rights, in a folder's group bits, so named user
+ * and group entries can let other accounts write a folder whose bits look like the user's private group's. Says what
+ * such entries on `folder` allow (or that they couldn't be checked), or returns `undefined` when it has none.
+ */
+async function hiddenGroupGrants(folder: string): Promise<string | undefined> {
+	if (process.platform !== "linux") return undefined;
+	let extended: boolean;
+	try {
+		const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as NativeAclBinding;
+		if (typeof binding.hasExtendedPosixAcl !== "function") throw new Error("not in this build");
+		extended = await binding.hasExtendedPosixAcl(folder);
+	} catch (error) {
+		return `could not be read (${error instanceof Error ? error.message : String(error)})`;
+	}
+	return extended ? "names other accounts or groups, and its group bits let them write" : undefined;
+}
+
+/** A macOS access control entry granting another account a right to change a folder, as `ls -le` prints it. */
+interface MacosAclGrant {
+	/** For example "gives group:staff add_file,delete (entry 2)". */
+	text: string;
+	/** The entry's position for `chmod -a#`, or undefined when the list couldn't be read (fixed by `chmod -N`). */
+	index: number | undefined;
+}
+
+/** One entry line of macOS `ls -le`: index, account (`user:NAME`, `group:NAME` or a UUID), kind, rights and flags. */
+const MACOS_ACL_ENTRY = /^ (\d+): (.+?)(?: inherited)? (allow|deny|unknown) ([a-z_,]*)$/u;
+
+/** Rights that let an account add, remove or rename entries in a folder, rename the folder, or take it over. */
+const MACOS_CHANGE_RIGHTS = new Set([
+	"add_file",
+	"add_subdirectory",
+	"delete",
+	"delete_child",
+	"writesecurity",
+	"chown",
+]);
+
+/**
+ * The first access control entry on `folder` that gives an account other than this user or root a right to change
+ * it, read with `/bin/ls -led` (mode bits alone don't show these grants). For a folder above the state folder
+ * (`itself` false), entries that only pass to new folders inside it are skipped.
+ */
+async function macosAclGrant(folder: string, st: Stats, itself: boolean): Promise<MacosAclGrant | undefined> {
+	const key = `${itself ? "itself" : "above"}:${folder}`;
+	const identity = `${st.dev}:${st.ino}:${st.birthtimeMs}:${st.ctimeMs}`;
+	if (foundSafe.get(key) === identity) return undefined;
+	const output = await new Promise<string>((done, fail) => {
+		execFile(
+			"/bin/ls",
+			["-led", "--", folder],
+			{ env: { LC_ALL: "C" }, encoding: "utf8", maxBuffer: 1024 * 1024 },
+			(error, stdout) => (error ? fail(error) : done(stdout)),
+		);
+	});
+	const unreadable = { text: "could not be read", index: undefined };
+	const lines = output.split("\n");
+	if (lines.at(-1) === "") lines.pop();
+	if (!/^[dl]/u.test(lines[0] ?? "")) return unreadable;
+	let me: string | undefined;
+	try {
+		me = userInfo().username;
+	} catch {
+		me = undefined;
+	}
+	for (const [index, line] of lines.slice(1).entries()) {
+		const entry = MACOS_ACL_ENTRY.exec(line);
+		if (entry === null || Number(entry[1]) !== index || entry[3] === "unknown") return unreadable;
+		const [, , account, kind, words] = entry;
+		const rights = words!.split(",");
+		if (kind === "deny" || (!itself && rights.includes("only_inherit"))) continue;
+		if (account === "user:root" || (me !== undefined && account === `user:${me}`)) continue;
+		const granted = rights.filter((right) => MACOS_CHANGE_RIGHTS.has(right));
+		if (granted.length > 0) return { text: `gives ${account} ${granted.join(",")} (entry ${index})`, index };
+	}
+	foundSafe.set(key, identity);
+	return undefined;
 }
 
 const privateGroupAnswers = new Map<string, boolean>();
@@ -182,50 +433,49 @@ async function isUserPrivateGroup(gid: number, uid: number): Promise<boolean> {
 	return answer;
 }
 
+/** Makes a folder this call created private, in the steps `windowsFix` gives (see there why they are separate runs). */
 async function restrictWindowsFolder(path: string): Promise<void> {
+	const icacls = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
+	const run = (args: readonly string[]) =>
+		new Promise<void>((done) => execFile(icacls, [path, ...args], { windowsHide: true }, () => done()));
 	const security = await readWindowsDirectorySecurityAsync(path);
 	if (security === undefined) return;
-	const icacls = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "icacls.exe");
-	await new Promise<void>((done) => {
-		execFile(
-			icacls,
-			[
-				path,
-				"/inheritance:r",
-				"/grant:r",
-				`*${security.currentSid}:(OI)(CI)F`,
-				"*S-1-5-18:(OI)(CI)F",
-				"*S-1-5-32-544:(OI)(CI)F",
-			],
-			{ windowsHide: true },
-			() => done(),
-		);
-	});
+	await run(["/grant:r", ...privateGrants(security.currentSid)]);
+	await run(["/inheritance:r"]);
+	const after = await readWindowsDirectorySecurityAsync(path);
+	if (after === undefined) return;
+	const others = after.accessRules.filter(
+		(rule) => rule.allow && rule.sid !== after.currentSid && !TRUSTED_WINDOWS_SIDS.has(rule.sid),
+	);
+	if (others.length > 0) await run(["/remove:g", ...new Set(others.map((rule) => `*${rule.sid}`))]);
 }
 
 /**
  * Creates `folder` (and any missing parent up to an existing one) private to this account, or checks an existing one
- * with `assertPrivateStateFolder`. Only folders this call creates get their permissions set.
+ * with `assertPrivateStateFolder`. The folders above it are checked before anything is created, and each folder it
+ * creates is checked before anything is created inside it. Only folders this call creates get their permissions set.
  */
 export async function ensurePrivateStateFolder(folder: string): Promise<void> {
 	const path = resolve(folder);
 	if (await assertPrivateStateFolder(path)) return;
-	const parent = dirname(path);
-	if (parent !== path) {
+	await assertFoldersAboveKeepPath(path, true);
+	const missing: string[] = [];
+	for (let next = path; dirname(next) !== next; next = dirname(next)) {
 		try {
-			await lstat(parent);
+			await lstat(next);
+			break;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-			await ensurePrivateStateFolder(parent);
+			if (errorCode(error) !== "ENOENT") throw cannotCheck(path, next, error);
+			missing.unshift(next);
 		}
 	}
-	try {
-		await mkdir(path, { mode: PRIVATE_FOLDER_MODE });
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
-		await assertPrivateStateFolder(path);
-		return;
+	for (const created of missing) {
+		try {
+			await mkdir(created, { mode: PRIVATE_FOLDER_MODE });
+			if (process.platform === "win32") await restrictWindowsFolder(created);
+		} catch (error) {
+			if (errorCode(error) !== "EEXIST") throw error;
+		}
+		if (!(await assertPrivateStateFolder(created))) throw cannotCheck(path, created, "ENOENT");
 	}
-	if (process.platform === "win32") await restrictWindowsFolder(path);
-	await assertPrivateStateFolder(path);
 }

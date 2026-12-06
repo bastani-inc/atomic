@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, chownSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import {
+	chmodSync,
+	chownSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
@@ -29,14 +39,26 @@ afterEach(() => {
 		try {
 			chmodSync(dir, 0o700);
 		} catch {}
+		if (process.platform === "darwin") {
+			try {
+				execFileSync("/bin/chmod", ["-R", "-N", dir]);
+			} catch {}
+		}
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
 
-function tempRoot(): string {
-	const dir = mkdtempSync(join(tmpdir(), "snap-private-"));
+function tempRoot(base = tmpdir()): string {
+	const dir = mkdtempSync(join(base, "snap-private-"));
 	roots.push(dir);
 	return dir;
+}
+
+async function refusalFrom(work: Promise<unknown>): Promise<unknown> {
+	return work.then(
+		() => undefined,
+		(caught: unknown) => caught,
+	);
 }
 
 const WORKTREE_ID = "wt-0123456789abcdef01234567";
@@ -67,6 +89,7 @@ function refusalOf(error: unknown, folder: string): SnapshotError {
 }
 
 const posix = process.platform !== "win32";
+const darwin = process.platform === "darwin";
 
 /** Account and group entries from the local files, to find a private and a shared group for this user. */
 function localGroups(): { readonly privateGid?: number; readonly sharedGid?: number } {
@@ -103,6 +126,16 @@ function localGroups(): { readonly privateGid?: number; readonly sharedGid?: num
 	}
 }
 const groupsHere = localGroups();
+
+function hasCommand(command: string): boolean {
+	try {
+		execFileSync("sh", ["-c", `command -v ${command}`], { stdio: "ignore" });
+		return true;
+	} catch {
+		return false;
+	}
+}
+const linuxAcls = process.platform === "linux" && groupsHere.privateGid !== undefined && hasCommand("setfacl");
 
 /** A Windows security descriptor as the reader returns it: SDDL entries paired with their resolved SIDs, in order. */
 function windowsSecurity(ownerSid: string, dacl: string, sids: readonly string[]): WindowsDirectorySecurity {
@@ -153,7 +186,7 @@ describe("snapshot state folders are private to this account", () => {
 	});
 
 	test.skipIf(!posix)(
-		"a private state folder below a folder other accounts can write is refused, naming that folder",
+		"a private state folder below a folder other accounts can write is refused before anything is created in it",
 		async () => {
 			const shared = join(tempRoot(), "shared");
 			mkdirSync(shared);
@@ -168,6 +201,25 @@ describe("snapshot state folders are private to this account", () => {
 			assert.match(refusal.message, /other accounts can write the folder .* above it \(mode 0777\)/u);
 			assert.ok(refusal.message.includes(`chmod go-w '${shared}'`), refusal.message);
 			assert.equal(lstatSync(shared).mode & 0o777, 0o777, "the folder's permissions were changed");
+			assert.deepEqual(readdirSync(shared), [], "a folder was created inside the refused folder");
+		},
+	);
+
+	test.skipIf(!posix || process.getuid?.() === 0)(
+		"a state folder Atomic can't check is refused with the reason",
+		async () => {
+			const root = tempRoot();
+			const locked = join(root, "locked");
+			mkdirSync(join(locked, "inner"), { recursive: true, mode: 0o700 });
+			chmodSync(locked, 0o000);
+			const imageDir = join(locked, "inner", "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			const error = await writeChainMarker(stateDir, marker(imageDir)).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			chmodSync(locked, 0o700);
+			assert.match(refusalOf(error, stateDir).message, /couldn't check who can change it \(EACCES\)/u);
 		},
 	);
 
@@ -311,6 +363,97 @@ describe("snapshot state folders are private to this account", () => {
 		assert.equal((await readChainMarker(looseState))?.chain ?? "none", "none");
 	});
 
+	test("a state folder in the user's own folders is accepted, as Atomic's default folder is", async () => {
+		const base = darwin
+			? join(homedir(), "Library", "Caches")
+			: posix
+				? homedir()
+				: (process.env.LOCALAPPDATA ?? homedir());
+		const imageDir = join(tempRoot(base), "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+	});
+
+	test.skipIf(!linuxAcls)(
+		"on Linux, a folder the user's private group can write is refused when its access control list names other accounts",
+		async () => {
+			const imageDir = join(tempRoot(), "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			for (const folder of [imageDir, stateDir]) {
+				chownSync(folder, process.getuid!(), groupsHere.privateGid!);
+				chmodSync(folder, 0o775);
+			}
+			execFileSync("setfacl", ["-m", "u:65534:rwx", stateDir]);
+			const refusal = refusalOf(await refusalFrom(readChainMarker(stateDir)), stateDir);
+			assert.match(refusal.message, /its access control list names other accounts or groups/u);
+			const command = /Fix it with: (.*)$/u.exec(refusal.message)?.[1];
+			assert.ok(command, refusal.message);
+			execFileSync("/bin/sh", ["-c", command]);
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		},
+	);
+
+	test.skipIf(!linuxAcls)(
+		"on Linux, a folder above that the user's private group can write is refused, before anything is created, when its access control list names other groups",
+		async () => {
+			const shared = join(tempRoot(), "shared");
+			mkdirSync(shared);
+			chownSync(shared, process.getuid!(), groupsHere.privateGid!);
+			chmodSync(shared, 0o775);
+			execFileSync("setfacl", ["-m", "g:65534:rwx", shared]);
+			const imageDir = join(shared, "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), shared);
+			assert.match(refusal.message, /above it names other accounts or groups/u);
+			assert.deepEqual(readdirSync(shared), []);
+		},
+	);
+
+	test.skipIf(!darwin)(
+		"on macOS, an access control entry that lets another account add files refuses the state folder, and the suggested command fixes it",
+		async () => {
+			const imageDir = join(tempRoot(), "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			execFileSync("/bin/chmod", ["+a", "group:everyone allow add_file", stateDir]);
+			const refusal = refusalOf(await refusalFrom(readChainMarker(stateDir)), stateDir);
+			assert.match(refusal.message, /its access control list gives group:everyone add_file \(entry 0\)/u);
+			const command = /Fix it with: (.*)$/u.exec(refusal.message)?.[1];
+			assert.ok(command, refusal.message);
+			execFileSync("/bin/sh", ["-c", command]);
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		},
+	);
+
+	test.skipIf(!darwin)(
+		"on macOS, a folder above whose access control list lets another account delete what it holds is refused before anything is created",
+		async () => {
+			const shared = join(tempRoot(), "shared");
+			mkdirSync(shared, { mode: 0o700 });
+			execFileSync("/bin/chmod", ["+a", "group:staff allow delete_child", shared]);
+			const imageDir = join(shared, "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), shared);
+			assert.match(refusal.message, /above it gives group:staff delete_child \(entry 0\)/u);
+			assert.deepEqual(readdirSync(shared), []);
+		},
+	);
+
+	test.skipIf(!darwin)(
+		'on macOS, deny entries such as the home folder\'s "everyone deny delete" are fine',
+		async () => {
+			const root = tempRoot();
+			execFileSync("/bin/chmod", ["+a", "group:everyone deny delete", root]);
+			const imageDir = join(root, "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			execFileSync("/bin/chmod", ["+a", "group:everyone deny delete", stateDir]);
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		},
+	);
+
 	test("on Windows, the stock folders above a profile and a Dev Drive are accepted, and a folder others can rename is not", () => {
 		// C:\ as Windows ships it: TrustedInstaller owns it, Authenticated Users may create folders in it, and their
 		// Modify entry is inherit-only, so it applies to what is created inside, not to C:\ itself.
@@ -386,5 +529,46 @@ describe("snapshot state folders are private to this account", () => {
 		assert.deepEqual(evaluateWindowsDirectoryAbove(windowsSecurity("S-1-5-18", "", []), true), {
 			kind: "unverified",
 		});
+	});
+
+	test.skipIf(posix)(
+		"on Windows, a state folder below a folder other accounts can rename is refused before anything is created, and the suggested command fixes it",
+		async () => {
+			const shared = join(tempRoot(), "shared");
+			mkdirSync(shared);
+			execFileSync("icacls", [shared, "/grant", "*S-1-5-32-545:(OI)(CI)M"], { windowsHide: true });
+			const imageDir = join(shared, "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), shared);
+			assert.match(refusal.message, /another account \(S-1-5-32-545\) can rename or delete the folder/u);
+			assert.deepEqual(readdirSync(shared), []);
+			const command = /with: (icacls .*)$/u.exec(refusal.message)?.[1];
+			assert.ok(command, refusal.message);
+			execFileSync("powershell.exe", ["-NoProfile", "-Command", command], { windowsHide: true });
+			await writeChainMarker(stateDir, marker(imageDir));
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		},
+	);
+
+	test.skipIf(posix)(
+		"on Windows, a folder Atomic creates at the top of the system drive is private, though the drive lets every account modify new folders",
+		async () => {
+			const imageDir = join(`${process.env.SystemDrive ?? "C:"}\\`, `snap-private-${process.pid}-${Date.now()}`);
+			roots.push(imageDir);
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		},
+	);
+
+	test.skipIf(posix)("on Windows, a link on the way to a state folder is refused", async () => {
+		const root = tempRoot();
+		mkdirSync(join(root, "real"));
+		symlinkSync(join(root, "real"), join(root, "link"), "junction");
+		const imageDir = join(root, "link", "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		const refusal = refusalOf(await refusalFrom(writeChainMarker(stateDir, marker(imageDir))), join(root, "link"));
+		assert.match(refusal.message, /is a link/u);
+		assert.deepEqual(readdirSync(join(root, "real")), []);
 	});
 });
