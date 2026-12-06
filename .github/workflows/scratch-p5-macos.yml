@@ -1,0 +1,178 @@
+name: scratch p5 macos (temporary)
+
+on:
+  push:
+    branches: [test/rt-1206-prb]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  cells:
+    if: github.repository == 'bastani-inc/atomic'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [namespace-profile-atomic-release-macos-arm64-6x14, macos-15-intel]
+        cell: [r1, "r2 cli,env,settings", "r2 sdk,rpc,env-rpc", d8, full, end, newuser]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          lfs: false
+          sparse-checkout: scratch-p5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.0
+      - name: Read the build run id
+        id: build
+        run: echo "run=$(cat scratch-p5/run-id)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packages-0.0.0
+          path: pkgs
+          run-id: ${{ steps.build.outputs.run }}
+          github-token: ${{ github.token }}
+      - name: Install
+        run: bash scratch-p5/macos/mac-run.sh "$(cat scratch-p5/head)" setup "$PWD/pkgs"
+      - name: Cell
+        env:
+          CELL: ${{ matrix.cell }}
+        run: bash scratch-p5/macos/mac-run.sh "$(cat scratch-p5/head)" $CELL
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: p5-cells-${{ strategy.job-index }}
+          path: p5-out/
+          retention-days: 3
+
+  sleep:
+    if: github.repository == 'bastani-inc/atomic'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: namespace-profile-atomic-release-macos-arm64-6x14, arch: arm64 }
+          - { runner: macos-15-intel, arch: x64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          lfs: false
+          sparse-checkout: scratch-p5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.0
+      - id: build
+        run: echo "run=$(cat scratch-p5/run-id)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packages-0.0.0
+          path: pkgs
+          run-id: ${{ steps.build.outputs.run }}
+          github-token: ${{ github.token }}
+      - run: bash scratch-p5/macos/mac-run.sh "$(cat scratch-p5/head)" setup "$PWD/pkgs"
+      - run: bash scratch-p5/macos/mac-run.sh "$(cat scratch-p5/head)" sw sleep
+      - name: Pack the store
+        if: always()
+        run: tar -C /tmp/p5 -cf sw-store.tar swstore && mkdir -p p5-out && mv sw-store.tar p5-out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: p5-sw1-${{ matrix.arch }}
+          path: p5-out/
+          retention-days: 3
+
+  wake:
+    needs: sleep
+    if: github.repository == 'bastani-inc/atomic'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: namespace-profile-atomic-release-macos-arm64-6x14, arch: arm64 }
+          - { runner: macos-15-intel, arch: x64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          lfs: false
+          sparse-checkout: scratch-p5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.0
+      - id: build
+        run: echo "run=$(cat scratch-p5/run-id)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packages-0.0.0
+          path: pkgs
+          run-id: ${{ steps.build.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: p5-sw1-${{ matrix.arch }}
+          path: p5-out
+      - run: mkdir -p /tmp/p5 && tar -C /tmp/p5 -xf p5-out/sw-store.tar && rm p5-out/sw-store.tar
+      - run: bash scratch-p5/macos/mac-run.sh "$(cat scratch-p5/head)" setup "$PWD/pkgs"
+      - run: bash scratch-p5/macos/mac-run.sh "$(cat scratch-p5/head)" sw wake
+      - name: Pack the store
+        if: always()
+        run: tar -C /tmp/p5 -cf sw-store.tar swstore && mv sw-store.tar p5-out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: p5-sw2-${{ matrix.arch }}
+          path: p5-out/
+          retention-days: 3
+
+  wake2:
+    needs: wake
+    if: github.repository == 'bastani-inc/atomic'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: namespace-profile-atomic-release-macos-arm64-6x14, arch: arm64 }
+          - { runner: macos-15-intel, arch: x64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          lfs: false
+          sparse-checkout: scratch-p5
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.0
+      - id: build
+        run: echo "run=$(cat scratch-p5/run-id)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packages-0.0.0
+          path: pkgs
+          run-id: ${{ steps.build.outputs.run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: p5-sw2-${{ matrix.arch }}
+          path: p5-out
+      - run: mkdir -p /tmp/p5 && tar -C /tmp/p5 -xf p5-out/sw-store.tar && rm p5-out/sw-store.tar
+      - run: bash scratch-p5/macos/mac-run.sh "$(cat scratch-p5/head)" setup "$PWD/pkgs"
+      - run: bash scratch-p5/macos/mac-run.sh "$(cat scratch-p5/head)" sw wake2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: p5-sw3-${{ matrix.arch }}
+          path: p5-out/
+          retention-days: 3
