@@ -93,8 +93,10 @@ PowerShell discovery checks these locations in order:
 3. `powershell.exe` on `PATH`.
 4. `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe`.
 
+Commands get the aliases, functions, and `PATH` from your shell's startup files, read once per session. The `bash` tool reads the files Git Bash reads as a login shell, such as `~/.bash_profile`. The `powershell` tool and `!` and `!!` commands read your PowerShell `$PROFILE` scripts. See [Use your shell aliases, functions, and PATH](/shell-aliases).
+
 <Warning>
-**Leave `shellCommandPrefix` unset on native Windows.** Atomic prepends `shellCommandPrefix` to both model `bash` tool calls (Bash) and interactive `!` and `!!` commands (PowerShell), so either Bash or PowerShell syntax breaks one side unless you disable the other. Inside WSL, both run in Bash. See [Enable shell aliases](/shell-aliases).
+**Leave `shellCommandPrefix` unset on native Windows.** Atomic prepends `shellCommandPrefix` to both model `bash` tool calls (Bash) and interactive `!` and `!!` commands (PowerShell), so either Bash or PowerShell syntax breaks one side unless you disable the other. Inside WSL, both run in Bash. See [Run shell code before every command](/shell-aliases#run-shell-code-before-every-command).
 </Warning>
 
 ### Set a custom Bash path
@@ -118,6 +120,7 @@ On native Windows, Atomic enables the `powershell` tool by default whenever `pws
 Keep the following `powershell` tool details in mind:
 
 - **Execution flags and encoding:** Atomic launches PowerShell with `-NoProfile -NonInteractive -ExecutionPolicy Bypass` (using `-EncodedCommand` with UTF-16LE base64 in interactive and CLI sessions, or `-Command` in standalone SDK calls), sets UTF-8 console output, turns off progress output (`$ProgressPreference = 'SilentlyContinue'`) so progress bars such as `Invoke-WebRequest`'s never reach the result, and wraps Windows PowerShell 5.1 (`powershell.exe`) calls so script errors exit with code `1`. In interactive and CLI sessions, PowerShell writes errors, warnings, verbose, and debug messages as `#< CLIXML`; Atomic formats them as the console shows them (for example `WARNING: ...`), after the command's other output.
+- **Your profile:** Each call still starts with `-NoProfile`. Before the command, Atomic loads the aliases, functions, filters, `PATH`, and `PSModulePath` that your `$PROFILE` scripts define, which PowerShell reads once per session under your own execution policy. Set `loadShellStartupFiles` to `false` to run calls without them (see [Use your shell aliases, functions, and PATH](/shell-aliases)).
 - **Environment and PTY control:** Both `ATOMIC_*` and legacy `PI_*` session environment variables are available inside PowerShell calls (see [Environment variables](/environment-variables)). Setting `ATOMIC_NO_PTY=1` (legacy `PI_NO_PTY=1`, where `ATOMIC_NO_PTY=0` overrides `PI_NO_PTY=1`) disables pseudo-terminal (PTY) allocation for both `powershell` and `bash` tool calls.
 - **Tool lists and output:** Add `powershell` to `defaultTools` in [Tool settings](/settings#tools) if you define a custom built-in tool allowlist. To disable all shell execution on native Windows, exclude both `bash` and `powershell` (`--exclude-tools bash,powershell`; see [No built-in sandbox](/security#no-built-in-sandbox)). PowerShell calls render with a `PS>` prompt, and truncated output spills to an `atomic-powershell-*` temporary file separate from Bash spill files.
 - **Programmatic SDK usage:** For TypeScript SDK PowerShell tool factories and options, see [PowerShell tool behavior](/sdk/reference#powershell-tool-behavior).
