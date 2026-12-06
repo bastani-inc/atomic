@@ -1816,6 +1816,20 @@ async function stopXfsOnFullDisk(mountPoint: string, signal?: AbortSignal): Prom
 	await runLinuxPrivileged("sh", ["-c", 'printf 0 > "$1"', "sh", setting], `set ${setting}`, signal).catch(() => {});
 }
 
+/** The loop devices that have `imagePath` as their backing file, as `/dev/loopN`; throws when they can't be listed. */
+async function linuxLoopDevicesOf(imagePath: string): Promise<readonly string[]> {
+	const target = await realpath(imagePath).catch(() => resolve(imagePath));
+	const devices: string[] = [];
+	for (const name of await readdir("/sys/block")) {
+		if (!/^loop\d+$/u.test(name)) continue;
+		const backing = (await readFile(`/sys/block/${name}/loop/backing_file`, "utf8").catch(() => ""))
+			.trim()
+			.replace(/ \(deleted\)$/u, "");
+		if (backing === target || backing === resolve(imagePath)) devices.push(`/dev/${name}`);
+	}
+	return devices;
+}
+
 function createLinuxMountController(): SnapshotMountController {
 	return {
 		async createImage({ imagePath, sizeBytes, format, signal }) {
@@ -2011,6 +2025,7 @@ function createLinuxMountController(): SnapshotMountController {
 		},
 
 		isMounted: isLinuxMountPointMounted,
+		attachedDevices: linuxLoopDevicesOf,
 		mountedImagePath: getLinuxMountedBackingImage,
 	};
 }
@@ -2816,6 +2831,17 @@ function createWindowsMountController(): SnapshotMountController {
 			return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
 		},
 
+		async attachedDevices(imagePath: string): Promise<readonly string[]> {
+			const img = psEscapeSingle(imagePath);
+			const res = await runPsRaw(
+				`$img = ${img}; if (-not (Test-Path -LiteralPath $img)) { 'detached' } elseif ((Get-DiskImage -ImagePath $img -ErrorAction Stop).Attached) { 'attached' } else { 'detached' }`,
+			);
+			const answer = res.stdout.trim().split(/\r?\n/u).at(-1);
+			if (res.exitCode !== 0 || (answer !== "attached" && answer !== "detached")) {
+				throw new Error(res.stderr.trim() || `Get-DiskImage exited ${res.exitCode}`);
+			}
+			return answer === "attached" ? [imagePath] : [];
+		},
 		async isMounted(mountPoint: string): Promise<boolean> {
 			return (await this.mountedImagePath!(mountPoint)) !== undefined;
 		},
@@ -3166,6 +3192,34 @@ function createMacOsMountController(): SnapshotMountController {
 			});
 		},
 
+		async attachedDevices(imagePath: string): Promise<readonly string[]> {
+			const target = await realpath(imagePath).catch(() => resolve(imagePath));
+			const info = await runCommandAsync("hdiutil", ["info"]);
+			if (info.exitCode !== 0) throw new Error(info.stderr.trim() || `hdiutil info exited ${info.exitCode}`);
+			const devices: string[] = [];
+			let imageInBlock: string | undefined;
+			let deviceInBlock = false;
+			for (const line of info.stdout.split("\n")) {
+				if (line.startsWith("===")) {
+					imageInBlock = undefined;
+					deviceInBlock = false;
+					continue;
+				}
+				const imageLine = /^image-path\s*:\s*(.+)$/u.exec(line);
+				if (imageLine) {
+					const listed = imageLine[1]!.trim();
+					imageInBlock = await realpath(listed).catch(() => resolve(listed));
+					continue;
+				}
+				// The first device of an image's block is its whole disk; detaching it detaches the image.
+				const disk = /^(\/dev\/disk\d+)\t/u.exec(line)?.[1];
+				if (disk !== undefined && !deviceInBlock && imageInBlock === target) {
+					devices.push(disk);
+					deviceInBlock = true;
+				}
+			}
+			return devices;
+		},
 		async isMounted(mountPoint: string): Promise<boolean> {
 			return (await this.mountedImagePath!(mountPoint)) !== undefined;
 		},

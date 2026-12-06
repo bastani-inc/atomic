@@ -1,5 +1,6 @@
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { sleepFor } from "@bastani/atomic-timers";
 import { LINUX_IMAGE_TOOLS, missingTools, missingToolsError } from "./host-tools.js";
 import {
 	CONTAINER_MOUNT_FIX,
@@ -49,11 +50,100 @@ async function mayBeMounted(controller: SnapshotMountController, mountPoint: str
 	return await controller.isMounted(mountPoint).catch(() => true);
 }
 
-/** The command that detaches the test image on this system, for a person to run when Atomic couldn't. */
-function detachCommand(mountPoint: string, imagePath: string): string {
-	if (process.platform === "win32") return `Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}`;
-	if (process.platform === "darwin") return `hdiutil detach ${quoteShellWord(mountPoint)}`;
-	return `${process.getuid?.() === 0 ? "" : "sudo "}umount ${quoteShellWord(mountPoint)}`;
+/** Where a test image may still be in use: mounted at its folder, and the devices it is attached as. */
+interface Attachment {
+	readonly folderMounted: boolean;
+	/** The devices the image is attached as; `undefined` when that can't be told. */
+	readonly devices: readonly string[] | undefined;
+}
+
+/**
+ * Where the test image at `imagePath` may still be in use. Without a controller that lists the devices an image is
+ * attached as, only a successful detach (`detached`) counts as proof that it isn't attached.
+ */
+async function attachmentOf(
+	controller: SnapshotMountController,
+	imagePath: string,
+	mountPoint: string,
+	detached: boolean,
+): Promise<Attachment> {
+	const folderMounted = await mayBeMounted(controller, mountPoint);
+	const devices =
+		typeof controller.attachedDevices === "function"
+			? await controller.attachedDevices(imagePath).catch(() => undefined)
+			: detached
+				? []
+				: undefined;
+	return { folderMounted, devices };
+}
+
+const inUse = (attachment: Attachment): boolean =>
+	attachment.folderMounted || attachment.devices === undefined || attachment.devices.length > 0;
+
+/** How long a loop device that an unmount released is given to go away: Linux clears such devices shortly after. */
+const RELEASE_WAIT_MS = 2000;
+const RELEASE_POLL_MS = 100;
+
+/**
+ * `attachmentOf`, read again for a short while when no folder shows the image but a device still holds it, as just
+ * after an unmount while Linux is still clearing the loop device.
+ */
+async function settledAttachmentOf(
+	controller: SnapshotMountController,
+	imagePath: string,
+	mountPoint: string,
+	detached: boolean,
+): Promise<Attachment> {
+	let attachment = await attachmentOf(controller, imagePath, mountPoint, detached);
+	for (
+		let waited = 0;
+		waited < RELEASE_WAIT_MS && !attachment.folderMounted && (attachment.devices?.length ?? 0) > 0;
+		waited += RELEASE_POLL_MS
+	) {
+		await sleepFor(RELEASE_POLL_MS);
+		attachment = await attachmentOf(controller, imagePath, mountPoint, detached);
+	}
+	return attachment;
+}
+
+/** Where the test image still is, and the command that detaches it on this system, for a person to run. */
+function leftAttachedText(staging: Staging, attachment: Attachment): string {
+	const sudo = process.getuid?.() === 0 ? "" : "sudo ";
+	const { folder, imagePath, mountPoint } = staging;
+	let where: string;
+	let fix: string;
+	if (attachment.folderMounted) {
+		where = `is still mounted at "${mountPoint}"`;
+		fix =
+			process.platform === "win32"
+				? `Detach it with \`Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}\``
+				: process.platform === "darwin"
+					? `Detach it with \`hdiutil detach ${quoteShellWord(mountPoint)}\``
+					: `Detach it with \`${sudo}umount ${quoteShellWord(mountPoint)}\``;
+	} else if (attachment.devices !== undefined) {
+		where = `is still attached as ${attachment.devices.join(", ")}`;
+		fix =
+			process.platform === "win32"
+				? `Detach it with \`Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}\``
+				: process.platform === "darwin"
+					? `Detach it with \`${attachment.devices.map((device) => `hdiutil detach ${device}`).join(" && ")}\``
+					: `Detach it with \`${sudo}losetup -d ${attachment.devices.join(" ")}\``;
+	} else {
+		where = "may still be attached (Atomic couldn't tell)";
+		fix =
+			process.platform === "win32"
+				? `Check with \`Get-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}\` and detach it with \`Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}\``
+				: process.platform === "darwin"
+					? `Find it in \`hdiutil info\` and detach it with \`hdiutil detach /dev/diskN\``
+					: `Find it with \`losetup -j ${quoteShellWord(imagePath)}\` and detach it with \`${sudo}losetup -d /dev/loopN\``;
+	}
+	return `The test image ${where}, so Atomic left "${folder}" as it is. ${fix}; the next check removes the folder.`;
+}
+
+interface Staging {
+	readonly folder: string;
+	readonly imagePath: string;
+	readonly mountPoint: string;
 }
 
 /**
@@ -80,7 +170,7 @@ export async function checkSnapshotMounting(options: {
 	}
 	const controller = resolveMountController({ mountController: options.mountController });
 	const format = platformImageFormat();
-	let staging: { readonly folder: string; readonly imagePath: string; readonly mountPoint: string } | undefined;
+	let staging: Staging | undefined;
 	// From the mount on, the image may be attached even when a step throws.
 	let attachTried = false;
 	let failure: SnapshotError | undefined;
@@ -95,13 +185,16 @@ export async function checkSnapshotMounting(options: {
 			);
 		}
 		await ensurePrivateStateFolder(options.imageDir);
+		const imageName = `test${imageExtensionForFormat(format)}`;
+		// A folder a killed check left may still hold a mounted or attached image: never walk it then.
 		await sweepStalePidTempEntries(options.imageDir, CHECK_PREFIX, {
-			keep: (folder) => mayBeMounted(controller, join(folder, "mnt")),
+			keep: async (folder) =>
+				inUse(await attachmentOf(controller, join(folder, imageName), join(folder, "mnt"), true)),
 		});
 		const folder = await mkdtemp(join(options.imageDir, `${CHECK_PREFIX}${await tempOwnerName()}-`));
 		staging = {
 			folder,
-			imagePath: join(folder, `test${imageExtensionForFormat(format)}`),
+			imagePath: join(folder, imageName),
 			mountPoint: join(folder, "mnt"),
 		};
 		const { imagePath, mountPoint } = staging;
@@ -114,31 +207,35 @@ export async function checkSnapshotMounting(options: {
 		failure = toSnapshotError(error);
 	}
 
-	let stillMounted = false;
+	// Before removing anything, make sure the image is neither mounted nor attached: a mount can attach it and fail
+	// before it shows at the folder.
+	let left: Attachment | undefined;
 	if (staging !== undefined && attachTried) {
 		const { imagePath, mountPoint } = staging;
-		if (await mayBeMounted(controller, mountPoint)) {
-			await controller.unmount({ imagePath, mountPoint, format }).catch(() => {});
-			stillMounted = await mayBeMounted(controller, mountPoint);
+		let attachment = await settledAttachmentOf(controller, imagePath, mountPoint, failure === undefined);
+		if (inUse(attachment)) {
+			const detached = await controller.unmount({ imagePath, mountPoint, format }).then(
+				() => true,
+				() => false,
+			);
+			attachment = await settledAttachmentOf(controller, imagePath, mountPoint, detached);
 		}
+		if (inUse(attachment)) left = attachment;
 	}
-	// Never walk a folder that a volume may still be mounted in.
-	if (staging !== undefined && !stillMounted)
+	if (staging !== undefined && left === undefined)
 		await rm(staging.folder, { recursive: true, force: true }).catch(() => {});
+	const stillMounted = left !== undefined;
 
 	if (failure === undefined && !stillMounted) {
 		return { ok: true, ms: ms(), message: `Made, mounted and detached a test disk image in "${options.imageDir}".` };
 	}
-	const left =
-		stillMounted && staging !== undefined
-			? `The test image is still mounted at "${staging.mountPoint}", so Atomic left "${staging.folder}" as it is. Detach it with \`${detachCommand(staging.mountPoint, staging.imagePath)}\`; the next check removes the folder.`
-			: "";
+	const leftText = left !== undefined && staging !== undefined ? leftAttachedText(staging, left) : "";
 	if (failure === undefined) {
 		return {
 			ok: false,
 			ms: ms(),
 			code: "io",
-			message: `Atomic can't detach worktree images here: the test image stayed mounted after it was detached. ${left}`,
+			message: `Atomic can't detach worktree images here: the test image stayed in use after it was detached. ${leftText}`,
 		};
 	}
 	const fix =
@@ -153,6 +250,6 @@ export async function checkSnapshotMounting(options: {
 		ms: ms(),
 		code: failure.code,
 		// A command's error output can run over several lines; the check reports one.
-		message: `Atomic can't mount worktree images here: ${failure.message.replace(/\s*\n\s*/gu, " ")}${fix}${left ? ` ${left}` : ""}`,
+		message: `Atomic can't mount worktree images here: ${failure.message.replace(/\s*\n\s*/gu, " ")}${fix}${leftText ? ` ${leftText}` : ""}`,
 	};
 }

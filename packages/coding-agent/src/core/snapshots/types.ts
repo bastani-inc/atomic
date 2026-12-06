@@ -367,6 +367,13 @@ export interface SnapshotMountController {
 	/** Returns the actual backing image path (or device) currently mounted at `mountPoint`, or `undefined` if not mounted. */
 	mountedImagePath?(mountPoint: string): Promise<string | undefined>;
 	/**
+	 * The devices `imagePath` is attached as, whether or not a folder shows its volume: loop devices on Linux
+	 * (`/dev/loop5`), whole-disk devices on macOS (`/dev/disk5`), and the image itself on Windows. Empty when it isn't
+	 * attached; throws when that can't be read. The mount check asks it before removing its test image, so an image a
+	 * failed mount left attached isn't deleted from under it.
+	 */
+	attachedDevices?(imagePath: string): Promise<readonly string[]>;
+	/**
 	 * Checks the file system in an image copy that nothing writes (`path`, or the read-only `fd` from `checkpoint`)
 	 * before a save publishes it, and throws to refuse the save. `imagePath` is the live image the copy was taken from.
 	 */
