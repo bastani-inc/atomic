@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as native from "@bastani/atomic-natives";
 import { test } from "vitest";
 import {
@@ -204,3 +205,44 @@ test.runIf(process.platform !== "win32")(
 		}
 	},
 );
+
+const PIPE_BYTES = 1_000_000;
+const python = process.platform === "linux" && spawnSync("python3", ["--version"], { stdio: "ignore" }).status === 0;
+
+// #7111: one pass of a command's loop reads at most 64 KiB of each pipe. A command that leaves a megabyte in an enlarged
+// pipe and exits at once must be read until its pipe ends, not only by the pass that saw it exit.
+test.runIf(python)("a command that exits with a megabyte still in its pipe has every byte kept", async () => {
+	const supervisor = new native.TaskSupervisor();
+	const scope = { kind: "session" as const, sessionId: crypto.randomUUID() };
+	const owner = supervisor.openTaskOwner(supervisor.bindHostSession(scope), scope);
+	assert.ok(owner.ok);
+	try {
+		// F_SETPIPE_SZ is 1031: the whole write fits in the pipe, so the command exits before anything reads it.
+		const script = `import fcntl, sys; fcntl.fcntl(1, 1031, 1 << 20); sys.stdout.buffer.write(b"y" * ${PIPE_BYTES})`;
+		const task = await supervisor.startCommandTask(
+			owner.value,
+			{ kind: "command", command: `exec python3 -c '${script}'`, terminal: { kind: "pipe" } },
+			"exit-with-full-pipe",
+		);
+		assert.ok(task.ok);
+		const wait = supervisor.waitForTask(task.value, 20_000);
+		assert.ok(wait.ok);
+		const settled = await supervisor.observeTaskWait(wait.value);
+		assert.ok(settled.ok && settled.value.kind === "settled");
+		assert.equal(settled.value.result.kind, "completed", JSON.stringify(settled.value.result));
+		let read = 0;
+		let start = "0";
+		for (let page = 0; page < 64; page++) {
+			const output = await supervisor.readTaskOutput(task.value, { start, maximumBytes: 1 << 20 });
+			assert.ok(output.ok);
+			assert.deepEqual(output.value.omittedRanges, []);
+			const bytes = output.value.chunks.reduce((sum, chunk) => sum + chunk.bytes.length, 0);
+			if (bytes === 0) break;
+			read += bytes;
+			start = output.value.chunks.at(-1)!.offsets.end;
+		}
+		assert.equal(read, PIPE_BYTES);
+	} finally {
+		assert.ok((await supervisor.closeTaskOwner(owner.value, "session-close")).ok);
+	}
+});
