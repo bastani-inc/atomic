@@ -741,10 +741,16 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			readonly body?: Uint8Array | string;
 			readonly maxRetries?: number;
 			readonly signal?: AbortSignal;
+			/** Send the request once: no retry, and no credential refresh and resend. */
+			readonly singleAttempt?: boolean;
 		},
 	): Promise<T> {
 		const retryTuning =
-			options?.maxRetries !== undefined ? { ...this.tuning, maxRetries: options.maxRetries } : this.tuning;
+			options?.singleAttempt === true
+				? { ...this.tuning, maxRetries: 0 }
+				: options?.maxRetries !== undefined
+					? { ...this.tuning, maxRetries: options.maxRetries }
+					: this.tuning;
 		return withSnapshotRetry(
 			async () => {
 				let refreshedHostCred = false;
@@ -802,6 +808,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 						if (
 							this.hostCredentials !== undefined &&
 							!refreshedHostCred &&
+							options?.singleAttempt !== true &&
 							isExpiredAuthS3Error(err, this.hostCredentials)
 						) {
 							refreshedHostCred = true;
@@ -813,6 +820,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 						if (
 							this.hostCredentials !== undefined &&
 							!refreshedHostCred &&
+							options?.singleAttempt !== true &&
 							isExpiredAuthS3Error(error, this.hostCredentials)
 						) {
 							refreshedHostCred = true;
@@ -1925,7 +1933,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					);
 				}
 				throw new SnapshotStoreError({
-					code: "unreachable",
+					code: "request-rejected",
 					storageUrl: this.url,
 					key,
 					operation: "uploadPart",
@@ -2128,7 +2136,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 
 	/**
 	 * Presigned S3 PUT with bounded-memory streaming for `{ filePath }` and non-file stream sources
-	 * non-file stream sources (never buffering large streams whole in memory), 5 GiB single-PUT
+	 * (never buffering large streams whole in memory), 5 GiB single-PUT
 	 * limit check, `x-amz-checksum-sha256` (+ `Content-MD5` when replayable), retry + error mapping,
 	 * and post-finalize verification.
 	 */
@@ -2851,7 +2859,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					: await this.sendS3Request("head", key, "HEAD", this.buildObjectUrl(fullKey), {
 							headers: { "x-amz-checksum-mode": "ENABLED" },
 							signal,
-						});
+						}).catch((error: unknown) => this.explainHeadRefusal(key, fullKey, error, signal));
 			return {
 				size: Number(res.headers.get("content-length") ?? 0),
 				lastModified: parseHttpDate(res.headers.get("last-modified") ?? undefined) ?? new Date(0),
@@ -2866,6 +2874,45 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			if (error instanceof SnapshotStoreError && error.code === "not-found") return undefined;
 			throw error;
 		}
+	}
+
+	/**
+	 * A refused HEAD answer has no body, so it can't say whether the signature or a permission is wrong. One ranged GET
+	 * of the same object, sent once and with its body released, gets the answer with its code; its error replaces the
+	 * HEAD's only when it names a credential or storage cause, and the caller's cancellation stands. Presigned requests
+	 * aren't probed: each URL is signed for one method.
+	 */
+	private async explainHeadRefusal(
+		key: string,
+		fullKey: string,
+		error: unknown,
+		signal?: AbortSignal,
+	): Promise<never> {
+		if (!(error instanceof SnapshotStoreError) || error.statusCode !== 403 || error.code !== "access-denied")
+			throw error;
+		try {
+			await this.sendS3RequestWithBody(
+				"head",
+				key,
+				"GET",
+				this.buildObjectUrl(fullKey),
+				async (res) => {
+					await res.body?.cancel().catch(() => {});
+				},
+				{ headers: { range: "bytes=0-0" }, signal, singleAttempt: true },
+			);
+		} catch (explained) {
+			if (
+				explained instanceof SnapshotStoreError &&
+				(explained.code === "aborted" ||
+					explained.code === "credentials-invalid" ||
+					explained.code === "credentials-expired" ||
+					explained.code === "storage-not-found")
+			) {
+				throw explained;
+			}
+		}
+		throw error;
 	}
 
 	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {

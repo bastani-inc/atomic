@@ -124,6 +124,12 @@ interface AzureHttpError extends Error {
 	readonly retryAfter?: string;
 }
 
+/**
+ * Azure's `AuthenticationErrorDetail` for an answer, kept beside the error rather than on it: it is read only to
+ * classify the answer, and the error can become a public cause.
+ */
+const azureAuthDetails = new WeakMap<object, string>();
+
 interface AzureRawObjectMeta {
 	readonly size: number;
 	readonly lastModified: Date;
@@ -215,11 +221,34 @@ function extractXmlTag(xml: string, tag: string): string | undefined {
 	return match ? unescapeXml(match[1]!) : undefined;
 }
 
-function parseAzureErrorBody(text: string): { readonly code?: string; readonly message?: string } {
-	const code = extractXmlTag(text, "Code");
-	const message = extractXmlTag(text, "Message");
-	return { code, message };
+function parseAzureErrorBody(text: string): {
+	readonly code?: string;
+	readonly message?: string;
+	readonly detail?: string;
+} {
+	// Azure explains a refused SAS in AuthenticationErrorDetail, not in Message.
+	return {
+		code: extractXmlTag(text, "Code"),
+		message: extractXmlTag(text, "Message"),
+		detail: extractXmlTag(text, "AuthenticationErrorDetail"),
+	};
 }
+
+/** The text an Azure answer is classified by: its message and its authentication detail. */
+function azureAnswerText(err: AzureHttpError): string {
+	return `${err.message ?? ""} ${azureAuthDetails.get(err) ?? ""}`.toLowerCase();
+}
+
+/**
+ * Codes a body-carrying answer can name more precisely than a HEAD answer, which has no body, and the caller's own
+ * cancellation, which always stands.
+ */
+const HEAD_REFUSAL_EXPLAINED_CODES: ReadonlySet<string> = new Set([
+	"aborted",
+	"credentials-expired",
+	"credentials-invalid",
+	"storage-not-found",
+]);
 
 /** Signs an Azure Blob REST request with SharedKey (HMAC-SHA256) per Azure REST spec. */
 function signAzureSharedKey(
@@ -298,7 +327,7 @@ function isExplicitlyExpiredAzureError(error: unknown): boolean {
 	const err = error as AzureHttpError | undefined;
 	const status = err?.statusCode;
 	if (status !== 401 && status !== 403) return false;
-	const msg = String(err?.message ?? "").toLowerCase();
+	const msg = azureAnswerText(err as AzureHttpError);
 	return (
 		msg.includes("expired") ||
 		msg.includes("lifetime validation failed") ||
@@ -312,7 +341,7 @@ function isExplicitlyExpiredAzureError(error: unknown): boolean {
 function isInvalidSasAzureError(error: unknown): boolean {
 	const err = error as AzureHttpError | undefined;
 	if (err?.statusCode !== 403 || err.errorCode !== "AuthenticationFailed") return false;
-	const msg = String(err.message ?? "").toLowerCase();
+	const msg = azureAnswerText(err);
 	return msg.includes("signature did not match") || msg.includes("not well formed") || msg.includes("is mandatory");
 }
 
@@ -544,6 +573,8 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 			readonly bodyFactory?: () => RequestInit["body"] | undefined;
 			readonly contentLength?: number;
 			readonly signal?: AbortSignal;
+			/** Send the request once: no retry, and no credential refresh and resend. */
+			readonly singleAttempt?: boolean;
 		},
 	): Promise<T> {
 		return withSnapshotRetry(
@@ -630,16 +661,22 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						const bodyText = await readErrorResponseText(res, scope.signal);
 						const parsedErr = parseAzureErrorBody(bodyText);
 						const errorCode = res.headers.get("x-ms-error-code") ?? parsedErr.code ?? "";
+						// An error document without a Message never becomes the message: its other fields are service text.
+						const isErrorDocument = parsedErr.code !== undefined || parsedErr.detail !== undefined;
 						const err = new Error(
-							parsedErr.message || bodyText.trim() || `Azure Blob Storage returned HTTP ${res.status}`,
+							parsedErr.message ||
+								(isErrorDocument ? "" : bodyText.trim()) ||
+								`Azure Blob Storage returned HTTP ${res.status}`,
 						) as AzureHttpError;
 						(err as { statusCode?: number }).statusCode = res.status;
 						(err as { errorCode?: string }).errorCode = errorCode;
 						(err as { retryAfter?: string }).retryAfter = res.headers.get("retry-after") ?? undefined;
+						if (parsedErr.detail !== undefined) azureAuthDetails.set(err, parsedErr.detail);
 
 						if (
 							this.hostCredentials !== undefined &&
 							!refreshedHostCred &&
+							options?.singleAttempt !== true &&
 							isExpiredAuthAzureError(err, this.hostCredentials)
 						) {
 							refreshedHostCred = true;
@@ -654,6 +691,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						if (
 							this.hostCredentials !== undefined &&
 							!refreshedHostCred &&
+							options?.singleAttempt !== true &&
 							isExpiredAuthAzureError(error, this.hostCredentials)
 						) {
 							refreshedHostCred = true;
@@ -667,7 +705,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				}
 			},
 			{
-				tuning: this.tuning,
+				tuning: options?.singleAttempt === true ? { ...this.tuning, maxRetries: 0 } : this.tuning,
 				storageUrl: this.url,
 				operation,
 				key,
@@ -1816,7 +1854,9 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 	private async headRaw(key: string, signal?: AbortSignal): Promise<AzureRawObjectMeta | undefined> {
 		const blobName = this.fullBlobName(key);
 		try {
-			const res = await this.sendAzureRequest("head", key, "HEAD", this.blobUrl(blobName), { signal });
+			const res = await this.sendAzureRequest("head", key, "HEAD", this.blobUrl(blobName), { signal }).catch(
+				(error: unknown) => this.explainHeadRefusal(key, blobName, error, signal),
+			);
 			return {
 				size: Number(res.headers.get("content-length") ?? 0),
 				lastModified: parseHttpDate(res.headers.get("last-modified") ?? undefined) ?? new Date(0),
@@ -1829,6 +1869,41 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 			if (error instanceof SnapshotStoreError && error.code === "not-found") return undefined;
 			throw error;
 		}
+	}
+
+	/**
+	 * A refused HEAD answer has no body, so an `AuthenticationFailed` refusal, or one with no code, can't say whether a
+	 * SAS was tampered with, expired, or lacks a permission. One ranged GET of the same blob, sent once and with its body
+	 * released, gets the answer with its body; its error replaces the HEAD's only when it names a credential or storage
+	 * cause, and the caller's cancellation stands. A refusal Azure already named, such as the firewall's
+	 * `AuthorizationFailure`, is never probed.
+	 */
+	private async explainHeadRefusal(
+		key: string,
+		blobName: string,
+		error: unknown,
+		signal?: AbortSignal,
+	): Promise<never> {
+		if (!(error instanceof SnapshotStoreError) || error.statusCode !== 403 || error.code !== "access-denied")
+			throw error;
+		const headCode = (error.cause as { readonly errorCode?: unknown } | undefined)?.errorCode;
+		if (headCode !== undefined && headCode !== "" && headCode !== "AuthenticationFailed") throw error;
+		try {
+			await this.sendAzureRequestWithBody(
+				"head",
+				key,
+				"GET",
+				this.blobUrl(blobName),
+				async (res) => {
+					await res.body?.cancel().catch(() => {});
+				},
+				{ headers: { "x-ms-range": "bytes=0-0" }, signal, singleAttempt: true },
+			);
+		} catch (explained) {
+			if (explained instanceof SnapshotStoreError && HEAD_REFUSAL_EXPLAINED_CODES.has(explained.code))
+				throw explained;
+		}
+		throw error;
 	}
 
 	async head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
