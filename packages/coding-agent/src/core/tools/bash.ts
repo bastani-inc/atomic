@@ -24,7 +24,6 @@ import {
 import type { CommandShellSetup } from "../shell-startup/shell-startup-files.ts";
 
 import { formatTimeoutSeconds } from "../tasks/cancel-reason.js";
-import { MAX_LIVE_COMMANDS } from "../tasks/command-capacity.ts";
 import type { WaitPolicy } from "../tasks/contracts.js";
 import { validateTaskHeartbeatMs } from "../tasks/heartbeat-notice.js";
 import { stripLeadingCdCommandAsync } from "./bash-leading-cd.ts";
@@ -54,6 +53,7 @@ import { invalidateNativeSearchCache } from "./search-native.ts";
 import { startShellDeadline } from "./shell-deadline.ts";
 import { ShellTimeoutError } from "./shell-errors.ts";
 import { addShellOutputPreview, formatTruncationNotice, rebuildShellWaitResult } from "./shell-task-render.ts";
+import { type CommandQueuedPlace, queuedReason } from "./shell-task-status.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult } from "./truncate.ts";
 import {
@@ -160,7 +160,7 @@ export const bashToolSystemPromptContribution = Object.freeze({
 		'Use { action: "wait", id: taskId } to observe an existing shell task with the owner policy. Avoid repeated short polls; await completion notifications when no dependent work is blocked. Never relaunch a yielded command. Waiting never stops a command or changes when it stops.',
 		"For ordinary commands, omit wait to use the owner's observation policy (normally 10s). Do not routinely request one-second waits: premature yields add tool calls without making the command faster. Use a short budget only for a concrete responsiveness need, or explicit background observation when you have independent work to do. Explicit budgets, including zero for polling, remain available.",
 		"Choose foreground or background shell observation as needed without asking the user each time. Background yields after admission; foreground waits for its optional budget then the same command continues in background. Omitted wait uses owner-configured automatic background yield (default 10s). Observation never stops the command. Background requires a supported task owner; unbound foreground waits until completion regardless of budget.",
-		`A command has no time limit: it runs until it exits, kill({ id: taskId }) stops it, or this session ends. Set timeout (in seconds) only when it must stop by a deadline; timeout: 600 stops it after 10 minutes. Up to ${MAX_LIVE_COMMANDS} commands run at once in a session; at that limit a new command is refused until one finishes or is stopped.`,
+		"A command has no time limit: it runs until it exits, kill({ id: taskId }) stops it, or this session ends. Set timeout (in seconds) only when it must stop by a deadline; timeout: 600 stops it after 10 minutes. A command launched while Atomic already runs as many as it allows waits in a queue and starts by itself when one ends: it has its task ID at once, wait and kill work on it as on any task, and its timeout counts from its start.",
 	] as const),
 } as const);
 export type BashToolInput = Static<typeof bashSchema>;
@@ -169,6 +169,8 @@ export interface BashToolDetails {
 	fullOutputPath?: string;
 	exitCode?: number | null;
 	observation?: import("../tasks/contracts.js").WaitOutcome;
+	/** The command yielded while it still waits for a free shell-command slot. */
+	queued?: CommandQueuedPlace;
 	timeoutSeconds?: number;
 	requestedTimeoutSeconds?: number;
 	wallTimeMs?: number;
@@ -184,6 +186,7 @@ export function validateExplicitTimeoutSeconds(timeout: number): void {
 		);
 }
 const STILL_RUNNING = (taskId: string) => `Command is still running (task ${taskId}).`;
+const QUEUED = (taskId: string) => `Command is queued (task ${taskId}):`;
 
 /**
  * The text a launch that continues in the background ends with: its task, and what stops it. A command has no time
@@ -193,6 +196,11 @@ export function stillRunningReceipt(taskId: string, timeoutSeconds: number | und
 	return timeoutSeconds === undefined
 		? `${STILL_RUNNING(taskId)} It has no time limit: it runs until it exits, kill stops it, or this session ends.`
 		: `${STILL_RUNNING(taskId)} Its timeout stops it after ${formatTimeoutSeconds(timeoutSeconds * 1000)}.`;
+}
+
+/** The text a launch still waiting for a free shell-command slot ends with: why it has not started, and what starts it. */
+export function queuedReceipt(taskId: string, place: CommandQueuedPlace, timeoutSeconds: number | undefined): string {
+	return `${QUEUED(taskId)} ${queuedReason(place)}${timeoutSeconds === undefined ? "" : " Its timeout counts from its start."}`;
 }
 
 function normalizeTimeoutSeconds(timeout: number | undefined): number | undefined {
@@ -461,11 +469,12 @@ function rebuildBashResultRenderComponent(
 	let output = getTextOutput(result, showImages).trim();
 	const observation = result.details?.observation;
 	if (observation?.kind === "yielded") {
-		const receiptAt = output.lastIndexOf(STILL_RUNNING(observation.taskId));
+		const queued = result.details?.queued;
+		const receiptAt = output.lastIndexOf((queued ? QUEUED : STILL_RUNNING)(observation.taskId));
 		if (receiptAt >= 0) output = output.slice(0, receiptAt).trimEnd();
 		component.addChild(
 			new Text(
-				`${theme.fg(TASK_MARKS.shell.color, TASK_MARKS.shell.glyph)} ${theme.fg("accent", "Continued in background")}`,
+				`${theme.fg(TASK_MARKS.shell.color, TASK_MARKS.shell.glyph)} ${theme.fg("accent", queued ? "Queued for a command slot" : "Continued in background")}`,
 				0,
 				0,
 			),
@@ -733,6 +742,7 @@ export function createBashToolDefinition(
 			try {
 				let exitCode: number | null;
 				let observation: SupervisedCommandResult["observation"];
+				let queued: SupervisedCommandResult["queued"];
 				let endedProcesses: SupervisedCommandResult["endedProcesses"];
 				try {
 					const result = await defaultOps.exec(executionContext.command, executionContext.cwd, {
@@ -750,6 +760,7 @@ export function createBashToolDefinition(
 					});
 					exitCode = result.exitCode;
 					observation = result.observation;
+					queued = result.queued;
 					endedProcesses = result.endedProcesses;
 				} catch (err) {
 					const snapshot = await finishOutput();
@@ -781,11 +792,16 @@ export function createBashToolDefinition(
 							{
 								type: "text",
 								text: withShellNotice(
-									appendStatus(outputText, stillRunningReceipt(observation.taskId, timeout)),
+									appendStatus(
+										outputText,
+										queued
+											? queuedReceipt(observation.taskId, queued, timeout)
+											: stillRunningReceipt(observation.taskId, timeout),
+									),
 								),
 							},
 						],
-						details: { ...withTiming(details), observation },
+						details: { ...withTiming(details), observation, ...(queued ? { queued } : {}) },
 					};
 				if (exitCode === null) {
 					throw new Error(withShellNotice(appendStatus(outputText, "Command terminated without an exit code")));

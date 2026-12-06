@@ -11,8 +11,15 @@ import type { SessionManager } from "../session-manager.ts";
 import type { SkillCatalog } from "../skill-catalog.ts";
 import type { SourceInfo } from "../source-info.ts";
 import { TaskCleanupAdmissionTimeoutError, type TaskCleanupFailure } from "./cleanup-error.js";
-import { LIVE_COMMAND_LIMIT_MESSAGE, MAX_LIVE_COMMANDS } from "./command-capacity.ts";
 import { COMMAND_FOREGROUND_BUDGET_MS } from "./command-output.js";
+import {
+	COMMAND_QUEUE_FULL_MESSAGE,
+	type CommandSlotLimits,
+	CommandSlotQueue,
+	type CommandSlotSettings,
+	type QueuedPlace,
+	resolveCommandSlotLimits,
+} from "./command-slots.ts";
 import type { TaskCompletionSource } from "./completion-ordering.js";
 import * as C from "./contracts.js";
 import { FINISHED_TASK_RETENTION, TaskEvictedError } from "./eviction-error.js";
@@ -290,6 +297,8 @@ export type TrustedTaskHost = {
 	onTaskCleanupQuarantined?(ref: C.NativeTaskRef, resources: readonly C.ResourceFailure[]): void;
 	/** Heartbeat cadence for a launch that names none, fixed on its record at admission; omitted, none is recorded. */
 	defaultHeartbeatMs?(): number | undefined;
+	/** The session's shell-command slot settings, read whenever slots are handed out; omitted, the machine's limit. */
+	commandSlots?(): CommandSlotSettings | undefined;
 	createRunner(context: FakeRunnerContext, intent: C.AgentIntent): FakeExecution;
 };
 type HeldPermit = { readonly admission: ResourceAdmission; readonly release: ResourcePermit };
@@ -309,6 +318,32 @@ type CommandStart = {
  * and reports it once it has registered the task or failed to, so the host can resolve each task it is told settled.
  */
 type CommandLaunch = { settled?: { readonly ref: C.NativeTaskRef; readonly receipt: native.SettlementReceipt } };
+/**
+ * A command launch's claim on a shell-command slot, from its launch until its command ends. A claim that got no slot
+ * at launch waits in its session's queue with its command admitted but not started (`deferred`); the slot it gets
+ * later starts it.
+ */
+type SlotClaim = {
+	readonly state: OwnerState;
+	readonly operation: C.OperationId;
+	/** The session the command runs for: the subagent that launched it, or the owner's own session. */
+	readonly session: string;
+	/**
+	 * What a queued command's start needs from its launching call: the admission scope, which is gone once a slot frees,
+	 * and the call's signal. Dropped once the command starts or the claim ends, so a running command keeps no part of the
+	 * session that launched it reachable.
+	 */
+	launch?: { readonly admission: ResourceAdmission | undefined; readonly signal: AbortSignal | undefined };
+	/** Waiting in its session's queue, holding a slot, or done with either. */
+	phase: "waiting" | "slotted" | "ended";
+	/** Admitted without starting: it got no slot at launch. */
+	deferred: boolean;
+	/** A deferred command's start was asked for once its slot and its task were both there. */
+	released: boolean;
+	task?: TaskLease;
+	/** Starts a deferred command, through the supervisor that launched it. */
+	readonly start: () => void;
+};
 type OwnerState = {
 	id: C.OwnerId;
 	native: native.OwnerLease;
@@ -330,6 +365,8 @@ type OwnerState = {
 	commandStarts: Map<C.OperationId, CommandStart>;
 	/** Command launches waiting on their native start, by operation. */
 	commandLaunches: Map<C.OperationId, CommandLaunch>;
+	/** Shell-command slot claims of the owner's launches, by operation, until their commands end. */
+	slotClaims: Map<C.OperationId, SlotClaim>;
 	launches: LaunchMetadata;
 };
 type TaskState = {
@@ -365,7 +402,84 @@ const environment = {
 	waits: new WeakMap<WaitLease, WaitState>(),
 	waitRegistry: new Map<C.WaitId, WaitLease>(),
 	ownerIds: new Map<C.OwnerId, OwnerLease>(),
+	/** Every open owner, whose host's settings set the shell-command slot limits. */
+	openOwners: new Set<OwnerState>(),
+	/** One set of shell-command slots for the whole process: every owner's and every subagent's shells. */
+	commandSlots: new CommandSlotQueue<SlotClaim>(commandSlotLimits),
 };
+
+/** The limits in force now: the smallest any open owner's host sets, else this machine's. */
+function commandSlotLimits(): CommandSlotLimits {
+	const settings: CommandSlotSettings[] = [];
+	for (const owner of environment.openOwners) {
+		const value = owner.host.binding.commandSlots?.();
+		if (value) settings.push(value);
+	}
+	return resolveCommandSlotLimits(settings);
+}
+
+/** Hands slots to the claims that got them: each starts its command once its task is admitted. */
+function grantCommandSlots(claims: readonly SlotClaim[], launching?: SlotClaim): void {
+	for (const claim of claims) {
+		claim.phase = "slotted";
+		if (claim === launching) {
+			claim.deferred = false;
+			claim.launch = undefined;
+		} else if (claim.task && !claim.released) claim.start();
+	}
+}
+
+/**
+ * The claim's command ended, its launch failed, or it was cancelled while waiting: it leaves its queue, or gives its
+ * slot to the next launch that waits. Ending a claim twice changes nothing.
+ */
+function endCommandClaim(claim: SlotClaim): void {
+	if (claim.phase === "ended") return;
+	const slotted = claim.phase === "slotted";
+	if (claim.phase === "waiting") environment.commandSlots.cancel(claim);
+	claim.phase = "ended";
+	claim.launch = undefined;
+	claim.task = undefined;
+	if (claim.state.slotClaims.get(claim.operation) === claim) claim.state.slotClaims.delete(claim.operation);
+	if (slotted) grantCommandSlots(environment.commandSlots.release(claim.session));
+}
+
+/**
+ * Hands out the slots the limits in force leave free. A launch and a command's end do so already; this covers the
+ * limits rising while nothing launches or ends: an open owner whose settings set the smallest limit closed, or a
+ * session's settings changed.
+ */
+export function dispatchCommandSlots(): void {
+	grantCommandSlots(environment.commandSlots.dispatch());
+}
+
+/** How often a started command is looked at for its process group, which a permit binds. */
+const PROCESS_GROUP_POLL_MS = 10;
+
+/**
+ * Ends the claims of the owner's commands that stopped, among the `records` a drain looked at, and of those whose task is
+ * `gone`. One cancelled while it waited leaves its queue; one that held a slot gives it to the next launch that waits. A
+ * command that is stopping already leaves its place, as one that settled does. A closing owner's claims all end: nothing
+ * of it starts again.
+ */
+function reconcileCommandSlots(
+	state: OwnerState,
+	closed: boolean,
+	records: Iterable<C.TaskRecord>,
+	gone: (taskId: C.TaskId) => boolean,
+): void {
+	if (closed && environment.openOwners.delete(state)) dispatchCommandSlots();
+	if (state.slotClaims.size === 0) return;
+	for (const record of records) {
+		if (record.kind !== "command") continue;
+		const claim = state.slotClaims.get(record.launchOperationId);
+		if (claim && record.execution.kind !== "queued" && record.execution.kind !== "running") endCommandClaim(claim);
+	}
+	for (const claim of [...state.slotClaims.values()]) {
+		const taskId = claim.task && environment.tasks.get(claim.task)?.ref.taskId;
+		if (closed || (taskId !== undefined && gone(taskId))) endCommandClaim(claim);
+	}
+}
 
 /** Reads only history bound by the admitted runner, never a caller-selected session. */
 export function taskTranscriptSource(
@@ -1391,6 +1505,7 @@ export class TaskSupervisor {
 					releaseFailures: [],
 					commandStarts: new Map(),
 					commandLaunches: new Map(),
+					slotClaims: new Map(),
 					launches: {
 						requestedModels: new Map(),
 						launchHeartbeats: new Map(),
@@ -1404,6 +1519,7 @@ export class TaskSupervisor {
 				};
 				this.#owners.set(owner, ownerState);
 				this.#ownerIds.set(id, owner);
+				environment.openOwners.add(ownerState);
 				const watched = this.watchOwnerTasks(owner);
 				if (!watched.ok) throw new Error(watched.error.message);
 				// A drain looks at the records its events name, and at every record when the drain reset the snapshot, the
@@ -1436,17 +1552,24 @@ export class TaskSupervisor {
 							ownerState.unconfirmedCleanups.set(record.ref.taskId, record.cleanup.resources);
 						else ownerState.unconfirmedCleanups.delete(record.ref.taskId);
 					}
+					// The tasks the owner no longer keeps: all of them a full look misses, or those the events say it evicted.
+					let gone: (taskId: C.TaskId) => boolean;
 					if (full) {
 						const retained = new Set(projection.tasks.map((record) => record.ref.taskId));
 						for (const [taskId, task] of [...ownerState.tasks])
 							if (!retained.has(taskId)) this.#forgetEvictedTask(ownerState, taskId, task);
+						gone = (taskId) => !retained.has(taskId);
 					} else {
+						const evicted = new Set<C.TaskId>();
 						for (const { payload } of events) {
 							if (payload.kind !== "task-evicted") continue;
+							evicted.add(payload.ref.taskId);
 							const task = ownerState.tasks.get(payload.ref.taskId);
 							if (task) this.#forgetEvictedTask(ownerState, payload.ref.taskId, task);
 						}
+						gone = (taskId) => evicted.has(taskId);
 					}
+					reconcileCommandSlots(ownerState, projection.state === "closed", records, gone);
 					this.#notifyAdmissionWatchers(ownerState);
 					for (const { ref, resources } of quarantinedCleanups({ ...projection, tasks: [...records] }, events)) {
 						if (ownerState.quarantinedTasks.has(ref.taskId)) continue;
@@ -1636,40 +1759,145 @@ export class TaskSupervisor {
 				error: { code: "OperationConflict", message: "Operation was started with a different command" },
 			};
 		}
-		// Counted and claimed in one synchronous step: the launch below registers itself before it first awaits.
-		if (this.#liveCommandCount(state) >= MAX_LIVE_COMMANDS)
-			return { ok: false, error: { code: "CapacityExhausted", message: LIVE_COMMAND_LIMIT_MESSAGE } };
+		// Claimed in one synchronous step: the launch below registers itself before it first awaits.
 		const snapshot = structuredClone(intent);
-		const result = this.#launchCommandTask(state, snapshot, operation, signal);
+		const claim = this.#claimCommandSlot(state, snapshot, operation, signal);
+		if (!claim) return { ok: false, error: { code: "CapacityExhausted", message: COMMAND_QUEUE_FULL_MESSAGE } };
+		const result = this.#launchCommandTask(state, snapshot, operation, signal, claim.deferred);
 		const start: CommandStart = { intent: snapshot, result };
 		state.commandStarts.set(operation, start);
 		const forget = () => {
 			if (state.commandStarts.get(operation) === start) state.commandStarts.delete(operation);
 		};
-		result.then((started) => {
-			if (started.ok) start.task = started.value;
-			else forget();
-		}, forget);
+		result.then(
+			(started) => {
+				if (!started.ok) {
+					endCommandClaim(claim);
+					forget();
+					return;
+				}
+				start.task = started.value;
+				if (claim.phase !== "ended") claim.task = started.value;
+				if (claim.phase === "slotted" && claim.deferred && !claim.released) claim.start();
+			},
+			() => {
+				endCommandClaim(claim);
+				forget();
+			},
+		);
 		return result;
 	}
 	/**
-	 * The owner's commands that are starting, queued or running, its subagents' included, as the owner's own watch
-	 * sees them once drained. One stopping is on its way out and leaves its place to a new launch.
+	 * Claims a shell-command slot for a launch, or a place in its session's queue when none is free. `undefined` when the
+	 * session's queue is full.
 	 */
-	#liveCommandCount(state: OwnerState): number {
-		const live = new Set<string>(state.commandLaunches.keys());
-		const [watch] = state.watches;
-		watch?.drain();
-		for (const task of watch?.snapshot.tasks ?? [])
-			if (task.kind === "command" && (task.execution.kind === "queued" || task.execution.kind === "running"))
-				live.add(task.launchOperationId);
-		return live.size;
+	#claimCommandSlot(
+		state: OwnerState,
+		intent: C.CommandIntent,
+		operation: C.OperationId,
+		signal: AbortSignal | undefined,
+	): SlotClaim | undefined {
+		const claim: SlotClaim = {
+			state,
+			operation,
+			session: intent.launchedBy ?? state.host.binding.scope.sessionId,
+			launch: { admission: currentResourceAdmission() ?? state.host.binding.resourceAdmission, signal },
+			phase: "waiting",
+			deferred: true,
+			released: false,
+			start: () => {
+				this.#startQueuedCommand(claim).catch(() => endCommandClaim(claim));
+			},
+		};
+		const granted = environment.commandSlots.enqueue(claim.session, claim);
+		if (!granted) return undefined;
+		state.slotClaims.set(operation, claim);
+		grantCommandSlots(granted, claim);
+		return claim;
+	}
+	/**
+	 * Starts a command that waited for its slot: the permit its host's resource admission grants first, then the
+	 * command. A command cancelled meanwhile, or whose permit is refused, never runs and gives its slot back.
+	 */
+	async #startQueuedCommand(claim: SlotClaim): Promise<void> {
+		claim.released = true;
+		const task = claim.task;
+		if (!task) throw new Error("A queued command starts only once its task is admitted");
+		const { state } = claim;
+		const taskState = this.#task(task);
+		let held: HeldPermit | undefined;
+		let started = false;
+		const launch = claim.launch;
+		claim.launch = undefined;
+		try {
+			held = await this.#acquireProcessPermit(state, launch?.admission, launch?.signal);
+			if (claim.phase !== "slotted" || !this.#native.releaseCommandTask(taskState.native).ok) return;
+			started = true;
+			// Its run, not its wait in the queue, is what its notice times.
+			if (state.launches.launchedAt.has(claim.operation)) state.launches.launchedAt.set(claim.operation, Date.now());
+			if (!held) return;
+			// From here the owner releases the permit at the command's cleanup.
+			const permit = held;
+			held = undefined;
+			state.permits.set(taskState.ref.taskId, permit);
+			this.#notifyAdmissionWatchers(state);
+			if (permit.release.bindProcess) await this.#bindStartedProcess(claim, task, permit.release.bindProcess);
+		} finally {
+			if (!started) {
+				// It never ran: its permit goes back, and it settles cancelled, so its waiters and notice say so.
+				await held?.release().catch(() => undefined);
+				await this.cancelTask(task, state.closing.signal.aborted ? "owner-close" : "user").catch(() => undefined);
+				endCommandClaim(claim);
+			}
+		}
+	}
+	/**
+	 * Binds a released command's process group to its permit once its process exists, which can be a moment after its
+	 * release; cancels the command if binding fails. A command that ends first has nothing to bind.
+	 */
+	async #bindStartedProcess(
+		claim: SlotClaim,
+		task: TaskLease,
+		bind: NonNullable<ResourcePermit["bindProcess"]>,
+	): Promise<void> {
+		const state = this.#task(task);
+		try {
+			while (claim.phase === "slotted") {
+				const group = this.#native.taskProcessGroup(state.native);
+				if (!group.ok) throw new Error(group.error.message);
+				if (group.value !== null) {
+					await bind({ kind: "unix-process-group", id: group.value });
+					return;
+				}
+				await new Promise((resolve) => setTimeout(resolve, PROCESS_GROUP_POLL_MS));
+			}
+		} catch {
+			await this.cancelTask(task, "owner-close").catch(() => undefined);
+		}
+	}
+	/** Where a command that waits for a shell-command slot stands; `undefined` once it has one or has ended. */
+	commandSlotPlace(task: TaskLease): (QueuedPlace & { readonly sessionRunning: number }) | undefined {
+		dispatchCommandSlots();
+		const state = this.#task(task);
+		const claim = state.owner.slotClaims.get(state.operation);
+		const place = claim && environment.commandSlots.place(claim);
+		return place && claim ? { ...place, sessionRunning: environment.commandSlots.heldBy(claim.session) } : undefined;
+	}
+	/** The shell-command slot limits in force now, and how many slots are held and waited for. */
+	commandSlotUsage(): { readonly limits: CommandSlotLimits; readonly running: number; readonly waiting: number } {
+		dispatchCommandSlots();
+		return {
+			limits: commandSlotLimits(),
+			running: environment.commandSlots.running,
+			waiting: environment.commandSlots.waiting,
+		};
 	}
 	async #launchCommandTask(
 		state: OwnerState,
 		intent: C.CommandIntent,
 		operation: C.OperationId,
-		signal?: AbortSignal,
+		signal: AbortSignal | undefined,
+		deferred: boolean,
 	): Promise<C.Result<TaskLease, C.StartFailure>> {
 		// Native command setup can be admitted before its task lease is visible in JS.
 		let finishAdmission!: () => void;
@@ -1683,11 +1911,15 @@ export class TaskSupervisor {
 		let provisional: LaunchHeartbeat | undefined;
 		let registered = false;
 		try {
-			held = await this.#acquireProcessPermit(
-				state,
-				currentResourceAdmission() ?? state.host.binding.resourceAdmission,
-				signal,
-			);
+			// A deferred command waits for its slot before it takes a permit: holding one while queued would starve those
+			// that run.
+			held = deferred
+				? undefined
+				: await this.#acquireProcessPermit(
+						state,
+						currentResourceAdmission() ?? state.host.binding.resourceAdmission,
+						signal,
+					);
 			const { heartbeatMs, launchedBy, ...nativeIntent } = intent;
 			const cadence = heartbeatMs ?? state.host.binding.defaultHeartbeatMs?.();
 			// Named before the native start: the command can settle, and be reported, before that start resolves.
@@ -1702,7 +1934,9 @@ export class TaskSupervisor {
 					state.native,
 					nativeIntent,
 					operation,
-					state.host.binding.commandResources,
+					deferred
+						? { ...state.host.binding.commandResources, deferStart: true }
+						: state.host.binding.commandResources,
 				);
 			} catch (error) {
 				held = undefined;

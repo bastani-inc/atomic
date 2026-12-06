@@ -264,8 +264,15 @@ function matchesBashTruncationFooterBody(rawText: string, bodyStart: number, clo
 	return matchesShowingLinesFooterBody(rawText, bodyStart, closeIdx);
 }
 
+/** Where the receipt of a launch that went on in the background starts: still running, or queued for a slot. */
 function findStillRunningFooterIndex(rawText: string): number {
-	const marker = "Command is still running (task ";
+	return Math.max(
+		findReceiptIndex(rawText, "Command is still running (task ", "."),
+		findReceiptIndex(rawText, "Command is queued (task ", ":"),
+	);
+}
+
+function findReceiptIndex(rawText: string, marker: string, afterId: "." | ":"): number {
 	let searchFrom = 0;
 	while (searchFrom < rawText.length) {
 		const pos = rawText.indexOf(marker, searchFrom);
@@ -283,7 +290,7 @@ function findStillRunningFooterIndex(rawText: string): number {
 		const idStart = pos + marker.length;
 		const closeIdx = rawText.indexOf(")", idStart);
 		if (closeIdx === -1) return -1;
-		if (closeIdx > idStart && rawText.charCodeAt(closeIdx + 1) === 0x2e) {
+		if (closeIdx > idStart && rawText[closeIdx + 1] === afterId) {
 			return footerStart;
 		}
 		searchFrom = closeIdx + 1;
@@ -1039,7 +1046,8 @@ function formatBashCommandArg(rawCommand: string | undefined): string {
 }
 
 type SettledBashState =
-	| { readonly kind: "background"; readonly output: string }
+	/** `queued`: the launch still waits for a free shell-command slot. */
+	| { readonly kind: "background"; readonly output: string; readonly queued?: true }
 	| { readonly kind: "interrupted"; readonly output: string }
 	| { readonly kind: "timeout"; readonly output: string; readonly seconds: string }
 	| { readonly kind: "failure"; readonly output: string; readonly exitCode?: number }
@@ -1071,7 +1079,11 @@ function classifySettledBashResult(input: BuiltinToolBlockInput, rawText: string
 		asNumber(details?.exitCode) ?? (settled && "exitCode" in settled ? asNumber(settled.exitCode) : undefined);
 
 	if (observation?.kind === "yielded") {
-		return { kind: "background", output: stripStillRunningFooter(rawText) };
+		return {
+			kind: "background",
+			output: stripStillRunningFooter(rawText),
+			...(details?.queued === undefined ? {} : { queued: true as const }),
+		};
 	}
 
 	if (settled) {
@@ -1264,7 +1276,7 @@ function presentBash(input: BuiltinToolBlockInput): BuiltinToolBlockPresentation
 						? "tasks"
 						: undefined;
 		const hint = keptTaskHint(action, input.keptTaskRoute);
-		const bgLine = `${theme.fg("text", "Running in background")}${hint ? theme.fg("dim", ` · ${hint}`) : ""}`;
+		const bgLine = `${theme.fg("text", classified.queued ? "Waiting for a command slot" : "Running in background")}${hint ? theme.fg("dim", ` · ${hint}`) : ""}`;
 		const hasOutput = classified.output !== "" && classified.output !== EMPTY_OUTPUT_TEXT;
 		const outputLines = hasOutput
 			? collapseToolBlockLines(

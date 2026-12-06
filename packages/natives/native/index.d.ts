@@ -143,6 +143,8 @@ export declare class TaskSupervisor {
   startAgentTask(owner: OwnerLease, intent: AgentIntent, operation: string): {ok:true,value:TaskLease}|{ok:false,error:TaskFailure}
   /** Admits one owned command; waiting for this setup never imposes an execution deadline. */
   startCommandTask(owner: OwnerLease, intent: CommandIntent, operation: string, options?: CommandResourceOptions | undefined | null): Promise<{ok:true,value:TaskLease}|{ok:false,error:TaskFailure}>
+  /** Starts a command admitted with `deferStart`; see `CommandResourceOptions.deferStart`. */
+  releaseCommandTask(task: TaskLease): {ok:true,value:undefined}|{ok:false,error:TaskFailure}
   resizeTaskTerminal(task: TaskLease, columns: number, rows: number): {ok:true,value:undefined}|{ok:false,error:TaskFailure}
   taskStdin(task: TaskLease): {ok:true,value:StdinLease}|{ok:false,error:TaskFailure}
   writeTaskInput(input: StdinLease, operation: string, data: InputData): Promise<{ok:true,value:InputReceipt}|{ok:false,error:TaskFailure}>
@@ -517,6 +519,12 @@ export interface CommandResourceOptions {
   terminationGraceMs?: number
   keepBackgroundOnExit?: boolean
   retainRecordOnStart?: boolean
+  /**
+   * Admit the command without starting it: it stays queued, with no process and no worker thread, until
+   * `releaseCommandTask` starts it or it is cancelled. The host's shell-command slots use it to queue launches over
+   * their limit (#7111).
+   */
+  deferStart?: boolean
 }
 
 /** Execute this program directly, appending command as one final argument. */
