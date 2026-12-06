@@ -220,21 +220,14 @@ async function continueFolder(directory: string, cwd: string, includeInternal: b
 		: directory;
 }
 
-/** Intercom's entry recording the Intercom id a session registered under (`packages/intercom/session-identity.ts`). */
-const INTERCOM_SESSION_IDENTITY_ENTRY = "intercom_session_identity";
-
 /**
  * Entries a session writes while it is set up that nothing outside the session waits on: its model and thinking
- * level, its name and the Intercom id it registered under. {@link SessionManager.holdStartWrites} writes them with
- * the next other append, or when setup ends, instead of one store write each.
+ * level, and its name. {@link SessionManager.holdStartWrites} writes them with the next other append, such as the
+ * Intercom id the session registers under, which Intercom announces once it is saved, or when setup ends, instead of
+ * one store write each.
  */
 function isStartEntry(entry: SessionEntry): boolean {
-	return (
-		entry.type === "model_change" ||
-		entry.type === "thinking_level_change" ||
-		entry.type === "session_info" ||
-		(entry.type === "custom" && entry.customType === INTERCOM_SESSION_IDENTITY_ENTRY)
-	);
+	return entry.type === "model_change" || entry.type === "thinking_level_change" || entry.type === "session_info";
 }
 
 /** The start entries of one session that a {@link SessionManager.holdStartWrites} hold has not written yet. */

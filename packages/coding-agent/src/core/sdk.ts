@@ -1080,7 +1080,7 @@ async function constructAgentSession(
 	// This stream resolves auth through modelRuntime, so summaries must not pre-resolve it (upstream #11520).
 	markRuntimeStreamFunction(agent.streamFunction, modelRuntime);
 
-	// The entries setup writes (model, thinking level, name, Intercom id) go to the store in one write when it ends.
+	// Setup's model, thinking level and name entries go to the store with its next other entry, or when setup ends.
 	const releaseStartWrites = persistInitialState ? sessionManager.holdStartWrites() : async () => {};
 	/** A failed setup still saves the start entries it wrote before it failed, as it did when each was written at once. */
 	const releaseAfterFailure = () => releaseStartWrites().catch(() => undefined);

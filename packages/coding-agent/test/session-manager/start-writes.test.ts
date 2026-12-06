@@ -1,8 +1,8 @@
 /**
- * #7133: a session that `createAgentSession` sets up writes the entries its setup adds (model, thinking level, name,
- * Intercom id) to the store in one write when setup ends, instead of one write each. Each write waits for the session
- * database's single writer, which is busy while many subagents run. The session saves the same entries, in the same
- * order, with the same parents, as one that writes each at once.
+ * #7133: a session that `createAgentSession` sets up writes the entries its setup adds (model, thinking level, name)
+ * to the store with its next other entry, such as the Intercom id it registers under, or when setup ends, instead of
+ * one write each. Each write waits for the session database's single writer, which is busy while many subagents run.
+ * The session saves the same entries, in the same order, with the same parents, as one that writes each at once.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -53,12 +53,11 @@ function saved(entries: readonly SessionEntry[]) {
 	return entries.map(({ timestamp: _timestamp, ...entry }) => entry);
 }
 
-/** The start entries a subagent's setup writes, in that order. */
+/** The start entries a subagent's setup writes, in that order, before Intercom records the id it registered under. */
 async function writeStart(manager: SessionManager) {
 	await manager.appendStartState({ provider: "anthropic", modelId: "claude" }, "high");
 	await manager.appendSessionInfo("worker");
 	await manager.appendSessionInfo("worker");
-	await manager.appendCustomEntry(IDENTITY, { sessionId: manager.getSessionId(), intercomSessionId: "peer-1" });
 }
 
 describe("SessionManager.holdStartWrites (#7133)", () => {
@@ -69,15 +68,13 @@ describe("SessionManager.holdStartWrites (#7133)", () => {
 
 		assert.deepEqual(held.store.appends, []);
 		assert.equal(held.manager.getSessionName(), "worker", "reads see a held entry");
-		assert.equal(held.manager.getEntries().length, 5);
+		assert.equal(held.manager.getEntries().length, 4);
 		await release();
-		assert.deepEqual(held.store.appends, [
-			["model_change", "thinking_level_change", "session_info", "session_info", "custom"],
-		]);
+		assert.deepEqual(held.store.appends, [["model_change", "thinking_level_change", "session_info", "session_info"]]);
 
 		const plain = await session();
 		await writeStart(plain.manager);
-		assert.equal(plain.store.appends.length, 4);
+		assert.equal(plain.store.appends.length, 3);
 		const reopened = await SessionManager.open(held.store, held.manager.getSessionId(), "/project");
 		assert.deepEqual(saved(reopened.getEntries()), saved(held.manager.getEntries()));
 		const shape = (entries: readonly SessionEntry[]) =>
@@ -89,6 +86,21 @@ describe("SessionManager.holdStartWrites (#7133)", () => {
 		assert.deepEqual(shape(reopened.getEntries()), shape(plain.manager.getEntries()));
 		for (const entry of reopened.getEntries())
 			assert.equal(held.manager.getEntrySeq(entry.id), reopened.getEntrySeq(entry.id));
+	});
+
+	it("saves the Intercom id before its append resolves, with the held start entries in front, as Intercom announces it after", async () => {
+		const { store, manager } = await session();
+		const release = manager.holdStartWrites();
+		await writeStart(manager);
+		await manager.appendCustomEntry(IDENTITY, { sessionId: manager.getSessionId(), intercomSessionId: "peer-1" });
+
+		assert.deepEqual(store.appends, [
+			["model_change", "thinking_level_change", "session_info", "session_info", "custom"],
+		]);
+		const reopened = await SessionManager.open(store, manager.getSessionId(), "/project");
+		assert.deepEqual(saved(reopened.getEntries()), saved(manager.getEntries()));
+		await release();
+		assert.equal(store.appends.length, 1, "nothing was left to write");
 	});
 
 	it("writes an entry outside the start set before its append resolves, after the held entries, in one write", async () => {
@@ -113,10 +125,10 @@ describe("SessionManager.holdStartWrites (#7133)", () => {
 		await release();
 		const id = await manager.appendMessage({ role: "user", content: "task", timestamp: 1 });
 
-		assert.equal(manager.getEntrySeq(id), 6);
-		assert.equal(manager.getLastSeq(), 6);
+		assert.equal(manager.getEntrySeq(id), 5);
+		assert.equal(manager.getLastSeq(), 5);
 		const reopened = await SessionManager.open(store, manager.getSessionId(), "/project");
-		assert.equal(reopened.getEntrySeq(id), 6);
+		assert.equal(reopened.getEntrySeq(id), 5);
 		assert.equal(reopened.getLeafId(), id);
 	});
 
