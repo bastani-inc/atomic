@@ -391,7 +391,13 @@ describe("session snapshots at turn end, on save and on close", () => {
 
 		faux.setResponses([fauxAssistantMessage("no tools this time")]);
 		await session.prompt("just talk");
-		assert.equal(events.length, 1, "a turn that writes no files does not save");
+		assert.equal(events.length, 2, "a reply that ran no tool saves too, so edits made from a shell are kept");
+		const reply = events[1]!;
+		assert.equal(reply.type, "snapshot_saved");
+		assert.ok(reply.type === "snapshot_saved" && reply.report.saved);
+		assert.equal(reply.report.unchanged, true);
+		assert.equal(reply.report.generation, 1);
+		assert.equal(pointerEntries(session).length, 1, "a save that found nothing new records no pointer");
 	});
 
 	test("an idle manual save records a snapshot and names its reason", async () => {
@@ -456,13 +462,18 @@ describe("session snapshots at turn end, on save and on close", () => {
 		assert.equal(midTurn.error.message, "Cannot save a snapshot while a turn is running; wait for the turn to end.");
 		assert.deepEqual(midTurn.omitted, []);
 		assert.equal(midTurn.ms, 0);
+		// The refused save stored nothing; the reply that ended the turn then saved as every reply does.
 		assert.deepEqual(
 			events.map((event) => [event.type, event.reason]),
-			[["snapshot_save_failed", "manual"]],
+			[
+				["snapshot_save_failed", "manual"],
+				["snapshot_saved", "turn-end"],
+			],
 		);
 		assert.equal(events[0]!.report, midTurn);
-		assert.equal(storeHead(ws, chain), undefined);
-		assert.deepEqual(pointerEntries(session), []);
+		const turnEnd = events[1]!.report;
+		assert.ok(turnEnd.saved);
+		assert.equal(storeHead(ws, chain)?.snapshotId, turnEnd.snapshotId);
 	});
 
 	test("close with snapshots set to save records a release snapshot before the session ends", async () => {

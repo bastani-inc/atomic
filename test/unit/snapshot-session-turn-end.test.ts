@@ -108,9 +108,14 @@ async function activeSession() {
 		]);
 		await created.session.prompt(`write ${name}`);
 	};
+	/** A turn whose answer is text only, as after a person changed files from their own shell. */
+	const reply = async (text: string) => {
+		faux.setResponses([fauxAssistantMessage([fauxText(text)])]);
+		await created.session.prompt(text);
+	};
 	const snapshotEvents = () =>
 		events.filter((event) => event.type === "snapshot_save_failed" || event.type === "snapshot_saved");
-	return { turn, snapshotEvents };
+	return { turn, reply, snapshotEvents };
 }
 
 describe("turn-end snapshots of an active session", () => {
@@ -136,6 +141,17 @@ describe("turn-end snapshots of an active session", () => {
 			snapshotEvents().map((event) => event.type),
 			["snapshot_save_failed", "snapshot_saved", "snapshot_save_failed"],
 			"a save that succeeds lets the next failure be reported again",
+		);
+	});
+
+	test("a turn that runs no tool still saves, so files changed from a shell between turns are kept", async () => {
+		const { reply, snapshotEvents } = await activeSession();
+		turnEnd.outcomes = [saved(1)];
+		await reply("what changed?");
+		assert.equal(turnEnd.saves, 1);
+		assert.deepEqual(
+			snapshotEvents().map((event) => event.type),
+			["snapshot_saved"],
 		);
 	});
 

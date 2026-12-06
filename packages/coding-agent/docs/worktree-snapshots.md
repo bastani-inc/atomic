@@ -306,6 +306,8 @@ The following table summarizes snapshot support across operating systems. For fu
 | **Windows** (local NTFS, ReFS, Dev Drive) | `vhdx-ntfs` (`.vhdx`) | `content` | Administrator shell or `snapshots.mountHelper` | **Off** | Saves on `/quit`, end of `atomic -p`, close, or `save`. PowerShell inside worktree succeeds when no other program holds handles; other holders refuse with `busy`. |
 | **macOS** (local APFS or HFS+ startup disk) | `apfs-sparseimage` (`.sparseimage`) | `content` | Unprivileged (`hdiutil`) | **Off** | Saves on `/quit`, end of `atomic -p`, close, or `save`. Run `save` from outside the worktree (shells inside refuse with `busy`). |
 
+Where automatic turn-end saves are on, Atomic saves after each turn that calls a file-writing tool (`bash`, `edit`, `write`, `powershell`, or an extension tool marked `writesFiles`) and after each reply that calls no tool, so files you change from your own shell between prompts are saved at the end of the next reply. A save that finds nothing changed uploads nothing and makes no new generation.
+
 Run the following commands to check which engine, image format, and turn-end mode Atomic selects for your directory:
 
 ```bash

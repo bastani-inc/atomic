@@ -156,6 +156,27 @@ function callsFileWritingTool(message: AssistantMessage, declaresWrites: (name: 
 	return false;
 }
 
+/**
+ * Whether a turn ends with a worktree snapshot: a turn that called a file-writing tool, or a reply that called no
+ * tool at all when no earlier turn since the person's last message wrote files. The reply catches files the person
+ * changed from their own shell since the last save; after a turn that saved, it would find nothing new.
+ */
+function turnEndSaves(
+	message: AssistantMessage,
+	transcript: readonly unknown[],
+	declaresWrites: (name: string) => boolean,
+): boolean {
+	if (callsFileWritingTool(message, declaresWrites)) return true;
+	if (message.content.some((block) => block.type === "toolCall")) return false;
+	for (let index = transcript.lastIndexOf(message) - 1; index >= 0; index -= 1) {
+		const earlier = transcript[index] as { readonly role?: string };
+		if (earlier.role === "user") return true;
+		if (earlier.role === "assistant" && callsFileWritingTool(earlier as AssistantMessage, declaresWrites))
+			return false;
+	}
+	return true;
+}
+
 /** Dispatch the actionable `turn_end` boundary from `finishTurn`, before agent-core's own `turn_end`. */
 export function _installAgentBoundaryHooks(this: AgentSession): void {
 	const previousFinishTurn = this.agent.finishTurn;
@@ -164,7 +185,11 @@ export function _installAgentBoundaryHooks(this: AgentSession): void {
 		const toolResults = turn.toolResults.filter((result) => !isDetachedToolCall(this, result.toolCallId));
 		const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, toolResults, true);
 		if (
-			callsFileWritingTool(turn.message, (name) => this._toolDefinitions.get(name)?.definition.writesFiles === true)
+			turnEndSaves(
+				turn.message,
+				this.agent.state.messages,
+				(name) => this._toolDefinitions.get(name)?.definition.writesFiles === true,
+			)
 		) {
 			await this._agentEventQueue.catch(() => {});
 			if (this._persistenceFailure === undefined) await this._saveTurnEndSnapshot(turn.message);

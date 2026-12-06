@@ -660,7 +660,7 @@ async function runSnapshotsSubcommand(
 			if (shown.on && isWorktree) {
 				out(
 					shown.turnEndSupported
-						? "Turn-end snapshots: on (a turn that changes files is saved when it ends)"
+						? "Turn-end snapshots: on (after each turn that writes files, and after each reply that runs no tool)"
 						: `Turn-end snapshots: ${shown.turnEndNote?.replace(/^Turn-end snapshots are /u, "") ?? "off"}`,
 				);
 			}
