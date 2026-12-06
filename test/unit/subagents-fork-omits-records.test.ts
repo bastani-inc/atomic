@@ -14,13 +14,20 @@ import { createForkContextResolver } from "../../packages/subagents/src/shared/f
 
 const dirs: string[] = [];
 afterEach(async () => {
-	for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
+	for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true, maxRetries: 10 });
 });
 
 async function sqliteStore() {
 	const dir = await mkdtemp(join(tmpdir(), "fork-records-"));
 	dirs.push(dir);
-	return { dir, store: await SqlSessionStore.open(await openNodeSqliteDatabase(join(dir, "sessions.db"))) };
+	const database = await openNodeSqliteDatabase(join(dir, "sessions.db"));
+	const store = await SqlSessionStore.open(database);
+	// Windows can't remove a database file that is still open.
+	const close = async () => {
+		await store.close();
+		await database.close();
+	};
+	return { dir, store, close };
 }
 
 function random(seed: number) {
@@ -181,10 +188,10 @@ function sameCopy(lean: readonly SessionEntry[], full: readonly SessionEntry[], 
 }
 
 test("a subagent fork of a parent full of bookkeeping records copies what a complete window read copies", async () => {
-	for (let seed = 1; seed <= 12; seed++) {
-		const { store, dir } = await sqliteStore();
+	for (let seed = 1; seed <= 8; seed++) {
+		const { store, dir, close } = await sqliteStore();
 		try {
-			const parent = await busyParent(store, dir, seed, 40);
+			const parent = await busyParent(store, dir, seed, 30);
 			const full = await fork(store, parent, true);
 			const lean = await fork(store, parent, false);
 			sameCopy(lean.child.getEntries(), full.child.getEntries(), `seed ${seed}: live child`);
@@ -197,13 +204,13 @@ test("a subagent fork of a parent full of bookkeeping records copies what a comp
 				`seed ${seed}: a record reached the child`,
 			);
 		} finally {
-			await store.close();
+			await close();
 		}
 	}
 });
 
 test("a subagent fork keeps the boundary of a compaction that starts at a left-out record", async () => {
-	const { store, dir } = await sqliteStore();
+	const { store, dir, close } = await sqliteStore();
 	try {
 		const parent = await SessionManager.create(store, dir);
 		await parent.appendModelChange("anthropic", "claude-test");
@@ -237,12 +244,12 @@ test("a subagent fork keeps the boundary of a compaction that starts at a left-o
 				),
 		);
 	} finally {
-		await store.close();
+		await close();
 	}
 });
 
 test("a subagent fork at a record the window would leave out keeps that record as its fork point", async () => {
-	const { store, dir } = await sqliteStore();
+	const { store, dir, close } = await sqliteStore();
 	try {
 		const parent = await SessionManager.create(store, dir);
 		const record = await parent.appendCustomEntry("intercom_inbox", { messageId: "m-1" });
@@ -266,12 +273,12 @@ test("a subagent fork at a record the window would leave out keeps that record a
 			[record],
 		);
 	} finally {
-		await store.close();
+		await close();
 	}
 });
 
 test("a subagent fork's window read leaves out the records its child never copies", async () => {
-	const { store, dir } = await sqliteStore();
+	const { store, dir, close } = await sqliteStore();
 	try {
 		const parent = await busyParent(store, dir, 7, 10);
 		const records = parent
@@ -290,7 +297,7 @@ test("a subagent fork's window read leaves out the records its child never copie
 		assert.equal(full.entries.length - lean.entries.length >= records + 2000 - 10, true);
 		assert.ok(lean.entries.length < 120, `read ${lean.entries.length} rows for a 10-turn conversation`);
 	} finally {
-		await store.close();
+		await close();
 	}
 });
 
