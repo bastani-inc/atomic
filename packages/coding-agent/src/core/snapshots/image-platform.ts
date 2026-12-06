@@ -3817,7 +3817,9 @@ export interface QuiescedImageOutcome<T> {
  *   Without a quick copy it detaches, diffs and mounts again when `allowDetach` is set (a save at the
  *   end of a session, or one a person runs from outside the worktree), and otherwise fails with
  *   `no-quick-copy` before anything is paused or detached.
- * - Otherwise (macOS, Windows): detaches, diffs, and mounts again.
+ * - Otherwise (macOS, Windows): detaches, diffs, and mounts again. A VHDX image on a volume that block-clones
+ *   (Windows ReFS, Dev Drive) is cloned right after the detach and mounted again before the diff, which reads
+ *   the clone; the clone is deleted when `fn` ends or the mount fails.
  *
  * A save that keeps the worktree mounted and detaches it returns only once the worktree is mounted
  * again; if that fails, it throws a `not-mounted` error that says the folder is not the worktree and
