@@ -49,6 +49,8 @@ function bytes(seed, n) {
 const sha = (b) => createHash("sha256").update(b).digest("hex").slice(0, 16);
 const MiB = 1024 * 1024;
 const ROUNDS = 20;
+// Disk activity once a second for the whole run, to line up slow saves with what the disk was doing.
+const iostat = spawn("bash", ["-c", `iostat -d -w 1 | while read -r l; do echo "$(date -u +%H:%M:%S) $l"; done > ${JSON.stringify(`${out}.iostat`)}`], { stdio: "ignore", detached: true });
 
 for (const engine of ["auto", "content"]) {
 	const base = join(root, engine);
@@ -82,8 +84,9 @@ for (const engine of ["auto", "content"]) {
 		const fd = openSync(join(W, "big.bin"), "r+");
 		writeSync(fd, patch, 0, MiB, (i * 3 * MiB) % (63 * MiB));
 		closeSync(fd);
+		const startedAt = new Date().toISOString().slice(11, 19);
 		const s = sdkSave(home, W);
-		const rec = { i, wallMs: s.wall, saved: s.rep.saved, generation: s.rep.generation, engine: s.rep.engine, fallbackReason: s.rep.fallbackReason, ms: s.rep.ms, diffDataBytes: s.rep.diffDataBytes, uploadedBytes: s.rep.uploadedBytes, unchanged: s.rep.unchanged, error: s.rep.error ? `${s.rep.error.code}: ${String(s.rep.error.message).slice(0, 300)}` : undefined };
+		const rec = { i, startedAt, wallMs: s.wall, saved: s.rep.saved, generation: s.rep.generation, engine: s.rep.engine, fallbackReason: s.rep.fallbackReason, ms: s.rep.ms, diffDataBytes: s.rep.diffDataBytes, uploadedBytes: s.rep.uploadedBytes, unchanged: s.rep.unchanged, error: s.rep.error ? `${s.rep.error.code}: ${String(s.rep.error.message).slice(0, 300)}` : undefined };
 		R.saves.push(rec);
 		expect.push({ i, generation: s.rep.generation, big: sha(big) });
 		log(`${engine}: save ${i}: ${JSON.stringify(rec)}`);
@@ -139,4 +142,7 @@ results.summary = {
 };
 flush();
 log(`SUMMARY ${JSON.stringify(results.summary)}`);
+try {
+	process.kill(-iostat.pid, "SIGKILL");
+} catch {}
 log("T7271_DONE");

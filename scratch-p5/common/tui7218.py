@@ -187,17 +187,25 @@ def type_line(t, text, wait=2):
     t.pump(wait)
 
 
+SLOW = 2 if WIN else 1
+
+
 def tree_select(t, cmd, search):
     if any("Session tree" in l for l in t.screen()):
         t.keys("\x1b")
         t.pump(1)
-    type_line(t, cmd, 3)
+    type_line(t, cmd, 3 * SLOW)
+    if not any("Session tree" in l or "⌕" in l for l in t.screen()):
+        t.pump(3 * SLOW)
     t.keys(search)
-    t.pump(2)
+    t.pump(2 * SLOW)
     shown = t.screen()
     t.keys("\r")
-    t.pump(4)
+    t.pump(4 * SLOW)
     scr = t.screen()
+    if not any("Restore the files from this point" in l for l in scr):
+        t.pump(4 * SLOW)
+        scr = t.screen()
     offered = any("Restore the files from this point" in l for l in scr)
     if not offered and any("Session tree" in l or "No entries match" in l for l in scr):
         t.keys("\x1b")
@@ -214,8 +222,11 @@ def choose_restore(t, wait=25):
 
 
 def leave(t):
-    t.keys("\x03")
-    t.pump(2)
+    # Escape closes a menu or the tree; it never asks to exit the way Ctrl+C does.
+    t.keys("\x1b")
+    t.pump(1 * SLOW)
+    t.keys("\x1b")
+    t.pump(1 * SLOW)
 
 
 def restore_to(t, label, search, expect, wait=25):
