@@ -134,7 +134,7 @@ Subagents can run background `bash` and `powershell` commands. Your main session
 
 ## Background history searches {#background-history-searches}
 
-A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` for up to 2 minutes in all, across every `history://` URL the call names, then stops with a `continue with` URL for each URL it didn't finish. Each session allows up to **4** concurrent `history://` scans (separate from the 64-shell cap). Manage background history scans as follows:
+A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` for up to 2 minutes in all, across every `history://` URL the call names, then stops with a `continue with` URL for each URL it didn't finish. Each session allows up to **4** concurrent `history://` scans (separate from the [shell command slots](#shell-command-slots)). Manage background history scans as follows:
 
 - Wait for a scan with `read({ action: "wait", id: "TASK_ID" })` or the same call to `search`, where `TASK_ID` is the scan's `history-N` task ID.
 - Stop a scan with `kill({ id: "TASK_ID" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks).
@@ -244,7 +244,8 @@ The following table lists common background task errors and how to fix them:
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `kill stops only bash and PowerShell commands and history:// reads or searches; <id> is a subagent. Stop it with subagent({ action: "quit", id: "<id>" }), which keeps it resumable.` | You passed a subagent task ID to `kill`. | Use `subagent({ action: "quit", id: "<id>" })` or `subagent({ action: "pause", id: "<id>" })` instead. |
-| Atomic refuses a new shell command at the concurrency cap | Your session (including subagents) already has 64 live shell commands running. | Wait for a shell to finish, or stop unused shells with `kill` or `/tasks`. |
+| A shell command says `Command is queued (task ...)` and doesn't start | Atomic already runs as many shell commands as `tasks.maxShellCommands` allows, or this session or subagent already runs its share (`tasks.maxShellCommandsPerSession`). | Wait: it starts by itself when one ends. To make room now, stop unused shells with `kill` or `/tasks`, or raise the setting and run `/reload`. |
+| `1024 commands from this session are already waiting for a free command slot` | This session queued 1,024 shell commands, the most one session queues. | Stop commands you no longer need with `kill` or `/tasks`, then run the command again. |
 | Atomic refuses a new `history://` scan | Your session already has 4 live `history://` reads or searches running. | Wait for one to finish, or stop one with `kill({ id: "history-N" })`. |
 | The footer says a notice has waited over 60 s | The session or subagent the notice is for is not taking messages yet. For example, it is waiting on a tool call's result, it is paused, or the session store is slow to save. | Let the session or subagent finish its current call, or continue a paused subagent. The notice arrives once, in order, and the line clears. |
 | `TaskEvicted` when waiting on an older shell task | Atomic deleted the task's record and output file under the [retention rules](#lifetime-and-cleanup). | Read the original completion notice in chat, or rerun the command if you need fresh output. |
