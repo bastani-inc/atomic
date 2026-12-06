@@ -228,7 +228,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		assert.equal(refused.code, 1);
 		assert.ok(
 			refused.stderr.endsWith(
-				`or \`atomic snapshots rollback --generation 1 --worktree "${worktree}" --force\` to discard local edits and restore.`,
+				`or \`atomic snapshots rollback --generation 1 --worktree ${process.platform === "win32" ? `'${worktree}'` : `"${worktree}"`} --force\` to discard local edits and restore.`,
 			),
 			refused.stderr,
 		);
