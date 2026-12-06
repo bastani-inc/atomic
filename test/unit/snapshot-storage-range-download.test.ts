@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -101,6 +102,61 @@ describe("downloadRangesToFileAtomic when the download stops early", () => {
 
 		assert.ok("error" in outcome, JSON.stringify(outcome));
 		assert.equal(outcome.error, ioError);
+		assert.deepEqual(await readdir(dir), []);
+	});
+	it("checks the SHA-256 of the whole object when its ranges land in any order", async () => {
+		const object = randomBytes(8 * 4096 + 123);
+		const digest = createHash("sha256").update(object).digest("hex");
+		const destPath = join(dir, "object.bin");
+		const order: number[] = [];
+
+		await downloadRangesToFileAtomic({
+			destPath,
+			totalSize: object.byteLength,
+			rangeBytes: 4096,
+			concurrency: 9,
+			expectedSha256: digest,
+			storageUrl: "s3://bucket/p",
+			key: "data/object",
+			fetchRange: async (start, endInclusive) => {
+				// The first range lands last.
+				await new Promise((resolve) => setTimeout(resolve, start === 0 ? 30 : (9 - start / 4096) * 2));
+				order.push(start / 4096);
+				return { bytes: object.subarray(start, endInclusive + 1), status: 206 };
+			},
+		});
+
+		assert.equal(order.at(-1), 0, `ranges landed in the order ${order.join(",")}`);
+		assert.deepEqual(await readFile(destPath), object);
+	});
+
+	it("refuses an object with one byte changed in a range that lands early, and leaves no file", async () => {
+		const object = randomBytes(8 * 4096);
+		const digest = createHash("sha256").update(object).digest("hex");
+		const destPath = join(dir, "object.bin");
+
+		const outcome = await downloadRangesToFileAtomic({
+			destPath,
+			totalSize: object.byteLength,
+			rangeBytes: 4096,
+			concurrency: 8,
+			expectedSha256: digest,
+			storageUrl: "s3://bucket/p",
+			key: "data/object",
+			fetchRange: async (start, endInclusive) => {
+				const bytes = Buffer.from(object.subarray(start, endInclusive + 1));
+				if (start === 5 * 4096) bytes[17] = bytes[17]! ^ 0x01;
+				else await new Promise((resolve) => setTimeout(resolve, 10));
+				return { bytes, status: 206 };
+			},
+		}).then(
+			(value) => ({ value }),
+			(error: unknown) => ({ error }),
+		);
+
+		assert.ok("error" in outcome && outcome.error instanceof SnapshotStoreError, JSON.stringify(outcome));
+		assert.equal(outcome.error.code, "corrupt");
+		assert.match(outcome.error.message, /Checksum mismatch for snapshot object "data\/object"/u);
 		assert.deepEqual(await readdir(dir), []);
 	});
 });
