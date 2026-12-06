@@ -119,14 +119,18 @@ export class UsageObservationStore {
 			timer = setTimeout(resolve, CLOSE_DRAIN_MS, "cap");
 		});
 		try {
-			while (this.writing) {
-				if ((await Promise.race([this.writing, cap])) !== "cap") continue;
-				const { adapter, location } = this.database.descriptor;
-				process.emitWarning(
-					`Subscription usage figures may not be saved: ${adapter} at ${location} had not saved them ${CLOSE_DRAIN_MS / 1000} seconds after the session closed. The next model response for the account records them again.`,
-					{ code: "ATOMIC_USAGE_NOT_SAVED" },
-				);
-				return;
+			let writing: Promise<void> | undefined = this.writing;
+			while (writing) {
+				if ((await Promise.race([writing.catch(() => {}), cap])) === "cap") {
+					const { adapter, location } = this.database.descriptor;
+					process.emitWarning(
+						`Subscription usage figures may not be saved: ${adapter} at ${location} had not saved them ${CLOSE_DRAIN_MS / 1000} seconds after the session closed. The next model response for the account records them again.`,
+						{ code: "ATOMIC_USAGE_NOT_SAVED" },
+					);
+					return;
+				}
+				// A loop that ended leaves `writing` unset, or set to the loop an observation queued meanwhile started.
+				writing = this.writing === writing ? undefined : this.writing;
 			}
 		} finally {
 			clearTimeout(timer);
