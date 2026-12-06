@@ -52,6 +52,7 @@ import type { JsonAgentSessionEvent } from "../json-event.ts";
 import type { AgentPanelCounts } from "../rpc/agent-panel-bridge.ts";
 import type { AgentViewRpcCommandBody } from "../rpc/agent-view-rpc-types.ts";
 import type { RpcClient } from "../rpc/rpc-client.ts";
+import { requestEngineCommand } from "../rpc/rpc-engine-commands.ts";
 import { isExtensionLoadError } from "../rpc/rpc-extension-load-errors.ts";
 import {
 	isRpcRequestAcceptedFailure,
@@ -599,12 +600,13 @@ export class IsolatedInteractiveRuntime extends AgentSessionRuntime {
 	}
 	/** Asks the engine to move its current folder out of its session's worktree; whether it moved. */
 	async leaveWorktreeFolder(): Promise<boolean> {
-		return (await this.client.requestInternal<{ left: boolean }>({ type: "leave_worktree_folder" })).left;
+		return (await requestEngineCommand<{ left: boolean }>(this.client, { type: "leave_worktree_folder" })).left;
 	}
 	/** Asks the engine to move back into the folder {@link leaveWorktreeFolder} left; whether it moved back. */
 	async returnToWorktreeFolder(detached: boolean): Promise<boolean> {
-		return (await this.client.requestInternal<{ returned: boolean }>({ type: "return_to_worktree_folder", detached }))
-			.returned;
+		return (
+			await requestEngineCommand<{ returned: boolean }>(this.client, { type: "return_to_worktree_folder", detached })
+		).returned;
 	}
 	/** The engine owns the session's tasks, so it stops them. */
 	async stopAllBackgroundWork(): Promise<StopAllBackgroundOutcome> {

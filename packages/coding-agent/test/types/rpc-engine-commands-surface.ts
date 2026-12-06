@@ -20,3 +20,16 @@ export type Engine = atomic.EngineRpcCommand;
 export type EngineResponse = atomic.EngineRpcResponse;
 // @ts-expect-error the engine's command body stays internal
 export type EngineBody = atomic.EngineRpcCommandBody;
+
+declare const client: atomic.RpcClient;
+// @ts-expect-error the public client doesn't send the engine's own commands
+export const leaveCall = client.requestInternal({ type: "leave_worktree_folder" });
+// @ts-expect-error the public client doesn't send the engine's own commands
+export const backCall = client.requestInternal({ type: "return_to_worktree_folder", detached: true });
+
+type AnsweredCommand = Extract<atomic.RpcResponse, { success: true }>["command"];
+export const getStateAnswer: AnsweredCommand = "get_state";
+// @ts-expect-error no public success response answers the engine's own commands
+export const leaveAnswer: AnsweredCommand = "leave_worktree_folder";
+// @ts-expect-error no public success response answers the engine's own commands
+export const backAnswer: AnsweredCommand = "return_to_worktree_folder";

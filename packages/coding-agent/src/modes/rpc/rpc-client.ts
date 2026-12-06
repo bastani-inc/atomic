@@ -28,7 +28,7 @@ import {
 } from "../interactive-engine/protocol.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "./jsonl.ts";
 import { QueuedWriter } from "./queued-writer.ts";
-import { type EngineRpcCommandBody, RpcClientApi } from "./rpc-client-api.ts";
+import { RpcClientApi, type RpcCommandBody } from "./rpc-client-api.ts";
 import {
 	appendBoundedStderr,
 	createInteractiveJsonlOptions,
@@ -47,13 +47,7 @@ import { GenerationBuffer } from "./rpc-generation-buffer.ts";
 import { RpcPendingRequests } from "./rpc-pending-requests.ts";
 import { RpcTerminalDrain } from "./rpc-terminal-drain.ts";
 import { markRpcTransportFailure, rpcTransportError } from "./rpc-transport-error.ts";
-import type {
-	EngineRpcCommand,
-	RpcEvent,
-	RpcExtensionUIRequest,
-	RpcExtensionUIResponse,
-	RpcResponse,
-} from "./rpc-types.ts";
+import type { RpcCommand, RpcEvent, RpcExtensionUIRequest, RpcExtensionUIResponse, RpcResponse } from "./rpc-types.ts";
 
 export type { ModelInfo, RpcCommandBody } from "./rpc-client-api.ts";
 export type { RpcEvent } from "./rpc-types.ts";
@@ -640,7 +634,7 @@ export class RpcClient extends RpcClientApi {
 		await this.waitForInteractiveEngineBound();
 	}
 
-	async requestInternal<T>(command: EngineRpcCommandBody, onRequestId?: (id: string) => void): Promise<T> {
+	async requestInternal<T>(command: RpcCommandBody, onRequestId?: (id: string) => void): Promise<T> {
 		return this.data<T>(await this.request(command, onRequestId));
 	}
 	userBashWithUpdates(
@@ -911,7 +905,7 @@ export class RpcClient extends RpcClientApi {
 			});
 		});
 	}
-	protected async request(command: EngineRpcCommandBody, onRequestId?: (id: string) => void): Promise<RpcResponse> {
+	protected async request(command: RpcCommandBody, onRequestId?: (id: string) => void): Promise<RpcResponse> {
 		const childProcess = this.process;
 		if (!childProcess) throw rpcTransportError("Client not started");
 		if (this.exitError) throw this.exitError;
@@ -922,7 +916,7 @@ export class RpcClient extends RpcClientApi {
 		}
 		const id = `req_${++this.requestId}`;
 		onRequestId?.(id);
-		const fullCommand = { ...command, id } as EngineRpcCommand;
+		const fullCommand = { ...command, id } as RpcCommand;
 		let timeout: LongTimeout | undefined;
 		let rejectResponse!: (error: Error) => void;
 		const response = new Promise<RpcResponse>((resolve, reject) => {

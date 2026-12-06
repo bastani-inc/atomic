@@ -42,6 +42,8 @@ type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : n
 export type RpcCommandBody = DistributiveOmit<RpcCommand, "id">;
 /** A command the terminal UI's engine sends, which may be one of its own (see `EngineRpcCommand`). */
 export type EngineRpcCommandBody = DistributiveOmit<EngineRpcCommand, "id">;
+/** One of the terminal UI engine's own commands, which `RpcClient`'s methods don't offer. */
+export type EngineOnlyRpcCommandBody = DistributiveOmit<Exclude<EngineRpcCommand, RpcCommand>, "id">;
 
 export interface ModelInfo {
 	provider: string;
