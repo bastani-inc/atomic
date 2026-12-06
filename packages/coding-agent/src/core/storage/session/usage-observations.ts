@@ -1,4 +1,3 @@
-import { raceWithAbortSignal } from "../../../utils/abort.js";
 import type { ModelRuntime } from "../../model-runtime.js";
 import type { UsageDetails } from "../../subscription-usage-endpoints.js";
 import { normalizeOpenAiLimitReached } from "../../subscription-usage-openai-direct.js";
@@ -15,7 +14,13 @@ export interface StoredUsage {
 }
 
 const WRITE_LOCK_WAIT_MS = 100;
-const CLOSE_DRAIN_MS = 500;
+/**
+ * How long closing a store waits, in all, for the usage observations it is still saving (#6849). A write meeting a held
+ * lock fails within its 100 ms lock wait, and one whose server refuses the connection fails at once, so close does not
+ * wait this long for them. This bounds a store that is slow to save, and a remote one that stops answering mid-write,
+ * which fails only at its driver's own timeout.
+ */
+const CLOSE_DRAIN_MS = 5_000;
 const MAX_PENDING_ACCOUNTS = 64;
 // A process already running an older release can hold a migrations module without this shortcut.
 const catalogCheck: Partial<Pick<typeof migrations, "storageSchemaCurrent">> = migrations;
@@ -105,8 +110,42 @@ export class UsageObservationStore {
 			});
 	}
 
+	/**
+	 * Waits until the observations being saved, and any queued meanwhile, are saved or have failed, for up to
+	 * {@link CLOSE_DRAIN_MS} in all. Closing the store refuses what is still unsaved then, so that gets one warning.
+	 */
 	async drain(): Promise<void> {
-		if (this.writing) await raceWithAbortSignal(this.writing, AbortSignal.timeout(CLOSE_DRAIN_MS)).catch(() => {});
+		if (!this.writing) return;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const cap = new Promise<"cap">((resolve) => {
+			timer = setTimeout(resolve, CLOSE_DRAIN_MS, "cap");
+		});
+		try {
+			let writing: Promise<void> | undefined = this.writing;
+			while (writing) {
+				if ((await Promise.race([writing.catch(() => {}), cap])) === "cap") return await this.reportUnsaved();
+				// A loop that ended leaves `writing` unset, or set to the loop an observation queued meanwhile started.
+				writing = this.writing === writing ? undefined : this.writing;
+			}
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	/**
+	 * A process warning for programs that use Atomic as a library, and a `storage` record in the debug log, because
+	 * Atomic's own processes do not print process warnings.
+	 */
+	private async reportUnsaved(): Promise<void> {
+		const { adapter, location } = this.database.descriptor;
+		process.emitWarning(
+			`Subscription usage figures may not be saved: ${adapter} at ${location} had not saved them ${CLOSE_DRAIN_MS / 1000} seconds after the session closed. The next model response for the account records them again.`,
+			{ code: "ATOMIC_USAGE_NOT_SAVED" },
+		);
+		const { reportDebugAsync } = await import("../../debug.ts");
+		await reportDebugAsync("storage", "usage-not-saved", { adapter, location, waitedMs: CLOSE_DRAIN_MS }).catch(
+			() => {},
+		);
 	}
 
 	enqueue(slot: string, observation: () => Promise<readonly [string, StoredUsage] | undefined>): void {
