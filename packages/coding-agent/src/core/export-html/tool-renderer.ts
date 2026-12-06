@@ -152,7 +152,7 @@ export function createToolHtmlRenderer(deps: ToolHtmlRendererDeps): ToolHtmlRend
 					toolCallId,
 					renderedCallComponents.get(toolCallId),
 					{ expanded: false, isPartial: true, isError: false },
-					(context) => renderCall(args, theme, context),
+					(context) => renderCall.call(toolDef, args, theme, context),
 				);
 				renderedCallComponents.set(toolCallId, component);
 				const rawLines = component.render(width);
@@ -205,7 +205,8 @@ export function createToolHtmlRenderer(deps: ToolHtmlRendererDeps): ToolHtmlRend
 					toolCallId,
 					renderedResultComponents.get(toolCallId),
 					{ expanded: false, isPartial: false, isError },
-					(context) => renderResult(agentToolResult, { expanded: false, isPartial: false }, theme, context),
+					(context) =>
+						renderResult.call(toolDef, agentToolResult, { expanded: false, isPartial: false }, theme, context),
 				);
 				renderedResultComponents.set(toolCallId, collapsedComponent);
 				const collapsedLines = trimRenderedResultLines(collapsedComponent.render(width));
@@ -216,7 +217,8 @@ export function createToolHtmlRenderer(deps: ToolHtmlRendererDeps): ToolHtmlRend
 					toolCallId,
 					renderedResultComponents.get(toolCallId),
 					{ expanded: true, isPartial: false, isError },
-					(context) => renderResult(agentToolResult, { expanded: true, isPartial: false }, theme, context),
+					(context) =>
+						renderResult.call(toolDef, agentToolResult, { expanded: true, isPartial: false }, theme, context),
 				);
 				renderedResultComponents.set(toolCallId, expandedComponent);
 				const expandedLines = trimRenderedResultLines(expandedComponent.render(width));

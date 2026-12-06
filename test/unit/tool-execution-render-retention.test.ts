@@ -119,3 +119,28 @@ test("HTML export's render context forgets the previous component once the rende
 		[undefined, undefined],
 	);
 });
+
+test("HTML export calls a tool's renderers on the tool, so a renderer can read the tool's own fields (#7111)", () => {
+	const tool: ToolDefinition = {
+		name: "labelled",
+		label: "Labelled tool",
+		description: "A tool whose renderers read its label",
+		parameters: Type.Object({}),
+		execute: async () => {
+			throw new Error("Rendering must not execute the tool");
+		},
+		renderCall(this: ToolDefinition) {
+			const label = this.label;
+			return { render: () => [`call of ${label}`], invalidate() {} };
+		},
+		renderResult(this: ToolDefinition, _result, options) {
+			const text = `${options.expanded ? "expanded" : "collapsed"} result of ${this.label}`;
+			return { render: () => [text], invalidate() {} };
+		},
+	};
+	const renderer = createToolHtmlRenderer({ getToolRenderers: () => tool, theme: {} as Theme, cwd: process.cwd() });
+	assert.ok(renderer.renderCall("call-label", "labelled", {})?.includes("call of Labelled tool"));
+	const result = renderer.renderResult("call-label", "labelled", [], undefined, false);
+	assert.ok(result?.collapsed?.includes("collapsed result of Labelled tool"), JSON.stringify(result));
+	assert.ok(result?.expanded?.includes("expanded result of Labelled tool"), JSON.stringify(result));
+});
