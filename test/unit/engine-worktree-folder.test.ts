@@ -604,7 +604,7 @@ describe("the terminal UI stepping out of the worktree while files are restored"
 		assert.match(warnings[0]!, /atomic snapshots restore --chain c --into /u);
 	});
 
-	test("a failed restore whose message already says what happened to the worktree gets no second line", async () => {
+	test("a restore that failed because the worktree isn't mounted gets no second line about it", async () => {
 		const { parent, folder, inside } = worktree();
 		process.chdir(inside);
 		const { mode, watching, warnings } = await terminalUi(folder, "engine");
@@ -613,14 +613,32 @@ describe("the terminal UI stepping out of the worktree while files are restored"
 			state.mountedImage = undefined;
 			return {
 				cancelled: false,
-				filesRestoreError: { code: "io", message: "Nothing was saved: mounting it failed." },
+				filesRestoreError: { code: "not-mounted", message: "Nothing was saved: mounting it again failed." },
 			};
 		});
 
-		assert.equal(result.filesRestoreError?.code, "io");
+		assert.equal(result.filesRestoreError?.code, "not-mounted");
 		assert.deepEqual(warnings, []);
 		assert.deepEqual(watching, ["pause"], "no git watching in a folder the worktree isn't mounted at");
 		assert.equal(process.cwd(), parent);
+	});
+
+	test("a restore that failed for another reason, leaving the worktree unmounted, still gets the mount command once", async () => {
+		const { folder, inside } = worktree();
+		process.chdir(inside);
+		const { mode, warnings } = await terminalUi(folder, "engine");
+
+		await outsideWorktreeWhileRestoring(mode, async () => {
+			state.mountedImage = undefined;
+			return {
+				cancelled: false,
+				filesRestoreError: { code: "base-unavailable", message: "A stored object is missing." },
+			};
+		});
+
+		assert.equal(warnings.length, 1);
+		assert.match(warnings[0]!, /can't confirm that the worktree at ".*" is mounted again after restoring files/u);
+		assert.match(warnings[0]!, /atomic snapshots restore --chain c --into /u);
 	});
 
 	test("in a folder that isn't a snapshot worktree, nothing changes", async () => {
