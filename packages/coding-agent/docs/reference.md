@@ -63,7 +63,7 @@ The following pages document programmatic interfaces for embedding and extending
 The following guides help you configure terminals, shells, operating systems, and multiplexers:
 
 - [Configure your terminal](/terminal-setup): modified keys, `Shift+Enter`, mouse and clipboard behavior, inline images, hyperlinks, and status reporting.
-- [Enable shell aliases](/shell-aliases): Bash and Zsh alias expansion with `shellCommandPrefix` and platform caveats.
+- [Use your shell aliases, functions, and PATH](/shell-aliases): what Atomic loads from bash, zsh, and PowerShell startup files, how to turn it off, and how to fix a startup file that doesn't load.
 - [Run Atomic on Windows](/windows): native PowerShell installation, Bash and PowerShell setup, terminal choices, and Windows or WSL troubleshooting.
 - [Run Atomic in tmux](/tmux): extended keys, Escape timing, hyperlinks, clipboard copy, mouse scrolling, and image paste inside tmux.
 - [Run Atomic in Herdr](/herdr): built-in Herdr status indicators, automatic session restore, troubleshooting, and privacy controls.
