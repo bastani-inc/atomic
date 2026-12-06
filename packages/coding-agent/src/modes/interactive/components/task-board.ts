@@ -301,6 +301,8 @@ export class BoardRowCache {
 	private readonly drawn = new Map<string, { readonly key: string; readonly line: string }>();
 	private readonly used = new Set<string>();
 	private theme: unknown;
+	/** The look of the row drawn last: a list draws each row twice in a row, as it looks and under the cursor. */
+	private last?: { readonly row: TaskBoardRow; readonly look: BoardRowLook };
 
 	/** `renderBoardListRow(row, selected, width, model)`, drawn again only when what it would draw changed. */
 	draw(
@@ -315,7 +317,8 @@ export class BoardRowCache {
 			this.drawn.clear();
 			this.theme = current;
 		}
-		const look = boardRowLook(row);
+		const look = this.last?.row === row ? this.last.look : boardRowLook(row);
+		this.last = { row, look };
 		const key = [
 			width,
 			look.state,
@@ -343,6 +346,7 @@ export class BoardRowCache {
 	sweep(): void {
 		for (const id of this.drawn.keys()) if (!this.used.has(id)) this.drawn.delete(id);
 		this.used.clear();
+		this.last = undefined;
 	}
 }
 

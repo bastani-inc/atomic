@@ -282,7 +282,7 @@ function isHostThinkingToggle(data: string): boolean {
  * The `/tasks` list a host scrolls (#7111): up to this many entries (rows and group titles) it holds them all, so every
  * move is the host's; above it, a window of entries around the cursor.
  */
-export const HOST_LIST_WHOLE_MAX = 500;
+const HOST_LIST_WHOLE_MAX = 500;
 /** The entries a window holds on each side of the cursor when it is placed. */
 const HOST_LIST_MARGIN = 25;
 /** A window stays put until the cursor comes this close to an edge with more entries beyond it. */
