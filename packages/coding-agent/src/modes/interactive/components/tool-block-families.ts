@@ -6,6 +6,7 @@ import { generateDiffString } from "../../../core/tools/edit-diff.ts";
 import { splitReadLineSelector } from "../../../core/tools/read-selectors.ts";
 import { formatReadLineRange, linkPath, replaceTabs } from "../../../core/tools/render-utils.ts";
 import {
+	type CommandQueuedPlace,
 	EMPTY_OUTPUT_TEXT,
 	presentTaskError,
 	waitResultTail,
@@ -917,8 +918,12 @@ function presentList(input: BuiltinToolBlockInput): BuiltinToolBlockPresentation
 	};
 }
 
-function formatWaitTaskStatusLine(observation: WaitOutcome, hasOutput: boolean): string {
-	const status = waitStatus(observation, hasOutput);
+function formatWaitTaskStatusLine(
+	observation: WaitOutcome,
+	hasOutput: boolean,
+	queued: CommandQueuedPlace | undefined,
+): string {
+	const status = waitStatus(observation, hasOutput, queued);
 	const mark = theme.fg(status.mark.color, status.mark.glyph);
 	if (observation.kind === "settled" && observation.result.kind === "cancelled") {
 		return `${mark} ${theme.fg("muted", status.label)}${status.detail ? theme.fg("dim", ` · ${status.detail}`) : ""}`;
@@ -980,10 +985,13 @@ function presentWait(input: BuiltinToolBlockInput): BuiltinToolBlockPresentation
 	if (observation) {
 		const truncation = details?.truncation as TruncationResult | undefined;
 		const fullOutputPath = asString(details?.fullOutputPath);
+		// A command still waiting for a free command slot: its wait says so, and says why.
+		const queued = details?.queued as CommandQueuedPlace | undefined;
 		const tail = waitResultTail({
 			observation,
 			truncated: truncation?.truncated === true,
 			fullOutputPath,
+			...(queued ? { queued } : {}),
 		});
 		const untailed = rawText.endsWith(tail) ? rawText.slice(0, -tail.length) : rawText;
 		const trimmed = untailed.trimEnd();
@@ -993,7 +1001,7 @@ function presentWait(input: BuiltinToolBlockInput): BuiltinToolBlockPresentation
 			);
 		const stripped = trimTrailingNewlines(statusFooter === null ? untailed : trimmed.slice(0, statusFooter.index));
 		const hasOutput = stripped.trim() !== "" && stripped.trim() !== EMPTY_OUTPUT_TEXT;
-		const statusLine = formatWaitTaskStatusLine(observation, hasOutput);
+		const statusLine = formatWaitTaskStatusLine(observation, hasOutput, queued);
 		const outputLines = hasOutput
 			? collapseToolBlockLines(
 					stripped.split("\n").map((line) => theme.fg("toolOutput", replaceTabs(line))),

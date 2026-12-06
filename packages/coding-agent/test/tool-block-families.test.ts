@@ -1045,7 +1045,10 @@ test("background shell hints point to /tasks, where shells are managed, and requ
 	setKeybindings(new KeybindingsManager({ "app.agents.focus": [] }));
 	assert.match(plain(renderFamily(input)).join("\n"), /\/tasks to manage/);
 	setKeybindings(new KeybindingsManager());
-	assert.doesNotMatch(plain(renderFamily({ ...input, canManageTask: () => false })).join("\n"), /to manage/);
+	assert.ok(
+		plain(renderFamily({ ...input, canManageTask: () => false })).includes("   ⎿  Running in background"),
+		"with nothing to manage it with, the row says only that it runs in the background",
+	);
 });
 
 test("a launch that waits for a command slot says so instead of running in background (#7111)", () => {
@@ -1076,6 +1079,95 @@ test("a launch that waits for a command slot says so instead of running in backg
 	assert.match(text, /Waiting for a command slot · \/tasks to manage/);
 	assert.doesNotMatch(text, /Running in background/);
 	assert.doesNotMatch(text, /Command is queued/, "the receipt is the model's; the row says it in its own words");
+});
+
+test("a wait on a command still waiting for a command slot reads as queued, without the model's sentence (#7111)", () => {
+	const text = plain(
+		renderFamily({
+			toolName: "bash",
+			args: { action: "wait", id: "task-4" },
+			result: {
+				content: [
+					{
+						type: "text",
+						text: "(no output)\n\nTask task-4 is queued: 2 shell commands are running, the most Atomic runs at once (set by tasks.maxShellCommands). It starts by itself when one ends; kill stops it before it starts.",
+					},
+				],
+				details: {
+					observation: { kind: "yielded", taskId: "task-4", waitId: "wait-1", reason: "elapsed" },
+					queued: {
+						ahead: 0,
+						running: 2,
+						sessionRunning: 2,
+						limits: { total: 2, perSession: 2, totalSource: "setting", perSessionSource: "setting" },
+					},
+				},
+				isError: false,
+				durationMs: 2_000,
+			},
+			expanded: true,
+			isPartial: false,
+		}),
+	).join("\n");
+	assert.match(text, /queued for a command slot/);
+	assert.doesNotMatch(text, /still running/);
+	assert.doesNotMatch(text, /is queued:/, "the sentence is the model's; the row says it in its own words");
+});
+
+test("a background launch hides only its receipt, not output that looks like one (#7111)", () => {
+	const lookalikes = [
+		"step (one): done",
+		"Command is queued (task ): an empty id",
+		"Command is queued (task 5) without a colon",
+	];
+	const queued = plain(
+		renderFamily({
+			toolName: "bash",
+			args: { command: "./build.sh" },
+			result: {
+				content: [
+					{
+						type: "text",
+						text: `${lookalikes.map((line) => `\n\n${line}`).join("")}\n\nCommand is queued (task task-2): 2 shell commands are running, the most Atomic runs at once (set by tasks.maxShellCommands). It starts by itself when one ends; kill stops it before it starts.`,
+					},
+				],
+				details: {
+					observation: { kind: "yielded", taskId: "task-2" },
+					queued: {
+						ahead: 0,
+						running: 2,
+						sessionRunning: 2,
+						limits: { total: 2, perSession: 2, totalSource: "setting", perSessionSource: "setting" },
+					},
+				},
+				isError: false,
+			},
+			isPartial: false,
+			expanded: true,
+		}),
+	).join("\n");
+	for (const line of lookalikes) assert.ok(queued.includes(line), `${line} is output, and stays`);
+	assert.doesNotMatch(queued, /Command is queued \(task task-2\)/);
+	const running = plain(
+		renderFamily({
+			toolName: "bash",
+			args: { command: "./serve.sh" },
+			result: {
+				content: [
+					{
+						type: "text",
+						text: "\n\nlistening (port 8080).\n\nCommand is still running (task task-3). It has no time limit: it runs until it exits, kill stops it, or this session ends.",
+					},
+				],
+				details: { observation: { kind: "yielded", taskId: "task-3" } },
+				isError: false,
+			},
+			isPartial: false,
+			expanded: true,
+		}),
+	).join("\n");
+	assert.match(running, /listening \(port 8080\)\./, "output that looks like a receipt stays");
+	assert.doesNotMatch(running, /Command is still running/);
 });
 
 test("large expanded read gutters keep every retained source line (#5350)", () => {

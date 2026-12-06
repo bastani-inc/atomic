@@ -158,11 +158,6 @@ export class CommandSlotQueue<T> {
 		return this.#held.get(session) ?? 0;
 	}
 
-	/** True while the item waits in a queue. */
-	has(item: T): boolean {
-		return this.#sessionOf.has(item);
-	}
-
 	/**
 	 * Adds a launch to the back of its session's queue, then hands out free slots. The launch gets one at once only when
 	 * no other launch that could take it waits. Returns `undefined`, queuing nothing, when the session already has
