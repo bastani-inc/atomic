@@ -51,9 +51,9 @@ import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { missingToolsError } from "./host-tools.js";
-import { isPathConfinedUnder, tempOwnerName } from "./markers.js";
+import { COPY_FOLDER_PREFIX, copyFolderFileName, isPathConfinedUnder, tempOwnerName } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
-import { ensurePrivateStateFolder } from "./private-state.js";
+import { createPrivateFolder } from "./private-state.js";
 import {
 	type SnapshotCheckpointContext,
 	SnapshotError,
@@ -601,18 +601,14 @@ export async function renameNewFile(from: string, to: string, signal?: AbortSign
 
 /**
  * Creates a new folder, inside `folder`, for a copy to be made and checked in before it is published by one move out of
- * it. It is made and checked as a private state folder is (`ensurePrivateStateFolder`): only this account can use it,
- * no ACL entry grants anyone else access, and no folder above it lets another account rename or replace it. A killed
- * process's folder is removed by the stale sweep (`.atomic-clone-<pid>-<tag>-…`).
+ * it. This call creates it (never adopting one that exists) and checks it as a private state folder is
+ * (`createPrivateFolder`): only this account can use it, no ACL entry grants anyone else access, and no folder above it
+ * lets another account rename or replace it. It holds only the copy (`copyFolderFileName`); a killed process's folder
+ * is removed by the stale sweep while it holds nothing else.
  */
 export async function createPrivateCopyFolder(folder: string): Promise<string> {
-	const staging = join(folder, `.atomic-clone-${await tempOwnerName()}-${randomUUID()}`);
-	try {
-		await ensurePrivateStateFolder(staging);
-	} catch (error) {
-		await rm(staging, { recursive: true, force: true }).catch(() => {});
-		throw error;
-	}
+	const staging = join(folder, `${COPY_FOLDER_PREFIX}${await tempOwnerName()}-${randomUUID()}`);
+	await createPrivateFolder(staging);
 	return staging;
 }
 
@@ -673,7 +669,7 @@ export async function cloneImageReflinkOrCopy(
 ): Promise<{ readonly usedReflink: boolean }> {
 	await mkdir(dirname(destPath), { recursive: true });
 	const staging = await createPrivateCopyFolder(dirname(destPath));
-	const copyPath = join(staging, `copy${extname(destPath)}`);
+	const copyPath = join(staging, copyFolderFileName(extname(destPath)));
 	try {
 		let usedReflink = false;
 		try {
@@ -3606,36 +3602,65 @@ function createMacOsMountController(): SnapshotMountController {
 				});
 			}
 			context.signal?.throwIfAborted();
-			// Every write that finished in the worktree reaches the image file, and the file reaches the disk. The clone is
-			// then the image at one instant, as a power cut would leave it: APFS mounts it at its last consistent state.
-			// Nothing here writes to the image or into the worktree.
-			await loadNativeBlockdiff().syncVolume(context.mountPoint);
-			await fdatasyncFile(context.imagePath);
-			context.signal?.throwIfAborted();
-			// The image is copied only as the regular file this worktree was set up with, as its record names it: a link,
-			// or another file put at its path after it was mounted, is refused, and so is a file swapped in after this
-			// check (the clone checks the file it opens before cloning it).
-			const image = await lstat(context.imagePath, { bigint: true });
+			// The image is copied only as the regular file this worktree was set up with, as its record names it (device and
+			// inode). Without that record nothing ties the path to the mounted image, so no copy is made: the save reports
+			// `no-quick-copy`, and a save that may detach the worktree detaches it instead, which records the image. A link, a
+			// pipe or another file at the path is refused: the file is opened once without following links or waiting, and
+			// checked before it is flushed through that descriptor. The descriptor stays open until the clone is made, so the
+			// clone, which opens the file again and refuses one with another device or inode, copies the file flushed here.
 			const recorded = (context as BuiltInCheckpointContext).imageIdentity;
-			if (
-				!image.isFile() ||
-				(recorded !== undefined && (image.dev !== recorded.dev || image.ino !== recorded.ino))
-			) {
+			if (recorded === undefined) {
 				throw new SnapshotError({
+					code: "no-quick-copy",
+					message:
+						`Can't save while the worktree is mounted: the worktree's record doesn't identify its image "${context.imagePath}", ` +
+						`so Atomic can't confirm that file is the one mounted at "${context.mountPoint}" and doesn't copy it. ` +
+						"The save when the session sleeps or closes detaches the worktree, saves it and records its image; turn-end saves " +
+						`work again after that. To record it now, run \`atomic snapshots save --worktree ${quoteShellWord(context.mountPoint)}\`, ` +
+						"which detaches the worktree, saves it and mounts it again.",
+					retryable: false,
+				});
+			}
+			const notTheImage = () =>
+				new SnapshotError({
 					code: "not-mounted",
 					message: `The worktree image "${context.imagePath}" is not the image file this worktree was set up with; nothing was saved.`,
 					retryable: false,
 				});
-			}
-			const clonePath = join(
-				dirname(context.imagePath),
-				`.atomic-checkpoint-${await tempOwnerName()}-${randomUUID()}.sparseimage`,
-			);
-			await cloneImageReflinkOrCopy(context.imagePath, clonePath, {
-				requireReflink: true,
-				mode: 0o400,
-				expectSource: { dev: image.dev, ino: image.ino },
+			const image = await open(
+				context.imagePath,
+				fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
+			).catch((error: unknown) => {
+				if ((error as NodeJS.ErrnoException).code === "ELOOP") throw notTheImage();
+				throw flushError(context.imagePath, error);
 			});
+			let clonePath: string;
+			try {
+				const st = await image.stat({ bigint: true });
+				if (!st.isFile() || st.dev !== recorded.dev || st.ino !== recorded.ino) throw notTheImage();
+				// Every write that finished in the worktree reaches the image file, and the file reaches the disk. The clone
+				// is then the image at one instant, as a power cut would leave it: APFS mounts it at its last consistent
+				// state. Nothing here writes to the image or into the worktree.
+				await loadNativeBlockdiff().syncVolume(context.mountPoint);
+				await image
+					.datasync()
+					.catch(() => image.sync())
+					.catch((error: unknown) => {
+						throw flushError(context.imagePath, error);
+					});
+				context.signal?.throwIfAborted();
+				clonePath = join(
+					dirname(context.imagePath),
+					`.atomic-checkpoint-${await tempOwnerName()}-${randomUUID()}.sparseimage`,
+				);
+				await cloneImageReflinkOrCopy(context.imagePath, clonePath, {
+					requireReflink: true,
+					mode: 0o400,
+					expectSource: recorded,
+				});
+			} finally {
+				await image.close();
+			}
 			return { clonePath, handle: { clonePath } satisfies MacOsCheckpointHandle };
 		},
 

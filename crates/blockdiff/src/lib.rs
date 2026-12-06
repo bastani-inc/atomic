@@ -884,6 +884,13 @@ mod tests {
 		assert!(orphan.exists());
 		atomic_file::reap_stale_siblings(&dir);
 		assert!(!orphan.exists());
+		// A folder named like a dead process's temporary file is not one: it is left, with everything in it.
+		let orphan_dir = dir.join(".blockdiff-apply-dir-99999999-0-deadbeef.tmp");
+		fs::create_dir(&orphan_dir).unwrap();
+		fs::write(orphan_dir.join("kept"), b"kept").unwrap();
+		atomic_file::reap_stale_siblings(&dir);
+		assert_eq!(fs::read(orphan_dir.join("kept")).unwrap(), b"kept");
+		fs::remove_dir_all(&orphan_dir).unwrap();
 
 		// Read-only target directory (mode 0555) with output in a writable directory must probe
 		// cleanly and succeed under EngineRequest::Auto via content fallback rather than failing with EACCES.

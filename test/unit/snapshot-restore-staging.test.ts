@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+	chmodSync,
 	copyFileSync,
 	existsSync,
 	mkdirSync,
@@ -419,6 +420,31 @@ describe("restore protects local work", () => {
 		assert.equal(forced.status, "restored");
 		assert.deepEqual(readImageSlice(foreign, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"refuses to restore into an image folder other accounts can change, and writes nothing there",
+		async () => {
+			const env = await savedChain();
+			const mountB = env.sandbox.mount("b");
+			const shared = join(env.sandbox.imageDir, "shared-images");
+			mkdirSync(shared);
+			chmodSync(shared, 0o777);
+
+			const outcome = await restoreSnapshot({
+				cwd: mountB,
+				chain: CHAIN,
+				imagePath: join(shared, "worktree.img"),
+				...env.common,
+			});
+
+			assert.equal(outcome.status, "conversation-only", JSON.stringify(outcome));
+			if (outcome.status !== "conversation-only") throw new Error("unreachable");
+			assert.equal(outcome.error?.code, "state-folder-not-private");
+			assert.match(outcome.error?.message ?? "", /Fix it with: chmod go-w /u);
+			assert.deepEqual(readdirSync(shared), []);
+			assert.equal(env.mock.mounted.get(mountB), undefined);
+		},
+	);
 });
 
 /**

@@ -857,10 +857,10 @@ mod tests {
 	}
 
 	#[test]
-	fn a_clone_for_a_restore_is_made_in_a_private_folder_that_goes_with_it() {
+	fn a_clone_for_a_restore_is_a_new_file_of_its_own_beside_the_target_that_goes_with_it() {
 		use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-		let dir = TempDir::new("clone-folder");
+		let dir = TempDir::new("clone-beside");
 		if !on_apfs(&dir.0) {
 			return;
 		}
@@ -878,22 +878,22 @@ mod tests {
 		};
 
 		let kept = TempOutput::clone_next_to(&base_file, &dir.0.join("kept.img"), "apply").unwrap();
-		let staging = kept.path().parent().unwrap().to_path_buf();
-		assert_ne!(staging, dir.0);
-		assert_eq!(staging.parent().unwrap(), dir.0);
-		let st = fs::symlink_metadata(&staging).unwrap();
-		assert!(st.is_dir());
-		assert_eq!(st.mode() & 0o777, 0o700);
-		assert_eq!(fs::metadata(kept.path()).unwrap().mode() & 0o777, 0o600);
+		assert_eq!(kept.path().parent().unwrap(), dir.0);
+		let name = kept.path().file_name().unwrap().to_string_lossy().into_owned();
+		assert!(name.starts_with(".blockdiff-apply-"), "{name}");
+		let st = fs::symlink_metadata(kept.path()).unwrap();
+		assert!(st.file_type().is_file());
+		assert_eq!(st.mode() & 0o777, 0o600);
+		// SAFETY: `geteuid` has no preconditions.
+		assert_eq!(st.uid(), unsafe { libc::geteuid() });
+		let opened = kept.file().metadata().unwrap();
+		assert_eq!((opened.dev(), opened.ino()), (st.dev(), st.ino()));
 		kept.persist_with_mode(&dir.0.join("kept.img"), None, false).unwrap();
-		assert!(!staging.exists());
 		assert_eq!(listing(), vec!["base.img".to_string(), "kept.img".to_string()]);
 
 		let dropped =
 			TempOutput::clone_next_to(&base_file, &dir.0.join("dropped.img"), "apply").unwrap();
-		let staging = dropped.path().parent().unwrap().to_path_buf();
 		drop(dropped);
-		assert!(!staging.exists());
 		assert_eq!(listing(), vec!["base.img".to_string(), "kept.img".to_string()]);
 	}
 

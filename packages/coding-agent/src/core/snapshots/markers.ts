@@ -9,7 +9,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, open, readdir, readFile, readlink, realpath, rename, rm, unlink } from "node:fs/promises";
+import { lstat, open, readdir, readFile, readlink, realpath, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { BackingFileStatStamp } from "./image-platform.js";
@@ -407,9 +407,47 @@ export async function sweepStalePidTempEntries(
 		if (!match || match[2] !== tag) continue;
 		const pid = Number(match[1]);
 		if (isProcessAlive(pid)) continue;
-		if (options.keep !== undefined && (await options.keep(join(dir, name)))) continue;
-		await rm(join(dir, name), { recursive: true, force: true }).catch(() => {});
+		const path = join(dir, name);
+		if (options.keep !== undefined && (await options.keep(path))) continue;
+		if (matched === COPY_FOLDER_PREFIX && (await lstat(path).catch(() => undefined))?.isDirectory()) {
+			await removeStaleCopyFolder(path, name).catch(() => {});
+			continue;
+		}
+		await rm(path, { recursive: true, force: true }).catch(() => {});
 	}
+}
+
+/**
+ * The folder a copy of an image is made in before it is published (`createPrivateCopyFolder`):
+ * `.atomic-clone-<pid>-<owner tag>-<random UUID>`. The same prefix also names single temporary image files.
+ */
+export const COPY_FOLDER_PREFIX = ".atomic-clone-";
+
+/** The one file a copy folder holds: `copy` and the extension of the image it copies. */
+export function copyFolderFileName(extension: string): string {
+	return `copy${extension}`;
+}
+
+const COPY_FOLDER_NAME =
+	/^\.atomic-clone-\d+-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+const COPY_FOLDER_FILE = /^copy(?:\.[A-Za-z0-9]+)?$/u;
+
+/**
+ * Removes the copy folder at `path` that a killed process left, only as a copy folder is made: a real folder (not a
+ * link) named as `createPrivateCopyFolder` names one, owned by this account, holding nothing but its copy, a regular
+ * file. A folder that holds anything else is left as it is. Nothing is followed through a link.
+ */
+async function removeStaleCopyFolder(path: string, name: string): Promise<void> {
+	if (!COPY_FOLDER_NAME.test(name)) return;
+	const folder = await lstat(path);
+	const uid = process.getuid?.();
+	if (!folder.isDirectory() || (uid !== undefined && folder.uid !== uid)) return;
+	const entries = await readdir(path);
+	for (const entry of entries) {
+		if (!COPY_FOLDER_FILE.test(entry) || !(await lstat(join(path, entry))).isFile()) return;
+	}
+	for (const entry of entries) await unlink(join(path, entry));
+	await rmdir(path);
 }
 
 const IMAGE_TEMP_PREFIXES = [
