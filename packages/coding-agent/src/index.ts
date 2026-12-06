@@ -136,6 +136,7 @@ export {
 	type SnapshotStatusOptions,
 	type SnapshotStatusReport,
 	type SnapshotStorageKind,
+	type SnapshotWrittenWhileDetached,
 	saveSnapshot,
 	snapshotHead,
 	snapshotStatus,
