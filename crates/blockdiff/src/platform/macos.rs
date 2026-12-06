@@ -132,17 +132,23 @@ fn check_block_map_describes_bytes(
 	Ok(())
 }
 
-/// Clones a 4-block probe file in the image folder's volume, then requires that its block map covers the whole file,
-/// that a pristine clone maps exactly like its source, and that rewriting one block of the clone moves exactly that
-/// block. Holes are not probed: some APFS volumes fill a gap a write leaves instead of keeping a hole, and every region
-/// a diff skips as a hole in both files is read back and must be zero (`check_skipped_holes_read_zero`).
+/// Blocks in the probe file: enough that a rewrite of one block leaves others shared even where APFS moves the 16 KiB
+/// around a rewritten 4 KiB block (macOS 26 on Apple silicon).
+const PROBE_BLOCKS: u64 = 16;
+
+/// Clones a probe file in the image folder's volume, then requires that its block map covers the whole file, that a
+/// pristine clone maps exactly like its source, and that rewriting one block of the clone moves that block and leaves
+/// the clone sharing others. A rewrite may move more than the block itself (some volumes copy 16 KiB at a time); the
+/// diff then copies those blocks too, which costs bytes, never correctness. Holes are not probed: some APFS volumes
+/// fill a gap a write leaves instead of keeping a hole, and every region a diff skips as a hole in both files is read
+/// back and must be zero (`check_skipped_holes_read_zero`).
 fn probe_dir_uncached(dir: &Path) -> Option<ProbeFacts> {
 	let anchor = dir.join(".blockdiff-probe");
-	let probe_len = BLOCK_SIZE * 4;
+	let probe_len = BLOCK_SIZE * PROBE_BLOCKS;
 	let src = TempOutput::create_next_to(&anchor, "probe-src").ok()?;
 	let block = |fill: u8| vec![fill; BLOCK_SIZE as usize];
-	for (index, fill) in [0x5Au8, 0x6B, 0x7C, 0x8D].into_iter().enumerate() {
-		src.file().write_all_at(&block(fill), index as u64 * BLOCK_SIZE).ok()?;
+	for index in 0..PROBE_BLOCKS {
+		src.file().write_all_at(&block(0x50 + index as u8), index * BLOCK_SIZE).ok()?;
 	}
 	let block_map = read_extents(src.file(), src.path(), probe_len)
 		.is_ok_and(|extents| extents.iter().map(|e| e.length).sum::<u64>() == probe_len);
@@ -167,8 +173,12 @@ fn probe_dir_uncached(dir: &Path) -> Option<ProbeFacts> {
 				return None;
 			}
 			dst.file().write_all_at(&block(0xA5), BLOCK_SIZE).ok()?;
-			rewrite_verified =
-				ranges(&dst)? == vec![DiffRange { logical_offset: BLOCK_SIZE, length: BLOCK_SIZE }];
+			let moved = ranges(&dst)?;
+			let covers = |offset: u64| {
+				moved.iter().any(|r| r.logical_offset <= offset && offset < r.logical_offset + r.length)
+			};
+			let moved_bytes: u64 = moved.iter().map(|r| r.length).sum();
+			rewrite_verified = covers(BLOCK_SIZE) && moved_bytes < probe_len;
 			Some(())
 		})();
 	}
@@ -840,10 +850,10 @@ mod tests {
 		let again =
 			create(EngineRequest::Auto, &dir.0.join("again.bdiff"), &restored, &base).unwrap();
 		assert_eq!(again.engine, CaptureEngine::MetadataOnly);
-		assert_eq!(
-			ranges_of(&dir.0.join("again.bdiff")),
-			vec![DiffRange { logical_offset: 5 * BLOCK_SIZE, length: BLOCK_SIZE }]
-		);
+		// The rewritten block, and at most the 16 KiB some volumes move with it.
+		let ranges = ranges_of(&dir.0.join("again.bdiff"));
+		assert!(blocks_in(&ranges).contains(&5), "{ranges:?}");
+		assert!(again.diff_data_bytes <= 4 * BLOCK_SIZE, "{ranges:?}");
 	}
 
 	#[test]
