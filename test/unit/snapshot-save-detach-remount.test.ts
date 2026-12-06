@@ -12,12 +12,27 @@ import {
 	type SnapshotMountController,
 	saveSnapshot,
 } from "@bastani/atomic";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { probeQuickImageCopy } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+
+/** While set, the file system under this folder reports 5 MiB free, as a full disk does. */
+const imageDisk = vi.hoisted(() => ({ fullUnder: undefined as string | undefined }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	const statfs = (async (...args: Parameters<typeof actual.statfs>) => {
+		const real = await actual.statfs(...args);
+		const full = imageDisk.fullUnder;
+		if (full === undefined || !String(args[0]).startsWith(full)) return real;
+		return { ...real, bavail: Math.floor((5 * 1024 * 1024) / Number(real.bsize)) };
+	}) as typeof actual.statfs;
+	return { ...actual, default: { ...actual, statfs }, statfs };
+});
 
 const tempDirs: string[] = [];
 
 afterEach(() => {
+	imageDisk.fullUnder = undefined;
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -204,6 +219,27 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		assert.deepEqual(mock.calls.slice(before), ["unmount", "freeze", "thaw"]);
 		assert.ok(mock.mounted.has(cwd), "the worktree never left its folder");
 		assert.deepEqual(await generations(), [1]);
+	});
+
+	test("a worktree that isn't mounted because its image's disk is full says so, and how to mount it again", async () => {
+		const mock = fakeMounts();
+		const { cwd, save, root } = await worktree(mock.controller, "my work");
+		mock.mounted.delete(cwd);
+		imageDisk.fullUnder = join(root, "images");
+
+		const report = await save({ reason: "manual", keepMounted: true });
+		if (report.saved) throw new Error("saved a worktree that was not mounted");
+		assert.equal(report.error.code, "not-mounted");
+		assert.match(
+			report.error.message,
+			/^The worktree at ".*my work" isn't mounted: the disk that holds its image ".*worktree\.[a-z]+" is full \(5(?:\.0)? MiB free\), so writes to the worktree failed and /u,
+		);
+		assert.ok(
+			report.error.message.includes(
+				`then mount the worktree again from outside it with \`atomic snapshots restore --chain doc --into "${cwd}"\`.`,
+			),
+			report.error.message,
+		);
 	});
 
 	test("a save in a released worktree says so and gives the command that mounts it again", async () => {

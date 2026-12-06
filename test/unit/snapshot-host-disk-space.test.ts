@@ -306,7 +306,7 @@ describe("a write error the worktree's file system reported stops saves until th
 				(error) =>
 					isSnapshotError(error) &&
 					error.message.includes(
-						"(`sudo umount /`, then `atomic snapshots restore --chain chain-a1 --into /`) to save what the disk really holds",
+						"(`sudo umount /`). Then mount it again with `cd / && atomic snapshots restore --chain chain-a1 --into /` and `cd /` to save what the disk really holds, or discard the changes since the last save with `cd / && atomic snapshots restore --chain chain-a1 --force --into /`.",
 					),
 				"the refusal gives the restore command that works from any folder",
 			);

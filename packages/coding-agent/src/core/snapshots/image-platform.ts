@@ -42,7 +42,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, parse, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { isPathConfinedUnder, tempOwnerName } from "./markers.js";
@@ -1382,18 +1382,17 @@ async function readLinuxMountIdentity(
 }
 
 function worktreeWriteError(mountPoint: string, record: WorktreeWriteErrorRecord, chain?: string): SnapshotError {
-	const restore =
-		chain === undefined
-			? "`atomic snapshots restore` in it"
-			: `\`atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(mountPoint)}\``;
+	const into = quoteShellWord(mountPoint);
+	// Run from the parent folder, so the shell isn't left in the folder the mounted image then covers.
+	const restore = `cd ${quoteShellWord(dirname(mountPoint))} && atomic snapshots restore${chain === undefined ? "" : ` --chain ${quoteShellWord(chain)}`}`;
 	return new SnapshotError({
 		code: "corrupt",
 		message:
 			`Writes to the worktree at "${mountPoint}" failed (${record.detail}, ${record.at}), usually because the disk ` +
 			"holding its image was full, so files changed since then may be incomplete. Atomic doesn't save it while " +
-			"this mount is in use. Free up disk space, close programs that use the worktree, then mount it again " +
-			`(\`sudo umount ${quoteShellWord(mountPoint)}\`, then ${restore}) to save what the disk really holds, ` +
-			"or roll back to the last save with `atomic snapshots rollback`.",
+			"this mount is in use. Free up disk space, close programs that use the worktree, and unmount it " +
+			`(\`sudo umount ${into}\`). Then mount it again with \`${restore} --into ${into}\` and \`cd ${into}\` to save ` +
+			`what the disk really holds, or discard the changes since the last save with \`${restore} --force --into ${into}\`.`,
 		retryable: false,
 	});
 }
@@ -2749,7 +2748,7 @@ export async function withQuiescedImage<T>(
 	// A worktree that isn't mounted (released, or the machine restarted) is refused before anything else: the folder
 	// isn't the worktree, and mounting the image over it would hide what was written there.
 	if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
-		throw worktreeNotMountedError(context);
+		throw await worktreeNotMountedError(context);
 	}
 	// A save that may detach (a release save, such as the one that ends a session) trims the worktree's free space
 	// once, also where a quick copy keeps it mounted, so blocks of deleted files stop growing the image.
@@ -2877,14 +2876,39 @@ function notMountedAdvice(context: SnapshotCheckpointContext): string {
 	);
 }
 
-/** The refusal for a save that keeps the worktree mounted while its folder is not the mounted image. */
-function worktreeNotMountedError(context: SnapshotCheckpointContext): SnapshotError {
+/** Free space under which the disk holding a worktree image counts as full: writes to the image fail there. */
+export const FULL_IMAGE_DISK_BYTES = 256 * 1024 * 1024;
+
+/**
+ * The refusal for a save that keeps the worktree mounted while its folder is not the mounted image. When the disk
+ * that holds the image is (nearly) full, that is the likely cause: Windows detaches a disk image it can't write to.
+ */
+async function worktreeNotMountedError(context: SnapshotCheckpointContext): Promise<SnapshotError> {
+	const imageFolder = dirname(context.imagePath);
+	const freeBytes = await statfs(imageFolder).then(
+		(folder) => folder.bavail * folder.bsize,
+		() => undefined,
+	);
+	if (freeBytes !== undefined && freeBytes < FULL_IMAGE_DISK_BYTES) {
+		const disk = process.platform === "win32" ? parse(context.imagePath).root : `the disk that holds ${imageFolder}`;
+		return new SnapshotError({
+			code: "not-mounted",
+			message:
+				`The worktree at "${context.mountPoint}" isn't mounted: the disk that holds its image "${context.imagePath}" is ` +
+				`full (${formatBytesHuman(freeBytes)} free), so writes to the worktree failed and ` +
+				`${process.platform === "win32" ? "Windows detached the image" : "the image was detached"}. Free space on ${disk}, ` +
+				`then mount the worktree again from outside it with ${mountAgainCommand(context)}. Until then that folder ` +
+				"is not your worktree, so nothing there can be saved.",
+			retryable: false,
+		});
+	}
 	return new SnapshotError({
 		code: "not-mounted",
 		message:
 			`The worktree at "${context.mountPoint}" isn't mounted: a save that released it or a session that closed with a save ` +
-			`detached its image "${context.imagePath}", or the machine restarted. That folder is not your worktree, so nothing there ` +
-			`can be saved. Move aside anything written in it since, then mount the worktree again with ${mountAgainCommand(context)}.`,
+			`detached its image "${context.imagePath}", the disk that holds the image filled up, or the machine restarted. ` +
+			"That folder is not your worktree, so nothing there can be saved. Move aside anything written in it since, then " +
+			`mount the worktree again with ${mountAgainCommand(context)}.`,
 		retryable: false,
 	});
 }
