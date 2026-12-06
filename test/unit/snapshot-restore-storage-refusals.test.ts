@@ -116,4 +116,28 @@ describe("an explicit restore whose storage refuses it", () => {
 			assert.equal(outcome.code, code);
 		}
 	});
+
+	test("with snapshots on and no storage set, it goes on conversation-only, saying no files were restored and why", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-restore-no-storage-"));
+		closers.push(async () => rmSync(root, { recursive: true, force: true }));
+		const report = await restoreSnapshot({
+			cwd: join(root, "work"),
+			agentDir: join(root, "agent"),
+			env: {},
+			snapshots: { on: true },
+		});
+		assert.equal(report.status, "conversation-only");
+		if (report.status !== "conversation-only") return;
+		assert.equal(report.why, "no-storage");
+		const error = report.error;
+		assert.ok(error);
+		assert.equal(error.code, "no-storage");
+		assert.ok(
+			error.message.startsWith(
+				"Snapshots are turned on by the SDK option snapshots.on, but no snapshot storage is set, so no snapshots are being saved (no-storage).",
+			),
+			error.message,
+		);
+		assert.equal(report.message, `The conversation continues without restoring files. ${error.message}`);
+	});
 });
