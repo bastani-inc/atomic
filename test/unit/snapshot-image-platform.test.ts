@@ -432,7 +432,7 @@ describe("image cloning", () => {
 		assert.deepEqual(tempLeftovers(join(dir, "nested", "deeper")), []);
 
 		writeFileSync(src, Buffer.alloc(4096, 9));
-		const readOnly = await cloneImageReflinkOrCopy(src, dest, { mode: 0o444 });
+		const readOnly = await cloneImageReflinkOrCopy(src, dest, { mode: 0o444, replace: true });
 		assert.equal(typeof readOnly.usedReflink, "boolean");
 		assert.deepEqual(readFileSync(dest), Buffer.alloc(4096, 9));
 		if (process.platform !== "win32") assert.equal(statSync(dest).mode & 0o777, 0o444);

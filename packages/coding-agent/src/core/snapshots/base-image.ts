@@ -590,7 +590,8 @@ export async function admitLocalBaseImage(
 	const destPath = cachedBaseImagePath(baseCacheDir, expected.rawSha256, format);
 	const stampPath = cachedBaseStampPath(baseCacheDir, expected.rawSha256);
 
-	await cloneImageReflinkOrCopy(sourceImagePath, destPath, { mode: 0o444 });
+	// The cache entry is named by its content, so one already there holds the same bytes and is replaced.
+	await cloneImageReflinkOrCopy(sourceImagePath, destPath, { mode: 0o444, replace: true });
 	if (process.platform !== "win32") {
 		await chmod(destPath, 0o444);
 	}
