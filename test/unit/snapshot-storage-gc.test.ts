@@ -2271,6 +2271,30 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			);
 		});
 
+		it("reports a base download that fails for another reason with that reason, not as a damaged object", async () => {
+			const storeRoot = join(tempDir, "store");
+			const prepared = await prepareTestBase(tempDir, storeRoot);
+			const local = new LocalSnapshotObjectStore(storeRoot);
+			const outage = new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: local.url,
+				key: prepared.base.compactKey,
+				operation: "getToFile",
+				summary: "Couldn't reach the store",
+				hint: "Check the network.",
+				retryable: true,
+			});
+			const unreachable: SnapshotObjectStore = Object.assign(Object.create(local) as SnapshotObjectStore, {
+				getToFile: async () => {
+					throw outage;
+				},
+			});
+			await assert.rejects(
+				() => ensureLocalBaseImage(unreachable, prepared.base, { baseCacheDir: join(tempDir, "fresh-bases") }),
+				(err: unknown) => err === outage,
+			);
+		});
+
 		it("builds a base while a save on another machine re-stamps its compact object", async () => {
 			const storeRoot = join(tempDir, "store");
 			const prepared = await prepareTestBase(tempDir, storeRoot);

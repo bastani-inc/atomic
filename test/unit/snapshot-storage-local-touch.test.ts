@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { closeSync, openSync, readSync, writeSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -17,6 +17,7 @@ const hooks = vi.hoisted(() => ({
 	afterUtimes: undefined as (() => void) | undefined,
 	nativeModuleMissing: false,
 	nativeHashNeverEnds: false,
+	nativeDigest: undefined as string | undefined,
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js", async (importOriginal) => {
@@ -26,6 +27,17 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js", as
 		...original,
 		loadNativeBlockdiff() {
 			if (hooks.nativeModuleMissing) throw new Error("Cannot find module '@bastani/atomic-natives'");
+			if (hooks.nativeDigest !== undefined) {
+				const sha256 = hooks.nativeDigest;
+				return {
+					...original.loadNativeBlockdiff(),
+					blockdiffHashSegments: async (path: string) => ({
+						sha256,
+						size: (await stat(path)).size,
+						segmentStates: [],
+					}),
+				};
+			}
 			if (hooks.nativeHashNeverEnds) {
 				return { ...original.loadNativeBlockdiff(), blockdiffHashSegments: () => new Promise<never>(() => {}) };
 			}
@@ -68,6 +80,7 @@ describe("touching an object in a file:// store", () => {
 		hooks.afterUtimes = undefined;
 		hooks.nativeModuleMissing = false;
 		hooks.nativeHashNeverEnds = false;
+		hooks.nativeDigest = undefined;
 	});
 
 	afterEach(async () => {
@@ -127,5 +140,17 @@ describe("touching an object in a file:// store", () => {
 			new Promise<string>((resolve) => setTimeout(() => resolve("still waiting for the native hash"), 1000)),
 		]);
 		assert.equal(outcome, "AbortError");
+	});
+
+	it("checks a file by the digest Atomic's native module computes when it is there", async () => {
+		const path = join(dir, "object");
+		await writeFile(path, "the bytes of a stored object");
+		hooks.nativeDigest = "a".repeat(64);
+		const checked = await verifyFileIntegrity(path, {
+			storageUrl: "file:///store",
+			key: "object",
+			expectedSha256: "a".repeat(64),
+		});
+		assert.deepEqual(checked, { sha256: "a".repeat(64), bytes: 28 });
 	});
 });
