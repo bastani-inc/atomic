@@ -874,10 +874,94 @@ export async function remountLinuxReadWrite(mountPoint: string): Promise<void> {
 const LINUX_THAW_TIMEOUT_MS = 30_000;
 
 /**
+ * A process that unfreezes a worktree if the process that froze it stops first. It waits for its input to close and
+ * then runs its command (`fsfreeze --unfreeze`), unless it read `thawed` before. However a process ends (SIGKILL, the
+ * out-of-memory killer, a crash), the system closes that input, so a worktree it froze resumes at once. The guard runs
+ * in its own session from `/`, so a signal to the freezing process's group or a closed terminal doesn't stop it, and
+ * it never keeps the worktree busy.
+ */
+export interface UnfreezeGuard {
+	readonly pid: number;
+	/** The worktree was unfrozen: the guard exits without running its command. */
+	disarm(): void;
+	/** The guard runs its command now, for a worktree that may still be frozen. */
+	fire(): void;
+}
+
+const UNFREEZE_GUARD_SCRIPT = 'IFS= read -r line; [ "$line" = thawed ] || exec "$@"';
+
+/** Starts an {@link UnfreezeGuard} that runs `command` unless it is disarmed. */
+export async function startUnfreezeGuard(command: readonly string[]): Promise<UnfreezeGuard> {
+	const child = spawn("/bin/sh", ["-c", UNFREEZE_GUARD_SCRIPT, "atomic-unfreeze-guard", ...command], {
+		cwd: "/",
+		detached: true,
+		stdio: ["pipe", "ignore", "ignore"],
+	});
+	try {
+		await new Promise<void>((started, failed) => {
+			child.once("spawn", started);
+			child.once("error", failed);
+		});
+	} catch (error) {
+		throw new SnapshotError({
+			code: "io",
+			message: `Didn't pause the worktree: the process that resumes it if this save stops can't start (${error instanceof Error ? error.message : String(error)}).`,
+			retryable: false,
+			cause: error,
+		});
+	}
+	const input = child.stdin!;
+	input.on("error", () => {});
+	// The guard must never keep this process running; when this process ends, its input closes and the guard acts.
+	child.unref();
+	(input as unknown as { unref?: () => void }).unref?.();
+	const finish = (line: string) => {
+		if (!input.writableEnded) input.end(line);
+	};
+	return { pid: child.pid!, disarm: () => finish("thawed\n"), fire: () => finish("") };
+}
+
+/** The guards of worktrees this process froze and has not unfrozen yet, by mount point. */
+const linuxUnfreezeGuards = new Map<string, UnfreezeGuard>();
+
+/**
+ * Freezes `mountPoint` after starting the guard that unfreezes it if this process stops before
+ * {@link thawLinuxMount}. Refuses with `busy` when the worktree is already frozen.
+ */
+async function freezeLinuxMount(mountPoint: string, signal?: AbortSignal): Promise<void> {
+	const prefix = await linuxNeedsPrivilegePrefix();
+	if (prefix === null) throw linuxPrivilegesError(`freeze "${mountPoint}"`);
+	const guard = await startUnfreezeGuard([...prefix, "fsfreeze", "--unfreeze", mountPoint]);
+	try {
+		await runLinuxPrivileged("fsfreeze", ["--freeze", mountPoint], `freeze "${mountPoint}"`, signal);
+	} catch (error) {
+		// Stopped partway, the freeze may have happened, so the guard unfreezes; refused, nothing was frozen here.
+		if (signal?.aborted) guard.fire();
+		else guard.disarm();
+		const detail = error instanceof Error ? error.message : String(error);
+		if (error instanceof SnapshotError && /resource busy|ebusy/iu.test(detail)) {
+			throw new SnapshotError({
+				code: "busy",
+				message:
+					`The worktree at "${mountPoint}" is already paused, so this save can't pause it: another save may be running, or one stopped while it was paused. ` +
+					`If no save is running, run \`sudo fsfreeze --unfreeze ${mountPoint}\` to resume writes, then save again.`,
+				retryable: true,
+				cause: error,
+			});
+		}
+		throw error;
+	}
+	linuxUnfreezeGuards.set(resolve(mountPoint), guard);
+}
+
+/**
  * Unfreezes `mountPoint`, ignoring the caller's abort signal (a frozen worktree blocks every writer)
- * but bounding each attempt. If both attempts fail the error names the exact command that resumes writes.
+ * but bounding each attempt. If both attempts fail the error names the exact command that resumes writes,
+ * and the freeze's guard tries once more.
  */
 async function thawLinuxMount(mountPoint: string): Promise<void> {
+	const guard = linuxUnfreezeGuards.get(resolve(mountPoint));
+	linuxUnfreezeGuards.delete(resolve(mountPoint));
 	let lastError: unknown;
 	for (let attempt = 0; attempt < 2; attempt += 1) {
 		try {
@@ -887,11 +971,13 @@ async function thawLinuxMount(mountPoint: string): Promise<void> {
 				`unfreeze "${mountPoint}"`,
 				AbortSignal.timeout(LINUX_THAW_TIMEOUT_MS),
 			);
+			guard?.disarm();
 			return;
 		} catch (error) {
 			lastError = error;
 		}
 	}
+	guard?.fire();
 	const detail = lastError instanceof Error ? lastError.message : String(lastError);
 	throw new SnapshotError({
 		code: "io",
@@ -1506,11 +1592,15 @@ function createLinuxMountController(): SnapshotMountController {
 
 		async freeze({ imagePath, mountPoint, signal }) {
 			await assertLinuxMountPointReadyForFreeze(mountPoint, imagePath);
-			await runLinuxPrivileged("fsfreeze", ["--freeze", mountPoint], `freeze "${mountPoint}"`, signal);
+			await freezeLinuxMount(mountPoint, signal);
 		},
 
 		async thaw({ mountPoint }) {
-			if (!(await isLinuxMountPointMounted(mountPoint))) return;
+			if (!(await isLinuxMountPointMounted(mountPoint))) {
+				linuxUnfreezeGuards.get(resolve(mountPoint))?.disarm();
+				linuxUnfreezeGuards.delete(resolve(mountPoint));
+				return;
+			}
 			await thawLinuxMount(mountPoint);
 		},
 
@@ -1522,7 +1612,7 @@ function createLinuxMountController(): SnapshotMountController {
 			await fdatasyncFile(imagePath);
 			const clonePath = join(dirname(imagePath), `.atomic-checkpoint-${process.pid}-${randomUUID()}.img`);
 			signal?.throwIfAborted();
-			await runLinuxPrivileged("fsfreeze", ["--freeze", mountPoint], `freeze "${mountPoint}"`);
+			await freezeLinuxMount(mountPoint);
 			let copyError: unknown;
 			try {
 				await fdatasyncFile(imagePath);
