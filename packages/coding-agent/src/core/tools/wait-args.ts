@@ -44,11 +44,24 @@ function normalizeBudgetMs(value: unknown, invalid: () => Error): number | undef
 	return budgetMs;
 }
 
+/**
+ * The placeholder errors and tool text show for a task ID, so a model never copies a real-looking one. Each error that
+ * shows it says it stands for the task ID the earlier call returned.
+ */
+export const TASK_ID_PLACEHOLDER = "TASK_ID";
+
+const HISTORY_TASK_ID = /^history-\d+$/;
+
+/** Whether an ID has the form of a background `history://` read or search task: `history-` and a number. */
+export function isHistoryTaskId(id: string): boolean {
+	return HISTORY_TASK_ID.test(id);
+}
+
 /** Normalize the optional budget of an `action: "wait"` call. */
 export function normalizeWaitActionBudget(
 	value: unknown,
 	errorLabel: string,
-	exampleTaskId = "task-1",
+	exampleTaskId = TASK_ID_PLACEHOLDER,
 ): number | undefined {
 	return normalizeBudgetMs(
 		value,
@@ -63,7 +76,9 @@ export function normalizeWaitActionBudget(
 export function prepareWaitActionBudget<T extends object>(args: T, errorLabel: string, exampleTaskId?: string): T {
 	if (!("budgetMs" in args)) return args;
 	const { budgetMs: rawBudgetMs, ...rest } = args;
-	const budgetMs = normalizeWaitActionBudget(rawBudgetMs, errorLabel, exampleTaskId);
+	// The error shows the call's own task ID when it has one, so the corrected call is the one to send.
+	const { id } = args as { id?: unknown };
+	const budgetMs = normalizeWaitActionBudget(rawBudgetMs, errorLabel, typeof id === "string" ? id : exampleTaskId);
 	return (budgetMs === undefined ? rest : { ...rest, budgetMs }) as T;
 }
 
@@ -101,7 +116,7 @@ export function prepareObservationWait<T>(args: unknown, errorLabel: string): T 
 export interface WaitActionSpec {
 	/** Label used in the wait-mode error (`Invalid <waitLabel>: ...`). */
 	readonly waitLabel: string;
-	/** A task ID in the form this tool's waits take, shown in errors (`"task-1-0-2"`, `"history-3"`). */
+	/** What errors show for a task ID: {@link TASK_ID_PLACEHOLDER}, which each error says stands for the returned ID. */
 	readonly exampleTaskId: string;
 	/** What a wait observes, completing "to wait for ..." in errors. */
 	readonly waitTarget: string;
@@ -129,7 +144,7 @@ export interface WaitableInputSpec extends WaitActionSpec {
 	/** Label used when validating `wait` (`Invalid <waitPolicyLabel>: ...`). */
 	readonly waitPolicyLabel: string;
 	/**
-	 * Whether an ID can name a task this tool's waits observe (`history-3` for `read` and `search`). Any other ID never
+	 * Whether an ID can name a task this tool's waits observe (`history-` IDs for `read` and `search`). Any other ID never
 	 * makes a call that names `requiredKey` a wait. Defaults to any ID.
 	 */
 	readonly isTaskId?: (id: string) => boolean;
@@ -228,7 +243,7 @@ function isValidWaitPolicy(wait: unknown): boolean {
 }
 
 function waitUsage(spec: WaitActionSpec): string {
-	return `Use { action: "wait", id: "${spec.exampleTaskId}" } with an optional budgetMs in milliseconds to wait for ${spec.waitTarget}, passing the task ID it returned. ${spec.otherWaits}`;
+	return `Use { action: "wait", id: "${spec.exampleTaskId}" } with an optional budgetMs in milliseconds to wait for ${spec.waitTarget}, where ${spec.exampleTaskId} is the task ID it returned. ${spec.otherWaits}`;
 }
 
 function present(args: Record<string, unknown>): Record<string, unknown> {

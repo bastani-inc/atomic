@@ -10,7 +10,7 @@ import {
 } from "../tasks/completion.js";
 import type { WaitPolicy } from "../tasks/contracts.js";
 import { historyTaskDeadline } from "./history-session.js";
-import { prepareWaitableToolInput, waitBudgetSchema } from "./wait-args.js";
+import { isHistoryTaskId, prepareWaitableToolInput, TASK_ID_PLACEHOLDER, waitBudgetSchema } from "./wait-args.js";
 
 /**
  * History calls one session runs at once; a call past it is refused. They are scans in this process, on the session's
@@ -29,8 +29,9 @@ const BACKGROUND_HISTORY_TIME_TEXT = `${BACKGROUND_HISTORY_TIME_MS / 60_000} min
 export const HISTORY_TASK_LIMIT_MESSAGE = `${MAX_ACTIVE_HISTORY_TASKS} history searches and reads are already running in this session, the most it runs at once. Stop one you no longer need with kill, or wait for one to finish, then run this one again.`;
 /** Finished background history tasks a session keeps, so a late wait still returns their result. */
 const SETTLED_HISTORY_TASKS_KEPT = 16;
+/** How many of this session's history task IDs an unknown task's error lists. */
+const KNOWN_TASKS_LISTED = 8;
 const PREVIEW_CHARS = 2_000;
-const HISTORY_TASK_ID = /^history-\d+$/;
 
 let lastHistoryTaskNumber = 0;
 
@@ -204,7 +205,7 @@ export class HistoryTaskRegistry {
 
 	/** Whether `id` names a history task, as opposed to an owner task. */
 	static isTaskId(id: string): boolean {
-		return HISTORY_TASK_ID.test(id);
+		return isHistoryTaskId(id);
 	}
 
 	/**
@@ -276,19 +277,46 @@ export class HistoryTaskRegistry {
 			.catch(() => {});
 	}
 
-	private lookup(id: string): HistoryTask {
+	/**
+	 * The task named `id`, or an error that lists this session's real history task IDs, running ones first, and the call
+	 * to make with the newest: `call` writes that call for an ID, such as `search({ action: "wait", id: "history-2" })`.
+	 */
+	private lookup(id: string, call: (taskId: string) => string): HistoryTask {
 		const task = this.running.get(id) ?? this.finished.get(id);
 		if (task) return task;
-		if (!HISTORY_TASK_ID.test(id))
+		if (!isHistoryTaskId(id))
 			throw new Error(
-				`${id} is not a history task: read and search wait only for history:// reads and searches, whose task IDs look like history-3. Wait for a shell command with bash({ action: "wait", id: "${id}" }) and for a subagent with subagent({ action: "wait", id: "${id}" }).`,
+				`${id} is not a history task: read and search wait only for history:// reads and searches, whose task IDs start with history-. Wait for a shell command with bash({ action: "wait", id: "${id}" }) and for a subagent with subagent({ action: "wait", id: "${id}" }).`,
 			);
-		throw new Error(`Unknown history task ${id}: it was never started here, or it ended long ago`);
+		throw new Error(
+			`Unknown history task ${id}: it was never started here, or it ended long ago. ${this.knownTasks(call)}`,
+		);
 	}
 
-	/** Observes a history task for `budgetMs` (the owner's automatic budget when omitted) or until it settles. */
-	async wait(id: string, budgetMs: number | undefined, signal: AbortSignal | undefined): Promise<ToolResult> {
-		const task = this.lookup(id);
+	/** The history task IDs this session has, newest first, with the call to make for the newest. */
+	private knownTasks(call: (taskId: string) => string): string {
+		const newestFirst = (tasks: Iterable<HistoryTask>) => [...tasks].reverse();
+		const known = [
+			...newestFirst(this.running.values()).map((task) => `${task.id} (running)`),
+			...newestFirst(this.finished.values()).map((task) => `${task.id} (finished)`),
+		].slice(0, KNOWN_TASKS_LISTED);
+		if (known.length === 0)
+			return "This session has no history tasks; a history:// read or search that goes on in the background starts one.";
+		const newest = known[0]!.split(" ")[0]!;
+		return `This session's history tasks: ${known.join(", ")}. For the newest, call ${call(newest)}.`;
+	}
+
+	/**
+	 * Observes a history task for `budgetMs` (the owner's automatic budget when omitted) or until it settles. `tool` is
+	 * the tool that waits, named in the call an unknown ID's error suggests.
+	 */
+	async wait(
+		id: string,
+		budgetMs: number | undefined,
+		signal: AbortSignal | undefined,
+		tool: HistoryTaskKind = "search",
+	): Promise<ToolResult> {
+		const task = this.lookup(id, (taskId) => `${tool}({ action: "wait", id: "${taskId}" })`);
 		if (task.outcome) return settledResult(task, task.outcome);
 		const budget = budgetMs ?? this.automaticBudgetMs();
 		task.waiters++;
@@ -305,7 +333,7 @@ export class HistoryTaskRegistry {
 
 	/** Stops a running history task and waits for its scan to end; a finished one is reported as it ended. */
 	async cancel(id: string): Promise<string> {
-		const task = this.lookup(id);
+		const task = this.lookup(id, (taskId) => `kill({ id: "${taskId}" })`);
 		if (task.outcome)
 			return `History ${task.kind} ${id} had already finished; nothing to stop. It ${outcomePhrase(task.outcome)}.`;
 		task.controller.abort(new Error("Stopped by kill"));
@@ -343,12 +371,12 @@ export const historyWaitActionProperties = {
 		type: "string",
 		enum: ["wait"],
 		description:
-			'Leave out (or null) for a normal call. Set to "wait" only to wait for a history:// read or search that returned a task ID such as history-3; a wait reads only id and budgetMs. It cannot wait for shell commands, subagents or a fixed time.',
+			'Leave out (or null) for a normal call. Set to "wait" only to wait for a history:// read or search that returned a task ID; a wait reads only id and budgetMs. It cannot wait for shell commands, subagents or a fixed time.',
 	},
 	id: {
 		type: "string",
 		description:
-			'Only with action "wait": the task ID a background history:// call returned, such as history-3. Leave out (or null) otherwise.',
+			'Only with action "wait": the task ID a background history:// call returned (it starts with history-). Leave out (or null) otherwise.',
 	},
 	budgetMs: {
 		...waitBudgetSchema,
@@ -371,13 +399,13 @@ export function prepareHistoryAwareInput<T>(
 ): T {
 	return prepareWaitableToolInput<T>(args, {
 		toolName: tool,
-		isTaskId: (id) => HISTORY_TASK_ID.test(id),
+		isTaskId: (id) => isHistoryTaskId(id),
 		requiredKey: required,
 		optionalCallKeys,
 		waitLabel: `${tool} wait`,
 		callLabel: `${tool} call`,
 		waitPolicyLabel: "wait",
-		exampleTaskId: "history-3",
+		exampleTaskId: TASK_ID_PLACEHOLDER,
 		waitTarget: "a history:// read or search that continued in the background",
 		otherWaits:
 			"It waits for nothing else: wait for a shell command with bash or powershell, for a subagent with subagent, or end your turn and continue when a completion notice arrives.",
@@ -389,7 +417,8 @@ export function waitForHistoryTask(
 	registry: HistoryTaskRegistry | undefined,
 	input: HistoryWaitInput,
 	signal: AbortSignal | undefined,
+	tool: HistoryTaskKind = "search",
 ): Promise<AgentToolResult<unknown>> {
 	if (!registry) throw new Error("History task wait requires a session");
-	return registry.wait(input.id, input.budgetMs, signal);
+	return registry.wait(input.id, input.budgetMs, signal, tool);
 }

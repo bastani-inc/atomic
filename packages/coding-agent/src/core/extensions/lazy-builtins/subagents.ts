@@ -1,7 +1,12 @@
 import { type Static, Type } from "@bastani/atomic-ai";
 import { Text } from "@bastani/atomic-tui";
 import type { SessionEntry } from "../../session-manager.ts";
-import { prepareWaitAction, type WaitActionSpec, waitBudgetSchema } from "../../tools/wait-args.js";
+import {
+	prepareWaitAction,
+	TASK_ID_PLACEHOLDER,
+	type WaitActionSpec,
+	waitBudgetSchema,
+} from "../../tools/wait-args.js";
 import type { LazyBuiltinController, LazyBuiltinSpec } from "../lazy-builtin.js";
 import type { ToolDefinition, ToolScriptAccess } from "../types.ts";
 
@@ -280,7 +285,7 @@ const SubagentParams = Type.Object(
 		id: Type.Optional(
 			Type.String({
 				description:
-					"Required for action='wait' (the task id a launch returned, such as task-1-0-2) and 'resume', and for 'pause'/'quit' unless all is true; optional for 'status' (run id or prefix). pause/resume/quit also take the child id <runId>:<index>, its Intercom name, or a single-child run id. Not used by launches.",
+					"Required for action='wait' (the task id a launch returned, which starts with task-) and 'resume', and for 'pause'/'quit' unless all is true; optional for 'status' (run id or prefix). pause/resume/quit also take the child id <runId>:<index>, its Intercom name, or a single-child run id. Not used by launches.",
 			}),
 		),
 		runId: Type.Optional(
@@ -530,7 +535,7 @@ function withoutLegacyWait<T extends object>(args: T): T {
 
 const SUBAGENT_WAIT_ACTION: WaitActionSpec = {
 	waitLabel: "subagent wait",
-	exampleTaskId: "task-1-0-2",
+	exampleTaskId: TASK_ID_PLACEHOLDER,
 	waitTarget: "a subagent you launched",
 	otherWaits:
 		"Wait for a shell command with bash or powershell, and for a background history:// read or search with that tool.",

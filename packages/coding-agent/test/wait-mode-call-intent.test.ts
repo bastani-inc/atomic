@@ -198,7 +198,7 @@ describe("a task ID with no call field is a wait, whatever else the call carries
 			registry.wait("task-1-0-2", 0, undefined),
 			(error: Error) =>
 				error.message ===
-				'task-1-0-2 is not a history task: read and search wait only for history:// reads and searches, whose task IDs look like history-3. Wait for a shell command with bash({ action: "wait", id: "task-1-0-2" }) and for a subagent with subagent({ action: "wait", id: "task-1-0-2" }).',
+				'task-1-0-2 is not a history task: read and search wait only for history:// reads and searches, whose task IDs start with history-. Wait for a shell command with bash({ action: "wait", id: "task-1-0-2" }) and for a subagent with subagent({ action: "wait", id: "task-1-0-2" }).',
 		);
 	});
 });
@@ -259,7 +259,7 @@ describe("a call that names neither its work nor a task says what each needs (#7
 	test("a wait without an id", () => {
 		const message = rejection(search, { action: "wait", id: "", budgetMs: 1000 });
 		assert.match(message, /^Invalid search wait: id is required\. /);
-		assert.match(message, /\{ action: "wait", id: "history-3" \}/);
+		assert.match(message, /\{ action: "wait", id: "TASK_ID" \}[^\n]*where TASK_ID is the task ID it returned/);
 		assert.match(message, /To start a new call instead, leave out action, id and budgetMs and pass pattern\.$/);
 	});
 

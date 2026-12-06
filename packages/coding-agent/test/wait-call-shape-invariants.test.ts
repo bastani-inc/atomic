@@ -172,8 +172,10 @@ test(
 				if (message.includes(`remove ${requiredKey}`)) fail("NeverRemovesTheWork", args, message);
 				const example = EXAMPLE_WAIT.exec(message)?.[1];
 				if (
-					example !== undefined &&
-					(!spec.taskIdFormat.test(example) || !outcome({ action: "wait", id: example }).ok)
+					(example !== undefined &&
+						// The example wait is the call's own task ID, or the explained placeholder, never a made-up ID.
+						(example === "TASK_ID" ? !message.includes("where TASK_ID is the task ID") : example !== idText)) ||
+					(example !== undefined && !outcome({ action: "wait", id: example }).ok)
 				) {
 					fail("ExampleValidity", args, message);
 				}
@@ -257,7 +259,8 @@ test("read names the missing id of a wait and where else to wait (#6971)", () =>
 	const result = outcomeOf(read, { action: "wait" });
 	assert.ok(!result.ok);
 	assert.match(result.message, /^Invalid read wait: id is required\. /);
-	assert.match(result.message, /\{ action: "wait", id: "history-3" \}/);
+	// A placeholder, explained in the error, never a real-looking task ID a model could copy (#7188).
+	assert.match(result.message, /\{ action: "wait", id: "TASK_ID" \}[^\n]*where TASK_ID is the task ID it returned/);
 	assert.match(result.message, /\bbash\b/);
 	assert.match(result.message, /\bsubagent\b/);
 	assert.equal(outcomeOf(read, { action: "wait", id: "history-3" }).ok, true);

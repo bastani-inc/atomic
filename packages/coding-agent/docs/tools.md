@@ -97,10 +97,10 @@ The following call starts a background history read and returns a task ID immedi
 { "path": "history://sessions/019f6a2e", "wait": { "kind": "background" } }
 ```
 
-The following call waits up to 15 seconds on a running history task:
+The following call waits up to 15 seconds on a running history task. Replace `TASK_ID` with the task ID the read returned, such as `history-3`:
 
 ```json
-{ "action": "wait", "id": "history-3", "budgetMs": 15000 }
+{ "action": "wait", "id": "TASK_ID", "budgetMs": 15000 }
 ```
 
 When you read a past session, leaving out `wait` or using `wait: { kind: "foreground" }` waits up to 10 seconds by default. If the read takes longer, it keeps running and returns a task ID. Use `wait: { kind: "background" }` to get a task ID right away, or `wait: { budgetMs: 5000 }` to wait up to five seconds (string decimals such as `"5000"` also work). Passing `null` for optional fields is the same as leaving them out.
@@ -285,7 +285,7 @@ Atomic tells the two modes apart by what a call names, not by `action` alone:
 
 - A call with `command` and no task ID runs the command. Atomic ignores a stray `action: "wait"`, an empty `id`, and a valid `budgetMs`, which some models send because their provider makes every field required. Any other `action`, an `id` that isn't a string, or an invalid `budgetMs` refuses the call, and the error shows the call to send.
 - A call with a task ID and no `command` waits, even without `action`. A call with `action: "wait"` and a task ID also waits when it carries `command` or other command fields, and Atomic ignores those fields.
-- A call with both `command` and a task ID but no `action: "wait"` is refused. The error shows the corrected call for each mode, such as `bash({ command: "npm test" })` and `bash({ action: "wait", id: "task-1-0-3" })`.
+- A call with both `command` and a task ID but no `action: "wait"` is refused. The error shows the corrected call for each mode, using the call's own values, such as `bash({ command: "npm test" })` and `bash({ action: "wait", id: "task-1-0-3" })`.
 
 The following call runs a test suite and waits up to 30 seconds before yielding:
 
@@ -299,10 +299,10 @@ The following call starts a dev server in the background immediately:
 { "command": "npm run dev", "wait": { "kind": "background" } }
 ```
 
-The following call waits up to 15 seconds for more output from a background shell task:
+The following call waits up to 15 seconds for more output from a background shell task. Replace `TASK_ID` with the task ID the command returned, such as `task-1-0-3`:
 
 ```json
-{ "action": "wait", "id": "task-1-0-3", "budgetMs": 15000 }
+{ "action": "wait", "id": "TASK_ID", "budgetMs": 15000 }
 ```
 
 Keep the following execution, observation, and output rules in mind:
@@ -401,10 +401,10 @@ The following call starts a background history search immediately:
 }
 ```
 
-The following call waits up to 15 seconds on a running history search:
+The following call waits up to 15 seconds on a running history search. Replace `TASK_ID` with the task ID the search returned:
 
 ```json
-{ "action": "wait", "id": "history-3", "budgetMs": 15000 }
+{ "action": "wait", "id": "TASK_ID", "budgetMs": 15000 }
 ```
 
 Keep the following `search` limits and matching rules in mind:

@@ -121,8 +121,9 @@ Subagents can run background `bash` and `powershell` commands. Your main session
 
 A `read` or `search` over `history://` uses the same 10-second default watch window and continues in the background as `history-N` for up to 2 minutes in all, across every `history://` URL the call names, then stops with a `continue with` URL for each URL it didn't finish. Each session allows up to **4** concurrent `history://` scans (separate from the 64-shell cap). Manage background history scans as follows:
 
-- Wait for a scan with `read({ action: "wait", id: "history-3" })` or the same call to `search`.
-- Stop a scan with `kill({ id: "history-3" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks).
+- Wait for a scan with `read({ action: "wait", id: "TASK_ID" })` or the same call to `search`, where `TASK_ID` is the scan's `history-N` task ID.
+- Stop a scan with `kill({ id: "TASK_ID" })` (`Ctrl+X Ctrl+K` stops subagents and shells only, not history tasks).
+- A wait or `kill` that names a history task the session doesn't have is refused. The error lists the session's history task IDs (running ones first, then recently finished ones) and the call to make with the newest.
 - History tasks don't appear in `/tasks` or the agent panel and emit no heartbeats (see [Slow history searches](/sessions#slow-history-searches)).
 
 ## The agent panel {#the-agent-panel}

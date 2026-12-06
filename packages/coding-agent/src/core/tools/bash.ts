@@ -54,6 +54,7 @@ import {
 	observationWaitSchema,
 	prepareWaitableToolInput,
 	showsAsWait,
+	TASK_ID_PLACEHOLDER,
 	waitBudgetSchema,
 } from "./wait-args.js";
 
@@ -111,12 +112,12 @@ const bashSchema = Type.Unsafe<ShellCommandInput | ShellWaitInput>({
 			type: "string",
 			enum: ["wait"],
 			description:
-				'Leave out (or null) to run a command. Set to "wait" only to observe a command that continued in the background and returned a task ID such as task-1-0-2; a wait reads only id and budgetMs.',
+				'Leave out (or null) to run a command. Set to "wait" only to observe a command that continued in the background and returned a task ID; a wait reads only id and budgetMs.',
 		},
 		id: {
 			type: "string",
 			description:
-				'Only with action "wait": the task ID a background command returned, such as task-1-0-2. Leave out (or null) otherwise.',
+				'Only with action "wait": the task ID a background command returned (it starts with task-). Leave out (or null) otherwise.',
 		},
 		budgetMs: {
 			...waitBudgetSchema,
@@ -137,7 +138,7 @@ export function createShellInputPreparer(toolName: ShellToolName): (args: unknow
 		waitLabel: "shell wait",
 		callLabel: "shell command",
 		waitPolicyLabel: `${toolName} wait`,
-		exampleTaskId: "task-1-0-2",
+		exampleTaskId: TASK_ID_PLACEHOLDER,
 		waitTarget: "a command that continued in the background",
 		otherWaits: "Wait for a subagent with subagent, and for a background history:// read or search with that tool.",
 	};
