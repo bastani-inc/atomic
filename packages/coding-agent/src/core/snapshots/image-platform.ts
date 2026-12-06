@@ -725,29 +725,41 @@ export function quoteShellWord(value: string): string {
 	return /^[\w./:@=+-]+$/u.test(value) ? value : `"${value.replace(/(["\\$`])/gu, "\\$1")}"`;
 }
 
-async function listLinuxMountHolders(mountPoint: string): Promise<string | undefined> {
-	const timeoutSignal = AbortSignal.timeout(2_000);
-	for (const [cmd, args] of [
-		["fuser", ["-vm", mountPoint]],
-		["lsof", ["+f", "--", mountPoint]],
-	] as const) {
-		try {
-			const res = await runCommandAsync(cmd, args, { cwd: "/", signal: timeoutSignal });
-			const combined = `${res.stdout}\n${res.stderr}`.trim();
-			if (combined.length > 0) {
-				const lines = combined
-					.split(/\r?\n/u)
-					.map((l) => l.trim())
-					.filter((l) => l.length > 0);
-				if (lines.length > 0) {
-					return lines.slice(0, 6).join("; ");
-				}
-			}
-		} catch {
-			// Tool unavailable or timed out; try next fallback.
+/**
+ * `name (pid N)` for up to `limit` processes using the file system mounted at `mountPoint`: the process IDs `fuser`
+ * prints on standard output (its table and access letters go to standard error), named from `/proc`, else `lsof`.
+ */
+async function listLinuxMountHolders(mountPoint: string, limit = 6): Promise<string[]> {
+	const signal = AbortSignal.timeout(2_000);
+	const fuser = await runCommandAsync("fuser", ["-m", mountPoint], { cwd: "/", signal }).catch(() => undefined);
+	const pids = [...new Set((fuser?.stdout ?? "").split(/\s+/u).filter((token) => /^\d+$/u.test(token)))];
+	const named: string[] = [];
+	for (const pid of pids) {
+		// A process that ended since `fuser` listed it holds nothing any more.
+		const name = await readFile(`/proc/${pid}/comm`, "utf8").catch(() => undefined);
+		if (name === undefined) continue;
+		named.push(`${name.trim() || "unknown"} (pid ${pid})`);
+		if (named.length >= limit) return named;
+	}
+	if (named.length > 0) return named;
+	const lsof = await runCommandAsync("lsof", ["-F", "pc", "+f", "--", mountPoint], { cwd: "/", signal }).catch(
+		() => undefined,
+	);
+	return lsof?.exitCode === 0 ? lsofHolders(lsof.stdout, limit) : [];
+}
+
+/** `command (pid N)` for up to `limit` processes in `lsof -F pc` output. */
+function lsofHolders(stdout: string, limit: number): string[] {
+	const summary: string[] = [];
+	let pid = "";
+	for (const line of stdout.split(/\r?\n/u)) {
+		if (line.startsWith("p")) pid = line.slice(1);
+		else if (line.startsWith("c") && pid) {
+			summary.push(`${line.slice(1)} (pid ${pid})`);
+			if (summary.length >= limit) break;
 		}
 	}
-	return undefined;
+	return summary;
 }
 
 /**
@@ -1681,9 +1693,10 @@ function createLinuxMountController(): SnapshotMountController {
 					process.chdir(escapedFrom);
 				} catch {}
 			}
-			const detail = holders
-				? ` Active processes holding the mount: ${holders}.`
-				: " Another process (such as an open shell or running command) still has files or its working directory inside the worktree.";
+			const detail =
+				holders.length > 0
+					? ` Active processes holding the mount: ${holders.join(", ")}.`
+					: " Another process (such as an open shell or running command) still has files or its working directory inside the worktree.";
 			throw new SnapshotError({
 				code: "busy",
 				message: `Cannot unmount "${mountPoint}" because it is busy.${detail} Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.`,
@@ -2298,16 +2311,7 @@ function waitedSeconds(attempts: number): number {
 async function macOsVolumeHolders(mountPoint: string, limit = 6): Promise<string[]> {
 	const lsof = await runCommandAsync("lsof", ["-F", "pc", "+f", "--", mountPoint]).catch(() => undefined);
 	if (lsof?.exitCode !== 0 || !lsof.stdout.trim()) return [];
-	const summary: string[] = [];
-	let pid = "";
-	for (const line of lsof.stdout.split(/\r?\n/u)) {
-		if (line.startsWith("p")) pid = line.slice(1);
-		else if (line.startsWith("c") && pid) {
-			summary.push(`${line.slice(1)} (pid ${pid})`);
-			if (summary.length >= limit) break;
-		}
-	}
-	return summary;
+	return lsofHolders(lsof.stdout, limit);
 }
 
 /**

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import {
 	chmodSync,
 	existsSync,
@@ -226,11 +227,40 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 			controller.unmount(context),
 			snapshotErrorWith(
 				"busy",
-				'Cannot unmount "/proc" because it is busy. Active processes holding the mount: /proc: 4242c. Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.',
+				'Cannot unmount "/proc" because it is busy. Another process (such as an open shell or running command) still has files or its working directory inside the worktree. Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.',
 				true,
 			),
 		);
 		assert.equal(calls().filter((c) => c[0] === "umount").length, 4);
+	});
+
+	test("names the programs that keep a worktree busy by command and process ID", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const holder = spawn("sleep", ["30"], { stdio: "ignore" });
+		try {
+			const context = { imagePath: "/proc", mountPoint: "/proc", format: "xfs-raw" as const };
+			const controller = createDefaultMountController("linux");
+			respond("umount", { code: 32, stderr: "umount: target is busy" });
+			// fuser prints the process IDs on standard output, and its table and access letters on standard error.
+			respond("fuser", { stdout: ` ${holder.pid} 999999999`, stderr: "/proc:c" });
+			await assert.rejects(
+				controller.unmount(context),
+				snapshotErrorWith(
+					"busy",
+					`Cannot unmount "/proc" because it is busy. Active processes holding the mount: sleep (pid ${holder.pid}). Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.`,
+					true,
+				),
+			);
+
+			respond("fuser", { code: 1 });
+			respond("lsof", { stdout: "p101\nczsh\nf3\np202\ncvim\n" });
+			await assert.rejects(
+				controller.unmount(context),
+				snapshotErrorWith("busy", /Active processes holding the mount: zsh \(pid 101\), vim \(pid 202\)\./u, true),
+			);
+		} finally {
+			holder.kill("SIGKILL");
+		}
 	});
 
 	test("refuses a checkpoint of a folder that shows another file system, and leaves no clone behind", async () => {
