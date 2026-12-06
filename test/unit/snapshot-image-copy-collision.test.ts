@@ -120,6 +120,45 @@ describe("publishing a copy of a worktree image", () => {
 	});
 
 	test.skipIf(process.platform === "win32")(
+		"a copy folder is made 0700 even under a umask that takes this account's own bits away",
+		async () => {
+			const { dir } = folderWithImage();
+			for (const mask of [0o277, 0o477]) {
+				const folder = join(dir, `umask-${mask.toString(8)}`);
+				const previous = process.umask(mask);
+				try {
+					await createPrivateFolder(folder);
+				} finally {
+					process.umask(previous);
+				}
+				assert.equal(lstatSync(folder).mode & 0o7777, 0o700, mask.toString(8));
+			}
+		},
+	);
+
+	test.skipIf(process.platform !== "darwin")(
+		"a copy folder is refused where the folder it goes in passes another account a right to change new folders",
+		async () => {
+			const { dir } = folderWithImage();
+			// An entry that applies only to new folders, giving another account the right to change their permissions.
+			execFileSync("/bin/chmod", [
+				"+a",
+				"user:nobody allow writesecurity,file_inherit,directory_inherit,only_inherit",
+				dir,
+			]);
+			const folder = join(dir, "copy-folder");
+			await assert.rejects(
+				createPrivateFolder(folder),
+				(error: unknown) =>
+					error instanceof SnapshotError &&
+					error.code === "state-folder-not-private" &&
+					/which passes to new folders/u.test(error.message),
+			);
+			assert.equal(existsSync(folder), false);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
 		"a copy folder in a folder other accounts can change is refused before anything is made or changed",
 		async () => {
 			const { dir } = folderWithImage();

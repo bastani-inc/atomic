@@ -84,6 +84,15 @@ impl TempOutput {
 				.mode(0o600)
 				.custom_flags(libc::O_NOFOLLOW)
 				.open(&path);
+			// Exactly 0600, whatever the umask took away from the mode it was created with.
+			let opened = opened.and_then(|file| {
+				use std::os::fd::AsRawFd;
+				// SAFETY: `file` is open; the mode is a permission mask.
+				if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+					return Err(io::Error::last_os_error());
+				}
+				Ok(file)
+			});
 			match opened {
 				Ok(file) => {
 					let _ = file.try_lock();
@@ -397,10 +406,8 @@ fn unique_sibling_path(parent: &Path, tag: &str, pid: u32, kind: &str) -> PathBu
 /// never used.
 #[cfg(unix)]
 fn create_staging(folder: &Path, tag: &str, pid: u32) -> Result<PathBuf, BlockdiffError> {
-	use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+	use std::os::unix::fs::DirBuilderExt;
 
-	// SAFETY: `geteuid` has no preconditions.
-	let me = unsafe { libc::geteuid() };
 	for _ in 0..128 {
 		let candidate = unique_sibling_path(folder, tag, pid, "dir");
 		match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
@@ -413,27 +420,19 @@ fn create_staging(folder: &Path, tag: &str, pid: u32) -> Result<PathBuf, Blockdi
 				));
 			},
 		}
-		// Through one descriptor of the folder just made: set exactly 0700 (the umask can only take bits away), drop any
-		// access control entry it took from the folder it is in (one that only lets another account search it is enough
-		// to open a file inside), then check it is this account's own folder with that mode.
+		// Set 0700 first by name (the umask can only take bits away, and a folder this account can't read can't be
+		// opened); the name is safe to use, in a folder no other account can change. Then make the folder private through
+		// one descriptor of it: drop every access control entry it took from the folder it is in (one that only lets
+		// another account search it is enough to open a file inside), set 0700 again, and check it.
 		let checked = (|| -> io::Result<()> {
-			use std::os::fd::AsRawFd;
-			use std::os::unix::fs::OpenOptionsExt;
+			use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
+			std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))?;
 			let dir = OpenOptions::new()
 				.read(true)
 				.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
 				.open(&candidate)?;
-			// SAFETY: `dir` is open; the mode is a permission mask.
-			if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
-				return Err(io::Error::last_os_error());
-			}
-			crate::output_folder::clear_access_list_of(&dir)?;
-			let st = dir.metadata()?;
-			if !st.file_type().is_dir() || st.uid() != me || st.mode() & 0o7777 != 0o700 {
-				return Err(io::Error::other("it is not a private folder of this account"));
-			}
-			Ok(())
+			crate::output_folder::make_private(&dir)
 		})();
 		return match checked {
 			Ok(()) => Ok(candidate),
@@ -1090,5 +1089,51 @@ mod tests {
 			},
 			Err(err) => panic!("{err}"),
 		}
+	}
+
+	/// Runs the test `name` of this test binary in a child process with umask `mask`, so it sees what a shell with that
+	/// umask gives Atomic (the umask is the process's, so the test can't set it for itself among the others running).
+	#[cfg(unix)]
+	fn run_with_umask(name: &str, mask: &str) {
+		let exe = std::env::current_exe().unwrap();
+		let output = std::process::Command::new("sh")
+			.arg("-c")
+			.arg(format!("umask {mask} && exec \"$0\" --exact {name} --ignored --nocapture"))
+			.arg(&exe)
+			.output()
+			.unwrap();
+		let text = String::from_utf8_lossy(&output.stdout).into_owned()
+			+ &String::from_utf8_lossy(&output.stderr);
+		assert!(output.status.success(), "{text}");
+		assert!(text.contains("1 passed"), "{text}");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_named_temporary_output_is_made_private_under_a_restrictive_umask() {
+		for mask in ["0277", "0477", "0077"] {
+			run_with_umask(
+				"atomic_file::tests::a_named_temporary_output_under_the_current_umask",
+				mask,
+			);
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	#[ignore = "run by a_named_temporary_output_is_made_private_under_a_restrictive_umask, which sets the umask"]
+	fn a_named_temporary_output_under_the_current_umask() {
+		use std::os::unix::fs::MetadataExt;
+
+		let folder = Folder::new("staging-umask", 0o700);
+		let output = folder.0.join("out.img");
+		let mut temp = TempOutput::create_named_next_to(&output, "apply").unwrap();
+		let staging = temp.path().parent().unwrap().to_path_buf();
+		assert_eq!(std::fs::symlink_metadata(&staging).unwrap().mode() & 0o7777, 0o700);
+		assert_eq!(temp.file().metadata().unwrap().mode() & 0o7777, 0o600);
+		temp.file_mut().write_all(b"bytes").unwrap();
+		temp.persist_with_mode(&output, Some(0o644), true).unwrap();
+		assert_eq!(std::fs::read(&output).unwrap(), b"bytes");
+		assert_eq!(folder.names(), vec!["out.img".to_string()]);
 	}
 }

@@ -23,9 +23,10 @@ pub use format::{
 	max_ranges_for_target_size, parse_header, parse_header_prefix, serialize_header,
 	validate_header, validate_next_range,
 };
-/// Removes every access control entry of a folder this process just made (see `output_folder::clear_access_list`).
+/// Makes a folder this process just made private: no access control entries, mode 0700 (see
+/// `output_folder::make_folder_private`).
 #[cfg(unix)]
-pub use output_folder::{clear_access_list, clear_access_list_of};
+pub use output_folder::{make_folder_private, make_private};
 pub use platform::content::{compute_block_hashes, sha256_file};
 pub use platform::{
 	CapabilityReport, CaptureEngine, EngineRequest, FileExtent, ProbeFacts, TargetOs, clone_file,

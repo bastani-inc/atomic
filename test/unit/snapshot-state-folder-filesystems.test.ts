@@ -308,22 +308,24 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 		const imageDir = join(merged, "images");
 		await refusalNaming(
 			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
-			`other accounts can write the overlay layer folder "${join(base, "real-lower")}" behind it (mode 0777)`,
+			`other accounts can write the folder "${join(base, "real-lower")}" on the way to an overlay layer behind it (mode 0777)`,
 		);
 		assert.deepEqual(readdirSync(merged), []);
 	});
 
-	test("a layer named through a chain of links is refused", async () => {
+	test("every folder a layer path passes through its links is checked, also one only a link's target reaches", async () => {
 		const base = tempRoot();
 		for (const layer of ["real-lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
-		// lower -> second -> real-lower: whoever controls the second link could point the layer elsewhere.
-		symlinkSync(join(base, "second"), join(base, "lower"));
-		symlinkSync(join(base, "real-lower"), join(base, "second"));
-		const merged = overlayAt(base, { lower: join(base, "lower"), upper: join(base, "upper") });
+		// l1 -> hop, then hop/b/l2 -> real-lower: hop is on neither the path as written nor its real path.
+		mkdirSync(join(base, "hop", "b"), { recursive: true, mode: 0o700 });
+		chmodSync(join(base, "hop"), 0o777);
+		symlinkSync(join(base, "real-lower"), join(base, "hop", "b", "l2"));
+		symlinkSync(join(base, "hop"), join(base, "l1"));
+		const merged = overlayAt(base, { lower: join(base, "l1", "b", "l2"), upper: join(base, "upper") });
 		const imageDir = join(merged, "images");
 		await refusalNaming(
 			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
-			"a link on the way to an overlay layer leads through another link",
+			`other accounts can write the folder "${join(base, "hop")}" on the way to an overlay layer behind it (mode 0777)`,
 		);
 	});
 

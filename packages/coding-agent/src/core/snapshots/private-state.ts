@@ -9,7 +9,7 @@
 
 import { execFile } from "node:child_process";
 import type { Stats } from "node:fs";
-import { lstat, mkdir, readFile, readlink, realpath, rmdir, statfs } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, readlink, realpath, rmdir, statfs } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
@@ -233,6 +233,59 @@ async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotErro
 	return undefined;
 }
 
+/** Adds `start` and every folder above it to `folders` (folder -> lstat); one that can't be looked at refuses `path`. */
+async function addFolderAndAbove(path: string, folders: Map<string, Stats>, start: string): Promise<void> {
+	for (let folder = start; ; folder = dirname(folder)) {
+		if (!folders.has(folder)) {
+			try {
+				folders.set(folder, await lstat(folder));
+			} catch (error) {
+				throw cannotCheck(path, folder, error);
+			}
+		}
+		if (dirname(folder) === folder) break;
+	}
+}
+
+/**
+ * A link's target, as written, can pass through other folders and links that are on neither the path nor its real
+ * path (a -> x/b, x/b -> ../y puts x on the way): whoever can write one of them can send the path elsewhere. Adds
+ * those to `folders` too, following each link among them as the kernel does, at most 40 of them. A link whose target
+ * can't be followed safely refuses `path`. blockdiff's output-folder check walks the same way (`folders_on_the_way`).
+ */
+async function addFoldersBehindLinks(path: string, folders: Map<string, Stats>): Promise<void> {
+	const followed = new Set<string>();
+	for (let pending = [...folders.keys()]; pending.length > 0; ) {
+		const link = pending.pop()!;
+		if (!folders.get(link)!.isSymbolicLink() || followed.has(link)) continue;
+		followed.add(link);
+		if (followed.size > 40) throw cannotCheck(path, link, "ELOOP");
+		let target: string;
+		try {
+			const written = await readlink(link);
+			// The kernel takes ".." after a folder from wherever that folder leads now, so a folder that is (or becomes) a
+			// link changes where the target goes without being a folder on the way; resolving the spelling would skip it.
+			// Only ".." at the start of a relative target is taken as written: it climbs from the folder the link is
+			// really in, which holds no links.
+			const parts = written.split("/").filter((part) => part !== "" && part !== ".");
+			const firstName = parts.findIndex((part) => part !== "..");
+			if (firstName !== -1 && (isAbsolute(written) ? parts.includes("..") : parts.slice(firstName).includes(".."))) {
+				throw new Error(`a link whose target goes back up with ".." after a folder: ${written}`);
+			}
+			// The kernel reads a relative target from the folder the link is really in, not the one it was named through.
+			target = resolve(await realpath(dirname(link)), written);
+			if ((await realpath(target)) !== (await realpath(link))) {
+				throw new Error("a link whose target resolves differently from how it is written");
+			}
+		} catch (error) {
+			throw cannotCheck(path, link, error instanceof Error && !("code" in error) ? error.message : error);
+		}
+		const before = new Set(folders.keys());
+		await addFolderAndAbove(path, folders, target);
+		for (const folder of folders.keys()) if (!before.has(folder)) pending.push(folder);
+	}
+}
+
 /**
  * Refuses a state folder that another account could swap out by renaming or replacing a folder above it, as OpenSSH
  * checks the folders above a key file: every folder on the way to it, as written and as resolved. With `creating`,
@@ -247,18 +300,6 @@ async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotErro
  */
 async function assertFoldersAboveKeepPath(path: string, creating: boolean): Promise<void> {
 	const folders = new Map<string, Stats>();
-	const addWithFoldersAbove = async (start: string): Promise<void> => {
-		for (let folder = start; ; folder = dirname(folder)) {
-			if (!folders.has(folder)) {
-				try {
-					folders.set(folder, await lstat(folder));
-				} catch (error) {
-					throw cannotCheck(path, folder, error);
-				}
-			}
-			if (dirname(folder) === folder) break;
-		}
-	};
 	let nearest: string | undefined;
 	for (let folder = dirname(path); ; folder = dirname(folder)) {
 		try {
@@ -276,45 +317,8 @@ async function assertFoldersAboveKeepPath(path: string, creating: boolean): Prom
 	} catch (error) {
 		throw cannotCheck(path, nearest!, error);
 	}
-	await addWithFoldersAbove(resolved);
-	if (process.platform !== "win32") {
-		// A link's target, as written, can pass through other folders and links that are on neither the path nor its
-		// real path (a -> x/b, x/b -> ../y puts x on the way): whoever can write one of them can send the path
-		// elsewhere. Check those too, following links as the kernel does, at most 40 of them.
-		const followed = new Set<string>();
-		for (let pending = [...folders.keys()]; pending.length > 0; ) {
-			const link = pending.pop()!;
-			if (!folders.get(link)!.isSymbolicLink() || followed.has(link)) continue;
-			followed.add(link);
-			if (followed.size > 40) throw cannotCheck(path, link, "ELOOP");
-			let target: string;
-			try {
-				const written = await readlink(link);
-				// The kernel takes ".." after a folder from wherever that folder leads now, so a folder that is (or becomes) a
-				// link changes where the target goes without being a folder on the way; resolving the spelling would skip it.
-				// Only ".." at the start of a relative target is taken as written: it climbs from the folder the link is
-				// really in, which holds no links.
-				const parts = written.split("/").filter((part) => part !== "" && part !== ".");
-				const firstName = parts.findIndex((part) => part !== "..");
-				if (
-					firstName !== -1 &&
-					(isAbsolute(written) ? parts.includes("..") : parts.slice(firstName).includes(".."))
-				) {
-					throw new Error(`a link whose target goes back up with ".." after a folder: ${written}`);
-				}
-				// The kernel reads a relative target from the folder the link is really in, not the one it was named through.
-				target = resolve(await realpath(dirname(link)), written);
-				if ((await realpath(target)) !== (await realpath(link))) {
-					throw new Error("a link whose target resolves differently from how it is written");
-				}
-			} catch (error) {
-				throw cannotCheck(path, link, error instanceof Error && !("code" in error) ? error.message : error);
-			}
-			const before = new Set(folders.keys());
-			await addWithFoldersAbove(target);
-			for (const folder of folders.keys()) if (!before.has(folder)) pending.push(folder);
-		}
-	}
+	await addFolderAndAbove(path, folders, resolved);
+	if (process.platform !== "win32") await addFoldersBehindLinks(path, folders);
 	const refusals = await Promise.all(
 		[...folders].map(([folder, st]) =>
 			(process.platform === "win32" ? windowsFolderAboveRefusal : posixFolderAboveRefusal)(path, folder, st).catch(
@@ -515,17 +519,17 @@ const MACOS_FILE_SYSTEMS = new Set(["apfs", "hfs"]);
 const WINDOWS_FILE_SYSTEMS = new Set(["NTFS", "ReFS"]);
 
 /**
- * Removes every access control entry of the folder this process just made, `dev` and `ino` as it was made, through
- * Atomic's native module, which refuses another folder at the name.
+ * Makes the folder this process just made, `dev` and `ino` as it was made, private through one descriptor of it: no
+ * access control entry, then mode 0700, checked. Atomic's native module refuses another folder at the name.
  */
-async function clearAccessList(folder: string, dev: bigint, ino: bigint): Promise<void> {
+async function makeFolderPrivate(folder: string, dev: bigint, ino: bigint): Promise<void> {
 	const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as {
-		clearAccessList?: (path: string, expectedDevice?: string, expectedInode?: string) => Promise<void>;
+		makeFolderPrivate?: (path: string, expectedDevice?: string, expectedInode?: string) => Promise<void>;
 	};
-	if (typeof binding.clearAccessList !== "function") {
-		throw new Error("this build of Atomic can't clear a folder's access control list; reinstall Atomic");
+	if (typeof binding.makeFolderPrivate !== "function") {
+		throw new Error("this build of Atomic can't make a folder private; reinstall Atomic");
 	}
-	await binding.clearAccessList(folder, dev.toString(), ino.toString());
+	await binding.makeFolderPrivate(folder, dev.toString(), ino.toString());
 }
 
 interface NativeFileSystemBinding {
@@ -680,28 +684,23 @@ async function overlayLayerRefusal(
 			if (errorCode(error) === "ENOENT") continue;
 			return cannotCheck(path, layer, error);
 		}
-		// Named through links: every folder and link on the way as written must be stable too, so nobody else can point
-		// the path elsewhere, and each link must lead straight to where it resolves, with no further link (or "." or
-		// "..") in its target: those folders are then on the real path, which the walk below checks. A chain of links
-		// isn't followed; the layer is refused instead.
+		// Named through links: every folder and link the path passes on the way to the layer, as written, as resolved,
+		// and through each link's target as the kernel follows it, must be stable too, so nobody else can point the
+		// path elsewhere.
 		if (resolvedLayer !== layer) {
-			for (let above = layer; ; above = dirname(above)) {
-				let st: Stats;
-				try {
-					st = await lstat(above);
-				} catch (error) {
-					return cannotCheck(path, above, error);
-				}
+			const onTheWay = new Map<string, Stats>();
+			try {
+				await addFolderAndAbove(path, onTheWay, layer);
+				await addFolderAndAbove(path, onTheWay, resolvedLayer);
+				await addFoldersBehindLinks(path, onTheWay);
+			} catch (error) {
+				if (error instanceof SnapshotError) return error;
+				throw error;
+			}
+			for (const [above, st] of onTheWay) {
 				const which = `the folder "${above}" on the way to an overlay layer behind it`;
 				const refusal = await posixFolderAboveRefusal(path, above, st, which, checking);
 				if (refusal !== undefined) return refusal;
-				if (st.isSymbolicLink()) {
-					const why = await linkLeadsThroughAnother(above).catch(
-						(error: unknown) => `it can't be read (${errorCode(error)})`,
-					);
-					if (why !== undefined) return cannotCheck(path, above, why);
-				}
-				if (dirname(above) === above) break;
 			}
 		}
 		let missing = false;
@@ -732,24 +731,6 @@ async function overlayLayerRefusal(
 		}
 	}
 	return undefined;
-}
-
-/**
- * Why the link at `link` can't be followed safely, or `undefined` when its target, read as written, is a plain path
- * (no "." or "..") that resolves exactly where the link does: no further link on the way, so every folder it passes is
- * on the real path the overlay layer check walks. The same rule as blockdiff's (`link_leads_through_another`).
- */
-async function linkLeadsThroughAnother(link: string): Promise<string | undefined> {
-	const target = await readlink(link);
-	if (target.split("/").some((part) => part === "." || part === "..")) {
-		return `a link on the way to an overlay layer has "." or ".." in its target (${target})`;
-	}
-	// A relative target is read from the folder the link is really in.
-	const written = isAbsolute(target) ? resolve(target) : resolve(await realpath(dirname(link)), target);
-	const resolved = await realpath(link);
-	return resolved === written
-		? undefined
-		: `a link on the way to an overlay layer leads through another link (${written} resolves to ${resolved})`;
 }
 
 /**
@@ -902,15 +883,33 @@ export async function createPrivateFolder(folder: string): Promise<void> {
 	// The folders it goes in are checked before anything is made: in them, no other account can rename or replace the
 	// new folder, so every later step reaches the folder this call made.
 	await assertFoldersAboveKeepPath(path, false);
+	if (process.platform === "darwin") {
+		// An entry of the folder it is made in that only passes to new folders becomes the new folder's own: one giving
+		// another account a right to change it is refused before anything is made.
+		const parent = dirname(path);
+		const grant = await macosAclGrant(parent, true);
+		if (grant !== undefined) {
+			throw notPrivate(
+				path,
+				`the access control list of the folder "${parent}" it is made in ${grant.text}, which passes to new folders`,
+				grant.index === undefined
+					? `Fix it with: chmod -N ${shellWord(parent)}`
+					: `Fix it with: chmod -a# ${grant.index} ${shellWord(parent)}`,
+			);
+		}
+	}
 	await mkdir(path, { mode: PRIVATE_FOLDER_MODE });
 	try {
 		if (process.platform === "win32") await restrictWindowsFolder(path);
 		else if (process.platform === "linux" || process.platform === "darwin") {
 			// A new folder takes access control entries from the folder it is made in (a Linux default ACL, macOS
-			// inheritable entries), and one that only lets another account search it is enough to open a file inside:
-			// drop them all, through one descriptor of the folder this call made, so only its mode decides.
+			// inheritable entries), and one that only lets another account search it is enough to open a file inside, or
+			// (macOS writesecurity) to change its mode: through one descriptor of the folder this call made, drop them all,
+			// then set its mode, so only that mode decides. It is set to 0700 by name first: the umask can only take bits
+			// away, and a folder this account can't read can't be opened.
+			await chmod(path, PRIVATE_FOLDER_MODE);
 			const made = await lstat(path, { bigint: true });
-			await clearAccessList(path, made.dev, made.ino).catch((error: unknown) => {
+			await makeFolderPrivate(path, made.dev, made.ino).catch((error: unknown) => {
 				throw cannotCheck(path, path, error instanceof Error ? error.message : error);
 			});
 		}

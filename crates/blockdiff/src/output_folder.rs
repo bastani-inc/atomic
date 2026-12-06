@@ -410,28 +410,19 @@ mod overlay {
 				Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
 				Err(err) => return Some((layer.clone(), FolderProblem::CantCheck(err.to_string()))),
 			};
-			// Named through links: every folder and link on the way as written must be stable too, so nobody else can
-			// point the path elsewhere, and each link must lead straight to where it resolves, with no further link (or
-			// "." or "..") in its target: those folders are then on the real path, which the walk below checks. A chain
-			// of links isn't followed; the layer is refused instead.
+			// Named through links: every folder and link the path passes on the way to the layer, as written, as resolved,
+			// and through each link's target as the kernel follows it, must be stable too, so nobody else can point the
+			// path elsewhere.
 			if resolved != *layer {
-				for above in layer.ancestors() {
-					match std::fs::symlink_metadata(above) {
-						Ok(st) => {
-							if let Some(found) =
-								above_problem(above, &st, me, mounts, &nested, on_overlay, false)
-							{
-								return Some(found);
-							}
-							if st.file_type().is_symlink()
-								&& let Some(why) = link_leads_through_another(above)
-							{
-								return Some((above.to_path_buf(), FolderProblem::CantCheck(why)));
-							}
-						},
-						Err(err) => {
-							return Some((above.to_path_buf(), FolderProblem::CantCheck(err.to_string())));
-						},
+				let on_the_way = match folders_on_the_way(layer) {
+					Ok(folders) => folders,
+					Err((folder, why)) => return Some((folder, FolderProblem::CantCheck(why))),
+				};
+				for (folder, st) in &on_the_way {
+					if let Some(found) =
+						above_problem(folder, st, me, mounts, &nested, on_overlay, false)
+					{
+						return Some(found);
 					}
 				}
 			}
@@ -513,41 +504,97 @@ mod overlay {
 		None
 	}
 
-	/// Why the link at `link` can't be followed safely, or `None` when its target, read as written, is a plain path (no
-	/// "." or "..") that resolves exactly where the link does: no further link on the way, so every folder it passes is
-	/// on the real path the layer check walks.
-	fn link_leads_through_another(link: &Path) -> Option<String> {
+	/// Every folder and link the kernel passes on the way to `start` (with its `lstat`): the folders on its path as
+	/// written, on its real path, and, for each link among them, on the way its target leads, as written, following
+	/// links again (at most 40). The same walk as the TypeScript `assertFoldersAboveKeepPath`. A link whose target goes
+	/// back up with ".." after a folder, or resolves differently from how it is written, can't be followed safely, and
+	/// neither can one that can't be read: the error names it.
+	pub fn folders_on_the_way(
+		start: &Path,
+	) -> Result<Vec<(PathBuf, std::fs::Metadata)>, (PathBuf, String)> {
+		use std::collections::BTreeMap;
 		use std::path::Component;
 
-		let target = match std::fs::read_link(link) {
-			Ok(target) => target,
-			Err(err) => return Some(format!("its link can't be read ({err})")),
-		};
-		if target.components().any(|part| matches!(part, Component::CurDir | Component::ParentDir)) {
-			return Some(format!(
-				"a link on the way to an overlay layer has \".\" or \"..\" in its target ({})",
-				target.display()
-			));
-		}
-		let written = if target.is_absolute() {
-			target
-		} else {
-			// A relative target is read from the folder the link is really in.
-			match link.parent().map(std::fs::canonicalize) {
-				Some(Ok(parent)) => parent.join(target),
-				Some(Err(err)) => return Some(format!("its folder can't be resolved ({err})")),
-				None => return Some("it has no folder".to_string()),
+		let mut folders: BTreeMap<PathBuf, std::fs::Metadata> = BTreeMap::new();
+		let add_with_above = |from: &Path,
+		                      folders: &mut BTreeMap<PathBuf, std::fs::Metadata>|
+		 -> Result<(), (PathBuf, String)> {
+			for folder in from.ancestors() {
+				if folders.contains_key(folder) {
+					continue;
+				}
+				let st = std::fs::symlink_metadata(folder)
+					.map_err(|err| (folder.to_path_buf(), format!("it can't be looked at ({err})")))?;
+				folders.insert(folder.to_path_buf(), st);
 			}
+			Ok(())
 		};
-		match std::fs::canonicalize(link) {
-			Ok(resolved) if resolved == written => None,
-			Ok(resolved) => Some(format!(
-				"a link on the way to an overlay layer leads through another link ({} resolves to {})",
-				written.display(),
-				resolved.display()
-			)),
-			Err(err) => Some(format!("its link can't be resolved ({err})")),
+		add_with_above(start, &mut folders)?;
+		let real = std::fs::canonicalize(start)
+			.map_err(|err| (start.to_path_buf(), format!("it can't be resolved ({err})")))?;
+		add_with_above(&real, &mut folders)?;
+		let mut followed: Vec<PathBuf> = Vec::new();
+		let mut pending: Vec<PathBuf> = folders.keys().cloned().collect();
+		while let Some(link) = pending.pop() {
+			if !folders.get(&link).is_some_and(|st| st.file_type().is_symlink())
+				|| followed.contains(&link)
+			{
+				continue;
+			}
+			followed.push(link.clone());
+			if followed.len() > 40 {
+				return Err((link, "too many links on the way (ELOOP)".to_string()));
+			}
+			let refuse = |why: String| (link.clone(), why);
+			let written = std::fs::read_link(&link)
+				.map_err(|err| refuse(format!("its link can't be read ({err})")))?;
+			// The kernel takes ".." after a folder from wherever that folder leads now, so a folder that is (or
+			// becomes) a link changes where the target goes without being a folder on the way. Only ".." at the start
+			// of a relative target is taken as written: it climbs from the folder the link is really in.
+			let parts: Vec<Component> =
+				written.components().filter(|part| !matches!(part, Component::CurDir)).collect();
+			let first_name = parts.iter().position(|part| matches!(part, Component::Normal(_)));
+			let after_name_goes_up = match first_name {
+				Some(index) => parts[index..].iter().any(|part| matches!(part, Component::ParentDir)),
+				None => false,
+			};
+			if written.is_absolute() && parts.iter().any(|part| matches!(part, Component::ParentDir))
+				|| (!written.is_absolute() && after_name_goes_up)
+			{
+				return Err(refuse(format!(
+					"a link whose target goes back up with \"..\" after a folder: {}",
+					written.display()
+				)));
+			}
+			// A relative target is read from the folder the link is really in.
+			let parent = link.parent().unwrap_or(Path::new("/"));
+			let mut target = if written.is_absolute() {
+				PathBuf::from("/")
+			} else {
+				std::fs::canonicalize(parent)
+					.map_err(|err| refuse(format!("its folder can't be resolved ({err})")))?
+			};
+			for part in &parts {
+				match part {
+					Component::ParentDir => {
+						target.pop();
+					},
+					Component::Normal(name) => target.push(name),
+					Component::RootDir | Component::Prefix(_) | Component::CurDir => {},
+				}
+			}
+			let resolved_link = std::fs::canonicalize(&link)
+				.map_err(|err| refuse(format!("its link can't be resolved ({err})")))?;
+			if std::fs::canonicalize(&target).ok().as_deref() != Some(resolved_link.as_path()) {
+				return Err(refuse(
+					"a link whose target resolves differently from how it is written".to_string(),
+				));
+			}
+			let before: Vec<PathBuf> = folders.keys().cloned().collect();
+			add_with_above(&target, &mut folders)?;
+			pending.extend(folders.keys().filter(|folder| !before.contains(folder)).cloned());
 		}
+		Ok(folders.into_iter().collect())
 	}
 }
 
@@ -953,10 +1000,10 @@ fn read_acl(folder: &Path, itself: bool) -> Result<Acl, std::io::Error> {
 }
 
 /// Opens the folder at `path` without following a link, checks it is the folder `expect` names (device and inode)
-/// when given, and removes its access control entries through that descriptor (see [`clear_access_list_of`]). A folder
-/// put at the name in its place is refused, not changed.
+/// when given, and makes it private through that descriptor (see [`make_private`]). A folder put at the name in its
+/// place is refused, not changed. The folder must be one this account can read (its mode set to 0700 first).
 #[cfg(unix)]
-pub fn clear_access_list(path: &Path, expect: Option<(u64, u64)>) -> std::io::Result<()> {
+pub fn make_folder_private(path: &Path, expect: Option<(u64, u64)>) -> std::io::Result<()> {
 	use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 	let folder = std::fs::OpenOptions::new()
@@ -967,7 +1014,30 @@ pub fn clear_access_list(path: &Path, expect: Option<(u64, u64)>) -> std::io::Re
 	if !st.is_dir() || expect.is_some_and(|(dev, ino)| (st.dev(), st.ino()) != (dev, ino)) {
 		return Err(std::io::Error::other("it is not the folder that was just made"));
 	}
-	clear_access_list_of(&folder)
+	make_private(&folder)
+}
+
+/// Makes the folder open as `folder`, one this process just made, private through that descriptor: removes every
+/// access control entry (see [`clear_access_list_of`]), then sets mode 0700, and checks it is a folder this account
+/// owns with exactly that mode. The mode is set after the entries go, so a mode another account changed through an
+/// entry the folder took from its parent (macOS `writesecurity`) doesn't last.
+#[cfg(unix)]
+pub fn make_private(folder: &std::fs::File) -> std::io::Result<()> {
+	use std::os::fd::AsRawFd;
+	use std::os::unix::fs::MetadataExt;
+
+	clear_access_list_of(folder)?;
+	// SAFETY: `folder` is open; the mode is a permission mask.
+	if unsafe { libc::fchmod(folder.as_raw_fd(), 0o700) } != 0 {
+		return Err(std::io::Error::last_os_error());
+	}
+	let st = folder.metadata()?;
+	// SAFETY: `geteuid` has no preconditions.
+	let me = unsafe { libc::geteuid() };
+	if !st.is_dir() || st.uid() != me || st.mode() & 0o7777 != 0o700 {
+		return Err(std::io::Error::other("it is not a private folder of this account"));
+	}
+	Ok(())
 }
 
 /// Removes every access control entry of the folder open as `folder`, one this process just made, and checks through
@@ -993,6 +1063,11 @@ pub fn clear_access_list_of(folder: &std::fs::File) -> std::io::Result<()> {
 				"its access control list ({}) is still there",
 				name.to_string_lossy()
 			)));
+		}
+		// Only "no such attribute" (or none kept here) shows it is gone; any other failure leaves it unknown.
+		let err = std::io::Error::last_os_error();
+		if !matches!(err.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) {
+			return Err(err);
 		}
 	}
 	Ok(())
@@ -1760,33 +1835,49 @@ mod tests {
 
 	#[cfg(target_os = "linux")]
 	#[test]
-	fn a_layer_named_through_a_chain_of_links_is_refused() {
-		let scratch = Scratch::new("overlay-chain");
+	fn every_folder_a_layer_path_passes_through_its_links_is_checked() {
+		use std::os::unix::fs::PermissionsExt;
+		let scratch = Scratch::new("overlay-hops");
 		let base = std::fs::canonicalize(&scratch.0).unwrap();
+		let merged = base.join("merged");
+		let mounts = |lower: &Path| {
+			overlay::mounts(&format!(
+				"61 22 0:52 / {} rw - overlay overlay rw,lowerdir={},upperdir={},workdir=/w\n",
+				merged.display(),
+				lower.display(),
+				base.join("upper").display()
+			))
+		};
+		let check =
+			|lower: &Path| overlay::layer_problem(&merged, false, &mounts(lower), &[], &|_| false);
 		let real = scratch.folder("real-lower", 0o755);
-		// base/first -> base/second -> base/real-lower: whoever controls the second link could point the path elsewhere.
+
+		// first -> second -> real-lower, every folder on the way private: accepted.
 		std::os::unix::fs::symlink(base.join("second"), base.join("first")).unwrap();
 		std::os::unix::fs::symlink(&real, base.join("second")).unwrap();
-		let mounts = overlay::mounts(&format!(
-			"61 22 0:52 / {} rw - overlay overlay rw,lowerdir={},upperdir={},workdir=/w\n",
-			base.join("merged").display(),
-			base.join("first").display(),
-			base.join("upper").display()
-		));
-		let found = overlay::layer_problem(&base.join("merged"), false, &mounts, &[], &|_| false);
-		match found {
-			Some((at, FolderProblem::CantCheck(why))) => {
-				assert_eq!(at, base.join("first"));
-				assert!(why.contains("leads through another link"), "{why}");
-			},
-			other => panic!("{other:?}"),
-		}
-		// A relative target with ".." isn't followed either.
+		assert_eq!(check(&base.join("first")), None);
+
+		// Two separate links: l1 -> hop (anyone can write it), then hop/b/l2 -> real-lower. hop is on neither the path as
+		// written nor its real path, only on the way the first link leads: refused there.
+		let hop = scratch.folder("hop/b", 0o755);
+		std::os::unix::fs::symlink(&real, hop.join("l2")).unwrap();
+		std::fs::set_permissions(base.join("hop"), std::fs::Permissions::from_mode(0o777)).unwrap();
+		std::os::unix::fs::symlink(base.join("hop"), base.join("l1")).unwrap();
+		assert_eq!(
+			check(&base.join("l1").join("b").join("l2")),
+			Some((base.join("hop"), FolderProblem::OthersCanWrite { mode: 0o777 }))
+		);
+		std::fs::set_permissions(base.join("hop"), std::fs::Permissions::from_mode(0o755)).unwrap();
+		assert_eq!(check(&base.join("l1").join("b").join("l2")), None);
+
+		// A relative target that goes back up with ".." after a folder isn't followed.
 		scratch.folder("sub", 0o755);
-		std::fs::remove_file(base.join("first")).unwrap();
-		std::os::unix::fs::symlink("sub/../real-lower", base.join("first")).unwrap();
-		match overlay::layer_problem(&base.join("merged"), false, &mounts, &[], &|_| false) {
-			Some((_, FolderProblem::CantCheck(why))) => assert!(why.contains("\"..\""), "{why}"),
+		std::os::unix::fs::symlink("sub/../real-lower", base.join("upward")).unwrap();
+		match check(&base.join("upward")) {
+			Some((at, FolderProblem::CantCheck(why))) => {
+				assert_eq!(at, base.join("upward"));
+				assert!(why.contains("goes back up"), "{why}");
+			},
 			other => panic!("{other:?}"),
 		}
 	}
@@ -1829,11 +1920,11 @@ mod tests {
 			return;
 		}
 		// Another folder's identity: refused, and nothing is changed.
-		assert!(clear_access_list(&folder, Some((0, 0))).is_err());
+		assert!(make_folder_private(&folder, Some((0, 0))).is_err());
 		assert!(read_xattr(&folder, "system.posix_acl_access").unwrap().is_some());
 		// This folder's: cleared, and checked through the same descriptor.
 		let st = std::fs::symlink_metadata(&folder).unwrap();
-		clear_access_list(&folder, Some((st.dev(), st.ino()))).unwrap();
+		make_folder_private(&folder, Some((st.dev(), st.ino()))).unwrap();
 		assert!(read_xattr(&folder, "system.posix_acl_access").unwrap().is_none());
 	}
 }

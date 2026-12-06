@@ -18,15 +18,16 @@ pub async fn has_extended_attribute(path: String, name: String) -> napi::Result<
 		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))?
 }
 
-/// Removes every access control entry of the folder at `path`, which the caller just made, through one descriptor of it
-/// (a link is not followed), and checks through that descriptor that none is left, so only its mode decides who can
-/// reach what is inside it: on Linux its access and default ACLs, on macOS its extended ACL. With `expectedDevice` and
-/// `expectedInode` (decimal strings, as `lstat` with `bigint` gives them), a folder other than that one at the name is
-/// refused and left as it is. A new folder takes entries from the folder it is made in, and one that only lets another
-/// account search it is enough to open a file inside whose mode allows it. Runs on a worker thread. Throws when an
-/// entry can't be removed or the folder isn't the one expected, and on Windows.
-#[napi(js_name = "clearAccessList")]
-pub async fn clear_access_list(
+/// Makes the folder at `path`, which the caller just made, private through one descriptor of it (a link is not
+/// followed): removes every access control entry (on Linux its access and default ACLs, on macOS its extended ACL),
+/// then sets mode 0700, and checks through that descriptor that it is a folder this account owns with exactly that
+/// mode and no entry left. With `expectedDevice` and `expectedInode` (decimal strings, as `lstat` with `bigint` gives
+/// them), a folder other than that one at the name is refused and left as it is. The folder must be readable by this
+/// account (set its mode first). A new folder takes access control entries from the folder it is made in, and one that
+/// only lets another account search it is enough to open a file inside whose mode allows it. Runs on a worker thread.
+/// Throws when the folder can't be made private or isn't the one expected, and on Windows.
+#[napi(js_name = "makeFolderPrivate")]
+pub async fn make_folder_private(
 	path: String,
 	expected_device: Option<String>,
 	expected_inode: Option<String>,
@@ -48,22 +49,22 @@ pub async fn clear_access_list(
 			));
 		},
 	};
-	napi::tokio::task::spawn_blocking(move || clear_access_list_now(&path, expect))
+	napi::tokio::task::spawn_blocking(move || make_folder_private_now(&path, expect))
 		.await
 		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))?
 }
 
 #[cfg(unix)]
-fn clear_access_list_now(path: &str, expect: Option<(u64, u64)>) -> napi::Result<()> {
-	blockdiff::clear_access_list(std::path::Path::new(path), expect)
+fn make_folder_private_now(path: &str, expect: Option<(u64, u64)>) -> napi::Result<()> {
+	blockdiff::make_folder_private(std::path::Path::new(path), expect)
 		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, format!("{path}: {error}")))
 }
 
 #[cfg(not(unix))]
-fn clear_access_list_now(_path: &str, _expect: Option<(u64, u64)>) -> napi::Result<()> {
+fn make_folder_private_now(_path: &str, _expect: Option<(u64, u64)>) -> napi::Result<()> {
 	Err(napi::Error::new(
 		napi::Status::GenericFailure,
-		"clearAccessList is only supported on Linux and macOS",
+		"makeFolderPrivate is only supported on Linux and macOS",
 	))
 }
 
