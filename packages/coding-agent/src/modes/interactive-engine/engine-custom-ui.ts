@@ -100,6 +100,8 @@ interface ActiveComponent {
 	sentFrame?: { readonly lines: readonly string[]; readonly rowKeys: readonly string[] | undefined };
 	/** The host's moves of a viewport it owns, as far as it told: a request names this so the host drops older ones. */
 	viewportSeq?: number;
+	/** The host's move the component's request was made after: the seq when the engine first saw that request. */
+	requestSeen?: { readonly version: number; readonly seen: number };
 	/** A hidden component changed and the host was told to ask for a frame once it shows it again. */
 	staleWhileHidden?: boolean;
 	handlingInput?: boolean;
@@ -847,12 +849,21 @@ export class EngineCustomUiService {
 		const spec = hostViewportOf(record.component);
 		if (spec === undefined) return undefined;
 		const { request, ...rest } = spec;
-		return request === undefined ? rest : { ...rest, request: { ...request, seen: record.viewportSeq ?? 0 } };
+		if (request === undefined) return rest;
+		// A request keeps the seq the engine had when it first saw it, so one made before a move it learned of later is
+		// still older than that move, and the host drops it.
+		if (record.requestSeen?.version !== request.version)
+			record.requestSeen = { version: request.version, seen: record.viewportSeq ?? 0 };
+		return { ...rest, request: { ...request, seen: record.requestSeen.seen } };
 	}
 
 	/** Where the host's viewport is, before what the host sent with it is handled. */
 	private syncViewport(record: ActiveComponent, state: HostViewportState | undefined): void {
 		if (state === undefined) return;
+		// A request the component made before this news of the host's move was made without knowing of it.
+		const pending = hostViewportOf(record.component)?.request;
+		if (pending !== undefined && record.requestSeen?.version !== pending.version)
+			record.requestSeen = { version: pending.version, seen: record.viewportSeq ?? 0 };
 		record.viewportSeq = state.seq;
 		try {
 			(record.component as Partial<HostViewportComponent>).onHostViewport?.(state);

@@ -368,6 +368,25 @@ describe("a viewport the host owns", () => {
 		}
 	});
 
+	test("a request the component made before the engine heard of the reader's move is dropped, though sent after", async () => {
+		const list = new ListComponent();
+		list.items = items(30);
+		const p = await pipe(list);
+		try {
+			painted(p);
+			// The component asks for item 5, and no frame has carried the request yet.
+			list.spec = { ...list.spec, request: { version: 1, cursor: "i5" } };
+			// The reader moves, and the host tells the engine before the engine paints again.
+			await p.host().handleInput(DOWN);
+			p.host().render(100);
+			assert.equal(list.told.at(-1)?.cursorKey, "i1");
+			p.engine().renderNow?.();
+			assert.match(painted(p).join("\n"), /> item 1/, "the reader's move stands");
+		} finally {
+			p.dispose();
+		}
+	});
+
 	test("a click reaches the document's row the host showed under the pointer", async () => {
 		const list = new ListComponent();
 		list.items = items(30);
