@@ -3808,7 +3808,7 @@ async function mountUnconfirmed(controller: SnapshotMountController, mountPoint:
 			if (await controller.isMounted(mountPoint)) return undefined;
 			reason = "it still didn't show as mounted after 2 seconds";
 		} catch (error) {
-			reason = `checking failed: ${error instanceof Error ? error.message : String(error)}`;
+			reason = `the mount check couldn't run: ${error instanceof Error ? error.message : String(error)}`;
 		}
 	}
 	return reason;

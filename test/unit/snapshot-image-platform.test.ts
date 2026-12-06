@@ -1171,6 +1171,36 @@ describe("quiescing an image for a save", () => {
 		);
 	});
 
+	test("a worktree whose mount can't be checked for a moment after it was mounted again saves", async () => {
+		const { context } = setup();
+		let mounted = true;
+		let checksSinceMount: number | undefined;
+		const briefly: SnapshotMountController = {
+			mount: async () => {
+				mounted = true;
+				checksSinceMount = 0;
+			},
+			unmount: async () => {
+				mounted = false;
+			},
+			// The first check after the mount can't run (as Windows' Get-Partition briefly failed in one save of 300).
+			isMounted: async () => {
+				if (checksSinceMount !== undefined && checksSinceMount++ === 0) {
+					throw new Error("Get-Partition: the RPC server is unavailable");
+				}
+				return mounted;
+			},
+		};
+		const outcome = await withQuiescedImage(
+			briefly,
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+			async () => "diffed",
+		);
+		assert.equal(outcome.value, "diffed");
+		assert.equal(outcome.liveStillMounted, true);
+	});
+
 	test("a worktree whose mount can't be checked after the diff says why", async () => {
 		const { context } = setup();
 		let mounted = true;
@@ -1198,7 +1228,7 @@ describe("quiescing an image for a save", () => {
 			(error) =>
 				isSnapshotError(error) &&
 				error.message.startsWith(
-					`Nothing was saved: the diff finished, but the worktree image "${context.imagePath}" isn't mounted at "${context.mountPoint}" again (checking failed: Get-Partition: the RPC server is unavailable). `,
+					`Nothing was saved: the diff finished, but the worktree image "${context.imagePath}" isn't mounted at "${context.mountPoint}" again (the mount check couldn't run: Get-Partition: the RPC server is unavailable). `,
 				),
 		);
 		assert.ok((checksSinceMount ?? 0) > 1, "it checked again before deciding");
