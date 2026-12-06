@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
@@ -25,6 +25,11 @@ import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/ty
 const fileSystemTypes = vi.hoisted(() => new Map<string, number>());
 /** Folders whose next lstat reports them missing, as if another process had not created them yet. */
 const missingOnce = vi.hoisted(() => new Set<string>());
+/** What /proc/self/mountinfo reads as, when set, and a folder every path under which reports overlayfs. */
+const mountInfo = vi.hoisted(() => ({
+	text: undefined as string | undefined,
+	overlayUnder: undefined as string | undefined,
+}));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -38,9 +43,19 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			}
 			return actual.lstat(path, options);
 		}) as typeof actual.lstat,
+		readFile: (async (
+			path: Parameters<typeof actual.readFile>[0],
+			options?: Parameters<typeof actual.readFile>[1],
+		) => {
+			if (String(path) === "/proc/self/mountinfo" && mountInfo.text !== undefined) return mountInfo.text;
+			return actual.readFile(path, options);
+		}) as typeof actual.readFile,
 		statfs: async (path: Parameters<typeof actual.statfs>[0]) => {
 			const real = await actual.statfs(path);
-			const type = fileSystemTypes.get(String(path));
+			const under = mountInfo.overlayUnder;
+			const type =
+				fileSystemTypes.get(String(path)) ??
+				(under !== undefined && String(path).startsWith(`${under}/`) ? 0x794c7630 : undefined);
 			return type === undefined ? real : { ...real, type };
 		},
 	};
@@ -49,6 +64,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 const NFS = 0x6969;
 const FUSE = 0x65735546;
 const OVERLAYFS = 0x794c7630;
+const SQUASHFS = 0x73717368;
 const ZFS = 0x2fc12fc1;
 const UNKNOWN = 0x12345678;
 const ECRYPTFS = 0xf15f;
@@ -59,6 +75,8 @@ const mounts: string[] = [];
 afterEach(() => {
 	fileSystemTypes.clear();
 	missingOnce.clear();
+	mountInfo.text = undefined;
+	mountInfo.overlayUnder = undefined;
 	for (const mount of mounts.splice(0)) execFileSync("hdiutil", ["detach", mount, "-force"], { stdio: "ignore" });
 	for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -148,6 +166,161 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 		fileSystemTypes.set(stateDir, ECRYPTFS);
 		const message = await refusalFrom(readChainMarker(stateDir), stateDir);
 		assert.match(message, /because it is on an eCryptfs file system/u);
+	});
+
+	/** An overlay mounted at `base/merged` from `base/lower` and `base/upper`, as /proc/self/mountinfo lists it. */
+	function overlayAt(base: string, layers: { lower: string; upper: string }): string {
+		const merged = join(base, "merged");
+		mkdirSync(merged, { mode: 0o700 });
+		mountInfo.text = [
+			"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw",
+			`61 22 0:52 / ${merged} rw,relatime shared:30 - overlay overlay rw,lowerdir=${layers.lower},upperdir=${layers.upper},workdir=${join(base, "work")}`,
+			"",
+		].join("\n");
+		fileSystemTypes.set(merged, OVERLAYFS);
+		return merged;
+	}
+
+	async function refusalNaming(work: Promise<unknown>, text: string): Promise<void> {
+		const error = await work.then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		assert.ok(error instanceof SnapshotError && error.code === "state-folder-not-private", String(error));
+		assert.ok(error.message.includes(text), error.message);
+	}
+
+	test("a state folder whose counterpart in a lower layer anyone can add to (sticky 1777) is refused", async () => {
+		const base = tempRoot();
+		for (const layer of ["lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		mkdirSync(join(base, "lower", "images"));
+		chmodSync(join(base, "lower", "images"), 0o1777);
+		mkdirSync(join(base, "upper", "images"), { mode: 0o700 });
+		const merged = overlayAt(base, { lower: join(base, "lower"), upper: join(base, "upper") });
+		const imageDir = join(merged, "images");
+		mkdirSync(imageDir, { mode: 0o700 });
+		fileSystemTypes.set(imageDir, OVERLAYFS);
+		await refusalNaming(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			`other accounts can add entries to the overlay layer folder "${join(base, "lower", "images")}" behind it (mode 1777)`,
+		);
+	});
+
+	test("a state folder missing from a lower layer whose folder above it anyone can add to is refused", async () => {
+		const base = tempRoot();
+		for (const layer of ["lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		mkdirSync(join(base, "lower", "tmp"));
+		chmodSync(join(base, "lower", "tmp"), 0o1777);
+		mkdirSync(join(base, "upper", "tmp", "images"), { recursive: true, mode: 0o700 });
+		const merged = overlayAt(base, { lower: join(base, "lower"), upper: join(base, "upper") });
+		mkdirSync(join(merged, "tmp"));
+		chmodSync(join(merged, "tmp"), 0o1777);
+		fileSystemTypes.set(join(merged, "tmp"), OVERLAYFS);
+		const imageDir = join(merged, "tmp", "images");
+		fileSystemTypes.set(imageDir, OVERLAYFS);
+		await refusalNaming(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			`other accounts can add entries to the overlay layer folder "${join(base, "lower", "tmp")}" behind it (mode 1777)`,
+		);
+	});
+
+	test("a layer folder whose name holds a colon is checked under its full name", async () => {
+		const base = tempRoot();
+		for (const layer of ["lo:w", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		chmodSync(join(base, "lo:w"), 0o777);
+		const merged = overlayAt(base, { lower: `${join(base, "lo")}\\134:w`, upper: join(base, "upper") });
+		const imageDir = join(merged, "images");
+		await refusalNaming(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			`the overlay layer folder "${join(base, "lo:w")}" behind it`,
+		);
+	});
+
+	test("a layer named by a relative path, as Docker passes long layer lists, isn't looked up from Atomic's folder", async () => {
+		const base = tempRoot();
+		for (const layer of ["upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		mkdirSync(join(base, "l"));
+		chmodSync(join(base, "l"), 0o777);
+		const merged = overlayAt(base, { lower: "l", upper: join(base, "upper") });
+		const imageDir = join(merged, "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		for (const folder of [imageDir, stateDir]) fileSystemTypes.set(folder, OVERLAYFS);
+		const cwd = process.cwd();
+		process.chdir(base);
+		try {
+			await writeChainMarker(stateDir, marker(imageDir));
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		} finally {
+			process.chdir(cwd);
+		}
+	});
+
+	test("a live system, whose root is an overlay of a read-only image and layers inside it, is accepted", async () => {
+		const base = tempRoot();
+		const imageDir = join(base, "images");
+		// The image folder's real path, as the overlay at "/" would hold it, inside each layer.
+		const inside = realpathSync(base);
+		const rootfs = join(base, "run", "live", "rootfs");
+		const rw = join(base, "run", "live", "overlay", "rw");
+		mkdirSync(join(rootfs, dirname(inside)), { recursive: true, mode: 0o700 });
+		chmodSync(join(rootfs, dirname(inside)), 0o1777);
+		fileSystemTypes.set(join(rootfs, dirname(inside)), SQUASHFS);
+		mkdirSync(rw, { recursive: true, mode: 0o700 });
+		mountInfo.text = [
+			`20 1 0:30 / / rw,relatime shared:1 - overlay overlay rw,lowerdir=${rootfs},upperdir=${rw},workdir=${join(base, "run", "live", "overlay", "work")}`,
+			"",
+		].join("\n");
+		// Everything here sits on the overlay at "/", the layer folders included, as on a runner whose "/" is an overlay.
+		fileSystemTypes.set("/", OVERLAYFS);
+		fileSystemTypes.set(base, OVERLAYFS);
+		mountInfo.overlayUnder = base;
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+	});
+
+	test("on a host, an overlay whose layer folder other accounts can write is refused, naming that folder", async () => {
+		const base = tempRoot();
+		for (const layer of ["lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		chmodSync(join(base, "lower"), 0o777);
+		const merged = overlayAt(base, { lower: join(base, "lower"), upper: join(base, "upper") });
+		const imageDir = join(merged, "images");
+		const error = await writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		assert.ok(error instanceof SnapshotError && error.code === "state-folder-not-private", String(error));
+		assert.ok(
+			error.message.includes(
+				`other accounts can write the overlay layer folder "${join(base, "lower")}" behind it (mode 0777)`,
+			),
+			error.message,
+		);
+		assert.deepEqual(readdirSync(merged), []);
+	});
+
+	test("on a host, an overlay whose layer folders are private is accepted", async () => {
+		const base = tempRoot();
+		for (const layer of ["lower", "upper", "work"]) mkdirSync(join(base, layer), { mode: 0o700 });
+		const merged = overlayAt(base, { lower: join(base, "lower"), upper: join(base, "upper") });
+		const imageDir = join(merged, "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		for (const folder of [imageDir, stateDir]) fileSystemTypes.set(folder, OVERLAYFS);
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+	});
+
+	test("an overlay whose layers aren't visible here, as in a container, is accepted on its own permissions", async () => {
+		const base = tempRoot();
+		const merged = overlayAt(base, {
+			lower: "/var/lib/atomic-test-not-here/l/ABC:/var/lib/atomic-test-not-here/l/DEF",
+			upper: "/var/lib/atomic-test-not-here/upper",
+		});
+		const imageDir = join(merged, "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		for (const folder of [imageDir, stateDir]) fileSystemTypes.set(folder, OVERLAYFS);
+		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
 	});
 
 	test("a file system Atomic doesn't know to be a local disk is refused, giving its type", async () => {

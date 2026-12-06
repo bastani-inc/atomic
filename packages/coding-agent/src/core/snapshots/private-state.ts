@@ -11,7 +11,7 @@ import { execFile } from "node:child_process";
 import type { Stats } from "node:fs";
 import { lstat, mkdir, readFile, readlink, realpath, statfs } from "node:fs/promises";
 import { userInfo } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
 import {
 	evaluateWindowsDirectoryAbove,
@@ -135,6 +135,10 @@ export async function assertPrivateStateFolder(folder: string): Promise<boolean>
 async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotError | undefined> {
 	const foreign = await foreignFileSystem(path).catch((error: unknown) => `can't be checked (${errorCode(error)})`);
 	if (foreign !== undefined) return notPrivate(path, `it ${foreign}`, LOCAL_DISK_FIX);
+	const layer = await overlayLayerRefusal(path, path, new Set()).catch((error: unknown) =>
+		cannotCheck(path, path, error),
+	);
+	if (layer !== undefined) return layer;
 	const uid = process.getuid?.();
 	if (uid !== undefined && st.uid !== uid) {
 		return notPrivate(
@@ -253,17 +257,23 @@ async function assertFoldersAboveKeepPath(path: string, creating: boolean): Prom
 	if (refusal !== undefined) throw refusal;
 }
 
-async function posixFolderAboveRefusal(path: string, folder: string, st: Stats): Promise<SnapshotError | undefined> {
+async function posixFolderAboveRefusal(
+	path: string,
+	folder: string,
+	st: Stats,
+	which = `the folder "${folder}" above it`,
+	overlays: ReadonlySet<string> = new Set(),
+): Promise<SnapshotError | undefined> {
 	const uid = process.getuid?.();
 	if (uid === undefined) return undefined;
 	if (!st.isSymbolicLink()) {
 		const foreign = await foreignFileSystem(folder);
-		if (foreign !== undefined) return notPrivate(path, `the folder "${folder}" above it ${foreign}`, LOCAL_DISK_FIX);
+		if (foreign !== undefined) return notPrivate(path, `${which} ${foreign}`, LOCAL_DISK_FIX);
 	}
 	if (st.uid !== 0 && st.uid !== uid) {
 		return notPrivate(
 			path,
-			`the folder "${folder}" above it belongs to another account (uid ${st.uid}), which could replace it`,
+			`${which} belongs to another account (uid ${st.uid}), which could replace it`,
 			"Choose a snapshot folder under your home folder (set snapshots.imageDir), or have that folder's owner hand it to you or to root.",
 		);
 	}
@@ -274,7 +284,7 @@ async function posixFolderAboveRefusal(path: string, folder: string, st: Stats):
 	if (othersCanWrite && !sticky) {
 		return notPrivate(
 			path,
-			`other accounts can write the folder "${folder}" above it (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}), so they could rename or replace it`,
+			`other accounts can write ${which} (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}), so they could rename or replace it`,
 			`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
 		);
 	}
@@ -283,7 +293,7 @@ async function posixFolderAboveRefusal(path: string, folder: string, st: Stats):
 		if (hidden !== undefined) {
 			return notPrivate(
 				path,
-				`the access control list of the folder "${folder}" above it ${hidden}`,
+				`the access control list of ${which} ${hidden}`,
 				`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
 			);
 		}
@@ -294,12 +304,12 @@ async function posixFolderAboveRefusal(path: string, folder: string, st: Stats):
 			const sudo = st.uid === 0 && uid !== 0 ? "sudo " : "";
 			return notPrivate(
 				path,
-				`the access control list of the folder "${folder}" above it ${grant.text}`,
+				`the access control list of ${which} ${grant.text}`,
 				`Fix it with: ${sudo}${grant.index === undefined ? "chmod -N" : `chmod -a# ${grant.index}`} ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
 			);
 		}
 	}
-	return undefined;
+	return overlayLayerRefusal(path, folder, overlays);
 }
 
 async function windowsFolderAboveRefusal(path: string, folder: string, st: Stats): Promise<SnapshotError | undefined> {
@@ -382,10 +392,15 @@ async function hiddenGroupGrants(folder: string): Promise<string | undefined> {
 }
 
 const ZFS = 0x2fc12fc1;
+const OVERLAYFS = 0x794c7630;
+/** SquashFS, EROFS and ISO 9660: read-only, so nobody can change them through the mount. */
+const READ_ONLY_LINUX_FILE_SYSTEMS = new Set([0x73717368, 0xe0f5e1e2, 0x9660]);
 
 /**
  * Linux file systems (statfs `f_type`) whose access rules the permission bits and POSIX access control lists describe
- * in full, checked by this machine's kernel: ext2/3/4, XFS, btrfs, tmpfs, ramfs, F2FS, bcachefs, overlayfs and ZFS
+ * in full, checked by this machine's kernel: ext2/3/4, XFS, btrfs, tmpfs, ramfs, F2FS, bcachefs, overlayfs and ZFS, and
+ * the read-only SquashFS, EROFS and ISO 9660, which nobody can change through the mount (they are the lower layers of
+ * live systems)
  * (which on Linux keeps no NFSv4 access control lists of its own; a build that does is refused below). Overlayfs, a
  * container's root file system, is judged by owner and mode like the rest, as OpenSSH, PostgreSQL and GnuPG judge their
  * private folders. Those are the merged view's permissions: whoever can write the overlay's layer folders (the
@@ -393,6 +408,7 @@ const ZFS = 0x2fc12fc1;
  * doesn't stop changes to the layers of a mounted overlay. The guide names who that is.
  */
 const LOCAL_LINUX_FILE_SYSTEMS = new Set([
+	...READ_ONLY_LINUX_FILE_SYSTEMS,
 	0xef53,
 	0x58465342,
 	0x9123683e,
@@ -400,7 +416,7 @@ const LOCAL_LINUX_FILE_SYSTEMS = new Set([
 	0x858458f6,
 	0xf2f52010,
 	0xca451a4e,
-	0x794c7630,
+	OVERLAYFS,
 	ZFS,
 ]);
 
@@ -487,6 +503,141 @@ async function foreignFileSystem(folder: string): Promise<string | undefined> {
 		return `is on a file system that doesn't keep the permissions Atomic checks (${name})`;
 	}
 	return undefined;
+}
+
+/** An overlay mount as /proc/self/mountinfo lists it: where it is mounted, the folder of it mounted there, its layers. */
+interface OverlayMount {
+	mountPoint: string;
+	root: string;
+	layers: string[];
+}
+
+/** `text` with mountinfo's octal escapes (`\040` for a space) turned back into characters. */
+function unescapeMountInfo(text: string): string {
+	return text.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+
+/** The overlay mounts in mountinfo `text`, with their lower, data-only and upper layer folders. */
+function overlayMounts(text: string): OverlayMount[] {
+	const mounts: OverlayMount[] = [];
+	for (const line of text.split("\n")) {
+		const separator = line.indexOf(" - ");
+		if (separator === -1) continue;
+		const fields = line.slice(0, separator).split(" ");
+		const [type, , superOptions = ""] = line.slice(separator + 3).split(" ");
+		if (type !== "overlay" || fields.length < 5) continue;
+		const layers: string[] = [];
+		for (const option of superOptions.split(",")) {
+			const equals = option.indexOf("=");
+			const key = option.slice(0, equals);
+			const value = option.slice(equals + 1);
+			if (key === "lowerdir") {
+				// Colons separate layers ("::" before data-only ones). A colon inside a folder's name shows as "\134:" (an
+				// escaped "\:") or "\072", so split before unescaping, then turn "\:" back into ":".
+				for (const layer of value.split(/(?<!\\134):/u)) {
+					if (layer !== "") layers.push(unescapeMountInfo(layer).replace(/\\:/gu, ":"));
+				}
+			} else if (key === "lowerdir+" || key === "datadir+" || key === "upperdir") {
+				layers.push(unescapeMountInfo(value));
+			}
+		}
+		mounts.push({ mountPoint: unescapeMountInfo(fields[4]!), root: unescapeMountInfo(fields[3]!), layers });
+	}
+	return mounts;
+}
+
+/**
+ * On a host, the owner and mode of a folder on overlayfs are only the merged view's: whoever can write one of the
+ * overlay's layer folders can change it all the same. When /proc/self/mountinfo names the overlay's layers by absolute
+ * paths that are visible here, the checks for a folder above the state folder apply to the folder's counterpart in
+ * each layer and to every folder above that. In each layer, the first counterpart that exists must also let no other
+ * account add a name (not even in a sticky folder) when it is the state folder's own or stands above a missing one:
+ * a name added there shows in the state folder, or creates the missing folder. Layers that aren't visible, as inside
+ * a container, whose layers are paths in the host's namespace, are skipped, so this only ever adds refusals. `overlays`
+ * holds the mount points of the overlays whose layers are being checked further up, so an overlay whose layers sit
+ * inside it (a live system's "/") is checked once.
+ */
+async function overlayLayerRefusal(
+	path: string,
+	folder: string,
+	overlays: ReadonlySet<string>,
+): Promise<SnapshotError | undefined> {
+	if (process.platform !== "linux" || (await statfs(folder)).type !== OVERLAYFS) return undefined;
+	const real = await realpath(folder);
+	let mount: OverlayMount | undefined;
+	for (const candidate of overlayMounts(await readFile("/proc/self/mountinfo", "utf8"))) {
+		const under =
+			real === candidate.mountPoint ||
+			real.startsWith(candidate.mountPoint === "/" ? "/" : `${candidate.mountPoint}/`);
+		if (under && (mount === undefined || candidate.mountPoint.length >= mount.mountPoint.length)) mount = candidate;
+	}
+	if (mount === undefined || overlays.has(mount.mountPoint)) return undefined;
+	if (overlays.size >= 8) return cannotCheck(path, folder, "ELOOP");
+	const checking = new Set([...overlays, mount.mountPoint]);
+	const inside = join(mount.root, relative(mount.mountPoint, real));
+	for (const layer of mount.layers) {
+		if (!isAbsolute(layer)) continue;
+		try {
+			if (!(await lstat(layer)).isDirectory()) continue;
+		} catch {
+			continue;
+		}
+		let missing = false;
+		let first = true;
+		for (let counterpart = resolve(join(layer, inside)); ; counterpart = dirname(counterpart)) {
+			let st: Stats | undefined;
+			try {
+				st = await lstat(counterpart);
+			} catch (error) {
+				if (!(first && errorCode(error) === "ENOENT")) return cannotCheck(path, counterpart, error);
+				missing = true;
+			}
+			if (st !== undefined) {
+				const which = `the overlay layer folder "${counterpart}" behind it`;
+				if (first && (missing || folder === path)) {
+					const refusal = await addsNamesRefusal(path, counterpart, st, which);
+					if (refusal !== undefined) return refusal;
+				}
+				first = false;
+				const refusal = await posixFolderAboveRefusal(path, counterpart, st, which, checking);
+				if (refusal !== undefined) return refusal;
+			}
+			if (dirname(counterpart) === counterpart) break;
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Why another account could add a name to `folder` (its lstat `st`), even where the sticky bit stops it renaming
+ * others' names, or `undefined` when none can: it is writable by other accounts or a group that isn't the user's own,
+ * or that group's write hides access control entries. A read-only file system lets nobody add names through the mount.
+ */
+async function addsNamesRefusal(
+	path: string,
+	folder: string,
+	st: Stats,
+	which: string,
+): Promise<SnapshotError | undefined> {
+	if (READ_ONLY_LINUX_FILE_SYSTEMS.has((await statfs(folder)).type)) return undefined;
+	const uid = process.getuid?.();
+	const groupWriteIsPrivate =
+		(st.mode & 0o020) !== 0 && uid !== undefined && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
+	if ((st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate)) {
+		return notPrivate(
+			path,
+			`other accounts can add entries to ${which} (mode ${(st.mode & 0o7777).toString(8).padStart(4, "0")})`,
+			`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+		);
+	}
+	const hidden = groupWriteIsPrivate ? await hiddenGroupGrants(folder) : undefined;
+	return hidden === undefined
+		? undefined
+		: notPrivate(
+				path,
+				`the access control list of ${which} ${hidden}`,
+				`Fix it with: chmod g-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+			);
 }
 
 /** A macOS access control entry granting another account a right to change a folder, as `ls -le` prints it. */
