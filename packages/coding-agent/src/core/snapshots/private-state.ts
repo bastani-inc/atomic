@@ -9,7 +9,7 @@
 
 import { execFile } from "node:child_process";
 import type { Stats } from "node:fs";
-import { lstat, mkdir, readFile, readlink, realpath, statfs } from "node:fs/promises";
+import { lstat, mkdir, readFile, readlink, realpath, rmdir, statfs } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
@@ -849,6 +849,24 @@ async function restrictWindowsFolder(path: string): Promise<void> {
 		(rule) => rule.allow && rule.sid !== after.currentSid && !TRUSTED_WINDOWS_SIDS.has(rule.sid),
 	);
 	if (others.length > 0) await run(["/remove:g", ...new Set(others.map((rule) => `*${rule.sid}`))]);
+}
+
+/**
+ * Creates `folder`, which must not exist yet, private to this account inside an existing folder, and checks it as a
+ * state folder is checked (`assertPrivateStateFolder`: owner, ACL entries, and every folder above it). Fails with the
+ * `mkdir` error, `EEXIST` included, when it can't create the folder itself, and then changes nothing. When the folder
+ * it created fails the check, it is removed only while it is still empty, and nothing inside it is ever removed.
+ */
+export async function createPrivateFolder(folder: string): Promise<void> {
+	const path = resolve(folder);
+	await mkdir(path, { mode: PRIVATE_FOLDER_MODE });
+	try {
+		if (process.platform === "win32") await restrictWindowsFolder(path);
+		if (!(await assertPrivateStateFolder(path))) throw cannotCheck(path, path, "ENOENT");
+	} catch (error) {
+		await rmdir(path).catch(() => {});
+		throw error;
+	}
 }
 
 /**

@@ -413,6 +413,13 @@ describe("turn-end saves on macOS", () => {
 			await controller.mount({ imagePath: shown, mountPoint, format });
 			unmountLater(shown, mountPoint);
 			const context = { mountPoint, format, chain: "c", generation: 1, baseId: "b" } as const;
+			const shownFile = statSync(shown, { bigint: true });
+			// What a save passes: the image file the worktree's record names.
+			const recorded = (imagePath: string): BuiltInCheckpointContext => ({
+				...context,
+				imagePath,
+				imageIdentity: { dev: shownFile.dev, ino: shownFile.ino },
+			});
 
 			await assert.rejects(
 				controller.checkpoint!({ ...context, imagePath: other }),
@@ -426,11 +433,22 @@ describe("turn-end saves on macOS", () => {
 			const link = join(root, "images", "link.sparseimage");
 			symlinkSync(shown, link);
 			await assert.rejects(
-				controller.checkpoint!({ ...context, imagePath: link }),
+				controller.checkpoint!(recorded(link)),
 				(error: unknown) =>
 					error instanceof SnapshotError &&
 					error.code === "not-mounted" &&
-					/not a regular file/u.test(error.message),
+					/not the image file this worktree was set up with/u.test(error.message),
+			);
+			assert.deepEqual(clones(), []);
+
+			// Without a record of the image file, nothing ties the path to the mounted image: no copy is made, and the
+			// refusal says how to record it.
+			await assert.rejects(
+				controller.checkpoint!({ ...context, imagePath: shown }),
+				(error: unknown) =>
+					error instanceof SnapshotError &&
+					error.code === "no-quick-copy" &&
+					error.message.includes("`atomic snapshots save --worktree "),
 			);
 			assert.deepEqual(clones(), []);
 
@@ -451,16 +469,19 @@ describe("turn-end saves on macOS", () => {
 			);
 
 			// Another file put at the image's path after it was mounted is not the image: it is refused, not cloned.
-			const mounted = statSync(shown, { bigint: true });
 			renameSync(shown, `${shown}.moved`);
 			copyFileSync(other, shown);
-			const swapped: BuiltInCheckpointContext = {
-				...context,
-				imagePath: shown,
-				imageIdentity: { dev: mounted.dev, ino: mounted.ino },
-			};
 			await assert.rejects(
-				controller.checkpoint!(swapped),
+				controller.checkpoint!(recorded(shown)),
+				(error: unknown) => error instanceof SnapshotError && error.code === "not-mounted",
+			);
+			assert.deepEqual(clones(), []);
+			rmSync(shown);
+
+			// A pipe at the image's path is refused at once: nothing waits for a program to open its other end.
+			assert.equal(spawnSync("mkfifo", [shown]).status, 0);
+			await assert.rejects(
+				controller.checkpoint!(recorded(shown)),
 				(error: unknown) => error instanceof SnapshotError && error.code === "not-mounted",
 			);
 			assert.deepEqual(clones(), []);
@@ -468,7 +489,7 @@ describe("turn-end saves on macOS", () => {
 			renameSync(`${shown}.moved`, shown);
 
 			writeFileSync(join(mountPoint, "note.txt"), "flushed before the clone\n");
-			const checkpoint = await controller.checkpoint!({ ...context, imagePath: shown });
+			const checkpoint = await controller.checkpoint!(recorded(shown));
 			assert.ok(checkpoint.clonePath?.endsWith(".sparseimage"), JSON.stringify(checkpoint));
 			assert.equal(dirname(checkpoint.clonePath!), join(root, "images"));
 			assert.equal(statSync(checkpoint.clonePath!).mode & 0o777, 0o400);

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {
 	existsSync,
 	lstatSync,
+	mkdirSync,
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
@@ -19,6 +20,7 @@ import {
 	createPrivateCopyFolder,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { createPrivateFolder } from "../../packages/coding-agent/src/core/snapshots/private-state.js";
 
 const tempDirs: string[] = [];
 
@@ -90,6 +92,20 @@ describe("publishing a copy of a worktree image", () => {
 		assert.deepEqual(readFileSync(cached), Buffer.alloc(8192, 7));
 		assert.equal(existsSync(cached), true);
 		assert.deepEqual(readdirSync(dir).sort(), ["base-0123.img", "worktree.img"]);
+	});
+
+	test("a folder that already has the copy folder's name is never adopted or removed", async () => {
+		const { dir } = folderWithImage();
+		const existing = join(dir, "taken-folder");
+		mkdirSync(existing, { mode: 0o700 });
+		writeFileSync(join(existing, "kept.txt"), "kept");
+
+		await assert.rejects(createPrivateFolder(existing), (error: unknown) => {
+			assert.equal((error as NodeJS.ErrnoException).code, "EEXIST");
+			return true;
+		});
+
+		assert.equal(readFileSync(join(existing, "kept.txt"), "utf8"), "kept");
 	});
 
 	test("the copy is made in a new folder inside the destination's folder that only this account can use", async () => {
