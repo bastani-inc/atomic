@@ -727,16 +727,24 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     admissionPlace: () => inboundOrder.reserveBehindBusyLine(),
   });
   atomic.on("session_shutdown", () => { unregisterTerminalOrderingBarrier(); });
+  /** When the pending flush was first asked for, while one is pending. */
+  let inboundFlushAskedAt: number | undefined;
   function scheduleInboundFlush(delayMs = INBOUND_FLUSH_DELAY_MS): void {
     if (!getLiveContext()) {
       return;
     }
     const scheduledGeneration = runtimeGeneration;
+    // A message arriving while a flush is pending puts it off, so a burst is flushed together, but never past one idle
+    // retry after it was first asked for: steady arrivals cannot keep a busy session from ever checking its queue.
+    const now = performance.now();
+    if (inboundFlushTimer === null) inboundFlushAskedAt = now;
+    const delay = Math.max(0, Math.min(delayMs, (inboundFlushAskedAt ?? now) + INBOUND_IDLE_RETRY_MS - now));
     clearInboundFlushTimer();
     inboundFlushTimer = setTimeout(() => {
       inboundFlushTimer = null;
+      inboundFlushAskedAt = undefined;
       flushIdleMessages(scheduledGeneration);
-    }, delayMs);
+    }, delay);
   }
   function flushIdleMessages(generation = runtimeGeneration): void {
     if (pendingIdleMessages.size === 0) {
@@ -763,7 +771,7 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     }
     if (!isIdle) {
       // A main session that stays busy may never be idle: what has waited the bound goes in as one follow-up.
-      const waited = pendingIdleMessages.takeQueuedBy(Date.now() - BUSY_SESSION_WAIT_BOUND_MS);
+      const waited = pendingIdleMessages.takeQueuedBy(performance.now() - BUSY_SESSION_WAIT_BOUND_MS);
       if (waited.length > 0) await deliverToBusySession(waited, ctx, generation);
       if (pendingIdleMessages.size > 0) scheduleInboundFlush(INBOUND_IDLE_RETRY_MS);
       return;
