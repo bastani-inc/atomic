@@ -844,6 +844,10 @@ export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message:
 		rpc: internal._rpcSnapshotsOverride,
 	});
 	if (!turnEnd.supported) return;
+	// The save records its pointer after this turn's own entries, so it waits until they are written; a turn whose
+	// entries could not be saved saves no snapshot. Only a save waits: with snapshots off, a turn ends at once.
+	await internal._agentEventQueue.catch(() => {});
+	if (internal._persistenceFailure !== undefined) return;
 	await runSessionSnapshotSave(internal, {
 		reason: "turn-end",
 		allowWhileTurnFinishing: true,

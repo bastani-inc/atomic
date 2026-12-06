@@ -159,7 +159,8 @@ function callsFileWritingTool(message: AssistantMessage, declaresWrites: (name: 
 /**
  * Whether a turn ends with a worktree snapshot: a turn that called a file-writing tool, or a reply that called no
  * tool at all when no earlier turn since the person's last message wrote files. The reply catches files the person
- * changed from their own shell since the last save; after a turn that saved, it would find nothing new.
+ * changed from their own shell since the last save; after a turn that saved, it would find nothing new. A model call
+ * that failed or was stopped is no reply, so it saves nothing and the run goes on to its queued input at once.
  */
 function turnEndSaves(
 	message: AssistantMessage,
@@ -167,6 +168,8 @@ function turnEndSaves(
 	declaresWrites: (name: string) => boolean,
 ): boolean {
 	if (callsFileWritingTool(message, declaresWrites)) return true;
+	// A model call that failed or was stopped is no reply: nothing the person did since needs saving after it.
+	if (message.stopReason === "error" || message.stopReason === "aborted") return false;
 	if (message.content.some((block) => block.type === "toolCall")) return false;
 	for (let index = transcript.lastIndexOf(message) - 1; index >= 0; index -= 1) {
 		const earlier = transcript[index] as { readonly role?: string };
@@ -191,8 +194,7 @@ export function _installAgentBoundaryHooks(this: AgentSession): void {
 				(name) => this._toolDefinitions.get(name)?.definition.writesFiles === true,
 			)
 		) {
-			await this._agentEventQueue.catch(() => {});
-			if (this._persistenceFailure === undefined) await this._saveTurnEndSnapshot(turn.message);
+			await this._saveTurnEndSnapshot(turn.message);
 		}
 		const previousDecision = await previousFinishTurn?.(turn, signal);
 		// #4226: end before steering is polled once a message of this run is known to be unsaved.

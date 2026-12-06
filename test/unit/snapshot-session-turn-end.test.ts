@@ -113,9 +113,14 @@ async function activeSession() {
 		faux.setResponses([fauxAssistantMessage([fauxText(text)])]);
 		await created.session.prompt(text);
 	};
+	/** A model call that fails: no reply at all. */
+	const failedCall = async (text: string) => {
+		faux.setResponses([fauxAssistantMessage([], { stopReason: "error", errorMessage: "503 · unavailable" })]);
+		await created.session.prompt(text).catch(() => {});
+	};
 	const snapshotEvents = () =>
 		events.filter((event) => event.type === "snapshot_save_failed" || event.type === "snapshot_saved");
-	return { turn, reply, snapshotEvents };
+	return { turn, reply, failedCall, snapshotEvents };
 }
 
 describe("turn-end snapshots of an active session", () => {
@@ -153,6 +158,14 @@ describe("turn-end snapshots of an active session", () => {
 			snapshotEvents().map((event) => event.type),
 			["snapshot_saved"],
 		);
+	});
+
+	test("a model call that fails is no reply and saves nothing", async () => {
+		const { failedCall, snapshotEvents } = await activeSession();
+		turnEnd.outcomes = [saved(1)];
+		await failedCall("what changed?");
+		assert.equal(turnEnd.saves, 0);
+		assert.deepEqual(snapshotEvents(), []);
 	});
 
 	test("a reply after a turn that already saved in the same run isn't saved again; the next reply is", async () => {
