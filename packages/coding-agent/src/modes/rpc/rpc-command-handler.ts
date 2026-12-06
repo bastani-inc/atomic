@@ -267,6 +267,8 @@ export function createRpcCommandHandler({
 	 */
 	let unmountedWithGitWatchingPaused: { readonly session: AgentSession } | undefined;
 	let remountCheck: { readonly left: object; readonly done: Promise<void> } | undefined;
+	/** Snapshot commands that have paused git watching and not ended yet: only they start it again. */
+	let snapshotCommandsPausing = 0;
 	/**
 	 * Snapshot commands that may detach the worktree and `return_to_worktree_folder` take turns: the engine never comes
 	 * back into the worktree, nor starts watching it, while a command may be detaching it.
@@ -277,9 +279,13 @@ export function createRpcCommandHandler({
 		worktreeFolderTurn = turn.catch(() => {});
 		return turn;
 	};
-	/** Starts git watching again unless the engine is out of the worktree to quit or left it unmounted. */
+	/**
+	 * Starts git watching again unless the engine is out of the worktree to quit, a snapshot command left the worktree
+	 * unmounted, or one is running.
+	 */
 	const resumeGitWatchingIfFree = (): void => {
-		if (!gitWatchingAwayForQuit && unmountedWithGitWatchingPaused === undefined) gitWatching?.resume();
+		if (gitWatchingAwayForQuit || unmountedWithGitWatchingPaused !== undefined || snapshotCommandsPausing > 0) return;
+		gitWatching?.resume();
 	};
 	/** Whether `session`'s worktree, as its marker names it now, is seen mounted at its folder. */
 	const seesWorktreeMounted = async (session: AgentSession): Promise<boolean> => {
@@ -288,14 +294,14 @@ export function createRpcCommandHandler({
 	};
 	/**
 	 * Forgets that a snapshot command left `left`'s worktree unmounted once it is mounted again, or once the RPC process
-	 * runs another session (whose git watching is its own). Whether it forgot it: not when a snapshot command started
-	 * meanwhile, which decides instead.
+	 * runs another session (whose git watching is its own), and starts watching again. A snapshot command that started
+	 * meanwhile decides instead: the record is checked, forgotten and watching started in one step, with nothing between.
 	 */
-	const forgetOnceRemounted = async (left: { readonly session: AgentSession }): Promise<boolean> => {
+	const resumeOnceRemounted = async (left: { readonly session: AgentSession }): Promise<void> => {
 		const remounted = getSession() !== left.session || (await seesWorktreeMounted(left.session));
-		if (!remounted || unmountedWithGitWatchingPaused !== left) return false;
+		if (!remounted || unmountedWithGitWatchingPaused !== left) return;
 		unmountedWithGitWatchingPaused = undefined;
-		return true;
+		resumeGitWatchingIfFree();
 	};
 	/**
 	 * Starts git watching again once the worktree a snapshot command left unmounted is mounted again, whatever mounted it
@@ -305,10 +311,7 @@ export function createRpcCommandHandler({
 	const resumeGitWatchingOnceRemounted = (): void => {
 		const left = unmountedWithGitWatchingPaused;
 		if (left === undefined || remountCheck?.left === left) return;
-		const done: Promise<void> = forgetOnceRemounted(left)
-			.then((forgot) => {
-				if (forgot) resumeGitWatchingIfFree();
-			})
+		const done: Promise<void> = resumeOnceRemounted(left)
 			.catch(() => {})
 			.finally(() => {
 				if (remountCheck?.done === done) remountCheck = undefined;
@@ -328,11 +331,14 @@ export function createRpcCommandHandler({
 		return await inWorktreeFolderTurn(async () => {
 			gitWatching?.pause();
 			// Until this command ends, it alone decides when watching starts again.
+			snapshotCommandsPausing += 1;
 			unmountedWithGitWatchingPaused = undefined;
 			try {
 				return await work();
 			} finally {
-				if (!(await seesWorktreeMounted(session))) unmountedWithGitWatchingPaused = { session };
+				const mounted = await seesWorktreeMounted(session);
+				if (!mounted) unmountedWithGitWatchingPaused = { session };
+				snapshotCommandsPausing -= 1;
 				resumeGitWatchingIfFree();
 			}
 		});
@@ -555,7 +561,7 @@ export function createRpcCommandHandler({
 						releaseQuitShutdownHooks(session.extensionRunner);
 						gitWatchingAwayForQuit = false;
 						const left = unmountedWithGitWatchingPaused;
-						if (left !== undefined) await forgetOnceRemounted(left);
+						if (left !== undefined) await resumeOnceRemounted(left);
 						resumeGitWatchingIfFree();
 					}
 					return where;

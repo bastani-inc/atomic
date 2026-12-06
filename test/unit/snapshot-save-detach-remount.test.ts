@@ -95,6 +95,8 @@ function fakeMounts(options: { readonly checkpoint?: boolean; readonly reportsIm
 	const busy = { holders: undefined as string | undefined };
 	/** While set, the next unmount waits for it before it detaches anything. */
 	const unmountWaits = { next: undefined as Promise<void> | undefined };
+	/** While set, the next question whether a folder is mounted waits for it before it answers. */
+	const mountCheckWaits = { next: undefined as Promise<void> | undefined };
 	const controller: SnapshotMountController = {
 		async createImage({ imagePath, sizeBytes }) {
 			const fd = openSync(imagePath, "w");
@@ -127,6 +129,9 @@ function fakeMounts(options: { readonly checkpoint?: boolean; readonly reportsIm
 			mounted.delete(mountPoint);
 		},
 		async isMounted(mountPoint) {
+			const wait = mountCheckWaits.next;
+			mountCheckWaits.next = undefined;
+			if (wait !== undefined) await wait;
 			return mounted.has(mountPoint);
 		},
 		async freeze() {
@@ -151,7 +156,7 @@ function fakeMounts(options: { readonly checkpoint?: boolean; readonly reportsIm
 			rmSync(String(handle), { force: true });
 		};
 	}
-	return { controller, mounted, images, calls, mountFails, busy, unmountWaits };
+	return { controller, mounted, images, calls, mountFails, busy, unmountWaits, mountCheckWaits };
 }
 
 async function worktree(controller: SnapshotMountController, folder = "work") {
@@ -657,6 +662,51 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			assert.deepEqual((back as { readonly data?: unknown } | undefined)?.data, { returned: false });
 			assert.equal(process.cwd(), dirname(cwd));
 			assert.deepEqual(mock.calls.slice(before), [], "git watching stays stopped");
+		} finally {
+			await dispose();
+		}
+	});
+
+	test("a check that the worktree is mounted again, still running when the next RPC save detaches it, never starts git watching during that save", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			edit(8192, 0xea);
+			assert.ok((await handler({ id: "s1", type: "save_snapshot" } as never))?.success);
+			edit(12288, 0xeb);
+			mock.mountFails.next = true;
+			assert.equal((await handler({ id: "f", type: "save_snapshot" } as never))?.success, false);
+			mock.mountFails.next = false;
+			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
+			await restoreSnapshot({ cwd: dirname(cwd), chain: "doc", into: cwd, snapshots, agentDir, env: {} });
+
+			// The next command starts a check that the worktree is mounted again; its answer comes only later.
+			let answerCheck = () => {};
+			mock.mountCheckWaits.next = new Promise<void>((resolve) => {
+				answerCheck = resolve;
+			});
+			assert.ok((await handler({ id: "l", type: "list_snapshots" } as never))?.success);
+			// Meanwhile a save starts and is detaching the worktree.
+			edit(16384, 0xec);
+			let detach = () => {};
+			mock.unmountWaits.next = new Promise<void>((resolve) => {
+				detach = resolve;
+			});
+			const before = mock.calls.length;
+			const saving = handler({ id: "s2", type: "save_snapshot" } as never);
+			await vi.waitFor(() => assert.ok(mock.calls.slice(before).includes("unmount")));
+
+			// The check answers "mounted" while the save is detaching: the save decides.
+			answerCheck();
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			assert.deepEqual(mock.calls.slice(before), ["pause git", "unmount"], "nothing watches it during the detach");
+			detach();
+			const saved = await saving;
+
+			assert.ok(saved?.success, JSON.stringify(saved));
+			assert.deepEqual(mock.calls.slice(before), ["pause git", "unmount", "mount", "resume git"]);
 		} finally {
 			await dispose();
 		}
