@@ -745,7 +745,8 @@ export class SessionSpillError extends StorageError {
 	declare readonly errno?: string;
 	constructor(code: SessionSpillErrorCode, fields: SessionSpillErrorFields, options?: ErrorOptions) {
 		const hint = SESSION_SPILL_HINTS[code];
-		super(`${sessionSpillSubject(code, fields)} (${code}). ${hint}`, options);
+		const errno = fields.errno === undefined ? "" : `: ${fields.errno}`;
+		super(`${sessionSpillSubject(code, fields)}${errno} (${code}). ${hint}`, options);
 		this.code = code;
 		this.hint = hint;
 		this.retryable = code === "spill-read-failed" && TRANSIENT_SPILL_ERRNOS.has(fields.errno);
