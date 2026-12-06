@@ -97,7 +97,7 @@ import {
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { ensurePrivateStateFolder } from "./private-state.js";
-import { publishNewFile } from "./restore-slot.js";
+import { lockWorktreeIfSetUp, publishNewFile, type RestoreSlotLock } from "./restore-slot.js";
 import { type TurnEndSupport, turnEndSupportForWorktree } from "./turn-end.js";
 import {
 	assertValidBaseId,
@@ -1713,9 +1713,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 	let baseStore: SnapshotObjectStore | undefined;
 	let tempDir: string | undefined;
 	let releaseDismount: SnapshotCheckpointContext | undefined;
+	let worktreeLock: RestoreSlotLock | undefined;
 
 	try {
 		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
+		// One save or restore of the worktree at a time, from before its markers and the chain head are read.
+		worktreeLock = await lockWorktreeIfSetUp(mountPoint, stateDir, "save");
 		let localMarker = await readChainMarker(stateDir);
 		const pendingSaveMarker = await readPendingSaveMarker(stateDir);
 		const restoreMarker = await readRestoreMarker(stateDir);
@@ -2783,6 +2786,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
 		if (store) await store.close().catch(() => {});
+		worktreeLock?.release();
 	}
 }
 

@@ -313,6 +313,53 @@ describe("a worktree behind a head that moved on this machine", () => {
 	});
 });
 
+describe("one save or restore of a worktree at a time", () => {
+	test("a save or a restore of a worktree that another save is running on is refused as busy, naming that save", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 5, 0xbb);
+		let reached!: () => void;
+		const inside = new Promise<void>((resolve) => {
+			reached = resolve;
+		});
+		let finish!: () => void;
+		const held = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		const first = saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			onBeforeManifestPut: async () => {
+				reached();
+				await held;
+			},
+			...env.common,
+		});
+		await inside;
+		const busy =
+			`Another save of the worktree at ${env.mountA} is running (atomic, pid ${process.pid}). Wait for it to ` +
+			"finish, then run the command again.";
+
+		const second = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(second.saved, false);
+		if (second.saved) throw new Error("unreachable");
+		assert.equal(second.error.code, "busy");
+		assert.equal(second.error.retryable, true);
+		assert.equal(second.error.message, busy);
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.mountA, chain: CHAIN, generation: 1, force: true, ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "busy" && error.message === busy,
+		);
+
+		finish();
+		const saved = await first;
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		assert.equal(await headGeneration(env), 2);
+		assert.equal((await markerOf(env.sandbox, env.mountA))?.generation, 2);
+		const after = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(after.saved, true, after.saved ? "" : after.error.message);
+	});
+});
+
 describe("saving with an explicit base image", () => {
 	test("refuses a base file that is missing, not a file, the wrong size or the wrong content", async () => {
 		const env = await savedChain();
