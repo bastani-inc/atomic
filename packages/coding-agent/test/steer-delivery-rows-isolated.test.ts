@@ -76,12 +76,13 @@ async function isolatedSubagent(child: Harness) {
 	const hostListeners = new Set<(message: InteractiveEngineMessage) => void>();
 	const states: HostState[] = [];
 	/**
-	 * What the engine did, in order: drew the view's transcript, or sent the view's status. A status sent in the same
-	 * turn as a draw before it, so that the engine painted a frame for that status first, reads `painted, then status …`.
-	 * A repaint the transcript asked for on its own, such as a running tool's spinner, comes in a turn of its own.
+	 * What the engine did, in order: drew the view's transcript, or sent the view's status. A status sent right after a
+	 * draw, before the microtasks that draw queued have run, reads `painted, then status …`: the engine paints a frame
+	 * for a status just before it sends it that way. A repaint the transcript asked for on its own, such as a running
+	 * tool's spinner, runs in a timer callback of its own, and the view's status comes in a later callback.
 	 */
 	const engineSteps: string[] = [];
-	/** Whether the engine drew the transcript in the turn running now: cleared once that turn's microtasks have run. */
+	/** Whether the engine drew the transcript since the microtasks queued by its last draw ran. */
 	let drewThisTurn = false;
 	let port: RemoteAgentViewPort | undefined;
 	const deliver = (message: InteractiveEngineMessage) => {
