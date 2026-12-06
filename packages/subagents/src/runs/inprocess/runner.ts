@@ -106,7 +106,9 @@ import { readPreviousIntercomId } from "../foreground/subagent-child-session.js"
 import {
 	lastNonEmptyAssistantText,
 	PARENT_CANCEL_CAUSE,
+	type RunControlStop,
 	recoverCancelledChildOutput,
+	runControlStopOf,
 } from "../shared/cancellation-recovery.js";
 import { finishElapsedSpan } from "../shared/elapsed.js";
 import { isModelCandidateAllowed, modelOutsideScopeReason } from "../shared/model-scope.js";
@@ -1975,7 +1977,7 @@ async function cancelledEnvelope(
 	spec: ChildSpec,
 	stats: AttemptStats,
 	ownTurns: readonly AssistantMessage[],
-	reason: unknown,
+	stop: RunControlStop | undefined,
 ): Promise<string> {
 	const sessionFile = session?.sessionFile ?? spec.sessionManager?.getSessionFile();
 	// Only a session the child opened is named: a child that never opened one has none to read.
@@ -1990,7 +1992,7 @@ async function cancelledEnvelope(
 			: undefined;
 	return (
 		await recoverCancelledChildOutput({
-			reason,
+			...(stop === undefined ? {} : { stop }),
 			progressPath: spec.progressPath,
 			assistantText: outputFor(ownTurns),
 			toolCount: stats.toolCalls,
@@ -2580,7 +2582,13 @@ export class SubagentControlRuntime {
 						envelope: killed
 							? "Killed. This child cannot be resumed."
 							: waitResult === PARENT_CANCEL_CAUSE
-								? await cancelledEnvelope(undefined, admitted.spec, stats, [], signals.abort.reason)
+								? await cancelledEnvelope(
+										undefined,
+										admitted.spec,
+										stats,
+										[],
+										runControlStopOf(signals.abort.reason, !!taskHooks),
+									)
 								: INTERRUPTED_ENVELOPE,
 						...(effectiveModelId === undefined ? {} : { model: effectiveModelId }),
 						...(effectiveThinking === undefined ? {} : { thinking: effectiveThinking }),
@@ -3582,7 +3590,13 @@ export class SubagentControlRuntime {
 			this.native.finishChildAttempt(token, nativeStatus(status));
 			const envelope =
 				termination === PARENT_CANCEL_CAUSE
-					? await cancelledEnvelope(session, admitted.spec, stats, producedTurns, signals.abort.reason)
+					? await cancelledEnvelope(
+							session,
+							admitted.spec,
+							stats,
+							producedTurns,
+							runControlStopOf(signals.abort.reason, !!taskHooks),
+						)
 					: status === "interrupted"
 						? INTERRUPTED_ENVELOPE
 						: boundedEnvelope(output || noOutput || termination || "(no output)", undefined);
@@ -3654,7 +3668,13 @@ export class SubagentControlRuntime {
 					path: admitted.identity.path,
 					envelope:
 						termination === PARENT_CANCEL_CAUSE && !this.killedChildren.has(admitted.identity.path)
-							? await cancelledEnvelope(session, admitted.spec, stats, await ownTurns(), signals.abort.reason)
+							? await cancelledEnvelope(
+									session,
+									admitted.spec,
+									stats,
+									await ownTurns(),
+									runControlStopOf(signals.abort.reason, !!taskHooks),
+								)
 							: this.killedChildren.has(admitted.identity.path)
 								? "Killed. This child cannot be resumed."
 								: INTERRUPTED_ENVELOPE,
