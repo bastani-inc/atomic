@@ -1026,25 +1026,36 @@ describe("quiescing an image for a save", () => {
 		const { context, calls } = setup();
 		const probe = await probeQuickImageCopy(dirname(context.imagePath));
 		if (probe.supported) return;
-		for (const parts of [
-			{ freeze: true, thaw: true },
-			{ checkpoint: true, release: true },
-		]) {
-			calls.length = 0;
-			await assert.rejects(
-				withQuiescedImage(
-					recorder(calls, parts),
-					context,
-					{ releaseMount: false, keepMountedAfterSave: true },
-					async () => 1,
-				),
-				(error) =>
-					isSnapshotError(error) &&
-					error.code === "no-quick-copy" &&
-					error.message === noQuickCopyError(probe).message,
-			);
-			assert.deepEqual(calls, []);
-		}
+		await assert.rejects(
+			withQuiescedImage(
+				recorder(calls, { freeze: true, thaw: true }),
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async () => 1,
+			),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "no-quick-copy" &&
+				error.message === noQuickCopyError(probe).message,
+		);
+		assert.deepEqual(calls, []);
+	});
+
+	test("a controller that can only clone detaches to save where its image folder can't clone", async () => {
+		const { context, calls } = setup();
+		if ((await probeQuickImageCopy(dirname(context.imagePath))).supported) return;
+		mkdirSync(context.mountPoint);
+		const result = await withQuiescedImage(
+			recorder(calls, { checkpoint: true, release: true }),
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true },
+			async (target) => {
+				calls.push(["diff", target]);
+				return "saved";
+			},
+		);
+		assert.equal(result.value, "saved");
+		assert.deepEqual(calls, [["unmount"], ["diff", { path: context.imagePath }], ["mount", undefined]]);
 	});
 
 	test("a save that keeps the worktree mounted diffs the controller's clone and never detaches it", async () => {
@@ -1501,7 +1512,7 @@ describe("quick copy probe", () => {
 
 	test("explains how to get saves at any time", () => {
 		const fix = "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";
-		assert.deepEqual(noQuickCopyError({ supported: false, dir: "/img", fsType: "ext4" }).toJSON(), {
+		assert.deepEqual(noQuickCopyError({ supported: false, dir: "/img", fsType: "ext4" }, "linux").toJSON(), {
 			name: "SnapshotError",
 			code: "no-quick-copy",
 			retryable: false,
@@ -1510,6 +1521,12 @@ describe("quick copy probe", () => {
 				"so saving now would pause every write in the worktree until the whole diff finished. Snapshots of this worktree are saved when its session sleeps or closes. " +
 				`To save at any time, ${fix}.`,
 		});
+		assert.equal(
+			noQuickCopyError({ supported: false, dir: "/img", fsType: "hfs" }, "darwin").message,
+			"Can't save while the worktree is mounted: the folder that holds its disk image (/img, hfs) can't clone files, " +
+				"so saving now would have to detach the worktree. Snapshots of this worktree are saved when its session sleeps or closes. " +
+				"To save at any time, set snapshots.imageDir to a folder on an APFS volume, such as the startup disk.",
+		);
 		assert.match(noQuickCopyError({ supported: false, dir: "/img" }).message, /\(\/img, unknown file system\)/u);
 		assert.match(
 			noQuickCopyError(undefined).message,

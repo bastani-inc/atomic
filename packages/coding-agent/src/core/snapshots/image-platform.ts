@@ -125,6 +125,20 @@ export interface QuickImageCopyProbe {
 const quickCopyProbeCache = new Map<string, QuickImageCopyProbe>();
 const NO_REFLINK_ERROR_CODES = new Set(["EOPNOTSUPP", "ENOTSUP", "EXDEV", "EINVAL", "ENOSYS", "ENOTTY"]);
 
+/**
+ * Creates `destination` as a copy-on-write copy of `source` that shares all of its blocks, or fails with the cause's
+ * `code`: a reflink copy (`COPYFILE_FICLONE_FORCE`) on Linux, and an APFS clone (`clonefile`) on macOS, where Node's
+ * `copyFile` can't clone.
+ */
+async function cloneNewFile(source: string, destination: string): Promise<void> {
+	if (process.platform !== "darwin") {
+		await copyFile(source, destination, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+		return;
+	}
+	const failure = await loadNativeBlockdiff().cloneFile(source, destination);
+	if (failure) throw Object.assign(new Error(failure.message), { code: failure.code });
+}
+
 async function nearestExistingDir(dir: string): Promise<string> {
 	let current = resolve(dir);
 	for (;;) {
@@ -160,7 +174,7 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 	try {
 		await writeFile(source, Buffer.alloc(4096, 0x61), { flag: "wx", mode: 0o600 });
 		try {
-			await copyFile(source, copy, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+			await cloneNewFile(source, copy);
 			supported = true;
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
@@ -221,13 +235,16 @@ function quickCopyMissing(os: NodeJS.Platform, save: "a save would" | "saving no
 }
 
 /** The error for a save that would keep the worktree mounted where its image folder can't make a quick copy. */
-export function noQuickCopyError(probe: QuickImageCopyProbe | undefined): SnapshotError {
+export function noQuickCopyError(
+	probe: QuickImageCopyProbe | undefined,
+	os: NodeJS.Platform = process.platform,
+): SnapshotError {
 	return new SnapshotError({
 		code: "no-quick-copy",
 		message:
-			`Can't save while the worktree is mounted: ${describeImageFolder(probe)} ${quickCopyMissing(process.platform, "saving now would")}. ` +
+			`Can't save while the worktree is mounted: ${describeImageFolder(probe)} ${quickCopyMissing(os, "saving now would")}. ` +
 			"Snapshots of this worktree are saved when its session sleeps or closes. " +
-			`To save at any time, ${quickCopyFix()}.`,
+			`To save at any time, ${quickCopyFix(os)}.`,
 		retryable: false,
 	});
 }
@@ -553,7 +570,7 @@ export async function cloneImageReflinkOrCopy(
 	let usedReflink = false;
 	try {
 		try {
-			await copyFile(srcPath, tmpPath, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+			await cloneNewFile(srcPath, tmpPath);
 			usedReflink = true;
 		} catch (reflinkErr) {
 			if (options.requireReflink) {
@@ -3625,7 +3642,7 @@ export interface QuiescedImageOutcome<T> {
  * - A save that keeps the worktree mounted, with the built-in macOS controller's `checkpoint`: when the
  *   image folder can clone files, diffs a clone of the image and never detaches it. When the clone or its
  *   diff fails, a save with `allowDetach` detaches, diffs and mounts again; any other save fails. Without
- *   clones it behaves as Linux does without a quick copy.
+ *   clones it detaches, diffs and mounts again, as below.
  * - Otherwise (Windows): detaches, diffs, and mounts again.
  *
  * A save that keeps the worktree mounted and detaches it returns only once the worktree is mounted
@@ -3706,7 +3723,8 @@ export async function withQuiescedImage<T>(
 				const notMounted = error instanceof SnapshotError && error.code === "not-mounted";
 				if (!options.allowDetach || notMounted || context.signal?.aborted) throw error;
 			}
-		} else if (!options.allowDetach) {
+		} else if (!options.allowDetach && hasFreeze) {
+			// Without a quick copy, a controller that can only detach (the built-in macOS one) saves as it always did.
 			throw noQuickCopyError(quickCopy);
 		}
 	}
