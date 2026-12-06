@@ -296,4 +296,52 @@ describe("going back in a conversation and restoring that point's files", () => 
 		);
 		assert.equal((await reopened.snapshots.savedFilesAt(after))?.isCurrent, true);
 	});
+
+	test("opening a session detaches every copy killed restores left attached, and names the one it can't with the command that does", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session, sessionManager } = await sessionWithTwoSavedTurns(ws);
+		const sessionFile = sessionManager.getSessionFile();
+		assert.ok(sessionFile !== undefined);
+		await session.dispose();
+		const { stateDir } = await resolveWorktreeStateDir(ws.snapshots.imageDir!, ws.cwd);
+		const tag = await tempOwnerTag();
+		/** A copy as a killed restore leaves it: its record, its file, and an image attached read-only at its folder. */
+		const plant = async (staging: string, copy: string, attach?: string) => {
+			const copyDir = join(staging, copy);
+			mkdirSync(join(copyDir, "files"), { recursive: true });
+			const imagePath = join(copyDir, "generation.img");
+			copyFileSync(join(stateDir, "worktree.img"), imagePath);
+			writeFileSync(
+				join(copyDir, "copy.json"),
+				JSON.stringify({ version: 1, format: "xfs-raw", imagePath, folder: join(copyDir, "files") }),
+			);
+			if (attach !== undefined) copyFileSync(join(stateDir, "worktree.img"), attach);
+			await attachImageReadOnly(attach ?? imagePath, "xfs-raw", join(copyDir, "files"));
+			cleanups.push(() => unmount(join(copyDir, "files")));
+		};
+		const killed = join(stateDir, `.atomic-restore-files-2147483646-${tag}-AbCdEf`);
+		await plant(killed, "target");
+		await plant(killed, "saved");
+		// Its record names one image, but another one is attached at its folder.
+		const foreign = join(stateDir, `.atomic-restore-files-2147483645-${tag}-AbCdEf`);
+		await plant(foreign, "target", join(foreign, "other.img"));
+
+		const reopened = await openSession(ws, await SessionManager.open(sessionFile, ws.sessionDir));
+		const notices: string[] = [];
+		reopened.subscribe((event) => {
+			if (event.type === "snapshot_restored" && event.notice !== undefined) notices.push(event.notice);
+		});
+		announceSessionSnapshots(reopened);
+
+		assert.equal(notices.length, 1);
+		assert.match(notices[0]!, /had left 2 read-only copies of saved versions attached; Atomic detached them\./u);
+		assert.match(
+			notices[0]!,
+			/left a read-only copy attached at ".*target\/files" that Atomic couldn't detach: .*holds ".*other\.img", not the copy .* To detach it, run `sudo umount /u,
+		);
+		assert.equal(existsSync(killed), false, "the detached copies' folder is gone");
+		assert.equal(existsSync(join(foreign, "target", "files", "app.js")), true, "the other image stays attached");
+	});
 });

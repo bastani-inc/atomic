@@ -25,7 +25,10 @@ import {
 	saveSnapshot,
 } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
-import { attachImageReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
+	attachImageReadOnly,
+	detachLeftoverReadOnlyCopy,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	readRestoreFilesMarker,
 	resolveWorktreeStateDir,
@@ -582,5 +585,94 @@ describe("restoring files in place where a host mounts the worktree", () => {
 			(error: { code?: string }) => error.code === "privileges",
 		);
 		assert.equal(saves, 0);
+	});
+});
+
+describe("detaching a read-only copy a killed restore left attached", () => {
+	/** Runs `mount` (with sudo unless root) and unmounts at the end of the test. */
+	function mountAt(folder: string, args: readonly string[]): void {
+		const root = typeof process.getuid === "function" && process.getuid() === 0;
+		const result = spawnSync(root ? "mount" : "sudo", root ? [...args, folder] : ["-n", "mount", ...args, folder], {
+			encoding: "utf8",
+		});
+		assert.equal(result.status, 0, result.stderr);
+		cleanups.push(() => unmount(folder));
+	}
+	const mounted = (folder: string) =>
+		readFileSync("/proc/self/mountinfo", "utf8")
+			.split("\n")
+			.filter((line) => line.split(" ")[4] === folder).length;
+
+	test("only exactly one read-only mount of the copy file beside it is detached; anything else stays attached", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const copyOf = (name: string) => {
+			const copyDir = join(stateDir, name);
+			mkdirSync(join(copyDir, "files"), { recursive: true });
+			copyFileSync(join(stateDir, "worktree.img"), join(copyDir, "generation.img"));
+			return { folder: join(copyDir, "files"), image: join(copyDir, "generation.img") };
+		};
+
+		// Nothing attached: nothing to do, and the folder stays.
+		const idle = copyOf("idle");
+		assert.equal(await detachLeftoverReadOnlyCopy(idle.folder, idle.image, "xfs-raw"), false);
+		assert.equal(existsSync(idle.folder), true);
+
+		const refusals: Array<[string, { folder: string; image: string }, RegExp]> = [];
+		const writable = copyOf("writable");
+		mountAt(writable.folder, ["-o", "loop,nouuid", writable.image]);
+		refusals.push([
+			"mounted writable",
+			writable,
+			/is mounted writable, not as a read-only copy, so Atomic leaves it attached/u,
+		]);
+		const notLoop = copyOf("not-loop");
+		mountAt(notLoop.folder, ["-t", "tmpfs", "-o", "ro", "atomic-test"]);
+		refusals.push([
+			"not a loop device",
+			notLoop,
+			/holds "atomic-test", not a restore's copy, so Atomic leaves it attached/u,
+		]);
+		const twice = copyOf("twice");
+		mountAt(twice.folder, ["-t", "tmpfs", "atomic-test"]);
+		mountAt(twice.folder, ["-t", "tmpfs", "atomic-test"]);
+		refusals.push(["two mounts", twice, /has more than one file system mounted on it/u]);
+		const noFile = copyOf("no-file");
+		await attachImageReadOnly(noFile.image, "xfs-raw", noFile.folder);
+		cleanups.push(() => unmount(noFile.folder));
+		refusals.push([
+			"no copy file beside it",
+			{ folder: noFile.folder, image: join(dirname(noFile.image), "other.img") },
+			/has no copy file ".*other\.img" beside it/u,
+		]);
+
+		for (const [what, copy, message] of refusals) {
+			const before = mounted(copy.folder);
+			await assert.rejects(detachLeftoverReadOnlyCopy(copy.folder, copy.image, "xfs-raw"), message, what);
+			assert.equal(mounted(copy.folder), before, `${what}: still attached`);
+		}
+	});
+
+	test("a folder that isn't a plain folder, or a copy file that is a link, is left as it is", async () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-leftover-shape-"));
+		tempDirs.push(root);
+		writeFileSync(join(root, "files"), "a file where the folder was\n");
+		await assert.rejects(
+			detachLeftoverReadOnlyCopy(join(root, "files"), join(root, "generation.img"), "xfs-raw"),
+			/isn't a plain folder, so Atomic leaves it attached/u,
+		);
+		assert.equal(readFileSync(join(root, "files"), "utf8"), "a file where the folder was\n");
+
+		mkdirSync(join(root, "copy", "files"), { recursive: true });
+		writeFileSync(join(root, "elsewhere.img"), "not a copy\n");
+		if (process.platform !== "win32") {
+			symlinkSync(join(root, "elsewhere.img"), join(root, "copy", "generation.img"));
+			await assert.rejects(
+				detachLeftoverReadOnlyCopy(join(root, "copy", "files"), join(root, "copy", "generation.img"), "xfs-raw"),
+				/has a link, not a copy file, at ".*generation\.img" beside it/u,
+			);
+		}
 	});
 });

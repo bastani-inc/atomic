@@ -258,6 +258,40 @@ describe("making a live worktree hold an earlier version's files in place", () =
 		},
 	);
 
+	test.skipIf(!posix)(
+		"a folder swapped for a link right before it is opened stops the restore, and nothing outside changes",
+		async () => {
+			const earlier = folder("atomic-files-earlier-");
+			const live = folder("atomic-files-live-");
+			const outside = folder("atomic-files-outside-");
+			write(join(earlier, "config/settings.json"), '{ "restored": true }\n');
+			write(join(live, "config/settings.json"), '{ "restored": false }\n', 1_800_000_000);
+			const saved = savedCopy(live);
+
+			await assert.rejects(
+				makeTreeMatch(earlier, live, {
+					saved,
+					keep: (relPath) => {
+						// Asked about the folder itself, before it is opened: a program swaps it for a link.
+						if (relPath === "config") {
+							renameSync(join(live, "config"), join(live, "config-moved"));
+							symlinkSync(outside, join(live, "config"));
+						}
+						return false;
+					},
+				}),
+				(error: { code?: string; message?: string }) =>
+					error.code === "busy" &&
+					/A folder in the worktree was replaced while its files were restored \(".*config"\), so Atomic stopped instead of following it/u.test(
+						error.message ?? "",
+					),
+			);
+
+			assert.deepEqual(readdirSync(outside), [], "nothing is written through the link");
+			assert.equal(readFileSync(join(live, "config-moved/settings.json"), "utf8"), '{ "restored": false }\n');
+		},
+	);
+
 	test.skipIf(!posix)("a worktree reached through a link is refused before anything changes", async () => {
 		const earlier = folder("atomic-files-earlier-");
 		const live = folder("atomic-files-live-");
