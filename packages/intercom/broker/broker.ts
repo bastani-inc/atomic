@@ -192,7 +192,7 @@ import {
 } from "../reach-policy.js";
 import { type PendingQuestion, PendingQuestionIndex } from "./pending-question-index.js";
 import { AwayAsks, awayQueueFullReason } from "./away-asks.js";
-import { TERMINAL_CHILD_ASK_REFUSAL } from "../recipient-purpose.js";
+import { terminalChildAskRefusal } from "../recipient-purpose.js";
 import { RecipientReceipts, UNCERTAIN_RECEIPT_REASON } from "./recipient-receipts.js";
 import { deliverAskFailure, deliverHeldToAsker, failLostReply } from "./ask-failures.js";
 import { DELIVERED_MESSAGE_TTL_MS, RECIPIENT_RECEIPT_TIMEOUT_MS } from "../retry-policy.js";
@@ -1907,7 +1907,12 @@ class IntercomBroker {
         const updated = this.sessions.get(currentId!);
         // #4751: a recipient that can no longer answer fails the asks of released subagents waiting for it.
         if (updated !== undefined && !wasTerminal && updated.info.replyCapability === "terminal")
-          this.failReleasedAsksTo(updated.info, updated.socket, TERMINAL_CHILD_ASK_REFUSAL, "terminal");
+          this.failReleasedAsksTo(
+            updated.info,
+            updated.socket,
+            terminalChildAskRefusal(updated.info.name ?? updated.info.id, updated.terminalAt),
+            "terminal",
+          );
         if (updated !== undefined) this.multiNode?.sessionUpdated(updated);
         break;
       }

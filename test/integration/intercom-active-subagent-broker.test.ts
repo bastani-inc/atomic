@@ -284,7 +284,7 @@ test("public Intercom keeps exact-ID group restrictions and terminal-child ask r
 		child.ended.abort();
 		const terminal = await peer.execute({ action: "ask", to: child.id, message: "DO-NOT-REOPEN" });
 		assert.equal(terminal.isError, true);
-		assert.match(getMessageText(terminal), /terminal.*cannot reply/);
+		assert.match(getMessageText(terminal), /finished.*can't reply in this mode/);
 		const late = await peer.execute({ action: "send", to: child.id, message: "DO-NOT-REOPEN" });
 		assert.notEqual(late.isError, true, "send transport semantics are not model acceptance");
 		await new Promise<void>((resolveDone) => setImmediate(resolveDone));
