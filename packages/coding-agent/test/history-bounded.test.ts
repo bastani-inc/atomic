@@ -125,17 +125,21 @@ function countingDatabase(database: SqliteDatabase): { database: SqliteDatabase;
 			return rows;
 		},
 	});
-	const counted: SqliteDatabase = new Proxy(database, {
-		get(target, key) {
-			if (key === "get" || key === "all") return wrap(target)[key];
-			if (key === "transaction")
-				return <T>(body: (tx: SqliteExecutor) => Promise<T>, options?: object) =>
-					target.transaction((tx) => body(wrap(tx)), options as never);
-			const value = Reflect.get(target, key, target);
-			return typeof value === "function" ? value.bind(target) : value;
-		},
-	});
-	return { database: counted, entryRows: () => entryRows };
+	// History reads run on the store's reader connection, so its readers count their rows too.
+	const count = (inner: SqliteDatabase): SqliteDatabase =>
+		new Proxy(inner, {
+			get(target, key) {
+				if (key === "get" || key === "all") return wrap(target)[key];
+				if (key === "transaction")
+					return <T>(body: (tx: SqliteExecutor) => Promise<T>, options?: object) =>
+						target.transaction((tx) => body(wrap(tx)), options as never);
+				if (key === "openReader" && target.openReader !== undefined)
+					return async () => count(await target.openReader!());
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+	return { database: count(database), entryRows: () => entryRows };
 }
 
 /**

@@ -129,14 +129,27 @@ interface Traffic {
 	readonly ftsPerTransaction: readonly number[];
 }
 
-/** Records the requests file connections send their threads until it is stopped: those of one store's connection. */
+/** Whether `request` writes, or starts or ends a write transaction. */
+function writes(request: ConnectionRequest): boolean {
+	return (
+		request.kind === "begin" ||
+		request.kind === "run" ||
+		request.kind === "sequence" ||
+		(request.kind === "exec" && /^\s*(COMMIT|ROLLBACK|INSERT|UPDATE|DELETE)\b/i.test(request.sql))
+	);
+}
+
+/**
+ * Records the requests file connections send their threads until it is stopped: those of the store's one connection
+ * that writes. The store's reader connection, which history reads use beside it, may only read.
+ */
 function watchTraffic(): { stop(): Traffic } {
-	const requests: ConnectionRequest[] = [];
 	const answers = new Map<ConnectionRequest, unknown>();
-	const connections = new Set<ThreadConnection>();
+	const byConnection = new Map<ThreadConnection, ConnectionRequest[]>();
 	const interception = interceptConnectionRequests(async (request, send, connection) => {
-		connections.add(connection);
-		requests.push(request);
+		const sent = byConnection.get(connection) ?? [];
+		byConnection.set(connection, sent);
+		sent.push(request);
 		const answer = await send(request);
 		answers.set(request, answer);
 		return answer;
@@ -145,7 +158,11 @@ function watchTraffic(): { stop(): Traffic } {
 	return {
 		stop() {
 			interception.restore();
-			assert.equal(connections.size, 1, "one connection answered the store");
+			const writers = [...byConnection.values()].filter((sent) => sent.some(writes));
+			assert.equal(writers.length, 1, "one connection wrote the store");
+			const requests = writers[0]!;
+			for (const sent of byConnection.values())
+				if (sent !== requests) assert.deepEqual(sent.filter(writes), [], "the other connections only read");
 			let commits = 0;
 			let merges = 0;
 			let sequences = 0;
