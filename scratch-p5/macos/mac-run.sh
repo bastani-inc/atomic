@@ -95,7 +95,8 @@ h009)
 t7218)
   command -v tmux >/dev/null || brew install tmux >/dev/null 2>&1
   bash "$S/t7178-setup.sh" $B/t7218 $HOME/p5t7218-img
-  python3 "$S/tui7218.py" local x $B/t7218/home $B/t7218/home/work/app "$OUT/t7218-macos-$(uname -m).json" > "$OUT/t7218-macos-$(uname -m).log" 2>&1; tail -5 "$OUT/t7218-macos-$(uname -m).log" ;;
+  P5_FINAL_WAIT=300 python3 "$S/tui7218.py" local x $B/t7218/home $B/t7218/home/work/app "$OUT/t7218-macos-$(uname -m).json" > "$OUT/t7218-macos-$(uname -m).log" 2>&1; tail -5 "$OUT/t7218-macos-$(uname -m).log" ;;
+d2) node "$S/d2-mac.mjs" "$HOME/p5d2" "$OUT/d2-macos-$(uname -m).jsonl" 55 2>&1 | tail -n 20 | tee "$OUT/d2-macos-$(uname -m)-summary.txt" ;;
 t7271) node "$S/t7271.mjs" $HOME/p5t7271 "$OUT/t7271-macos-$(uname -m).json" "$(npm root -g)/@bastani/atomic/dist/cli.js" 2>&1 | tail -n 30 ;;
 wprobe) WPROBE_ROOT=$HOME bash "$S/probe-writer-save-mac-p5.sh" 2>&1 | tee "$OUT/wprobe-macos-$(uname -m).txt"
   echo "== same script with its root under TMPDIR=$TMPDIR (first run's layout): base create only" | tee -a "$OUT/wprobe-macos-$(uname -m).txt"

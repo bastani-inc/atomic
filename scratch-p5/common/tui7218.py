@@ -236,7 +236,7 @@ r1 = atomic_cmd('-p "WRITE app.js v1"')
 step("print run v1", gen=gen(), appjs=read_file("app.js"), out=r1[-300:])
 r2 = atomic_cmd('--continue -p "WRITE app.js v2"')
 step("print run v2", gen=gen(), appjs=read_file("app.js"), out=r2[-300:])
-step("watcher", result=start_watcher())
+step("watcher", result=start_watcher() if os.environ.get("P5_WATCHER", "1") == "1" else "skipped (P5_WATCHER=0)")
 
 t = Term("--continue")
 t.pump(25)
@@ -276,7 +276,7 @@ if offered:
     scr = choose_restore(t)
     step("fork Restore files (expect app.js v1 in the new session)", appjs=read_file("app.js"), gen=gen(), messages=interesting(scr))
 t.kill()
-step("watcher", result=stop_watcher(), watchlog=len(read_file("watch.log").splitlines()))
+step("watcher", result=stop_watcher() if os.environ.get("P5_WATCHER", "1") == "1" else "skipped", watchlog=len(read_file("watch.log").splitlines()))
 
 # Kill part way through a big restore, reopen, restore again.
 step("make generated/ (16000 x 64 KiB)", result=make_files("generated", 16000, 65536))
@@ -304,7 +304,7 @@ step("snapshots status in the worktree after reopen", out=atomic_cmd("snapshots 
 shown, scr, offered = tree_select(t, "/tree", "write app.js v4")
 step("/tree to the v4 prompt again", offered=offered, screen=scr[-10:])
 if offered:
-    scr = choose_restore(t, 90)
+    scr = choose_restore(t, int(os.environ.get("P5_FINAL_WAIT", "90")))
     step("Restore files after reopen (expect app.js v3 + 16000 in generated/)", appjs=read_file("app.js"), generated=count("generated"), gen=gen(), messages=interesting(scr))
 t.kill()
 
