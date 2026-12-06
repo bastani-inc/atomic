@@ -324,11 +324,17 @@ Atomic asks only when the conversation saved files at or before that point and t
 
 Confirm that the status line says `Restored the files saved as version N.` It also names the version that holds your files from before and how to go back to them: open `/tree`, select where you were, and choose **Restore files** again. After `/fork`, those files were saved in the session you forked from, so switch to it with `/resume` first.
 
-If a program changed some files while Atomic was restoring, the warning lists them. Stop that program, then restore again. If Atomic can't save your current files first, it restores nothing and says why; the conversation still moves. If a restore stops after it started changing files, the error names the version that holds your files from before, and the next session that opens in the worktree finishes the restore.
+If a program changed some files while Atomic was restoring, the warning lists them. Stop that program, then restore again. If Atomic can't save your current files first, it restores nothing and says why; the conversation still moves. If a restore stops after it started changing files, some files are from the restored version and some from before, and the error names the version that holds your files from before. To finish the restore, open `/tree`, select the point you went to (it can be the point you're at), and choose **Restore files** again; Atomic saves the files as they are first.
 
-Atomic restores the files in place, so the worktree stays mounted and your shell can stay inside it. On Linux this needs the same root or `sudo` access as mounting a worktree. A worktree that a host mounts through `snapshots.mountHelper` or an SDK `mountController` is refused with `privileges`; restore it from the host with `atomic snapshots rollback`.
+Atomic restores the files in place, so the worktree stays mounted and your shell can stay inside it. It compares each file's contents, not only its size and time, and it never follows a link out of the worktree: if a program swaps a folder for a link while the restore runs, Atomic keeps writing only inside the worktree, and the swapped path shows up as a difference. This needs the same root or `sudo` access as mounting a worktree. A worktree that a host mounts through `snapshots.mountHelper` or an SDK `mountController` is refused with `privileges`; restore it from the host with `atomic snapshots rollback`.
 
-If Atomic stops part way through a restore (for example, its process is killed), the next session that opens in that worktree finishes the restore and tells you which version holds your files from before.
+Restoring files this way is available on Linux. On macOS and Windows, Atomic doesn't offer it yet, and the SDK and RPC refuse it with `os-mismatch` without changing anything. To make the worktree hold an earlier version's files there, quit Atomic (it saves your current files first), then run the rollback command from the error from outside the worktree, for example:
+
+```bash
+cd .. && atomic snapshots rollback --generation 3 --worktree ./my-worktree
+```
+
+If Atomic stops part way through a restore (for example, its process is killed), the next session that opens in that worktree tells you, names the version that holds your files from before, and leaves the files as they are: a program may have written some of them since, so only you decide. To finish the restore, open `/tree`, select the point you went to, and choose **Restore files**; to go back instead, select where you were and choose **Restore files**. Either way, Atomic saves the files as they are first.
 
 ### Start programs again after a wake {#start-programs-again-after-a-wake}
 

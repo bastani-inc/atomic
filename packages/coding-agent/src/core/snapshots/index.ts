@@ -64,6 +64,7 @@ export {
 	sha256FdStreaming,
 	sha256FileStreaming,
 } from "./compression.js";
+export { inPlaceFilesSupported } from "./files-in-place.js";
 export {
 	ancestorProcessIds,
 	type BackingFileStatStamp,
@@ -118,6 +119,7 @@ export {
 	RESTORE_MARKER_FILENAME,
 	readChainMarker,
 	readMountsIndex,
+	readRestoreFilesMarker,
 	readRestoreMarker,
 	registerMountBinding,
 	resolveWorktreeStateDir,
@@ -143,7 +145,7 @@ export {
 } from "./restore.js";
 export {
 	beginRestoreFiles,
-	finishInterruptedRestoreFiles,
+	forgetInterruptedRestoreFiles,
 	interruptedRestoreFiles,
 	type PendingRestoreFiles,
 	restoreFilesInPlace,
