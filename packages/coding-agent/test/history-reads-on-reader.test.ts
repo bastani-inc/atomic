@@ -19,13 +19,13 @@ const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 const SLOW_READ_MS = 30;
 const SEARCHES = 10;
 const APPENDS = 20;
-/** The longest an append may take while the searches run: well under one queue of their slow reads. */
-const APPEND_LIMIT_MS = 3 * SLOW_READ_MS;
 /**
- * Appends that may still pass that limit, for a loaded machine's scheduling hiccup. Appends queued behind the
- * searches' reads pass it most of the time: 15 of 20, at 100-310 ms, when page reads shared the writer's connection.
+ * The longest the median append may take while the searches run: well under one queue of their slow reads. Appends
+ * queued behind those reads took 100-310 ms 15 times in 20 when page reads shared the writer's connection. On a loaded
+ * Windows runner, appends on their own connection had a median of about 25 ms, with a few scheduling stalls of 99-281 ms,
+ * which is why the median is bounded rather than every append.
  */
-const SLOW_APPENDS_ALLOWED = 2;
+const MEDIAN_APPEND_LIMIT_MS = 3 * SLOW_READ_MS;
 /** How long the searches may take to start their first slow page reads, one store read at a time, on a slow machine. */
 const READS_WAIT_MS = 60_000;
 
@@ -177,10 +177,10 @@ describe("history:// reads beside appends (#7111)", () => {
 				Array.from({ length: SEARCHES }, () => done),
 				"every search stopped only because the appends were done",
 			);
-			const slow = took.filter((ms) => ms >= APPEND_LIMIT_MS);
+			const median = [...took].sort((a, b) => a - b)[Math.floor(APPENDS / 2)]!;
 			assert.ok(
-				slow.length <= SLOW_APPENDS_ALLOWED,
-				`${slow.length} of ${APPENDS} appends took ${APPEND_LIMIT_MS} ms or more while ${SEARCHES} searches read pages that take ${SLOW_READ_MS} ms each: ${took.map(Math.round).join(", ")}`,
+				median < MEDIAN_APPEND_LIMIT_MS,
+				`the median of ${APPENDS} appends took ${Math.round(median)} ms while ${SEARCHES} searches read pages that take ${SLOW_READ_MS} ms each: ${took.map(Math.round).join(", ")}`,
 			);
 		} finally {
 			await store.close();
