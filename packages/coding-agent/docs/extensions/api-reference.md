@@ -523,9 +523,17 @@ await atomic.appendEntry("my-state", { count: 42 });
 
 ### atomic.appendEntries(entries)
 
-Saves several custom entries in one write, in array order, each after the one before it on the branch. The session keeps all of them or none: if the write fails, the promise rejects and no entry is saved. Each entry needs a string `customType` (otherwise the call rejects with `TypeError` and saves none). Appending emits one `entry_appended` per entry, in order. An empty array saves nothing.
+Saves several custom entries in one write. The entries are saved in array order, each after the one before it on the branch, and `customType` and `data` mean what they mean for `appendEntry()`. The session keeps all of them or none:
 
-Use it instead of calling `appendEntry()` in a loop when an extension saves many small entries at once. A busy session then pays one write for the batch instead of one per entry, so saves keep up. For example, Intercom saves the messages that arrive during a slow write together in the next one:
+- If the write fails, the promise rejects and no entry is saved.
+- If an entry's `customType` isn't a string, the call rejects with `TypeError` and saves none.
+- An empty array saves nothing.
+
+The returned promise resolves once the entries are saved, and appending emits one `entry_appended` per entry, in order. During `session_start` on `/reload`, the batch is staged instead, as with `appendEntry()`: the promise resolves once the batch is staged, and the entries are saved only if the reload succeeds.
+
+Use `appendEntries()` instead of calling `appendEntry()` in a loop when an extension saves many small entries at once: a busy session pays one write for the batch instead of one per entry. Intercom uses it to save the messages that arrive during a slow write together.
+
+The following call saves two entries in one write:
 
 ```typescript
 await atomic.appendEntries([
