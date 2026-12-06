@@ -641,6 +641,53 @@ describe.skipIf(process.platform === "win32")("host commands that only talk to t
 		assert.deepEqual(host.helper.requests, []);
 	});
 
+	test("host init sends the helper a record, its generation and the chain only when --expect is given", async () => {
+		const host = await hostWithHelper();
+		const flags = (slot: string) => [
+			"host",
+			"init",
+			"--base",
+			host.prepared.base.baseId,
+			"--worktree",
+			host.slot(slot),
+			"--chain",
+			`chain-${slot}`,
+			"--mount-helper",
+			host.helper.path,
+			"--mount-helper-image-dir",
+			host.common.snapshots.mountHelperImageDir,
+			"--mount-helper-slot-dir",
+			host.common.snapshots.mountHelperSlotDir,
+			"--storage",
+			host.sandbox.storeUrl,
+			"--json",
+		];
+		const env = {
+			ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: host.sandbox.baseCacheDir,
+			ATOMIC_SNAPSHOTS_IMAGE_DIR: host.sandbox.imageDir,
+		};
+		const plain = await cli(flags("planner-1"), env, host.sandbox.root);
+		assert.equal(plain.code, 0, plain.lines.join("\n"));
+		assert.deepEqual(host.helper.requests.at(-1), { op: "attach", imageId: "planner-1", slot: "planner-1" });
+
+		const record = join(host.sandbox.root, "record.json");
+		writeFileSync(record, JSON.stringify(RECORD));
+		const expected = await cli(
+			[...flags("planner-2"), "--expect", record, "--expect-generation", "0"],
+			env,
+			host.sandbox.root,
+		);
+		assert.equal(expected.code, 0, expected.lines.join("\n"));
+		assert.deepEqual(host.helper.requests.at(-1), {
+			op: "attach",
+			imageId: "planner-2",
+			slot: "planner-2",
+			generation: 0,
+			record: RECORD,
+			chain: "chain-planner-2",
+		});
+	});
+
 	test("host checkpoint and publish take the helper, its images folder and storage from flags alone, and publish through the descriptor", async () => {
 		const host = await hostWithHelper();
 		writeFileSync(host.image("base-job-1"), Buffer.alloc(1024 * 1024, 7));
