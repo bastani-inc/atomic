@@ -14,7 +14,7 @@ import {
 import {
 	createWindowsStorageStandIn,
 	emptyModel,
-	type FakeDisk,
+	imageDisk,
 	pwshExecutable,
 	STAND_IN_SID,
 	type WindowsStorageModel,
@@ -45,20 +45,6 @@ function standInWith(change: (model: WindowsStorageModel) => void = () => {}): W
 	const standIn = createWindowsStorageStandIn(model);
 	standIns.push(standIn);
 	return standIn;
-}
-
-/** An image's disk: a reserved partition, then its data partition with a volume name and no folder. */
-function imageDisk(number: number, location: string, partitionGuid: string, volume: string): FakeDisk {
-	return {
-		Number: number,
-		Guid: `{D${number}}`,
-		Location: location,
-		IsOffline: false,
-		partitions: [
-			{ PartitionNumber: 1, Guid: `{R${number}}`, Type: "Reserved", Size: 16_777_216, AccessPaths: [] },
-			{ PartitionNumber: 2, Guid: partitionGuid, Type: "Basic", Size: 1_073_741_824, AccessPaths: [volume] },
-		],
-	};
 }
 
 /** The model with this worktree's image known (detached) as disk 3, data partition `{P3}`. */

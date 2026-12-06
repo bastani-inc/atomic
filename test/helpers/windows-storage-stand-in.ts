@@ -49,6 +49,8 @@ export interface WindowsStorageModel {
 	lockFailures: Record<string, number>;
 	/** What Restart Manager reports as using files: `pid<TAB>name` lines. */
 	holders: string[];
+	/** What Restart Manager reports on its next asks, one list per ask, before it falls back to `holders`. */
+	holdersQueue: string[][];
 	/** Folder → the volume it shows once a path is added there (a mount point Windows resolves to another volume). */
 	shadowedAfterAdd: Record<string, string>;
 	/** Images `Dismount-DiskImage` leaves attached although it reports no error. */
@@ -62,6 +64,20 @@ export interface WindowsStorageModel {
 	diskpartOutput: string;
 }
 
+/** An image's disk: a reserved partition, then its data partition with a volume name and no folder. */
+export function imageDisk(number: number, location: string, partitionGuid: string, volume: string): FakeDisk {
+	return {
+		Number: number,
+		Guid: `{D${number}}`,
+		Location: location,
+		IsOffline: false,
+		partitions: [
+			{ PartitionNumber: 1, Guid: `{R${number}}`, Type: "Reserved", Size: 16_777_216, AccessPaths: [] },
+			{ PartitionNumber: 2, Guid: partitionGuid, Type: "Basic", Size: 1_073_741_824, AccessPaths: [volume] },
+		],
+	};
+}
+
 export function emptyModel(): WindowsStorageModel {
 	return {
 		admin: true,
@@ -72,6 +88,7 @@ export function emptyModel(): WindowsStorageModel {
 		processes: [],
 		lockFailures: {},
 		holders: [],
+		holdersQueue: [],
 		stuckAttached: [],
 		shadowedAfterAdd: {},
 		fail: {},
@@ -89,12 +106,12 @@ $global:FakeLogFile = $env:ATOMIC_TEST_WINSTORE_LOG
 function global:Read-FakeState { Get-Content -Raw -LiteralPath $global:FakeStateFile | ConvertFrom-Json -AsHashtable }
 function global:Save-FakeState($s) { $s | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $global:FakeStateFile }
 function global:Write-FakeCall([string]$name, [object[]]$parts) { $line = (@($name) + @($parts | ForEach-Object { [string]$_ })) -join [char]31; Add-Content -LiteralPath $global:FakeLogFile -Value $line }
-function global:Assert-FakeOk([string]$name) {
+function global:Assert-FakeOk([string]$name, $cmdlet) {
   $s = Read-FakeState
-  if ($s.fail.ContainsKey($name)) {
-    $id = if ($s.failId.ContainsKey($name)) { $s.failId[$name] } else { 'FakeFailure' }
-    Write-Error -Message $s.fail[$name] -ErrorId $id -ErrorAction Stop
-  }
+  if (-not $s.fail.ContainsKey($name)) { return $false }
+  $id = if ($s.failId.ContainsKey($name)) { $s.failId[$name] } else { 'FakeFailure' }
+  $cmdlet.WriteError([System.Management.Automation.ErrorRecord]::new([Exception]::new($s.fail[$name]), $id, [System.Management.Automation.ErrorCategory]::NotSpecified, $null))
+  return $true
 }
 function global:Test-FakeDiskPresent($s, $disk) {
   $image = $null
@@ -111,7 +128,7 @@ function global:ConvertTo-FakeDisk($d) {
 function global:Get-DiskImage {
   [CmdletBinding()] param([string]$ImagePath)
   Write-FakeCall 'Get-DiskImage' @($ImagePath)
-  Assert-FakeOk 'Get-DiskImage'
+  if (Assert-FakeOk 'Get-DiskImage' $PSCmdlet) { return }
   $s = Read-FakeState
   if (-not $s.images.ContainsKey($ImagePath)) { Write-Error -Message ('The system cannot find the file specified: ' + $ImagePath) -ErrorId 'HRESULT 0x80070002'; return }
   [pscustomobject]@{ ImagePath = $ImagePath; Attached = [bool]($s.attached | Where-Object { $_ -eq $ImagePath }); FakeDiskNumber = $s.images[$ImagePath] }
@@ -119,7 +136,7 @@ function global:Get-DiskImage {
 function global:Mount-DiskImage {
   [CmdletBinding()] param([string]$ImagePath, [switch]$NoDriveLetter, [string]$Access)
   Write-FakeCall 'Mount-DiskImage' @($ImagePath, $(if ($Access) { 'Access=' + $Access } else { 'Access=ReadWrite' }))
-  Assert-FakeOk 'Mount-DiskImage'
+  if (Assert-FakeOk 'Mount-DiskImage' $PSCmdlet) { return }
   $s = Read-FakeState
   if (-not $s.images.ContainsKey($ImagePath)) { Write-Error -Message ('No such image ' + $ImagePath); return }
   $s.attached = @(@($s.attached) + $ImagePath | Select-Object -Unique)
@@ -128,7 +145,7 @@ function global:Mount-DiskImage {
 function global:Dismount-DiskImage {
   [CmdletBinding()] param([string]$ImagePath)
   Write-FakeCall 'Dismount-DiskImage' @($ImagePath)
-  Assert-FakeOk 'Dismount-DiskImage'
+  if (Assert-FakeOk 'Dismount-DiskImage' $PSCmdlet) { return }
   $s = Read-FakeState
   if ($s.stuckAttached -contains $ImagePath) { return }
   $s.attached = @($s.attached | Where-Object { $_ -ne $ImagePath })
@@ -161,7 +178,7 @@ function global:Set-Disk {
 }
 function global:Get-Partition {
   [CmdletBinding()] param([object]$DiskNumber, [object]$PartitionNumber)
-  Assert-FakeOk 'Get-Partition'
+  if (Assert-FakeOk 'Get-Partition' $PSCmdlet) { return }
   $s = Read-FakeState
   foreach ($d in $s.disks) {
     if (-not (Test-FakeDiskPresent $s $d)) { continue }
@@ -180,7 +197,7 @@ function global:Get-Volume {
 function global:Add-PartitionAccessPath {
   [CmdletBinding()] param($InputObject, [string]$AccessPath)
   Write-FakeCall 'Add-PartitionAccessPath' @($InputObject.DiskNumber, $InputObject.PartitionNumber, $AccessPath)
-  Assert-FakeOk 'Add-PartitionAccessPath'
+  if (Assert-FakeOk 'Add-PartitionAccessPath' $PSCmdlet) { return }
   $s = Read-FakeState
   foreach ($d in $s.disks) { if ($d.Number -eq $InputObject.DiskNumber) { foreach ($p in $d.partitions) { if ($p.PartitionNumber -eq $InputObject.PartitionNumber) { $p.AccessPaths = @(@($p.AccessPaths) + $AccessPath) } } } }
   if ($s.shadowedAfterAdd.ContainsKey($AccessPath)) { if (-not $s.ContainsKey('shadowed')) { $s.shadowed = @{} }; $s.shadowed[$AccessPath] = $s.shadowedAfterAdd[$AccessPath] }
@@ -189,7 +206,7 @@ function global:Add-PartitionAccessPath {
 function global:Remove-PartitionAccessPath {
   [CmdletBinding()] param($InputObject, [string]$AccessPath)
   Write-FakeCall 'Remove-PartitionAccessPath' @($InputObject.DiskNumber, $InputObject.PartitionNumber, $AccessPath)
-  Assert-FakeOk 'Remove-PartitionAccessPath'
+  if (Assert-FakeOk 'Remove-PartitionAccessPath' $PSCmdlet) { return }
   $s = Read-FakeState
   foreach ($d in $s.disks) { if ($d.Number -eq $InputObject.DiskNumber) { foreach ($p in $d.partitions) { if ($p.PartitionNumber -eq $InputObject.PartitionNumber) { $p.AccessPaths = @($p.AccessPaths | Where-Object { $_.TrimEnd('\') -ine $AccessPath.TrimEnd('\') }) } } } }
   Save-FakeState $s
@@ -257,6 +274,12 @@ class AtomicWorktreeVolume {
   static [string[]] Holders([string[]]$files) {
     Write-FakeCall 'AtomicWorktreeVolume.Holders' @($files -join ',')
     $s = Get-Content -Raw -LiteralPath $global:FakeStateFile | ConvertFrom-Json -AsHashtable
+    if (@($s.holdersQueue).Count -gt 0) {
+      $next = @($s.holdersQueue)[0]
+      $s.holdersQueue = @(@($s.holdersQueue) | Select-Object -Skip 1)
+      Save-FakeState $s
+      return @($next)
+    }
     return @($s.holders)
   }
 }
@@ -322,6 +345,8 @@ export function createWindowsStorageStandIn(model: WindowsStorageModel = emptyMo
 		ATOMIC_TEST_WINSTORE: stateFile,
 		ATOMIC_TEST_WINSTORE_LOG: logFile,
 		ATOMIC_TEST_WINSTORE_PRELUDE: preludeFile,
+		// PowerShell 7 colours its error messages unless the terminal is dumb.
+		TERM: "dumb",
 	};
 	const standIn: WindowsStorageStandIn = {
 		dir,
@@ -363,7 +388,8 @@ export function createWindowsStorageStandIn(model: WindowsStorageModel = emptyMo
 
 /**
  * Puts a `powershell.exe` on PATH (off Windows) that runs the script the code passes to `-Command` with PowerShell 7
- * against `standIn`'s model. Returns the function that takes it off PATH again.
+ * against `standIn`'s model, and logs each run as a call to `powershell.exe`. Returns the function that takes it off
+ * PATH again.
  */
 export function installPowerShellShim(standIn: WindowsStorageStandIn): () => void {
 	if (pwshExecutable === undefined) throw new Error("PowerShell 7 (pwsh) is not on PATH");
@@ -375,7 +401,9 @@ export function installPowerShellShim(standIn: WindowsStorageStandIn): () => voi
 		shimScript,
 		[
 			'import { spawnSync } from "node:child_process";',
+			'import { appendFileSync } from "node:fs";',
 			"const args = process.argv.slice(2);",
+			`appendFileSync(${JSON.stringify(standIn.logFile)}, "powershell.exe\\n");`,
 			'const script = args[args.indexOf("-Command") + 1];',
 			`const ADMIN_CHECK = ${JSON.stringify(ADMIN_CHECK)};`,
 			`const CURRENT_SID = ${JSON.stringify(CURRENT_SID)};`,

@@ -1,0 +1,1011 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, describe, test } from "vitest";
+import {
+	assignWorktreeImageIdentity,
+	attachImageReadOnly,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import {
+	createDefaultMountController,
+	isSnapshotError,
+	isUnnamedHolderRefusal,
+	type SnapshotMountController,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	readVhdxIdentity,
+	setVhdxIdentity,
+	type VhdxIdentity,
+} from "../../packages/coding-agent/src/core/snapshots/vhdx-identity.js";
+import { writeVhdxFixture } from "../helpers/vhdx-fixture.ts";
+import {
+	createWindowsStorageStandIn,
+	imageDisk,
+	installPowerShellShim,
+	pwshExecutable,
+	type WindowsStorageModel,
+	type WindowsStorageStandIn,
+} from "../helpers/windows-storage-stand-in.ts";
+
+// The built-in Windows controller runs here as it runs on Windows, except that `powershell.exe` is PowerShell 7 with a
+// stand-in for the storage commands (see the helper). Windows itself runs the elevated tests in
+// snapshot-platform-images.test.ts.
+const controllerTest = pwshExecutable === undefined || process.platform === "win32" ? describe.skip : describe;
+
+const VOLUME = "\\\\?\\Volume{11111111-aaaa-bbbb-cccc-000000000001}\\";
+const OTHER_VOLUME = "\\\\?\\Volume{22222222-aaaa-bbbb-cccc-000000000002}\\";
+const BASIC_DATA_TYPE = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+});
+
+interface World {
+	readonly dir: string;
+	/** A VHDX file with a GPT disk, as Windows' diskpart makes them, carrying the fixture's own identity. */
+	readonly image: string;
+	/** An empty folder to mount at. */
+	readonly mountPoint: string;
+	readonly standIn: WindowsStorageStandIn;
+	readonly controller: SnapshotMountController;
+}
+
+function world(): World {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-win-controller-")));
+	const cwd = process.cwd();
+	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+	cleanups.push(() => process.chdir(cwd));
+	mkdirSync(join(dir, "images"));
+	const image = writeVhdxFixture(join(dir, "images", "wt.vhdx"));
+	const mountPoint = join(dir, "repo");
+	mkdirSync(mountPoint);
+	const standIn = createWindowsStorageStandIn();
+	cleanups.push(() => standIn.dispose());
+	cleanups.push(installPowerShellShim(standIn));
+	return { dir, image, mountPoint, standIn, controller: createDefaultMountController("win32") };
+}
+
+function dataGuid(identity: VhdxIdentity): string {
+	const data = identity.partitions.find((p) => p.typeGuid === BASIC_DATA_TYPE);
+	assert.ok(data, "the fixture has a basic data partition");
+	return `{${data.uniqueGuid}}`;
+}
+
+/**
+ * Windows knows `image` as disk 3, whose data partition has the GUID `partitionGuid` (what Windows reads from the file
+ * when it attaches it). Attached when `folder` is given, with its data partition shown at that folder.
+ */
+function knowImage(
+	model: WindowsStorageModel,
+	image: string,
+	partitionGuid: string,
+	options: { readonly attached?: boolean; readonly folder?: string } = {},
+): void {
+	model.images[image] = 3;
+	const disk = imageDisk(3, image, partitionGuid, VOLUME);
+	const data = disk.partitions[1];
+	if (options.folder !== undefined && data) data.AccessPaths.push(`${options.folder}\\`);
+	model.disks.push(disk);
+	if (options.attached || options.folder !== undefined) model.attached.push(image);
+}
+
+function sha256(path: string): string {
+	return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+/** Another VHDX like `world().image`, given chain `chain`'s identity the way Atomic gives it before attaching. */
+async function identityOfChain(w: World, chain: string): Promise<VhdxIdentity> {
+	const reference = writeVhdxFixture(join(w.dir, `reference-${chain}.vhdx`));
+	await assignWorktreeImageIdentity({ imagePath: reference, format: "vhdx-ntfs", chain });
+	return readVhdxIdentity(reference);
+}
+
+function folderPaths(w: World): string[] {
+	return w.standIn.read().disks.find((d) => d.Number === 3)?.partitions[1]?.AccessPaths ?? [];
+}
+
+function powershellRuns(w: World): number {
+	return w.standIn.callsTo("powershell.exe").length;
+}
+
+async function rejection(promise: Promise<unknown>): Promise<Error & { code?: string; retryable?: boolean }> {
+	try {
+		await promise;
+	} catch (error) {
+		assert.ok(error instanceof Error, String(error));
+		return error;
+	}
+	assert.fail("expected a rejection");
+}
+
+controllerTest("mounting a worktree image with the built-in Windows controller", () => {
+	test("gives a detached image from another chain its own chain's identity before Windows attaches it", async () => {
+		const w = world();
+		const want = await identityOfChain(w, "chain-b");
+		assert.notDeepEqual(await readVhdxIdentity(w.image), want);
+		w.standIn.update((model) => knowImage(model, w.image, dataGuid(want)));
+
+		await w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" });
+
+		assert.deepEqual(await readVhdxIdentity(w.image), want);
+		assert.deepEqual(w.standIn.read().attached, [w.image]);
+		assert.deepEqual(folderPaths(w), [VOLUME, `${w.mountPoint}\\`]);
+	});
+
+	for (const differs of ["disk GUID", "virtual disk ID", "data partition GUID"] as const) {
+		test(`an image whose ${differs} alone is another chain's gets its own chain's identity`, async () => {
+			const w = world();
+			const want = await identityOfChain(w, "chain-b");
+			const fixture = await readVhdxIdentity(w.image);
+			await setVhdxIdentity(w.image, {
+				diskGuid: differs === "disk GUID" ? fixture.diskGuid : want.diskGuid,
+				virtualDiskId: differs === "virtual disk ID" ? fixture.virtualDiskId : want.virtualDiskId,
+				partitionGuid: (index) => {
+					const partition = want.partitions.find((p) => p.index === index);
+					assert.ok(partition);
+					if (differs !== "data partition GUID" || partition.typeGuid !== BASIC_DATA_TYPE)
+						return partition.uniqueGuid;
+					const own = fixture.partitions.find((p) => p.index === index);
+					assert.ok(own);
+					return own.uniqueGuid;
+				},
+			});
+			assert.notDeepEqual(await readVhdxIdentity(w.image), want);
+			w.standIn.update((model) => knowImage(model, w.image, dataGuid(want)));
+
+			await w.controller.mount({
+				imagePath: w.image,
+				mountPoint: w.mountPoint,
+				format: "vhdx-ntfs",
+				chain: "chain-b",
+			});
+
+			assert.deepEqual(await readVhdxIdentity(w.image), want);
+		});
+	}
+
+	test("leaves the identity of an image Windows has attached already, and shows it at the folder", async () => {
+		const w = world();
+		const before = sha256(w.image);
+		const own = await readVhdxIdentity(w.image);
+		w.standIn.update((model) => knowImage(model, w.image, dataGuid(own), { attached: true }));
+
+		await w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" });
+
+		assert.equal(sha256(w.image), before);
+		assert.deepEqual(w.standIn.callsTo("Mount-DiskImage"), []);
+		assert.deepEqual(folderPaths(w), [VOLUME, `${w.mountPoint}\\`]);
+	});
+
+	test("an image that already carries its chain's identity is attached with one PowerShell run", async () => {
+		const w = world();
+		await assignWorktreeImageIdentity({ imagePath: w.image, format: "vhdx-ntfs", chain: "chain-b" });
+		const before = sha256(w.image);
+		const own = await readVhdxIdentity(w.image);
+		w.standIn.update((model) => knowImage(model, w.image, dataGuid(own)));
+
+		await w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" });
+
+		assert.equal(sha256(w.image), before);
+		assert.equal(powershellRuns(w), 1);
+		assert.deepEqual(w.standIn.read().attached, [w.image]);
+	});
+
+	test("without a chain, attaches the image with the identity it carries", async () => {
+		const w = world();
+		const before = sha256(w.image);
+		const own = await readVhdxIdentity(w.image);
+		w.standIn.update((model) => knowImage(model, w.image, dataGuid(own)));
+
+		await w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+
+		assert.equal(sha256(w.image), before);
+		assert.deepEqual(w.standIn.read().attached, [w.image]);
+	});
+
+	test("an image whose identity can't be read before attaching is still attached, and checked after", async () => {
+		const w = world();
+		writeFileSync(w.image, Buffer.alloc(64 * 1024));
+		w.standIn.update((model) => knowImage(model, w.image, "{0a0a0a0a-1111-4222-8333-444444444444}"));
+
+		await w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" });
+
+		assert.deepEqual(w.standIn.read().attached, [w.image]);
+		assert.deepEqual(folderPaths(w), [VOLUME, `${w.mountPoint}\\`]);
+	});
+
+	test("creates a missing mount folder, with its parents, without asking PowerShell", async () => {
+		const w = world();
+		const own = await readVhdxIdentity(w.image);
+		const nested = join(w.dir, "work", "trees", "repo");
+		w.standIn.update((model) => knowImage(model, w.image, dataGuid(own)));
+
+		await w.controller.prepareMountPoint!(nested);
+
+		assert.ok(existsSync(nested));
+		assert.equal(powershellRuns(w), 0);
+	});
+
+	test("refuses a second copy of a chain's image while the first is attached, and attaches nothing", async () => {
+		const w = world();
+		const own = await readVhdxIdentity(w.image);
+		const twin = join(w.dir, "images", "twin.vhdx");
+		w.standIn.update((model) => {
+			knowImage(model, w.image, dataGuid(own));
+			model.images[twin] = 5;
+			model.attached.push(twin);
+			model.disks.push({
+				...imageDisk(5, twin, "{5a5a5a5a-1111-4222-8333-444444444444}", OTHER_VOLUME),
+				Guid: `{${own.diskGuid}}`,
+			});
+		});
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "mount-mismatch");
+		assert.equal(error.retryable, false);
+		assert.equal(
+			error.message,
+			`Can't attach the worktree image "${w.image}": the attached disk image "${twin}" has the same disk identity, ` +
+				"so Windows would show one image's files in the other's folder. They are copies of the same snapshot chain. " +
+				"Close the session that uses the other worktree (its save detaches it), then try again; to use both at once, fork one into a new chain with `atomic snapshots fork`.",
+		);
+		assert.deepEqual(w.standIn.read().attached, [twin]);
+	});
+
+	test("refuses when Windows shows the image's partition with another GUID than the file holds", async () => {
+		const w = world();
+		w.standIn.update((model) => knowImage(model, w.image, "{6b6b6b6b-1111-4222-8333-444444444444}"));
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "mount-mismatch");
+		assert.equal(
+			error.message,
+			`Can't attach the worktree image "${w.image}": Windows reports its partition as {6b6b6b6b-1111-4222-8333-444444444444}, not the partition the image file holds. Nothing was mounted at "${w.mountPoint}". ` +
+				"Detach any other copy of this image (Get-DiskImage, Dismount-DiskImage in an administrator shell) and run the command again; if it happens again, restore the chain into a new folder with `atomic snapshots restore --chain CHAIN_ID --into DIR`.",
+		);
+		assert.deepEqual(w.standIn.read().attached, []);
+	});
+
+	test("refuses a folder that shows another disk's volume, naming that disk's image", async () => {
+		const w = world();
+		const own = await readVhdxIdentity(w.image);
+		const other = join(w.dir, "images", "other.vhdx");
+		w.standIn.update((model) => {
+			knowImage(model, w.image, dataGuid(own));
+			model.images[other] = 7;
+			model.attached.push(other);
+			const disk = imageDisk(7, other, "{7c7c7c7c-1111-4222-8333-444444444444}", OTHER_VOLUME);
+			disk.partitions[1]?.AccessPaths.push(`${w.mountPoint}\\`);
+			model.disks.push(disk);
+		});
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "mount-mismatch");
+		assert.equal(
+			error.message,
+			`The folder "${w.mountPoint}" shows another disk's volume (${other}), not this worktree's image "${w.image}". ` +
+				`Atomic didn't attach or save anything there. Check that volume for edits made in the folder, then remove the mount point in an administrator shell (mountvol "${w.mountPoint}\\" /D) and try again.`,
+		);
+		assert.deepEqual(w.standIn.read().attached, [other]);
+	});
+
+	test("says the other volume is unknown when Windows names none", async () => {
+		const w = world();
+		const own = await readVhdxIdentity(w.image);
+		w.standIn.update((model) => {
+			knowImage(model, w.image, dataGuid(own));
+			model.shadowedAfterAdd[`${w.mountPoint}\\`] = "";
+		});
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "mount-mismatch");
+		assert.match(
+			error.message,
+			/^The folder ".*" shows another disk's volume \(unknown\), not this worktree's image /u,
+		);
+	});
+
+	test("refuses to mount at a link that isn't a volume mount point", async () => {
+		const w = world();
+		const own = await readVhdxIdentity(w.image);
+		const link = join(w.dir, "link");
+		symlinkSync(join(w.dir, "gone"), link);
+		w.standIn.update((model) => knowImage(model, w.image, dataGuid(own)));
+
+		const error = await rejection(w.controller.mount({ imagePath: w.image, mountPoint: link, format: "vhdx-ntfs" }));
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "mount-mismatch");
+		assert.equal(error.retryable, false);
+		assert.equal(
+			error.message,
+			`"${link}" is a link (not a volume mount point), not a folder Atomic can attach a worktree image at. Remove the link or choose another folder.`,
+		);
+		assert.deepEqual(w.standIn.callsTo("Mount-DiskImage"), []);
+	});
+
+	test("names where a link leads when it isn't a volume mount point", async () => {
+		const w = world();
+		const link = join(w.dir, "link");
+		symlinkSync(join(w.dir, "gone"), link);
+		w.standIn.update((model) => {
+			model.staleMountPoints[`${link}\\`] = "\\??\\C:\\elsewhere";
+		});
+
+		const error = await rejection(w.controller.prepareMountPoint!(link));
+
+		assert.equal(
+			error.message,
+			`"${link}" is a link (\\??\\C:\\elsewhere), not a folder Atomic can attach a worktree image at. Remove the link or choose another folder.`,
+		);
+	});
+
+	test("reports a mount folder it couldn't make ready with what PowerShell said", async () => {
+		const w = world();
+		const link = join(w.dir, "stale");
+		symlinkSync(join(w.dir, "gone"), link);
+		w.standIn.update((model) => {
+			model.staleMountPoints[`${link}\\`] = "\\??\\Volume{33333333-aaaa-bbbb-cccc-000000000003}\\";
+			model.fail["AtomicMountPoint.Remove"] = "refused";
+		});
+
+		const error = await rejection(w.controller.prepareMountPoint!(link));
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.equal(error.retryable, false);
+		assert.match(
+			error.message,
+			new RegExp(
+				`^Failed to prepare the mount folder "${escapeRegExp(link)}": .*Could not remove the mount point of a missing volume at ${escapeRegExp(link)}\\\\$`,
+				"u",
+			),
+		);
+	});
+
+	test("reports an attach Windows refuses with what PowerShell said, and an access denial as missing privileges", async () => {
+		const w = world();
+		const own = await readVhdxIdentity(w.image);
+		w.standIn.update((model) => {
+			knowImage(model, w.image, dataGuid(own));
+			model.fail["Mount-DiskImage"] = "The file or directory is corrupted and unreadable.";
+		});
+
+		const failed = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+		assert.ok(isSnapshotError(failed));
+		assert.equal(failed.code, "io");
+		assert.equal(failed.retryable, false);
+		assert.ok(failed.message.startsWith(`Failed to mount VHDX "${w.image}" at "${w.mountPoint}": `), failed.message);
+		assert.ok(failed.message.endsWith("The file or directory is corrupted and unreadable."), failed.message);
+
+		w.standIn.update((model) => {
+			model.fail["Mount-DiskImage"] = "Access is denied.";
+		});
+		const denied = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+		assert.ok(isSnapshotError(denied));
+		assert.equal(denied.code, "privileges");
+		assert.ok(
+			denied.message.startsWith(
+				`Windows VHDX mount VHDX "${w.image}" at "${w.mountPoint}" requires Administrator privileges. ` +
+					"Run in an elevated shell, configure snapshots.mountHelper, or supply a custom mountController hook. (",
+			),
+			denied.message,
+		);
+		assert.ok(denied.message.endsWith("Access is denied.)"), denied.message);
+	});
+});
+
+controllerTest("detaching a worktree image with the built-in Windows controller", () => {
+	/** A world whose image is attached and shown at its folder. */
+	async function attached(change: (model: WindowsStorageModel, w: World) => void = () => {}): Promise<World> {
+		const w = world();
+		const own = await readVhdxIdentity(w.image);
+		w.standIn.update((model) => {
+			knowImage(model, w.image, dataGuid(own), { folder: w.mountPoint });
+			change(model, w);
+		});
+		return w;
+	}
+	const LOCKED = VOLUME.slice(0, -1);
+
+	test("removes the folder's path and detaches the image nothing uses, reporting nothing forced", async () => {
+		const w = await attached();
+
+		const outcome = await w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+
+		assert.equal(outcome, undefined);
+		assert.deepEqual(w.standIn.read().attached, []);
+		assert.deepEqual(folderPaths(w), [VOLUME]);
+	});
+
+	test("refuses to detach while programs use the worktree, naming each once, and keeps it attached", async () => {
+		const w = await attached((model) => {
+			model.lockFailures[LOCKED] = 3;
+			model.holders = ["4242\tCode.exe", "4242\tCode Helper.exe", "x\tnot-a-process", "77\tnode.exe"];
+		});
+
+		const error = await rejection(
+			w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "busy");
+		assert.equal(error.retryable, true);
+		assert.equal(
+			error.message,
+			`Windows can't detach the worktree image at "${w.mountPoint}" to save it, because programs are using the folder: Code.exe (pid 4242), node.exe (pid 77). ` +
+				"Stop them (or leave the folder and close them), then save again. To detach anyway, run `atomic snapshots save --force`: " +
+				"those programs then lose their open files and fail their writes.",
+		);
+		assert.equal(isUnnamedHolderRefusal(error), false);
+		assert.deepEqual(w.standIn.read().attached, [w.image]);
+		assert.deepEqual(folderPaths(w), [VOLUME, `${w.mountPoint}\\`]);
+	});
+
+	test("names at most eight programs that use the worktree", async () => {
+		const w = await attached((model) => {
+			model.lockFailures[LOCKED] = 3;
+			model.holders = Array.from({ length: 10 }, (_, i) => `${100 + i}\tp${i}.exe`);
+		});
+
+		const error = await rejection(
+			w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.match(
+			error.message,
+			/using the folder: p0\.exe \(pid 100\), p1\.exe \(pid 101\), p2\.exe \(pid 102\), p3\.exe \(pid 103\), p4\.exe \(pid 104\), p5\.exe \(pid 105\), p6\.exe \(pid 106\), p7\.exe \(pid 107\)\. Stop them/u,
+		);
+	});
+
+	test("says what may use the worktree when Windows names no program", async () => {
+		const w = await attached((model) => {
+			model.lockFailures[LOCKED] = 3;
+		});
+
+		const error = await rejection(
+			w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(
+			error.message.startsWith(
+				`Windows can't detach the worktree image at "${w.mountPoint}" to save it, because programs are using the folder (a shell or editor whose current folder is inside it, or a program watching it). Stop them`,
+			),
+			error.message,
+		);
+		assert.equal(isUnnamedHolderRefusal(error), true);
+	});
+
+	test("detaches anyway when only the processes the caller lets go use the worktree, and reports them", async () => {
+		const w = await attached((model) => {
+			model.lockFailures[LOCKED] = 4;
+			model.holdersQueue = [["31\tpwsh.exe", "32\tatomic.exe"], ["31\tpwsh.exe"]];
+		});
+
+		const outcome = await w.controller.unmount({
+			imagePath: w.image,
+			mountPoint: w.mountPoint,
+			format: "vhdx-ntfs",
+			forceWhenOnlyHeldBy: [31, 32],
+		});
+
+		assert.deepEqual(outcome, { forcedWhileInUse: ["pwsh.exe (pid 31)"] });
+		assert.deepEqual(w.standIn.read().attached, []);
+	});
+
+	test("keeps the programs the first ask named when the forced detach names none", async () => {
+		const w = await attached((model) => {
+			model.lockFailures[LOCKED] = 3;
+			model.holders = ["31\tpwsh.exe"];
+		});
+
+		const outcome = await w.controller.unmount({
+			imagePath: w.image,
+			mountPoint: w.mountPoint,
+			format: "vhdx-ntfs",
+			forceWhenOnlyHeldBy: [31],
+		});
+
+		assert.deepEqual(outcome, { forcedWhileInUse: ["pwsh.exe (pid 31)"] });
+		assert.equal(powershellRuns(w), 2);
+	});
+
+	test("refuses when any other program uses the worktree too", async () => {
+		const w = await attached((model) => {
+			model.lockFailures[LOCKED] = 3;
+			model.holders = ["31\tpwsh.exe", "40\teditor.exe"];
+		});
+
+		const error = await rejection(
+			w.controller.unmount({
+				imagePath: w.image,
+				mountPoint: w.mountPoint,
+				format: "vhdx-ntfs",
+				forceWhenOnlyHeldBy: [31],
+			}),
+		);
+
+		assert.match(error.message, /using the folder: pwsh\.exe \(pid 31\), editor\.exe \(pid 40\)\. Stop them/u);
+		assert.deepEqual(w.standIn.read().attached, [w.image]);
+		assert.equal(powershellRuns(w), 1);
+	});
+
+	test("refuses when Windows names nobody, even with processes the caller lets go", async () => {
+		const w = await attached((model) => {
+			model.lockFailures[LOCKED] = 6;
+		});
+
+		const error = await rejection(
+			w.controller.unmount({
+				imagePath: w.image,
+				mountPoint: w.mountPoint,
+				format: "vhdx-ntfs",
+				forceWhenOnlyHeldBy: [31],
+			}),
+		);
+		assert.equal(isUnnamedHolderRefusal(error), true);
+
+		const none = await rejection(
+			w.controller.unmount({
+				imagePath: w.image,
+				mountPoint: w.mountPoint,
+				format: "vhdx-ntfs",
+				forceWhenOnlyHeldBy: [],
+			}),
+		);
+		assert.ok(isSnapshotError(none));
+		assert.equal(none.code, "busy");
+		assert.deepEqual(w.standIn.read().attached, [w.image]);
+	});
+
+	test("with force, detaches in one run although programs use the worktree, and reports them", async () => {
+		const w = await attached((model) => {
+			model.lockFailures[LOCKED] = 3;
+			model.holders = ["40\teditor.exe"];
+		});
+
+		const outcome = await w.controller.unmount({
+			imagePath: w.image,
+			mountPoint: w.mountPoint,
+			format: "vhdx-ntfs",
+			force: true,
+		});
+
+		assert.deepEqual(outcome, { forcedWhileInUse: ["editor.exe (pid 40)"] });
+		assert.deepEqual(w.standIn.read().attached, []);
+		assert.equal(powershellRuns(w), 1);
+	});
+
+	test("says nothing was saved when another program opens the image file during the detach, and names it", async () => {
+		const w = await attached((model) => {
+			model.fail["Dismount-DiskImage"] =
+				"The process cannot access the file because it is being used by another process.";
+			model.failId["Dismount-DiskImage"] = "HRESULT 0x80070020";
+			model.holders = ["9\tbackup.exe"];
+		});
+
+		const error = await rejection(
+			w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "busy");
+		assert.equal(error.retryable, true);
+		assert.equal(
+			error.message,
+			`Nothing was saved: Windows couldn't finish detaching the worktree at "${w.mountPoint}", because another program (backup.exe (pid 9)) opened its image "${w.image}" meanwhile. ` +
+				"Close that program, such as a backup or sync tool, then save again.",
+		);
+	});
+
+	test("reports any other failed detach with what PowerShell said", async () => {
+		const w = await attached((model) => {
+			model.fail["Dismount-DiskImage"] = "The device is not ready.";
+		});
+
+		const error = await rejection(
+			w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.ok(error.message.startsWith(`Failed to dismount VHDX "${w.image}": `), error.message);
+		assert.ok(error.message.endsWith("The device is not ready."), error.message);
+	});
+});
+
+controllerTest("the current folder of a process inside a worktree the Windows controller detaches", () => {
+	async function attachedFrom(): Promise<World & { readonly inside: string }> {
+		const w = world();
+		const own = await readVhdxIdentity(w.image);
+		w.standIn.update((model) => knowImage(model, w.image, dataGuid(own), { folder: w.mountPoint }));
+		const inside = join(w.mountPoint, "src");
+		mkdirSync(inside);
+		process.chdir(inside);
+		return { ...w, inside };
+	}
+
+	test("moves out of the worktree to detach it, and back once it is attached again", async () => {
+		const w = await attachedFrom();
+
+		await w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+		assert.equal(process.cwd(), w.dir);
+
+		await w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+		assert.equal(process.cwd(), w.inside);
+
+		process.chdir(w.dir);
+		await w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+		assert.equal(process.cwd(), w.dir, "the folder is restored once");
+	});
+
+	test("goes back when the same folder is attached again under another spelling of its case", async () => {
+		const w = await attachedFrom();
+
+		await w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+		await w.controller.mount({ imagePath: w.image, mountPoint: join(w.dir, "REPO"), format: "vhdx-ntfs" });
+
+		assert.equal(process.cwd(), w.inside);
+	});
+
+	test("stays where it was when the detach is refused", async () => {
+		const w = await attachedFrom();
+		w.standIn.update((model) => {
+			model.lockFailures[VOLUME.slice(0, -1)] = 3;
+		});
+
+		await rejection(w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }));
+
+		assert.equal(process.cwd(), w.inside);
+	});
+
+	test("stays where it was when the detach fails", async () => {
+		const w = await attachedFrom();
+		w.standIn.update((model) => {
+			model.fail["Dismount-DiskImage"] = "The device is not ready.";
+		});
+
+		await rejection(w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }));
+
+		assert.equal(process.cwd(), w.inside);
+	});
+
+	test("a process outside the worktree stays where it is", async () => {
+		const w = await attachedFrom();
+		process.chdir(w.dir);
+
+		await w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+		process.chdir(join(w.dir, "images"));
+		await w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+
+		assert.equal(process.cwd(), join(w.dir, "images"));
+	});
+});
+
+controllerTest("what the built-in Windows controller says is mounted and attached", () => {
+	test("names the image whose volume a folder shows, with or without a trailing backslash", async () => {
+		const w = world();
+		w.standIn.update((model) => knowImage(model, w.image, "{P3}", { folder: w.mountPoint }));
+
+		assert.equal(await w.controller.mountedImagePath!(w.mountPoint), w.image);
+		assert.equal(await w.controller.mountedImagePath!(`${w.mountPoint}\\\\`), w.image);
+		assert.equal(await w.controller.isMounted!(w.mountPoint), true);
+	});
+
+	test("names the disk when the folder shows a disk that isn't an image", async () => {
+		const w = world();
+		w.standIn.update((model) => {
+			const disk = imageDisk(4, "", "{P4}", OTHER_VOLUME);
+			disk.partitions[1]?.AccessPaths.push(`${w.mountPoint}\\`);
+			model.disks.push(disk);
+		});
+
+		assert.equal(await w.controller.mountedImagePath!(w.mountPoint), "MOUNTED:4");
+	});
+
+	test("finds nothing at a folder that shows no volume", async () => {
+		const w = world();
+		w.standIn.update((model) => knowImage(model, w.image, "{P3}", { attached: true }));
+
+		assert.equal(await w.controller.mountedImagePath!(w.mountPoint), undefined);
+		assert.equal(await w.controller.isMounted!(w.mountPoint), false);
+	});
+
+	test("says it can't tell, and why, when Windows doesn't answer", async () => {
+		const w = world();
+		w.standIn.update((model) => {
+			model.fail["Get-Partition"] = "The service is unavailable.";
+		});
+
+		const error = await rejection(w.controller.mountedImagePath!(w.mountPoint));
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.equal(error.retryable, true);
+		assert.equal(
+			error.message,
+			`Windows couldn't tell whether a worktree image is mounted at "${w.mountPoint}": The service is unavailable.`,
+		);
+		await assert.rejects(w.controller.isMounted!(w.mountPoint), /couldn't tell/u);
+	});
+
+	test("reports an image as attached only while Windows has it attached", async () => {
+		const w = world();
+		w.standIn.update((model) => knowImage(model, w.image, "{P3}"));
+		assert.deepEqual(await w.controller.attachedDevices!(w.image), []);
+
+		w.standIn.update((model) => {
+			model.attached.push(w.image);
+		});
+		assert.deepEqual(await w.controller.attachedDevices!(w.image), [w.image]);
+
+		assert.deepEqual(await w.controller.attachedDevices!(join(w.dir, "images", "missing.vhdx")), []);
+	});
+
+	test("throws what Windows said when it can't tell whether an image is attached", async () => {
+		const w = world();
+		w.standIn.update((model) => {
+			knowImage(model, w.image, "{P3}");
+			model.fail["Get-DiskImage"] = "The virtual disk service is stopping.";
+		});
+
+		await assert.rejects(w.controller.attachedDevices!(w.image), /The virtual disk service is stopping\./u);
+	});
+
+	test("accepts a folder that shows this image's volume or none, and refuses one that shows another image", async () => {
+		const w = world();
+		const other = join(w.dir, "images", "other.vhdx");
+		w.standIn.update((model) => knowImage(model, w.image, "{P3}", { folder: w.mountPoint }));
+		await w.controller.verifyMountIdentity!({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+		await w.controller.verifyMountIdentity!({
+			imagePath: w.image,
+			mountPoint: join(w.dir, "elsewhere"),
+			format: "vhdx-ntfs",
+		});
+
+		const error = await rejection(
+			w.controller.verifyMountIdentity!({ imagePath: other, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "mount-mismatch");
+		assert.equal(
+			error.message,
+			`The folder "${w.mountPoint}" shows another disk's volume (${w.image}), not this worktree's image "${other}". ` +
+				`Atomic didn't attach or save anything there. Check that volume for edits made in the folder, then remove the mount point in an administrator shell (mountvol "${w.mountPoint}\\" /D) and try again.`,
+		);
+	});
+
+	test("reports a volume check that fails with what PowerShell said", async () => {
+		const w = world();
+		w.standIn.update((model) => {
+			knowImage(model, w.image, "{P3}", { folder: w.mountPoint });
+			model.fail["Get-Partition"] = "The service is unavailable.";
+		});
+
+		const error = await rejection(
+			w.controller.verifyMountIdentity!({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.ok(error.message.startsWith(`Failed to check which volume "${w.mountPoint}" shows: `), error.message);
+		assert.ok(error.message.endsWith("The service is unavailable."), error.message);
+	});
+});
+
+controllerTest("creating a worktree image with the built-in Windows controller", () => {
+	test("refuses an image format Windows can't make, before running anything", async () => {
+		const w = world();
+
+		const error = await rejection(
+			w.controller.createImage!({ imagePath: w.image, sizeBytes: 1 << 30, format: "apfs-sparseimage" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "os-mismatch");
+		assert.equal(error.retryable, false);
+		assert.equal(error.message, `Windows cannot create image format "apfs-sparseimage" (expected "vhdx-ntfs").`);
+		assert.equal(powershellRuns(w), 0);
+	});
+
+	test("makes the image's folder, then asks diskpart for the disk", async () => {
+		const w = world();
+		const image = join(w.dir, "new", "images", "wt.vhdx");
+
+		await w.controller.createImage!({ imagePath: image, sizeBytes: 64 * 1024 * 1024, format: "vhdx-ntfs" });
+
+		assert.ok(existsSync(dirname(image)));
+		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
+		assert.match(
+			w.standIn.callsTo("diskpart.exe")[0]?.[0] ?? "",
+			/^create vdisk file=".*wt\.vhdx" maximum=64 type=expandable \| /u,
+		);
+	});
+
+	test("reports a failed diskpart with its exit code and output", async () => {
+		const w = world();
+		w.standIn.update((model) => {
+			model.diskpartExit = 5;
+			model.diskpartOutput = "Virtual Disk Service error: The file system is incompatible.";
+		});
+
+		const error = await rejection(
+			w.controller.createImage!({ imagePath: w.image, sizeBytes: 64 * 1024 * 1024, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.ok(error.message.startsWith(`Failed to create VHDX "${w.image}": `), error.message);
+		assert.ok(
+			error.message.endsWith(
+				"diskpart failed (exit 5): Virtual Disk Service error: The file system is incompatible.",
+			),
+			error.message,
+		);
+	});
+});
+
+controllerTest("attaching a Windows worktree image read-only to check it", () => {
+	async function detached(): Promise<World & { readonly folder: string }> {
+		const w = world();
+		const folder = join(w.dir, "check");
+		mkdirSync(folder);
+		w.standIn.update((model) => knowImage(model, w.image, "{P3}"));
+		return { ...w, folder };
+	}
+
+	test("attaches the image read-only at the folder, and the returned function takes it away again", async () => {
+		const w = await detached();
+
+		const detach = await attachImageReadOnly(w.image, "vhdx-ntfs", w.folder);
+
+		assert.deepEqual(w.standIn.callsTo("Mount-DiskImage"), [[w.image, "Access=ReadOnly"]]);
+		assert.deepEqual(folderPaths(w), [VOLUME, `${w.folder}\\`]);
+		await detach();
+		assert.deepEqual(w.standIn.read().attached, []);
+		assert.deepEqual(folderPaths(w), [VOLUME]);
+	});
+
+	test("refuses an image that is attached already, with what PowerShell said, and leaves it attached", async () => {
+		const w = await detached();
+		w.standIn.update((model) => {
+			model.attached.push(w.image);
+		});
+
+		const error = await rejection(attachImageReadOnly(w.image, "vhdx-ntfs", w.folder));
+
+		assert.ok(error.message.startsWith(`Read-only attach failed for "${w.image}": `), error.message);
+		assert.ok(error.message.endsWith(`The image is attached already: ${w.image}`), error.message);
+		assert.deepEqual(w.standIn.read().attached, [w.image]);
+	});
+
+	test("reports a detach that fails with what PowerShell said", async () => {
+		const w = await detached();
+		const detach = await attachImageReadOnly(w.image, "vhdx-ntfs", w.folder);
+		w.standIn.update((model) => {
+			model.fail["Dismount-DiskImage"] = "The device is not ready.";
+		});
+
+		const error = await rejection(detach());
+
+		assert.ok(error.message.startsWith(`Detaching "${w.image}" failed: `), error.message);
+		assert.ok(error.message.endsWith("The device is not ready."), error.message);
+	});
+
+	test("does nothing when stopped before it starts", async () => {
+		const w = await detached();
+		const stop = new AbortController();
+		stop.abort();
+
+		await assert.rejects(attachImageReadOnly(w.image, "vhdx-ntfs", w.folder, stop.signal), { name: "AbortError" });
+
+		assert.equal(powershellRuns(w), 0);
+	});
+
+	test("finishes an attach it was stopped during, detaches it, then stops", async () => {
+		const w = await detached();
+		const stop = new AbortController();
+
+		const attaching = attachImageReadOnly(w.image, "vhdx-ntfs", w.folder, stop.signal);
+		stop.abort();
+
+		await assert.rejects(attaching, { name: "AbortError" });
+		assert.deepEqual(w.standIn.callsTo("Mount-DiskImage"), [[w.image, "Access=ReadOnly"]]);
+		assert.deepEqual(w.standIn.read().attached, []);
+		assert.deepEqual(folderPaths(w), [VOLUME]);
+	});
+
+	test("has no read-only attach for Linux images", async () => {
+		const w = await detached();
+
+		await assert.rejects(attachImageReadOnly(w.image, "xfs-raw", w.folder), {
+			message: `Atomic has no read-only attach for "xfs-raw" images.`,
+		});
+		assert.equal(powershellRuns(w), 0);
+	});
+});
+
+describe("giving a worktree image its disk identity", () => {
+	function fixture(name: string): string {
+		const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-vhdx-assign-")));
+		cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+		return writeVhdxFixture(join(dir, name));
+	}
+
+	test("gives every image of one chain the same identity, unlike the image's own and another chain's", async () => {
+		const first = fixture("first.vhdx");
+		const second = fixture("second.vhdx");
+		const other = fixture("other.vhdx");
+		const own = await readVhdxIdentity(first);
+
+		await assignWorktreeImageIdentity({ imagePath: first, format: "vhdx-ntfs", chain: "chain-c" });
+		await assignWorktreeImageIdentity({ imagePath: second, format: "vhdx-ntfs", chain: "chain-c" });
+		await assignWorktreeImageIdentity({ imagePath: other, format: "vhdx-ntfs", chain: "chain-d" });
+
+		const chainC = await readVhdxIdentity(first);
+		assert.deepEqual(await readVhdxIdentity(second), chainC);
+		assert.notEqual(chainC.diskGuid, own.diskGuid);
+		assert.notEqual((await readVhdxIdentity(other)).diskGuid, chainC.diskGuid);
+	});
+
+	test("gives an image of no chain a fresh identity each time", async () => {
+		const first = fixture("first.vhdx");
+		const second = fixture("second.vhdx");
+		const own = await readVhdxIdentity(first);
+
+		await assignWorktreeImageIdentity({ imagePath: first, format: "vhdx-ntfs" });
+		await assignWorktreeImageIdentity({ imagePath: second, format: "vhdx-ntfs" });
+
+		const a = await readVhdxIdentity(first);
+		const b = await readVhdxIdentity(second);
+		assert.notEqual(a.diskGuid, own.diskGuid);
+		assert.notEqual(a.diskGuid, b.diskGuid);
+		assert.notEqual(a.virtualDiskId, b.virtualDiskId);
+	});
+
+	test("leaves images of other formats as they are", async () => {
+		const image = fixture("image.img");
+		const before = sha256(image);
+
+		await assignWorktreeImageIdentity({ imagePath: image, format: "xfs-raw", chain: "chain-c" });
+		await assignWorktreeImageIdentity({ imagePath: image, format: "apfs-sparseimage", chain: "chain-c" });
+
+		assert.equal(sha256(image), before);
+	});
+});
+
+function escapeRegExp(text: string): string {
+	return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}

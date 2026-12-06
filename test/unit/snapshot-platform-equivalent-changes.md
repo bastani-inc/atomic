@@ -1,0 +1,9 @@
+# Changes to the platform snapshot code that can't change what it does
+
+Mutation testing changes the code one small step at a time and runs the tests against each change. A change that no test
+notices is either a missing test or a change that can't make any difference. This file lists the second kind for the
+platform and native snapshot code, one line per change, with the reason it can't make a difference.
+
+- image-platform.ts createWindowsMountController unmount: changing `forceWhenOnlyHeldBy?.length` to `true` can't change behaviour because `heldOnlyBy` is false for an empty or missing process list: no program the system names is in it.
+- image-platform.ts createWindowsMountController unmount: dropping `!force` from the check before the second, forced detach can't change behaviour because the Windows detach script run with `force` never exits with code 3; it detaches whoever holds the worktree.
+- image-platform.ts createMacOsMountController mountedImagePath: dropping the `^` anchor from `/^(.+) on (.+) \(/u` can't change behaviour because a line that matches anywhere also matches from its first character: `(.+)` takes in whatever comes before.
