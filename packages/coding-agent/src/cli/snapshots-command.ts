@@ -315,6 +315,17 @@ function parseExpectArg(raw: string): unknown {
 	}
 }
 
+/**
+ * Lets `atomic snapshots … | head` end quietly: once the reader closes the pipe, output that can no longer be
+ * delivered is dropped instead of crashing with an unhandled `write EPIPE`. Any other stream error is thrown as before.
+ */
+export function endQuietlyWhenReaderCloses(stream: NodeJS.WritableStream & { destroy(): void }): void {
+	stream.on("error", (error: NodeJS.ErrnoException) => {
+		if (error.code !== "EPIPE") throw error;
+		stream.destroy();
+	});
+}
+
 export async function runSnapshotsCommand(args: readonly string[], context: SnapshotsCommandContext): Promise<number> {
 	const out = context.stdout ?? ((line: string) => console.log(line));
 	const errOut = context.stderr ?? ((line: string) => console.error(line));

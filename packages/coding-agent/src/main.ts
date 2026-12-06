@@ -301,7 +301,8 @@ export async function main(argv: string[], options?: MainOptions) {
 		return;
 	}
 	if (args[0] === "snapshots") {
-		const { runSnapshotsCommand } = await import("./cli/snapshots-command.js");
+		const { endQuietlyWhenReaderCloses, runSnapshotsCommand } = await import("./cli/snapshots-command.js");
+		endQuietlyWhenReaderCloses(process.stdout);
 		process.exitCode = await runSnapshotsCommand(args.slice(1), { cwd, agentDir });
 		await exitAfterCommand();
 		return;
