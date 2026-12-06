@@ -896,6 +896,10 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 		readonly denyExitCode?: number;
 		/** A file that holds the folder's rules across runs: `/deny` adds the deny to it, `/save` reads it. */
 		readonly rulesFile?: string;
+		/** How the mounted volume's partition lists its access paths (the folder, and the volume's own name). */
+		readonly accessPaths?: readonly string[];
+		/** Whether mountvol shows the volume mounted at the folder. */
+		readonly volumeShown?: boolean;
 	}) => {
 		const dir = makeTempDir();
 		const folder = "C:\\work\\repo";
@@ -904,7 +908,8 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 			`$global:looks = @(${options.kinds.map((kind) => `'${kind}'`).join(", ")})`,
 			"$global:look = 0",
 			"function Get-Item { $kind = $global:looks[[Math]::Min($global:look, $global:looks.Count - 1)]; $global:look++; [pscustomobject]@{ Attributes = $(if ($kind -eq 'folder') { [System.IO.FileAttributes]'Directory' } elseif ($kind -eq 'file') { [System.IO.FileAttributes]'Archive' } else { [System.IO.FileAttributes]'Directory, ReparsePoint' }) } }",
-			`function Get-Partition { $kind = $global:looks[[Math]::Max(0, [Math]::Min($global:look - 1, $global:looks.Count - 1))]; if ($kind -eq 'mounted') { [pscustomobject]@{ AccessPaths = @('${folder}\\', '\\\\?\\Volume{v}\\') } } }`,
+			`function Get-Partition { $kind = $global:looks[[Math]::Max(0, [Math]::Min($global:look - 1, $global:looks.Count - 1))]; if ($kind -eq 'mounted') { [pscustomobject]@{ DiskNumber = 3; AccessPaths = @(${(options.accessPaths ?? [`${folder}\\`, "\\\\?\\Volume{v}\\"]).map((path) => `'${path}'`).join(", ")}) } } }`,
+			`function mountvol.exe { $kind = $global:looks[[Math]::Max(0, [Math]::Min($global:look - 1, $global:looks.Count - 1))]; if ($kind -eq 'mounted' -and $${options.volumeShown ?? true}) { '    \\\\?\\Volume{v}\\' } else { Write-Error 'The file or directory is not a reparse point.' } }`,
 			`function Get-Disk { [pscustomobject]@{ Location = '${options.mountedDisk ?? "C:\\images\\wt.vhdx"}' } }`,
 			`function icacls.exe { Add-Content -LiteralPath '${callsLog}' -Value ($args -join ' '); $global:LASTEXITCODE = 0; $rules = $(if ('${options.rulesFile ?? ""}') { Get-Content -Raw -LiteralPath '${options.rulesFile ?? ""}' } else { '${options.rules}' }); if ($args -contains '/deny') { if (${options.denyExitCode ?? 0} -ne 0) { Write-Error 'Access is denied.'; $global:LASTEXITCODE = ${options.denyExitCode ?? 0}; return }; if ('${options.rulesFile ?? ""}') { Set-Content -NoNewline -LiteralPath '${options.rulesFile ?? ""}' -Value ($rules -replace '^D:([A-Z]*)', 'D:$1(D;OICI;0x6;;;WD)') } }; $i = [array]::IndexOf($args, '/save'); if ($i -ge 0) { Set-Content -LiteralPath $args[$i + 1] -Encoding Unicode -Value ("repo` +
 				"`r`n" +
@@ -1067,6 +1072,87 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 		assert.equal(answer, "DENIED");
 		assert.ok(icacls[0]!.endsWith("/L"), "set on the folder, not through it");
 	});
+
+	test("a folder the worktree's own image is mounted at is told by the volume there, whatever the spelling", () => {
+		const own = (options: { accessPaths: readonly string[]; volumeShown: boolean; mountedDisk?: string }) =>
+			run({ kinds: ["mounted"], rules: everyoneDenied, image: "C:\\images\\wt.vhdx", ...options }).answer;
+		assert.equal(
+			own({ accessPaths: ["c:/WORK/Repo"], volumeShown: false }),
+			"DENIED",
+			"case, slashes, no trailing \\",
+		);
+		assert.equal(own({ accessPaths: ["\\\\?\\C:\\work\\repo\\"], volumeShown: false }), "DENIED", "a \\\\?\\ prefix");
+		assert.equal(
+			own({ accessPaths: ["\\\\?\\Volume{v}\\"], volumeShown: true }),
+			"DENIED",
+			"the partition lists only the volume mountvol shows at the folder",
+		);
+		assert.equal(
+			own({ accessPaths: ["C:\\work\\repo\\"], volumeShown: true, mountedDisk: "c:/IMAGES/WT.vhdx" }),
+			"DENIED",
+			"the image's path spelled another way",
+		);
+		assert.equal(
+			own({ accessPaths: [], volumeShown: true }),
+			"NOT_DENIED\ta volume Atomic didn't mount there is mounted at it, so Atomic left it alone",
+			"a volume no partition lists",
+		);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"detaching a plain worktree and mounting it again, as a save does, finds nothing to report",
+		async () => {
+			// The worktree's own volume is mounted at W, and Windows lists that folder spelled another way (`\` and a
+			// `\\?\` prefix). The script itself runs, with stand-ins for what it asks Windows that follow the mount.
+			const dir = makeTempDir();
+			const mountPoint = join(dir, "wt");
+			mkdirSync(mountPoint);
+			const imagePath = join(dir, "image.vhdx");
+			const state = join(dir, "state");
+			const rules = join(dir, "rules.txt");
+			writeFileSync(state, "mounted");
+			writeFileSync(rules, "D:AI(D;OICI;0x6;;;WD)(A;OICIID;FA;;;BA)");
+			const mounted = `(Get-Content -Raw -LiteralPath '${state}').Trim() -eq 'mounted'`;
+			writeFileSync(
+				join(fakeBin, "standins.ps1"),
+				[
+					`function Get-Item { [pscustomobject]@{ Attributes = $(if (${mounted}) { [System.IO.FileAttributes]'Directory, ReparsePoint' } else { [System.IO.FileAttributes]'Directory' }) } }`,
+					`function Get-Partition { if (${mounted}) { [pscustomobject]@{ DiskNumber = 3; AccessPaths = @('\\\\?\\${mountPoint.replaceAll("/", "\\")}\\', '\\\\?\\Volume{v}\\') } } }`,
+					`function mountvol.exe { if (${mounted}) { '    \\\\?\\Volume{v}\\' } else { Write-Error 'The file or directory is not a reparse point.' } }`,
+					`function Get-Disk { [pscustomobject]@{ Location = '${imagePath}' } }`,
+					`function icacls.exe { $global:LASTEXITCODE = 0; $r = Get-Content -Raw -LiteralPath '${rules}'; if ($args -contains '/deny' -and $r -notmatch '\\(D;OICI;0x6;;;WD\\)') { Set-Content -NoNewline -LiteralPath '${rules}' -Value ($r -replace '^D:([A-Z]*)', 'D:$1(D;OICI;0x6;;;WD)') }; $i = [array]::IndexOf($args, '/save'); if ($i -ge 0) { Set-Content -LiteralPath $args[$i + 1] -Encoding Unicode -Value ("wt\`r\`n" + $r) } }`,
+				].join("\n"),
+			);
+			const pwsh = spawnSync("sh", ["-c", "command -v pwsh"], { encoding: "utf8" }).stdout.trim();
+			writeFileSync(
+				join(fakeBin, "powershell.exe"),
+				[
+					"#!/bin/sh",
+					'd=$(dirname "$0"); script=$6',
+					'case "$script" in',
+					`  *"S-1-1-0:(OI)(CI)(WD,AD)"*) ATOMIC_TEST_SCRIPT="$(cat "$d/standins.ps1"); $script" exec '${pwsh}' -NoProfile -NonInteractive -Command 'Invoke-Expression $env:ATOMIC_TEST_SCRIPT' ;;`,
+					// The mount script also detaches the image when it can't mount it, so it is told apart first.
+					`  *Add-PartitionAccessPath*) printf mounted > '${state}' ;;`,
+					`  *Dismount-DiskImage*) printf detached > '${state}' ;;`,
+					"esac",
+					"exit 0",
+					"",
+				].join("\n"),
+			);
+			const controller = createDefaultMountController("win32");
+
+			await controller.unmount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+			assert.equal(readFileSync(state, "utf8"), "detached");
+			await controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" });
+			assert.equal(readFileSync(state, "utf8"), "mounted");
+			assert.equal(unprotectedWorktreeFolder(mountPoint), undefined);
+			assert.equal(
+				readFileSync(rules, "utf8"),
+				"D:AI(D;OICI;0x6;;;WD)(A;OICIID;FA;;;BA)",
+				"and the rules stay as they were",
+			);
+		},
+	);
 
 	test("a folder another disk is mounted at, or one whose image isn't known, is left alone", () => {
 		const other = run({
