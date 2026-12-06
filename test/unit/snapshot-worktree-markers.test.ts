@@ -472,6 +472,36 @@ describe("the listing a chain marker records", () => {
 		assert.equal(existsSync(file), false);
 	});
 
+	test("no listing is removed while a marker that may name it can't be read", async () => {
+		const stateDir = makeStateDir();
+		const fields = await listingFieldsForMarker(stateDir, "snap-6", Promise.resolve(recorded), {
+			inBackground: true,
+		});
+		const named = chainMarker({ ...fields, snapshotId: "snap-6" });
+		await recordedListingOf(stateDir, named);
+		await writeChainMarker(stateDir, named);
+		const file = join(stateDir, `background-listing-${fields.backgroundListing?.readId}.json`);
+
+		// A pending marker that isn't one Atomic would adopt (here an older version) may still name the listing.
+		writeFileSync(pendingSaveMarkerPath(stateDir), JSON.stringify({ ...named, version: 1 }));
+		await writeChainMarker(stateDir, chainMarker({ snapshotId: "" }));
+		assert.ok(existsSync(file), "the malformed pending marker still names it");
+
+		// One that can't be parsed at all: nothing is removed, not even an old file nothing else names.
+		const orphan = join(stateDir, "background-listing-22222222-2222-4222-8222-222222222222.json");
+		writeFileSync(orphan, JSON.stringify({ version: 1 }));
+		const anHourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+		utimesSync(orphan, anHourAgo, anHourAgo);
+		writeFileSync(pendingSaveMarkerPath(stateDir), "{ half a marker");
+		await writeChainMarker(stateDir, chainMarker({ snapshotId: "" }));
+		assert.ok(existsSync(file));
+		assert.ok(existsSync(orphan));
+
+		await clearPendingSaveMarker(stateDir);
+		await writeChainMarker(stateDir, chainMarker({ snapshotId: "" }));
+		assert.equal(existsSync(orphan), false);
+	});
+
 	test("a background read that finds nothing to record leaves the listing unknown", async () => {
 		const stateDir = makeStateDir();
 		const fields = await listingFieldsForMarker(stateDir, "snap-1", Promise.resolve(undefined), {
