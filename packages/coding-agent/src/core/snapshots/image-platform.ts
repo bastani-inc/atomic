@@ -2682,42 +2682,73 @@ export async function attachImageReadOnly(
 /** Shadow copies this process made for saves that are still diffing them. */
 const liveShadowIds = new Set<string>();
 
-/** Where a Windows save records the shadow copy it is making of the drive holding `imagePath`. */
-function shadowMarkerPath(imagePath: string): string {
-	return join(dirname(imagePath), `.${basename(imagePath)}.shadow.json`);
+/** The start of the names of the files where Windows saves record the shadow copies they make for `imagePath`. */
+function shadowMarkerPrefix(imagePath: string): string {
+	return `.${basename(imagePath)}.shadow.`;
 }
 
 /**
- * Deletes the shadow copy an earlier save of `imagePath` recorded but couldn't delete, if any. A save killed in the
- * moment between Windows making a shadow copy and the id being written leaves one Atomic can't prove is its own; it
- * stays (`vssadmin list shadows` shows it) rather than Atomic guessing.
+ * A new file, next to the image, where one save records the shadow copy it is making of the drive holding
+ * `imagePath`. Each save has its own, so no save overwrites what another recorded.
  */
-async function deleteLeftoverShadow(imagePath: string): Promise<void> {
-	const marker = shadowMarkerPath(imagePath);
+function newShadowMarkerPath(imagePath: string): string {
+	return join(dirname(imagePath), `${shadowMarkerPrefix(imagePath)}${process.pid}-${randomUUID()}.json`);
+}
+
+/**
+ * Deletes the shadow copies earlier saves of `imagePath` recorded but couldn't delete: every save's record next to
+ * the image, the one an earlier version kept for the image (`.<image>.shadow.json`) included.
+ */
+async function deleteLeftoverShadows(imagePath: string): Promise<void> {
+	const folder = dirname(imagePath);
+	const prefix = shadowMarkerPrefix(imagePath);
+	let names: string[];
+	try {
+		names = await readdir(folder);
+	} catch {
+		return;
+	}
+	for (const name of names) {
+		if (name.startsWith(prefix) && name.endsWith(".json")) await deleteLeftoverShadow(imagePath, join(folder, name));
+	}
+}
+
+/**
+ * Deletes the shadow copy one save of `imagePath` recorded in `marker`, and the record, unless the process that made
+ * it still runs (it keeps both for a later save). A save killed in the moment between Windows making a shadow copy and
+ * the id being written leaves one Atomic can't prove is its own; it stays (`vssadmin list shadows` shows it) rather
+ * than Atomic guessing.
+ */
+async function deleteLeftoverShadow(imagePath: string, marker: string): Promise<void> {
 	let recorded: { readonly shadowId?: unknown; readonly pid?: unknown; readonly startedAt?: unknown };
 	try {
 		recorded = JSON.parse(await readFile(marker, "utf8")) as typeof recorded;
 	} catch {
 		return;
 	}
+	const shadowId =
+		typeof recorded.shadowId === "string" && /^\{[0-9A-Fa-f-]{36}\}$/u.test(recorded.shadowId)
+			? recorded.shadowId
+			: undefined;
 	// A save still running in this process owns its shadow copy; the script leaves one whose maker still runs.
-	if (typeof recorded.shadowId === "string" && liveShadowIds.has(recorded.shadowId)) return;
-	if (typeof recorded.shadowId === "string" && /^\{[0-9A-Fa-f-]{36}\}$/u.test(recorded.shadowId)) {
-		const owner =
-			typeof recorded.pid === "number" &&
-			Number.isSafeInteger(recorded.pid) &&
-			recorded.pid !== process.pid &&
-			typeof recorded.startedAt === "string" &&
-			!Number.isNaN(Date.parse(recorded.startedAt))
-				? { pid: recorded.pid, startedAt: recorded.startedAt }
-				: undefined;
+	if (shadowId !== undefined && liveShadowIds.has(shadowId)) return;
+	const owner =
+		typeof recorded.pid === "number" &&
+		Number.isSafeInteger(recorded.pid) &&
+		recorded.pid !== process.pid &&
+		typeof recorded.startedAt === "string" &&
+		!Number.isNaN(Date.parse(recorded.startedAt))
+			? { pid: recorded.pid, startedAt: recorded.startedAt }
+			: undefined;
+	if (shadowId !== undefined || owner !== undefined) {
+		// Without an id the script only checks the maker: nothing matches an empty id.
 		const res = await runCommandAsync("powershell.exe", [
 			"-NoProfile",
 			"-NonInteractive",
 			"-ExecutionPolicy",
 			"Bypass",
 			"-Command",
-			`${windowsLeftoverShadowCleanupScript(imagePath, recorded.shadowId, owner)}; exit 0`,
+			`${windowsLeftoverShadowCleanupScript(imagePath, shadowId ?? "", owner)}; exit 0`,
 		]).catch(() => undefined);
 		if (res?.exitCode !== 0 || res.stdout.includes("OWNER_RUNNING")) return;
 	}
@@ -3670,7 +3701,7 @@ function createWindowsMountController(): SnapshotMountController {
 				throw windowsCommandFailure(`dismount VHDX "${imagePath}"`, res);
 			}
 			if (movedOff) cwdToRestoreByMount.set(resolve(mountPoint).toUpperCase(), previousCwd);
-			await deleteLeftoverShadow(imagePath);
+			await deleteLeftoverShadows(imagePath);
 			if (unprotectedBefore !== undefined) {
 				// This detach ran with the folder taking new files: that is reported even when it refuses them from now on.
 				noteUnprotectedFolder(mountPoint, unprotectedBefore);
@@ -3692,8 +3723,8 @@ function createWindowsMountController(): SnapshotMountController {
 		async checkpoint({ imagePath, mountPoint, signal }) {
 			// A shadow copy outlives a killed process or a power cut, so the save records it next to the image
 			// before making it and the next save (or detach) deletes what a crash left.
-			await deleteLeftoverShadow(imagePath);
-			const marker = shadowMarkerPath(imagePath);
+			await deleteLeftoverShadows(imagePath);
+			const marker = newShadowMarkerPath(imagePath);
 			const startedAt = new Date().toISOString();
 			await writeFile(marker, JSON.stringify({ startedAt, pid: process.pid }));
 			const res = await runPsRaw(
@@ -3713,7 +3744,7 @@ function createWindowsMountController(): SnapshotMountController {
 			}
 			const shadow = lines.find((line) => line.startsWith("SHADOW\t"))?.split("\t");
 			if (res.exitCode !== 0 || !shadow?.[1] || !shadow[2]) {
-				await deleteLeftoverShadow(imagePath);
+				await deleteLeftoverShadow(imagePath, marker);
 				const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
 				throw new SnapshotError({
 					code: "io",
