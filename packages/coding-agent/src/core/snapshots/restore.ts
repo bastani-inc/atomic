@@ -824,7 +824,7 @@ async function restoreSnapshotAttempt(
 					code: "chain-conflict",
 					message:
 						`"${mountPoint}" already holds generation ${headState.head.generation} of chain "${chain}", and it has unsaved changes; nothing was restored. ` +
-						`Run \`atomic snapshots fork --new-chain\` in that folder to keep them on a new chain, or \`atomic snapshots restore --force --into ${quoteShellWord(mountPoint)}\` (force: true) to discard them and restore generation ${headState.head.generation}.`,
+						`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountPoint)}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${quoteShellWord(mountPoint)}\` (force: true) to discard them and restore generation ${headState.head.generation}.`,
 					retryable: false,
 				});
 			}

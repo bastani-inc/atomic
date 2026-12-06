@@ -353,7 +353,7 @@ describe("an explicit restore of a worktree that already holds the head", () => 
 				isSnapshotError(error) &&
 				error.code === "chain-conflict" &&
 				error.message.includes("has unsaved changes; nothing was restored") &&
-				error.message.includes("`atomic snapshots fork --new-chain`") &&
+				error.message.includes(`\`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\``) &&
 				error.message.includes(`\`atomic snapshots restore --force --into ${quoteShellWord(env.mountA)}\``),
 		);
 		assert.equal(readFileSync(join(env.mountA, "unsaved.txt"), "utf8"), "edit");

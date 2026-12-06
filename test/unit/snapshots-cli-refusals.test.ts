@@ -185,7 +185,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		const worktree = join(tempDir, "wt");
 		restore.outcome = new SnapshotError({
 			code: "chain-conflict",
-			message: `"${worktree}" already holds generation 3 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain\` in that folder to keep them on a new chain, or \`atomic snapshots restore --force --into ${worktree}\` (force: true) to discard them and restore generation 3.`,
+			message: `"${worktree}" already holds generation 3 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain --worktree ${worktree}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${worktree}\` (force: true) to discard them and restore generation 3.`,
 		});
 		const refused = await run(["rollback", "--generation", "3", "--worktree", worktree]);
 		assert.equal(refused.code, 1);
@@ -204,7 +204,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			process.platform === "win32" ? `'${worktree}'` : `"${worktree.replace(/(["\\$`])/gu, "\\$1")}"`;
 		restore.outcome = new SnapshotError({
 			code: "chain-conflict",
-			message: `"${worktree}" already holds generation 2 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain\` in that folder to keep them on a new chain, or \`atomic snapshots restore --force --into ${quotedByEngine}\` (force: true) to discard them and restore generation 2.`,
+			message: `"${worktree}" already holds generation 2 of chain "c1", and it has unsaved changes; nothing was restored. Run \`atomic snapshots fork --new-chain --worktree ${quotedByEngine}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${quotedByEngine}\` (force: true) to discard them and restore generation 2.`,
 		});
 		const refused = await run(["restore", "--chain", "c1", "--into", worktree]);
 		assert.equal(refused.code, 1);
@@ -663,6 +663,29 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.ok(
 				result.stderr.endsWith(
 					`Your shell is inside the worktree; to fork it from outside instead, run \`cd ${dirname(inside)} && atomic snapshots fork --new-chain --worktree ${inside}\`.`,
+				),
+				result.stderr,
+			);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"fork --new-chain refused as busy by another program gives the fork command to run from outside",
+		async () => {
+			const worktree = join(tempDir, "wt");
+			restore.forkOutcomes = [
+				new SnapshotError({
+					code: "busy",
+					message: `Cannot detach macOS worktree image at "${worktree}" because it is busy (tried 3 times over 2 seconds). Close shells or editors inside the worktree or run \`atomic snapshots save --worktree ${worktree}\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files). (Resource busy)`,
+					retryable: true,
+				}),
+			];
+			const result = await run(["fork", "--new-chain", "--worktree", worktree]);
+			assert.equal(result.code, 1);
+			assert.doesNotMatch(result.stderr, /snapshots save/u);
+			assert.ok(
+				result.stderr.includes(
+					`Close shells or editors inside the worktree or run \`cd ${tempDir} && atomic snapshots fork --new-chain --worktree ${worktree}\` and retry. (Resource busy)`,
 				),
 				result.stderr,
 			);

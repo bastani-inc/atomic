@@ -319,19 +319,27 @@ const ENGINE_QUOTED_WORD = String.raw`(?:"(?:[^"\\]|\\.)*"|'(?:[^'\u2018-\u201b]
 
 /**
  * A refusal to detach the worktree for `fork --new-chain`, in fork's words: the engine's busy text suggests saving,
- * and `save --force`, which fork doesn't take. When the shell running fork is inside the worktree, it gives the fork
- * command to run from outside instead.
+ * and `save --force`, which fork doesn't take. It gives the fork command to run from outside the worktree instead,
+ * and says so first when the shell running fork is inside it.
  */
 function forkBusyError(error: SnapshotError, args: readonly string[], worktree: string, ranIn: string): SnapshotError {
+	const shellInside = mountCoversShell(worktree);
+	// With the shell inside, the sentence added below gives the command; otherwise this one does.
+	const forkFromOutside =
+		shellInside === undefined
+			? `run \`${commandFromOutside("fork", args, "--worktree", worktree, ranIn)}\``
+			: "fork it from outside the worktree";
 	const message = error.message
 		.replace(/ ?To detach anyway, run `atomic snapshots save --force`: [^.]*\./u, "")
 		.replace(/; to detach anyway, run `atomic snapshots save --force` \([^)]*\)/u, "")
 		.replace(
-			new RegExp(String.raw`run \x60atomic snapshots save --worktree ${ENGINE_QUOTED_WORD}\x60 from outside the worktree`, "u"),
-			"fork it from outside the worktree",
+			new RegExp(
+				String.raw`run \x60atomic snapshots save --worktree ${ENGINE_QUOTED_WORD}\x60 from outside the worktree`,
+				"u",
+			),
+			() => forkFromOutside,
 		)
 		.replace("then save again.", "then run the fork again.");
-	const shellInside = mountCoversShell(worktree);
 	return new SnapshotError({
 		code: "busy",
 		message:
