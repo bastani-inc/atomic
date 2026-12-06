@@ -337,23 +337,25 @@ Choose the steps for your case:
 #### On Windows, before you delete the file
 
 1. In `~/.atomic/agent/settings.json` (under your user profile), add `"keepGenerations": 1` to the `snapshots` object, next to any snapshot settings you already have.
-2. From an Administrator PowerShell prompt in the worktree, overwrite the file's data with zeros where it is stored, delete it, and save:
+2. From an Administrator PowerShell prompt in the worktree, overwrite the file's data with zeros where it is stored, delete it, and save. Each step runs only if the one before it succeeded:
 
    ```powershell
-   $size = (Get-Item FILE).Length
-   fsutil file setzerodata offset=0 length=$size FILE
-   Remove-Item FILE
+   $file = 'FILE'
+   $size = (Get-Item -LiteralPath $file).Length
+   fsutil file setzerodata offset=0 length=$size $file
+   if ($LASTEXITCODE -ne 0) { throw "fsutil failed; the file wasn't zeroed or deleted" }
+   Remove-Item -LiteralPath $file
    atomic snapshots save
    ```
 
-   Replace `FILE` with the path of the file. A plain delete or a trim isn't enough on Windows: the worktree's image keeps the deleted file's bytes.
+   Replace `FILE` with the path of the file. A plain delete or a trim isn't enough on Windows: the worktree's image keeps the deleted file's bytes. This zeros the file's main data on a plain NTFS file. It doesn't cover alternate data streams, or files that NTFS compresses, encrypts, or stores sparse; for those, start a fresh chain instead.
 
 3. Delete the objects no kept generation refers to, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave).
 
 #### Start a fresh chain and remove the old one
 
-1. Run `atomic snapshots list --json` in the old worktree, and note its `chain` and `head.baseId`.
-2. From the old worktree's parent folder, create a new worktree from the same base on a new chain:
+1. Run `atomic snapshots list --json` in the old worktree, and note its `chain` and `head.baseId`. If the file was in the repository when that base was prepared, the base holds it too: prepare a new base from a commit without it, and use that base ID instead.
+2. From the old worktree's parent folder, create a new worktree from the base on a new chain:
 
    ```bash
    atomic snapshots init --base BASE_ID --worktree NEW_DIR --chain NEW_CHAIN
@@ -370,7 +372,9 @@ Choose the steps for your case:
    atomic snapshots remove --chain OLD_CHAIN --yes
    ```
 
-   Replace `OLD_CHAIN` with the chain you noted. From inside the old worktree, the command also needs `--force`.
+   Replace `OLD_CHAIN` with the chain you noted. From inside the old worktree, the command also needs `--force`. If the removal stops partway, run the same command again: it deletes what the first run left.
+
+   Removing the chain deletes nothing on this machine: the old worktree's disk image in `snapshots.imageDir` (default `~/.atomic/agent/snapshot-images`) still holds the file until you delete the old worktree.
 
 6. Delete the objects no chain refers to any more, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave).
 

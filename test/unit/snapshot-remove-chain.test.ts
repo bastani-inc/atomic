@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
@@ -60,7 +60,8 @@ describe("removing a chain", () => {
 		const report = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, dryRun: true, ...env.common });
 		assert.equal(report.removed, false);
 		assert.equal(report.dryRun, true);
-		assert.equal(report.head.generation, 2);
+		assert.equal(report.head?.generation, 2);
+		assert.equal(report.manifestKeys.length, 2);
 		assert.deepEqual(
 			report.generations.map((g) => g.generation),
 			[1, 2],
@@ -118,6 +119,23 @@ describe("removing a chain", () => {
 		assert.deepEqual(
 			listed.generations.map((g) => g.generation),
 			[1],
+		);
+	});
+
+	test("a removal stopped after the head is gone deletes the manifests it left when run again", async () => {
+		const env = await twoChains();
+		const before = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, dryRun: true, ...env.common });
+		// An earlier removal deleted the head and stopped before its manifests.
+		rmSync(join(env.sandbox.storeDir, "heads", `${SOURCE}.json`));
+		const resumed = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, ...env.common });
+		assert.equal(resumed.removed, true);
+		assert.equal(resumed.head, undefined);
+		assert.deepEqual(resumed.manifestKeys, before.manifestKeys);
+		for (const key of before.manifestKeys)
+			assert.equal(existsSync(join(env.sandbox.storeDir, ...key.split("/"))), false);
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, cwd: env.outside, ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "no-chain",
 		);
 	});
 
@@ -187,12 +205,29 @@ describe("atomic snapshots remove", () => {
 		assert.match(dry.stdout, /head generation 2/u);
 		assert.match(
 			dry.stdout,
-			/Nothing was removed\. To remove it, run: atomic snapshots remove --chain source-chain --yes$/u,
+			// The suggested command keeps the storage this run named.
+			/Nothing was removed\. To remove it, run: atomic snapshots remove --chain source-chain --storage '?file:\/\/[^ ]+ --yes$/u,
 		);
 		const json = await cli(env, ["--chain", SOURCE, "--dry-run", "--json"]);
 		assert.equal(json.code, 0);
 		const parsed = JSON.parse(json.stdout) as { dryRun: boolean; removed: boolean; chain: string };
 		assert.deepEqual([parsed.dryRun, parsed.removed, parsed.chain], [true, false, SOURCE]);
+	});
+
+	test("removes only what it showed: a save during the question makes it refuse", async () => {
+		const env = await twoChains();
+		const moved = await cli(env, ["--chain", SOURCE], async () => {
+			writeImageBlock(env.imageA, BLOCK * 7, 0xa7);
+			const saved = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
+			if (!saved.saved) throw saved.error;
+			return true;
+		});
+		assert.equal(moved.code, 1);
+		assert.match(moved.stderr, /is at generation 3, not the generation 2 shown before; nothing was removed/u);
+		assert.equal(
+			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
+			3,
+		);
 	});
 
 	test("asks before removing; no keeps the chain, yes removes it and names the collect command", async () => {

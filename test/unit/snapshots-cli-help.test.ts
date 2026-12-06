@@ -109,7 +109,9 @@ describe("atomic snapshots --help, the parser and the CLI reference agree", () =
 		for (const [command, line] of help) {
 			const prefix = [...command.split(" "), ...(POSITIONAL[command] ?? [])];
 			for (const [option, takesValue] of everyOption) {
-				const listed = line.options.get(option) ?? line.options.get(ALIASES[option] ?? "");
+				// `remove` is newer than the --snapshots-<name> spellings, which are on their way out: it takes only the plain names.
+				const listed =
+					line.options.get(option) ?? (command === "remove" ? undefined : line.options.get(ALIASES[option] ?? ""));
 				const args = [
 					...prefix,
 					option,

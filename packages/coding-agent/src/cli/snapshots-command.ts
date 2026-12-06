@@ -176,10 +176,11 @@ async function confirmOnTerminal(question: string): Promise<boolean> {
 
 /** What `atomic snapshots remove` shows before it removes anything, or after a dry run. */
 function describeChainRemoval(report: RemoveSnapshotChainReport): string[] {
-	const first = report.generations[0]?.generation ?? report.head.generation;
 	const lines = [
-		`Chain ${report.chain} in ${report.storage}: head generation ${report.head.generation} (snapshot ${report.head.snapshotId}, saved ${report.head.updatedAt}), ${report.generations.length} generation(s) kept (${first}–${report.head.generation}).`,
-		`Removing it deletes its head and the manifests of those generations. \`${APP_NAME} snapshots collect\` then deletes about ${formatBytesHuman(report.reclaimableBytes)} of stored objects that no other chain or prepared base uses.`,
+		report.head
+			? `Chain ${report.chain} in ${report.storage}: head generation ${report.head.generation} (snapshot ${report.head.snapshotId}, saved ${report.head.updatedAt}), ${report.generations.length} generation(s) kept (${report.generations[0]?.generation ?? report.head.generation}–${report.head.generation}).`
+			: `Chain ${report.chain} in ${report.storage} has no head; an earlier removal left ${report.manifestKeys.length} of its manifest(s).`,
+		`Removing it deletes ${report.head ? "its head and " : ""}its ${report.manifestKeys.length} manifest(s). \`${APP_NAME} snapshots collect\` then deletes about ${formatBytesHuman(report.reclaimableBytes)} of stored objects that no other chain or prepared base uses.`,
 	];
 	if (report.worktreeChain) {
 		lines.push(
@@ -2032,19 +2033,19 @@ async function runSnapshotsSubcommand(
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
 			else if (arg === "--dry-run") dryRun = true;
-			else if (arg === "--yes" || arg === "-y") yes = true;
+			else if (arg === "--yes") yes = true;
 			else if (arg === "--force") force = true;
 			else if (arg === "--no-active-writers") noActiveWriters = true;
-			else if (arg === "--chain" || arg === "--snapshots-chain") {
+			else if (arg === "--chain") {
 				chain = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--worktree") {
 				worktreeDir = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+			} else if (arg === "--storage") {
 				storageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+			} else if (arg === "--credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
@@ -2066,6 +2067,25 @@ async function runSnapshotsSubcommand(
 				`"${APP_NAME} snapshots remove" can't be undone and there is no terminal to confirm it on: run it with --dry-run to see what it removes, then with --yes`,
 			);
 		}
+		// Suggested commands keep the storage, credential file and worktree this run used.
+		const targetArgs = [
+			...(worktreeDir !== undefined ? ["--worktree", quoteShellWord(worktreeDir)] : []),
+			...(storageOverride !== undefined ? ["--storage", quoteShellWord(storageOverride)] : []),
+			...(credFileOverride !== undefined ? ["--credential-file", quoteShellWord(credFileOverride)] : []),
+		].join(" ");
+		const withTarget = (command: string) => (targetArgs === "" ? command : `${command} ${targetArgs}`);
+		const printChainRemoval = (report: RemoveSnapshotChainReport) => {
+			if (asJson) {
+				out(cliJson(report));
+				return;
+			}
+			out(
+				`Removed chain ${report.chain} from ${report.storage}: ${report.head ? `its head (generation ${report.head.generation}) and ` : ""}${report.manifestKeys.length} manifest(s).${report.worktreeChain && report.head ? " This worktree's next save starts the chain afresh at generation 1." : ""}`,
+			);
+			out(
+				`To delete its stored objects, run: ${APP_NAME} snapshots collect --storage ${quoteShellWord(report.storage)}${credFileOverride !== undefined ? ` --credential-file ${quoteShellWord(credFileOverride)}` : ""}`,
+			);
+		};
 		const request = {
 			chain,
 			cwd: worktreeDir !== undefined ? resolve(context.cwd, worktreeDir) : context.cwd,
@@ -2086,6 +2106,13 @@ async function runSnapshotsSubcommand(
 					out("Nothing was removed.");
 					return 1;
 				}
+				// Remove exactly what was shown: a save that moved the head meanwhile makes the removal refuse.
+				const report = await removeSnapshotChain({
+					...request,
+					...(preview.head ? { expectHead: preview.head } : {}),
+				});
+				printChainRemoval(report);
+				return 0;
 			}
 			const report = await removeSnapshotChain({ ...request, dryRun });
 			if (asJson) {
@@ -2093,13 +2120,10 @@ async function runSnapshotsSubcommand(
 			} else if (report.dryRun) {
 				for (const line of describeChainRemoval(report)) out(line);
 				out(
-					`Nothing was removed. To remove it, run: ${APP_NAME} snapshots remove --chain ${chain}${report.worktreeChain ? " --force" : ""} --yes`,
+					`Nothing was removed. To remove it, run: ${withTarget(`${APP_NAME} snapshots remove --chain ${quoteShellWord(chain)}`)}${report.worktreeChain ? " --force" : ""} --yes`,
 				);
 			} else {
-				out(
-					`Removed chain ${report.chain} from ${report.storage}: its head (generation ${report.head.generation}) and the manifests of ${report.generations.length} generation(s).${report.worktreeChain ? " This worktree's next save starts the chain afresh at generation 1." : ""}`,
-				);
-				out(`To delete its stored objects, run: ${report.collectCommand}`);
+				printChainRemoval(report);
 			}
 			return 0;
 		} catch (error) {
