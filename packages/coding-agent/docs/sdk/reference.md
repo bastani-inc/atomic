@@ -1697,7 +1697,7 @@ An owner keeps its 256 most recently finished tasks (`FINISHED_TASK_RETENTION`),
 
 - Queued, running, stopping, quarantined-cleanup, and failed-cleanup tasks are never evicted.
 - Beyond 256 finished tasks, the oldest finished task is evicted, emitting `task-evicted` on `watchOwnerTasks` and omitting it from later snapshots.
-- While open or closing, a finished task is evicted only after live owner subscriptions have drained it. Atomic sessions also hold each finished task until its completion notice is delivered.
+- While open or closing, a finished task is evicted only after live owner subscriptions have drained it. Reading records with `taskRecords()` doesn't hold tasks back. Atomic sessions also hold each finished task until its completion notice is delivered.
 - Holds keep an owner's finished tasks up to 1,024 at most. Past that, the oldest finished task is evicted even while held, so notices that are never delivered can't keep records and output files forever. Its notice is still delivered, built from its saved result.
 - Custom hosts can hold and release finished records with `retainTaskRecord(taskId)` and `releaseTaskRecord(taskId)` on `AgentTaskHost`. Hold from `onTaskSettled` if needed, because `retainTaskRecord` returns `{ ok: false, error: { code: "TaskEvicted", ... } }` once a task is evicted.
 - When `host.close(cause)` runs, newly settled tasks stay available until `onTaskSettled` finishes for all of them; closing then trims the closed owner to its 256 most recent finished tasks and sends subscriptions the final retained set before stopping.

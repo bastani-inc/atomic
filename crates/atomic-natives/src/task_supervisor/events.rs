@@ -91,6 +91,8 @@ pub(super) struct Subscription {
 	pub failed: bool,
 	/// The cursor of this watcher's previous delivery: everything through it has been processed.
 	pub acknowledged: u64,
+	/// Whether a finished task stays until this watcher has processed it.
+	pub hold_eviction: bool,
 }
 impl State {
 	pub fn cursor(&self, oi: usize) -> Cursor {
@@ -123,10 +125,21 @@ impl State {
 	}
 }
 impl Actor {
+	#[cfg(test)]
 	pub(super) fn watch(
 		&self,
 		owner: &OwnerLease,
 		cursor: Option<Cursor>,
+	) -> Door<(SubscriptionLease, OwnerSnapshot)> {
+		self.watch_with(owner, cursor, true)
+	}
+	/// A watcher that does not `hold_eviction` never keeps a finished task past the retention: it reads the owner's
+	/// records when it drains, and learns of a task evicted meanwhile from its eviction event or a reset (#7111).
+	pub(super) fn watch_with(
+		&self,
+		owner: &OwnerLease,
+		cursor: Option<Cursor>,
+		hold_eviction: bool,
 	) -> Door<(SubscriptionLease, OwnerSnapshot)> {
 		let mut s = self.state.lock().unwrap();
 		if s.closing {
@@ -154,7 +167,13 @@ impl Actor {
 		let lease = SubscriptionLease { cap: owner.cap.clone(), index };
 		s.subscriptions.insert(
 			index,
-			Subscription { cap: owner.cap.clone(), cursor: sequence, failed: false, acknowledged: 0 },
+			Subscription {
+				cap: owner.cap.clone(),
+				cursor: sequence,
+				failed: false,
+				acknowledged: 0,
+				hold_eviction,
+			},
 		);
 		let snapshot = s.snapshot(oi);
 		Ok((lease, snapshot))

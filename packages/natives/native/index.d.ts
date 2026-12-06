@@ -212,8 +212,10 @@ export declare class TaskSupervisor {
   /**
    * The callback wakes a drain. The host must also keep one bounded reconciliation poll
    * until disposal/owner closure: an oversized evicted event has no authentic wake payload.
+   * A finished task is evicted only after every watcher processed it, except one opened with `readOnly`: such a
+   * watcher, read only when its host asks, never keeps finished tasks past the retention.
    */
-  watchOwnerTasks(owner: OwnerLease, callback: (event: NativeEvent) => void, cursor?: Cursor | undefined | null): {ok:true,value:NativeTaskSubscription}|{ok:false,error:TaskFailure}
+  watchOwnerTasks(owner: OwnerLease, callback: (event: NativeEvent) => void, cursor?: Cursor | undefined | null, readOnly?: boolean | undefined | null): {ok:true,value:NativeTaskSubscription}|{ok:false,error:TaskFailure}
   drainOwnerTasks(lease: SubscriptionLease): {ok:true,value:SubscriptionDrain}|{ok:false,error:TaskFailure}
   disposeSubscription(lease: SubscriptionLease): void
 }

@@ -537,3 +537,25 @@ fn another_owners_burst_of_events_does_not_reset_an_idle_owners_watcher_7111() {
 	a.dispose_subscription(&lease);
 	a.dispose_subscription(&busy_watch);
 }
+
+#[test]
+fn a_read_only_watcher_that_never_drains_keeps_no_finished_task_7111() {
+	let (a, o) = owner();
+	let (reader, _) = a.watch_with(&o, None, false).unwrap();
+	let (lease, _) = a.watch(&o, None).unwrap();
+	let tasks: Vec<_> = (0..FINISHED_TASK_RETENTION + 8)
+		.map(|index| {
+			let task = finished(&a, &o, &format!("op-{index}"));
+			a.drain(&lease).unwrap();
+			task
+		})
+		.collect();
+	a.drain(&lease).unwrap();
+	assert_eq!(retained_ids(&a, &o).len(), FINISHED_TASK_RETENTION, "the reader holds nothing back");
+	assert!(tasks[..8].iter().all(|task| a.task_ref(task).unwrap_err().code == "TaskEvicted"));
+	let caught_up = a.drain(&reader).unwrap();
+	assert!(caught_up.reset, "the reader catches up through a snapshot of what is kept");
+	assert_eq!(caught_up.snapshot.unwrap().tasks.len(), FINISHED_TASK_RETENTION);
+	a.dispose_subscription(&reader);
+	a.dispose_subscription(&lease);
+}

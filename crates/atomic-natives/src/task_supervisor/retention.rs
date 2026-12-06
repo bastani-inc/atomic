@@ -86,7 +86,8 @@ impl State {
 			self.owners[oi].tasks.mark_finished(ti, sequence);
 		}
 	}
-	/// The latest sequence every live watcher of the owner has processed: what it drained before its latest drain.
+	/// The latest sequence every live watcher of the owner that holds eviction has processed: what it drained before its
+	/// latest drain.
 	/// A closed owner counts as processed once its host drained the close's settlements and asked for the trim.
 	fn observed_through(&self, oi: usize) -> u64 {
 		if self.owners[oi].state == "closed" && self.owners[oi].settlements_drained {
@@ -95,7 +96,7 @@ impl State {
 		self
 			.subscriptions
 			.values()
-			.filter(|subscription| subscription.cap.owner == oi)
+			.filter(|subscription| subscription.cap.owner == oi && subscription.hold_eviction)
 			.map(|subscription| subscription.acknowledged)
 			.min()
 			.unwrap_or(u64::MAX)

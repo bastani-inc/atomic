@@ -422,6 +422,8 @@ test("a host keeps a finished task it retains past the retention until it releas
 test("finished tasks whose completion notices are never delivered stop pinning records past the hold limit (#7111)", async () => {
 	const h = await harness({ dispatch: false });
 	try {
+		// Read once and never again, the owner's record index must not keep finished tasks either.
+		assert.deepEqual(h.supervisor.taskRecords(h.owner), []);
 		const total = FINISHED_TASK_HOLD_LIMIT + 32;
 		const tasks: TaskLease[] = [];
 		for (let index = 0; index < total; index++) {
@@ -510,27 +512,62 @@ test("a busy session's task events do not make an idle session's watcher read ev
 	actor.disposeSubscription(watch.lease);
 });
 
-test("one drain of many events leaves the records a fresh snapshot shows (#7111)", async () => {
+test("one drain of many events, evictions and admissions leaves the records a fresh snapshot shows (#7111)", async () => {
 	const h = await harness({ dispatch: false });
 	const watch = value(h.supervisor.watchOwnerTasks(h.owner));
-	try {
-		const tasks: TaskLease[] = [];
-		for (let index = 0; index < 64; index++) tasks.push(await h.start(`burst-${index}`));
-		const fresh = () => {
-			const snapshot = value(h.supervisor.watchOwnerTasks(h.owner));
-			snapshot.dispose();
-			return snapshot.snapshot.tasks.map((task) => [task.ref.taskId, task.execution.kind, task.cleanup.kind]);
-		};
-		for (let round = 0; round < 8; round++) {
-			// Each round cancels some tasks and starts others, all inside one drain.
-			for (const task of tasks.splice(0, 6)) void h.supervisor.cancelTask(task, "user");
-			for (let index = 0; index < 4; index++) tasks.push(await h.start(`round-${round}-${index}`));
+	const delivered: C.NativeEvent[][] = [];
+	watch.onReconcile = (_snapshot, events) => {
+		delivered.push([...events]);
+	};
+	const queued: TaskLease[] = [];
+	// The native admission happens before the call's first await, so it lands in the next drain.
+	const start = (operation: string) =>
+		h.supervisor.startAgentTask(h.owner, agentIntent, operation as C.OperationId, () => {}).then(value);
+	const settleAll = () => {
+		for (let pass = 0; pass < 2; pass++) {
 			watch.drain();
-			assert.deepEqual(
-				watch.snapshot.tasks.map((task) => [task.ref.taskId, task.execution.kind, task.cleanup.kind]),
-				fresh(),
-			);
+			h.store.drain();
+			h.supervisor.reportSettledTasks(h.owner);
 		}
+	};
+	const records = (tasks: readonly C.TaskRecord[]) =>
+		tasks.map((task) => [task.ref.taskId, task.execution.kind, task.cleanup.kind]);
+	const fresh = () => {
+		const snapshot = value(h.supervisor.watchOwnerTasks(h.owner));
+		snapshot.dispose();
+		return records(snapshot.snapshot.tasks);
+	};
+	try {
+		for (let index = 0; index < FINISHED_TASK_RETENTION + 40; index++) queued.push(await start(`queued-${index}`));
+		// Finish exactly the retention, draining every watcher after each batch so nothing resets.
+		for (let finished = 0; finished < FINISHED_TASK_RETENTION; finished += 8) {
+			for (const task of queued.splice(0, 8)) void h.supervisor.cancelTask(task, "user");
+			settleAll();
+		}
+		assert.equal(watch.snapshot.tasks.filter((task) => task.execution.kind === "settled").length, 256);
+		// Eight more finish; once every watcher processed them, the eight oldest are evicted after this watcher's drain.
+		for (const task of queued.splice(0, 8)) void h.supervisor.cancelTask(task, "user");
+		watch.drain();
+		h.store.drain();
+		h.supervisor.reportSettledTasks(h.owner);
+		h.store.drain();
+		h.supervisor.reportSettledTasks(h.owner);
+		watch.drain();
+		delivered.length = 0;
+		// Then, with no await before the next drain: more finishes and two admissions.
+		for (const task of queued.splice(0, 8)) void h.supervisor.cancelTask(task, "user");
+		const admitted = Promise.all([start("admitted-0"), start("admitted-1")]);
+		watch.drain();
+		await admitted;
+		const events = delivered.flat();
+		const kinds = (kind: string) => events.filter((event) => event.payload.kind === kind).length;
+		assert.equal(kinds("task-evicted"), 8, "the evictions arrive as events, not as a reset");
+		assert.equal(kinds("task-admitted"), 2);
+		assert.ok(
+			events.filter((event) => event.payload.kind !== "task-admitted").length > 32,
+			"enough events to find tasks through the index",
+		);
+		assert.deepEqual(records(watch.snapshot.tasks), fresh());
 	} finally {
 		watch.dispose();
 		await h.close();
