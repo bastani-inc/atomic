@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { NATIVE_SOURCES } from "./native-sources.mjs";
+import { RUST_SOURCES } from "./native-sources.mjs";
 
 /** The repository's root directory. */
 export const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
@@ -108,7 +108,7 @@ export function nativeSourcesDigest(root = repoRoot): string {
 		const content = readFileSync(absolute).toString("latin1").replaceAll("\r\n", "\n");
 		hash.update(`${relative}\0${createHash("sha256").update(content, "latin1").digest("hex")}\n`);
 	};
-	for (const source of NATIVE_SOURCES) visit(source);
+	for (const source of RUST_SOURCES) visit(source);
 	return hash.digest("hex");
 }
 
