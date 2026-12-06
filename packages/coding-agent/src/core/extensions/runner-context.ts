@@ -205,6 +205,29 @@ export function retireExtensionContextEffects(owner: object): void {
 	if (failures.length) throw new AggregateError(failures, "Extension observation retirement failed");
 }
 
+type TaskHost = import("../tasks/agent-adapter.js").AgentTaskHost;
+/** Each context source's view of its session's task owner, by owner. */
+const generationTaskHosts = new WeakMap<ExtensionContextSource, WeakMap<TaskHost, TaskHost>>();
+
+/**
+ * The session's task owner as an extension generation holds it. The owner outlives a reload; what the retired
+ * generation kept of it, the owner capability in its `ownerBinding` included, refuses every use once that generation
+ * is stale, as the rest of its context does.
+ */
+function generationTaskHost(source: ExtensionContextSource, host: TaskHost): TaskHost {
+	let hosts = generationTaskHosts.get(source);
+	if (!hosts) {
+		hosts = new WeakMap();
+		generationTaskHosts.set(source, hosts);
+	}
+	let bound = hosts.get(host);
+	if (!bound) {
+		bound = host.boundTo(() => source.assertActive());
+		hosts.set(host, bound);
+	}
+	return bound;
+}
+
 /**
  * Create an ExtensionContext for use in event handlers and tool execution.
  * Context values are resolved at call time, so host changes are reflected.
@@ -233,7 +256,7 @@ export function createExtensionContext(source: ExtensionContextSource, owner: ob
 					getAgentTaskHost: () => {
 						source.assertActive();
 						source.assertAction?.();
-						return source.getAgentTaskHost!();
+						return generationTaskHost(source, source.getAgentTaskHost!());
 					},
 				}
 			: {}),

@@ -908,6 +908,7 @@ test(
 			executionTimeouts: processWide.executionTimeouts,
 			// A retained released child keeps what it waits on for its notice; an evicted one keeps nothing (#5031).
 			releases: FINISHED_TASK_RETENTION,
+			reloadStops: 0,
 			launchers: 0,
 			launchedAt: 0,
 		});

@@ -4,11 +4,14 @@ import { fauxAssistantMessage } from "@bastani/atomic-ai/compat";
 import { afterEach, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.js";
 import type { ExtensionFactory } from "../src/core/extensions/index.js";
+import { createExtensionRuntime } from "../src/core/extensions/loader.js";
+import type { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
 import { formatTaskCompletion, TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
 import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
 import { bindTaskResumer } from "../src/core/tasks/task-resumer.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
 import { createHarness, type Harness } from "./suite/harness.js";
+import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
 
 const harnesses: Harness[] = [];
 afterEach(async () => {
@@ -241,6 +244,63 @@ test("/reload cancels a subagent no extension can quit, and its notice says the 
 	assert.deepEqual(result, { kind: "cancelled", cause: "owner-close", reload: true });
 	await vi.waitFor(() => assert.equal(notices(harness).length, 1), { timeout: 10_000 });
 	assert.match(notices(harness)[0]!, /stopped \(session reloaded\)/);
+});
+
+test("an extension's task owner from before /reload refuses every use after it, its owner capability included", async () => {
+	let retired: AgentTaskHost | undefined;
+	let current: AgentTaskHost | undefined;
+	const capturing: ExtensionFactory = (atomic) => {
+		atomic.on("session_start", (_event, ctx) => {
+			if (retired === undefined) retired = ctx.getAgentTaskHost!();
+			else current = ctx.getAgentTaskHost!();
+		});
+	};
+	// A reload that loads the extension again, in a new generation, as the interactive app's does.
+	let loaded = await createTestExtensionsResult([capturing]);
+	const resourceLoader = {
+		...createTestResourceLoader(),
+		getExtensions: () => loaded,
+		prepareReload: async () => {
+			const candidate = { ...loaded, runtime: createExtensionRuntime() };
+			return {
+				loader: createTestResourceLoader({ extensionsResult: candidate }),
+				activate: () => {},
+				commit: () => {
+					loaded = candidate;
+				},
+			};
+		},
+	};
+	const harness = await createHarness({ resourceLoader, initialActiveToolNames: ["bash", "powershell"] });
+	harnesses.push(harness);
+	const { session } = harness;
+	session.pauseQueuedMessages();
+	await session.bindExtensions({});
+	const id = await startBackground(session);
+	assert.ok(retired);
+	const { supervisor, owner } = retired.ownerBinding;
+	await session.reload();
+	const stale = /stale/;
+	await assert.rejects(
+		retired.startAgentTask({ kind: "agent", agent: "worker", task: "must not run" }, "retired" as OperationId, () => {
+			throw new Error("a retired generation launched a subagent");
+		}),
+		stale,
+	);
+	await assert.rejects(
+		supervisor.startCommandTask(
+			owner,
+			{ kind: "command", command: "true", terminal: { kind: "pipe" } },
+			"retired-shell" as OperationId,
+		),
+		stale,
+	);
+	assert.throws(() => retired!.resolveTask(id), stale);
+	assert.throws(() => retired!.pauseTasks(), stale);
+	assert.ok(current, "the reloaded generation reached the owner");
+	assert.ok(current.resolveTask(id).ok, "the reloaded generation reaches the shell from before the reload");
+	await finish(session, id);
+	assert.equal((await settled(session, id)).kind, "completed");
 });
 
 test("the notice of a command /reload stopped before it started says it never ran", () => {

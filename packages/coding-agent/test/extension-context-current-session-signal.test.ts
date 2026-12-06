@@ -40,11 +40,15 @@ test("a session disposed while a reload is still draining keeps its current sess
 		const ctx = harness.session.extensionRunner.createContext();
 		const draining = Promise.withResolvers<void>();
 		const released = Promise.withResolvers<void>();
-		const closeSessionTasks = harness.session.closeSessionTasks.bind(harness.session);
-		harness.session.closeSessionTasks = async () => {
+		// The reload waits for a notice being delivered as it began, before it drains the session's work.
+		harness.session.getAgentTaskHost();
+		const outbox = (harness.session as unknown as { _taskCompletionOutbox: { flush(): Promise<void> } })
+			._taskCompletionOutbox;
+		const flush = outbox.flush.bind(outbox);
+		outbox.flush = async () => {
 			draining.resolve();
 			await released.promise;
-			return closeSessionTasks();
+			return flush();
 		};
 		const reload = harness.session.reload().then(
 			() => undefined,
