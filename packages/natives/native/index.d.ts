@@ -1304,6 +1304,14 @@ export interface SubscriptionDrain {
 }
 
 /**
+ * Writes everything still in memory for the volume that holds `path` to that volume's disk and waits until it is
+ * there, on a worker thread (`sync_volume_np(3)` with `SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT`). A worktree snapshot
+ * on macOS runs this on the mounted worktree before it clones the disk image file, so the clone holds every write
+ * that finished before the save. Fails on other platforms.
+ */
+export declare function syncVolume(path: string): Promise<void>
+
+/**
  * Removes and returns the buffered panic messages, oldest first. When messages were dropped since the last call, the
  * first line says how many: the buffer keeps the 64 most recent, each cut to 16 KiB. A message ends with a backtrace
  * when `RUST_LIB_BACKTRACE` or `RUST_BACKTRACE` asks for one.

@@ -58,9 +58,9 @@ impl TargetOs {
 /// Measured filesystem probe facts fed into [`select_engine`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ProbeFacts {
-	/// Filesystem returned valid, safe extent maps (e.g. Linux FIEMAP).
+	/// Filesystem returned valid, safe extent maps (Linux FIEMAP, macOS `F_LOG2PHYS_EXT`).
 	pub block_map: bool,
-	/// Filesystem succeeded in cloning a probe file (e.g. Linux FICLONE).
+	/// Filesystem succeeded in cloning a probe file (Linux FICLONE, macOS `clonefile`).
 	pub clone_ok: bool,
 	/// Pristine clone reported zero differing ranges against its source.
 	pub shared_verified: bool,
@@ -71,7 +71,8 @@ pub struct ProbeFacts {
 /// The active capture engine tier that actually ran or is recommended for a directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CaptureEngine {
-	/// Filesystem block map plus range clone (probe-confirmed Linux XFS `reflink=1` or btrfs).
+	/// Filesystem block map (probe-confirmed Linux XFS `reflink=1` or btrfs, or macOS APFS): only blocks
+	/// that the target and base don't share are read.
 	MetadataOnly,
 	/// Reserved for whole-file clone tiers (disabled in 0.11.0).
 	CloneBase,
@@ -121,9 +122,9 @@ impl EngineRequest {
 
 /// Pure, no-I/O engine selection policy used by both `probe_capabilities` and `create_diff`.
 ///
-/// Only probe-confirmed Linux XFS (`reflink=1`) and Linux btrfs may select `MetadataOnly`.
-/// macOS, Windows, and all other Linux filesystems select `Content` under `Auto` and refuse
-/// explicit `MetadataOnly` / `CloneBase` requests with `BlockdiffError::Unsupported`.
+/// Only probe-confirmed Linux XFS (`reflink=1`), Linux btrfs, and macOS APFS may select `MetadataOnly`.
+/// Windows and all other filesystems select `Content` under `Auto` and refuse explicit
+/// `MetadataOnly` / `CloneBase` requests with `BlockdiffError::Unsupported`.
 pub fn select_engine(
 	os: TargetOs,
 	fs_type: &str,
@@ -132,7 +133,8 @@ pub fn select_engine(
 ) -> Result<(CaptureEngine, Option<String>), BlockdiffError> {
 	let is_linux_cow_fs = os == TargetOs::Linux
 		&& (fs_type.eq_ignore_ascii_case("xfs") || fs_type.eq_ignore_ascii_case("btrfs"));
-	let metadata_only_ready = is_linux_cow_fs
+	let is_macos_apfs = os == TargetOs::MacOs && fs_type.eq_ignore_ascii_case("apfs");
+	let metadata_only_ready = (is_linux_cow_fs || is_macos_apfs)
 		&& probe.block_map
 		&& probe.clone_ok
 		&& probe.shared_verified
@@ -141,8 +143,14 @@ pub fn select_engine(
 	let refusal_reason = || -> String {
 		match os {
 			TargetOs::MacOs => {
-				"macOS uses the content engine; metadata-only and clone-base are not available on this filesystem yet"
-					.to_string()
+				if !is_macos_apfs {
+					format!("filesystem '{fs_type}' is not APFS; using content diffing")
+				} else if !probe.block_map {
+					"APFS did not report block addresses on this volume; using content diffing".to_string()
+				} else {
+					"APFS did not verify clone block sharing and divergence on this volume; using content diffing"
+						.to_string()
+				}
 			},
 			TargetOs::Windows => {
 				"Windows uses the content engine; metadata-only and clone-base are not available on this filesystem yet"

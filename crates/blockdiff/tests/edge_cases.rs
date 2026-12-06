@@ -623,12 +623,25 @@ fn engine_fallback_reasons_name_the_missing_capability() {
 	let clone =
 		select_engine(TargetOs::Windows, "ReFS", &ready, EngineRequest::CloneBase).unwrap_err();
 	assert!(clone.to_string().contains("clone-base is not available on windows"));
-	assert!(
-		select_engine(TargetOs::MacOs, "apfs", &ready, EngineRequest::Auto)
-			.unwrap()
-			.1
-			.unwrap()
-			.starts_with("macOS uses the content engine")
+	assert_eq!(
+		select_engine(TargetOs::MacOs, "apfs", &ready, EngineRequest::Auto).unwrap(),
+		(CaptureEngine::MetadataOnly, None)
+	);
+	assert_eq!(
+		select_engine(TargetOs::MacOs, "hfs", &ready, EngineRequest::Auto).unwrap().1.unwrap(),
+		"filesystem 'hfs' is not APFS; using content diffing"
+	);
+	assert_eq!(
+		select_engine(
+			TargetOs::MacOs,
+			"apfs",
+			&ProbeFacts { rewrite_verified: false, ..ready },
+			EngineRequest::Auto
+		)
+		.unwrap()
+		.1
+		.unwrap(),
+		"APFS did not verify clone block sharing and divergence on this volume; using content diffing"
 	);
 }
 

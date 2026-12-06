@@ -88,6 +88,80 @@ impl TempOutput {
 		))
 	}
 
+	/// Creates the temporary file as an APFS clone of `source`, sharing all of its blocks until either file is written,
+	/// owned by this process with mode 0600. Returns `Unsupported` where the volume can't clone (another volume, or a
+	/// file system without clones), so the caller copies instead.
+	#[cfg(target_os = "macos")]
+	pub fn clone_next_to(
+		source: &File,
+		final_path: &Path,
+		tag: &str,
+	) -> Result<Self, BlockdiffError> {
+		use std::ffi::CString;
+		use std::os::fd::AsRawFd;
+		use std::os::unix::ffi::OsStrExt;
+		use std::os::unix::fs::PermissionsExt;
+
+		/// `<sys/clonefile.h>`: the clone is owned by the caller, not by the source's owner.
+		const CLONE_NOOWNERCOPY: u32 = 0x0002;
+
+		let parent = parent_dir_of(final_path);
+		reap_stale_siblings(parent);
+		let pid = std::process::id();
+		for _ in 0..128 {
+			let candidate = unique_temp_path(parent, tag, pid);
+			let c_candidate = CString::new(candidate.as_os_str().as_bytes())
+				.map_err(|_| BlockdiffError::invalid_input("path contains a NUL byte"))?;
+			// SAFETY: `source` is open, `c_candidate` is NUL-terminated, and `AT_FDCWD` resolves the absolute or
+			// relative path the same way `open` would.
+			let rc = unsafe {
+				libc::fclonefileat(
+					source.as_raw_fd(),
+					libc::AT_FDCWD,
+					c_candidate.as_ptr(),
+					CLONE_NOOWNERCOPY,
+				)
+			};
+			if rc != 0 {
+				let err = io::Error::last_os_error();
+				match err.raw_os_error() {
+					Some(libc::EEXIST) => continue,
+					Some(libc::ENOTSUP | libc::EXDEV | libc::EINVAL | libc::ENOSYS) => {
+						return Err(BlockdiffError::unsupported(format!(
+							"cannot clone into '{}': {err}",
+							parent.display()
+						)));
+					},
+					_ => {
+						return Err(BlockdiffError::io(
+							format!("Failed to clone into '{}'", parent.display()),
+							err,
+						));
+					},
+				}
+			}
+			let opened = std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
+				.and_then(|()| OpenOptions::new().read(true).write(true).open(&candidate));
+			return match opened {
+				Ok(file) => {
+					let _ = file.try_lock();
+					Ok(Self { path: candidate, file: Some(file), persisted: false })
+				},
+				Err(err) => {
+					let _ = std::fs::remove_file(&candidate);
+					Err(BlockdiffError::io(
+						format!("Failed to open clone '{}'", candidate.display()),
+						err,
+					))
+				},
+			};
+		}
+		Err(BlockdiffError::io(
+			format!("Failed to allocate unique temporary file in '{}'", parent.display()),
+			io::Error::new(io::ErrorKind::AlreadyExists, "exhausted temporary filename attempts"),
+		))
+	}
+
 	pub fn path(&self) -> &Path {
 		&self.path
 	}

@@ -13,12 +13,13 @@ import {
 	realpathSync,
 	rmSync,
 	statfsSync,
+	statSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
@@ -51,6 +52,7 @@ import {
 	readChainMarker,
 	readRestoreMarker,
 	resolveWorktreeStateDir,
+	tempOwnerTag,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { detachedImageShowsListing } from "../../packages/coding-agent/src/core/snapshots/restore.js";
 import { windowsPowerShellEnvironment } from "../../packages/coding-agent/src/utils/windows-powershell.ts";
@@ -280,6 +282,142 @@ async function withFakeTools(
 		process.chdir(previousCwd);
 	}
 }
+
+/** Writes `f-000001`, `f-000002`, … into a folder, each synced to disk before the next, and the count after each. */
+const SYNCED_FILE_WRITER = `
+const fs = require("node:fs");
+const [dir, progress] = process.argv.slice(1);
+fs.mkdirSync(dir, { recursive: true });
+for (let i = 1; ; i += 1) {
+	const name = "f-" + String(i).padStart(6, "0");
+	const fd = fs.openSync(dir + "/" + name, "w");
+	fs.writeSync(fd, name.repeat(512));
+	fs.fsyncSync(fd);
+	fs.closeSync(fd);
+	fs.writeFileSync(progress + ".tmp", String(i));
+	fs.renameSync(progress + ".tmp", progress);
+}
+`;
+
+function writtenCount(progress: string): number {
+	return existsSync(progress) ? Number(readFileSync(progress, "utf8")) : 0;
+}
+
+describe("turn-end saves on macOS", () => {
+	test.skipIf(process.platform !== "darwin")(
+		"a turn-end save copies the mounted worktree while a program writes to it, and the copy restores",
+		async () => {
+			const root = makeTempDir("atomic-macos-turn-end-");
+			const repo = makeRepo(root, ["package.json"]);
+			const snapshots = snapshotSettings(root);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const prepared = await prepareSnapshotBase({ repoUrl: repo.url, snapshots, agentDir, env: repo.env });
+			const worktree = join(root, "worktree");
+			const init = await initSnapshotWorktree({
+				cwd: worktree,
+				baseId: prepared.base.baseId,
+				snapshots,
+				agentDir,
+				env: repo.env,
+			});
+			unmountLater(init.imagePath, worktree);
+			const imageFolder = dirname(init.imagePath);
+			const killedSavesClone = join(
+				imageFolder,
+				`.atomic-checkpoint-${2 ** 22 + 99}-${await tempOwnerTag()}-killed.sparseimage`,
+			);
+			writeFileSync(killedSavesClone, "x");
+			writeFileSync(join(worktree, "before.txt"), "written just before the save\n");
+
+			const progress = join(root, "progress.txt");
+			const writer = spawn(process.execPath, ["-e", SYNCED_FILE_WRITER, join(worktree, "w"), progress], {
+				stdio: "ignore",
+			});
+			let writtenBeforeSave = 0;
+			try {
+				for (let waited = 0; writtenCount(progress) < 20 && waited < 30_000; waited += 50) {
+					await new Promise((settle) => setTimeout(settle, 50));
+				}
+				writtenBeforeSave = writtenCount(progress);
+				assert.ok(writtenBeforeSave >= 20, `the writer wrote only ${writtenBeforeSave} files`);
+				const saved = await saveSnapshot({
+					cwd: worktree,
+					chain: init.chain,
+					reason: "turn-end",
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+				if (saved.saved) assert.equal(saved.engine, "metadata-only");
+			} finally {
+				writer.kill();
+				await new Promise((settle) => writer.once("exit", settle));
+			}
+			assert.deepEqual(
+				readdirSync(imageFolder).filter((name) => name.startsWith(".atomic-checkpoint-")),
+				[],
+			);
+			writeFileSync(join(worktree, "after.txt"), "the worktree stayed mounted\n");
+			assert.equal(readFileSync(join(worktree, "after.txt"), "utf8"), "the worktree stayed mounted\n");
+
+			const restoredDir = join(root, "restored");
+			const restored = await restoreSnapshot({ cwd: restoredDir, chain: init.chain, snapshots, agentDir, env: {} });
+			assert.equal(restored.status, "restored", JSON.stringify(restored));
+			if (restored.status === "restored") unmountLater(restored.imagePath, restoredDir);
+			assert.equal(readFileSync(join(restoredDir, "before.txt"), "utf8"), "written just before the save\n");
+			assert.equal(existsSync(join(restoredDir, "after.txt")), false);
+			const names = readdirSync(join(restoredDir, "w")).sort();
+			assert.ok(names.length >= writtenBeforeSave, `${names.length} files restored, ${writtenBeforeSave} written`);
+			names.forEach((name, index) => {
+				const expected = `f-${String(index + 1).padStart(6, "0")}`;
+				assert.equal(name, expected);
+				// The last file may have been cut off mid-write when the clone was taken, as a power cut would leave it.
+				if (index < names.length - 1) {
+					assert.equal(readFileSync(join(restoredDir, "w", name), "utf8"), expected.repeat(512));
+				}
+			});
+		},
+		300_000,
+	);
+
+	test.skipIf(process.platform !== "darwin")(
+		"a checkpoint clones only the image its folder shows, and releasing it deletes the clone",
+		async () => {
+			const root = makeTempDir("atomic-macos-checkpoint-");
+			const controller = createDefaultMountController("darwin");
+			const format = "apfs-sparseimage" as const;
+			const shown = join(root, "images", "shown.sparseimage");
+			const other = join(root, "images", "other.sparseimage");
+			const mountPoint = join(root, "worktree");
+			for (const imagePath of [shown, other]) {
+				await controller.createImage!({ imagePath, sizeBytes: 64 * 1024 * 1024, format });
+			}
+			await controller.mount({ imagePath: shown, mountPoint, format });
+			unmountLater(shown, mountPoint);
+			const context = { mountPoint, format, chain: "c", generation: 1, baseId: "b" } as const;
+
+			await assert.rejects(
+				controller.checkpoint!({ ...context, imagePath: other }),
+				(error: unknown) => error instanceof SnapshotError && error.code === "not-mounted",
+			);
+			const clones = () =>
+				readdirSync(join(root, "images")).filter((name) => name.startsWith(".atomic-checkpoint-"));
+			assert.deepEqual(clones(), []);
+
+			writeFileSync(join(mountPoint, "note.txt"), "flushed before the clone\n");
+			const checkpoint = await controller.checkpoint!({ ...context, imagePath: shown });
+			assert.ok(checkpoint.clonePath?.endsWith(".sparseimage"), JSON.stringify(checkpoint));
+			assert.equal(dirname(checkpoint.clonePath!), join(root, "images"));
+			assert.equal(statSync(checkpoint.clonePath!).mode & 0o777, 0o400);
+			assert.equal(statSync(checkpoint.clonePath!).size, statSync(shown).size);
+			await controller.release!({ handle: checkpoint.handle });
+			assert.deepEqual(clones(), []);
+		},
+		120_000,
+	);
+});
 
 describe("waking a macOS worktree back in place", () => {
 	test.skipIf(process.platform !== "darwin")(

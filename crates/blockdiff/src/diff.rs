@@ -26,6 +26,89 @@ pub struct Extent {
 	pub shared: bool,
 }
 
+/// One answer of a file system's logical-to-physical block map for the bytes starting at a file offset:
+/// `length` bytes stored contiguously from device offset `physical`, or a hole of `length` bytes that reads as zeros.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BlockMapRun {
+	Mapped { physical: u64, length: u64 },
+	Hole { length: u64 },
+}
+
+impl BlockMapRun {
+	/// Reads one macOS `F_LOG2PHYS_EXT` answer: `devoffset` is the device offset of the queried file offset (`-1`
+	/// for a hole) and `contigbytes` the bytes that follow contiguously. Any other negative value, or a run of no
+	/// bytes, means the block map can't be trusted for a metadata-only diff.
+	pub fn from_log2phys(
+		offset: u64,
+		devoffset: i64,
+		contigbytes: i64,
+	) -> Result<Self, BlockdiffError> {
+		let Ok(length) = u64::try_from(contigbytes) else {
+			return Err(BlockdiffError::UnsafeFileState {
+				offset,
+				flag: "NEGATIVE_LENGTH",
+				message: "the block map reported a negative run length",
+			});
+		};
+		match devoffset {
+			-1 => Ok(Self::Hole { length }),
+			physical if physical >= 0 => Ok(Self::Mapped { physical: physical as u64, length }),
+			_ => Err(BlockdiffError::UnsafeFileState {
+				offset,
+				flag: "NEGATIVE_ADDRESS",
+				message: "the block map reported a negative device offset other than a hole",
+			}),
+		}
+	}
+}
+
+/// Builds the extent list of a file of `size` bytes from its block map, asking `query(offset, remaining)` for the run
+/// that starts at each offset until the end of the file. A run that reaches past the end of the file is cut there.
+/// A run of zero bytes stops the walk with `UnsafeFileState`, so a caller falls back to comparing content.
+pub fn extents_from_runs<F>(size: u64, mut query: F) -> Result<Vec<Extent>, BlockdiffError>
+where
+	F: FnMut(u64, u64) -> Result<BlockMapRun, BlockdiffError>,
+{
+	let mut extents: Vec<Extent> = Vec::new();
+	let mut offset = 0u64;
+	while offset < size {
+		let remaining = size - offset;
+		let run = query(offset, remaining)?;
+		let reported = match run {
+			BlockMapRun::Mapped { length, .. } | BlockMapRun::Hole { length } => length,
+		};
+		if reported == 0 {
+			return Err(BlockdiffError::UnsafeFileState {
+				offset,
+				flag: "ZERO_LENGTH_RUN",
+				message: "the block map reported a run of no bytes",
+			});
+		}
+		let length = reported.min(remaining);
+		if let BlockMapRun::Mapped { physical, .. } = run {
+			physical.checked_add(length).ok_or_else(|| {
+				BlockdiffError::invalid_input("block map physical offset + length overflows u64")
+			})?;
+			match extents.last_mut() {
+				Some(last)
+					if last.logical_offset + last.length == offset
+						&& last.physical_offset + last.length == physical =>
+				{
+					last.length += length;
+				},
+				_ => extents.push(Extent {
+					logical_offset: offset,
+					physical_offset: physical,
+					length,
+					shared: true,
+				}),
+			}
+		}
+		offset += length;
+	}
+	Ok(extents)
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ClampedExtent {
 	start: u64,
@@ -218,4 +301,159 @@ pub fn diff_ranges(
 	}
 
 	Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A small file in a copy-on-write file system: each 4 KiB block is a hole (reads zeros) or a physical block whose
+	/// bytes are its own fill value, so two files that map a block to the same physical block read the same there.
+	type Layout = Vec<Option<u64>>;
+
+	fn block_bytes(block: Option<u64>) -> Vec<u8> {
+		match block {
+			None => vec![0u8; BLOCK_SIZE as usize],
+			Some(physical) => vec![physical as u8 + 1; BLOCK_SIZE as usize],
+		}
+	}
+
+	fn file_bytes(layout: &Layout, size: u64) -> Vec<u8> {
+		let mut bytes: Vec<u8> = layout.iter().flat_map(|&block| block_bytes(block)).collect();
+		bytes.truncate(size as usize);
+		bytes
+	}
+
+	/// Answers block-map queries for `layout` the way a file system does: the run of equal kind starting at the offset,
+	/// holes merged, mapped blocks merged while physically contiguous, and at most `cap` blocks per answer.
+	fn answer(layout: &Layout, offset: u64, cap: usize) -> BlockMapRun {
+		let first = (offset / BLOCK_SIZE) as usize;
+		let skip = offset % BLOCK_SIZE;
+		let mut blocks = 1usize;
+		while blocks < cap
+			&& first + blocks < layout.len()
+			&& match (layout[first], layout[first + blocks]) {
+				(None, None) => true,
+				(Some(a), Some(b)) => b == a + blocks as u64,
+				_ => false,
+			} {
+			blocks += 1;
+		}
+		let length = blocks as u64 * BLOCK_SIZE - skip;
+		match layout[first] {
+			None => BlockMapRun::Hole { length },
+			Some(physical) => BlockMapRun::Mapped { physical: physical * BLOCK_SIZE + skip, length },
+		}
+	}
+
+	fn all_layouts(max_blocks: usize, physical_blocks: u64) -> Vec<Layout> {
+		let mut layouts: Vec<Layout> = vec![Vec::new()];
+		let mut frontier: Vec<Layout> = vec![Vec::new()];
+		for _ in 0..max_blocks {
+			let mut next = Vec::new();
+			for layout in &frontier {
+				for choice in std::iter::once(None).chain((0..physical_blocks).map(Some)) {
+					let mut grown = layout.clone();
+					grown.push(choice);
+					next.push(grown);
+				}
+			}
+			layouts.extend(next.iter().cloned());
+			frontier = next;
+		}
+		layouts
+	}
+
+	fn sizes_for(layout: &Layout) -> Vec<u64> {
+		let full = layout.len() as u64 * BLOCK_SIZE;
+		if full == 0 { vec![0] } else { vec![full, full - 100] }
+	}
+
+	#[test]
+	fn a_diff_built_from_block_map_runs_restores_the_target_for_every_small_file() {
+		let layouts = all_layouts(3, 3);
+		let mut cases = 0u64;
+		for base in &layouts {
+			for base_size in sizes_for(base) {
+				let base_bytes = file_bytes(base, base_size);
+				for target in &layouts {
+					for target_size in sizes_for(target) {
+						let target_bytes = file_bytes(target, target_size);
+						for cap in [1usize, usize::MAX] {
+							let target_extents =
+								extents_from_runs(target_size, |offset, _| Ok(answer(target, offset, cap)))
+									.unwrap();
+							let base_extents =
+								extents_from_runs(base_size, |offset, _| Ok(answer(base, offset, cap)))
+									.unwrap();
+							let ranges =
+								diff_ranges(&target_extents, Some(&base_extents), target_size, base_size)
+									.unwrap();
+							let mut restored = base_bytes.clone();
+							restored.resize(target_size as usize, 0);
+							for range in &ranges {
+								let start = range.logical_offset as usize;
+								let end = start + range.length as usize;
+								restored[start..end].copy_from_slice(&target_bytes[start..end]);
+							}
+							assert_eq!(
+								restored, target_bytes,
+								"base {base:?} ({base_size} B), target {target:?} ({target_size} B), cap {cap}"
+							);
+							cases += 1;
+						}
+					}
+				}
+			}
+		}
+		assert!(cases > 50_000, "{cases}");
+	}
+
+	#[test]
+	fn a_block_map_run_of_no_bytes_stops_the_walk() {
+		let error = extents_from_runs(3 * BLOCK_SIZE, |offset, _| {
+			Ok(if offset == 0 {
+				BlockMapRun::Mapped { physical: 0, length: BLOCK_SIZE }
+			} else {
+				BlockMapRun::Hole { length: 0 }
+			})
+		})
+		.unwrap_err();
+		assert!(
+			matches!(
+				error,
+				BlockdiffError::UnsafeFileState { offset: BLOCK_SIZE, flag: "ZERO_LENGTH_RUN", .. }
+			),
+			"{error:?}"
+		);
+	}
+
+	#[test]
+	fn a_run_past_the_end_of_the_file_is_cut_at_the_end() {
+		let extents = extents_from_runs(5000, |_, _| {
+			Ok(BlockMapRun::Mapped { physical: 8192, length: 2 * BLOCK_SIZE })
+		})
+		.unwrap();
+		assert_eq!(
+			extents,
+			vec![Extent { logical_offset: 0, physical_offset: 8192, length: 5000, shared: true }]
+		);
+	}
+
+	#[test]
+	fn log2phys_answers_map_holes_and_refuse_other_negative_values() {
+		assert_eq!(
+			BlockMapRun::from_log2phys(0, -1, 4096).unwrap(),
+			BlockMapRun::Hole { length: 4096 }
+		);
+		assert_eq!(
+			BlockMapRun::from_log2phys(0, 1 << 20, 8192).unwrap(),
+			BlockMapRun::Mapped { physical: 1 << 20, length: 8192 }
+		);
+		assert_eq!(
+			BlockMapRun::from_log2phys(4096, -2, 4096).unwrap_err().code(),
+			"UNSAFE_FILE_STATE"
+		);
+		assert_eq!(BlockMapRun::from_log2phys(4096, 0, -1).unwrap_err().code(), "UNSAFE_FILE_STATE");
+	}
 }

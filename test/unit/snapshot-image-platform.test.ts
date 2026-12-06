@@ -122,8 +122,10 @@ describe("platform image formats", () => {
 		const unknown =
 			"Turn-end snapshots are off: Atomic couldn't check whether the folder that holds this worktree's disk image can make a quick copy. Snapshots are saved when the session sleeps or closes.";
 		const noCopy = `Turn-end snapshots are off for this worktree: the folder that holds its disk image (/img, ext4) can't make a quick copy, so a save would pause the worktree until the whole diff finished. Snapshots are saved when the session sleeps or closes. For snapshots at every turn end, ${fix}.`;
-		const detachOs =
-			"Turn-end snapshots are off on macOS and Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
+		const noClone =
+			"Turn-end snapshots are off for this worktree: the folder that holds its disk image (/img, hfs) can't clone files, so a save would have to detach the worktree. Snapshots are saved when the session sleeps or closes. For snapshots at every turn end, set snapshots.imageDir to a folder on an APFS volume, such as the startup disk.";
+		const detachWindows =
+			"Turn-end snapshots are off on Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
 		const hostCannot =
 			"Turn-end snapshots are off: the host's mount controller can't copy or pause the worktree image while it is mounted, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
 
@@ -135,7 +137,7 @@ describe("platform image formats", () => {
 		});
 		assert.deepEqual(supportsTurnEndSnapshots("darwin", undefined, undefined, "/run/helper.sock"), {
 			supported: false,
-			note: detachOs,
+			note: hostCannot,
 		});
 		assert.deepEqual(supportsTurnEndSnapshots("linux", base, undefined, "/run/helper.sock"), {
 			supported: false,
@@ -150,12 +152,19 @@ describe("platform image formats", () => {
 			supported: false,
 			note: hostCannot,
 		});
-		for (const os of ["darwin", "win32"] as const) {
-			assert.deepEqual(supportsTurnEndSnapshots(os), { supported: false, note: detachOs });
-			assert.deepEqual(supportsTurnEndSnapshots(os, undefined, quick), { supported: false, note: detachOs });
-		}
+		assert.deepEqual(supportsTurnEndSnapshots("win32"), { supported: false, note: detachWindows });
+		assert.deepEqual(supportsTurnEndSnapshots("win32", undefined, quick), { supported: false, note: detachWindows });
+		assert.deepEqual(supportsTurnEndSnapshots("darwin", undefined, quick), { supported: true });
+		assert.deepEqual(supportsTurnEndSnapshots("darwin"), { supported: false, note: unknown });
+		assert.deepEqual(
+			supportsTurnEndSnapshots("darwin", undefined, { supported: false, dir: "/img", fsType: "hfs" }),
+			{
+				supported: false,
+				note: noClone,
+			},
+		);
 		assert.equal(supportsTurnEndSnapshots("win32", createDefaultMountController("win32")).supported, false);
-		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("darwin")).supported, false);
+		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("darwin")).supported, true);
 		assert.equal(supportsTurnEndSnapshots("darwin", createDefaultMountController("linux"), quick).supported, true);
 		assert.deepEqual(supportsTurnEndSnapshots(), supportsTurnEndSnapshots(process.platform));
 	});
@@ -818,6 +827,7 @@ describe("quiescing an image for a save", () => {
 		calls: Call[],
 		parts: Partial<Record<"checkpoint" | "release" | "freeze" | "thaw" | "isMounted", unknown>> & {
 			readonly checkpointResult?: object;
+			readonly checkpointError?: unknown;
 			readonly releaseError?: unknown;
 			readonly thawError?: unknown;
 			readonly mountError?: unknown;
@@ -840,6 +850,7 @@ describe("quiescing an image for a save", () => {
 		if (parts.checkpoint) {
 			controller.checkpoint = async (ctx) => {
 				calls.push(["checkpoint", ctx.chain, ctx.generation, ctx.baseId]);
+				if (parts.checkpointError !== undefined) throw parts.checkpointError;
 				return parts.checkpointResult ?? {};
 			};
 		}
@@ -1034,6 +1045,92 @@ describe("quiescing an image for a save", () => {
 			);
 			assert.deepEqual(calls, []);
 		}
+	});
+
+	test("a save that keeps the worktree mounted diffs the controller's clone and never detaches it", async () => {
+		const { context, calls } = setup();
+		if (!(await probeQuickImageCopy(dirname(context.imagePath))).supported) return;
+		const controller = recorder(calls, {
+			checkpoint: true,
+			release: true,
+			isMounted: true,
+			checkpointResult: { clonePath: "/images/.atomic-checkpoint-1.sparseimage", handle: "clone-1" },
+		});
+		const result = await withQuiescedImage(
+			controller,
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true },
+			async (target) => {
+				calls.push(["diff", target]);
+				return "saved";
+			},
+		);
+		assert.deepEqual(result, { value: "saved", liveStillMounted: true });
+		assert.deepEqual(calls, [
+			["checkpoint", "chain-a", 5, "base-a"],
+			["diff", { path: "/images/.atomic-checkpoint-1.sparseimage" }],
+			["release", { fd: undefined, handle: "clone-1" }],
+		]);
+	});
+
+	test("when the clone fails, a save that may detach saves the detached image, and any other save fails", async () => {
+		const { context, calls } = setup();
+		if (!(await probeQuickImageCopy(dirname(context.imagePath))).supported) return;
+		mkdirSync(context.mountPoint);
+		const cloneFails = {
+			checkpoint: true,
+			release: true,
+			isMounted: true,
+			checkpointError: new Error("clone failed"),
+		};
+
+		const atSessionEnd = await withQuiescedImage(
+			recorder(calls, cloneFails),
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+			async (target) => {
+				calls.push(["diff", target]);
+				return "saved";
+			},
+		);
+		assert.equal(atSessionEnd.value, "saved");
+		assert.equal(atSessionEnd.liveStillMounted, true);
+		assert.deepEqual(
+			calls.map((c) => c[0]),
+			["checkpoint", "unmount", "diff", "mount"],
+		);
+		assert.deepEqual(calls[2], ["diff", { path: context.imagePath }]);
+
+		const atTurnEnd: Call[] = [];
+		await assert.rejects(
+			withQuiescedImage(
+				recorder(atTurnEnd, cloneFails),
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async () => "never",
+			),
+			/clone failed/u,
+		);
+		assert.deepEqual(
+			atTurnEnd.map((c) => c[0]),
+			["checkpoint"],
+		);
+
+		const otherImage: Call[] = [];
+		const notMounted = new SnapshotError({ code: "not-mounted", message: "another image", retryable: false });
+		await assert.rejects(
+			withQuiescedImage(
+				recorder(otherImage, { ...cloneFails, checkpointError: notMounted }),
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+				async () => "never",
+			),
+			(error) => error === notMounted,
+		);
+		assert.deepEqual(
+			otherImage.map((c) => c[0]),
+			["checkpoint"],
+		);
 	});
 
 	test.skipIf(!process.env.ATOMIC_BLOCKDIFF_XFS_DIR)(
