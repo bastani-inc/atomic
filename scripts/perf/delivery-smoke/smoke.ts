@@ -473,7 +473,11 @@ async function steerProbe(): Promise<void> {
 	const deadline = Date.now() + 60_000;
 	while (!server.steerProbeRunning() && Date.now() < deadline) await sleep(200);
 	if (!server.steerProbeRunning()) {
-		log("steer probe: the foreground tool call never started");
+		log(
+			server.steerPromptSeen()
+				? "steer probe: the main session's model got the prompt, but its foreground tool call never started"
+				: "steer probe: the prompt never reached the main session's model within 60 s",
+		);
 		return;
 	}
 	await sleep(2000);
@@ -645,6 +649,7 @@ const evidence: Evidence = {
 	engineStarts,
 	notices,
 	steer,
+	steerPromptSeen: server.steerPromptSeen(),
 	intercom: {
 		...server.faults,
 		...countIntercomLoss(server.intercomTraffic()),

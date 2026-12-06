@@ -60,6 +60,7 @@ const passing: Required<Omit<Evidence, "clockTicksPerSecond">> = {
 		latencyMs: { p50: 40, p99: 120, max: 130 },
 	},
 	steer: { resultAt: 1_000, order: [1, 2, 3], duplicates: 0, firstSeenAfterToolResultMs: 0 },
+	steerPromptSeen: true,
 	intercom: {
 		parentDuplicates: 0,
 		parentOutOfOrder: 0,
@@ -574,4 +575,14 @@ test("a check expected to fail that passes fails the run and says to remove its 
 	const alsoBroken = judge(evidence({ heap: variants.D4[1].heap, steer: undefined }));
 	const failed = renderSummary(alsoBroken, KNOWN_BUGS, { heading: "Delivery smoke", lines: [] }).split("\n")[0];
 	assert.equal(failed, "## Delivery smoke: FAIL: D2; D3 passed but is expected to fail");
+});
+
+test("D2 says why a steer probe never ran", () => {
+	const detail = (steerPromptSeen: boolean) =>
+		judge(evidence({ steer: undefined, steerPromptSeen })).find((check) => check.name === "D2")?.detail;
+	assert.equal(detail(false), "the steer probe never ran: its prompt never reached the main session's model");
+	assert.equal(
+		detail(true),
+		"the steer probe never ran: the main session's model got its prompt but never started the foreground tool call",
+	);
 });

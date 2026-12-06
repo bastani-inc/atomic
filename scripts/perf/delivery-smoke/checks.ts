@@ -226,6 +226,8 @@ export interface Evidence {
 	readonly engineStarts: readonly EngineStart[];
 	readonly notices?: NoticeReport | { readonly error: string };
 	readonly steer?: SteerEvidence;
+	/** Whether the main session's model was sent the steer probe's prompt, which tells why a probe never ran. */
+	readonly steerPromptSeen?: boolean;
 	readonly intercom?: IntercomEvidence;
 	readonly heap: readonly HeapSample[];
 	readonly threads: readonly ThreadSample[];
@@ -241,7 +243,7 @@ export function judge(evidence: Evidence, bounds: Bounds = DEFAULT_BOUNDS): Chec
 		checkRun(evidence.run),
 		checkEngine(evidence.engineStarts),
 		checkNotices(evidence.notices),
-		checkSteers(evidence.steer, bounds),
+		checkSteers(evidence.steer, bounds, evidence.steerPromptSeen),
 		checkIntercom(evidence.intercom),
 		heap,
 		checkEngineThread(evidence.threads, evidence.clockTicksPerSecond, evidence.searches, bounds),
@@ -368,9 +370,17 @@ function checkNotices(notices: Evidence["notices"]): CheckResult {
 	};
 }
 
-function checkSteers(steer: SteerEvidence | undefined, bounds: Bounds): CheckResult {
+function checkSteers(steer: SteerEvidence | undefined, bounds: Bounds, promptSeen?: boolean): CheckResult {
 	const title = "Steers typed during a tool call arrive once, in order, at the next tool boundary";
-	if (steer === undefined) return { name: "D2", title, pass: false, detail: "the steer probe never ran" };
+	if (steer === undefined) {
+		const why =
+			promptSeen === undefined
+				? ""
+				: promptSeen
+					? ": the main session's model got its prompt but never started the foreground tool call"
+					: ": its prompt never reached the main session's model";
+		return { name: "D2", title, pass: false, detail: `the steer probe never ran${why}` };
+	}
 	const first = steer.firstSeenAfterToolResultMs;
 	const inOrder = steer.order.length === 3 && steer.order.every((n, index) => n === index + 1);
 	const pass =
