@@ -8,7 +8,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { sleepFor } from "@bastani/atomic-timers";
 import { SnapshotStoreError } from "./errors.js";
 import { assertSha256Hex, type SnapshotByteSource } from "./types.js";
 
@@ -447,7 +447,7 @@ export async function renameReplacing(
 			const held = process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
 			const delay = WINDOWS_HELD_RENAME_RETRY_DELAYS_MS[attempt];
 			if (!held || delay === undefined) throw error;
-			await sleep(delay, undefined, signal ? { signal } : undefined);
+			await sleepFor(delay, signal ? { signal } : undefined);
 		}
 	}
 }
