@@ -21,6 +21,7 @@ const BLOCKDIFF_FUNCTIONS = [
 	"closeNativeFd",
 	"syncVolume",
 	"cloneFile",
+	"renameNoReplaceAsync",
 ] as const;
 
 function completeBinding(): Record<string, unknown> {

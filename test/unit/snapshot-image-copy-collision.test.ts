@@ -1,19 +1,24 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	lstatSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	readlinkSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, test, vi } from "vitest";
-
-/** Every temporary name the copy picks is this one, so a test can put a file there first. */
-const FIXED_ID = "00000000-0000-4000-8000-000000000000";
-
-vi.mock("node:crypto", async (importOriginal) => ({
-	...(await importOriginal<typeof import("node:crypto")>()),
-	randomUUID: () => FIXED_ID,
-}));
-
-const { cloneImageReflinkOrCopy } = await import("../../packages/coding-agent/src/core/snapshots/image-platform.js");
-const { tempOwnerName } = await import("../../packages/coding-agent/src/core/snapshots/markers.js");
+import { dirname, join } from "node:path";
+import { afterEach, describe, test } from "vitest";
+import {
+	cloneImageReflinkOrCopy,
+	createPrivateCopyFolder,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 const tempDirs: string[] = [];
 
@@ -21,25 +26,84 @@ afterEach(() => {
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
-describe("copying a worktree image under a name another file already has", () => {
-	test("fails and leaves that file as it was", async () => {
-		const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "atomic-copy-collision-")));
-		tempDirs.push(dir);
-		const source = join(dir, "worktree.img");
-		writeFileSync(source, Buffer.alloc(8192, 7));
-		const taken = join(dir, `.atomic-clone-${await tempOwnerName()}-${FIXED_ID}.tmp`);
-		writeFileSync(taken, "not this copy's file");
+function folderWithImage(): { readonly dir: string; readonly source: string } {
+	const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "atomic-copy-publish-")));
+	tempDirs.push(dir);
+	const source = join(dir, "worktree.img");
+	writeFileSync(source, Buffer.alloc(8192, 7));
+	return { dir, source };
+}
 
-		await assert.rejects(cloneImageReflinkOrCopy(source, join(dir, "copy.img")), (error: unknown) => {
-			assert.equal((error as NodeJS.ErrnoException).code, "EEXIST");
-			return true;
-		});
+describe("publishing a copy of a worktree image", () => {
+	test("a file already at the copy's name is refused, and left as it was", async () => {
+		const { dir, source } = folderWithImage();
+		const taken = join(dir, "copy.img");
+		writeFileSync(taken, "someone else's file");
 
-		assert.equal(readFileSync(taken, "utf8"), "not this copy's file");
-		assert.equal(existsSync(join(dir, "copy.img")), false);
-		assert.deepEqual(readdirSync(dir).sort(), [
-			`.atomic-clone-${await tempOwnerName()}-${FIXED_ID}.tmp`,
-			"worktree.img",
-		]);
+		await assert.rejects(
+			cloneImageReflinkOrCopy(source, taken),
+			(error: unknown) => error instanceof SnapshotError && /left as it is/u.test(error.message),
+		);
+
+		assert.equal(readFileSync(taken, "utf8"), "someone else's file");
+		assert.deepEqual(readdirSync(dir).sort(), ["copy.img", "worktree.img"]);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"a link at the copy's name is refused, neither followed nor removed",
+		async () => {
+			const { dir, source } = folderWithImage();
+			const victim = join(dir, "victim.txt");
+			writeFileSync(victim, "not to be written");
+			const link = join(dir, "copy.img");
+			symlinkSync(victim, link);
+
+			await assert.rejects(
+				cloneImageReflinkOrCopy(source, link),
+				(error: unknown) => error instanceof SnapshotError,
+			);
+
+			assert.equal(readFileSync(victim, "utf8"), "not to be written");
+			assert.ok(lstatSync(link).isSymbolicLink());
+			assert.equal(readlinkSync(link), victim);
+			assert.deepEqual(readdirSync(dir).sort(), ["copy.img", "victim.txt", "worktree.img"]);
+		},
+	);
+
+	test("a copy that fails leaves the folder as it was", async () => {
+		const { dir } = folderWithImage();
+		writeFileSync(join(dir, "kept.txt"), "kept");
+
+		await assert.rejects(cloneImageReflinkOrCopy(join(dir, "missing.img"), join(dir, "copy.img")));
+
+		assert.deepEqual(readdirSync(dir).sort(), ["kept.txt", "worktree.img"]);
+		assert.equal(readFileSync(join(dir, "kept.txt"), "utf8"), "kept");
+	});
+
+	test("a copy named by its content replaces the one already there when asked to", async () => {
+		const { dir, source } = folderWithImage();
+		const cached = join(dir, "base-0123.img");
+		writeFileSync(cached, "an older copy");
+
+		await cloneImageReflinkOrCopy(source, cached, { replace: true, mode: 0o444 });
+
+		assert.deepEqual(readFileSync(cached), Buffer.alloc(8192, 7));
+		assert.equal(existsSync(cached), true);
+		assert.deepEqual(readdirSync(dir).sort(), ["base-0123.img", "worktree.img"]);
+	});
+
+	test("the copy is made in a new folder inside the destination's folder that only this account can use", async () => {
+		const { dir } = folderWithImage();
+
+		const staging = await createPrivateCopyFolder(dir);
+		tempDirs.push(staging);
+
+		assert.equal(dirname(staging), dir);
+		const st = lstatSync(staging);
+		assert.ok(st.isDirectory() && !st.isSymbolicLink());
+		if (process.platform !== "win32") {
+			assert.equal(st.mode & 0o777, 0o700);
+			assert.equal(st.uid, process.getuid!());
+		}
 	});
 });

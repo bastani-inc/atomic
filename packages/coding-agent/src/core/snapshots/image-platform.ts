@@ -28,6 +28,7 @@ import {
 	copyFile,
 	cp,
 	type FileHandle,
+	link,
 	lstat,
 	mkdir,
 	mkdtemp,
@@ -44,7 +45,7 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, parse, resolve } from "node:path";
+import { basename, dirname, extname, join, parse, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
@@ -577,10 +578,64 @@ export async function renameNewFile(from: string, to: string, signal?: AbortSign
 }
 
 /**
+ * Creates a new folder, inside `folder`, that only this process's account can use (mode 0700, checked to be a real
+ * folder it owns), for a copy to be made and checked in before it is published by one rename out of it. A killed
+ * process's folder is removed by the stale sweep (`.atomic-clone-<pid>-<tag>-…`).
+ */
+export async function createPrivateCopyFolder(folder: string): Promise<string> {
+	const staging = await mkdtemp(join(folder, `.atomic-clone-${await tempOwnerName()}-`));
+	const st = await lstat(staging);
+	const ownedPrivately =
+		process.platform === "win32" ||
+		((st.mode & 0o077) === 0 && (typeof process.getuid !== "function" || st.uid === process.getuid()));
+	if (!st.isDirectory() || st.isSymbolicLink() || !ownedPrivately) {
+		await rm(staging, { recursive: true, force: true }).catch(() => {});
+		throw new SnapshotError({
+			code: "state-folder-not-private",
+			message: `The folder Atomic made to copy an image in, "${staging}", isn't a private folder of yours; nothing was copied.`,
+			retryable: false,
+		});
+	}
+	return staging;
+}
+
+/**
+ * Moves the finished copy at `from` to `to` without replacing anything already at `to` (a hard link on Linux and
+ * macOS, which fails when the name is taken; a move that doesn't replace on Windows). The copy's own folder is
+ * removed afterwards by the caller.
+ */
+async function publishWithoutReplacing(from: string, to: string, signal?: AbortSignal): Promise<void> {
+	const taken = () =>
+		new SnapshotError({
+			code: "io",
+			message: `Something appeared at "${to}" while Atomic was copying an image there; it was left as it is and nothing was copied over it. Run the command again.`,
+			retryable: true,
+		});
+	if (process.platform === "win32") {
+		const moved = await retryWhileWindowsHoldsNewFile(
+			from,
+			to,
+			() => loadNativeBlockdiff().renameNoReplaceAsync(from, to),
+			signal,
+		);
+		if (!moved) throw taken();
+		return;
+	}
+	try {
+		await link(from, to);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") throw taken();
+		throw error;
+	}
+}
+
+/**
  * Clones `srcPath` to `destPath` atomically, preferring zero-copy CoW reflink (`COPYFILE_FICLONE`)
  * when supported by the host filesystem so XFS `reflink=1` / btrfs share 100% of extents, and an APFS
- * clone on macOS. The copy is made under a new name that only this call creates, its mode is set through
- * a descriptor opened without following links, and a failed call removes only what it created.
+ * clone on macOS. The copy is made and checked inside a new private folder beside `destPath`
+ * (`createPrivateCopyFolder`), its mode is set through a descriptor opened without following links, and it
+ * leaves that folder only by being published at `destPath`, which never replaces a file already there unless
+ * `replace` is set (a cache entry named by its content). A failed call removes that folder and nothing else.
  */
 export async function cloneImageReflinkOrCopy(
 	srcPath: string,
@@ -595,16 +650,17 @@ export async function cloneImageReflinkOrCopy(
 		 * source) is refused, so a path swapped after the caller checked it is never copied.
 		 */
 		readonly expectSource?: FileIdentity;
+		/** Replace a file already at `destPath` (only for a name that says what the file holds, such as a digest). */
+		readonly replace?: boolean;
 	} = {},
 ): Promise<{ readonly usedReflink: boolean }> {
 	await mkdir(dirname(destPath), { recursive: true });
-	const tmpPath = join(dirname(destPath), `.atomic-clone-${await tempOwnerName()}-${randomUUID()}.tmp`);
-	let usedReflink = false;
-	let created = false;
+	const staging = await createPrivateCopyFolder(dirname(destPath));
+	const copyPath = join(staging, `copy${extname(destPath)}`);
 	try {
+		let usedReflink = false;
 		try {
-			const cloned = await cloneNewFile(srcPath, tmpPath);
-			created = true;
+			const cloned = await cloneNewFile(srcPath, copyPath);
 			usedReflink = true;
 			if (
 				options.expectSource !== undefined &&
@@ -618,27 +674,20 @@ export async function cloneImageReflinkOrCopy(
 				});
 			}
 		} catch (reflinkErr) {
-			if (created || options.requireReflink || (reflinkErr as NodeJS.ErrnoException).code === "EEXIST") {
-				throw reflinkErr;
-			}
+			if (usedReflink || options.requireReflink) throw reflinkErr;
 			// Preserve sparse holes on non-reflink filesystems (ext4, XFS reflink=0, tmpfs, APFS, NTFS)
-			// so a 20 GiB sparse image never balloons to 20 GiB of zero blocks on disk or RAM. The copy goes only into a
-			// file this call creates, so it never writes over, or removes, a file it didn't create.
+			// so a 20 GiB sparse image never balloons to 20 GiB of zero blocks on disk or RAM.
 			let copiedSparse = false;
 			if (process.platform === "linux") {
-				await (await open(tmpPath, "wx", 0o600)).close();
-				created = true;
-				const cp = await runCommandAsync("cp", ["--sparse=always", "--reflink=auto", srcPath, tmpPath], {
+				const cp = await runCommandAsync("cp", ["--sparse=always", "--reflink=auto", srcPath, copyPath], {
 					...(options.signal ? { signal: options.signal } : {}),
 				}).catch(() => undefined);
 				options.signal?.throwIfAborted();
 				copiedSparse = cp?.exitCode === 0;
 			}
 			if (!copiedSparse) {
-				const dst = created
-					? await open(tmpPath, fsConstants.O_WRONLY | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW)
-					: await open(tmpPath, "wx", 0o600);
-				created = true;
+				await rm(copyPath, { force: true });
+				const dst = await open(copyPath, "wx", 0o600);
 				try {
 					await copyFileSparsePortable(srcPath, dst, options.signal);
 				} finally {
@@ -647,19 +696,19 @@ export async function cloneImageReflinkOrCopy(
 			}
 		}
 		if (process.platform !== "win32") {
-			const handle = await open(tmpPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
+			const handle = await open(copyPath, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
 			try {
-				if (!(await handle.stat()).isFile()) throw new Error(`"${tmpPath}" is not the copy this save made`);
+				if (!(await handle.stat()).isFile()) throw new Error(`"${copyPath}" is not the copy this save made`);
 				await handle.chmod(options.mode ?? 0o600);
 			} finally {
 				await handle.close();
 			}
 		}
-		await renameNewFile(tmpPath, destPath, options.signal);
+		if (options.replace) await renameNewFile(copyPath, destPath, options.signal);
+		else await publishWithoutReplacing(copyPath, destPath, options.signal);
 		return { usedReflink };
-	} catch (error) {
-		if (created) await unlink(tmpPath).catch(() => {});
-		throw error;
+	} finally {
+		await rm(staging, { recursive: true, force: true }).catch(() => {});
 	}
 }
 

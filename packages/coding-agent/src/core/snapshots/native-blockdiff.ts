@@ -1,6 +1,6 @@
 /**
- * Lazy loader for `@bastani/atomic-natives` blockdiff, host mount-helper, volume-sync and file-clone bindings using
- * `createModuleRequire` so the compiled CLI respects Atomic's binary-boundary import gates.
+ * Lazy loader for `@bastani/atomic-natives` blockdiff, host mount-helper, volume-sync, file-clone and no-replace rename
+ * bindings using `createModuleRequire` so the compiled CLI respects Atomic's binary-boundary import gates.
  */
 
 import type {
@@ -35,6 +35,8 @@ export interface NativeBlockdiffBinding {
 	syncVolume(path: string): Promise<void>;
 	/** macOS: creates `destination` as an APFS clone of the regular file at `source`, and says which file it cloned or why it failed. */
 	cloneFile(source: string, destination: string): Promise<CloneFileOutcome>;
+	/** Moves `from` to `to` only while nothing is at `to`; `false`, with nothing moved, when something is there. */
+	renameNoReplaceAsync(from: string, to: string): Promise<boolean>;
 }
 
 const NATIVE_PACKAGE = "@bastani/atomic-natives";
@@ -52,7 +54,8 @@ export function loadNativeBlockdiff(): NativeBlockdiffBinding {
 		typeof binding.mountHelperRequest !== "function" ||
 		typeof binding.closeNativeFd !== "function" ||
 		typeof binding.syncVolume !== "function" ||
-		typeof binding.cloneFile !== "function"
+		typeof binding.cloneFile !== "function" ||
+		typeof binding.renameNoReplaceAsync !== "function"
 	) {
 		throw new Error("Atomic's native module does not export blockdiff bindings. Rebuild or reinstall Atomic.");
 	}
