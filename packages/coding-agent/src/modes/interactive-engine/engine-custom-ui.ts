@@ -328,6 +328,11 @@ export class EngineCustomUiService {
 				});
 			});
 	}
+	/** The stream of the frames this engine sends for `componentId`. */
+	private streamOf(componentId: string): string {
+		return `${this.streamId}:${componentId}`;
+	}
+
 	constructor(write: (line: string) => void, keybindings: KeybindingsManager) {
 		this.write = write;
 		this.keybindings = keybindings;
@@ -519,8 +524,11 @@ export class EngineCustomUiService {
 				}
 				if (command.colorDepth !== undefined) record.terminal.colorDepth = command.colorDepth;
 				record.frameDiffs = command.frameDiffs === true;
-				// A frame the host asks for is whole: the host may not hold the frame a change would be made to.
-				record.sentFrame = undefined;
+				// The frame answering a request is a change only to the last frame sent, and only when the host says it
+				// holds that one: it may have set frames aside, or not have one yet. Otherwise it is whole.
+				const held = command.held;
+				if (held?.stream !== this.streamOf(command.componentId) || held.frame !== record.frame)
+					record.sentFrame = undefined;
 				record.terminal.columns = Math.max(1, command.width);
 				record.terminal.rows = Math.max(1, command.rows);
 				const { componentId, requestId } = command;
@@ -799,7 +807,7 @@ export class EngineCustomUiService {
 			requestId,
 			lines: change ? change.lines : lines,
 			frame: record.frame,
-			...(record.frameDiffs === true ? { stream: `${this.streamId}:${componentId}` } : {}),
+			...(record.frameDiffs === true ? { stream: this.streamOf(componentId) } : {}),
 			...(change && base !== undefined ? { base, splice: change.splice } : {}),
 			...(change?.rowKeys ? { rowKeys: change.rowKeys } : !change && rowKeys ? { rowKeys } : {}),
 			...(layout ? { layout } : {}),

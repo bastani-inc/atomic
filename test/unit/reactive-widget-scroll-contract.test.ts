@@ -193,8 +193,11 @@ test("remote wire transports full content, requests and allocated scroll state a
 		assert.equal(widget.scrollTop, 2);
 		assert.equal(states.at(-1)?.viewportHeight, 5);
 		assert.equal(states.at(-1)?.contentHeight, 20);
-		const frame = messages.findLast((message) => message.type === "engine_custom_frame");
+		// The first frame answers a host that holds none, so it is whole. A later answer can be a change to the frame the host
+		// holds, with no rows when nothing changed.
+		const frame = messages.find((message) => message.type === "engine_custom_frame");
 		assert.ok(frame?.type === "engine_custom_frame");
+		assert.equal(frame.base, undefined);
 		assert.equal(frame.lines.length, 20);
 		assert.equal(frame.lines[0], " 0 width 60 ");
 		const box = boxFor(getLayoutFrame(tui).root, widget);
@@ -214,11 +217,12 @@ test("remote wire transports full content, requests and allocated scroll state a
 		service.requestRender();
 		await settle();
 		assert.equal(widget.scrollTop, 10);
+		const beforeResize = messages.length;
 		terminal.resize(35, 12);
 		await settle();
 		assert.equal(states.at(-1)?.viewportHeight, boxFor(getLayoutFrame(tui).root, widget)?.rect.height);
 		assert.equal(states.at(-1)?.scrollTop, widget.scrollTop);
-		const resized = messages.findLast((message) => message.type === "engine_custom_frame");
+		const resized = messages.slice(beforeResize).find((message) => message.type === "engine_custom_frame");
 		assert.ok(resized?.type === "engine_custom_frame");
 		assert.equal(resized.lines[0], " 0 width 35 ");
 		terminal.resize(60, 24);
