@@ -216,6 +216,19 @@ pub(super) fn run_search(
 	run_search_slice(&mut build_searcher_for_params(params), matcher, content, params)
 }
 
+/// Searches text a caller holds in memory, such as a session's history. A NUL byte there is a character of the text,
+/// not the mark of a binary file, so the search goes on past it instead of stopping, as a search of a file does.
+pub(super) fn run_text_search(
+	matcher: &grep_regex::RegexMatcher,
+	content: &[u8],
+	params: SearchParams,
+) -> io::Result<SearchResultInternal> {
+	let (context_before, context_after) = searcher_context(params);
+	let mut searcher =
+		build_searcher(context_before, context_after, params.multiline, BinaryDetection::none());
+	run_search_slice(&mut searcher, matcher, content, params)
+}
+
 pub(super) fn run_search_slice(
 	searcher: &mut Searcher,
 	matcher: &grep_regex::RegexMatcher,
@@ -239,16 +252,26 @@ pub(super) fn run_search_slice(
 }
 
 pub(super) fn build_searcher_for_params(params: SearchParams) -> Searcher {
-	build_searcher(
-		if params.mode == OutputMode::Content { params.context_before } else { 0 },
-		if params.mode == OutputMode::Content { params.context_after } else { 0 },
-		params.multiline,
-	)
+	let (context_before, context_after) = searcher_context(params);
+	build_searcher(context_before, context_after, params.multiline, BinaryDetection::quit(b'\x00'))
 }
 
-fn build_searcher(context_before: u32, context_after: u32, multiline: bool) -> Searcher {
+const fn searcher_context(params: SearchParams) -> (u32, u32) {
+	if matches!(params.mode, OutputMode::Content) {
+		(params.context_before, params.context_after)
+	} else {
+		(0, 0)
+	}
+}
+
+fn build_searcher(
+	context_before: u32,
+	context_after: u32,
+	multiline: bool,
+	binary_detection: BinaryDetection,
+) -> Searcher {
 	SearcherBuilder::new()
-		.binary_detection(BinaryDetection::quit(b'\x00'))
+		.binary_detection(binary_detection)
 		.line_number(true)
 		.multi_line(multiline)
 		.before_context(context_before as usize)

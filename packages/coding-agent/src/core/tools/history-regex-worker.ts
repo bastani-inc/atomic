@@ -556,6 +556,16 @@ function lineNumberAt(newlines, index) {
 	return low;
 }
 
+// A literal pattern as a regular expression. With the "u" flag, an ignore-case match folds case as Unicode's simple
+// case folding does, as the native engine and an ignore-case regular expression do: the Kelvin sign matches k and the
+// long s matches s, and no character's lower case changes the length of the text.
+const LITERAL_SYNTAX = new Set(["\\\\", "^", "$", ".", "*", "+", "?", "(", ")", "[", "]", "{", "}", "|", "/"]);
+function literalRegExp(pattern, flags) {
+	let source = "";
+	for (const char of pattern) source += LITERAL_SYNTAX.has(char) ? "\\\\" + char : char;
+	return new RegExp(source, flags);
+}
+
 let nativeBinding;
 function loadNative(path) {
 	if (nativeBinding === undefined) {
@@ -588,12 +598,15 @@ parentPort.on("message", (msg) => {
 			return;
 		}
 		if (msg.op === "lines") {
-			const re = msg.literal ? undefined : new RegExp(msg.pattern, msg.flags);
-			const needle = msg.ignoreCase ? msg.pattern.toLowerCase() : msg.pattern;
+			const re = !msg.literal
+				? new RegExp(msg.pattern, msg.flags)
+				: msg.ignoreCase
+					? literalRegExp(msg.pattern, "iu")
+					: undefined;
 			const matchedIndices = [];
 			for (let i = 0; i < msg.lines.length; i++) {
 				const line = msg.lines[i];
-				const hit = re ? re.test(line) : (msg.ignoreCase ? line.toLowerCase() : line).includes(needle);
+				const hit = re ? re.test(line) : line.includes(msg.pattern);
 				if (hit) matchedIndices.push(i);
 			}
 			parentPort.postMessage({ id: msg.id, matchedIndices });
@@ -604,18 +617,17 @@ parentPort.on("message", (msg) => {
 			const newlines = [];
 			for (let i = text.indexOf("\\n"); i !== -1; i = text.indexOf("\\n", i + 1)) newlines.push(i);
 			const matches = [];
-			if (msg.literal) {
-				const haystack = msg.ignoreCase ? text.toLowerCase() : text;
-				const needle = msg.ignoreCase ? msg.pattern.toLowerCase() : msg.pattern;
+			if (msg.literal && (!msg.ignoreCase || msg.pattern.length === 0)) {
+				const needle = msg.pattern;
 				if (needle.length > 0) {
-					for (let at = haystack.indexOf(needle, msg.ownedFrom); at !== -1 && at < msg.ownedTo; at = haystack.indexOf(needle, at + 1)) {
+					for (let at = text.indexOf(needle, msg.ownedFrom); at !== -1 && at < msg.ownedTo; at = text.indexOf(needle, at + 1)) {
 						const endIdx = Math.max(at, at + needle.length - 1);
 						matches.push({ startLine: lineNumberAt(newlines, at), endLine: lineNumberAt(newlines, endIdx) });
 					}
 				}
 			} else {
-				const flags = msg.flags.includes("g") ? msg.flags : msg.flags + "g";
-				const re = new RegExp(msg.pattern, flags);
+				const flags = msg.literal ? "giu" : msg.flags.includes("g") ? msg.flags : msg.flags + "g";
+				const re = msg.literal ? literalRegExp(msg.pattern, flags) : new RegExp(msg.pattern, flags);
 				const record = (match) => {
 					const length = match[0].length;
 					const endIdx = length > 0 ? match.index + length - 1 : match.index;
@@ -660,13 +672,16 @@ parentPort.on("message", (msg) => {
 					}
 					if (request.engine === "native-only") return [];
 				}
-				const re = request.literal ? undefined : new RegExp(request.pattern, request.flags);
-				const needle = request.ignoreCase ? request.pattern.toLowerCase() : request.pattern;
+				// The "lines" request's matching.
+				const re = !request.literal
+					? new RegExp(request.pattern, request.flags)
+					: request.ignoreCase
+						? literalRegExp(request.pattern, "iu")
+						: undefined;
 				const hits = [];
 				for (let i = 0; i < lines.length; i++) {
 					const line = lines[i];
-					const hit = re ? re.test(line) : (request.ignoreCase ? line.toLowerCase() : line).includes(needle);
-					if (hit) hits.push(i);
+					if (re ? re.test(line) : line.includes(request.pattern)) hits.push(i);
 				}
 				return hits;
 			};
