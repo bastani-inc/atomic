@@ -15,7 +15,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
 	cloneImageReflinkOrCopy,
@@ -155,6 +155,22 @@ describe("publishing a copy of a worktree image", () => {
 					/which passes to new folders/u.test(error.message),
 			);
 			assert.equal(existsSync(folder), false);
+
+			// Named through a link to that folder: the folder's own list is read, not the link's.
+			const link = join(dirname(dir), `${basename(dir)}-link`);
+			symlinkSync(dir, link);
+			try {
+				await assert.rejects(
+					createPrivateFolder(join(link, "copy-folder")),
+					(error: unknown) =>
+						error instanceof SnapshotError &&
+						error.code === "state-folder-not-private" &&
+						/which passes to new folders/u.test(error.message),
+				);
+				assert.equal(existsSync(folder), false);
+			} finally {
+				rmSync(link, { force: true });
+			}
 		},
 	);
 

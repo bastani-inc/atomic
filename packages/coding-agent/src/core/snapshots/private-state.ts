@@ -885,8 +885,11 @@ export async function createPrivateFolder(folder: string): Promise<void> {
 	await assertFoldersAboveKeepPath(path, false);
 	if (process.platform === "darwin") {
 		// An entry of the folder it is made in that only passes to new folders becomes the new folder's own: one giving
-		// another account a right to change it is refused before anything is made.
-		const parent = dirname(path);
+		// another account a right to change it is refused before anything is made. The folder's real path is read, not a
+		// link on the way to it: a link's own list isn't what the new folder takes.
+		const parent = await realpath(dirname(path)).catch((error: unknown) => {
+			throw cannotCheck(path, dirname(path), error);
+		});
 		const grant = await macosAclGrant(parent, true);
 		if (grant !== undefined) {
 			throw notPrivate(

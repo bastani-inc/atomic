@@ -77,43 +77,50 @@ impl TempOutput {
 
 			let staging = create_staging(&folder, tag, pid)?;
 			let path = staging.join(format!("{tag}.tmp"));
-			let opened = OpenOptions::new()
+			let file = match OpenOptions::new()
 				.read(true)
 				.write(true)
 				.create_new(true)
 				.mode(0o600)
 				.custom_flags(libc::O_NOFOLLOW)
-				.open(&path);
+				.open(&path)
+			{
+				Ok(file) => file,
+				Err(err) => {
+					// Nothing was made at the name: only the folder this call made goes.
+					let _ = std::fs::remove_dir(&staging);
+					return Err(BlockdiffError::io(
+						format!("Failed to create temporary file '{}'", path.display()),
+						err,
+					));
+				},
+			};
 			// Exactly 0600, whatever the umask took away from the mode it was created with.
-			let opened = opened.and_then(|file| {
+			{
 				use std::os::fd::AsRawFd;
 				// SAFETY: `file` is open; the mode is a permission mask.
 				if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
-					return Err(io::Error::last_os_error());
-				}
-				Ok(file)
-			});
-			match opened {
-				Ok(file) => {
-					let _ = file.try_lock();
-					Ok(Self {
-						path,
-						#[cfg(target_os = "linux")]
-						unnamed: false,
-						file: Some(file),
-						persisted: false,
-						folder,
-						staging: Some(staging),
-					})
-				},
-				Err(err) => {
+					let err = io::Error::last_os_error();
+					// The file this call made goes first, then its folder.
+					drop(file);
+					let _ = std::fs::remove_file(&path);
 					let _ = std::fs::remove_dir(&staging);
-					Err(BlockdiffError::io(
-						format!("Failed to create temporary file '{}'", path.display()),
+					return Err(BlockdiffError::io(
+						format!("Failed to set permissions on '{}'", path.display()),
 						err,
-					))
-				},
+					));
+				}
 			}
+			let _ = file.try_lock();
+			Ok(Self {
+				path,
+				#[cfg(target_os = "linux")]
+				unnamed: false,
+				file: Some(file),
+				persisted: false,
+				folder,
+				staging: Some(staging),
+			})
 		}
 		#[cfg(not(unix))]
 		{
