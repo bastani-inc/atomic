@@ -81,7 +81,7 @@ function fakeMounts(options: { readonly checkpoint?: boolean } = {}) {
 	return { controller, mounted, calls, mountFails, busy };
 }
 
-async function worktree(controller: SnapshotMountController) {
+async function worktree(controller: SnapshotMountController, folder = "work") {
 	const root = mkdtempSync(join(tmpdir(), "atomic-detach-remount-"));
 	tempDirs.push(root);
 	const agentDir = join(root, "agent");
@@ -105,7 +105,7 @@ async function worktree(controller: SnapshotMountController) {
 		agentDir,
 		env: {},
 	});
-	const cwd = join(root, "work");
+	const cwd = join(root, folder);
 	const init = await initSnapshotWorktree({
 		cwd,
 		baseId: prepared.base.baseId,
@@ -131,7 +131,9 @@ async function worktree(controller: SnapshotMountController) {
 			(generation) => generation.generation,
 		);
 	const quickCopy = (await probeQuickImageCopy(dirname(init.imagePath))).supported;
-	return { cwd, edit, save, generations, quickCopy };
+	const saveAt = (folderPath: string) =>
+		saveSnapshot({ cwd: folderPath, chain: "doc", reason: "manual", snapshots, agentDir, env: {} });
+	return { cwd, edit, save, saveAt, generations, quickCopy, root };
 }
 
 const restoreCommand = (cwd: string) => `\`atomic snapshots restore --chain doc --into ${cwd}\``;
@@ -202,6 +204,42 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		assert.deepEqual(mock.calls.slice(before), ["unmount", "freeze", "thaw"]);
 		assert.ok(mock.mounted.has(cwd), "the worktree never left its folder");
 		assert.deepEqual(await generations(), [1]);
+	});
+
+	test("a save in a released worktree says so and gives the command that mounts it again", async () => {
+		const mock = fakeMounts();
+		const { cwd, save, generations } = await worktree(mock.controller, "my work");
+		mock.mounted.delete(cwd);
+		const before = mock.calls.length;
+
+		for (const reason of ["manual", "release"] as const) {
+			const report = await save({ reason, keepMounted: true });
+			if (report.saved) throw new Error("saved a worktree that was not mounted");
+			assert.equal(report.error.code, "not-mounted");
+			assert.match(report.error.message, /^The worktree at ".*my work" isn't mounted: a save that released it/u);
+			assert.ok(
+				report.error.message.endsWith(
+					`mount the worktree again with \`atomic snapshots restore --chain doc --into "${cwd}"\`.`,
+				),
+				report.error.message,
+			);
+		}
+		assert.deepEqual(mock.calls.slice(before), [], "nothing is mounted over the folder");
+		assert.deepEqual(await generations(), []);
+	});
+
+	test("a save in a folder that was never a snapshot worktree gives the commands that make one", async () => {
+		const mock = fakeMounts();
+		const { saveAt, root } = await worktree(mock.controller);
+		const plain = join(root, "plain");
+		mkdirSync(plain);
+
+		const report = await saveAt(plain);
+		if (report.saved) throw new Error("saved a plain folder");
+		assert.equal(report.error.code, "not-mounted");
+		assert.match(report.error.message, /isn't a snapshot worktree, so there is nothing to save/u);
+		assert.match(report.error.message, /`atomic snapshots base create --repo <url>`/u);
+		assert.doesNotMatch(report.error.message, /restore --chain/u);
 	});
 
 	test("a turn-end or manual save never detaches a worktree whose image folder can't make a quick copy", async (context) => {

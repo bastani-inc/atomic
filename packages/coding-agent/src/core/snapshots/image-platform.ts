@@ -2638,6 +2638,11 @@ export async function withQuiescedImage<T>(
 		}
 	}
 
+	// A worktree that isn't mounted (released, or the machine restarted) is refused before anything else: the folder
+	// isn't the worktree, and mounting the image over it would hide what was written there.
+	if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
+		throw worktreeNotMountedError(context);
+	}
 	// A save that may detach (a release save, such as the one that ends a session) trims the worktree's free space
 	// once, also where a quick copy keeps it mounted, so blocks of deleted files stop growing the image.
 	if (options.allowDetach) await trimLinuxWorktree(context);
@@ -2653,9 +2658,6 @@ export async function withQuiescedImage<T>(
 		if (!options.allowDetach) throw noQuickCopyError(quickCopy);
 	}
 
-	if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
-		throw worktreeNotMountedError(context);
-	}
 	if (!options.allowDetach) await trimLinuxWorktree(context);
 	let detached: Awaited<ReturnType<typeof detachForDiff>>;
 	try {
@@ -2769,8 +2771,9 @@ function worktreeNotMountedError(context: SnapshotCheckpointContext): SnapshotEr
 	return new SnapshotError({
 		code: "not-mounted",
 		message:
-			`The worktree image "${context.imagePath}" is not mounted at "${context.mountPoint}", so nothing there can be saved. ` +
-			`Move aside anything written in that folder since it was detached, then mount it with ${mountAgainCommand(context)}.`,
+			`The worktree at "${context.mountPoint}" isn't mounted: a save that released it or a session that closed with a save ` +
+			`detached its image "${context.imagePath}", or the machine restarted. That folder is not your worktree, so nothing there ` +
+			`can be saved. Move aside anything written in it since, then mount the worktree again with ${mountAgainCommand(context)}.`,
 		retryable: false,
 	});
 }
