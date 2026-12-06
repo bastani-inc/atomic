@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -18,6 +19,8 @@ const state = vi.hoisted(() => ({
 	engine: false,
 	marker: undefined as { readonly imagePath: string; readonly chain: string } | undefined,
 	mountedImage: undefined as string | undefined,
+	/** What the stand-in mount helper answers to `status`. */
+	helperStatus: "mounted" as "mounted" | "not-mounted" | "unknown-op",
 }));
 
 vi.mock("../../packages/coding-agent/src/utils/interactive-engine-env.ts", async (importOriginal) => ({
@@ -46,6 +49,7 @@ const { createRpcCommandHandler } = await import("../../packages/coding-agent/sr
 const startedIn = process.cwd();
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
+const helpers: Server[] = [];
 
 afterEach(async () => {
 	while (cleanups.length > 0) await cleanups.pop()!();
@@ -55,6 +59,7 @@ afterEach(async () => {
 	state.engine = false;
 	state.marker = undefined;
 	state.mountedImage = undefined;
+	while (helpers.length > 0) helpers.pop()!.close();
 });
 
 function tempDir(prefix: string): string {
@@ -161,17 +166,23 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 	 * An RPC handler over a session in `cwd` with snapshots on, whose images live in its own folder, and with an
 	 * extension that counts the times its shutdown hook runs.
 	 */
-	async function handlerFor(cwd: string, options: { readonly controllerTellsMounts?: boolean } = {}) {
+	/**
+	 * How the session sees what is mounted: a controller that reports the image mounted at a folder (`state.mountedImage`),
+	 * an SDK controller with no way to check, or a mount helper at a socket.
+	 */
+	type Mounts = "controller" | "controller-without-check" | { readonly mountHelper: string };
+
+	async function handlerFor(cwd: string, mounts: Mounts = "controller") {
 		const imageDir = tempDir("atomic-engine-folder-images-");
 		const agentDir = tempDir("atomic-engine-folder-agent-");
 		const mountController: SnapshotMountController = {
 			mount: async () => assert.fail("not mounted here"),
 			unmount: async () => assert.fail("not detached here"),
-			...(options.controllerTellsMounts === false
-				? {}
-				: {
+			...(mounts === "controller"
+				? {
 						mountedImagePath: async (mountPoint: string) => (mountPoint === cwd ? state.mountedImage : undefined),
-					}),
+					}
+				: {}),
 		};
 		const settingsManager = SettingsManager.inMemory();
 		/** The shutdown hooks that ran: `own` for Atomic's own extension, `added` for one the person added. */
@@ -212,9 +223,18 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 				on: true,
 				storage: pathToFileURL(tempDir("atomic-engine-folder-store-")).href,
 				imageDir,
-				mountController,
+				...(typeof mounts === "object" ? { mountHelper: mounts.mountHelper } : { mountController }),
 			},
 		});
+		// The lines the session keeps for the person: a chat record needs a conversation to anchor to.
+		session.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: 1 });
+		const scope = session.sessionManager.chatRecordScope();
+		assert.ok(scope, "the session keeps lines");
+		const append = vi.spyOn(scope.store, "append");
+		const lines = () =>
+			append.mock.calls.flatMap(([, , record]) =>
+				record.kind === "line" ? [`${record.level}: ${record.text}`] : [],
+			);
 		let disposed = false;
 		const quit = async () => {
 			if (disposed) return;
@@ -231,7 +251,34 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			rebindSession: async () => {},
 			output: () => {},
 		});
-		return { handle, hooks, quit, imagePath: join(imageDir, "worktree.img") };
+		return { handle, hooks, lines, quit, imagePath: join(imageDir, "worktree.img") };
+	}
+
+	/** A mount helper at a socket that answers `status` with `state.helperStatus`, or as one that doesn't know it. */
+	async function mountHelper(): Promise<string> {
+		const path =
+			process.platform === "win32"
+				? `\\\\.\\pipe\\atomic-engine-folder-helper-${process.pid}-${helpers.length}`
+				: join(tempDir("atomic-helper-"), "h.sock");
+		const server = createServer((socket) => {
+			let raw = "";
+			socket.on("data", (chunk) => {
+				raw += chunk.toString("utf8");
+				if (!raw.includes("\n")) return;
+				const request = JSON.parse(raw) as { readonly op: string; readonly mountPoint: string };
+				socket.end(
+					`${JSON.stringify(
+						request.op === "status" && state.helperStatus !== "unknown-op"
+							? { ok: true, mounted: state.helperStatus === "mounted" }
+							: { ok: false, code: "malformed", message: `unknown op ${request.op}` },
+					)}\n`,
+				);
+			});
+			socket.on("error", () => {});
+		});
+		await new Promise<void>((resolve) => server.listen(path, resolve));
+		helpers.push(server);
+		return path;
 	}
 
 	test("a process that isn't the terminal UI's engine refuses both and keeps its folder", async () => {
@@ -305,10 +352,29 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		);
 	});
 
-	test("with a mount controller that can't tell what is mounted (a mount helper's), the engine comes back", async () => {
+	test("with an SDK controller that has no way to check, the engine stays out and says which hooks it skipped", async () => {
 		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, hooks, lines, quit, imagePath } = await handlerFor(folder, "controller-without-check");
+		state.marker = { imagePath, chain: "c" };
+		process.chdir(inside);
+
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+		assert.deepEqual(dataOf(await handle({ id: "r", type: "return_to_worktree_folder" })), { returned: false });
+		assert.equal(process.cwd(), parent);
+
+		await quit();
+		assert.deepEqual(hooks, ["own"]);
+		assert.deepEqual(lines(), [
+			`warning: Warning: Skipped the shutdown hooks of extensions you added (<inline:2>) when the session ended: Atomic can't see the worktree at "${folder}" mounted, so they would have run outside it.`,
+		]);
+	});
+
+	test("with a mount helper that reports the worktree mounted, the engine comes back and every hook runs", async () => {
+		state.engine = true;
+		state.helperStatus = "mounted";
 		const { folder, inside } = worktree();
-		const { handle, hooks, quit, imagePath } = await handlerFor(folder, { controllerTellsMounts: false });
+		const { handle, hooks, lines, quit, imagePath } = await handlerFor(folder, { mountHelper: await mountHelper() });
 		state.marker = { imagePath, chain: "c" };
 		process.chdir(inside);
 
@@ -318,20 +384,49 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 
 		await quit();
 		assert.deepEqual([...hooks].sort(), ["added", "own"]);
+		assert.deepEqual(lines(), []);
 	});
 
-	test("an engine that left and is never asked back (its host is gone) runs only Atomic's own shutdown hooks", async () => {
+	test("with a mount helper that doesn't answer whether the worktree is mounted, only Atomic's own hooks run, and it says so", async () => {
 		state.engine = true;
+		state.helperStatus = "unknown-op";
 		const { parent, folder, inside } = worktree();
-		const { handle, hooks, quit, imagePath } = await handlerFor(folder);
+		const { handle, hooks, lines, quit, imagePath } = await handlerFor(folder, { mountHelper: await mountHelper() });
 		state.marker = { imagePath, chain: "c" };
-		state.mountedImage = imagePath;
 		process.chdir(inside);
 
 		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+		assert.deepEqual(dataOf(await handle({ id: "r", type: "return_to_worktree_folder" })), { returned: false });
 		assert.equal(process.cwd(), parent);
 
 		await quit();
 		assert.deepEqual(hooks, ["own"]);
+		assert.equal(lines().length, 1);
+		assert.match(lines()[0]!, /Skipped the shutdown hooks of extensions you added \(<inline:2>\)/);
+	});
+
+	test('an engine whose "come back" request never arrives checks the worktree itself when it quits', async () => {
+		state.engine = true;
+		for (const remounted of [true, false]) {
+			const { folder, inside } = worktree();
+			const { handle, hooks, lines, quit, imagePath } = await handlerFor(folder);
+			state.marker = { imagePath, chain: "c" };
+			state.mountedImage = imagePath;
+			process.chdir(inside);
+			assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+
+			// The save is over; whether the worktree was mounted again is all the engine can see at quit.
+			state.mountedImage = remounted ? imagePath : undefined;
+			await quit();
+
+			if (remounted) {
+				assert.deepEqual([...hooks].sort(), ["added", "own"], "seen mounted: every hook runs");
+				assert.deepEqual(lines(), []);
+			} else {
+				assert.deepEqual(hooks, ["own"], "not seen mounted: only Atomic's own");
+				assert.equal(lines().length, 1);
+			}
+			process.chdir(startedIn);
+		}
 	});
 });

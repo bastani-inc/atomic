@@ -6,14 +6,18 @@ import type { KeyId } from "@bastani/atomic-tui";
 import type { AgentSession } from "../../core/agent-session.js";
 import type { AgentSessionInternalSurface } from "../../core/agent-session-methods.ts";
 import { type AgentSessionRuntime, HOST_STARTED_SESSION } from "../../core/agent-session-runtime.ts";
-import { recordSessionSnapshotCheck, sessionSnapshotWorktree } from "../../core/agent-session-snapshots.js";
+import {
+	recordSessionSnapshotCheck,
+	sessionSnapshotWorktree,
+	withholdAddedQuitHooks,
+} from "../../core/agent-session-snapshots.js";
 import { THINKING_LEVELS } from "../../core/agent-session-types.js";
 import { asyncScope } from "../../core/async-scope.ts";
 import { runCallback } from "../../core/callback-activity.ts";
 import { CompactionConfigError } from "../../core/compaction/errors.js";
 import { setDebugSetting } from "../../core/debug-setting.ts";
 import { DecisionConfigError, DecisionError } from "../../core/decision/errors.js";
-import { releaseQuitShutdownHooks, withholdQuitShutdownHooks } from "../../core/extensions/runner.ts";
+import { releaseQuitShutdownHooks } from "../../core/extensions/runner.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import type { SessionTrustDecisions } from "../../core/project-trust-state.ts";
 import {
@@ -414,9 +418,10 @@ export function createRpcCommandHandler({
 				}
 				const worktree = await sessionSnapshotWorktree(session);
 				const left = leaveWorktreeFolder(worktree);
-				// From now until it is back in the mounted worktree, a quit (the host gone, a signal) runs only Atomic's own
-				// extensions' shutdown hooks: the others would run from the folder that holds the worktree.
-				if (left) withholdQuitShutdownHooks(session.extensionRunner);
+				// From now until it is back in the mounted worktree, a quit (the host gone, a signal) runs the shutdown hooks
+				// of extensions the person added only if it then sees the worktree mounted: they'd run from the folder that
+				// holds it.
+				if (left && worktree !== undefined) withholdAddedQuitHooks(session, worktree);
 				return createRpcSuccessResponse(id, command.type, { left });
 			}
 			case "return_to_worktree_folder": {

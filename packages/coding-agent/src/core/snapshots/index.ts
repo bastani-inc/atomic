@@ -71,6 +71,7 @@ export {
 	formatBytesHuman,
 	imageExtensionForFormat,
 	lowDiskSpaceNotice,
+	mountHelperReportsMounted,
 	PINNED_XFS_MKFS_ARGS,
 	platformImageFormat,
 	probeQuickImageCopy,

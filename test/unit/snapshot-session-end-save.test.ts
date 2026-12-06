@@ -251,7 +251,7 @@ describe("the save a session makes when its person ends it", () => {
 			returnToWorktreeFolder: async () => false,
 		};
 		const skipped =
-			`The worktree at "${cwd}" isn't mounted after the save, so the shutdown hooks of extensions you added were skipped: ` +
+			`Atomic can't see the worktree at "${cwd}" mounted after the save, so the shutdown hooks of extensions you added were skipped: ` +
 			"nothing they write lands in the folder underneath it or next to it. " +
 			`Mount it again with \`${commandInFolder(dirname(cwd), `atomic snapshots restore --chain c --into ${quoteShellWord(cwd)}`)}\`.`;
 
@@ -278,8 +278,15 @@ describe("the save a session makes when its person ends it", () => {
 		assert.ok(ended?.shutdownHooksSkipped?.includes("the shutdown hooks of extensions you added were skipped"));
 		assert.ok(ended?.shutdownHooksSkipped?.includes("atomic snapshots restore --chain c --into"));
 
+		s.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: 1 });
+		const scope = s.sessionManager.chatRecordScope();
+		assert.ok(scope);
+		const append = vi.spyOn(scope.store, "append");
 		await s.dispose();
 		assert.deepEqual(store.hooks, ["own"], "Atomic's own extension's hook runs; the added one's doesn't");
+		const lines = append.mock.calls.flatMap(([, , record]) => (record.kind === "line" ? [record.text] : []));
+		assert.equal(lines.length, 1, "the session keeps one line saying which hooks were skipped");
+		assert.match(lines[0]!, /^Warning: Skipped the shutdown hooks of extensions you added \(<inline:2>\)/);
 	});
 
 	test("at the end of `atomic -p`, a worktree mounted after the save runs every shutdown hook and says nothing more", async () => {

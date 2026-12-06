@@ -17,6 +17,7 @@ import type { AssistantMessage } from "@bastani/atomic-ai/compat";
 import { getAgentDir } from "../config.js";
 import type { AgentSession } from "./agent-session.js";
 import type { AgentSessionInternalSurface } from "./agent-session-methods.ts";
+import { trackChatRecordSave } from "./chat-record-saves.ts";
 import { withholdQuitShutdownHooks } from "./extensions/runner.ts";
 import type { SessionManager } from "./session-manager.ts";
 import { manifestObjectKey } from "./snapshot-storage/index.js";
@@ -29,6 +30,7 @@ import {
 	isLegacySnapshotEntry,
 	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	lowDiskSpaceNotice,
+	mountHelperReportsMounted,
 	quoteShellWord,
 	readChainMarker,
 	resolveEffectiveSnapshotConfig,
@@ -53,6 +55,7 @@ import {
 	worktreeIdForMountPoint,
 } from "./snapshots/index.js";
 import { assertConfinedImagePath, canonicalWorktreePath } from "./snapshots/markers.js";
+import { saveChatRecord } from "./storage/session/chat-records.js";
 import { stopAllBackgroundWork } from "./tasks/stop-all.ts";
 
 /** The outcome of the automatic restore that ran while a session opened, and the line to show about it. */
@@ -479,21 +482,50 @@ function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError): string {
  * What the person sees when the worktree isn't mounted after the save at the end of the session: that the shutdown
  * hooks of the extensions they added were skipped, and the command that mounts the worktree again.
  */
-async function hooksSkippedNotice(session: AgentSession, report: SnapshotSaveReport): Promise<string> {
-	const internal = session as unknown as AgentSessionInternalSurface;
-	const folder = resolve(internal._cwd);
-	const chain = (await sessionSnapshotWorktree(session))?.chain ?? (report.saved ? report.chain : undefined);
+function hooksSkippedNotice(folder: string, chain: string | undefined): string {
 	const mountAgain =
 		chain === undefined
 			? ""
 			: ` Mount it again with \`${commandInFolder(dirname(folder), `atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(folder)}`)}\`.`;
-	return `The worktree at "${folder}" isn't mounted after the save, so the shutdown hooks of extensions you added were skipped: nothing they write lands in the folder underneath it or next to it.${mountAgain}`;
+	return `Atomic can't see the worktree at "${folder}" mounted after the save, so the shutdown hooks of extensions you added were skipped: nothing they write lands in the folder underneath it or next to it.${mountAgain}`;
 }
 
-/** Whether the session's worktree shows its own image; `true` when that can't be told. */
-async function sessionWorktreeMounted(session: AgentSession): Promise<boolean> {
-	const worktree = await sessionSnapshotWorktree(session);
-	return worktree === undefined || (await worktree.showsWorktreeImage().catch(() => false));
+/**
+ * Holds back the quit shutdown hooks of the extensions the person added to `session` while its worktree isn't seen
+ * mounted. Right before they would run, the worktree is checked again: seen mounted, they all run; otherwise they
+ * don't, and one line in the session (on the screen too when one is attached) says which and why.
+ */
+export function withholdAddedQuitHooks(session: AgentSession, worktree: SessionWorktreeFolder): void {
+	withholdQuitShutdownHooks(session.extensionRunner, {
+		worktreeSeenMounted: () => worktree.showsWorktreeImage(),
+		reportSkipped: (extensionPaths) => reportSkippedQuitHooks(session, worktree.folder, extensionPaths),
+	});
+}
+
+/** The line that says which extensions' shutdown hooks a quit skipped, and why: in the session, and on the screen. */
+function reportSkippedQuitHooks(session: AgentSession, folder: string, extensionPaths: readonly string[]): void {
+	const text = `Skipped the shutdown hooks of extensions you added (${extensionPaths.join(", ")}) when the session ended: Atomic can't see the worktree at "${folder}" mounted, so they would have run outside it.`;
+	const runner = session.extensionRunner;
+	if (runner.hasUI()) {
+		try {
+			runner.getUIContext().notify(text, "warning");
+		} catch {
+			// The screen may be gone; the session keeps the line.
+		}
+	}
+	const manager = session.sessionManager;
+	const scope = manager.chatRecordScope();
+	if (scope === undefined) return;
+	const anchor = manager.getLeafId() ?? "";
+	trackChatRecordSave(
+		session,
+		saveChatRecord(scope, anchor, {
+			kind: "line",
+			id: crypto.randomUUID(),
+			level: "warning",
+			text: `Warning: ${text}`,
+		}),
+	);
 }
 
 /**
@@ -509,6 +541,7 @@ export interface SessionEngineFolder {
 export interface SessionWorktreeFolder {
 	readonly folder: string;
 	readonly chain: string;
+	/** Whether the worktree's own image is seen mounted at its folder: `false` too when that can't be told. */
 	showsWorktreeImage(): Promise<boolean>;
 }
 
@@ -530,23 +563,28 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 		if (!config.active) return undefined;
 		const marker = await readChainMarker((await resolveWorktreeStateDir(config.imageDir, folder)).stateDir);
 		if (marker === undefined) return undefined;
-		const controller = resolveMountController({
-			mountController: internal._snapshotsOptions?.mountController,
-			mountHelper: config.mountHelper,
-		});
+		const sdkController = internal._snapshotsOptions?.mountController;
+		const mountHelper = config.mountHelper;
+		const controller = resolveMountController({ mountController: sdkController, mountHelper });
 		return {
 			folder,
 			chain: marker.chain,
-			// An image path outside the image folder is no image of this worktree.
-			showsWorktreeImage: async () =>
-				isImageMountedAt(controller, folder, await assertConfinedImagePath(config.imageDir, marker.imagePath)),
+			showsWorktreeImage: async () => {
+				// An image path outside the image folder is no image of this worktree.
+				const imagePath = await assertConfinedImagePath(config.imageDir, marker.imagePath);
+				// A mount helper's own answer is the only one there is: one that gives none doesn't count as mounted.
+				if (sdkController === undefined && mountHelper) {
+					return (await mountHelperReportsMounted(mountHelper, { imagePath, mountPoint: folder })) === true;
+				}
+				return await isImageMountedAt(controller, folder, imagePath);
+			},
 		};
 	} catch {
 		return undefined;
 	}
 }
 
-/** Whether `imagePath` is the image mounted at `folder`. */
+/** Whether `controller` reports `imagePath` mounted at `folder`; a controller that can't tell doesn't. */
 async function isImageMountedAt(
 	controller: SnapshotMountController,
 	folder: string,
@@ -558,9 +596,7 @@ async function isImageMountedAt(
 		const [actual, expected] = await Promise.all([canonicalWorktreePath(mounted), canonicalWorktreePath(imagePath)]);
 		return worktreeIdForMountPoint(actual) === worktreeIdForMountPoint(expected);
 	}
-	// A controller that can't tell (a mount helper keeps the worktree mounted while it saves) counts it as mounted, as the
-	// save itself does.
-	return typeof controller.isMounted === "function" ? await controller.isMounted(folder, imagePath) : true;
+	return typeof controller.isMounted === "function" ? await controller.isMounted(folder, imagePath) : false;
 }
 
 /**
@@ -650,15 +686,20 @@ export async function saveSnapshotAtSessionEnd(
 		// shutdown hooks run in it.
 		if (engineLeft) engineBack = await options.engine?.returnToWorktreeFolder().catch(() => undefined);
 	}
-	// The worktree isn't mounted after the save: the engine couldn't come back into it or, where this process runs the
-	// session itself (`atomic -p`) or the engine's answer was lost, the folder doesn't show the worktree's image.
+	// The worktree isn't seen mounted after the save: the engine couldn't come back into it or, where this process runs
+	// the session itself (`atomic -p`) or the engine's answer was lost, its folder isn't seen showing the worktree's image.
+	const saved = await sessionSnapshotWorktree(session);
 	const notMounted =
 		engineBack === false ||
 		((options.engine === undefined || (engineLeft && engineBack === undefined)) &&
-			!(await sessionWorktreeMounted(session)));
+			saved !== undefined &&
+			!(await saved.showsWorktreeImage().catch(() => false)));
 	if (notMounted) {
-		withholdQuitShutdownHooks(session.extensionRunner);
-		const skipped = await hooksSkippedNotice(session, report);
+		if (saved !== undefined) withholdAddedQuitHooks(session, saved);
+		const skipped = hooksSkippedNotice(
+			resolve(internal._cwd),
+			saved?.chain ?? (report.saved ? report.chain : undefined),
+		);
 		return {
 			report,
 			notice: report.saved
