@@ -894,7 +894,17 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		const key = chainHeadObjectKey(chainId);
 		const target = await this.resolveConfinedPath(key);
 		try {
-			const [raw, st] = await Promise.all([readFile(target, "utf8"), stat(target)]);
+			// Read the bytes and the version from one open file: a head swap renames a new file into place, so a separate
+			// stat could give the next head's ETag with this head's bytes.
+			const handle = await open(target, "r");
+			let raw: string;
+			let st: Awaited<ReturnType<typeof handle.stat>>;
+			try {
+				st = await handle.stat();
+				raw = await handle.readFile("utf8");
+			} finally {
+				await handle.close();
+			}
 			const head = JSON.parse(raw) as SnapshotChainHead;
 			return {
 				head,
