@@ -1016,5 +1016,5 @@ export type RpcCommandType = RpcCommand["type"];
 /** What `restoreFiles` did on `navigate_tree` or `fork`: one of these when it was asked for and there was something to restore. */
 export interface RpcFilesRestoreOutcome {
 	filesRestored?: import("../../core/snapshots/types.js").RestoreFilesReport;
-	filesRestoreError?: import("../../core/agent-session-tree.js").FilesRestoreError;
+	filesRestoreError?: import("../../core/agent-session-tree.ts").FilesRestoreError;
 }
