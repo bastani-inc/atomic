@@ -302,6 +302,15 @@ describe("a write error the worktree's file system reported stops saves until th
 				return true;
 			});
 			await assert.rejects(
+				assertNoWorktreeWriteErrorSinceMount(imagePath, "/", dirs, "chain-a1"),
+				(error) =>
+					isSnapshotError(error) &&
+					error.message.includes(
+						"(`sudo umount /`, then `atomic snapshots restore --chain chain-a1 --into /`) to save what the disk really holds",
+					),
+				"the refusal gives the restore command that works from any folder",
+			);
+			await assert.rejects(
 				assertNoWorktreeWriteErrorSinceMount(imagePath, "/", dirs),
 				"the record stays while the mount does",
 			);

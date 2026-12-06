@@ -1339,14 +1339,18 @@ async function readLinuxMountIdentity(
 	return found;
 }
 
-function worktreeWriteError(mountPoint: string, record: WorktreeWriteErrorRecord): SnapshotError {
+function worktreeWriteError(mountPoint: string, record: WorktreeWriteErrorRecord, chain?: string): SnapshotError {
+	const restore =
+		chain === undefined
+			? "`atomic snapshots restore` in it"
+			: `\`atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(mountPoint)}\``;
 	return new SnapshotError({
 		code: "corrupt",
 		message:
 			`Writes to the worktree at "${mountPoint}" failed (${record.detail}, ${record.at}), usually because the disk ` +
 			"holding its image was full, so files changed since then may be incomplete. Atomic doesn't save it while " +
 			"this mount is in use. Free up disk space, close programs that use the worktree, then mount it again " +
-			`(\`sudo umount ${mountPoint}\`, then \`atomic snapshots restore\`) to save what the disk really holds, ` +
+			`(\`sudo umount ${quoteShellWord(mountPoint)}\`, then ${restore}) to save what the disk really holds, ` +
 			"or roll back to the last save with `atomic snapshots rollback`.",
 		retryable: false,
 	});
@@ -1361,6 +1365,8 @@ export async function assertNoWorktreeWriteErrorSinceMount(
 	imagePath: string,
 	mountPoint: string,
 	dirs: readonly string[] = worktreeWriteErrorDirs(imagePath),
+	/** The worktree's chain, so the refusal can give the exact command that mounts it again. */
+	chain?: string,
 ): Promise<void> {
 	if (process.platform !== "linux") return;
 	const remembered = writeErrorsSeenByThisProcess.get(resolve(imagePath));
@@ -1371,7 +1377,7 @@ export async function assertNoWorktreeWriteErrorSinceMount(
 	const current = mounted
 		? records.find((record) => record.mountId === mounted.id || record.mountId === UNKNOWN_MOUNT_ID)
 		: records[0];
-	if (current) throw worktreeWriteError(mountPoint, current);
+	if (current) throw worktreeWriteError(mountPoint, current, chain);
 	await clearWorktreeWriteErrors(imagePath, dirs);
 }
 

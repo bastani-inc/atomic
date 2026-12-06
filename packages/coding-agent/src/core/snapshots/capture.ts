@@ -1572,7 +1572,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				retryable: false,
 			});
 		}
-		await assertNoWorktreeWriteErrorSinceMount(imagePath, mountPoint);
+		await assertNoWorktreeWriteErrorSinceMount(imagePath, mountPoint, undefined, chain);
 
 		// Open and authorize storage BEFORE creating local state or temporary directories.
 		store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
