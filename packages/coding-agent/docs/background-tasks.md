@@ -116,7 +116,7 @@ Subagents can run background `bash` and `powershell` commands. Your main session
 - Running subagent shells nest directly beneath their subagent in the agent panel (`⧗ shell <command>`).
 - Press `Enter` on a nested shell to inspect its output in `/tasks` (`←` returns to the panel), or press `x` twice to stop only that shell.
 - A subagent can wait on and `kill` only its own shells. Your main session can wait on or stop them by task ID, or stop all background subagents and shells with `Ctrl+X Ctrl+K`.
-- A shell that finishes after its subagent stopped reports to the subagent when it next runs, also across an Atomic restart. The notice is saved in the subagent's own session, never in your main session's; a subagent kept in a session file of its own, outside your main session's store, still has it saved in your main session. If the subagent's session was deleted, the notice goes nowhere and the shell stays listed in `/tasks`. Other subagents' notices don't wait for it.
+- A shell that finishes after its subagent stopped reports to the subagent when it next runs, also across an Atomic restart. The notice is saved in the subagent's own session, in your main session's store or in the subagent's own session file, never in your main session. If the subagent's session was deleted, the notice goes nowhere and the shell stays listed in `/tasks`. Other subagents' notices don't wait for it.
 
 ## Background history searches {#background-history-searches}
 

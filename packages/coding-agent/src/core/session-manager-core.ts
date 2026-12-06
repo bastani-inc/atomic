@@ -17,7 +17,7 @@ import {
 	SessionAppendRecovery,
 } from "./session-append-recovery.js";
 import { SessionHistoryIndex } from "./session-history-index.ts";
-import { noteOpenedInProcess, openInProcess } from "./session-in-process-writers.ts";
+import { noteOpenedInProcess, openInProcess, sessionFileKey, storeSessionKey } from "./session-in-process-writers.ts";
 import { appendFailureWroteNothing } from "./session-manager-append-errors.ts";
 import { createBranchedSessionState } from "./session-manager-archive.ts";
 import { classifiedWorkflowMetadata } from "./session-manager-classification.ts";
@@ -3671,7 +3671,7 @@ export class SessionManager {
 				manager.sessionDir = dirname(manager.sessionFile);
 			}
 			await manager.initialize();
-			noteOpenedInProcess(store, manager.getSessionId(), manager);
+			manager.noteOpenedInProcess();
 			return manager;
 		});
 	}
@@ -3697,12 +3697,43 @@ export class SessionManager {
 		if (typeof pathOrStore !== "string") {
 			const store = pathOrStore;
 			const sessionId = directoryOrId!;
-			return openInProcess(store, sessionId, () =>
-				SessionManager.openStored(store, sessionId, cwdOverride, options),
-			);
+			return openInProcess(storeSessionKey(store, sessionId), async () => {
+				const manager = await SessionManager.openStored(store, sessionId, cwdOverride, options);
+				manager.noteOpenedInProcess();
+				return manager;
+			});
 		}
 		const path = resolvePath(pathOrStore);
-		const directory = directoryOrId ?? dirname(path);
+		return openInProcess(sessionFileKey(path), async () => {
+			const manager = await SessionManager.openStoredFile(path, directoryOrId, cwdOverride, options);
+			manager.noteOpenedInProcess();
+			return manager;
+		});
+	}
+
+	/** This manager is the newest this process opened on its session, by its store and by its file, if it has one. */
+	private noteOpenedInProcess(): void {
+		noteOpenedInProcess(
+			[
+				storeSessionKey(this.store, this.sessionId),
+				...(this.sessionFile === undefined ? [] : [sessionFileKey(this.sessionFile)]),
+			],
+			this,
+		);
+	}
+
+	/**
+	 * @internal {@link open} on a session file, without waiting for a write to the session that runs outside the
+	 * session's managers (see `writeInProcess`): only that write opens it this way. Like `open`, it creates the file
+	 * when there is none.
+	 */
+	static async openStoredFile(
+		path: string,
+		sessionDir?: string,
+		cwdOverride?: string,
+		options?: SessionOpenOptions,
+	): Promise<SessionManager> {
+		const directory = sessionDir ?? dirname(path);
 		const { store, opened } = await openSessionFileWindow(path, cwdOverride, options);
 		const manager = new SessionManager(store, cwdOverride ?? openedHeader(opened).cwd, directory);
 		manager.restoreOpened(opened, path);

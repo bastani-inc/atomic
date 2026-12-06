@@ -63,7 +63,7 @@ test("a session opened while a notice record is written to it reads it after the
 		return append(...args);
 	};
 
-	const write = childSessionNoticeRecords(store, id, { agentDir: root }).appendCustomEntries([intent]);
+	const write = childSessionNoticeRecords({ store }, id, { agentDir: root }).appendCustomEntries([intent]);
 	await writing.entered;
 	const opening = SessionManager.open(store, id, root, { history: "full" });
 	assert.equal(await settled(opening), false, "the session is not read while the record is written");
@@ -90,7 +90,7 @@ test("a notice record written while the session is opened goes through the manag
 
 	const opening = SessionManager.open(store, id, root, { history: "full" });
 	await reading.entered;
-	const write = childSessionNoticeRecords(store, id, { agentDir: root }).appendCustomEntries([intent]);
+	const write = childSessionNoticeRecords({ store }, id, { agentDir: root }).appendCustomEntries([intent]);
 	assert.equal(await settled(write), false, "the record waits for the open");
 	reading.release();
 	const resumed = await opening;
@@ -100,4 +100,34 @@ test("a notice record written while the session is opened goes through the manag
 	assert.equal(intents(child.getEntries()), 0, "the record went through the manager the open returned");
 	await resumed.appendCustomEntry("after-resume", {});
 	assert.equal(intents((await store.load(id)).entries), 1);
+});
+
+test("a session file opened while a notice record is written to it is read after the record, and written after it", async () => {
+	const root = tempRoot();
+	const child = await SessionManager.create(root, join(root, "subagent-sessions"));
+	await child.appendCustomEntry("before", {});
+	const file = child.getSessionFile();
+	assert.ok(file);
+	const store = child.getSessionStore();
+	const append = store.append.bind(store);
+	const writing = gate();
+	store.append = async (...args) => {
+		if (args[1].some((entry) => entry.type === "custom" && entry.customType === "task-completion-intent"))
+			await writing.hold();
+		return append(...args);
+	};
+
+	const write = childSessionNoticeRecords({ file }, child.getSessionId(), { agentDir: root }).appendCustomEntries([
+		intent,
+	]);
+	await writing.entered;
+	const opening = SessionManager.open(file);
+	assert.equal(await settled(opening), false, "the file is not read while the record is written");
+	writing.release();
+	await write;
+	const resumed = await opening;
+
+	assert.equal(intents(resumed.getEntries()), 1);
+	await resumed.appendCustomEntry("after-resume", {});
+	assert.equal(intents((await SessionManager.open(file)).getEntries()), 1);
 });
