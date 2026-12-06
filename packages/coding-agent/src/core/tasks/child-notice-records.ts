@@ -1,7 +1,7 @@
 import { reportDebugAsync } from "../debug.ts";
 import { acquireLiveSessionClaim } from "../session-claims.js";
 import { writeInProcess } from "../session-in-process-writers.ts";
-import { SessionManager } from "../session-manager.ts";
+import { openStoredSession, type SessionManager } from "../session-manager-core.ts";
 import { SessionDeletedError } from "../session-manager-errors.js";
 import { SessionNotFoundError } from "../storage/session/errors.js";
 import { MemorySessionStore } from "../storage/session/memory-session-store.js";
@@ -63,7 +63,7 @@ export function childSessionNoticeRecords(
 						(manager) => claimed(() => append(manager)),
 						() =>
 							claimed(async () =>
-								append(await SessionManager.openStored(store, childId, undefined, { history: "tail" })),
+								append(await openStoredSession(store, childId, undefined, { history: "tail" })),
 							),
 					);
 			} catch (error) {
