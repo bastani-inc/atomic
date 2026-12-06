@@ -1,4 +1,5 @@
 import { COMMAND_DETAIL_TAIL_BYTES } from "./command-output.js";
+import type { AdmittedTaskCompletion } from "./completion.js";
 import type { CommandOutputExcerpt } from "./completion-message.js";
 
 /** A background shell's command and the end of its output, as its notice shows them. */
@@ -120,17 +121,33 @@ export class SettledShells {
 	}
 
 	/**
-	 * The notice of `completionId` was built and handed over with its output: the output is no longer needed. Whether
-	 * the shell ran in the foreground stays known until {@link forget}.
+	 * The notice of `completionId` was built and handed over as `admitted` describes: let go of its output once nothing
+	 * can build the notice again. A notice for a subagent's session is held, built, until that session takes it, and a
+	 * retry hands over the same notice, so its output goes at once, even while it waits for a subagent that ended. This
+	 * session's own notice goes once it is saved: a save that fails is retried and the notice built again from what was
+	 * kept. One whose admission failed is built again too, so it keeps its output.
 	 */
-	release(completionId: string): void {
-		this.#dropped.delete(completionId);
-		this.#drop(completionId);
+	handedOver(completionId: string, admitted: AdmittedTaskCompletion, toSubagent: boolean): void {
+		if (admitted !== undefined && "failed" in admitted) return;
+		if (admitted === undefined || toSubagent) {
+			this.#release(completionId);
+			return;
+		}
+		admitted.saved.then(
+			() => this.#release(completionId),
+			() => {},
+		);
 	}
 
 	/** The notice of `completionId` was delivered: nothing more is needed for it. */
 	forget(completionId: string): void {
 		this.#foreground.delete(completionId);
+		this.#dropped.delete(completionId);
+		this.#drop(completionId);
+	}
+
+	/** Let go of the output kept for `completionId`; whether its shell ran in the foreground stays known. */
+	#release(completionId: string): void {
 		this.#dropped.delete(completionId);
 		this.#drop(completionId);
 	}

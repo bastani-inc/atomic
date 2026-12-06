@@ -281,6 +281,31 @@ test("the shell output kept across every session of a process stays within the p
 	assert.ok(SHELL_OUTPUT_NOT_KEPT.startsWith("Output not kept"));
 });
 
+test("a handed-over notice lets go of its output only once nothing can build it again", async () => {
+	const shells = new SettledShells();
+	const kept = shell("t", "output");
+	for (const id of ["own-saving", "own-rejected", "own-saved", "subagent", "failed"])
+		shells.keep(id, Promise.resolve(kept));
+	await shells.read("failed");
+	const saving = Promise.withResolvers<void>();
+	const rejected = Promise.withResolvers<void>();
+	shells.handedOver("own-saving", { saved: saving.promise }, false);
+	shells.handedOver("own-rejected", { saved: rejected.promise }, false);
+	shells.handedOver("own-saved", undefined, false);
+	shells.handedOver("subagent", { saved: new Promise<void>(() => {}) }, true);
+	shells.handedOver("failed", { failed: true }, false);
+	rejected.reject(new Error("the save failed"));
+	await rejected.promise.catch(() => {});
+
+	assert.equal(shells.read("own-saved"), undefined, "saved in this session");
+	assert.equal(shells.read("subagent"), undefined, "held, built, for the subagent that takes it");
+	assert.deepEqual(await shells.read("own-saving"), kept, "kept until its save finishes");
+	assert.deepEqual(await shells.read("own-rejected"), kept, "kept for the retry that builds it again");
+	assert.deepEqual(await shells.read("failed"), kept, "kept for the retry that builds it again");
+	saving.resolve();
+	await vi.waitFor(() => assert.equal(shells.read("own-saving"), undefined));
+});
+
 test("a delivered shell notice lets go of its output, and a failed read keeps nothing", async () => {
 	const shells = new SettledShells();
 	shells.keep("delivered", Promise.resolve(shell("a", "output")));

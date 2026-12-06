@@ -177,13 +177,9 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			else launched.set(launcher, [...(launched.get(launcher) ?? []), notice]);
 		}
 		const host = this._agentTaskHost;
-		// A notice handed over carries its output: what was kept for it is no longer needed, even while the notice
-		// waits for a subagent that ended. One whose admission failed is built again, from what was kept.
 		const handedOver = () => {
-			for (const [index, envelope] of envelopes.entries()) {
-				const result = admitted[index];
-				if (result === undefined || !("failed" in result)) settledShells.release(envelope.completionId);
-			}
+			for (const [index, envelope] of envelopes.entries())
+				settledShells.handedOver(envelope.completionId, admitted[index], envelope.launchedBy !== undefined);
 			return admitted;
 		};
 		for (const [launcher, notices] of launched) {
