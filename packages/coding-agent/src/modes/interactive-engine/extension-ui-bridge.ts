@@ -1,7 +1,7 @@
 import { type KeyId, matchesKey } from "@bastani/atomic-tui";
 import type { ClearedQueue } from "../../core/agent-session.js";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
-import type { SessionEngineFolder } from "../../core/agent-session-snapshots.ts";
+import type { SessionEngineFolder } from "../../core/agent-session-snapshots.js";
 import type { ResourceOverlap } from "../../core/diagnostics.ts";
 import type { UIPromptEndEvent, UIPromptStartEvent } from "../../core/extensions/agent-events.ts";
 import type { ExtensionUIContext } from "../../core/extensions/index.js";

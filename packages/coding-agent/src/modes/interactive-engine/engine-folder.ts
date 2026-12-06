@@ -10,7 +10,7 @@
  */
 
 import { dirname, relative, resolve } from "node:path";
-import type { SessionWorktreeFolder } from "../../core/agent-session-snapshots.ts";
+import type { SessionWorktreeFolder } from "../../core/agent-session-snapshots.js";
 import { isPathConfinedUnder } from "../../core/snapshots/markers.js";
 
 let away: { readonly from: string; readonly worktree: SessionWorktreeFolder } | undefined;
