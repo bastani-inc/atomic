@@ -337,7 +337,7 @@ export async function clearPendingSaveMarker(stateDir: string): Promise<void> {
 	}
 }
 
-function isProcessAlive(pid: number): boolean {
+export function isProcessAlive(pid: number): boolean {
 	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
 	if (pid === process.pid) return true;
 	try {

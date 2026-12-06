@@ -482,7 +482,7 @@ Response:
 }
 ```
 
-`saved` is `null` when nothing was saved by then in this worktree. `isCurrent` is `true` when that version is also the last one saved where the conversation is now, so restoring it would change nothing. It is `false` while a restore of files that stopped part way is unfinished.
+`saved` is `null` when nothing was saved by then in this worktree. The command fails when the session has no entry `entryId`. `isCurrent` is `true` when that version is also the last one saved where the conversation is now, so restoring it would change nothing. It is `false` while a restore of files that stopped part way is unfinished.
 
 #### restore_files
 
@@ -505,12 +505,13 @@ Response:
     "previousGeneration": 7,
     "savedGeneration": 8,
     "differences": [],
+    "programs": [],
     "ms": 1840
   }
 }
 ```
 
-`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed while or after they were restored), or `"already-current"`. `previousGeneration` holds the files from before; restore it to undo. The command fails with `busy` while a turn runs, with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree, and with `os-mismatch` on macOS and Windows, where restoring files in place isn't available yet.
+`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed while or after they were restored, or the programs in `programs`, as `name (pid N)`, started using the worktree meanwhile), or `"already-current"`. `previousGeneration` holds the files from before; restore it to undo. The command fails with `busy` while a turn runs or while another program uses the worktree (the message names each one and the `atomic snapshots fork` command that puts that version's files in a new folder instead), with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree, and with `os-mismatch` on macOS and Windows, where restoring files in place isn't available yet.
 
 #### get_usage
 
