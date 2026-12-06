@@ -272,6 +272,11 @@ function untrustedProjectMessage(): string {
 	);
 }
 
+/** A duration for people: milliseconds under a second, then seconds with one decimal ("10.2 s"). */
+function formatDuration(ms: number): string {
+	return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
+}
+
 function parseExpectArg(raw: string): unknown {
 	try {
 		return JSON.parse(raw);
@@ -1321,7 +1326,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			}
 			if (report.status === "restored") {
 				out(
-					`rolled back chain ${report.chain} -> generation ${report.generation} (${report.snapshotId} in ${report.ms} ms)`,
+					`rolled back chain ${report.chain} -> generation ${report.generation} (${report.snapshotId} in ${formatDuration(report.ms)})`,
 				);
 				return 0;
 			}
@@ -1442,7 +1447,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				out(JSON.stringify(forked, null, 2));
 			} else {
 				out(
-					`forked ${forked.forkedFrom.chain} gen ${forked.forkedFrom.generation} -> new chain ${forked.chain} (${forked.snapshotId} in ${forked.ms} ms)`,
+					`forked ${forked.forkedFrom.chain} gen ${forked.forkedFrom.generation} -> new chain ${forked.chain} (${forked.snapshotId} in ${formatDuration(forked.ms)})`,
 				);
 			}
 			return 0;
@@ -1588,10 +1593,13 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			case "restored": {
 				const skippedNote =
 					report.skippedUnacknowledged !== undefined
-						? `, skipped unacknowledged head gen ${report.skippedUnacknowledged} -> gen ${report.generation}`
-						: `, gen ${report.generation}`;
+						? `, skipping the unacknowledged head generation ${report.skippedUnacknowledged}`
+						: "";
+				const copied = report.usedReflink
+					? "Atomic made a quick copy of the base image"
+					: "Atomic copied the whole base image (this file system has no quick copy)";
 				out(
-					`restored ${report.snapshotId} (base ${report.baseId}${skippedNote}, ${formatBytesHuman(report.bytes)} diff, ${report.usedReflink ? "reflink" : "copy"} in ${report.ms} ms)`,
+					`Restored ${report.snapshotId} (chain ${report.chain}, generation ${report.generation}${skippedNote}, base ${report.baseId}) in ${formatDuration(report.ms)}: ${copied} and applied ${formatBytesHuman(report.bytes)} of changes.`,
 				);
 				const covered = mountCoversShell(intoDir ?? context.cwd);
 				if (covered !== undefined) {

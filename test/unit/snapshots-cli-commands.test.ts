@@ -35,7 +35,7 @@ import {
 
 const IMAGE_BYTES = 16 * 1024 * 1024;
 const UNKNOWN_BASE = `base-${"0".repeat(32)}`;
-const MS = "\\d+ ms";
+const MS = "(?:\\d+ ms|\\d+\\.\\d s)";
 const SIZE = "\\d+(?:\\.\\d)? (?:B|KiB|MiB|GiB)";
 
 const tempDirs: string[] = [];
@@ -953,7 +953,9 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		assert.deepEqual(restored.err, []);
 		assert.match(
 			restored.out[0]!,
-			exactly(`restored ${g2.snapshotId} \\(base ${a.baseId}, gen 2, ${SIZE} diff, (reflink|copy) in ${MS}\\)`),
+			exactly(
+				`Restored ${g2.snapshotId} \\(chain c1, generation 2, base ${a.baseId}\\) in ${MS}: Atomic (made a quick copy of the base image|copied the whole base image \\(this file system has no quick copy\\)) and applied ${SIZE} of changes\\.`,
+			),
 		);
 		assert.ok(helper.ops.includes("attach"), helper.ops.join(","));
 
@@ -1649,7 +1651,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 		assert.match(
 			older.out[0]!,
 			exactly(
-				`restored \\S+ \\(base ${a.baseId}, skipped unacknowledged head gen 11 -> gen 12, ${SIZE} diff, (reflink|copy) in ${MS}\\)`,
+				`Restored \\S+ \\(chain \\S+, generation 12, skipping the unacknowledged head generation 11, base ${a.baseId}\\) in ${MS}: Atomic (made a quick copy of the base image|copied the whole base image \\(this file system has no quick copy\\)) and applied ${SIZE} of changes\\.`,
 			),
 		);
 		assert.equal(flagged.requests.filter((request) => request.op === "attach").at(-1)?.expect, "plain-text");

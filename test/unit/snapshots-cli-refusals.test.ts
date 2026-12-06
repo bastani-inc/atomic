@@ -357,6 +357,36 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		},
 	);
 
+	it("a restore says whether it made a quick copy or copied the whole base image, with the time in seconds", async () => {
+		const restored = {
+			status: "restored",
+			snapshotId: "snap-7",
+			chain: "wt-a1",
+			generation: 3,
+			baseId: "base-1",
+			imagePath: join(tempDir, "image.img"),
+			bytes: 1229,
+			baseCacheHit: true,
+			files: 12,
+			omitted: [],
+			notPreserved: [],
+		};
+		restore.outcome = { ...restored, usedReflink: false, ms: 10227 };
+		const copied = await run(["restore", "--chain", "wt-a1", "--into", join(tempDir, "a")]);
+		assert.equal(copied.code, 0, copied.stderr);
+		assert.equal(
+			copied.stdout,
+			"Restored snap-7 (chain wt-a1, generation 3, base base-1) in 10.2 s: Atomic copied the whole base image (this file system has no quick copy) and applied 1.2 KiB of changes.",
+		);
+		restore.outcome = { ...restored, usedReflink: true, ms: 412, skippedUnacknowledged: 4 };
+		const quick = await run(["restore", "--chain", "wt-a1", "--generation", "3", "--into", join(tempDir, "b")]);
+		assert.equal(quick.code, 0, quick.stderr);
+		assert.equal(
+			quick.stdout,
+			"Restored snap-7 (chain wt-a1, generation 3, skipping the unacknowledged head generation 4, base base-1) in 412 ms: Atomic made a quick copy of the base image and applied 1.2 KiB of changes.",
+		);
+	});
+
 	it("a save with nothing changed says so instead of reporting a new snapshot", async () => {
 		restore.saveOutcomes = [
 			{
