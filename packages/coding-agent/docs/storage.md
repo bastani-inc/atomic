@@ -413,7 +413,7 @@ What a fork carries, and so what it stores, depends on how you fork:
 
 A forked subagent leaves out records that belong to the parent alone, such as Intercom and subagent bookkeeping, and turns messages that were delivered to the parent into plain context. Leaving out a record changes the parent link of the entry that follows it, so the fork stores that entry again, along with each message it turns into plain context. How many entries a fork stores this way depends on how often the parent's context mixes its conversation with such records. Most of the fork's work is reading and adjusting that context, so its cost grows with the context window rather than with the whole history, and compacting the parent makes its forks cheaper. A fork can still look further back, for example for a saved tool output that its context names.
 
-In one test with 100 other subagents running, the parent's context window held 4,200 to 5,800 entries, and each fork stored 790 to 1,250 entries again. The forked subagent sent its first model request about 0.9 seconds later than a fresh subagent (2.4 seconds instead of 1.5 seconds, median of 24 launches each). With no other subagents running, the difference was about 40 milliseconds.
+In one test with 100 other subagents running, the parent's context window held 4,200 to 5,800 entries, and each fork stored 790 to 1,250 entries again, less than a third of the window. The forked subagent sent its first model request about 0.9 seconds later than a fresh subagent (2.4 seconds instead of 1.5 seconds, median of 24 launches each). With no other subagents running, the difference was about 40 milliseconds.
 
 Every kind of fork also has these properties:
 
