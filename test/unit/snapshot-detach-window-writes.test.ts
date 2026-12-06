@@ -48,14 +48,11 @@ function chmodAll(dir: string): void {
 	}
 }
 
-function moveAll(from: string, to: string): void {
-	for (const name of readdirSync(from)) renameSync(join(from, name), join(to, name));
-}
-
 /**
- * A worktree folder and a stand-in for the disk image mounted at it: mounting puts what the folder holds out of view
- * (as a real mount covers it) and shows the image's files there; detaching shows the folder's own files again. The
- * folder's own mode and the image's top folder's mode are kept apart, as with a real mount.
+ * A worktree folder and a stand-in for the disk image mounted at it. Mounting puts the folder's own directory out of
+ * view (as a real mount covers it) and shows the image's top folder at its path instead; detaching shows the folder's
+ * own directory again. Like a real mount, the path shows a different directory (another inode, with its own mode)
+ * while mounted.
  */
 function worktree() {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-detach-window-")));
@@ -63,21 +60,17 @@ function worktree() {
 	const mountPoint = join(root, "wt");
 	const image = join(root, "image");
 	const covered = join(root, "covered");
-	for (const dir of [mountPoint, image, covered]) mkdirSync(dir);
+	for (const dir of [mountPoint, image]) mkdirSync(dir);
 	let mounted = false;
-	let bareMode = 0o755;
 	const controller: SnapshotMountController = {
 		async mount() {
-			bareMode = statSync(mountPoint).mode & 0o777;
-			chmodSync(mountPoint, 0o755);
-			moveAll(mountPoint, covered);
-			moveAll(image, mountPoint);
+			renameSync(mountPoint, covered);
+			renameSync(image, mountPoint);
 			mounted = true;
 		},
 		async unmount() {
-			moveAll(mountPoint, image);
-			moveAll(covered, mountPoint);
-			chmodSync(mountPoint, bareMode);
+			renameSync(mountPoint, image);
+			renameSync(covered, mountPoint);
 			mounted = false;
 		},
 		isMounted: async () => mounted,
@@ -91,7 +84,9 @@ function worktree() {
 		baseId: "b",
 	};
 	writeFileSync(context.imagePath, "image");
-	return { root, mountPoint, image, covered, controller, context, mount: () => controller.mount(context) };
+	/** What the folder holds under the mount, where nobody sees it while the image is mounted. */
+	const hidden = () => (mounted ? readdirSync(covered) : []);
+	return { root, mountPoint, image, hidden, controller, context, mount: () => controller.mount(context) };
 }
 
 /** A save that detaches the worktree, diffs it (running `whileDetached` meanwhile) and mounts it again. */
@@ -145,7 +140,7 @@ describe("files written into a worktree's folder while a save has its image deta
 
 			assert.equal(readFileSync(join(w.mountPoint, "new.txt"), "utf8"), "written while detached");
 			assert.equal(readFileSync(join(w.mountPoint, "src", "kept.ts"), "utf8"), "old");
-			assert.deepEqual(readdirSync(w.covered), [], "nothing under the mount");
+			assert.deepEqual(w.hidden(), [], "nothing under the mount");
 			assert.deepEqual(outcome.writtenWhileDetached, { moved: 1 });
 			assert.deepEqual(
 				readdirSync(w.root).filter((name) => name.includes("written-while-detached")),
@@ -179,7 +174,7 @@ describe("files written into a worktree's folder while a save has its image deta
 			assert.ok(statSync(join(w.mountPoint, "build")).isDirectory(), "the worktree's folder stays a folder");
 			assert.equal(readFileSync(join(w.mountPoint, "notes.md"), "utf8"), "newer in the worktree");
 			assert.equal(readFileSync(join(w.mountPoint, "fresh.txt"), "utf8"), "new");
-			assert.deepEqual(readdirSync(w.covered), [], "nothing under the mount");
+			assert.deepEqual(w.hidden(), [], "nothing under the mount");
 		},
 	);
 
@@ -203,7 +198,7 @@ describe("files written into a worktree's folder while a save has its image deta
 			assert.equal(readFileSync(join(w.mountPoint, "src", "old.ts"), "utf8"), "unchanged");
 			assert.equal(readFileSync(join(w.mountPoint, "docs", "guide", "a.md"), "utf8"), "# A");
 			assert.equal(outcome.writtenWhileDetached?.keptIn, undefined);
-			assert.deepEqual(readdirSync(w.covered), []);
+			assert.deepEqual(w.hidden(), []);
 		},
 	);
 
@@ -236,7 +231,7 @@ describe("files written into a worktree's folder while a save has its image deta
 			assert.equal(readFileSync(join(w.mountPoint, "readable.txt"), "utf8"), "yes");
 			assert.deepEqual(outcome.writtenWhileDetached?.keptIn?.entries, ["secret.key"]);
 			assert.ok(existsSync(join(outcome.writtenWhileDetached.keptIn.folder, "secret.key")));
-			assert.deepEqual(readdirSync(w.covered), []);
+			assert.deepEqual(w.hidden(), []);
 		},
 	);
 
@@ -260,9 +255,48 @@ describe("files written into a worktree's folder while a save has its image deta
 					error.message.includes("1 entry was moved into the worktree once it was mounted again"),
 			);
 			assert.equal(readFileSync(join(w.mountPoint, "late.txt"), "utf8"), "written while detached");
-			assert.deepEqual(readdirSync(w.covered), []);
+			assert.deepEqual(w.hidden(), []);
 		},
 	);
+
+	test("a controller whose mount doesn't cover the folder keeps the worktree's files where they are", async () => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-detach-window-")));
+		tempDirs.push(root);
+		const mountPoint = join(root, "wt");
+		mkdirSync(mountPoint);
+		writeFileSync(join(mountPoint, "notes.txt"), "the worktree's own file");
+		const inode = statSync(join(mountPoint, "notes.txt")).ino;
+		let mounted = true;
+		const inPlace: SnapshotMountController = {
+			async mount() {
+				mounted = true;
+			},
+			async unmount() {
+				mounted = false;
+			},
+			isMounted: async () => mounted,
+		};
+		const context: SnapshotCheckpointContext = {
+			imagePath: join(root, "worktree.img"),
+			mountPoint,
+			format: "xfs-raw",
+			chain: "c",
+			generation: 2,
+			baseId: "b",
+		};
+		writeFileSync(context.imagePath, "image");
+
+		const outcome = await withQuiescedImage(
+			inPlace,
+			context,
+			{ releaseMount: false, keepMountedAfterSave: true },
+			async () => 1,
+		);
+
+		assert.equal(outcome.writtenWhileDetached, undefined);
+		assert.equal(statSync(join(mountPoint, "notes.txt")).ino, inode, "the file was not moved");
+		assert.deepEqual(readdirSync(root).sort(), ["worktree.img", "wt"]);
+	});
 
 	test("a controller that can't say whether the image is mounted touches nothing in the folder", async () => {
 		const w = worktree();
