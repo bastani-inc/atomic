@@ -4,7 +4,7 @@ sidebarTitle: "Export and import"
 description: "Copy Atomic sessions between stores, machines, and CI runs with atomic storage export and atomic storage import."
 ---
 
-Use this guide if you move Atomic sessions from one store to another, copy them to another machine, or keep them between CI runs. By the end of this page, you can export sessions to portable JSONL files, import them into any store, choose which store each command reads or writes, and redact an export before you share it. To choose a store in the first place, see [Storage](/storage).
+Use this guide if you move Atomic sessions from one store to another, copy them to another machine, or keep them between CI runs. By the end of this page, you can export sessions to portable JSONL files, import them into a supported target store, choose which store each command reads or writes, and redact an export before you share it. To choose a store in the first place, see [Storage](/storage).
 
 `atomic storage export <dir>` writes sessions to portable JSONL files (one per session), and `atomic storage import <dir>` loads them into a target store. Both commands take a folder and an optional store selection:
 

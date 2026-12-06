@@ -196,7 +196,16 @@ Write concurrency depends on the store:
 
 ## Export and import sessions {#exporting-and-importing-sessions}
 
-`atomic storage export` writes sessions to portable JSONL files, one per session, and `atomic storage import` loads them into any store. Use them to move sessions between stores or machines, or to keep sessions between CI runs. See [Export and import sessions](/storage/export-import).
+<div id="layout" />
+<div id="export" />
+<div id="import" />
+<div id="selecting-storage-for-export-and-import" />
+<div id="session-file-format-and-redaction" />
+<div id="persisting-sessions-between-ci-runs" />
+
+`atomic storage export` writes sessions to portable JSONL files, one per session, and `atomic storage import` loads them into a target store, within the limits that [Choose the store to export from or import into](/storage/export-import#choose-the-store-to-export-from-or-import-into) describes. Use them to move sessions between stores or machines, or to keep sessions between CI runs. See [Export and import sessions](/storage/export-import).
+
+The sections that this page used to hold are on that page: [Export folder layout](/storage/export-import#export-folder-layout), [Export sessions](/storage/export-import#export-sessions), [Import sessions](/storage/export-import#import-sessions), [Choose the store to export from or import into](/storage/export-import#choose-the-store-to-export-from-or-import-into), [Export file format and redaction](/storage/export-import#export-file-format-and-redaction), and [Keep sessions between CI runs](/storage/export-import#keep-sessions-between-ci-runs).
 
 ## Move off libSQL {#moving-off-libsql}
 
@@ -364,4 +373,10 @@ To migrate legacy workflow definitions, see [Migrating workflows](/orchestration
 
 ## Storage errors {#storage-errors}
 
-Storage operations raise typed errors with a `code` and structured fields. For every error, what it means, and what to do, see [Storage errors](/storage/errors). The errors of `atomic storage join` are in [Errors from `atomic storage join`](/storage/errors#team-setup-errors).
+<div id="common-errors" />
+<div id="session-errors" />
+<div id="database-handle-errors" />
+<div id="handling-errors-in-code" />
+<div id="team-setup-errors" />
+
+Storage operations raise typed errors with a `code` and structured fields. For every error, what it means, and what to do, see [Storage errors](/storage/errors): [Common errors](/storage/errors#common-errors), [Session errors](/storage/errors#session-errors), [Database handle errors](/storage/errors#database-handle-errors), [Handle storage errors in code](/storage/errors#handling-errors-in-code), and [Errors from `atomic storage join`](/storage/errors#team-setup-errors).
