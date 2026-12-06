@@ -369,24 +369,19 @@ function reachableFunctions(
 }
 
 /**
- * The bash functions a command gets: all of them except Tab completion's, that is the `complete -F` targets and the
- * functions only they reach, when no other function or alias names them. bash-completion, nvm and oh-my-bash define
- * hundreds of these, and only an interactive prompt calls them; leaving them out keeps each command's start to a few
- * ms. A function no completion reaches stays, whatever its name, so a helper called by a computed name still works.
+ * The bash functions a command gets: all of them except Tab completion's own, the functions `complete -F` names, when
+ * no other function or alias names them. bash-completion, git and oh-my-bash register many of these, and only an
+ * interactive prompt calls them. Every other function stays: a completion function calls the command it completes
+ * (nvm's `__nvm` calls `nvm`), and a helper can be called by a computed name, so neither says a function is unused.
  */
 export function replayedBashFunctions(definitions: ShellDefinitions): ShellFunction[] {
 	const byName = new Map(definitions.functions.map((fn) => [fn.name, fn]));
-	const roots = definitions.completionFunctions.filter((name) => byName.has(name));
-	const completion = reachableFunctions(
-		byName,
-		roots.map((name) => byName.get(name)!.definition),
-		new Set(roots),
-	);
-	const ordinary = definitions.functions.filter((fn) => !completion.has(fn.name));
+	const completion = new Set(definitions.completionFunctions);
+	const roots = definitions.functions.filter((fn) => !completion.has(fn.name));
 	const kept = reachableFunctions(
 		byName,
-		[...ordinary.map((fn) => fn.definition), ...definitions.aliases.map((alias) => alias.value)],
-		new Set(ordinary.map((fn) => fn.name)),
+		[...roots.map((fn) => fn.definition), ...definitions.aliases.map((alias) => alias.value)],
+		new Set(roots.map((fn) => fn.name)),
 	);
 	return definitions.functions.filter((fn) => kept.has(fn.name));
 }

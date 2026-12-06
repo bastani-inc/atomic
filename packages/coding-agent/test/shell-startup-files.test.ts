@@ -257,7 +257,7 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
-	test("Tab completion's functions that no other function or alias uses are left out of commands", async () => {
+	test("functions only complete -F names are left out of commands, and every other function stays", async () => {
 		bashrc(
 			[
 				"_comp_helper() { echo helper; }",
@@ -274,11 +274,31 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		const files = startupFiles();
 		const setup = await files.prepare("bash", undefined);
 
-		const result = runWith(setup, "wrapper; pick x; type -t _mycomp _comp_helper || echo left-out");
+		const result = runWith(setup, "wrapper; pick x; type -t _comp_helper; type -t _mycomp || echo left-out");
 		const lines = await setup!.explain("timeout 2 _mycomp", "bash: _mycomp: command not found\n", 127);
 
-		assert.equal(result.output, "used\ncomputed\nleft-out\n");
+		assert.equal(result.output, "used\ncomputed\nfunction\nleft-out\n");
 		assert.match(lines[0] ?? "", /^`_mycomp` is a completion function in your interactive shell;/);
+		await files.dispose();
+	});
+
+	test("a command whose Tab completion calls it stays, and only the completion function is left out", async () => {
+		// As nvm's and pyenv's completions do: `__nvm` calls `nvm`, `_pyenv` calls `pyenv`.
+		bashrc(
+			["mytool() { echo mytool-ran; }", "_mytool() { mytool list; }", "complete -F _mytool mytool", ""].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "mytool; type -t _mytool || echo left-out");
+		const lines = await setup!.explain(
+			"timeout 2 mytool",
+			"timeout: failed to run command 'mytool': No such file or directory\n",
+			127,
+		);
+
+		assert.equal(result.output, "mytool-ran\nleft-out\n");
+		assert.match(lines[0] ?? "", /^`mytool` is a function in your interactive shell;/);
 		await files.dispose();
 	});
 
