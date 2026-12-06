@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
 	initSnapshotWorktree,
@@ -25,6 +25,15 @@ import {
 	snapshotSettings,
 	writeImageBlock,
 } from "../helpers/snapshot-image-fixtures.js";
+
+// These tests don't mount anything: the mount check that `on` and `status --check` run reports ok.
+vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.ts", () => ({
+	checkSnapshotMounting: async ({ imageDir }: { readonly imageDir: string }) => ({
+		ok: true,
+		ms: 1,
+		message: `Made, mounted and detached a test disk image in "${imageDir}".`,
+	}),
+}));
 
 const closers: (() => Promise<void>)[] = [];
 

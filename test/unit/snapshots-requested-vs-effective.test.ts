@@ -29,7 +29,7 @@ import {
 	snapshotStatus,
 } from "@bastani/atomic";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@bastani/atomic-ai/compat";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import { APP_NAME } from "../../packages/coding-agent/src/config.js";
 import {
@@ -38,6 +38,15 @@ import {
 	type SnapshotMountController,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
+
+// These tests don't mount anything: the mount check that `on` and `status --check` run reports ok.
+vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.ts", () => ({
+	checkSnapshotMounting: async ({ imageDir }: { readonly imageDir: string }) => ({
+		ok: true,
+		ms: 1,
+		message: `Made, mounted and detached a test disk image in "${imageDir}".`,
+	}),
+}));
 
 const IMAGE_BYTES = 16 * 1024 * 1024;
 

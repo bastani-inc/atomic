@@ -946,6 +946,12 @@ export interface LinuxMountFacts {
 
 const CAP_SYS_ADMIN = 1n << 21n;
 
+/** How to let a container mount disk images, as Docker, Podman and dev containers take it. */
+export const CONTAINER_MOUNT_FIX =
+	"Run the container with --privileged, or with --cap-add SYS_ADMIN, --device /dev/loop-control and the host's loop devices " +
+	"(--device /dev/loop0, --device /dev/loop1, and so on), plus --security-opt apparmor=unconfined on hosts that use AppArmor; " +
+	"or set snapshots.mountHelper to a helper on the host that mounts the images.";
+
 /**
  * Why this process can't loop-mount a disk image, or `undefined` when it can. A root process inside a default
  * container has neither a loop device nor CAP_SYS_ADMIN, so mount fails with a bare "No such file or directory".
@@ -962,8 +968,8 @@ export function linuxMountBlocker(facts: LinuxMountFacts): SnapshotError | undef
 		code: "privileges",
 		message:
 			`Linux disk-image snapshots mount the worktree from a disk image, which needs ${missing.join(" and ")}; ` +
-			"this process has no access to it, as in a container started without extra privileges. " +
-			"Run the container with --privileged, or configure snapshots.mountHelper so the host mounts the images.",
+			`this process has no access to ${missing.length > 1 ? "them" : "it"}, as in a container started without extra privileges, so it can't mount disk images. ` +
+			CONTAINER_MOUNT_FIX,
 		retryable: false,
 	});
 }

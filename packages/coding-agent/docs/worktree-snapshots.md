@@ -46,7 +46,7 @@ Before turning worktree snapshots on, confirm you have:
 - Atomic 0.11.0 or later installed on every machine that saves or restores snapshots.
 - An explicit snapshot storage location (Azure Blob Storage or Azure Data Lake Storage Gen2 (ADLS Gen2), Amazon S3 or an S3-compatible store, Google Cloud Storage, or a local `file://` directory).
 - Mount permissions for your operating system: root (`sudo -n`) or `snapshots.mountHelper` on Linux, an Administrator shell or `snapshots.mountHelper` on Windows, or standard unprivileged `hdiutil` on macOS.
-- On Linux, `git` and the `xfsprogs` package (`mkfs.xfs` and `xfs_repair`), which minimal images such as containers often leave out. Install them with `sudo apt-get update && sudo apt-get install -y git xfsprogs` on Debian and Ubuntu, `sudo dnf install -y git xfsprogs` on Fedora and RHEL, or `apk add git xfsprogs` on Alpine. A container also needs a loop device and the `CAP_SYS_ADMIN` capability, for example `docker run --privileged`.
+- On Linux, `git` and the `xfsprogs` package (`mkfs.xfs` and `xfs_repair`), which minimal images such as containers often leave out. Install them with `sudo apt-get update && sudo apt-get install -y git xfsprogs` on Debian and Ubuntu, `sudo dnf install -y git xfsprogs` on Fedora and RHEL, or `apk add git xfsprogs` on Alpine. A container also needs access to loop devices; see [Run snapshots in a container](#containers).
 
 ## Turn snapshots on
 
@@ -70,13 +70,13 @@ In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure sto
          --storage az://ACCOUNT_NAME/atomic-snapshots/team-a
        ```
 
-    2. Verify read and write access to storage:
+    2. Check the storage, and check that this machine can mount worktree images:
 
        ```bash
        atomic snapshots status --check
        ```
 
-       Confirm that `atomic snapshots status --check` prints `Check: ok` and exits `0`.
+       `--check` writes and reads back one object in the storage, then makes, mounts, detaches, and deletes a small test disk image in `snapshots.imageDir`. Confirm that it prints `Check: ok` and exits `0`. If it prints `Mount check: failed`, that line names what's missing and how to fix it; in a container, see [Run snapshots in a container](#containers). `atomic snapshots on` runs the same checks and prints a warning for each one that fails.
 
     3. Optional: Override settings for one run without editing `settings.json`, or turn snapshots off later:
 
@@ -315,6 +315,47 @@ To check which engine, image format, and turn-end mode Atomic selects for your d
 ```bash
 atomic snapshots status
 ```
+
+### Run snapshots in a container {#containers}
+
+Follow these steps to use worktree snapshots inside a Docker or Podman container, a dev container, or a CI job that runs in a container. On Linux, Atomic mounts each worktree from a disk image through a loop device, so the container needs access to loop devices and the `CAP_SYS_ADMIN` capability, and its image needs `git` and `xfsprogs`. GitHub Actions `ubuntu-latest` runners already have all of this, so snapshots work there with no extra setup.
+
+1. Add `git` and `xfsprogs` to the image, for example in a Dockerfile based on Debian or Ubuntu:
+
+   ```dockerfile
+   RUN apt-get update && apt-get install -y git xfsprogs
+   ```
+
+2. Start the container with access to loop devices. The simplest way is `--privileged` (replace `IMAGE` with your image's name):
+
+   ```bash
+   docker run --privileged -it IMAGE
+   ```
+
+   To grant only what mounting needs, pass the `SYS_ADMIN` capability, the loop control device, and the host's loop devices. On hosts that use AppArmor, such as Ubuntu, Docker's default AppArmor profile blocks mounts, so also pass `--security-opt apparmor=unconfined`:
+
+   ```bash
+   docker run --cap-add SYS_ADMIN --security-opt apparmor=unconfined \
+     --device /dev/loop-control \
+     $(for d in /dev/loop[0-9]*; do printf -- '--device %s ' "$d"; done) \
+     -it IMAGE
+   ```
+
+   If the container can't have either, set `snapshots.mountHelper` to a helper on the host that mounts the images (see [Mount controller and mount-helper protocol](/worktree-snapshots/reference#mount-controller-and-mount-helper-protocol)).
+
+3. For a VS Code dev container, put the same in `.devcontainer/devcontainer.json`:
+
+   ```json
+   {
+     "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+     "runArgs": ["--privileged"],
+     "postCreateCommand": "sudo apt-get update && sudo apt-get install -y xfsprogs"
+   }
+   ```
+
+4. Inside the container, run `atomic snapshots status --check`. Confirm that it prints `Mount check: ok` and `Check: ok`.
+
+Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) — Atomic can't mount worktree images here: Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the same fixes as above. Without `xfsprogs`, it names the missing programs and the command that installs them on the container's distribution.
 
 ### Who can change the snapshot state folders {#state-folder-security}
 

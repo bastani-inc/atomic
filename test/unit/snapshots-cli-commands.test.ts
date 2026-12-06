@@ -33,6 +33,28 @@ import {
 	snapshotStatus,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
+/**
+ * What the mount check that `on` and `status --check` run reports. These tests don't mount anything, so it passes
+ * unless a test sets `failure` (or `notRun`), and it records the options it was called with.
+ */
+const mountCheck = vi.hoisted(() => ({
+	failure: undefined as { readonly code: string; readonly message: string } | undefined,
+	notRun: undefined as string | undefined,
+	calls: [] as { readonly imageDir: string; readonly mountHelper?: string }[],
+}));
+vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.ts", () => ({
+	checkSnapshotMounting: async (options: { readonly imageDir: string; readonly mountHelper?: string }) => {
+		mountCheck.calls.push(options);
+		if (mountCheck.notRun !== undefined) return { ok: null, ms: 0, message: mountCheck.notRun };
+		if (mountCheck.failure !== undefined) return { ok: false, ms: 3, ...mountCheck.failure };
+		return { ok: true, ms: 2, message: `Made, mounted and detached a test disk image in "${options.imageDir}".` };
+	},
+}));
+
+/** The line `on` and `status --check` print when the mount check passes for `imageDir`. */
+const mountOk = (imageDir: string) =>
+	`Mount check: ok (2 ms) — Made, mounted and detached a test disk image in "${imageDir}".`;
+
 const IMAGE_BYTES = 16 * 1024 * 1024;
 const UNKNOWN_BASE = `base-${"0".repeat(32)}`;
 const MS = "(?:\\d+ ms|\\d+\\.\\d s)";
@@ -42,6 +64,9 @@ const tempDirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
+	mountCheck.failure = undefined;
+	mountCheck.notRun = undefined;
+	mountCheck.calls.length = 0;
 	while (cleanups.length > 0) await cleanups.pop()!();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -429,9 +454,10 @@ describe("atomic snapshots on, off and storage", () => {
 		const withStorage = await cli(ws, ["on", "--storage", ws.storageUrl]);
 		assert.deepEqual(withStorage, {
 			code: 0,
-			out: [`Snapshots turned on in global settings (storage: ${ws.storageUrl}).`],
+			out: [`Snapshots turned on in global settings (storage: ${ws.storageUrl}).`, mountOk(ws.imageDir)],
 			err: [],
 		});
+		assert.deepEqual(mountCheck.calls, [{ imageDir: ws.imageDir }]);
 		assert.deepEqual(readSettings(join(ws.agentDir, "settings.json")).snapshots, {
 			on: true,
 			storage: ws.storageUrl,
@@ -442,7 +468,7 @@ describe("atomic snapshots on, off and storage", () => {
 		const fromSaved = await cli(second, ["on"]);
 		assert.deepEqual(fromSaved, {
 			code: 0,
-			out: [`Snapshots turned on in global settings (storage: ${second.storageUrl}).`],
+			out: [`Snapshots turned on in global settings (storage: ${second.storageUrl}).`, mountOk(second.imageDir)],
 			err: [],
 		});
 		assert.deepEqual(readSettings(join(second.agentDir, "settings.json")).snapshots, {
@@ -454,7 +480,7 @@ describe("atomic snapshots on, off and storage", () => {
 		const inProject = await cli(project, ["on", "--project", "--storage", project.storageUrl]);
 		assert.deepEqual(inProject, {
 			code: 0,
-			out: [`Snapshots turned on in project settings (storage: ${project.storageUrl}).`],
+			out: [`Snapshots turned on in project settings (storage: ${project.storageUrl}).`, mountOk(project.imageDir)],
 			err: [],
 		});
 		assert.deepEqual(readSettings(join(project.cwd, ".atomic", "settings.json")).snapshots, {
@@ -462,6 +488,27 @@ describe("atomic snapshots on, off and storage", () => {
 			storage: project.storageUrl,
 		});
 		assert.equal(existsSync(join(project.agentDir, "settings.json")), false);
+	});
+
+	test("on warns when this machine can't mount worktree images, and still turns snapshots on", async () => {
+		const ws = newWorkspace("atomic-cli-on-no-mount-");
+		mountCheck.failure = {
+			code: "privileges",
+			message:
+				"Atomic can't mount worktree images here: this container can't mount disk images. Run the container with --privileged.",
+		};
+		const turnedOn = await cli(ws, ["on", "--storage", ws.storageUrl]);
+		assert.deepEqual(turnedOn, {
+			code: 0,
+			out: [`Snapshots turned on in global settings (storage: ${ws.storageUrl}).`],
+			err: [
+				`Warning: Atomic can't mount worktree images here: this container can't mount disk images. Run the container with --privileged. Until then, Atomic can't make, restore or save worktrees. Check again with \`${APP_NAME} snapshots status --check\`.`,
+			],
+		});
+		assert.deepEqual(readSettings(join(ws.agentDir, "settings.json")).snapshots, {
+			on: true,
+			storage: ws.storageUrl,
+		});
 	});
 
 	test("on refuses without storage or with an unusable URL and leaves settings untouched", async () => {
@@ -569,6 +616,7 @@ describe("atomic snapshots status", () => {
 			cache: null,
 			check: null,
 			checkError: null,
+			mountCheck: null,
 		});
 	});
 
@@ -720,11 +768,16 @@ describe("atomic snapshots status", () => {
 		assert.equal(ok.code, 0, ok.err.join("\n"));
 		assert.deepEqual(ok.err, []);
 		assert.match(
-			ok.out.at(-1)!,
+			ok.out.at(-3)!,
 			exactly(
-				`Check: ok \\(${MS}\\) — Storage ${escapeRegExp(ws.storageUrl)} is reachable \\(read and write verified\\)\\.`,
+				`Storage check: ok \\(${MS}\\) — Storage ${escapeRegExp(ws.storageUrl)} is reachable \\(read and write verified\\)\\.`,
 			),
 		);
+		assert.match(
+			ok.out.at(-2)!,
+			exactly('Mount check: ok \\(2 ms\\) — Made, mounted and detached a test disk image in ".+"\\.'),
+		);
+		assert.equal(ok.out.at(-1), "Check: ok");
 		const okJson = json(await cli(ws, ["status", "--check", "--json", "--storage", ws.storageUrl], { env: {} }));
 		assert.equal((okJson.check as { ok: boolean }).ok, true);
 
@@ -738,10 +791,46 @@ describe("atomic snapshots status", () => {
 		const parsed = json(failedJson);
 		if (parsed.check) {
 			assert.equal((parsed.check as { ok: boolean }).ok, false);
-			assert.match(failed.out.at(-1)!, exactly(`Check: failed \\(${MS}\\) — .+`));
+			assert.match(failed.out.at(-3)!, exactly(`Storage check: failed \\(${MS}\\) — .+`));
+			assert.equal(failed.out.at(-1), "Check: failed");
 		} else {
 			assert.equal(typeof (parsed.checkError as { message: string }).message, "string");
 		}
+	});
+
+	test("--check says ok only when a test disk image also made it through a mount and a detach", async () => {
+		const ws = newWorkspace("atomic-cli-status-mount-check-");
+		const reason =
+			"Atomic can't mount worktree images here: Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control); this process has no access to it.";
+		mountCheck.failure = { code: "privileges", message: reason };
+		const failed = await cli(ws, ["status", "--check", "--storage", ws.storageUrl]);
+		assert.equal(failed.code, 1);
+		assert.match(failed.out.at(-3)!, /^Storage check: ok /u);
+		assert.equal(failed.out.at(-2), `Mount check: failed (3 ms) — ${reason}`);
+		assert.equal(failed.out.at(-1), "Check: failed");
+		assert.ok(!failed.out.some((line) => line.startsWith("Check: ok")), failed.out.join("\n"));
+		const failedJson = await cli(ws, ["status", "--check", "--json", "--storage", ws.storageUrl]);
+		assert.equal(failedJson.code, 1);
+		assert.deepEqual(json(failedJson).mountCheck, { ok: false, ms: 3, code: "privileges", message: reason });
+		assert.equal((json(failedJson).check as { ok: boolean }).ok, true);
+		assert.deepEqual(mountCheck.calls.at(-1), { imageDir: ws.imageDir });
+
+		mountCheck.failure = undefined;
+		const helper = join(ws.root, "mount-helper.sock");
+		const notRun = "Not run: the mount helper mounts worktree images on the host.";
+		mountCheck.notRun = notRun;
+		const withHelper = await cli(ws, ["status", "--check", "--storage", ws.storageUrl, "--mount-helper", helper]);
+		assert.equal(withHelper.code, 0);
+		assert.equal(withHelper.out.at(-2), `Mount check: ${notRun}`);
+		assert.equal(withHelper.out.at(-1), "Check: storage ok; mounting not checked");
+		assert.deepEqual(mountCheck.calls.at(-1), { imageDir: ws.imageDir, mountHelper: helper });
+		const helperJson = json(
+			await cli(ws, ["status", "--check", "--json", "--storage", ws.storageUrl, "--mount-helper", helper]),
+		);
+		assert.deepEqual(helperJson.mountCheck, { ok: null, ms: 0, message: notRun });
+
+		const unchecked = json(await cli(ws, ["status", "--json", "--storage", ws.storageUrl]));
+		assert.equal(unchecked.mountCheck, null, "only --check mounts a test image");
 	});
 
 	test("--check without storage exits 1 with the reason, and an unusable storage URL is reported with exit 0", async () => {
@@ -1432,7 +1521,8 @@ describe("atomic snapshots flags reach the operation they name", () => {
 
 			const check = await cli(ws, ["status", "--check", "--storage", cloud, flag, missing], { env });
 			assert.equal(check.code, 1);
-			assert.match(check.out.at(-1)!, exactly(`Check: failed \\(${MS}\\) — .*${escapeRegExp(named)}.*`));
+			assert.match(check.out.at(-3)!, exactly(`Storage check: failed \\(${MS}\\) — .*${escapeRegExp(named)}.*`));
+			assert.equal(check.out.at(-1), "Check: failed");
 		}
 
 		const fromStorage = await cli(

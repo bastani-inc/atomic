@@ -47,6 +47,7 @@ import {
 	snapshotHeadInternal,
 	snapshotStatusInternal,
 } from "../core/snapshots/index.js";
+import { checkSnapshotMounting, type SnapshotMountCheck } from "../core/snapshots/mount-check.js";
 import {
 	type SnapshotBaseProgress,
 	type SnapshotErrorCode,
@@ -77,8 +78,10 @@ Commands:
   status   Show whether worktree snapshots are turned on and whether they are being saved, the storage URL, the
            chain, image format, engine and file system, size limits, compression, turn-end support, a warning when
            this worktree is behind the stored head, notices for removed pre-0.11 settings, and the last snapshot.
-           Pass --check to write and read one fixed key under the storage prefix.
-  on       Turn worktree snapshots on in global settings (or project settings with --project).
+           Pass --check to write and read one fixed key under the storage prefix, and to make, mount and detach a
+           small test disk image in the image folder (exit 1 if either fails).
+  on       Turn worktree snapshots on in global settings (or project settings with --project), then check the
+           storage and that a test disk image mounts here, and warn about what fails.
   off      Turn worktree snapshots off in global settings (or project settings with --project).
   storage  Validate and save snapshots.storage (az://, abfss://, https://<acct>.blob.core.windows.net/...,
            s3://, gs://, or file://) without storing any credentials.
@@ -212,9 +215,15 @@ const STATUS_JSON_KEYS = [
 	"imageInOtherFolder",
 ] as const satisfies readonly (keyof SnapshotStatusReport)[];
 
+/** The `Mount check:` line of `status --check` and `on`. */
+function mountCheckLine(mountCheck: SnapshotMountCheck): string {
+	if (mountCheck.ok === null) return `Mount check: ${mountCheck.message}`;
+	return `Mount check: ${mountCheck.ok ? "ok" : "failed"} (${mountCheck.ms} ms) — ${mountCheck.message}`;
+}
+
 function statusJson(
 	status: SnapshotStatusReport,
-	extra: Readonly<Record<"worktree" | "cache" | "check" | "checkError", unknown>>,
+	extra: Readonly<Record<"worktree" | "cache" | "check" | "checkError" | "mountCheck", unknown>>,
 ): Record<string, unknown> {
 	const json: Record<string, unknown> = {};
 	for (const key of STATUS_JSON_KEYS) json[key] = status[key] ?? null;
@@ -606,6 +615,14 @@ async function runSnapshotsSubcommand(
 			}
 		}
 
+		const mountCheck =
+			check && liveStatus.imageDir !== undefined
+				? await checkSnapshotMounting({
+						imageDir: liveStatus.imageDir,
+						...(liveStatus.mountHelper ? { mountHelper: liveStatus.mountHelper } : {}),
+					})
+				: undefined;
+
 		// A check that finds the storage unusable (missing container, refused credentials) means nothing is saved.
 		const checkCode = checkError?.code ?? (probe?.ok === false ? probe.errorCode : undefined);
 		const shown: SnapshotStatusReport = isUnusableStorageCode(checkCode)
@@ -626,6 +643,7 @@ async function runSnapshotsSubcommand(
 							(config?.cacheDir !== undefined ? { dir: config.cacheDir, maxBytes: config.cacheMaxBytes } : null),
 						check: probe ?? null,
 						checkError: checkError ?? null,
+						mountCheck: mountCheck ?? null,
 					}),
 					null,
 					2,
@@ -725,15 +743,27 @@ async function runSnapshotsSubcommand(
 			}
 			if (shown.active && !check) {
 				out(
-					`Run \`${APP_NAME} snapshots status --check\` to test that Atomic can reach and write to this storage.`,
+					`Run \`${APP_NAME} snapshots status --check\` to test that Atomic can reach and write to this storage and mount worktree images here.`,
 				);
 			}
 			if (probe !== undefined)
-				out(`Check: ${probe.ok ? "ok" : "failed"} (${probe.latencyMs} ms) — ${probe.message}`);
+				out(`Storage check: ${probe.ok ? "ok" : "failed"} (${probe.latencyMs} ms) — ${probe.message}`);
 			if (checkError !== undefined) errOut(`Check failed: ${checkError.message}`);
+			if (mountCheck !== undefined) out(mountCheckLine(mountCheck));
+			if (check) {
+				const storageOk = checkError === undefined && probe?.ok === true;
+				out(
+					!storageOk || mountCheck?.ok === false
+						? "Check: failed"
+						: mountCheck?.ok === true
+							? "Check: ok"
+							: "Check: storage ok; mounting not checked",
+				);
+			}
 		}
 
-		if (check && (checkError !== undefined || !probe?.ok || (shown.on && !shown.active))) return 1;
+		if (check && (checkError !== undefined || !probe?.ok || mountCheck?.ok === false || (shown.on && !shown.active)))
+			return 1;
 		return 0;
 	}
 
@@ -805,6 +835,17 @@ async function runSnapshotsSubcommand(
 					`Warning: Atomic can't use this storage yet, so nothing is saved until it can: ${problem} Check again with \`${APP_NAME} snapshots status --check\`.`,
 				);
 			}
+		}
+		const mountCheck = await checkSnapshotMounting({
+			imageDir: effective.imageDir,
+			...(effective.mountHelper ? { mountHelper: effective.mountHelper } : {}),
+		});
+		if (mountCheck.ok === false) {
+			errOut(
+				`Warning: ${mountCheck.message} Until then, Atomic can't make, restore or save worktrees. Check again with \`${APP_NAME} snapshots status --check\`.`,
+			);
+		} else {
+			out(mountCheckLine(mountCheck));
 		}
 		if (!effective.active) {
 			out(

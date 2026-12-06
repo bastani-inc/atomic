@@ -4,7 +4,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, beforeEach, describe, it } from "vitest";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { parseArgs } from "../../packages/coding-agent/src/cli/args.js";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
@@ -21,6 +21,15 @@ import {
 	sha256Bytes,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
+
+// These tests don't mount anything: the mount check that `on` and `status --check` run reports ok.
+vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.ts", () => ({
+	checkSnapshotMounting: async ({ imageDir }: { readonly imageDir: string }) => ({
+		ok: true,
+		ms: 1,
+		message: `Made, mounted and detached a test disk image in "${imageDir}".`,
+	}),
+}));
 
 describe("Snapshot storage configuration surfaces (settings, env, CLI, status, collect)", () => {
 	let tempDir: string;
@@ -549,7 +558,8 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 				result.stdout.split("\n")[0] ?? "",
 				/^Requested: on \(environment variable\) · Storage: unreachable · Snapshots: not saving until the storage answers$/u,
 			);
-			assert.match(result.stdout, /^Check: failed /mu);
+			assert.match(result.stdout, /^Storage check: failed /mu);
+			assert.match(result.stdout, /^Check: failed$/mu);
 		});
 
 		it("an untrusted project's settings file never changes what status reports", async () => {

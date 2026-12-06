@@ -10,11 +10,20 @@ import {
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	SqlSessionStore,
 } from "@bastani/atomic";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import { announceSessionSnapshots } from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
+
+// These tests don't mount anything: the mount check that `on` and `status --check` run reports ok.
+vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.ts", () => ({
+	checkSnapshotMounting: async ({ imageDir }: { readonly imageDir: string }) => ({
+		ok: true,
+		ms: 1,
+		message: `Made, mounted and detached a test disk image in "${imageDir}".`,
+	}),
+}));
 
 const FIXTURES = join(import.meta.dirname, "..", "fixtures", "atomic-0.10.31-upgrade");
 const SESSION_ID = "01a247f8-ae7a-723a-ab47-901096c7f0db";
