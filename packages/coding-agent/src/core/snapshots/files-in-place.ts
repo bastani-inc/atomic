@@ -501,14 +501,15 @@ export async function makeTreeMatch(
 			 */
 			const putBack = async (asideName: string, rel: string): Promise<void> => {
 				kept.add(rel);
+				// A name taken again, a folder that refuses the move (its permissions changed), or anything else that keeps
+				// the entry from going back: it stays in the private folder, where the report points, never lost.
 				const back = await destRoot
 					.descend(parentRel(rel), async (folder) => {
 						try {
 							await privateFolder.moveInto(asideName, folder, baseName(rel));
 							return true;
-						} catch (error) {
-							if (errorCode(error) === "EEXIST") return false;
-							throw error;
+						} catch {
+							return false;
 						}
 					})
 					.catch((error: unknown) => {
