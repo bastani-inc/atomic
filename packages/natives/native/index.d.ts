@@ -278,6 +278,53 @@ export declare class WindowsTemporaryFile {
   close(): Promise<undefined>
 }
 
+/** An open handle on one folder; see the module documentation. */
+export declare class WorktreeFolder {
+  /**
+   * Opens the child folder `name`, refusing a link with `ELOOP` and anything else that isn't a folder with
+   * `ENOTDIR`.
+   */
+  openChild(name: string): Promise<WorktreeFolder>
+  /** The names of the entries in this folder, without `.` and `..`, in no particular order. */
+  names(): Promise<Array<string>>
+  /** The entry `name` (or, without a name, this folder) as `lstat` shows it; `null` when nothing is there. */
+  stat(name?: string | undefined | null): Promise<WorktreeEntryStat | undefined | null>
+  /** Makes the folder `name`; `EEXIST` when anything is there. */
+  makeFolder(name: string, mode: number): Promise<undefined>
+  /** Removes the empty folder `name`; `ENOTEMPTY` when something is in it. */
+  removeFolder(name: string): Promise<undefined>
+  /** Removes the file or link `name` (a link itself, never what it points to). */
+  removeFile(name: string): Promise<undefined>
+  /** Moves the entry `name` to `to_name` in the folder `to`, on the same volume; `EEXIST` when anything is there. */
+  moveInto(name: string, to: WorktreeFolder, toName: string): Promise<undefined>
+  /** Adds the name `to_name` in the folder `to` for the file `name` (a hard link); `EEXIST` when anything is there. */
+  linkInto(name: string, to: WorktreeFolder, toName: string): Promise<undefined>
+  /**
+   * Makes the link `name` pointing to `target`; `EEXIST` when anything is there. `folder` says whether it points to
+   * a folder, which Windows needs to know.
+   */
+  makeLink(target: string, name: string, folder: boolean): Promise<undefined>
+  /** Where the link `name` points. */
+  readLink(name: string): Promise<string>
+  /**
+   * Makes the file `name` (`EEXIST` when anything is there) as a copy of the regular file `source_name` in
+   * `source`, with permissions `mode` and the given access and modification times (nanoseconds since 1970, as
+   * decimal numbers). A `source_name` that isn't a regular file fails with `EINVAL`; on failure the new file goes.
+   */
+  copyFileFrom(source: WorktreeFolder, sourceName: string, name: string, mode: number, atimeNs: string, mtimeNs: string): Promise<undefined>
+  /**
+   * Whether the regular file `name` holds the same bytes as the regular file `other_name` in `other`; `null` when
+   * either isn't a regular file (or isn't there). Opening never waits on a pipe.
+   */
+  sameContent(name: string, other: WorktreeFolder, otherName: string): Promise<boolean | undefined | null>
+  /** Sets this folder's permissions (on Windows, only whether it is read-only). */
+  setMode(mode: number): Promise<undefined>
+  /** Sets this folder's access and modification times (nanoseconds since 1970, as decimal numbers). */
+  setTimes(atimeNs: string, mtimeNs: string): Promise<undefined>
+  /** Closes the handle once no operation still uses it; closing again does nothing. */
+  close(): void
+}
+
 export type ActivityChange =
   | { kind: 'action'; tool: string; text: string }
   | { kind: 'model'; model?: string; thinking?: string }
@@ -1078,6 +1125,12 @@ export interface OmittedRange {
   end: string
 }
 
+/**
+ * Opens the folder at `path`. On Linux and macOS the last part of `path` must not be a link; on Windows the path may
+ * end at a mount point (a worktree is mounted at a folder), and everything below it is opened without following.
+ */
+export declare function openWorktreeFolder(path: string): Promise<WorktreeFolder>
+
 export interface OutcomeReport {
   reportId: string
   result: TaskResult
@@ -1486,6 +1539,26 @@ export interface WindowsProcessExitStatus {
    * creation-time verification failed). Callers must treat this as an unknown exit status, never `0`.
    */
   unknown: boolean
+}
+
+/** One entry, as a folder handle shows it: a link is never followed. */
+export interface WorktreeEntryStat {
+  /** `"file"`, `"folder"`, `"link"` (on Windows, any reparse point) or `"other"`. */
+  kind: string
+  /** The entry's identity on its volume (an inode or file ID), as a decimal number. */
+  id: string
+  size: number
+  /** Last access time in nanoseconds since 1970, as a decimal number. */
+  atimeNs: string
+  /** Last modification time in nanoseconds since 1970, as a decimal number. */
+  mtimeNs: string
+  /** Last change of contents or metadata in nanoseconds since 1970, as a decimal number. */
+  ctimeNs: string
+  /** Permission bits. On Windows: `0o444` when read-only, else `0o666`, plus `0o111` for a folder. */
+  mode: number
+  links: number
+  /** For a link: whether it is a link to a folder (Windows records this; elsewhere always false). */
+  folderLink: boolean
 }
 
 export type YieldReason = 'explicit' | 'default-background' | 'elapsed' | 'intercom-coordination' | 'input-needed'

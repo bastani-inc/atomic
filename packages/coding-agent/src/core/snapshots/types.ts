@@ -1143,10 +1143,10 @@ export interface AgentSessionSnapshotsHandle {
 	status(): Promise<SnapshotStatusReport>;
 	head(options?: { readonly signal?: AbortSignal }): Promise<SnapshotHeadReport>;
 	/**
-	 * Restores an earlier saved version's files into this session's worktree, in place, while it stays mounted (Linux
-	 * only for now). Saves the current files first (refusing with that save's error when it fails), so they can be
-	 * restored again later. Refuses with `busy`, naming them, while other programs use the worktree; programs that start
-	 * using it meanwhile are named in `programs`, and paths they change in `differences`.
+	 * Restores an earlier saved version's files into this session's worktree, in place, while it stays mounted. Saves
+	 * the current files first (refusing with that save's error when it fails), so they can be restored again later.
+	 * Refuses with `busy`, naming them, while other programs use the worktree; programs that start using it meanwhile
+	 * are named in `programs`, and paths they change in `differences`.
 	 *
 	 * @example
 	 * const saved = await session.snapshots.savedFilesAt(entryId);

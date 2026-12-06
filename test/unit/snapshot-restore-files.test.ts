@@ -432,94 +432,66 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 	});
 });
 
-describe("restoring files in place where it isn't available", () => {
-	test.skipIf(process.platform === "linux")(
-		"on macOS and Windows it is refused with os-mismatch before any save, naming the way that works",
-		async () => {
-			let saves = 0;
-			await assert.rejects(
-				restoreFilesInPlace({
-					cwd: join(tmpdir(), "atomic-restore-files-anywhere", "worktree"),
-					generation: 4,
-					agentDir: join(tmpdir(), "atomic-restore-files-anywhere", "agent"),
-					env: {},
-					saveCurrent: async () => {
-						saves += 1;
-						return 5;
-					},
-					saveResult: async () => 6,
-				}),
-				(error: { code?: string; message?: string }) =>
-					error.code === "os-mismatch" &&
-					/isn't available on (macOS|Windows) yet, so nothing changed/.test(error.message ?? "") &&
-					/atomic snapshots rollback --generation 4 --worktree/.test(error.message ?? ""),
-			);
-			assert.equal(saves, 0);
-		},
-	);
-
-	test.skipIf(process.platform !== "linux")(
-		"a worktree mounted by a host's controller is refused with privileges before any save",
-		async () => {
-			const root = mkdtempSync(join(tmpdir(), "atomic-restore-files-host-"));
-			tempDirs.push(root);
-			const mounted = new Set<string>();
-			const controller: SnapshotMountController = {
-				async createImage({ imagePath, sizeBytes }) {
-					const fd = openSync(imagePath, "w");
-					try {
-						writeSync(fd, Buffer.alloc(4096, 0x11), 0, 4096, 0);
-						writeSync(fd, Buffer.from("END!"), 0, 4, sizeBytes - 4);
-					} finally {
-						closeSync(fd);
-					}
+describe("restoring files in place where a host mounts the worktree", () => {
+	test("a worktree mounted by a host's controller is refused with privileges before any save", async () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-restore-files-host-"));
+		tempDirs.push(root);
+		const mounted = new Set<string>();
+		const controller: SnapshotMountController = {
+			async createImage({ imagePath, sizeBytes }) {
+				const fd = openSync(imagePath, "w");
+				try {
+					writeSync(fd, Buffer.alloc(4096, 0x11), 0, 4096, 0);
+					writeSync(fd, Buffer.from("END!"), 0, 4, sizeBytes - 4);
+				} finally {
+					closeSync(fd);
+				}
+			},
+			async mount({ mountPoint }) {
+				mkdirSync(mountPoint, { recursive: true });
+				mounted.add(mountPoint);
+			},
+			async unmount({ mountPoint }) {
+				mounted.delete(mountPoint);
+			},
+			async checkpoint({ imagePath }) {
+				const clonePath = `${imagePath}.checkpoint`;
+				copyFileSync(imagePath, clonePath);
+				return { clonePath, handle: clonePath };
+			},
+			async release({ handle }) {
+				rmSync(String(handle), { force: true });
+			},
+			async isMounted(mountPoint) {
+				return mounted.has(mountPoint);
+			},
+		};
+		const snapshots: SnapshotSdkOptions = {
+			on: true,
+			storage: pathToFileURL(join(root, "store")).toString(),
+			imageDir: join(root, "images"),
+			baseCacheDir: join(root, "bases"),
+			imageSizeBytes: 16 * 1024 * 1024,
+			mountController: controller,
+		};
+		let saves = 0;
+		await assert.rejects(
+			restoreFilesInPlace({
+				cwd: join(root, "worktree"),
+				generation: 1,
+				snapshots,
+				agentDir: join(root, "agent"),
+				env: {},
+				saveCurrent: async () => {
+					saves += 1;
+					return 2;
 				},
-				async mount({ mountPoint }) {
-					mkdirSync(mountPoint, { recursive: true });
-					mounted.add(mountPoint);
-				},
-				async unmount({ mountPoint }) {
-					mounted.delete(mountPoint);
-				},
-				async checkpoint({ imagePath }) {
-					const clonePath = `${imagePath}.checkpoint`;
-					copyFileSync(imagePath, clonePath);
-					return { clonePath, handle: clonePath };
-				},
-				async release({ handle }) {
-					rmSync(String(handle), { force: true });
-				},
-				async isMounted(mountPoint) {
-					return mounted.has(mountPoint);
-				},
-			};
-			const snapshots: SnapshotSdkOptions = {
-				on: true,
-				storage: pathToFileURL(join(root, "store")).toString(),
-				imageDir: join(root, "images"),
-				baseCacheDir: join(root, "bases"),
-				imageSizeBytes: 16 * 1024 * 1024,
-				mountController: controller,
-			};
-			let saves = 0;
-			await assert.rejects(
-				restoreFilesInPlace({
-					cwd: join(root, "worktree"),
-					generation: 1,
-					snapshots,
-					agentDir: join(root, "agent"),
-					env: {},
-					saveCurrent: async () => {
-						saves += 1;
-						return 2;
-					},
-					saveResult: async () => 3,
-				}),
-				(error: { code?: string }) => error.code === "privileges",
-			);
-			assert.equal(saves, 0);
-		},
-	);
+				saveResult: async () => 3,
+			}),
+			(error: { code?: string }) => error.code === "privileges",
+		);
+		assert.equal(saves, 0);
+	});
 });
 
 describe("finding a worktree's restore of files where a mount helper mounts it", () => {
