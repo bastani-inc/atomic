@@ -350,6 +350,142 @@ fn verify_open_file_segments(
 	Ok(SegmentCheck { size, matches: !failed.into_inner() && !has_byte_at(file, size, path)? })
 }
 
+/// Bytes of a file's 4 KiB blocks that [`block_digests`] hands to a thread at a time; it never starts more threads
+/// than there are runs.
+const BLOCK_DIGEST_RUN: u64 = 4 * 1024 * 1024;
+
+/// The SHA-256 of every 4 KiB block of the file at `path` from byte `start` to its end, the last block possibly
+/// partial, as concatenated 32-byte digests. Runs of blocks are hashed on as many threads as the process may use
+/// ([`std::thread::available_parallelism`], which follows its CPU affinity and, on Linux, its cgroup CPU quota), or on
+/// at most `threads` of them; never more than there are 4 MiB runs. Each thread reads 1 MiB at a time, and each
+/// digest depends only on its own block, so the result is the same for any number of threads.
+pub fn block_digests(
+	path: &Path,
+	start: u64,
+	threads: Option<usize>,
+) -> Result<Vec<u8>, BlockdiffError> {
+	const BLOCK: u64 = 4096;
+	if threads == Some(0) {
+		return Err(BlockdiffError::invalid_input("block hashing needs at least one thread"));
+	}
+	let file = File::open(path).map_err(|err| {
+		BlockdiffError::io(format!("Failed to open '{}' for block hashing", path.display()), err)
+	})?;
+	let size = file
+		.metadata()
+		.map_err(|err| BlockdiffError::io(format!("Failed to stat '{}'", path.display()), err))?
+		.len();
+	if start > size {
+		return Err(BlockdiffError::invalid_input(format!(
+			"block hashing starts at byte {start}, past the end of '{}' ({size} bytes)",
+			path.display()
+		)));
+	}
+	let blocks = (size - start).div_ceil(BLOCK);
+	let mut digests = vec![
+		0u8;
+		usize::try_from(blocks.saturating_mul(32)).map_err(|_| {
+			BlockdiffError::invalid_input("block digests exceed memory capacity")
+		})?
+	];
+	let blocks_per_run = BLOCK_DIGEST_RUN / BLOCK;
+	let runs = blocks.div_ceil(blocks_per_run);
+	let threads =
+		hashing_threads(threads, runs, std::thread::available_parallelism().map_or(1, usize::from));
+	let slots: Vec<Mutex<&mut [u8]>> =
+		digests.chunks_mut((blocks_per_run * 32) as usize).map(Mutex::new).collect();
+	let next = AtomicUsize::new(0);
+	let failed = AtomicBool::new(false);
+	let first_error: Mutex<Option<BlockdiffError>> = Mutex::new(None);
+	let hash_runs = || {
+		let mut buf = vec![0u8; READ_BUF_LEN];
+		loop {
+			let run = next.fetch_add(1, Ordering::Relaxed);
+			if run >= slots.len() || failed.load(Ordering::Relaxed) {
+				return;
+			}
+			let run_from = start + run as u64 * BLOCK_DIGEST_RUN;
+			let run_len = (size - run_from).min(BLOCK_DIGEST_RUN);
+			let mut slot = slots[run].lock().unwrap_or_else(|poison| poison.into_inner());
+			let mut done = 0u64;
+			while done < run_len {
+				let len = (run_len - done).min(READ_BUF_LEN as u64) as usize;
+				if let Err(error) = read_exact_at(&file, &mut buf[..len], run_from + done, path) {
+					failed.store(true, Ordering::Relaxed);
+					first_error.lock().unwrap_or_else(|poison| poison.into_inner()).get_or_insert(error);
+					return;
+				}
+				let first_digest = (done / BLOCK * 32) as usize;
+				for (digest, block) in
+					slot[first_digest..].chunks_mut(32).zip(buf[..len].chunks(BLOCK as usize))
+				{
+					digest.copy_from_slice(&<sha2::Sha256 as sha2::Digest>::digest(block));
+				}
+				done += len as u64;
+			}
+		}
+	};
+	// Every run is hashed on a thread of its own at below-normal priority, and this thread only waits: it is the
+	// caller's (a pool thread that goes back to other work), so its priority stays as it was.
+	std::thread::scope(|scope| {
+		for _ in 0..threads {
+			let spawned = std::thread::Builder::new().spawn_scoped(scope, || {
+				lower_thread_priority();
+				hash_runs();
+			});
+			if let Err(err) = spawned {
+				// The threads already started stop at their next run; the error is what the caller gets.
+				failed.store(true, Ordering::Relaxed);
+				first_error
+					.lock()
+					.unwrap_or_else(|poison| poison.into_inner())
+					.get_or_insert(BlockdiffError::io("Failed to start a thread to hash blocks", err));
+				break;
+			}
+		}
+	});
+	if let Some(error) = first_error.into_inner().unwrap_or_else(|poison| poison.into_inner()) {
+		return Err(error);
+	}
+	drop(slots);
+	Ok(digests)
+}
+
+/// How many threads [`block_digests`] hashes `runs` runs on: `requested`, or `available` (the CPUs the process may use)
+/// when there is no request, and never more than `available` or than there are runs, nor fewer than one.
+fn hashing_threads(requested: Option<usize>, runs: u64, available: usize) -> usize {
+	requested
+		.unwrap_or(available)
+		.min(available)
+		.min(usize::try_from(runs).unwrap_or(usize::MAX))
+		.max(1)
+}
+
+/// Lowers the calling thread's scheduling priority below normal, so that threads hashing a diff leave the CPU to the
+/// engine's own threads whenever both want it: nice 10 on Linux, the utility quality of service on macOS, and
+/// `THREAD_PRIORITY_BELOW_NORMAL` on Windows. Best effort: where the system refuses, the priority stays as it was.
+fn lower_thread_priority() {
+	#[cfg(target_os = "linux")]
+	// SAFETY: `setpriority` with this thread's id changes only this thread's nice value.
+	unsafe {
+		let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+		libc::setpriority(libc::PRIO_PROCESS, tid, 10);
+	}
+	#[cfg(target_vendor = "apple")]
+	// SAFETY: sets the quality of service of the calling thread only.
+	unsafe {
+		libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+	}
+	#[cfg(windows)]
+	// SAFETY: `GetCurrentThread` returns a pseudo-handle to the calling thread, valid for this call.
+	unsafe {
+		use windows_sys::Win32::System::Threading::{
+			GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+		};
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use std::io::Write;
@@ -382,6 +518,89 @@ mod tests {
 			err.to_string(),
 			"Corrupt bdiff file: '/sys/kernel/uevent_seqnum' ended early while it was being hashed"
 		);
+	}
+
+	#[test]
+	fn block_digests_match_one_sha256_per_block_from_any_start_and_thread_count() {
+		let bytes: Vec<u8> = (0..(9 * 1024 * 1024 + 4096 * 3 + 17))
+			.map(|i: u32| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+			.collect();
+		let file = temp_file(&bytes);
+		for start in [0usize, 4096, 8192 + 100, bytes.len() - 17, bytes.len()] {
+			let expected: Vec<u8> =
+				bytes[start..].chunks(4096).flat_map(|b| Sha256::digest(b).to_vec()).collect();
+			for threads in [Some(1), Some(3), None, Some(64)] {
+				assert_eq!(
+					block_digests(file.path(), start as u64, threads).unwrap(),
+					expected,
+					"start {start} threads {threads:?}"
+				);
+			}
+		}
+		assert!(block_digests(file.path(), bytes.len() as u64 + 1, Some(4)).is_err());
+		assert!(block_digests(file.path(), 0, Some(0)).is_err());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn block_digests_leave_the_calling_threads_priority_as_it_was() {
+		let file = temp_file(&vec![7u8; 9 * 1024 * 1024]);
+		// SAFETY: reads the nice value of this thread only.
+		let nice = || unsafe {
+			let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+			libc::getpriority(libc::PRIO_PROCESS, tid)
+		};
+		let before = nice();
+		block_digests(file.path(), 0, Some(3)).unwrap();
+		assert_eq!(nice(), before);
+	}
+
+	#[test]
+	fn hashing_uses_every_cpu_by_default_and_never_more_than_the_cpus_or_the_runs() {
+		assert_eq!(hashing_threads(None, 1000, 8), 8);
+		assert_eq!(hashing_threads(Some(3), 1000, 8), 3);
+		// A cap above what the process may use doesn't add threads.
+		assert_eq!(hashing_threads(Some(64), 1000, 8), 8);
+		assert_eq!(hashing_threads(Some(usize::MAX), u64::MAX, 8), 8);
+		assert_eq!(hashing_threads(None, 3, 8), 3);
+		assert_eq!(hashing_threads(Some(64), 0, 8), 1);
+	}
+
+	#[test]
+	fn block_digests_are_the_same_on_64_threads_as_on_one_when_there_are_runs_for_all_of_them() {
+		// A sparse file of 70 runs of 4 MiB and a partial block, with marked blocks in every run.
+		let size = 70 * BLOCK_DIGEST_RUN + 4096 * 3 + 17;
+		let file = tempfile_lite::TempFile::new();
+		let mut handle = std::fs::File::create(file.path()).unwrap();
+		handle.set_len(size).unwrap();
+		let mut marked = std::collections::BTreeMap::new();
+		for i in 0..(size / (1024 * 1024 + 4096)) {
+			let offset = i * (1024 * 1024 + 4096);
+			let block: Vec<u8> = (0..4096u32).map(|b| (b ^ i as u32).wrapping_mul(31) as u8).collect();
+			std::io::Seek::seek(&mut handle, std::io::SeekFrom::Start(offset)).unwrap();
+			handle.write_all(&block).unwrap();
+			marked.insert(offset, block);
+		}
+		let zero = Sha256::digest([0u8; 4096]);
+		let expected: Vec<u8> = (0..size.div_ceil(4096))
+			.flat_map(|b| {
+				let offset = b * 4096;
+				match marked.get(&offset) {
+					Some(block) => Sha256::digest(block).to_vec(),
+					None if offset + 4096 > size => {
+						Sha256::digest(vec![0u8; (size - offset) as usize]).to_vec()
+					},
+					None => zero.to_vec(),
+				}
+			})
+			.collect();
+		for threads in [Some(64), None] {
+			assert_eq!(
+				block_digests(file.path(), 0, threads).unwrap(),
+				expected,
+				"threads {threads:?}"
+			);
+		}
 	}
 
 	fn temp_file(bytes: &[u8]) -> tempfile_lite::TempFile {

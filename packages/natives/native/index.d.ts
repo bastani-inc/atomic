@@ -351,6 +351,14 @@ export interface BlockdiffApplyResult {
   targetSha256?: string
 }
 
+/**
+ * Returns the SHA-256 of every 4 KiB block of a file from byte `start` to its end, the last block possibly partial,
+ * as concatenated 32-byte digests, off the JavaScript thread. Runs of blocks are hashed on every CPU the process may
+ * use (its CPU affinity and, on Linux, its cgroup CPU quota decide how many), or on at most `maxThreads` of them;
+ * never more threads than 4 MiB runs. The threads run at below-normal priority.
+ */
+export declare function blockdiffBlockDigests(filePath: string, start: number, maxThreads?: number | undefined | null): Promise<Buffer>
+
 /** Computes the file SHA-256 and concatenated 32-byte 4 KiB block hashes on a Tokio blocking thread. */
 export declare function blockdiffBlockHashes(filePath: string): Promise<BlockdiffBlockHashesResult>
 

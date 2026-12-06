@@ -302,6 +302,26 @@ describe("saving with chunks shared across generations", () => {
 	});
 });
 
+describe("saving with snapshots.threads", () => {
+	test("hashing the diff on one thread stores the same layers as hashing it on every CPU", async () => {
+		const layersOf = async (extra: object) => {
+			const env = await savedChain({}, extra);
+			writeImageBlock(env.imageA, BLOCK * 5, 0xab);
+			writeImageBlock(env.imageA, FAR, 0x11);
+			const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+			if (!gen2.saved) throw gen2.error;
+			const manifest = JSON.parse(
+				readFileSync(join(env.sandbox.storeDir, "manifests", `${gen2.snapshotId}.json`), "utf8"),
+			) as { diff: { buckets: { layers: { dataKey: string; ranges: unknown }[] }[] } };
+			return manifest.diff.buckets.map((b) => b.layers.map((l) => [l.dataKey, l.ranges]));
+		};
+		const oneThread = await layersOf({ threads: 1 });
+		assert.deepEqual(oneThread, await layersOf({}));
+		// Generation 2 adds a layer of only its changed block to the bucket generation 1 stored.
+		assert.equal(oneThread[0]!.length, 2);
+	});
+});
+
 describe("saving with snapshots.keepGenerations", () => {
 	/** The uncompressed bytes of every stored object the generation's manifest names. */
 	function namedBytes(env: Awaited<ReturnType<typeof savedChain>>, snapshotId: string): Buffer[] {

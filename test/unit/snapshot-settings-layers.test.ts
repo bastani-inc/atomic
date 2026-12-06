@@ -36,6 +36,7 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 				chunkSizeBytes: 16 * 4096,
 				compression: "none",
 				keepGenerations: 3,
+				threads: 6,
 				baseCacheDir: join(sandbox.root, "base-cache"),
 				imageDir: join(sandbox.root, "image-dir"),
 				mountHelper: "/run/atomic-helper.sock",
@@ -64,6 +65,8 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 		assert.equal(config.compressionSource, "sdk");
 		assert.equal(config.keepGenerations, 3);
 		assert.equal(config.keepGenerationsSource, "sdk");
+		assert.equal(config.threads, 6);
+		assert.equal(config.threadsSource, "sdk");
 		assert.equal(config.baseCacheDir, join(sandbox.root, "base-cache"));
 		assert.equal(config.imageDir, join(sandbox.root, "image-dir"));
 		assert.equal(config.mountHelper, "/run/atomic-helper.sock");
@@ -122,6 +125,28 @@ describe("snapshot settings passed by the SDK, the command line and RPC", () => 
 			rpc: { credential: { type: "azure-sas", sas: "sv=1&sig=x" } },
 		});
 		assert.deepEqual(config.credentialSummary, { type: "azure-sas", source: "rpc" });
+	});
+
+	test("snapshots.threads is unset unless a setting names it, and refuses anything but a whole number of 1 or more", async () => {
+		const { sandbox, base } = setup();
+		const unset = await resolveEffectiveSnapshotConfig({ ...base, sdk: { on: true, storage: sandbox.storeUrl } });
+		assert.equal(unset.threads, undefined);
+		assert.equal(unset.threadsSource, "default");
+		for (const threads of [0, -2, 2.5, 2 ** 32, "8", "all"]) {
+			await assert.rejects(
+				resolveEffectiveSnapshotConfig({
+					...base,
+					sdk: { on: true, storage: sandbox.storeUrl, threads: threads as number },
+				}),
+				(error: { code?: string; message?: string }) =>
+					error.code === "invalid-setting" &&
+					error.message?.includes(`Invalid snapshots.threads value ${JSON.stringify(threads)}`) === true &&
+					error.message.includes(
+						"Set snapshots.threads to a whole number from 1 to 4294967295, such as 8, or remove it to hash on every CPU Atomic may use.",
+					),
+				String(threads),
+			);
+		}
 	});
 
 	test("invalid settings are reported as snapshot errors", async () => {

@@ -861,6 +861,8 @@ export interface SnapshotStatusReport {
 	readonly compressionSource?: SnapshotSettingLayer;
 	readonly keepGenerations?: number;
 	readonly keepGenerationsSource?: SnapshotSettingLayer;
+	readonly threads?: number;
+	readonly threadsSource?: SnapshotSettingLayer;
 	readonly baseCacheDir?: string;
 	readonly imageDir?: string;
 	readonly mountHelper?: string;
@@ -936,6 +938,8 @@ export interface SnapshotSdkOptions {
 	readonly chunkSizeBytes?: number;
 	readonly compression?: SnapshotCompressionMode;
 	readonly keepGenerations?: number;
+	/** Most threads a save hashes its diff's blocks on. Default: every CPU the process may use. */
+	readonly threads?: number;
 	readonly baseCacheDir?: string;
 	readonly imageDir?: string;
 	readonly mountHelper?: string;

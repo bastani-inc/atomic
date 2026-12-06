@@ -42,6 +42,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"SubagentControl",
 	"TerminationCause",
 	"blockdiffApply",
+	"blockdiffBlockDigests",
 	"blockdiffBlockHashes",
 	"blockdiffCloneFile",
 	"blockdiffCreate",

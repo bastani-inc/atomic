@@ -194,6 +194,8 @@ export const MAX_SNAPSHOT_IMAGE_SIZE_BYTES = 1024 * 1024 * 1024 * 1024;
 export const DEFAULT_SNAPSHOT_MAX_DIFF_BYTES = SETTINGS_DEFAULTS.snapshots.maxDiffBytes;
 export const DEFAULT_SNAPSHOT_CHUNK_SIZE_BYTES = SETTINGS_DEFAULTS.snapshots.chunkSizeBytes;
 export const MAX_SNAPSHOT_CHUNK_SIZE_BYTES = 64 * 1024 * 1024;
+/** The largest `snapshots.threads` the native hashing call accepts (a 32-bit thread count). */
+export const MAX_SNAPSHOT_THREADS = 4_294_967_295;
 const VALID_SNAPSHOT_COMPRESSIONS = new Set<string>(["zstd", "none"]);
 
 /** Raw snapshot settings shape as read from `settings.json` or passed from CLI/SDK/RPC. */
@@ -210,6 +212,7 @@ export interface RawSnapshotSettingsInput {
 	readonly chunkSizeBytes?: number;
 	readonly compression?: string;
 	readonly keepGenerations?: number;
+	readonly threads?: number;
 	readonly baseCacheDir?: string;
 	readonly imageDir?: string;
 	readonly mountHelper?: string;
@@ -273,6 +276,9 @@ export interface ResolvedSnapshotStorageConfig {
 	/** Optional cap on retained generations per chain; unset means unlimited (keep every generation). */
 	readonly keepGenerations?: number;
 	readonly keepGenerationsSource: SnapshotSettingLayer;
+	/** Most threads a save hashes its diff's blocks on; unset means every CPU the process may use. */
+	readonly threads?: number;
+	readonly threadsSource: SnapshotSettingLayer;
 	/** The agent directory the settings were resolved for; its `npm` folder holds optional cloud sign-in packages. */
 	readonly agentDir: string;
 	readonly baseCacheDir: string;
@@ -583,6 +589,21 @@ export function resolveSnapshotStorageConfig(
 				)
 			: undefined;
 
+	const threadsPicked = pick("threads");
+	const threads = threadsPicked.value;
+	if (
+		threads !== undefined &&
+		(typeof threads !== "number" || !Number.isInteger(threads) || threads < 1 || threads > MAX_SNAPSHOT_THREADS)
+	) {
+		throw new SnapshotConfigError({
+			code: "invalid-setting",
+			source: threadsPicked.source === "default" ? "settings" : threadsPicked.source,
+			field: "snapshots.threads",
+			summary: `Invalid snapshots.threads value ${JSON.stringify(threads)}`,
+			hint: `Set snapshots.threads to a whole number from 1 to ${MAX_SNAPSHOT_THREADS}, such as 8, or remove it to hash on every CPU Atomic may use.`,
+		});
+	}
+
 	const baseCacheDirPicked = pick("baseCacheDir");
 	const baseCacheDir =
 		typeof baseCacheDirPicked.value === "string" && baseCacheDirPicked.value.trim() !== ""
@@ -702,6 +723,8 @@ export function resolveSnapshotStorageConfig(
 		compressionSource: compressionPicked.source,
 		...(keepGenerations !== undefined ? { keepGenerations } : {}),
 		keepGenerationsSource: keepGenerationsPicked.source,
+		...(threads !== undefined ? { threads } : {}),
+		threadsSource: threadsPicked.source,
 		agentDir,
 		baseCacheDir,
 		baseCacheDirSource: baseCacheDirPicked.source,

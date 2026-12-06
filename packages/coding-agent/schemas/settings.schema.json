@@ -393,6 +393,12 @@
           "maximum": 9007199254740991,
           "description": "Optional maximum number of generations retained per chain; unset keeps every generation of a live chain."
         },
+        "threads": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295,
+          "description": "Optional maximum number of threads a save uses to hash the blocks of its diff; unset uses every CPU Atomic may use."
+        },
         "baseCacheDir": {
           "type": "string",
           "description": "Directory storing verified read-only prepared base images (defaults to ~/.atomic/agent/snapshot-bases). Place on the same reflink filesystem as imageDir."

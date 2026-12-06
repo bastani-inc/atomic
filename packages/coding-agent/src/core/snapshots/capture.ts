@@ -409,6 +409,7 @@ function sdkOptionsToRawInput(sdk: SnapshotSdkOptions | undefined): RawSnapshotS
 		...(sdk.chunkSizeBytes !== undefined ? { chunkSizeBytes: sdk.chunkSizeBytes } : {}),
 		...(sdk.compression !== undefined ? { compression: sdk.compression } : {}),
 		...(sdk.keepGenerations !== undefined ? { keepGenerations: sdk.keepGenerations } : {}),
+		...(sdk.threads !== undefined ? { threads: sdk.threads } : {}),
 		...(sdk.baseCacheDir !== undefined ? { baseCacheDir: sdk.baseCacheDir } : {}),
 		...(sdk.imageDir !== undefined ? { imageDir: sdk.imageDir } : {}),
 		...(sdk.mountHelper !== undefined ? { mountHelper: sdk.mountHelper } : {}),
@@ -2851,8 +2852,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				? headManifest.diff.buckets
 				: undefined;
 		const diffHeader = await readBdiffHeader(rawBdiffPath);
-		const digested = await native.blockdiffBlockHashes(rawBdiffPath);
-		const diffDigests = digested.blockHashes.subarray((diffHeader.dataStartOffset / 4096) * 32);
+		const diffDigests = await native.blockdiffBlockDigests(rawBdiffPath, diffHeader.dataStartOffset, config.threads);
 		const headDigestsBinding =
 			headState && headBuckets
 				? {
@@ -3766,6 +3766,8 @@ export async function snapshotStatusInternal(
 		compressionSource: config.compressionSource,
 		...(config.keepGenerations !== undefined ? { keepGenerations: config.keepGenerations } : {}),
 		keepGenerationsSource: config.keepGenerationsSource,
+		...(config.threads !== undefined ? { threads: config.threads } : {}),
+		threadsSource: config.threadsSource,
 		baseCacheDir: config.baseCacheDir,
 		imageDir: config.imageDir,
 		...(config.mountHelper ? { mountHelper: config.mountHelper } : {}),

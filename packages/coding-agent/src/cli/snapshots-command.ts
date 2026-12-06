@@ -543,6 +543,8 @@ const STATUS_JSON_KEYS = [
 	"compressionSource",
 	"keepGenerations",
 	"keepGenerationsSource",
+	"threads",
+	"threadsSource",
 	"baseCacheDir",
 	"imageDir",
 	"mountHelper",

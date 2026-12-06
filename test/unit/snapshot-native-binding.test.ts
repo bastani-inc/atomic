@@ -16,7 +16,7 @@ const BLOCKDIFF_FUNCTIONS = [
 	"blockdiffCreate",
 	"blockdiffApply",
 	"blockdiffCloneFile",
-	"blockdiffBlockHashes",
+	"blockdiffBlockDigests",
 	"blockdiffHashSegments",
 	"blockdiffVerifySegmentHashes",
 	"secretScanFind",

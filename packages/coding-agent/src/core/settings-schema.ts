@@ -245,6 +245,14 @@ const SnapshotSettingsSchema = Type.Object({
 				"Optional maximum number of generations retained per chain; unset keeps every generation of a live chain.",
 		}),
 	),
+	threads: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			maximum: 4_294_967_295,
+			description:
+				"Optional maximum number of threads a save uses to hash the blocks of its diff; unset uses every CPU Atomic may use.",
+		}),
+	),
 	baseCacheDir: Type.Optional(
 		Type.String({
 			description:

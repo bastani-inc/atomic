@@ -626,6 +626,8 @@ describe("atomic snapshots status", () => {
 			compressionSource: "default",
 			keepGenerations: null,
 			keepGenerationsSource: "default",
+			threads: null,
+			threadsSource: "default",
 			baseCacheDir: join(ws.agentDir, "snapshot-bases"),
 			imageDir: join(ws.agentDir, "snapshot-images"),
 			mountHelper: null,
