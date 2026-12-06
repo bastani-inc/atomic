@@ -77,6 +77,38 @@ function bindingLoads(): boolean {
 	return probe.success;
 }
 
+/**
+ * Names the generated declarations (`index.d.ts`) promise that the loaded binding doesn't provide: a binding built from
+ * older sources (a worktree that kept an old `.node` after new native functions landed). Strong evidence, unlike a
+ * timestamp: the product then fails closed on every call to a missing function with messages about the feature, not
+ * the build. Checked in a child process for the same reason as `bindingLoads`.
+ */
+function missingExports(): string[] {
+	const probe = spawnSyncCollect(
+		[
+			process.execPath,
+			"-e",
+			[
+				"const fs = require('node:fs');",
+				"const entry = process.argv[1];",
+				"const binding = require(entry);",
+				// The declarations name what the binding itself must export; `export type` aliases have no runtime value.
+				"const typings = entry.replace(/\\.js$/u, '.d.ts');",
+				"const names = [...fs.readFileSync(typings, 'utf8').matchAll(/^export declare (?:function|class|const enum|enum) (\\w+)/gmu)].map((m) => m[1]);",
+				"process.stdout.write(JSON.stringify(names.filter((name) => binding[name] === undefined)));",
+			].join(" "),
+			NATIVE_ENTRY,
+		],
+		{ cwd: REPO_ROOT },
+	);
+	if (!probe.success) return [];
+	try {
+		return JSON.parse(probe.stdout.toString()) as string[];
+	} catch {
+		return [];
+	}
+}
+
 /** Newest mtime across Rust sources, or 0 when none can be read. */
 function newestSourceMtime(): number {
 	let newest = 0;
@@ -119,6 +151,13 @@ function bindingFiles(): string[] {
 
 export default function setup(): void {
 	if (bindingLoads()) {
+		const missing = missingExports();
+		if (missing.length > 0) {
+			throw new Error(
+				`The native addon is older than the sources: it lacks ${missing.join(", ")}, which the code calls. ` +
+					`Rebuild it, then run the tests again: ${BUILD_COMMAND}`,
+			);
+		}
 		// Stale is a warning, never a rebuild and never a failure. A timestamp is
 		// weaker evidence than a version sentinel -- `git checkout` rewrites
 		// mtimes, so this can cry wolf after a branch switch -- and blocking a
