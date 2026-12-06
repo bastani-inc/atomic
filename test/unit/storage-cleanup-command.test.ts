@@ -220,7 +220,7 @@ describe("atomic storage cleanup", () => {
 			assert.match(planned.out, /^Would rewrite .*sessions\.sqlite once \(SQLite VACUUM\)/);
 			assert.match(
 				planned.out,
-				new RegExp(`It would be refused now: 1 other atomic process has it open \\(pid ${holder.pid}\\)`),
+				new RegExp(`It would be refused now: another atomic process has it open \\(pid ${holder.pid}\\)`),
 			);
 			assert.match(planned.out, /This operation would free approximately (19|2\d)(\.\d)? MB of disk space\.$/);
 
@@ -229,7 +229,7 @@ describe("atomic storage cleanup", () => {
 			assert.match(
 				refused.err,
 				new RegExp(
-					`sessions\\.sqlite was not cleaned up, and nothing changed: 1 other atomic process has it open \\(pid ${holder.pid}\\)\\..*quit those atomic sessions`,
+					`sessions\\.sqlite was not cleaned up, and nothing changed: another atomic process has it open \\(pid ${holder.pid}\\)\\..*quit those atomic sessions`,
 				),
 			);
 			assert.deepEqual(
@@ -281,9 +281,9 @@ describe("atomic storage cleanup", () => {
 		} finally {
 			await open.close();
 		}
-		const free = Number(
-			new DatabaseSync(path, { readOnly: true }).prepare("PRAGMA freelist_count").get()?.freelist_count,
-		);
+		const reader = new DatabaseSync(path, { readOnly: true });
+		const free = Number(reader.prepare("PRAGMA freelist_count").get()?.freelist_count);
+		reader.close();
 		assert.ok(free > 900, String(free));
 		const writer = new DatabaseSync(path);
 		try {
@@ -331,6 +331,72 @@ describe("atomic storage cleanup", () => {
 		const cleaned = await cleanUpSqliteStore(path, { steps: [step] });
 		assert.equal(cleaned.kind, "cleaned");
 		assert.deepEqual(calls, ["plan", "run"]);
+	});
+
+	test("a dry run through a link reads the log beside the file the link leads to", async () => {
+		const path = join(root, "sessions.sqlite");
+		const created = await openNodeSqliteDatabase(path);
+		await (await SqlSessionStore.open(created)).close();
+		await created.close();
+		// A writer whose deleted rows are still only in the write-ahead log beside the file.
+		const writer = new DatabaseSync(path);
+		writer.exec("PRAGMA wal_autocheckpoint=0; CREATE TABLE filler (data BLOB NOT NULL)");
+		for (let row = 0; row < 2; row += 1)
+			writer.prepare("INSERT INTO filler VALUES (?)").run(new Uint8Array(MEBIBYTE / 2));
+		writer.exec("DELETE FROM filler");
+		const link = join(root, "linked.sqlite");
+		symlinkSync(path, link);
+		try {
+			const plan = async (target: string) => {
+				const result = await cleanup(target, "--dry-run", "--json");
+				assert.equal(result.code, 0, result.err);
+				const { method, wouldFreeBytes } = JSON.parse(result.out) as { method: string; wouldFreeBytes: number };
+				return { method, wouldFreeBytes };
+			};
+			const direct = await plan(path);
+			assert.equal(direct.method, "online");
+			assert.ok(direct.wouldFreeBytes >= MEBIBYTE, String(direct.wouldFreeBytes));
+			assert.deepEqual(await plan(link), direct);
+		} finally {
+			writer.close();
+		}
+	});
+
+	test("a dry run reads the store again when a writer changes it during the read", async () => {
+		const built = join(root, "built.sqlite");
+		await storeWithFreeSpace(built);
+		const directory = join(root, "store");
+		mkdirSync(directory);
+		const path = join(directory, "sessions.sqlite");
+		copyFileSync(built, path);
+		let writer: DatabaseSync | undefined;
+		// A step whose planning lets another process write: the store's file alone in its folder gains a log.
+		const step: StorageCleanupStep = {
+			label: "nothing",
+			async plan() {
+				if (writer === undefined) {
+					writer = new DatabaseSync(path);
+					writer.exec("PRAGMA wal_autocheckpoint=0; CREATE TABLE more (data BLOB NOT NULL)");
+					// New rows take free pages: the free space the plan reports shrinks.
+					writer.prepare("INSERT INTO more VALUES (?)").run(new Uint8Array(4 * MEBIBYTE));
+				}
+				return { count: 0 };
+			},
+			async run() {
+				return { count: 0 };
+			},
+		};
+		try {
+			const planned = await cleanUpSqliteStore(path, { dryRun: true, steps: [step] });
+			assert.equal(planned.kind, "planned");
+			const reader = new DatabaseSync(path, { readOnly: true });
+			const free = Number(reader.prepare("PRAGMA freelist_count").get()?.freelist_count);
+			reader.close();
+			assert.ok(free * 4096 < 17 * MEBIBYTE, String(free));
+			assert.equal(planned.kind === "planned" ? planned.freeBytes : -1, free * 4096);
+		} finally {
+			writer?.close();
+		}
 	});
 
 	test("an open under the lock changes nothing in a file put at the locked path", async () => {
@@ -592,7 +658,8 @@ describe("the notice about space the cleanup of old snapshot data freed", () => 
 		assert.ok(CLEANUP_NOTICE_MIN_BYTES > MEBIBYTE);
 	});
 
-	test("a notice whose claim fails stays for a later start", async () => {
+	// Windows ignores these file modes: a read-only folder still takes new files there.
+	test.skipIf(process.platform === "win32")("a notice whose claim fails stays for a later start", async () => {
 		const location = join(root, "sessions.sqlite");
 		assert.equal(await recordStorageCleanupNotice(agentDir, location, 100 * MEBIBYTE), true);
 		const directory = join(agentDir, "storage-notices");
@@ -610,13 +677,15 @@ describe("the notice about space the cleanup of old snapshot data freed", () => 
 		const directory = join(agentDir, "storage-notices");
 		mkdirSync(join(directory, "a-directory.cleanup.json"), { recursive: true });
 		writeFileSync(join(directory, "malformed.cleanup.json"), "{not json");
-		writeFileSync(join(directory, "unreadable.cleanup.json"), JSON.stringify({ location: "/x", bytes: 1 }));
-		chmodSync(join(directory, "unreadable.cleanup.json"), 0o000);
+		// A file this process can't read. Windows ignores the mode: there the first start shows it, and the next finds none.
+		const unreadable = join(directory, "unreadable.cleanup.json");
+		writeFileSync(unreadable, JSON.stringify({ location: "/x", bytes: 1 }));
+		if (process.platform !== "win32") chmodSync(unreadable, 0o000);
 		try {
 			assert.doesNotThrow(() => takeStorageCleanupNotices(agentDir));
 			assert.deepEqual(takeStorageCleanupNotices(agentDir), []);
 		} finally {
-			chmodSync(join(directory, "unreadable.cleanup.json"), 0o600);
+			if (existsSync(unreadable)) chmodSync(unreadable, 0o600);
 		}
 	});
 

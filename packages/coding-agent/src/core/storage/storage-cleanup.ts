@@ -1,5 +1,5 @@
 import { constants as fileAccess } from "node:fs";
-import { access, stat, statfs } from "node:fs/promises";
+import { access, realpath, stat, statfs } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -469,14 +469,56 @@ export interface SqliteCleanupOptions {
 	readonly busyLimitMs?: number;
 }
 
+/** The file `path` leads to, links resolved: SQLite keeps the write-ahead log beside it. */
+async function storeFile(path: string): Promise<string> {
+	try {
+		return await realpath(path);
+	} catch {
+		return resolve(path);
+	}
+}
+
+/** The size and change time of the file and of its write-ahead log: what a write to the store changes. */
+async function storeFileStates(file: string): Promise<string> {
+	const state = async (path: string) => {
+		try {
+			const { size, mtimeNs, ctimeNs } = await stat(path, { bigint: true });
+			return `${size}:${mtimeNs}:${ctimeNs}`;
+		} catch {
+			return "none";
+		}
+	};
+	return `${await state(file)}|${await state(`${file}-wal`)}`;
+}
+
 /**
- * A read-only connection to the SQLite file at `path` that leaves no file behind: with an empty or missing write-ahead
- * log, an immutable read of the file, exact since no log holds a later page, which creates no `-wal` or `-shm`;
- * otherwise an ordinary read-only connection, whose log and index are there already.
+ * Runs `read` on a read-only connection to the SQLite file `file` (links resolved) that leaves no file behind. With an
+ * empty or missing write-ahead log it reads the file immutably, which creates no `-wal` or `-shm`. Since an immutable
+ * read assumes the file does not change, it reads again on an ordinary read-only connection when the file or its log
+ * changed while it read, or the read failed: a writer started meanwhile, so the log and its index are there.
  */
-async function openForReading(path: string): Promise<SqliteDatabase> {
-	if ((await sizeOf(`${path}-wal`)) > 0) return await openNodeSqliteDatabase(path, { readOnly: true });
-	return await openNodeSqliteDatabase(`${pathToFileURL(resolve(path)).href}?immutable=1`, { readOnly: true });
+async function readStore<T>(file: string, read: (database: SqliteDatabase) => Promise<T>): Promise<T> {
+	const before = await storeFileStates(file);
+	if ((await sizeOf(`${file}-wal`)) === 0) {
+		let database: SqliteDatabase | undefined;
+		try {
+			database = await openNodeSqliteDatabase(`${pathToFileURL(file).href}?immutable=1`, { readOnly: true });
+			const result = await read(database);
+			await database.close();
+			database = undefined;
+			if ((await storeFileStates(file)) === before) return result;
+		} catch {
+			// Read again below, as a reader of a store that a writer uses.
+		} finally {
+			await database?.close();
+		}
+	}
+	const database = await openNodeSqliteDatabase(file, { readOnly: true });
+	try {
+		return await read(database);
+	} finally {
+		await database.close();
+	}
 }
 
 function shortOf(needs: readonly DiskNeed[]): DiskNeed[] {
@@ -501,19 +543,28 @@ export async function cleanUpSqliteStore(path: string, options: SqliteCleanupOpt
 	const dryRun = options.dryRun === true;
 	const prefix = options.prefix ?? "";
 	const removals = options.steps ?? STORAGE_CLEANUP_STEPS;
-	if ((await sizeOf(path)) === 0) return { kind: "missing", steps: [] };
-	const fileBefore = await sizeOf(path);
-	const beforeBytes = await storeBytes(path);
+	// The file a link leads to: SQLite keeps the write-ahead log beside it, and the disk it needs is that file's.
+	const file = await storeFile(path);
+	const fileBefore = await sizeOf(file);
+	if (fileBefore === 0) return { kind: "missing", steps: [] };
+	const beforeBytes = await storeBytes(file);
 	// Removal steps that run need a connection that writes; planning them, and deciding, only read.
-	const writes = !dryRun && removals.length > 0;
-	let database: SqliteDatabase | undefined = writes ? await openNodeSqliteDatabase(path) : await openForReading(path);
+	let writer: SqliteDatabase | undefined;
 	let steps: StorageCleanupStepReport[];
 	let space: SqliteSpace;
 	let method: SqliteCleanupMethod;
 	let reclaim: IncrementalReclaim | undefined;
 	try {
-		steps = await runStorageCleanupSteps(removals, { database, prefix }, dryRun);
-		space = await readSqliteSpace(database);
+		if (!dryRun && removals.length > 0) {
+			writer = await openNodeSqliteDatabase(file);
+			steps = await runStorageCleanupSteps(removals, { database: writer, prefix }, false);
+			space = await readSqliteSpace(writer);
+		} else {
+			({ steps, space } = await readStore(file, async (database) => ({
+				steps: await runStorageCleanupSteps(removals, { database, prefix }, dryRun),
+				space: await readSqliteSpace(database),
+			})));
+		}
 		method =
 			space.freePages === 0 || space.autoVacuum === AUTO_VACUUM_FULL
 				? "none"
@@ -530,41 +581,37 @@ export async function cleanUpSqliteStore(path: string, options: SqliteCleanupOpt
 				freeBytes: space.freePages * space.pageSize,
 				liveBytes,
 				...(rewrite ? { duration: rewriteDuration(liveBytes) } : {}),
-				processes: rewrite ? await writerProcesses(path) : [],
-				shortfall: rewrite ? shortOf(await rewriteNeeds(resolve(path), liveBytes)) : [],
+				processes: rewrite ? await writerProcesses(file) : [],
+				shortfall: rewrite ? shortOf(await rewriteNeeds(file, liveBytes)) : [],
 			};
 		}
 		if (method === "rewrite") {
-			const shortfall = shortOf(await rewriteNeeds(resolve(path), liveBytes));
+			const shortfall = shortOf(await rewriteNeeds(file, liveBytes));
 			if (shortfall.length > 0) return { kind: "disk-short", steps, shortfall };
 		}
 		if (method === "online") {
-			if (!writes) {
-				await database.close();
-				database = undefined;
-				database = await openNodeSqliteDatabase(path);
-			}
-			reclaim = await reclaimFreePagesIncrementally(database, {
+			writer ??= await openNodeSqliteDatabase(file);
+			reclaim = await reclaimFreePagesIncrementally(writer, {
 				...(options.onProgress === undefined ? {} : { onProgress: options.onProgress }),
 				...(options.signal === undefined ? {} : { signal: options.signal }),
 				...(options.busyLimitMs === undefined ? {} : { busyLimitMs: options.busyLimitMs }),
 			});
-			await truncateLogWithoutWaiting(database);
-			space = await readSqliteSpace(database);
+			await truncateLogWithoutWaiting(writer);
+			space = await readSqliteSpace(writer);
 		}
 	} finally {
-		await database?.close();
+		await writer?.close();
 	}
 	if (method === "rewrite") return { steps, ...(await rewriteSqliteStore(path, beforeBytes, options.onRewrite)) };
 	// The file shrinks once a checkpoint has copied every step into it; a session still reading older pages delays that.
-	const shrunk = Math.max(0, fileBefore - (await sizeOf(path)));
+	const shrunk = Math.max(0, fileBefore - (await sizeOf(file)));
 	const freedPages = reclaim?.freedPages ?? 0;
 	return {
 		kind: "cleaned",
 		steps,
 		method,
 		beforeBytes,
-		afterBytes: await storeBytes(path),
+		afterBytes: await storeBytes(file),
 		pendingBytes: Math.max(0, freedPages * space.pageSize - shrunk),
 		remainingBytes: reclaim?.stopped === undefined ? 0 : space.freePages * space.pageSize,
 		...(reclaim?.stopped === undefined ? {} : { stopped: reclaim.stopped }),

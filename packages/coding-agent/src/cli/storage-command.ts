@@ -832,10 +832,11 @@ export const STORAGE_CLEANUP_EXIT_CODES = Object.freeze({ done: 0, failed: 1, us
 const REWRITE_HEARTBEAT_MS = 60_000;
 const ONLINE_PROGRESS_MS = 5_000;
 
+/** Who has the store open, by process: one session can run as more than one process, such as its window and its engine. */
 function describeProcesses(processes: readonly number[]): string {
 	if (processes.length === 0) return `another ${APP_NAME} process has it open`;
-	const pids = `${processes.length === 1 ? "pid" : "pids"} ${processes.join(", ")}`;
-	return `${plural(processes.length, `other ${APP_NAME} process`)} ${processes.length === 1 ? "has" : "have"} it open (${pids})`;
+	if (processes.length === 1) return `another ${APP_NAME} process has it open (pid ${processes[0]})`;
+	return `${processes.length} other ${APP_NAME} processes have it open (pids ${processes.join(", ")}); one session can run as more than one process`;
 }
 
 function describeShortfall(need: DiskNeed): string {
