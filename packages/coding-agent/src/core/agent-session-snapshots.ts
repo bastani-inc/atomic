@@ -31,7 +31,6 @@ import {
 	isUnnamedHolderRefusal,
 	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	lowDiskSpaceNotice,
-	mountHelperReportsMounted,
 	quoteShellWord,
 	readChainMarker,
 	resolveEffectiveSnapshotConfig,
@@ -614,12 +613,9 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 					? typeof sdkController.checkpoint !== "function"
 					: !mountHelper && (process.platform === "darwin" || process.platform === "win32"),
 			showsWorktreeImage: async () => {
-				// An image path outside the image folder is no image of this worktree.
+				// An image path outside the image folder is no image of this worktree. A mount helper can't say whether it is
+				// mounted; its saves never detach the worktree, so nothing asks.
 				const imagePath = await assertConfinedImagePath(config.imageDir, marker.imagePath);
-				// A mount helper's own answer is the only one there is: one that gives none doesn't count as mounted.
-				if (sdkController === undefined && mountHelper) {
-					return (await mountHelperReportsMounted(mountHelper, { imagePath, mountPoint: folder })) === true;
-				}
 				return await isImageMountedAt(controller, folder, imagePath);
 			},
 		};
