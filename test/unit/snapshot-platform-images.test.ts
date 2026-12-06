@@ -333,6 +333,56 @@ describe("detaching a macOS worktree image", () => {
 	});
 
 	test.skipIf(process.platform === "win32")(
+		"while only git holds the worktree (its maintenance after a commit), the detach keeps waiting for it",
+		{ timeout: 30_000 },
+		async () => {
+			const root = makeTempDir("atomic-macos-git-");
+			const mountPoint = join(root, "worktree");
+			mkdirSync(mountPoint);
+			const calls = join(root, "detach-calls");
+			await withFakeTools(
+				root,
+				{
+					hdiutil: `echo "$1" >> "${calls}"; if [ "$(wc -l < "${calls}")" -lt 5 ]; then echo 'hdiutil: couldn'"'"'t unmount "disk11" - Resource busy' >&2; exit 16; fi; exit 0`,
+					lsof: 'printf "p32691\\ncgit\\np32692\\ncgit\\n"',
+				},
+				async () => {
+					await createDefaultMountController("darwin").unmount({
+						imagePath: join(root, "worktree.sparseimage"),
+						mountPoint,
+						format,
+					});
+
+					assert.equal(readFileSync(calls, "utf8"), "detach\ndetach\ndetach\ndetach\ndetach\n");
+				},
+			);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"creating an image tries again after a moment of Resource busy",
+		async () => {
+			const root = makeTempDir("atomic-macos-create-");
+			const calls = join(root, "create-calls");
+			await withFakeTools(
+				root,
+				{
+					hdiutil: `echo "$1" >> "${calls}"; if [ "$(wc -l < "${calls}")" -lt 2 ]; then echo 'hdiutil: create failed - Resource busy' >&2; exit 1; fi; exit 0`,
+				},
+				async () => {
+					await createDefaultMountController("darwin").createImage!({
+						imagePath: join(root, "images", "base.sparseimage"),
+						sizeBytes: 64 * 1024 * 1024,
+						format: "apfs-sparseimage",
+					});
+
+					assert.equal(readFileSync(calls, "utf8"), "create\ncreate\n");
+				},
+			);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
 		"a forced detach of a busy worktree notes the programs using it, then detaches without waiting",
 		async () => {
 			const root = makeTempDir("atomic-macos-force-");

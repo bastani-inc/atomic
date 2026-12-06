@@ -1411,6 +1411,14 @@ async function ensureMacOsVolumeHygiene(mountPoint: string): Promise<void> {
 	}
 }
 
+/** How long a busy macOS detach keeps waiting while only git holds the worktree, and how often it tries again. */
+const MACOS_GIT_WAIT_MS = 120_000;
+const MACOS_GIT_POLL_MS = 2_000;
+
+function isGitProcess(holder: string): boolean {
+	return /^git(-[\w-]+)? \(pid \d+\)$/u.test(holder);
+}
+
 /** Waits before each retry of a busy macOS detach; after the last one the detach is reported busy. */
 const MACOS_DETACH_RETRY_DELAYS_MS = [1_000, 2_000, 4_000] as const;
 
@@ -1446,23 +1454,31 @@ function createMacOsMountController(): SnapshotMountController {
 				});
 			}
 			await mkdir(dirname(imagePath), { recursive: true });
-			const res = await runCommandAsync(
-				"hdiutil",
-				[
-					"create",
-					"-type",
-					"SPARSE",
-					"-size",
-					`${sizeBytes}b`,
-					"-fs",
-					"Case-sensitive APFS",
-					"-volname",
-					"AtomicWorktree",
-					"-ov",
-					imagePath,
-				],
-				{ signal },
-			);
+			const create = (): Promise<CommandResult> =>
+				runCommandAsync(
+					"hdiutil",
+					[
+						"create",
+						"-type",
+						"SPARSE",
+						"-size",
+						`${sizeBytes}b`,
+						"-fs",
+						"Case-sensitive APFS",
+						"-volname",
+						"AtomicWorktree",
+						"-ov",
+						imagePath,
+					],
+					{ signal },
+				);
+			// hdiutil can report a moment of "Resource busy" while macOS sets up the new disk: try again briefly.
+			let res = await create();
+			for (const delay of [1_000, 2_000]) {
+				if (res.exitCode === 0 || !/resource busy/iu.test(res.stderr + res.stdout)) break;
+				await sleepFor(delay, { signal });
+				res = await create();
+			}
 			if (res.exitCode !== 0) {
 				throw new SnapshotError({
 					code: "io",
@@ -1574,10 +1590,30 @@ function createMacOsMountController(): SnapshotMountController {
 				}
 				await sleepFor(delay, { signal });
 			}
+			// Git's automatic maintenance (`git gc --auto` after a commit) can hold the worktree for a minute or two;
+			// while git is all that holds it, keep waiting for it rather than failing the save.
+			let summary: string[] = [];
+			let gitWaitedMs = 0;
+			while (!force && isBusy(res.stderr.trim() || res.stdout.trim())) {
+				summary = await macOsVolumeHolders(mountPoint);
+				if (summary.length === 0 || !summary.every(isGitProcess) || gitWaitedMs >= MACOS_GIT_WAIT_MS) break;
+				await sleepFor(MACOS_GIT_POLL_MS, { signal });
+				gitWaitedMs += MACOS_GIT_POLL_MS;
+				res = await runCommandAsync("hdiutil", ["detach", mountPoint], { signal });
+				attempts += 1;
+				if (res.exitCode === 0 || /no such file|not mounted/iu.test(res.stderr)) return;
+			}
 			restoreEscapedCwd();
 			const detail = res.stderr.trim() || res.stdout.trim();
+			if (isBusy(detail) && summary.length > 0 && summary.every(isGitProcess)) {
+				throw new SnapshotError({
+					code: "busy",
+					message: `Cannot detach macOS worktree image at "${mountPoint}" because Git is still running in it (${summary.join(", ")}), often its automatic maintenance after a commit; Atomic waited ${waitedSeconds(MACOS_DETACH_RETRY_DELAYS_MS.length + 1) + gitWaitedMs / 1000} seconds. Wait for it to finish, then save again. (${detail})`,
+					retryable: true,
+				});
+			}
 			if (isBusy(detail)) {
-				const summary = await macOsVolumeHolders(mountPoint);
+				if (summary.length === 0) summary = await macOsVolumeHolders(mountPoint);
 				const holders = summary.length > 0 ? ` Open processes: ${summary.join(", ")}.` : "";
 				throw new SnapshotError({
 					code: "busy",
