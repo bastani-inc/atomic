@@ -24,6 +24,9 @@ pub struct TempOutput {
 	unnamed: bool,
 	file: Option<File>,
 	persisted: bool,
+	/// A private (0700) folder this output was made in, removed with it; set by [`TempOutput::clone_next_to`].
+	#[cfg(target_os = "macos")]
+	staging_dir: Option<PathBuf>,
 }
 
 impl TempOutput {
@@ -70,6 +73,8 @@ impl TempOutput {
 						unnamed: false,
 						file: Some(file),
 						persisted: false,
+						#[cfg(target_os = "macos")]
+						staging_dir: None,
 					});
 				},
 				Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -89,8 +94,11 @@ impl TempOutput {
 	}
 
 	/// Creates the temporary file as an APFS clone of `source`, sharing all of its blocks until either file is written,
-	/// owned by this process with mode 0600. Returns `Unsupported` where the volume can't clone (another volume, or a
-	/// file system without clones), so the caller copies instead.
+	/// owned by this process with mode 0600. The clone is made inside a new folder only this account can use (mode
+	/// 0700, checked to be a real folder it owns) beside `final_path`, so nothing is done by a name another account
+	/// could take; it leaves that folder only by [`TempOutput::persist_with_mode`]'s rename, and the folder is removed
+	/// either way. Returns `Unsupported` where the volume can't clone (another volume, or a file system without
+	/// clones), so the caller copies instead.
 	#[cfg(target_os = "macos")]
 	pub fn clone_next_to(
 		source: &File,
@@ -100,7 +108,7 @@ impl TempOutput {
 		use std::ffi::CString;
 		use std::os::fd::AsRawFd;
 		use std::os::unix::ffi::OsStrExt;
-		use std::os::unix::fs::PermissionsExt;
+		use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 
 		/// `<sys/clonefile.h>`: the clone is owned by the caller, not by the source's owner.
 		const CLONE_NOOWNERCOPY: u32 = 0x0002;
@@ -108,58 +116,103 @@ impl TempOutput {
 		let parent = parent_dir_of(final_path);
 		reap_stale_siblings(parent);
 		let pid = std::process::id();
+		let mut staging = None;
 		for _ in 0..128 {
-			let candidate = unique_temp_path(parent, tag, pid);
-			let c_candidate = CString::new(candidate.as_os_str().as_bytes())
-				.map_err(|_| BlockdiffError::invalid_input("path contains a NUL byte"))?;
-			// SAFETY: `source` is open, `c_candidate` is NUL-terminated, and `AT_FDCWD` resolves the absolute or
-			// relative path the same way `open` would.
-			let rc = unsafe {
-				libc::fclonefileat(
-					source.as_raw_fd(),
-					libc::AT_FDCWD,
-					c_candidate.as_ptr(),
-					CLONE_NOOWNERCOPY,
-				)
-			};
-			if rc != 0 {
-				let err = io::Error::last_os_error();
-				match err.raw_os_error() {
-					Some(libc::EEXIST) => continue,
-					Some(libc::ENOTSUP | libc::EXDEV | libc::EINVAL | libc::ENOSYS) => {
-						return Err(BlockdiffError::unsupported(format!(
-							"cannot clone into '{}': {err}",
-							parent.display()
-						)));
-					},
-					_ => {
-						return Err(BlockdiffError::io(
-							format!("Failed to clone into '{}'", parent.display()),
-							err,
-						));
-					},
-				}
-			}
-			let opened = std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
-				.and_then(|()| OpenOptions::new().read(true).write(true).open(&candidate));
-			return match opened {
-				Ok(file) => {
-					let _ = file.try_lock();
-					Ok(Self { path: candidate, file: Some(file), persisted: false })
+			let candidate = unique_temp_path(parent, &format!("{tag}-dir"), pid);
+			match std::fs::DirBuilder::new().mode(0o700).create(&candidate) {
+				Ok(()) => {
+					staging = Some(candidate);
+					break;
 				},
+				Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
 				Err(err) => {
-					let _ = std::fs::remove_file(&candidate);
-					Err(BlockdiffError::io(
-						format!("Failed to open clone '{}'", candidate.display()),
+					return Err(BlockdiffError::io(
+						format!("Failed to create a private folder in '{}'", parent.display()),
 						err,
+					));
+				},
+			}
+		}
+		let Some(staging) = staging else {
+			return Err(BlockdiffError::io(
+				format!("Failed to allocate a unique private folder in '{}'", parent.display()),
+				io::Error::new(io::ErrorKind::AlreadyExists, "exhausted temporary folder attempts"),
+			));
+		};
+		let fail = |error: BlockdiffError| {
+			let _ = std::fs::remove_dir_all(&staging);
+			error
+		};
+		let st = std::fs::symlink_metadata(&staging).map_err(|err| {
+			fail(BlockdiffError::io(format!("Failed to check '{}'", staging.display()), err))
+		})?;
+		// SAFETY: `geteuid` has no preconditions.
+		let uid = unsafe { libc::geteuid() };
+		if !st.file_type().is_dir() || st.uid() != uid || st.mode() & 0o077 != 0 {
+			return Err(fail(BlockdiffError::io(
+				format!("'{}' is not a private folder of this account", staging.display()),
+				io::Error::other("not private"),
+			)));
+		}
+		let clone_path = staging.join("clone");
+		let c_clone = CString::new(clone_path.as_os_str().as_bytes())
+			.map_err(|_| fail(BlockdiffError::invalid_input("path contains a NUL byte")))?;
+		// SAFETY: `source` is open and `c_clone` is NUL-terminated; `AT_FDCWD` resolves it as `open` does.
+		let rc = unsafe {
+			libc::fclonefileat(source.as_raw_fd(), libc::AT_FDCWD, c_clone.as_ptr(), CLONE_NOOWNERCOPY)
+		};
+		if rc != 0 {
+			let err = io::Error::last_os_error();
+			return Err(fail(match err.raw_os_error() {
+				Some(libc::ENOTSUP | libc::EXDEV | libc::EINVAL | libc::ENOSYS) => {
+					BlockdiffError::unsupported(format!(
+						"cannot clone into '{}': {err}",
+						parent.display()
 					))
 				},
-			};
+				_ => BlockdiffError::io(format!("Failed to clone into '{}'", parent.display()), err),
+			}));
 		}
-		Err(BlockdiffError::io(
-			format!("Failed to allocate unique temporary file in '{}'", parent.display()),
-			io::Error::new(io::ErrorKind::AlreadyExists, "exhausted temporary filename attempts"),
-		))
+		// The clone keeps the source's permission bits (a read-only base is 0444): make it owner read-write through a
+		// descriptor opened without following links, then open it for writing and check it is that same file.
+		let opened = (|| -> io::Result<File> {
+			let read_only =
+				OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&clone_path)?;
+			let first = read_only.metadata()?;
+			let source_len = source.metadata()?.len();
+			if !first.file_type().is_file() || first.len() != source_len {
+				return Err(io::Error::other("the clone is not a regular file of the source's size"));
+			}
+			// SAFETY: `read_only` is open; the mode is masked to permission bits.
+			if unsafe { libc::fchmod(read_only.as_raw_fd(), 0o600) } != 0 {
+				return Err(io::Error::last_os_error());
+			}
+			let file = OpenOptions::new()
+				.read(true)
+				.write(true)
+				.custom_flags(libc::O_NOFOLLOW)
+				.open(&clone_path)?;
+			let second = file.metadata()?;
+			if second.dev() != first.dev() || second.ino() != first.ino() {
+				return Err(io::Error::other("the clone changed while it was opened"));
+			}
+			Ok(file)
+		})();
+		match opened {
+			Ok(file) => {
+				let _ = file.try_lock();
+				Ok(Self {
+					path: clone_path,
+					file: Some(file),
+					persisted: false,
+					staging_dir: Some(staging),
+				})
+			},
+			Err(err) => Err(fail(BlockdiffError::io(
+				format!("Failed to open clone '{}'", clone_path.display()),
+				err,
+			))),
+		}
 	}
 
 	pub fn path(&self) -> &Path {
@@ -246,6 +299,10 @@ impl TempOutput {
 		#[cfg(unix)]
 		drop(file);
 		self.persisted = true;
+		#[cfg(target_os = "macos")]
+		if let Some(staging) = self.staging_dir.take() {
+			let _ = std::fs::remove_dir(&staging);
+		}
 
 		sync_parent_dir(final_path)?;
 		Ok(digest)
@@ -261,6 +318,10 @@ impl Drop for TempOutput {
 				return;
 			}
 			let _ = std::fs::remove_file(&self.path);
+		}
+		#[cfg(target_os = "macos")]
+		if let Some(staging) = self.staging_dir.take() {
+			let _ = std::fs::remove_dir_all(&staging);
 		}
 	}
 }
@@ -340,6 +401,13 @@ pub fn reap_stale_siblings(dir: &Path) {
 		}
 		let path = entry.path();
 		let dead = is_process_dead(pid);
+		// A private folder a killed process made a clone in (`clone_next_to`) goes with its process.
+		if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+			if dead {
+				let _ = std::fs::remove_dir_all(&path);
+			}
+			continue;
+		}
 		let unlocked = match OpenOptions::new().read(true).write(true).open(&path) {
 			Ok(f) => f.try_lock().is_ok(),
 			Err(_) => false,

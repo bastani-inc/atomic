@@ -857,6 +857,47 @@ mod tests {
 	}
 
 	#[test]
+	fn a_clone_for_a_restore_is_made_in_a_private_folder_that_goes_with_it() {
+		use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+		let dir = TempDir::new("clone-folder");
+		if !on_apfs(&dir.0) {
+			return;
+		}
+		let base = dir.0.join("base.img");
+		fs::write(&base, vec![3u8; 8 * BLOCK_SIZE as usize]).unwrap();
+		fs::set_permissions(&base, fs::Permissions::from_mode(0o444)).unwrap();
+		let base_file = File::open(&base).unwrap();
+		let listing = || {
+			let mut names: Vec<String> = fs::read_dir(&dir.0)
+				.unwrap()
+				.map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+				.collect();
+			names.sort();
+			names
+		};
+
+		let kept = TempOutput::clone_next_to(&base_file, &dir.0.join("kept.img"), "apply").unwrap();
+		let staging = kept.path().parent().unwrap().to_path_buf();
+		assert_ne!(staging, dir.0);
+		assert_eq!(staging.parent().unwrap(), dir.0);
+		let st = fs::symlink_metadata(&staging).unwrap();
+		assert!(st.is_dir());
+		assert_eq!(st.mode() & 0o777, 0o700);
+		assert_eq!(fs::metadata(kept.path()).unwrap().mode() & 0o777, 0o600);
+		kept.persist_with_mode(&dir.0.join("kept.img"), None, false).unwrap();
+		assert!(!staging.exists());
+		assert_eq!(listing(), vec!["base.img".to_string(), "kept.img".to_string()]);
+
+		let dropped =
+			TempOutput::clone_next_to(&base_file, &dir.0.join("dropped.img"), "apply").unwrap();
+		let staging = dropped.path().parent().unwrap().to_path_buf();
+		drop(dropped);
+		assert!(!staging.exists());
+		assert_eq!(listing(), vec!["base.img".to_string(), "kept.img".to_string()]);
+	}
+
+	#[test]
 	fn a_restore_refuses_a_base_whose_digest_differs_and_leaves_no_output() {
 		let dir = TempDir::new("restore-digest");
 		if !on_apfs(&dir.0) {

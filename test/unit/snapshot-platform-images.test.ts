@@ -11,6 +11,7 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statfsSync,
 	statSync,
@@ -35,6 +36,7 @@ import { afterEach, describe, test, vi } from "vitest";
 import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
+	type BuiltInCheckpointContext,
 	cloneImageReflinkOrCopy,
 	quoteShellWord,
 	readBackingFileStamp,
@@ -447,6 +449,23 @@ describe("turn-end saves on macOS", () => {
 				),
 				[],
 			);
+
+			// Another file put at the image's path after it was mounted is not the image: it is refused, not cloned.
+			const mounted = statSync(shown, { bigint: true });
+			renameSync(shown, `${shown}.moved`);
+			copyFileSync(other, shown);
+			const swapped: BuiltInCheckpointContext = {
+				...context,
+				imagePath: shown,
+				imageIdentity: { dev: mounted.dev, ino: mounted.ino },
+			};
+			await assert.rejects(
+				controller.checkpoint!(swapped),
+				(error: unknown) => error instanceof SnapshotError && error.code === "not-mounted",
+			);
+			assert.deepEqual(clones(), []);
+			rmSync(shown);
+			renameSync(`${shown}.moved`, shown);
 
 			writeFileSync(join(mountPoint, "note.txt"), "flushed before the clone\n");
 			const checkpoint = await controller.checkpoint!({ ...context, imagePath: shown });
