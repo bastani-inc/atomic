@@ -706,6 +706,13 @@ export interface SessionWorktreeFolder {
 	 * instead; a mount helper or a host checkpoint copies it without detaching it.
 	 */
 	readonly saveMayDetach: boolean;
+	/**
+	 * Whether a snapshot command may detach the worktree and Atomic can tell when it is mounted again: with Atomic's own
+	 * controller on any platform (a rollback detaches it, and so does a manual save where its image folder can't make a
+	 * quick copy), or with an SDK controller that says what it has mounted. A mount helper's saves never detach the
+	 * worktree, and a restore into its slot refuses before asking it for anything.
+	 */
+	readonly commandsMayDetach: boolean;
 	/** Whether the worktree's own image is seen mounted at its folder: `false` too when that can't be told. */
 	showsWorktreeImage(): Promise<boolean>;
 }
@@ -739,6 +746,10 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 				sdkController !== undefined
 					? typeof sdkController.checkpoint !== "function"
 					: !mountHelper && (process.platform === "darwin" || process.platform === "win32"),
+			commandsMayDetach:
+				sdkController !== undefined
+					? typeof sdkController.mountedImagePath === "function" || typeof sdkController.isMounted === "function"
+					: !mountHelper,
 			showsWorktreeImage: async () => {
 				// An image path outside the image folder is no image of this worktree. A mount helper can't say whether it is
 				// mounted; its saves never detach the worktree, so nothing asks.

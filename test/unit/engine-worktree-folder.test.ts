@@ -74,7 +74,13 @@ function worktree(): { readonly parent: string; readonly folder: string; readonl
 
 /** A worktree whose folder shows its own image while `mounted()` says so. */
 function standIn(folder: string, mounted: () => boolean = () => true): SessionWorktreeFolder {
-	return { folder, chain: "c", saveMayDetach: true, showsWorktreeImage: async () => mounted() };
+	return {
+		folder,
+		chain: "c",
+		saveMayDetach: true,
+		commandsMayDetach: true,
+		showsWorktreeImage: async () => mounted(),
+	};
 }
 
 describe("the terminal UI's engine stepping out of the worktree for the last save", () => {
@@ -97,6 +103,7 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 			folder,
 			chain: "c",
 			saveMayDetach: true,
+			commandsMayDetach: true,
 			showsWorktreeImage: async () => {
 				checkedFrom.push(process.cwd());
 				return true;
@@ -197,7 +204,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 	 * extension that counts the times its shutdown hook runs.
 	 */
 	/** How the session sees what is mounted: a controller that reports the image mounted at a folder, or one with no way to check. */
-	type Mounts = "controller" | "controller-without-check";
+	type Mounts = "controller" | "controller-without-check" | "atomic-own";
 
 	async function handlerFor(cwd: string, mounts: Mounts = "controller", withGitWatching = true) {
 		const imageDir = tempDir("atomic-engine-folder-images-");
@@ -253,7 +260,7 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 				on: true,
 				storage: pathToFileURL(tempDir("atomic-engine-folder-store-")).href,
 				imageDir,
-				mountController,
+				...(mounts === "atomic-own" ? {} : { mountController }),
 			},
 		});
 		// The lines the session keeps for the person: a chat record needs a conversation to anchor to.
@@ -395,6 +402,21 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		assert.equal(process.cwd(), parent);
 		assert.equal(lines().length, 1);
 	});
+
+	test.skipIf(process.platform !== "linux")(
+		"on Linux, an RPC save with Atomic's own controller stops git watching while it may detach the worktree",
+		async () => {
+			const { folder } = worktree();
+			const { handle, watching, imagePath } = await handlerFor(folder, "atomic-own");
+			state.marker = { imagePath, chain: "c" };
+
+			// A manual save where the image folder can't make a quick copy detaches the worktree on Linux too. Here the
+			// folder isn't a mounted worktree, so the save stops there, and watching waits until it is mounted.
+			await handle({ id: "s", type: "save_snapshot" });
+
+			assert.deepEqual(watching, ["pause"]);
+		},
+	);
 
 	test('an engine whose "come back" request never arrives gets back into the worktree itself before the hooks run', async () => {
 		state.engine = true;

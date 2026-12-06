@@ -8,7 +8,6 @@ import type { AgentSessionInternalSurface } from "../../core/agent-session-metho
 import { type AgentSessionRuntime, HOST_STARTED_SESSION } from "../../core/agent-session-runtime.ts";
 import {
 	recordSessionSnapshotCheck,
-	type SessionWorktreeFolder,
 	sessionSnapshotWorktree,
 	withholdAddedQuitHooks,
 } from "../../core/agent-session-snapshots.js";
@@ -263,52 +262,80 @@ export function createRpcCommandHandler({
 	/** Whether `leave_worktree_folder` paused git watching: only `return_to_worktree_folder` starts it again then. */
 	let gitWatchingAwayForQuit = false;
 	/**
-	 * Runs a snapshot command that may detach the session's worktree (a save, rollback or fork that saves it) with the
-	 * session's git watching paused: on Windows a watch on the worktree's `.git` keeps its volume in use, so the detach
-	 * would be refused. This process's own current folder the mount controller moves out and back itself. Watching starts
-	 * again once the worktree is seen mounted, as after the save at the end of a session. A command that leaves it
-	 * unmounted leaves watching stopped until it is mounted again (see {@link resumeGitWatchingOnceRemounted}).
+	 * The session a snapshot command left with its worktree unmounted: its git watching stays stopped until the worktree
+	 * is seen mounted again. A new object each time, so a check of an earlier one never decides for a later command.
+	 */
+	let unmountedWithGitWatchingPaused: { readonly session: AgentSession } | undefined;
+	let remountCheck: { readonly left: object; readonly done: Promise<void> } | undefined;
+	/**
+	 * Snapshot commands that may detach the worktree and `return_to_worktree_folder` take turns: the engine never comes
+	 * back into the worktree, nor starts watching it, while a command may be detaching it.
+	 */
+	let worktreeFolderTurn: Promise<unknown> = Promise.resolve();
+	const inWorktreeFolderTurn = <T>(work: () => Promise<T>): Promise<T> => {
+		const turn = worktreeFolderTurn.then(work);
+		worktreeFolderTurn = turn.catch(() => {});
+		return turn;
+	};
+	/** Starts git watching again unless the engine is out of the worktree to quit or left it unmounted. */
+	const resumeGitWatchingIfFree = (): void => {
+		if (!gitWatchingAwayForQuit && unmountedWithGitWatchingPaused === undefined) gitWatching?.resume();
+	};
+	/** Whether `session`'s worktree, as its marker names it now, is seen mounted at its folder. */
+	const seesWorktreeMounted = async (session: AgentSession): Promise<boolean> => {
+		const worktree = await sessionSnapshotWorktree(session);
+		return worktree !== undefined && (await worktree.showsWorktreeImage().catch(() => false));
+	};
+	/**
+	 * Forgets that a snapshot command left `left`'s worktree unmounted once it is mounted again, or once the RPC process
+	 * runs another session (whose git watching is its own). Whether it forgot it: not when a snapshot command started
+	 * meanwhile, which decides instead.
+	 */
+	const forgetOnceRemounted = async (left: { readonly session: AgentSession }): Promise<boolean> => {
+		const remounted = getSession() !== left.session || (await seesWorktreeMounted(left.session));
+		if (!remounted || unmountedWithGitWatchingPaused !== left) return false;
+		unmountedWithGitWatchingPaused = undefined;
+		return true;
+	};
+	/**
+	 * Starts git watching again once the worktree a snapshot command left unmounted is mounted again, whatever mounted it
+	 * and from whichever image: a later rollback, or `atomic snapshots restore --into` from a shell. Each command that
+	 * arrives looks, without waiting for the answer.
+	 */
+	const resumeGitWatchingOnceRemounted = (): void => {
+		const left = unmountedWithGitWatchingPaused;
+		if (left === undefined || remountCheck?.left === left) return;
+		const done: Promise<void> = forgetOnceRemounted(left)
+			.then((forgot) => {
+				if (forgot) resumeGitWatchingIfFree();
+			})
+			.catch(() => {})
+			.finally(() => {
+				if (remountCheck?.done === done) remountCheck = undefined;
+			});
+		remountCheck = { left, done };
+	};
+	/**
+	 * Runs a snapshot command that may detach the session's worktree (a save, rollback or fork) with the session's git
+	 * watching paused: on Windows a watch on the worktree's `.git` keeps its volume in use, so the detach would be
+	 * refused. This process's own current folder the mount controller moves out and back itself. Watching starts again
+	 * once the worktree is seen mounted, as after the save at the end of a session; a command that leaves it unmounted
+	 * leaves watching stopped until it is mounted again (see {@link resumeGitWatchingOnceRemounted}).
 	 */
 	const withGitWatchingPaused = async <T>(session: AgentSession, work: () => Promise<T>): Promise<T> => {
 		const worktree = gitWatching !== undefined ? await sessionSnapshotWorktree(session) : undefined;
-		if (worktree === undefined || !worktree.saveMayDetach) return await work();
-		gitWatching?.pause();
-		// Until this command ends, it alone starts watching again: never a check of what an earlier command left unmounted.
-		unmountedWithGitWatchingPaused = undefined;
-		try {
-			return await work();
-		} finally {
-			if (await worktree.showsWorktreeImage().catch(() => false)) {
-				if (!gitWatchingAwayForQuit) gitWatching?.resume();
-			} else {
-				unmountedWithGitWatchingPaused = worktree;
+		if (worktree === undefined || !worktree.commandsMayDetach) return await work();
+		return await inWorktreeFolderTurn(async () => {
+			gitWatching?.pause();
+			// Until this command ends, it alone decides when watching starts again.
+			unmountedWithGitWatchingPaused = undefined;
+			try {
+				return await work();
+			} finally {
+				if (!(await seesWorktreeMounted(session))) unmountedWithGitWatchingPaused = { session };
+				resumeGitWatchingIfFree();
 			}
-		}
-	};
-	/** The worktree a snapshot command left unmounted, its git watching stopped until it is seen mounted again. */
-	let unmountedWithGitWatchingPaused: SessionWorktreeFolder | undefined;
-	let remountCheck: Promise<void> | undefined;
-	/**
-	 * Starts git watching again once the worktree a snapshot command left unmounted is mounted again, whatever mounted it:
-	 * a later save, rollback or fork, or `atomic snapshots restore --into` from a shell. Each command that arrives looks,
-	 * without waiting for the answer; the git state in the footer is then current again.
-	 */
-	const resumeGitWatchingOnceRemounted = (): void => {
-		const worktree = unmountedWithGitWatchingPaused;
-		if (worktree === undefined || remountCheck !== undefined) return;
-		remountCheck = worktree
-			.showsWorktreeImage()
-			.catch(() => false)
-			.then((mounted) => {
-				// A snapshot command that started meanwhile, or a step out of the worktree to quit, decides instead.
-				if (mounted && unmountedWithGitWatchingPaused === worktree && !gitWatchingAwayForQuit) {
-					unmountedWithGitWatchingPaused = undefined;
-					gitWatching?.resume();
-				}
-			})
-			.finally(() => {
-				remountCheck = undefined;
-			});
+		});
 	};
 	/**
 	 * The chain the session's snapshot commands act on when they name none: a chain a setting names, then the worktree's
@@ -516,15 +543,23 @@ export function createRpcCommandHandler({
 						"Returning to the worktree folder requires an interactive host",
 					);
 				}
-				// A save that didn't detach the worktree left it as it was: the engine only has to get back in.
-				const where = await returnToWorktreeFolder({ checkMount: command.detached !== false });
-				// Only back in the mounted worktree do all shutdown hooks run again, and does git watching start again.
-				if (where === "back") {
-					releaseQuitShutdownHooks(session.extensionRunner);
-					gitWatchingAwayForQuit = false;
-					unmountedWithGitWatchingPaused = undefined;
-					gitWatching?.resume();
-				}
+				// Only once no snapshot command may be detaching the worktree, so it is in the worktree it sees.
+				const where = await inWorktreeFolderTurn(async () => {
+					// A save that didn't detach the worktree left it as it was: the engine only has to get back in, unless a
+					// snapshot command of its own left it unmounted.
+					const where = await returnToWorktreeFolder({
+						checkMount: command.detached !== false || unmountedWithGitWatchingPaused !== undefined,
+					});
+					// Only back in the mounted worktree do all shutdown hooks run again, and does git watching start again.
+					if (where === "back") {
+						releaseQuitShutdownHooks(session.extensionRunner);
+						gitWatchingAwayForQuit = false;
+						const left = unmountedWithGitWatchingPaused;
+						if (left !== undefined) await forgetOnceRemounted(left);
+						resumeGitWatchingIfFree();
+					}
+					return where;
+				});
 				return createRpcSuccessResponse(id, command.type, { returned: where === "back" });
 			}
 			case "prompt": {

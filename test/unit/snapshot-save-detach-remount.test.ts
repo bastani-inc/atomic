@@ -45,6 +45,14 @@ const imageDisk = vi.hoisted(() => ({
 	volumeAt: undefined as string | undefined,
 }));
 
+/** While set, this process runs as the terminal UI's engine, which may step out of its worktree and back. */
+const engine = vi.hoisted(() => ({ child: false }));
+
+vi.mock("../../packages/coding-agent/src/utils/interactive-engine-env.ts", async (importOriginal) => ({
+	...(await importOriginal<typeof import("../../packages/coding-agent/src/utils/interactive-engine-env.ts")>()),
+	isInteractiveEngineChild: () => engine.child,
+}));
+
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	const statfs = (async (...args: Parameters<typeof actual.statfs>) => {
@@ -64,7 +72,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 
 const tempDirs: string[] = [];
 
+const startedIn = process.cwd();
+
 afterEach(() => {
+	engine.child = false;
+	process.chdir(startedIn);
 	imageDisk.fullUnder = undefined;
 	imageDisk.volumeAt = undefined;
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -74,11 +86,15 @@ afterEach(() => {
  * A mount hook shaped like the built-in Linux one (it can pause the worktree) that keeps the image in a plain file
  * and records which folders are "mounted".
  */
-function fakeMounts(options: { readonly checkpoint?: boolean } = {}) {
+function fakeMounts(options: { readonly checkpoint?: boolean; readonly reportsImage?: boolean } = {}) {
 	const mounted = new Set<string>();
+	/** The image mounted at each folder. */
+	const images = new Map<string, string>();
 	const calls: string[] = [];
 	const mountFails = { next: false };
 	const busy = { holders: undefined as string | undefined };
+	/** While set, the next unmount waits for it before it detaches anything. */
+	const unmountWaits = { next: undefined as Promise<void> | undefined };
 	const controller: SnapshotMountController = {
 		async createImage({ imagePath, sizeBytes }) {
 			const fd = openSync(imagePath, "w");
@@ -89,14 +105,18 @@ function fakeMounts(options: { readonly checkpoint?: boolean } = {}) {
 				closeSync(fd);
 			}
 		},
-		async mount({ mountPoint }: SnapshotMountContext) {
+		async mount({ mountPoint, imagePath }: SnapshotMountContext) {
 			calls.push("mount");
 			if (mountFails.next) throw new Error("mount: wrong fs type");
 			mkdirSync(mountPoint, { recursive: true });
 			mounted.add(mountPoint);
+			images.set(mountPoint, imagePath);
 		},
 		async unmount({ mountPoint }: SnapshotMountContext) {
 			calls.push("unmount");
+			const wait = unmountWaits.next;
+			unmountWaits.next = undefined;
+			if (wait !== undefined) await wait;
 			if (busy.holders !== undefined) {
 				throw new SnapshotError({
 					code: "busy",
@@ -116,6 +136,10 @@ function fakeMounts(options: { readonly checkpoint?: boolean } = {}) {
 			calls.push("thaw");
 		},
 	};
+	if (options.reportsImage) {
+		controller.mountedImagePath = async (mountPoint) =>
+			mounted.has(mountPoint) ? images.get(mountPoint) : undefined;
+	}
 	if (options.checkpoint) {
 		controller.checkpoint = async ({ imagePath }) => {
 			calls.push("checkpoint");
@@ -127,7 +151,7 @@ function fakeMounts(options: { readonly checkpoint?: boolean } = {}) {
 			rmSync(String(handle), { force: true });
 		};
 	}
-	return { controller, mounted, calls, mountFails, busy };
+	return { controller, mounted, images, calls, mountFails, busy, unmountWaits };
 }
 
 async function worktree(controller: SnapshotMountController, folder = "work") {
@@ -192,6 +216,48 @@ async function worktree(controller: SnapshotMountController, folder = "work") {
 }
 
 const restoreCommand = (cwd: string) => `\`atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}\``;
+
+/**
+ * An RPC handler over a session in the worktree `cwd` with snapshots on. The session's git watching, stopped and
+ * started, is recorded in `calls` as `pause git` and `resume git`.
+ */
+async function rpcSession(options: {
+	readonly root: string;
+	readonly cwd: string;
+	readonly agentDir: string;
+	readonly snapshots: Awaited<ReturnType<typeof worktree>>["snapshots"];
+	readonly calls: string[];
+}) {
+	const { root, cwd, agentDir, snapshots, calls } = options;
+	const faux = registerFauxProvider();
+	const credentials = AuthStorage.inMemory();
+	await credentials.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
+	const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: join(root, "models.json") });
+	const model = faux.getModel();
+	modelRuntime.registerProvider(model.provider, { baseUrl: model.baseUrl, api: model.api, models: [{ ...model }] });
+	const { session } = await createAgentSession({
+		cwd,
+		agentDir,
+		modelRuntime,
+		model,
+		noTools: "all",
+		builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+		snapshots,
+	});
+	const handler = createRpcCommandHandler({
+		runtimeHost: { services: { agentDir, cwd } } as never,
+		getSession: () => session as never,
+		rebindSession: async () => {},
+		output: () => {},
+		inputForm: {} as never,
+		gitWatching: { pause: () => calls.push("pause git"), resume: () => calls.push("resume git") },
+	});
+	const dispose = async () => {
+		await session.dispose();
+		faux.unregister();
+	};
+	return { handler, dispose };
+}
 
 describe("a save that detaches a worktree it keeps mounted", () => {
 	test("mounts the worktree again after saving, as a save run from outside the worktree does", async (context) => {
@@ -476,31 +542,9 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		const mock = fakeMounts();
 		const { cwd, edit, generations, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
 		if (quickCopy) context.skip();
-		const faux = registerFauxProvider();
-		const credentials = AuthStorage.inMemory();
-		await credentials.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
-		const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: join(root, "models.json") });
-		const model = faux.getModel();
-		modelRuntime.registerProvider(model.provider, { baseUrl: model.baseUrl, api: model.api, models: [{ ...model }] });
-		const { session } = await createAgentSession({
-			cwd,
-			agentDir,
-			modelRuntime,
-			model,
-			noTools: "all",
-			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-			snapshots,
-		});
+		// On Windows a watch on the worktree's .git keeps its volume in use, so the detach would be refused.
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
 		try {
-			// On Windows a watch on the worktree's .git keeps its volume in use, so the detach would be refused.
-			const handler = createRpcCommandHandler({
-				runtimeHost: { services: { agentDir, cwd } } as never,
-				getSession: () => session as never,
-				rebindSession: async () => {},
-				output: () => {},
-				inputForm: {} as never,
-				gitWatching: { pause: () => mock.calls.push("pause git"), resume: () => mock.calls.push("resume git") },
-			});
 			edit(8192, 0xe1);
 			let before = mock.calls.length;
 
@@ -552,8 +596,128 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			assert.ok(rolledBack?.success, JSON.stringify(rolledBack));
 			assert.deepEqual(mock.calls.slice(before), ["pause git", "mount", "resume git"]);
 		} finally {
-			await session.dispose();
-			faux.unregister();
+			await dispose();
+		}
+	});
+
+	test("an RPC step back into the worktree while a save detaches it waits for the save, and only then starts git watching", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			// The terminal UI's engine stepped out of the worktree to quit, and an RPC save then detaches it.
+			engine.child = true;
+			process.chdir(cwd);
+			const left = await handler({ id: "l", type: "leave_worktree_folder" } as never);
+			assert.deepEqual((left as { readonly data?: unknown } | undefined)?.data, { left: true });
+			edit(8192, 0xe4);
+			let detach = () => {};
+			mock.unmountWaits.next = new Promise<void>((resolve) => {
+				detach = resolve;
+			});
+			const before = mock.calls.length;
+			const saving = handler({ id: "s", type: "save_snapshot" } as never);
+			await vi.waitFor(() => assert.ok(mock.calls.slice(before).includes("unmount")));
+
+			// The host asks the engine back while the save is still detaching the worktree.
+			const returning = handler({ id: "r", type: "return_to_worktree_folder" } as never);
+			await Promise.race([returning, new Promise((resolve) => setTimeout(resolve, 200))]);
+			assert.deepEqual(mock.calls.slice(before), ["pause git", "unmount"], "nothing watches it during the detach");
+			detach();
+			const [saved, back] = await Promise.all([saving, returning]);
+
+			assert.ok(saved?.success, JSON.stringify(saved));
+			assert.deepEqual((back as { readonly data?: unknown } | undefined)?.data, { returned: true });
+			assert.deepEqual(mock.calls.slice(before), ["pause git", "unmount", "mount", "resume git"]);
+			assert.equal(process.cwd(), cwd);
+		} finally {
+			await dispose();
+		}
+	});
+
+	test("after an RPC save left the worktree unmounted, the engine stays out of it even when the host's own save didn't detach it", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			engine.child = true;
+			process.chdir(cwd);
+			const left = await handler({ id: "l", type: "leave_worktree_folder" } as never);
+			assert.deepEqual((left as { readonly data?: unknown } | undefined)?.data, { left: true });
+			edit(8192, 0xe9);
+			mock.mountFails.next = true;
+			const failed = await handler({ id: "s", type: "save_snapshot" } as never);
+			assert.ok(failed !== undefined && !failed.success, JSON.stringify(failed));
+			const before = mock.calls.length;
+
+			const back = await handler({ id: "r", type: "return_to_worktree_folder", detached: false } as never);
+
+			assert.deepEqual((back as { readonly data?: unknown } | undefined)?.data, { returned: false });
+			assert.equal(process.cwd(), dirname(cwd));
+			assert.deepEqual(mock.calls.slice(before), [], "git watching stays stopped");
+		} finally {
+			await dispose();
+		}
+	});
+
+	test("git watching a failed save left stopped starts again once the worktree is mounted from another image", async (context) => {
+		const mock = fakeMounts({ reportsImage: true });
+		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			edit(8192, 0xe5);
+			assert.ok((await handler({ id: "s", type: "save_snapshot" } as never))?.success);
+			edit(12288, 0xe8);
+			mock.mountFails.next = true;
+			const failed = await handler({ id: "f", type: "save_snapshot" } as never);
+			assert.ok(failed !== undefined && !failed.success, JSON.stringify(failed));
+			mock.mountFails.next = false;
+			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
+
+			// Restored from a shell into the same folder, onto an image at another path.
+			const otherImage = join(snapshots.imageDir, "restored-elsewhere.img");
+			const restored = await restoreSnapshot({
+				cwd: dirname(cwd),
+				chain: "doc",
+				into: cwd,
+				imagePath: otherImage,
+				force: true,
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			assert.equal(restored.status, "restored", JSON.stringify(restored));
+			assert.equal(mock.images.get(cwd), otherImage);
+			const before = mock.calls.length;
+			const listed = await handler({ id: "l", type: "list_snapshots" } as never);
+
+			assert.ok(listed?.success, JSON.stringify(listed));
+			await vi.waitFor(() => assert.deepEqual(mock.calls.slice(before), ["resume git"]));
+		} finally {
+			await dispose();
+		}
+	});
+
+	test("an RPC rollback stops git watching while it detaches the worktree, with a controller whose saves never detach it too", async () => {
+		const mock = fakeMounts({ checkpoint: true });
+		const { cwd, edit, root, snapshots, agentDir } = await worktree(mock.controller);
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			edit(8192, 0xe6);
+			assert.ok((await handler({ id: "s1", type: "save_snapshot" } as never))?.success);
+			edit(12288, 0xe7);
+			assert.ok((await handler({ id: "s2", type: "save_snapshot" } as never))?.success);
+			const before = mock.calls.length;
+
+			const rolledBack = await handler({ id: "r", type: "rollback_snapshot", to: 1 } as never);
+
+			assert.ok(rolledBack?.success, JSON.stringify(rolledBack));
+			assert.deepEqual(mock.calls.slice(before), ["pause git", "unmount", "mount", "resume git"]);
+		} finally {
+			await dispose();
 		}
 	});
 
