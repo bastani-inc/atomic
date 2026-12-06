@@ -181,8 +181,11 @@ test.each([{ name: "Bun", command: bunExecutable(), args: ["--preload"], loader:
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 setInterval(() => {
   if (!existsSync(${JSON.stringify(gate)})) return;
+  // The test creates the gate before it writes the instruction, which ends with a newline: wait for all of it.
+  const instruction = readFileSync(${JSON.stringify(gate)}, "utf8");
+  if (!instruction.endsWith("\\n")) return;
   writeFileSync(${JSON.stringify(blocked)}, "blocked");
-  const duration = Number(readFileSync(${JSON.stringify(gate)}, "utf8"));
+  const duration = Number(instruction);
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number.isFinite(duration) ? duration : undefined);
   unlinkSync(${JSON.stringify(gate)});
   writeFileSync(${JSON.stringify(recovered)}, "recovered");
@@ -226,12 +229,12 @@ setInterval(() => {
 		const before = await connect("before-stall");
 		assert.equal((await before.listSessions()).length, 1);
 		await sleep(HEALTHY_PROBE_WAIT_MS);
-		writeTextSync(gate, String(SLOW_PROBE_DELAY_MS));
+		writeTextSync(gate, `${SLOW_PROBE_DELAY_MS}\n`);
 		await waitUntil(() => fileExistsSync(recovered), SLOW_PROBE_DELAY_MS + STARTUP_BUDGET_MS);
 		await sleep(HEALTHY_PROBE_WAIT_MS);
 		removePathSync(blocked, { force: true });
 		assert.equal((await before.listSessions()).length, 1);
-		writeTextSync(gate, "stall");
+		writeTextSync(gate, "stall\n");
 		await waitUntil(() => fileExistsSync(blocked), STARTUP_BUDGET_MS);
 		const blockedAt = performance.now();
 		let exitedAt: number | undefined;
