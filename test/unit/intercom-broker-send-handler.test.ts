@@ -1472,9 +1472,13 @@ test("a send to a released child that is back waits behind the send its sender s
 		return true;
 	};
 	const hold: RestoringRecipientHold = ({ socket, from, clientMessage, target, messageId, behindHeldOnly }) => {
-		if (behindHeldOnly === true && !recipients.holdsFrom(target, from.info.id)) return false;
 		const held = { socket, senderId: from.info.id, messageId, clientMessage };
-		return recipients.admit(target, { id: from.info.id, info: from.info }, held, true).kind === "held";
+		const holder = { id: from.info.id, info: from.info };
+		const admission =
+			behindHeldOnly === true
+				? recipients.admitBehind(target, holder, held, true)
+				: recipients.admit(target, holder, held, true);
+		return admission !== undefined && admission.kind === "held";
 	};
 	const send = (from: BrokerConnectedSession, socket: net.Socket, outgoing: Message) =>
 		handleBrokerSend(

@@ -397,12 +397,26 @@ export class RestoringRecipients {
 		return "none";
 	}
 
-	/** Whether a reservation for `target` holds a send from the session `senderId`: its next send must wait behind it. */
-	holdsFrom(target: string, senderId: string): boolean {
+	/**
+	 * #4326: decide a send whose recipient is live again while a send from the same sender is still held for it. It is held
+	 * behind that send, on the reservation that holds it, as `admit` would hold it there (refused at capacity or when its
+	 * client cannot wait), and nothing is woken. Undefined when no reservation for `target` this sender may be held by
+	 * holds one of its sends: it is delivered as usual.
+	 */
+	admitBehind(
+		target: string,
+		sender: HoldSender,
+		held: HeldSend,
+		canHold: boolean,
+	): Exclude<RestoringRecipientAdmission, { kind: "none" }> | undefined {
 		for (const candidate of this.byTarget.get(normalizeTarget(target)) ?? []) {
-			for (const held of candidate.held.keys()) if (held.senderId === senderId) return true;
+			if (candidate.ownerSessionId !== sender.id && !holdAdmitsSender(sender, candidate.group)) continue;
+			if (candidate.gone !== undefined) continue;
+			for (const earlier of candidate.held.keys()) {
+				if (earlier.senderId === held.senderId) return this.holdOn(candidate, held, canHold);
+			}
 		}
-		return false;
+		return undefined;
 	}
 
 	/**
@@ -425,6 +439,15 @@ export class RestoringRecipients {
 		}
 		if (reservation === undefined) return { kind: "none" };
 		if (reservation.gone !== undefined) return { kind: "refused", reason: reservation.gone };
+		return this.holdOn(reservation, held, canHold);
+	}
+
+	/** Hold `held` for `reservation`, or refuse it when its client cannot wait or the reservation holds all it may. */
+	private holdOn(
+		reservation: Reservation,
+		held: HeldSend,
+		canHold: boolean,
+	): Exclude<RestoringRecipientAdmission, { kind: "none" }> {
 		const orphaned = this.orphans.has(reservation);
 		if (orphaned && (!canHold || reservation.held.size >= MAX_HELD_SENDS)) {
 			const error = ownerSuspended(reservation, held);
