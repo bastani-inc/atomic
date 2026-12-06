@@ -96,6 +96,19 @@ describe("a save that committed but did not record it locally", () => {
 		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
 	});
 
+	test("is dropped by an init --force that replaces the worktree's image, so no later save adopts it", async () => {
+		const env = await crashedAfterCommit();
+		await initSnapshotWorktree({
+			cwd: env.mountA,
+			baseId: env.prepared.base.baseId,
+			chain: CHAIN,
+			force: true,
+			...env.common,
+		});
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 0);
+	});
+
 	test("is reported when the state is read, which changes neither marker", async () => {
 		const env = await crashedAfterCommit();
 		const state = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });

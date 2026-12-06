@@ -479,7 +479,15 @@ export async function writeChainMarker(stateDir: string, marker: WorktreeChainMa
 	// The listing the replaced marker named is retired once the new marker is in place (until then, say when a save
 	// fails before it writes its marker, it stays current), and a read of this process still running for it keeps nothing.
 	const previousRead: unknown = previous?.backgroundListing?.readId;
-	if (typeof previousRead === "string" && READ_ID_PATTERN.test(previousRead) && previousRead !== current) {
+	// A save stopped between writing the chain marker and clearing its pending marker leaves both naming one listing:
+	// that listing stays while the pending marker names it, and a later write's sweep removes it once nothing does.
+	const pendingRead = (await readPendingSaveMarker(stateDir).catch(() => undefined))?.backgroundListing?.readId;
+	if (
+		typeof previousRead === "string" &&
+		READ_ID_PATTERN.test(previousRead) &&
+		previousRead !== current &&
+		previousRead !== pendingRead
+	) {
 		if (listingReadsInFlight.has(listingReadKey(stateDir, previousRead))) {
 			retiredListingReads.add(listingReadKey(stateDir, previousRead));
 		}

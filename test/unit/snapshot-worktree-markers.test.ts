@@ -445,6 +445,33 @@ describe("the listing a chain marker records", () => {
 		assert.deepEqual(await recordedListingOf(stateDir, pendingMarker), recorded);
 	});
 
+	test("a listing the replaced chain marker and the pending marker both name stays until neither does", async () => {
+		const stateDir = makeStateDir();
+		// A save that stopped after writing the chain marker and before clearing its pending marker: both name its listing.
+		const fields = await listingFieldsForMarker(stateDir, "snap-5", Promise.resolve(recorded), {
+			inBackground: true,
+		});
+		const interrupted = chainMarker({ ...fields, snapshotId: "snap-5" });
+		await recordedListingOf(stateDir, interrupted);
+		await writePendingSaveMarker(stateDir, interrupted);
+		await writeChainMarker(stateDir, interrupted);
+		const file = join(stateDir, `background-listing-${fields.backgroundListing?.readId}.json`);
+		assert.ok(existsSync(file));
+
+		// A marker for another generation replaces the chain marker while the pending marker still names the listing.
+		const replacement = chainMarker({ snapshotId: "" });
+		await writeChainMarker(stateDir, replacement);
+		assert.ok(existsSync(file), "the pending marker still names it");
+		assert.deepEqual(await recordedListingOf(stateDir, interrupted), recorded);
+
+		// Once nothing names it, a later write's sweep removes it.
+		await clearPendingSaveMarker(stateDir);
+		const anHourAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+		utimesSync(file, anHourAgo, anHourAgo);
+		await writeChainMarker(stateDir, replacement);
+		assert.equal(existsSync(file), false);
+	});
+
 	test("a background read that finds nothing to record leaves the listing unknown", async () => {
 		const stateDir = makeStateDir();
 		const fields = await listingFieldsForMarker(stateDir, "snap-1", Promise.resolve(undefined), {
