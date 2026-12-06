@@ -331,20 +331,33 @@ describe("client-side encrypted snapshot storage names objects without revealing
 		assert.deepEqual(await readFile(path), otherKey);
 	});
 
-	it("repairs a data object only when its header names this key and it fails authentication, and leaves one it can't place", async () => {
+	it("leaves a local data object damaged under its own key, naming its file and how to remove it, and one it can't place", async () => {
 		const root = join(tempDir, "store");
 		const store = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(14));
 		const payload = bytes("a chunk damaged under its own key");
 		const sha = sha256Bytes(payload);
 		await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
-		const path = join(root, store.storedObjectKey(dataObjectKey(sha)));
+		const path = join(root, ...store.storedObjectKey(dataObjectKey(sha)).split("/"));
 		const good = await readFile(path);
 		// Damaged under this key: its header names this key, and its last byte fails authentication.
 		const damaged = Buffer.from(good);
 		damaged[damaged.byteLength - 1] ^= 0xff;
 		await writeFile(path, damaged);
-		const repaired = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
-		assert.equal(repaired.created, true);
+		// Local storage repairs nothing: the save is refused, naming the file and the command that removes it.
+		await assert.rejects(
+			() => store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength }),
+			(error: unknown) =>
+				error instanceof SnapshotStoreError &&
+				error.code === "corrupt" &&
+				error.message.includes(path) &&
+				error.message.includes(process.platform === "win32" ? "Remove-Item -LiteralPath" : "rm ") &&
+				error.message.includes("atomic snapshots save"),
+		);
+		assert.deepEqual(await readFile(path), damaged);
+		// Once it is removed, the save stores the chunk again.
+		await rm(path);
+		const again = await store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength });
+		assert.equal(again.created, true);
 		assert.deepEqual(await store.get(dataObjectKey(sha)), payload);
 		// Truncated, or not an envelope at all: no key can be told, so it is left as it is.
 		for (const unknown of [good.subarray(0, 20), Buffer.from("not an envelope at all, of any key")]) {

@@ -33,6 +33,8 @@ import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:
 import { constants as fsConstants } from "node:fs";
 import { open, realpath } from "node:fs/promises";
 import { userInfo } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotConfigError,
@@ -759,27 +761,22 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			}
 			damaged = true;
 		}
-		// A repair replaces exactly the version whose bytes were found damaged: one the store can't name isn't replaced.
+		// A repair replaces exactly the version whose bytes were found damaged, through the store's conditional write.
+		// Local storage repairs nothing, and neither does a store without a conditional write or that can't name the
+		// version it read.
 		const damagedVersion: { readonly etag?: string; readonly generation?: string } | undefined = read;
-		if (damaged && damagedVersion?.etag === undefined && damagedVersion?.generation === undefined) {
-			throw new SnapshotStoreError({
-				code: "corrupt",
-				storageUrl: this.url,
-				key,
-				operation: "putIfAbsent",
-				summary: `Snapshot object "${key}" is damaged under this store's key, but the store didn't say which version of it was read, so Atomic doesn't overwrite it`,
-				hint: `Delete "${this.storedObjectKey(key)}" from the storage and save again.`,
-				retryable: false,
-			});
+		if (
+			damaged &&
+			(this.inner.storageType === "local" ||
+				this.inner.putConditional === undefined ||
+				(damagedVersion?.etag === undefined && damagedVersion?.generation === undefined))
+		) {
+			throw this.unrepairedDamage(key);
 		}
 
 		// For content-addressed keys damaged under this key, conditionally overwrite that version (its ETag or
 		// generation) with freshly encrypted verified ciphertext (ZERO DELETE calls on hot path!).
-		if (
-			damaged &&
-			sha256FromDataObjectKey(key) === plaintextSha256 &&
-			typeof this.inner.putConditional === "function"
-		) {
+		if (damaged && sha256FromDataObjectKey(key) === plaintextSha256 && this.inner.putConditional !== undefined) {
 			const aadSha = sha256FromDataObjectKey(key) ?? "";
 			const envelope = precomputedEnvelope ?? encryptSnapshotPayload(key, plaintext, aadSha, this.keys);
 			const cipherSha = precomputedCipherSha ?? sha256Bytes(envelope);
@@ -853,6 +850,40 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			operation: "putIfAbsent",
 			summary: `Existing encrypted snapshot object "${key}" does not match expected plaintext content`,
 			hint: "Refusing to dedupe or overwrite a mismatched immutable encrypted snapshot object.",
+			retryable: false,
+		});
+	}
+
+	/**
+	 * The refusal of an object damaged under this store's key that it doesn't replace. Local storage replaces nothing:
+	 * replacing a file only while it is still the damaged version would need one lock over every write and collection
+	 * in the folder, not only over conditional overwrites. The message names the file and the command that removes it.
+	 */
+	private unrepairedDamage(key: string): SnapshotStoreError {
+		const stored = this.storedObjectKey(key);
+		if (this.inner.storageType === "local") {
+			const path = join(fileURLToPath(this.inner.url), ...stored.split("/"));
+			const remove =
+				process.platform === "win32"
+					? `Remove-Item -LiteralPath '${path.replaceAll("'", "''")}'`
+					: `rm ${shellWord(path)}`;
+			return new SnapshotStoreError({
+				code: "corrupt",
+				storageUrl: this.url,
+				key,
+				operation: "putIfAbsent",
+				summary: `Snapshot object "${key}" is damaged under this store's key, in ${path}. Local snapshot storage doesn't repair stored objects, so nothing was overwritten`,
+				hint: `Remove it with \`${remove}\`, then run the save again (such as \`atomic snapshots save\`).`,
+				retryable: false,
+			});
+		}
+		return new SnapshotStoreError({
+			code: "corrupt",
+			storageUrl: this.url,
+			key,
+			operation: "putIfAbsent",
+			summary: `Snapshot object "${key}" is damaged under this store's key, but the store didn't say which version of it was read, so Atomic doesn't overwrite it`,
+			hint: `Delete "${stored}" from ${this.url}, then run the save again.`,
 			retryable: false,
 		});
 	}

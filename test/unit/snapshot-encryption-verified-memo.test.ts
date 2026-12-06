@@ -138,6 +138,24 @@ describe("encrypted content-addressed puts and the verified-object memo", () => 
 		await store.close();
 	});
 
+	it("repairs a data object damaged under its own key through a store whose conditional write names the version it read", async () => {
+		const encryptionKey = randomBytes(32);
+		const plaintext = new TextEncoder().encode("chunk bytes damaged under their own key in cloud storage");
+		const plaintextSha256 = sha256Bytes(plaintext);
+		const key = dataObjectKey(plaintextSha256);
+		const keys = deriveSnapshotEncryptionKeys(encryptionKey);
+		const stored = keyedDataObjectKey(keys.nameKey, plaintextSha256);
+		const damaged = encryptSnapshotPayload(key, plaintext, plaintextSha256, keys);
+		damaged[damaged.byteLength - 1] ^= 0xff;
+		const objects = new Map<string, Stored>([[stored, { bytes: damaged, etag: md5Etag(damaged) }]]);
+		const store = new EncryptedSnapshotObjectStore(md5EtagStore(objects, () => {}).store, encryptionKey, cacheDir);
+		const repaired = await store.putIfAbsent(key, plaintext, { sha256: plaintextSha256, size: plaintext.byteLength });
+		assert.equal(repaired.created, true);
+		assert.notDeepEqual(objects.get(stored)?.bytes, damaged);
+		assert.deepEqual(await store.get(key), plaintext);
+		await store.close();
+	});
+
 	it("repairs only the version whose bytes it found damaged, never an earlier one that became current again", async () => {
 		const encryptionKey = randomBytes(32);
 		const plaintext = new TextEncoder().encode("chunk bytes damaged for a moment under their own key");
