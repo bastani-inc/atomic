@@ -93,7 +93,7 @@ test("npm registry retries declare integer timeouts and ordered backoffs", async
 	assert.ok(retryMinTimeoutMs <= retryMaxTimeoutMs, "minimum retry backoff must not exceed its maximum");
 });
 
-test("global setups check the installed packages, attribute lost workers, isolate Herdr, provider credentials, debug output and the Intercom startup join, then prepare artifacts and natives", async () => {
+test("global setups set umask 022, check the installed packages, attribute lost workers, isolate Herdr, provider credentials, debug output and the Intercom startup join, then prepare artifacts and natives", async () => {
 	const config = (await import("../../vitest.config.js")) as {
 		default: {
 			test?: {
@@ -102,6 +102,7 @@ test("global setups check the installed packages, attribute lost workers, isolat
 		};
 	};
 	const projects = config.default.test?.projects ?? [];
+	const umaskSetup = "./test/global-setup-umask.ts";
 	const workspaceLinksSetup = "./test/global-setup-workspace-links.ts";
 	const lostWorkersSetup = "./test/global-setup-lost-workers.ts";
 	const herdrSetup = "./test/global-setup-herdr-isolation.ts";
@@ -116,6 +117,7 @@ test("global setups check the installed packages, attribute lost workers, isolat
 		assert.deepEqual(
 			project.test?.globalSetup,
 			[
+				umaskSetup,
 				workspaceLinksSetup,
 				lostWorkersSetup,
 				herdrSetup,
@@ -125,7 +127,7 @@ test("global setups check the installed packages, attribute lost workers, isolat
 				artifactSetup,
 				nativeSetup,
 			],
-			`${name} must check that its installed packages belong to this checkout, attribute lost workers and isolate inherited Herdr, provider credentials, debug output and the Intercom startup join before preparing artifacts and natives`,
+			`${name} must set umask 022 (as CI runs), check that its installed packages belong to this checkout, attribute lost workers and isolate inherited Herdr, provider credentials, debug output and the Intercom startup join before preparing artifacts and natives`,
 		);
 	}
 });
