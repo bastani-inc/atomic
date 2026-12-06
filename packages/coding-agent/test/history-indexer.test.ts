@@ -115,7 +115,14 @@ function randomEntry(next: () => number, id: string, at: number): SessionEntry {
 		} as SessionEntry;
 	if (kind < 0.7) {
 		// Tool output: escape sequences, carriage returns, a NUL, lines longer than a rendered line, several index parts.
-		const size = next() < 0.15 ? 3_000 + Math.floor(next() * 4_000) : 5 + Math.floor(next() * 80);
+		// Some outputs are longer than an entry the index keeps in small parts, a few far longer.
+		const pick = next();
+		const size =
+			pick < 0.01
+				? 12_000 + Math.floor(next() * 30_000)
+				: pick < 0.15
+					? 3_000 + Math.floor(next() * 4_000)
+					: 5 + Math.floor(next() * 80);
 		let text = words(next, size);
 		if (next() < 0.3) text = `\u001b[31m${text}\u001b[0m\rprogress 50%\rdone ${words(next, 2)}`;
 		if (next() < 0.05) text += " before\u0000after";
@@ -309,6 +316,51 @@ describe("the history search indexer", () => {
 				assert.equal((await withIndex.search?.(url, search(pattern))) ?? "", expected, `${pattern} in ${id}`);
 			}
 	}
+
+	it("keeps a long repetitive tool output's share of the index small, and still finds every line of it", async () => {
+		const lines = Array.from(
+			{ length: 6_000 },
+			(_, index) => `[build] compiling module ${index % 40} of 40: ok (${index % 7} warnings)`,
+		);
+		lines[4_321] = "[build] error: the one-off failure that a search looks for";
+		const log = lines.join("\n");
+		assert.ok(log.length > 300_000);
+		await store.create(header("build", BASE), [
+			{
+				type: "message",
+				id: "build-1",
+				parentId: null,
+				timestamp: new Date(BASE).toISOString(),
+				message: { role: "user", content: "run the build", timestamp: BASE },
+			},
+			{
+				type: "message",
+				id: "build-2",
+				parentId: null,
+				timestamp: new Date(BASE + 1000).toISOString(),
+				message: {
+					role: "toolResult",
+					toolCallId: "c",
+					toolName: "bash",
+					content: [{ type: "text", text: log }],
+					isError: false,
+					timestamp: BASE + 1000,
+				},
+			} as SessionEntry,
+		]);
+		await indexStoreHistory(store);
+		const indexBytes = await database.get<{ bytes: number }>(
+			"SELECT sum(length(block)) AS bytes FROM session_search_fts_data",
+		);
+		assert.ok(
+			Number(indexBytes?.bytes) < log.length / 10,
+			`the index holds ${indexBytes?.bytes} bytes for a ${log.length}-character output`,
+		);
+		await assertSearchesMatchScans(
+			["build"],
+			["one-off failure", "module 39 of 40", "\\(6 warnings\\)", "run the build"],
+		);
+	});
 
 	it("resumes where a stopped run left off, and its watermark only moves forward", async () => {
 		const next = random(7);
