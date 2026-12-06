@@ -271,3 +271,5 @@ The root `package.json` `engines.node` is the one source for the Node.js version
 ### Dependabot
 
 [Dependabot](../.github/dependabot.yml) and the committed [`.npmrc`](../.npmrc) hold back versions younger than two days: `cooldown.default-days: 2` on every ecosystem and `min-release-age=2`. Security updates are not delayed. To install a fix younger than that by hand, pass `--min-release-age=0` to that one `npm install`. Scripts that fetch Atomic's own published releases, such as `scripts/in-place-update-exports.mjs`, which checks a build against the release published minutes earlier, pass it too. Dependabot ignores only the packages that a root `package.json` `overrides` entry pins (`@types/node`, `brace-expansion`, `semver` and `typebox`), because the override decides the version that installs. Move those by editing the override. `test/ci/dependabot-policy-contract.test.ts` enforces both rules.
+
+<!-- merge queue canary B: closed without merging -->
