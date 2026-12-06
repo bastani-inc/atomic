@@ -142,7 +142,7 @@ export class UsageObservationStore {
 			`Subscription usage figures may not be saved: ${adapter} at ${location} had not saved them ${CLOSE_DRAIN_MS / 1000} seconds after the session closed. The next model response for the account records them again.`,
 			{ code: "ATOMIC_USAGE_NOT_SAVED" },
 		);
-		const { reportDebugAsync } = await import("../../debug.js");
+		const { reportDebugAsync } = await import("../../debug.ts");
 		await reportDebugAsync("storage", "usage-not-saved", { adapter, location, waitedMs: CLOSE_DRAIN_MS }).catch(
 			() => {},
 		);
