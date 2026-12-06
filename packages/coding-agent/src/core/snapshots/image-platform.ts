@@ -2375,20 +2375,45 @@ const ownControllers = new WeakSet<SnapshotMountController>();
 
 /**
  * What a person reads when a save found files written into the worktree's folder while it had the image detached
- * (`writtenWhileDetached` on its report).
+ * (`writtenWhileDetached` on its report): where they are, that saves don't include them, and how to reach them.
  */
-export function writtenWhileDetachedNotice(written: SnapshotWrittenWhileDetached): string {
-	const moved = `${written.moved === 1 ? "1 entry was" : `${written.moved} entries were`} moved into the worktree once it was mounted again`;
-	if (written.keptIn === undefined) {
-		return `Files were written into the worktree's folder while the save had it detached: ${moved}, so the next save includes them.`;
+export function writtenWhileDetachedNotice(
+	written: SnapshotWrittenWhileDetached,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	const named = (entries: readonly string[]) =>
+		entries.slice(0, 5).join(", ") + (entries.length > 5 ? `, and ${entries.length - 5} more` : "");
+	const parts = [
+		"Files were written into the worktree's folder while the save had the worktree detached, where mounting it again would have hidden them.",
+	];
+	if (written.keptIn !== undefined) {
+		const { folder, entries } = written.keptIn;
+		const look =
+			platform === "win32"
+				? `Get-ChildItem -Force -LiteralPath ${quoteShellWord(folder, platform)}`
+				: `ls -la ${quoteShellWord(folder, platform)}`;
+		parts.push(
+			`They are kept in "${folder}", not in the worktree, so saves don't include them: ${named(entries)}. Look at them with \`${look}\`, and move what you want to keep into the worktree.`,
+		);
 	}
-	const { folder, entries } = written.keptIn;
-	const more = entries.length > 5 ? `, and ${entries.length - 5} more` : "";
-	return (
-		"Files were written into the worktree's folder while the save had it detached. " +
-		(written.moved > 0 ? `${moved}. ` : "") +
-		`These couldn't be moved in (the worktree has a folder or a newer file there, or Atomic couldn't read them) and are kept in "${folder}": ${entries.slice(0, 5).join(", ")}${more}. Move them where they belong.`
-	);
+	if (written.leftUnderMount !== undefined) {
+		const { folder, entries } = written.leftUnderMount;
+		const unmount =
+			platform === "darwin"
+				? `hdiutil detach ${quoteShellWord(folder, platform)}`
+				: platform === "win32"
+					? undefined
+					: `sudo umount ${quoteShellWord(folder, platform)}`;
+		const remount = commandInFolder(
+			dirname(folder),
+			`atomic snapshots restore --into ${quoteShellWord(folder, platform)}`,
+			platform,
+		);
+		parts.push(
+			`These couldn't be taken out and are hidden under the worktree at "${folder}": ${named(entries)}. To reach them, leave the worktree, unmount it${unmount ? ` (\`${unmount}\`)` : ""}, move them out of "${folder}", then mount it again with \`${remount}\`.`,
+		);
+	}
+	return parts.join(" ");
 }
 
 /**
@@ -2454,27 +2479,51 @@ async function withAsidePass(
 }
 
 /**
- * Moves what was written into `mountPoint`'s bare folder while its image was detached into a folder next to it (on
- * the same disk), so mounting the image again hides nothing, and looks again until the folder is empty (a write can
- * land while it moves). `undefined` when the folder was empty. Throws when an entry can't be moved, or the folder
- * keeps filling: the image must not be mounted over it.
+ * Takes the entries `names` out of `folder` (the folder under the mount, by its path or through a handle) into `pass`:
+ * moves each one, or copies it when it can't be moved. Returns the names still in `folder`.
  */
-async function setAsideBareEntries(mountPoint: string): Promise<AsideFolders | undefined> {
+async function takeOut(folder: string, names: readonly string[], pass: string): Promise<string[]> {
+	const left: string[] = [];
+	for (const name of await moveEntriesAside(folder, names, pass)) {
+		await cp(join(folder, name), join(pass, name), {
+			recursive: true,
+			preserveTimestamps: true,
+			verbatimSymlinks: true,
+			errorOnExist: true,
+			force: false,
+		}).catch(() => {});
+		left.push(name);
+	}
+	return left;
+}
+
+/** What a save took out of the folder under a worktree before mounting it again, and what it had to leave there. */
+interface TakenOut {
+	readonly aside?: AsideFolders;
+	readonly left: readonly string[];
+}
+
+/**
+ * Takes what was written into `mountPoint`'s bare folder while its image was detached out into the folder next to it
+ * (see `takeOut`), looking again until no new entry shows up (a write can land while it looks). Throws when new
+ * entries keep showing up: the image must not be mounted over a folder something keeps writing into.
+ */
+async function setAsideBareEntries(mountPoint: string): Promise<TakenOut> {
 	let aside: AsideFolders | undefined;
+	const left = new Set<string>();
 	for (let look = 0; look < SET_ASIDE_PASSES; look++) {
-		const names = await readdir(mountPoint).catch((error: NodeJS.ErrnoException) => {
-			if (error.code === "ENOENT") return [];
-			throw error;
-		});
-		if (names.length === 0) return aside;
+		const names = (
+			await readdir(mountPoint).catch((error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT") return [];
+				throw error;
+			})
+		)
+			.filter((name) => !left.has(name))
+			.sort();
+		if (names.length === 0) return { ...(aside ? { aside } : {}), left: [...left] };
 		const next = await withAsidePass(mountPoint, aside);
 		aside = next.aside;
-		const stuck = await moveEntriesAside(mountPoint, names, next.pass);
-		if (stuck.length > 0) {
-			throw new Error(
-				`${stuck.length === 1 ? "an entry was" : `${stuck.length} entries were`} written into the folder while the image was detached and couldn't be moved aside (${stuck.slice(0, 5).join(", ")}): move them out of "${mountPoint}" first, since mounting the image hides them${look > 0 || names.length > stuck.length ? `; the others are in "${aside.top}"` : ""}`,
-			);
-		}
+		for (const name of await takeOut(mountPoint, names, next.pass)) left.add(name);
 	}
 	throw new Error(
 		`something keeps writing into the folder while the image is detached: stop it, then move what is in "${mountPoint}" out of it, since mounting the image hides it; what was there before is in "${aside?.top}"`,
@@ -2482,98 +2531,24 @@ async function setAsideBareEntries(mountPoint: string): Promise<AsideFolders | u
 }
 
 /**
- * After the image is mounted again, moves what is under the mount (`under`: the folder under it, reached through a
- * handle opened before mounting) into the folder next to the worktree: a write that landed between the last look and
- * the mount, as one more look. An entry that can't be moved is copied there, so it reaches the worktree all the same.
+ * After the image is mounted again, takes what is under the mount (`under`: the folder under it, reached through a
+ * handle opened before mounting) out into the folder next to the worktree, as one more look: a write that landed
+ * between the last look and the mount.
  */
-async function setAsideLateEntries(
-	under: string,
-	mountPoint: string,
-	aside: AsideFolders | undefined,
-): Promise<AsideFolders | undefined> {
-	const names = await readdir(under).catch(() => []);
-	if (names.length === 0) return aside;
-	const next = await withAsidePass(mountPoint, aside);
-	for (const name of await moveEntriesAside(under, names, next.pass)) {
-		await cp(join(under, name), join(next.pass, name), {
-			recursive: true,
-			preserveTimestamps: true,
-			verbatimSymlinks: true,
-			errorOnExist: true,
-			force: false,
-		}).catch(() => {});
-	}
-	return next.aside;
+async function setAsideLateEntries(under: string, mountPoint: string, taken: TakenOut): Promise<TakenOut> {
+	const known = new Set(taken.left);
+	const names = (await readdir(under).catch(() => [])).filter((name) => !known.has(name)).sort();
+	if (names.length === 0) return taken;
+	const next = await withAsidePass(mountPoint, taken.aside);
+	return { aside: next.aside, left: [...taken.left, ...(await takeOut(under, names, next.pass))] };
 }
 
 /**
- * Moves `from` into `to` inside the mounted worktree: what isn't there yet, and files newer than the worktree's
- * (a file replaces the worktree's file or link, never follows it; see `placeInWorktree`). A file where the worktree
- * has a folder (or the other way round), a file older than the worktree's, and anything that fails to move stay in
- * `from`. Returns how many entries were added or replaced and the paths that stayed (relative to the top of `from`).
- */
-async function mergeIntoWorktree(from: string, to: string, prefix = ""): Promise<{ moved: number; stayed: string[] }> {
-	let moved = 0;
-	const stayed: string[] = [];
-	for (const name of await readdir(from)) {
-		const source = join(from, name);
-		const target = join(to, name);
-		const relative = prefix ? `${prefix}/${name}` : name;
-		try {
-			const [src, dst] = await Promise.all([lstat(source), lstat(target).catch(() => undefined)]);
-			if (src.isDirectory() && (dst === undefined || dst.isDirectory())) {
-				if (dst === undefined) {
-					await mkdir(target, { mode: 0o700 });
-					moved++;
-				}
-				const inner = await mergeIntoWorktree(source, target, relative);
-				if (dst === undefined) await chmod(target, src.mode & 0o777);
-				moved += inner.moved;
-				stayed.push(...inner.stayed);
-				if (inner.stayed.length === 0) await rm(source, { recursive: true, force: true });
-			} else if (!src.isDirectory() && (dst === undefined || (!dst.isDirectory() && src.mtimeMs > dst.mtimeMs))) {
-				await placeInWorktree(source, target, src.isFile());
-				await rm(source, { force: true });
-				moved++;
-			} else {
-				stayed.push(relative);
-			}
-		} catch {
-			stayed.push(relative);
-		}
-	}
-	return { moved, stayed };
-}
-
-/**
- * Copies the file or link `source` to `target` in the worktree: first to a new name beside `target`, written to the
- * disk, then renamed over `target`, so the worktree's own entry stays as it was until the copy is complete (a copy
- * that fails leaves both). Renaming replaces a link at `target` instead of writing where it points.
- */
-async function placeInWorktree(source: string, target: string, isFile: boolean): Promise<void> {
-	const staged = join(dirname(target), `.${basename(target)}.${randomUUID()}.atomic-merge`);
-	try {
-		await cp(source, staged, { preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
-		if (isFile) {
-			const handle = await open(staged, "r");
-			try {
-				await handle.sync();
-			} finally {
-				await handle.close();
-			}
-		}
-		await rename(staged, target);
-	} catch (error) {
-		await rm(staged, { force: true }).catch(() => {});
-		throw error;
-	}
-}
-
-/**
- * Mounts the worktree image again after a save detached it, hiding nothing. When the detach showed the folder under
- * the mount (`bareFolder`, see `detachForDiff`), what was written there meanwhile is set aside first, then moved into
- * the mounted worktree (see `mergeIntoWorktree`); what can't be moved in stays next to the worktree and is reported.
- * Otherwise (a controller whose mount doesn't cover the folder, or a detach Atomic didn't watch) it only mounts.
+ * Mounts the worktree image again after a save detached it, hiding nothing silently. When the detach showed the folder
+ * under the mount (`bareFolder`, see `detachForDiff`), what was written there meanwhile is taken out into a new folder
+ * next to the worktree first (see `setAsideBareEntries`, and on Linux `setAsideLateEntries` right after the mount); it
+ * is reported, with what had to stay under the mount, and never put into the worktree. Otherwise (a controller whose
+ * mount doesn't cover the folder, or a detach Atomic didn't watch) it only mounts.
  */
 async function mountKeepingDetachedWrites(
 	controller: SnapshotMountController,
@@ -2582,43 +2557,47 @@ async function mountKeepingDetachedWrites(
 ): Promise<SnapshotWrittenWhileDetached | undefined> {
 	const bare =
 		bareFolder && typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint));
-	let aside = bare ? await setAsideBareEntries(context.mountPoint) : undefined;
+	let taken: TakenOut = bare ? await setAsideBareEntries(context.mountPoint) : { left: [] };
 	// Through a handle opened before mounting, Linux still lists the folder under the mount afterwards: what was
-	// written there between the last look and the mount is set aside then, instead of staying hidden.
+	// written there between the last look and the mount is taken out then, instead of staying hidden.
 	const under =
 		bare && process.platform === "linux" ? await open(context.mountPoint, "r").catch(() => undefined) : undefined;
 	try {
 		await controller.mount({ ...context, signal: undefined });
 		if (under !== undefined && (await controller.isMounted?.(context.mountPoint))) {
-			aside = await setAsideLateEntries(`/proc/self/fd/${under.fd}`, context.mountPoint, aside);
+			taken = await setAsideLateEntries(`/proc/self/fd/${under.fd}`, context.mountPoint, taken);
 		}
+	} catch (error) {
+		// The mount failed: what was taken out is still reported, with the failure.
+		const written = await reportTakenOut(taken, context.mountPoint);
+		if (written === undefined) throw error;
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new Error(`${detail}. ${writtenWhileDetachedNotice(written)}`, { cause: error });
 	} finally {
 		await under?.close();
 	}
-	if (aside === undefined) return undefined;
-	// With one look, entries are named inside its subfolder; with several, by subfolder and name, in look order.
-	const single = aside.passes.length === 1;
-	const named = (look: number, path: string) => (single ? path : `${look + 1}/${path}`);
-	const keptIn = (entries: string[]) => ({ folder: single ? aside.passes[0]! : aside.top, entries });
-	if (typeof controller.isMounted === "function" && !(await controller.isMounted(context.mountPoint))) {
+	return reportTakenOut(taken, context.mountPoint);
+}
+
+/** `writtenWhileDetached` for what a save took out of the folder under the worktree at `mountPoint`, if anything. */
+async function reportTakenOut(taken: TakenOut, mountPoint: string): Promise<SnapshotWrittenWhileDetached | undefined> {
+	const { aside, left } = taken;
+	if (aside === undefined && left.length === 0) return undefined;
+	let keptIn: SnapshotWrittenWhileDetached["keptIn"];
+	if (aside !== undefined) {
+		// With one look, entries are named inside its subfolder; with several, by subfolder and name, in look order.
+		const single = aside.passes.length === 1;
 		const entries = await Promise.all(
-			aside.passes.map(async (pass, look) => (await readdir(pass)).map((name) => named(look, name))),
+			aside.passes.map(async (pass, look) =>
+				(await readdir(pass)).sort().map((name) => (single ? name : `${look + 1}/${name}`)),
+			),
 		);
-		return { moved: 0, keptIn: keptIn(entries.flat()) };
+		keptIn = { folder: single ? aside.passes[0]! : aside.top, entries: entries.flat() };
 	}
-	let moved = 0;
-	const stayed: string[] = [];
-	for (const [look, pass] of aside.passes.entries()) {
-		const merged = await mergeIntoWorktree(pass, context.mountPoint);
-		moved += merged.moved;
-		stayed.push(...merged.stayed.map((path) => named(look, path)));
-		if (merged.stayed.length === 0) await rm(pass, { recursive: true, force: true });
-	}
-	if (stayed.length === 0) {
-		await rm(aside.top, { recursive: true, force: true });
-		return { moved };
-	}
-	return { moved, keptIn: keptIn(stayed) };
+	return {
+		...(keptIn !== undefined ? { keptIn } : {}),
+		...(left.length > 0 ? { leftUnderMount: { folder: mountPoint, entries: left } } : {}),
+	};
 }
 
 /** Windows' refusals to detach a worktree that something uses without Windows naming any program. */
@@ -3301,7 +3280,7 @@ export interface QuiescedImageOutcome<T> {
 	readonly detachedForDiff?: boolean;
 	/**
 	 * Whether that detach showed the folder under the mount; a later remount (`remountAfterFailedRelease`) passes it
-	 * on, so what was written there meanwhile is moved into the worktree instead of being hidden.
+	 * on, so what was written there meanwhile is kept next to the worktree instead of being hidden.
 	 */
 	readonly bareFolder?: boolean;
 }

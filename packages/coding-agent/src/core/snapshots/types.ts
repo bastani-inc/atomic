@@ -265,16 +265,22 @@ export interface SnapshotOmission {
 	readonly message?: string;
 }
 
-/** What a save found written into the worktree's folder while it had the image detached (macOS, Windows, and Linux without a quick copy). */
+/**
+ * What a save found written into the worktree's folder while it had the image detached (macOS, Windows, and Linux
+ * without a quick copy): mounting the image again would have hidden it. None of it is put into the worktree, so saves
+ * don't include it until it is moved there.
+ */
 export interface SnapshotWrittenWhileDetached {
-	/** Entries moved into the worktree once it was mounted again. */
-	readonly moved: number;
 	/**
-	 * The folder next to the worktree that keeps what couldn't be moved in (a file where the worktree has a folder, or
-	 * the other way round, a file older than the worktree's, or one Atomic couldn't read), and those entries' paths in
-	 * it.
+	 * The new folder next to the worktree, only this user's, that keeps what was taken out, and those entries' paths in
+	 * it. When the save looked more than once, each look has its own numbered subfolder (`1/notes.md`, `2/notes.md`).
 	 */
 	readonly keptIn?: { readonly folder: string; readonly entries: readonly string[] };
+	/**
+	 * Entries that couldn't be taken out of the folder under the mount (`folder`, the worktree's folder): the mount
+	 * hides them until the worktree is unmounted. A copy of each one Atomic could read is in `keptIn`.
+	 */
+	readonly leftUnderMount?: { readonly folder: string; readonly entries: readonly string[] };
 }
 
 export interface SnapshotNotPreserved {
@@ -568,8 +574,8 @@ export type SnapshotSaveReport =
 			readonly lowDiskSpace?: SnapshotImageDiskSpace;
 			/**
 			 * Present when something was written into the worktree's folder while this save had the image detached.
-			 * Mounting the image again would have hidden it, so it was moved into the worktree (it is in the next
-			 * save, not this one); what couldn't be moved in is kept next to the worktree.
+			 * Mounting the image again would have hidden it, so it was kept in a new folder next to the worktree (or,
+			 * when it couldn't be taken out, is named as hidden under the mount); saves don't include it.
 			 */
 			readonly writtenWhileDetached?: SnapshotWrittenWhileDetached;
 			readonly ms: number;
