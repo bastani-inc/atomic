@@ -46,27 +46,30 @@ export function frameChange(
 	while (head < shorter && same(head, head)) head++;
 	let tail = 0;
 	while (tail < shorter - head && same(sent.lines.length - 1 - tail, next.lines.length - 1 - tail)) tail++;
-	if (head + tail === 0) return undefined;
 	const end = next.lines.length - tail;
 	const removeEnd = sent.lines.length - tail;
 	if (options.hunks === true && removeEnd === end) {
 		const hunks: FrameHunk[] = [];
 		const lines: string[] = [];
 		const rowKeys: string[] | undefined = next.rowKeys ? [] : undefined;
+		let kept = head + tail;
 		for (let row = head; row < end; ) {
 			if (same(row, row)) {
+				kept++;
 				row++;
 				continue;
 			}
 			let stop = row + 1;
 			while (stop < end && !same(stop, stop)) stop++;
 			hunks.push({ at: row, remove: stop - row, count: stop - row });
-			lines.push(...next.lines.slice(row, stop));
-			if (rowKeys && next.rowKeys) rowKeys.push(...next.rowKeys.slice(row, stop));
+			appendRange(lines, next.lines, row, stop);
+			if (rowKeys && next.rowKeys) appendRange(rowKeys, next.rowKeys, row, stop);
 			row = stop;
 		}
-		return { hunks, lines, rowKeys };
+		// Changed rows the frame neither begins nor ends with can still be few: only a frame that keeps none goes whole.
+		return kept === 0 ? undefined : { hunks, lines, rowKeys };
 	}
+	if (head + tail === 0) return undefined;
 	return {
 		hunks: [{ at: head, remove: removeEnd - head, count: end - head }],
 		lines: next.lines.slice(head, end),
@@ -91,14 +94,22 @@ export function applyFrameChange(
 	let taken = 0;
 	for (const { at, remove, count } of change.hunks) {
 		if (at < kept || at + remove > held.lines.length || taken + count > change.lines.length) return undefined;
-		lines.push(...held.lines.slice(kept, at), ...change.lines.slice(taken, taken + count));
-		if (rowKeys && held.rowKeys && change.rowKeys)
-			rowKeys.push(...held.rowKeys.slice(kept, at), ...change.rowKeys.slice(taken, taken + count));
+		appendRange(lines, held.lines, kept, at);
+		appendRange(lines, change.lines, taken, taken + count);
+		if (rowKeys && held.rowKeys && change.rowKeys) {
+			appendRange(rowKeys, held.rowKeys, kept, at);
+			appendRange(rowKeys, change.rowKeys, taken, taken + count);
+		}
 		kept = at + remove;
 		taken += count;
 	}
 	if (taken !== change.lines.length) return undefined;
-	lines.push(...held.lines.slice(kept));
-	if (rowKeys && held.rowKeys) rowKeys.push(...held.rowKeys.slice(kept));
+	appendRange(lines, held.lines, kept, held.lines.length);
+	if (rowKeys && held.rowKeys) appendRange(rowKeys, held.rowKeys, kept, held.rowKeys.length);
 	return { lines, rowKeys };
+}
+
+/** Adds `from[start, end)` to `to` one row at a time: a frame can hold more rows than a call takes arguments. */
+function appendRange(to: string[], from: readonly string[], start: number, end: number): void {
+	for (let index = start; index < end; index++) to.push(from[index]!);
 }
