@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import {
+	chmodSync,
 	closeSync,
 	copyFileSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	writeFileSync,
@@ -117,6 +121,21 @@ async function realWorktreeWithTwoVersions(xfsRoot: string): Promise<RealWorktre
 	return { cwd, snapshots, agentDir, save };
 }
 
+/** Every entry under `root` with what a restore must bring back: a file's bytes, a link's target, permissions. */
+function treeContents(root: string, rel = ""): Map<string, string> {
+	const contents = new Map<string, string>();
+	for (const name of readdirSync(join(root, rel)).sort()) {
+		const path = rel === "" ? name : `${rel}/${name}`;
+		const stat = lstatSync(join(root, path));
+		if (stat.isSymbolicLink()) contents.set(path, `link -> ${readlinkSync(join(root, path))}`);
+		else if (stat.isDirectory()) {
+			contents.set(path, `folder ${(stat.mode & 0o7777).toString(8)}`);
+			for (const [child, value] of treeContents(root, path)) contents.set(child, value);
+		} else contents.set(path, `file ${(stat.mode & 0o7777).toString(8)} ${readFileSync(join(root, path), "utf8")}`);
+	}
+	return contents;
+}
+
 /** A process whose current folder is `cwd`, as a person's shell inside the worktree is. */
 function shellInside(cwd: string): ChildProcess {
 	const shell = spawn("sleep", ["300"], { cwd, stdio: "ignore" });
@@ -125,6 +144,41 @@ function shellInside(cwd: string): ChildProcess {
 }
 
 describe("restoring an earlier version's files into a worktree that stays mounted", () => {
+	test("a version saved right after many changes, while they were still only in the file system's log, comes back exactly as saved", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		// Changes of every kind, saved at once: nothing syncs them first, so the save's copy holds them in its log.
+		for (let i = 0; i < 200; i += 1) {
+			mkdirSync(join(wt.cwd, "fresh", `d${i % 20}`), { recursive: true });
+			writeFileSync(join(wt.cwd, "fresh", `d${i % 20}`, `f${i}.txt`), `fresh ${i}\n`);
+		}
+		for (let i = 0; i < 300; i += 3) rmSync(join(wt.cwd, "generated", `out-${i}.js`));
+		for (let i = 1; i < 300; i += 3)
+			renameSync(join(wt.cwd, "generated", `out-${i}.js`), join(wt.cwd, "fresh", `moved-${i}.js`));
+		writeFileSync(join(wt.cwd, "app.js"), "v3, written last\n");
+		symlinkSync("app.js", join(wt.cwd, "entry"));
+		chmodSync(join(wt.cwd, "fresh", "d3"), 0o750);
+		const saved = treeContents(wt.cwd);
+		const generation = await wt.save();
+		writeFileSync(join(wt.cwd, "app.js"), "v4\n");
+		rmSync(join(wt.cwd, "fresh"), { recursive: true });
+		await wt.save();
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+		});
+
+		assert.equal(report.status, "restored", report.differences.join(", "));
+		assert.deepEqual(treeContents(wt.cwd), saved);
+	});
+
 	test("another program using the worktree refuses the restore by name, and no file changes", async (context) => {
 		const xfsRoot = linuxXfsRoot();
 		if (xfsRoot === undefined) return context.skip();
