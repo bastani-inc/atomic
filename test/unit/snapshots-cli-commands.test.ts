@@ -1654,6 +1654,24 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			assert.equal(saved.err.length, 1, saved.err.join("\n"));
 			assert.match(saved.err[0]!, unusable(flag));
 		}
+		// Given both, the last one sets the storage, and that's the one named.
+		for (const [first, last] of [
+			["--snapshots-storage", "--storage"],
+			["--storage", "--snapshots-storage"],
+		] as const) {
+			const saved = await cli(ws, [
+				"save",
+				"--worktree",
+				worktree,
+				"--snapshots",
+				first,
+				ws.storageUrl,
+				last,
+				"foo://x",
+			]);
+			assert.equal(saved.code, 1, saved.err.join("\n"));
+			assert.match(saved.err[0]!, unusable(last), `${first} then ${last}`);
+		}
 	});
 
 	test("with --worktree, a relative path option names the file in the folder the command ran in", async () => {
