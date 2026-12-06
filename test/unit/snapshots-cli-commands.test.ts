@@ -1169,14 +1169,24 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		assert.equal(forkJson.code, 0, forkJson.out.join("\n"));
 		assert.deepEqual(json<{ forkedFrom: { chain: string; generation: number } }>(forkJson).forkedFrom.generation, 5);
 
+		// A chain named on the command line that has no snapshots in this storage restores nothing, and says so.
+		const nothing =
+			`Chain never-saved has no snapshots in ${ws.storageUrl}, so nothing was restored. Check the chain ID ` +
+			"(`atomic snapshots list --chain never-saved`) and snapshots.storage.";
 		const none = await cli(ws, ["restore", "--chain", "never-saved"], { cwd: join(ws.root, "wt-f"), env });
-		assert.deepEqual(none, { code: 0, out: ["no snapshots found for chain never-saved"], err: [] });
-		const noneJson = await cli(ws, ["restore", "--json", "--chain", "never-saved"], {
-			cwd: join(ws.root, "wt-f"),
+		assert.deepEqual(none, { code: 1, out: [], err: [`Error: ${nothing}`] });
+		const noneJson = await cli(ws, ["restore", "--json", "--chain", "never-saved", "--into", join(ws.root, "wt-f")], {
 			env,
 		});
-		assert.equal(noneJson.code, 0);
-		assert.deepEqual(json(noneJson), { status: "none", chain: "never-saved" });
+		assert.equal(noneJson.code, 1);
+		assert.deepEqual(json(noneJson), { error: { code: "no-chain", message: nothing, retryable: false } });
+		assert.equal(existsSync(join(ws.root, "wt-f")), false, "nothing was created");
+		// One that only the environment names is no request to restore it: nothing to do.
+		const quiet = await cli(ws, ["restore"], {
+			cwd: join(ws.root, "wt-f"),
+			env: { ...env, ATOMIC_SNAPSHOTS_CHAIN: "never-saved" },
+		});
+		assert.deepEqual(quiet, { code: 0, out: ["no snapshots found for chain never-saved"], err: [] });
 	});
 
 	test("restore of a generation older than the head changes nothing, and the fork and rollback it suggests run as written", async () => {

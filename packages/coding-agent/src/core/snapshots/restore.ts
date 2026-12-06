@@ -620,7 +620,7 @@ async function restoreSnapshotAttempt(
 						: "This session's earlier worktree snapshots use an older format and are no longer restored; the conversation continues without them, and old snapshot data will be cleared after your first prompt.",
 				};
 			}
-			return { status: "none", chain };
+			return { status: "none", chain, ...(config.storage ? { storage: config.storage } : {}) };
 		}
 		assertValidChainHead(headState.head, chain);
 		if (
