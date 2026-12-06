@@ -3,14 +3,7 @@ import { join } from "node:path";
 import { stripBom } from "../utils/text.ts";
 import { createExtensionRuntime, type PackageMcpServerSource } from "./extensions/loader.ts";
 import type { LoadExtensionsResult } from "./extensions/types.ts";
-import type { McpServerContribution } from "./mcp-servers.ts";
-import type {
-	PackageDiscovery,
-	PathMetadata,
-	ResolvedMcpServer,
-	ResolvedPaths,
-	ResolvedResource,
-} from "./package-manager-types.ts";
+import type { PackageDiscovery, PathMetadata, ResolvedMcpServer, ResolvedResource } from "./package-manager-types.ts";
 import type { DefaultResourceLoader } from "./resource-loader-core.ts";
 import { resourceInternals } from "./resource-loader-internals.ts";
 import { resolveResourcePath } from "./resource-loader-paths.ts";
@@ -150,29 +143,6 @@ export function filterBorrowedProjectLocalResources(
 		mcpServers: filterResources(paths.mcpServers),
 		installFailures: paths.installFailures,
 	};
-}
-
-/** Enabled manifest MCP servers in discovery order; the first package declaring a name wins. */
-export function collectMcpServerContributions(
-	resolvedPaths: ResolvedPaths,
-	cliExtensionPaths: ResolvedPaths,
-	builtinPackagePaths: ResolvedPaths,
-): McpServerContribution[] {
-	const contributions = new Map<string, McpServerContribution>();
-	for (const server of [
-		...cliExtensionPaths.mcpServers,
-		...resolvedPaths.mcpServers,
-		...builtinPackagePaths.mcpServers,
-	]) {
-		if (!server.enabled || contributions.has(server.name)) continue;
-		contributions.set(server.name, {
-			name: server.name,
-			config: server.config,
-			origin: "package",
-			sourceInfo: createSourceInfo(server.path, server.metadata),
-		});
-	}
-	return [...contributions.values()];
 }
 
 async function readPackageJsonName(packageRoot: string): Promise<string | undefined> {
