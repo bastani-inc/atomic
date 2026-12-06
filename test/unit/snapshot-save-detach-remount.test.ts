@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import {
+	closeSync,
+	copyFileSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readdirSync,
+	rmSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -10,6 +20,7 @@ import {
 	listSnapshots,
 	ModelRuntime,
 	prepareSnapshotBase,
+	restoreSnapshot,
 	SnapshotError,
 	type SnapshotMountContext,
 	type SnapshotMountController,
@@ -461,7 +472,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		}
 	});
 
-	test("an RPC save_snapshot that detaches the worktree stops the session's git watching for it, and starts it again once the worktree is mounted", async (context) => {
+	test("an RPC save_snapshot that detaches the worktree stops the session's git watching for it, and starts it again once the worktree is mounted, then or later", async (context) => {
 		const mock = fakeMounts();
 		const { cwd, edit, generations, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
 		if (quickCopy) context.skip();
@@ -508,6 +519,38 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			assert.deepEqual(mock.calls.slice(before), ["pause git", "unmount", "mount"]);
 			assert.equal(mock.mounted.has(cwd), false);
 			assert.deepEqual(await generations(), [1]);
+
+			// Mounted again from a shell, as the failed save says to: the next command starts git watching again. The
+			// folder without the image mounted shows none of the worktree's files.
+			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
+			mock.mountFails.next = false;
+			const restored = await restoreSnapshot({
+				cwd: dirname(cwd),
+				chain: "doc",
+				into: cwd,
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			assert.ok(restored.status === "current" && restored.mountedAgain !== undefined, JSON.stringify(restored));
+			assert.ok(mock.mounted.has(cwd));
+			assert.equal(mock.calls.at(-1), "mount", "no command has arrived since, so watching is still stopped");
+			const listed = await handler({ id: "l", type: "list_snapshots" } as never);
+			assert.ok(listed?.success, JSON.stringify(listed));
+			await vi.waitFor(() => assert.equal(mock.calls.at(-1), "resume git"));
+
+			// Left unmounted again, then mounted by a rollback in the same session: watching starts once it is mounted.
+			edit(16384, 0xe3);
+			mock.mountFails.next = true;
+			const failedAgain = await handler({ id: "f2", type: "save_snapshot" } as never);
+			assert.ok(failedAgain !== undefined && !failedAgain.success, JSON.stringify(failedAgain));
+			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
+			mock.mountFails.next = false;
+			before = mock.calls.length;
+			const rolledBack = await handler({ id: "r", type: "rollback_snapshot", to: 1 } as never);
+
+			assert.ok(rolledBack?.success, JSON.stringify(rolledBack));
+			assert.deepEqual(mock.calls.slice(before), ["pause git", "mount", "resume git"]);
 		} finally {
 			await session.dispose();
 			faux.unregister();
