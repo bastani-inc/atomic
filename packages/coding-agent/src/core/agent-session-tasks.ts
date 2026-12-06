@@ -7,7 +7,7 @@ import {
 import { pendingCustomMessageSaved } from "./agent-session-message-queue.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { hasUnreadProtectedCustomMessage } from "./agent-session-persistent-custom-messages.ts";
-import type { DeliveryReportItem } from "./agent-session-types.ts";
+import type { DeliveryReportItem } from "./agent-session-types.js";
 import { getExtensionRuntimeEventBus } from "./extensions/loader-core.js";
 import { MessageAdmissionBoundary } from "./message-admission.js";
 import { sessionGenerationClosing } from "./session-lifecycle-work.ts";

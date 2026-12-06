@@ -1,6 +1,6 @@
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
-import type { DeliveryReportItem } from "../../core/agent-session-types.ts";
-import { NOTICE_OVERDUE_MS } from "../../core/tasks/completion.ts";
+import type { DeliveryReportItem } from "../../core/agent-session-types.js";
+import { NOTICE_OVERDUE_MS } from "../../core/tasks/completion.js";
 
 /** The footer status key of the line that says notices are overdue. */
 export const DELIVERY_OVERDUE_STATUS_KEY = "atomic.delivery-overdue";
