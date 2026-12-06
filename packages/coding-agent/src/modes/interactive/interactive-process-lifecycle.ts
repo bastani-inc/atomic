@@ -376,6 +376,8 @@ async function saveWorktreeSnapshotAtQuit(
 	};
 	const saved = await saveSnapshotAtSessionEnd(mode.session, {
 		onSaving: () => write(process.stdout, chalk.dim("Saving the worktree snapshot…")),
+		// The terminal UI's engine runs this session; it holds the worktree only as its current folder.
+		runtimeProcessIds: [...gracefullyStoppedEnginePids(mode.runtimeHost)],
 	}).catch((error: unknown) => {
 		const detail = error instanceof Error ? error.message : String(error);
 		write(process.stderr, `The worktree snapshot was not saved when the session ended: ${detail}`);

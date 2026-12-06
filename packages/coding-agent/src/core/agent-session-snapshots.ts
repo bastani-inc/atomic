@@ -481,7 +481,14 @@ function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError): string {
  */
 export async function saveSnapshotAtSessionEnd(
 	session: AgentSession,
-	options: { readonly onSaving?: () => void } = {},
+	options: {
+		readonly onSaving?: () => void;
+		/**
+		 * Atomic's own processes that run this session besides this one, such as the terminal UI's interactive engine,
+		 * whose current folder is the worktree: like this process, they don't stop the save.
+		 */
+		readonly runtimeProcessIds?: readonly number[];
+	} = {},
 ): Promise<{ readonly report: SnapshotSaveReport; readonly notice?: string } | undefined> {
 	const internal = session as unknown as AgentSessionInternalSurface;
 	// Sessions that did not open through createAgentSession (stand-ins for a remote engine) save nothing here.
@@ -513,12 +520,16 @@ export async function saveSnapshotAtSessionEnd(
 	const failureNotice = (error: SnapshotError) =>
 		reported.has(error.code) ? undefined : sessionEndSaveFailedNotice(internal._cwd, error);
 	// On macOS and Windows the save detaches the worktree, and the shell that started Atomic is usually inside it,
-	// holding only its current folder there: Atomic and the processes that started it don't stop this save. The
-	// session's background work stops first (stopBackgroundWork), and any program still using the worktree, a
-	// command Atomic started included, does. Linux saves such a worktree without detaching it.
+	// holding only its current folder there: Atomic (this process and its own runtime processes, such as the terminal
+	// UI's engine) and the processes that started it don't stop this save. The session's background work stops first
+	// (stopBackgroundWork), and any program still using the worktree, a command Atomic started included, does. Linux
+	// saves such a worktree without detaching it.
 	const forceWhenOnlyHeldBy =
 		process.platform === "darwin" || process.platform === "win32"
-			? await sessionProcessIds().catch(() => [process.pid, process.ppid])
+			? [
+					...(await sessionProcessIds().catch(() => [process.pid, process.ppid])),
+					...(options.runtimeProcessIds ?? []),
+				]
 			: undefined;
 	const report = await runSessionSnapshotSave(internal, {
 		reason: "release",

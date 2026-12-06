@@ -142,12 +142,15 @@ describe("the save a session makes when its person ends it", () => {
 		const { session: s } = await session();
 		store.outcomes = [saved(4)];
 
-		await saveSnapshotAtSessionEnd(s);
+		// The terminal UI passes its engine: Atomic's own process that runs the session, with the worktree as its folder.
+		const engine = 424242;
+		await saveSnapshotAtSessionEnd(s, { runtimeProcessIds: [engine] });
 
 		const letGo = store.saves[0]?.forceWhenOnlyHeldBy as readonly number[] | undefined;
 		if (process.platform === "darwin" || process.platform === "win32") {
 			assert.ok(letGo?.includes(process.pid), "Atomic's own process");
 			assert.ok(letGo?.includes(process.ppid), "the process that started it");
+			assert.ok(letGo?.includes(engine), "the engine that runs the session");
 		} else {
 			assert.equal(letGo, undefined, "Linux saves a busy worktree without detaching it");
 		}
