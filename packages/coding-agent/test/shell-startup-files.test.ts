@@ -349,6 +349,25 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("a deferred helper loads under set -u with extglob already on, and a startup function named like the loader changes nothing", async () => {
+		bashrc(
+			[
+				"shopt -s extglob",
+				"_a() { echo a; }",
+				'run() { "_$1"; }',
+				"__atomic_load_functions() { echo not-atomic; }",
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, 'FUNCNEST=20; set -u; run a; echo "status $?"');
+
+		assert.equal(result.output, "a\nstatus 0\n");
+		await files.dispose();
+	});
+
 	test("a deferred helper whose definitions are gone fails once, without calling itself again", async () => {
 		bashrc(["_a() { echo a; }", 'run() { "_$1"; }', ""].join("\n"));
 		const files = startupFiles();

@@ -402,7 +402,7 @@ export function deferredBashFunctions(definitions: ShellDefinitions): ShellFunct
 		...definitions.aliases.map((alias) => alias.value),
 	])
 		for (const word of text.match(FUNCTION_NAME_WORD) ?? []) named.add(word);
-	return replayed.filter((fn) => fn.name.startsWith("_") && !named.has(fn.name));
+	return replayed.filter((fn) => fn.name.startsWith("_") && fn.name !== DEFERRED_LOADER && !named.has(fn.name));
 }
 
 /** The loader each deferred function's stub calls: it removes itself, then defines every deferred function. */
@@ -416,7 +416,7 @@ export function renderDeferredBashFunctions(definitions: ShellDefinitions, optio
 	return [
 		"shopt -q extglob || { __atomic_extglob_off=1; shopt -s extglob; }",
 		...deferredBashFunctions(definitions).map((fn) => definitionLine(fn.definition, options.isolate)),
-		'[ -z "$__atomic_extglob_off" ] || shopt -u extglob; unset __atomic_extglob_off',
+		`[ -z "$\{__atomic_extglob_off-}" ] || shopt -u extglob; unset __atomic_extglob_off`,
 		"",
 	].join("\n");
 }
@@ -430,15 +430,17 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 		lines.push("shopt -s extglob 2>/dev/null");
 		const file = options.deferredFunctionsFile;
 		const deferred = new Set(file === undefined ? [] : deferredBashFunctions(definitions).map((fn) => fn.name));
-		// The loader removes itself first: a stub its file does not replace then fails, instead of calling itself.
-		if (file !== undefined && deferred.size > 0)
-			lines.push(`${DEFERRED_LOADER}() { unset -f ${DEFERRED_LOADER}; . ${posixQuote(file)} 2>/dev/null; }`);
 		for (const fn of replayedBashFunctions(definitions))
 			lines.push(
 				deferred.has(fn.name)
-					? definitionLine(`${fn.name}() { ${DEFERRED_LOADER} && ${fn.name} "$@"; }`, options.isolate)
+					? // `${1+"$@"}`: bash before 4.4 calls "$@" without arguments unbound under `set -u`.
+						definitionLine(`${fn.name}() { ${DEFERRED_LOADER} && ${fn.name} \${1+"$@"}; }`, options.isolate)
 					: definitionLine(fn.definition, options.isolate),
 			);
+		// The loader removes itself first: a stub its file does not replace then fails, instead of calling itself. It
+		// comes after the startup files' own functions, so one of theirs with its name doesn't take its place.
+		if (file !== undefined && deferred.size > 0)
+			lines.push(`${DEFERRED_LOADER}() { unset -f ${DEFERRED_LOADER}; . ${posixQuote(file)} 2>/dev/null; }`);
 		const on = definitions.options.filter((option) => option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		const off = definitions.options.filter((option) => !option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		if (on.length > 0) lines.push(`shopt -s ${on.map((option) => option.name).join(" ")} 2>/dev/null`);
