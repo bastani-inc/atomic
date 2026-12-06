@@ -2359,13 +2359,22 @@ function unescapeMountInfoPath(path: string): string {
 
 /**
  * Detaches the read-only copy of `imagePath` still attached at `folder` (`attachImageReadOnly` attached it there, and
- * the process that did ended before it could detach it). Linux only. Nothing happens when nothing is attached there;
- * anything else attached there, or a `folder` that is a link, is refused rather than detached.
+ * the process that did ended before it could detach it). Nothing happens when nothing is attached there; anything else
+ * attached there, or a `folder` that is a link, is refused rather than detached. On macOS and Windows a copy still
+ * attached is refused too: only an empty folder passes.
  */
 export async function detachLeftoverReadOnlyCopy(folder: string, imagePath: string): Promise<void> {
 	const here = await lstat(folder).catch(() => undefined);
 	if (here === undefined) return;
 	if (!here.isDirectory()) throw new Error(`"${folder}" isn't a folder, so Atomic leaves it as it is.`);
+	if (process.platform !== "linux") {
+		// Only an empty folder with nothing attached goes; anything still attached stays for a person to detach.
+		const parent = await stat(dirname(folder));
+		if (here.dev !== parent.dev || (await readdir(folder)).length > 0) {
+			throw new Error(`"${folder}" still holds a copy, so Atomic leaves it attached.`);
+		}
+		return;
+	}
 	const mountPoint = join(await realpath(dirname(folder)), basename(folder));
 	const mounts = (await readFile("/proc/self/mountinfo", "utf8"))
 		.split("\n")
@@ -3180,7 +3189,53 @@ function errorCodeOf(error: unknown): string | undefined {
  * account may inspect are seen: not other accounts' (root's services, other users; unless this runs as root), nor
  * ones that hide their details (see `linuxProcessUsesDevice`).
  */
-export async function programsUsingWorktree(mountPoint: string): Promise<string[]> {
+export async function programsUsingWorktree(mountPoint: string, heldFiles: readonly string[] = []): Promise<string[]> {
+	if (process.platform === "darwin") return await macOsProgramsUsingWorktree(mountPoint);
+	if (process.platform === "win32") return await windowsProgramsUsingWorktree(mountPoint, heldFiles);
+	return await linuxProgramsUsingWorktree(mountPoint);
+}
+
+/**
+ * On macOS, from `lsof`: every process with a file of the volume at `mountPoint` open, including its current folder
+ * and program. A run that fails is an error, not "no programs".
+ */
+async function macOsProgramsUsingWorktree(mountPoint: string): Promise<string[]> {
+	const lsof = await runCommandAsync("/usr/sbin/lsof", ["-F", "pc", "+f", "--", mountPoint], { cwd: "/" });
+	// lsof exits with 1 when nothing has a file there open.
+	if (lsof.exitCode !== 0 && !(lsof.exitCode === 1 && lsof.stdout.trim() === "")) {
+		throw new Error(
+			`lsof couldn't list the programs using "${mountPoint}": ${lsof.stderr.trim() || lsof.stdout.trim()}`,
+		);
+	}
+	return holdersOutside(lsofHolders(lsof.stdout, Number.POSITIVE_INFINITY), await sessionProcessIds());
+}
+
+/**
+ * On Windows: processes whose program is inside the volume at `mountPoint`, and the ones the Restart Manager finds
+ * holding its most recently written files or any of `heldFiles` (the files a restore just moved out of the way).
+ * Windows itself refuses to move or remove a file a program opened without sharing deletion.
+ */
+async function windowsProgramsUsingWorktree(mountPoint: string, heldFiles: readonly string[]): Promise<string[]> {
+	const mp = mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`;
+	const script = [
+		"$ErrorActionPreference = 'Stop'",
+		`$mp = ${psEscapeSingle(mp)}`,
+		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_VOLUME_HELPER_SOURCE)}`,
+		"$found = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($mp, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [string]$_.ProcessId + [char]9 + $_.Name })",
+		`$files = @([AtomicWorktreeVolume]::RecentFiles($mp.TrimEnd('\\'), 1000)) + @(${heldFiles.length === 0 ? "" : heldFiles.map(psEscapeSingle).join(", ")})`,
+		"$found += @([AtomicWorktreeVolume]::Holders([string[]]$files))",
+		"$found | Select-Object -Unique | ForEach-Object { 'HOLDER' + [char]9 + $_ }",
+	].join("; ");
+	const result = await runCommandAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
+	if (result.exitCode !== 0) {
+		throw new Error(
+			`Atomic couldn't list the programs using "${mountPoint}": ${result.stderr.trim() || result.stdout.trim()}`,
+		);
+	}
+	return holdersOutside(windowsHolders(result.stdout), await sessionProcessIds());
+}
+
+async function linuxProgramsUsingWorktree(mountPoint: string): Promise<string[]> {
 	const dev = (await stat(mountPoint)).dev;
 	// `/proc/<pid>/maps` names a device as hexadecimal major:minor.
 	const major = ((dev >>> 8) & 0xfff) | (Math.floor(dev / 2 ** 32) & ~0xfff);
