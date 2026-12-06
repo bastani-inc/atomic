@@ -880,8 +880,8 @@ export interface SaveSnapshotOptions {
 	 * regular file with mode 0600, owned by the caller, and not a link; on Windows only that it is a regular file is
 	 * checked. Before any upload, the save reads every changed range of the image (widened so a value crossing a range
 	 * edge is found) and refuses with `secret-in-diff` when a value appears in UTF-8, UTF-16LE or UTF-16BE, as hex, or
-	 * as base64 or base64url of any of those three. A file that can't be read or checked refuses with
-	 * `invalid-setting`. No value is ever printed.
+	 * as base64 or base64url of any of those three. A file that can't be read or checked, or a value shorter than 8
+	 * bytes in any of those forms, refuses with `invalid-setting`. No value is ever printed.
 	 */
 	readonly scanSecretsFile?: string;
 	/** Called once the point-in-time copy the save reads from exists, before the diff and before any upload. */

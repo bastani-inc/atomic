@@ -10,6 +10,7 @@ repository.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+aho-corasick.workspace = true
 blockdiff.workspace = true
 dashmap.workspace = true
 globset.workspace = true

@@ -10,6 +10,7 @@ import {
 	readdirSync,
 	statSync,
 	symlinkSync,
+	truncateSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
@@ -160,6 +161,12 @@ describe("the secrets file a host passes to save", () => {
 			why: /value #2 is shorter than 8 bytes/u,
 		},
 		{
+			// Nine bytes in UTF-8, but six in UTF-16, and four characters in some of its base64 forms.
+			name: "a value that is shorter than 8 bytes in UTF-16",
+			make: (dir) => writeSecretsFile(dir, [SECRET, "漢字漢"]),
+			why: /value #2 would be looked for as fewer than 8 bytes in its UTF-16LE form, so ordinary data in any image could match it; list longer values\. Nothing was saved\.$/u,
+		},
+		{
 			name: "text that is not JSON",
 			make: (dir) => {
 				const path = join(dir, "plain.txt");
@@ -203,6 +210,16 @@ describe("the secrets file a host passes to save", () => {
 			);
 		},
 	);
+
+	test("reads a value outside ASCII that is at least 8 bytes in every form the scan looks for", async () => {
+		const sandbox = createSnapshotSandbox();
+		// Eight bytes in UTF-8 and in UTF-16, and at least eight characters in each base64 form.
+		const values = await readSecretScanValues(writeSecretsFile(sandbox.root, ["ЖЖЖЖ"]));
+		assert.deepEqual(
+			values.map((v) => v.toString("utf8")),
+			["ЖЖЖЖ"],
+		);
+	});
 
 	test("reads a file of exactly 1 MiB, the most it reads", async () => {
 		const sandbox = createSnapshotSandbox();
@@ -324,6 +341,93 @@ describe("scanning the changed ranges of an image", () => {
 		}
 	}
 
+	// A base64 copy shares its first group of four characters with the bytes before the value when it starts inside a
+	// group of three, and its last group with the bytes after it when it ends inside one. The scan matches only the groups
+	// made of the value's bytes alone, so a change to a shared group alone must still count. Here those groups are the
+	// longest form of the only value, so the read around the change must also reach past their whole length.
+	for (const [side, before] of [
+		["first", "us"],
+		["last", ""],
+	] as const) {
+		test(`finds a base64 copy when only the ${side} group of characters, which it shares with other bytes, changed`, async () => {
+			const utf16 = Buffer.from("tokenval", "utf16le");
+			const ends = before.length + utf16.length;
+			assert.notEqual(side === "first" ? before.length % 3 : ends % 3, 0, "that group must be shared");
+			const text = Buffer.from(Buffer.concat([Buffer.from(before), utf16, AFTER]).toString("base64"), "latin1");
+			const sandbox = createSnapshotSandbox();
+			const image = join(sandbox.root, "shared-group.img");
+			const size = 4 * BLOCK;
+			writeFileSync(image, Buffer.alloc(size, 0x20));
+			const at = BLOCK + 100;
+			writeBytes(image, at, text);
+			const group = side === "first" ? 0 : Math.floor((ends - 1) / 3);
+			const error = await assertNoSecretsInChangedRanges({
+				source: { path: image },
+				ranges: [{ offset: at + 4 * group, length: 4 }],
+				size,
+				values: [Buffer.from("tokenval")],
+			}).then(
+				() => undefined,
+				(e: unknown) => toSnapshotError(e),
+			);
+			assert.equal(error?.code, "secret-in-diff");
+			assert.match(error?.message ?? "", /value #1 \(base64 of UTF-16LE\) in changed data/u);
+		});
+	}
+
+	test("one scan of an image holding every form of a value finds each form in its own changed block", async () => {
+		const value = Buffer.from(ENCODED);
+		const planted: { readonly encoding: string; readonly bytes: Buffer }[] = [
+			...Object.entries(ENCODINGS).map(([encoding, encode]) => ({ encoding, bytes: encode(ENCODED) })),
+			{ encoding: "hex", bytes: Buffer.from(value.toString("hex"), "latin1") },
+			{ encoding: "hex", bytes: Buffer.from(value.toString("hex").toUpperCase(), "latin1") },
+			...(["base64", "base64url"] as const).flatMap((alphabet) =>
+				Object.entries(ENCODINGS).flatMap(([textName, encode]) =>
+					["", "u", "us"].map((before) => ({
+						encoding: textName === "UTF-8" ? alphabet : `${alphabet} of ${textName}`,
+						bytes: Buffer.from(
+							Buffer.concat([Buffer.from(before), encode(ENCODED), AFTER]).toString(alphabet),
+							"latin1",
+						),
+					})),
+				),
+			),
+		];
+		assert.equal(planted.length, 23);
+		const sandbox = createSnapshotSandbox();
+		const image = join(sandbox.root, "every-form.img");
+		const size = (planted.length + 2) * BLOCK;
+		writeFileSync(image, Buffer.alloc(size, 0x20));
+		for (const [k, { bytes }] of planted.entries()) writeBytes(image, (k + 1) * BLOCK + 100, bytes);
+		const scan = (ranges: readonly { offset: number; length: number }[]) =>
+			assertNoSecretsInChangedRanges({
+				source: { path: image },
+				ranges,
+				size,
+				values: [Buffer.from("unrelated-value"), value],
+			}).then(
+				() => undefined,
+				(e: unknown) => toSnapshotError(e),
+			);
+		for (const [k, { encoding }] of planted.entries()) {
+			const error = await scan([{ offset: (k + 1) * BLOCK, length: BLOCK }]);
+			assert.equal(error?.code, "secret-in-diff", encoding);
+			assert.match(error?.message ?? "", new RegExp(`value #2 \\(${encoding}\\) in changed data`, "u"));
+		}
+		// With every block changed, the copy that comes first in the image is the one named.
+		const all = await scan([{ offset: 0, length: size }]);
+		assert.match(all?.message ?? "", /value #2 \(UTF-8\) in changed data at byte \d+ /u);
+		assert.match(all?.message ?? "", new RegExp(` at byte ${BLOCK + 100} `, "u"));
+		// The blocks before and after the copies hold none.
+		assert.equal(
+			await scan([
+				{ offset: 0, length: BLOCK },
+				{ offset: size - BLOCK, length: BLOCK },
+			]),
+			undefined,
+		);
+	});
+
 	for (const [caseName, toCase] of [
 		["lower", (hex: string) => hex],
 		["upper", (hex: string) => hex.toUpperCase()],
@@ -347,6 +451,34 @@ describe("scanning the changed ranges of an image", () => {
 			values: [Buffer.from("NEARBY"), Buffer.from("a-much-longer-value-widens")],
 		});
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"stops a long scan when its signal aborts, rejecting with the signal's reason",
+		async () => {
+			const sandbox = createSnapshotSandbox();
+			const image = join(sandbox.root, "huge.img");
+			// A sparse terabyte: reading all of it takes minutes, so only the signal can end this scan in time.
+			const size = 1024 ** 4;
+			writeFileSync(image, "");
+			truncateSync(image, size);
+			const controller = new AbortController();
+			const reason = new Error("stopped by the test");
+			setTimeout(() => controller.abort(reason), 100).unref();
+			const started = performance.now();
+			const outcome = await assertNoSecretsInChangedRanges({
+				source: { path: image },
+				ranges: [{ offset: 0, length: size }],
+				size,
+				values: [Buffer.from("anything")],
+				signal: controller.signal,
+			}).then(
+				() => "finished",
+				(error: unknown) => error,
+			);
+			assert.equal(outcome, reason);
+			assert.ok(performance.now() - started < 10_000, "the scan went on after the signal aborted");
+		},
+	);
 
 	test("refuses when the image can't be read in full, rather than passing", async () => {
 		const sandbox = createSnapshotSandbox();

@@ -2,11 +2,13 @@
  * The secret scan a host asks for with `atomic snapshots host save --scan-secrets-file <file>`: before any upload, every byte
  * range the save would upload is read back from the same point-in-time copy the diff was made from, widened on both
  * sides so a value that crosses a range edge is still found, and the save refuses when a listed value appears in UTF-8,
- * UTF-16LE or UTF-16BE, as hex, or as base64 or base64url of any of those three.
+ * UTF-16LE or UTF-16BE, as hex, or as base64 or base64url of any of those three. Atomic's native module looks for every
+ * form of every value in one pass over each range.
  */
 
 import { constants as fsConstants, open, read } from "node:fs";
 import { promisify } from "node:util";
+import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { type BlockdiffChunkRange, SnapshotError } from "./types.js";
 
 const readAsync = promisify(read);
@@ -15,17 +17,21 @@ const readAsync = promisify(read);
 const MAX_SECRETS_FILE_BYTES = 1024 * 1024;
 /** The most values one secrets file may list. */
 const MAX_SECRET_VALUES = 4096;
-/** The shortest value, in bytes: a shorter one also matches ordinary data, so every save would refuse. */
+/**
+ * The fewest bytes the scan looks for, in a value and in every form of it: anything shorter also matches ordinary data,
+ * so every save would refuse.
+ */
 const MIN_SECRET_VALUE_BYTES = 8;
 /** The longest value, in bytes. */
 const MAX_SECRET_VALUE_BYTES = 64 * 1024;
-/** How much of the image one read covers. */
-const SCAN_WINDOW_BYTES = 8 * 1024 * 1024;
+/** The characters in one base64 group, each group encoding three bytes. */
+const BASE64_GROUP_CHARS = 4;
 
 /**
  * The base64 text a value's bytes always turn into inside longer encoded data, at each of the three byte offsets it can
  * start at within a group of three: the groups made only of the value's bytes. The groups it shares with the bytes before
- * or after it, and any padding, depend on those bytes and are left out.
+ * or after it, and any padding, depend on those bytes and are left out: at most one group, `BASE64_GROUP_CHARS`
+ * characters, on each side.
  */
 function base64Cores(utf8: Buffer, alphabet: "base64" | "base64url"): Buffer[] {
 	return [0, 1, 2].map((before) => {
@@ -41,25 +47,53 @@ const utf16be = (utf8: Buffer): Buffer => utf16le(utf8).swap16();
 /**
  * The forms of a value the scan looks for: Windows stores most text, credentials included, as UTF-16; configuration
  * files and HTTP headers carry credentials in base64 (Basic authentication, Docker and Kubernetes secrets, JWT parts),
- * on Windows often of UTF-16 text; and dumps and logs show bytes as hex.
+ * on Windows often of UTF-16 text; and dumps and logs show bytes as hex. `edge` is how many characters next to a
+ * match may also encode part of the value, so a match widened by it covers every character that does.
  */
-const SCANNED_ENCODINGS: readonly { readonly name: string; readonly encode: (utf8: Buffer) => Buffer[] }[] = [
-	{ name: "UTF-8", encode: (utf8) => [utf8] },
-	{ name: "UTF-16LE", encode: (utf8) => [utf16le(utf8)] },
-	{ name: "UTF-16BE", encode: (utf8) => [utf16be(utf8)] },
+const SCANNED_ENCODINGS: readonly {
+	readonly name: string;
+	readonly edge: number;
+	readonly encode: (utf8: Buffer) => Buffer[];
+}[] = [
+	{ name: "UTF-8", edge: 0, encode: (utf8) => [utf8] },
+	{ name: "UTF-16LE", edge: 0, encode: (utf8) => [utf16le(utf8)] },
+	{ name: "UTF-16BE", edge: 0, encode: (utf8) => [utf16be(utf8)] },
 	{
 		name: "hex",
+		edge: 0,
 		encode: (utf8) => {
 			const hex = utf8.toString("hex");
 			return [Buffer.from(hex, "latin1"), Buffer.from(hex.toUpperCase(), "latin1")];
 		},
 	},
 	...(["base64", "base64url"] as const).flatMap((alphabet) => [
-		{ name: alphabet, encode: (utf8: Buffer) => base64Cores(utf8, alphabet) },
-		{ name: `${alphabet} of UTF-16LE`, encode: (utf8: Buffer) => base64Cores(utf16le(utf8), alphabet) },
-		{ name: `${alphabet} of UTF-16BE`, encode: (utf8: Buffer) => base64Cores(utf16be(utf8), alphabet) },
+		{ name: alphabet, edge: BASE64_GROUP_CHARS, encode: (utf8: Buffer) => base64Cores(utf8, alphabet) },
+		{
+			name: `${alphabet} of UTF-16LE`,
+			edge: BASE64_GROUP_CHARS,
+			encode: (utf8: Buffer) => base64Cores(utf16le(utf8), alphabet),
+		},
+		{
+			name: `${alphabet} of UTF-16BE`,
+			edge: BASE64_GROUP_CHARS,
+			encode: (utf8: Buffer) => base64Cores(utf16be(utf8), alphabet),
+		},
 	]),
 ];
+
+/** A byte pattern the scan looks for: one form of the listed value at `index`. */
+interface ScannedForm {
+	readonly index: number;
+	readonly encoding: string;
+	readonly bytes: Buffer;
+	readonly edge: number;
+}
+
+function formsOf(utf8: Buffer, index: number): ScannedForm[] {
+	return SCANNED_ENCODINGS.flatMap(({ name, edge, encode }) =>
+		encode(utf8).map((bytes) => ({ index, encoding: name, bytes, edge })),
+	);
+}
 
 function invalidSecretsFile(path: string, reason: string): SnapshotError {
 	return new SnapshotError({
@@ -159,6 +193,14 @@ function parseSecretScanValues(path: string, bytes: Buffer): readonly Buffer[] {
 		if (bytesOfValue.length > MAX_SECRET_VALUE_BYTES) {
 			throw invalidSecretsFile(path, `value #${index + 1} is longer than ${MAX_SECRET_VALUE_BYTES} bytes`);
 		}
+		// Text outside ASCII can be shorter in UTF-16 than in UTF-8, and its base64 shorter still.
+		const short = formsOf(bytesOfValue, index).find((form) => form.bytes.length < MIN_SECRET_VALUE_BYTES);
+		if (short !== undefined) {
+			throw invalidSecretsFile(
+				path,
+				`value #${index + 1} would be looked for as fewer than ${MIN_SECRET_VALUE_BYTES} bytes in its ${short.encoding} form, so ordinary data in any image could match it; list longer values`,
+			);
+		}
 		return bytesOfValue;
 	});
 }
@@ -197,87 +239,49 @@ function widenedIntervals(ranges: readonly BlockdiffChunkRange[], margin: number
 	return merged;
 }
 
-/** Whether `[start, end)` overlaps any changed range (`ranges` sorted by offset). */
-function overlapsChangedRange(sortedRanges: readonly BlockdiffChunkRange[], start: number, end: number): boolean {
-	let lo = 0;
-	let hi = sortedRanges.length;
-	while (lo < hi) {
-		const mid = (lo + hi) >> 1;
-		if (sortedRanges[mid]!.offset + sortedRanges[mid]!.length <= start) lo = mid + 1;
-		else hi = mid;
-	}
-	const candidate = sortedRanges[lo];
-	return candidate !== undefined && candidate.offset < end;
-}
-
 /**
  * Refuses with `secret-in-diff` when a listed value, in any form `SCANNED_ENCODINGS` lists, overlaps a byte the save
- * would upload. Each changed range is read widened by the longest encoded value's length minus one, so a value that only
- * partly falls inside a changed range is found too. A read that fails refuses rather than passing.
+ * would upload: a base64 match counts when it, or the characters next to it that may also encode part of the value, do.
+ * Each changed range is read widened by the longest form's length minus one plus its edge, so a value that only partly
+ * falls inside a changed range is found too. The native module looks for every form of every value in one pass over
+ * those ranges and names the match that starts first. A read that fails refuses rather than passing.
  */
 export async function assertNoSecretsInChangedRanges(options: SecretScanOptions): Promise<void> {
 	if (options.values.length === 0 || options.ranges.length === 0) return;
-	const forms = options.values.flatMap((value, index) =>
-		SCANNED_ENCODINGS.flatMap(({ name, encode }) => encode(value).map((bytes) => ({ index, encoding: name, bytes }))),
-	);
-	const longest = Math.max(...forms.map((form) => form.bytes.length));
-	const margin = longest - 1;
-	const sortedRanges = [...options.ranges].filter((r) => r.length > 0).sort((a, b) => a.offset - b.offset);
-	const intervals = widenedIntervals(sortedRanges, margin, options.size);
-	const ownsFd = !("fd" in options.source);
-	const fd =
-		"fd" in options.source
-			? options.source.fd
-			: await promisify(open)(options.source.path, fsConstants.O_RDONLY).catch((error: unknown) => {
-					throw scanReadError(error);
-				});
-	const window = Buffer.allocUnsafe(Math.min(SCAN_WINDOW_BYTES + margin, Math.max(1, options.size)));
+	const forms = options.values.flatMap((value, index) => formsOf(value, index));
+	const margin = Math.max(...forms.map((form) => form.bytes.length - 1 + form.edge));
+	const changed = options.ranges.filter((r) => r.length > 0);
+	const reads = widenedIntervals(changed, margin, options.size).map(({ start, end }) => ({
+		offset: start,
+		length: end - start,
+	}));
+	options.signal?.throwIfAborted();
+	let found: { readonly pattern: number; readonly offset: number } | undefined | null;
 	try {
-		for (const interval of intervals) {
-			let position = interval.start;
-			while (position < interval.end) {
-				options.signal?.throwIfAborted();
-				const length = Math.min(window.length, interval.end - position);
-				let filled = 0;
-				while (filled < length) {
-					let bytesRead: number;
-					try {
-						({ bytesRead } = await readAsync(fd, window, filled, length - filled, position + filled));
-					} catch (error) {
-						throw scanReadError(error);
-					}
-					if (bytesRead === 0) {
-						throw scanReadError(new Error(`the image ended at byte ${position + filled}`));
-					}
-					filled += bytesRead;
-				}
-				const view = window.subarray(0, length);
-				for (const { index, encoding, bytes } of forms) {
-					let at = view.indexOf(bytes);
-					while (at !== -1) {
-						const absolute = position + at;
-						if (overlapsChangedRange(sortedRanges, absolute, absolute + bytes.length)) {
-							throw new SnapshotError({
-								code: "secret-in-diff",
-								message:
-									`The save found listed secret value #${index + 1} (${encoding}) in changed data at byte ${absolute} of the image, so ` +
-									"nothing was uploaded and the chain head is unchanged. Overwrite the value where it is, in the file that " +
-									"holds it: deleting the file leaves its bytes in the image's free space, where the next save finds them " +
-									"again. Or have the host trim the worktree's free space (for example `fstrim` on its mount). Then save " +
-									"again with the same scan.",
-								retryable: false,
-							});
-						}
-						at = view.indexOf(bytes, at + 1);
-					}
-				}
-				if (position + length >= interval.end) break;
-				position += length - margin;
-			}
-		}
-	} finally {
-		if (ownsFd) await promisify((await import("node:fs")).close)(fd).catch(() => {});
+		found = await loadNativeBlockdiff().secretScanFind({
+			...("fd" in options.source ? { fd: options.source.fd } : { file: options.source.path }),
+			reads,
+			changed: changed.map(({ offset, length }) => ({ offset, length })),
+			patterns: forms.map((form) => form.bytes),
+			edges: forms.map((form) => form.edge),
+			...(options.signal !== undefined ? { signal: options.signal } : {}),
+		});
+	} catch (error) {
+		options.signal?.throwIfAborted();
+		throw scanReadError(error);
 	}
+	if (!found) return;
+	const { index, encoding } = forms[found.pattern]!;
+	throw new SnapshotError({
+		code: "secret-in-diff",
+		message:
+			`The save found listed secret value #${index + 1} (${encoding}) in changed data at byte ${found.offset} of the image, so ` +
+			"nothing was uploaded and the chain head is unchanged. Overwrite the value where it is, in the file that " +
+			"holds it: deleting the file leaves its bytes in the image's free space, where the next save finds them " +
+			"again. Or have the host trim the worktree's free space (for example `fstrim` on its mount). Then save " +
+			"again with the same scan.",
+		retryable: false,
+	});
 }
 
 function scanReadError(error: unknown): SnapshotError {

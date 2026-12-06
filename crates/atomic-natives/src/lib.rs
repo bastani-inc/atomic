@@ -15,6 +15,7 @@ pub mod process_exit;
 pub mod process_start;
 pub mod process_tree;
 pub mod pty;
+pub mod secret_scan;
 pub mod session_end;
 pub mod signal_disposition;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
