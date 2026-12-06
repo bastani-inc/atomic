@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
@@ -11,6 +11,7 @@ import {
 	keyedDataObjectKey,
 } from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
+import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
 import {
 	dataObjectKey,
@@ -233,5 +234,42 @@ describe("encrypted content-addressed puts and the verified-object memo", () => 
 		await assert.rejects(store.get(key, { onVersion }));
 		assert.deepEqual(announced, [md5Etag(good)], "a read that failed to decrypt announced a version");
 		await store.close();
+	});
+
+	it("checks a local object's bytes on every save, since a rewrite of the same size can keep its file, size and time", async () => {
+		const storeDir = await mkdtemp(join(tmpdir(), "atomic-enc-local-"));
+		try {
+			const store = new EncryptedSnapshotObjectStore(
+				new LocalSnapshotObjectStore(join(storeDir, "store")),
+				randomBytes(32),
+				cacheDir,
+			);
+			const plaintext = new TextEncoder().encode("a chunk rewritten within one tick of the file system's clock");
+			const plaintextSha256 = sha256Bytes(plaintext);
+			const key = dataObjectKey(plaintextSha256);
+			const put = () => store.putIfAbsent(key, plaintext, { sha256: plaintextSha256, size: plaintext.byteLength });
+			await put();
+			const path = join(storeDir, "store", ...store.storedObjectKey(key).split("/"));
+			// Windows stamps a write with a clock that can stay on one value for a while, so a rewrite right after a save
+			// keeps the file's time. A whole second stands in for that time here on every platform.
+			const time = new Date(1_700_000_000_000);
+			await utimes(path, time, time);
+			assert.equal((await put()).created, false, "the stored object is checked and kept");
+			const damaged = await readFile(path);
+			damaged[damaged.byteLength - 1] ^= 0xff;
+			await writeFile(path, damaged);
+			await utimes(path, time, time);
+			await assert.rejects(
+				put,
+				(error: unknown) =>
+					error instanceof SnapshotStoreError &&
+					error.code === "corrupt" &&
+					/Local snapshot storage doesn't repair stored objects/u.test(error.message),
+			);
+			assert.deepEqual(await readFile(path), damaged);
+			await store.close();
+		} finally {
+			await rm(storeDir, { recursive: true, force: true });
+		}
 	});
 });

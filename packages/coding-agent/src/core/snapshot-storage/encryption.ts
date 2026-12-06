@@ -500,7 +500,12 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	private readonly inner: SnapshotObjectStore;
 	private readonly encryptionKey: Uint8Array;
 	private readonly keys: SnapshotEncryptionKeys;
-	private readonly verifiedMemo: SnapshotVerifiedMemo;
+	/**
+	 * Undefined over local storage, whose version of a file (its file ID, size and modification time) isn't a version
+	 * every write changes: a rewrite of the same size can keep its time, as one right after a save does on Windows. So,
+	 * as local storage itself does, every save there reads and checks the object it finds.
+	 */
+	private readonly verifiedMemo: SnapshotVerifiedMemo | undefined;
 
 	constructor(inner: SnapshotObjectStore, encryptionKey: Uint8Array, cacheDir?: string) {
 		if (encryptionKey.byteLength !== 32) {
@@ -522,7 +527,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			.update("atomic snapshot cache namespace")
 			.digest("hex");
 		this.cacheNamespace = `${inner.cacheNamespace ?? ""}\0aes-256-gcm:${keyFingerprint}`;
-		this.verifiedMemo = new SnapshotVerifiedMemo(snapshotCacheNamespace(this), cacheDir);
+		this.verifiedMemo =
+			inner.storageType === "local" ? undefined : new SnapshotVerifiedMemo(snapshotCacheNamespace(this), cacheDir);
 	}
 
 	/**
@@ -651,7 +657,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 				contentType: "application/octet-stream",
 				signal: options.signal,
 			});
-			await this.verifiedMemo.record(
+			await this.verifiedMemo?.record(
 				key,
 				plaintextSha256,
 				plaintext.byteLength,
@@ -695,6 +701,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		const existingToken = this.encryptedToken(existingMeta);
 		if (
 			existingMeta.size === expectedCipherSize &&
+			this.verifiedMemo !== undefined &&
 			(await this.verifiedMemo.has(key, plaintextSha256, plaintext.byteLength, existingToken))
 		) {
 			return {
@@ -729,7 +736,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 				const deliveredToken =
 					read !== undefined ? this.encryptedToken({ ...read, size: expectedCipherSize }) : undefined;
 				if (deliveredToken !== undefined) {
-					await this.verifiedMemo.record(key, plaintextSha256, plaintext.byteLength, deliveredToken);
+					await this.verifiedMemo?.record(key, plaintextSha256, plaintext.byteLength, deliveredToken);
 				}
 				return {
 					created: false,
@@ -811,7 +818,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 				const deliveredToken =
 					delivered !== undefined ? this.encryptedToken({ ...delivered, size: envelope.byteLength }) : undefined;
 				if (deliveredToken !== undefined) {
-					await this.verifiedMemo.record(key, plaintextSha256, plaintext.byteLength, deliveredToken);
+					await this.verifiedMemo?.record(key, plaintextSha256, plaintext.byteLength, deliveredToken);
 				}
 				return { ...repaired, created: true, bytes: plaintext.byteLength };
 			} catch (repairError) {
