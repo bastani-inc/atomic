@@ -1468,6 +1468,30 @@ describe("atomic snapshots collect", () => {
 });
 
 describe("atomic snapshots flags reach the operation they name", () => {
+	test("with --worktree, a relative path option names the file in the folder the command ran in", async () => {
+		const ws = newWorkspace("atomic-cli-relative-path-");
+		const worktree = join(ws.root, "wt-b");
+		mkdirSync(worktree, { recursive: true });
+		// The same relative name exists in both folders, so only the folder it's read from tells them apart.
+		writeFileSync(join(ws.cwd, "creds.json"), "");
+		writeFileSync(join(worktree, "creds.json"), "");
+		const checked = await cli(ws, [
+			"status",
+			"--check",
+			"--json",
+			"--storage",
+			"az://acct/container/prefix",
+			"--credential-file",
+			"creds.json",
+			"--worktree",
+			worktree,
+		]);
+		assert.equal(checked.code, 1);
+		const message = (json(checked).check as { message: string }).message;
+		assert.ok(message.includes(`Host snapshot credential file "${join(ws.cwd, "creds.json")}" is empty`), message);
+		assert.ok(!message.includes(worktree), message);
+	});
+
 	test("credential file flags reach cloud storage on every command that opens it", async () => {
 		const ws = newWorkspace("atomic-cli-cred-flags-");
 		const env = { ...ws.env };

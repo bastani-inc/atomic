@@ -113,7 +113,8 @@ Commands:
 
 Options:
   --worktree <dir>      The worktree folder (default: the current directory). Use it to save or inspect a worktree
-                        without making it your shell's current directory.
+                        without making it your shell's current directory. Relative paths in other options, such
+                        as --credential-file, still name files in the current directory.
   --storage <url>       Snapshot storage for this command (default: snapshots.storage).
   --base-storage <url>  Separate snapshot storage for shared prepared bases (default: --storage).
   --credential-file <path>  A credential file a host writes for --storage (instead of your own sign-in).
@@ -453,7 +454,10 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 		const worktreeAt = args.indexOf("--worktree");
 		if (worktreeAt > 0 && WORKTREE_SUBCOMMANDS.has(args[0] ?? "")) {
 			cwd = resolve(context.cwd, parseFlagValue(args, worktreeAt, "--worktree"));
-			commandArgs = [...args.slice(0, worktreeAt), ...args.slice(worktreeAt + 2)];
+			// A relative path the person typed names a file in the folder the command ran in, not in the worktree.
+			commandArgs = [...args.slice(0, worktreeAt), ...args.slice(worktreeAt + 2)].map((arg, i, all) =>
+				i > 0 && PATH_VALUED_OPTIONS.has(all[i - 1]!) && !arg.startsWith("-") ? resolve(context.cwd, arg) : arg,
+			);
 		}
 		return await runSnapshotsSubcommand(commandArgs, { ...context, cwd }, args, context.cwd);
 	} catch (error) {
