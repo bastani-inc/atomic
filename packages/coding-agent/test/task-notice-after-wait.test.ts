@@ -27,6 +27,8 @@ interface ChatOptions {
 	readonly onToolResult?: Parameters<Parameters<ExtensionFactory>[0]["on"]>[1];
 	/** A second background subagent that finishes with the first, whose result no tool hands the model. */
 	readonly unwaited?: true;
+	/** The tool's result is too large for the model, which gets a pointer to it instead. */
+	readonly oversized?: true;
 }
 
 /**
@@ -44,6 +46,7 @@ async function waitingChat(options: ChatOptions = {}) {
 			label: "Wait for subagent",
 			description: "Waits for the subagent and returns its result",
 			parameters: Type.Object({}),
+			...(options.oversized ? { maxResultSizeChars: 10 } : {}),
 			execute: async () => {
 				const host = harness!.session.getAgentTaskHost();
 				const waited = host.waitForTask(taskId!);
@@ -186,6 +189,7 @@ describe("a subagent's completion notice after a tool returned its result (#7177
 			3,
 			"a tool_result handler replaced what the model receives",
 		);
+		assert.equal(await modelRequests({ oversized: true }), 3, "the result was too large and the model got a pointer");
 	});
 
 	test("print mode prints the answer, not a reply to the notice (#7177)", async () => {
