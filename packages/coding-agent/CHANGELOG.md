@@ -10,6 +10,7 @@
 
 ### Added
 
+- After a tool call fails the same way 25 times in a row, the agent stops instead of asking the model again, and the result's last line says why and what to change. Polling a server until it starts and retries you ask for stay well below that. See [Repeated failures](/libraries/agent-core#repeated-failures)
 - When the model repeats a tool call that already failed the same way, its result ends with one line that says how many times the call has failed and that the error above says what to change, so the model stops repeating a call that can't work. Calls still run as before, so a model polling a server until it starts isn't stopped. See [Repeated failures](/libraries/agent-core#repeated-failures)
 - Added `atomic blockdiff create|apply|view|probe` CLI commands for creating, applying, inspecting, and probing block-level `.bdiff` file diffs (derived from [CognitionAI/blockdiff](https://github.com/CognitionAI/blockdiff) at commit `8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c`). Uses probe-verified metadata-only CoW extent diffing on Linux XFS (`reflink=1`) and btrfs and portable 4 KiB content diffing on macOS, Windows, and other Linux filesystems, with strict input validation, `--no-base` compact interop, `--verify` read-back hashing, and atomic temp-file writes.
 - Exported `isSearchToolResult`, `createTodoToolDefinition`, and `TodoToolDetails` from `@bastani/atomic` alongside the other built-in tool result guards, tool definition factories, and detail types ([#7040](https://github.com/bastani-inc/atomic/pull/7040))

@@ -490,7 +490,15 @@ The wording depends on where the call failed:
 | `prepareArguments` or schema validation | `... The error above says what to change; don't repeat the call unchanged.` | The count is followed by `and was not run`, because rejected arguments never reach `execute()` |
 | Anywhere else: an unknown tool name, a `beforeToolCall` block, `execute()`, or `afterToolCall` | `... The error above says what to change; repeat it unchanged only if something it depends on has changed.` | The same line |
 
-The line never stops a call from running. The loop prepares, validates and runs every call as usual, and adds the line only to a failure that has already happened, so polling a server until it starts keeps working. The rules that decide what counts:
+No call is ever skipped. The loop prepares, validates and runs every call as usual, and adds the line only to a failure that has already happened, so polling a server until it starts keeps working.
+
+After 25 identical failures in a row, the loop stops the run instead of asking the model for another response. The 25th call still runs. Its line then says that the agent stopped and what to change, and the result carries `terminate: true`. "In a row" means no other tool result and no user message came between the failures. The run ends after that tool batch when every call in the batch ends it, as with any `terminate: true` result. For example, a model that keeps polling a server that never starts gets this line on its 25th identical `curl` call:
+
+```text
+This exact call failed the same way 25 times in a row, so the agent stopped after this call. The error above says what to change. To wait for something to become ready, run one command that retries with a pause.
+```
+
+The rules that decide what counts:
 
 - **Arguments:** compared as JSON with object keys sorted, so `{ "a": 1, "b": 2 }` and `{ "b": 2, "a": 1 }` match. Each earlier result is compared with the call that issued it, even when a provider reuses a call ID. Arguments that can't be serialized as JSON, such as a `BigInt`, never match, so their failures get no line.
 - **Error text:** the result's text parts, without an earlier repeated-failure line.
