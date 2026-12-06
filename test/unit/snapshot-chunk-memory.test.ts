@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { zstdCompressSync } from "node:zlib";
 import { afterAll, describe, test } from "vitest";
 import { dataObjectKey, openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
-import { reassembleBdiffFromChunks } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { bucketFromV3Chunk, reassembleBdiffFromBuckets } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 /**
  * A stored snapshot can name chunks as large as the chunk size allows. Reassembling them must stream each
@@ -67,11 +67,11 @@ describe("reassembling stored chunks", () => {
 			try {
 				const rssBefore = residentBytes("VmRSS");
 				writeFileSync("/proc/self/clear_refs", "5");
-				await reassembleBdiffFromChunks(store, {
+				await reassembleBdiffFromBuckets(store, {
 					targetSize: 4 * chunkSize,
 					baseSize: 4 * chunkSize,
 					chunkSizeBytes: chunkSize,
-					chunks,
+					buckets: chunks.map((c) => bucketFromV3Chunk(c, 1)),
 					outBdiffPath: join(root, "out.bdiff"),
 				});
 				const growth = residentBytes("VmHWM") - rssBefore;

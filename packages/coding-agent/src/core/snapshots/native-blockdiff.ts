@@ -6,6 +6,7 @@
 import type {
 	BlockdiffApplyOptions,
 	BlockdiffApplyResult,
+	BlockdiffBlockHashesResult,
 	BlockdiffCapabilities,
 	BlockdiffCreateOptions,
 	BlockdiffCreateResult,
@@ -23,6 +24,8 @@ export interface NativeBlockdiffBinding {
 	blockdiffCreate(options: BlockdiffCreateOptions): Promise<BlockdiffCreateResult>;
 	blockdiffApply(options: BlockdiffApplyOptions): Promise<BlockdiffApplyResult>;
 	blockdiffCloneFile(source: string, destination: string): Promise<boolean>;
+	/** SHA-256 of every 4 KiB block of a file, and of the whole file, on a blocking thread. */
+	blockdiffBlockHashes(filePath: string): Promise<BlockdiffBlockHashesResult>;
 	blockdiffHashSegments(filePath: string, segmentBytes: number): Promise<BlockdiffSegmentHashesResult>;
 	blockdiffVerifySegmentHashes(
 		filePath: string,
@@ -47,6 +50,7 @@ export function loadNativeBlockdiff(): NativeBlockdiffBinding {
 		typeof binding.blockdiffCreate !== "function" ||
 		typeof binding.blockdiffApply !== "function" ||
 		typeof binding.blockdiffCloneFile !== "function" ||
+		typeof binding.blockdiffBlockHashes !== "function" ||
 		typeof binding.blockdiffHashSegments !== "function" ||
 		typeof binding.blockdiffVerifySegmentHashes !== "function" ||
 		typeof binding.secretScanFind !== "function" ||

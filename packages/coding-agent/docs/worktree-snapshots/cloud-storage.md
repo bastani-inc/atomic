@@ -458,7 +458,7 @@ Prepared repository bases are shared across sessions for the same repository and
 - **URL:** `snapshots.baseStorage`, `ATOMIC_SNAPSHOTS_BASE_STORAGE`, `--base-storage URL` / `--snapshots-base-storage URL`, or SDK `snapshots.baseStorage`.
 - **Optional separate credential (host-only, forbidden in `settings.json`):** `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`, `--base-credential-file PATH` / `--snapshots-base-credential-file PATH`, or SDK `snapshots.baseCredentialFile` / `snapshots.baseCredential`.
 
-When `snapshots.baseStorage` is set, Atomic downloads and verifies prepared bases from `baseStorage` while writing session chunks, manifests, and chain heads to `snapshots.storage`. With client-side encryption enabled (`snapshots.encryption.mode: "aes-256-gcm"`), `snapshots.baseStorage` is read using the same encryption key as the snapshots—prepare its bases with that key, because sessions with different keys can't share one base store (see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)).
+When `snapshots.baseStorage` is set, Atomic downloads and verifies prepared bases from `baseStorage` while writing session diffs, manifests, and chain heads to `snapshots.storage`. With client-side encryption enabled (`snapshots.encryption.mode: "aes-256-gcm"`), `snapshots.baseStorage` is read using the same encryption key as the snapshots—prepare its bases with that key, because sessions with different keys can't share one base store (see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)).
 
 ### Trust model for storage write access
 
@@ -472,7 +472,7 @@ Follow these access boundaries:
 
 ### What stays visible with client-side encryption
 
-When `snapshots.encryption.mode` is `"aes-256-gcm"`, Atomic encrypts snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before uploading—and rejects plaintext base descriptors with no fallback. It also stores each data chunk under a name computed from the key (`data/keyed/...`), so an object's name doesn't reveal which content it holds.
+When `snapshots.encryption.mode` is `"aes-256-gcm"`, Atomic encrypts snapshot diff objects, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before uploading—and rejects plaintext base descriptors with no fallback. It also stores each data object under a name computed from the key (`data/keyed/...`), so an object's name doesn't reveal which content it holds.
 
 Chain heads (`heads/CHAIN_ID.json`) stay plaintext so cloud conditional compare-and-swap fencing works directly without a separate coordinator. As other encrypted object-store snapshot tools (such as restic and kopia) document, anyone who can read the storage location can still see:
 
@@ -544,7 +544,7 @@ Server-side encryption (SSE) is on by default on every cloud provider:
 
 ### Opt in to client-side encryption
 
-To encrypt snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before they leave the machine, opt in to AES-256-GCM client-side encryption (when enabled, Atomic rejects plaintext base descriptors with no fallback; chain heads remain plaintext—see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)):
+To encrypt snapshot diff objects, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before they leave the machine, opt in to AES-256-GCM client-side encryption (when enabled, Atomic rejects plaintext base descriptors with no fallback; chain heads remain plaintext—see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)):
 
 1. Generate a 256-bit key and save it with owner-only permissions. On Linux and macOS, Atomic reads the key file only when it's a regular file you own with mode `0600`, not a link. It checks the mode and owner, not ACLs: on macOS, an ACL can still let others read a `0600` file, so check with `ls -le` that the file has none, and remove any with `chmod -N`:
 
@@ -679,7 +679,7 @@ atomic snapshots collect --grace 600 --no-active-writers
 Garbage collection follows these safety rules:
 
 - **Marks all live references:** Collection scans all chain heads, every retained generation in each chain's history, and every published prepared base (`bases/BASE_ID.json`), keeping every referenced chunk and compact base object alive.
-- **Prunes superseded manifests:** Collection removes superseded version-3 manifests past the grace window when their chain's live head is newer, while preserving every active generation's manifest.
+- **Prunes superseded manifests:** Collection removes superseded version-3 and version-4 manifests past the grace window when their chain's live head is newer, while preserving every active generation's manifest.
 - **Respects server clocks and the grace window:** Object ages, re-stamps, and collection locks use the storage service's clock, not the local machine's clock. Passing `--grace` under `1800` seconds (including `0`, half the 3600-second default) requires `--no-active-writers` (SDK `noActiveWriters: true`), an assertion by the caller that no snapshot save runs against this storage during collection (`--dry-run` doesn't require `--no-active-writers`).
 - **Retiring unused prepared bases:** Because published bases in `bases/` are kept live even before any snapshot uses them, retire an old prepared base by deleting its `bases/BASE_ID.json` metadata object (replace `BASE_ID` with the base identifier). The next `collect` run removes its compact data object after no manifest references it.
 
@@ -774,7 +774,7 @@ You can test cloud snapshot storage locally without a cloud account by running A
 
 ## Cost estimates
 
-Because snapshots store only changed 8 MiB chunks compressed with zstd and deduplicate identical content by SHA-256, storage usage stays proportional to changed blocks rather than full virtual disk sizes. The following table gives approximate monthly cloud storage footprints:
+Because each save usually stores only the blocks that changed since the save before it (now and then a whole 8 MiB region again), compressed with zstd, and identical objects deduplicate by SHA-256, storage usage stays proportional to changed blocks rather than full virtual disk sizes. The following table gives approximate monthly cloud storage footprints:
 
 | Workload | Typical stored size | Approximate cloud storage cost per month |
 | --- | --- | --- |

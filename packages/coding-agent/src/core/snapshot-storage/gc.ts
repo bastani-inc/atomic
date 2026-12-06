@@ -203,6 +203,11 @@ export async function forgetManifest(
 	}
 }
 
+/** Manifest versions with a chain, generation and history the collector follows (3: one object per bucket, 4: layers). */
+function isChainManifestVersion(version: unknown): boolean {
+	return version === 3 || version === 4;
+}
+
 /**
  * Refuses an object that client-side encryption wrote, read from a store opened without it: the collector stops on
  * the setting to change, deleting nothing, instead of reporting the object as damaged.
@@ -1100,7 +1105,7 @@ export async function collectSnapshotStoreGarbage(
 				problem = `belongs to chain "${entry.chain}" instead of "${expected.chain}"`;
 			} else if (
 				expected?.generation !== undefined &&
-				entry.version === 3 &&
+				isChainManifestVersion(entry.version) &&
 				entry.generation !== expected.generation
 			) {
 				problem = `has generation ${String(entry.generation)} instead of ${expected.generation}`;
@@ -1133,7 +1138,7 @@ export async function collectSnapshotStoreGarbage(
 				// extractManifestDataKeys raises the fail-closed corrupt error when this manifest is marked.
 				return [];
 			}
-			if (parsed?.version !== 3 || parsed.history === undefined) return [];
+			if (!isChainManifestVersion(parsed?.version) || parsed.history === undefined) return [];
 			if (!Array.isArray(parsed.history)) {
 				throw corruptMark(manifestKey, `Snapshot manifest "${manifestKey}" has a history that is not a list`);
 			}
@@ -1260,7 +1265,7 @@ export async function collectSnapshotStoreGarbage(
 				const pastGrace = graceSeconds === 0 || meta.lastModified.getTime() <= manifestGraceCutoffMs;
 				const liveChainHeadGen = entry.chain !== undefined ? liveHeadGenByChain.get(entry.chain) : undefined;
 				const supersededByLiveHead =
-					entry.version === 3 &&
+					isChainManifestVersion(entry.version) &&
 					liveChainHeadGen !== undefined &&
 					entry.generation !== undefined &&
 					liveChainHeadGen > entry.generation;

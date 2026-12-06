@@ -1,0 +1,3 @@
+### Changed
+
+- A worktree snapshot save usually reads and uploads only the 4 KiB blocks that changed since the save before it, instead of every 8 MiB region that changed. Manifest v4 stores each region as a stack of up to 8 zstd-compressed layers. A region with 8 layers, or whose layers would hold more than the region, is stored whole again. With `snapshots.keepGenerations` set, a save stops naming bytes that only pruned generations had, and a fork from other storage copies only the forked generation's bytes. Manifest v3 snapshots still restore, and `atomic snapshots collect` follows version 3 and version 4 manifests. ([#7169](https://github.com/bastani-inc/atomic/pull/7169))

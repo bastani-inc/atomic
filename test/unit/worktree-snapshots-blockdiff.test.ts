@@ -169,7 +169,7 @@ afterEach(() => {
 	}
 });
 
-describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mismatch)", () => {
+describe("Disk-image worktree snapshots (manifest layout, base cache, fencing, os-mismatch)", () => {
 	test("prepares a base, clones worktree, sleeps via checkpoint + zstd, wakes byte-identically, enforces ABA fencing and conflict detail across SDK/CLI/RPC", async () => {
 		const root = makeTempDir("atomic-img-e2e-");
 		const storeDir = join(root, "store");
@@ -257,24 +257,28 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.ok(mock.calls.some((c) => c.startsWith("checkpoint:")));
 		assert.ok(mock.calls.includes("release"));
 
-		// Verify Manifest v3 chunked layout on disk.
+		// Verify the manifest's bucket layout on disk.
 		const manifestPath = join(storeDir, "manifests", `${saved1.snapshotId}.json`);
 		const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
 			version: number;
 			os: string;
 			imageFormat: string;
 			base: { baseId: string; compactKey: string };
-			diff: { chunkSizeBytes: number; chunks: { dataKey: string; encoding: string }[]; targetRawSha256?: string };
+			diff: {
+				chunkSizeBytes: number;
+				buckets: { layers: { dataKey: string; encoding: string }[] }[];
+				targetRawSha256?: string;
+			};
 			blobs: string[];
 		};
-		assert.equal(manifest.version, 3);
+		assert.equal(manifest.version, 4);
 		assert.equal(manifest.os, process.platform);
-		assert.ok(manifest.diff.chunks.length >= 1);
-		assert.equal(manifest.diff.chunks[0]!.encoding, "zstd");
+		assert.ok(manifest.diff.buckets.length >= 1);
+		assert.equal(manifest.diff.buckets[0]!.layers[0]!.encoding, "zstd");
 		assert.ok(manifest.diff.targetRawSha256);
 		assert.ok(manifest.blobs.includes(manifest.base.compactKey));
-		for (const chunk of manifest.diff.chunks) {
-			assert.ok(manifest.blobs.includes(chunk.dataKey));
+		for (const layer of manifest.diff.buckets.flatMap((b) => b.layers)) {
+			assert.ok(manifest.blobs.includes(layer.dataKey));
 		}
 
 		// Unchanged fast-path uploads 0 bytes.
@@ -996,37 +1000,40 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		if (!gen1.saved) throw new Error("unreachable");
 		assert.equal(gen1.generation, 1);
 
-		const m1 = JSON.parse(readFileSync(join(storeA, "manifests", `${gen1.snapshotId}.json`), "utf8")) as {
-			diff: { chunks: { bucket: number; dataKey: string }[] };
-		};
+		type Layered = { diff: { buckets: { bucket: number; layers: { dataKey: string; rawBytes: number }[] }[] } };
+		const m1 = JSON.parse(readFileSync(join(storeA, "manifests", `${gen1.snapshotId}.json`), "utf8")) as Layered;
 		assert.deepEqual(
-			m1.diff.chunks.map((c) => c.bucket),
+			m1.diff.buckets.map((b) => b.bucket),
 			[1, 4],
 		);
-		const bucket4KeyGen1 = m1.diff.chunks.find((c) => c.bucket === 4)!.dataKey;
+		const bucket4Gen1 = m1.diff.buckets.find((b) => b.bucket === 4)!;
 
-		// Gen 2: edit ONLY bucket 1; bucket 4 is completely untouched -> MUST reuse exact bucket 4 dataKey!
+		// Gen 2: edit ONLY bucket 1; bucket 4 is untouched, so it keeps exactly its stored layer.
 		writeImageBlock(initA.imagePath, chunkSizeBytes * 1 + 4096, 0x32, 8192);
 		const gen2 = await saveSnapshot({ cwd: mountA, chain: "rb-chain", snapshots: snapshotsA, agentDir, env: {} });
 		assert.equal(gen2.saved, true);
 		if (!gen2.saved) throw new Error("unreachable");
 		assert.equal(gen2.generation, 2);
 
-		const m2 = JSON.parse(readFileSync(join(storeA, "manifests", `${gen2.snapshotId}.json`), "utf8")) as {
-			diff: { chunks: { bucket: number; dataKey: string }[] };
-		};
-		assert.equal(m2.diff.chunks.find((c) => c.bucket === 4)!.dataKey, bucket4KeyGen1);
-		assert.notEqual(
-			m2.diff.chunks.find((c) => c.bucket === 1)!.dataKey,
-			m1.diff.chunks.find((c) => c.bucket === 1)!.dataKey,
+		const m2 = JSON.parse(readFileSync(join(storeA, "manifests", `${gen2.snapshotId}.json`), "utf8")) as Layered;
+		assert.deepEqual(
+			m2.diff.buckets.find((b) => b.bucket === 4),
+			bucket4Gen1,
 		);
+		// Bucket 1 keeps its first layer and adds one holding only the two blocks that changed.
+		const bucket1Gen1 = m1.diff.buckets.find((b) => b.bucket === 1)!;
+		const bucket1Gen2 = m2.diff.buckets.find((b) => b.bucket === 1)!;
+		assert.deepEqual(bucket1Gen2.layers[0], bucket1Gen1.layers[0]);
+		assert.equal(bucket1Gen2.layers.length, 2);
+		assert.equal(bucket1Gen2.layers[1]!.rawBytes, 8192);
 
 		// GC with grace=0 MUST preserve BOTH gen 1 and gen 2 chunks (default keepGenerations = unlimited)!
 		const rawStoreA = await openSnapshotObjectStore({ url: fileUrl(storeA), cacheMaxBytes: 0 });
 		try {
 			await collectSnapshotStoreGarbage(rawStoreA, { graceSeconds: 0, noActiveWriters: true });
-			assert.ok(await rawStoreA.head(m1.diff.chunks[0]!.dataKey), "GC must keep gen 1's chunk alive");
-			assert.ok(await rawStoreA.head(m2.diff.chunks[0]!.dataKey), "GC must keep gen 2's chunk alive");
+			for (const layer of [...m1.diff.buckets, ...m2.diff.buckets].flatMap((b) => b.layers)) {
+				assert.ok(await rawStoreA.head(layer.dataKey), `GC must keep stored layer ${layer.dataKey} alive`);
+			}
 			assert.ok(await rawStoreA.head(prepared.base.compactKey), "GC must keep base alive");
 		} finally {
 			await rawStoreA.close();
@@ -1205,7 +1212,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 			env: {},
 		});
 
-		// Gen 1 (writes bucket 1 + bucket 2) with opaque attestation stored in Manifest v3.
+		// Gen 1 (writes bucket 1 + bucket 2) with opaque attestation stored in its manifest.
 		writeImageBlock(initA.imagePath, chunkSizeBytes * 1 + 4096, 0x71, 8192);
 		writeImageBlock(initA.imagePath, chunkSizeBytes * 2 + 4096, 0x72, 8192);
 		const gen1 = await saveSnapshot({ cwd: mountA, chain: "attested-chain", snapshots, agentDir, env: {} });
@@ -1218,12 +1225,12 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 			baseId: prepared.base.baseId,
 		});
 
-		// Check stable top-level Manifest v3 read-only host fields (`generation`, `baseId`, `attestation`).
+		// Check stable top-level manifest read-only host fields (`generation`, `baseId`, `attestation`).
 		const m1 = JSON.parse(readFileSync(join(storeDir, "manifests", `${gen1.snapshotId}.json`), "utf8")) as {
 			generation: number;
 			baseId: string;
 			attestation?: { signer: string; generation: number };
-			diff: { chunks: { bucket: number; dataKey: string }[] };
+			diff: { buckets: { bucket: number; layers: { dataKey: string }[] }[] };
 		};
 		assert.equal(m1.generation, 1);
 		assert.equal(m1.baseId, prepared.base.baseId);
@@ -1271,8 +1278,8 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		try {
 			const gcRes = await collectSnapshotStoreGarbage(rawStore, { graceSeconds: 0, noActiveWriters: true });
 			assert.ok(gcRes.prunedManifests?.includes(`manifests/${gen1.snapshotId}.json`));
-			for (const chunk of m1.diff.chunks) {
-				assert.ok(await rawStore.head(chunk.dataKey), `fork-shared chunk ${chunk.dataKey} must never be collected`);
+			for (const layer of m1.diff.buckets.flatMap((b) => b.layers)) {
+				assert.ok(await rawStore.head(layer.dataKey), `fork-shared layer ${layer.dataKey} must never be collected`);
 			}
 		} finally {
 			await rawStore.close();
@@ -2034,7 +2041,7 @@ while True:
 		// 8. Hostile oversized chunkSizeBytes (1 GiB zstd zip-bomb) MUST be rejected as `corrupt` BEFORE downloading!
 		const freshManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as {
 			base: { rawSha256: string };
-			diff: { chunkSizeBytes: number; diffDataBytes: number; storedBytes: number; chunks: unknown[] };
+			diff: { chunkSizeBytes: number; diffDataBytes: number; storedBytes: number; buckets: unknown[] };
 		};
 		freshManifest.base.rawSha256 = prepared.base.rawSha256;
 		freshManifest.diff.chunkSizeBytes = 1024 * 1024 * 1024;

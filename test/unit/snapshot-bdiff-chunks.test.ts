@@ -12,13 +12,16 @@ import {
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
+	type BlockdiffManifestBucket,
 	type BlockdiffManifestChunk,
+	bucketFromV3Chunk,
 	isSnapshotError,
-	materializeSingleChunkFromBdiff,
+	materializeFullBucketLayer,
+	planBucketLayers,
 	readBdiffHeader,
-	reassembleBdiffFromChunks,
+	reassembleBdiffFromBuckets,
 	runBounded,
-	splitBdiffIntoAlignedChunks,
+	type SnapshotCompressionMode,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
 const tempDirs: string[] = [];
@@ -88,6 +91,79 @@ function writeBdiff(dir: string, name: string, bytes: Buffer): string {
 function corruptWith(pattern: RegExp): (error: unknown) => boolean {
 	return (error) =>
 		isSnapshotError(error) && error.code === "corrupt" && error.retryable === false && pattern.test(error.message);
+}
+
+/** A bucket stored as one layer, read back as the single chunk it is. */
+function chunkOf(bucket: BlockdiffManifestBucket): BlockdiffManifestChunk {
+	assert.equal(bucket.layers.length, 1, `bucket ${bucket.bucket} has one layer`);
+	const [layer] = bucket.layers;
+	return {
+		bucket: bucket.bucket,
+		ranges: bucket.ranges,
+		dataKey: layer!.dataKey,
+		dataSha256: layer!.dataSha256,
+		dataBytes: layer!.dataBytes,
+		encoding: layer!.encoding,
+		rawSha256: bucket.rawSha256,
+		rawBytes: bucket.rawBytes,
+	};
+}
+
+/** Plans a first save of `path` (or one over `previousChunks`) and reads each planned bucket as one chunk. */
+async function splitIntoChunks(
+	path: string,
+	options: {
+		readonly tempDir: string;
+		readonly chunkSizeBytes: number;
+		readonly compression: SnapshotCompressionMode;
+		readonly previousChunks?: readonly BlockdiffManifestChunk[];
+		readonly concurrency?: number;
+	},
+) {
+	const plan = await planBucketLayers(path, {
+		tempDir: options.tempDir,
+		chunkSizeBytes: options.chunkSizeBytes,
+		compression: options.compression,
+		generation: 1,
+		...(options.previousChunks ? { headBuckets: options.previousChunks.map((c) => bucketFromV3Chunk(c, 1)) } : {}),
+		...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
+	});
+	return {
+		...plan,
+		chunks: plan.buckets.map((p) => ({
+			chunk: chunkOf(p.bucket),
+			filePath: p.newLayers[0]?.filePath,
+			reusedFromHead: p.newLayers.length === 0,
+		})),
+	};
+}
+
+/** Stores one whole bucket again from `path`, as a save does for a bucket whose stored object is gone. */
+async function rebuildChunk(path: string, chunk: BlockdiffManifestChunk, chunkSizeBytes: number, tempDir: string) {
+	return (
+		await materializeFullBucketLayer(path, bucketFromV3Chunk(chunk, 1), {
+			chunkSizeBytes,
+			tempDir,
+			compression: chunk.encoding,
+			generation: 1,
+		})
+	).filePath;
+}
+
+/** Reassembles chunks stored one per bucket. */
+function reassembleChunks(
+	store: SnapshotObjectStore,
+	options: Omit<Parameters<typeof reassembleBdiffFromBuckets>[1], "buckets" | "onChunkDone"> & {
+		readonly chunks: readonly BlockdiffManifestChunk[];
+		readonly onChunkDone?: (chunk: BlockdiffManifestChunk, bytesDone: number, bytesTotal: number) => void;
+	},
+) {
+	const { chunks, onChunkDone, ...rest } = options;
+	return reassembleBdiffFromBuckets(store, {
+		...rest,
+		buckets: chunks.map((c) => bucketFromV3Chunk(c, 1)),
+		...(onChunkDone ? { onChunkDone: (bucket, done, total) => onChunkDone(chunkOf(bucket), done, total) } : {}),
+	});
 }
 
 const TARGET = 10 * KIB4 + 100;
@@ -263,7 +339,7 @@ describe("bdiff header parsing", () => {
 		const dir = makeTempDir();
 		const good = sampleBdiff(dir);
 		const bad = writeBdiff(dir, "bad.bdiff", Buffer.alloc(KIB4));
-		const first = await splitBdiffIntoAlignedChunks(good, {
+		const first = await splitIntoChunks(good, {
 			tempDir: join(dir, "chunks"),
 			chunkSizeBytes: CHUNK,
 			compression: "none",
@@ -272,12 +348,12 @@ describe("bdiff header parsing", () => {
 		for (let i = 0; i < 40; i += 1) {
 			await readBdiffHeader(good);
 			await readBdiffHeader(bad).catch(() => undefined);
-			await splitBdiffIntoAlignedChunks(good, {
+			await splitIntoChunks(good, {
 				tempDir: join(dir, "chunks"),
 				chunkSizeBytes: CHUNK,
 				compression: "none",
 			});
-			await materializeSingleChunkFromBdiff(good, first.chunks[0]!.chunk, CHUNK, join(dir, "chunks"));
+			await rebuildChunk(good, first.chunks[0]!.chunk, CHUNK, join(dir, "chunks"));
 		}
 		const after = readdirSync("/proc/self/fd").length;
 		assert.ok(after - before < 10, `descriptors grew from ${before} to ${after}`);
@@ -288,7 +364,7 @@ describe("splitting a bdiff into fixed buckets", () => {
 	test("cuts ranges at bucket boundaries and stores each bucket compressed", async () => {
 		const dir = makeTempDir();
 		const tempDir = join(dir, "work", "chunks");
-		const split = await splitBdiffIntoAlignedChunks(sampleBdiff(dir), {
+		const split = await splitIntoChunks(sampleBdiff(dir), {
 			tempDir,
 			chunkSizeBytes: CHUNK,
 			compression: "zstd",
@@ -333,7 +409,7 @@ describe("splitting a bdiff into fixed buckets", () => {
 
 	test("stores raw bytes when compression is off", async () => {
 		const dir = makeTempDir();
-		const split = await splitBdiffIntoAlignedChunks(sampleBdiff(dir), {
+		const split = await splitIntoChunks(sampleBdiff(dir), {
 			tempDir: join(dir, "chunks"),
 			chunkSizeBytes: CHUNK,
 			compression: "none",
@@ -353,7 +429,7 @@ describe("splitting a bdiff into fixed buckets", () => {
 		const path = sampleBdiff(dir);
 		for (const chunkSizeBytes of [0, KIB4 - 1, KIB4 + 2048, 3 * 2048]) {
 			await assert.rejects(
-				splitBdiffIntoAlignedChunks(path, { tempDir: join(dir, "chunks"), chunkSizeBytes, compression: "zstd" }),
+				splitIntoChunks(path, { tempDir: join(dir, "chunks"), chunkSizeBytes, compression: "zstd" }),
 				(error) =>
 					isSnapshotError(error) &&
 					error.code === "invalid-setting" &&
@@ -362,7 +438,7 @@ describe("splitting a bdiff into fixed buckets", () => {
 				String(chunkSizeBytes),
 			);
 		}
-		const smallest = await splitBdiffIntoAlignedChunks(path, {
+		const smallest = await splitIntoChunks(path, {
 			tempDir: join(dir, "chunks"),
 			chunkSizeBytes: KIB4,
 			compression: "zstd",
@@ -375,14 +451,14 @@ describe("splitting a bdiff into fixed buckets", () => {
 
 	test("reuses unchanged buckets from the previous generation and re-encodes changed ones", async () => {
 		const dir = makeTempDir();
-		const first = await splitBdiffIntoAlignedChunks(sampleBdiff(dir), {
+		const first = await splitIntoChunks(sampleBdiff(dir), {
 			tempDir: join(dir, "first"),
 			chunkSizeBytes: CHUNK,
 			compression: "zstd",
 		});
 		const previous = first.chunks.map((m) => m.chunk);
 
-		const same = await splitBdiffIntoAlignedChunks(sampleBdiff(dir), {
+		const same = await splitIntoChunks(sampleBdiff(dir), {
 			tempDir: join(dir, "same"),
 			chunkSizeBytes: CHUNK,
 			compression: "zstd",
@@ -405,7 +481,7 @@ describe("splitting a bdiff into fixed buckets", () => {
 			"edited.bdiff",
 			bdiffBytes({ targetSize: TARGET, baseSize: 0, ranges: edited }),
 		);
-		const changed = await splitBdiffIntoAlignedChunks(editedPath, {
+		const changed = await splitIntoChunks(editedPath, {
 			tempDir: join(dir, "changed"),
 			chunkSizeBytes: CHUNK,
 			compression: "zstd",
@@ -418,16 +494,17 @@ describe("splitting a bdiff into fixed buckets", () => {
 		assert.notEqual(changed.chunks[3]!.chunk.dataKey, previous[3]!.dataKey);
 		assert.ok(changed.chunks[3]!.filePath);
 
-		const otherEncoding = await splitBdiffIntoAlignedChunks(sampleBdiff(dir), {
+		// Bytes already stored stay in use when the compression setting changes: they still hold the same content.
+		const otherEncoding = await splitIntoChunks(sampleBdiff(dir), {
 			tempDir: join(dir, "other"),
 			chunkSizeBytes: CHUNK,
 			compression: "none",
 			previousChunks: previous,
 		});
-		assert.ok(otherEncoding.chunks.every((m) => !m.reusedFromHead && m.chunk.encoding === "none"));
+		assert.ok(otherEncoding.chunks.every((m) => m.reusedFromHead && m.chunk.encoding === "zstd"));
 
 		const sizeDisagrees = previous.map((chunk) => ({ ...chunk, rawBytes: chunk.rawBytes + 1 }));
-		const notReused = await splitBdiffIntoAlignedChunks(sampleBdiff(dir), {
+		const notReused = await splitIntoChunks(sampleBdiff(dir), {
 			tempDir: join(dir, "size"),
 			chunkSizeBytes: CHUNK,
 			compression: "zstd",
@@ -440,13 +517,13 @@ describe("splitting a bdiff into fixed buckets", () => {
 		const dir = makeTempDir();
 		const path = sampleBdiff(dir);
 		for (const compression of ["zstd", "none"] as const) {
-			const split = await splitBdiffIntoAlignedChunks(path, {
+			const split = await splitIntoChunks(path, {
 				tempDir: join(dir, compression),
 				chunkSizeBytes: CHUNK,
 				compression,
 			});
 			for (const m of split.chunks) {
-				const rebuilt = await materializeSingleChunkFromBdiff(path, m.chunk, CHUNK, join(dir, compression));
+				const rebuilt = await rebuildChunk(path, m.chunk, CHUNK, join(dir, compression));
 				assert.notEqual(rebuilt, m.filePath);
 				assert.deepEqual(
 					readFileSync(rebuilt),
@@ -462,7 +539,7 @@ describe("splitting a bdiff into fixed buckets", () => {
 describe("reassembling a bdiff from stored chunks", () => {
 	async function splitAndUpload(dir: string, compression: "zstd" | "none") {
 		const store = await openLocalStore(join(dir, "store"));
-		const split = await splitBdiffIntoAlignedChunks(sampleBdiff(dir), {
+		const split = await splitIntoChunks(sampleBdiff(dir), {
 			tempDir: join(dir, `chunks-${compression}`),
 			chunkSizeBytes: CHUNK,
 			compression,
@@ -485,7 +562,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 			const out = join(dir, "out.bdiff");
 			const progress: [number, number, number][] = [];
 
-			await reassembleBdiffFromChunks(store, {
+			await reassembleChunks(store, {
 				targetSize: split.targetSize,
 				baseSize: split.baseSize,
 				chunkSizeBytes: CHUNK,
@@ -521,7 +598,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 			.filter((i) => i % 3 !== 2)
 			.map((i) => ({ offset: i * KIB4, data: filled(KIB4, i) }));
 		const path = writeBdiff(dir, "many.bdiff", bdiffBytes({ targetSize: 400 * KIB4, baseSize: 400 * KIB4, ranges }));
-		const split = await splitBdiffIntoAlignedChunks(path, {
+		const split = await splitIntoChunks(path, {
 			tempDir: join(dir, "chunks"),
 			chunkSizeBytes: CHUNK,
 			compression: "zstd",
@@ -530,12 +607,12 @@ describe("reassembling a bdiff from stored chunks", () => {
 		assert.deepEqual([...new Set(split.chunks.map((m) => m.chunk.ranges.length))].sort(), [1, 2]);
 		for (const m of split.chunks) {
 			await uploadChunkFile(store, m.chunk, m.filePath!);
-			const rebuilt = await materializeSingleChunkFromBdiff(path, m.chunk, CHUNK, join(dir, "chunks"));
+			const rebuilt = await rebuildChunk(path, m.chunk, CHUNK, join(dir, "chunks"));
 			assert.equal(sha256(readFileSync(rebuilt)), m.chunk.dataSha256, `bucket ${m.chunk.bucket}`);
 		}
 
 		const out = join(dir, "out.bdiff");
-		await reassembleBdiffFromChunks(store, {
+		await reassembleChunks(store, {
 			targetSize: split.targetSize,
 			baseSize: split.baseSize,
 			chunkSizeBytes: CHUNK,
@@ -552,7 +629,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 		const out = join(dir, "digest.bdiff");
 		const wrongDigest = chunks.map((chunk, i) => (i === 1 ? { ...chunk, dataSha256: "f".repeat(64) } : chunk));
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleChunks(store, {
 				targetSize: split.targetSize,
 				baseSize: split.baseSize,
 				chunkSizeBytes: CHUNK,
@@ -567,7 +644,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 		const dir = makeTempDir();
 		const store = await openLocalStore(join(dir, "store"));
 		const out = join(dir, "empty.bdiff");
-		await reassembleBdiffFromChunks(store, {
+		await reassembleChunks(store, {
 			targetSize: 5 * KIB4,
 			baseSize: 5 * KIB4,
 			chunkSizeBytes: CHUNK,
@@ -596,7 +673,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 			rawBytes: raw.byteLength,
 		};
 		const out = join(dir, "edges.bdiff");
-		await reassembleBdiffFromChunks(store, {
+		await reassembleChunks(store, {
 			targetSize: 4 * CHUNK,
 			baseSize: 4 * CHUNK,
 			chunkSizeBytes: CHUNK,
@@ -661,12 +738,12 @@ describe("reassembling a bdiff from stored chunks", () => {
 		];
 
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, { ...base, chunks: [c1, c0], outBdiffPath: out }),
-			corruptWith(/^Manifest chunks are not strictly ordered by bucket \(0 after 1\)\.$/u),
+			reassembleChunks(store, { ...base, chunks: [c1, c0], outBdiffPath: out }),
+			corruptWith(/^Manifest buckets are not strictly ordered \(0 after 1\)\.$/u),
 		);
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, { ...base, chunks: [c2, c2], outBdiffPath: out }),
-			corruptWith(/^Manifest chunks are not strictly ordered by bucket \(2 after 2\)\.$/u),
+			reassembleChunks(store, { ...base, chunks: [c2, c2], outBdiffPath: out }),
+			corruptWith(/^Manifest buckets are not strictly ordered \(2 after 2\)\.$/u),
 		);
 
 		const badRanges: [string, BlockdiffManifestChunk][] = [
@@ -686,18 +763,18 @@ describe("reassembling a bdiff from stored chunks", () => {
 		];
 		for (const [range, chunk] of badRanges) {
 			await assert.rejects(
-				reassembleBdiffFromChunks(store, { ...base, chunks: [chunk], outBdiffPath: out }),
+				reassembleChunks(store, { ...base, chunks: [chunk], outBdiffPath: out }),
 				(error) =>
 					isSnapshotError(error) &&
 					error.code === "corrupt" &&
-					error.message === `Manifest chunk ${chunk.bucket} contains invalid range ${range}.`,
+					error.message === `Manifest bucket ${chunk.bucket} contains invalid bucket range ${range}.`,
 				range,
 			);
 		}
 
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, { ...base, chunks: [{ ...c5, rawBytes: 101 }], outBdiffPath: out }),
-			corruptWith(/^Manifest chunk 5 rawBytes mismatch \(100 vs 101\)\.$/u),
+			reassembleChunks(store, { ...base, chunks: [{ ...c5, rawBytes: 101 }], outBdiffPath: out }),
+			corruptWith(/^Manifest bucket 5 rawBytes \(101\) does not match its ranges \(100\)\.$/u),
 		);
 		assert.equal(existsSync(out), false);
 	});
@@ -711,7 +788,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 
 		const missingSha = sha256(Buffer.from("never uploaded"));
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleChunks(store, {
 				...base,
 				chunks: [chunks[0]!, { ...c5, dataKey: dataObjectKey(missingSha), dataSha256: missingSha }],
 				outBdiffPath: out,
@@ -722,7 +799,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 
 		const notZstdSha = await uploadBytes(store, filled(100, 5));
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleChunks(store, {
 				...base,
 				chunks: [{ ...c5, dataKey: dataObjectKey(notZstdSha), dataSha256: notZstdSha }],
 				outBdiffPath: out,
@@ -734,7 +811,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 		const shortRaw = filled(60, 3);
 		const shortSha = await uploadBytes(store, zstdCompressSync(shortRaw));
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleChunks(store, {
 				...base,
 				chunks: [{ ...c5, dataKey: dataObjectKey(shortSha), dataSha256: shortSha }],
 				outBdiffPath: out,
@@ -746,7 +823,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 		const otherRaw = filled(100, 77);
 		const otherSha = await uploadBytes(store, zstdCompressSync(otherRaw));
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleChunks(store, {
 				...base,
 				chunks: [{ ...c5, dataKey: dataObjectKey(otherSha), dataSha256: otherSha }],
 				outBdiffPath: out,
@@ -762,7 +839,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 
 		const bombSha = await uploadBytes(store, zstdCompressSync(Buffer.alloc(5000)));
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleChunks(store, {
 				...base,
 				chunks: [{ ...c5, dataKey: dataObjectKey(bombSha), dataSha256: bombSha }],
 				outBdiffPath: out,
@@ -776,7 +853,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 		const rawOther = filled(100, 78);
 		const rawOtherSha = await uploadBytes(store, rawOther);
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleChunks(store, {
 				...base,
 				chunks: [
 					{
@@ -811,7 +888,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 		const maxChunk = 64 * 1024 * 1024;
 		for (const chunkSizeBytes of [0, KIB4 - 1, KIB4 + 1, maxChunk + KIB4, 1.5]) {
 			await assert.rejects(
-				reassembleBdiffFromChunks(store, {
+				reassembleChunks(store, {
 					targetSize: TARGET,
 					baseSize: TARGET,
 					chunkSizeBytes,
@@ -829,35 +906,35 @@ describe("reassembling a bdiff from stored chunks", () => {
 		}
 		const base = { targetSize: TARGET, baseSize: TARGET, chunkSizeBytes: CHUNK, outBdiffPath: out };
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, { ...base, chunks: [{ ...c5, rawBytes: CHUNK + 1 }] }),
+			reassembleChunks(store, { ...base, chunks: [{ ...c5, rawBytes: CHUNK + 1 }] }),
 			corruptWith(
 				new RegExp(
-					`^Manifest chunk 5 declares size \\(${CHUNK + 1} raw / ${c5.dataBytes} stored\\) exceeding chunkSizeBytes \\(${CHUNK}\\)\\.$`,
+					`^Manifest bucket 5 declares ${CHUNK + 1} bytes, more than chunkSizeBytes \\(${CHUNK}\\)\\.$`,
 					"u",
 				),
 			),
 		);
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, { ...base, chunks: [{ ...c5, dataBytes: CHUNK + 1024 * 1024 + 1 }] }),
-			corruptWith(/^Manifest chunk 5 declares size /u),
+			reassembleChunks(store, { ...base, chunks: [{ ...c5, dataBytes: CHUNK + 1024 * 1024 + 1 }] }),
+			corruptWith(/^Manifest bucket 5 has a layer of /u),
 		);
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, { ...base, chunks: [{ ...c5, dataBytes: -1 }] }),
-			corruptWith(/^Manifest chunk 5 declares size /u),
+			reassembleChunks(store, { ...base, chunks: [{ ...c5, dataBytes: -1 }] }),
+			corruptWith(/^Manifest bucket 5 has a layer of /u),
 		);
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, { ...base, chunks: [{ ...c5, bucket: 5.5 }] }),
-			corruptWith(/^Manifest chunks are not strictly ordered by bucket/u),
+			reassembleChunks(store, { ...base, chunks: [{ ...c5, bucket: 5.5 }] }),
+			corruptWith(/^Manifest buckets are not strictly ordered/u),
 		);
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleChunks(store, {
 				...base,
 				chunks: [{ ...c5, ranges: [{ offset: 10 * KIB4, length: 99.5 }] }],
 			}),
-			corruptWith(/^Manifest chunk 5 contains invalid range /u),
+			corruptWith(/^Manifest bucket 5 contains invalid bucket range /u),
 		);
 		assert.equal(existsSync(out), false);
-		await reassembleBdiffFromChunks(store, { ...base, chunks: [{ ...c5, dataBytes: CHUNK + 1024 * 1024 }] });
+		await reassembleChunks(store, { ...base, chunks: [{ ...c5, dataBytes: CHUNK + 1024 * 1024 }] });
 		assert.deepEqual((await readBdiffHeader(out)).ranges, c5.ranges);
 	});
 
@@ -867,7 +944,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 		const out = join(dir, "limit.bdiff");
 		const total = split.totalDiffDataBytes;
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleChunks(store, {
 				targetSize: TARGET,
 				baseSize: TARGET,
 				chunkSizeBytes: CHUNK,
@@ -883,7 +960,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 			),
 		);
 		assert.equal(existsSync(out), false);
-		await reassembleBdiffFromChunks(store, {
+		await reassembleChunks(store, {
 			targetSize: TARGET,
 			baseSize: TARGET,
 			chunkSizeBytes: CHUNK,
@@ -924,7 +1001,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 				},
 			} as unknown as SnapshotObjectStore;
 			const out = join(dir, `peak-${chunkSize}-${count}.bdiff`);
-			await reassembleBdiffFromChunks(store, {
+			await reassembleChunks(store, {
 				targetSize: count * chunkSize,
 				baseSize: count * chunkSize,
 				chunkSizeBytes: chunkSize,
@@ -977,7 +1054,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 		} as unknown as SnapshotObjectStore;
 		const out = join(dir, "stopped.bdiff");
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleChunks(store, {
 				targetSize: 40 * CHUNK,
 				baseSize: 40 * CHUNK,
 				chunkSizeBytes: CHUNK,
@@ -1004,7 +1081,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 		const out = join(dir, "tampered.bdiff");
 
 		await assert.rejects(
-			reassembleBdiffFromChunks(store, {
+			reassembleChunks(store, {
 				targetSize: split.targetSize,
 				baseSize: split.baseSize,
 				chunkSizeBytes: CHUNK,

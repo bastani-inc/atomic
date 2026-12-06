@@ -3,10 +3,10 @@
  * (`prepareSnapshotBase`, `ensureSnapshotBase`, `initSnapshotWorktree`), generation history
  * (`listSnapshotGenerations`), read-only chain head (`snapshotHead`), and status (`snapshotStatus`).
  *
- * Manifest v3 stores `.bdiff` range data as fixed logical-bucket content-addressed chunks
- * (default 8 MiB, 4 KiB-aligned, per-chunk zstd level 1) so unchanged regions across generations
- * are stored once, wakes reassemble in parallel for one `blockdiffApply`, and rollback/fork
- * share chunks safely alongside concurrent garbage collection.
+ * Manifest v4 stores `.bdiff` range data in fixed logical buckets (default 8 MiB, 4 KiB-aligned), each a stack of
+ * content-addressed zstd level 1 layers, so a save stores only the blocks that changed since the save before it, wakes
+ * reassemble in parallel for one `blockdiffApply`, and rollback/fork share layers safely alongside concurrent garbage
+ * collection. Manifest v3, one object per bucket, still loads.
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
@@ -52,11 +52,19 @@ import {
 	loadBaseRefFromStore,
 } from "./base-image.js";
 import {
-	materializeSingleChunkFromBdiff,
+	bucketDataObjects,
+	bucketFromV3Chunk,
+	compactPlannedBuckets,
+	diffContentSha256,
+	isWholeBucket,
+	materializeFullBucketLayer,
+	mergeRanges,
+	planBucketLayers,
 	readBdiffHeader,
 	runBounded,
-	splitBdiffIntoAlignedChunks,
+	subtractRanges,
 } from "./bdiff-chunks.js";
+import { deltaFromBlockDigests, readBlockDigests, writeBlockDigests } from "./block-digests.js";
 import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
 import {
 	assertExpectedSnapshotBase,
@@ -120,14 +128,18 @@ import { assertNoSecretsInChangedRanges, readSecretScanValues, type SecretScanSo
 import { type TurnEndSupport, turnEndSupportForWorktree } from "./turn-end.js";
 import {
 	assertValidBaseId,
+	type BlockdiffChunkRange,
 	type BlockdiffImageBaseRef,
+	type BlockdiffImageManifest,
 	type BlockdiffImageManifestV3,
-	type BlockdiffManifestChunk,
+	type BlockdiffManifestBucket,
+	type BlockdiffManifestLayer,
 	cannotWriteMessage,
 	type EnsureSnapshotBaseOptions,
 	type InitSnapshotWorktreeOptions,
 	isSnapshotError,
 	type ListSnapshotGenerationsOptions,
+	MAX_BUCKET_LAYERS,
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
 	type SaveSnapshotOptions,
@@ -157,7 +169,7 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
 const SAFE_SNAPSHOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const MAX_MANIFEST_IMAGE_BYTES = 1024 * 1024 * 1024 * 1024; // 1 TiB upper bound against hostile manifests
 const MAX_MANIFEST_JSON_BYTES = 16 * 1024 * 1024; // 16 MiB upper bound before buffering a manifest into memory
-const ALLOWED_MANIFEST_V3_KEYS = new Set<string>([
+const ALLOWED_MANIFEST_KEYS = new Set<string>([
 	"version",
 	"chain",
 	"snapshotId",
@@ -287,7 +299,7 @@ export function assertValidChainHead(
 export function assertHeadMatchesManifest(
 	chain: string,
 	head: { readonly generation: number; readonly snapshotId: string },
-	manifest: BlockdiffImageManifestV3,
+	manifest: BlockdiffImageManifest,
 ): void {
 	if (manifest.generation !== head.generation) {
 		throw new SnapshotError({
@@ -308,7 +320,7 @@ export function assertHeadMatchesManifest(
 export function assertHistoryRecordMatchesManifest(
 	chain: string,
 	record: Pick<SnapshotGenerationRecord, "generation" | "snapshotId" | "baseId">,
-	manifest: BlockdiffImageManifestV3,
+	manifest: BlockdiffImageManifest,
 ): void {
 	if (manifest.snapshotId !== record.snapshotId) {
 		throw new SnapshotError({
@@ -630,13 +642,13 @@ function refuseEncryptedManifest(raw: Uint8Array, storageUrl: string): void {
 }
 
 /** Loads and strictly validates a v3 chunked disk-image manifest from storage (verifying SHA-256, hashes, keys, and bounds). */
-export async function loadImageManifestV3(
+export async function loadImageManifest(
 	store: SnapshotObjectStore,
 	snapshotId: string,
 	expectedSha256?: string,
 	signal?: AbortSignal,
 	context?: ManifestLoadContext,
-): Promise<BlockdiffImageManifestV3> {
+): Promise<BlockdiffImageManifest> {
 	assertValidSnapshotId(snapshotId);
 	if (expectedSha256 !== undefined && !SHA256_HEX_RE.test(expectedSha256)) {
 		throw corruptManifestError(snapshotId, context, "the manifest checksum recorded for it is not a SHA-256 digest");
@@ -676,21 +688,24 @@ export async function loadImageManifestV3(
 		throw corruptManifestError(snapshotId, context, "its manifest is missing from storage");
 	}
 	refuseEncryptedManifest(raw, store.url);
-	let parsed: Partial<BlockdiffImageManifestV3>;
+	let parsed: Partial<BlockdiffImageManifest>;
 	try {
-		parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<BlockdiffImageManifestV3>;
+		parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<BlockdiffImageManifest>;
 	} catch {
 		throw corruptManifestError(snapshotId, context, "its manifest is not valid JSON");
 	}
-	return validateImageManifestV3(parsed, snapshotId, context);
+	return validateImageManifest(parsed, snapshotId, context);
 }
 
-/** Validates an in-memory or parsed Manifest v3 payload before publication or restore. */
-export function validateImageManifestV3(
-	parsed: Partial<BlockdiffImageManifestV3>,
+/**
+ * Validates an in-memory or parsed manifest before publication or restore. A Manifest v3 comes back as the
+ * Manifest v4 it describes: each of its chunks is a bucket with one layer.
+ */
+export function validateImageManifest(
+	parsed: Partial<BlockdiffImageManifest> | Partial<BlockdiffImageManifestV3>,
 	snapshotId: string,
 	context?: ManifestLoadContext,
-): BlockdiffImageManifestV3 {
+): BlockdiffImageManifest {
 	const failCorrupt = (detail: string): never => {
 		throw corruptManifestError(snapshotId, context, `its manifest is invalid (${detail})`);
 	};
@@ -698,12 +713,12 @@ export function validateImageManifestV3(
 		failCorrupt("manifest root must be a JSON object");
 	}
 	for (const key of Object.keys(parsed as Record<string, unknown>)) {
-		if (!ALLOWED_MANIFEST_V3_KEYS.has(key)) {
+		if (!ALLOWED_MANIFEST_KEYS.has(key)) {
 			failCorrupt(`unexpected top-level field "${key}"`);
 		}
 	}
 	if (
-		parsed.version !== 3 ||
+		(parsed.version !== 3 && parsed.version !== 4) ||
 		parsed.snapshotId !== snapshotId ||
 		typeof parsed.generation !== "number" ||
 		!Number.isSafeInteger(parsed.generation) ||
@@ -729,11 +744,12 @@ export function validateImageManifestV3(
 		typeof parsed.base !== "object" ||
 		!parsed.diff ||
 		typeof parsed.diff !== "object" ||
-		!Array.isArray(parsed.diff.chunks)
+		(parsed.version === 3 && !Array.isArray((parsed.diff as { readonly chunks?: unknown }).chunks)) ||
+		(parsed.version === 4 && !Array.isArray((parsed.diff as { readonly buckets?: unknown }).buckets))
 	) {
-		failCorrupt("does not match chunked disk-image schema v3");
+		failCorrupt(`does not match chunked disk-image schema v${parsed.version === 3 ? 3 : 4}`);
 	}
-	const manifest = parsed as BlockdiffImageManifestV3;
+	const manifest = parsed as BlockdiffImageManifestV3 | BlockdiffImageManifest;
 	try {
 		assertValidBaseId(manifest.base.baseId);
 	} catch {
@@ -790,132 +806,32 @@ export function validateImageManifestV3(
 		manifest.base.imageBytes,
 	);
 	if (segmentStatesProblem !== undefined) failCorrupt(`base.${segmentStatesProblem}`);
-	if (
-		typeof manifest.diff.chunkSizeBytes !== "number" ||
-		!Number.isSafeInteger(manifest.diff.chunkSizeBytes) ||
-		manifest.diff.chunkSizeBytes < 4096 ||
-		manifest.diff.chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES ||
-		manifest.diff.chunkSizeBytes % 4096 !== 0 ||
-		typeof manifest.diff.rangeCount !== "number" ||
-		!Number.isSafeInteger(manifest.diff.rangeCount) ||
-		manifest.diff.rangeCount < 0 ||
-		typeof manifest.diff.rawBdiffSha256 !== "string" ||
-		!SHA256_HEX_RE.test(manifest.diff.rawBdiffSha256) ||
-		(manifest.diff.targetRawSha256 !== undefined &&
-			(typeof manifest.diff.targetRawSha256 !== "string" || !SHA256_HEX_RE.test(manifest.diff.targetRawSha256))) ||
-		typeof manifest.diff.diffDataBytes !== "number" ||
-		!Number.isSafeInteger(manifest.diff.diffDataBytes) ||
-		manifest.diff.diffDataBytes < 0 ||
-		manifest.diff.diffDataBytes > manifest.imageBytes ||
-		typeof manifest.diff.storedBytes !== "number" ||
-		!Number.isSafeInteger(manifest.diff.storedBytes) ||
-		manifest.diff.storedBytes < 0
-	) {
-		failCorrupt("diff header fields are invalid or out of bounds");
-	}
-	let prevBucket = -1;
-	let totalChunkRawBytes = 0;
-	let totalChunkDataBytes = 0;
-	let totalRangeCount = 0;
-	const chunkDataKeys = new Set<string>();
-	for (const chunk of manifest.diff.chunks) {
-		const zstdMaxBytes =
-			typeof chunk?.rawBytes === "number" && Number.isSafeInteger(chunk.rawBytes)
-				? chunk.rawBytes + Math.floor(chunk.rawBytes / 128) + 512
-				: -1;
-		if (
-			typeof chunk !== "object" ||
-			chunk === null ||
-			typeof chunk.bucket !== "number" ||
-			!Number.isSafeInteger(chunk.bucket) ||
-			chunk.bucket <= prevBucket ||
-			typeof chunk.dataSha256 !== "string" ||
-			!SHA256_HEX_RE.test(chunk.dataSha256) ||
-			typeof chunk.rawSha256 !== "string" ||
-			!SHA256_HEX_RE.test(chunk.rawSha256) ||
-			chunk.dataKey !== dataObjectKey(chunk.dataSha256) ||
-			(chunk.encoding !== "zstd" && chunk.encoding !== "none") ||
-			typeof chunk.dataBytes !== "number" ||
-			!Number.isSafeInteger(chunk.dataBytes) ||
-			chunk.dataBytes < 0 ||
-			typeof chunk.rawBytes !== "number" ||
-			!Number.isSafeInteger(chunk.rawBytes) ||
-			chunk.rawBytes < 0 ||
-			chunk.rawBytes > manifest.diff.chunkSizeBytes ||
-			(chunk.encoding === "none" && chunk.dataBytes !== chunk.rawBytes) ||
-			(chunk.encoding === "zstd" && (chunk.dataBytes < 1 || chunk.dataBytes > zstdMaxBytes)) ||
-			!Array.isArray(chunk.ranges) ||
-			chunk.ranges.length === 0
-		) {
-			failCorrupt("chunk entry has invalid bucket, digest, key namespace, encoding, or size bounds");
-		}
-		prevBucket = chunk.bucket;
-		chunkDataKeys.add(chunk.dataKey);
-		const bucketStart = chunk.bucket * manifest.diff.chunkSizeBytes;
-		const bucketEnd = Math.min(bucketStart + manifest.diff.chunkSizeBytes, manifest.imageBytes);
-		if (!(bucketStart < bucketEnd)) {
-			failCorrupt("chunk bucket lies outside imageBytes");
-		}
-		let sumRangeBytes = 0;
-		let prevEnd = -1;
-		for (const r of chunk.ranges) {
-			if (
-				typeof r !== "object" ||
-				r === null ||
-				typeof r.offset !== "number" ||
-				!Number.isSafeInteger(r.offset) ||
-				r.offset < bucketStart ||
-				r.offset % 4096 !== 0 ||
-				typeof r.length !== "number" ||
-				!Number.isSafeInteger(r.length) ||
-				r.length <= 0 ||
-				(r.length % 4096 !== 0 && r.offset + r.length !== manifest.imageBytes) ||
-				r.offset < prevEnd ||
-				r.offset + r.length > bucketEnd
-			) {
-				failCorrupt("chunk range is misaligned, overlapping, or out of bucket/image bounds");
-			}
-			prevEnd = r.offset + r.length;
-			sumRangeBytes += r.length;
-			totalRangeCount += 1;
-		}
-		if (sumRangeBytes !== chunk.rawBytes) {
-			failCorrupt("chunk rawBytes does not match sum of range lengths");
-		}
-		totalChunkRawBytes += chunk.rawBytes;
-		totalChunkDataBytes += chunk.dataBytes;
-	}
-	if (
-		totalRangeCount !== manifest.diff.rangeCount ||
-		totalChunkRawBytes !== manifest.diff.diffDataBytes ||
-		totalChunkDataBytes !== manifest.diff.storedBytes
-	) {
-		failCorrupt("manifest diff totals or rangeCount do not match chunks");
-	}
-	if (!Array.isArray(manifest.blobs) || !manifest.blobs.every((b) => typeof b === "string")) {
+	const diff = validateManifestDiff(manifest, failCorrupt);
+	const normalized: BlockdiffImageManifest = manifest.version === 4 ? manifest : { ...manifest, version: 4, diff };
+	if (!Array.isArray(normalized.blobs) || !normalized.blobs.every((b) => typeof b === "string")) {
 		failCorrupt("blobs must be an array of canonical data keys");
 	}
-	const declaredBlobs = new Set(manifest.blobs);
-	const expectedWithBase = new Set<string>([manifest.base.compactKey, ...chunkDataKeys]);
-	const matchesChunksOnly =
-		declaredBlobs.size === chunkDataKeys.size && [...chunkDataKeys].every((k) => declaredBlobs.has(k));
+	const layerKeys = new Set(bucketDataObjects(normalized.diff.buckets).map((o) => o.key));
+	const declaredBlobs = new Set(normalized.blobs);
+	const expectedWithBase = new Set<string>([normalized.base.compactKey, ...layerKeys]);
+	const matchesLayersOnly = declaredBlobs.size === layerKeys.size && [...layerKeys].every((k) => declaredBlobs.has(k));
 	const matchesWithBase =
 		declaredBlobs.size === expectedWithBase.size && [...expectedWithBase].every((k) => declaredBlobs.has(k));
-	if (manifest.blobs.length !== declaredBlobs.size || (!matchesWithBase && !matchesChunksOnly)) {
-		failCorrupt("blobs must list exactly the referenced chunk keys (and optional base compact key)");
+	if (normalized.blobs.length !== declaredBlobs.size || (!matchesWithBase && !matchesLayersOnly)) {
+		failCorrupt("blobs must list exactly the referenced layer keys (and optional base compact key)");
 	}
-	if (manifest.rolledBackFromGeneration !== undefined) {
+	if (normalized.rolledBackFromGeneration !== undefined) {
 		if (
-			typeof manifest.rolledBackFromGeneration !== "number" ||
-			!Number.isSafeInteger(manifest.rolledBackFromGeneration) ||
-			manifest.rolledBackFromGeneration < 1 ||
-			manifest.rolledBackFromGeneration >= manifest.generation
+			typeof normalized.rolledBackFromGeneration !== "number" ||
+			!Number.isSafeInteger(normalized.rolledBackFromGeneration) ||
+			normalized.rolledBackFromGeneration < 1 ||
+			normalized.rolledBackFromGeneration >= normalized.generation
 		) {
 			failCorrupt("rolledBackFromGeneration must be an integer generation older than this manifest");
 		}
 	}
-	if (manifest.forkedFrom !== undefined) {
-		const ff = manifest.forkedFrom;
+	if (normalized.forkedFrom !== undefined) {
+		const ff = normalized.forkedFrom;
 		if (
 			typeof ff !== "object" ||
 			ff === null ||
@@ -932,32 +848,32 @@ export function validateImageManifestV3(
 			failCorrupt("forkedFrom must name a valid source chain, generation, and snapshotId");
 		}
 		if (
-			manifest.generation !== 1 ||
-			(manifest.history !== undefined && (!Array.isArray(manifest.history) || manifest.history.length > 0)) ||
-			manifest.rolledBackFromGeneration !== undefined
+			normalized.generation !== 1 ||
+			(normalized.history !== undefined && (!Array.isArray(normalized.history) || normalized.history.length > 0)) ||
+			normalized.rolledBackFromGeneration !== undefined
 		) {
 			failCorrupt("forkedFrom is only allowed on generation 1 of a forked chain, with no history and no rollback");
 		}
 	}
 	if (
-		manifest.attestation !== undefined &&
-		(manifest.rolledBackFromGeneration !== undefined || manifest.forkedFrom !== undefined)
+		normalized.attestation !== undefined &&
+		(normalized.rolledBackFromGeneration !== undefined || normalized.forkedFrom !== undefined)
 	) {
 		failCorrupt("a rollback or fork generation carries an attestation the mount helper never made for it");
 	}
-	if (manifest.history !== undefined) {
-		if (!Array.isArray(manifest.history)) {
+	if (normalized.history !== undefined) {
+		if (!Array.isArray(normalized.history)) {
 			failCorrupt("history must be an array");
 		}
 		let prevHistGen = 0;
-		for (const h of manifest.history) {
+		for (const h of normalized.history) {
 			if (
 				typeof h !== "object" ||
 				h === null ||
 				typeof h.generation !== "number" ||
 				!Number.isSafeInteger(h.generation) ||
 				h.generation <= prevHistGen ||
-				h.generation >= manifest.generation ||
+				h.generation >= normalized.generation ||
 				typeof h.snapshotId !== "string" ||
 				!SAFE_SNAPSHOT_ID_RE.test(h.snapshotId) ||
 				h.snapshotId.includes("..") ||
@@ -985,12 +901,217 @@ export function validateImageManifestV3(
 			prevHistGen = h.generation;
 		}
 	}
-	return manifest;
+	return normalized;
+}
+
+/** Why a stored object entry (a v3 chunk or a v4 layer) is invalid, or `undefined` when it is valid. */
+function storedObjectProblem(
+	o: Partial<BlockdiffManifestLayer> | undefined,
+	chunkSizeBytes: number,
+): string | undefined {
+	if (typeof o !== "object" || o === null) return "is not an object";
+	const zstdMaxBytes =
+		typeof o.rawBytes === "number" && Number.isSafeInteger(o.rawBytes)
+			? o.rawBytes + Math.floor(o.rawBytes / 128) + 512
+			: -1;
+	if (
+		typeof o.dataSha256 !== "string" ||
+		!SHA256_HEX_RE.test(o.dataSha256) ||
+		typeof o.rawSha256 !== "string" ||
+		!SHA256_HEX_RE.test(o.rawSha256) ||
+		o.dataKey !== dataObjectKey(o.dataSha256) ||
+		(o.encoding !== "zstd" && o.encoding !== "none") ||
+		typeof o.dataBytes !== "number" ||
+		!Number.isSafeInteger(o.dataBytes) ||
+		o.dataBytes < 0 ||
+		typeof o.rawBytes !== "number" ||
+		!Number.isSafeInteger(o.rawBytes) ||
+		o.rawBytes < 0 ||
+		o.rawBytes > chunkSizeBytes ||
+		(o.encoding === "none" && o.dataBytes !== o.rawBytes) ||
+		(o.encoding === "zstd" && (o.dataBytes < 1 || o.dataBytes > zstdMaxBytes))
+	) {
+		return "has an invalid digest, key namespace, encoding, or size";
+	}
+	return undefined;
+}
+
+/** The byte total of `ranges` when they are sorted, aligned and inside `[start, end)`, or `undefined`. */
+function validRangesBytes(ranges: unknown, start: number, end: number, imageBytes: number): number | undefined {
+	if (!Array.isArray(ranges) || ranges.length === 0) return undefined;
+	let sum = 0;
+	let prevEnd = -1;
+	for (const r of ranges as Partial<BlockdiffChunkRange>[]) {
+		if (
+			typeof r !== "object" ||
+			r === null ||
+			typeof r.offset !== "number" ||
+			!Number.isSafeInteger(r.offset) ||
+			r.offset < start ||
+			r.offset % 4096 !== 0 ||
+			typeof r.length !== "number" ||
+			!Number.isSafeInteger(r.length) ||
+			r.length <= 0 ||
+			(r.length % 4096 !== 0 && r.offset + r.length !== imageBytes) ||
+			r.offset < prevEnd ||
+			r.offset + r.length > end
+		) {
+			return undefined;
+		}
+		prevEnd = r.offset + r.length;
+		sum += r.length;
+	}
+	return sum;
+}
+
+/**
+ * Validates a manifest's `diff` section (v3 chunks or v4 buckets) and returns it as a v4 diff: a v3 chunk becomes a
+ * bucket with one layer.
+ */
+function validateManifestDiff(
+	manifest: BlockdiffImageManifestV3 | BlockdiffImageManifest,
+	failCorrupt: (detail: string) => never,
+): BlockdiffImageManifest["diff"] {
+	const d = manifest.diff as Partial<BlockdiffImageManifestV3["diff"]> & Partial<BlockdiffImageManifest["diff"]>;
+	const digestField = manifest.version === 3 ? d.rawBdiffSha256 : d.contentSha256;
+	if (
+		typeof d.chunkSizeBytes !== "number" ||
+		!Number.isSafeInteger(d.chunkSizeBytes) ||
+		d.chunkSizeBytes < 4096 ||
+		d.chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES ||
+		d.chunkSizeBytes % 4096 !== 0 ||
+		typeof d.rangeCount !== "number" ||
+		!Number.isSafeInteger(d.rangeCount) ||
+		d.rangeCount < 0 ||
+		typeof digestField !== "string" ||
+		!SHA256_HEX_RE.test(digestField) ||
+		(d.targetRawSha256 !== undefined &&
+			(typeof d.targetRawSha256 !== "string" || !SHA256_HEX_RE.test(d.targetRawSha256))) ||
+		typeof d.diffDataBytes !== "number" ||
+		!Number.isSafeInteger(d.diffDataBytes) ||
+		d.diffDataBytes < 0 ||
+		d.diffDataBytes > manifest.imageBytes ||
+		typeof d.storedBytes !== "number" ||
+		!Number.isSafeInteger(d.storedBytes) ||
+		d.storedBytes < 0
+	) {
+		failCorrupt("diff header fields are invalid or out of bounds");
+	}
+	const chunkSizeBytes = d.chunkSizeBytes as number;
+	const bucketBounds = (index: unknown, prev: number): { start: number; end: number } => {
+		if (typeof index !== "number" || !Number.isSafeInteger(index) || index <= prev) {
+			failCorrupt("buckets are not in strictly increasing order");
+		}
+		const start = (index as number) * chunkSizeBytes;
+		const end = Math.min(start + chunkSizeBytes, manifest.imageBytes);
+		if (!(start < end)) failCorrupt("a bucket lies outside imageBytes");
+		return { start, end };
+	};
+
+	let buckets: BlockdiffManifestBucket[];
+	if (manifest.version === 3) {
+		buckets = [];
+		let prev = -1;
+		for (const chunk of (manifest as BlockdiffImageManifestV3).diff.chunks) {
+			const problem = storedObjectProblem(chunk, chunkSizeBytes);
+			if (problem !== undefined) failCorrupt(`chunk entry ${problem}`);
+			const { start, end } = bucketBounds(chunk.bucket, prev);
+			prev = chunk.bucket;
+			const sum = validRangesBytes(chunk.ranges, start, end, manifest.imageBytes);
+			if (sum === undefined) failCorrupt("chunk range is misaligned, overlapping, or out of bucket/image bounds");
+			if (sum !== chunk.rawBytes) failCorrupt("chunk rawBytes does not match sum of range lengths");
+			buckets.push(bucketFromV3Chunk(chunk, manifest.generation));
+		}
+	} else {
+		buckets = [];
+		let prev = -1;
+		for (const bucket of (manifest as BlockdiffImageManifest).diff.buckets as Partial<BlockdiffManifestBucket>[]) {
+			if (typeof bucket !== "object" || bucket === null) failCorrupt("bucket entry is not an object");
+			const { start, end } = bucketBounds(bucket.bucket, prev);
+			prev = bucket.bucket as number;
+			if (
+				typeof bucket.rawSha256 !== "string" ||
+				!SHA256_HEX_RE.test(bucket.rawSha256) ||
+				typeof bucket.rawBytes !== "number" ||
+				!Number.isSafeInteger(bucket.rawBytes) ||
+				bucket.rawBytes < 0 ||
+				bucket.rawBytes > chunkSizeBytes
+			) {
+				failCorrupt("bucket entry has an invalid digest or size");
+			}
+			const sum = validRangesBytes(bucket.ranges, start, end, manifest.imageBytes);
+			if (sum === undefined) failCorrupt("bucket range is misaligned, overlapping, or out of bucket/image bounds");
+			if (sum !== bucket.rawBytes) failCorrupt("bucket rawBytes does not match sum of range lengths");
+			if (!Array.isArray(bucket.layers) || bucket.layers.length < 1 || bucket.layers.length > MAX_BUCKET_LAYERS) {
+				failCorrupt(`a bucket must have 1 to ${MAX_BUCKET_LAYERS} layers`);
+			}
+			let layerRawTotal = 0;
+			let previousGeneration = 1;
+			for (const layer of bucket.layers as Partial<BlockdiffManifestLayer>[]) {
+				const problem = storedObjectProblem(layer, chunkSizeBytes);
+				if (problem !== undefined) failCorrupt(`layer entry ${problem}`);
+				if (
+					typeof layer.generation !== "number" ||
+					!Number.isSafeInteger(layer.generation) ||
+					layer.generation < previousGeneration ||
+					layer.generation > manifest.generation
+				) {
+					failCorrupt("a layer's generation is out of order or newer than the manifest");
+				}
+				previousGeneration = layer.generation as number;
+				const layerSum = validRangesBytes(layer.ranges, start, end, manifest.imageBytes);
+				if (layerSum === undefined)
+					failCorrupt("layer range is misaligned, overlapping, or out of bucket/image bounds");
+				if (layerSum !== layer.rawBytes) failCorrupt("layer rawBytes does not match sum of range lengths");
+				layerRawTotal += layerSum as number;
+			}
+			if (layerRawTotal > 2 * chunkSizeBytes) failCorrupt("a bucket's layers hold more than twice chunkSizeBytes");
+			const covered = mergeRanges(
+				(bucket.layers as BlockdiffManifestLayer[])
+					.flatMap((l) => l.ranges)
+					.slice()
+					.sort((x, y) => x.offset - y.offset),
+			);
+			if (subtractRanges(mergeRanges(bucket.ranges as BlockdiffChunkRange[]), covered).length > 0) {
+				failCorrupt("a bucket has blocks that no layer holds");
+			}
+			buckets.push(bucket as BlockdiffManifestBucket);
+		}
+	}
+	let totalRangeCount = 0;
+	let totalRawBytes = 0;
+	let totalStoredBytes = 0;
+	for (const b of buckets) {
+		totalRangeCount += b.ranges.length;
+		totalRawBytes += b.rawBytes;
+		for (const l of b.layers) totalStoredBytes += l.dataBytes;
+	}
+	if (totalRangeCount !== d.rangeCount || totalRawBytes !== d.diffDataBytes || totalStoredBytes !== d.storedBytes) {
+		failCorrupt("manifest diff totals or rangeCount do not match its buckets");
+	}
+	const contentSha256 = diffContentSha256({
+		chunkSizeBytes,
+		imageBytes: manifest.imageBytes,
+		baseImageBytes: manifest.base.imageBytes,
+		buckets,
+	});
+	if (manifest.version === 4 && d.contentSha256 !== contentSha256) {
+		failCorrupt("diff.contentSha256 does not match its buckets");
+	}
+	return {
+		chunkSizeBytes,
+		buckets,
+		rangeCount: totalRangeCount,
+		diffDataBytes: totalRawBytes,
+		storedBytes: totalStoredBytes,
+		contentSha256,
+		...(d.targetRawSha256 !== undefined ? { targetRawSha256: d.targetRawSha256 } : {}),
+	};
 }
 
 /** Normalizes chronological chain history records, falling back to the head itself if absent. */
 export function extractChainHistory(
-	headManifest: BlockdiffImageManifestV3,
+	headManifest: BlockdiffImageManifest,
 	headGeneration: number,
 	headManifestSha256: string,
 ): readonly SnapshotGenerationRecord[] {
@@ -1026,7 +1147,7 @@ export function buildHeadSummary(
 			readonly updatedAt: string;
 		};
 	},
-	headManifest: BlockdiffImageManifestV3,
+	headManifest: BlockdiffImageManifest,
 ): SnapshotHeadSummary {
 	return {
 		generation: headState.head.generation,
@@ -1124,7 +1245,7 @@ export async function listSnapshotGenerationsInternal(
 			return { chain, generations: [] };
 		}
 		assertValidChainHead(headState.head, chain);
-		const headManifest = await loadImageManifestV3(
+		const headManifest = await loadImageManifest(
 			store,
 			headState.head.snapshotId,
 			headState.head.manifestSha256,
@@ -1874,7 +1995,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 				};
 			}
 			let headManifestError: SnapshotError | undefined;
-			const headManifest = await loadImageManifestV3(
+			const headManifest = await loadImageManifest(
 				store,
 				headState.head.snapshotId,
 				headState.head.manifestSha256,
@@ -2194,7 +2315,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		let expectedHeadGeneration = 0;
 		let expectedEtag: string | undefined;
 		let expectedGeneration: string | undefined;
-		let headManifest: BlockdiffImageManifestV3 | undefined;
+		let headManifest: BlockdiffImageManifest | undefined;
 
 		if (headState) {
 			assertValidChainHead(headState.head, chain);
@@ -2252,7 +2373,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			expectedEtag = headState.etag;
 			expectedGeneration = headState.generation;
 			try {
-				headManifest = await loadImageManifestV3(
+				headManifest = await loadImageManifest(
 					store,
 					headState.head.snapshotId,
 					headState.head.manifestSha256,
@@ -2581,7 +2702,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						targetFile: imagePath,
 						baseFile: localBasePath,
 						engine: "auto",
-						verify: true,
+						verify: false,
 					});
 					await scanChangedRanges({ path: imagePath }, rawBdiffPath);
 					const post = await readBackingFileStamp(imagePath);
@@ -2635,7 +2756,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								targetFd: target.fd,
 								baseFile: localBasePath,
 								engine: "auto",
-								verify: true,
+								verify: false,
 							});
 							await scanChangedRanges({ fd: target.fd }, rawBdiffPath);
 							const post = await readFdStatStamp(target.fd);
@@ -2658,7 +2779,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							targetFile: targetPath,
 							baseFile: localBasePath,
 							engine: "auto",
-							verify: true,
+							verify: false,
 						});
 						await scanChangedRanges({ path: targetPath }, rawBdiffPath);
 						const post = await readBackingFileStamp(targetPath);
@@ -2698,7 +2819,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			usesMountHelper && created.fallbackReason !== undefined
 				? "the mount helper's copy is read through its descriptor, which has no folder to probe for shared extents; using content diffing"
 				: created.fallbackReason;
-		const rawBdiffSha256 = created.bdiffSha256 ?? (await sha256FileStreaming(rawBdiffPath, options.signal)).sha256;
 		const rawBdiffBytes = created.bdiffFileBytes;
 
 		// Only a raw image must keep its base's size; a sparse bundle or dynamic disk file grows as the worktree fills.
@@ -2724,7 +2844,53 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			});
 		}
 
-		// Unchanged fast-path: identical raw .bdiff + identical base against the current head manifest.
+		// The head's buckets, when they were cut the same way, and the blocks that changed since the head was saved,
+		// from the digests of every block of this diff against the digests kept for the head.
+		const headBuckets =
+			headManifest && headManifest.diff.chunkSizeBytes === config.chunkSizeBytes
+				? headManifest.diff.buckets
+				: undefined;
+		const diffHeader = await readBdiffHeader(rawBdiffPath);
+		const digested = await native.blockdiffBlockHashes(rawBdiffPath);
+		const diffDigests = digested.blockHashes.subarray((diffHeader.dataStartOffset / 4096) * 32);
+		const headDigestsBinding =
+			headState && headBuckets
+				? {
+						chain,
+						generation: headState.head.generation,
+						snapshotId: headState.head.snapshotId,
+						manifestSha256: headState.head.manifestSha256,
+					}
+				: undefined;
+		const headRanges = headBuckets?.flatMap((b) => b.ranges) ?? [];
+		const headDigests = headDigestsBinding
+			? await readBlockDigests(stateDir, headDigestsBinding, headRanges)
+			: undefined;
+		const delta = headDigests
+			? deltaFromBlockDigests(diffHeader.ranges, diffDigests, headRanges, headDigests)
+			: undefined;
+		// With snapshots.keepGenerations, the generations older than the last keepGenerations are pruned by this save.
+		const oldestKeptGeneration =
+			config.keepGenerations !== undefined ? nextGenNumber - config.keepGenerations + 1 : undefined;
+		const plan = await planBucketLayers(rawBdiffPath, {
+			tempDir,
+			chunkSizeBytes: config.chunkSizeBytes,
+			compression: config.compression,
+			...(headBuckets ? { headBuckets } : {}),
+			...(delta ? { delta } : {}),
+			generation: nextGenNumber,
+			...(oldestKeptGeneration !== undefined ? { oldestKeptGeneration } : {}),
+			concurrency: 16,
+			signal: options.signal,
+		});
+		const contentSha256 = diffContentSha256({
+			chunkSizeBytes: config.chunkSizeBytes,
+			imageBytes: created.targetSize,
+			baseImageBytes: baseRef.imageBytes,
+			buckets: plan.buckets.map((p) => p.bucket),
+		});
+
+		// Unchanged fast-path: identical diff content + identical base against the current head manifest.
 		// Revalidate that the live store head still matches generation G, return G's committed attestation,
 		// and detach only after verifying durability. A checkpoint the host attested never takes this exit:
 		// it publishes G+1 below, reusing every chunk, so each attested checkpoint has its own generation.
@@ -2733,7 +2899,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			headManifest &&
 			attestation === undefined &&
 			headManifest.base.rawSha256 === baseRef.rawSha256 &&
-			headManifest.diff.rawBdiffSha256 === rawBdiffSha256
+			headManifest.diff.contentSha256 === contentSha256
 		) {
 			const liveHead = await store.getHead(chain, { signal: options.signal });
 			if (!liveHead) {
@@ -2774,6 +2940,10 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						signal: options.signal,
 					});
 			if (baseAlive) {
+				// The diff equals the head's, so its block digests are the head's: keep them for the next save.
+				if (!headDigests && headDigestsBinding) {
+					await writeBlockDigests(stateDir, headDigestsBinding, diffDigests).catch(() => {});
+				}
 				if (localMarker) {
 					const worktreeListingDigest = await listingToRecord;
 					const { worktreeListingDigest: _previousListing, ...markerFields } = localMarker;
@@ -2824,24 +2994,26 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			}
 		}
 
-		// Split `.bdiff` into fixed logical-bucket chunks (reusing unchanged chunks from `headManifest`).
-		const split = await splitBdiffIntoAlignedChunks(rawBdiffPath, {
-			tempDir,
+		// This save publishes a new generation: a bucket whose added layers replaced bytes that only generations no longer
+		// kept need is stored whole again.
+		const plannedBuckets = await compactPlannedBuckets(rawBdiffPath, plan.buckets, {
 			chunkSizeBytes: config.chunkSizeBytes,
+			tempDir,
 			compression: config.compression,
-			previousChunks:
-				headManifest && headManifest.diff.chunkSizeBytes === config.chunkSizeBytes
-					? headManifest.diff.chunks
-					: undefined,
+			generation: nextGenNumber,
+			oldestKeptGeneration,
 			concurrency: 16,
 			signal: options.signal,
 		});
-
-		if (split.totalStoredBytes > config.maxDiffBytes) {
+		const plannedStoredBytes = plannedBuckets.reduce(
+			(sum, p) => sum + p.bucket.layers.reduce((layerSum, l) => layerSum + l.dataBytes, 0),
+			0,
+		);
+		if (plannedStoredBytes > config.maxDiffBytes) {
 			throw new SnapshotError({
 				code: "image-too-large",
 				message:
-					`Chunked snapshot diff is ${formatBytesHuman(split.totalStoredBytes)}, exceeding snapshots.maxDiffBytes ` +
+					`Chunked snapshot diff is ${formatBytesHuman(plannedStoredBytes)}, exceeding snapshots.maxDiffBytes ` +
 					`(${formatBytesHuman(config.maxDiffBytes)}, ${config.maxDiffBytesSource}). Raise snapshots.maxDiffBytes to allow larger snapshots.`,
 				retryable: false,
 			});
@@ -2913,65 +3085,97 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			}
 		}
 
-		// 2. Chunks re-stamp / upload (parallel touch for reused chunks; upload fresh hash if rebuilt).
-		const finalChunks: BlockdiffManifestChunk[] = split.chunks.map((m) => m.chunk);
+		// 2. Layers re-stamp / upload. Every layer kept from an earlier generation is re-stamped; a bucket with a layer no
+		// longer in storage is stored again as one layer read from this diff.
+		const finalBuckets: BlockdiffManifestBucket[] = plannedBuckets.map((p) => p.bucket);
+		const newLayerKeys = new Set(plannedBuckets.flatMap((p) => p.newLayers.map((n) => n.layer.dataKey)));
+		const keptLayers = new Map<string, BlockdiffManifestLayer>();
+		for (const p of plannedBuckets) {
+			for (const l of p.bucket.layers) if (!newLayerKeys.has(l.dataKey)) keptLayers.set(l.dataKey, l);
+		}
+		const missingLayerKeys = new Set<string>();
+		const keptStamps = new Map<string, number | undefined>();
 		await runBounded(
-			split.chunks,
+			[...keptLayers.values()],
 			16,
-			async (item, idx): Promise<void> => {
-				if (item.reusedFromHead) {
-					const touched = await storeRef.touch(item.chunk.dataKey, {
-						expectedSha256: item.chunk.dataSha256,
-						signal: options.signal,
-					});
-					if (touched) {
-						const meta = await storeRef.head(item.chunk.dataKey, { signal: options.signal });
-						restampTrackers.push({
-							key: item.chunk.dataKey,
-							sha256: item.chunk.dataSha256,
-							size: item.chunk.dataBytes,
-							stampMs: meta?.lastModified ? meta.lastModified.getTime() : undefined,
-							rebuildPath: () =>
-								materializeSingleChunkFromBdiff(rawBdiffPath, item.chunk, config.chunkSizeBytes, tempDir!),
-						});
-						return;
-					}
-					// Reused chunk was deleted from storage: materialize and publish under its freshly computed hash
-					// so compression differences across zstd/runtime versions never trigger a hash mismatch.
-					const rebuiltPath = await materializeSingleChunkFromBdiff(
-						rawBdiffPath,
-						item.chunk,
-						config.chunkSizeBytes,
-						tempDir!,
-					);
-					const rebuiltDigest = await sha256FileStreaming(rebuiltPath, options.signal);
-					const rebuiltKey = dataObjectKey(rebuiltDigest.sha256);
-					finalChunks[idx] = {
-						...item.chunk,
-						dataKey: rebuiltKey,
-						dataSha256: rebuiltDigest.sha256,
-						dataBytes: rebuiltDigest.size,
-					};
-					addBlobToPublish(rebuiltDigest.sha256, rebuiltDigest.size, rebuiltPath);
+			async (layer): Promise<void> => {
+				const touched = await storeRef.touch(layer.dataKey, {
+					expectedSha256: layer.dataSha256,
+					signal: options.signal,
+				});
+				if (!touched) {
+					missingLayerKeys.add(layer.dataKey);
 					return;
 				}
-				if (item.filePath) {
-					addBlobToPublish(item.chunk.dataSha256, item.chunk.dataBytes, item.filePath);
-				}
+				const meta = await storeRef.head(layer.dataKey, { signal: options.signal });
+				keptStamps.set(layer.dataKey, meta?.lastModified ? meta.lastModified.getTime() : undefined);
 			},
 			options.signal,
 		);
+		const rebuiltBuckets = new Set<number>();
+		await runBounded(
+			plannedBuckets
+				.map((p, idx) => ({ p, idx }))
+				.filter(({ p }) => p.bucket.layers.some((l) => missingLayerKeys.has(l.dataKey))),
+			16,
+			async ({ p, idx }): Promise<void> => {
+				const rebuilt = await materializeFullBucketLayer(rawBdiffPath, p.bucket, {
+					chunkSizeBytes: config.chunkSizeBytes,
+					tempDir: tempDir!,
+					compression: config.compression,
+					generation: nextGenNumber,
+				});
+				finalBuckets[idx] = { ...p.bucket, layers: [rebuilt.layer] };
+				rebuiltBuckets.add(idx);
+				addBlobToPublish(rebuilt.layer.dataSha256, rebuilt.layer.dataBytes, rebuilt.filePath);
+			},
+			options.signal,
+		);
+		for (const [idx, p] of plannedBuckets.entries()) {
+			if (rebuiltBuckets.has(idx)) continue;
+			for (const n of p.newLayers) addBlobToPublish(n.layer.dataSha256, n.layer.dataBytes, n.filePath);
+		}
+		const referencedKeys = new Set(bucketDataObjects(finalBuckets).map((o) => o.key));
+		for (const [key, stampMs] of keptStamps) {
+			if (!referencedKeys.has(key)) continue;
+			const layer = keptLayers.get(key)!;
+			restampTrackers.push({
+				key,
+				sha256: layer.dataSha256,
+				size: layer.dataBytes,
+				stampMs,
+				rebuildPath: async () => {
+					// A layer holding a whole unchanged bucket is rebuilt from this diff; a patch layer holds older bytes.
+					const whole = finalBuckets.find((b) => isWholeBucket(b) && b.layers[0]!.dataKey === key);
+					if (!whole) {
+						throw new SnapshotError({
+							code: "unreachable",
+							message: `Stored layer "${key}" was deleted before this save committed; save again to store its bucket anew.`,
+							retryable: true,
+						});
+					}
+					return (
+						await materializeFullBucketLayer(rawBdiffPath, whole, {
+							chunkSizeBytes: config.chunkSizeBytes,
+							tempDir: tempDir!,
+							compression: layer.encoding,
+							generation: layer.generation,
+						})
+					).filePath;
+				},
+			});
+		}
 
 		const createdAt = new Date().toISOString();
 		const manifestBlobs = hasExternalBaseStore
-			? [...new Set(finalChunks.map((c) => c.dataKey))].sort()
-			: [...new Set([effectiveBase.compactKey, ...finalChunks.map((c) => c.dataKey)])].sort();
+			? [...referencedKeys].sort()
+			: [...new Set([effectiveBase.compactKey, ...referencedKeys])].sort();
 		const priorHistory =
 			headState && headManifest
 				? extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256)
 				: [];
 
-		const snapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`${createdAt}\0${rawBdiffSha256}\0${randomUUID()}`)).slice(0, 32)}`;
+		const snapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`${createdAt}\0${contentSha256}\0${randomUUID()}`)).slice(0, 32)}`;
 		const manifestKey = manifestObjectKey(snapshotId);
 
 		// History stores all prior generations with their verified manifestSha256; current generation is read from head.
@@ -2980,9 +3184,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				? priorHistory.slice(Math.max(0, priorHistory.length - Math.max(0, config.keepGenerations - 1)))
 				: priorHistory;
 
-		const totalStoredBytes = finalChunks.reduce((sum, c) => sum + c.dataBytes, 0);
-		const manifest: BlockdiffImageManifestV3 = {
-			version: 3,
+		const totalStoredBytes = finalBuckets.reduce(
+			(sum, b) => sum + b.layers.reduce((layerSum, l) => layerSum + l.dataBytes, 0),
+			0,
+		);
+		const manifest: BlockdiffImageManifest = {
+			version: 4,
 			chain,
 			snapshotId,
 			generation: nextGenNumber,
@@ -3013,18 +3220,18 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			},
 			diff: {
 				chunkSizeBytes: config.chunkSizeBytes,
-				chunks: finalChunks,
-				rangeCount: split.totalRangeCount,
-				diffDataBytes: split.totalDiffDataBytes,
+				buckets: finalBuckets,
+				rangeCount: plan.totalRangeCount,
+				diffDataBytes: plan.totalDiffDataBytes,
 				storedBytes: totalStoredBytes,
-				rawBdiffSha256,
+				contentSha256,
 				...(targetRawSha256 ? { targetRawSha256 } : {}),
 			},
 			engine: created.engine,
 			...(keptHistory.length > 0 ? { history: keptHistory } : {}),
 			blobs: manifestBlobs,
 		};
-		validateImageManifestV3(manifest, snapshotId);
+		validateImageManifest(manifest, snapshotId);
 		const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
 		const expectedManifestSha256 = sha256Bytes(manifestBytes);
 		// Record pending save intent BEFORE head CAS so a crash or lost reply after CAS succeeds
@@ -3045,7 +3252,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			imageFormat: format,
 			imageBytes: created.targetSize,
 			engine: created.engine,
-			lastRawBdiffSha256: rawBdiffSha256,
+			lastContentSha256: contentSha256,
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
 			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 			...imageGenerationAfterSave(nextGenNumber),
@@ -3196,7 +3403,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			imageFormat: format,
 			imageBytes: created.targetSize,
 			engine: created.engine,
-			lastRawBdiffSha256: rawBdiffSha256,
+			lastContentSha256: contentSha256,
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
 			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
 			...imageGenerationAfterSave(nextGeneration),
@@ -3204,6 +3411,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		});
 		await clearPendingSaveMarker(stateDir);
 		await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
+		// The next save compares its blocks with these to find what changed; without them it reads every bucket.
+		await writeBlockDigests(
+			stateDir,
+			{ chain, generation: nextGeneration, snapshotId, manifestSha256: published.manifestSha256 },
+			diffDigests,
+		).catch(() => {});
 
 		// Detach the live mount on release only after the new head and this worktree's marker are written,
 		// so a failed detach can be retried as an unchanged save.
@@ -3226,7 +3439,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			engine: created.engine,
 			...(fallbackReason ? { fallbackReason } : {}),
 			compression: config.compression,
-			diffDataBytes: split.totalDiffDataBytes,
+			diffDataBytes: plan.totalDiffDataBytes,
 			uploadedBytes: published.uploadedBlobs > 0 ? newBytesUploaded : 0,
 			totalBytes: created.targetSize,
 			unchanged: false,

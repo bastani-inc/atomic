@@ -20,7 +20,7 @@ import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-stora
 import { dataObjectKey, manifestObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 import { verifySnapshotManifests } from "../../packages/coding-agent/src/core/snapshot-storage/verify.js";
 import { loadBaseRefFromStore } from "../../packages/coding-agent/src/core/snapshots/base-image.js";
-import { loadImageManifestV3 } from "../../packages/coding-agent/src/core/snapshots/capture.js";
+import { loadImageManifest } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import { baseMetadataObjectKey, SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 async function filesUnder(root: string): Promise<string[]> {
@@ -231,12 +231,12 @@ describe("client-side encrypted snapshot storage names objects without revealing
 			fingerprints.every((fingerprint) => error.message.includes(fingerprint)) &&
 			!error.message.includes("new chain");
 		await assert.rejects(
-			() => loadImageManifestV3(new LocalSnapshotObjectStore(root), "snap-x", sha),
+			() => loadImageManifest(new LocalSnapshotObjectStore(root), "snap-x", sha),
 			isSetting([writer.keyFingerprint]),
 		);
 		const other = new EncryptedSnapshotObjectStore(new LocalSnapshotObjectStore(root), new Uint8Array(32).fill(11));
 		await assert.rejects(
-			() => loadImageManifestV3(other, "snap-x", sha),
+			() => loadImageManifest(other, "snap-x", sha),
 			isSetting([writer.keyFingerprint, other.keyFingerprint]),
 		);
 	});
@@ -303,7 +303,7 @@ describe("client-side encrypted snapshot storage names objects without revealing
 		stored[stored.byteLength - 1] ^= 0xff;
 		await writeFile(path, stored);
 		await assert.rejects(
-			() => loadImageManifestV3(store, "snap-x", sha),
+			() => loadImageManifest(store, "snap-x", sha),
 			(error: unknown) =>
 				error instanceof SnapshotError &&
 				error.code === "corrupt" &&
