@@ -441,6 +441,26 @@ describe("a released session's history leaves process memory (#4502)", () => {
 		assert.deepEqual(reopened.spillDegradation(), []);
 	});
 
+	test("a handle reopened after the last one closed moves released history to a file again", async () => {
+		const store = newStore();
+		await created(store, "s", entries("e", 5));
+		await store.releaseSession("s");
+		await store.close();
+		assert.deepEqual(spillDirectories(), [], "the last close removed the directory");
+		// The history the store kept (in its file, now gone) is not what this checks: only where a new release puts it.
+		const reopened = await store.reopen();
+		opened.push(reopened);
+		await created(reopened, "t", entries("f", 5));
+		await reopened.releaseSession("t");
+		assert.deepEqual(
+			reopened.historyBytes().onDisk >= entryBytes(entries("f", 5)),
+			true,
+			"the reopened handle's release wrote its history to a file",
+		);
+		assert.equal(spillDirectories().length, 1);
+		assert.deepEqual(reopened.spillDegradation(), []);
+	});
+
 	test("a directory left by a store never closed is removed at exit, by one listener for the whole process", async () => {
 		const listening = () =>
 			process.listeners("exit").filter((listener) => listener.toString().includes("usedProcessDirectories"));
