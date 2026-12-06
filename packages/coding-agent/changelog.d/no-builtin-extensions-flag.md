@@ -1,6 +1,6 @@
 ### Breaking Changes
 
-- `--no-extensions` (`-ne`) keeps Atomic's built-in extensions. It loads no extension or package that settings, the extensions folders, or legacy configuration name, but subagents, MCP, web access, `codemode`, `tool_search`, and llama.cpp now load. A script that used `--no-extensions` for a run without them adds `--no-builtin-extensions` ([#7470](https://github.com/bastani-inc/atomic/pull/7470)):
+- `--no-extensions` (`-ne`) keeps Atomic's built-in extensions. It loads no extension from settings, packages, the extensions folders, or legacy configuration, but subagents, MCP, web access, `codemode`, `tool_search`, and llama.cpp now load. A script that used `--no-extensions` for a run without them adds `--no-builtin-extensions` ([#7470](https://github.com/bastani-inc/atomic/pull/7470)):
   ```bash
   atomic --no-extensions --no-builtin-extensions -p "Summarize README.md"
   ```

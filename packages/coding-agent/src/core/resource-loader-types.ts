@@ -142,8 +142,9 @@ export interface DefaultResourceLoaderOptions {
 	builtinPackagePaths?: PackageSource[];
 	extensionFactories?: InlineExtension[];
 	/**
-	 * Load no extension or package the settings, the extensions folders or legacy configuration discover. Atomic's built-in
-	 * extensions and `additionalExtensionPaths` still load. Mirrors `--no-extensions`.
+	 * Load no extension that the settings, their packages, the extensions folders or legacy configuration provide, and
+	 * pass on none of those packages' MCP servers. Atomic's built-in extensions and `additionalExtensionPaths` still load.
+	 * Mirrors `--no-extensions`.
 	 */
 	noExtensions?: boolean;
 	/**

@@ -175,7 +175,7 @@ Atomic auto-discovers extensions from the locations listed in the following tabl
 Extension discovery follows these rules:
 
 - Scanning respects `.gitignore`, `.ignore`, and `.fdignore` inside extension directories, and skips dotfiles, dot-directories, and `node_modules`.
-- Pass `--no-extensions` (`-ne`) to load no extension or package from these locations, `settings.json`, or legacy configuration. Explicit `-e` sources and Atomic's built-in extensions still load. To leave out the optional built-in extensions as well, add `--no-builtin-extensions`; the mandatory Intercom extension loads with either flag.
+- Pass `--no-extensions` (`-ne`) to load no extension from these locations, the packages and `extensions` entries in `settings.json`, or legacy configuration. Explicit `-e` sources and Atomic's built-in extensions still load. To leave out the optional built-in extensions as well, add `--no-builtin-extensions`; the mandatory Intercom extension loads with either flag.
 - Atomic also discovers extensions and packages inherited from legacy `~/.pi/agent` and `.pi` directories. If an inherited legacy extension registers the same tool, command, prompt, flag, or shortcut name as a bundled Atomic extension, Atomic keeps the bundled registration and skips only the conflicting registration (summarized in yellow on interactive startup). Extensions configured under `.atomic` or passed with `-e` follow normal override rules.
 
 To load extra local paths or remote packages automatically, add them to `settings.json`:

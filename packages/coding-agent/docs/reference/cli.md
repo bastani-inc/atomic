@@ -197,7 +197,7 @@ The following flags load or skip extensions, skills, prompt templates, themes, a
 | Option | Description |
 | --- | --- |
 | `-e`, `--extension <source>` | Load an extension from a path, npm, or git, or a built-in extension as `builtin:NAME`; repeatable |
-| `--no-extensions`, `-ne` | Load no extension or package from settings, extensions folders, or legacy `.pi` configuration; built-in extensions and `-e` sources still load |
+| `--no-extensions`, `-ne` | Load no extension from settings, packages, extensions folders, or legacy `.pi` configuration; built-in extensions and `-e` sources still load |
 | `--no-builtin-extensions` | Load none of the optional built-in extensions (`subagents`, `mcp`, `web-access`, `codemode`, `tool-search`, `llama.cpp`); Intercom, which is mandatory, and `-e builtin:NAME` sources still load |
 | `--no-mcp` | Disable built-in MCP support for this run, even when explicitly enabled; replacement extensions are unaffected |
 | `--skill <path>` | Load a skill; repeatable |
@@ -208,7 +208,7 @@ The following flags load or skip extensions, skills, prompt templates, themes, a
 | `--no-themes` | Disable theme discovery |
 | `--no-context-files`, `-nc` | Disable context-file discovery and loading |
 
-`--no-extensions` and `--no-builtin-extensions` are independent. `--no-extensions` keeps Atomic's own capabilities and drops the code that you or a project installed, for example to rule out a custom extension when you troubleshoot. The MCP servers those packages declare don't start either, but the built-in MCP client still connects the servers in your `mcp.json` files; add `--no-mcp` to stop them. `--no-builtin-extensions` keeps your extensions and drops the optional built-ins. Together they leave only the core tools and Intercom. Neither flag changes skills, prompt templates, themes, or context files, and neither changes which tools are active; for that, see [Tool options](#tool-options).
+`--no-extensions` and `--no-builtin-extensions` are independent. `--no-extensions` keeps Atomic's own capabilities and loads no extension that you or a project installed, for example to rule out a custom extension when you troubleshoot. The MCP servers that packages declare don't start either, but the built-in MCP client still connects the servers in your `mcp.json` files; add `--no-mcp` to stop them. Atomic still resolves the packages in your settings for their skills, prompt templates, and themes, and resolving a package that isn't installed yet can install it, which can run its npm install scripts. `--no-builtin-extensions` keeps your extensions and drops the optional built-ins. Together they leave only the core tools and Intercom. Neither flag changes skills, prompt templates, themes, or context files, and neither changes which tools are active; for that, see [Tool options](#tool-options).
 
 Combine `--no-*` with explicit flags to load only what you specify, ignoring settings. To load your extension alongside Atomic's built-in extensions, run:
 

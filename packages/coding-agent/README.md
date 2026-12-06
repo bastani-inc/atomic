@@ -647,7 +647,7 @@ The following flags load or disable extensions, skills, templates, themes, and c
 | Option | Description |
 | --- | --- |
 | `-e`, `--extension <source>` | Load an extension from a path, npm, or Git, or a built-in extension as `builtin:NAME` (repeatable). |
-| `--no-extensions`, `-ne` | Load no extension or package from settings, extensions folders, or legacy configuration. Built-in extensions and `-e` sources still load. |
+| `--no-extensions`, `-ne` | Load no extension from settings, packages, extensions folders, or legacy configuration. Built-in extensions and `-e` sources still load. |
 | `--no-builtin-extensions` | Load none of the optional built-in extensions (subagents, MCP, web access, codemode, tool search, llama.cpp). Intercom, which is mandatory, and `-e builtin:NAME` sources still load. |
 | `--no-mcp` | Disable built-in MCP support for this run. |
 | `--skill <path>` | Load a skill (repeatable). |
