@@ -321,8 +321,18 @@ describe("blockdiff native bindings", () => {
 		);
 		assert.deepEqual(readFileSync(target), sentinel);
 
-		// Explicit unsupported engines on macOS / Windows reject with UNSUPPORTED
-		if (process.platform === "darwin" || process.platform === "win32") {
+		// An explicit metadata-only request works on macOS APFS and is refused with UNSUPPORTED on Windows and other
+		// macOS file systems.
+		const apfs = process.platform === "darwin" && (await blockdiffProbe(dir)).fsType === "apfs";
+		if (apfs) {
+			const created = await blockdiffCreate({
+				bdiffOutput: join(dir, "metadata.bdiff"),
+				targetFile: validTarget,
+				baseFile: base,
+				engine: "metadata-only",
+			});
+			assert.equal(created.engine, "metadata-only");
+		} else if (process.platform === "darwin" || process.platform === "win32") {
 			await assert.rejects(
 				() =>
 					blockdiffCreate({
