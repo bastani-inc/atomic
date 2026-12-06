@@ -1,3 +1,4 @@
+import { dirname, isAbsolute, join } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
 
 type NativeBinding = {
@@ -118,11 +119,19 @@ export function loadNativeSearchBinding(): NativeBinding | null {
 
 let cachedBindingPath: string | false | null = null;
 
-/** The file a worker thread loads to run the same native search engine; `undefined` where it cannot be found. */
+/**
+ * The absolute path a worker thread loads to run the same native search engine; `undefined` where it cannot be found.
+ * In a built binary, once the extension host-module bridge registers the package as a runtime module, resolving it
+ * answers with its bare name, which a worker cannot load (#7111). There the package is the one in the `node_modules`
+ * shipped next to the executable, which is where this thread loads it from.
+ */
 export function nativeSearchBindingPath(): string | undefined {
 	if (cachedBindingPath === null) {
 		try {
-			cachedBindingPath = createModuleRequire(import.meta.url).resolve("@bastani/atomic-natives");
+			const resolved = createModuleRequire(import.meta.url).resolve("@bastani/atomic-natives");
+			cachedBindingPath = isAbsolute(resolved)
+				? resolved
+				: join(dirname(process.execPath), "node_modules", "@bastani", "atomic-natives");
 		} catch {
 			cachedBindingPath = false;
 		}
