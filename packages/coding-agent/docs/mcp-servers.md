@@ -110,7 +110,7 @@ and this project `.atomic/mcp.json`:
 
 a stdio server in that project inherits `PATH` but not `GITHUB_TOKEN`, because the global policy has already removed it. The server gets `GITHUB_TOKEN` only if its own `env` sets it.
 
-If either file's `environmentPolicy` has the wrong shape, or Atomic can't read or parse either file (one in a folder Atomic isn't allowed to open counts as unreadable, while a missing file is skipped), `/mcp` names the file (and the key), and stdio servers don't start until it is fixed, since that file's policy is unknown. A file whose only problem is its `mcpServers` list still applies its `environmentPolicy`. Run `/reload` after changing `mcp.json`.
+Atomic starts no stdio servers while either file's policy can't be known (its `environmentPolicy` has the wrong shape, or Atomic can't read the file, parse it, or find a JSON object in it), but a file whose only problem is its `mcpServers` list still applies its `environmentPolicy`. Either way `/mcp` names the file and the problem. A file in a folder Atomic isn't allowed to open counts as unreadable, and a missing file is skipped. Run `/reload` after changing `mcp.json`.
 
 ### Streamable HTTP servers
 
