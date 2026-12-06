@@ -1,6 +1,6 @@
 ### Changed
 
-- On Linux, new worktree base images are formatted with 4 KiB sectors (`mkfs.xfs -s size=4096`) instead of a file's default of 512 bytes, so a mount helper can attach them to a loop device with direct I/O and writes don't pile up in the page cache. Existing bases stay 512-byte until their source changes: bases made by pre-release builds keep their 512-byte sectors and keep initializing, saving and restoring (through a mount helper too), and `base create` keeps returning a stored base made from the same repository source, so an upgrade rebuilds nothing. A base made from the same inputs as one a pre-release build made gets a new base ID.
+- On Linux, new worktree base images are formatted with 4 KiB sectors (`mkfs.xfs -s size=4096`) instead of a file's default of 512 bytes, so a mount helper can attach them to a loop device with direct I/O and writes don't pile up in the page cache. Bases made by pre-release builds keep their 512-byte sectors and keep initializing, saving and restoring (through a mount helper too). Without `--rebuild`, `base create` keeps returning a stored base made from the same repository source, so a pre-release 512-byte base stays in use until its source changes or it is rebuilt with `--rebuild` (below), and an upgrade rebuilds nothing. A base made from the same inputs as one a pre-release build made gets a new base ID.
 
 ### Added
 
