@@ -16,7 +16,7 @@ import { RESTORING_RECIPIENT_HOLD_MS } from "../../packages/intercom/broker/rest
 import { type BrokerConnectedSession, deliveryTargetIdentity } from "../../packages/intercom/broker/send-handler.js";
 import type { BrokerOutboundFrame } from "../../packages/intercom/broker/socket-writes.js";
 import { normalizeGroup } from "../../packages/intercom/group.js";
-import { TERMINAL_CHILD_ASK_REFUSAL } from "../../packages/intercom/recipient-purpose.js";
+import { terminalChildAskRefusal } from "../../packages/intercom/recipient-purpose.js";
 import {
 	HELD_SEND_GRACE_MS,
 	RECIPIENT_RECEIPT_TIMEOUT_MS,
@@ -45,6 +45,9 @@ import {
 	waitOffline,
 	whenWritten,
 } from "./intercom-multinode-broker-routing-helpers.js";
+
+/** The refusal an ask to the terminal subagent these tests name "child" gets. */
+const TERMINAL_CHILD_REFUSAL = terminalChildAskRefusal("child");
 
 afterEach(runCleanups);
 beforeEach(startConnectionTracking);
@@ -794,7 +797,7 @@ test(
 		assert.equal(failures.length, 1);
 		const failure = failures[0]!;
 		assert.ok(failure.type === "message");
-		assert.equal(failure.message.replyError, TERMINAL_CHILD_ASK_REFUSAL);
+		assert.equal(failure.message.replyError, TERMINAL_CHILD_REFUSAL);
 	},
 	FULL_QUEUE_BUDGET_MS,
 );
@@ -846,7 +849,7 @@ test("an away asker of a child that turned terminal and then ended gets only the
 	await new Promise((resolve) => setTimeout(resolve, 10 * BUS_POLL_INTERVAL_MS));
 	assert.deepEqual(
 		failuresOf(back, ask.id).map((frame) => (frame.type === "message" ? frame.message.replyError : undefined)),
-		[TERMINAL_CHILD_ASK_REFUSAL],
+		[TERMINAL_CHILD_REFUSAL],
 	);
 });
 

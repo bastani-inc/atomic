@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import type net from "node:net";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import { DeliveredMessageCache } from "../../packages/intercom/broker/delivered-message-cache.js";
 import { PendingQuestionIndex } from "../../packages/intercom/broker/pending-question-index.js";
 import { handleBrokerPresence } from "../../packages/intercom/broker/presence-handler.js";
@@ -8,13 +8,13 @@ import { type BrokerConnectedSession, handleBrokerSend } from "../../packages/in
 import { SupervisorChannelCache } from "../../packages/intercom/broker/supervisor-channel.js";
 import type { BrokerMessage } from "../../packages/intercom/types.js";
 
-function fixture() {
-	const peer = (id: string): BrokerConnectedSession => ({
+function fixture(childName = "child") {
+	const peer = (id: string, name = id): BrokerConnectedSession => ({
 		socket: {} as net.Socket,
-		info: { id, name: id, cwd: "/tmp", model: "test", pid: 1, startedAt: 1, lastActivity: 1, status: "idle" },
+		info: { id, name, cwd: "/tmp", model: "test", pid: 1, startedAt: 1, lastActivity: 1, status: "idle" },
 	});
 	const sender = peer("parent");
-	const child = peer("child");
+	const child = peer("child", childName);
 	const sessions = new Map([sender, child].map((p) => [p.info.id, p]));
 	const pending = new PendingQuestionIndex();
 	const cache = new DeliveredMessageCache();
@@ -46,7 +46,7 @@ test("terminal child rejects asks immediately while retaining send delivery", ()
 	const failure = f.frames[0]?.message;
 	assert.equal(failure?.type, "delivery_failed");
 	assert.ok(failure?.type === "delivery_failed");
-	assert.match(failure.reason, /terminal.*cannot reply/i);
+	assert.match(failure.reason, /finished.*can't reply in this mode/);
 	assert.deepEqual(f.pending.takeForTarget("child"), []);
 	f.send("send", false);
 	assert.equal(f.frames.at(-1)?.message.type, "delivered");
@@ -70,7 +70,7 @@ test("terminal transition explicitly fails an acknowledged ask and does not sett
 		.map((frame) => frame.message as Extract<BrokerMessage, { type: "message" }>);
 	assert.equal(feedback.length, 1);
 	assert.equal(feedback[0]?.message.replyTo, "race");
-	assert.match(feedback[0]?.message.replyError ?? "", /terminal.*cannot reply/i);
+	assert.match(feedback[0]?.message.replyError ?? "", /finished.*can't reply in this mode/);
 	assert.deepEqual(f.pending.takeForTarget("child"), []);
 	assert.equal(f.pending.takeForTarget("other").length, 1);
 });
@@ -108,7 +108,7 @@ test("terminal transition before socket acknowledgement cannot strand a newly re
 	assert.deepEqual(f.pending.takeForTarget("child"), []);
 	const last = f.frames.at(-1)?.message;
 	assert.equal(last?.type, "delivery_failed");
-	if (last?.type === "delivery_failed") assert.match(last.reason, /terminal.*cannot reply/i);
+	if (last?.type === "delivery_failed") assert.match(last.reason, /finished.*can't reply in this mode/);
 });
 
 test("live idle and retained workflow recipients still accept asks and replies settle before termination", () => {
@@ -178,4 +178,37 @@ test("disconnect before socket acknowledgement cannot create a stranded ask rout
 	const last = f.frames.at(-1)?.message;
 	assert.ok(last?.type === "delivery_failed");
 	assert.match(last.reason, /disconnected before replying/);
+});
+
+test("an ask to a subagent that finished says when, and the calls its launching session can make instead", () => {
+	vi.useFakeTimers({ toFake: ["Date"] });
+	try {
+		vi.setSystemTime(new Date("2026-12-06T12:00:00.000Z"));
+		const f = fixture("subagent-scout-ab12cd34-2");
+		f.send("asked-before", true);
+		handleBrokerPresence(
+			f.child.socket,
+			{ type: "presence", replyCapability: "terminal" },
+			"child",
+			f.sessions,
+			f.write,
+			f.pending,
+		);
+		const refusal =
+			'Subagent "subagent-scout-ab12cd34-2" finished at 2026-12-06T12:00:00.000Z and can\'t reply in this mode. ' +
+			"Its result reaches the session that launched it as its completion notice; to ask it more, call " +
+			'subagent({ action: "resume", id: "subagent-scout-ab12cd34-2", message: "<your message>" }) from that session.';
+		const failed = f.frames.find(
+			(frame) => frame.message.type === "message" && frame.message.message.replyTo === "asked-before",
+		)?.message as Extract<BrokerMessage, { type: "message" }> | undefined;
+		assert.equal(failed?.message.replyError, refusal, "the ask it had not answered");
+
+		vi.setSystemTime(new Date("2026-12-06T12:05:00.000Z"));
+		f.send("asked-after", true);
+		const refused = f.frames.at(-1)?.message;
+		assert.ok(refused?.type === "delivery_failed");
+		assert.equal(refused.reason, refusal, "an ask after it finished names the same time");
+	} finally {
+		vi.useRealTimers();
+	}
 });

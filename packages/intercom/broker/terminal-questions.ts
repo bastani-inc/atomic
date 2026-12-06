@@ -1,5 +1,5 @@
 import type net from "node:net";
-import { TERMINAL_CHILD_ASK_REFUSAL } from "../recipient-purpose.js";
+import { terminalChildAskRefusal } from "../recipient-purpose.js";
 import type { BrokerMessage } from "../types.js";
 import { deliverAskFailure } from "./ask-failures.js";
 import type { PendingQuestionIndex } from "./pending-question-index.js";
@@ -13,7 +13,8 @@ export function failTerminalQuestions(
   write: (socket: net.Socket, message: BrokerMessage) => void,
 ): void {
   // #4751: an away asker's ask to it fails too, with a message held until the asker is back.
-  pending.failDormantForTarget(target.info, TERMINAL_CHILD_ASK_REFUSAL, "terminal", target.registrationReturnAddress);
+  const reason = terminalChildAskRefusal(target.info.name, target.terminalAt);
+  pending.failDormantForTarget(target.info, reason, "terminal", target.registrationReturnAddress);
   for (const question of pending.takeForTarget(target.info.id)) {
     const asker = sessions.get(question.senderSessionId);
     if (!asker) continue;
@@ -23,7 +24,7 @@ export function failTerminalQuestions(
       question,
       from: target.info,
       id: `terminal:${question.messageId}`,
-      reason: TERMINAL_CHILD_ASK_REFUSAL,
+      reason,
       pending,
       write,
     });

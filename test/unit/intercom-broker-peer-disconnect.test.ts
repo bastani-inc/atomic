@@ -415,11 +415,11 @@ test("terminal child wire capability refuses new asks, settles admitted asks, an
 	await child.next("presence_ack", (frame) => frame.requestId === "terminal-wire-state");
 	const feedback = await asker.next("message", (frame) => frame.message.replyTo === "terminal-wire-race");
 	assert.equal(feedback.from.id, childId);
-	assert.match(feedback.message.replyError ?? "", /terminal.*cannot reply/i);
+	assert.match(feedback.message.replyError ?? "", /finished.*can't reply in this mode/);
 	for (const to of [childId, "terminal-wire-child"]) {
 		sendQuestion(asker, to, `terminal-wire-${to}`, 2);
 		const failure = await asker.next("delivery_failed", (frame) => frame.messageId === `terminal-wire-${to}`);
-		assert.match(failure.reason, /terminal.*cannot reply/i);
+		assert.match(failure.reason, /finished.*can't reply in this mode/);
 	}
 	child.send({ type: "presence", replyCapability: "live", requestId: "terminal-wire-revive" });
 	assert.match((await child.next("presence_failed")).reason, /cannot be revived/);
@@ -442,6 +442,6 @@ test("terminal child wire capability refuses new asks, settles admitted asks, an
 	sendQuestion(asker, reboundId, "terminal-wire-reconnected", 4);
 	assert.match(
 		(await asker.next("delivery_failed", (frame) => frame.messageId === "terminal-wire-reconnected")).reason,
-		/terminal.*cannot reply/i,
+		/finished.*can't reply in this mode/,
 	);
 });

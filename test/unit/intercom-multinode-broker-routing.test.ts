@@ -46,7 +46,7 @@ import { openSqlKnownSessionStore } from "../../packages/intercom/broker/sql-kno
 import { openSqlBrokerLeaseStore } from "../../packages/intercom/broker/sql-lease-store.js";
 import type { WakeUpBus, WakeUpListener } from "../../packages/intercom/broker/wake-up-bus.js";
 import { normalizeGroup } from "../../packages/intercom/group.js";
-import { NON_AGENT_RECIPIENT_REFUSAL, TERMINAL_CHILD_ASK_REFUSAL } from "../../packages/intercom/recipient-purpose.js";
+import { NON_AGENT_RECIPIENT_REFUSAL, terminalChildAskRefusal } from "../../packages/intercom/recipient-purpose.js";
 import { RECIPIENT_RECEIPT_TIMEOUT_MS, SEND_RESPONSE_TIMEOUT_MS } from "../../packages/intercom/retry-policy.js";
 import type { Message } from "../../packages/intercom/types.js";
 import {
@@ -77,6 +77,9 @@ import {
 	waitFor,
 	waitOffline,
 } from "./intercom-multinode-broker-routing-helpers.js";
+
+/** The refusal an ask to the terminal subagent these tests name "child" gets. */
+const TERMINAL_CHILD_REFUSAL = terminalChildAskRefusal("child");
 
 /**
  * S5 (specs/2026-10-19-intercom-multi-node.md §12, §14): in-process brokers that share one SQLite file route sends
@@ -1086,7 +1089,7 @@ test("a child that turns terminal fails the asks delivered to it from another no
 	const terminal = await waitFor(() =>
 		framesOf(asker).find((frame) => frame.type === "message" && frame.message.replyTo === ask.id),
 	);
-	assert.equal(terminal.type === "message" && terminal.message.replyError, TERMINAL_CHILD_ASK_REFUSAL);
+	assert.equal(terminal.type === "message" && terminal.message.replyError, TERMINAL_CHILD_REFUSAL);
 	assert.ok(terminal.type === "message");
 	assert.equal(terminal.message.id, `terminal:${ask.id}`);
 	// The route stays open for the error until the asker has it.
@@ -1180,7 +1183,7 @@ test(
 				framesOf(asker).find((frame) => frame.type === "message" && frame.message.replyTo === ask.id),
 			);
 			assert.ok(terminal.type === "message");
-			assert.equal(terminal.message.replyError, TERMINAL_CHILD_ASK_REFUSAL);
+			assert.equal(terminal.message.replyError, TERMINAL_CHILD_REFUSAL);
 			assert.equal(terminal.message.id, `terminal:${ask.id}`);
 			const listed = failures;
 			vi.advanceTimersByTime(BROKER_LEASE_RENEW_INTERVAL_MS);
@@ -1217,7 +1220,7 @@ test("a terminal child that then ends does not fail an ask from another node a s
 
 	assert.equal(failures().length, 1, "the asker is told once");
 	assert.ok(
-		failures().every((frame) => frame.type === "message" && frame.message.replyError === TERMINAL_CHILD_ASK_REFUSAL),
+		failures().every((frame) => frame.type === "message" && frame.message.replyError === TERMINAL_CHILD_REFUSAL),
 	);
 });
 
@@ -2060,13 +2063,20 @@ test("an ask to an offline terminal child is refused like an ask to a live one",
 	const child = await b!.connect("child", { replyCapability: "terminal" });
 	const live = message({ expectsReply: true });
 	a!.send(asker, "child", live);
-	assert.equal(reasonOf(await waitFor(() => outcomeOf(asker, live.id))), TERMINAL_CHILD_ASK_REFUSAL);
+	assert.equal(reasonOf(await waitFor(() => outcomeOf(asker, live.id))), TERMINAL_CHILD_REFUSAL);
+	// Asked by its session id, the refusal still names the child by its Intercom name, which resume takes.
+	const byId = message({ expectsReply: true });
+	a!.send(asker, child.info.id, byId);
+	assert.equal(reasonOf(await waitFor(() => outcomeOf(asker, byId.id))), TERMINAL_CHILD_REFUSAL);
 
 	b!.leave(child);
 	await waitOffline(a!, child);
 	const offline = message({ expectsReply: true });
 	a!.send(asker, "child", offline);
-	assert.equal(reasonOf(await waitFor(() => outcomeOf(asker, offline.id))), TERMINAL_CHILD_ASK_REFUSAL);
+	assert.equal(reasonOf(await waitFor(() => outcomeOf(asker, offline.id))), TERMINAL_CHILD_REFUSAL);
+	const offlineById = message({ expectsReply: true });
+	a!.send(asker, child.info.id, offlineById);
+	assert.equal(reasonOf(await waitFor(() => outcomeOf(asker, offlineById.id))), TERMINAL_CHILD_REFUSAL);
 	const plain = message();
 	a!.send(asker, "child", plain);
 	assert.equal((await waitFor(() => outcomeOf(asker, plain.id))).type, "queued", "a plain send is still queued");
