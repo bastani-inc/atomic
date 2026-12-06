@@ -28,7 +28,7 @@ import {
 	type SnapshotMountController,
 	saveSnapshot,
 } from "@bastani/atomic";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	assignWorktreeImageIdentity,
 	readBackingFileStamp,
@@ -50,6 +50,20 @@ import {
 	resolveWorktreeStateDir,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { detachedImageShowsListing } from "../../packages/coding-agent/src/core/snapshots/restore.js";
+
+/** Set to make the source build's listing comparison answer without a real mounted volume behind it. */
+const listingMatches = vi.hoisted(() => ({ value: undefined as boolean | undefined }));
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/worktree-changes.js", async (importOriginal) => {
+	const real =
+		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/worktree-changes.js")>();
+	return {
+		...real,
+		worktreeMatchesRecordedListing: async (...args: Parameters<typeof real.worktreeMatchesRecordedListing>) =>
+			listingMatches.value ?? (await real.worktreeMatchesRecordedListing(...args)),
+	};
+});
+
 import { chainVhdxIdentity, readVhdxIdentity } from "../../packages/coding-agent/src/core/snapshots/vhdx-identity.js";
 
 const tempDirs: string[] = [];
@@ -531,7 +545,7 @@ describe("detaching a macOS worktree image", () => {
 	);
 
 	test.skipIf(process.platform === "win32")(
-		"a detached image is checked through a private read-only attach, which is detached and removed again",
+		"a detached image is checked through a private read-only attach that counts only once its detach is confirmed",
 		async () => {
 			const root = makeTempDir("atomic-macos-readonly-");
 			const calls = join(root, "calls");
@@ -556,35 +570,80 @@ describe("detaching a macOS worktree image", () => {
 				worktreeListingDigest: "d".repeat(64),
 				updatedAt: new Date().toISOString(),
 			};
-			for (const attach of ["exit 0", "echo 'hdiutil: attach failed - Resource busy' >&2; exit 1"]) {
+			const cases = [
+				{ name: "attached and detached", attach: "exit 0", detach: "exit 0", calls: ["detach"], untouched: true },
+				{
+					name: "neither detach confirmed",
+					attach: "exit 0",
+					detach: "exit 7",
+					calls: ["detach", "detach -force"],
+					untouched: false,
+				},
+				{ name: "attach refused", attach: "exit 1", detach: "exit 0", calls: ["detach -force"], untouched: false },
+			];
+			// What the volume shows is taken as the recorded listing: only the attach and the detach decide here.
+			listingMatches.value = true;
+			cleanups.push(async () => {
+				listingMatches.value = undefined;
+			});
+			for (const testCase of cases) {
 				writeFileSync(calls, "");
-				let folder = "";
 				await withFakeTools(
 					root,
-					{ hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then ${attach}; fi; exit 0` },
+					{
+						hdiutil: `echo "$*" >> "${calls}"; if [ "$1" = attach ]; then ${testCase.attach}; fi; if [ "$1" = detach ]; then ${testCase.detach}; fi; exit 0`,
+					},
 					async () => {
-						// The folder shows nothing, so it can't match the recorded listing: the check says no.
-						assert.equal(
-							await detachedImageShowsListing(
-								imagePath,
-								"apfs-sparseimage",
-								marker.worktreeListingDigest,
-								marker.imageStamp,
-								undefined,
-							),
+						const shown = await detachedImageShowsListing(
+							imagePath,
+							"apfs-sparseimage",
+							marker.worktreeListingDigest,
+							marker.imageStamp,
 							undefined,
 						);
+						assert.deepEqual(shown, testCase.untouched ? imageStamp : undefined, testCase.name);
 					},
 				);
 				const lines = readFileSync(calls, "utf8").trim().split("\n");
 				const attached = lines[0]!.split(" ");
 				assert.deepEqual(attached.slice(0, 5), ["attach", "-readonly", "-nobrowse", "-noverify", "-mountpoint"]);
-				folder = attached[5]!;
+				const folder = attached[5]!;
 				assert.equal(attached[6], imagePath);
-				assert.deepEqual(lines.slice(1), attach === "exit 0" ? [`detach ${folder}`] : []);
-				assert.equal(existsSync(folder), false);
+				assert.deepEqual(
+					lines.slice(1),
+					testCase.calls.map((call) => `${call} ${folder}`),
+					testCase.name,
+				);
+				if (testCase.detach === "exit 0") assert.equal(existsSync(folder), false, testCase.name);
 				assert.deepEqual(await readBackingFileStamp(imagePath), imageStamp);
 			}
+
+			writeFileSync(calls, "");
+			const stopped = new AbortController();
+			stopped.abort(new Error("caller stopped"));
+			await withFakeTools(root, { hdiutil: `echo "$*" >> "${calls}"; exit 0` }, async () => {
+				await assert.rejects(
+					detachedImageShowsListing(
+						imagePath,
+						"apfs-sparseimage",
+						marker.worktreeListingDigest,
+						marker.imageStamp,
+						stopped.signal,
+					),
+					/caller stopped/u,
+				);
+			});
+			assert.equal(readFileSync(calls, "utf8"), "");
+			assert.equal(
+				await detachedImageShowsListing(
+					imagePath,
+					"xfs-raw",
+					marker.worktreeListingDigest,
+					marker.imageStamp,
+					undefined,
+				),
+				undefined,
+			);
 		},
 	);
 

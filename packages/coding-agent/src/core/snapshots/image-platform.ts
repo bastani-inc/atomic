@@ -2095,9 +2095,9 @@ export function windowsDetachReadOnlyScript(imagePath: string, folder: string): 
 /**
  * Attaches the detached worktree image at `imagePath` read-only at `folder` (an empty folder only this process uses),
  * with the operating system's own tools: `hdiutil attach -readonly` on macOS, `Mount-DiskImage -Access ReadOnly` on
- * Windows. Returns the function that detaches it again. Nothing is written to the image file. Throws when the image
- * can't be attached read-only (already attached, refused, the tool is missing, or a Linux image), so a caller that
- * needs this to prove something falls back to its stricter rule.
+ * Windows. Returns the function that detaches it again, which throws unless the detach is confirmed. Nothing is written
+ * to the image file. Throws when the image can't be attached read-only (already attached, refused, the tool is missing,
+ * or a Linux image), so a caller that needs this to prove something falls back to its stricter rule.
  */
 export async function attachImageReadOnly(
 	imagePath: string,
@@ -2112,13 +2112,21 @@ export async function attachImageReadOnly(
 			{ signal },
 		);
 		if (res.exitCode !== 0) {
+			// An attach that was stopped part way may still have attached: detach whatever this private folder shows.
+			await runCommandAsync("hdiutil", ["detach", "-force", folder]).catch(() => undefined);
 			throw new Error(
 				`hdiutil attach -readonly failed for "${imagePath}": ${res.stderr.trim() || res.stdout.trim()}`,
 			);
 		}
 		return async () => {
 			const detached = await runCommandAsync("hdiutil", ["detach", folder]);
-			if (detached.exitCode !== 0) await runCommandAsync("hdiutil", ["detach", "-force", folder]);
+			if (detached.exitCode === 0) return;
+			const forced = await runCommandAsync("hdiutil", ["detach", "-force", folder]);
+			if (forced.exitCode !== 0) {
+				throw new Error(
+					`hdiutil could not detach the read-only check of "${imagePath}" at "${folder}": ${forced.stderr.trim() || forced.stdout.trim()}`,
+				);
+			}
 		};
 	}
 	if (format === "vhdx-ntfs") {

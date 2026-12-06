@@ -126,8 +126,9 @@ export function localImageUntouched(
 /**
  * The stamp of the detached Windows or macOS image at `imagePath` when its files show it is untouched although its stamp
  * moved (detaching rewrites the image's own bookkeeping): attached read-only at a private folder, it shows exactly the
- * listing `expectedDigest`, it is the file `expectedFile` names (same device and inode), and the attach left it
- * unchanged. `undefined` whenever that can't be shown, so the caller keeps its stricter rule.
+ * listing `expectedDigest`, it is the file `expectedFile` names (same device and inode), the attach left it unchanged,
+ * and the detach is confirmed. `undefined` whenever that can't be shown, so the caller keeps its stricter rule. An
+ * aborted `signal` rejects with its reason once the check is cleaned up.
  */
 export async function detachedImageShowsListing(
 	imagePath: string,
@@ -136,27 +137,34 @@ export async function detachedImageShowsListing(
 	expectedFile: Pick<BackingFileStatStamp, "dev" | "ino"> | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<BackingFileStatStamp | undefined> {
+	if (format !== "apfs-sparseimage" && format !== "vhdx-ntfs") return undefined;
 	if (expectedDigest === undefined || expectedFile === undefined) return undefined;
+	signal?.throwIfAborted();
 	const before = await readBackingFileStamp(imagePath).catch(() => undefined);
 	if (before === undefined || before.dev !== expectedFile.dev || before.ino !== expectedFile.ino) return undefined;
 	const folder = await mkdtemp(join(tmpdir(), "atomic-restore-check-"));
 	let shown = false;
+	let cleanedUp = false;
 	try {
 		const detach = await attachImageReadOnly(imagePath, format, folder, signal);
 		try {
 			shown = await worktreeMatchesRecordedListing(folder, expectedDigest, { signal });
 		} finally {
+			// Throws unless the detach is confirmed, and then nothing below counts the image as untouched.
 			await detach();
 		}
+		// Only an empty folder that is no longer a mount point can be removed.
+		await rmdir(folder);
+		cleanedUp = true;
 	} catch {
-		return undefined;
+		shown = false;
 	} finally {
-		await rmdir(folder).catch(() => {});
+		if (!cleanedUp) await rmdir(folder).catch(() => {});
 	}
+	signal?.throwIfAborted();
+	if (!shown || !cleanedUp) return undefined;
 	const after = await readBackingFileStamp(imagePath).catch(() => undefined);
-	if (!shown || after === undefined || !sameBackingFile(before, after) || after.mtimeNs !== before.mtimeNs) {
-		return undefined;
-	}
+	if (after === undefined || !sameBackingFile(before, after) || after.mtimeNs !== before.mtimeNs) return undefined;
 	return after;
 }
 
