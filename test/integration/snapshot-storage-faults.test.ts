@@ -341,6 +341,10 @@ async function startCopyS3Server(): Promise<{
 	readonly copyResult: { etagIn: "body" | "header" };
 	/** GET requests answered so far. */
 	readonly gets: () => number;
+	/** Controllers the mock aborts when the next copy requests arrive, one per copy; it then waits for the client to close. */
+	readonly abortNextCopy: AbortController[];
+	/** Resolves once every copy request the mock is handling has been answered or dropped. */
+	readonly settled: () => Promise<void>;
 	readonly etagFor: (bytes: Uint8Array) => string;
 }> {
 	const objects = new Map<string, CopyS3Object>();
@@ -349,6 +353,8 @@ async function startCopyS3Server(): Promise<{
 	const beforeNextGet: ((object: CopyS3Object) => CopyS3Object)[] = [];
 	const copyAnswers: CopyAnswer[] = [];
 	const copyResult: { etagIn: "body" | "header" } = { etagIn: "body" };
+	const abortNextCopy: AbortController[] = [];
+	const inFlight = new Set<Promise<void>>();
 	let getCount = 0;
 	const etagFor = (bytes: Uint8Array) => `"${createHash("md5").update(bytes).digest("hex")}"`;
 	let copySeq = 0;
@@ -364,54 +370,71 @@ async function startCopyS3Server(): Promise<{
 			const copySource = req.headers["x-amz-copy-source"];
 			if (typeof copySource === "string") {
 				const sourceKey = decodeURIComponent(copySource);
-				const change = beforeNextCopy.shift();
-				const current = objects.get(sourceKey);
-				if (change && current) objects.set(sourceKey, change(current));
-				// After a hook ran, wait a moment: a client that dropped the request in the meantime gets no copy.
-				if (change) await new Promise((resolve) => setTimeout(resolve, 50));
-				const source = objects.get(sourceKey);
-				const copy: Record<string, string | undefined> = {
-					"x-amz-copy-source": copySource,
-					"x-amz-copy-source-if-match": req.headers["x-amz-copy-source-if-match"] as string | undefined,
-					"x-amz-metadata-directive": req.headers["x-amz-metadata-directive"] as string | undefined,
-					"x-amz-meta-sha256": req.headers["x-amz-meta-sha256"] as string | undefined,
-				};
-				copies.push(copy);
-				if (req.socket.destroyed) {
-					copy.answer = "dropped by the client";
+				let settle: () => void = () => {};
+				const handled = new Promise<void>((resolve) => {
+					settle = resolve;
+				});
+				inFlight.add(handled);
+				try {
+					const change = beforeNextCopy.shift();
+					const current = objects.get(sourceKey);
+					if (change && current) objects.set(sourceKey, change(current));
+					const source = objects.get(sourceKey);
+					const copy: Record<string, string | undefined> = {
+						"x-amz-copy-source": copySource,
+						"x-amz-copy-source-if-match": req.headers["x-amz-copy-source-if-match"] as string | undefined,
+						"x-amz-metadata-directive": req.headers["x-amz-metadata-directive"] as string | undefined,
+						"x-amz-meta-sha256": req.headers["x-amz-meta-sha256"] as string | undefined,
+					};
+					copies.push(copy);
+					const abort = abortNextCopy.shift();
+					if (abort !== undefined) {
+						// The client drops a cancelled request; a client that doesn't gets its copy after two seconds.
+						const dropped = new Promise<boolean>((resolve) => {
+							req.socket.once("close", () => resolve(true));
+							setTimeout(() => resolve(false), 2_000);
+						});
+						abort.abort();
+						if (await dropped) {
+							copy.answer = "dropped by the client";
+							return;
+						}
+					}
+					const answer = copyAnswers.shift();
+					if (answer !== undefined) {
+						copy.answer = answer === "embedded-error" ? "embedded-error" : "answered";
+						res.writeHead(200, { "content-type": "application/xml" });
+						res.end(
+							answer === "embedded-error"
+								? '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message></Error>'
+								: answer.body,
+						);
+						return;
+					}
+					const ifMatch = req.headers["x-amz-copy-source-if-match"];
+					if (!source || (ifMatch !== undefined && source.etag !== ifMatch)) {
+						copy.answer = "precondition-failed";
+						res.writeHead(412, { "content-type": "application/xml" });
+						res.end("<Error><Code>PreconditionFailed</Code></Error>");
+						return;
+					}
+					copySeq += 1;
+					const etag = `"copy-${copySeq}"`;
+					const sha256 = req.headers["x-amz-meta-sha256"];
+					objects.set(key, { ...source, etag, sha256: typeof sha256 === "string" ? sha256 : source.sha256 });
+					copy.answer = "copied";
+					if (copyResult.etagIn === "header") {
+						res.writeHead(200, { "content-type": "application/xml", etag });
+						res.end("<CopyObjectResult><LastModified>2026-12-06T00:00:00.000Z</LastModified></CopyObjectResult>");
+					} else {
+						res.writeHead(200, { "content-type": "application/xml" });
+						res.end(`<CopyObjectResult><ETag>${etag}</ETag></CopyObjectResult>`);
+					}
 					return;
+				} finally {
+					inFlight.delete(handled);
+					settle();
 				}
-				const answer = copyAnswers.shift();
-				if (answer !== undefined) {
-					copy.answer = answer === "embedded-error" ? "embedded-error" : "answered";
-					res.writeHead(200, { "content-type": "application/xml" });
-					res.end(
-						answer === "embedded-error"
-							? '<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>InternalError</Code><Message>We encountered an internal error. Please try again.</Message></Error>'
-							: answer.body,
-					);
-					return;
-				}
-				const ifMatch = req.headers["x-amz-copy-source-if-match"];
-				if (!source || (ifMatch !== undefined && source.etag !== ifMatch)) {
-					copy.answer = "precondition-failed";
-					res.writeHead(412, { "content-type": "application/xml" });
-					res.end("<Error><Code>PreconditionFailed</Code></Error>");
-					return;
-				}
-				copySeq += 1;
-				const etag = `"copy-${copySeq}"`;
-				const sha256 = req.headers["x-amz-meta-sha256"];
-				objects.set(key, { ...source, etag, sha256: typeof sha256 === "string" ? sha256 : source.sha256 });
-				copy.answer = "copied";
-				if (copyResult.etagIn === "header") {
-					res.writeHead(200, { "content-type": "application/xml", etag });
-					res.end("<CopyObjectResult><LastModified>2026-12-06T00:00:00.000Z</LastModified></CopyObjectResult>");
-				} else {
-					res.writeHead(200, { "content-type": "application/xml" });
-					res.end(`<CopyObjectResult><ETag>${etag}</ETag></CopyObjectResult>`);
-				}
-				return;
 			}
 			const ifMatch = req.headers["if-match"];
 			if (
@@ -453,6 +476,10 @@ async function startCopyS3Server(): Promise<{
 		copyAnswers,
 		copyResult,
 		gets: () => getCount,
+		abortNextCopy,
+		settled: async () => {
+			await Promise.all([...inFlight]);
+		},
 		etagFor,
 	};
 }
@@ -3243,16 +3270,13 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			const { key, sha } = seedTouchObject(srv, `aborted copy (${credentialType})`);
 			srv.objects.get(`/presign-bucket/touch-tenant/${key}`)!.checksum = Buffer.from(sha, "hex").toString("base64");
 			const controller = new AbortController();
-			srv.beforeNextCopy.push((object) => {
-				controller.abort();
-				return object;
-			});
+			srv.abortNextCopy.push(controller);
 			await assert.rejects(
 				() => store.touch(key, { expectedSha256: sha, signal: controller.signal }),
 				(err: unknown) => err instanceof SnapshotStoreError && err.code === "aborted",
 				credentialType,
 			);
-			await new Promise((resolve) => setTimeout(resolve, 100));
+			await srv.settled();
 			assert.equal(
 				srv.copies.at(-1)?.answer,
 				"dropped by the client",
@@ -3272,6 +3296,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		const inits: Record<string, string | undefined>[] = [];
 		let initStatus = 200;
 		let partStatus = 200;
+		let partWithoutEtag: number | undefined;
 		const ranges: string[] = [];
 		const completes: { contentType: string | undefined; body: string }[] = [];
 		const aborted: string[] = [];
@@ -3307,10 +3332,10 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 					res.end("<Error><Code>InternalError</Code></Error>");
 					return;
 				}
-				// Part 2 names its ETag only in a header; part 3 names none.
+				// Part 2 names its ETag only in a header; `partWithoutEtag` names none.
 				res.writeHead(200, { "content-type": "application/xml", ...(part === 2 ? { etag: '"p2"' } : {}) });
 				res.end(
-					part === 2 || part === 3
+					part === 2 || part === partWithoutEtag
 						? "<CopyPartResult></CopyPartResult>"
 						: `<CopyPartResult><ETag>"p${part}"</ETag></CopyPartResult>`,
 				);
@@ -3318,6 +3343,12 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			}
 			if (req.method === "POST" && url.searchParams.has("uploadId")) {
 				completes.push({ contentType: req.headers["content-type"], body });
+				// As S3 does, a part listed without its ETag is refused.
+				if (body.includes("<ETag></ETag>")) {
+					res.writeHead(400, { "content-type": "application/xml" });
+					res.end("<Error><Code>InvalidPart</Code></Error>");
+					return;
+				}
 				res.writeHead(200, { "content-type": "application/xml" });
 				res.end(completeBody);
 				return;
@@ -3350,7 +3381,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		assert.equal(completes[0]!.contentType, "application/xml");
 		assert.ok(
 			completes[0]!.body.startsWith(
-				'<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;p1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;p2&quot;</ETag></Part><Part><PartNumber>3</PartNumber><ETag></ETag></Part>',
+				'<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;p1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;p2&quot;</ETag></Part><Part><PartNumber>3</PartNumber><ETag>&quot;p3&quot;</ETag></Part>',
 			),
 			completes[0]!.body,
 		);
@@ -3398,6 +3429,19 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			(err: unknown) => err instanceof SnapshotStoreError && err.code === "unreachable" && err.operation === "touch",
 		);
 		assert.deepEqual(aborted, ["upload-1", "upload-2"]);
+
+		// A part copy that names no ETag can't be completed: the completion is refused and the upload aborted.
+		partStatus = 200;
+		partWithoutEtag = 3;
+		completes.length = 0;
+		initBody = "<InitiateMultipartUploadResult><UploadId>upload-3</UploadId></InitiateMultipartUploadResult>";
+		await assert.rejects(
+			() => store.touch(key, { expectedSha256: sha }),
+			(err: unknown) => err instanceof SnapshotStoreError && err.operation === "touch",
+		);
+		assert.equal(completes.length, 1);
+		assert.ok(completes[0]!.body.includes("<Part><PartNumber>3</PartNumber><ETag></ETag></Part>"));
+		assert.deepEqual(aborted, ["upload-1", "upload-2", "upload-3"]);
 		await store.close();
 	});
 
