@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { readdirSync, statSync, utimesSync } from "node:fs";
+import { appendFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { LEGACY_SNAPSHOT_TOMBSTONE_TYPE } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
 import { isLegacySnapshotEntry } from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup.js";
-import { sweepLegacySessionInJsonl } from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup-jsonl.js";
+import {
+	jsonlFileToken,
+	sweepLegacySessionInJsonl,
+} from "../../packages/coding-agent/src/core/snapshots/legacy-cleanup-jsonl.js";
 import {
 	fileExistsSync,
 	makeTempDirectory,
@@ -13,7 +16,6 @@ import {
 	writeTextSync,
 } from "../helpers/runtime.js";
 
-const DAY_MS = 24 * 60 * 60 * 1000;
 const T = "2026-11-01T00:00:00.000Z";
 const directories: string[] = [];
 
@@ -156,32 +158,24 @@ describe("rewriting a JSONL session's pre-0.11 snapshot lines", () => {
 		assert.deepEqual(readdirSync(join(path, "..")).sort(), ["session.jsonl", "session.jsonl.idx"]);
 	});
 
-	test("skips a file written within the quiet window and rewrites it from the moment the window has passed", async () => {
+	test("leaves a file that changed since the look it is given, and rewrites one that did not", async () => {
 		const path = sessionFile([header, legacyChild]);
-		const writtenAt = Math.floor((Date.now() - 60 * 60 * 1000) / 1000);
-		utimesSync(path, writtenAt, writtenAt);
-		const mtimeMs = statSync(path).mtimeMs;
+		const looked = await jsonlFileToken(path);
+		appendFileSync(path, `${firstMessage}\n`);
 		const before = readTextSync(path, "utf8");
 
-		const early = await sweepLegacySessionInJsonl(path, {
-			...held,
-			quietWindowMs: DAY_MS,
-			nowMs: mtimeMs + DAY_MS - 1,
-		});
-		assert.deepEqual(early, { rewritten: false, tombstonedEntries: 0, skippedReason: "within-quiet-window" });
+		const changed = await sweepLegacySessionInJsonl(path, { ...held, unchangedSince: looked });
+		assert.deepEqual(changed, { rewritten: false, tombstonedEntries: 0, skippedReason: "within-quiet-window" });
 		assert.equal(readTextSync(path, "utf8"), before);
 
-		const fresh = await sweepLegacySessionInJsonl(path, { ...held, quietWindowMs: DAY_MS });
-		assert.equal(fresh.skippedReason, "within-quiet-window");
-
-		const onTime = await sweepLegacySessionInJsonl(path, { ...held, quietWindowMs: DAY_MS, nowMs: mtimeMs + DAY_MS });
-		assert.deepEqual(onTime, { rewritten: true, tombstonedEntries: 1 });
+		const unchanged = await sweepLegacySessionInJsonl(path, { ...held, unchangedSince: await jsonlFileToken(path) });
+		assert.deepEqual(unchanged, { rewritten: true, tombstonedEntries: 1 });
 	});
 
-	test("a quiet window of zero rewrites a file that was just written", async () => {
+	test("with no earlier look, rewrites a file that was just written, as when its session is opened", async () => {
 		const path = sessionFile([header, legacyChild]);
 
-		const result = await sweepLegacySessionInJsonl(path, { ...held, quietWindowMs: 0 });
+		const result = await sweepLegacySessionInJsonl(path, held);
 
 		assert.deepEqual(result, { rewritten: true, tombstonedEntries: 1 });
 	});

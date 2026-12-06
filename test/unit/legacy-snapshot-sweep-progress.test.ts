@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+	appendFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -856,37 +857,91 @@ describe("background removal in a JSONL session directory", () => {
 			await store.create({ id: "recent-legacy", version: 4, createdAt: at, cwd: "/repo" }, entries(true));
 			age(dir, "old-legacy", 3);
 			age(dir, "old-clean", 3);
+			const t0 = Date.now();
+			const pass = (nowMs: number) => store.sweepLegacyBackground!({ nowMs, lookIntervalMs: 0 });
 
-			const first = await store.sweepLegacyBackground!({});
-			assert.equal(first.tombstonedEntries, 1);
-			assert.equal(first.done, false, "the recent file is not checked yet");
-			assert.match(fileOf(dir, "recent-legacy"), /worktree_snapshot/);
+			// The first pass marks the files with old entries and rewrites none, however old their modification times.
+			const first = await pass(t0);
+			assert.equal(first.tombstonedEntries, 0);
+			assert.equal(first.done, false, "the marked files are not checked yet");
+			assert.match(fileOf(dir, "old-legacy"), /worktree_snapshot/);
 
-			// A day later the recent file is quiet too and is cleaned; the next pass finds everything clean.
-			age(dir, "recent-legacy", 2);
-			const second = await store.sweepLegacyBackground!({});
-			assert.equal(second.tombstonedEntries, 1);
-			assert.equal(second.done, false, "rewritten files count as recently changed until they are quiet");
-			// Another day later nothing has changed the rewritten files: one more read finds everything clean.
-			age(dir, "old-legacy", 2);
-			age(dir, "recent-legacy", 2);
+			// A day later on this machine's clock both are unchanged and are cleaned; the next passes find everything clean.
+			const second = await pass(t0 + LEGACY_SWEEP_QUIET_WINDOW_MS + HOUR_MS);
+			assert.equal(second.tombstonedEntries, 2);
+			assert.equal(second.done, false, "rewritten files count as recently changed until a pass reads them again");
 			// A pass trusts only files whose status changed at least two seconds before it began (coarse timestamps).
 			await sleep(COARSE_TIMESTAMP_MS);
-			let last = await store.sweepLegacyBackground!({});
-			for (let pass = 0; pass < 3 && last.done !== true; pass += 1) last = await store.sweepLegacyBackground!({});
+			let last = await pass(t0 + LEGACY_SWEEP_QUIET_WINDOW_MS + HOUR_MS);
+			for (let attempt = 0; attempt < 3 && last.done !== true; attempt += 1) {
+				last = await pass(t0 + LEGACY_SWEEP_QUIET_WINDOW_MS + HOUR_MS);
+			}
 			assert.equal(last.done, true);
 			assert.equal(existsSync(join(dir, ".legacy-snapshot-sweep.json")), true);
 
-			const after = await store.sweepLegacyBackground!({});
+			const after = await pass(t0 + LEGACY_SWEEP_QUIET_WINDOW_MS + HOUR_MS);
 			assert.equal(after.scannedRows, 0, "unchanged files are not read again");
 			assert.equal(after.done, true);
 
-			// A session copied in later with an old modification time is still checked.
+			// A session copied in later with an old modification time is still checked: marked first, cleaned a day later.
 			await store.create({ id: "copied-in", version: 4, createdAt: at, cwd: "/repo" }, entries(true));
 			age(dir, "copied-in", 5);
-			const copied = await store.sweepLegacyBackground!({});
+			assert.equal((await pass(t0 + LEGACY_SWEEP_QUIET_WINDOW_MS + HOUR_MS)).tombstonedEntries, 0);
+			const copied = await pass(t0 + 2 * LEGACY_SWEEP_QUIET_WINDOW_MS + 2 * HOUR_MS);
 			assert.equal(copied.tombstonedEntries, 1);
 			assert.doesNotMatch(fileOf(dir, "copied-in"), /worktree_snapshot/);
+		} finally {
+			await store.close();
+		}
+	});
+
+	test("a file still being appended keeps its old entries, though its modification time is 26 hours old", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-jsonl-live-"));
+		tempDirs.push(dir);
+		const store = await JsonlSessionStore.open(dir, { exactDirectory: true });
+		try {
+			await store.create({ id: "live", version: 4, createdAt: at, cwd: "/repo" }, entries(true));
+			const file = sessionFile(dir, "live");
+			const writerTime = new Date(Date.now() - 26 * HOUR_MS);
+			utimesSync(file, writerTime, writerTime);
+			const t0 = Date.now();
+			let tombstoned = 0;
+			for (let pass = 0; pass < 5; pass += 1) {
+				// This machine's clock runs ahead and moves on a day a pass; no look interval.
+				const result = await store.sweepLegacyBackground!({
+					nowMs: t0 + (26 + pass * 25) * HOUR_MS,
+					lookIntervalMs: 0,
+				});
+				tombstoned += result.tombstonedEntries;
+				// The older client appends between passes; its clock, a day behind, keeps the modification time old.
+				appendFileSync(
+					file,
+					`${JSON.stringify({ type: "message", id: `m${pass + 2}`, parentId: "w1", timestamp: at, message: { role: "user", content: "still here", timestamp: 1 } })}\n`,
+				);
+				utimesSync(file, writerTime, writerTime);
+			}
+			assert.equal(tombstoned, 0);
+			assert.match(readFileSync(file, "utf8"), /worktree_snapshot/);
+		} finally {
+			await store.close();
+		}
+	});
+
+	test("a step of the machine's clock rewrites no file that two looks of one process haven't seen unchanged for the look interval", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-legacy-jsonl-step-"));
+		tempDirs.push(dir);
+		const store = await JsonlSessionStore.open(dir, { exactDirectory: true });
+		try {
+			await store.create({ id: "s", version: 4, createdAt: at, cwd: "/repo" }, entries(true));
+			const t0 = Date.now();
+			assert.equal((await store.sweepLegacyBackground!({ nowMs: t0 })).tombstonedEntries, 0);
+			const stepped = t0 + LEGACY_SWEEP_QUIET_WINDOW_MS + HOUR_MS;
+			assert.equal((await store.sweepLegacyBackground!({ nowMs: stepped })).tombstonedEntries, 0);
+			await sleep(60);
+			assert.equal(
+				(await store.sweepLegacyBackground!({ nowMs: stepped, lookIntervalMs: 50 })).tombstonedEntries,
+				1,
+			);
 		} finally {
 			await store.close();
 		}
