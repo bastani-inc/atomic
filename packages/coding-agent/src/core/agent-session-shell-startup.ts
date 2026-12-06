@@ -13,6 +13,7 @@ function startupFilesOf(session: AgentSession): ShellStartupFiles {
 			enabled: () => session.settingsManager.getLoadShellStartupFiles(),
 			tempDir: () => resolveSessionTempDirPath(session.sessionManager.getSessionId()),
 			cwd: () => session.sessionManager.getCwd(),
+			closed: () => session._disposed,
 			// The variables a command gets, ATOMIC_SESSION_ID included, so a startup file can tell it runs for Atomic.
 			env: async () => {
 				const env = { ...(await getShellEnvAsync()) };
@@ -31,11 +32,10 @@ export function shellStartupFor(
 	tool: "bash" | "powershell",
 	signal?: AbortSignal,
 ): Promise<CommandShellSetup | undefined> {
-	if (session._disposed) return Promise.resolve(undefined);
 	return startupFilesOf(session).prepare(tool, session.settingsManager.getShellPath(), signal);
 }
 
-/** Stop a load still running and delete the session's copies. Later commands get nothing. */
+/** Stop a load still running and delete the session's copies. Later commands get one note saying so. */
 export async function disposeShellStartupFiles(session: AgentSession): Promise<void> {
 	await sessionStartupFiles.get(session)?.dispose();
 }

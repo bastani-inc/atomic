@@ -102,20 +102,22 @@ function executableName(path: string): string {
 /**
  * The startup files that apply to commands the `bash` or `powershell` tool runs. bash commands read the startup files
  * of the user's login shell (`$SHELL`) when it is bash or zsh, and the running bash's own otherwise. A shell started
- * through the legacy WSL launcher, or one that is neither bash nor zsh, gets none.
+ * through the legacy WSL launcher, or one that is neither bash nor zsh, gets none: then the result says why.
  */
 async function resolveShellStartupTarget(
 	tool: "bash" | "powershell",
 	shellPath?: string,
-): Promise<ShellStartupTarget | undefined> {
+): Promise<ShellStartupTarget | { readonly skipped: string }> {
 	if (tool === "powershell") {
 		const { shell } = await getPowerShellConfigAsync();
 		return { family: "powershell", source: shell, runner: "powershell", runnerPath: shell };
 	}
 	const config = await getShellConfigAsync(shellPath);
-	if (config.commandTransport === "stdin") return undefined;
+	if (config.commandTransport === "stdin")
+		return { skipped: "they run through the legacy WSL launcher, whose shell Atomic can't load startup files for" };
 	const runner = executableName(config.shell);
-	if (runner !== "bash" && runner !== "zsh") return undefined;
+	if (runner !== "bash" && runner !== "zsh")
+		return { skipped: `they run in ${runner}, and Atomic loads startup files only for bash and zsh` };
 	const login = process.env.SHELL;
 	if (process.platform !== "win32" && runner === "bash" && login !== undefined && isAbsolute(login)) {
 		const loginName = executableName(login);
@@ -534,6 +536,8 @@ export interface ShellStartupFilesOptions {
 	readonly cwd: () => string;
 	/** The environment a command would get, for the user's shell to start from. */
 	readonly env: () => Promise<NodeJS.ProcessEnv>;
+	/** Whether the session has closed, before its close reaches {@link ShellStartupFiles.dispose}. */
+	readonly closed?: () => boolean;
 }
 
 /** One session's loads, one per shell, each started by the first command that needs it. */
@@ -541,6 +545,8 @@ export class ShellStartupFiles {
 	private readonly entries = new Map<string, Entry>();
 	private readonly loading = new Set<AbortController>();
 	private disposed = false;
+	/** Whether a command already said why it ran without the startup files though loading was on. */
+	private skipNoted = false;
 	private readonly options: ShellStartupFilesOptions;
 
 	constructor(options: ShellStartupFilesOptions) {
@@ -548,23 +554,27 @@ export class ShellStartupFiles {
 	}
 
 	/**
-	 * What a command run by the `bash` or `powershell` tool (or `!` and `!!`) gets: undefined when the setting is off,
-	 * the shell has no startup files Atomic reads, or `signal` aborts while the load runs.
+	 * What a command run by the `bash` or `powershell` tool (or `!` and `!!`) gets: undefined when the setting is off or
+	 * `signal` aborts while the load runs. A command that runs without the startup files while loading is on gets a note
+	 * saying why, once per session.
 	 */
 	async prepare(
 		tool: "bash" | "powershell",
 		shellPath: string | undefined,
 		signal?: AbortSignal,
 	): Promise<CommandShellSetup | undefined> {
-		if (this.disposed || !this.options.enabled()) return undefined;
-		let target: ShellStartupTarget | undefined;
+		if (!this.options.enabled()) return undefined;
+		if (this.isClosed()) return this.skipped(tool, "this session has closed");
+		let found: Awaited<ReturnType<typeof resolveShellStartupTarget>>;
 		try {
-			target = await resolveShellStartupTarget(tool, shellPath);
+			found = await resolveShellStartupTarget(tool, shellPath);
 		} catch {
-			return undefined;
+			return this.skipped(tool, "Atomic couldn't find the shell that runs commands");
 		}
+		if ("skipped" in found) return this.skipped(tool, found.skipped);
+		const target = found;
 		// The session may have closed while the shell was looked up.
-		if (target === undefined || this.disposed) return undefined;
+		if (this.isClosed()) return this.skipped(tool, "this session has closed");
 		const key = [target.family, target.source, target.runner, target.runnerPath].join("\0");
 		let entry = this.entries.get(key);
 		if (entry === undefined) {
@@ -607,7 +617,8 @@ export class ShellStartupFiles {
 			} else await done;
 			entry = this.entries.get(key);
 		}
-		if (this.disposed || entry === undefined || entry.state === "loading") return undefined;
+		if (this.isClosed()) return this.skipped(tool, "this session has closed");
+		if (entry === undefined || entry.state === "loading") return this.skipped(tool, "the load didn't finish");
 		if (entry.state === "failed") {
 			if (!entry.noticePending) return undefined;
 			entry.noticePending = false;
@@ -639,7 +650,23 @@ export class ShellStartupFiles {
 		};
 	}
 
-	/** Stop a load still running and delete every file a load wrote. Later commands get nothing. */
+	private isClosed(): boolean {
+		return this.disposed || this.options.closed?.() === true;
+	}
+
+	/** The one note for a command that runs without the startup files though loading is on; later ones get none. */
+	private skipped(tool: "bash" | "powershell", reason: string): CommandShellSetup | undefined {
+		if (this.skipNoted) return undefined;
+		this.skipNoted = true;
+		const label = tool === "powershell" ? "PowerShell profile" : "shell's startup files";
+		return {
+			notice: `Note: commands run without the aliases, functions and PATH from your ${label} because ${reason}. To fix this, see ${TROUBLESHOOTING_URL}.`,
+			applyEnvironment: () => {},
+			explain: async () => [],
+		};
+	}
+
+	/** Stop a load still running and delete every file a load wrote. Later commands get one note saying so. */
 	async dispose(): Promise<void> {
 		this.disposed = true;
 		for (const controller of this.loading) controller.abort();

@@ -170,6 +170,8 @@ The note appears once per session for each shell. Find the reason in the followi
 - **"exited while starting":** a startup file runs `exit`, or starts another program with `exec`, such as `exec tmux` or `exec fish`. Skip that line for Atomic with an `ATOMIC_SESSION_ID` check.
 - **"Atomic couldn't read what SHELL recorded" or "SHELL couldn't load what SHELL defines", with `bash`, `zsh`, `pwsh`, or `powershell` for each `SHELL`:** a definition doesn't load back in the shell that runs commands. Atomic already retried each definition on its own. Skip the definitions commands don't need with an `ATOMIC_SESSION_ID` check, or [turn off loading](#turn-off-loading).
 - **"couldn't be started" or "Atomic couldn't save its private copy":** Atomic couldn't start your shell, or couldn't write to the session's temporary folder. Check that your shell runs from a terminal and that your temporary folder has free space.
+- **"they run in sh" (or another shell), "they run through the legacy WSL launcher", or "Atomic couldn't find the shell that runs commands":** the shell that runs commands is one whose startup files Atomic doesn't load, or the `shellPath` setting names a shell that doesn't exist. Point `shellPath` at bash or zsh, or remove it.
+- **"this session has closed":** a command ran after its session closed. Start a new session.
 
 To stop the note without fixing the startup file, set `"loadShellStartupFiles": false` (see [Turn off loading](#turn-off-loading)).
 

@@ -344,6 +344,34 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("a command that runs without the startup files while loading is on gets one note saying why", async () => {
+		bashrc("alias hi='echo hi'\n");
+		const withSh = startupFiles();
+		const missingShell = startupFiles();
+		const closed = startupFiles();
+		await closed.dispose();
+
+		const reasons = [
+			await withSh.prepare("bash", "/bin/sh"),
+			await missingShell.prepare("bash", join(sandbox, "no-such-bash")),
+			await closed.prepare("bash", undefined),
+		].map((setup) => setup?.notice);
+		const again = [
+			await withSh.prepare("bash", "/bin/sh"),
+			await missingShell.prepare("bash", join(sandbox, "no-such-bash")),
+			await closed.prepare("bash", undefined),
+		];
+
+		assert.deepEqual(reasons, [
+			"Note: commands run without the aliases, functions and PATH from your shell's startup files because they run in sh, and Atomic loads startup files only for bash and zsh. To fix this, see https://docs.bastani.ai/shell-aliases#troubleshooting.",
+			"Note: commands run without the aliases, functions and PATH from your shell's startup files because Atomic couldn't find the shell that runs commands. To fix this, see https://docs.bastani.ai/shell-aliases#troubleshooting.",
+			"Note: commands run without the aliases, functions and PATH from your shell's startup files because this session has closed. To fix this, see https://docs.bastani.ai/shell-aliases#troubleshooting.",
+		]);
+		assert.deepEqual(again, [undefined, undefined, undefined]);
+		await withSh.dispose();
+		await missingShell.dispose();
+	});
+
 	test("the files are owner-only and the session's close deletes them", async () => {
 		bashrc("alias hi='echo hi'\n");
 		const files = startupFiles();
@@ -460,8 +488,10 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		const closing = Date.now();
 		await closedLate.dispose();
 
-		assert.equal(await early, undefined);
-		assert.equal(await late, undefined);
+		assert.match((await early)?.notice ?? "", /because this session has closed\./);
+		assert.match((await late)?.notice ?? "", /because this session has closed\./);
+		assert.equal((await early)?.prefix, undefined);
+		assert.equal((await late)?.prefix, undefined);
 		assert.ok(Date.now() - closing < 900);
 		await new Promise((resolve) => setTimeout(resolve, 1500));
 		assert.equal(existsSync(join(home, "still-ran")), false);
