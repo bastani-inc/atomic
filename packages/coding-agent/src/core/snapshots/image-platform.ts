@@ -2079,7 +2079,7 @@ export function windowsAttachReadOnlyScript(imagePath: string, folder: string): 
 		"$pre = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue",
 		"if ($pre -and $pre.Attached) { throw ('The image is attached already: ' + $img) }",
 		"$ok = $false",
-		"try { Mount-DiskImage -ImagePath $img -Access ReadOnly -NoDriveLetter | Out-Null; $disk = Get-DiskImage -ImagePath $img | Get-Disk; if ($disk.IsOffline) { throw ('Windows attached the image offline: ' + $img) }; $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1; if (-not $part) { $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1 }; if (-not $part) { throw 'No data partition found in VHDX' }; Add-PartitionAccessPath -InputObject $part -AccessPath $mp; $ok = $true } finally { if (-not $ok) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } }",
+		"$mine = $false; try { Mount-DiskImage -ImagePath $img -Access ReadOnly -NoDriveLetter | Out-Null; $mine = $true; $disk = Get-DiskImage -ImagePath $img | Get-Disk; if ($disk.IsOffline) { throw ('Windows attached the image offline: ' + $img) }; $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -eq 'Basic' } | Select-Object -Last 1; if (-not $part) { $part = Get-Partition -DiskNumber $disk.Number | Where-Object { $_.Type -ne 'Reserved' -and $_.Size -gt 0 } | Select-Object -First 1 }; if (-not $part) { throw 'No data partition found in VHDX' }; Add-PartitionAccessPath -InputObject $part -AccessPath $mp; $ok = $true } finally { if ($mine -and -not $ok) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } }",
 	].join("; ");
 }
 
@@ -2091,29 +2091,6 @@ export function windowsDetachReadOnlyScript(imagePath: string, folder: string): 
 		`$mp = ${psEscapeSingle(windowsFolder(folder))}`,
 		"$disk = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue",
 		"if ($disk) { foreach ($part in @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)) { if (@($part.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } } }",
-		"Dismount-DiskImage -ImagePath $img | Out-Null",
-	].join("; ");
-}
-
-/**
- * PowerShell that undoes a read-only attach that failed or was stopped part way, and only that: it detaches the image
- * only while it is attached read-only (as this check attaches it; a worktree is attached read-write) and shows no
- * folder other than `folder`. An image attached any other way, such as the worktree the check refused to touch, stays
- * attached.
- */
-export function windowsUndoPartialReadOnlyAttachScript(imagePath: string, folder: string): string {
-	return [
-		"$ErrorActionPreference = 'Stop'",
-		`$img = ${psEscapeSingle(imagePath)}`,
-		`$mp = ${psEscapeSingle(windowsFolder(folder))}`,
-		"$image = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue",
-		"if (-not $image -or -not $image.Attached) { exit 0 }",
-		"$disk = $image | Get-Disk -ErrorAction SilentlyContinue",
-		"if (-not $disk -or -not $disk.IsReadOnly) { exit 0 }",
-		"$parts = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)",
-		"$others = @($parts | ForEach-Object { @($_.AccessPaths) } | Where-Object { $_ -and $_ -notlike '\\\\?\\Volume{*' -and $_.TrimEnd('\\') -ine $mp.TrimEnd('\\') })",
-		"if ($others.Count -gt 0) { exit 0 }",
-		"foreach ($part in $parts) { if (@($part.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } }",
 		"Dismount-DiskImage -ImagePath $img | Out-Null",
 	].join("; ");
 }
@@ -2170,27 +2147,25 @@ export async function attachImageReadOnly(
 				["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", `${script}; exit 0`],
 				{ signal: abort },
 			);
-		// As on macOS, a failed or stopped attach is undone before the failure is reported, but only an attach this check
-		// owns: the image attached read-only and shown at no other folder.
-		const undoPartialAttach = () =>
-			powershell(windowsUndoPartialReadOnlyAttachScript(imagePath, folder)).catch(() => undefined);
-		let res: CommandResult;
-		try {
-			res = await powershell(windowsAttachReadOnlyScript(imagePath, folder), signal);
-		} catch (error) {
-			await undoPartialAttach();
-			throw error;
-		}
+		// The attach runs to its end even when the caller stops: killing it part way could leave an attach nobody can
+		// tell apart from someone else's. The script detaches only what it attached itself when it fails, and an attach
+		// that succeeded after the caller stopped is detached below before the abort stands.
+		signal?.throwIfAborted();
+		const res = await powershell(windowsAttachReadOnlyScript(imagePath, folder));
 		if (res.exitCode !== 0) {
-			await undoPartialAttach();
 			throw new Error(`Read-only attach failed for "${imagePath}": ${res.stderr.trim() || res.stdout.trim()}`);
 		}
-		return async () => {
+		const detach = async (): Promise<void> => {
 			const detached = await powershell(windowsDetachReadOnlyScript(imagePath, folder));
 			if (detached.exitCode !== 0) {
 				throw new Error(`Detaching "${imagePath}" failed: ${detached.stderr.trim() || detached.stdout.trim()}`);
 			}
 		};
+		if (signal?.aborted) {
+			await detach();
+			signal.throwIfAborted();
+		}
+		return detach;
 	}
 	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
 }

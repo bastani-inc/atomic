@@ -38,7 +38,6 @@ import {
 	windowsDetachReadOnlyScript,
 	windowsMountImageScript,
 	windowsPrepareMountPointScript,
-	windowsUndoPartialReadOnlyAttachScript,
 	windowsUnmountImageScript,
 	windowsVerifyMountScript,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -759,7 +758,6 @@ describe("worktree images on Windows", () => {
 		assert.equal(parseErrors(windowsMountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");
 		assert.equal(parseErrors(windowsAttachReadOnlyScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
 		assert.equal(parseErrors(windowsDetachReadOnlyScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
-		assert.equal(parseErrors(windowsUndoPartialReadOnlyAttachScript(imagePath, "C:\\Users\\O'Brien\\check")), "");
 		assert.match(createScript, /maximum=20480 type=expandable/u);
 	});
 
@@ -818,29 +816,47 @@ describe("worktree images on Windows", () => {
 	);
 
 	test.skipIf(!isElevatedWindows())(
-		"a read-only check refused because the image is attached already leaves that worktree attached",
-		{ timeout: 120_000 },
+		"a read-only check never detaches an image someone else attached, read-write or read-only, even when stopped",
+		{ timeout: 180_000 },
 		async () => {
 			const root = makeTempDir("atomic-windows-ro-refused-");
 			const imagePath = join(root, "worktree.vhdx");
 			const worktree = join(root, "worktree");
 			const controller = createDefaultMountController("win32");
 			await controller.createImage!({ imagePath, sizeBytes: 1024 ** 3, format: "vhdx-ntfs" });
+			const powershell = (command: string) =>
+				spawnSync("powershell.exe", ["-NoProfile", "-Command", command], {
+					encoding: "utf8",
+					env: { ...process.env, ATOMIC_TEST_IMAGE: imagePath },
+				});
+			const attached = () =>
+				powershell("[string](Get-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE).Attached").stdout.trim();
+			const probe = join(root, "probe");
+			mkdirSync(probe);
+			const stopped = new AbortController();
+			stopped.abort(new Error("caller stopped"));
+
+			// A worktree attached read-write, with a file in it.
 			await controller.mount({ imagePath, mountPoint: worktree, format: "vhdx-ntfs" });
 			unmountLater(imagePath, worktree);
 			writeFileSync(join(worktree, "work.txt"), "unsaved work");
-			const probe = join(root, "probe");
-			mkdirSync(probe);
-
 			await assert.rejects(attachImageReadOnly(imagePath, "vhdx-ntfs", probe), /attached already/u);
-
+			await assert.rejects(attachImageReadOnly(imagePath, "vhdx-ntfs", probe, stopped.signal), /caller stopped/u);
 			assert.equal(readFileSync(join(worktree, "work.txt"), "utf8"), "unsaved work");
-			const attached = spawnSync(
-				"powershell.exe",
-				["-NoProfile", "-Command", "[string](Get-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE).Attached"],
-				{ encoding: "utf8", env: { ...process.env, ATOMIC_TEST_IMAGE: imagePath } },
+			assert.equal(attached(), "True");
+			await controller.unmount({ imagePath, mountPoint: worktree, format: "vhdx-ntfs" });
+
+			// The same image attached read-only by someone else, with no drive letter and no folder.
+			const other = powershell(
+				"Mount-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE -Access ReadOnly -NoDriveLetter | Out-Null",
 			);
-			assert.equal(attached.stdout.trim(), "True", attached.stderr);
+			assert.equal(other.status, 0, other.stderr);
+			cleanups.push(async () => {
+				powershell("Dismount-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE | Out-Null");
+			});
+			await assert.rejects(attachImageReadOnly(imagePath, "vhdx-ntfs", probe), /attached already/u);
+			await assert.rejects(attachImageReadOnly(imagePath, "vhdx-ntfs", probe, stopped.signal), /caller stopped/u);
+			assert.equal(attached(), "True");
 		},
 	);
 
