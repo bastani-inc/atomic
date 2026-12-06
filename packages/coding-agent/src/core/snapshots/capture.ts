@@ -1679,8 +1679,33 @@ export async function initSnapshotWorktreeInternal(
 			// The image path never has another image replaced by surprise: one there (an earlier init, or a file that
 			// appeared meanwhile) is kept unless the caller forces a fresh copy of the base.
 			if (options.force === true) {
+				const previousChain = await readChainMarker(stateDir).catch(() => undefined);
+				const previousPending = await readPendingSaveMarker(stateDir).catch(() => undefined);
 				await supersedeMarkers();
-				await renameNewFile(stagedImagePath, imagePath, options.signal);
+				try {
+					await renameNewFile(stagedImagePath, imagePath, options.signal);
+				} catch (error) {
+					// While the copy is still at its staged name, the image path still holds the image it would have replaced,
+					// so that image's markers go back: its chain marker without its listing (the listing it named may be gone),
+					// and the pending marker a later save may still adopt.
+					if ((await lstat(stagedImagePath).catch(() => undefined))?.isFile() === true) {
+						if (previousChain !== undefined) {
+							const {
+								worktreeListingDigest: _digest,
+								worktreeListingFixedAt: _fixedAt,
+								backgroundListing: _background,
+								...withoutListing
+							} = previousChain;
+							await writeChainMarker(stateDir, withoutListing).catch(() => {});
+						} else {
+							await unlink(chainMarkerPath(stateDir)).catch(() => {});
+						}
+						if (previousPending !== undefined) {
+							await writePendingSaveMarker(stateDir, previousPending).catch(() => {});
+						}
+					}
+					throw error;
+				}
 			} else if (await publishNewFile(stagedImagePath, imagePath, options.signal)) {
 				await supersedeMarkers();
 			} else {
