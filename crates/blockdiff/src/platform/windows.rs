@@ -124,8 +124,9 @@ const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
 ///
 /// The source is opened denying writers for the whole clone: while another handle has it open for writing (an
 /// attached VHDX, for example), the call fails with `InUse` and creates nothing. Returns `Ok(false)`, leaving
-/// nothing behind, when the source's volume can't share clusters (NTFS) or its file system refuses this clone
-/// (`ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`). `destination` must not exist, and an existing file there is
+/// nothing behind, when the source's volume can't share clusters (NTFS), the source is shorter than one cluster (so
+/// nothing would be shared), or its file system refuses this clone (`ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`):
+/// `Ok(true)` always means at least one cluster is shared. `destination` must not exist, and an existing file there is
 /// never touched; a clone that fails part way removes the destination this call created. The steps follow Microsoft's block-cloning rules: the destination is sparse while clusters
 /// are cloned, carries the source's integrity-stream setting, has the source's length before any cluster is cloned,
 /// and each call clones less than 4 GiB that begin and end on cluster boundaries within the destination's end of
@@ -158,6 +159,10 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 		.metadata()
 		.map_err(|error| BlockdiffError::io(format!("stat '{}'", source.display()), error))?;
 	let length = metadata.len();
+	// A file shorter than one cluster has no cluster to share: its "clone" would only copy bytes.
+	if length < cluster {
+		return Ok(false);
+	}
 	let source_sparse = metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0;
 
 	let dest = OpenOptions::new()
@@ -222,8 +227,9 @@ fn clone_contents(
 /// Fills `dest`, an empty file open for reading and writing, with a block clone of the base image at `base_path` and
 /// checks it, so applying a diff starts from the base without copying it: `Ok(true)` once `dest` holds the base's
 /// `expected_size` bytes, whose SHA-256 (read back from `dest`) is `expected_sha256` when given. `Ok(false)`, with
-/// `dest` empty again, when the base can't be cloned into it: its volume can't share clusters, the two are on
-/// different volumes, another program has the base open for writing, or the clone fails; the caller then copies it.
+/// `dest` empty again, when the base can't be cloned into it: its volume can't share clusters, it is shorter than one
+/// cluster, the two are on different volumes, another program has the base open for writing, or the clone fails; the
+/// caller then copies it.
 pub fn clone_base_into(
 	base_path: &Path,
 	dest: &mut File,
@@ -250,6 +256,9 @@ pub fn clone_base_into(
 			expected: expected_size,
 			actual: metadata.len(),
 		});
+	}
+	if expected_size < cluster {
+		return Ok(false);
 	}
 	let sparse = metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_FILE != 0;
 	if clone_contents(&base, dest, expected_size, &integrity, cluster, sparse).is_err() {
@@ -565,18 +574,24 @@ mod tests {
 	#[test]
 	fn clone_file_shares_the_whole_file_where_the_volume_can_and_creates_nothing_elsewhere() {
 		let (dir, on_refs) = clone_test_dir("copy");
-		// Lengths that end inside a cluster (all of a 1-byte file; one byte past 4 KiB; part way into a 64 KiB
-		// cluster) and one that ends on a cluster boundary.
+		// Lengths that end inside a cluster (one byte past 4 KiB; part way into a 64 KiB cluster) and one that ends on
+		// a cluster boundary. A file shorter than one cluster is never cloned: it would share nothing.
 		for length in [1, 4_097, 3 * 65_536 + 12_345, 2 * 65_536] {
 			let source = dir.join(format!("image-{length}.vhdx"));
 			let bytes = pattern(length);
 			fs::write(&source, &bytes).unwrap();
 			let dest = dir.join(format!("clone-{length}.vhdx"));
+			let cluster = integrity_information(&File::open(&source).unwrap())
+				.map_or(0, |info| u64::from(info.ClusterSizeInBytes));
 
 			let cloned = clone_file(&source, &dest).unwrap();
 
 			if on_refs {
-				assert!(cloned, "ATOMIC_BLOCKDIFF_REFS_DIR is on a volume that can't block-clone");
+				assert_eq!(
+					cloned,
+					length as u64 >= cluster,
+					"a {length}-byte file on {cluster}-byte clusters is cloned exactly when it holds a whole cluster"
+				);
 			}
 			if cloned {
 				assert_eq!(fs::read(&dest).unwrap(), bytes, "a clone of {length} bytes");
