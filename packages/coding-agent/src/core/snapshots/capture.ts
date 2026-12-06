@@ -83,6 +83,7 @@ import {
 	resolveWorktreeStateDir,
 	sweepStaleImageTempFiles,
 	sweepStalePidTempEntries,
+	sweepStaleWorktreeFolders,
 	writeChainMarker,
 	writePendingSaveMarker,
 } from "./markers.js";
@@ -1667,6 +1668,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// Reclaim any stale temporary directories, image copies and probe files left by dead crashed save processes.
 		await sweepStalePidTempEntries(tmpRoot, "save-");
 		await sweepStaleImageTempFiles([dirname(imagePath), stateDir]);
+		await sweepStaleWorktreeFolders(config.imageDir);
 		tempDir = await mkdtemp(join(tmpRoot, `save-${process.pid}-`));
 
 		if (targetBaseId) {

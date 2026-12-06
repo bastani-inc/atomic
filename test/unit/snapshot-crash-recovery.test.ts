@@ -159,6 +159,45 @@ describe("leftovers of crashed processes", () => {
 		assert.deepEqual(readdirSync(tmpRoot), [live]);
 	});
 
+	test("a save in one worktree removes what killed processes left in every other worktree folder", async () => {
+		const env = await savedChain();
+		const mountB = env.sandbox.mount("b");
+		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		const folderB = dirname(woke.imagePath);
+		const dead = 2 ** 22 + 99;
+		const leftovers = [
+			join(folderB, `.atomic-checkpoint-${dead}-x.img`),
+			join(folderB, `.atomic-fscheck-${dead}-x.img`),
+			join(folderB, `.atomic-restore-stage-${dead}-x.img`),
+			join(folderB, ".atomic-save-tmp", `save-${dead}-x`, "chunk"),
+			join(folderB, ".atomic-restore-tmp", `wake-${dead}-x`, "chunk"),
+			join(env.sandbox.imageDir, ".atomic-fork-tmp", `fork-${dead}-x`, "chunk"),
+		];
+		const kept = [
+			join(folderB, `.atomic-checkpoint-${process.pid}-running.img`),
+			join(folderB, `.atomic-restore-prev-${dead}-aside.img`),
+		];
+		for (const path of [...leftovers, ...kept]) {
+			mkdirSync(dirname(path), { recursive: true });
+			writeFileSync(path, "x");
+		}
+
+		writeImageBlock(env.imageA, BLOCK * 7, 0xcd);
+		const saved = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(saved.saved, true);
+
+		assert.deepEqual(
+			leftovers.filter((path) => existsSync(path)),
+			[],
+		);
+		assert.deepEqual(
+			kept.filter((path) => !existsSync(path)),
+			[],
+		);
+		assert.deepEqual(readdirSync(join(env.sandbox.imageDir, ".atomic-fork-tmp")), []);
+	});
+
 	test("a restore clears staged images and scratch folders of processes that exited", async () => {
 		const env = await savedChain();
 		const mountB = env.sandbox.mount("b");

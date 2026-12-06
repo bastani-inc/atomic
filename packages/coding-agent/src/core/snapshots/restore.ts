@@ -77,6 +77,7 @@ import {
 	resolveWorktreeStateDir,
 	sweepStaleImageTempFiles,
 	sweepStalePidTempEntries,
+	sweepStaleWorktreeFolders,
 	type WorktreeChainMarker,
 	type WorktreeRestoreMarker,
 	worktreeIdForMountPoint,
@@ -609,6 +610,7 @@ async function restoreSnapshotAttempt(
 		await sweepStalePidTempEntries(dirname(targetImagePath), ".atomic-restore-stage-");
 		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir]);
 		await sweepStalePidTempEntries(join(dirname(targetImagePath), ".atomic-restore-tmp"), "wake-");
+		await sweepStaleWorktreeFolders(config.imageDir);
 		await assertNoOtherImageMounted(controller, mountPoint, targetImagePath);
 		let pendingRestoreMarker = await readRestoreMarker(stateDir);
 		let targetImageStat: Awaited<ReturnType<typeof lstat>> | undefined;
@@ -1706,7 +1708,8 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 		//    re-stamp, gen-1 `If-None-Match` head CAS).
 		await ensurePrivateStateFolder(targetConfig.imageDir);
 		await mkdir(tmpRoot, { recursive: true });
-		tempDir = await mkdtemp(join(tmpRoot, "fork-"));
+		await sweepStalePidTempEntries(tmpRoot, "fork-");
+		tempDir = await mkdtemp(join(tmpRoot, `fork-${process.pid}-`));
 
 		const requiredObjects: { readonly key: string; readonly sha256: string; readonly size: number }[] = [
 			...(hasExternalBaseStore

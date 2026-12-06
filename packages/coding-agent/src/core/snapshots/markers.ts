@@ -349,7 +349,8 @@ function isProcessAlive(pid: number): boolean {
  * Reclaims stale temporary directories/files left behind by crashed save or restore processes
  * whose PID is no longer alive (prefix format `<prefix><pid>-...`).
  */
-export async function sweepStalePidTempEntries(dir: string, prefix: string): Promise<void> {
+export async function sweepStalePidTempEntries(dir: string, prefix: string | readonly string[]): Promise<void> {
+	const prefixes = typeof prefix === "string" ? [prefix] : prefix;
 	let names: string[];
 	try {
 		names = await readdir(dir);
@@ -357,9 +358,9 @@ export async function sweepStalePidTempEntries(dir: string, prefix: string): Pro
 		return;
 	}
 	for (const name of names) {
-		if (!name.startsWith(prefix)) continue;
-		const rest = name.slice(prefix.length);
-		const match = rest.match(/^(\d+)-/u);
+		const matched = prefixes.find((candidate) => name.startsWith(candidate));
+		if (matched === undefined) continue;
+		const match = name.slice(matched.length).match(/^(\d+)-/u);
 		if (!match) continue;
 		const pid = Number(match[1]);
 		if (isProcessAlive(pid)) continue;
@@ -367,24 +368,50 @@ export async function sweepStalePidTempEntries(dir: string, prefix: string): Pro
 	}
 }
 
+const IMAGE_TEMP_PREFIXES = [
+	".atomic-clone-",
+	".atomic-checkpoint-",
+	".atomic-mkfs-",
+	".atomic-clean-",
+	".atomic-copy-probe-",
+	".atomic-logclean-",
+	".atomic-marker-",
+	".atomic-fscheck-",
+] as const;
+
 /**
  * Removes the temporary images and marker files a killed process left beside a worktree image: clone, checkpoint,
- * mkfs, clean and log-cleaning images, quick-copy probes and half-written markers. Only entries whose process ID is no longer running.
+ * mkfs, clean, log-cleaning and file-system-check images, quick-copy probes and half-written markers. Only entries
+ * whose process ID is no longer running.
  */
 export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise<void> {
 	for (const dir of new Set(dirs)) {
-		for (const prefix of [
-			".atomic-clone-",
-			".atomic-checkpoint-",
-			".atomic-mkfs-",
-			".atomic-clean-",
-			".atomic-copy-probe-",
-			".atomic-logclean-",
-			".atomic-marker-",
-			".atomic-fscheck-",
-		]) {
-			await sweepStalePidTempEntries(dir, prefix);
-		}
+		await sweepStalePidTempEntries(dir, IMAGE_TEMP_PREFIXES);
+	}
+}
+
+/**
+ * Removes what killed saves, restores and forks left in every worktree folder under `imageDir`, not only the one the
+ * caller works on: a killed save in one worktree must not hold its checkpoint copy (a full image) until that same
+ * worktree is saved again. Covers the image temp files, staged restore images, and the save, restore and fork scratch
+ * folders. Only entries whose process ID is no longer running; images a restore moved aside are never touched.
+ */
+export async function sweepStaleWorktreeFolders(imageDir: string): Promise<void> {
+	const root = resolve(imageDir);
+	let names: string[];
+	try {
+		names = await readdir(root);
+	} catch {
+		return;
+	}
+	await sweepStaleImageTempFiles([root]);
+	await sweepStalePidTempEntries(join(root, ".atomic-fork-tmp"), "fork-");
+	for (const name of names) {
+		if (!WORKTREE_ID_PATTERN.test(name)) continue;
+		const folder = join(root, name);
+		await sweepStalePidTempEntries(folder, [...IMAGE_TEMP_PREFIXES, ".atomic-restore-stage-"]);
+		await sweepStalePidTempEntries(join(folder, ".atomic-save-tmp"), "save-");
+		await sweepStalePidTempEntries(join(folder, ".atomic-restore-tmp"), "wake-");
 	}
 }
 
