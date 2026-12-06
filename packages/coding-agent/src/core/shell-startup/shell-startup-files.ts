@@ -221,7 +221,9 @@ async function replaysCleanly(
 ): Promise<boolean> {
 	let args: string[];
 	if (runner === "powershell") {
-		const script = `Write-Output '${BEGIN_MARK}'; . { ${replayPrefix("powershell", file).replace(" catch { }", " catch { Write-Output $_ }")} } *>&1; Write-Output '${END_MARK}'`;
+		// Windows PowerShell writes the progress of loading a module ("Preparing modules for first use.") to stderr, as
+		// CLIXML, when its output is redirected; commands turn progress off the same way.
+		const script = `$ProgressPreference = 'SilentlyContinue'; Write-Output '${BEGIN_MARK}'; . { ${replayPrefix("powershell", file).replace(" catch { }", " catch { Write-Output $_ }")} } *>&1; Write-Output '${END_MARK}'`;
 		args = [
 			"-NoLogo",
 			"-NoProfile",
