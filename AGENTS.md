@@ -106,13 +106,27 @@ Track test failures and edge cases in `issues.md`. Use a debugging subagent for 
 Keep one changelog per package at `packages/*/CHANGELOG.md`. Record only changes to shipped behavior, not version bumps.
 Leave out CI, publishing, automation, maintainer scripts, and agent instructions unless they change what users get.
 
-Read the whole `## [Unreleased]` section before appending an entry to the right subsection. Do not duplicate subsections. Use this order:
+Add each change's entry as a fragment file, not as an edit to `CHANGELOG.md`: create `packages/<package>/changelog.d/<name>.md`
+with a unique name (such as your branch name) holding the subsection heading and the entry, for example:
+
+```markdown
+### Fixed
+
+- `atomic foo` no longer ... ([#1234](https://github.com/bastani-inc/atomic/pull/1234))
+```
+
+Fragments don't conflict with other pull requests. `bun run scripts/changelog-fragments.ts check` validates them (CI runs it),
+and before each release `bun run scripts/changelog-fragments.ts collect` moves them into `## [Unreleased]` in one pull request.
+If your branch already edits `## [Unreleased]`, move that entry into a fragment the next time you rebase.
+
+Use these subsections, in this order:
 
 - `### Breaking Changes`: API changes that require migration.
 - `### Added`: New features.
 - `### Changed`: Changes to existing behavior.
 - `### Fixed`: Bug fixes.
 - `### Removed`: Removed features.
+- `### Security`: Fixes for security issues.
 
 Never edit, append to, or delete a released section. A stable release section must stand alone and include all entries from its preceding prereleases under the same standard subsections.
 

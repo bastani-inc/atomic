@@ -15,7 +15,7 @@ At any failed check, command error, abort, timeout or ambiguous result, **stop**
 
 1. **Identify the release.** Ask for a missing version; infer `kind=release` from `MAJOR.MINOR.PATCH`, `kind=prerelease` from `MAJOR.MINOR.PATCH-alpha.REVISION` (revision starts at 1). No leading `v`, leading zeroes, or `0.0.0` placeholder. Clarify invalid or conflicting inputs. Use the requested short base branch, default `main`. The release branch is `<kind>/<version>`. For a non-main base, confirm it is protected with the repository's required CI checks; do not make it releasable by changing its protection. The base must remain versionless: package manifests, lockfiles, Cargo files and generated version files stay at `0.0.0`. Run `bun run scripts/release/publish-release.ts validate --version "$version" --base "$base"`; include `--kind` if the requester specified a kind. Record the validated kind, branch, version and base.
 
-2. **Inspect before preparing anything.** Run:
+2. **Collect changelog fragments, then inspect before preparing anything.** If `bun run scripts/changelog-fragments.ts check` reports any fragment on the base, first open one pull request against the base that only runs `bun run scripts/changelog-fragments.ts collect` (its diff is `CHANGELOG.md` edits and deleted `changelog.d` files), merge it once its required checks pass, and fetch the base again. Then run:
 
    ```sh
    bun run scripts/release/publish-release.ts inspect-preparation --version "$version" --base "$base"

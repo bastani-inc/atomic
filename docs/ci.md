@@ -141,7 +141,7 @@ The Windows cross-builds use `$HOME/.cache/cargo-xwin/v1-17` for the CRT and Win
 
 ## Release pipeline
 
-Follow the [publish-release skill](../.agents/skills/publish-release/SKILL.md) to prepare a changelog-only PR, check the exact head, and merge it. Keep `main` and other protected release bases at `0.0.0`. After the release gates pass, cut the release from the verified base. For example, to cut a release from `main`, run:
+Pull requests add changelog entries as `packages/<package>/changelog.d/*.md` fragments; `static-checks` validates them with `bun run scripts/changelog-fragments.ts check` and warns about a pull request that changes a package's `src/` without one. Before a release, one pull request runs `bun run scripts/changelog-fragments.ts collect` to move them into `## [Unreleased]`. Follow the [publish-release skill](../.agents/skills/publish-release/SKILL.md) to prepare a changelog-only PR, check the exact head, and merge it. Keep `main` and other protected release bases at `0.0.0`. After the release gates pass, cut the release from the verified base. For example, to cut a release from `main`, run:
 
 ```sh
 bun run scripts/cut-release.ts VERSION --base main --base-sha BASE_SHA \
