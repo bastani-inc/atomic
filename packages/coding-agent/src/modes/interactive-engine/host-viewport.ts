@@ -21,7 +21,7 @@ import { frameChange } from "./frame-change.ts";
 export const SELECTED_ROW_PREFIX = "\u0001";
 
 /** Starts the key of a row that draws an item pinned above the scrolled rows. */
-export const PINNED_ROW_PREFIX = "\u0002";
+export const PINNED_ROW_PREFIX = "\u0003";
 
 /**
  * The key of a row that draws item `itemKey` pinned above the scrolled rows. It shows while the reader is above the end,
@@ -32,11 +32,11 @@ export function pinnedRowKey(itemKey: string, offset: number): string {
 	return `${PINNED_ROW_PREFIX}${offset}:${itemKey}`;
 }
 
+/** A pinned row's item and offset, when `key` is exactly a {@link pinnedRowKey}. */
 function parsePinnedRowKey(key: string): { readonly item: string; readonly offset: number } | undefined {
-	if (!key.startsWith(PINNED_ROW_PREFIX)) return undefined;
-	const colon = key.indexOf(":", PINNED_ROW_PREFIX.length);
-	const offset = Number(key.slice(PINNED_ROW_PREFIX.length, colon));
-	return colon < 0 || !Number.isSafeInteger(offset) || offset < 0 ? undefined : { item: key.slice(colon + 1), offset };
+	const match = /^\u0003(0|[1-9]\d*):(.+)$/su.exec(key);
+	const offset = match === null ? Number.NaN : Number(match[1]);
+	return match === null || !Number.isSafeInteger(offset) ? undefined : { item: match[2]!, offset };
 }
 
 /** How the component's rows split into the rows the host scrolls and the rows it keeps in place. */
@@ -115,9 +115,9 @@ export function viewDocument(
 	};
 	for (let row = head; row < bodyEnd; row++) {
 		const key = rowKeys?.[row] ?? "";
-		if (key.startsWith(PINNED_ROW_PREFIX)) {
-			const pin = parsePinnedRowKey(key);
-			if (pin) pinned.push({ ...pin, row });
+		const pin = key.startsWith(PINNED_ROW_PREFIX) ? parsePinnedRowKey(key) : undefined;
+		if (pin !== undefined) {
+			pinned.push({ ...pin, row });
 			continue;
 		}
 		if (key.startsWith(SELECTED_ROW_PREFIX)) {

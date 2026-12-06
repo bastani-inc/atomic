@@ -548,6 +548,32 @@ describe("the host's viewport over rows renamed throughout", () => {
 		assert.equal(held.paint(10).lines[0], "after 10", "the block above grew; the reader's rows stay");
 	});
 
+	test("keeps the reader's row when every key is renamed and no row's text changed", () => {
+		const lines = Array.from({ length: 60 }, (_, row) => `row ${row}`);
+		const spec: HostViewportFrame = { head: 0, foot: 0, follow: true, keys: {} };
+		const held = new HeldViewport(() => 0);
+		held.frame(
+			lines,
+			lines.map((_, row) => `1:${row}`),
+			{ ...spec, request: { version: 1, seen: 0, top: "1:25" } },
+			10,
+		);
+		held.frame(
+			lines,
+			lines.map((_, row) => `2:${row}`),
+			spec,
+			10,
+		);
+		assert.equal(held.paint(10).lines[0], "row 25");
+	});
+
+	test("a row whose key only starts like a pinned row's stays a row the reader scrolls", () => {
+		const lines = ["row 0", "row 1", "row 2"];
+		const held = new HeldViewport(() => 0);
+		held.frame(lines, ["a", "\u0003x:a", "\u0003above"], { head: 0, foot: 0, keys: {} }, 10);
+		assert.deepEqual(held.paint(10).lines, lines);
+	});
+
 	test("an auto scrollbar shows for a second after the reader's position changes, then hides", () => {
 		let now = 0;
 		const lines = Array.from({ length: 50 }, (_, row) => `row ${row}`);
