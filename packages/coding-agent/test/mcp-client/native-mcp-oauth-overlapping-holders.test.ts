@@ -46,7 +46,7 @@ describe("MCP OAuth state written by overlapping holders", () => {
 		return { server, first, second };
 	}
 
-	it("never merges a refresh's tokens into a sign-in another holder saved meanwhile (#7226)", async () => {
+	it("never merges a refresh's tokens into a sign-in another holder saved meanwhile (#7275)", async () => {
 		const { server, first, second } = await signedIn({ refreshDelayMs: REFRESH_DELAY_MS });
 		server.expireAccessTokens();
 		const provider = createMcpAuthProvider({
@@ -80,7 +80,7 @@ describe("MCP OAuth state written by overlapping holders", () => {
 		);
 	});
 
-	it("deletes the sign-in before revoking it, so a revocation that never answers leaves nothing stored (#7226)", async () => {
+	it("deletes the sign-in before revoking it, so a revocation that never answers leaves nothing stored (#7275)", async () => {
 		const { server, first } = await signedIn();
 		server.offerRevocation("stall");
 		const controller = new AbortController();
