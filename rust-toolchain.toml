@@ -1,6 +1,8 @@
 [toolchain]
-channel = "stable"
-components = ["rustfmt", "clippy", "rust-analyzer"]
+# One Rust release for contributors, CI and the release build: rustup installs it, with these components and
+# targets, the first time cargo runs in this checkout. To move to a newer release, change it here.
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
 targets = [
 	"x86_64-unknown-linux-gnu",
 	"x86_64-pc-windows-msvc",

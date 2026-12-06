@@ -133,14 +133,19 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      # The bindings depend only on these sources and the Rust compiler, and
-      # rust-toolchain.toml tracks `stable`, so the key also carries the ISO week:
-      # a hit skips the build (and on Linux the toolchain), and every week starts from source.
+      # The bindings depend only on these sources and the Rust release
+      # rust-toolchain.toml pins: a hit skips the build (and on Linux the toolchain).
       # Caches a pull request saves are scoped to it; a pull request reads main's.
-      - name: Week for the native bindings cache key
-        id: week
+      # Every Rust step below runs the release rust-toolchain.toml pins, for the host only: RUSTUP_TOOLCHAIN skips
+      # the cross-compile targets and editor components the file lists for contributors.
+      - name: Rust release from rust-toolchain.toml
+        id: rust-release
         shell: bash
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+        run: |
+          release="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       - name: Restore native bindings built from these sources
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -148,7 +153,7 @@ jobs:
           path: |
             packages/natives/native/*.node
             packages/natives/native/*.node.build.json
-          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          key: atomic-natives-${{ matrix.binary_platform }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       # packages/subagents now drives its children through the Rust control
       # plane in crates/atomic-natives, so the bundled subagent extension fails
       # to load at import without a binding. That takes the root unit and
@@ -160,13 +165,13 @@ jobs:
         timeout-minutes: 4
         with:
           # Required once pinned by SHA: the version otherwise comes from the ref.
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Configure Namespace dependency and Rust build cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
@@ -185,14 +190,9 @@ jobs:
         run: npm run build:offline --workspace=@bastani/atomic-ai && npm run build:bundle --workspace=@bastani/atomic-ai
       - name: Build @bastani/atomic-tui, @bastani/atomic-agent-core and @bastani/atomic-codemode
         run: npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core --workspace=@bastani/atomic-codemode run build && npm --workspace=@bastani/atomic-tui --workspace=@bastani/atomic-agent-core run build:bundle
-      # rust-toolchain.toml lists rustfmt, clippy and rust-analyzer, which rustup adds to the stable toolchain on first
-      # use. Some macOS runners ship a standalone rust-analyzer that conflicts with that component, so the steps that
-      # only compile and test for the host use the installed stable toolchain as it is.
       # Measured at 42s Linux / 86s Windows, both inside the existing caps.
       - name: Build native bindings for the root suites
         if: steps.natives.outputs.cache-hit != 'true'
-        env:
-          RUSTUP_TOOLCHAIN: stable
         run: npm --workspace=@bastani/atomic-natives run build
       # Unit artifact tests require dist/ to retain their full coverage.
       - name: Build @bastani/atomic package
@@ -247,8 +247,6 @@ jobs:
           "$python" -I -c "import sys, yaml; print('PyYAML', yaml.__version__, 'from', yaml.__file__); sys.exit(yaml.__version__ != '6.0.4')"
       - name: Rust blockdiff tests (macOS / Windows)
         if: matrix.binary_platform != 'linux-x64'
-        env:
-          RUSTUP_TOOLCHAIN: stable
         run: cargo test --locked -p blockdiff --lib -- --nocapture
       # static-checks runs the native module's panic output tests on Linux. Windows ends a destructor's panic during
       # unwinding in the C++ runtime instead, which only a Windows run exercises: this one runs when the native crate or
@@ -257,7 +255,6 @@ jobs:
         if: matrix.binary_platform == 'windows-x64'
         shell: bash
         env:
-          RUSTUP_TOOLCHAIN: stable
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           if [ -n "$BASE_SHA" ] && git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null \
@@ -328,14 +325,19 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      # The bindings depend only on these sources and the Rust compiler, and
-      # rust-toolchain.toml tracks `stable`, so the key also carries the ISO week:
-      # a hit skips the toolchain and the build, and every week starts from source.
+      # The bindings depend only on these sources and the Rust release
+      # rust-toolchain.toml pins: a hit skips the toolchain and the build.
       # Caches a pull request saves are scoped to it; a pull request reads main's.
-      - name: Week for the native bindings cache key
-        id: week
+      # Every Rust step below runs the release rust-toolchain.toml pins, for the host only: RUSTUP_TOOLCHAIN skips
+      # the cross-compile targets and editor components the file lists for contributors.
+      - name: Rust release from rust-toolchain.toml
+        id: rust-release
         shell: bash
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+        run: |
+          release="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       - name: Restore native bindings built from these sources
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -343,20 +345,20 @@ jobs:
           path: |
             packages/natives/native/*.node
             packages/natives/native/*.node.build.json
-          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          key: atomic-natives-${{ matrix.binary_platform }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       - id: rust
         if: steps.natives.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         continue-on-error: true
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Configure Namespace dependency and Rust build cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
@@ -465,10 +467,16 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      - name: Week for the native bindings cache key
-        id: week
+      # Every Rust step below runs the release rust-toolchain.toml pins, for the host only: RUSTUP_TOOLCHAIN skips
+      # the cross-compile targets and editor components the file lists for contributors.
+      - name: Rust release from rust-toolchain.toml
+        id: rust-release
         shell: bash
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+        run: |
+          release="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       - name: Restore native bindings built from these sources
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -476,20 +484,20 @@ jobs:
           path: |
             packages/natives/native/*.node
             packages/natives/native/*.node.build.json
-          key: atomic-natives-linux-x64-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          key: atomic-natives-linux-x64-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       - id: rust
         if: steps.natives.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         continue-on-error: true
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Configure Namespace dependency and Rust build cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
@@ -631,14 +639,19 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      # The bindings depend only on these sources and the Rust compiler, and
-      # rust-toolchain.toml tracks `stable`, so the key also carries the ISO week:
-      # a hit skips the toolchain and the build, and every week starts from source.
+      # The bindings depend only on these sources and the Rust release
+      # rust-toolchain.toml pins: a hit skips the toolchain and the build.
       # Caches a pull request saves are scoped to it; a pull request reads main's.
-      - name: Week for the native bindings cache key
-        id: week
+      # Every Rust step below runs the release rust-toolchain.toml pins, for the host only: RUSTUP_TOOLCHAIN skips
+      # the cross-compile targets and editor components the file lists for contributors.
+      - name: Rust release from rust-toolchain.toml
+        id: rust-release
         shell: bash
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+        run: |
+          release="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       - name: Restore native bindings built from these sources
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -646,7 +659,7 @@ jobs:
           path: |
             packages/natives/native/*.node
             packages/natives/native/*.node.build.json
-          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          key: atomic-natives-${{ matrix.binary_platform }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       - id: rust
         if: steps.natives.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
@@ -654,13 +667,13 @@ jobs:
         timeout-minutes: 4
         with:
           # Required once pinned by SHA: the version otherwise comes from the ref.
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Configure Namespace dependency and Rust build cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
@@ -879,14 +892,19 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      # The bindings depend only on these sources and the Rust compiler, and
-      # rust-toolchain.toml tracks `stable`, so the key also carries the ISO week:
-      # a hit skips the toolchain and the build, and every week starts from source.
+      # The bindings depend only on these sources and the Rust release
+      # rust-toolchain.toml pins: a hit skips the toolchain and the build.
       # Caches a pull request saves are scoped to it; a pull request reads main's.
-      - name: Week for the native bindings cache key
-        id: week
+      # Every Rust step below runs the release rust-toolchain.toml pins, for the host only: RUSTUP_TOOLCHAIN skips
+      # the cross-compile targets and editor components the file lists for contributors.
+      - name: Rust release from rust-toolchain.toml
+        id: rust-release
         shell: bash
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+        run: |
+          release="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       - name: Restore native bindings built from these sources
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -894,7 +912,7 @@ jobs:
           path: |
             packages/natives/native/*.node
             packages/natives/native/*.node.build.json
-          key: atomic-natives-${{ matrix.binary_platform }}-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          key: atomic-natives-${{ matrix.binary_platform }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       # With --use-staged-natives, scripts/build-binaries.sh packs
       # packages/natives/native/*.node when they exist, as they do after a hit on
       # this key of their sources, once the build record beside each (restored
@@ -908,13 +926,13 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Configure Namespace dependency and Rust build cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
@@ -1117,10 +1135,16 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
-      - name: Week for the native bindings cache key
-        id: week
+      # Every Rust step below runs the release rust-toolchain.toml pins, for the host only: RUSTUP_TOOLCHAIN skips
+      # the cross-compile targets and editor components the file lists for contributors.
+      - name: Rust release from rust-toolchain.toml
+        id: rust-release
         shell: bash
-        run: echo "week=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
+        run: |
+          release="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       - name: Restore native bindings built from these sources
         id: natives
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1128,7 +1152,7 @@ jobs:
           path: |
             packages/natives/native/*.node
             packages/natives/native/*.node.build.json
-          key: atomic-natives-linux-x64-${{ steps.week.outputs.week }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
+          key: atomic-natives-linux-x64-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', '.cargo/**', 'packages/natives/package.json', 'packages/natives/scripts/**') }}
       # Always installed: the native panic output tests below run on every job.
       - name: Install Rust toolchain
         id: rust
@@ -1136,22 +1160,22 @@ jobs:
         continue-on-error: true
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
           components: rustfmt, clippy
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
           components: rustfmt, clippy
       - name: Configure Namespace dependency and Rust build cache
         uses: namespacelabs/nscloud-cache-action@1124a6f3ce44e5cf84cc22111530961f4d2a15f9 # v1
         with:
           spacectl-version: 0.12.3
           cache: npm,rust
-      # rust-toolchain.toml follows stable, so a newer rustfmt or clippy can reject code that an older local toolchain
-      # accepts. These two steps check with the stable release CI installs, so that drift fails the PR that meets it.
+      # These two steps check with the Rust release rust-toolchain.toml pins, the same rustfmt and clippy rustup gives
+      # every contributor in this checkout.
       - name: Rust formatting
         run: cargo fmt --all --check
       # The panic hook is process-wide, so these tests run their panics in child processes of the test binary. The
@@ -1240,19 +1264,29 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
+      # Every Rust step below runs the release rust-toolchain.toml pins, for the host only: RUSTUP_TOOLCHAIN skips
+      # the cross-compile targets and editor components the file lists for contributors.
+      - name: Rust release from rust-toolchain.toml
+        id: rust-release
+        shell: bash
+        run: |
+          release="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+          test -n "$release"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=$release" >> "$GITHUB_ENV"
       - name: Install Rust toolchain
         id: rust
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         continue-on-error: true
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Retry Rust toolchain install
         if: steps.rust.outcome == 'failure'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         timeout-minutes: 4
         with:
-          toolchain: stable
+          toolchain: ${{ steps.rust-release.outputs.release }}
       - name: Mount loopback XFS with reflink=1
         shell: bash
         run: |

@@ -11,7 +11,7 @@ initialize:
   - name: Install the Rust toolchain
     uses: github.com/dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
     with:
-      toolchain: stable
+      toolchain: "1.100.1"
 maintenance:
   - name: Install dependencies
     run: npm install --ignore-scripts
@@ -121,3 +121,8 @@ knowledge:
       The fetched model catalog snapshot is reused for 24 hours unless packages/ai changes.
       `npm run build -- --force` or `ATOMIC_BUILD_FORCE=1` rebuilds every step and refetches the
       catalog; CI (`CI` set) always builds in full.
+      rust-toolchain.toml pins the Rust release (channel, rustfmt, clippy and the native build's
+      targets) that contributors, CI and the release build use; rustup installs it the first time
+      `cargo` runs in the checkout. Change the version there, and keep the "Install the Rust
+      toolchain" step above on the same version (a CI contract test checks both). The native
+      binding builds with only the Rust flags in .cargo/config.toml, never your own cargo config.

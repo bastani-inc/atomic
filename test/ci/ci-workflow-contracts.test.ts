@@ -481,3 +481,38 @@ test("the required check fails when the docs name a setting, flag, variable or c
 	const required = Object.values(workflow.jobs).find((job) => job.name?.includes("'test (all platforms)'"));
 	assert.ok(required?.needs?.includes("static-checks"), "test (all platforms) waits for static-checks");
 });
+
+/** The expression a workflow step installs Rust with: the release the `rust-release` step read from rust-toolchain.toml. */
+const RELEASE_FROM_FILE = ["$", "{{ steps.rust-release.outputs.release }}"].join("");
+
+test("contributors, CI and the release build use the one Rust release rust-toolchain.toml pins", async () => {
+	const toolchain = await readText(join(root, "rust-toolchain.toml"));
+	const release = /^channel = "([^"]+)"$/mu.exec(toolchain)?.[1];
+	assert.match(
+		release ?? "",
+		/^\d+\.\d+\.\d+$/u,
+		"rust-toolchain.toml pins an exact release, not a channel that moves",
+	);
+	const workflows = join(root, ".github", "workflows");
+	for (const name of readDirectorySync(workflows).filter((file) => file.endsWith(".yml"))) {
+		const text = await readText(join(workflows, name));
+		const workflow = parse(text) as { env?: Record<string, string>; jobs?: Record<string, { steps?: unknown[] }> };
+		assert.equal(workflow.env?.RUSTUP_TOOLCHAIN, undefined, `${name} sets no workflow-wide Rust release`);
+		for (const [job, { steps = [] }] of Object.entries(workflow.jobs ?? {})) {
+			const typed = steps as { id?: string; uses?: string; with?: { toolchain?: string } }[];
+			const installs = typed.filter((step) => step.uses?.startsWith("dtolnay/rust-toolchain@"));
+			if (installs.length === 0) continue;
+			const reader = typed.findIndex((step) => step.id === "rust-release");
+			assert.ok(reader >= 0, `${name} ${job} reads the release from rust-toolchain.toml`);
+			for (const install of installs) {
+				assert.equal(install.with?.toolchain, RELEASE_FROM_FILE, `${name} ${job}`);
+				assert.ok(typed.indexOf(install) > reader, `${name} ${job} reads the release before installing it`);
+			}
+		}
+	}
+	const blueprint = parse(await readText(join(root, ".atomic", "blueprint.yaml"))) as {
+		initialize: { uses?: string; with?: { toolchain?: string } }[];
+	};
+	const install = blueprint.initialize.find((step) => step.uses?.includes("dtolnay/rust-toolchain"));
+	assert.equal(install?.with?.toolchain, release, "the blueprint installs the release rust-toolchain.toml pins");
+});

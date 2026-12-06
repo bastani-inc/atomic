@@ -8,7 +8,7 @@ Before you clone and build Atomic, confirm you have the following tools installe
 
 - [Node.js](https://nodejs.org) 24.20.0 or later for npm and most tests. CI runs the newest Node.js release that satisfies `engines.node` in the root `package.json`.
 - [Bun](https://bun.sh) 1.4.5 or later to run the CLI from source, typecheck, and run TypeScript scripts. On Linux, its installer needs `unzip`.
-- Stable [Rust](https://rustup.rs) with `cargo` on your `PATH` to build the native bindings.
+- [rustup](https://rustup.rs) with `cargo` on your `PATH` to build the native bindings. The first time `cargo` runs in the checkout, rustup installs the Rust release that `rust-toolchain.toml` pins, the one CI and the release build use.
 - A C compiler and linker for the native bindings: `build-essential` on Debian or Ubuntu, the Xcode Command Line Tools on macOS, or the Visual Studio C++ Build Tools on Windows.
 
 ## Install
@@ -80,7 +80,7 @@ To rebuild every step, run `npm run build -- --force`. A forced build also build
 Find what you see in the following list, and apply its fix:
 
 - `cannot remove packages/coding-agent/dist`: a program has a file in that folder open, such as an Atomic you started with `node packages/coding-agent/dist/cli.js`. Stop that program, then run `npm run build` again.
-- `Failed to build Atomic native bindings`: the lines above it name the cause. For `` linker `cc` not found `` or another compiler error, install a C compiler and linker. If `cargo` isn't found, install stable Rust (see [Before you begin](#before-you-begin)). Then run `npm run build` again.
+- `Failed to build Atomic native bindings`: the lines above it name the cause. For `` linker `cc` not found `` or another compiler error, install a C compiler and linker. If `cargo` isn't found, install rustup (see [Before you begin](#before-you-begin)). Then run `npm run build` again.
 - A workspace package or native binding is missing when you run the CLI or tests: run `npm run build` again rather than reinstalling dependencies.
 - Any other failure that a second `npm run build` doesn't fix: run `npm run build -- --force`.
 
