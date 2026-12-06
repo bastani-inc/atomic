@@ -2498,19 +2498,13 @@ function ancestorsIn(parentOf: ReadonlyMap<number, number>): number[] {
 }
 
 /**
- * This process, the processes that started it (the shell and terminal it runs in, and any launcher between) and the
- * processes it started: the ones that may keep a worktree busy without stopping the save that ends a session.
+ * This process and the processes that started it (the shell and terminal it runs in, and any launcher between): the
+ * ones that may keep a worktree busy without stopping the save that ends a session, because they only have their
+ * current folder there. A process this one started (a command a tool ran, a background task) is not one of them: if
+ * it still uses the worktree it may be writing there, so it keeps the save from detaching it.
  */
 export async function sessionProcessIds(): Promise<number[]> {
-	const parentOf = await readParentProcessIds();
-	const ids = [process.pid, ...ancestorsIn(parentOf)];
-	const childrenOf = new Map<number, number[]>();
-	for (const [pid, parent] of parentOf) childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), pid]);
-	for (let next = [process.pid]; next.length > 0; ) {
-		next = next.flatMap((pid) => childrenOf.get(pid) ?? []).filter((pid) => !ids.includes(pid));
-		ids.push(...next);
-	}
-	return ids;
+	return [process.pid, ...(await ancestorProcessIds())];
 }
 
 function createMacOsMountController(): SnapshotMountController {

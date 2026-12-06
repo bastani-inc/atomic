@@ -8,6 +8,7 @@ import { registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test, vi } from "vitest";
 
 const store = vi.hoisted(() => ({
+	order: [] as string[],
 	worktree: true,
 	saves: [] as Record<string, unknown>[],
 	outcomes: [] as unknown[],
@@ -22,8 +23,20 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		restoreSnapshotInternal: async (...args: Parameters<typeof actual.restoreSnapshotInternal>) =>
 			store.openOutcome ?? actual.restoreSnapshotInternal(...args),
 		saveSnapshotInternal: async (options: Record<string, unknown>) => {
+			store.order.push("save");
 			store.saves.push(options);
 			return store.outcomes.shift();
+		},
+	};
+});
+
+vi.mock("../../packages/coding-agent/src/core/tasks/stop-all.ts", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/tasks/stop-all.ts")>();
+	return {
+		...actual,
+		stopAllBackgroundWork: async (...args: Parameters<typeof actual.stopAllBackgroundWork>) => {
+			store.order.push("stop background work");
+			return await actual.stopAllBackgroundWork(...args);
 		},
 	};
 });
@@ -43,6 +56,7 @@ afterEach(async () => {
 	store.saves = [];
 	store.outcomes = [];
 	store.openOutcome = undefined;
+	store.order = [];
 });
 
 function makeTempDir(prefix: string): string {
@@ -112,6 +126,7 @@ describe("the save a session makes when its person ends it", () => {
 		const outcome = await saveSnapshotAtSessionEnd(s, { onSaving: () => announced++ });
 
 		assert.equal(store.saves.length, 1);
+		assert.deepEqual(store.order, ["stop background work", "save"], "the session's background work stops first");
 		assert.equal(store.saves[0]?.reason, "release");
 		assert.equal(store.saves[0]?.keepMounted, true, "the worktree stays the person's folder after the session");
 		assert.equal(announced, 1);

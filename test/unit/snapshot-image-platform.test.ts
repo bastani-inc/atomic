@@ -1116,16 +1116,30 @@ describe("letting the shells that started Atomic go when a session's last save d
 		assert.equal(new Set(ancestors).size, ancestors.length);
 	});
 
-	test("a session's processes are this one, the ones that started it, and the ones it started", async () => {
-		const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10_000)"], { stdio: "ignore" });
+	test("a shell that only holds its current folder lets the save go, a command the session started that writes there doesn't", async () => {
+		const dir = makeTempDir();
+		const writer = spawn(
+			process.execPath,
+			[
+				"-e",
+				`const fs = require("node:fs"); setInterval(() => fs.appendFileSync(${JSON.stringify(join(dir, "out.log"))}, "x"), 20);`,
+			],
+			{ stdio: "ignore" },
+		);
 		try {
-			await new Promise((started) => child.once("spawn", started));
-			const ids = await sessionProcessIds();
-			assert.equal(ids[0], process.pid);
-			assert.ok(ids.includes(process.ppid), "the process that started this one");
-			assert.ok(ids.includes(child.pid!), "a process this one started");
+			await new Promise((started) => writer.once("spawn", started));
+			const lettingGo = await sessionProcessIds();
+			assert.equal(lettingGo[0], process.pid);
+			assert.ok(lettingGo.includes(process.ppid), "the process that started this one");
+			assert.equal(lettingGo.includes(writer.pid!), false, "a process this one started");
+
+			const shell = `zsh (pid ${process.ppid})`;
+			const command = `node (pid ${writer.pid})`;
+			assert.equal(heldOnlyBy([shell], lettingGo), true, "the shell alone doesn't stop the save");
+			assert.equal(heldOnlyBy([shell, command], lettingGo), false, "the writing command does");
+			assert.deepEqual(holdersOutside([shell, command], lettingGo), [command], "and the refusal names it");
 		} finally {
-			child.kill();
+			writer.kill();
 		}
 	});
 
