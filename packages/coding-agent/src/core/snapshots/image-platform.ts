@@ -2602,6 +2602,19 @@ export async function attachImageReadOnly(
 	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
 }
 
+/**
+ * Detaches whatever is still attached at `folder` (a read-only copy `attachImageReadOnly` attached there, left behind
+ * by a process that ended before it could detach it). Linux only; nothing happens when nothing is attached there.
+ */
+export async function detachLeftoverReadOnlyCopy(folder: string): Promise<void> {
+	const [here, parent] = await Promise.all([
+		stat(folder).catch(() => undefined),
+		stat(dirname(folder)).catch(() => undefined),
+	]);
+	if (here === undefined || parent === undefined || here.dev === parent.dev) return;
+	await runLinuxPrivileged("umount", [folder], `detach the read-only copy left at "${folder}"`);
+}
+
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
 function windowsHolders(stdout: string): string[] {
 	const byPid = new Map<string, string>();
@@ -3442,6 +3455,41 @@ function ancestorsIn(parentOf: ReadonlyMap<number, number>): number[] {
  */
 export async function sessionProcessIds(): Promise<number[]> {
 	return [process.pid, ...(await ancestorProcessIds())];
+}
+
+/** Whether process `pid` has its current folder, root, program, an open file or a mapped file on device `dev`. */
+async function linuxProcessUsesDevice(pid: string, dev: number, devText: string): Promise<boolean> {
+	for (const entry of ["cwd", "root", "exe"]) {
+		if ((await stat(`/proc/${pid}/${entry}`).catch(() => undefined))?.dev === dev) return true;
+	}
+	for (const fd of await readdir(`/proc/${pid}/fd`).catch(() => [] as string[])) {
+		if ((await stat(`/proc/${pid}/fd/${fd}`).catch(() => undefined))?.dev === dev) return true;
+	}
+	const maps = await readFile(`/proc/${pid}/maps`, "utf8").catch(() => "");
+	return maps.split("\n").some((line) => line.split(/\s+/u)[3] === devText);
+}
+
+/**
+ * The programs other than this session (this process and the ones that started it, see `sessionProcessIds`) that use
+ * the file system mounted at `mountPoint` on Linux, as `name (pid N)`: their current folder or program is there, or
+ * they have a file there open or mapped. Read from `/proc`, so processes of other accounts aren't seen.
+ */
+export async function programsUsingWorktree(mountPoint: string): Promise<string[]> {
+	const dev = (await stat(mountPoint)).dev;
+	// `/proc/<pid>/maps` names a device as hexadecimal major:minor.
+	const major = ((dev >>> 8) & 0xfff) | (Math.floor(dev / 2 ** 32) & ~0xfff);
+	const minor = (dev & 0xff) | ((dev >>> 12) & ~0xff);
+	const devText = `${major.toString(16).padStart(2, "0")}:${minor.toString(16).padStart(2, "0")}`;
+	const own = new Set((await sessionProcessIds()).map(String));
+	const found: string[] = [];
+	for (const pid of await readdir("/proc")) {
+		if (!/^\d+$/u.test(pid) || own.has(pid)) continue;
+		if (!(await linuxProcessUsesDevice(pid, dev, devText))) continue;
+		const name = await readFile(`/proc/${pid}/comm`, "utf8").catch(() => undefined);
+		// A process that ended meanwhile uses nothing any more.
+		if (name !== undefined) found.push(`${holderName(name)} (pid ${pid})`);
+	}
+	return found;
 }
 
 function createMacOsMountController(): SnapshotMountController {

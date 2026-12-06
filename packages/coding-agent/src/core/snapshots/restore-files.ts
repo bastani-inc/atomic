@@ -11,7 +11,7 @@
  * opens there says so, and restoring again (which saves the files as they are first) finishes it.
  */
 
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { snapshotStorageError } from "../snapshot-storage/index.js";
 import { resolveEffectiveSnapshotConfig } from "./capture.js";
@@ -25,16 +25,24 @@ import {
 	type TreeStamps,
 	treeDifferences,
 } from "./files-in-place.js";
-import { attachImageReadOnly, commandInFolder, quoteShellWord } from "./image-platform.js";
+import {
+	attachImageReadOnly,
+	commandInFolder,
+	detachLeftoverReadOnlyCopy,
+	programsUsingWorktree,
+	quoteShellWord,
+} from "./image-platform.js";
 import {
 	clearRestoreFilesMarker,
+	isProcessAlive,
 	readChainMarker,
 	readRestoreFilesMarker,
 	resolveWorktreeStateDir,
+	tempOwnerName,
+	tempOwnerTag,
 	type WorktreeRestoreFilesMarker,
 	writeRestoreFilesMarker,
 } from "./markers.js";
-import { ensurePrivateStateFolder } from "./private-state.js";
 import { stageGenerationImage } from "./restore.js";
 import { SnapshotError, type SnapshotSdkOptions, toSnapshotError } from "./types.js";
 
@@ -51,8 +59,8 @@ export interface RestoreFilesProgress {
 export interface RestoreFilesReport {
 	/**
 	 * `restored`: the worktree holds exactly the earlier version's files. `restored-with-differences`: some paths changed
-	 * again while or after they were restored (a program still running in the worktree); `differences` names them.
-	 * `already-current`: the worktree already held that version's files, so nothing changed.
+	 * again while or after they were restored, or programs started using the worktree meanwhile; `differences` and
+	 * `programs` name them. `already-current`: the worktree already held that version's files, so nothing changed.
 	 */
 	readonly status: "restored" | "restored-with-differences" | "already-current";
 	/** The version whose files were restored. */
@@ -63,6 +71,11 @@ export interface RestoreFilesReport {
 	readonly savedGeneration?: number;
 	/** Paths (relative, with `/`) that don't match the restored version, at most 50. */
 	readonly differences: readonly string[];
+	/**
+	 * Programs that started using the worktree while its files were restored, as `name (pid N)`. What they write may not
+	 * match the restored version, so the status is `restored-with-differences` when there are any.
+	 */
+	readonly programs: readonly string[];
 	readonly ms: number;
 }
 
@@ -147,12 +160,60 @@ function assertInPlaceRestoreAvailable(cwd: string, generation: number): void {
 	});
 }
 
+const STAGING_PREFIX = ".atomic-restore-files-";
+/** The two versions a restore attaches read-only: the one it restores, and the one its first save made. */
+const STAGED_COPIES = ["target", "saved"] as const;
+
+/**
+ * Refuses while programs other than this session use the worktree: what they write while files change could be
+ * replaced. Names them and the two ways out.
+ */
+async function assertWorktreeToItself(cwd: string, chain: string, generation: number): Promise<void> {
+	const programs = await programsUsingWorktree(cwd);
+	if (programs.length === 0) return;
+	const fork = commandInFolder(
+		dirname(cwd),
+		`atomic snapshots fork --from-chain ${chain} --generation ${generation} --into <empty-folder>`,
+	);
+	throw new SnapshotError({
+		code: "busy",
+		message: `Restoring files needs the worktree to itself, and these programs use it: ${programs.join(", ")}. No file changed. Stop them (or leave the worktree in other shells), then restore again; or put version ${generation}'s files in a new folder instead with \`${fork}\`.`,
+		retryable: true,
+	});
+}
+
+/**
+ * Removes the private copies a restore left in the worktree's state folder when its process ended before it could:
+ * only those named by a process of this machine that no longer runs.
+ */
+async function removeLeftoverStaging(stateDir: string): Promise<void> {
+	const tag = await tempOwnerTag();
+	for (const name of await readdir(stateDir).catch(() => [] as string[])) {
+		const owner = name.startsWith(STAGING_PREFIX)
+			? /^(\d+)-([0-9a-f]{8})-/u.exec(name.slice(STAGING_PREFIX.length))
+			: null;
+		if (owner === null || owner[2] !== tag || isProcessAlive(Number(owner[1]))) continue;
+		const staging = join(stateDir, name);
+		for (const copy of STAGED_COPIES) await detachLeftoverReadOnlyCopy(join(staging, copy, "files"));
+		await rm(staging, { recursive: true, force: true });
+	}
+}
+
+interface SyncResult {
+	readonly differences: string[];
+	readonly programs: string[];
+	readonly savedGeneration: number | undefined;
+}
+
 /** Makes the mounted worktree at `cwd` hold `generation`'s files, through a private read-only copy. */
 async function syncFromGeneration(options: {
 	readonly cwd: string;
 	readonly config: Awaited<ReturnType<typeof resolveWorktree>>["config"];
+	readonly stateDir: string;
 	readonly chain: string;
 	readonly generation: number;
+	/** The version the first save made: a path is replaced only while it still holds what that save holds. */
+	readonly savedGeneration: number;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
 	readonly onProgress?: (progress: RestoreFilesProgress) => void;
@@ -160,44 +221,78 @@ async function syncFromGeneration(options: {
 	readonly beforeFirstChange?: () => Promise<void>;
 	/** Paths changed after the last save, which are left as they are (see `keepChangedSince`). */
 	readonly keep?: KeepCheck;
-}): Promise<{ readonly differences: string[]; readonly stampsAtCheck: TreeStamps }> {
-	await ensurePrivateStateFolder(options.config.imageDir);
-	const stagingDir = await mkdtemp(join(options.config.imageDir, ".atomic-restore-files-"));
+	/** Saves the result and returns its version. */
+	readonly saveResult: () => Promise<number | undefined>;
+}): Promise<SyncResult> {
+	await removeLeftoverStaging(options.stateDir);
+	const stagingDir = await mkdtemp(join(options.stateDir, `${STAGING_PREFIX}${await tempOwnerName()}-`));
 	await chmod(stagingDir, 0o700).catch(() => {});
 	let keepStaging = false;
+	const detachers: Array<() => Promise<void>> = [];
 	try {
 		options.onProgress?.({ phase: "downloading" });
-		const staged = await stageGenerationImage({
-			config: options.config,
-			chain: options.chain,
-			generation: options.generation,
-			stagingDir,
-			env: options.env,
-			signal: options.signal,
-		});
-		const readOnlyFolder = join(stagingDir, "files");
-		await mkdir(readOnlyFolder, { mode: 0o700 });
-		const detach = await attachImageReadOnly(staged.imagePath, staged.format, readOnlyFolder, options.signal);
-		let differences: string[] = [];
-		let stampsAtCheck: TreeStamps = new Map();
+		const attachCopy = async (copy: (typeof STAGED_COPIES)[number], generation: number): Promise<string> => {
+			const copyDir = join(stagingDir, copy);
+			await mkdir(copyDir, { mode: 0o700 });
+			const staged = await stageGenerationImage({
+				config: options.config,
+				chain: options.chain,
+				generation,
+				stagingDir: copyDir,
+				env: options.env,
+				signal: options.signal,
+			});
+			const folder = join(copyDir, "files");
+			await mkdir(folder, { mode: 0o700 });
+			detachers.push(await attachImageReadOnly(staged.imagePath, staged.format, folder, options.signal));
+			return folder;
+		};
+		const readOnlyFolder = await attachCopy("target", options.generation);
+		const savedFolder = await attachCopy("saved", options.savedGeneration);
+		const detach = async (): Promise<void> => {
+			for (const detachOne of detachers.splice(0)) await detachOne();
+		};
+		let result: SyncResult = { differences: [], programs: [], savedGeneration: undefined };
 		let failure: unknown;
 		try {
 			await options.beforeFirstChange?.();
 			options.onProgress?.({ phase: "restoring-files", entriesDone: 0 });
+			let unequal: string[] = [];
+			let programs: string[] = [];
+			let stampsAtCheck: TreeStamps = new Map();
 			const synced = await makeTreeMatch(readOnlyFolder, options.cwd, {
 				signal: options.signal,
 				keep: options.keep,
+				saved: savedFolder,
 				onProgress: (entriesDone) => options.onProgress?.({ phase: "restoring-files", entriesDone }),
+				// Runs while the entries moved out of the way are still kept: a program that wrote one through a handle it
+				// had open is either still running now, or done writing before they are compared again.
+				check: async (privateFolder) => {
+					options.onProgress?.({ phase: "checking" });
+					// Recorded before the comparison: a change between the two is caught by comparing this with the
+					// recording after the final save.
+					stampsAtCheck = await readTreeStamps(options.cwd, { signal: options.signal, skipTop: privateFolder });
+					unequal = await treeDifferences(readOnlyFolder, options.cwd, {
+						signal: options.signal,
+						skipTop: privateFolder,
+					});
+					programs = await programsUsingWorktree(options.cwd);
+				},
 			});
-			options.onProgress?.({ phase: "checking" });
-			// Recorded before the comparison: a change between the two is caught by comparing this with the recording
-			// after the final save.
-			stampsAtCheck = await readTreeStamps(options.cwd, { signal: options.signal });
-			const unequal = await treeDifferences(readOnlyFolder, options.cwd, {
-				signal: options.signal,
-				confirmed: synced.confirmed,
-			});
-			differences = [...new Set([...synced.kept, ...unequal])].sort();
+			options.onProgress?.({ phase: "saving-result" });
+			const savedGeneration = await options.saveResult();
+			// What the result's save holds: the files compared again after it, byte for byte, and anything whose stamp
+			// moved since the first comparison (it may be in the saved version but changed back since).
+			const afterSave = await treeDifferences(readOnlyFolder, options.cwd, { signal: options.signal });
+			const movedSince = changedBetween(
+				stampsAtCheck,
+				await readTreeStamps(options.cwd, { signal: options.signal }),
+			);
+			result = {
+				differences: [...new Set([...synced.kept, ...unequal, ...afterSave, ...movedSince])].sort(),
+				programs,
+				savedGeneration,
+			};
 		} catch (error) {
 			failure = error;
 		}
@@ -209,7 +304,15 @@ async function syncFromGeneration(options: {
 			failure ??= error;
 		}
 		if (failure !== undefined) throw failure;
-		return { differences, stampsAtCheck };
+		return result;
+	} catch (error) {
+		// A copy attached before a later step failed: detach it before its folder goes.
+		for (const detachOne of detachers.splice(0)) {
+			await detachOne().catch(() => {
+				keepStaging = true;
+			});
+		}
+		throw error;
 	} finally {
 		if (!keepStaging) await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
 	}
@@ -263,9 +366,11 @@ export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<P
 					generation: options.generation,
 					previousGeneration,
 					differences: [],
+					programs: [],
 					ms: Math.round(performance.now() - started),
 				};
 			}
+			await assertWorktreeToItself(cwd, chain, options.generation);
 			const marker: WorktreeRestoreFilesMarker = {
 				version: 1,
 				chain,
@@ -276,8 +381,10 @@ export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<P
 			const synced = await syncFromGeneration({
 				cwd,
 				config,
+				stateDir,
 				chain,
 				generation: options.generation,
+				savedGeneration: previousGeneration,
 				env: options.env,
 				signal,
 				onProgress,
@@ -286,21 +393,17 @@ export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<P
 					changedFiles = true;
 				},
 				keep: keepChangedSince(saved),
+				saveResult: finishOptions.saveResult ?? options.saveResult,
 			});
-			onProgress?.({ phase: "saving-result" });
-			const savedGeneration = await (finishOptions.saveResult ?? options.saveResult)();
-			// Anything that changed between the comparison and the end of the save may be in the saved version.
-			const afterResult = await readTreeStamps(cwd, { signal });
-			const differences = [
-				...new Set([...synced.differences, ...changedBetween(synced.stampsAtCheck, afterResult)]),
-			].sort();
+			const { differences, savedGeneration } = synced;
 			await clearRestoreFilesMarker(stateDir);
 			return {
-				status: differences.length === 0 ? "restored" : "restored-with-differences",
+				status: differences.length === 0 && synced.programs.length === 0 ? "restored" : "restored-with-differences",
 				generation: options.generation,
 				previousGeneration,
 				...(savedGeneration !== undefined ? { savedGeneration } : {}),
 				differences: differences.slice(0, MAX_REPORTED_DIFFERENCES),
+				programs: synced.programs,
 				ms: Math.round(performance.now() - started),
 			};
 		},
