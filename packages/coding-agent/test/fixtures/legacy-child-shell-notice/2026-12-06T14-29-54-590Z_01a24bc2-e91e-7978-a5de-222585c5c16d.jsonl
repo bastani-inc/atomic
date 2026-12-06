@@ -1,0 +1,2 @@
+{"type":"session","version":4,"id":"01a24bc2-e91e-7978-a5de-222585c5c16d","createdAt":"2026-12-06T14:29:54.590Z","cwd":"/work"}
+{"type":"message","id":"74cad8ae","parentId":null,"timestamp":"2026-12-06T14:29:54.600Z","message":{"role":"user","content":[{"type":"text","text":"Run the build in the background."}],"timestamp":1796119201000}}
