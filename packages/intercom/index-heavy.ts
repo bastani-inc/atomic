@@ -88,7 +88,7 @@ import { registerSubagentRelay } from "./subagent-relay.js";
 import { ForegroundDetachHandoff, handleForegroundInboundDelivery } from "./foreground-detach-handoff.js";
 import { routeIncomingReply } from "./reply-routing.js";
 import { routePeerDisconnect, type PeerDisconnectNotice } from "./peer-disconnect-routing.js";
-import { INBOUND_FLUSH_DELAY_MS, INBOUND_IDLE_RETRY_MS, type InboundMessageEntry, buildPresenceIdentity, formatAttachments, readChildOrchestratorMetadata, toError } from "./intercom-utils.js";
+import { BUSY_SESSION_WAIT_BOUND_MS, INBOUND_FLUSH_DELAY_MS, INBOUND_IDLE_RETRY_MS, type InboundMessageEntry, buildPresenceIdentity, formatAttachments, readChildOrchestratorMetadata, toError } from "./intercom-utils.js";
 import { boundReceivedMessage, receivedMessageExceedsBound } from "./received-message-bound.js";
 import { readSubagentMessageSource } from "./source-ownership.js";
 import {
@@ -99,7 +99,7 @@ import {
   frameHistoricalSupervisorUpdate,
   framePreStartPendingStageMessage,
 } from "./incoming-message-delivery.js";
-import { InboundIdleQueue, planIdleBatch } from "./inbound-idle-queue.js";
+import { busySessionDeliveryOptions, InboundIdleQueue, planIdleBatch } from "./inbound-idle-queue.js";
 import {
   consumedIntercomMessageIds,
   DurableInbox,
@@ -727,16 +727,24 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     admissionPlace: () => inboundOrder.reserveBehindBusyLine(),
   });
   atomic.on("session_shutdown", () => { unregisterTerminalOrderingBarrier(); });
+  /** When the pending flush was first asked for, while one is pending. */
+  let inboundFlushAskedAt: number | undefined;
   function scheduleInboundFlush(delayMs = INBOUND_FLUSH_DELAY_MS): void {
     if (!getLiveContext()) {
       return;
     }
     const scheduledGeneration = runtimeGeneration;
+    // A message arriving while a flush is pending puts it off, so a burst is flushed together, but never past one idle
+    // retry after it was first asked for: steady arrivals cannot keep a busy session from ever checking its queue.
+    const now = performance.now();
+    if (inboundFlushTimer === null) inboundFlushAskedAt = now;
+    const delay = Math.max(0, Math.min(delayMs, (inboundFlushAskedAt ?? now) + INBOUND_IDLE_RETRY_MS - now));
     clearInboundFlushTimer();
     inboundFlushTimer = setTimeout(() => {
       inboundFlushTimer = null;
+      inboundFlushAskedAt = undefined;
       flushIdleMessages(scheduledGeneration);
-    }, delayMs);
+    }, delay);
   }
   function flushIdleMessages(generation = runtimeGeneration): void {
     if (pendingIdleMessages.size === 0) {
@@ -762,7 +770,10 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
       return;
     }
     if (!isIdle) {
-      scheduleInboundFlush(INBOUND_IDLE_RETRY_MS);
+      // A main session that stays busy may never be idle: what has waited the bound goes in at its next step.
+      const waited = pendingIdleMessages.takeQueuedBy(performance.now() - BUSY_SESSION_WAIT_BOUND_MS);
+      if (waited.length > 0) await deliverToBusySession(waited, ctx, generation);
+      if (pendingIdleMessages.size > 0) scheduleInboundFlush(INBOUND_IDLE_RETRY_MS);
       return;
     }
 
@@ -772,6 +783,23 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
     const messages = entries.map(buildIncomingCustomMessage);
     await retryStableDelivery({
       deliver: () => typeof atomic.sendMessages === "function" ? Promise.resolve(atomic.sendMessages(messages, { triggerTurn: batch.triggerTurn })) : Promise.all(messages.map((message, index) => atomic.sendMessage(message, batch.sendOptions[index]))).then(() => {}),
+      isCurrent: () => Boolean(getLiveContext(ctx, generation)),
+    }).catch(() => {});
+  }
+  /** Delivers messages a busy main session kept waiting past {@link BUSY_SESSION_WAIT_BOUND_MS} together, at its next step. */
+  async function deliverToBusySession(entries: InboundMessageEntry[], ctx: ExtensionContext, generation: number): Promise<void> {
+    const batch = planIdleBatch(entries);
+    if (batch.replyContext) replyTracker.queueTurnContext({ from: batch.replyContext.from, message: batch.replyContext.message, receivedAt: Date.now() });
+    const messages = entries.map(buildIncomingCustomMessage);
+    const options = busySessionDeliveryOptions(entries);
+    await retryStableDelivery({
+      deliver: () => typeof atomic.sendMessages === "function"
+        ? Promise.resolve(atomic.sendMessages(messages, options))
+        // Without a batch send, each one goes the same way, in arrival order; a "prelude" never starts a turn itself.
+        : entries.reduce<Promise<void>>(
+            (sent, entry) => sent.then(() => sendIncomingMessage(entry, "prelude", generation, false)),
+            Promise.resolve(),
+          ),
       isCurrent: () => Boolean(getLiveContext(ctx, generation)),
     }).catch(() => {});
   }

@@ -31,6 +31,19 @@ export function planIdleBatch(entries: readonly InboundMessageEntry[]): IdleBatc
 }
 
 /**
+ * How messages a busy main session kept waiting past the bound are sent together: saved as cards while it works, and
+ * read at its next step, as task completion notices are. Not as a follow-up: a session that keeps taking steering, such
+ * as one answering notices from many subagents, never stops, so it would never read a follow-up.
+ */
+export function busySessionDeliveryOptions(entries: readonly InboundMessageEntry[]) {
+  return {
+    triggerTurn: planIdleBatch(entries).triggerTurn,
+    persistWhenStreaming: true,
+    stageAdmissionKeys: entries.map((entry) => `intercom:${entry.message.id}`),
+  } as const;
+}
+
+/**
  * FIFO ownership for ordinary inbound messages accepted while the parent is
  * busy. A terminal barrier may claim only entries from its exact child session
  * target; unrelated children retain their original queue positions.
@@ -45,6 +58,8 @@ const NONE_CONSUMED: ReadonlySet<string> = new Set();
 export class InboundIdleQueue {
   private entries: InboundMessageEntry[] = [];
   private generation = 0;
+  /** When each entry was queued, by `performance.now()`: a wall clock that steps back never reorders them. */
+  private readonly queuedAt = new WeakMap<InboundMessageEntry, number>();
 
   constructor(private readonly consumedIds: () => ReadonlySet<string> = () => NONE_CONSUMED) {}
 
@@ -60,7 +75,20 @@ export class InboundIdleQueue {
   enqueue(entry: InboundMessageEntry): boolean {
     if (this.consumedIds().has(entry.message.id) || this.entries.some((queued) => queued.message.id === entry.message.id)) return false;
     this.entries.push(entry);
+    this.queuedAt.set(entry, performance.now());
     return true;
+  }
+
+  /**
+   * Takes the messages queued at or before `cutoff` (by `performance.now()`) from the front of the queue, in arrival
+   * order: the ones a session that stays busy has kept waiting long enough. It stops at the first one that has not
+   * waited that long, so no message is ever taken ahead of one that arrived before it.
+   */
+  takeQueuedBy(cutoff: number): InboundMessageEntry[] {
+    this.dropConsumed();
+    let count = 0;
+    while (count < this.entries.length && (this.queuedAt.get(this.entries[count]!) ?? 0) <= cutoff) count++;
+    return this.entries.splice(0, count);
   }
 
   has(entry: InboundMessageEntry): boolean {
