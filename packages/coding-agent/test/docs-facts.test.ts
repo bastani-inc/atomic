@@ -235,7 +235,7 @@ describe("docs facts check", () => {
 			]);
 		});
 
-		it("checks the flags of Option and Flag tables in the CLI reference and of tables introduced as atomic's", () => {
+		it("checks the flags of Option and Flag tables on the CLI reference pages and of tables introduced as atomic's", () => {
 			const toolFacts = facts({ cliFlags: new Set(["--json", "--no-tools"]) });
 			const reference: DocFile = {
 				path: `${DOCS}/reference/cli.md`,
@@ -269,13 +269,18 @@ describe("docs facts check", () => {
 					"| `--ref <ref>` | An installer flag |",
 				].join("\n"),
 			};
+			const readme: DocFile = {
+				path: "packages/coding-agent/README.md",
+				text: "The following flags filter tools:\n\n| Option | Effect |\n| --- | --- |\n| `--no-toolz` | Typo |\n",
+			};
 			assert.deepEqual(
-				checkDocs(toolFacts, [reference, guide])
+				checkDocs(toolFacts, [reference, guide, readme])
 					.filter((finding) => finding.check === "flag")
 					.map((finding) => `${finding.file}:${finding.line}: ${finding.message}`),
 				[
 					`${DOCS}/reference/cli.md:6: \`--no-toolz\` is not parsed by any atomic command. Did you mean \`--no-tools\`?`,
 					`${DOCS}/guides/health.md:5: \`--jsonn\` is not parsed by any atomic command. Did you mean \`--json\`?`,
+					"packages/coding-agent/README.md:5: `--no-toolz` is not parsed by any atomic command. Did you mean `--no-tools`?",
 				],
 			);
 		});

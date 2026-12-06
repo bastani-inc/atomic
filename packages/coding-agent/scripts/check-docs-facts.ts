@@ -7,7 +7,7 @@
  *
  * Commands are read from shell code blocks and inline code that start with `atomic` (after any `NAME=value`
  * assignments), up to a pipe or command list; flags also from the first column of tables headed "Option" or "Flag"
- * on the CLI reference, or introduced by a sentence that names an `atomic` command. Not checked: commands run through another program (`npx`, `bunx`,
+ * on the CLI reference pages, or introduced by a sentence that names an `atomic` command. Not checked: commands run through another program (`npx`, `bunx`,
  * `xargs`), inside `$(…)`, or built from shell variables; flag values; the meaning of prose around them; and, on the
  * docs site, `npm run` without `--workspace`, which is the reader's own project. Variables read only by tests,
  * including Rust code that only test builds compile (items and module files under a `cfg` that needs `test`), don't
@@ -580,13 +580,16 @@ function checkCommands(context: Context, doc: DocFile, line: Line): void {
 	}
 }
 
+/** Pages whose option tables all list `atomic` flags: the CLI reference and the package README's CLI section. */
+const CLI_REFERENCE_PAGES = new Set([`${DOCS_DIR}/reference/cli.md`, "packages/coding-agent/README.md"]);
+
 /**
- * The first column of a table headed "Option" or "Flag" lists `atomic` flags on the CLI reference, and elsewhere when
- * the sentence before the table names an `atomic` command; a table of another program's options is left alone.
+ * The first column of a table headed "Option" or "Flag" lists `atomic` flags on the CLI reference pages, and elsewhere
+ * when the sentence before the table names an `atomic` command; a table of another program's options is left alone.
  */
 function checkFlagTables(context: Context, doc: DocFile, lines: readonly Line[]): void {
 	const { facts, exempt } = context;
-	const cliReference = doc.path === `${DOCS_DIR}/reference/cli.md`;
+	const cliReference = CLI_REFERENCE_PAGES.has(doc.path);
 	for (const table of tablesOf(lines)) {
 		if (!/^(?:options?|flags?)$/i.test(table.header[0] ?? "")) continue;
 		if (!cliReference && !codeSpans(table.intro).some((span) => /^atomic(?:\s|$)/.test(span))) continue;
