@@ -7,7 +7,6 @@ import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { withResolvingFileMutationQueue } from "./file-mutation-queue.ts";
 import { FileToolAbortedError } from "./file-tool-errors.ts";
 import { resolveToCwdAsync } from "./path-utils.ts";
-import { writeRenderers } from "./renderers/write.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const writeSchema = Type.Object({
@@ -94,7 +93,6 @@ export function createWriteToolDefinition(
 				},
 			);
 		},
-		...writeRenderers,
 	});
 }
 

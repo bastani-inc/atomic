@@ -4,7 +4,6 @@ import { getCapabilities, getImageDimensions, hyperlink, imageFallback } from "@
 import type { ThemeColor } from "../../modes/interactive/theme/theme.js";
 import { resolvePath, shortenHomePath } from "../../utils/paths.ts";
 import { terminalDisplayText } from "../../utils/terminal-text.ts";
-import type { ToolRenderContext } from "../extensions/tool-types.ts";
 
 export function shortenPath(path: unknown): string {
 	if (typeof path !== "string") return "";
@@ -15,18 +14,6 @@ export function linkPath(styledText: string, rawPath: string, cwd: string): stri
 	if (!getCapabilities().hyperlinks) return styledText;
 	const absolutePath = resolvePath(rawPath, cwd);
 	return hyperlink(styledText, pathToFileURL(absolutePath).href);
-}
-
-export function renderToolPath(
-	rawPath: string | null,
-	theme: { fg: (name: ThemeColor, text: string) => string },
-	cwd: string,
-	options?: { emptyFallback?: string },
-): string {
-	if (rawPath === null) return invalidArgText(theme);
-	const value = rawPath || options?.emptyFallback;
-	if (!value) return theme.fg("toolOutput", "...");
-	return linkPath(theme.fg("accent", shortenPath(value)), value, cwd);
 }
 
 export function str(value: unknown): string | null {
@@ -54,10 +41,6 @@ export function formatReadLineRange(offset: unknown, limit: unknown): string {
 
 export function replaceTabs(text: string): string {
 	return text.replace(/\t/g, "   ");
-}
-
-export function normalizeDisplayText(text: string): string {
-	return text.replace(/\r/g, "");
 }
 
 export function getTextOutput(
@@ -113,62 +96,6 @@ export function formatToolCallWithArgs(
 	const pairs = clean(entries.map(([key, value]) => `${key}=${JSON.stringify(value) ?? String(value)}`).join(" "));
 	const preview = pairs.length > 100 ? `${pairs.slice(0, 97)}...` : pairs;
 	return `${header} ${theme.fg("muted", preview)}`;
-}
-
-/** Duration as `4.2s` below a minute, then `1m 30s` and `2h 3m 4s`. */
-function formatToolDuration(ms: number): string {
-	const seconds = Math.max(0, ms) / 1000;
-	if (seconds < 60) return `${seconds.toFixed(1)}s`;
-	const totalSeconds = Math.floor(seconds);
-	const minutes = Math.floor(totalSeconds / 60);
-	const remainder = totalSeconds % 60;
-	if (minutes < 60) return `${minutes}m ${remainder}s`;
-	return `${Math.floor(minutes / 60)}h ${minutes % 60}m ${remainder}s`;
-}
-
-/** Renderer state of {@link startToolTimer} and {@link toolTimerText}, kept in `ToolRenderContext.state`. */
-export interface ToolTimerState {
-	startedAt?: number;
-	endedAt?: number;
-	interval?: ReturnType<typeof setInterval>;
-}
-
-/** Start the row's clock once execution starts. Call from `renderCall`. */
-export function startToolTimer(context: ToolRenderContext<ToolTimerState>): void {
-	const state = context.state;
-	if (context.executionStarted && state.startedAt === undefined) {
-		state.startedAt = Date.now();
-		state.endedAt = undefined;
-	}
-}
-
-/**
- * The row's timing line, from `renderResult`: `Elapsed 4.2s` while the result is partial, redrawn
- * every second, and `<finalLabel> 4.2s` once it is final. Undefined when the row has no start time
- * and no recorded duration.
- */
-export function toolTimerText(
-	context: ToolRenderContext<ToolTimerState>,
-	isPartial: boolean,
-	finalLabel = "Took",
-): string | undefined {
-	const state = context.state;
-	if (state.startedAt !== undefined && isPartial && !state.interval) {
-		state.interval = setInterval(() => context.invalidate(), 1000);
-	}
-	if (!isPartial || context.isError) {
-		state.endedAt ??= Date.now();
-		if (state.interval) {
-			clearInterval(state.interval);
-			state.interval = undefined;
-		}
-	}
-	// A final result's recorded duration wins: it is monotonic and survives reloads. The renderer's own clock is the
-	// fallback for live progress and for results stored without one.
-	if (!isPartial && context.durationMs !== undefined) return `${finalLabel} ${formatToolDuration(context.durationMs)}`;
-	if (state.startedAt === undefined) return undefined;
-	const endTime = state.endedAt ?? Date.now();
-	return `${isPartial ? "Elapsed" : finalLabel} ${formatToolDuration(endTime - state.startedAt)}`;
 }
 
 export function invalidArgText(theme: { fg: (name: ThemeColor, text: string) => string }): string {

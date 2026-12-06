@@ -6,7 +6,6 @@ import { test, vi } from "vitest";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
 import { createTodoToolDefinition } from "../src/core/tools/todos.ts";
-import { renderTodoResult } from "../src/core/tools/todos-render.ts";
 import type { TodoToolParams } from "../src/core/tools/todos-types.ts";
 import { initTheme, theme } from "../src/modes/interactive/theme/theme.js";
 import { createHarness } from "./suite/harness.ts";
@@ -48,7 +47,23 @@ test("an empty stored session ID owns a todo until its owner releases it", async
 		const released = await run({ action: "release", id });
 		initTheme("dark");
 		assert.match(
-			renderTodoResult(listed, { expanded: true, isPartial: false }, theme).render(120).join("\n"),
+			createTodoToolDefinition(cwd).renderResult!(listed as never, { expanded: true, isPartial: false }, theme, {
+				args: {},
+				toolCallId: "call",
+				invalidate: () => {},
+				lastComponent: undefined,
+				state: {},
+				cwd: process.cwd(),
+				executionStarted: true,
+				argsComplete: true,
+				isPartial: false,
+				expanded: true,
+				showImages: false,
+				isError: false,
+				durationMs: 1,
+			} as never)
+				.render(120)
+				.join("\n"),
 			/assigned: , current/,
 		);
 		assert.ok(released.details && "todo" in released.details && released.details.todo);

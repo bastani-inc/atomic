@@ -40,6 +40,16 @@ describe("search rows name files relative to the working directory (#4328)", () 
 		assert.equal((await search(cwd, "sub/a.txt")).text, "sub/a.txt:2: needle");
 	});
 
+	it("in a search of the working directory itself, by `.` or by its absolute path", async () => {
+		const cwd = await tempDir();
+		await writeFile(join(cwd, "a.txt"), "needle\n");
+		await writeFile(join(cwd, "..notes.txt"), "needle\n");
+		for (const paths of [".", cwd, `${cwd}${sep}`]) {
+			const rows = (await search(cwd, paths)).text.split("\n").sort();
+			assert.deepEqual(rows, ["..notes.txt:1: needle", "a.txt:1: needle"], paths);
+		}
+	});
+
 	it("with absolute paths for files outside the working directory", async () => {
 		const cwd = await tempDir();
 		const outside = await tempDir();

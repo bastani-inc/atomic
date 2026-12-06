@@ -1,24 +1,13 @@
-import { basename, dirname, isAbsolute, relative, resolve as resolvePath, sep } from "node:path";
 import type { AgentTool, AgentToolResult } from "@bastani/atomic-agent-core";
 import type { ImageContent, ModelImageResizeOptions, TextContent } from "@bastani/atomic-ai/compat";
 import { type Static, Type } from "@bastani/atomic-ai/utils/typebox/index";
-import { Text } from "@bastani/atomic-tui";
 import { constants } from "fs";
 import { access as fsAccess, readFile as fsReadFile, stat as fsStat } from "fs/promises";
-import { getReadmePath } from "../../config.js";
-import { parenthesizedKeyHint } from "../../modes/interactive/components/keybinding-hints.js";
-import { getLanguageFromPath, highlightCode, type Theme } from "../../modes/interactive/theme/theme.js";
 import { processImage } from "../../utils/image-process.ts";
 import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
-import { formatPathRelativeToCwdOrAbsolute, resolvePath as resolveUserPath } from "../../utils/paths.ts";
-import type {
-	ExtensionContext,
-	ToolDefinition,
-	ToolRenderContext,
-	ToolRenderResultOptions,
-} from "../extensions/types.ts";
+import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import type { WaitPolicy } from "../tasks/contracts.js";
-import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
+import { type OwnBlockRendererKey, withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
 import { parseConflictBytes, registerConflictBlocks } from "./conflict-registry.ts";
 import {
 	buildDirectoryTree,
@@ -29,7 +18,7 @@ import {
 import { FileToolAbortedError } from "./file-tool-errors.ts";
 import {
 	HISTORY_TASK_GUIDELINE,
-	HistoryTaskRegistry,
+	type HistoryTaskRegistry,
 	type HistoryWaitInput,
 	historyWaitActionProperties,
 	namesHistoryUrl,
@@ -37,7 +26,7 @@ import {
 	waitForHistoryTask,
 } from "./history-tasks.ts";
 import { isNotebookPath, readEditableNotebookText } from "./notebook.ts";
-import { resolveReadPathAsync, resolveToCwdAsync, resolveToCwdIfUnambiguous } from "./path-utils.ts";
+import { resolveReadPathAsync } from "./path-utils.ts";
 import { applyReadLineSelection, extractDocumentMarkdown, isDocumentPath } from "./read-document-extract.ts";
 import {
 	type ReadLinePlan,
@@ -55,7 +44,6 @@ import {
 	splitReadLineSelector,
 } from "./read-selectors.ts";
 import { isReadableUrlPath } from "./readable-url-path.ts";
-import { getTextOutput, invalidArgText, replaceTabs, shortenPath, str } from "./render-utils.ts";
 import {
 	type InternalResourceContext,
 	isInternalUrl,
@@ -72,8 +60,8 @@ import {
 } from "./resource-selectors.ts";
 import { parseSkillUri } from "./skill-protocol.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
-import { isPlainObject, observationWaitSchema, showsAsWait } from "./wait-args.js";
+import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
+import { isPlainObject, observationWaitSchema } from "./wait-args.js";
 
 const readBaseSchema = Type.Object(
 	{
@@ -148,11 +136,6 @@ export interface ReadToolDetails {
 		limits?: Record<string, number>;
 	};
 }
-interface CompactReadClassification {
-	kind: "docs" | "resource" | "skill";
-	label: string;
-}
-const COMPACT_RESOURCE_FILE_NAMES = new Set(["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]);
 export interface ReadOperations {
 	readFile: (absolutePath: string) => Promise<Buffer>;
 	access: (absolutePath: string) => Promise<void>;
@@ -188,32 +171,10 @@ export interface ReadToolOptions {
 	/** The session's background history tasks, resolved per call; without them a history:// read runs inline. */
 	historyTasks?: () => HistoryTaskRegistry | undefined;
 }
-type ReadRenderArgs = { path?: string; action?: string; id?: string };
-function formatReadLineRange(_args: ReadRenderArgs | undefined, _theme: Theme): string {
-	return "";
-}
-function formatReadCall(args: ReadRenderArgs | undefined, theme: Theme): string {
-	if (showsAsWait(args, "path", HistoryTaskRegistry.isTaskId)) {
-		return `${theme.fg("toolTitle", theme.bold("read wait"))} ${theme.fg("accent", str(args?.id) || "...")}`;
-	}
-	const rawPath = str(args?.path);
-	const path = rawPath !== null ? shortenPath(rawPath) : null;
-	const invalidArg = invalidArgText(theme);
-	const pathDisplay = path === null ? invalidArg : path ? theme.fg("accent", path) : theme.fg("toolOutput", "...");
-	return `${theme.fg("toolTitle", theme.bold("read"))} ${pathDisplay}${formatReadLineRange(args, theme)}`;
-}
-function trimTrailingEmptyLines(lines: string[]): string[] {
-	let end = lines.length;
-	while (end > 0 && lines[end - 1] === "") end--;
-	return lines.slice(0, end);
-}
 function toReadOutput(content: (TextContent | ImageContent)[]): ReadToolOutput {
 	const text = content.find((block) => block.type === "text")?.text ?? "";
 	const image = content.find((block) => block.type === "image");
 	return image ? { type: "image", data: image.data, mimeType: image.mimeType, note: text } : text;
-}
-function toPosixPath(filePath: string): string {
-	return filePath.split(sep).join("/");
 }
 function formatCount(count: number): string {
 	return count.toLocaleString("en-US");
@@ -263,131 +224,6 @@ function oversizedReadResult(details: OversizedReadDetails): { content: TextCont
 			meta: { source: details.path, sourcePath: details.path, limits: { maxChars: details.maxChars } },
 		},
 	};
-}
-function getPiDocsClassification(absolutePath: string): CompactReadClassification | undefined {
-	const packageRoot = dirname(getReadmePath());
-	const relativePath = relative(resolvePath(packageRoot), resolvePath(absolutePath));
-	if (
-		relativePath === "" ||
-		relativePath === ".." ||
-		relativePath.startsWith(`..${sep}`) ||
-		isAbsolute(relativePath)
-	) {
-		return undefined;
-	}
-	const label = toPosixPath(relativePath);
-	if (label === "README.md" || label.startsWith("docs/") || label.startsWith("examples/")) {
-		return { kind: "docs", label };
-	}
-	return undefined;
-}
-export interface ReadRenderState {
-	resolving?: string;
-	resolved?: { readonly key: string; readonly path: string };
-}
-function resolveRenderedReadPath(rawPath: string, cwd: string, context: ToolRenderContext<ReadRenderState>): string {
-	const unambiguous = resolveToCwdIfUnambiguous(rawPath, cwd);
-	if (unambiguous !== undefined) return unambiguous;
-	const state = context.state;
-	const key = `${cwd}\0${rawPath}`;
-	if (state.resolved?.key === key) return state.resolved.path;
-	if (state.resolving !== key) {
-		state.resolving = key;
-		void resolveToCwdAsync(rawPath, cwd).then(
-			(path) => {
-				if (state.resolving !== key) return;
-				state.resolved = { key, path };
-				context.invalidate();
-			},
-			() => {},
-		);
-	}
-	return resolveUserPath(rawPath, cwd, { normalizeUnicodeSpaces: true, stripAtPrefix: true });
-}
-function getCompactReadClassification(
-	args: ReadRenderArgs | undefined,
-	context: ToolRenderContext<ReadRenderState>,
-): CompactReadClassification | undefined {
-	const cwd = context.cwd;
-	const rawPath = str(args?.path);
-	if (!rawPath) return undefined;
-	const absolutePath = resolveRenderedReadPath(rawPath, cwd, context);
-	const fileName = basename(absolutePath);
-	if (fileName === "SKILL.md") {
-		return { kind: "skill", label: basename(dirname(absolutePath)) || fileName };
-	}
-	const docsClassification = getPiDocsClassification(absolutePath);
-	if (docsClassification) return docsClassification;
-	if (COMPACT_RESOURCE_FILE_NAMES.has(fileName)) {
-		return { kind: "resource", label: formatPathRelativeToCwdOrAbsolute(absolutePath, cwd) };
-	}
-	return undefined;
-}
-function formatCompactReadCall(
-	classification: CompactReadClassification,
-	args: ReadRenderArgs | undefined,
-	theme: Theme,
-): string {
-	const hint = parenthesizedKeyHint("app.tools.expand", "Expand");
-	const expandHint = hint ? ` ${hint}` : "";
-	if (classification.kind === "skill") {
-		return (
-			theme.fg("customMessageLabel", `\x1b[1m[skill]\x1b[22m `) +
-			theme.fg("customMessageText", classification.label) +
-			formatReadLineRange(args, theme) +
-			expandHint
-		);
-	}
-	return (
-		theme.fg("toolTitle", theme.bold(`read ${classification.kind}`)) +
-		" " +
-		theme.fg("accent", classification.label) +
-		formatReadLineRange(args, theme) +
-		expandHint
-	);
-}
-function formatReadResult(
-	args: ReadRenderArgs | undefined,
-	result: { content: (TextContent | ImageContent)[]; details?: ReadToolDetails },
-	options: ToolRenderResultOptions,
-	theme: Theme,
-	showImages: boolean,
-	_cwd: string,
-	isError: boolean,
-): string {
-	const unsupportedBy = result.details?.imageUnsupportedByModel;
-	const imageWarning = unsupportedBy
-		? `\n${theme.fg("warning", `[${unsupportedBy} does not support images; it saw a placeholder instead]`)}`
-		: "";
-	const oversizedRead = result.details?.oversizedRead;
-	const oversizedReadBlocked = oversizedRead?.blocked === true;
-	if (!options.expanded && !isError && !oversizedReadBlocked) {
-		return imageWarning;
-	}
-	const rawPath = str(args?.path);
-	const output = oversizedRead ? buildOversizedReadMessage(oversizedRead) : getTextOutput(result, showImages);
-	const lang = !isError && rawPath && !oversizedReadBlocked ? getLanguageFromPath(rawPath) : undefined;
-	const renderedLines = lang ? highlightCode(replaceTabs(output), lang) : output.split("\n");
-	const lines = trimTrailingEmptyLines(renderedLines);
-	const maxLines = options.expanded ? lines.length : 10;
-	const displayLines = lines.slice(0, maxLines);
-	const remaining = lines.length - maxLines;
-	let text = `\n${displayLines.map((line) => (lang ? replaceTabs(line) : theme.fg("toolOutput", replaceTabs(line)))).join("\n")}`;
-	if (remaining > 0) {
-		text +=
-			theme.fg("muted", "\n... ") + parenthesizedKeyHint("app.tools.expand", "Expand", `${remaining} more lines`);
-	}
-	const truncation = result.details?.truncation;
-	if (truncation?.truncated) {
-		if (truncation.firstLineExceedsLimit) {
-			text += `\n${theme.fg("warning", `[First line exceeds ${formatSize(truncation.maxBytes ?? DEFAULT_MAX_BYTES)} limit]`)}`;
-		} else if (truncation.truncatedBy === "lines") {
-			text += `\n${theme.fg("warning", `[Truncated: showing ${truncation.outputLines} of ${truncation.totalLines} lines (${truncation.maxLines ?? DEFAULT_MAX_LINES} line limit)]`)}`;
-		} else {
-			text += `\n${theme.fg("warning", `[Truncated: ${truncation.outputLines} lines shown (${formatSize(truncation.maxBytes ?? DEFAULT_MAX_BYTES)} limit)]`)}`;
-		}
-	}
-	return text + imageWarning;
 }
 async function archiveSelectorMemberExists(pathValue: string, cwd: string): Promise<boolean> {
 	const archive = parseArchiveSelector(pathValue);
@@ -994,7 +830,8 @@ export function createReadToolDefinition(
 				: { ...result, structuredContent: toReadOutput(result.content) },
 		);
 	};
-	const definition: ToolDefinition<typeof readSchema, ReadToolDetails | undefined, ReadRenderState> = {
+	// The shared tool-block renderers draw this tool's calls and results (see withBuiltinToolBlockRenderers).
+	const definition: Omit<ToolDefinition<typeof readSchema, ReadToolDetails | undefined>, OwnBlockRendererKey> = {
 		name: "read",
 		label: "read",
 		description:
@@ -1027,25 +864,8 @@ export function createReadToolDefinition(
 				}),
 			);
 		},
-		renderCall(args, theme, context) {
-			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			const classification = !context.expanded ? getCompactReadClassification(args, context) : undefined;
-			text.setText(
-				classification ? formatCompactReadCall(classification, args, theme) : formatReadCall(args, theme),
-			);
-			return text;
-		},
-		renderResult(result, options, theme, context) {
-			const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
-			text.setText(
-				formatReadResult(context.args, result, options, theme, context.showImages, context.cwd, context.isError),
-			);
-			return text;
-		},
 	};
-	return withBuiltinToolBlockRenderers(
-		definition as unknown as ToolDefinition<typeof readSchema, ReadToolDetails | undefined>,
-	);
+	return withBuiltinToolBlockRenderers(definition);
 }
 export function createReadTool(cwd: string, options?: ReadToolOptions): AgentTool<typeof readSchema> {
 	return wrapToolDefinition(createReadToolDefinition(cwd, options));
