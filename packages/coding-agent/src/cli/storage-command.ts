@@ -1071,6 +1071,9 @@ async function indexHistory(
 	const { store } = opened;
 	const controller = new AbortController();
 	const stop = () => controller.abort(new Error("Stopped"));
+	// The threads that read, render and write the index do not keep the process alive by themselves: this does, until
+	// the command ends.
+	const keepAlive = setInterval(() => {}, 60_000);
 	try {
 		const index = store.searchIndex;
 		if (index?.backlog === undefined || index.summary === undefined) {
@@ -1148,6 +1151,7 @@ async function indexHistory(
 		if (result.stopped) return 130;
 		return failed.length > 0 ? 1 : 0;
 	} finally {
+		clearInterval(keepAlive);
 		process.off("SIGINT", stop);
 		process.off("SIGTERM", stop);
 		await store.close();
