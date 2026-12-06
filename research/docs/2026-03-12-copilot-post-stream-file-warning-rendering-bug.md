@@ -22,7 +22,7 @@ After the Copilot SDK conversation streamer finishes (the "Reasoned for Xs" comp
 
 ```
 ●
-Created a minimal Verus devcontainer with two files:
+Created a minimal devcontainer with two files:
 - .devcontainer/devcontainer.json — ...
 - .devcontainer/setup.sh — ...
 ⣿ Reasoned for 56s · ↓ 1.3k tokens · thought for 5s

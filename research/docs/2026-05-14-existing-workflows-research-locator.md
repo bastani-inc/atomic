@@ -15,7 +15,6 @@ Search scope checked: `research/docs/`, `research/web/`, `specs/`. This reposito
 - 🟡 **Moderate** `research/docs/2026-03-25-workflow-interrupt-resume-bugs.md` - Workflow interrupt/resume bugs around session preservation, spinner, and queued messages.
 - 🟡 **Moderate** `research/docs/2026-03-24-workflow-interrupt-stage-advancement-bug.md` - Workflow interrupt advances to next stage instead of staying on current stage.
 - 🟡 **Moderate** `research/docs/2026-03-22-ralph-review-debug-loop-termination.md` - Ralph workflow review/debug loop termination behavior.
-- 🟡 **Moderate** `research/docs/2026-03-21-workflow-sdk-simplification-z3-verification.md` - Workflow SDK simplification with Z3 formal verification.
 - 🟡 **Moderate** `research/docs/2026-03-20-ralph-workflow-redesign-analysis.md` - Ralph session-based prompt-chained workflow redesign analysis.
 - 🟡 **Moderate** `research/docs/2026-03-18-ralph-eager-dispatch-research.md` - Ralph eager sub-agent dispatch requirements.
 - 🟡 **Moderate** `research/docs/2026-03-14-event-bus-callback-elimination-sdk-event-types.md` - EventBus callback elimination and SDK event type catalog.
@@ -64,7 +63,6 @@ Search scope checked: `research/docs/`, `research/web/`, `specs/`. This reposito
 - 🟡 **Moderate** `specs/2026-04-02-enhanced-debug-logging-sdk-integration.md` - Enhanced debug logging and SDK integration.
 - 🟡 **Moderate** `specs/2026-03-25-workflow-interrupt-stage-advancement-fix.md` - Workflow interrupt stage advancement fix.
 - 🟡 **Moderate** `specs/2026-03-25-workflow-interrupt-resume-session-preservation.md` - Workflow interrupt/resume session preservation.
-- 🟡 **Moderate** `specs/2026-03-23-workflow-sdk-simplification-z3-verification.md` - Workflow SDK simplification and Z3 formal verification.
 - 🟡 **Moderate** `specs/2026-03-23-ralph-workflow-redesign.md` - Ralph session-based prompt-chained workflow architecture.
 - 🟡 **Moderate** `specs/2026-03-18-ralph-eager-dispatch.md` - Ralph eager sub-agent dispatch.
 - 🟡 **Moderate** `specs/2026-03-18-event-bus-callback-elimination-sdk-event-types.md` - EventBus callback-level logic elimination and SDK event type catalog.

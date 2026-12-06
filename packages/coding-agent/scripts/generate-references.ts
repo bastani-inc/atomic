@@ -47,8 +47,11 @@ for (const [api, schema] of Object.entries(CompatSchemasByApi)) {
 	compatSchemaApis.set(schema, [...(compatSchemaApis.get(schema) ?? []), api]);
 }
 
-const formatList = (items: readonly string[]) =>
-	items.length > 1 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : (items[0] ?? "");
+const formatList = (items: readonly string[]) => {
+	if (items.length <= 1) return items[0] ?? "";
+	if (items.length === 2) return `${items[0]} and ${items[1]}`;
+	return `${items.slice(0, -1).join(", ")}, and ${items.at(-1)}`;
+};
 
 const referenceArtifacts: readonly ReferenceArtifact[] = [
 	{
@@ -57,31 +60,31 @@ const referenceArtifacts: readonly ReferenceArtifact[] = [
 		sidebarTitle: "models.json fields",
 		description: "Complete field reference for providers, models, overrides, and API compatibility in models.json.",
 		intro: [
-			"This reference lists every field accepted in `models.json`. See [Configure custom models](/models) for examples and file locations (normally `~/.atomic/agent/models.json`).",
+			"This reference is for developers customizing providers, models, and API compatibility in `models.json`. It lists every supported field and default; for setup examples and file locations (normally `~/.atomic/agent/models.json`), see [Configure custom models](/models).",
 			'Add `"$schema": "https://raw.githubusercontent.com/bastani-inc/atomic/main/packages/coding-agent/schemas/models.schema.json"` to `models.json` for editor validation and completion.',
 		].join("\n\n"),
 		sections: [
 			{
 				heading: "Providers",
-				intro: "Each key under `providers` is a provider ID. A built-in provider ID changes that provider. Any other ID adds a provider, which needs `baseUrl` and an `api` at provider or model level.",
+				intro: "Each key under `providers` is a provider ID. A built-in provider ID changes that provider, and any other ID adds a provider (which needs `baseUrl` and an `api` at provider or model level). The following table lists the provider fields:",
 				schema: ModelsJsonSchemas.provider,
 				links: { models: "#models", modelOverrides: "#model-overrides", compat: "#compatibility" },
 			},
 			{
 				heading: "Models",
-				intro: "Each `models` entry adds a model to the provider. An entry whose `id` matches an existing model replaces it.",
+				intro: "Each `models` entry adds a model to the provider, replacing any existing model with the same `id`. The following table lists the model fields:",
 				schema: ModelsJsonSchemas.model,
 				links: { inputLimits: "#input-limits", compat: "#compatibility" },
 			},
 			{
 				heading: "Model overrides",
-				intro: "Each `modelOverrides` key is the ID of a built-in or extension model. Unknown IDs are ignored. Object fields, such as `cost`, merge with the model's value field by field; other fields replace it.",
+				intro: "Each `modelOverrides` key is the ID of a built-in or extension model. Unknown IDs are ignored. Object fields, such as `cost`, merge with the model's value field by field; other fields replace it. The following table lists the model override fields:",
 				schema: ModelsJsonSchemas.modelOverride,
 				links: { inputLimits: "#input-limits", compat: "#compatibility" },
 			},
 			{
 				heading: "Input limits",
-				intro: "See [Image input limits](/models/reference#image-input-limits).",
+				intro: "See [Image input limits](/models/reference#image-input-limits) for sizing guidance. The following table lists the `inputLimits` fields:",
 				schema: ModelInputLimitsSchema,
 			},
 			{
@@ -92,13 +95,14 @@ const referenceArtifacts: readonly ReferenceArtifact[] = [
 				heading: `### \`${api}\``,
 				intro:
 					aliases.length > 0
-						? `Also applies to ${formatList(aliases.map((alias) => `\`${alias}\``))}.`
-						: undefined,
+						? `Also applies to ${formatList(aliases.map((alias) => `\`${alias}\``))}. The following table lists the \`compat\` fields for \`${api}\`:`
+						: `The following table lists the \`compat\` fields for \`${api}\`:`,
 				schema,
 				collapsed: ["openRouterRouting", "vercelGatewayRouting"],
 			})),
 			{
 				heading: "### Atomic compatibility aliases",
+				intro: "The following table lists Atomic's compatibility field aliases:",
 				schema: Type.Object({ supportsGrammarTools: ModelsJsonCompatSchema.properties.supportsGrammarTools }),
 			},
 		],
@@ -130,18 +134,91 @@ function documentedObject(schema: ReferenceSchema): { suffix: string; schema: Re
 
 const escapeTableText = (text: string) => text.replaceAll("|", "\\|").replaceAll("<", "&lt;");
 
+function formatExtractedDefault(raw: string): string {
+	const value = raw.trim();
+	if (value === "true" || value === "false") return `\`${value}\``;
+	if (value === "auto") return '`"auto"`';
+	if (value.startsWith("false, ")) return `\`false\` (${value.slice("false, ".length)})`;
+	return value.length > 0 ? `${value[0].toUpperCase()}${value.slice(1)}` : "None";
+}
+
+function extractDocumentedDefault(description: string): { defaultText: string; description: string } | undefined {
+	const explicit = /(?:^|\s)Default:\s*(.+?)\.(?=\s|$)/.exec(description);
+	if (explicit) {
+		const cleaned = description
+			.replace(explicit[0], " ")
+			.replace(/\s{2,}/g, " ")
+			.trim();
+		return { defaultText: formatExtractedDefault(explicit[1]), description: cleaned };
+	}
+	const defaultsTo = /(?:^|\s)Defaults to (.+?)\.(?=\s|$)/.exec(description);
+	if (defaultsTo) {
+		const cleaned = description
+			.replace(defaultsTo[0], " ")
+			.replace(/\s{2,}/g, " ")
+			.trim();
+		return { defaultText: formatExtractedDefault(defaultsTo[1]), description: cleaned };
+	}
+	const apiSpecific = /(?:^|\s)Defaults are API-specific;\s*([a-z])/.exec(description);
+	if (apiSpecific) {
+		const cleaned = description
+			.replace(apiSpecific[0], ` ${apiSpecific[1].toUpperCase()}`)
+			.replace(/\s{2,}/g, " ")
+			.trim();
+		return { defaultText: "API-specific", description: cleaned };
+	}
+	const autoDetectedWhenOmitted =
+		/(?:^|\s)When omitted, Atomic auto-detects the format from the provider URL\./.exec(description);
+	if (autoDetectedWhenOmitted) {
+		const cleaned = description
+			.replace(autoDetectedWhenOmitted[0], " ")
+			.replace(/\s{2,}/g, " ")
+			.trim();
+		return { defaultText: "Auto-detected from URL", description: cleaned };
+	}
+	const autoDetectedStandalone = /(?:^|\s)Auto-detected from (.+?)\.(?=\s|$)/.exec(description);
+	if (autoDetectedStandalone) {
+		const cleaned = description
+			.replace(autoDetectedStandalone[0], " ")
+			.replace(/\s{2,}/g, " ")
+			.trim();
+		return { defaultText: `Auto-detected from ${autoDetectedStandalone[1]}`, description: cleaned };
+	}
+	return undefined;
+}
+
 function referenceRows(schema: ReferenceSchema, section: ReferenceSection, prefix = ""): string[] {
 	const rows: string[] = [];
+	const extractInlineDefault = section.heading !== "Model overrides";
 	for (const [name, field] of Object.entries(schema.properties ?? {})) {
 		const path = `${prefix}${name}`;
 		const link = prefix === "" ? section.links?.[name] : undefined;
 		const type = escapeTableText(referenceType(field));
 		const typeText = /^[a-z]+$/.test(type) ? type : `\`${type}\``;
-		const defaultText = field.default === undefined ? "" : `\`${escapeTableText(JSON.stringify(field.default))}\``;
-		const description = [schema.required?.includes(name) ? "Required." : undefined, field.description]
+		let defaultText =
+			field.default === undefined ? "None" : `\`${escapeTableText(JSON.stringify(field.default))}\``;
+		let description = [schema.required?.includes(name) ? "Required." : undefined, field.description]
 			.filter((text) => text !== undefined)
 			.join(" ")
 			.replace(/\bpi\b/gi, "Atomic");
+		if (field.default === undefined) {
+			const parenDefault = /\s*\(default ([^)]+)\)/.exec(description);
+			if (extractInlineDefault) {
+				const extracted = extractDocumentedDefault(description);
+				if (extracted) {
+					defaultText = escapeTableText(extracted.defaultText);
+					description = extracted.description;
+				} else if (parenDefault) {
+					const scopeSuffix = description.includes("Applies only to compactor models.")
+						? " (compactor models)"
+						: "";
+					defaultText = `\`${escapeTableText(parenDefault[1])}\`${scopeSuffix}`;
+					description = description.replace(parenDefault[0], "");
+				}
+			} else if (parenDefault) {
+				description = description.replace(parenDefault[0], "");
+			}
+		}
 		rows.push(
 			`| \`${path}\` | ${link ? `[${typeText}](${link})` : typeText} | ${defaultText} | ${escapeTableText(description)} |`,
 		);

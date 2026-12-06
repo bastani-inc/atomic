@@ -15,6 +15,35 @@ import {
 } from "../helpers/runtime.js";
 
 const codingAgent = join(moduleDir(import.meta.url), "../../packages/coding-agent");
+/** How long the SDK script waits for the extension's report before it fails: far longer than writing it takes. */
+const EXTENSION_REPORT_WAIT_MS = 20_000;
+
+/**
+ * An extension that writes what `getSubscriptionUsage()` reports at session start to `report`. It writes a scratch file
+ * and renames it into place, so the report never exists half written.
+ */
+function usageReportExtension(report: string): string {
+	return `
+			import { rename, writeFile } from 'node:fs/promises';
+			export default (atomic) => atomic.on('session_start', async (_event, ctx) => {
+			  await writeFile(${JSON.stringify(`${report}.partial`)}, JSON.stringify(await ctx.getSubscriptionUsage()));
+			  await rename(${JSON.stringify(`${report}.partial`)}, ${JSON.stringify(report)});
+			});
+		`;
+}
+
+/**
+ * SDK script lines that wait for the extension's report before the script stops its client. The extension writes it
+ * from session_start, which nothing orders before the script's own calls: stopping the client first could end the
+ * write half done.
+ */
+function waitForReport(report: string): string {
+	return `
+			  for (const deadline = Date.now() + ${EXTENSION_REPORT_WAIT_MS}; !existsSync(${JSON.stringify(report)}); ) {
+			    if (Date.now() > deadline) throw new Error('The extension wrote no report within ${EXTENSION_REPORT_WAIT_MS} ms');
+			    await new Promise((resolve) => setTimeout(resolve, 20));
+			  }`;
+}
 
 test("extension, installed SDK, CLI JSON, and RPC agree on account availability (#6849)", async () => {
 	const agentDir = makeTempDirectory("atomic-usage-export-");
@@ -35,15 +64,7 @@ test("extension, installed SDK, CLI JSON, and RPC agree on account availability 
 		await writeFileEnsuringDir(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: provider }));
 		const extension = join(agentDir, "usage-fixture.mjs");
 		const extensionReport = join(agentDir, "extension-report.json");
-		await writeFileEnsuringDir(
-			extension,
-			`
-			import { writeFile } from 'node:fs/promises';
-			export default (atomic) => atomic.on('session_start', async (_event, ctx) => {
-			  await writeFile(${JSON.stringify(extensionReport)}, JSON.stringify(await ctx.getSubscriptionUsage()));
-			});
-		`,
-		);
+		await writeFileEnsuringDir(extension, usageReportExtension(extensionReport));
 		const options = { cwd: codingAgent, env: { ATOMIC_CODING_AGENT_DIR: agentDir, ATOMIC_OFFLINE: "1" } };
 		const sdkAndRpc = spawnSyncCollect(
 			[
@@ -51,6 +72,7 @@ test("extension, installed SDK, CLI JSON, and RPC agree on account availability 
 				"--input-type=module",
 				"-e",
 				`
+			import { existsSync } from 'node:fs';
 			import { resolve } from 'node:path';
 			import { getSubscriptionUsage, RpcClient } from '@bastani/atomic';
 			const client = new RpcClient({
@@ -59,7 +81,7 @@ test("extension, installed SDK, CLI JSON, and RPC agree on account availability 
 			});
 			await client.start();
 			try {
-			  console.log(JSON.stringify({ sdk: await getSubscriptionUsage(), rpc: { accounts: await client.getUsage() } }));
+			  console.log(JSON.stringify({ sdk: await getSubscriptionUsage(), rpc: { accounts: await client.getUsage() } }));${waitForReport(extensionReport)}
 			} finally {
 			  await client.stop();
 			}
@@ -150,15 +172,7 @@ test("extension, installed SDK, CLI JSON, and RPC agree on remembered ChatGPT li
 
 		const extension = join(agentDir, "usage-limit-fixture.mjs");
 		const extensionReport = join(agentDir, "extension-limit-report.json");
-		await writeFileEnsuringDir(
-			extension,
-			`
-			import { writeFile } from 'node:fs/promises';
-			export default (atomic) => atomic.on('session_start', async (_event, ctx) => {
-			  await writeFile(${JSON.stringify(extensionReport)}, JSON.stringify(await ctx.getSubscriptionUsage()));
-			});
-		`,
-		);
+		await writeFileEnsuringDir(extension, usageReportExtension(extensionReport));
 		const options = {
 			cwd: codingAgent,
 			env: {
@@ -173,6 +187,7 @@ test("extension, installed SDK, CLI JSON, and RPC agree on remembered ChatGPT li
 				"--input-type=module",
 				"-e",
 				`
+			import { existsSync } from 'node:fs';
 			import { resolve } from 'node:path';
 			import { getSubscriptionUsage, RpcClient } from '@bastani/atomic';
 			const client = new RpcClient({
@@ -181,7 +196,7 @@ test("extension, installed SDK, CLI JSON, and RPC agree on remembered ChatGPT li
 			});
 			await client.start();
 			try {
-			  console.log(JSON.stringify({ sdk: await getSubscriptionUsage(), rpc: { accounts: await client.getUsage() } }));
+			  console.log(JSON.stringify({ sdk: await getSubscriptionUsage(), rpc: { accounts: await client.getUsage() } }));${waitForReport(extensionReport)}
 			} finally {
 			  await client.stop();
 			}

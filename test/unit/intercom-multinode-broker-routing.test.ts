@@ -1553,6 +1553,31 @@ test("a resync scans a broker's idle recipients in one read of the outbox, and c
 	}
 });
 
+/**
+ * Fires the renewal interval once and waits until the round it started on `node` has finished. The interval skips a
+ * tick while its last round still runs, and a round counts as running until a few promise jobs after its last store
+ * call settles. Waiting for that store call alone let the next tick come while the round still ran, so it was skipped.
+ */
+async function renewalRound(node: Node): Promise<void> {
+	const router = node.router as unknown as { renew(): Promise<void> };
+	const renew = router.renew.bind(router);
+	const rounds: Promise<void>[] = [];
+	const started = vi.spyOn(router, "renew").mockImplementation(() => {
+		const round = renew();
+		rounds.push(round);
+		return round;
+	});
+	try {
+		vi.advanceTimersByTime(BROKER_LEASE_RENEW_INTERVAL_MS);
+	} finally {
+		started.mockRestore();
+	}
+	assert.equal(rounds.length, 1, "the renewal interval started a round");
+	await rounds[0];
+	// The interval marks the round finished in promise jobs, and every pending promise job runs before the next turn.
+	await new Promise((resolve) => setImmediate(resolve));
+}
+
 test("a renewal renews every mirrored restoring reservation in one call, dropping stale ones and falling back on custom stores (#6714)", async () => {
 	vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
 	try {
@@ -1590,8 +1615,8 @@ test("a renewal renews every mirrored restoring reservation in one call, droppin
 		});
 		const renewAloneSpy = vi.spyOn(reservations, "renew");
 		try {
-			vi.advanceTimersByTime(BROKER_LEASE_RENEW_INTERVAL_MS);
-			await vi.waitFor(() => assert.equal(batchedCalls.length, 1), { timeout: CROSS_NODE_WAIT_MS });
+			await renewalRound(b!);
+			assert.equal(batchedCalls.length, 1);
 			assert.deepEqual(
 				renewManySpy.mock.calls[0]![0].map((lease) => lease.reservationKey),
 				keys,
@@ -1603,8 +1628,8 @@ test("a renewal renews every mirrored restoring reservation in one call, droppin
 			assert.equal(renewAloneSpy.mock.calls.length, 0);
 
 			// Next tick only renews the two remaining live mirrored reservations (the stale one was dropped).
-			vi.advanceTimersByTime(BROKER_LEASE_RENEW_INTERVAL_MS);
-			await vi.waitFor(() => assert.equal(batchedCalls.length, 2), { timeout: CROSS_NODE_WAIT_MS });
+			await renewalRound(b!);
+			assert.equal(batchedCalls.length, 2);
 			assert.deepEqual(
 				renewManySpy.mock.calls[1]![0].map((lease) => lease.reservationKey),
 				[keys[0]!, keys[2]!],
@@ -1623,8 +1648,8 @@ test("a renewal renews every mirrored restoring reservation in one call, droppin
 		Object.assign(reservations, { renewMany: undefined });
 		const fallbackSpy = vi.spyOn(reservations, "renew");
 		try {
-			vi.advanceTimersByTime(BROKER_LEASE_RENEW_INTERVAL_MS);
-			await vi.waitFor(() => assert.equal(fallbackSpy.mock.calls.length, 2), { timeout: CROSS_NODE_WAIT_MS });
+			await renewalRound(b!);
+			assert.equal(fallbackSpy.mock.calls.length, 2);
 			assert.deepEqual(
 				fallbackSpy.mock.calls.map(([lease]) => lease.reservationKey),
 				[keys[0]!, keys[2]!],
@@ -1788,10 +1813,11 @@ test("unwritten tail release, shutdown, and stores lacking releaseClaims each pr
 		assert.ok(currentOwner !== undefined);
 		await owners.retireBroker(currentOwner.brokerId);
 		vi.advanceTimersByTime(BROKER_LEASE_RENEW_INTERVAL_MS);
-		// Wait for B's renewal to observe the lost owner and mark the registration fenced.
-		const bRenewSpy = vi.spyOn(b!.opened.state.outbox, "renewClaims");
-		await vi.waitFor(() => assert.equal(bRenewSpy.mock.calls.length, 1), { timeout: CROSS_NODE_WAIT_MS });
-		bRenewSpy.mockRestore();
+		// B's owner renewal, its own round on the same interval, finds the id lost and fences this registration. Waiting
+		// for the other round's claim renewal instead let the departure below come first on a slow runner.
+		await vi.waitFor(() => assert.ok(b!.fenced.includes(recipient), "B fenced the registration"), {
+			timeout: CROSS_NODE_WAIT_MS,
+		});
 
 		const outbox = b!.opened.state.outbox;
 		const releaseManySpy = vi.spyOn(outbox, "releaseClaims");

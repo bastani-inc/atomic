@@ -4,7 +4,7 @@ import {
 	INSTALLED_EXTENSION_ENTRIES,
 	SOURCE_EXTENSION_ENTRIES,
 } from "../builtin-install-layout.ts";
-import { getBuiltinPackageLocations } from "../builtin-packages.ts";
+import { getAllBuiltinPackageLocations, getBuiltinPackageLocations } from "../builtin-packages.ts";
 
 let builtinExtensionEntryLabels: ReadonlyMap<string, BuiltinPackageDirName> | undefined;
 
@@ -23,6 +23,22 @@ export function getBuiltinExtensionEntryLabel(entryPath: string): BuiltinPackage
 		);
 	}
 	return builtinExtensionEntryLabels.get(normalizeEntryPath(entryPath));
+}
+
+/**
+ * Whether an extension at `extensionPath` is Atomic's own MCP integration: the `mcp` builtin package's entry, at any
+ * verified source or installed root of that package.
+ */
+export function isBuiltinMcpEntry(extensionPath: string): boolean {
+	if (extensionPath === "builtin:mcp") return true;
+	const path = normalizeEntryPath(extensionPath);
+	return getAllBuiltinPackageLocations().some(
+		({ distDirName, packageDir }) =>
+			distDirName === "mcp" &&
+			[SOURCE_EXTENSION_ENTRIES.mcp, INSTALLED_EXTENSION_ENTRIES.mcp].some(
+				(entry) => normalizeEntryPath(resolve(packageDir, entry)) === path,
+			),
+	);
 }
 
 /** Reset memoized discovery after a test changes the simulated install layout. */

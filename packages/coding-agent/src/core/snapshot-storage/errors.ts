@@ -12,6 +12,25 @@ export type SnapshotConfigErrorCode = "no-storage" | "bad-storage-url" | "creden
 
 export type SnapshotConfigSource = "sdk" | "rpc" | "cli" | "env" | "project" | "global" | "settings";
 
+/**
+ * Typed runtime error codes returned by `SnapshotObjectStore`, `publishSnapshot`, and garbage collection:
+ * - `not-found`: target object, bucket, or container does not exist.
+ * - `corrupt`: checksum, size, encryption authentication, or manifest integrity verification failed.
+ * - `credentials-missing`: no usable cloud or host credentials are available (or optional auth package is missing).
+ * - `credentials-invalid`: credentials or signature were rejected as malformed or invalid.
+ * - `credentials-expired`: host or cloud credentials expired and need refresh.
+ * - `access-denied`: valid credentials lack the required permission or prefix scope.
+ * - `throttled`: backend rate-limited or returned HTTP 429 / 503.
+ * - `unreachable`: transient network, timeout, socket drop, or HTTP 5xx failure.
+ * - `precondition-failed`: conditional create (`If-None-Match`) or conditional overwrite (`If-Match` / generation) lost a race.
+ * - `chain-conflict`: compare-and-swap chain head advance lost a concurrent writer race.
+ * - `invalid-key`: object key, prefix, hash, or identifier is malformed or escapes the configured prefix.
+ * - `invalid-setting`: invalid runtime option or tuning argument (such as non-positive `publishSnapshot` `concurrency` or negative `graceSeconds`).
+ * - `size-limit-exceeded`: payload exceeds a backend or credential-mode size limit (such as S3 `aws-presigned` 5 GiB single-PUT limit).
+ * - `gc-active`: another collector currently holds a non-expired garbage collection lock.
+ * - `writer-expired`: writer lease or session expired before commit.
+ * - `aborted`: operation was cancelled via `AbortSignal`.
+ */
 export type SnapshotStoreErrorCode =
 	| "not-found"
 	| "corrupt"
@@ -24,6 +43,8 @@ export type SnapshotStoreErrorCode =
 	| "precondition-failed"
 	| "chain-conflict"
 	| "invalid-key"
+	| "invalid-setting"
+	| "size-limit-exceeded"
 	| "gc-active"
 	| "writer-expired"
 	| "aborted";

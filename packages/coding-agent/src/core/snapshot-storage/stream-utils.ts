@@ -643,6 +643,21 @@ export async function downloadRangesToFileAtomic(options: {
 	) => Promise<{ readonly bytes: Uint8Array; readonly status: number }>;
 }): Promise<{ readonly bytes: number }> {
 	const { destPath, totalSize, rangeBytes, expectedSha256, storageUrl, key, signal, fetchRange } = options;
+	const abortedError = () =>
+		new SnapshotStoreError({
+			code: "aborted",
+			storageUrl,
+			key,
+			operation: "getToFile",
+			summary: `Snapshot storage getToFile of "${key}" was aborted`,
+			hint: "The partial download was discarded. Retry when ready.",
+			retryable: false,
+			cause: signal?.reason,
+		});
+	const throwIfCallerAborted = () => {
+		if (signal?.aborted) throw abortedError();
+	};
+	throwIfCallerAborted();
 	const dir = dirname(destPath);
 	await mkdir(dir, { recursive: true });
 	const tmpPath = join(dir, `.atomic-tmp-${randomUUID()}`);
@@ -658,12 +673,14 @@ export async function downloadRangesToFileAtomic(options: {
 	const abort = new AbortController();
 	const onCallerAbort = () => abort.abort(signal?.reason ?? new Error("Operation aborted"));
 	signal?.addEventListener("abort", onCallerAbort, { once: true });
+	if (signal?.aborted) onCallerAbort();
 
 	try {
 		await handle.truncate(totalSize);
 		let nextIndex = 0;
 		let firstError: unknown;
 		let hasError = false;
+		let writtenBytes = 0;
 
 		const worker = async (): Promise<void> => {
 			while (!hasError) {
@@ -693,6 +710,7 @@ export async function downloadRangesToFileAtomic(options: {
 						const res = await handle.write(bytes, offset, bytes.byteLength - offset, range.start + offset);
 						offset += res.bytesWritten;
 					}
+					writtenBytes += bytes.byteLength;
 				} catch (error) {
 					if (!hasError) {
 						hasError = true;
@@ -706,6 +724,18 @@ export async function downloadRangesToFileAtomic(options: {
 
 		await Promise.all(Array.from({ length: workerCount }, () => worker()));
 		if (hasError) throw firstError;
+		throwIfCallerAborted();
+		if (writtenBytes !== totalSize) {
+			throw new SnapshotStoreError({
+				code: "corrupt",
+				storageUrl,
+				key,
+				operation: "getToFile",
+				summary: `Ranged download of "${key}" wrote ${writtenBytes} of ${totalSize} bytes`,
+				hint: "The partial download was discarded. Retry the download.",
+				retryable: true,
+			});
+		}
 
 		const shouldSync = options.sync !== false;
 		if (shouldSync) {
@@ -735,18 +765,134 @@ export async function downloadRangesToFileAtomic(options: {
 			}
 		}
 
+		throwIfCallerAborted();
 		await rename(tmpPath, destPath);
 		if (shouldSync) {
 			await syncDirectoryBestEffort(dir);
 		}
 		return { bytes: totalSize };
 	} catch (error) {
+		const failure = signal?.aborted === true && error === signal.reason ? abortedError() : error;
 		if (!closed) {
 			await handle.close().catch(() => {});
 		}
 		await unlink(tmpPath).catch(() => {});
-		throw error;
+		throw failure;
 	} finally {
 		signal?.removeEventListener("abort", onCallerAbort);
 	}
+}
+
+const CONTENT_RANGE = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u;
+
+/**
+ * Checks the status and `Content-Range` of a ranged GET before its body is read, and returns the body length the
+ * range must have. A 206 must name exactly the requested bytes as a valid interval inside the object, its end clamped
+ * to the object's last byte. A 200 carries the whole object, so it is accepted only without a `Content-Range`, for a
+ * range that starts at byte 0, and with a body no longer than the range (`undefined` is returned when a 200 has no
+ * `Content-Length`). Any other answer cancels the body and throws `corrupt`, because it would return bytes from
+ * another part of the object.
+ */
+export function checkRangedResponse(
+	res: { readonly status: number; readonly headers: Headers; readonly body: ReadableStream<Uint8Array> | null },
+	range: { readonly start: number; readonly endInclusive: number },
+	storageUrl: string,
+	key: string,
+): number | undefined {
+	const requested = `bytes ${range.start}-${range.endInclusive}`;
+	const refuse = (got: string, hint: string): never => {
+		void res.body?.cancel().catch(() => {});
+		throw new SnapshotStoreError({
+			code: "corrupt",
+			storageUrl,
+			key,
+			operation: "get",
+			summary: `Ranged read of "${key}" asked for ${requested} but got ${got}`,
+			hint,
+			retryable: false,
+		});
+	};
+	const contentRange = res.headers.get("content-range");
+	if (res.status === 200) {
+		const contentLength = res.headers.get("content-length");
+		const length = contentLength === null ? undefined : Number(contentLength);
+		if (contentRange === null && range.start === 0 && (length === undefined || length <= range.endInclusive + 1)) {
+			return length;
+		}
+		return refuse(
+			contentRange === null ? "the whole object (HTTP 200)" : "HTTP 200 with a Content-Range",
+			"The storage service or a proxy ignored the Range header. Read the whole object instead, or bypass the proxy.",
+		);
+	}
+	const match = res.status === 206 && contentRange !== null ? CONTENT_RANGE.exec(contentRange) : null;
+	if (match !== null) {
+		const start = Number(match[1]);
+		const end = Number(match[2]);
+		const size = match[3] === "*" ? undefined : Number(match[3]);
+		const lastByte = size === undefined ? range.endInclusive : Math.min(range.endInclusive, size - 1);
+		if (start === range.start && end === lastByte && start <= end) return end - start + 1;
+	}
+	const got =
+		res.status !== 206
+			? `HTTP ${res.status}`
+			: contentRange === null
+				? "a partial response without Content-Range"
+				: match === null
+					? "a partial response with an unreadable Content-Range"
+					: "a partial response for other bytes";
+	return refuse(got, "The response was discarded. A proxy may be rewriting Range or Content-Range headers.");
+}
+
+/**
+ * Reads the body of a ranged GET that {@link checkRangedResponse} accepted without ever holding more bytes than the
+ * range: a body that runs past `expected` (or past the range when `expected` is unknown) is cancelled, and one that
+ * ends short fails too, both with `corrupt`.
+ */
+export async function readRangedBody(
+	body: ReadableStream<Uint8Array> | null,
+	expected: number | undefined,
+	range: { readonly start: number; readonly endInclusive: number },
+	storageUrl: string,
+	key: string,
+	signal?: AbortSignal,
+): Promise<Uint8Array> {
+	const limit = expected ?? range.endInclusive - range.start + 1;
+	const parts: Uint8Array[] = [];
+	let total = 0;
+	const fail = (got: string) =>
+		new SnapshotStoreError({
+			code: "corrupt",
+			storageUrl,
+			key,
+			operation: "get",
+			summary: `Ranged read of "${key}" for bytes ${range.start}-${range.endInclusive} returned ${got} (expected ${expected ?? `at most ${limit}`})`,
+			hint: "The response was discarded. Retry the read.",
+			retryable: true,
+		});
+	if (body !== null) {
+		const reader = body.getReader();
+		try {
+			for (;;) {
+				signal?.throwIfAborted();
+				const { done, value } = await reader.read();
+				if (done) break;
+				total += value.byteLength;
+				if (total > limit) {
+					await reader.cancel().catch(() => {});
+					throw fail(`more than ${limit} bytes`);
+				}
+				parts.push(value);
+			}
+		} finally {
+			reader.releaseLock();
+		}
+	}
+	if (expected !== undefined && total !== expected) throw fail(`${total} bytes`);
+	const out = new Uint8Array(total);
+	let offset = 0;
+	for (const part of parts) {
+		out.set(part, offset);
+		offset += part.byteLength;
+	}
+	return out;
 }

@@ -2,7 +2,7 @@
 
 | Document Metadata | Details |
 | --- | --- |
-| Author(s) | !`git config user.name` |
+| Author(s) | _Output of `git config user.name`_ |
 | Status | Draft (WIP) / In Review (RFC) / Approved / Implemented / Deprecated / Rejected |
 | Team / Owner | |
 | Created / Last Updated | |

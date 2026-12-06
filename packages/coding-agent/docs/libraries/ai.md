@@ -430,6 +430,14 @@ provider auth headers -> model.headers -> explicit options.headers -> transformH
 
 Returning `null` for a header suppresses lower-level defaults that support deletion. Use `transformHeaders` instead of calling `getAuth(model)` before streaming so auth resolves only once.
 
+To see the credentials a request is sent with, without changing it, pass `observeRequestAuth`. Every `Models` request method takes it, including `classify()` and `generateImages()`. It runs once, after `transformHeaders`, with copies of the request's final `apiKey`, `headers` (the model's own `headers` included), and `env`. Use it, for example, to remove those values from the request's error text:
+
+```typescript
+let sent: ModelsRequestAuth = {};
+const result = await models.classify(model, context, { observeRequestAuth: (auth) => (sent = auth) });
+if (result.errorMessage && sent.apiKey) console.error(result.errorMessage.replaceAll(sent.apiKey, "[redacted]"));
+```
+
 ### Set client identity and attribution
 
 Use `identity` on `createModels()` (as a default) or per request (overriding field by field) to control how requests identify your app to providers:
