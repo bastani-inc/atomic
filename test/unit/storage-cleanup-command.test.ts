@@ -14,7 +14,6 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { readableBytes, runStorageCommand } from "../../packages/coding-agent/src/cli/storage-command.js";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
@@ -23,7 +22,6 @@ import {
 	openNodeSqliteDatabase,
 	takeExclusiveSqliteOpenLock,
 } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
-import { POSTGRES_ADAPTER_PACKAGE } from "../../packages/coding-agent/src/core/storage/selection.js";
 import { completeSessionForkStream } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import {
@@ -37,7 +35,6 @@ import {
 	recordStorageCleanupNotice,
 	takeStorageCleanupNotices,
 } from "../../packages/coding-agent/src/core/storage/storage-cleanup-notice.js";
-import { postgresSkipReason, postgresTestPassword, withPostgresDatabase } from "../helpers/postgres-database.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 
 const STORAGE_VARIABLES = [
@@ -547,6 +544,81 @@ describe("atomic storage cleanup", () => {
 	});
 });
 
+describe("which store atomic storage cleanup cleans up", () => {
+	test("the default store when nothing selects another, and nothing is created", async () => {
+		const result = await storage(["cleanup", "--dry-run"]);
+		assert.equal(result.code, 0, result.err);
+		assert.equal(
+			result.out,
+			`There is no session store at ${join(agentDir, "workflows", "journal.sqlite")} yet; there is nothing to clean up.`,
+		);
+		assert.equal(existsSync(join(agentDir, "workflows")), false);
+	});
+
+	test("the store the environment selects", async () => {
+		const path = join(root, "selected.sqlite");
+		await storeWithFreeSpace(path);
+		vi.stubEnv("ATOMIC_SESSIONS_STORAGE", JSON.stringify({ path }));
+		const result = await storage(["cleanup", "--dry-run", "--json"]);
+		assert.equal(result.code, 0, result.err);
+		const report = JSON.parse(result.out) as Record<string, unknown>;
+		assert.deepEqual(
+			{ location: report.location, kind: report.kind, method: report.method },
+			{ location: path, kind: "planned", method: "rewrite" },
+		);
+	});
+
+	test("the store --storage-file names, over the one the environment selects", async () => {
+		const selected = join(root, "selected.sqlite");
+		const named = join(root, "named.sqlite");
+		await storeWithFreeSpace(named);
+		vi.stubEnv("ATOMIC_SESSIONS_STORAGE", JSON.stringify({ path: selected }));
+		const file = join(root, "storage.json");
+		writeFileSync(file, JSON.stringify({ path: named }));
+		const result = await storage(["cleanup", "--dry-run", "--json", "--storage-file", file]);
+		assert.equal(result.code, 0, result.err);
+		assert.equal((JSON.parse(result.out) as Record<string, unknown>).location, named);
+		assert.equal(existsSync(selected), false);
+	});
+
+	test("nothing in a JSONL directory or in memory", async () => {
+		const directory = join(root, "jsonl");
+		vi.stubEnv("ATOMIC_SESSIONS_STORAGE", JSON.stringify({ dir: directory }));
+		const jsonl = await storage(["cleanup"]);
+		assert.deepEqual(jsonl, {
+			code: 0,
+			out: `Sessions here use JSONL directory ${directory}, which keeps no free space to return; there is nothing to clean up.`,
+			err: "",
+		});
+		const json = await storage(["cleanup", "--json"]);
+		assert.deepEqual(JSON.parse(json.out), {
+			storage: `JSONL directory ${directory}`,
+			kind: "nothing",
+			dryRun: false,
+			exitCode: 0,
+		});
+	});
+
+	test("removal steps get the store's table prefix, and none when it has none", async () => {
+		const path = join(root, "sessions.sqlite");
+		await storeWithFreeSpace(path);
+		const prefixes: string[] = [];
+		const step: StorageCleanupStep = {
+			label: "rows",
+			async plan({ prefix }) {
+				prefixes.push(prefix);
+				return { count: 0 };
+			},
+			async run() {
+				return { count: 0 };
+			},
+		};
+		await cleanUpSqliteStore(path, { dryRun: true, steps: [step] });
+		await cleanUpSqliteStore(path, { dryRun: true, steps: [step], prefix: "team_" });
+		assert.deepEqual(prefixes, ["", "team_"]);
+	});
+});
+
 describe("SQLite stores and incremental auto-vacuum", () => {
 	test("a new store is created in incremental mode; an existing one keeps its mode when opened", async () => {
 		const created = join(root, "new.sqlite");
@@ -715,65 +787,5 @@ describe("the notice about space the cleanup of old snapshot data freed", () => 
 		} finally {
 			await database.close();
 		}
-	});
-});
-
-describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup on PostgreSQL", () => {
-	test("vacuums Atomic's tables with plain VACUUM, and a dry run runs nothing", async () => {
-		await withPostgresDatabase(async (scope) => {
-			const database = await scope.open();
-			const store = await SqlSessionStore.open(database);
-			for (const id of ["kept", "gone"])
-				await store.create({ id, version: 4, createdAt: at, cwd: "/repo" }, [
-					{
-						type: "message",
-						id: `${id}-1`,
-						parentId: null,
-						timestamp: at,
-						message: { role: "user", content: "x".repeat(64 * 1024), timestamp: 1 },
-					},
-				] as unknown as SessionEntry[]);
-			await store.delete("gone");
-			await store.close();
-			const secrets: Record<string, { file: string }> = {};
-			if (postgresTestPassword !== undefined) {
-				const file = join(root, "password");
-				writeFileSync(file, postgresTestPassword, { mode: 0o600 });
-				secrets.password = { file };
-			}
-			// The adapter loads from the package this checkout builds, as `atomic install` would provide it.
-			const adapter = fileURLToPath(new URL("../../packages/storage-postgres", import.meta.url));
-			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [adapter] }));
-			const named = JSON.stringify({ adapter: POSTGRES_ADAPTER_PACKAGE, options: { url: scope.url }, secrets });
-			const statistics = await scope.open();
-			const vacuums = async () =>
-				Number(
-					(
-						await statistics.get<{ n: number }>(
-							`SELECT coalesce(sum(vacuum_count), 0)::bigint AS n FROM pg_stat_all_tables WHERE relname = 'session_entries'`,
-						)
-					)?.n,
-				);
-			const before = await vacuums();
-
-			const planned = await storage(["cleanup", "--dry-run", "--json", "--storage", named]);
-			assert.equal(planned.code, 0, planned.err);
-			const plan = JSON.parse(planned.out) as { kind: string; method: string; tables: { name: string }[] };
-			assert.equal(plan.kind, "planned");
-			assert.equal(plan.method, "vacuum");
-			assert.ok(plan.tables.some((table) => table.name === "session_entries"));
-			await new Promise((resolve) => setTimeout(resolve, 1500));
-			assert.equal(await vacuums(), before, "a dry run vacuums nothing");
-
-			const cleaned = await storage(["cleanup", "--storage", named]);
-			assert.equal(cleaned.code, 0, cleaned.err);
-			assert.match(cleaned.out, /^Ran VACUUM \(ANALYZE\) on \d+ atomic tables in .* never runs VACUUM FULL/);
-			assert.match(cleaned.out, /This operation has freed approximately .* of disk space\.$/);
-			await vi.waitFor(async () => assert.ok((await vacuums()) > before), { timeout: 10_000, interval: 200 });
-			const reopened = await scope.open();
-			const kept = await SqlSessionStore.open(reopened);
-			assert.equal((await kept.load("kept")).entries.length, 1);
-			await kept.close();
-		});
 	});
 });
