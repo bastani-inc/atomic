@@ -414,6 +414,8 @@ const environment = {
 	openOwners: new Set<OwnerState>(),
 	/** What each owner capability made by `deriveOwnerLease` checks before every use. */
 	ownerChecks: new WeakMap<OwnerLease, () => void>(),
+	/** How to end each observation of its owner opened through an owner capability made by `deriveOwnerLease`. */
+	derivedObservations: new WeakMap<OwnerLease, Set<() => void>>(),
 	/** One set of shell-command slots for the whole process: every owner's and every subagent's shells. */
 	commandSlots: new CommandSlotQueue<SlotClaim>(commandSlotLimits),
 };
@@ -1316,6 +1318,10 @@ export class TaskSubscription {
 	get failure(): Error | undefined {
 		return this.#failure;
 	}
+	/** It was disposed: its events have ended, and its snapshot no longer changes. */
+	get disposed(): boolean {
+		return this.#disposed;
+	}
 	/** Callback payloads are authentic hints, or none when the journal already dropped the event; only the journal/snapshot is authoritative. */
 	wake(_hint: native.NativeEvent | null): void {
 		if (this.#disposed || this.#wakeScheduled) return;
@@ -1511,7 +1517,21 @@ export class TaskSupervisor {
 		Object.freeze(derived);
 		this.#owners.set(derived, state);
 		environment.ownerChecks.set(derived, check);
+		environment.derivedObservations.set(derived, new Set());
 		return derived;
+	}
+	/**
+	 * Ends the observations of its owner opened through `derived`, a capability `deriveOwnerLease` made: its task watches
+	 * and directory-handoff listeners. The owner and what its other capabilities opened go on.
+	 */
+	endObservations(derived: OwnerLease): void {
+		for (const end of [...(environment.derivedObservations.get(derived) ?? [])]) end();
+	}
+	/** Keeps `end` to run should the observation `owner` opens be ended through it; returns what forgets it. */
+	#observedThrough(owner: OwnerLease, end: () => void): () => void {
+		const observations = environment.derivedObservations.get(owner);
+		observations?.add(end);
+		return () => observations?.delete(end);
 	}
 	openTaskOwner(host: HostSession, scope: C.OwnerScope): C.Result<OwnerLease, C.OwnerError> {
 		const state = this.#host(host);
@@ -2394,9 +2414,12 @@ export class TaskSupervisor {
 		const state = this.#owner(owner);
 		state.directoryHandoffs ??= new Set();
 		state.directoryHandoffs.add(notify);
-		return () => {
+		const off = () => {
 			state.directoryHandoffs?.delete(notify);
+			forget();
 		};
+		const forget = this.#observedThrough(owner, off);
+		return off;
 	}
 	isBatchOwnedDirectory(owner: OwnerLease, taskId: C.TaskId): boolean {
 		const task = this.#owner(owner).tasks.get(taskId);
@@ -2688,12 +2711,14 @@ export class TaskSupervisor {
 				? changes.call(this.#native, state.native, wake, from)
 				: this.#native.watchOwnerTasks(state.native, wake, from),
 			(initial) => {
+				const forget = this.#observedThrough(owner, () => subscription?.dispose());
 				subscription = new TaskSubscription(
 					this.#native,
 					initial,
 					state.launches,
 					() => {
 						if (subscription) state.watches.delete(subscription);
+						forget();
 					},
 					wakesOnEveryChange,
 				);
