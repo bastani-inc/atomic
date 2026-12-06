@@ -71,6 +71,29 @@ For example, to turn off a global server in one project, add the following to `.
 
 Configure `command`, `args`, `env`, and `cwd`. `command` must be one executable, not a shell command string. A `command` with a path runs as written; Atomic searches a bare command name in the absolute directories on `PATH` from `env` (and on Windows first in `cwd` when `cwd` is outside the project folder; the project folder counts only if `PATH` lists it). On Windows, variables in `env` (such as `PATH`) replace inherited variables case-insensitively both when locating `command` and inside the spawned server. A missing executable fails with `spawn <command> ENOENT`. Relative `cwd` values resolve against the session directory.
 
+### Choose which variables local servers get
+
+A stdio server inherits your environment, as the shell you started Atomic from has it, including API keys and tokens such as `GITHUB_TOKEN`. Atomic's own credentials are always left out: its storage and snapshot credentials, its engine and Intercom values, Anthropic workload identity, and the variables a storage selection's `secrets` or a server's `oauth.clientSecret` read. The server's own `env` goes on top of what it inherits.
+
+To pass less, set the top-level `environmentPolicy` in `mcp.json`. It takes the same fields as the [`shellEnvironmentPolicy` setting](/security#shell-environment) and applies to every stdio server, including servers from packages and extensions. The following setting passes only the platform's core variables (`PATH`, `HOME`, `USER`, `SHELL`, `LANG`, `TMPDIR` and the like, or their Windows counterparts) plus each server's own `env`:
+
+```json
+{
+  "environmentPolicy": { "inherit": "core" },
+  "mcpServers": {
+    "github": {
+      "command": "github-mcp-server",
+      "args": ["stdio"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
+    }
+  }
+}
+```
+
+A server that reads other variables from your environment needs them back: set them in its `env` (for example `"AWS_PROFILE": "${AWS_PROFILE}"`), or keep `inherit` at `"all"` and list every variable to pass in `includeOnly`, which keeps only names that match its patterns.
+
+A project's `mcp.json` can only narrow the global policy: Atomic applies the global `environmentPolicy` first and the project's second, so a project's `{ "inherit": "all" }` under a global `{ "inherit": "core" }` still passes only the core variables. A project's `set` can still add fixed values. If either file's `environmentPolicy` has the wrong shape, `/mcp` names the file and the key, and stdio servers don't start until it is fixed. Run `/reload` after changing `mcp.json`.
+
 ### Streamable HTTP servers
 
 Configure `url`, optional `headers`, and optional `oauth` or `auth`.
