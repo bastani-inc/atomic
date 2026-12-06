@@ -1,5 +1,16 @@
 import assert from "node:assert/strict";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
@@ -12,6 +23,7 @@ import {
 	readChainMarker,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
+	rollbackSnapshot,
 	saveSnapshot,
 	saveSnapshotInternal,
 	snapshotHead,
@@ -632,6 +644,68 @@ describe("a worktree image path outside snapshots.imageDir", () => {
 		});
 		assert.equal(hosted.imagePath, wrong);
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"init, restore and fork refuse a path inside the folder that goes through a link, before they write anything",
+		async () => {
+			const env = await savedChain();
+			const elsewhere = join(env.sandbox.root, "elsewhere");
+			mkdirSync(elsewhere);
+			// A folder inside snapshots.imageDir that is a link to one outside it, and an image path that is itself a link.
+			const alias = join(env.sandbox.imageDir, "alias");
+			symlinkSync(elsewhere, alias);
+			const linkedImage = join(env.sandbox.imageDir, "linked.img");
+			symlinkSync(join(elsewhere, "target.img"), linkedImage);
+			const refusal = (path: string, link: string) =>
+				`The image path "${path}" goes through "${link}", a link, and Atomic writes worktree images only into ` +
+				`folders inside snapshots.imageDir (${env.sandbox.imageDir}). Choose a path in ` +
+				`${env.sandbox.imageDir} that goes through no link, or leave --image (imagePath) out to use the default ` +
+				"one there.";
+
+			for (const [path, link] of [
+				[join(alias, "wt.img"), alias],
+				[join(alias, "new", "wt.img"), alias],
+				[linkedImage, linkedImage],
+			] as const) {
+				const refused = (error: unknown) =>
+					isSnapshotError(error) && error.code === "invalid-setting" && error.message === refusal(path, link);
+				await assert.rejects(
+					initSnapshotWorktree({
+						cwd: env.sandbox.mount("b"),
+						baseId: env.prepared.base.baseId,
+						chain: "c-linked",
+						imagePath: path,
+						...env.common,
+					}),
+					refused,
+				);
+				await assert.rejects(
+					restoreSnapshot({ cwd: env.sandbox.mount("c"), chain: CHAIN, imagePath: path, ...env.common }),
+					refused,
+				);
+				await assert.rejects(
+					rollbackSnapshot({ cwd: env.sandbox.mount("c"), chain: CHAIN, to: 1, imagePath: path, ...env.common }),
+					refused,
+				);
+				await assert.rejects(
+					forkSnapshot({
+						fromChain: CHAIN,
+						chain: "c-fork-linked",
+						into: env.sandbox.mount("d"),
+						imagePath: path,
+						...env.common,
+					}),
+					refused,
+				);
+			}
+			assert.deepEqual(readdirSync(elsewhere), [], "nothing was written outside the image folder");
+			assert.equal(
+				(await listSnapshotGenerations({ cwd: env.mountA, chain: "c-fork-linked", ...env.common })).head,
+				undefined,
+				"the fork published no chain",
+			);
+		},
+	);
 
 	test("a worktree an earlier build set up with its image outside says what saves it, and saving it that way works", async () => {
 		const env = await savedChain();
