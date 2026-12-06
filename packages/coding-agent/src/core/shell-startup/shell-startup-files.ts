@@ -6,14 +6,18 @@
  * (`bash -i -l`, `zsh -i -l`, or PowerShell's profiles) and records what they define. Each later command sources a
  * replay of that record, which takes a few milliseconds, and gets the recorded PATH merged into its environment.
  *
+ * Sessions in one process that start reading the same startup files together, such as the subagents a parent starts at
+ * once, share one read: see {@link SHARED_CAPTURE_WINDOW_MS}. Each still writes, checks and deletes its own replay.
+ *
  * A load that fails (a startup file that hangs past the time limit, exits, or defines something the command's shell
  * cannot read back) never fails a command: commands run as they would without it, and the first one after the failure
  * carries one notice. The record and its replay are owner-only files in the session's private temp directory, deleted
  * when the session closes; nothing a startup file prints or defines is logged or added to the session.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, win32 } from "node:path";
 import { setImmediate } from "node:timers";
 import { setLongTimeout } from "@bastani/atomic-timers";
@@ -349,6 +353,152 @@ async function captureDefinitions(
 /** Runs a callback in the async context of this module's load, outside every session. */
 const outsideAnySession = AsyncLocalStorage.snapshot();
 
+/**
+ * How long after one session starts reading the startup files another session may use what it records, instead of
+ * starting the user's shell again. With a large setup (oh-my-bash, nvm and bash-completion), 200 subagents that each
+ * read the files at once waited about 2 seconds each for their shells to share the CPU; sharing one read, all were
+ * ready in about half a second. The window bounds how old a shared read can be: a change to a file the startup files
+ * source reaches sessions that start after it, and a change to a startup file itself reaches the next session at once.
+ */
+export const SHARED_CAPTURE_WINDOW_MS = 30_000;
+
+/** One session's read of the startup files, which other sessions may use. */
+interface SharedCapture {
+	readonly startedAt: number;
+	/** What the read recorded, when it worked and names nothing of the session that ran it; otherwise undefined. */
+	readonly definitions: Promise<ShellDefinitions | undefined>;
+}
+
+/** The newest read of each kind, until its window passes. */
+const sharedCaptures = new Map<string, SharedCapture>();
+
+/** Variables that differ for every session: the key leaves them out, and a read that records their value isn't shared. */
+const SESSION_VARIABLES = new Set(["ATOMIC_SESSION_ID", "PI_SESSION_ID", "ATOMIC_SESSION_FILE", "PI_SESSION_FILE"]);
+
+/**
+ * The startup files the key covers: those the shell reads itself, user and system-wide, whether or not it reads them
+ * in this mode, so an edit to one always reaches the next session.
+ */
+function keyedStartupFiles(family: "bash" | "zsh", env: NodeJS.ProcessEnv): string[] {
+	const home = env.HOME ?? homedir();
+	if (family === "bash")
+		return [
+			"/etc/profile",
+			"/etc/bash.bashrc",
+			"/etc/bashrc",
+			...[".bash_profile", ".bash_login", ".profile", ".bashrc", ".bash_aliases"].map((name) => join(home, name)),
+		];
+	const zdotdir = env.ZDOTDIR || home;
+	return [
+		...["zshenv", "zprofile", "zshrc", "zlogin"].flatMap((name) => [`/etc/${name}`, `/etc/zsh/${name}`]),
+		join(home, ".zshenv"),
+		...[".zshenv", ".zprofile", ".zshrc", ".zlogin"].map((name) => join(zdotdir, name)),
+	];
+}
+
+/**
+ * What two reads must share for one to stand in for the other: the shells, the directory the shell starts in, the
+ * environment except the variables that name one session, and the contents of the startup files.
+ */
+async function captureKey(
+	target: ShellStartupTarget,
+	family: "bash" | "zsh",
+	cwd: string,
+	env: NodeJS.ProcessEnv,
+): Promise<string> {
+	const hash = createHash("sha256");
+	const add = (value: string | Buffer) => hash.update(value).update("\0");
+	for (const part of [target.family, target.source, target.runner, target.runnerPath, cwd]) add(part);
+	for (const name of Object.keys(env).sort()) {
+		const value = env[name];
+		if (value === undefined || SESSION_VARIABLES.has(name.toUpperCase())) continue;
+		add(name);
+		add(value);
+	}
+	for (const file of keyedStartupFiles(family, env)) {
+		add(file);
+		try {
+			add(await readFile(file));
+		} catch (error) {
+			add(`\u0001${(error as NodeJS.ErrnoException).code ?? "unreadable"}`);
+		}
+	}
+	return hash.digest("hex");
+}
+
+/** Whether a read records nothing that names the session that ran it, so another session may use it. */
+function namesNoSession(definitions: ShellDefinitions, env: NodeJS.ProcessEnv): boolean {
+	const values = Object.keys(env)
+		.filter((name) => SESSION_VARIABLES.has(name.toUpperCase()))
+		.map((name) => env[name])
+		.filter((value): value is string => value !== undefined && value !== "");
+	if (values.length === 0) return true;
+	const text = JSON.stringify(definitions);
+	return !values.some((value) => text.includes(value));
+}
+
+/** `definitions` once settled, or the load's own close or deadline, whichever comes first. */
+async function untilSettled(
+	definitions: Promise<ShellDefinitions | undefined>,
+	target: ShellStartupTarget,
+	run: RunOptions,
+): Promise<ShellDefinitions | undefined> {
+	if (run.signal?.aborted) throw new ShellStartupError("the session closed");
+	const { promise: stopped, resolve: stop } = Promise.withResolvers<"closed" | "timeout">();
+	const timer = setLongTimeout(() => stop("timeout"), run.deadline - Date.now()).unref();
+	const onAbort = () => stop("closed");
+	run.signal?.addEventListener("abort", onAbort, { once: true });
+	try {
+		const settled = await Promise.race([definitions, stopped]);
+		if (settled === "closed") throw new ShellStartupError("the session closed");
+		if (settled === "timeout") throw timeoutError(target);
+		return settled;
+	} finally {
+		timer.clear();
+		run.signal?.removeEventListener("abort", onAbort);
+	}
+}
+
+/**
+ * The definitions of `target`'s startup files: those another session read under the same key within
+ * {@link SHARED_CAPTURE_WINDOW_MS}, or this session's own read, which it offers to the sessions that start after it.
+ * A read that fails, stops because its session closed, or records the session's id is never shared: a session waiting on
+ * it reads the files itself. PowerShell profiles are always read by each session.
+ */
+async function sharedCapture(
+	target: ShellStartupTarget,
+	dir: string,
+	run: RunOptions,
+	files: string[],
+): Promise<ShellDefinitions> {
+	const family = target.family;
+	if (family === "powershell") return captureDefinitions(target, dir, run, files);
+	const key = await captureKey(target, family, run.cwd, run.env);
+	const shared = sharedCaptures.get(key);
+	if (shared !== undefined && Date.now() - shared.startedAt < SHARED_CAPTURE_WINDOW_MS) {
+		const definitions = await untilSettled(shared.definitions, target, run);
+		if (definitions !== undefined) return definitions;
+	}
+	const { promise, resolve } = Promise.withResolvers<ShellDefinitions | undefined>();
+	const own: SharedCapture = { startedAt: Date.now(), definitions: promise };
+	sharedCaptures.set(key, own);
+	// Armed inside this session's async context, the timer would keep the session reachable for the whole window.
+	outsideAnySession(() =>
+		setLongTimeout(() => {
+			if (sharedCaptures.get(key) === own) sharedCaptures.delete(key);
+		}, SHARED_CAPTURE_WINDOW_MS).unref(),
+	);
+	let definitions: ShellDefinitions | undefined;
+	try {
+		definitions = await captureDefinitions(target, dir, run, files);
+		return definitions;
+	} finally {
+		const shareable = definitions !== undefined && namesNoSession(definitions, run.env);
+		resolve(shareable ? definitions : undefined);
+		if (!shareable && sharedCaptures.get(key) === own) sharedCaptures.delete(key);
+	}
+}
+
 /** Sessions' replay work waiting for its turn. */
 const replayWork: (() => void)[] = [];
 let replayWorkScheduled = false;
@@ -387,7 +537,14 @@ function inOwnTurn<T>(work: () => T): Promise<T> {
  */
 export async function loadShellStartup(
 	target: ShellStartupTarget,
-	options: { dir: string; cwd: string; env: NodeJS.ProcessEnv; signal?: AbortSignal },
+	options: {
+		dir: string;
+		cwd: string;
+		env: NodeJS.ProcessEnv;
+		signal?: AbortSignal;
+		/** Use, and offer, a read of the same startup files that another session started recently. */
+		share?: boolean;
+	},
 ): Promise<LoadedShellStartup> {
 	const dir = await ensureSessionTempDirAsync(options.dir);
 	const files: string[] = [];
@@ -398,7 +555,10 @@ export async function loadShellStartup(
 		...(options.signal === undefined ? {} : { signal: options.signal }),
 	};
 	try {
-		const definitions = await captureDefinitions(target, dir, run, files);
+		const definitions =
+			options.share === true
+				? await sharedCapture(target, dir, run, files)
+				: await captureDefinitions(target, dir, run, files);
 		for (const isolate of [false, true]) {
 			const written: string[] = [];
 			let replayFile: string;
@@ -724,6 +884,7 @@ export class ShellStartupFiles {
 					cwd: this.options.cwd(),
 					env: await this.options.env(),
 					signal: controller.signal,
+					share: true,
 				});
 				if (this.disposed)
 					await Promise.all(loaded.files.map((file) => rm(file, { force: true, recursive: true })));

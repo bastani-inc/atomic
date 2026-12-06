@@ -1,0 +1,190 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import {
+	type CommandShellSetup,
+	SHARED_CAPTURE_WINDOW_MS,
+	ShellStartupFiles,
+} from "../src/core/shell-startup/shell-startup-files.ts";
+
+let sandbox: string;
+let home: string;
+let savedShell: string | undefined;
+let sessions: ShellStartupFiles[];
+
+beforeEach(() => {
+	sandbox = realpathSync(mkdtempSync(join(tmpdir(), "shell-startup-shared-")));
+	home = join(sandbox, "home");
+	mkdirSync(home);
+	savedShell = process.env.SHELL;
+	process.env.SHELL = "/bin/bash";
+	sessions = [];
+});
+
+afterEach(async () => {
+	vi.useRealTimers();
+	await Promise.all(sessions.map((session) => session.dispose()));
+	if (savedShell === undefined) delete process.env.SHELL;
+	else process.env.SHELL = savedShell;
+	rmSync(sandbox, { recursive: true, force: true });
+});
+
+/** `~/.bashrc`, which counts each time the user's shell reads it in `~/reads`. */
+function bashrc(text: string): void {
+	writeFileSync(join(home, ".bashrc"), `echo read >> "$HOME/reads"\n${text}`);
+	writeFileSync(join(home, ".profile"), "[ -f ~/.bashrc ] && . ~/.bashrc\n");
+}
+
+function reads(): number {
+	const file = join(home, "reads");
+	return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).length : 0;
+}
+
+function environment(sessionId: string): NodeJS.ProcessEnv {
+	return {
+		HOME: home,
+		PATH: "/usr/bin:/bin",
+		TERM: "dumb",
+		LANG: "C.UTF-8",
+		ATOMIC_SESSION_ID: sessionId,
+		PI_SESSION_ID: sessionId,
+	};
+}
+
+/** One session's startup files, as a subagent the same parent starts gets them: its own id and temp directory. */
+function session(id: string, cwd = sandbox): ShellStartupFiles {
+	const tempDir = join(sandbox, `tmp-${id}`);
+	const files = new ShellStartupFiles({
+		enabled: () => true,
+		tempDir: () => tempDir,
+		cwd: () => cwd,
+		env: async () => environment(id),
+	});
+	sessions.push(files);
+	return files;
+}
+
+/** Run `command` the way the bash tool does for session `id`: the setup's prefix on its own line, then the command. */
+function runWith(id: string, setup: CommandShellSetup | undefined, command: string): string {
+	const env = environment(id);
+	setup?.applyEnvironment(env);
+	const script = setup?.prefix === undefined ? command : `${setup.prefix}\n${command}`;
+	const result = spawnSync("/bin/bash", ["-c", script], {
+		env,
+		cwd: sandbox,
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	return `${result.stdout}${result.stderr}`;
+}
+
+/** The replay file a setup's prefix sources. */
+function replayFileOf(setup: CommandShellSetup | undefined): string {
+	const match = /^\. '([^']+)'/.exec(setup?.prefix ?? "");
+	assert.ok(match, `no replay in ${setup?.prefix}`);
+	return match[1] ?? "";
+}
+
+describe.runIf(process.platform !== "win32")("sessions that start together share one read of the startup files", () => {
+	test("five subagents that start at once read ~/.bashrc once, and each sources its own copy", async () => {
+		bashrc("alias greet='echo hello from bashrc'\n");
+		const ids = ["s1", "s2", "s3", "s4", "s5"];
+
+		const setups = await Promise.all(ids.map((id) => session(id).prepare("bash", undefined)));
+
+		assert.equal(reads(), 1);
+		for (const [index, id] of ids.entries()) {
+			assert.equal(runWith(id, setups[index], "greet").trim(), "hello from bashrc");
+			assert.equal(dirname(replayFileOf(setups[index])), join(sandbox, `tmp-${id}`));
+		}
+	});
+
+	test("a session that starts after the window reads the startup files itself", async () => {
+		bashrc("alias greet='echo hello'\n");
+		vi.useFakeTimers({ toFake: ["Date"] });
+		await session("s1").prepare("bash", undefined);
+
+		vi.setSystemTime(Date.now() + SHARED_CAPTURE_WINDOW_MS);
+		await session("s2").prepare("bash", undefined);
+
+		assert.equal(reads(), 2);
+	});
+
+	test("a change to ~/.bashrc reaches the next session at once", async () => {
+		bashrc("alias greet='echo before'\n");
+		await session("s1").prepare("bash", undefined);
+
+		bashrc("alias greet='echo after'\n");
+		const setup = await session("s2").prepare("bash", undefined);
+
+		assert.equal(reads(), 2);
+		assert.equal(runWith("s2", setup, "greet").trim(), "after");
+	});
+
+	test("sessions in different working directories each read the startup files", async () => {
+		bashrc("alias here='pwd'\n");
+		const other = join(sandbox, "other");
+		mkdirSync(other);
+
+		await Promise.all([session("s1").prepare("bash", undefined), session("s2", other).prepare("bash", undefined)]);
+
+		assert.equal(reads(), 2);
+	});
+
+	test("startup files that record the session's id are read for each session", async () => {
+		bashrc('export SESSION_LOG="/tmp/log-$ATOMIC_SESSION_ID"\n');
+
+		const [first, second] = await Promise.all([
+			session("s1").prepare("bash", undefined),
+			session("s2").prepare("bash", undefined),
+		]);
+
+		assert.equal(reads(), 2);
+		assert.equal(runWith("s1", first, 'echo "$SESSION_LOG"').trim(), "/tmp/log-s1");
+		assert.equal(runWith("s2", second, 'echo "$SESSION_LOG"').trim(), "/tmp/log-s2");
+	});
+
+	test("a read that fails is not shared: the session waiting on it reads the startup files itself", async () => {
+		// The first read exits halfway, as a startup file that runs `exit` does; later ones finish.
+		bashrc('[ "$(wc -l < "$HOME/reads")" -eq 1 ] && { sleep 1; exit 1; }\nalias greet=\'echo second read\'\n');
+		const first = session("s1").prepare("bash", undefined);
+		await vi.waitFor(() => assert.equal(reads(), 1));
+
+		const [failed, second] = await Promise.all([first, session("s2").prepare("bash", undefined)]);
+
+		assert.match(failed?.notice ?? "", /exited while starting/);
+		assert.equal(runWith("s2", second, "greet").trim(), "second read");
+		assert.equal(reads(), 2);
+	});
+
+	test("closing the session that reads the startup files doesn't fail the session waiting on it", async () => {
+		bashrc('[ "$(wc -l < "$HOME/reads")" -eq 1 ] && sleep 3\nalias greet=\'echo still here\'\n');
+		const reader = session("s1");
+		void reader.prepare("bash", undefined);
+		await vi.waitFor(() => assert.equal(reads(), 1));
+		const waiting = session("s2").prepare("bash", undefined);
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.equal(reads(), 1);
+
+		await reader.dispose();
+		const setup = await waiting;
+
+		assert.equal(runWith("s2", setup, "greet").trim(), "still here");
+		assert.equal(reads(), 2);
+	});
+
+	test("closing one session leaves the files of a session that shared its read", async () => {
+		bashrc("alias greet='echo kept'\n");
+		const first = session("s1");
+		const [, setup] = await Promise.all([first.prepare("bash", undefined), session("s2").prepare("bash", undefined)]);
+
+		await first.dispose();
+
+		assert.equal(reads(), 1);
+		assert.ok(existsSync(replayFileOf(setup)));
+		assert.equal(runWith("s2", setup, "greet").trim(), "kept");
+	});
+});

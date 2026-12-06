@@ -20,6 +20,20 @@ PY
 
 Once a model turn has run for a quarter of a second, your shell starts reading its startup files, if it hasn't already this session, so they usually load while the model answers. A command that runs before they finish waits for the rest. If your shell takes longer than 10 seconds, Atomic stops it and runs commands without your definitions. Atomic reads the files once per session, so a change to a startup file applies after you start a new session with `/new` or restart Atomic.
 
+### Sessions that start together
+
+Sessions that start together, such as subagents that one session starts at once, share one read of your bash or zsh startup files. A session uses what another session's read recorded, instead of starting your shell again, when all of the following are true:
+
+- Both run in the same Atomic process, with the same shell and working directory.
+- Both have the same environment, apart from the session's own ID.
+- The other session started reading less than 30 seconds earlier.
+
+Each session still keeps its own copy of the record, so closing one session leaves the other sessions' copies in place.
+
+A change to one of the startup files in [Which startup files Atomic reads](#which-startup-files-atomic-reads), or to the system-wide files in `/etc` that those shells read, reaches the next session right away, because a session never uses a read of the older files. A change to another file that they source, such as a version manager's script, can take up to 30 seconds to reach a new session.
+
+A session reads the startup files itself when the read it would use failed, or when that read recorded its session's ID, for example with `export LOG_FILE="/tmp/$ATOMIC_SESSION_ID.log"`. Each session reads your PowerShell profiles itself.
+
 ### What commands get
 
 Commands get the following definitions from your startup files:
