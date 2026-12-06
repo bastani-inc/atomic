@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -170,6 +170,34 @@ describe("chain head records", () => {
 });
 
 describe("mounting over an existing directory", () => {
+	test("refuses a link or a file where the worktree's folder should be, saying which", async () => {
+		const sandbox = createSnapshotSandbox("atomic-mountpoint-");
+		const target = join(sandbox.root, "elsewhere");
+		mkdirSync(target);
+		writeFileSync(join(target, "keep.txt"), "x");
+		const link = join(sandbox.root, "linked");
+		symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+		await assert.rejects(
+			assertMountPointEmptyBeforeFreshMount(link),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "target-not-empty" &&
+				error.message ===
+					`"${link}" is a link (a junction or symbolic link) to "${target}", so Atomic won't mount a worktree there. ` +
+						`Remove the link itself (${process.platform === "win32" ? `\`cmd /c rmdir "${link}"\`` : `\`rm "${link}"\``}), which leaves "${target}" as it is, or choose another folder.`,
+		);
+		const file = join(sandbox.root, "file");
+		writeFileSync(file, "x");
+		await assert.rejects(
+			assertMountPointEmptyBeforeFreshMount(file),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "target-not-empty" &&
+				error.message ===
+					`"${file}" is a file, not a folder, so Atomic won't mount a worktree there. Move it aside or choose another folder.`,
+		);
+	});
+
 	test("refuses a directory that already holds files and allows an empty or missing one", async () => {
 		const sandbox = createSnapshotSandbox("atomic-mountpoint-");
 		const dir = join(sandbox.root, "target");

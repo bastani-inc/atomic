@@ -66,6 +66,7 @@ import {
 	imageExtensionForFormat,
 	linuxImageUnchangedSince,
 	measureImageHostSpace,
+	mountFolderKindRefusal,
 	noQuickCopyStatusNote,
 	platformImageFormat,
 	prepareMountFolder,
@@ -195,6 +196,8 @@ export async function assertMountPointEmptyBeforeFreshMount(
 	mountPoint: string,
 	options: { readonly released?: boolean } = {},
 ): Promise<void> {
+	const kind = await mountFolderKindRefusal(mountPoint);
+	if (kind !== undefined) throw kind;
 	let entries: string[];
 	try {
 		entries = await readdir(mountPoint);

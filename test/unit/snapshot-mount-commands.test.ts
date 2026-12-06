@@ -894,6 +894,8 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 		readonly image?: string;
 		readonly mountedDisk?: string;
 		readonly denyExitCode?: number;
+		/** A file that holds the folder's rules across runs: `/deny` adds the deny to it, `/save` reads it. */
+		readonly rulesFile?: string;
 	}) => {
 		const dir = makeTempDir();
 		const folder = "C:\\work\\repo";
@@ -904,9 +906,9 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 			"function Get-Item { $kind = $global:looks[[Math]::Min($global:look, $global:looks.Count - 1)]; $global:look++; [pscustomobject]@{ Attributes = $(if ($kind -eq 'folder') { [System.IO.FileAttributes]'Directory' } elseif ($kind -eq 'file') { [System.IO.FileAttributes]'Archive' } else { [System.IO.FileAttributes]'Directory, ReparsePoint' }) } }",
 			`function Get-Partition { $kind = $global:looks[[Math]::Max(0, [Math]::Min($global:look - 1, $global:looks.Count - 1))]; if ($kind -eq 'mounted') { [pscustomobject]@{ AccessPaths = @('${folder}\\', '\\\\?\\Volume{v}\\') } } }`,
 			`function Get-Disk { [pscustomobject]@{ Location = '${options.mountedDisk ?? "C:\\images\\wt.vhdx"}' } }`,
-			`function icacls.exe { Add-Content -LiteralPath '${callsLog}' -Value ($args -join ' '); $i = [array]::IndexOf($args, '/save'); if ($i -ge 0) { Set-Content -LiteralPath $args[$i + 1] -Encoding Unicode -Value ("repo` +
+			`function icacls.exe { Add-Content -LiteralPath '${callsLog}' -Value ($args -join ' '); $global:LASTEXITCODE = 0; $rules = $(if ('${options.rulesFile ?? ""}') { Get-Content -Raw -LiteralPath '${options.rulesFile ?? ""}' } else { '${options.rules}' }); if ($args -contains '/deny') { if (${options.denyExitCode ?? 0} -ne 0) { Write-Error 'Access is denied.'; $global:LASTEXITCODE = ${options.denyExitCode ?? 0}; return }; if ('${options.rulesFile ?? ""}') { Set-Content -NoNewline -LiteralPath '${options.rulesFile ?? ""}' -Value ($rules -replace '^D:([A-Z]*)', 'D:$1(D;OICI;0x6;;;WD)') } }; $i = [array]::IndexOf($args, '/save'); if ($i -ge 0) { Set-Content -LiteralPath $args[$i + 1] -Encoding Unicode -Value ("repo` +
 				"`r`n" +
-				`${options.rules}") }; $global:LASTEXITCODE = $(if ($args -contains '/deny') { ${options.denyExitCode ?? 0} } else { 0 }) }`,
+				`" + $rules) } }`,
 		].join("; ");
 		const res = spawnSync(
 			scriptShell!,
@@ -926,10 +928,13 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 	const everyoneDenied = "D:AI(D;OICI;0x6;;;WD)(A;OICIID;FA;;;BA)";
 
 	test("a folder whose rules then deny everyone new files and folders answers DENIED", () => {
-		const { answer, icacls } = run({ kinds: ["folder"], rules: everyoneDenied });
+		const rulesFile = join(makeTempDir(), "rules.txt");
+		writeFileSync(rulesFile, "D:AI(A;OICIID;FA;;;BA)");
+		const { answer, icacls } = run({ kinds: ["folder"], rules: "", rulesFile });
 		assert.equal(answer, "DENIED");
-		assert.deepEqual(icacls[0], "C:\\work\\repo /deny *S-1-1-0:(OI)(CI)(WD,AD) /L");
-		assert.match(icacls[1]!, /^C:\\work\\repo \/save .* \/L$/u, "the rules are read back from the folder itself");
+		assert.match(icacls[0]!, /^C:\\work\\repo \/save .* \/L$/u, "the folder's own rules are read first");
+		assert.equal(icacls[1], "C:\\work\\repo /deny *S-1-1-0:(OI)(CI)(WD,AD) /L");
+		assert.match(icacls[2]!, /^C:\\work\\repo \/save .* \/L$/u, "and read back from the folder itself");
 	});
 
 	test("a deny that only applies to what is inside the folder doesn't count", () => {
@@ -990,9 +995,25 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 		);
 	});
 
-	test("a refusal icacls failed to set doesn't count, even when an older one is still in the folder's rules", () => {
-		const { answer } = run({ kinds: ["folder"], rules: everyoneDenied, denyExitCode: 1 });
-		assert.match(answer!, /^NOT_DENIED\ticacls exited 1/u);
+	test("a refusal already in the folder's own rules isn't added again", () => {
+		const { answer, icacls } = run({ kinds: ["folder"], rules: everyoneDenied, denyExitCode: 1 });
+		assert.equal(answer, "DENIED");
+		assert.equal(icacls.filter((call) => call.includes("/deny")).length, 0);
+	});
+
+	test("mounting and detaching again and again leaves exactly one refusal in the folder's rules", () => {
+		const rulesFile = join(makeTempDir(), "rules.txt");
+		writeFileSync(rulesFile, "D:AI(A;OICIID;FA;;;BA)");
+		for (let cycle = 0; cycle < 3; cycle++) {
+			assert.equal(run({ kinds: ["folder"], rules: "", rulesFile }).answer, "DENIED");
+			assert.equal(run({ kinds: ["mounted"], rules: "", rulesFile, image: "C:\\images\\wt.vhdx" }).answer, "DENIED");
+		}
+		assert.equal(readFileSync(rulesFile, "utf8").match(/\(D;OICI;0x6;;;WD\)/gu)?.length, 1);
+	});
+
+	test("a refusal icacls failed to set doesn't count, and the reason is icacls's own message", () => {
+		const { answer } = run({ kinds: ["folder"], rules: "D:AI(A;OICIID;FA;;;BA)", denyExitCode: 5 });
+		assert.equal(answer, "NOT_DENIED\ticacls exited 5: Access is denied.");
 	});
 
 	test("a link at the folder is left alone, before icacls touches anything", () => {
@@ -1008,7 +1029,7 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 	});
 
 	test("a folder that turns into a link while its rules are set doesn't count", () => {
-		const { answer } = run({ kinds: ["folder", "link"], rules: everyoneDenied });
+		const { answer } = run({ kinds: ["folder", "link"], rules: "D:AI(A;OICIID;FA;;;BA)" });
 		assert.match(answer!, /^NOT_DENIED\tit turned into a link/u);
 	});
 
