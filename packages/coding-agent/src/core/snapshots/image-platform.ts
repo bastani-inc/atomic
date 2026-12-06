@@ -4107,9 +4107,12 @@ export async function withQuiescedImage<T>(
 		quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
 		if (quickCopy.supported) {
 			if (hasFreeze) return await diffFrozenCopy(controller, context, fn);
+			// As for a host checkpoint: a stamp read before the copy may only make a later restore treat the image as
+			// changed, never as unchanged when it is not.
+			const cleanImageStamp = await readBackingFileStamp(context.imagePath).catch(() => undefined);
 			try {
 				const value = await diffCheckpointCopy(controller, context, fn);
-				return { value, liveStillMounted: true };
+				return { value, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
 			} catch (error) {
 				// A save that may detach the worktree (the one that ends a session) still saves it by detaching it when
 				// the copy or its diff fails; any other save fails, and publishes nothing. A folder that doesn't show the

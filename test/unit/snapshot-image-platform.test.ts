@@ -1119,6 +1119,7 @@ describe("quiescing an image for a save", () => {
 			isMounted: true,
 			checkpointResult: { clonePath: "/images/.atomic-checkpoint-1.sparseimage", handle: "clone-1" },
 		});
+		const before = await readBackingFileStamp(context.imagePath);
 		const result = await withQuiescedImage(
 			controller,
 			context,
@@ -1128,7 +1129,7 @@ describe("quiescing an image for a save", () => {
 				return "saved";
 			},
 		);
-		assert.deepEqual(result, { value: "saved", liveStillMounted: true });
+		assert.deepEqual(result, { value: "saved", liveStillMounted: true, cleanImageStamp: before });
 		assert.deepEqual(calls, [
 			["checkpoint", "chain-a", 5, "base-a"],
 			["diff", { path: "/images/.atomic-checkpoint-1.sparseimage" }],
