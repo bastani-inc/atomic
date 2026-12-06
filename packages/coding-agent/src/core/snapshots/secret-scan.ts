@@ -270,6 +270,8 @@ export async function assertNoSecretsInChangedRanges(options: SecretScanOptions)
 		options.signal?.throwIfAborted();
 		throw scanReadError(error);
 	}
+	// A save whose signal aborted stops here, whatever the scan found.
+	options.signal?.throwIfAborted();
 	if (!found) return;
 	const { index, encoding } = forms[found.pattern]!;
 	throw new SnapshotError({

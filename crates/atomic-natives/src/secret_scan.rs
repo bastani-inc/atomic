@@ -22,6 +22,12 @@ use crate::task::CancelToken;
 const SCAN_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 /// The most threads one scan reads and matches on, each with its own window buffer.
 const MAX_SCAN_THREADS: usize = 8;
+/// How many matches a window reports between two checks of the scan's signal.
+const MATCHES_PER_SIGNAL_CHECK: usize = 4096;
+
+fn stopped() -> BlockdiffError {
+	BlockdiffError::io("the scan was stopped", std::io::Error::from(std::io::ErrorKind::Interrupted))
+}
 
 /// A byte range of the image, in image offsets.
 #[napi(object)]
@@ -165,7 +171,8 @@ fn scan(job: ScanJob) -> Result<Option<(u32, u64)>, BlockdiffError> {
 	let automaton = AhoCorasick::builder().prefilter(false).build(&job.patterns).map_err(|err| {
 		BlockdiffError::invalid_input(format!("can't build the pattern matcher: {err}"))
 	})?;
-	let overlap = job.patterns.iter().map(Vec::len).max().unwrap_or(1) as u64 - 1;
+	let longest = job.patterns.iter().map(Vec::len).max().unwrap_or(1) as u64;
+	let overlap = longest - 1;
 	let windows = windows(&job.reads, overlap);
 	let threads = job.threads.min(windows.len()).max(1);
 
@@ -195,10 +202,7 @@ fn scan(job: ScanJob) -> Result<Option<(u32, u64)>, BlockdiffError> {
 				return;
 			}
 			if job.cancel.aborted() {
-				fail(BlockdiffError::io(
-					"the scan was stopped",
-					std::io::Error::from(std::io::ErrorKind::Interrupted),
-				));
+				fail(stopped());
 				return;
 			}
 			buf.resize((end - start) as usize, 0);
@@ -207,7 +211,19 @@ fn scan(job: ScanJob) -> Result<Option<(u32, u64)>, BlockdiffError> {
 				return;
 			}
 			let mut best: Option<(u64, u32)> = None;
-			for found in automaton.find_overlapping_iter(&buf[..]) {
+			for (seen, found) in automaton.find_overlapping_iter(&buf[..]).enumerate() {
+				if seen % MATCHES_PER_SIGNAL_CHECK == MATCHES_PER_SIGNAL_CHECK - 1
+					&& job.cancel.aborted()
+				{
+					fail(stopped());
+					return;
+				}
+				// Matches come in the order they end, so once one ends more than the longest pattern after the best
+				// start, no later match can start at or before it.
+				if best.is_some_and(|(at, _)| (start + found.end() as u64).saturating_sub(longest) > at)
+				{
+					break;
+				}
 				let pattern = found.pattern().as_u32();
 				let at = start + found.start() as u64;
 				let edge = job.edges[pattern as usize];
@@ -236,6 +252,10 @@ fn scan(job: ScanJob) -> Result<Option<(u32, u64)>, BlockdiffError> {
 	});
 	if let Some(error) = first_error.into_inner().unwrap_or_else(|poison| poison.into_inner()) {
 		return Err(error);
+	}
+	// A scan whose signal aborted reports that, even when the signal came after its last window was read.
+	if job.cancel.aborted() {
+		return Err(stopped());
 	}
 	Ok(first
 		.into_inner()
@@ -403,6 +423,48 @@ mod tests {
 		let whole = [(0, size as u64)];
 		let found = find_on(1, &contents, &whole, &[b"BAB", b"B"], &[0, 0]).unwrap();
 		assert_eq!(found, Some((0, SCAN_WINDOW_BYTES)));
+	}
+
+	#[test]
+	fn a_stopped_scan_reports_it_even_with_nothing_left_to_read() {
+		let error = scan(ScanJob {
+			file: file_with(&[b' '; 4096]),
+			reads: vec![],
+			changed: vec![(0, 4096)],
+			patterns: vec![b"anything".to_vec()],
+			edges: vec![0],
+			cancel: CancelToken::new(Some(0), None),
+			threads: 1,
+		})
+		.unwrap_err();
+		assert!(error.to_string().contains("the scan was stopped"), "{error}");
+	}
+
+	#[test]
+	fn a_stopped_scan_reports_it_before_reading_a_window() {
+		let error = scan(ScanJob {
+			file: file_with(&[b'a'; 4096]),
+			reads: vec![(0, 4096)],
+			changed: vec![(0, 4096)],
+			patterns: vec![b"aaaaaaaa".to_vec()],
+			edges: vec![0],
+			cancel: CancelToken::new(Some(0), None),
+			threads: 1,
+		})
+		.unwrap_err();
+		assert!(error.to_string().contains("the scan was stopped"), "{error}");
+	}
+
+	#[test]
+	fn a_window_full_of_matches_still_names_the_first() {
+		// Every byte after the first starts a match of the short pattern. The long one starts at the first byte and is
+		// reported only after the first short matches, which end before it.
+		let mut contents = vec![b'a'; 1 << 20];
+		contents[0] = b'x';
+		let long = [b"x".as_slice(), &[b'a'; 17]].concat();
+		let whole = [(0, contents.len() as u64)];
+		let found = find_on(1, &contents, &whole, &[b"aaaaaaaa", &long], &[0, 0]).unwrap();
+		assert_eq!(found, Some((1, 0)));
 	}
 
 	#[test]
