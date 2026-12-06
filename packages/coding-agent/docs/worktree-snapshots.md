@@ -292,7 +292,7 @@ When two machines share one chain without a coordinator (such as two laptops):
 4. On machine A, either pull machine B's work from outside the worktree with `atomic snapshots restore --into "$HOME/work/REPO_NAME"` (add `--force` to discard unsaved edits), or keep machine A's local edits on a new chain:
 
    ```bash
-   atomic snapshots fork --new-chain
+   atomic snapshots fork --new-chain --worktree "$HOME/work/REPO_NAME"
    ```
 
 ## Operating system and filesystem summary

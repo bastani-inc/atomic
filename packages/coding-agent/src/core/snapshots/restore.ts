@@ -1762,7 +1762,20 @@ async function restoreSnapshotAttempt(
  * 2. This worktree's current local image state (`options.newChain: true` without `options.fromChain`)
  *    into generation 1 of a brand-new chain — the one-step recovery after `head-advanced`.
  */
+/** `forkSnapshot` options only the CLI uses. */
+export interface InternalForkSnapshotOptions extends ForkSnapshotOptions {
+	/**
+	 * For `newChain`: detach the worktree to save it and mount it again, as a save run from outside the worktree does,
+	 * where its image folder can't make a quick copy.
+	 */
+	readonly detachToSave?: boolean;
+}
+
 export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSnapshotReport> {
+	return forkSnapshotInternal(options);
+}
+
+export async function forkSnapshotInternal(options: InternalForkSnapshotOptions): Promise<ForkSnapshotReport> {
 	const started = performance.now();
 	const cwd = resolve(options.into ?? options.cwd ?? process.cwd());
 
@@ -1792,7 +1805,9 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 			cwd,
 			chain: targetChain,
 			newChain: true,
-			reason: "manual",
+			...(options.detachToSave === true
+				? { reason: "release" as const, keepMounted: true }
+				: { reason: "manual" as const }),
 			imagePath: options.imagePath,
 			baseImagePath: options.baseImagePath,
 			snapshots: { ...(options.snapshots ?? {}), on: true, chain: targetChain },

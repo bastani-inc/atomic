@@ -14,6 +14,8 @@ const restore = vi.hoisted(() => ({
 	saves: [] as Record<string, unknown>[],
 	saveOutcomes: [] as unknown[],
 	baseProgress: [] as unknown[],
+	forks: [] as Record<string, unknown>[],
+	forkOutcomes: [] as unknown[],
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => {
@@ -36,6 +38,12 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 			return restore.saveOutcomes.length > 0 ? restore.saveOutcomes.shift() : answer();
 		},
 		forkSnapshot: answer,
+		forkSnapshotInternal: async (options: Record<string, unknown>) => {
+			restore.forks.push(options);
+			const outcome = restore.forkOutcomes.length > 0 ? restore.forkOutcomes.shift() : undefined;
+			if (outcome instanceof Error) throw outcome;
+			return outcome ?? answer();
+		},
 		prepareSnapshotBase: async (options: { onProgress?: (step: unknown) => void }) => {
 			for (const step of restore.baseProgress) options.onProgress?.(step);
 			return answer();
@@ -111,6 +119,8 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		restore.saves = [];
 		restore.saveOutcomes = [];
 		restore.baseProgress = [];
+		restore.forks = [];
+		restore.forkOutcomes = [];
 		vi.restoreAllMocks();
 		await rm(tempDir, { recursive: true, force: true });
 	});
@@ -574,6 +584,47 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.equal((restore.saves.at(-1)?.cli as { on?: boolean } | undefined)?.on, on, flags.join(" "));
 		}
 	});
+
+	it("fork --new-chain detaches and mounts the worktree again where its image folder can't make a quick copy", async () => {
+		const forked = {
+			chain: "chain-new",
+			generation: 1,
+			snapshotId: "snap-9",
+			baseId: "b1",
+			forkedFrom: { chain: "wt-a1", generation: 3, snapshotId: "snap-3" },
+			ms: 1200,
+		};
+		restore.forkOutcomes = [
+			new SnapshotError({ code: "no-quick-copy", message: "Can't save while the worktree is mounted." }),
+			forked,
+		];
+		const result = await run(["fork", "--new-chain", "--worktree", join(tempDir, "wt")]);
+		assert.equal(result.code, 0, result.stderr);
+		assert.equal(restore.forks.length, 2);
+		assert.equal(restore.forks[0]?.detachToSave, undefined);
+		assert.equal(restore.forks[1]?.detachToSave, true);
+		assert.equal(restore.forks[1]?.cwd, join(tempDir, "wt"));
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"fork --new-chain refused as busy says how to fork from outside, not how to save",
+		async () => {
+			const macBusy = (mountPoint: string) =>
+				`Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried 3 times over 2 seconds). Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files). (Resource busy)`;
+			const inside = process.cwd();
+			restore.forkOutcomes = [new SnapshotError({ code: "busy", message: macBusy(inside), retryable: true })];
+			const result = await run(["fork", "--new-chain", "--worktree", inside]);
+			assert.equal(result.code, 1);
+			assert.doesNotMatch(result.stderr, /snapshots save/u);
+			assert.match(result.stderr, /fork it from outside the worktree and retry\. \(Resource busy\)/u);
+			assert.ok(
+				result.stderr.endsWith(
+					`Your shell is inside the worktree; to fork it from outside instead, run \`cd ${dirname(inside)} && atomic snapshots fork --new-chain --worktree ${inside}\`.`,
+				),
+				result.stderr,
+			);
+		},
+	);
 
 	it("a save with nothing changed says so instead of reporting a new snapshot", async () => {
 		restore.saveOutcomes = [

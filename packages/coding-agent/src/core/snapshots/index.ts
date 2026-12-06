@@ -124,6 +124,8 @@ export {
 export { loadNativeBlockdiff, type NativeBlockdiffBinding } from "./native-blockdiff.js";
 export {
 	forkSnapshot,
+	forkSnapshotInternal,
+	type InternalForkSnapshotOptions,
 	type InternalRestoreSnapshotOptions,
 	restoreSnapshot,
 	restoreSnapshotInternal,

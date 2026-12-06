@@ -30,6 +30,7 @@ import {
 	commandInFolder,
 	ensureSnapshotBase,
 	forkSnapshot,
+	forkSnapshotInternal,
 	formatBytesHuman,
 	initSnapshotWorktree,
 	isSnapshotError,
@@ -69,7 +70,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots head [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n> | --snapshot <id>] | --new-chain) [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--into <dir>] [--image <path>] [--verify-base] [--json]
+  ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n> | --snapshot <id>] | --new-chain) [--worktree <dir>] [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--into <dir>] [--image <path>] [--verify-base] [--json]
   ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--credential-file <path>] [--json]
 
 Commands:
@@ -220,7 +221,15 @@ function statusJson(
 }
 
 /** Subcommands that act on one worktree and take `--worktree <dir>` in place of the current directory. */
-const WORKTREE_SUBCOMMANDS: ReadonlySet<string> = new Set(["status", "save", "head", "init", "list", "rollback"]);
+const WORKTREE_SUBCOMMANDS: ReadonlySet<string> = new Set([
+	"status",
+	"save",
+	"head",
+	"init",
+	"list",
+	"rollback",
+	"fork",
+]);
 
 /**
  * The folder a mount at `mountPoint` would cover while this process (and the shell that started it) is inside it, on
@@ -269,6 +278,32 @@ function commandFromOutside(subcommand: string, args: readonly string[], dirFlag
 		.join(" ");
 	const command = `${APP_NAME} snapshots ${subcommand}${rest ? ` ${rest}` : ""} ${dirFlag} ${quoteShellWord(worktree)}`;
 	return commandInFolder(dirname(worktree), command);
+}
+
+/**
+ * A refusal to detach the worktree for `fork --new-chain`, in fork's words: the engine's busy text suggests saving,
+ * and `save --force`, which fork doesn't take. When the shell running fork is inside the worktree, it gives the fork
+ * command to run from outside instead.
+ */
+function forkBusyError(error: SnapshotError, args: readonly string[], worktree: string): SnapshotError {
+	const message = error.message
+		.replace(/ ?To detach anyway, run `atomic snapshots save --force`: [^.]*\./u, "")
+		.replace(/; to detach anyway, run `atomic snapshots save --force` \([^)]*\)/u, "")
+		.replace(
+			/run `atomic snapshots save --worktree "[^"]*"` from outside the worktree/u,
+			"fork it from outside the worktree",
+		)
+		.replace("then save again.", "then run the fork again.");
+	const shellInside = mountCoversShell(worktree);
+	return new SnapshotError({
+		code: "busy",
+		message:
+			shellInside === undefined
+				? message
+				: `${message} Your shell is inside the worktree; to fork it from outside instead, run \`${commandFromOutside("fork", args, "--worktree", shellInside)}\`.`,
+		retryable: error.retryable,
+		cause: error,
+	});
 }
 
 function untrustedProjectMessage(): string {
@@ -1544,8 +1579,9 @@ async function runSnapshotsSubcommand(
 		if (fromCredFile !== undefined && fromStorage === undefined) {
 			throw new SnapshotsUsageError("--from-credential-file needs --from-storage <url>");
 		}
-		try {
-			const forked = await forkSnapshot({
+		const fork = (detachToSave: boolean) =>
+			forkSnapshotInternal({
+				...(detachToSave ? { detachToSave: true } : {}),
 				...(fromChain ? { fromChain } : {}),
 				...(newChainFlag ? { newChain: true, cwd: intoDir ?? context.cwd } : {}),
 				generation: generationNum,
@@ -1572,6 +1608,16 @@ async function runSnapshotsSubcommand(
 					...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
 				},
 			});
+		try {
+			let forked: Awaited<ReturnType<typeof fork>>;
+			try {
+				forked = await fork(false);
+			} catch (error) {
+				// Without a quick copy the worktree can't stay mounted while its files are saved: detach it, save, and
+				// mount it again, as `save` does.
+				if (!newChainFlag || !isSnapshotError(error) || error.code !== "no-quick-copy") throw error;
+				forked = await fork(true);
+			}
 			if (asJson) {
 				out(cliJson(forked));
 			} else {
@@ -1581,6 +1627,9 @@ async function runSnapshotsSubcommand(
 			}
 			return 0;
 		} catch (error) {
+			if (newChainFlag && isSnapshotError(error) && error.code === "busy") {
+				return reportFailure(forkBusyError(error, args, intoDir ?? context.cwd), asJson);
+			}
 			return reportFailure(error, asJson);
 		}
 	}
