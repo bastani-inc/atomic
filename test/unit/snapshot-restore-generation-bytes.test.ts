@@ -1,5 +1,16 @@
 import assert from "node:assert/strict";
-import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync, writeSync } from "node:fs";
+import {
+	closeSync,
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	readSync,
+	rmSync,
+	writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -10,6 +21,7 @@ import {
 	prepareSnapshotBase,
 	restoreSnapshot,
 	rollbackSnapshot,
+	SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
@@ -148,5 +160,43 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 			listed.generations.map((g) => g.generation),
 			[2, 3, 4],
 		);
+	}, 120_000);
+
+	test("an older generation whose data is gone from storage is refused before anything is restored, naming the object", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-generation-gone-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const a = machineIn(root, store, "a");
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+		const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+		for (let generation = 1; generation <= 2; generation += 1) {
+			writeBlock(init.imagePath, generation, 0x10 + generation);
+			const saved = await saveSnapshot({ ...a, chain: "c1" });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		}
+		const first = (await listSnapshotGenerations({ ...a, chain: "c1" })).generations.find((g) => g.generation === 1);
+		assert.ok(first, "generation 1 is listed");
+		const manifest = JSON.parse(readFileSync(join(store, first.manifestKey), "utf8")) as {
+			diff: { chunks: { dataKey: string }[] };
+		};
+		const [chunk] = manifest.diff.chunks;
+		assert.ok(chunk && manifest.diff.chunks.length === 1, "generation 1 keeps its one changed block in one object");
+		rmSync(join(store, chunk.dataKey));
+
+		const b = machineIn(root, store, "b");
+		const error = await restoreSnapshot({ ...b, chain: "c1", generation: 1 }).then(
+			() => assert.fail("the restore went ahead"),
+			(caught: unknown) => caught,
+		);
+		assert.ok(error instanceof SnapshotError, String(error));
+		assert.equal(error.code, "base-unavailable");
+		assert.equal(
+			error.message,
+			`Cannot restore chain "c1" generation 1: object "${chunk.dataKey}" is no longer in storage.`,
+		);
+		assert.equal(error.retryable, false);
+		assert.equal((await listSnapshotGenerations({ ...b, chain: "c1" })).head?.generation, 2);
+		assert.equal(existsSync(b.cwd), false, "nothing was mounted");
 	}, 120_000);
 });
