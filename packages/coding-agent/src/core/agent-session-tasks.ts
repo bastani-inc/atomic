@@ -15,6 +15,7 @@ import { AgentTaskHost } from "./tasks/agent-adapter.js";
 import {
 	type ChildTaskCompletionRoute,
 	childHeartbeatTarget,
+	childTakesNotices,
 	deliverToLaunchingSession,
 	forgetChildDelivery,
 	runningSubagentName,
@@ -231,8 +232,12 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		},
 		{
 			admitBatch,
-			overdue: (envelope, waitedMs) =>
-				this._emit({ type: "delivery_overdue", ...overdueNotice(envelope), waitedMs }),
+			// A notice kept for a subagent that is not running waits for it to run again: it is not late.
+			overdue: (envelope, waitedMs) => {
+				if (envelope.launchedBy !== undefined && !childTakesNotices(host, envelope.launchedBy)) return false;
+				this._emit({ type: "delivery_overdue", ...overdueNotice(envelope), waitedMs });
+				return true;
+			},
 			recovered: (envelope, waitedMs) =>
 				this._emit({ type: "delivery_recovered", ...overdueNotice(envelope), waitedMs }),
 		},

@@ -271,6 +271,11 @@ export function keptChildNoticeCount(host: AgentTaskHost, childId: string): numb
 	return routesByHost.get(host)?.keptCount(childId) ?? 0;
 }
 
+/** Whether the subagent session `childId` takes its shells' notices now: it runs and its route in `host` is open. */
+export function childTakesNotices(host: AgentTaskHost, childId: string): boolean {
+	return routesByHost.get(host)?.hasLiveRoute(childId) === true;
+}
+
 /** The agent name of the running subagent whose session is `childId`, when `host`'s owner runs it. */
 export function runningSubagentName(host: AgentTaskHost, childId: string): string | undefined {
 	const taskId = runningSubagentTask(host, childId);

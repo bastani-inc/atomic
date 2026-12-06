@@ -608,8 +608,12 @@ export const NOTICE_OVERDUE_MS = 60_000;
 export interface TaskCompletionOutboxOptions {
 	/** Admits each flush's ready intents together; without it each is admitted alone. */
 	readonly admitBatch?: AdmitTaskCompletions;
-	/** Told once for each notice that has waited {@link NOTICE_OVERDUE_MS} to be delivered, with how long it waited. */
-	readonly overdue?: (envelope: TaskCompletionEnvelope, waitedMs: number) => void;
+	/**
+	 * Told once for each notice that has waited {@link NOTICE_OVERDUE_MS} to be delivered, with how long it waited.
+	 * Returning `false` says the notice is not late but kept, as for a subagent that is not running: it is asked about
+	 * again after another {@link NOTICE_OVERDUE_MS}.
+	 */
+	readonly overdue?: (envelope: TaskCompletionEnvelope, waitedMs: number) => boolean | undefined;
 	/** Told once a notice reported to `overdue` is delivered, with how long it waited in all. */
 	readonly recovered?: (envelope: TaskCompletionEnvelope, waitedMs: number) => void;
 }
@@ -685,6 +689,8 @@ export class TaskCompletionOutbox {
 	private readonly recovered: TaskCompletionOutboxOptions["recovered"];
 	/** When each pending notice was recorded or taken, by `performance.now()`. */
 	private readonly waitingSince = new Map<string, number>();
+	/** When each pending notice not yet reported becomes overdue, by `performance.now()`. */
+	private readonly overdueAt = new Map<string, number>();
 	/** The pending notices reported overdue. */
 	private readonly reportedOverdue = new Set<string>();
 	private overdueCheck: LongTimeout | undefined;
@@ -935,7 +941,9 @@ export class TaskCompletionOutbox {
 	}
 
 	private noteWaiting(completionId: string): void {
-		this.waitingSince.set(completionId, performance.now());
+		const now = performance.now();
+		this.waitingSince.set(completionId, now);
+		this.overdueAt.set(completionId, now + NOTICE_OVERDUE_MS);
 		this.scheduleOverdueCheck();
 	}
 
@@ -943,6 +951,7 @@ export class TaskCompletionOutbox {
 	private noteDelivered(envelope: TaskCompletionEnvelope): void {
 		const since = this.waitingSince.get(envelope.completionId);
 		this.waitingSince.delete(envelope.completionId);
+		this.overdueAt.delete(envelope.completionId);
 		if (!this.reportedOverdue.delete(envelope.completionId) || since === undefined) return;
 		try {
 			this.recovered?.(envelope, performance.now() - since);
@@ -951,37 +960,42 @@ export class TaskCompletionOutbox {
 		}
 	}
 
-	/** Wake when the longest-waiting notice not yet reported becomes overdue. */
+	/** Wake when the next notice not yet reported becomes overdue. */
 	private scheduleOverdueCheck(): void {
 		if (this.overdue === undefined || this.overdueCheck !== undefined) return;
 		let earliest = Number.POSITIVE_INFINITY;
-		for (const [completionId, since] of this.waitingSince)
-			if (!this.reportedOverdue.has(completionId) && since < earliest) earliest = since;
+		for (const [completionId, at] of this.overdueAt)
+			if (!this.reportedOverdue.has(completionId) && at < earliest) earliest = at;
 		if (earliest === Number.POSITIVE_INFINITY) return;
 		this.overdueCheck = setLongTimeoutAt(
 			() => {
 				this.overdueCheck = undefined;
 				this.reportOverdue();
 			},
-			earliest + NOTICE_OVERDUE_MS,
+			earliest,
 			{ ref: false },
 		);
 	}
 
-	/** Report each notice that has waited {@link NOTICE_OVERDUE_MS}, once, while this session is open. */
+	/**
+	 * Report each notice that has waited {@link NOTICE_OVERDUE_MS}, once, while this session is open. A notice `overdue`
+	 * says is kept for a subagent that is not running is not late: it is asked about again after another
+	 * {@link NOTICE_OVERDUE_MS}.
+	 */
 	private reportOverdue(): void {
 		if (!this.isOpen()) return;
 		const now = performance.now();
-		for (const [completionId, since] of this.waitingSince) {
+		for (const [completionId, at] of this.overdueAt) {
 			const envelope = this.entries.get(completionId);
-			if (envelope === undefined || this.reportedOverdue.has(completionId) || now - since < NOTICE_OVERDUE_MS)
-				continue;
-			this.reportedOverdue.add(completionId);
+			if (envelope === undefined || this.reportedOverdue.has(completionId) || at > now) continue;
+			let reported: boolean | undefined;
 			try {
-				this.overdue?.(envelope, now - since);
+				reported = this.overdue?.(envelope, now - (this.waitingSince.get(completionId) ?? now));
 			} catch {
 				// A report that fails never holds up delivery.
 			}
+			if (reported === false) this.overdueAt.set(completionId, now + NOTICE_OVERDUE_MS);
+			else this.reportedOverdue.add(completionId);
 		}
 		this.scheduleOverdueCheck();
 	}

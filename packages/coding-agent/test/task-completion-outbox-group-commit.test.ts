@@ -542,10 +542,13 @@ describe("each session's completion notices keep their order (#7111)", () => {
 				() => gate.open,
 				() => {},
 				{
-					overdue: (envelope, waitedMs) =>
-						reports.push(`overdue ${envelope.completionId} ${Math.round(waitedMs / 1000)} s`),
-					recovered: (envelope, waitedMs) =>
-						reports.push(`delivered ${envelope.completionId} ${Math.round(waitedMs / 1000)} s`),
+					overdue: (envelope, waitedMs) => {
+						reports.push(`overdue ${envelope.completionId} ${Math.round(waitedMs / 1000)} s`);
+						return true;
+					},
+					recovered: (envelope, waitedMs) => {
+						reports.push(`delivered ${envelope.completionId} ${Math.round(waitedMs / 1000)} s`);
+					},
 				},
 			);
 			outbox.record(OWNER, receipt(0), "command");
@@ -570,6 +573,47 @@ describe("each session's completion notices keep their order (#7111)", () => {
 			assert.deepEqual(reports.slice(2).sort(), ["delivered completion-0 124 s", "delivered completion-1 65 s"]);
 			vi.advanceTimersByTime(NOTICE_OVERDUE_MS * 2);
 			assert.equal(reports.length, 4, "a delivered notice is not reported again");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("a notice kept for a subagent that is not running is not reported overdue, and is asked about again later (#7111)", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		try {
+			const manager = await SessionManager.create(new MemorySessionStore(), process.cwd());
+			const subagent = { running: false };
+			const asked: number[] = [];
+			const reported: number[] = [];
+			const outbox = new TaskCompletionOutbox(
+				manager,
+				() => true,
+				// The subagent never takes the notice while the test runs.
+				async () => ({ saved: new Promise<void>(() => {}) }),
+				() => {},
+				() => false,
+				() => {},
+				{
+					overdue: (_envelope, waitedMs) => {
+						asked.push(Math.round(waitedMs / 1000));
+						if (!subagent.running) return false;
+						reported.push(Math.round(waitedMs / 1000));
+						return true;
+					},
+				},
+			);
+			outbox.record(OWNER, { ...receipt(0), launchedBy: "subagent-1" }, "command");
+			await outbox.flush();
+			vi.advanceTimersByTime(NOTICE_OVERDUE_MS);
+			assert.deepEqual(asked, [60]);
+			assert.deepEqual(reported, [], "a notice kept for a subagent that is not running is not late");
+
+			subagent.running = true;
+			vi.advanceTimersByTime(NOTICE_OVERDUE_MS);
+			assert.deepEqual(asked, [60, 120]);
+			assert.deepEqual(reported, [120], "once its subagent runs, it is reported with its whole wait");
+			vi.advanceTimersByTime(NOTICE_OVERDUE_MS * 3);
+			assert.deepEqual(reported, [120], "and only once");
 		} finally {
 			vi.useRealTimers();
 		}
