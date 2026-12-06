@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "vitest";
 import {
+	CONTAINER_MOUNT_FIX,
 	createDefaultMountController,
 	imageExtensionForFormat,
 	platformImageFormat,
@@ -300,6 +301,47 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 			assert.equal(result.message, refusal.message, 'no "Atomic can\'t mount worktree images here" in front');
 		}
 	});
+
+	it.skipIf(process.platform !== "linux")(
+		"in a container, adds the flags that let it mount only to a mount command's own error, not to a refusal",
+		async () => {
+			const fails = (code: "privileges" | "io", message: string): SnapshotMountController => ({
+				async createImage() {
+					throw new SnapshotError({ code, message, retryable: false });
+				},
+				async mount() {},
+				async unmount() {},
+			});
+			const busy =
+				"Every loop device this container has (/dev/loop0 to /dev/loop7) is in use, so mount couldn't set one up for the worktree image (mount: failed to setup loop device). Give the container the host's next free loop device as well.";
+			const missing = `This container has /dev/loop-control but not the loop devices themselves (/dev/loop0 and so on), so mount couldn't set one up for the worktree image (mount: failed to setup loop device). ${CONTAINER_MOUNT_FIX}`;
+			const saved = process.env.container;
+			process.env.container = "docker";
+			try {
+				const busyCheck = await checkSnapshotMounting({
+					imageDir: imageDir(),
+					mountController: fails("privileges", busy),
+				});
+				assert.equal(busyCheck.message, busy, "the container already has those flags");
+				const missingCheck = await checkSnapshotMounting({
+					imageDir: imageDir(),
+					mountController: fails("privileges", missing),
+				});
+				assert.equal(missingCheck.message, missing, "the flags it lacks, once");
+				const mountError = await checkSnapshotMounting({
+					imageDir: imageDir(),
+					mountController: fails("io", "Failed to mount: mount: special device does not exist."),
+				});
+				assert.equal(
+					mountError.message,
+					`Atomic can't mount worktree images here: Failed to mount: mount: special device does not exist. ${CONTAINER_MOUNT_FIX}`,
+				);
+			} finally {
+				if (saved === undefined) delete process.env.container;
+				else process.env.container = saved;
+			}
+		},
+	);
 
 	it("reports a command's error output that runs over several lines on one line", async () => {
 		const dir = imageDir();

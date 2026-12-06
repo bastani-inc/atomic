@@ -369,7 +369,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		const mountPoint = join(dir, "mnt");
 		const setupFailed = `mount: ${mountPoint}: failed to setup loop device for ${imagePath}.`;
 		const fix =
-			"Give the container the host's next free loop device as well: on the host, `sudo losetup -f` prints it and creates it if it doesn't exist yet (for example /dev/loop8); add it to the container's flags with --device /dev/loop8.";
+			"Give the container the host's next free loop device as well: on the host, `sudo losetup -f` prints it, creating it if it doesn't exist yet; add the device it printed to the container's flags, for example --device /dev/loop8.";
 		const someHave = (devices: string) =>
 			`This container has loop devices (${devices}), but mount couldn't set one up for the worktree image (${setupFailed}), as when the host already uses each of them. ${fix}`;
 		const saved = process.env.container;

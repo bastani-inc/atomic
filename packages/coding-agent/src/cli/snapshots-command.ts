@@ -690,6 +690,10 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 					.replace(/ ?Pass --force \(force: true\) to [^.]*\./gu, "")
 					// A restore the message gives in full is a command of its own, whatever command refused.
 					.replace(/(\x60atomic snapshots restore [^\x60]*\x60) \(force: true(?: in the SDK)?\)/gu, "$1");
+	// The engine names the storage flag as `atomic` takes it; these commands also take it as `--storage`.
+	if (typedArgs.includes("--storage") && !typedArgs.includes("--snapshots-storage")) {
+		text = text.replaceAll("the snapshot storage from --snapshots-storage", "the snapshot storage from --storage");
+	}
 	if (subcommand === "restore" || subcommand === "rollback") {
 		const forced = typedArgs.includes("--force") ? typedArgs : [...typedArgs, "--force"];
 		const rerun = [

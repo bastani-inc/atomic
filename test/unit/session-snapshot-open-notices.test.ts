@@ -262,7 +262,7 @@ describe("the one notice a session shows about its worktree snapshot when it ope
 		assert.equal(event.report.status, "conversation-only");
 		if (event.report.status === "conversation-only") assert.equal(event.report.error?.code, "bad-storage-url");
 		const unusable =
-			/^Snapshots are turned on by the SDK option snapshots\.on, but the snapshot storage from the SDK option snapshots\.storage can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme \(bad-storage-url\)\. .+ To turn snapshots off instead: pass snapshots\.on: false\.$/u;
+			/^Snapshots are turned on by the SDK option snapshots\.on, but the snapshot storage from the SDK option snapshots\.storage can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme \(bad-storage-url\)\. To turn snapshots off instead: pass snapshots\.on: false\. .+$/u;
 		assert.match(event.notice ?? "", unusable);
 
 		// A save, which needs storage, refuses with the same words and the same code.

@@ -282,8 +282,9 @@ export async function checkSnapshotMounting(options: {
 			message: `Atomic can't detach worktree images here: the test image stayed in use after it was detached. ${leftText.trim()}`,
 		};
 	}
+	// A refusal already gives its own fix; a container's flags only help a mount command's own error.
 	const fix =
-		failure.code !== "missing-tool" &&
+		!REFUSAL_CODES.has(failure.code) &&
 		process.platform === "linux" &&
 		!failure.message.includes(CONTAINER_MOUNT_FIX) &&
 		(await runsInContainer())

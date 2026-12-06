@@ -300,7 +300,8 @@ export function storageUnusableError(error: SnapshotConfigError, onSource: Snaps
 		source: error.source,
 		field: error.field,
 		summary: `Snapshots are turned on ${on.turnedOnBy}, but the snapshot storage from ${STORAGE_SURFACES[error.source].storageFrom} can't be used, so no snapshots are being saved: ${error.summary}`,
-		hint: `${error.hint} To turn snapshots off instead: ${on.turnOff}.`,
+		// The hint can end with a link, so the turn-off sentence goes first.
+		hint: `To turn snapshots off instead: ${on.turnOff}. ${error.hint}`,
 		cause: error,
 	});
 }

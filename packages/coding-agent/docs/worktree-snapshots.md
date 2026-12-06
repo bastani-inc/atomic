@@ -368,9 +368,17 @@ Follow these steps to use worktree snapshots inside a Docker or Podman container
    }
    ```
 
-4. Inside the container, run `atomic snapshots status --check`. Confirm that it prints `Mount check: ok` and `Check: ok`.
+4. Inside the container, check that Atomic is 0.11.0 or later, which worktree snapshots need:
 
-Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) - Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the exact flags from the preceding steps. It says so too when the container has `/dev/loop-control` but not the loop devices, or when its AppArmor profile blocks mounts; `init`, `restore`, and the other commands that mount refuse with `privileges` and the same flags. Without `xfsprogs`, the check names the missing programs and the command that installs them on the container's distribution.
+   ```bash
+   atomic --version
+   ```
+
+   If it prints an earlier version, update it with `npm install -g @bastani/atomic@latest`.
+
+5. Run `atomic snapshots status --check`. Confirm that it prints `Mount check: ok` and `Check: ok`.
+
+Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) - Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the exact flags from the preceding steps. It says so too when the container has `/dev/loop-control` but not the loop devices, or when its AppArmor profile blocks mounts; `init`, `restore`, and the other commands that mount refuse with `privileges` and the same flags. When the container has loop devices but the host uses every one of them, it says that instead, and to pass the host's next free one, which `sudo losetup -f` on the host prints. Without `xfsprogs`, the check names the missing programs and the command that installs them on the container's distribution.
 
 ### Who can change the snapshot state folders {#state-folder-security}
 
