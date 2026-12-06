@@ -98,6 +98,8 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 | `ATOMIC_SNAPSHOTS_BASE_CACHE_DIR` | None | Local directory for verified read-only prepared base images (default `~/.atomic/agent/snapshot-bases`) |
 | `ATOMIC_SNAPSHOTS_IMAGE_DIR` | None | Local directory for active sparse worktree disk images and local chain and restore markers (default `~/.atomic/agent/snapshot-images`) |
 | `ATOMIC_SNAPSHOTS_MOUNT_HELPER` | None | Unix domain socket path (Linux and macOS) or Windows named pipe path for an out-of-process privileged host mount helper |
+| `ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR` | None | The mount helper's images folder. With a mount helper, a worktree image must be `FOLDER/IMAGE_ID.img`, and Atomic sends the helper only `IMAGE_ID` |
+| `ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR` | None | The mount helper's slots folder. With a mount helper, a worktree is mounted at `FOLDER/SLOT.root`, and Atomic sends the helper only `SLOT` |
 | `ATOMIC_SNAPSHOTS_EXPECT` | None | Optional opaque host expectation payload (JSON or string) forwarded to `mount` / helper `attach` on restore or rollback |
 | `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` | None | Base64 or hex 32-byte key for optional client-side AES-256-GCM snapshot encryption. Setting this variable on its own turns client-side encryption on (`aes-256-gcm`), even without a `snapshots.encryption` setting |
 

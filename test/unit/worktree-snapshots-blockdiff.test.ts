@@ -21,6 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+	checkpointSnapshotBase,
 	createAgentSession,
 	ensureSnapshotBase,
 	forkSnapshot,
@@ -28,6 +29,8 @@ import {
 	isSnapshotError,
 	listSnapshotGenerations,
 	prepareSnapshotBase,
+	publishSnapshotBaseFromHandle,
+	releaseSnapshotBaseCheckpoint,
 	restoreSnapshot,
 	rollbackSnapshot,
 	SnapshotError,
@@ -1502,7 +1505,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		}
 	});
 
-	test("Unix socket mount helper (`snapshots.mountHelper`) transfers a 0000-mode read-only fd via SCM_RIGHTS, carries attestation and expect, and closes fd before release", async () => {
+	test("Unix socket mount helper (`snapshots.mountHelper`) is sent only IDs, transfers a 0000-mode read-only fd via SCM_RIGHTS, carries attestation, turn and record, closes fd before release, and publishes a kept clone as a base", async () => {
 		if (process.platform !== "linux") return;
 		const pyCheck = spawnSync("python3", ["--version"], { stdio: "ignore" });
 		if (pyCheck.status !== 0) return;
@@ -1511,9 +1514,12 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		const storeDir = join(root, "store");
 		const agentDir = join(root, "agent");
 		const baseCacheDir = join(root, "bases");
-		const imageDir = join(root, "images");
-		const mountA = join(root, "mnt-a");
-		const mountB = join(root, "mnt-b");
+		const helperImages = join(root, "helper-images");
+		const helperSlots = join(root, "helper-slots");
+		const mountA = join(helperSlots, "slot-a.root");
+		const mountB = join(helperSlots, "slot-b.root");
+		mkdirSync(helperImages, { recursive: true });
+		mkdirSync(helperSlots, { recursive: true });
 		const sockPath = join(root, "helper.sock");
 		const logPath = join(root, "helper-ops.jsonl");
 		mkdirSync(storeDir, { recursive: true });
@@ -1524,7 +1530,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		const helperPy = `
 import array, json, os, shutil, socket, sys
 
-sock_path, log_path = sys.argv[1], sys.argv[2]
+sock_path, log_path, images_dir, slots_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 if os.path.exists(sock_path):
     os.unlink(sock_path)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1550,40 +1556,55 @@ while True:
             lf.write(json.dumps(req) + "\\n")
         op = req.get("op")
         if op == "attach":
-            os.makedirs(req["mountPoint"], exist_ok=True)
+            os.makedirs(os.path.join(slots_dir, req["slot"] + ".root"), exist_ok=True)
             conn.sendall((json.dumps({"ok": True}) + "\\n").encode("utf-8"))
         elif op == "detach":
             conn.sendall((json.dumps({"ok": True}) + "\\n").encode("utf-8"))
         elif op == "checkpoint":
-            clone = req["imagePath"] + ".helper-ckpt"
-            shutil.copyfile(req["imagePath"], clone)
+            image = os.path.join(images_dir, req["imageId"] + ".img")
+            clone = image + ".helper-ckpt"
+            shutil.copyfile(image, clone)
             fd = os.open(clone, os.O_RDONLY)
             os.chmod(clone, 0o000)
             handle = f"h-{len(clones)+1}"
-            clones[handle] = clone
+            clones[handle] = (clone, fd)
             resp = {
                 "ok": True,
                 "handle": handle,
-                "attestation": {"sig": "ed25519:helper-ok", "generation": req["generation"], "baseId": req["baseId"]},
+                "attestation": {"sig": "ed25519:helper-ok", "generation": req.get("generation"), "baseId": req.get("baseId"), "turn": req.get("turn")},
             }
             conn.sendmsg(
                 [(json.dumps(resp) + "\\n").encode("utf-8")],
                 [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [fd]))],
             )
-            os.close(fd)
+        elif op == "open":
+            kept = clones.get(req.get("handle"))
+            if kept is None:
+                conn.sendall((json.dumps({"ok": False, "code": "not-found", "message": "no clone"}) + "\\n").encode("utf-8"))
+            else:
+                conn.sendmsg(
+                    [(json.dumps({"ok": True, "op": "open"}) + "\\n").encode("utf-8")],
+                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [kept[1]]))],
+                )
         elif op == "release":
             h = req.get("handle")
-            c = clones.pop(h, None)
-            if c and os.path.exists(c):
-                os.chmod(c, 0o600)
-                os.unlink(c)
-            conn.sendall((json.dumps({"ok": True}) + "\\n").encode("utf-8"))
+            kept = clones.pop(h, None)
+            if kept is None:
+                conn.sendall((json.dumps({"ok": False, "code": "not-found", "message": "no clone"}) + "\\n").encode("utf-8"))
+            else:
+                os.close(kept[1])
+                if os.path.exists(kept[0]):
+                    os.chmod(kept[0], 0o600)
+                    os.unlink(kept[0])
+                conn.sendall((json.dumps({"ok": True}) + "\\n").encode("utf-8"))
         else:
             conn.sendall((json.dumps({"ok": False, "code": "invalid", "message": "unknown op"}) + "\\n").encode("utf-8"))
     finally:
         conn.close()
 `;
-		const child = spawn("python3", ["-c", helperPy, sockPath, logPath], { stdio: ["ignore", "pipe", "pipe"] });
+		const child = spawn("python3", ["-c", helperPy, sockPath, logPath, helperImages, helperSlots], {
+			stdio: ["ignore", "pipe", "pipe"],
+		});
 		activeCleanups.push(() => {
 			try {
 				child.kill("SIGKILL");
@@ -1604,9 +1625,11 @@ while True:
 			on: true,
 			storage: fileUrl(storeDir),
 			baseCacheDir,
-			imageDir,
+			imageDir: helperImages,
 			imageSizeBytes: baseSize,
 			mountHelper: sockPath,
+			mountHelperImageDir: helperImages,
+			mountHelperSlotDir: helperSlots,
 			compression: "zstd" as const,
 		};
 
@@ -1620,6 +1643,7 @@ while True:
 			cwd: mountA,
 			baseId: prepared.base.baseId,
 			chain: "sock-chain",
+			imagePath: join(helperImages, "planner-a.img"),
 			snapshots,
 			agentDir,
 			env: {},
@@ -1630,6 +1654,8 @@ while True:
 			cwd: mountA,
 			chain: "sock-chain",
 			reason: "manual",
+			turn: "turn-1",
+			helperBaseId: "host-base-7",
 			snapshots,
 			agentDir,
 			env: {},
@@ -1639,12 +1665,14 @@ while True:
 		assert.deepEqual(saved.attestation, {
 			sig: "ed25519:helper-ok",
 			generation: 1,
-			baseId: prepared.base.baseId,
+			baseId: "host-base-7",
+			turn: "turn-1",
 		});
 
 		const woke = await restoreSnapshot({
 			cwd: mountB,
 			chain: "sock-chain",
+			imagePath: join(helperImages, "planner-b.img"),
 			expect: { expectedDigest: "merkle:abc123" },
 			snapshots,
 			agentDir,
@@ -1654,19 +1682,51 @@ while True:
 		if (woke.status !== "restored") throw new Error("unreachable");
 		assert.deepEqual(readImageSlice(woke.imagePath, 4096 * 3), Buffer.alloc(4096, 0x99));
 
+		// A builder keeps a clone by handle, and Atomic publishes it as a base through the descriptor `open` sends.
+		const hostOptions = { snapshots, agentDir, env: {} };
+		const kept = await checkpointSnapshotBase({ ...hostOptions, imagePath: join(helperImages, "planner-a.img") });
+		const published = await publishSnapshotBaseFromHandle({ ...hostOptions, handle: kept.handle });
+		assert.equal(published.base.rawSha256, createHash("sha256").update(readFileSync(initA.imagePath)).digest("hex"));
+		assert.deepEqual(await releaseSnapshotBaseCheckpoint({ ...hostOptions, handle: kept.handle }), {
+			released: true,
+			alreadyReleased: false,
+		});
+
 		const ops = readFileSync(logPath, "utf8")
 			.trim()
 			.split("\n")
-			.map((l) => JSON.parse(l) as { op: string; expect?: unknown });
-		assert.ok(ops.some((o) => o.op === "checkpoint"));
-		assert.ok(ops.some((o) => o.op === "release"));
+			.map((l) => JSON.parse(l) as Record<string, unknown>);
+		const helperFields = new Set([
+			"op",
+			"imageId",
+			"slot",
+			"generation",
+			"record",
+			"baseId",
+			"chain",
+			"turn",
+			"handle",
+		]);
+		for (const op of ops) {
+			assert.deepEqual(
+				Object.keys(op).filter((key) => !helperFields.has(key)),
+				[],
+				JSON.stringify(op),
+			);
+		}
+		assert.deepEqual(
+			ops.filter((o) => o.op === "checkpoint" && o.imageId === "planner-a").map((o) => o.turn ?? null),
+			["turn-1", null],
+		);
+		assert.ok(ops.some((o) => o.op === "open" && o.handle === kept.handle));
 		assert.ok(
 			ops.some(
 				(o) =>
 					o.op === "attach" &&
-					typeof o.expect === "object" &&
-					o.expect !== null &&
-					(o.expect as { expectedDigest?: string }).expectedDigest === "merkle:abc123",
+					o.imageId === "planner-b" &&
+					o.slot === "slot-b" &&
+					o.generation === 1 &&
+					(o.record as { expectedDigest?: string } | undefined)?.expectedDigest === "merkle:abc123",
 			),
 		);
 	});

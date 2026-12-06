@@ -439,11 +439,11 @@ describe("background re-verification of cached bases", () => {
 		assert.equal(await reverifyCachedBaseIfDue(scoped, base.rawSha256, base.imageFormat, DAY_MS * 1000), "skipped");
 	});
 
-	test("base verify says how many bases are cached, which are due, and how to check the rest now", async () => {
+	test("host verify says how many bases are cached, which are due, and how to check the rest now", async () => {
 		const { sandbox } = await preparedBase();
 		const verify = async (args: readonly string[], baseCacheDir: string) => {
 			const lines: string[] = [];
-			const code = await runSnapshotsCommand(["base", "verify", ...args], {
+			const code = await runSnapshotsCommand(["host", "verify", ...args], {
 				cwd: sandbox.root,
 				agentDir: sandbox.agentDir,
 				env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env", ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: baseCacheDir },
@@ -456,7 +456,7 @@ describe("background re-verification of cached bases", () => {
 		const dir = sandbox.baseCacheDir;
 		assert.equal(
 			await verify([], dir),
-			`Checked 0 of 1 cached base image(s) in ${dir}: 0 intact, 0 removed because they no longer matched their recorded hash (they are downloaded again when needed). 1 was checked in the last 24 hours and isn't due yet; run \`atomic snapshots base verify --all\` to check it now.`,
+			`Checked 0 of 1 cached base image(s) in ${dir}: 0 intact, 0 removed because they no longer matched their recorded hash (they are downloaded again when needed). 1 was checked in the last 24 hours and isn't due yet; run \`atomic snapshots host verify --all\` to check it now.`,
 		);
 		assert.equal(
 			await verify(["--all"], dir),

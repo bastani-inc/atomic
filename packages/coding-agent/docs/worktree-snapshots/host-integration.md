@@ -1,0 +1,332 @@
+---
+title: "Host integration for worktree snapshots"
+sidebarTitle: "Host integration"
+description: "The atomic snapshots host commands, the host SDK functions, and what a host keeps between sleep and wake."
+---
+
+Use this page if you write a program that runs worktrees for other people, such as a pool host: it builds bases, wakes worktrees on any machine, and saves them after each turn, usually through its own privileged mount helper. To save and restore your own worktrees, use the commands in the [CLI reference](/reference/cli#snapshots-commands) instead. The mount helper's requests are in the [Worktree snapshots reference](/worktree-snapshots/reference#mount-controller-and-mount-helper-protocol).
+
+## Before you begin
+
+You need the following:
+
+- A Linux machine for `host fetch`; the other host commands also run on macOS and Windows.
+- A mount helper that speaks the requests in [Out-of-process `snapshots.mountHelper`](/worktree-snapshots/reference#out-of-process-snapshotsmounthelper), with its socket, its images folder, and its slots folder. To try the commands without one, the repository's stand-in helper (`test/helpers/stand-in-mount-helper.ts`) answers the same requests.
+- Snapshot storage and its credentials (see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage)).
+- The signed records your helper checks before it attaches a generation. Your host's control plane makes them.
+- These environment variables on every host command, so no `settings.json` file changes what runs: `ATOMIC_SNAPSHOTS=1`, `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags`, `ATOMIC_SNAPSHOTS_STORAGE`, `ATOMIC_SNAPSHOTS_MOUNT_HELPER`, `ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR`, and `ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR`. Each one can also be passed as a flag.
+
+## Run the host steps from the CLI
+
+The following steps build a base on one machine, then start, save, and wake a worktree in a helper slot. Each command prints one JSON document with `--json`.
+
+1. On the build machine, after your helper made and filled `HELPER_IMAGE_DIR/IMAGE_ID.img`, have the helper keep a copy of it:
+
+   ```bash
+   atomic snapshots host checkpoint --image HELPER_IMAGE_DIR/IMAGE_ID.img --json
+   ```
+
+   The output names the copy's `handle`, for example `{"handle": "hb-1.1", ...}`.
+
+2. Publish the copy as a base:
+
+   ```bash
+   atomic snapshots host publish --handle HANDLE --repo-url REPOSITORY_URL --json
+   ```
+
+   Confirm that the output has `base.baseId`, `base.rawSha256`, and `base.compactSha256`. Keep all three: every later step checks them.
+
+3. Have the helper delete its copy:
+
+   ```bash
+   atomic snapshots host release --handle HANDLE --json
+   ```
+
+4. Optional: On a machine that runs worktrees, if your helper adopts bases from a file, place the base there:
+
+   ```bash
+   atomic snapshots host fetch BASE_ID --expect-raw-sha256 RAW_SHA256 --expect-compact-sha256 COMPACT_SHA256 --output BASE_FILE --json
+   ```
+
+5. Start generation 0 of a chain in a slot:
+
+   ```bash
+   atomic snapshots host init --base BASE_ID --worktree HELPER_SLOT_DIR/SLOT.root --chain CHAIN_ID --expect RECORD_FILE --expect-generation 0 --head-must-be 0 --expect-base BASE_ID --expect-raw-sha256 RAW_SHA256 --json
+   ```
+
+6. After each turn, save the next generation:
+
+   ```bash
+   atomic snapshots host save --worktree HELPER_SLOT_DIR/SLOT.root --turn TURN_ID --head-must-be GENERATION --scan-secrets-file SCAN_FILE --json --json-events
+   ```
+
+   Confirm that the last line is `{"type":"result","saved":true,...}` with `"generation"` one more than `GENERATION`.
+
+7. To wake the worktree, on this machine or another, restore the generation your host last saw into a slot:
+
+   ```bash
+   atomic snapshots host restore --chain CHAIN_ID --into HELPER_SLOT_DIR/SLOT.root --generation GENERATION --expect RECORD_FILE --expect-generation GENERATION --head-must-be GENERATION --json
+   ```
+
+   Confirm that the output has `"status": "restored"`. If this machine set a worktree up in that slot before, the restore refuses with `chain-conflict` until you add `--force`, which discards whatever the slot still holds.
+
+8. When the worktree sleeps, or after a host run was killed, detach its image:
+
+   ```bash
+   atomic snapshots host detach --image HELPER_IMAGE_DIR/SLOT.img --json
+   ```
+
+   Confirm that the output has `"detached": true`. Running it again is safe: `"alreadyDetached": true`.
+
+Replace the following:
+
+- `HELPER_IMAGE_DIR` and `HELPER_SLOT_DIR`: your helper's images and slots folders.
+- `IMAGE_ID` and `SLOT`: the names your helper gave the built image and the worktree's slot.
+- `HANDLE`: the `handle` from step 1. It can be passed as JSON (`'"hb-1.1"'`) or as the bare string.
+- `REPOSITORY_URL`: the repository the base was built from.
+- `BASE_ID`, `RAW_SHA256`, and `COMPACT_SHA256`: the `baseId`, `rawSha256`, and `compactSha256` from step 2.
+- `BASE_FILE`: where your helper reads a base from.
+- `CHAIN_ID`: the ID of the worktree's chain.
+- `RECORD_FILE`: a file holding the signed record your helper checks for the generation it attaches.
+- `TURN_ID`: your host's ID for the turn the save records.
+- `GENERATION`: the chain head your host last saw (`0` before the first save).
+- `SCAN_FILE`: a `0600` file holding `{"values": ["..."]}`, the values that must never be uploaded.
+
+## Host commands
+
+`atomic snapshots host --help` lists these commands; `atomic snapshots --help` doesn't. The following syntax covers every `atomic snapshots host` command:
+
+```bash
+atomic snapshots host checkpoint --image HELPER_IMAGE_DIR/IMAGE_ID.img [--mount-helper PATH] [--mount-helper-image-dir DIR] [--json]
+atomic snapshots host publish --handle HANDLE [--mount-helper PATH] [--env-hash HASH] [--repo-url URL] [--head COMMIT] [--blueprint-hash HASH] [--compression COMPRESSION] [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--json]
+atomic snapshots host release --handle HANDLE [--mount-helper PATH] [--json]
+atomic snapshots host fetch BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX] --output PATH [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--json]
+atomic snapshots host ensure BASE_ID [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots host seed FILE_OR_BASE_ID [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots host verify [--all] [--json]
+atomic snapshots host detach --image PATH [--mount-helper PATH] [--mount-helper-image-dir DIR] [--json]
+atomic snapshots host init --base BASE_ID [--worktree DIR] [--chain CHAIN_ID] [--image PATH] [--force] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots host save [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--new-chain] [--force] [--base BASE_ID] [--image PATH] [--base-image PATH] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--turn TURN_ID] [--helper-base-id HELPER_BASE_ID] [--head-must-be N] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--engine MODE] [--scan-secrets-file PATH] [--json] [--json-events]
+atomic snapshots host restore [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--generation N | --snapshot SNAPSHOT_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N [--skip-unacknowledged]] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+atomic snapshots host rollback (--generation N | --snapshot SNAPSHOT_ID) [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
+```
+
+The placeholders not named in the steps above mean the following:
+
+- `HASH`: the environment hash (`--env-hash`) or blueprint hash (`--blueprint-hash`) recorded with a base.
+- `COMMIT`: the commit the base was built from (`--head`).
+- `COMPRESSION`: `zstd` (the default) or `none`.
+- `FILE_OR_BASE_ID`: an image file to package as a base, or the ID of a base in storage.
+- `FILE_OR_JSON`: a file holding the helper's record, or the record itself.
+- `SNAPSHOT_ID`: the ID of one saved generation, as `atomic snapshots list --chain CHAIN_ID` shows it.
+- `MODE`: how a save finds changed blocks (`--engine`): `auto`, `metadata-only`, or `content`.
+- `N`: a generation number. `HEX`: a SHA-256 in hex. `PATH`, `DIR`, and `URL`: a file, a folder, and a storage URL.
+
+A relative `--expect` file, `--scan-secrets-file`, `--mount-helper-image-dir`, or `--mount-helper-slot-dir` is read from the folder you run the command in, even with `--worktree`, never from the worktree.
+
+### Keep, publish, and release a built image
+
+`host checkpoint --image HELPER_IMAGE_DIR/IMAGE_ID.img` has the helper copy an image it created and keep the copy. It prints the helper's `handle`, `attestation`, and `position`, and the next commands to run.
+
+`host publish --handle HANDLE` publishes that copy as a prepared base. Atomic reads the copy only through the read-only descriptor the helper sends, never by a path. Once the base is stored, it prints `{"base": {...}, "reused": BOOLEAN}` with the base ID, `rawSha256`, and `compactSha256`. Publishing the same bytes again reports `"reused": true`. Publishing a handle the helper no longer keeps (it was released) refuses with `not-mounted` and says to keep a new copy with `host checkpoint`.
+
+`host release --handle HANDLE` has the helper delete the copy. A handle the helper no longer knows counts as released (`"alreadyReleased": true`).
+
+### Fetch a base for the helper
+
+`host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` writes a base read-only (`0444`) at `PATH`. It does so only when the base's record names exactly that ID and those SHA-256s (otherwise `wrong-base`) and the downloaded image hashes to them.
+
+It checks a copy in a private folder through one descriptor, then links that file into place. It never replaces an existing file or follows a link. It resolves links in `PATH` first, makes missing folders `0755` (less what your umask removes), and prints where it placed the file.
+
+It refuses with `invalid-setting` an output folder, or a folder above it, that anyone but you or root could rename files in: one owned by another user, or writable by its group or by others without the sticky bit (`/tmp` is fine). The message prints the `chmod` that fixes it.
+
+It works on Linux only, and only on ext4, XFS, btrfs, or tmpfs, for the output folder and each folder above it. On macOS, Windows, overlayfs (such as a container's root), and network file systems such as NFS or SMB it refuses: ACLs or lower layers there can let others change a folder in ways its mode doesn't show.
+
+### Cache and check bases
+
+`host ensure BASE_ID` downloads a base and caches it read-only (`0444`) in `snapshots.baseCacheDir`, scoped per storage URL. It checks the SHA-256 of every byte against `rawSha256` first (in parallel, one GiB per CPU core, when the base records segment hashes). `--verify-base` hashes a cached base again.
+
+`host seed FILE_OR_BASE_ID` packages a local image file as a base, or ensures an existing base.
+
+`host verify` checks the cached bases not checked in the last 24 hours and removes any that no longer match. It prints how many it checked and how many aren't due yet; `--all` checks every cached base. A restore downloads and checks the base it needs by itself, so these commands are for warming a cache or an idle-time check.
+
+### Detach an image
+
+`host detach --image PATH` asks the mount helper to detach one image, for example after a host run was killed. The image must be in the helper's images folder. When the helper has nothing attached for the image, it exits `0` and `--json` reports `"alreadyDetached": true`, so running it again is safe. Without a mount helper it fails with `invalid-setting`.
+
+### Start, save, restore, and roll back with checks
+
+`host init`, `host save`, `host restore`, and `host rollback` run the commands of the same name with the host options in the following table. The same commands without `host` refuse a host option with exit `2`, for example `Error: --head-must-be is a host option. Use "atomic snapshots host save …"`, before anything runs. Environment variables (`ATOMIC_SNAPSHOTS_*`) apply to both.
+
+| Option | Commands | What it does |
+| --- | --- | --- |
+| `--head-must-be N` | `init`, `save`, `restore`, `rollback` | Refuses with `chain-conflict` unless the stored head is generation `N` (`0` means no head), before anything is mounted, checkpointed, or written. A save then publishes `N + 1` or nothing. `init` accepts only `0`. |
+| `--skip-unacknowledged` | `restore` | With `--head-must-be`, lets `--generation OLDER` replace that head: its files become the next generation. Without it, restore refuses. Without `--head-must-be`, `host restore --generation OLDER` publishes it as the next generation anyway, as `rollback` does; a person's `atomic snapshots restore` refuses an older generation. |
+| `--expect FILE_OR_JSON` | `init`, `restore`, `rollback` | The record the helper checks before it attaches. With a mount helper it must be JSON. The helper's `attach` carries the record, the generation, and the chain. |
+| `--expect-generation N` | `init`, `restore`, `rollback` | The generation the record names. Any other generation refuses with `chain-conflict` before anything is mounted. `init` accepts only `0`. |
+| `--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]` | `init`, `restore`, `rollback` | Refuses with `wrong-base` before any image is made unless the base (for `restore` and `rollback`, the base of the generation restored) is exactly this one. |
+| `--turn TURN_ID`, `--helper-base-id HELPER_BASE_ID` | `save` | Go into the helper's `checkpoint`: your host's ID for the turn, and the base ID the helper knows the worktree's base by. |
+| `--scan-secrets-file PATH` | `save` | Refuses with `secret-in-diff` before any upload when a listed value appears in a changed part of the image. See [Scan a save for secrets](#scan-a-save-for-secrets). |
+| `--json-events` | `save` | Prints one `{"type":"event","event":"checkpoint-captured",...}` line once the copy being saved exists, then one `{"type":"result",...}` line, which is always the last. |
+| `--mount-helper-image-dir DIR`, `--mount-helper-slot-dir DIR` | `init`, `save`, `restore`, `rollback` | The helper's folders. See [Mount helper slots](#mount-helper-slots). |
+
+`host restore` restores into an existing chain only. To start a new chain from a stored generation, run `atomic snapshots fork --from-chain CHAIN_ID`.
+
+A host re-restoring the head into a worktree it already holds passes `--force` (`force: true` in the SDK). Atomic can't confirm that worktree's files when a mount helper mounted it (see [Mount helper slots](#mount-helper-slots)), or when an SDK `mountController` did and Atomic has no record of its files, so without `--force` the restore refuses with `chain-conflict` and changes nothing. A session opening there keeps the worktree as it is.
+
+A usage mistake exits `2`. With `--json-events` alone it prints one line on stderr, with `--json` alone a JSON error on stdout, and with both one `{"type":"result","error":{"code":"usage",...}}` line on stdout.
+
+### Scan a save for secrets
+
+`--scan-secrets-file PATH` names a file holding `{"values": ["..."]}`; on Linux and macOS it must be mode `0600`, owned by you, and not a link. Each value must be at least 8 bytes: a shorter one would match ordinary data, so it refuses with `invalid-setting` before anything is paused.
+
+When a listed value appears in a changed part of the image, the save refuses with `secret-in-diff`, uploads nothing, and leaves the head where it was. The message names the value's position in the list and its byte offset, never the value.
+
+Deleting the file that holds the value doesn't clear it: the file's bytes stay in the image's free space, where the next save finds them again. Overwrite the value in place, or trim the worktree's free space (for example `fstrim` on its mount), then save again with the same scan.
+
+A save with `--scan-secrets-file` that would also upload a new base refuses with `invalid-setting`, because the scan reads only what changed against the base.
+
+### Mount helper slots
+
+`--mount-helper-image-dir DIR` and `--mount-helper-slot-dir DIR` (or `snapshots.mountHelperImageDir` and `snapshots.mountHelperSlotDir`) name the helper's folders. With a mount helper:
+
+- The worktree folder must be `HELPER_SLOT_DIR/SLOT.root`.
+- The image must be in the helper's images folder: `--image HELPER_IMAGE_DIR/IMAGE_ID.img`, or `HELPER_IMAGE_DIR/SLOT.img` when you leave out `--image`.
+- `init` and `restore` refuse any other folder or image with `invalid-setting` before an image is made, naming the folder or image.
+- Atomic never creates, empties, lists, or resolves the slot's folder (the helper owns it), keeps no listing of its files, and keeps the worktree's local state under the slot's name.
+- `save` refuses a worktree or image outside those folders before it writes anything. On Linux and macOS it reads the helper's checkpoint only through the descriptor the helper sends; an answer with only a path is given back and refused with `io`.
+- `head` never says a slot's worktree is saved, because Atomic keeps no record of a slot's files. When the slot's local state names the stored head, or the slot has no local state, it prints `head: unknown` with the stored head and exits `1` (`saved: false` with an `unverified` omission in the SDK). When the local state names an earlier generation than the stored head, it prints `head: unsaved (chain CHAIN_ID, store head gen N)` and exits `1`.
+- A restore or rollback into a slot this machine set a worktree up in refuses with `chain-conflict` and touches nothing, not even the helper: Atomic keeps no record of a slot's files, and the helper may keep them in a copy, so it can't tell whether the worktree there has unsaved edits. Save first to keep them, or pass `--force` to restore over them. A session opening in such a slot keeps the worktree as it is and asks the helper for nothing.
+- A restore builds the image again from storage unless the image file in the images folder holds the head itself, as it does right after a restore. A helper may attach a copy of the image, and saves read that copy, so after a save the file can still hold an older generation.
+
+### Settings and exit codes
+
+Set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` so host commands ignore project and global `settings.json` files and read only environment variables and flags; every command's flags apply under it. Exit codes are those of `atomic snapshots`: `0` done, `1` failed, `2` usage mistake, and `143` (`SIGTERM`) or `130` (`SIGINT`) when stopped. A stop takes effect when the running step ends; a second signal stops it within seconds, without releasing the helper's copy (see the [CLI reference](/reference/cli#snapshots-commands)).
+
+## Host commands and SDK functions
+
+The following table maps each host command to the TypeScript SDK function that does the same; the SDK options are in the [Worktree snapshots reference](/worktree-snapshots/reference#standalone-sdk-functions):
+
+| Operation | CLI (`atomic snapshots ...`) | TypeScript SDK (`@bastani/atomic`) | RPC command |
+| --- | --- | --- | --- |
+| Cache or verify a base image | `host ensure\|seed\|verify [--all]` | `ensureSnapshotBase`, `verifyLocalBaseCache` | None (CLI) |
+| Detach one image through the mount helper | `host detach --image PATH --mount-helper PATH` | None (CLI) | None (CLI) |
+| Keep, publish, or release a mount helper's copy of a base | `host checkpoint\|publish\|release` | `checkpointSnapshotBase`, `publishSnapshotBaseFromHandle`, `releaseSnapshotBaseCheckpoint` | None (CLI) |
+| Fetch the base a host expects | `host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` | `fetchSnapshotBase` | None (CLI) |
+| Start, save, restore, or roll back with host checks | `host init\|save\|restore\|rollback` | `initSnapshotWorktree`, `restoreSnapshot`, and `rollbackSnapshot` with `expect`, `expectGeneration`, `headMustBe`, and `expectBase`; `saveSnapshot` with `headMustBe`, `scanSecretsFile`, and `onEvent` | None (CLI) |
+
+## Run the host steps from the SDK
+
+A pool host that runs worktree images through its own root mount helper builds bases on one machine, wakes and saves worktrees on others, and expects each step to touch only what it names. The following example shows the three host steps, with the same settings a host passes to the CLI as flags or environment variables:
+
+```typescript
+import {
+  checkpointSnapshotBase,
+  publishSnapshotBaseFromHandle,
+  releaseSnapshotBaseCheckpoint,
+  fetchSnapshotBase,
+  initSnapshotWorktree,
+  saveSnapshot,
+  restoreSnapshot,
+  isSnapshotError,
+} from "@bastani/atomic";
+
+const snapshots = {
+  on: true,
+  storage: "az://ACCOUNT_NAME/snapshots/doc-42",
+  credentialFile: "/run/pool/store.json",
+  baseStorage: "az://ACCOUNT_NAME/snapshots/_bases",
+  baseCredentialFile: "/run/pool/bases.json",
+  mountHelper: "/run/pool/helper.sock",
+  mountHelperImageDir: "/srv/pool/images",
+  mountHelperSlotDir: "/srv/pool/slots",
+  chain: "doc-42",
+};
+
+// 1. Build machine: keep the helper's copy of a built image, publish it as a base, then let the helper delete it.
+const { handle } = await checkpointSnapshotBase({ imagePath: "/srv/pool/images/base-job-1.img", snapshots });
+const { base } = await publishSnapshotBaseFromHandle({ handle, repoUrl: "https://github.com/OWNER/REPO.git", snapshots });
+await releaseSnapshotBaseCheckpoint({ handle, snapshots });
+const expectBase = { baseId: base.baseId, rawSha256: base.rawSha256, compactSha256: base.compactSha256 };
+
+// 2. Fresh machine: fetch exactly that base, then start generation 0 in a slot against the host's signed record.
+await fetchSnapshotBase({ expected: expectBase, output: "/srv/pool/images/base-1.img", snapshots });
+await initSnapshotWorktree({
+  cwd: "/srv/pool/slots/planner-1.root",
+  baseId: base.baseId,
+  expect: SIGNED_RECORD,
+  expectGeneration: 0,
+  headMustBe: 0,
+  expectBase,
+  snapshots,
+});
+
+// 3. After a turn: save generation 1 only, refuse if a launch credential is in the changed data.
+const saved = await saveSnapshot({
+  cwd: "/srv/pool/slots/planner-1.root",
+  turn: "TURN_ID",
+  helperBaseId: "HELPER_BASE_ID",
+  headMustBe: 0,
+  scanSecretsFile: "/run/pool/scan.json",
+  onEvent: (event) => console.log(event.type, event.generation),
+  snapshots,
+});
+if (!saved.saved) console.error(saved.error.code); // for example "secret-in-diff" or "chain-conflict"
+
+// Later, on another machine: wake generation 1 into another slot.
+try {
+  await restoreSnapshot({
+    cwd: "/srv/pool/slots/planner-2.root",
+    generation: 1,
+    expect: SIGNED_RECORD_OF_GENERATION_1,
+    expectGeneration: 1,
+    headMustBe: 1,
+    expectBase,
+    snapshots,
+  });
+} catch (error) {
+  if (isSnapshotError(error) && error.code === "chain-conflict") console.error(error.headGeneration);
+  else throw error;
+}
+```
+
+Replace the following:
+
+- `ACCOUNT_NAME`: your storage account name.
+- `OWNER/REPO`: the repository the base was built from.
+- `SIGNED_RECORD` and `SIGNED_RECORD_OF_GENERATION_1`: the signed records your host's helper checks before it attaches generation 0 and generation 1.
+- `TURN_ID` and `HELPER_BASE_ID`: the host's ID for the turn and the base ID the helper adopted, which the helper signs into the checkpoint.
+
+The CLI runs the same steps with the [host commands](#host-commands): `atomic snapshots host checkpoint`, `publish`, `release`, and `fetch`, then `host init`, `host save`, and `host restore`.
+
+## What a host keeps between sleep and wake
+
+A host that stops a machine between turns can wake its worktree on another machine from storage, without anything the first machine kept locally. The new machine must run the same operating system and image format as the base (otherwise `restore` refuses with `os-mismatch`), be able to read the storage with its credentials, and have the encryption key when client-side encryption is on. With a mount helper, the host also passes the signed record the helper checks before it attaches (`--expect`). Keep the following:
+
+| Keep | Why |
+| --- | --- |
+| Snapshot storage (`snapshots.storage`) | It holds each chain's head, its generations, and their changed chunks. |
+| Base storage (`snapshots.baseStorage`, when it is separate) | It holds the bases that every generation applies on top of. |
+| Each worktree's chain ID and the head generation your host last saw | A wake passes them as `--chain` and `--head-must-be`. |
+
+You can drop the following; a wake rebuilds them:
+
+| Drop | What a wake does instead |
+| --- | --- |
+| `snapshots.imageDir` (worktree images and their state folders) | `restore` builds the image again from storage. Edits made since the last save are lost. |
+| `snapshots.baseCacheDir` | `restore` fetches the base again from base storage and checks it before use. |
+| `snapshots.cacheDir` | `restore` reads the snapshot objects from storage again. |
+| The mount helper's images and slots folders | `restore` writes a new image into the helper's images folder, and the helper attaches it in the slot. |
+
+Wake with `atomic snapshots host restore --chain CHAIN_ID --into DIR --head-must-be GENERATION --json`, where `DIR` is the worktree folder (with a mount helper, `HELPER_SLOT_DIR/SLOT.root`) and `GENERATION` is the head generation your host last saw (`0` when the chain was never saved). What `restore` does depends on the stored head:
+
+| Stored head | Without `--head-must-be` | With `--head-must-be 0` | With `--head-must-be GENERATION` (`1` or more) |
+| --- | --- | --- | --- |
+| No head | Refuses with `no-chain`: the chain named with `--chain` or `--into` has nothing to restore. | Prints `no snapshots found for chain CHAIN_ID` (`"status": "none"` with `--json`) and exits `0`. | Refuses with `chain-conflict` and `conflict: "head-missing"`. |
+| A head at generation `GENERATION` | Restores it. | Refuses with `chain-conflict` and `conflict: "head-advanced"`. | Restores it. |
+| A head at any other generation | Restores that head. | Refuses with `chain-conflict` and `conflict: "head-advanced"`. | Refuses with `chain-conflict` and `conflict: "head-advanced"`. |
+
+A refusal happens before `restore` mounts or writes anything, and exits `1`. A `chain-conflict` refusal carries `expectedGeneration` (the `--head-must-be` value) and, when the chain has a head, `headGeneration` (that head's generation). The messages are:
+
+- **No head:** ``Chain "CHAIN_ID" has no head, but this restore expected generation GENERATION (--head-must-be GENERATION); nothing was mounted or changed. Run `atomic snapshots list --chain CHAIN_ID` to see the chain.``
+- **Another head:** the message starts `Chain "CHAIN_ID" head is at generation HEAD_GENERATION, but this restore expected generation GENERATION`, or `expected no head` with `--head-must-be 0`.

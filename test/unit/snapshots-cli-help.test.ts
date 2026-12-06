@@ -6,6 +6,7 @@ import { afterAll, beforeAll, describe, it } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 
 const CLI_DOCS = join(import.meta.dirname, "../../packages/coding-agent/docs/reference/cli.md");
+const HOST_DOCS = join(import.meta.dirname, "../../packages/coding-agent/docs/worktree-snapshots/host-integration.md");
 
 /** The `--snapshots-<name>` spellings `atomic` sessions use, and the option each one stands for. */
 const ALIASES: Readonly<Record<string, string>> = {
@@ -21,8 +22,9 @@ const ALIASES: Readonly<Record<string, string>> = {
 /** The words before the first option of a usage line, and the positional argument a test passes there. */
 const POSITIONAL: Readonly<Record<string, readonly string[]>> = {
 	storage: ["file:///tmp/atomic-help-test-store"],
-	"base ensure": [`base-${"0".repeat(32)}`],
-	"base seed": [`base-${"0".repeat(32)}`],
+	ensure: [`base-${"0".repeat(32)}`],
+	seed: [`base-${"0".repeat(32)}`],
+	fetch: [`base-${"0".repeat(32)}`],
 };
 
 /** A value each option that takes one accepts while its command line is still being read. */
@@ -32,6 +34,8 @@ const VALUES: Readonly<Record<string, string>> = {
 	"--size": "1048576",
 	"--engine": "auto",
 	"--snapshots-engine": "auto",
+	"--head-must-be": "0",
+	"--expect-generation": "0",
 };
 
 interface UsageLine {
@@ -50,7 +54,7 @@ function usageLines(text: string, prefix: RegExp): Map<string, UsageLine> {
 		const command = /^((?:base )?[a-z]+)/u.exec(rest)?.[1];
 		assert.ok(command, raw);
 		const options = new Map<string, boolean>();
-		for (const option of rest.matchAll(/(--[a-z][a-z-]*)(?: (<[^>]+>|[A-Z][A-Z_]*))?/gu)) {
+		for (const option of rest.matchAll(/(--[a-z][a-z0-9-]*)(?: (<[^>]+>|[A-Z][A-Z_]*))?/gu)) {
 			options.set(option[1]!, option[2] !== undefined);
 		}
 		lines.set(command, { command, options });
@@ -58,7 +62,13 @@ function usageLines(text: string, prefix: RegExp): Map<string, UsageLine> {
 	return lines;
 }
 
-describe("atomic snapshots --help, the parser and the CLI reference agree", () => {
+/** The user commands, documented in the CLI reference, and the host commands, documented on the host page. */
+const SURFACES = [
+	{ name: "atomic snapshots", words: [] as string[], docs: CLI_DOCS },
+	{ name: "atomic snapshots host", words: ["host"], docs: HOST_DOCS },
+] as const;
+
+describe.each(SURFACES)("$name --help, the parser and its reference page agree", (surface) => {
 	let tempDir: string;
 	let help: Map<string, UsageLine>;
 	let docs: Map<string, UsageLine>;
@@ -78,10 +88,10 @@ describe("atomic snapshots --help, the parser and the CLI reference agree", () =
 
 	beforeAll(async () => {
 		tempDir = await mkdtemp(join(tmpdir(), "atomic-snapshots-help-"));
-		const helpText = (await run(["--help"])).stdout;
-		help = usageLines(helpText, /^ {2}atomic snapshots /u);
-		const docsText = await readFile(CLI_DOCS, "utf8");
-		docs = usageLines(docsText, /^atomic snapshots /u);
+		const helpText = (await run([...surface.words, "--help"])).stdout;
+		help = usageLines(helpText, new RegExp(`^ {2}${surface.name} `, "u"));
+		const docsText = await readFile(surface.docs, "utf8");
+		docs = usageLines(docsText, new RegExp(`^${surface.name} `, "u"));
 	});
 
 	afterAll(async () => {
@@ -89,13 +99,14 @@ describe("atomic snapshots --help, the parser and the CLI reference agree", () =
 	});
 
 	it("--help and the CLI reference list the same commands with the same options", () => {
+		assert.ok(help.size >= 8, [...help.keys()].join(", "));
 		assert.deepEqual([...help.keys()].sort(), [...docs.keys()].sort());
 		for (const [command, line] of help) {
 			const documented = docs.get(command)!;
 			assert.deepEqual(
 				[...line.options.entries()].sort(),
 				[...documented.options.entries()].sort(),
-				`atomic snapshots ${command}`,
+				`${surface.name} ${command}`,
 			);
 		}
 	});
@@ -107,7 +118,7 @@ describe("atomic snapshots --help, the parser and the CLI reference agree", () =
 		for (const [alias, option] of Object.entries(ALIASES)) everyOption.set(alias, everyOption.get(option)!);
 
 		for (const [command, line] of help) {
-			const prefix = [...command.split(" "), ...(POSITIONAL[command] ?? [])];
+			const prefix = [...surface.words, ...command.split(" "), ...(POSITIONAL[command] ?? [])];
 			for (const [option, takesValue] of everyOption) {
 				const listed = line.options.get(option) ?? line.options.get(ALIASES[option] ?? "");
 				const args = [
@@ -126,8 +137,10 @@ describe("atomic snapshots --help, the parser and the CLI reference agree", () =
 		}
 	});
 
-	it("--help names the --snapshots-<name> spellings and every exit status", async () => {
-		const text = (await run(["--help"])).stdout;
+	it("--help names every exit status, and the user help the --snapshots-<name> spellings", async () => {
+		const text = (await run([...surface.words, "--help"])).stdout;
+		assert.match(text, /Exit status: 0 done, 1 failed, 2 usage mistake/u);
+		if (surface.words.length > 0) return;
 		for (const alias of Object.keys(ALIASES)) {
 			assert.ok(text.includes(alias.replace("--snapshots-", "--")), alias);
 		}

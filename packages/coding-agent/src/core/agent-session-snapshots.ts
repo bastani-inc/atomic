@@ -55,6 +55,7 @@ import {
 	snapshotStatusInternal,
 	toSnapshotError,
 	turnEndSnapshotSupport,
+	type WorktreeIdentitySettings,
 	worktreeIdForMountPoint,
 	worktreeImageInOtherFolder,
 	worktreeInOtherImageFolderMessage,
@@ -298,7 +299,7 @@ async function isSnapshotWorktree(options: {
 			sdk: options.snapshots,
 			requireStorageWhenEnabled: false,
 		});
-		return await hasWorktreeMarker(config.imageDir, options.cwd);
+		return await hasWorktreeMarker(config.imageDir, options.cwd, config);
 	} catch {
 		return true;
 	}
@@ -343,16 +344,20 @@ async function sessionCwdIsSnapshotWorktree(session: AgentSessionInternalSurface
 			rpc: session._rpcSnapshotsOverride,
 			requireStorageWhenEnabled: false,
 		});
-		return await hasWorktreeMarker(config.imageDir, session._cwd);
+		return await hasWorktreeMarker(config.imageDir, session._cwd, config);
 	} catch {
 		return true;
 	}
 }
 
 /** Whether `imageDir` holds the marker of a worktree mounted at `cwd`; `true` when that can't be read, so a save reports why. */
-async function hasWorktreeMarker(imageDir: string, cwd: string): Promise<boolean> {
+async function hasWorktreeMarker(
+	imageDir: string,
+	cwd: string,
+	settings: WorktreeIdentitySettings | undefined,
+): Promise<boolean> {
 	try {
-		const { stateDir } = await resolveWorktreeStateDir(imageDir, cwd);
+		const { stateDir } = await resolveWorktreeStateDir(imageDir, cwd, settings);
 		return (await readChainMarker(stateDir)) !== undefined;
 	} catch {
 		return true;
@@ -401,7 +406,7 @@ async function recordSessionSnapshotPointer(
 		rpc: session._rpcSnapshotsOverride,
 		requireStorageWhenEnabled: false,
 	});
-	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, session._cwd);
+	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, session._cwd, config);
 	const marker = await readChainMarker(stateDir);
 	if (!config.storage || !marker || marker.snapshotId !== report.snapshotId) return;
 	const pointer: SessionSnapshotPointer = {
@@ -693,7 +698,8 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 			requireStorageWhenEnabled: false,
 		});
 		if (!config.active) return undefined;
-		const marker = await readChainMarker((await resolveWorktreeStateDir(config.imageDir, folder)).stateDir);
+		// With a mount helper the worktree's state is kept under its slot's name, and the slot's folder is never resolved.
+		const marker = await readChainMarker((await resolveWorktreeStateDir(config.imageDir, folder, config)).stateDir);
 		if (marker === undefined) return undefined;
 		const sdkController = internal._snapshotsOptions?.mountController;
 		const mountHelper = config.mountHelper;

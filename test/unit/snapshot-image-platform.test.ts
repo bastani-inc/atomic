@@ -552,66 +552,123 @@ async function startHelper(
 }
 
 describe.skipIf(process.platform === "win32")("mount helper client", () => {
+	const folders = { imageDir: "/images", slotDir: "/slots" };
 	const context = {
-		imagePath: "/images/worktree.img",
-		mountPoint: "/work/tree",
+		imagePath: "/images/planner-7.img",
+		mountPoint: "/slots/slot-2.root",
 		format: "xfs-raw" as const,
 	};
 
-	test("sends one request per operation with the documented fields", async () => {
+	test("sends the helper only image IDs and slots, with the documented fields per operation", async () => {
 		const helper = await startHelper((request) =>
 			request.op === "checkpoint"
 				? { ok: true, clonePath: "/images/clone.img", handle: { id: 7 }, attestation: { sig: "s" } }
 				: { ok: true },
 		);
-		const controller = createSocketMountController(helper.socketPath);
+		const controller = createSocketMountController(helper.socketPath, folders);
 
-		await controller.mount({ ...context, expect: { digest: "d1" } });
+		await controller.mount({ ...context, expect: { v: 1, payload: "p" }, generation: 3 });
 		await controller.mount(context);
 		await controller.unmount(context);
-		const ckpt = await controller.checkpoint!({ ...context, chain: "c1", generation: 4, baseId: "base-x" });
-		await controller.release!({ handle: ckpt.handle });
+		// A Node socket can't hand over a descriptor, so each checkpoint here is refused and its clone given back.
+		const noDescriptor = snapshotErrorWith("io", /without a file descriptor/u);
+		await assert.rejects(
+			controller.checkpoint!({
+				...context,
+				chain: "c1",
+				generation: 4,
+				baseId: "base-x",
+				turn: "turn-9",
+				helperBaseId: "b-uuid",
+			}),
+			noDescriptor,
+		);
+		await assert.rejects(
+			controller.checkpoint!({ ...context, chain: "c1", generation: 5, baseId: "base-x" }),
+			noDescriptor,
+		);
+		await controller.release!({ handle: { id: 7 } });
 		await controller.release!({});
 
-		assert.deepEqual(ckpt, { clonePath: "/images/clone.img", handle: { id: 7 }, attestation: { sig: "s" } });
 		assert.deepEqual(helper.requests, [
-			{ op: "attach", ...context, expect: { digest: "d1" } },
-			{ op: "attach", ...context },
-			{ op: "detach", imagePath: context.imagePath, mountPoint: context.mountPoint },
-			{ op: "checkpoint", ...context, chain: "c1", generation: 4, baseId: "base-x" },
+			{ op: "attach", imageId: "planner-7", slot: "slot-2", generation: 3, record: { v: 1, payload: "p" } },
+			{ op: "attach", imageId: "planner-7", slot: "slot-2" },
+			{ op: "detach", imageId: "planner-7" },
+			{ op: "checkpoint", imageId: "planner-7", generation: 4, baseId: "b-uuid", chain: "c1", turn: "turn-9" },
 			{ op: "release", handle: { id: 7 } },
-			{ op: "release" },
+			{ op: "checkpoint", imageId: "planner-7", generation: 5, baseId: "base-x", chain: "c1" },
+			{ op: "release", handle: { id: 7 } },
+			{ op: "release", handle: { id: 7 } },
 		]);
-		assert.equal(resolveMountController({ mountHelper: helper.socketPath }).checkpoint !== undefined, true);
-		await resolveMountController({ mountHelper: helper.socketPath }).unmount(context);
-		assert.equal(helper.requests.length, 7);
-	});
-
-	test("returns only what the helper sent for a checkpoint", async () => {
-		const helper = await startHelper(() => ({ ok: true, clonePath: "/images/clone.img" }));
-		const ckpt = await createSocketMountController(helper.socketPath).checkpoint!({
-			...context,
-			chain: "c",
-			generation: 1,
-			baseId: "b",
+		const resolved = resolveMountController({
+			mountHelper: helper.socketPath,
+			mountHelperImageDir: folders.imageDir,
+			mountHelperSlotDir: folders.slotDir,
 		});
-		assert.deepEqual(ckpt, { clonePath: "/images/clone.img" });
+		assert.equal(resolved.checkpoint !== undefined, true);
+		await resolved.unmount(context);
+		assert.deepEqual(helper.requests.at(-1), { op: "detach", imageId: "planner-7" });
 	});
 
-	test("refuses a checkpoint that returns neither a descriptor nor a clone path", async () => {
-		const helper = await startHelper(() => ({ ok: true, handle: "h" }));
+	test("refuses before connecting when a path is not an ID inside the helper's folders", async () => {
+		const helper = await startHelper(() => ({ ok: true }));
+		const cases: [Parameters<typeof createSocketMountController>[1], typeof context, RegExp][] = [
+			[{ slotDir: "/slots" }, context, /needs the helper's images folder\. Set snapshots\.mountHelperImageDir/u],
+			[{ imageDir: "/images" }, context, /needs the helper's slots folder\. Set snapshots\.mountHelperSlotDir/u],
+			[
+				folders,
+				{ ...context, imagePath: "/elsewhere/planner-7.img" },
+				/isn't directly inside the mount helper's images folder "\/images"/u,
+			],
+			[folders, { ...context, imagePath: "/images/sub/planner-7.img" }, /isn't directly inside/u],
+			[
+				folders,
+				{ ...context, mountPoint: "/work/tree" },
+				/isn't directly inside the mount helper's slots folder "\/slots"/u,
+			],
+			[folders, { ...context, imagePath: "/images/Planner.img" }, /^"Planner\.img" isn't <id>\.img/u],
+			[folders, { ...context, imagePath: "/images/-x.img" }, /isn't <id>\.img/u],
+			[folders, { ...context, imagePath: "/images/planner-7.raw" }, /isn't <id>\.img/u],
+			[folders, { ...context, mountPoint: "/slots/slot-2" }, /^"slot-2" isn't <id>\.root/u],
+			[folders, { ...context, imagePath: `/images/${"a".repeat(64)}.img` }, /isn't <id>\.img/u],
+		];
+		for (const [given, ctx, message] of cases) {
+			await assert.rejects(
+				createSocketMountController(helper.socketPath, given).mount(ctx),
+				snapshotErrorWith("invalid-setting", message),
+			);
+		}
 		await assert.rejects(
-			createSocketMountController(helper.socketPath).checkpoint!({
-				...context,
-				chain: "c",
-				generation: 1,
-				baseId: "b",
-			}),
-			snapshotErrorWith(
-				"io",
-				`Mount helper "${helper.socketPath}" checkpoint returned neither a file descriptor nor a clonePath.`,
-			),
+			createSocketMountController(helper.socketPath, folders).mount({ ...context, expect: { v: 1 } }),
+			snapshotErrorWith("invalid-setting", /record of one generation.*--expect-generation/u),
 		);
+		assert.equal(helper.requests.length, 0);
+	});
+
+	test("refuses a checkpoint answered with a path or nothing instead of a descriptor, and gives the clone back", async () => {
+		for (const answer of [
+			{ ok: true, clonePath: "/images/clone.img", handle: "h" },
+			{ ok: true, handle: "h" },
+		]) {
+			const helper = await startHelper((request) => (request.op === "checkpoint" ? answer : { ok: true }));
+			await assert.rejects(
+				createSocketMountController(helper.socketPath, folders).checkpoint!({
+					...context,
+					chain: "c",
+					generation: 1,
+					baseId: "b",
+				}),
+				snapshotErrorWith(
+					"io",
+					`Mount helper "${helper.socketPath}" answered checkpoint without a file descriptor; on Linux and macOS Atomic reads a checkpoint only through the descriptor the helper sends, so nothing was saved.`,
+				),
+			);
+			assert.deepEqual(
+				helper.requests.map((request) => request.op),
+				["checkpoint", "release"],
+			);
+			assert.deepEqual(helper.requests[1], { op: "release", handle: "h" });
+		}
 	});
 
 	test("maps helper failure codes onto snapshot error codes", async () => {
@@ -623,7 +680,10 @@ describe.skipIf(process.platform === "win32")("mount helper client", () => {
 			["corrupt", "corrupt", false],
 			["dirty-log", "corrupt", false],
 			["not-mounted", "not-mounted", false],
+			["not-found", "not-mounted", false],
 			["not-attached", "not-mounted", false],
+			["not-adopted", "wrong-base", false],
+			["bad-generation", "chain-conflict", false],
 			["image-too-large", "image-too-large", false],
 			["enospc", "image-too-large", false],
 			["checkpoint-timeout", "busy", true],
@@ -639,7 +699,7 @@ describe.skipIf(process.platform === "win32")("mount helper client", () => {
 				message: `helper said ${helperCode}`,
 			}));
 			await assert.rejects(
-				createSocketMountController(helper.socketPath).mount(context),
+				createSocketMountController(helper.socketPath, folders).mount(context),
 				(error) =>
 					isSnapshotError(error) &&
 					error.code === code &&
@@ -651,27 +711,25 @@ describe.skipIf(process.platform === "win32")("mount helper client", () => {
 	});
 
 	test("a detach the helper answers with nothing attached counts as done, and other refusals still fail", async () => {
-		// A restore into a folder this machine never mounted detaches first, and the helper has nothing attached there.
-		for (const code of ["not-attached", "not-mounted"]) {
+		// A restore into a slot this machine never attached detaches first, and the helper has nothing attached there.
+		for (const code of ["not-attached", "not-mounted", "not-found"]) {
 			const helper = await startHelper(() => ({ ok: false, code, message: "The image isn't attached." }));
-			await createSocketMountController(helper.socketPath).unmount(context);
-			assert.deepEqual(helper.requests, [
-				{ op: "detach", imagePath: context.imagePath, mountPoint: context.mountPoint },
-			]);
+			await createSocketMountController(helper.socketPath, folders).unmount(context);
+			assert.deepEqual(helper.requests, [{ op: "detach", imageId: "planner-7" }]);
 		}
 		const refusing = await startHelper(() => ({ ok: false, code: "privileges", message: "no" }));
 		await assert.rejects(
-			createSocketMountController(refusing.socketPath).unmount(context),
+			createSocketMountController(refusing.socketPath, folders).unmount(context),
 			snapshotErrorWith("privileges", "no"),
 		);
-		// Only detach treats it as done: attaching an image the helper can't find still fails.
+		// Only detach treats it as done: an attach answered with not-attached still fails.
 		const attach = await startHelper(() => ({
 			ok: false,
 			code: "not-attached",
 			message: "The image isn't attached.",
 		}));
 		await assert.rejects(
-			createSocketMountController(attach.socketPath).mount(context),
+			createSocketMountController(attach.socketPath, folders).mount(context),
 			snapshotErrorWith("not-mounted", "The image isn't attached."),
 		);
 	});
@@ -679,12 +737,12 @@ describe.skipIf(process.platform === "win32")("mount helper client", () => {
 	test("writes a fallback message naming the operation when the helper gives none", async () => {
 		const withCode = await startHelper(() => ({ ok: false, code: "busy" }));
 		await assert.rejects(
-			createSocketMountController(withCode.socketPath).unmount(context),
+			createSocketMountController(withCode.socketPath, folders).unmount(context),
 			snapshotErrorWith("busy", 'Mount helper "detach" failed (busy).'),
 		);
 		const withoutCode = await startHelper(() => ({ ok: false }));
 		await assert.rejects(
-			createSocketMountController(withoutCode.socketPath).release!({ handle: "h" }),
+			createSocketMountController(withoutCode.socketPath, folders).release!({ handle: "h" }),
 			snapshotErrorWith("io", 'Mount helper "release" failed.'),
 		);
 	});
@@ -692,7 +750,7 @@ describe.skipIf(process.platform === "win32")("mount helper client", () => {
 	test("reports a reply that is not JSON as corrupt", async () => {
 		const helper = await startHelper(() => "this is not json");
 		await assert.rejects(
-			createSocketMountController(helper.socketPath).mount(context),
+			createSocketMountController(helper.socketPath, folders).mount(context),
 			snapshotErrorWith("corrupt", `Mount helper "${helper.socketPath}" returned invalid JSON.`),
 		);
 	});
@@ -701,7 +759,7 @@ describe.skipIf(process.platform === "win32")("mount helper client", () => {
 		const dir = makeTempDir();
 		const missing = join(dir, "missing.sock");
 		await assert.rejects(
-			createSocketMountController(missing).mount(context),
+			createSocketMountController(missing, folders).mount(context),
 			snapshotErrorWith(
 				"io",
 				new RegExp(`^Mount helper "${missing.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}" request failed: `, "u"),
@@ -712,7 +770,7 @@ describe.skipIf(process.platform === "win32")("mount helper client", () => {
 		const helper = await startHelper(() => ({ ok: true }));
 		chmodSync(helper.socketPath, 0o000);
 		await assert.rejects(
-			createSocketMountController(helper.socketPath).mount(context),
+			createSocketMountController(helper.socketPath, folders).mount(context),
 			snapshotErrorWith("privileges", /^Permission denied connecting to mount helper /u),
 		);
 		assert.equal(helper.requests.length, 0);
@@ -724,7 +782,7 @@ describe.skipIf(process.platform === "win32")("mount helper client", () => {
 		const reason = new Error("stop");
 		controller.abort(reason);
 		await assert.rejects(
-			createSocketMountController(helper.socketPath).mount({ ...context, signal: controller.signal }),
+			createSocketMountController(helper.socketPath, folders).mount({ ...context, signal: controller.signal }),
 			(error) => error === reason,
 		);
 		assert.equal(helper.requests.length, 0);
@@ -736,7 +794,7 @@ describe.skipIf(process.platform === "win32")("mount helper client", () => {
 		const fd = openSync(join(dir, "clone.img"), "r");
 		openFds.push(fd);
 		const helper = await startHelper(() => ({ ok: true }));
-		await createSocketMountController(helper.socketPath).release!({ fd, handle: "h1" });
+		await createSocketMountController(helper.socketPath, folders).release!({ fd, handle: "h1" });
 		assert.equal(fstatSync(fd).size, 1);
 		assert.deepEqual(helper.requests, [{ op: "release", handle: "h1" }]);
 	});
@@ -755,9 +813,14 @@ describe("choosing a mount controller", () => {
 			snapshotErrorWith("os-mismatch", /^Windows cannot create/u),
 		);
 		await assert.rejects(
-			resolveMountController({ mountHelper: join(makeTempDir(), "absent.sock"), os: "win32" }).mount({
+			resolveMountController({
+				mountHelper: join(makeTempDir(), "absent.sock"),
+				mountHelperImageDir: "/",
+				mountHelperSlotDir: "/",
+				os: "win32",
+			}).mount({
 				imagePath: "/i.img",
-				mountPoint: "/m",
+				mountPoint: "/m.root",
 				format: "xfs-raw",
 			}),
 			snapshotErrorWith("io", /^Mount helper ".*absent\.sock" request failed: /u),
