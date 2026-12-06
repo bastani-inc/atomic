@@ -1,0 +1,442 @@
+import assert from "node:assert/strict";
+import {
+	type Component,
+	getKeybindings,
+	resetCapabilitiesCache,
+	setCapabilities,
+	setKeybindings,
+	type TUI,
+} from "@bastani/atomic-tui";
+import { afterEach, beforeEach, describe, test } from "vitest";
+import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
+import {
+	type AgentPanelItem,
+	AgentPanelSourceHub,
+} from "../../packages/coding-agent/src/core/tasks/agent-panel-source.ts";
+import { initTheme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.ts";
+import { EngineCustomUiService } from "../../packages/coding-agent/src/modes/interactive-engine/engine-custom-ui.ts";
+import {
+	type InteractiveEngineCommand,
+	parseInteractiveEngineMessage,
+	serializeInteractiveEngineFrame,
+} from "../../packages/coding-agent/src/modes/interactive-engine/protocol.ts";
+import {
+	RemoteComponentController,
+	type RemoteComponentRuntime,
+	type RemoteComponentUI,
+} from "../../packages/coding-agent/src/modes/interactive-engine/remote-component.ts";
+import { showAgentPanel } from "../../packages/coding-agent/src/modes/rpc/agent-panel-bridge.ts";
+import { sleep } from "../helpers/runtime.js";
+import { stripVTControlCharacters } from "../helpers/visible-text.ts";
+
+// The focused agent panel under an engine: the host holds the whole list and moves the cursor itself, so ↑ ↓ Home End
+// never wait for a busy engine; Enter and x act on the row the host showed under the cursor (#7111).
+
+let previousKeys: ReturnType<typeof getKeybindings>;
+beforeEach(() => {
+	initTheme("dark");
+	previousKeys = getKeybindings();
+	setKeybindings(new KeybindingsManager());
+	setCapabilities({ images: null, trueColor: true, hyperlinks: true });
+});
+afterEach(() => {
+	setKeybindings(previousKeys);
+	resetCapabilitiesCache();
+});
+
+const UP = "\x1b[A";
+const DOWN = "\x1b[B";
+const ENTER = "\r";
+
+function run(id: string, state: AgentPanelItem["state"] = "running"): AgentPanelItem {
+	return { id, kind: "agent", state, name: id.slice(4), task: "stage build", elapsedMs: 1000 };
+}
+const runs = (count: number) => Array.from({ length: count }, (_, index) => run(`run:a${index}`));
+
+interface PanelPipe {
+	/** The size of each frame the engine sent, as sent. */
+	readonly frameBytes: number[];
+	readonly commands: InteractiveEngineCommand[];
+	readonly opened: string[];
+	readonly stopped: string[];
+	/** Replace the rows the panel lists. */
+	set(items: AgentPanelItem[]): void;
+	/** What the host paints now, without escape codes, once it has the frames it asked for. */
+	paint(): Promise<string[]>;
+	key(data: string): Promise<boolean | undefined>;
+	/** Hold the host's commands until released, as an engine busy with other work does. */
+	hold(on: boolean): void;
+	settle(): Promise<void>;
+	readonly closed: Promise<void>;
+	dispose(): void;
+}
+
+async function panelPipe(initial: AgentPanelItem[]): Promise<PanelPipe> {
+	let items = initial;
+	const sourceListeners = new Set<() => void>();
+	const opened: string[] = [];
+	const stopped: string[] = [];
+	const hub = new AgentPanelSourceHub();
+	hub.register({
+		items: () => items,
+		subscribe: (listener) => {
+			sourceListeners.add(listener);
+			return () => sourceListeners.delete(listener);
+		},
+		open: (id) => {
+			opened.push(id);
+			return true;
+		},
+		stop: async (id) => {
+			stopped.push(id);
+			return { ok: true };
+		},
+	});
+	const session = { extensionRunner: { getAgentPanelSourceHub: () => hub } };
+
+	const listeners: Array<(line: string) => void> = [];
+	const commands: InteractiveEngineCommand[] = [];
+	let holding = false;
+	const held: InteractiveEngineCommand[] = [];
+	const frameBytes: number[] = [];
+	const service = new EngineCustomUiService((line) => {
+		if (line.includes('"engine_custom_frame"')) frameBytes.push(Buffer.byteLength(line));
+		for (const listener of [...listeners]) listener(line);
+	}, new KeybindingsManager());
+	const runtime: RemoteComponentRuntime = {
+		onGenerationEnded: () => () => {},
+		onEngineMessage: (listener) => {
+			const forward = (line: string) => {
+				const message = parseInteractiveEngineMessage(line);
+				if (message) listener(message);
+			};
+			listeners.push(forward);
+			return () => listeners.splice(listeners.indexOf(forward), 1);
+		},
+		sendEngineCommand: (command) => {
+			commands.push(command);
+			if (holding) held.push(command);
+			else service.handleLine(serializeInteractiveEngineFrame(command));
+		},
+	};
+	let host: Component | undefined;
+	const ui: RemoteComponentUI = {
+		custom: <T>(factory: Parameters<RemoteComponentUI["custom"]>[0]) => {
+			const tui = {
+				terminal: { rows: 40, columns: 100, colorDepth: 24 },
+				requestRender() {},
+				requestImmediateRender() {},
+			} as unknown as TUI;
+			host = factory(tui, {} as never, {} as never, () => {}) as Component;
+			return new Promise<T>(() => {});
+		},
+		requestRender: () => {},
+		setWidget: (() => {}) as RemoteComponentUI["setWidget"],
+		onWidgetRelease: () => () => {},
+	};
+	const controller = new RemoteComponentController(runtime, ui, {
+		isFullscreen: () => false,
+		onRendererReplaced: () => () => {},
+	});
+	const closed = showAgentPanel(
+		session as never,
+		{
+			custom: (factory: never, options: never) => service.custom(factory, options),
+			notify: () => {},
+		} as never,
+	);
+	for (let attempt = 0; attempt < 200 && host === undefined; attempt++) await sleep(5);
+	assert.ok(host, "the focused panel opened on the host");
+	const settle = async () => {
+		for (let round = 0; round < 6; round++) {
+			host!.render(100);
+			await sleep(5);
+		}
+	};
+	return {
+		frameBytes,
+		commands,
+		opened,
+		stopped,
+		set(next) {
+			items = next;
+			for (const listener of [...sourceListeners]) listener();
+		},
+		async paint() {
+			await settle();
+			return host!.render(100).map((line) => stripVTControlCharacters(line).trimEnd());
+		},
+		key: (data) => (host as unknown as { handleInput(data: string): Promise<boolean | undefined> }).handleInput(data),
+		hold(on) {
+			holding = on;
+			if (!on) for (const command of held.splice(0)) service.handleLine(serializeInteractiveEngineFrame(command));
+		},
+		settle,
+		closed,
+		dispose() {
+			controller.dispose();
+			service.dispose();
+		},
+	};
+}
+
+const inputs = (p: PanelPipe) => p.commands.filter((command) => command.type === "engine_custom_input").length;
+/** The rows' names as painted, the cursor's marked `>`; the "more" lines as they read, and the hint as `hint`. */
+const names = (lines: readonly string[]) =>
+	lines.map((line) => {
+		const text = line.trim();
+		if (/^(↑ \d+|\+\d+) more$/.test(text)) return text;
+		if (text.includes("back to prompt")) return "hint";
+		const match = /^(∀ | {2})\S+\s+(\S+)/.exec(line);
+		return match ? `${match[1] === "∀ " ? ">" : " "}${match[2]}` : `?${text}`;
+	});
+/** The panel lists the newest run first: the name of the row at `index` of `count` runs. */
+const at = (index: number, count = 30) => `a${count - 1 - index}`;
+const rowsFrom = (from: number, to: number) => Array.from({ length: to - from }, (_, index) => ` ${at(from + index)}`);
+
+/** The same panel drawn in the host's own process, as without an engine: it moves its own cursor. */
+async function localPanel(
+	items: AgentPanelItem[],
+): Promise<{ paint(): string[]; key(data: string): void; close(): void }> {
+	const hub = new AgentPanelSourceHub();
+	hub.register({ items: () => items, subscribe: () => () => {} });
+	const session = { extensionRunner: { getAgentPanelSourceHub: () => hub } };
+	let panel: { handleInput(data: string): void; render(width: number): string[] } | undefined;
+	let finish = () => {};
+	void showAgentPanel(
+		session as never,
+		{
+			custom: async (factory: never) => {
+				const done = new Promise<void>((resolve) => {
+					finish = resolve;
+				});
+				panel = (await (factory as (...args: unknown[]) => unknown)(
+					{ requestRender() {} },
+					{},
+					new KeybindingsManager(),
+					() => finish(),
+				)) as typeof panel;
+				await done;
+				return undefined as never;
+			},
+		} as never,
+	);
+	for (let attempt = 0; attempt < 200 && panel === undefined; attempt++) await sleep(5);
+	assert.ok(panel, "the panel opened in process");
+	return {
+		paint: () => panel!.render(100).map((line) => stripVTControlCharacters(line).trimEnd()),
+		key: (data) => panel!.handleInput(data),
+		close: () => finish(),
+	};
+}
+
+describe("the focused agent panel the host moves the cursor in", () => {
+	test("shows main above 8 rows and counts the rest; ↓ moves and scrolls with no message to the engine", async () => {
+		const p = await panelPipe(runs(30));
+		try {
+			assert.deepEqual(names(await p.paint()), [" main", `>${at(0)}`, ...rowsFrom(1, 8), "+22 more", "hint"]);
+			const before = inputs(p);
+			for (let press = 0; press < 9; press++) assert.equal(await p.key(DOWN), true);
+			assert.equal(inputs(p), before, "no key went to the engine");
+			assert.deepEqual(names(await p.paint()), [
+				" main",
+				"↑ 2 more",
+				...rowsFrom(2, 9),
+				`>${at(9)}`,
+				"+20 more",
+				"hint",
+			]);
+			// Up to the first row and on to main: still the host's.
+			for (let press = 0; press < 10; press++) await p.key(UP);
+			assert.equal(inputs(p), before);
+			assert.deepEqual(names(await p.paint()).slice(0, 2), [">main", ` ${at(0)}`]);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("Enter typed while the engine is busy opens the row the host showed under the cursor", async () => {
+		const p = await panelPipe(runs(30));
+		try {
+			await p.paint();
+			p.hold(true);
+			for (let press = 0; press < 3; press++) await p.key(DOWN);
+			const enter = p.key(ENTER);
+			p.hold(false);
+			await enter;
+			await p.closed;
+			assert.deepEqual(p.opened, [`run:${at(3)}`]);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("x arms the row under the cursor; after a move there, x arms the new row and stops neither", async () => {
+		const p = await panelPipe(runs(5));
+		try {
+			await p.paint();
+			await p.key("x");
+			assert.ok((await p.paint()).at(-1)!.includes(`stop ${at(0, 5)}`), "the first x armed the first row");
+			// The move is the host's; the second x goes with the row it moved to, before any repaint.
+			await p.key(DOWN);
+			await p.key("x");
+			const hint = (await p.paint()).at(-1)!;
+			assert.match(hint, new RegExp(`Press x again within 3s to stop ${at(1, 5)}$`));
+			assert.deepEqual(p.stopped, []);
+			await p.key("x");
+			await p.settle();
+			assert.deepEqual(p.stopped, [`run:${at(1, 5)}`]);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a move on the host disarms a stop as an arrow key did, even when the cursor comes back", async () => {
+		const p = await panelPipe(runs(5));
+		try {
+			await p.paint();
+			await p.key("x");
+			await p.paint();
+			await p.key(DOWN);
+			await p.key(UP);
+			await p.key("x");
+			await p.settle();
+			assert.deepEqual(p.stopped, [], "x, ↓, ↑, x stopped the row");
+			assert.match((await p.paint()).at(-1)!, new RegExp(`Press x again within 3s to stop ${at(0, 5)}$`));
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("Enter for a row the engine no longer lists opens nothing", async () => {
+		const rows = runs(6);
+		const p = await panelPipe(rows);
+		try {
+			await p.paint();
+			await p.key(DOWN);
+			const target = `run:${at(1, 6)}`;
+			p.hold(true);
+			const enter = p.key(ENTER);
+			// The row goes before the engine reads the key the reader aimed at it.
+			p.set(rows.filter((row) => row.id !== target));
+			p.hold(false);
+			await enter;
+			await p.settle();
+			assert.deepEqual(p.opened, []);
+			// The host's cursor took the row now in its place, and Enter opens that one.
+			await p.key(ENTER);
+			await p.closed;
+			assert.deepEqual(p.opened, [`run:${at(2, 6)}`]);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("↓ on the last row goes round to main, as the engine moves it there", async () => {
+		const p = await panelPipe(runs(12));
+		try {
+			await p.paint();
+			await p.key("\x1b[F");
+			assert.deepEqual(names(await p.paint()).slice(-2), [`>${at(11, 12)}`, "hint"]);
+			const before = inputs(p);
+			await p.key(DOWN);
+			assert.equal(inputs(p), before + 1, "the wrap is the engine's");
+			const painted = names(await p.paint());
+			assert.equal(painted[0], ">main");
+			assert.equal(painted.filter((line) => line.startsWith(">")).length, 1);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("↑ on main closes the panel", async () => {
+		const p = await panelPipe(runs(3));
+		try {
+			await p.paint();
+			await p.key(UP);
+			await p.key(UP);
+			await p.closed;
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("the keys overlay takes the keys; closing it puts the cursor and the rows back", async () => {
+		const p = await panelPipe(runs(30));
+		try {
+			await p.paint();
+			for (let press = 0; press < 12; press++) await p.key(DOWN);
+			const shown = names(await p.paint());
+			await p.key("?");
+			assert.ok(
+				(await p.paint()).some((line) => line.includes("keys · agents")),
+				"the overlay is open",
+			);
+			await p.key("\x1b");
+			assert.deepEqual(names(await p.paint()), shown);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a list that fits looks exactly as the panel drawn in the host's own process, at every cursor position", async () => {
+		const rows = [
+			run("run:build"),
+			run("run:lint", "input"),
+			run("run:tests", "done"),
+			{ ...run("run:docs"), queued: 2 },
+			run("run:deploy", "failed"),
+		];
+		const p = await panelPipe(rows);
+		const local = await localPanel(rows);
+		try {
+			for (let press = 0; press <= rows.length + 1; press++) {
+				assert.deepEqual(await p.paint(), local.paint(), `after ${press} ↓`);
+				await p.key(DOWN);
+				local.key(DOWN);
+			}
+		} finally {
+			p.dispose();
+			local.close();
+		}
+	});
+
+	test("at 200 rows, a change sends the rows that changed, and a cursor move sends only the hint", async () => {
+		const many = runs(200);
+		const p = await panelPipe(many);
+		try {
+			await p.paint();
+			const sizes = (from: number) => p.frameBytes.slice(from).reduce((sum, bytes) => sum + bytes, 0);
+			const whole = sizes(0);
+			let mark = p.frameBytes.length;
+			p.set(many.map((row) => ({ ...row, elapsedMs: (row.elapsedMs ?? 0) + 1_000 })));
+			await p.paint();
+			const tick = sizes(mark);
+			mark = p.frameBytes.length;
+			p.set(many.map((row, index) => (index === 7 ? { ...row, elapsedMs: 9_000 } : { ...row, elapsedMs: 2_000 })));
+			await p.paint();
+			const oneRow = sizes(mark);
+			mark = p.frameBytes.length;
+			p.set(
+				many.map((row, index) =>
+					index === 7 || index === 190 ? { ...row, elapsedMs: 19_000 } : { ...row, elapsedMs: 2_000 },
+				),
+			);
+			await p.paint();
+			const twoRows = sizes(mark);
+			mark = p.frameBytes.length;
+			await p.key(DOWN);
+			await p.paint();
+			const move = sizes(mark);
+			if (process.env.PANEL_FRAME_BYTES) console.log(JSON.stringify({ whole, tick, oneRow, twoRows, move }));
+			// Every row's time changed: about the whole list once, not more.
+			assert.ok(tick <= whole * 1.1, `a tick sent ${tick} bytes; the whole list is ${whole}`);
+			// One row's time: that row and its selected copy.
+			assert.ok(oneRow < 2_000, `one row's change sent ${oneRow} bytes`);
+			// The engine hears of the move and repaints only what names the selected row: the hint.
+			assert.ok(move < 1_000, `a cursor move sent ${move} bytes`);
+		} finally {
+			p.dispose();
+		}
+	});
+});
