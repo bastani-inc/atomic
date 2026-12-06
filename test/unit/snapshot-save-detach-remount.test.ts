@@ -461,6 +461,59 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		}
 	});
 
+	test("an RPC save_snapshot that detaches the worktree stops the session's git watching for it, and starts it again once the worktree is mounted", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, generations, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const faux = registerFauxProvider();
+		const credentials = AuthStorage.inMemory();
+		await credentials.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
+		const modelRuntime = await ModelRuntime.create({ credentials, modelsPath: join(root, "models.json") });
+		const model = faux.getModel();
+		modelRuntime.registerProvider(model.provider, { baseUrl: model.baseUrl, api: model.api, models: [{ ...model }] });
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			modelRuntime,
+			model,
+			noTools: "all",
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+			snapshots,
+		});
+		try {
+			// On Windows a watch on the worktree's .git keeps its volume in use, so the detach would be refused.
+			const handler = createRpcCommandHandler({
+				runtimeHost: { services: { agentDir, cwd } } as never,
+				getSession: () => session as never,
+				rebindSession: async () => {},
+				output: () => {},
+				inputForm: {} as never,
+				gitWatching: { pause: () => mock.calls.push("pause git"), resume: () => mock.calls.push("resume git") },
+			});
+			edit(8192, 0xe1);
+			let before = mock.calls.length;
+
+			const saved = await handler({ id: "s", type: "save_snapshot" } as never);
+
+			assert.ok(saved?.success && saved.command === "save_snapshot", JSON.stringify(saved));
+			assert.deepEqual(mock.calls.slice(before), ["pause git", "unmount", "mount", "resume git"]);
+
+			// A save that can't mount the worktree again leaves git watching stopped: the folder isn't the worktree.
+			edit(12288, 0xe2);
+			mock.mountFails.next = true;
+			before = mock.calls.length;
+			const failed = await handler({ id: "f", type: "save_snapshot" } as never);
+
+			assert.ok(failed !== undefined && !failed.success, JSON.stringify(failed));
+			assert.deepEqual(mock.calls.slice(before), ["pause git", "unmount", "mount"]);
+			assert.equal(mock.mounted.has(cwd), false);
+			assert.deepEqual(await generations(), [1]);
+		} finally {
+			await session.dispose();
+			faux.unregister();
+		}
+	});
+
 	test("a release save that does not keep the worktree mounted still leaves it detached", async () => {
 		const mock = fakeMounts();
 		const { cwd, edit, save, generations } = await worktree(mock.controller);

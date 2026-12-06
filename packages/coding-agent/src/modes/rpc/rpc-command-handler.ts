@@ -259,6 +259,26 @@ export function createRpcCommandHandler({
 			...(rpc !== undefined && Object.keys(rpc).length > 0 ? { rpc } : {}),
 		};
 	};
+	/** Whether `leave_worktree_folder` paused git watching: only `return_to_worktree_folder` starts it again then. */
+	let gitWatchingAwayForQuit = false;
+	/**
+	 * Runs a snapshot command that may detach the session's worktree (a save, rollback or fork that saves it) with the
+	 * session's git watching paused: on Windows a watch on the worktree's `.git` keeps its volume in use, so the detach
+	 * would be refused. This process's own current folder the mount controller moves out and back itself. Watching starts
+	 * again once the worktree is seen mounted, as after the save at the end of a session.
+	 */
+	const withGitWatchingPaused = async <T>(session: AgentSession, work: () => Promise<T>): Promise<T> => {
+		const worktree = gitWatching !== undefined ? await sessionSnapshotWorktree(session) : undefined;
+		if (worktree === undefined || !worktree.saveMayDetach) return await work();
+		gitWatching?.pause();
+		try {
+			return await work();
+		} finally {
+			if (!gitWatchingAwayForQuit && (await worktree.showsWorktreeImage().catch(() => false))) {
+				gitWatching?.resume();
+			}
+		}
+	};
 	/**
 	 * The chain the session's snapshot commands act on when they name none: a chain a setting names, then the worktree's
 	 * own when it was recorded with the storage in use (the same name in another storage is another chain), then the
@@ -439,7 +459,10 @@ export function createRpcCommandHandler({
 				}
 				const worktree = await sessionSnapshotWorktree(session);
 				// Its git watching is in the worktree whatever its own folder is: it stops until the engine is back.
-				if (worktree !== undefined) gitWatching?.pause();
+				if (worktree !== undefined) {
+					gitWatching?.pause();
+					gitWatchingAwayForQuit = true;
+				}
 				const left = leaveWorktreeFolder(worktree);
 				// From now until it is back in the mounted worktree, a quit (the host gone, a signal) runs the shutdown hooks
 				// of extensions the person added only if the engine then gets back into the worktree it sees mounted: they'd
@@ -466,6 +489,7 @@ export function createRpcCommandHandler({
 				// Only back in the mounted worktree do all shutdown hooks run again, and does git watching start again.
 				if (where === "back") {
 					releaseQuitShutdownHooks(session.extensionRunner);
+					gitWatchingAwayForQuit = false;
 					gitWatching?.resume();
 				}
 				return createRpcSuccessResponse(id, command.type, { returned: where === "back" });
@@ -1072,11 +1096,13 @@ export function createRpcCommandHandler({
 				if (command.newChain !== undefined && typeof command.newChain !== "boolean") {
 					return createRpcErrorResponse(id, "save_snapshot", "Invalid newChain option: expected boolean.");
 				}
-				const report = await session.snapshots.save({
-					reason,
-					stopBackgroundWork: command.stopBackgroundWork,
-					newChain: command.newChain,
-				});
+				const report = await withGitWatchingPaused(session, () =>
+					session.snapshots.save({
+						reason,
+						stopBackgroundWork: command.stopBackgroundWork,
+						newChain: command.newChain,
+					}),
+				);
 				if (!report.saved && report.error) {
 					return createRpcErrorResponse(id, "save_snapshot", report.error.message, report.error);
 				}
@@ -1104,20 +1130,22 @@ export function createRpcCommandHandler({
 			case "rollback_snapshot": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
-					const report = await rollbackSnapshotInternal({
-						cwd: runtimeHost.services.cwd,
-						chain: command.chain,
-						defaultChain: session.sessionId || undefined,
-						ownChainInStorageOnly: true,
-						// The command came over the wire untyped: rollbackSnapshot checks it names one well-typed target.
-						...({
-							generation: command.generation,
-							snapshotId: command.snapshotId,
-						} as import("../../core/snapshots/types.js").SnapshotRollbackTarget),
-						agentDir: runtimeHost.services.agentDir,
-						...(sdkOptions !== undefined ? { snapshots: sdkOptions } : {}),
-						rpc: rpcSnapshotsOverride,
-					});
+					const report = await withGitWatchingPaused(session, () =>
+						rollbackSnapshotInternal({
+							cwd: runtimeHost.services.cwd,
+							chain: command.chain,
+							defaultChain: session.sessionId || undefined,
+							ownChainInStorageOnly: true,
+							// The command came over the wire untyped: rollbackSnapshot checks it names one well-typed target.
+							...({
+								generation: command.generation,
+								snapshotId: command.snapshotId,
+							} as import("../../core/snapshots/types.js").SnapshotRollbackTarget),
+							agentDir: runtimeHost.services.agentDir,
+							...(sdkOptions !== undefined ? { snapshots: sdkOptions } : {}),
+							rpc: rpcSnapshotsOverride,
+						}),
+					);
 					return createRpcSuccessResponse(id, "rollback_snapshot", report);
 				} catch (error) {
 					return createRpcErrorResponse(id, "rollback_snapshot", formatRpcErrorMessage(error), error);
@@ -1126,22 +1154,24 @@ export function createRpcCommandHandler({
 			case "fork_snapshot": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
-					const report = await forkSnapshotInternal({
-						...(command.fromChain !== undefined ? { fromChain: command.fromChain } : {}),
-						// Without `fromChain` or `newChain`, a fork copies a generation of the session's chain, read from
-						// the same settings, in the session's folder, as the storage it is read from.
-						configCwd: runtimeHost.services.cwd,
-						sourceFromSession: { defaultChain: session.sessionId || undefined },
-						...(command.newChain !== undefined
-							? { newChain: command.newChain, cwd: runtimeHost.services.cwd }
-							: {}),
-						generation: command.generation,
-						snapshotId: command.snapshotId,
-						chain: command.chain,
-						agentDir: runtimeHost.services.agentDir,
-						...(sdkOptions !== undefined ? { snapshots: sdkOptions } : {}),
-						rpc: rpcSnapshotsOverride,
-					});
+					const report = await withGitWatchingPaused(session, () =>
+						forkSnapshotInternal({
+							...(command.fromChain !== undefined ? { fromChain: command.fromChain } : {}),
+							// Without `fromChain` or `newChain`, a fork copies a generation of the session's chain, read from
+							// the same settings, in the session's folder, as the storage it is read from.
+							configCwd: runtimeHost.services.cwd,
+							sourceFromSession: { defaultChain: session.sessionId || undefined },
+							...(command.newChain !== undefined
+								? { newChain: command.newChain, cwd: runtimeHost.services.cwd }
+								: {}),
+							generation: command.generation,
+							snapshotId: command.snapshotId,
+							chain: command.chain,
+							agentDir: runtimeHost.services.agentDir,
+							...(sdkOptions !== undefined ? { snapshots: sdkOptions } : {}),
+							rpc: rpcSnapshotsOverride,
+						}),
+					);
 					return createRpcSuccessResponse(id, "fork_snapshot", report);
 				} catch (error) {
 					return createRpcErrorResponse(id, "fork_snapshot", formatRpcErrorMessage(error), error);
