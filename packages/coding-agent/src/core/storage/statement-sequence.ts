@@ -71,7 +71,7 @@ export function sequenceRunner(executor: SqliteExecutor): RunSequence | undefine
 /**
  * Sends `statements` as the last calls of a transaction, so its commit goes out right behind them instead of after their
  * answers: one round trip for the writes and the commit together. Returns false, having sent nothing, when they cannot
- * go that way (too many for one request, or text holding NUL); the caller then runs them as it would otherwise. After it
+ * go that way (too large for one request, or text holding NUL); the caller then runs them as it would otherwise. After it
  * returns true the transaction takes no more calls, and its callback must return without awaiting anything more: the
  * statements' failures, if any, are the transaction's, and nothing commits.
  */

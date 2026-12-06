@@ -230,6 +230,7 @@ const handlers = {
 	lead: (request) => lead(request.statements),
 	// \`repeat\`, then each statement, in one request: the statements the caller would send one at a time, in the same
 	// order, each prepared when it is reached. The caller's abort flag is read where the caller would check its signal.
+	// A statement without its text has the text of the statement before it.
 	sequence: (request) => {
 		const abort = request.abort === undefined ? undefined : new Int32Array(request.abort);
 		const aborted = () => abort !== undefined && Atomics.load(abort, 0) !== 0;
@@ -245,10 +246,12 @@ const handlers = {
 				repeated++;
 			}
 		}
-		for (const { sql, params, script } of request.statements) {
+		let sql;
+		for (const next of request.statements) {
 			if (aborted()) return { aborted: true };
-			if (script === true) database.exec(sql);
-			else statement(sql).run(...params);
+			if (next.sql !== undefined) sql = next.sql;
+			if (next.script === true) database.exec(sql);
+			else statement(sql).run(...next.params);
 		}
 		return { repeated };
 	},
@@ -387,9 +390,13 @@ parentPort.on("message", (request) => {
 export interface SequenceRequest {
 	readonly kind: "sequence";
 	readonly repeat?: SqliteSequence["repeat"];
-	readonly statements: readonly SequencedStatement[];
+	/** Each statement's text is left out where it is the text of the statement before it in the request. */
+	readonly statements: readonly SequenceRequestStatement[];
 	readonly abort?: SharedArrayBuffer;
 }
+
+/** A statement of a {@link SequenceRequest}: without `sql`, the SQL of the statement before it in the request. */
+export type SequenceRequestStatement = Omit<SequencedStatement, "sql"> & { readonly sql?: string };
 
 /**
  * What a sequence request is answered with: how many runs of `repeat` changed `minChanges` rows or more, or that it

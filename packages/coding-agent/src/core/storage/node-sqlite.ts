@@ -91,6 +91,7 @@ import {
 	type ReadTransactionRequest,
 	type SequenceAnswer,
 	type SequenceRequest,
+	type SequenceRequestStatement,
 	STATEMENT_CACHE_SIZE,
 	ThreadConnection,
 } from "./node-sqlite-thread.js";
@@ -1270,6 +1271,30 @@ interface TransactionLead {
 const BEGIN_CONTENDED = Symbol("begin-contended");
 
 /**
+ * The most bytes of statements a transaction's callback hands its end (`transactionFinisher`): up to this much, however
+ * many statements, they go to the connection's thread in one request with the end, so the thread runs them and the
+ * commit without waiting for the calling thread in between (#7133). Each statement's text counts once for a run of
+ * statements with the same text, which the request carries once.
+ */
+const FINISH_REQUEST_BYTES = 8 * 1024 * 1024;
+
+/** The bytes of `statements` as a sequence request carries them (see {@link FINISH_REQUEST_BYTES}). */
+function sequenceRequestBytes(statements: readonly SequencedStatement[]): number {
+	let bytes = 0;
+	let sql: string | undefined;
+	for (const statement of statements) {
+		if (statement.sql !== sql) bytes += statement.sql.length;
+		sql = statement.sql;
+		for (const value of statement.params) {
+			if (typeof value === "string") bytes += value.length;
+			else if (isUint8Array(value)) bytes += value.byteLength;
+			else bytes += 8;
+		}
+	}
+	return bytes;
+}
+
+/**
  * Where a transaction's callback hands its last statements (`transactionFinisher`): kept until the callback returns,
  * then sent in one request with `end`, its COMMIT or its savepoint's RELEASE. A callback that throws instead sends none.
  */
@@ -2180,7 +2205,7 @@ class NodeSqliteDatabase implements SqliteDatabase {
 						}
 					}
 					const remaining = skip === 0 ? statements : statements.slice(skip);
-					if (remaining.length >= MAX_SEQUENCE_REQUEST_STATEMENTS) return false;
+					if (sequenceRequestBytes(remaining) > FINISH_REQUEST_BYTES) return false;
 					ledBy("", []);
 					finish.statements = remaining.map(({ sql, params, script }) =>
 						sendableStatement({ sql, params: snapshotParams(params), ...(script === true ? { script } : {}) }),
@@ -2239,19 +2264,23 @@ class NodeSqliteDatabase implements SqliteDatabase {
 			await this.executor.exec(end.sql);
 			return;
 		}
-		await this.sendSequence(this.connection, { statements: [...statements, end] }, () => true);
+		// The callback's last statements and the end in one request, however many they are (see `FINISH_REQUEST_BYTES`).
+		await this.sendSequence(this.connection, { statements: [...statements, end] }, () => true, statements.length + 1);
 	}
 
 	/**
 	 * Sends `sequence` to the connection's thread: `repeat` with the first statements as one request, and the rest in
-	 * requests of at most `MAX_SEQUENCE_REQUEST_STATEMENTS`, each taken from `statements` and sent once the one before it
-	 * has run. The thread reads the signal, through a flag shared with it, where a caller running the statements one at a
-	 * time would check it. A statement whose text holds NUL fails as `run` fails it, after the statements before it ran.
+	 * requests of at most `perRequest` statements, `MAX_SEQUENCE_REQUEST_STATEMENTS` unless given, each taken from
+	 * `statements` and sent once the one before it has run. A request carries a statement's text once for a run of
+	 * statements with the same text. The thread reads the signal, through a flag shared with it, where a caller running
+	 * the statements one at a time would check it. A statement whose text holds NUL fails as `run` fails it, after the
+	 * statements before it ran.
 	 */
 	private async sendSequence(
 		connection: ThreadConnection,
 		{ repeat, statements, signal }: SqliteSequence,
 		active: () => boolean,
+		perRequest = MAX_SEQUENCE_REQUEST_STATEMENTS,
 	): Promise<number> {
 		const repeats = repeat !== undefined && repeat.times > 0 ? repeat : undefined;
 		const repeatInvalid = repeats === undefined ? -1 : invalidTextParam(repeats.statement.params);
@@ -2266,8 +2295,9 @@ class NodeSqliteDatabase implements SqliteDatabase {
 			let taken = false;
 			let repeated = 0;
 			for (let first = true; !taken || first; first = false) {
-				const batch: SequencedStatement[] = [];
-				while (!taken && batch.length < MAX_SEQUENCE_REQUEST_STATEMENTS) {
+				const batch: SequenceRequestStatement[] = [];
+				let sql: string | undefined;
+				while (!taken && batch.length < perRequest) {
 					const next = pending.next();
 					if (next.done === true) {
 						taken = true;
@@ -2278,7 +2308,12 @@ class NodeSqliteDatabase implements SqliteDatabase {
 						taken = true;
 						break;
 					}
-					batch.push(sendableStatement(next.value));
+					const sendable = sendableStatement(next.value);
+					if (sendable.sql === sql) {
+						const { sql: _same, ...rest } = sendable;
+						batch.push(rest);
+					} else batch.push(sendable);
+					sql = sendable.sql;
 				}
 				if (batch.length === 0 && !(first && repeats !== undefined)) continue;
 				if (!active()) throw new StorageTransactionClosedError();

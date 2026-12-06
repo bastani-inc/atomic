@@ -315,6 +315,37 @@ interface SharedForkDonor {
 	readonly ordered: boolean;
 }
 
+/**
+ * Which entries of a fork share its source's rows, and the statements of the rows it stores, built from the entries
+ * alone (see `SqlSessionStore.sharedRowsPlan`).
+ */
+interface SharedRowsPlan {
+	/** Where each entry is: the source's seq of the row it shares, or undefined for an entry the child stores. */
+	readonly places: readonly (number | undefined)[];
+	/** The last source seq `places` names, 0 for none: the plan holds for a source that stores rows through it. */
+	readonly through: number;
+	/** The statements of each run of entries the child stores as `create` stores them, by the run's first index. */
+	readonly ownRuns: ReadonlyMap<number, readonly SqliteStatement[]>;
+	/** The search texts of the entries the child stores. */
+	readonly texts: readonly SqliteStatement[];
+	/** The blobs the child's own rows name, which it copies. */
+	readonly hashes: ReadonlySet<string>;
+	/** Whether the child stores a receipt's row as its source stores it. */
+	readonly copiesReceipts: boolean;
+}
+
+/** What a fork from the entries a caller holds stores, built before its transaction begins (#7133). */
+interface PreparedEntriesFork {
+	/** The child's session row and its search texts. */
+	readonly summary: {
+		readonly statement: SqliteStatement;
+		readonly texts: readonly SessionSummaryText[];
+		readonly epoch: string;
+	};
+	/** The plan where the fork may share its source's rows, for a source that still stores every row the fork read. */
+	readonly shared?: SharedRowsPlan;
+}
+
 /** The donor's segments name a session the fork did not lock: the fork runs again, locking it too (#6560). */
 class ForkSourcesMoved extends Error {
 	constructor() {
@@ -2114,6 +2145,8 @@ export class SqlSessionStore implements SessionStore {
 			(!this.sharedHistorySeen || source.epoch === undefined)
 		)
 			return undefined;
+		// Built before the transaction, which then holds the write lock for the reads and the inserts only (#7133).
+		const prepared = this.prepareEntriesFork(header, entries, source);
 		for (let attempt = 0, ordered = false; ; attempt++) {
 			// As a streamed fork's: once this store has seen shared history, the reads that lock the source go out first.
 			const reads = this.sharedHistorySeen
@@ -2122,7 +2155,7 @@ export class SqlSessionStore implements SessionStore {
 			try {
 				// The schema check goes out with the fork's first reads, as a `create`'s does: its writes wait for it.
 				return await this.transactionCheckedAlongside(
-					(tx, checked) => this.writeEntriesFork(tx, checked, header, entries, source, reads),
+					(tx, checked) => this.writeEntriesFork(tx, checked, header, entries, source, reads, prepared),
 					this.sessionWrite(header.id, ...(reads === undefined ? [] : sharedForkLeading(reads))),
 				);
 			} catch (error) {
@@ -2139,6 +2172,7 @@ export class SqlSessionStore implements SessionStore {
 	 * added, and their blobs. Otherwise the entries are stored as `create` stores them, receipts as the source stores
 	 * them. Undefined, with nothing written, for entries with neither receipts nor blobs that share nothing: `create`
 	 * then stores them, needing nothing of the source, so a source that changed or went away meanwhile does not fail it.
+	 * `prepared` is what {@link prepareEntriesFork} built before the transaction.
 	 */
 	private async writeEntriesFork(
 		tx: SqliteExecutor,
@@ -2147,6 +2181,7 @@ export class SqlSessionStore implements SessionStore {
 		entries: readonly SessionEntry[],
 		source: ForkArchiveSource,
 		reads: SharedForkReads | undefined,
+		prepared: PreparedEntriesFork,
 	): Promise<(SessionWriteResult & { remainingBlobs: readonly string[] }) | undefined> {
 		const needsSource = source.receipts.size > 0 || source.hashes.length > 0;
 		let shared: SharedForkDonor | undefined;
@@ -2177,7 +2212,7 @@ export class SqlSessionStore implements SessionStore {
 			if (ref && (source.sessionId !== ref.sessionId || donor.epoch !== ref.epoch || donor.lastSeq < ref.seq))
 				throw new SessionConflictError(ref.sessionId, ref.seq, donor.lastSeq);
 		}
-		const summary = this.summaryWrite(header.id, { header, entries, lastSeq: entries.length });
+		const { summary } = prepared;
 		await checked;
 		// As `create`: the rows a deleted session with the child's ID left for forks go first. Without shared history, no
 		// session left any.
@@ -2195,32 +2230,20 @@ export class SqlSessionStore implements SessionStore {
 			await this.finishFork(tx, header.id);
 			return { lastSeq: entries.length, epoch: summary.epoch, remainingBlobs };
 		}
-		// Where each entry is: at the source's seq for one it stores unchanged, or undefined for one the child stores. A
-		// segment names the source's rows in increasing order, each once: an entry out of that order is stored.
-		const places: (number | undefined)[] = [];
-		const stored = storedRows(source.sessionId, source.epoch);
-		let sharedThrough = 0;
-		for (const entry of entries) {
-			const seq = source.receipts.get(entry.id)?.seq ?? stored?.seqOf(entry, sharedThrough);
-			const shares = seq !== undefined && seq > sharedThrough && seq <= donor.lastSeq;
-			if (shares) sharedThrough = seq;
-			places.push(shares ? seq : undefined);
-		}
-		// A shared row's blob is read where its source stores it; only the child's own rows copy theirs.
-		const hashes = new Set<string>();
-		let copiesReceipts = false;
-		for (const [index, entry] of entries.entries()) {
-			if (places[index] !== undefined) continue;
-			copiesReceipts ||= source.receipts.has(entry.id);
-			if (entry.type !== "custom" || entry.customType !== "atomic.tool-output") continue;
-			const hash = (entry.data as { hash?: string } | undefined)?.hash;
-			if (typeof hash === "string" && source.hashes.includes(hash)) hashes.add(hash);
-		}
-		const statements = this.sharedEntriesForkWrites(tables, header, entries, places, source, shared!, summary.texts);
+		// The plan built before the transaction holds while the source stores every row it shares: in the generation the
+		// entries were read in, compared above, rows are only added. Otherwise it is made again for the source as it is.
+		const plan =
+			prepared.shared !== undefined && prepared.shared.through <= donor.lastSeq
+				? prepared.shared
+				: this.sharedRowsPlan(header.id, entries, source, donor.lastSeq, summary.texts);
+		const { hashes, copiesReceipts } = plan;
+		const statements = [...this.sharedEntriesForkWrites(tables, header, entries, plan, source, shared!)];
 		if (!copiesReceipts && hashes.size === 0) {
 			// Every row the child stores is written whole from what it holds: nothing to check after them, so they are the
-			// transaction's last writes, and go out with its commit where the connection is pipelined.
-			await this.writeEntries(tx, summary.statement, [...statements, this.forkVersionStep(header.id)]);
+			// transaction's last writes. Built already, they go to the database with its commit, all of them where the
+			// connection takes them in one request, so the write lock is not held between their answers (#7133).
+			const last = [summary.statement, ...statements, this.forkVersionStep(header.id)];
+			if (transactionFinisher(tx)?.(last) !== true) await this.writeEntries(tx, summary.statement, last.slice(1));
 			return { lastSeq: entries.length, epoch: summary.epoch, remainingBlobs: [] };
 		}
 		const remainingBlobs = await writes.around(async () => {
@@ -2239,18 +2262,99 @@ export class SqlSessionStore implements SessionStore {
 	}
 
 	/**
+	 * Which of `entries`, a fork's, share the rows of its source in the generation they were read in, and the statements
+	 * of the others, built from the entries alone: what a fork with shared history needs besides the source's segments
+	 * (#6560). `lastSeq` bounds the source's seqs it may name; `texts` are the entries' search texts.
+	 */
+	private sharedRowsPlan(
+		child: string,
+		entries: readonly SessionEntry[],
+		source: ForkArchiveSource,
+		lastSeq: number,
+		texts: readonly SessionSummaryText[],
+	): SharedRowsPlan {
+		// Where each entry is: at the source's seq for one it stores unchanged, or undefined for one the child stores. A
+		// segment names the source's rows in increasing order, each once: an entry out of that order is stored.
+		const places: (number | undefined)[] = [];
+		const stored = storedRows(source.sessionId, source.epoch);
+		let sharedThrough = 0;
+		for (const entry of entries) {
+			const seq = source.receipts.get(entry.id)?.seq ?? stored?.seqOf(entry, sharedThrough);
+			const shares = seq !== undefined && seq > sharedThrough && seq <= lastSeq;
+			if (shares) sharedThrough = seq;
+			places.push(shares ? seq : undefined);
+		}
+		// A shared row's blob is read where its source stores it; only the child's own rows copy theirs.
+		const hashes = new Set<string>();
+		let copiesReceipts = false;
+		for (const [index, entry] of entries.entries()) {
+			if (places[index] !== undefined) continue;
+			copiesReceipts ||= source.receipts.has(entry.id);
+			if (entry.type !== "custom" || entry.customType !== "atomic.tool-output") continue;
+			const hash = (entry.data as { hash?: string } | undefined)?.hash;
+			if (typeof hash === "string" && source.hashes.includes(hash)) hashes.add(hash);
+		}
+		// Each run of entries the child stores as `create` stores them, as `receiptForkWrites` meets it.
+		const ownRuns = new Map<number, readonly SqliteStatement[]>();
+		for (let index = 0; index < entries.length; ) {
+			if (places[index] !== undefined || source.receipts.has(entries[index]!.id)) {
+				index++;
+				continue;
+			}
+			let end = index + 1;
+			while (end < entries.length && places[end] === undefined && !source.receipts.has(entries[end]!.id)) end++;
+			ownRuns.set(index, [...this.entryWrites(child, entries.slice(index, end), index, [], false)]);
+			index = end;
+		}
+		return {
+			places,
+			through: sharedThrough,
+			ownRuns,
+			// The search texts of shared rows are the source's, read through the child's view.
+			texts: [
+				...this.entryWrites(
+					child,
+					[],
+					0,
+					texts.filter((text) => places[text.index] === undefined),
+					false,
+				),
+			],
+			hashes,
+			copiesReceipts,
+		};
+	}
+
+	/**
+	 * What a fork from `entries` stores, built before its transaction (#7133): its session row and, where it may share
+	 * its source's rows, the plan of {@link sharedRowsPlan} for a source that still stores every row it read. Encoding the
+	 * entries is most of a fork's work; the transaction is left the reads, the segments and the inserts.
+	 */
+	private prepareEntriesFork(
+		header: SessionRecordHeader,
+		entries: readonly SessionEntry[],
+		source: ForkArchiveSource,
+	): PreparedEntriesFork {
+		const summary = this.summaryWrite(header.id, { header, entries, lastSeq: entries.length });
+		if (!this.sharedHistorySeen || source.epoch === undefined) return { summary };
+		return {
+			summary,
+			shared: this.sharedRowsPlan(header.id, entries, source, Number.MAX_SAFE_INTEGER, summary.texts),
+		};
+	}
+
+	/**
 	 * The statements of a fork from `entries` with shared history (#6560), in seq order, after its session row: the
-	 * segments that name the rows `places` puts in the source, each entry it does not as {@link entryForkWrites} stores it,
+	 * segments that name the rows `plan` puts in the source, each entry it does not as {@link entryForkWrites} stores it,
 	 * the search texts of those, and the lineage row. Throws, before the last of them, unless the segments are well formed.
 	 */
 	private *sharedEntriesForkWrites(
 		tables: ForkViewTables,
 		header: SessionRecordHeader,
 		entries: readonly SessionEntry[],
-		places: readonly (number | undefined)[],
+		plan: SharedRowsPlan,
 		source: ForkArchiveSource,
 		donor: SharedForkDonor,
-		texts: readonly SessionSummaryText[],
 	): Generator<CountedStatement> {
 		const lineage = this.lineageTables();
 		const runs = new ForkSegmentRuns(lineage, header.id, {
@@ -2258,16 +2362,10 @@ export class SqlSessionStore implements SessionStore {
 			segments: donor.segments,
 			length: donor.lastSeq,
 		});
-		yield* this.receiptForkWrites(tables, header.id, entries, source, donor.lastSeq, places, runs);
+		const { places } = plan;
+		yield* this.receiptForkWrites(tables, header.id, entries, source, donor.lastSeq, places, runs, plan.ownRuns);
 		yield* runs.drain();
-		// The search texts of shared rows are the source's, read through the child's view.
-		yield* this.entryWrites(
-			header.id,
-			[],
-			0,
-			texts.filter((text) => places[text.index] === undefined),
-			false,
-		);
+		yield* plan.texts;
 		assertForkSegments(header.id, runs.segments, entries.length);
 		yield forkLineageWrite(lineage, header.id, { parentId: source.sessionId, cutSeq: donor.lastSeq });
 		// The links of the entries the child stores, behind every one of them, in seq order (see `forkLinks`).
@@ -2304,7 +2402,8 @@ export class SqlSessionStore implements SessionStore {
 	 * and chunks copied in two statements whatever their size, and a run of others as `create` stores them, several rows
 	 * a statement. A receipt's row that names another entry fails the fork: the source changed under it. With `places`
 	 * and `runs`, an entry `places` puts in the source is named by `runs`' segments instead, and the segments before an
-	 * entry the child stores go first, for the snapshot index's triggers.
+	 * entry the child stores go first, for the snapshot index's triggers. `ownRuns` holds the statements of runs of
+	 * entries stored as `create` stores them, built already, by the index of their first entry.
 	 */
 	private *receiptForkWrites(
 		tables: ForkViewTables,
@@ -2314,6 +2413,7 @@ export class SqlSessionStore implements SessionStore {
 		donorLastSeq: number,
 		places: readonly (number | undefined)[] = [],
 		runs?: ForkSegmentRuns,
+		ownRuns?: ReadonlyMap<number, readonly SqliteStatement[]>,
 	): Generator<CountedStatement> {
 		// The run of entries stored as `create` stores them, from `from`, not yet written.
 		let from = 0,
@@ -2328,7 +2428,8 @@ export class SqlSessionStore implements SessionStore {
 				own++;
 				continue;
 			}
-			if (own > 0) yield* this.entryWrites(child, entries.slice(from, from + own), from, [], false);
+			if (own > 0)
+				yield* ownRuns?.get(from) ?? this.entryWrites(child, entries.slice(from, from + own), from, [], false);
 			own = 0;
 			if (seq !== undefined) {
 				runs!.add(seq, index + 1, entry.id);
@@ -2338,7 +2439,8 @@ export class SqlSessionStore implements SessionStore {
 			if (runs !== undefined) yield* runs.drain();
 			yield* this.entryForkWrites(tables, child, index, entry, source, donorLastSeq);
 		}
-		if (own > 0) yield* this.entryWrites(child, entries.slice(from, from + own), from, [], false);
+		if (own > 0)
+			yield* ownRuns?.get(from) ?? this.entryWrites(child, entries.slice(from, from + own), from, [], false);
 	}
 
 	/** The statements of {@link receiptForkWrites} that store `entry`, at index `index` of the fork's entries. */

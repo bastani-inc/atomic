@@ -451,6 +451,58 @@ test("transactionFinisher strips an already-executed leading prefix when a later
 	assert.deepEqual(await itemValues(database), []);
 });
 
+const insertItem = (value: string): SqliteStatement => ({
+	sql: "INSERT INTO items (value) VALUES (?)",
+	params: [value],
+});
+
+test("a transaction's last statements go with its commit in one request however many there are, their shared text sent once (#7133)", async () => {
+	const { database } = await openFile();
+	const sent = recordRequests();
+	const values = Array.from({ length: 600 }, (_, index) => `v${index}`);
+	await database.transaction(async (tx) => {
+		assert.equal(transactionFinisher(tx)?.(values.map(insertItem)), true);
+	});
+	const sequences = sent.filter((request) => request.kind === "sequence");
+	assert.equal(sequences.length, 1);
+	const [sequence] = sequences;
+	assert.ok(sequence?.kind === "sequence");
+	assert.equal(sequence.statements.length, 601);
+	// The insert's text goes with its first statement only, and the end's with its own.
+	assert.deepEqual(
+		sequence.statements.flatMap((statement) => (statement.sql === undefined ? [] : [statement.sql])),
+		[insertItem("").sql, "COMMIT"],
+	);
+	assert.deepEqual(await itemValues(database), values);
+});
+
+test("a statement that fails among hundreds handed to the commit leaves nothing of the transaction (#7133)", async () => {
+	const { database } = await openFile();
+	const statements = Array.from({ length: 600 }, (_, index) =>
+		index === 400 ? { sql: "INSERT INTO absent (value) VALUES (?)", params: ["x"] } : insertItem(`v${index}`),
+	);
+	await assert.rejects(
+		database.transaction(async (tx) => {
+			await tx.run("INSERT INTO items (value) VALUES (?)", "before");
+			assert.equal(transactionFinisher(tx)?.(statements), true);
+		}),
+		StorageUnavailableError,
+	);
+	assert.deepEqual(await itemValues(database), []);
+});
+
+test("statements of more than 8 MiB are not handed to the commit, and nothing of them is sent (#7133)", async () => {
+	const { database } = await openFile();
+	const sent = recordRequests();
+	const large = Array.from({ length: 9 }, (_, index) => insertItem(`${index}`.padEnd(1024 * 1024, "x")));
+	await database.transaction(async (tx) => {
+		assert.equal(transactionFinisher(tx)?.(large), false);
+		for (const { sql, params } of large) await tx.run(sql, ...params);
+	});
+	assert.equal(sent.filter((request) => request.kind === "sequence").length, 0);
+	assert.equal((await itemValues(database)).length, 9);
+});
+
 test("post-finish calls fail with StorageTransactionClosedError without reaching the connection (#6706)", async () => {
 	const { database } = await openFile();
 	const sent = recordRequests();

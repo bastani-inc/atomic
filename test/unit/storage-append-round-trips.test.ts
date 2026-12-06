@@ -163,7 +163,8 @@ function requestBytes(request: ConnectionRequest): number {
 				: [];
 	let bytes = 0;
 	for (const { sql, params } of statements) {
-		bytes += sql.length;
+		// A sequence request carries a statement's text once for a run of statements with the same text.
+		bytes += sql?.length ?? 0;
 		for (const value of params)
 			bytes += typeof value === "string" ? value.length : value instanceof Uint8Array ? value.byteLength : 8;
 	}
