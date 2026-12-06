@@ -3,8 +3,11 @@ import { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, test } from "vitest";
-import { registerContactSupervisorTool } from "../../packages/intercom/contact-supervisor-tool.js";
+import { describe, test, vi } from "vitest";
+import {
+	PROGRESS_UPDATE_ANSWER_WAIT_MS,
+	registerContactSupervisorTool,
+} from "../../packages/intercom/contact-supervisor-tool.js";
 import {
 	ForegroundDetachHandoff,
 	handleForegroundInboundDelivery,
@@ -94,6 +97,8 @@ function fixture(kind: "intercom" | "supervisor", options: FixtureOptions = {}) 
 		};
 	}> = [];
 	const waiterCalls: Array<{ from: string; replyTo: string }> = [];
+	const appended: Array<{ customType: string; data: unknown }> = [];
+	const reported: Array<{ from: SessionInfo; message: Message }> = [];
 	const emitter = new EventEmitter();
 	let connectCalls = 0;
 	let resolverCalls = 0;
@@ -149,7 +154,9 @@ function fixture(kind: "intercom" | "supervisor", options: FixtureOptions = {}) 
 		registerTool(value: Tool) {
 			tool = value;
 		},
-		async appendEntry() {},
+		async appendEntry(customType: string, data: unknown) {
+			appended.push({ customType, data });
+		},
 	};
 	const common = {
 		ensureConnected: async () => {
@@ -192,6 +199,7 @@ function fixture(kind: "intercom" | "supervisor", options: FixtureOptions = {}) 
 			pi as never,
 			{
 				...common,
+				reportProgressUpdateOutcome: (from: SessionInfo, message: Message) => reported.push({ from, message }),
 				childOrchestratorMetadata: {
 					orchestratorTarget: "parent",
 					runId: "run",
@@ -213,6 +221,8 @@ function fixture(kind: "intercom" | "supervisor", options: FixtureOptions = {}) 
 		},
 		sent,
 		waiterCalls,
+		appended,
+		reported,
 		get waiter() {
 			return slot.pending()[0];
 		},
@@ -752,6 +762,62 @@ describe("registered blocking intercom tools", () => {
 
 		assert.equal(result.isError, false);
 		assert.equal(result.content[0]?.text, "Message sent to parent");
+	});
+
+	test("contact_supervisor progress_update returns before a busy supervisor saves it, and reports later how it ended (#7111)", async () => {
+		// The supervisor's session is busy: the broker answers only once it saved the update, or gave up waiting.
+		const uncertain = deferred();
+		const busy = fixture("supervisor", {
+			supervisorSendGate: uncertain.promise,
+			supervisorSendResult: {
+				delivered: false,
+				reasonCode: "outcome_unknown",
+				reason:
+					"The recipient did not confirm that it saved the message in time, so whether it arrived is uncertain: it may still save and show it. Check with the recipient before sending it again, because a new send is a new message.",
+			},
+		});
+		const started = performance.now();
+		const returned = await busy.tool.execute(
+			"call",
+			{ reason: "progress_update", message: "Halfway" },
+			undefined,
+			undefined,
+			context,
+		);
+		assert.ok(
+			performance.now() - started < PROGRESS_UPDATE_ANSWER_WAIT_MS + 2_000,
+			"the call does not wait for the save",
+		);
+		assert.equal(returned.isError, false);
+		assert.equal(
+			returned.content[0]?.text,
+			"Progress update sent to supervisor parent. Its session has not confirmed saving it yet; if it does not arrive as sent while this session is open, a message here says so.",
+		);
+		assert.equal(busy.reported.length, 0);
+		uncertain.release();
+		await vi.waitFor(() => assert.equal(busy.reported.length, 1));
+		const [report] = busy.reported;
+		assert.equal(report!.from.id, "parent-id");
+		// Delivery feedback, with the whole card in the message the inbox saves.
+		assert.match(report!.message.replyError ?? "", /^Message to "parent": outcome unknown, it may still arrive\. /);
+		assert.equal(
+			report!.message.content.text,
+			`Your progress update to parent did not arrive as sent.\n\nUpdate:\n> Halfway\n\n${report!.message.replyError}`,
+		);
+		assert.deepEqual(busy.appended, [], "an update that may not have arrived is not recorded as sent");
+
+		// A late delivery is recorded as sent, and the subagent hears nothing more.
+		const saved = deferred();
+		const slow = fixture("supervisor", { supervisorSendGate: saved.promise });
+		await slow.tool.execute("call", { reason: "progress_update", message: "Halfway" }, undefined, undefined, context);
+		saved.release();
+		await vi.waitFor(() =>
+			assert.deepEqual(
+				slow.appended.map(({ customType }) => customType),
+				["intercom_sent"],
+			),
+		);
+		assert.deepEqual(slow.reported, []);
 	});
 
 	test("contact_supervisor progress_update to a supervisor without a live session is queued, not failed (#4639)", async () => {

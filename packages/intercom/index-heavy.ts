@@ -1896,6 +1896,21 @@ export default function piIntercomExtension(atomic: ExtensionAPI, testOverrides:
   registerContactSupervisorTool(atomic, {
     childOrchestratorMetadata: currentChildOrchestratorMetadata,
     retrySupervisorAuthorization,
+    // Saved like any arriving message first, so a restart before the card is written still shows it once.
+    reportProgressUpdateOutcome: (from, message) => {
+      const liveContext = getLiveContext();
+      if (!liveContext) return;
+      const generation = runtimeGeneration;
+      // Built as a replay from the saved inbox builds it, so the card is the same before and after a restart.
+      const entry = buildInboundEntry(from, message);
+      void durableInbox.receive(from, message, undefined, () => {}).then(async (arrival) => {
+        if (arrival !== "fresh") return;
+        await retryStableDelivery({
+          deliver: () => sendIncomingMessage(entry, "trigger", generation, false),
+          isCurrent: () => Boolean(getLiveContext(liveContext, generation)),
+        });
+      }).catch(() => {});
+    },
     ensureConnected,
     syncPresenceIdentity,
     resolveSessionTarget: resolveSessionTargetId,
