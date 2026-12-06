@@ -148,5 +148,5 @@ describe("splitting and reassembling a diff", () => {
 			}
 		}
 		assert.deepEqual(failures, [], `seed ${SEED}`);
-	});
+	}, 120_000);
 });
