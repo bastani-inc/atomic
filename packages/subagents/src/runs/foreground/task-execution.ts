@@ -451,6 +451,8 @@ export interface QueuedSubagentChildStart {
 const queuedChildren = new Map<
 	string,
 	{
+		/** The child it launches: task numbers restart in each process, so a record of another can carry its id. */
+		readonly childId: string;
 		readonly start: QueuedSubagentChildStart;
 		finishWorktree?: ReturnType<typeof beginWorktreeExecution>;
 		stopped: boolean;
@@ -480,10 +482,10 @@ export function stopQueuedSubagentChild(taskId: string, status: string): boolean
 	return true;
 }
 
-/** Take how to start a child that was stopped before it started, while this process still has it. */
-export function takeStoppedQueuedSubagentChild(taskId: string): QueuedSubagentChildStart | undefined {
+/** Take how to start child `childId`, stopped before it started as task `taskId`, while this process still has it. */
+export function takeStoppedQueuedSubagentChild(taskId: string, childId: string): QueuedSubagentChildStart | undefined {
 	const queued = queuedChildren.get(taskId);
-	if (!queued?.stopped) return undefined;
+	if (!queued?.stopped || queued.childId !== childId) return undefined;
 	queuedChildren.delete(taskId);
 	return queued.start;
 }
@@ -1270,6 +1272,7 @@ export async function runAgentTask(input: {
 		});
 	if (queuedAtAdmission)
 		queuedChildren.set(started.value.taskId, {
+			childId: subagentChildId(runId, index),
 			start: queuedStart(),
 			stopped: false,
 			finishWorktree,
