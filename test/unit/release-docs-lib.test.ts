@@ -366,10 +366,10 @@ describe("release-docs PR verification", () => {
 			writeFileSync(join(repo, "README.md"), "# test\n");
 			runGit(repo, ["add", "README.md"]);
 			commitAll(repo, "initial");
-			const cli = (...args: string[]) => {
+			const run = (command: string, ...args: string[]) => {
 				const result = spawnSync(
 					bunExecutable(),
-					[join(process.cwd(), "scripts/release/release-docs.ts"), "verify-pr", ...args],
+					[join(process.cwd(), "scripts/release/release-docs.ts"), command, ...args],
 					{
 						cwd: repo,
 						env: createGitEnvironment(),
@@ -378,7 +378,10 @@ describe("release-docs PR verification", () => {
 				);
 				return { status: result.status, summary: JSON.parse(result.stdout).summary as string };
 			};
+			const cli = (...args: string[]) => run("verify-pr", ...args);
 			const usage = "Usage: verify-pr <original-branch> <pushed-head-sha>";
+			// Another command given two arguments it doesn't take prints its own usage, not verify-pr's checks.
+			assert.deepEqual(run("docs-check", "feature/other", head), { status: 1, summary: "Usage: docs-check " });
 			assert.deepEqual(cli("feature/docs"), { status: 1, summary: usage });
 			assert.deepEqual(cli("feature/docs", head, "extra"), { status: 1, summary: usage });
 			assert.deepEqual(cli("feature/other", head), {
