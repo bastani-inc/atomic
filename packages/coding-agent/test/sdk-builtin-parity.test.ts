@@ -145,6 +145,7 @@ test(
 			agentDir: join(cwd, "agent"),
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			noContextFiles: true,
 			systemPrompt: "Caller-owned prompt",
 			extensionFactories: [
@@ -261,6 +262,7 @@ test("failed startup awaits rollback and never returns a partially started sessi
 		agentDir: join(cwd, "agent"),
 		settingsManager: SettingsManager.inMemory(),
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		noContextFiles: true,
 		extensionFactories: [
 			(atomic) => {
@@ -446,6 +448,7 @@ test.each([false, true])("prompt finalization failure rolls back once (deferred=
 		agentDir: join(cwd, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		noContextFiles: true,
 		extensionFactories: [
 			(atomic) => {
@@ -507,6 +510,7 @@ test("constructor failure restores new and replaced providers without starting a
 		agentDir: join(cwd, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		noContextFiles: true,
 		extensionFactories: [
 			(atomic) => {
@@ -901,6 +905,7 @@ async function hostSession(bindings: ExtensionBindings = {}, options: CreateAgen
 		agentDir: join(cwd, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		noContextFiles: true,
 		extensionFactories: [
 			(atomic) => {
@@ -1356,6 +1361,7 @@ test("SDK startup hooks can await human input without rendering", async () => {
 		agentDir: join(cwd, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		noContextFiles: true,
 		extensionFactories: [
 			(atomic) => {
@@ -1732,6 +1738,7 @@ test("public disposal awaits shutdown once and seals admission synchronously", a
 		agentDir: join(cwd, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				atomic.on("session_shutdown", async () => {
@@ -1787,6 +1794,7 @@ test.each(["none", "diagnostic", "error"] as const)(
 			agentDir: join(cwd, "agent"),
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					atomic.on("session_shutdown", () => {
@@ -2004,6 +2012,7 @@ test("independent loaders sharing an event bus retain distinct scopes across rel
 				settingsManager,
 				eventBus,
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				extensionFactories: [
 					(atomic) => {
 						atomic.on("session_start", () => {
@@ -2045,6 +2054,7 @@ test.each(["input", "before_agent_start"] as const)("disposal drains suspended %
 		agentDir: join(cwd, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				atomic.on(hook, async () => {
@@ -2121,6 +2131,7 @@ test.each([
 		agentDir: join(cwd, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				const id = ++factories;
@@ -2205,6 +2216,7 @@ test("an admitted slash command can reload without waiting on its own prompt", a
 		agentDir: join(cwd, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				atomic.on("session_start", () => {
@@ -2250,6 +2262,7 @@ test("disposal retains a reload candidate cleanup failure after reload has rejec
 		agentDir: join(cwd, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				const id = ++factories;
@@ -2298,6 +2311,7 @@ test("reload publication cannot admit an overlapping reload", async () => {
 		agentDir: join(cwd, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				const id = ++factories;
@@ -2351,6 +2365,7 @@ test("compaction drains admitted hooks and refuses terminal admission", async ()
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				atomic.on("session_before_compact", async () => {
@@ -2417,6 +2432,7 @@ test("tree navigation drains preflight and refuses a retired generation", async 
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				atomic.on("session_before_tree", async () => {
@@ -2478,6 +2494,7 @@ test.each(["subclass", "instance"])(
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					const owner = {};
@@ -2545,6 +2562,7 @@ test.each([false, true])(
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					atomic.on("session_start", async () => {
@@ -2680,6 +2698,7 @@ test.each(["thinking", "name", "bus", "context", "forwarded context", "shortcut"
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionsOverride:
 				kind === "forwarded context"
 					? (result) => ({ ...result, runtime: new Proxy(result.runtime, {}) })
@@ -2808,6 +2827,7 @@ test("closing preserves queued message persistence and completion hooks", async 
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				// Provider requests wait for queued session events to settle, so the gate
@@ -2906,6 +2926,7 @@ test.each(["override", "cleanup"] as const)("failed reload preparation releases 
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				const id = ++next;
@@ -3121,6 +3142,7 @@ test("closing preserves admitted tool results", async () => {
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				atomic.on("tool_result", () => {
@@ -3194,6 +3216,7 @@ test.each([false, true])(
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					const id = ++next;
@@ -3271,6 +3294,7 @@ test.each([1, 2])(
 					agentDir: cwd,
 					settingsManager,
 					noExtensions: true,
+					noBuiltinExtensions: true,
 					eventBus,
 					extensionFactories: [
 						(atomic) => {
@@ -3404,6 +3428,7 @@ test.each(["activate", "commit", "settings", "activate-cleanup"])("reload public
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				const id = ++next;
@@ -3468,6 +3493,7 @@ test.each(["error", "diagnostic"] as const)(
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					const id = ++next;
@@ -3567,6 +3593,7 @@ test("public reload retains late commit and observer failures during retirement 
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				const id = ++next;
@@ -3647,6 +3674,7 @@ test.each(["shutdown"] as const)("public reload retains commit and %s failures (
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				const id = ++next;
@@ -3739,6 +3767,7 @@ test.each(["failure", "shutdown", "invalidation", "observation", "control"])(
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					const id = ++next;
@@ -3823,6 +3852,7 @@ test.each(["success", "failure", "cleanup"])("reload preparation transfers every
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				const id = ++next;
@@ -3890,6 +3920,7 @@ test.each([false, true])("failed reload candidate drains callbacks before cleanu
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				const id = ++next;
@@ -3976,6 +4007,7 @@ test.each([false, true])("self reload retains invoking continuation cleanup: %s"
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				const id = ++next;
@@ -4080,6 +4112,7 @@ test.each(["subset", "none", "all", "startup", "cleanup"])(
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: ["keep", "omit"].map((name) => async (atomic) => {
 				active.add(name);
 				writes.set(name, async () => await atomic.setSessionName("omitted-write"));
@@ -4172,6 +4205,7 @@ test.each(["subset", "none", "all", "rollback", "cleanup"])(
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: ["keep", "omit"].map((name) => async (atomic) => {
 				if (name === "keep") generation++;
 				const record = {
@@ -4270,6 +4304,7 @@ test.each(["close", "reload", "rollback", "cancel"])(
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					atomic.on("session_start", () => {
@@ -4367,6 +4402,7 @@ test("direct extension execution drains before shutdown", async () => {
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				atomic.on("session_start", () => {
@@ -4433,6 +4469,7 @@ test("retired replacement cleanup cannot deliver successor events", async () => 
 				settingsManager,
 				eventBus,
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				extensionFactories: [
 					(atomic) => {
 						atomic.events.on("retired", () => {
@@ -4531,6 +4568,7 @@ test.each(["ordinary", "ordinary-cleanup", "transaction", "transaction-cleanup",
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					const id = ++next;
@@ -4617,6 +4655,7 @@ test.each(["close", "close-error", "candidate", "factory"])(
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					const id = ++generation;
@@ -4742,6 +4781,7 @@ test.each(["manual", "invalidate", "throwing", "invalidate-throwing"])(
 			settingsManager,
 			eventBus,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					api = atomic;
@@ -4821,6 +4861,7 @@ test("factory rollback drains admitted callbacks before shutdown", async () => {
 		agentDir: cwd,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			async (atomic) => {
 				atomic.on("session_shutdown", () => {
@@ -4917,6 +4958,7 @@ test.each(["creation", "creation-error", "replay", "ordinary", "transaction", "t
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					const id = ++generation;
@@ -5064,6 +5106,7 @@ test.each([false, true])(
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					selected = atomic;
@@ -5299,6 +5342,7 @@ test.each(["factory", "session_start"] as const)(
 					agentDir: join(root, "agent"),
 					settingsManager,
 					noExtensions: true,
+					noBuiltinExtensions: true,
 					extensionFactories: [
 						(atomic) => {
 							const contribute = () =>
@@ -5469,6 +5513,7 @@ test("SDK native MCP login without a TTY does not authorize before or after call
 		agentDir: join(root, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [(atomic) => atomic.registerMcpServer("issues", { url: server.url, exposure: "direct" })],
 	});
 	vi.stubEnv("ATOMIC_CODING_AGENT_DIR", join(root, "agent"));

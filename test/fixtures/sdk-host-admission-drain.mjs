@@ -21,7 +21,7 @@ const history = [];
 let factories = 0;
 const resourceLoader = new DefaultResourceLoader({
 	cwd: root, agentDir: join(root, "agent"), settingsManager,
-	noExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true, noContextFiles: true,
+	noExtensions: true, noBuiltinExtensions: true, noSkills: true, noThemes: true, noPromptTemplates: true, noContextFiles: true,
 	extensionFactories: [(atomic) => {
 		const id = ++factories;
 		atomic.on("session_start", () => { active.add(id); history.push(["start", id]); });

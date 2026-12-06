@@ -19,7 +19,9 @@ describe("startup in a deleted working directory", () => {
 			throw new Error(`process.exit(${code})`);
 		}) as typeof process.exit);
 
-		await expect(main(["--no-extensions", "--version"])).rejects.toThrow("process.exit(1)");
+		await expect(main(["--no-extensions", "--no-builtin-extensions", "--version"])).rejects.toThrow(
+			"process.exit(1)",
+		);
 		expect(exitSpy).toHaveBeenCalledWith(1);
 		const stderr = errorSpy.mock.calls.map(([message]) => String(message)).join("\n");
 		expect(stderr).toContain("The current working directory no longer exists");
@@ -30,6 +32,6 @@ describe("startup in a deleted working directory", () => {
 			throw Object.assign(new Error("EACCES"), { code: "EACCES" });
 		});
 
-		await expect(main(["--no-extensions", "--version"])).rejects.toThrow("EACCES");
+		await expect(main(["--no-extensions", "--no-builtin-extensions", "--version"])).rejects.toThrow("EACCES");
 	});
 });

@@ -71,7 +71,13 @@ function hostRuntimeFactory(
 			...options,
 			modelRuntime,
 			settingsManager: SettingsManager.inMemory(),
-			resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noContextFiles: true },
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noBuiltinExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noContextFiles: true,
+			},
 		});
 		const created = await createAgentSessionFromServices({
 			services,

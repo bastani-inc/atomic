@@ -299,6 +299,7 @@ test("entry_appended is emitted and agent_settled follows agent_end", async () =
 			extensionFactories: [inline],
 			builtinPackagePaths: [],
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			noSkills: true,
 			noPromptTemplates: true,
 			noThemes: true,

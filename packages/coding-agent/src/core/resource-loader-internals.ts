@@ -33,6 +33,7 @@ export interface ResourceLoaderInternals {
 	builtinPackagePaths: PackageSource[];
 	extensionFactories: InlineExtension[];
 	noExtensions: boolean;
+	noBuiltinExtensions: boolean;
 	disabledBuiltinExtensions: Set<string>;
 	noSkills: boolean;
 	noPromptTemplates: boolean;

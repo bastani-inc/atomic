@@ -288,7 +288,8 @@ describe("startup (#4360)", () => {
 			vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
 				throw new Error(`process.exit(${code})`);
 			}) as typeof process.exit);
-			const version = (...flags: string[]) => main(["--no-extensions", ...flags, "--version"]);
+			const version = (...flags: string[]) =>
+				main(["--no-extensions", "--no-builtin-extensions", ...flags, "--version"]);
 			await assert.rejects(version(), /process\.exit\(0\)/);
 			assert.equal(process.env.ATOMIC_DEBUG, undefined);
 			assert.equal(isDebugEnabled(), false);
@@ -297,7 +298,10 @@ describe("startup (#4360)", () => {
 				["--system-prompt", "--debug"],
 				["--name", "--debug"],
 			]) {
-				await assert.rejects(main(["--no-extensions", "--version", ...prompt]), /process\.exit\(0\)/);
+				await assert.rejects(
+					main(["--no-extensions", "--no-builtin-extensions", "--version", ...prompt]),
+					/process\.exit\(0\)/,
+				);
 				assert.equal(process.env.ATOMIC_DEBUG, undefined, JSON.stringify(prompt));
 				assert.equal(isDebugEnabled(), false, JSON.stringify(prompt));
 			}

@@ -88,6 +88,7 @@ When shell tools are enabled, model-supplied commands run through the configured
 To narrow which tools a session exposes, use one of these controls:
 
 - **CLI flags:** Pass `--tools` (`-t`) to set an allowlist or apply `+name`/`-name` modifiers, `--exclude-tools` (`-xt`) to remove specific tools, `--no-builtin-tools` (`-nbt`) to omit default coding tools, or `--no-tools` (`-nt`) to disable every tool (including extension tools such as `intercom`).
+- **Extension flags:** Pass `--no-extensions` (`-ne`) to load no extension or package from settings, extensions folders, or legacy configuration, so no code you or a project installed runs. Atomic's own built-in extensions still load. Add `--no-builtin-extensions` to leave out the optional built-in extensions as well; the mandatory Intercom extension loads with either flag (see [Resource options](/reference/cli#resource-options)).
 - **Settings:** Configure `defaultTools` in [Settings](/settings#tools) globally or in a trusted project.
 - **SDK:** Pass `tools`, `excludedTools`, or `noTools` when creating a session (see [SDK tools reference](/sdk/reference#tools)).
 

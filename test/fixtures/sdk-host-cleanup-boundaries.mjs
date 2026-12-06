@@ -37,7 +37,7 @@ try {
 			async reload() { await super.reload(); if (generation > 1 && mode !== "getter-control" && mode !== "getter-after-transfer") unavailable = true; }
 			async prepareReload() { await this.reload(); throw primary; }
 		}
-		const resourceLoader = new Loader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, extensionFactories: [(atomic) => {
+		const resourceLoader = new Loader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, noBuiltinExtensions: true, extensionFactories: [(atomic) => {
 			const id = ++generation;
 			active.add(id);
 			atomic.on("session_shutdown", () => { active.delete(id); stopped.push(id); if (mode.endsWith("cleanup") && id > 1) throw cleanup; });
@@ -70,7 +70,7 @@ try {
 		let cleanupAPI;
 		let freshDeliveries = 0;
 		const eventBus = createEventBus();
-		const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, eventBus, noExtensions: true, extensionFactories: [(atomic) => {
+		const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, eventBus, noExtensions: true, noBuiltinExtensions: true, extensionFactories: [(atomic) => {
 			const id = ++generation;
 			atomic.events.on("fresh-during-cleanup", () => { freshDeliveries++; });
 			atomic.on("session_shutdown", async () => {
@@ -126,7 +126,7 @@ try {
 		const held = defer();
 		const entered = defer();
 		release = held.resolve;
-		const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, eventBus, noExtensions: true, extensionFactories: [(atomic) => {
+		const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, eventBus, noExtensions: true, noBuiltinExtensions: true, extensionFactories: [(atomic) => {
 			api = atomic;
 			atomic.on("session_shutdown", async () => { entered.resolve(); await held.promise; });
 		}] });

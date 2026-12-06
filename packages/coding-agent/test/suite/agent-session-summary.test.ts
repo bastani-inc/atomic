@@ -131,6 +131,7 @@ describe("session summary generation", () => {
 				agentDir: directory.tempDir,
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,

@@ -77,6 +77,7 @@ describe.skipIf(python === undefined)("skill-creator scripts run Atomic", () => 
 			"json",
 			"--no-session",
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--no-mcp",
 			"--no-prompt-templates",
 			"--tools",
@@ -234,6 +235,7 @@ describe.skipIf(python === undefined)("skill-creator scripts run Atomic", () => 
 			"rpc",
 			"--no-session",
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--no-mcp",
 			"--no-prompt-templates",
 		]);
@@ -350,6 +352,7 @@ describe.skipIf(python === undefined)("skill-creator scripts run Atomic", () => 
 			"-p",
 			"--no-session",
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--no-mcp",
 			"--no-prompt-templates",
 			"--no-tools",

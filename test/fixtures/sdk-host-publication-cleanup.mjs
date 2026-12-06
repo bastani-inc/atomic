@@ -56,7 +56,7 @@ try {
    state.cleanupCalls++;
    if (state.fail) throw new Error("companion cleanup failed after native retirement");
   });
-  const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, extensionFactories: [mcp, cleanup] });
+  const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, noBuiltinExtensions: true, extensionFactories: [mcp, cleanup] });
   ({ session } = await createAgentSession({ ...options, resourceLoader }));
   await entered.promise;
   let settled = false;
@@ -81,7 +81,7 @@ try {
     } };
    }
   }
-  const resourceLoader = new Loader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, extensionFactories: [atomic => {
+  const resourceLoader = new Loader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, noBuiltinExtensions: true, extensionFactories: [atomic => {
    const id = ++next; atomic.on("session_start", () => { active.add(id); }); atomic.on("session_shutdown", () => { active.delete(id); if (id === 4 && mode === "activate-cleanup") throw new Error("candidate cleanup failed"); });
   }] });
   await resourceLoader.reload(); ({ session } = await createAgentSession({ ...options, resourceLoader }));

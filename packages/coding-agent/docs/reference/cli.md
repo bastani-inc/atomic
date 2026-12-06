@@ -160,14 +160,14 @@ The following flags choose which tools the model can call:
 | --- | --- |
 | `--tools <list>`, `-t <list>` | Allowlist tool names or `*` patterns, or modify defaults with only `+name`/`-name` entries; an allowlist keeps MCP tools unless an entry starts with `mcp__` |
 | `--exclude-tools <list>`, `-xt <list>` | Exclude tool names or `*` patterns, including MCP tools and Intercom |
-| `--no-builtin-tools`, `-nbt` | Disable built-in coding tools while keeping extension and custom tools enabled |
+| `--no-builtin-tools`, `-nbt` | Disable built-in coding tools while keeping extension and custom tools enabled; it selects tools and loads every extension as usual |
 | `--no-tools`, `-nt` | Disable every tool, including Intercom, even when `--tools` is passed |
 
 Default built-in coding tools: `read`, `bash`, `kill`, `edit`, `write`, `find`, `search`, `ask_user_question`, `todo`, `codemode`, plus `powershell` on native Windows when a PowerShell executable is available. `ls` remains available but is off by default.
 
 **Pattern matching rules:** Pattern matching in `--tools` and `--exclude-tools` is **case-sensitive** and supports **only `*` wildcards** (`?` and `[...]` are literal). Modifier entries (`+name`/`-name`) accept exact names only (no `*`) and cannot mix with plain allowlist entries; use `--exclude-tools` for pattern exclusions.
 
-`defaultTools` selects initial coding tools without narrowing extension or custom tools. `--tools` sets an explicit allowlist, and `--exclude-tools` subtracts from it. `--no-builtin-tools` suppresses coding defaults when no allowlist is given. Bundled Intercom stays loaded with `--no-extensions`, but its tool follows allowlists, exclusions, and `--no-tools` like other extension tools.
+`defaultTools` selects initial coding tools without narrowing extension or custom tools. `--tools` sets an explicit allowlist, and `--exclude-tools` subtracts from it. `--no-builtin-tools` suppresses coding defaults when no allowlist is given. Intercom stays loaded with `--no-extensions` and `--no-builtin-extensions`, but its tool follows allowlists, exclusions, and `--no-tools` like other extension tools. To skip loading the built-in extensions themselves, such as `codemode`, use `--no-builtin-extensions` (see [Resource options](#resource-options)).
 
 To remove [codemode](/tools#codemode) or add [tool search](/tools#tool_search) alongside defaults, pass `atomic --tools -codemode,+tool_search` for one run or set `"defaultTools": ["-codemode", "+tool_search"]`. On `/reload`, CLI modifiers still apply on top of the reloaded `defaultTools` setting. Modifiers do not narrow extension tools or filter MCP exposure, and `--no-tools` disables every tool.
 
@@ -196,8 +196,9 @@ The following flags load or skip extensions, skills, prompt templates, themes, a
 
 | Option | Description |
 | --- | --- |
-| `-e`, `--extension <source>` | Load an extension from a path, npm, or git; repeatable |
-| `--no-extensions`, `-ne` | Disable optional extension discovery; mandatory bundled Intercom remains loaded |
+| `-e`, `--extension <source>` | Load an extension from a path, npm, or git, or a built-in extension as `builtin:NAME`; repeatable |
+| `--no-extensions`, `-ne` | Load no extension or package from settings, extensions folders, or legacy `.pi` configuration; built-in extensions and `-e` sources still load |
+| `--no-builtin-extensions` | Load none of the optional built-in extensions (`subagents`, `mcp`, `web-access`, `codemode`, `tool-search`, `llama.cpp`); Intercom, which is mandatory, and `-e builtin:NAME` sources still load |
 | `--no-mcp` | Disable built-in MCP support for this run, even when explicitly enabled; replacement extensions are unaffected |
 | `--skill <path>` | Load a skill; repeatable |
 | `--no-skills`, `-ns` | Disable skill discovery |
@@ -207,11 +208,27 @@ The following flags load or skip extensions, skills, prompt templates, themes, a
 | `--no-themes` | Disable theme discovery |
 | `--no-context-files`, `-nc` | Disable context-file discovery and loading |
 
-Combine `--no-*` with explicit flags to load only what you specify, ignoring settings:
+`--no-extensions` and `--no-builtin-extensions` are independent. `--no-extensions` keeps Atomic's own capabilities and drops the code that you or a project installed, for example to rule out a custom extension when you troubleshoot. `--no-builtin-extensions` keeps your extensions and drops the optional built-ins. Together they leave only the core tools and Intercom. Neither flag changes skills, prompt templates, themes, or context files, and neither changes which tools are active; for that, see [Tool options](#tool-options).
+
+Combine `--no-*` with explicit flags to load only what you specify, ignoring settings. To load your extension alongside Atomic's built-in extensions, run:
 
 ```bash
 atomic --no-extensions -e ./my-extension.ts
 ```
+
+To load your extension and no optional built-in extension, add `--no-builtin-extensions`:
+
+```bash
+atomic --no-extensions --no-builtin-extensions -e ./my-extension.ts
+```
+
+To add back one built-in extension, name it with `-e`. For example, the following command loads the subagents package and no other optional built-in extension:
+
+```bash
+atomic --no-builtin-extensions -e builtin:subagents
+```
+
+`-e builtin:NAME` takes `codemode`, `intercom`, `llama.cpp`, `mcp`, `subagents`, `tool-search`, and `web-access`. `--no-mcp` still turns off MCP even when `-e builtin:mcp` names it.
 
 ## Other options
 

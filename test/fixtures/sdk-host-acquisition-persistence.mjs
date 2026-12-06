@@ -18,7 +18,7 @@ try {
   let acquired = 0;
   const active = new Set();
   const settingsManager = SettingsManager.inMemory();
-  const loader = new DefaultResourceLoader({ cwd: root, agentDir, settingsManager, noExtensions: true, noContextFiles: true, extensionFactories: [atomic => {
+  const loader = new DefaultResourceLoader({ cwd: root, agentDir, settingsManager, noExtensions: true, noBuiltinExtensions: true, noContextFiles: true, extensionFactories: [atomic => {
    const id = ++acquired; active.add(id);
    atomic.on("session_shutdown", () => { active.delete(id); });
   }] });

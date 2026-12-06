@@ -111,6 +111,7 @@ it("candidate tool inspection and activation honor permissions and remain isolat
 		agentDir,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				if (!candidate) return;

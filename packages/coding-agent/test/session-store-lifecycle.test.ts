@@ -31,7 +31,13 @@ async function servicesFor(cwd: string) {
 			allowModelNetwork: false,
 		}),
 		settingsManager: SettingsManager.inMemory(),
-		resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noContextFiles: true },
+		resourceLoaderOptions: {
+			noExtensions: true,
+			noBuiltinExtensions: true,
+			noSkills: true,
+			noPromptTemplates: true,
+			noContextFiles: true,
+		},
 	});
 }
 

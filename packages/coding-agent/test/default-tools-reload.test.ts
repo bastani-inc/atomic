@@ -50,6 +50,7 @@ async function createFileSession(
 		agentDir,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		noSkills: true,
 		noThemes: true,
 		noPromptTemplates: true,

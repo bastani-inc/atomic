@@ -26,7 +26,13 @@ test("a large recipe inventory stays bounded in the parent's prompt and is not p
 	mkdirSync(cwd);
 	for (let i = 0; i < 23; i++) put(join(agentDir, "workflows", `recipe-${i}.js`), "export default {};");
 	const settingsManager = SettingsManager.create(cwd, agentDir);
-	const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true });
+	const resourceLoader = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager,
+		noExtensions: true,
+		noBuiltinExtensions: true,
+	});
 	await resourceLoader.reload();
 	const parent = await createHarness({ cwd, resourceLoader, settingsManager });
 	try {
@@ -62,7 +68,13 @@ test("conversion instructions reach the parent model request", async () => {
 	mkdirSync(cwd);
 	put(join(agentDir, "workflows", "old-triage.ts"), "export default {};");
 	const settingsManager = SettingsManager.create(cwd, agentDir);
-	const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true });
+	const resourceLoader = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager,
+		noExtensions: true,
+		noBuiltinExtensions: true,
+	});
 	await resourceLoader.reload();
 	const harness = await createHarness({
 		cwd,
@@ -98,7 +110,7 @@ test("explicit workflow paths follow platform extension casing and exclude decla
 	put(upper, "export default {};");
 	put(declaration, "export declare const sample: string;");
 	put(join(agentDir, "settings.json"), JSON.stringify({ workflows: [upper, declaration] }));
-	const loader = new DefaultResourceLoader({ cwd, agentDir, noExtensions: true });
+	const loader = new DefaultResourceLoader({ cwd, agentDir, noExtensions: true, noBuiltinExtensions: true });
 	await loader.reload();
 	assert.deepEqual(
 		loader.getLegacyWorkflowFiles()?.files.map((f) => f.path),
@@ -122,6 +134,7 @@ test("helpers, old run artifacts, and declined projects do not advertise runnabl
 		agentDir,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		additionalExtensionPaths: [borrowed],
 	});
 	await resourceLoader.reload(); // No borrowed-source trust decision has been made.
@@ -185,6 +198,7 @@ test("a parent can locate project, user and package workflow recipes without exe
 		agentDir,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		additionalExtensionPaths: [borrowed],
 	});
 	await resourceLoader.reload({ resolveBorrowedProjectTrust: () => true });

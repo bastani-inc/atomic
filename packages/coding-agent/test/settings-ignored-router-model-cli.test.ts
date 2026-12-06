@@ -22,20 +22,23 @@ describe("atomic -p with an ignored legacy routerModel", () => {
 				const saved = JSON.stringify({ decisionModel: "", routerModel: "openai/gpt-6.1-sol" });
 				writeFileSync(join(agentDir, "settings.json"), saved);
 				const start = async () => {
-					const result = await runCliProcess(["-p", "hi", "--no-session", "--no-extensions", "--no-skills"], {
-						cwd,
-						timeoutMs: REAL_CLI_PROCESS_TIMEOUT_MS,
-						env: {
-							...process.env,
-							[ENV_AGENT_DIR]: agentDir,
-							ATOMIC_OFFLINE: "1",
-							ATOMIC_SKIP_VERSION_CHECK: "1",
-							ATOMIC_INTERACTIVE_ENGINE_CHILD: undefined,
-							ATOMIC_INTERCOM_GROUP: undefined,
-							PI_INTERCOM_GROUP: undefined,
-							NO_COLOR: "1",
+					const result = await runCliProcess(
+						["-p", "hi", "--no-session", "--no-extensions", "--no-builtin-extensions", "--no-skills"],
+						{
+							cwd,
+							timeoutMs: REAL_CLI_PROCESS_TIMEOUT_MS,
+							env: {
+								...process.env,
+								[ENV_AGENT_DIR]: agentDir,
+								ATOMIC_OFFLINE: "1",
+								ATOMIC_SKIP_VERSION_CHECK: "1",
+								ATOMIC_INTERACTIVE_ENGINE_CHILD: undefined,
+								ATOMIC_INTERCOM_GROUP: undefined,
+								PI_INTERCOM_GROUP: undefined,
+								NO_COLOR: "1",
+							},
 						},
-					});
+					);
 					assert.equal(result.timedOut, false, result.stderr);
 					return result.stderr.split("\n").filter((line) => line.includes('"routerModel"'));
 				};

@@ -67,6 +67,7 @@ describe("ModelRuntime startup refresh and availability deduplication", () => {
 			resourceLoaderOptions: {
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,
@@ -210,6 +211,7 @@ describe("ModelRuntime startup refresh and availability deduplication", () => {
 			settingsManager: SettingsManager.inMemory(),
 			builtinPackagePaths: [],
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			noSkills: true,
 			noPromptTemplates: true,
 			noThemes: true,
@@ -241,6 +243,7 @@ describe("ModelRuntime startup refresh and availability deduplication", () => {
 			resourceLoaderOptions: {
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,
@@ -278,6 +281,7 @@ describe("ModelRuntime startup refresh and availability deduplication", () => {
 			resourceLoaderOptions: {
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,
@@ -325,6 +329,7 @@ describe("ModelRuntime startup refresh and availability deduplication", () => {
 			resourceLoaderOptions: {
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,
@@ -359,6 +364,7 @@ describe("ModelRuntime startup refresh and availability deduplication", () => {
 			resourceLoaderOptions: {
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,

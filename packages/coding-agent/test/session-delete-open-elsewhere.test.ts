@@ -41,7 +41,7 @@ describe("deleting a session open in another process (#4971)", () => {
 			cwd: dir,
 			runtimeExecutable: bunExecutable(),
 			env: { ATOMIC_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_DIR: "" },
-			args: [...selection, "--no-extensions", "--no-tools"],
+			args: [...selection, "--no-extensions", "--no-builtin-extensions", "--no-tools"],
 		});
 	}
 

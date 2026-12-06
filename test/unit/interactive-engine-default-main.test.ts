@@ -40,6 +40,7 @@ function fixtureArgs(extension: string): string[] {
 		// --approve pins project trust for this run so a fresh agent dir (CI, containers)
 		// never blocks startup on the interactive "Trust project folder?" prompt.
 		"--no-extensions",
+		"--no-builtin-extensions",
 		"--extension",
 		extension,
 		"--no-skills",

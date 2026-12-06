@@ -961,6 +961,7 @@ test("InteractiveMode.stop() unsubscribes its renderer watcher so a stopped mode
 					modelRuntime,
 					resourceLoaderOptions: {
 						noExtensions: true,
+						noBuiltinExtensions: true,
 						noSkills: true,
 						noPromptTemplates: true,
 						noThemes: true,
@@ -1308,6 +1309,7 @@ test("real AgentSession read/bash tools see 0 disposals or invalidates across pr
 			modelRuntime,
 			resourceLoaderOptions: {
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,

@@ -16,7 +16,7 @@ const importSource = operation === "import" ? await SessionManager.create(cwd, j
 const modelRuntime = await ModelRuntime.create({ authPath: join(cwd, "auth.json"), modelsPath: null, allowModelNetwork: false });
 const shutdowns = [];
 let keepAlive;
-const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noContextFiles: true,
+const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noBuiltinExtensions: true, noContextFiles: true,
  extensionFactories: [atomic => {
   atomic.on("session_start", () => { keepAlive = setInterval(() => {}, 60_000); });
   atomic.on("session_shutdown", event => {

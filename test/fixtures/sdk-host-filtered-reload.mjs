@@ -11,7 +11,7 @@ const settingsManager = SettingsManager.inMemory({ sessionSummary: { enabled: fa
 const modelRuntime = await ModelRuntime.create({ authPath: join(cwd, "auth"), modelsPath: null, allowModelNetwork: false });
 const records = [];
 let generation = 0;
-const loader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, noExtensions: true,
+const loader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, noBuiltinExtensions: true,
   extensionFactories: ["keep", "omit"].map(name => atomic => {
     if (name === "keep") generation++;
     const record = { name, generation, calls: 0, stops: 0, write: () => atomic.setSessionName(`selected-${generation}`), timer: setInterval(() => {}, 60_000) };

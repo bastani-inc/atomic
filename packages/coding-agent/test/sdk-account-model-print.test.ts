@@ -72,21 +72,24 @@ async function configure(defaultModel: string, local = false) {
 	await writeFile(join(agentDir, "settings.json"), JSON.stringify({ defaultProvider: provider, defaultModel }));
 }
 function print(args: string[], offline = false) {
-	return runCliProcess(["--print", "--no-extensions", "--no-skills", "--no-tools", ...args], {
-		cwd,
-		env: {
-			PATH: process.env.PATH,
-			SystemRoot: process.env.SystemRoot,
-			TEMP: home,
-			TMP: home,
-			HOME: home,
-			USERPROFILE: home,
-			ATOMIC_CODING_AGENT_DIR: agentDir,
-			ATOMIC_MODEL_CATALOG_URL: `${url}/catalog`,
-			ATOMIC_OFFLINE: offline ? "1" : "0",
-			AWS_EC2_METADATA_DISABLED: "true",
+	return runCliProcess(
+		["--print", "--no-extensions", "--no-builtin-extensions", "--no-skills", "--no-tools", ...args],
+		{
+			cwd,
+			env: {
+				PATH: process.env.PATH,
+				SystemRoot: process.env.SystemRoot,
+				TEMP: home,
+				TMP: home,
+				HOME: home,
+				USERPROFILE: home,
+				ATOMIC_CODING_AGENT_DIR: agentDir,
+				ATOMIC_MODEL_CATALOG_URL: `${url}/catalog`,
+				ATOMIC_OFFLINE: offline ? "1" : "0",
+				AWS_EC2_METADATA_DISABLED: "true",
+			},
 		},
-	});
+	);
 }
 
 it("prints using the missing model named by saved settings (#5685)", async () => {

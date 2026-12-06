@@ -88,6 +88,7 @@ class BuiltinResourceLoader implements ResourceLoader {
 			agentDir,
 			settingsManager: SettingsManager.inMemory(),
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			noSkills: true,
 			noPromptTemplates: true,
 			noThemes: true,

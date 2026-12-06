@@ -284,12 +284,15 @@ test("a tool turned off and on again in one session is not recorded as deactivat
 	assert.ok(after.session.getActiveToolNames().includes("deploy"));
 });
 
-test("a resume with --no-extensions does not report the tools the extensions would have registered (#4660)", async () => {
+test("a resume with --no-extensions --no-builtin-extensions does not report the tools the extensions would have registered (#4660)", async () => {
 	const before = await resume(undefined);
 	await runTurn(before);
 	const withoutExtensions = await createHarness({
 		sessionManager: before.sessionManager,
-		resourceLoader: { ...createTestResourceLoader(), getInheritanceSnapshot: () => ({ noExtensions: true }) },
+		resourceLoader: {
+			...createTestResourceLoader(),
+			getInheritanceSnapshot: () => ({ noExtensions: true, noBuiltinExtensions: true }),
+		},
 	});
 	harnesses.push(withoutExtensions);
 	withoutExtensions.session.agent.state.messages = withoutExtensions.sessionManager.buildSessionContext().messages;

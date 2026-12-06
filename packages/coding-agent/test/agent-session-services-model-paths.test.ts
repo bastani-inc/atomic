@@ -81,7 +81,13 @@ describe("agent session service model paths", () => {
 			agentDir,
 			authStorage: AuthStorage.inMemory(),
 			settingsManager,
-			resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true },
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noBuiltinExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+			},
 		});
 
 		expect(services.modelRuntime.getModel("project-probe", "project-scoped-only")).toBeUndefined();
@@ -103,7 +109,13 @@ describe("agent session service model paths", () => {
 			agentDir: join(home, ".atomic", "agent"),
 			modelRuntime: getModelRuntime(explicitRegistry),
 			settingsManager: SettingsManager.inMemory(),
-			resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true },
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noBuiltinExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+			},
 		});
 
 		expect(services.modelRuntime).toBe(getModelRuntime(explicitRegistry));

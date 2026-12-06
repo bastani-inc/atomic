@@ -99,6 +99,7 @@ async function loadResources(
 		settingsManager,
 		additionalExtensionPaths: options.additionalExtensionPaths,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 	});
 	await loader.reload();
 	return loader;

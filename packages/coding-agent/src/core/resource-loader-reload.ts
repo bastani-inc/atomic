@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, sep } from "node:path";
 import { yieldToEventLoopIfSlow } from "../utils/event-loop.ts";
 import { pathExists as exists } from "../utils/path-exists.ts";
 import { canonicalizePathAsync, isLocalPath, resolvePath } from "../utils/paths.ts";
+import { BUILTIN_PACKAGE_DIR_NAMES } from "./builtin-install-layout.ts";
 import { getAllBuiltinPackageLocations, getMandatoryBuiltinExtensionPaths } from "./builtin-packages.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
 import { filterSupersededHerdrIntegrationPaths } from "./extensions/herdr-file-integration.ts";
@@ -80,10 +81,7 @@ async function filterDisabledBuiltinPaths(
 			if (path.startsWith(BUILTIN_PATH_PREFIX)) return !disabled.has(path.slice(BUILTIN_PATH_PREFIX.length));
 			if (resolvedRoots.length === 0) return true;
 			const canonicalPath = await canonicalizePathAsync(path);
-			return !resolvedRoots.some((root) => {
-				const child = relative(root, canonicalPath);
-				return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
-			});
+			return !resolvedRoots.some((root) => isInside(root, canonicalPath));
 		}),
 	);
 	return paths.filter((_path, index) => kept[index]);
@@ -108,15 +106,75 @@ function getEnabledPaths(
 	return getEnabledResources(resources, metadataByPath).map((r) => r.path);
 }
 
-function getBuiltinExtensionPaths(
+/** `-e builtin:<name>` for a bundled package: its name, which loads the package instead of an inline extension. */
+function bundledPackageRequest(path: string): string | undefined {
+	if (!path.startsWith(BUILTIN_PATH_PREFIX)) return undefined;
+	const name = path.slice(BUILTIN_PATH_PREFIX.length);
+	return (BUILTIN_PACKAGE_DIR_NAMES as readonly string[]).includes(name) ? name : undefined;
+}
+
+/** The bundled packages the run's enabled `-e builtin:<package>` sources ask for. */
+function requestedBuiltinPackages(resources: ReadonlyArray<{ path: string; enabled: boolean }>): Set<string> {
+	return new Set(
+		resources.flatMap((resource) => {
+			const name = resource.enabled ? bundledPackageRequest(resource.path) : undefined;
+			return name === undefined ? [] : [name];
+		}),
+	);
+}
+
+/** The `-e` paths that load as extensions: `builtin:<package>` loads through the bundled packages instead. */
+function withoutBuiltinPackageRequests(paths: readonly string[]): string[] {
+	return paths.filter((path) => bundledPackageRequest(path) === undefined);
+}
+
+/**
+ * The extension paths the settings and the extensions folders configure that a reload keeps: Atomic's inline built-ins
+ * (`builtin:<name>`) unless `--no-builtin-extensions`, and every discovered or configured extension unless
+ * `--no-extensions`.
+ */
+function selectConfiguredExtensionPaths(
+	paths: readonly string[],
+	flags: { readonly noExtensions: boolean; readonly noBuiltinExtensions: boolean },
+): string[] {
+	return paths.filter((path) =>
+		path.startsWith(BUILTIN_PATH_PREFIX) ? !flags.noBuiltinExtensions : !flags.noExtensions,
+	);
+}
+
+/**
+ * The bundled packages' enabled extension paths: all of them, or with `--no-builtin-extensions` only those of the
+ * packages `-e builtin:<package>` asks for. The mandatory loader adds Intercom when it is left out.
+ */
+async function getBuiltinExtensionPaths(
 	resources: Array<{ path: string; enabled: boolean; metadata: PathMetadata }>,
 	metadataByPath: Map<string, PathMetadata>,
-	noExtensions: boolean,
-): string[] {
+	noBuiltinExtensions: boolean,
+	requestedPackages: ReadonlySet<string>,
+): Promise<string[]> {
 	for (const resource of resources) {
 		if (!metadataByPath.has(resource.path)) metadataByPath.set(resource.path, resource.metadata);
 	}
-	return noExtensions ? [] : resources.filter((resource) => resource.enabled).map((resource) => resource.path);
+	const enabled = resources.filter((resource) => resource.enabled).map((resource) => resource.path);
+	if (!noBuiltinExtensions) return enabled;
+	if (requestedPackages.size === 0) return [];
+	const requestedRoots = await Promise.all(
+		getAllBuiltinPackageLocations()
+			.filter((location) => requestedPackages.has(location.distDirName))
+			.map((location) => canonicalizePathAsync(location.packageDir)),
+	);
+	const kept = await Promise.all(
+		enabled.map(async (path) => {
+			const canonicalPath = await canonicalizePathAsync(path);
+			return requestedRoots.some((root) => isInside(root, canonicalPath));
+		}),
+	);
+	return enabled.filter((_path, index) => kept[index]);
+}
+
+function isInside(root: string, path: string): boolean {
+	const child = relative(root, path);
+	return child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
 }
 
 async function mapSkillPath(
@@ -194,12 +252,16 @@ export async function loadProjectTrustExtensions(
 		...(only === "bundled" ? { withoutConfigured: true as const } : {}),
 	});
 	const metadataByPath = new Map<string, PathMetadata>();
-	const cliEnabledExtensions = getEnabledPaths(cliExtensionPaths.extensions, metadataByPath);
+	const cliEnabledExtensions = withoutBuiltinPackageRequests(
+		getEnabledPaths(cliExtensionPaths.extensions, metadataByPath),
+	);
 	const enabledExtensions = getEnabledPaths(resolvedPaths.extensions, metadataByPath);
-	const builtinEnabledExtensions = getBuiltinExtensionPaths(
+	// Bundled packages answer no `project_trust`, so the voters load leaves them all out.
+	const builtinEnabledExtensions = await getBuiltinExtensionPaths(
 		builtinPackagePaths.extensions,
 		metadataByPath,
-		state.noExtensions || only === "voters",
+		state.noBuiltinExtensions || only === "voters",
+		only === "voters" ? new Set() : requestedBuiltinPackages(cliExtensionPaths.extensions),
 	);
 	state.mcpServerContributions = collectMcpServerContributions([
 		cliExtensionPaths,
@@ -212,11 +274,10 @@ export async function loadProjectTrustExtensions(
 	// Herdr pane; see extensions/herdr-file-integration.ts.
 	const extensionPaths = await filterDisabledBuiltinPaths(
 		filterSupersededHerdrIntegrationPaths(
-			await mergeResourcePaths(
-				state.cwd,
-				cliEnabledExtensions,
-				state.noExtensions ? builtinEnabledExtensions : [...enabledExtensions, ...builtinEnabledExtensions],
-			),
+			await mergeResourcePaths(state.cwd, cliEnabledExtensions, [
+				...selectConfiguredExtensionPaths(enabledExtensions, state),
+				...builtinEnabledExtensions,
+			]),
 		).filter((path) => !path.startsWith(BUILTIN_PATH_PREFIX)),
 		state.disabledBuiltinExtensions,
 	);
@@ -399,10 +460,11 @@ export async function prepareDefaultResourceLoaderReload(
 		const enabledPrompts = getEnabledPaths(resolvedPaths.prompts, metadataByPath);
 		const enabledThemes = getEnabledPaths(resolvedPaths.themes, metadataByPath);
 
-		const builtinEnabledExtensions = getBuiltinExtensionPaths(
+		const builtinEnabledExtensions = await getBuiltinExtensionPaths(
 			builtinPackagePaths.extensions,
 			metadataByPath,
-			state.noExtensions,
+			state.noBuiltinExtensions,
+			requestedBuiltinPackages(cliExtensionPaths.extensions),
 		);
 		const builtinEnabledSkillResources = state.noSkills
 			? []
@@ -421,7 +483,9 @@ export async function prepareDefaultResourceLoaderReload(
 
 		addCliMetadata(cliExtensionPaths, metadataByPath);
 
-		const cliEnabledExtensions = getEnabledPaths(cliExtensionPaths.extensions, metadataByPath);
+		const cliEnabledExtensions = withoutBuiltinPackageRequests(
+			getEnabledPaths(cliExtensionPaths.extensions, metadataByPath),
+		);
 		const cliEnabledSkills = getEnabledPaths(cliExtensionPaths.skills, metadataByPath);
 		const cliEnabledPrompts = getEnabledPaths(cliExtensionPaths.prompts, metadataByPath);
 		const cliEnabledThemes = getEnabledPaths(cliExtensionPaths.themes, metadataByPath);
@@ -448,11 +512,10 @@ export async function prepareDefaultResourceLoaderReload(
 		const disabledBuiltinRoots = await resolveDisabledBuiltinRoots(state.disabledBuiltinExtensions);
 		const extensionPaths = await filterDisabledBuiltinPaths(
 			filterSupersededHerdrIntegrationPaths(
-				await mergeResourcePaths(
-					state.cwd,
-					cliEnabledExtensions,
-					state.noExtensions ? builtinEnabledExtensions : [...enabledExtensions, ...builtinEnabledExtensions],
-				),
+				await mergeResourcePaths(state.cwd, cliEnabledExtensions, [
+					...selectConfiguredExtensionPaths(enabledExtensions, state),
+					...builtinEnabledExtensions,
+				]),
 			),
 			state.disabledBuiltinExtensions,
 			disabledBuiltinRoots,

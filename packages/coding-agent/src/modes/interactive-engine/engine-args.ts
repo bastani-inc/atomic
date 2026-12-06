@@ -70,6 +70,7 @@ export function buildInteractiveEngineArgs(
 	appendValue(args, "--no-builtin-tools", parsed.noBuiltinTools);
 	appendValues(args, "--extension", resources.extensions);
 	appendValue(args, "--no-extensions", parsed.noExtensions);
+	appendValue(args, "--no-builtin-extensions", parsed.noBuiltinExtensions);
 	appendValue(args, "--no-mcp", parsed.noMcp);
 	appendValues(args, "--skill", resources.skills);
 	appendValue(args, "--no-skills", parsed.noSkills);

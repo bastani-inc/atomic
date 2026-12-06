@@ -71,6 +71,7 @@ export interface Args {
 	noBuiltinTools?: boolean;
 	extensions?: string[];
 	noExtensions?: boolean;
+	noBuiltinExtensions?: boolean;
 	noMcp?: boolean;
 	print?: boolean;
 	export?: string;
@@ -336,6 +337,8 @@ function parseArgumentList(args: string[], starts: number[]): Args {
 			result.extensions.push(args[++i]);
 		} else if (arg === "--no-extensions" || arg === "-ne") {
 			result.noExtensions = true;
+		} else if (arg === "--no-builtin-extensions") {
+			result.noBuiltinExtensions = true;
 		} else if (arg === "--no-mcp") {
 			result.noMcp = true;
 		} else if (arg === "--skill" && i + 1 < args.length) {
@@ -512,15 +515,19 @@ ${chalk.bold("Options:")}
   --no-fallback                  Never fall back to another model in this run. A run with --model
                                  falls back only to --fallback-models
   --no-tools, -nt                Disable every tool, including Intercom, even with --tools
-  --no-builtin-tools, -nbt       Disable built-in tools by default but keep extension/custom tools enabled
+  --no-builtin-tools, -nbt       Disable built-in tools by default but keep extension/custom tools enabled (selects
+                                 tools only; compare --no-builtin-extensions)
   --tools, -t <tools>            Comma-separated allowlist of tool names or patterns (*)
                                  Keeps MCP tools unless an entry starts with mcp__
                                  Only +name/-name entries change the default selection
   --exclude-tools, -xt <tools>   Comma-separated denylist of tool names or patterns (*), including MCP tools
                                  Intercom follows the allowlist and exclusions
   --thinking <level>             Set thinking level: off, minimal, low, medium, high, xhigh, max
-  --extension, -e <path>         Load an extension file (can be used multiple times)
-  --no-extensions, -ne           Disable optional extension discovery; mandatory bundled Intercom remains loaded
+  --extension, -e <path>         Load an extension file, or a built-in as builtin:<name> (can be used multiple times)
+  --no-extensions, -ne           Load no extensions from settings, packages or extensions folders; built-ins and -e
+                                 still load
+  --no-builtin-extensions        Load none of Atomic's optional built-in extensions (subagents, MCP, web access,
+                                 codemode, tool search, llama.cpp); mandatory Intercom and -e builtin:<name> still load
   --no-mcp                       Disable built-in MCP support for this run
   --skill <path>                 Load a skill file or directory (can be used multiple times)
   --no-skills, -ns               Disable skills discovery and loading

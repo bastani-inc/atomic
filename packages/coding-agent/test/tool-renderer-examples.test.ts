@@ -34,6 +34,7 @@ describe("tool renderer examples", () => {
 			agentDir,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			noSkills: true,
 			noPromptTemplates: true,
 			noThemes: true,

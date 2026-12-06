@@ -73,6 +73,7 @@ const FORWARDED_OPTIONS = [
 	"noTools",
 	"noBuiltinTools",
 	"noExtensions",
+	"noBuiltinExtensions",
 	"noMcp",
 	"noSkills",
 	"noPromptTemplates",

@@ -99,6 +99,7 @@ describe("interactive deferred startup first prompt readiness", () => {
 				settingsManager,
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				extensionFactories: [
 					(atomic) =>
 						atomic.on("session_start", (_event, ctx) => {
@@ -153,6 +154,7 @@ describe("interactive deferred startup first prompt readiness", () => {
 			settingsManager,
 			builtinPackagePaths: [],
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					atomic.on("session_start", () => {
@@ -290,6 +292,7 @@ describe("interactive deferred startup first prompt readiness", () => {
 			settingsManager,
 			builtinPackagePaths: [],
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					atomic.on("session_start", async () => {
@@ -507,7 +510,13 @@ describe("interactive deferred startup first prompt readiness", () => {
 
 	it("keeps non-strict reload compatible with a custom loader and fails strict reload before mutation", async () => {
 		const settingsManager = SettingsManager.create(tempDir, agentDir);
-		const delegate = new DefaultResourceLoader({ cwd: tempDir, agentDir, settingsManager, noExtensions: true });
+		const delegate = new DefaultResourceLoader({
+			cwd: tempDir,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noBuiltinExtensions: true,
+		});
 		await delegate.reload();
 		const reload = vi.fn((options?: Parameters<ResourceLoader["reload"]>[0]) => delegate.reload(options));
 		const resourceLoader: ResourceLoader = {

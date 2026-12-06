@@ -2,6 +2,7 @@ import type { KeyId } from "@bastani/atomic-tui";
 import llamaExtension, { finishLlamaAfterQuit } from "../extensions/llama/index.js";
 import { yieldToEventLoop } from "../utils/event-loop.ts";
 import { resolvePath } from "../utils/paths.ts";
+import { BUILTIN_PACKAGE_DIR_NAMES } from "./builtin-install-layout.ts";
 import type { OverlappingResourceType } from "./diagnostics.ts";
 import { loadExtensionFromFactory, loadExtensionsCached, type PackageMcpServerSource } from "./extensions/loader.ts";
 import type { Extension, ExtensionRuntime, LoadExtensionsResult } from "./extensions/types.ts";
@@ -10,6 +11,14 @@ import { resourceInternals } from "./resource-loader-internals.ts";
 import type { DefaultResourceLoaderInheritanceSnapshot } from "./resource-loader-types.ts";
 import { BUILTIN_PATH_PREFIX, getResourcePathKeyAsync, isSyntheticPath } from "./source-info.ts";
 import { endTimingSpan, startTimingSpan } from "./timings.ts";
+
+/** Every name `-e builtin:<name>` takes: the loader's built-in extensions and Atomic's bundled packages. */
+function builtinExtensionNames(loader: DefaultResourceLoader): string[] {
+	const inline = resourceInternals(loader).extensionFactories.flatMap((input) =>
+		typeof input !== "function" && input.builtin ? [input.name] : [],
+	);
+	return [...new Set([...inline, ...BUILTIN_PACKAGE_DIR_NAMES])].sort();
+}
 
 function resolveExtensionLoadPath(loader: DefaultResourceLoader, path: string): string {
 	return isSyntheticPath(path)
@@ -41,7 +50,10 @@ export async function loadExtensionPaths(
 				typeof input !== "function" && input.builtin && input.name === path.slice(BUILTIN_PATH_PREFIX.length),
 		);
 		if (!builtin || typeof builtin === "function") {
-			result.errors.push({ path, error: `Unknown built-in extension: ${path}` });
+			result.errors.push({
+				path,
+				error: `Unknown built-in extension: ${path}. Built-in extensions: ${builtinExtensionNames(loader).join(", ")}`,
+			});
 			continue;
 		}
 		try {

@@ -21,6 +21,7 @@ async function probeTuiMode(env: Record<string, string>): Promise<string | undef
 	const driver = new DefaultMainDriver(
 		[
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--extension",
 			join(fixtures, "blocking-tool-extension.ts"),
 			"--extension",

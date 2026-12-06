@@ -82,6 +82,7 @@ test(
 				"--no-session",
 				"--approve", // Explicit consent for the controlled blocking-tool extension.
 				"--no-extensions",
+				"--no-builtin-extensions",
 				"--extension",
 				join(moduleDir(import.meta.url), "fixtures", "blocking-tool-extension.ts"),
 				"--no-skills",
@@ -181,6 +182,7 @@ test(
 			args: [
 				"--no-session",
 				"--no-extensions",
+				"--no-builtin-extensions",
 				"--extension",
 				join(moduleDir(import.meta.url), "fixtures", "blocking-tool-extension.ts"),
 				"--no-skills",
@@ -235,6 +237,7 @@ test(
 			args: [
 				"--no-session",
 				"--no-extensions",
+				"--no-builtin-extensions",
 				"--extension",
 				join(moduleDir(import.meta.url), "fixtures", "blocking-tool-extension.ts"),
 				"--no-skills",

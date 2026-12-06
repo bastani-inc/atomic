@@ -44,8 +44,9 @@ STOP_POLLS = 50
 # Node's default heap is enough for one short run; Atomic then runs in a single process instead of
 # starting a second one with a larger heap.
 CHILD_ENVIRONMENT = {"ATOMIC_HEAP_MB": "0"}
-# Nothing that starts processes: extensions, MCP servers, prompt templates. Tools are chosen per use.
-ISOLATED_RUN = ["--no-session", "--no-extensions", "--no-mcp", "--no-prompt-templates"]
+# Nothing that starts processes: extensions, built-in extensions, MCP servers, prompt templates. Tools are chosen
+# per use.
+ISOLATED_RUN = ["--no-session", "--no-extensions", "--no-builtin-extensions", "--no-mcp", "--no-prompt-templates"]
 # Exit status of a Windows console program that Ctrl+C, Ctrl+Break or closing the console ended
 # (STATUS_CONTROL_C_EXIT, 0xC000013A, as a signed 32-bit exit code).
 WINDOWS_INTERRUPTED_STATUS = -1073741510

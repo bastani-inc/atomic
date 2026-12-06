@@ -117,6 +117,7 @@ export interface DefaultResourceLoaderInheritanceSnapshot {
 	readonly builtinPackagePaths?: readonly PackageSource[];
 	readonly extensionFactories?: readonly InlineExtension[];
 	readonly noExtensions?: boolean;
+	readonly noBuiltinExtensions?: boolean;
 	readonly disabledBuiltinExtensions?: readonly string[];
 	readonly noSkills?: boolean;
 	readonly noPromptTemplates?: boolean;
@@ -140,7 +141,17 @@ export interface DefaultResourceLoaderOptions {
 	additionalThemePaths?: string[];
 	builtinPackagePaths?: PackageSource[];
 	extensionFactories?: InlineExtension[];
+	/**
+	 * Load no extension or package the settings, the extensions folders or legacy configuration discover. Atomic's built-in
+	 * extensions and `additionalExtensionPaths` still load. Mirrors `--no-extensions`.
+	 */
 	noExtensions?: boolean;
+	/**
+	 * Load none of Atomic's optional built-in extensions: the bundled subagents, MCP and web access packages and the
+	 * inline `codemode`, `tool-search` and `llama.cpp` extensions. Intercom is mandatory and still loads, and a built-in
+	 * that `additionalExtensionPaths` names as `builtin:<name>` loads too. Mirrors `--no-builtin-extensions`.
+	 */
+	noBuiltinExtensions?: boolean;
 	disabledBuiltinExtensions?: string[];
 	noSkills?: boolean;
 	noPromptTemplates?: boolean;

@@ -19,7 +19,7 @@ class Loader extends DefaultResourceLoader {
   return { ...transaction, prepareCommit() { const prepared = transaction.prepareCommit(); return { ...prepared, commit() { prepared.commit(); committed = true; } }; } };
  }
 }
-const loader = new Loader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, extensionFactories: [atomic => {
+const loader = new Loader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, noBuiltinExtensions: true, extensionFactories: [atomic => {
  const id = ++next;
  atomic.on("session_start", () => { active.add(id); });
  atomic.on("session_shutdown", () => { active.delete(id); stopped.push(id); if (id === 2 && mode === "shutdown") throw new Error("retiring shutdown failed"); });
