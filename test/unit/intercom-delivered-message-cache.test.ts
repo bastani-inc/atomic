@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "vitest";
+import { BROKER_COMMIT_FAILS_FOR_ENV } from "../../packages/intercom/broker/crash-points.js";
 import {
 	afterDurable,
 	DELIVERED_MESSAGE_MAX_ENTRIES,
@@ -105,6 +106,62 @@ test("the writes of one turn become durable together, once their commit runs, an
 		outside.close();
 		cache.close();
 	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a batch whose commit fails keeps none of its writes, rejects those waiting on it, and leaves the next batch working", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-commit-fails-"));
+	const path = join(dir, "delivered.sqlite");
+	const previous = process.env[BROKER_COMMIT_FAILS_FOR_ENV];
+	process.env[BROKER_COMMIT_FAILS_FOR_ENV] = "lost";
+	const unhandled: unknown[] = [];
+	const onUnhandled = (reason: unknown) => unhandled.push(reason);
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		const cache = new DeliveredMessageCache(undefined, undefined, path);
+		// A batch nobody waits for fails quietly: its writes are gone, and nothing is left unhandled.
+		assert.equal(cache.reserve("lost", "signature-lost"), "recorded");
+		assert.equal(cache.reserve("beside-lost", "signature-beside"), "recorded");
+		await new Promise((resolveTurn) => setImmediate(resolveTurn));
+		await new Promise((resolveTurn) => setImmediate(resolveTurn));
+		assert.equal(cache.lookup("lost", "signature-lost"), "miss", "the failed batch is rolled back");
+		assert.equal(cache.lookup("beside-lost", "signature-beside"), "miss", "with every write in it");
+		assert.deepEqual(unhandled, []);
+		// The next batch commits, and one waiting on it hears that it did.
+		assert.equal(cache.reserve("next", "signature-next"), "recorded");
+		await cache.durable();
+		const outside = new DatabaseSync(path);
+		assert.deepEqual(
+			outside
+				.prepare("SELECT message_id AS id FROM delivered_messages ORDER BY message_id")
+				.all()
+				.map((row) => row.id),
+			["next"],
+		);
+		outside.close();
+		cache.close();
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+		if (previous === undefined) delete process.env[BROKER_COMMIT_FAILS_FOR_ENV];
+		else process.env[BROKER_COMMIT_FAILS_FOR_ENV] = previous;
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a batch whose commit fails rejects the wait of every write in it", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-commit-rejects-"));
+	const previous = process.env[BROKER_COMMIT_FAILS_FOR_ENV];
+	process.env[BROKER_COMMIT_FAILS_FOR_ENV] = "awaited";
+	try {
+		const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+		assert.equal(cache.reserve("awaited", "signature-awaited"), "recorded");
+		await assert.rejects(cache.durable() ?? Promise.resolve(), /disk I\/O error/);
+		assert.equal(cache.lookup("awaited", "signature-awaited"), "miss");
+		cache.close();
+	} finally {
+		if (previous === undefined) delete process.env[BROKER_COMMIT_FAILS_FOR_ENV];
+		else process.env[BROKER_COMMIT_FAILS_FOR_ENV] = previous;
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
