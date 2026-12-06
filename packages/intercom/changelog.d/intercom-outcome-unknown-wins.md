@@ -1,0 +1,4 @@
+### Fixed
+
+- A message that may already have reached its recipient is now always reported as outcome unknown, never as refused. A message the broker had forwarded, but whose id another send took before the broker recorded the delivery, was reported as an id conflict, so its sender could send it again ([#7487](https://github.com/bastani-inc/atomic/pull/7487))
+- A reply to a released subagent that is back on the replier's broker is no longer delivered twice when the shared storage database stops answering. If the reply's stored record may already have been written, the broker used to deliver it on its own broker as well, while the record still delivered it to the subagent's owner. Its sender is now told the outcome is unknown, and the reply arrives once, from its record ([#7487](https://github.com/bastani-inc/atomic/pull/7487))

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type net from "node:net";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { StorageTransientError } from "../../packages/coding-agent/src/core/storage/errors.js";
+import { failingStorageCall, type StorageFaultPlan } from "../helpers/intercom-storage-faults.js";
 import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
 
 useTemporaryAgentDir();
@@ -1554,6 +1555,54 @@ describe("a released asker's question is never held by a reply that cannot settl
 		assert.equal(only(handoffsTo(returned), "the one handoff").message.id, sent.id, "the reply arrives after all");
 	});
 
+	test("a moved reply whose row was written before the database stopped answering is told its outcome is unknown, and is not also delivered on the asker's broker (#4386)", async () => {
+		let connectionLost = true;
+		const scene = await releasedScene({
+			wrapB: (state) => ({
+				...state,
+				outbox: {
+					...state.outbox,
+					enqueue: async (request) => {
+						const enqueued = await state.outbox.enqueue(request);
+						if (!connectionLost) return enqueued;
+						connectionLost = false;
+						// The row is written, and the connection breaks before the database's answer comes back.
+						throw new StorageTransientError(SHARED_STORAGE, {
+							code: "connection-lost",
+							outcome: "unknown",
+							attempts: 1,
+						});
+					},
+				},
+			}),
+		});
+		const [{ child, questionId }] = scene.children as [{ child: Session; questionId: string }];
+		// The asker is back on the replier's broker, so the reply has a local target, but its ask moved to the owner.
+		const woken = reconnected(child);
+		scene.b.sessions.set(woken.info.id, woken);
+		await scene.b.router.sessionRegistered(woken, {
+			childName: "worker",
+			groups: new Set([CREW]),
+			authorizedBy: scene.owner.info.id,
+		});
+		const sent = reply(scene.replier, child.info.id, questionId, { expectedRecipientId: child.info.id });
+		scene.b.router.routeSend({ ...sent.request, localTarget: woken });
+		const answer = await settled(scene.replier, sent.id);
+		assert.ok(answer.type === "delivery_failed");
+		assert.equal(answer.outcomeUnknown, true, `told the reply was not sent: ${answer.reason}`);
+		assert.deepEqual(sent.notFound, [], "the reply is not delivered on this broker as well as from its row");
+		await scene.a.router.close();
+		const restarted = await startNode(scene.shared);
+		const returned = reconnected(scene.owner);
+		await register(restarted, returned);
+		await vi.waitFor(() => assert.equal(handoffsTo(returned).length, 1), waitFor);
+		assert.equal(
+			only(handoffsTo(returned), "the one handoff").message.id,
+			sent.id,
+			"the reply arrives once, from its row",
+		);
+	});
+
 	test("while one reply is being handed over, another is refused as in flight even after the owner dropped the asker (#4386)", async () => {
 		const scene = await releasedScene();
 		const [{ child, questionId }] = scene.children as [{ child: Session; questionId: string }];
@@ -2639,4 +2688,61 @@ describe("a released asker's question lasts as long as the ask does (#4852)", ()
 		await flush();
 		assert.equal(handoffsTo(owner).length, 1, "the owner is told once");
 	});
+});
+
+describe("a reply reported not sent never reaches anyone, whichever storage call fails (#4386)", () => {
+	const waitFor = { timeout: 2_000, interval: 5 };
+
+	/**
+	 * Routes one reply with the `failAt`th storage call on the replier's broker failing, and checks that a reply its sender
+	 * is told was not sent has no row that delivers it and was not delivered here, and that it is never delivered both
+	 * here and from a row. False once no call failed, as there were fewer than `failAt`.
+	 */
+	async function replyWithFailure(failAt: number, afterEffect: boolean, moved: boolean): Promise<boolean> {
+		const plan: StorageFaultPlan = { armed: false, calls: 0, failAt, afterEffect };
+		const scene = await releasedScene({ wrapB: (state) => failingStorageCall(state, plan) });
+		const [{ child, questionId }] = scene.children as [{ child: Session; questionId: string }];
+		const sent = reply(scene.replier, child.info.id, questionId, { expectedRecipientId: child.info.id });
+		let request = sent.request;
+		if (moved) {
+			const woken = reconnected(child);
+			scene.b.sessions.set(woken.info.id, woken);
+			await scene.b.router.sessionRegistered(woken, {
+				childName: "worker",
+				groups: new Set([CREW]),
+				authorizedBy: scene.owner.info.id,
+			});
+			request = { ...request, localTarget: woken };
+		}
+		plan.armed = true;
+		scene.b.router.routeSend(request);
+		const handedOff = () => handoffsTo(scene.owner).some((handoff) => handoff.message.id === sent.id);
+		await vi.waitFor(
+			() => assert.ok(outcomesFor(scene.replier, sent.id).length > 0 || handedOff() || sent.notFound.length > 0),
+			waitFor,
+		);
+		await flush();
+		plan.armed = false;
+		const label = `call ${failAt} failing ${afterEffect ? "after" : "before"} its effect, ${moved ? "moved" : "remote"} reply`;
+		const stored = await (await scene.shared.connectState()).outbox.read(sent.id);
+		const rowDelivers = stored.status === "found" && stored.row.state !== "failed";
+		const deliveredHere = sent.notFound.length > 0;
+		const answer = outcomesFor(scene.replier, sent.id)[0];
+		if (answer?.type === "delivery_failed" && answer.outcomeUnknown !== true) {
+			assert.ok(!rowDelivers && !handedOff(), `${label}: told not sent, but a row delivers it: ${answer.reason}`);
+			assert.ok(!deliveredHere, `${label}: told not sent, but delivered on this broker: ${answer.reason}`);
+		}
+		assert.ok(!(deliveredHere && (rowDelivers || handedOff())), `${label}: delivered here and from its row`);
+		return plan.calls >= failAt;
+	}
+
+	for (const moved of [false, true]) {
+		for (const afterEffect of [false, true]) {
+			test(`a ${moved ? "moved" : "remote"} reply, with each storage call failing ${afterEffect ? "after" : "before"} its effect in turn`, async () => {
+				let failAt = 1;
+				while (await replyWithFailure(failAt, afterEffect, moved)) failAt++;
+				assert.ok(failAt > 2, `the reply made storage calls: ${failAt - 1}`);
+			}, 60_000);
+		}
+	}
 });

@@ -77,6 +77,7 @@ import {
 	openMemorySentMessageFixture,
 	openMemoryWakeUpBusFixture,
 } from "../helpers/intercom-multinode-memory-reference.js";
+import { failingStorageCall, type StorageFaultPlan } from "../helpers/intercom-storage-faults.js";
 import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
 
 useTemporaryAgentDir();
@@ -223,6 +224,8 @@ async function startNode(
 		/** #5607: sessions registered on this broker before its routing across nodes turned on. */
 		readonly registeredBefore?: readonly BrokerConnectedSession[];
 		readonly withoutOwners?: boolean;
+		/** Wraps the broker's state store last, as a test injects faults into every call it makes. */
+		readonly wrap?: (state: IntercomBrokerStateStore) => IntercomBrokerStateStore;
 		/** #5607: the broker's host and process, as its membership records them. */
 		readonly process?: Pick<
 			MultiNodeRouterOptions,
@@ -234,7 +237,7 @@ async function startNode(
 	const { owners: _owners, ...ownerless } = inner.knownSessions;
 	const spied: Spied = { requestWakeCalls: [], takeWakeCalls: [], heldListCalls: 0 };
 	let consumeFailures = options.consumeFailures ?? 0;
-	const state: IntercomBrokerStateStore = {
+	const state: IntercomBrokerStateStore = (options.wrap ?? ((built: IntercomBrokerStateStore) => built))({
 		...inner,
 		...(options.withoutOwners === true ? { knownSessions: ownerless } : {}),
 		leases: {
@@ -307,7 +310,7 @@ async function startNode(
 				return inner.reservations.consume(key, registered);
 			},
 		},
-	};
+	});
 	const innerBus = await shared.connectBus();
 	const published: WakeUpHint[] = [];
 	const bus: WakeUpBus = {
@@ -1815,6 +1818,63 @@ describe("released child sends queued across faults (#4401)", () => {
 		await flush();
 		assert.deepEqual(senderNode.dispatched, [sent.id], "the held message is handed on to the child after all");
 	});
+
+	/**
+	 * Holds one send for the released child, behind an earlier held send when `behindEarlier`, with the `failAt`th storage
+	 * call on the sender's broker failing. A send its sender is told was not delivered is never handed to the child, and no
+	 * send is handed to it twice. False once no call failed, as there were fewer than `failAt`.
+	 */
+	async function heldSendWithFailure(failAt: number, afterEffect: boolean, behindEarlier: boolean): Promise<boolean> {
+		const plan: StorageFaultPlan = { armed: false, calls: 0, failAt, afterEffect };
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode, {
+			wrap: (state) => failingStorageCall(state, plan),
+		});
+		if (behindEarlier) {
+			const earlier = remoteSend(sender, CHILD, true);
+			senderNode.router.routeSend(earlier.request);
+			await flush();
+		}
+		const sent = remoteSend(sender, CHILD, true);
+		plan.armed = true;
+		senderNode.router.routeSend(sent.request);
+		const answersOf = () =>
+			framesOf(sender).filter(
+				(frame) =>
+					(frame.type === "send_held" ||
+						frame.type === "queued" ||
+						frame.type === "delivery_failed" ||
+						frame.type === "delivered") &&
+					frame.messageId === sent.id,
+			);
+		await vi.waitFor(() => assert.ok(answersOf().length > 0), { timeout: 2_000, interval: 5 });
+		await flush();
+		plan.armed = false;
+		const listed = await (await shared.connectState()).heldSends.list(releasedReservationKey(CHILD));
+		const heldRow = listed.status === "listed" && listed.sends.some((held) => held.request.message.id === sent.id);
+		await wakeAndRegister(ownerNode, owner, child);
+		await flush();
+		const label = `call ${failAt} failing ${afterEffect ? "after" : "before"} its effect, ${behindEarlier ? "behind an earlier hold" : "first hold"}`;
+		const handedOn = senderNode.dispatched.filter((id) => id === sent.id).length;
+		const refusal = answersOf().find((frame) => frame.type === "delivery_failed" && frame.outcomeUnknown !== true);
+		if (refusal?.type === "delivery_failed") {
+			assert.ok(!heldRow, `${label}: told not delivered, but its held row stays to deliver it: ${refusal.reason}`);
+			assert.equal(handedOn, 0, `${label}: told not delivered, but handed to the child: ${refusal.reason}`);
+		}
+		assert.ok(handedOn <= 1, `${label}: handed to the child ${handedOn} times`);
+		return plan.calls >= failAt;
+	}
+
+	for (const behindEarlier of [false, true]) {
+		for (const afterEffect of [false, true]) {
+			test(`a send held for a released child ${behindEarlier ? "behind an earlier hold " : ""}is never handed to it after its sender was told it was not delivered, with each storage call failing ${afterEffect ? "after" : "before"} its effect in turn`, async () => {
+				let failAt = 1;
+				while (await heldSendWithFailure(failAt, afterEffect, behindEarlier)) failAt++;
+				assert.ok(failAt > 2, `the send made storage calls: ${failAt - 1}`);
+			}, 60_000);
+		}
+	}
 
 	test("a held send handed on waits behind its sender's earlier send still held for the child's next restore (#4326)", async () => {
 		const shared = await cluster();
@@ -3397,6 +3457,61 @@ async function queuedRowCount(node: Node, target: BrokerConnectedSession): Promi
 	const listed = await node.state.outbox.listUndelivered(deliveryTargetIdentity(target));
 	return listed.status === "listed" ? listed.rows.length : 0;
 }
+
+describe("a send to another node reported not delivered never reaches its recipient, whichever storage call fails", () => {
+	/**
+	 * Sends one message to a recipient on another broker with the `failAt`th storage call on the sender's broker failing. A
+	 * send its sender is told was not delivered leaves no row that delivers it and never reaches the recipient, and no
+	 * send reaches it twice. False once no call failed, as there were fewer than `failAt`.
+	 */
+	async function remoteSendWithFailure(failAt: number, afterEffect: boolean): Promise<boolean> {
+		const plan: StorageFaultPlan = { armed: false, calls: 0, failAt, afterEffect };
+		const shared = await cluster();
+		const senderNode = await startNode(shared, { wrap: (state) => failingStorageCall(state, plan) });
+		const recipientNode = await startNode(shared);
+		const sender = session("sender");
+		senderNode.sessions.set(sender.info.id, sender);
+		await senderNode.router.sessionRegistered(sender);
+		const recipient = session("recipient");
+		recipientNode.sessions.set(recipient.info.id, recipient);
+		await recipientNode.router.sessionRegistered(recipient);
+		await flush();
+		const send = remoteSend(sender, "recipient", false);
+		const arrivals = () =>
+			framesOf(recipient).filter((frame) => frame.type === "message" && frame.message.id === send.id).length;
+		const answers = () =>
+			framesOf(sender).filter(
+				(frame) =>
+					(frame.type === "delivered" || frame.type === "delivery_failed" || frame.type === "queued") &&
+					frame.messageId === send.id,
+			);
+		plan.armed = true;
+		senderNode.router.routeSend(send.request);
+		await vi.waitFor(() => assert.ok(answers().length > 0 || arrivals() > 0), { timeout: 2_000, interval: 5 });
+		await flush();
+		plan.armed = false;
+		if (arrivals() > 0) recipientNode.router.received(recipient, send.id);
+		await flush();
+		const label = `call ${failAt} failing ${afterEffect ? "after" : "before"} its effect`;
+		const stored = await (await shared.connectState()).outbox.read(send.id);
+		const rowDelivers = stored.status === "found" && stored.row.state !== "failed";
+		const refusal = answers().find((frame) => frame.type === "delivery_failed" && frame.outcomeUnknown !== true);
+		if (refusal?.type === "delivery_failed") {
+			assert.ok(!rowDelivers, `${label}: told not delivered, but a row delivers it: ${refusal.reason}`);
+			assert.equal(arrivals(), 0, `${label}: told not delivered, but it reached its recipient: ${refusal.reason}`);
+		}
+		assert.ok(arrivals() <= 1, `${label}: reached its recipient ${arrivals()} times`);
+		return plan.calls >= failAt;
+	}
+
+	for (const afterEffect of [false, true]) {
+		test(`with each storage call failing ${afterEffect ? "after" : "before"} its effect in turn`, async () => {
+			let failAt = 1;
+			while (await remoteSendWithFailure(failAt, afterEffect)) failAt++;
+			assert.ok(failAt > 2, `the send made storage calls: ${failAt - 1}`);
+		}, 60_000);
+	}
+});
 
 describe("a row queued for an offline session that registered meanwhile (#5607)", () => {
 	/** `original` registered on `home` and is away; a sender on a broker whose outbox writes wait for `written`. */
