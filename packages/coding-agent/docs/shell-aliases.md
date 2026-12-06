@@ -24,7 +24,7 @@ The first command of a session waits while your shell reads its startup files. I
 
 Commands get the following definitions from your startup files:
 
-- **Aliases and functions:** every alias and function your startup files define.
+- **Aliases and functions:** every alias and function your startup files define, except aliases that would prompt (see [An alias would prompt or behaves differently than you expect](#an-alias-would-prompt-or-behaves-differently-than-you-expect)) and completion functions that only Tab completion uses: functions that `complete -F` names or whose names start with `_`, when no other function or alias uses them.
 - **Shell options:** options that change how bash reads a command, such as `extglob`, `globstar`, or `nullglob`, and builtins turned off with `enable -n`. From zsh, every option your startup files change, except options about how the shell started, job control, and line editing.
 - **`PATH`:** the directories your startup files put on `PATH` come first, followed by the directories already on the command's `PATH`, so Atomic's own tools stay reachable. In PowerShell, `PSModulePath` is merged the same way.
 - **Environment variables:** variables your startup files set, change, or remove, such as `NVM_DIR` or `JAVA_HOME`, so functions that need them work as in your terminal. On native Windows, the `bash` tool takes only `PATH` from Git Bash.
@@ -132,7 +132,7 @@ Atomic treats your startup files as yours, the same way your terminal does, and 
 - **What startup files print:** anything a startup file prints while Atomic reads it is discarded. It never reaches a command's output, the session, or a log. The one file that can still print into commands is `.zshenv` when [`shellPath`](/settings#shell) runs commands in zsh, because zsh reads it before every command.
 - **Where the record lives:** Atomic keeps its record of your aliases, functions, and options in files only your account can read, in the session's private temporary folder, and deletes them when the session closes. It reads the variables your startup files export from a private file that it deletes right away, and keeps them in memory only.
 - **What commands can see:** your aliases, functions, and exported variables are visible to commands, as in your terminal: `alias`, `type`, and `env` print them, and the model can run those commands. Keep secrets out of startup files, or set them only when `ATOMIC_SESSION_ID` is unset (see [Skip part of a startup file](#skip-part-of-a-startup-file)).
-- **What the not-found line shows:** it never prints a function's body or your `PATH`. It shows an alias's value only when the value has no `=`, `$`, quotes, or backquotes and is 80 characters or shorter; otherwise it tells you to run `alias NAME` to see it.
+- **What the not-found line shows:** it never prints a function's body or your `PATH`. It shows an alias's value only when the value is one plain command word, such as `python3`; otherwise it tells you to run `alias NAME` to see it.
 
 ## Run shell code before every command
 

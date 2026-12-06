@@ -48,6 +48,8 @@ export interface ShellDefinitions {
 	readonly suffixAliases: readonly ShellAlias[];
 	/** zsh `fpath`, for functions marked for autoloading. */
 	readonly functionPath: readonly string[];
+	/** bash functions that Tab completion calls (`complete -F NAME`). */
+	readonly completionFunctions: readonly string[];
 	/** PowerShell aliases the profiles removed. */
 	readonly removedAliases: readonly string[];
 	/** PowerShell functions the profiles removed. */
@@ -92,6 +94,7 @@ export function bashCaptureScript(outFile: string, options: { windows: boolean }
 		`\\builtin shopt -p | while \\builtin read -r _ __atomic_flag __atomic_name; do \\builtin printf 'option\\0%s\\0%s\\0' "$__atomic_name" "$__atomic_flag"; done`,
 		`\\builtin enable -n | while \\builtin read -r _ _ __atomic_name; do \\builtin printf 'disabled\\0%s\\0\\0' "$__atomic_name"; done`,
 		`\\builtin declare -F | while \\builtin read -r _ _ __atomic_name; do \\builtin printf 'function\\0%s\\0' "$__atomic_name"; \\builtin declare -f -- "$__atomic_name"; \\builtin printf '\\0'; done`,
+		`\\builtin printf 'completions\\0\\0'; \\builtin complete -p 2>/dev/null; \\builtin printf '\\0'`,
 		// Git Bash rewrites path-like variables for its own programs, so on Windows only PATH (above) is carried.
 		...(options.windows
 			? []
@@ -171,6 +174,7 @@ function emptyDefinitions(family: ShellFamily): {
 	globalAliases: ShellAlias[];
 	suffixAliases: ShellAlias[];
 	functionPath: string[];
+	completionFunctions: string[];
 	removedAliases: string[];
 	removedFunctions: string[];
 	environment: ShellVariable[];
@@ -185,6 +189,7 @@ function emptyDefinitions(family: ShellFamily): {
 		globalAliases: [],
 		suffixAliases: [],
 		functionPath: [],
+		completionFunctions: [],
 		removedAliases: [],
 		removedFunctions: [],
 		environment: [],
@@ -295,6 +300,9 @@ export function parsePosixCapture(
 				break;
 			case "function":
 				definitions.functions.push({ name, definition: value });
+				break;
+			case "completions":
+				for (const match of value.matchAll(/(?:^|\s)-F\s+(\S+)/g)) definitions.completionFunctions.push(match[1]!);
 				break;
 			case "export":
 				exported.set(name, value);

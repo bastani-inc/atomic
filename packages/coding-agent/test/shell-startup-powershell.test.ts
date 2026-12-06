@@ -277,6 +277,7 @@ describe.runIf(editions.length > 0).each(suites)("PowerShell replay (%s)", (shel
 			globalAliases: [],
 			suffixAliases: [],
 			functionPath: [],
+			completionFunctions: [],
 			removedAliases: ["no-such-alias"],
 			removedFunctions: ["no-such-function"],
 		};

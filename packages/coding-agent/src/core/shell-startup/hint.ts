@@ -10,7 +10,7 @@ import { constants } from "node:fs";
 import { access } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import type { ShellAlias, ShellDefinitions } from "./definitions.ts";
-import { translateZshAlias } from "./replay.ts";
+import { replayedBashFunctions, translateZshAlias } from "./replay.ts";
 
 /** How each tool and shell reports, on one line, a name it could not run. Each pattern's first group is the name. */
 const NOT_FOUND_PATTERNS: readonly RegExp[] = [
@@ -75,12 +75,15 @@ function launchedCommandNames(command: string): string[] {
 /** At most this many names get a line, so a script full of missing commands does not flood the result. */
 const MAX_EXPLAINED_NAMES = 3;
 
-/** An alias value shown in full: words without `=`, `$`, quotes or backquotes, and short. */
-const SHOWABLE_ALIAS_VALUE = /^[^=$'"`\\\n]{1,80}$/;
+/** An alias value shown in full: one plain command word, such as `python3`; anything longer might carry a credential. */
+const SHOWABLE_ALIAS_VALUE = /^[A-Za-z0-9._+-]{1,40}$/;
+
+/** An alias value shown in the note about skipped prompting aliases: short words of letters, digits and `-` only. */
+const SHOWABLE_SKIPPED_ALIAS_VALUE = /^(?:[A-Za-z0-9._+-]{1,16}(?: |$)){1,4}$/;
 
 /** An alias as `name='value'`, or only its name when its value could carry a credential. */
 export function aliasForDisplay(alias: { readonly name: string; readonly value: string }): string {
-	return SHOWABLE_ALIAS_VALUE.test(alias.value) ? `${alias.name}='${alias.value}'` : alias.name;
+	return SHOWABLE_SKIPPED_ALIAS_VALUE.test(alias.value) ? `${alias.name}='${alias.value}'` : alias.name;
 }
 
 /** The names a failed command's output says could not be found, in order, without repeats. */
@@ -163,8 +166,11 @@ async function describeName(
 			? `\`${name}\` is an alias for \`${value}\` in ${where}; ${startOnly}, so run \`${value}\` there instead.`
 			: `\`${name}\` is an alias in ${where}; ${startOnly}. Run \`alias ${name}\` to see what it runs.`;
 	}
-	if (definitions.functions.some((candidate) => candidate.name === name))
+	if (definitions.functions.some((candidate) => candidate.name === name)) {
+		if (definitions.family === "bash" && !replayedBashFunctions(definitions).some((fn) => fn.name === name))
+			return `\`${name}\` is a completion function in ${where}; commands don't get completion functions that no other function or alias uses.`;
 		return `\`${name}\` is a function in ${where}; functions run only in the shell that defines them, not under \`sudo\`, \`xargs\` or \`timeout\`, or in a new shell.`;
+	}
 	if (definitions.globalAliases.some((candidate) => candidate.name === name))
 		return `\`${name}\` is a zsh global alias in ${where}; bash commands can't use zsh global aliases.`;
 	const dot = name.lastIndexOf(".");

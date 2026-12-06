@@ -211,6 +211,59 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("an alias value that could carry a credential stays out of the line that explains it", async () => {
+		bashrc("alias deploy='curl -H X-Token:ghp_abcdefghijklmnopqrstuvwxyz0123456789'\n");
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "timeout 2 deploy");
+		const lines = await setup!.explain("timeout 2 deploy", result.output, result.status ?? 0);
+
+		assert.match(lines[0] ?? "", /^`deploy` is an alias in your interactive shell;.*Run `alias deploy`/);
+		assert.doesNotMatch(lines.join("\n"), /ghp_|X-Token/);
+		await files.dispose();
+	});
+
+	test("a function defined while extglob was on exists after the startup files turn extglob off, as in the terminal", async () => {
+		bashrc("shopt -s extglob\nx() { case $1 in @(a|b)) echo ab;; esac; }\nshopt -u extglob\n");
+		const probe = "x a; type -t x; shopt -q extglob && echo on || echo off";
+		const interactive = spawnSync("/bin/bash", ["-i", "-c", probe], {
+			env: environment(),
+			cwd: sandbox,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		const files = startupFiles();
+
+		const result = runWith(await files.prepare("bash", undefined), probe);
+
+		assert.equal(result.output, "function\noff\n");
+		assert.equal(result.output, interactive.stdout);
+		await files.dispose();
+	});
+
+	test("completion functions no other function or alias uses are left out of commands", async () => {
+		bashrc(
+			[
+				"_comp_helper() { echo helper; }",
+				"_mycomp() { _comp_helper; }",
+				"complete -F _mycomp mytool",
+				"_used_helper() { echo used; }",
+				"wrapper() { _used_helper; }",
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "wrapper; type -t _mycomp _comp_helper || echo left-out");
+		const lines = await setup!.explain("timeout 2 _mycomp", "bash: _mycomp: command not found\n", 127);
+
+		assert.equal(result.output, "used\nleft-out\n");
+		assert.match(lines[0] ?? "", /^`_mycomp` is a completion function in your interactive shell;/);
+		await files.dispose();
+	});
+
 	test("what startup files print never reaches a command's output", async () => {
 		bashrc('echo "rc stdout SECRET-MARKER"\necho "rc stderr SECRET-MARKER" >&2\nalias hi="echo hi"\n');
 		const files = startupFiles();
@@ -421,6 +474,7 @@ test.runIf(process.platform !== "win32")(
 				globalAliases: [],
 				suffixAliases: [],
 				functionPath: [],
+				completionFunctions: [],
 				removedAliases: [],
 				removedFunctions: [],
 				environment: [],

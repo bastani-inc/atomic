@@ -300,6 +300,7 @@ test("completion functions zsh hasn't loaded yet stay out of what zsh reads befo
 		globalAliases: [],
 		suffixAliases: [],
 		functionPath: [],
+		completionFunctions: [],
 		removedAliases: [],
 		removedFunctions: [],
 	};

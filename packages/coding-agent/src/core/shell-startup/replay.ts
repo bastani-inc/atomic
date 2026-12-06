@@ -346,17 +346,49 @@ function pathOrderLine(posixPath: string): string {
 	return `__atomic_path=":$PATH:"; for __atomic_entry in ${entries}; do case "$__atomic_path" in *":$__atomic_entry:"*) __atomic_path=":$__atomic_entry\${__atomic_path/":$__atomic_entry:"/:}" ;; esac; done; PATH="\${__atomic_path:1:\${#__atomic_path}-2}"; unset __atomic_path __atomic_entry`;
 }
 
+/** Words in shell text that could name a function. */
+const FUNCTION_NAME_WORD = /[A-Za-z0-9_.:+@%,-]+/g;
+
+/**
+ * The bash functions a command gets: all of them except completion functions (Tab completion's `complete -F` targets
+ * and names starting with `_`) that no other function or alias uses. bash-completion, nvm and oh-my-bash define hundreds
+ * of these, and only an interactive prompt calls them; leaving them out keeps each command's start to a few ms.
+ */
+export function replayedBashFunctions(definitions: ShellDefinitions): ShellFunction[] {
+	const completion = new Set(definitions.completionFunctions);
+	const isCandidate = (fn: ShellFunction) => fn.name.startsWith("_") || completion.has(fn.name);
+	const byName = new Map(definitions.functions.map((fn) => [fn.name, fn]));
+	const kept = new Set(definitions.functions.filter((fn) => !isCandidate(fn)).map((fn) => fn.name));
+	const pending = [
+		...definitions.functions.filter((fn) => kept.has(fn.name)).map((fn) => fn.definition),
+		...definitions.aliases.map((alias) => alias.value),
+	];
+	while (pending.length > 0) {
+		const text = pending.pop()!;
+		for (const word of text.match(FUNCTION_NAME_WORD) ?? []) {
+			const fn = byName.get(word);
+			if (fn === undefined || kept.has(word)) continue;
+			kept.add(word);
+			pending.push(fn.definition);
+		}
+	}
+	return definitions.functions.filter((fn) => kept.has(fn.name));
+}
+
 /** The file bash sources before each command. */
 export function renderBashReplay(definitions: ShellDefinitions, options: BashReplayOptions): string {
 	const lines = ["unalias -a", "shopt -s expand_aliases"];
 	if (definitions.family === "bash") {
+		// A function the startup files defined with extglob on can use its patterns even if they turned it off later:
+		// extglob matters when bash reads a definition, so it is on while the functions are defined.
+		lines.push("shopt -s extglob 2>/dev/null");
+		for (const fn of replayedBashFunctions(definitions)) lines.push(definitionLine(fn.definition, options.isolate));
 		const on = definitions.options.filter((option) => option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		const off = definitions.options.filter((option) => !option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		if (on.length > 0) lines.push(`shopt -s ${on.map((option) => option.name).join(" ")} 2>/dev/null`);
 		if (off.length > 0) lines.push(`shopt -u ${off.map((option) => option.name).join(" ")} 2>/dev/null`);
 		if (definitions.disabledBuiltins.length > 0)
 			lines.push(`enable -n ${definitions.disabledBuiltins.map(posixQuote).join(" ")} 2>/dev/null`);
-		for (const fn of definitions.functions) lines.push(definitionLine(fn.definition, options.isolate));
 		for (const alias of definitions.aliases)
 			if (!isPromptingAlias(alias.value)) lines.push(aliasLine("alias", alias.name, alias.value, options.isolate));
 		if (definitions.posixPath !== undefined) lines.push(pathOrderLine(definitions.posixPath));
