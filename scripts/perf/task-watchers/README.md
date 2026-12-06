@@ -29,7 +29,8 @@ to check a change to how task watchers wake and drain: the native `watchOwnerTas
 
 3. From OTHER_CHECKOUT, run the command of step 1, and compare the rows with the same number of idle sessions.
 
-Confirm that each run prints a `busy session alone` line, then a table with one row for each `--watchers` count. A build
+Confirm that each run prints a `busy session alone` line, then a table with one row for each `--watchers` count, and
+exits with status 0. A wrong or unknown option exits with status 2 and prints the usage, which `--help` also prints. A build
 without `ownerTasksChanged`, such as `main` before this benchmark, reports `checks/s` as 0.
 
 | Option | Default | What it sets |
@@ -44,6 +45,7 @@ The busy session runs alone first; its CPU time is the baseline. Each row then r
 
 | Column | Meaning |
 | --- | --- |
+| `idle sessions` | Idle sessions open in the measured window |
 | `drains/s` | Drains the idle sessions' watchers ran, though none of them has anything new |
 | `checks/s` | "Anything new?" checks they ran instead |
 | `main thread in drains and checks` | Share of wall time the main thread spent in those calls |

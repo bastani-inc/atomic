@@ -15,12 +15,43 @@ import { randomUUID } from "node:crypto";
 import * as native from "@bastani/atomic-natives";
 import { AgentTaskHost } from "../../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 
+const USAGE = `Usage: bun run scripts/perf/task-watchers/benchmark.ts [options]
+
+Measures what idle sessions' task watchers cost while another session keeps the native task supervisor busy.
+
+Options:
+  --watchers LIST            Idle sessions to open, one row each (default 10,100,400)
+  --seconds N                Length of each measured window, in seconds (default 5)
+  --events-per-second N      Tasks the busy session admits per second (default 2000)
+  --help                     Show this help
+
+See scripts/perf/task-watchers/README.md.`;
+/** Ends the run with `message` and the usage, as a usage error (exit status 2). */
+function usageError(message: string): never {
+	process.stderr.write(`${message}\n\n${USAGE}\n`);
+	process.exit(2);
+}
 const args = new Map<string, string>();
-for (let i = 2; i < process.argv.length; i += 2)
-	args.set(process.argv[i]!.replace(/^--/, ""), process.argv[i + 1] ?? "");
-const counts = (args.get("watchers") ?? "10,100,400").split(",").map(Number);
-const seconds = Number(args.get("seconds") ?? 5);
-const eventsPerSecond = Number(args.get("events-per-second") ?? 2000);
+for (let i = 2; i < process.argv.length; i++) {
+	const name = process.argv[i]!;
+	if (name === "--help" || name === "-h") {
+		process.stdout.write(`${USAGE}\n`);
+		process.exit(0);
+	}
+	if (!["--watchers", "--seconds", "--events-per-second"].includes(name)) usageError(`Unknown option ${name}.`);
+	const value = process.argv[++i];
+	if (value === undefined) usageError(`${name} needs a value.`);
+	args.set(name.slice(2), value);
+}
+/** `text` as a whole number of at least 1, or a usage error naming `option`. */
+function positive(option: string, text: string): number {
+	const value = Number(text);
+	if (!Number.isInteger(value) || value < 1) usageError(`${option} takes whole numbers of at least 1, not "${text}".`);
+	return value;
+}
+const counts = (args.get("watchers") ?? "10,100,400").split(",").map((count) => positive("--watchers", count));
+const seconds = positive("--seconds", args.get("seconds") ?? "5");
+const eventsPerSecond = positive("--events-per-second", args.get("events-per-second") ?? "2000");
 const agentIntent = { kind: "agent" as const, agent: "worker", task: "work" };
 type NativeResult<T> = { ok: true; value: T } | { ok: false; error: native.TaskFailure };
 const ok = <T>(result: NativeResult<T>): T => {
@@ -91,7 +122,7 @@ for (const count of counts) {
 	await sleep(500);
 	const run = await measure(seconds * 1000);
 	rows.push({
-		"idle watchers": count,
+		"idle sessions": count,
 		"drains/s": Math.round((run.drains / run.wall) * 1000),
 		"checks/s": Math.round((run.checks / run.wall) * 1000),
 		"main thread in drains and checks": `${((run.inCallsMs / run.wall) * 100).toFixed(1)}%`,
