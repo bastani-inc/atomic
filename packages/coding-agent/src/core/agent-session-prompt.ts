@@ -19,7 +19,7 @@ import {
 	queueHeldCustomMessages,
 } from "./agent-session-persistent-custom-messages.ts";
 import { retryIsCurrent } from "./agent-session-retry.ts";
-import { preloadShellStartupFiles } from "./agent-session-shell-startup.ts";
+import { cancelShellStartupPreload, preloadShellStartupFiles } from "./agent-session-shell-startup.ts";
 import { recordPromptSections } from "./agent-session-state.ts";
 import { settleTurnPause } from "./agent-session-turn-pause.ts";
 import type {
@@ -904,6 +904,7 @@ async function runAgentPrompt(
 		await this._awaitPendingPostCompactionContinuation();
 		await runBeforeSettleContinuations(this);
 	} finally {
+		cancelShellStartupPreload(this);
 		releasePreparation();
 		if (ownsPreparation && !preparation) this._isPreparingRun = false;
 		this._runSystemPromptOptions = undefined;
