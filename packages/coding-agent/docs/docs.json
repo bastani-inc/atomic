@@ -221,6 +221,7 @@
               "session-format",
               "compaction/reference",
               "worktree-snapshots/reference",
+              "worktree-snapshots/host-integration",
               {
                 "group": "Storage",
                 "pages": [

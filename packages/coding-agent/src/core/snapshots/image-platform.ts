@@ -47,7 +47,7 @@ import { basename, dirname, join, parse, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { missingToolsError } from "./host-tools.js";
-import { isPathConfinedUnder, tempOwnerName } from "./markers.js";
+import { isPathConfinedUnder, MOUNT_HELPER_ID, mountHelperSlotIn, tempOwnerName } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import {
 	type SnapshotCheckpointContext,
@@ -605,6 +605,7 @@ interface HelperWireResponse {
 	readonly message?: string;
 	readonly handle?: unknown;
 	readonly attestation?: unknown;
+	readonly position?: unknown;
 	readonly clonePath?: string;
 	readonly mounted?: boolean;
 }
@@ -617,8 +618,14 @@ function mapHelperError(op: string, code: string | undefined, message: string | 
 	if (code === "digest-mismatch" || code === "corrupt" || code === "dirty-log") {
 		return new SnapshotError({ code: "corrupt", message: detail, retryable: false });
 	}
-	if (code === "not-mounted" || code === "not-attached") {
+	if (code === "not-mounted" || code === "not-found" || code === "not-attached") {
 		return new SnapshotError({ code: "not-mounted", message: detail, retryable: false });
+	}
+	if (code === "not-adopted") {
+		return new SnapshotError({ code: "wrong-base", message: detail, retryable: false });
+	}
+	if (code === "bad-generation") {
+		return new SnapshotError({ code: "chain-conflict", message: detail, retryable: false });
 	}
 	if (code === "image-too-large" || code === "enospc") {
 		return new SnapshotError({ code: "image-too-large", message: detail, retryable: false });
@@ -629,122 +636,355 @@ function mapHelperError(op: string, code: string | undefined, message: string | 
 	return new SnapshotError({ code: "io", message: detail, retryable: false });
 }
 
+/** The folders a mount helper names images and slots in. It is only ever sent IDs, never a path. */
+export interface MountHelperFolders {
+	/** The helper's images folder: an image is `<imageDir>/<imageId>.img`. */
+	readonly imageDir?: string;
+	/** The helper's slots folder: a worktree is mounted at `<slotDir>/<slot>.root`. */
+	readonly slotDir?: string;
+}
+
+const MOUNT_HELPER_ID_RULE = "lowercase letters, digits and dashes, at most 63, not starting with a dash";
+
+function helperFolderId(
+	path: string,
+	folder: string | undefined,
+	kind: { readonly what: string; readonly suffix: string; readonly setting: string; readonly env: string },
+): string {
+	if (folder === undefined) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				`A mount helper names ${kind.what}s by ID, so Atomic needs the helper's ${kind.what}s folder. ` +
+				`Set snapshots.${kind.setting} (or ${kind.env}) to it.`,
+			retryable: false,
+		});
+	}
+	const resolvedPath = resolve(path);
+	const name = basename(resolvedPath);
+	if (dirname(resolvedPath) !== resolve(folder)) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				`"${path}" isn't directly inside the mount helper's ${kind.what}s folder "${folder}", so the helper would ` +
+				`use a different ${kind.what}. Use ${join(folder, `<id>${kind.suffix}`)}.`,
+			retryable: false,
+		});
+	}
+	const id = name.endsWith(kind.suffix) ? name.slice(0, -kind.suffix.length) : "";
+	if (!MOUNT_HELPER_ID.test(id)) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message: `"${name}" isn't <id>${kind.suffix} with an ID of ${MOUNT_HELPER_ID_RULE}, which is all a mount helper accepts.`,
+			retryable: false,
+		});
+	}
+	return id;
+}
+
+/** The image ID a mount helper knows `imagePath` by: its file name without `.img`, inside the helper's images folder. */
+export function mountHelperImageId(imagePath: string, folders: MountHelperFolders): string {
+	return helperFolderId(imagePath, folders.imageDir, {
+		what: "image",
+		suffix: ".img",
+		setting: "mountHelperImageDir",
+		env: "ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR",
+	});
+}
+
+/** The slot a mount helper knows `mountPoint` by: its folder name without `.root`, inside the helper's slots folder. */
+export function mountHelperSlot(mountPoint: string, folders: MountHelperFolders): string {
+	return helperFolderId(mountPoint, folders.slotDir, {
+		what: "slot",
+		suffix: ".root",
+		setting: "mountHelperSlotDir",
+		env: "ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR",
+	});
+}
+
+/**
+ * Refuses, before anything is made, a worktree the mount helper could not attach: an image outside its images
+ * folder, a worktree folder outside its slots folder, or (for an attach against a record) a chain it doesn't accept.
+ */
+export function assertMountHelperTarget(
+	folders: MountHelperFolders,
+	target: { readonly imagePath: string | undefined; readonly mountPoint: string; readonly chain?: string },
+): void {
+	// The worktree folder first: its image is named after its slot when none is given, so a folder outside the slots
+	// folder is the mistake to report, not the image path made for it.
+	mountHelperSlot(target.mountPoint, folders);
+	if (target.imagePath === undefined) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				"A mount helper attaches only images in its images folder, so name the image: pass --image " +
+				`${join(folders.imageDir ?? "<mountHelperImageDir>", "<imageId>.img")} (imagePath).`,
+			retryable: false,
+		});
+	}
+	mountHelperImageId(target.imagePath, folders);
+	if (target.chain !== undefined && !MOUNT_HELPER_ID.test(target.chain)) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message: `The mount helper keeps the chain with the image, and "${target.chain}" isn't a chain it accepts: use ${MOUNT_HELPER_ID_RULE}.`,
+			retryable: false,
+		});
+	}
+}
+
+/**
+ * The image a worktree in the mount helper's slot `<slotDir>/<slot>.root` uses when none is named: `<imageDir>/<slot>.img`.
+ * `undefined` when the folders aren't set or the worktree isn't in a slot.
+ */
+export function defaultMountHelperImagePath(folders: MountHelperFolders, mountPoint: string): string | undefined {
+	if (folders.imageDir === undefined) return undefined;
+	const slot = mountHelperSlotIn(folders.slotDir, mountPoint);
+	return slot === undefined ? undefined : join(resolve(folders.imageDir), `${slot}.img`);
+}
+
+/** How long one mount helper operation may take before Atomic gives up waiting for its answer. */
+const MOUNT_HELPER_TIMEOUT_MS: Readonly<Record<string, number>> = {
+	attach: 15 * 60_000,
+	checkpoint: 15 * 60_000,
+	open: 60_000,
+	detach: 60_000,
+	release: 5_000,
+};
+
+/** A clone a mount helper made: its read-only descriptor (or clone path on Windows), its handle and attestation. */
+export interface MountHelperCheckpoint {
+	readonly fd?: number;
+	readonly clonePath?: string;
+	readonly handle?: unknown;
+	readonly attestation?: unknown;
+	readonly position?: unknown;
+}
+
+/**
+ * One JSON line to a mount helper and its one-line answer, with at most one read-only descriptor received through
+ * `SCM_RIGHTS` (`MSG_CMSG_CLOEXEC`). A refusal closes any descriptor that came with it.
+ */
+async function mountHelperCall(
+	socketPath: string,
+	payload: Readonly<Record<string, unknown>>,
+	signal?: AbortSignal,
+): Promise<{ readonly data: HelperWireResponse; readonly fd?: number }> {
+	signal?.throwIfAborted();
+	const op = String(payload.op);
+	const native = loadNativeBlockdiff();
+	let raw: { readonly responseJson: string; readonly fd?: number };
+	try {
+		raw = await native.mountHelperRequest({
+			socketPath,
+			requestJson: JSON.stringify(payload),
+			timeoutMs: MOUNT_HELPER_TIMEOUT_MS[op] ?? 60_000,
+		});
+	} catch (error) {
+		const msg = error instanceof Error ? error.message : String(error);
+		if (/EACCES|EPERM|permission denied|access is denied/iu.test(msg)) {
+			throw new SnapshotError({
+				code: "privileges",
+				message: `Permission denied connecting to mount helper "${socketPath}": ${msg}`,
+				retryable: false,
+				cause: error,
+			});
+		}
+		throw new SnapshotError({
+			code: "io",
+			message: `Mount helper "${socketPath}" request failed: ${msg}`,
+			retryable: false,
+			cause: error,
+		});
+	}
+	let parsed: HelperWireResponse;
+	try {
+		parsed = JSON.parse(raw.responseJson) as HelperWireResponse;
+	} catch (error) {
+		if (raw.fd !== undefined) native.closeNativeFd(raw.fd);
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Mount helper "${socketPath}" returned invalid JSON.`,
+			retryable: false,
+			cause: error,
+		});
+	}
+	if (!parsed.ok) {
+		if (raw.fd !== undefined) native.closeNativeFd(raw.fd);
+		throw mapHelperError(op, parsed.code, parsed.message);
+	}
+	return { data: parsed, fd: raw.fd };
+}
+
+function checkpointFrom(
+	socketPath: string,
+	op: string,
+	data: HelperWireResponse,
+	fd: number | undefined,
+): MountHelperCheckpoint {
+	if (fd === undefined && !data.clonePath) {
+		throw new SnapshotError({
+			code: "io",
+			message: `Mount helper "${socketPath}" ${op} returned neither a file descriptor nor a clonePath.`,
+			retryable: false,
+		});
+	}
+	return {
+		...(fd !== undefined ? { fd } : {}),
+		...(data.clonePath !== undefined ? { clonePath: data.clonePath } : {}),
+		...(data.handle !== undefined ? { handle: data.handle } : {}),
+		...(data.attestation !== undefined ? { attestation: data.attestation } : {}),
+		...(data.position !== undefined ? { position: data.position } : {}),
+	};
+}
+
+/** Closes a descriptor a mount helper handed this process. */
+export function closeMountHelperDescriptor(fd: number | undefined): void {
+	if (fd === undefined) return;
+	try {
+		loadNativeBlockdiff().closeNativeFd(fd);
+	} catch {
+		// Best-effort close.
+	}
+}
+
+/**
+ * A builder's checkpoint of its created image: `{op:"checkpoint", imageId}`. The helper keeps the clone until
+ * `release`, and signs it with a `base` attestation.
+ */
+export async function checkpointMountHelperImage(
+	socketPath: string,
+	folders: MountHelperFolders,
+	imagePath: string,
+	signal?: AbortSignal,
+): Promise<MountHelperCheckpoint> {
+	const imageId = mountHelperImageId(imagePath, folders);
+	const { data, fd } = await mountHelperCall(socketPath, { op: "checkpoint", imageId }, signal);
+	return checkpointFrom(socketPath, "checkpoint", data, fd);
+}
+
+/** Asks the helper again for the read-only descriptor of the clone it keeps under `handle`: `{op:"open", handle}`. */
+export async function openMountHelperCheckpoint(
+	socketPath: string,
+	handle: unknown,
+	signal?: AbortSignal,
+): Promise<MountHelperCheckpoint> {
+	const { data, fd } = await mountHelperCall(socketPath, { op: "open", handle }, signal);
+	return checkpointFrom(socketPath, "open", data, fd);
+}
+
+/**
+ * Asks the helper to delete the clone it keeps under `handle`: `{op:"release", handle}`. Returns whether it was
+ * still there; a handle the helper no longer knows (released, detached, or reset at boot) counts as released.
+ */
+export async function releaseMountHelperCheckpoint(
+	socketPath: string,
+	handle: unknown,
+	signal?: AbortSignal,
+): Promise<{ readonly alreadyReleased: boolean }> {
+	try {
+		await mountHelperCall(socketPath, { op: "release", handle }, signal);
+		return { alreadyReleased: false };
+	} catch (error) {
+		if (error instanceof SnapshotError && error.code === "not-mounted") return { alreadyReleased: true };
+		throw error;
+	}
+}
+
+/**
+ * Asks the helper to detach one image: `{op:"detach", imageId}`. Returns whether it was already detached: an image the
+ * helper reports as not attached (or doesn't know) has nothing to detach, so that counts as done, not as a failure.
+ */
+export async function detachMountHelperImage(
+	socketPath: string,
+	folders: MountHelperFolders,
+	imagePath: string,
+	signal?: AbortSignal,
+): Promise<{ readonly alreadyDetached: boolean }> {
+	const imageId = mountHelperImageId(imagePath, folders);
+	try {
+		await mountHelperCall(socketPath, { op: "detach", imageId }, signal);
+		return { alreadyDetached: false };
+	} catch (error) {
+		if (error instanceof SnapshotError && error.code === "not-mounted") return { alreadyDetached: true };
+		throw error;
+	}
+}
+
 /**
  * Out-of-process privileged mount helper client (`snapshots.mountHelper` /
  * `ATOMIC_SNAPSHOTS_MOUNT_HELPER`).
  *
  * Speaks one JSON-line request/response per connection over a Unix domain socket (Linux/macOS,
  * receiving read-only checkpoint fds via `SCM_RIGHTS` with `MSG_CMSG_CLOEXEC`) or Windows named
- * pipe (receiving read-only `clonePath` in a SYSTEM-owned folder).
+ * pipe (receiving read-only `clonePath` in a SYSTEM-owned folder). The helper is only ever sent IDs:
+ * an image is `<folders.imageDir>/<imageId>.img` and a worktree is mounted at `<folders.slotDir>/<slot>.root`.
  */
-export function createSocketMountController(socketPath: string): SnapshotMountController {
-	const callHelper = async (
-		payload: Record<string, unknown>,
-		signal?: AbortSignal,
-	): Promise<{ readonly data: HelperWireResponse; readonly fd?: number }> => {
-		signal?.throwIfAborted();
-		const native = loadNativeBlockdiff();
-		let raw: { readonly responseJson: string; readonly fd?: number };
-		try {
-			raw = await native.mountHelperRequest({
-				socketPath,
-				requestJson: JSON.stringify(payload),
-			});
-		} catch (error) {
-			const msg = error instanceof Error ? error.message : String(error);
-			if (/EACCES|EPERM|permission denied|access is denied/iu.test(msg)) {
+export function createSocketMountController(
+	socketPath: string,
+	folders: MountHelperFolders = {},
+): SnapshotMountController {
+	return {
+		async mount({ imagePath, mountPoint, expect, generation, chain, signal }) {
+			const imageId = mountHelperImageId(imagePath, folders);
+			const slot = mountHelperSlot(mountPoint, folders);
+			if (expect === undefined) {
+				await mountHelperCall(socketPath, { op: "attach", imageId, slot }, signal);
+				return;
+			}
+			if (generation === undefined) {
 				throw new SnapshotError({
-					code: "privileges",
-					message: `Permission denied connecting to mount helper "${socketPath}": ${msg}`,
+					code: "invalid-setting",
+					message:
+						"A mount helper checks an image against a record of one generation, and Atomic was not told which " +
+						"generation the record names. Pass --expect-generation with --expect.",
 					retryable: false,
-					cause: error,
 				});
 			}
-			throw new SnapshotError({
-				code: "io",
-				message: `Mount helper "${socketPath}" request failed: ${msg}`,
-				retryable: false,
-				cause: error,
-			});
-		}
-		let parsed: HelperWireResponse;
-		try {
-			parsed = JSON.parse(raw.responseJson) as HelperWireResponse;
-		} catch (error) {
-			if (raw.fd !== undefined) {
-				native.closeNativeFd(raw.fd);
-			}
-			throw new SnapshotError({
-				code: "corrupt",
-				message: `Mount helper "${socketPath}" returned invalid JSON.`,
-				retryable: false,
-				cause: error,
-			});
-		}
-		if (!parsed.ok) {
-			if (raw.fd !== undefined) {
-				native.closeNativeFd(raw.fd);
-			}
-			throw mapHelperError(String(payload.op ?? "request"), parsed.code, parsed.message);
-		}
-		return { data: parsed, fd: raw.fd };
-	};
+			assertMountHelperTarget(folders, { imagePath, mountPoint, ...(chain !== undefined ? { chain } : {}) });
+			await mountHelperCall(
+				socketPath,
+				{ op: "attach", imageId, slot, generation, record: expect, ...(chain !== undefined ? { chain } : {}) },
+				signal,
+			);
+		},
 
-	return {
-		async mount({ imagePath, mountPoint, format, expect, signal }) {
-			await callHelper(
+		async unmount({ imagePath, signal }) {
+			// A restore into a slot this machine never attached detaches first; an image that isn't attached is done.
+			await detachMountHelperImage(socketPath, folders, imagePath, signal);
+		},
+
+		async checkpoint({ imagePath, chain, generation, baseId, turn, helperBaseId, signal }) {
+			const { data, fd } = await mountHelperCall(
+				socketPath,
 				{
-					op: "attach",
-					imagePath,
-					mountPoint,
-					format,
-					...(expect !== undefined ? { expect } : {}),
+					op: "checkpoint",
+					imageId: mountHelperImageId(imagePath, folders),
+					generation,
+					baseId: helperBaseId ?? baseId,
+					chain,
+					...(turn !== undefined ? { turn } : {}),
 				},
 				signal,
 			);
-		},
-
-		async unmount({ imagePath, mountPoint, signal }) {
-			try {
-				await callHelper({ op: "detach", imagePath, mountPoint }, signal);
-			} catch (error) {
-				// Nothing attached means nothing to detach: a restore into a folder this machine never mounted detaches
-				// first, and must go on to attach.
-				if (error instanceof SnapshotError && error.code === "not-mounted") return;
-				throw error;
-			}
-		},
-
-		async checkpoint({ imagePath, mountPoint, format, chain, generation, baseId, signal }) {
-			const { data, fd } = await callHelper(
-				{ op: "checkpoint", imagePath, mountPoint, format, chain, generation, baseId },
-				signal,
-			);
-			if (fd === undefined && !data.clonePath) {
+			if (fd === undefined && process.platform !== "win32") {
+				// On Linux and macOS a checkpoint is read only through the descriptor the helper hands over: a path could
+				// name other bytes between the diff and the secret scan. Give the clone back and refuse.
+				if (data.handle !== undefined) {
+					await mountHelperCall(socketPath, { op: "release", handle: data.handle }).catch(() => {});
+				}
 				throw new SnapshotError({
 					code: "io",
-					message: `Mount helper "${socketPath}" checkpoint returned neither a file descriptor nor a clonePath.`,
+					message: `Mount helper "${socketPath}" answered checkpoint without a file descriptor; on Linux and macOS Atomic reads a checkpoint only through the descriptor the helper sends, so nothing was saved.`,
 					retryable: false,
 				});
 			}
-			return {
-				...(fd !== undefined ? { fd } : {}),
-				...(data.clonePath !== undefined ? { clonePath: data.clonePath } : {}),
-				...(data.handle !== undefined ? { handle: data.handle } : {}),
-				...(data.attestation !== undefined ? { attestation: data.attestation } : {}),
-			};
+			return checkpointFrom(socketPath, "checkpoint", data, fd);
 		},
 
 		async release({ fd, handle, signal }) {
-			// Close our local copy of the SCM_RIGHTS fd before asking the helper to delete the clone.
-			if (fd !== undefined) {
-				try {
-					loadNativeBlockdiff().closeNativeFd(fd);
-				} catch {
-					// Best-effort close before helper release.
-				}
-			}
-			await callHelper({ op: "release", ...(handle !== undefined ? { handle } : {}) }, signal);
+			// Close our copy of the descriptor first: an open descriptor keeps the clone's blocks after the helper deletes it.
+			closeMountHelperDescriptor(fd);
+			if (handle !== undefined) await mountHelperCall(socketPath, { op: "release", handle }, signal);
 		},
 	};
 }
@@ -3495,14 +3735,27 @@ export function createDefaultMountController(os: NodeJS.Platform = process.platf
 	});
 }
 
+/** The mount helper folders a resolved configuration names. */
+export function mountHelperFoldersOf(config: {
+	readonly mountHelperImageDir?: string;
+	readonly mountHelperSlotDir?: string;
+}): MountHelperFolders {
+	return {
+		...(config.mountHelperImageDir !== undefined ? { imageDir: config.mountHelperImageDir } : {}),
+		...(config.mountHelperSlotDir !== undefined ? { slotDir: config.mountHelperSlotDir } : {}),
+	};
+}
+
 /** Resolves the active mount controller: explicit SDK hook > configured `mountHelper` socket/pipe > OS default. */
 export function resolveMountController(options: {
 	readonly mountController?: SnapshotMountController;
 	readonly mountHelper?: string;
+	readonly mountHelperImageDir?: string;
+	readonly mountHelperSlotDir?: string;
 	readonly os?: NodeJS.Platform;
 }): SnapshotMountController {
 	if (options.mountController) return options.mountController;
-	if (options.mountHelper) return createSocketMountController(options.mountHelper);
+	if (options.mountHelper) return createSocketMountController(options.mountHelper, mountHelperFoldersOf(options));
 	return createDefaultMountController(options.os);
 }
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -11,6 +11,8 @@ const REPO_ROOT = resolve(import.meta.dirname, "..", "..");
 const restore = vi.hoisted(() => ({
 	outcome: undefined as unknown,
 	initCalls: 0,
+	inits: [] as Record<string, unknown>[],
+	restores: [] as Record<string, unknown>[],
 	saves: [] as Record<string, unknown>[],
 	saveOutcomes: [] as unknown[],
 	baseProgress: [] as unknown[],
@@ -25,8 +27,9 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		if (restore.outcome instanceof Error) throw restore.outcome;
 		return restore.outcome;
 	};
-	const init = async () => {
+	const init = async (options: Record<string, unknown>) => {
 		restore.initCalls += 1;
+		restore.inits.push(options);
 		return answer();
 	};
 	const preparing = async (options: { onProgress?: (step: unknown) => void }) => {
@@ -35,7 +38,10 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 	};
 	return {
 		...actual,
-		restoreSnapshotInternal: answer,
+		restoreSnapshotInternal: async (options: Record<string, unknown>) => {
+			restore.restores.push(options);
+			return answer();
+		},
 		rollbackSnapshot: answer,
 		rollbackSnapshotInternal: answer,
 		initSnapshotWorktree: init,
@@ -83,7 +89,9 @@ vi.mock("../../packages/coding-agent/src/core/snapshot-storage/index.js", async 
 });
 
 const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
-const { quoteShellWord, SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+const { commandInFolder, quoteShellWord, SnapshotError } = await import(
+	"../../packages/coding-agent/src/core/snapshots/index.js"
+);
 const { SnapshotStoreError } = await import("../../packages/coding-agent/src/core/snapshot-storage/index.js");
 const { assertMountPointEmptyBeforeFreshMount } = await import(
 	"../../packages/coding-agent/src/core/snapshots/capture.js"
@@ -132,6 +140,8 @@ describe("atomic snapshots restore and rollback refusals", () => {
 
 	afterEach(async () => {
 		restore.outcome = undefined;
+		restore.inits = [];
+		restore.restores = [];
 		restore.saves = [];
 		restore.saveOutcomes = [];
 		restore.baseProgress = [];
@@ -770,7 +780,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		assert.equal(text.stdout, "");
 		assert.equal(
 			text.stderr,
-			`Error (image-too-large): Forked chain c1 generation 1 to the new chain c2 (snap-f1), but its files couldn't be put in ${into}: ${fullDisk} Fix that, then run \`atomic snapshots restore --chain c2 --into ${quoteShellWord(into)}\`.`,
+			`Error (image-too-large): Forked chain c1 generation 1 to the new chain c2 (snap-f1), but its files couldn't be put in ${into}: ${fullDisk} Fix that, then run \`${commandInFolder(tempDir, `atomic snapshots restore --snapshots --chain c2 --into ${quoteShellWord(into)}`)}\`.`,
 		);
 
 		restore.forkOutcomes = [halfForked];
@@ -863,6 +873,116 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				),
 				result.stderr,
 			);
+		},
+	);
+
+	it("head prints a saved worktree's generation and snapshot", async () => {
+		restore.outcome = { saved: true, snapshotId: "snap-2", chain: "c1", generation: 2 };
+		assert.deepEqual(await run(["head"]), {
+			code: 0,
+			stdout: "head: saved (chain c1, generation 2, snapshot snap-2)",
+			stderr: "",
+		});
+	});
+
+	it("host commands read a relative --scan-secrets-file, --expect and helper folder from the folder they ran in, never from the worktree", async () => {
+		const worktree = join(tempDir, "slots", "planner-1.root");
+		await mkdir(worktree, { recursive: true });
+		await writeFile(join(worktree, "rec.json"), JSON.stringify({ from: "worktree" }));
+		await writeFile(join(tempDir, "rec.json"), JSON.stringify({ from: "host" }));
+
+		const helperFolders = ["--mount-helper-image-dir", "images", "--mount-helper-slot-dir", "slots"];
+		await run([
+			"host",
+			"save",
+			"--worktree",
+			worktree,
+			"--scan-secrets-file",
+			"scan.json",
+			...helperFolders,
+			"--json",
+		]);
+		assert.equal(restore.saves.at(-1)?.scanSecretsFile, join(tempDir, "scan.json"));
+		const saveLayer = restore.saves.at(-1)!.cli as Record<string, unknown>;
+		const { mountHelperImageDir, mountHelperSlotDir } = saveLayer;
+		assert.deepEqual([mountHelperImageDir, mountHelperSlotDir], [join(tempDir, "images"), join(tempDir, "slots")]);
+
+		await run(["host", "init", "--worktree", worktree, "--base", "base-1", "--expect", "rec.json", ...helperFolders]);
+		assert.deepEqual(restore.inits.at(-1)?.expect, { from: "host" });
+		assert.equal((restore.inits.at(-1)!.cli as Record<string, unknown>).mountHelperSlotDir, join(tempDir, "slots"));
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"the run-from-outside hint gives a host save's relative scan file and helper folders in full",
+		async () => {
+			const inside = process.cwd();
+			const refused = (code: "no-quick-copy" | "busy") => ({
+				saved: false,
+				omitted: [],
+				error: new SnapshotError({
+					code,
+					message: code === "busy" ? "Programs are using the worktree." : "No quick copy.",
+				}),
+				ms: 1,
+			});
+			restore.saveOutcomes = [refused("no-quick-copy"), refused("busy")];
+			const args = ["host", "save", "--scan-secrets-file", "scan/values.json", "--mount-helper-image-dir", "images"];
+			const result = await run(args, inside);
+			assert.equal(result.code, 1);
+			assert.ok(
+				result.stderr.endsWith(
+					`run \`cd ${dirname(inside)} && atomic snapshots host save --scan-secrets-file ${join(inside, "scan/values.json")} --mount-helper-image-dir ${join(inside, "images")} --worktree ${inside}\`.`,
+				),
+				result.stderr,
+			);
+		},
+	);
+
+	it.skipIf(process.platform !== "linux" || !existsSync("/dev/shm"))(
+		"the run-from-outside hint gives a relative --expect file in full, and an inline record as typed",
+		async () => {
+			// /dev/shm is a mount point of its own, as a restored worktree is.
+			await writeFile(join(tempDir, "rec.json"), JSON.stringify({ from: "host" }));
+			const startedIn = process.cwd();
+			process.chdir("/dev/shm");
+			try {
+				const fromFile = await run([
+					"host",
+					"restore",
+					"--chain",
+					"c1",
+					"--expect",
+					"rec.json",
+					"--into",
+					"/dev/shm",
+				]);
+				assert.equal(fromFile.code, 1);
+				assert.ok(
+					fromFile.stderr.endsWith(
+						`\`cd /dev && atomic snapshots host restore --chain c1 --expect ${join(tempDir, "rec.json")} --into /dev/shm\`.`,
+					),
+					fromFile.stderr,
+				);
+				const inline = await run([
+					"host",
+					"restore",
+					"--chain",
+					"c1",
+					"--expect",
+					"inline-record",
+					"--into",
+					"/dev/shm",
+				]);
+				assert.ok(
+					inline.stderr.endsWith(
+						"`cd /dev && atomic snapshots host restore --chain c1 --expect inline-record --into /dev/shm`.",
+					),
+					inline.stderr,
+				);
+			} finally {
+				process.chdir(startedIn);
+			}
+			assert.deepEqual(restore.restores, []);
 		},
 	);
 
@@ -985,6 +1105,30 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		);
 		assert.equal(await runSnapshotsCommand(["collect", "--dry-run", "--no-active-writers"], io), 0);
 		assert.doesNotMatch(lines.at(-1) ?? "", /A real run checks/);
+	});
+
+	it("a head conflict's JSON error names the head it found and the one it expected", async () => {
+		restore.outcome = new SnapshotError({
+			code: "chain-conflict",
+			conflict: "head-advanced",
+			headGeneration: 4,
+			expectedGeneration: 3,
+			headUpdatedAt: "2026-12-05T22:00:00.000Z",
+			message: "The chain head moved.",
+		});
+		const json = await run(["restore", "--chain", "c1", "--json"]);
+		assert.equal(json.code, 1);
+		assert.deepEqual(JSON.parse(json.stdout), {
+			error: {
+				code: "chain-conflict",
+				message: "The chain head moved.",
+				retryable: false,
+				conflict: "head-advanced",
+				headGeneration: 4,
+				expectedGeneration: 3,
+				headUpdatedAt: "2026-12-05T22:00:00.000Z",
+			},
+		});
 	});
 
 	it("an unexpected error is still one line without a stack trace", async () => {

@@ -677,6 +677,10 @@ ${chalk.bold("Environment Variables:")}
   ATOMIC_SNAPSHOTS_IMAGE_DIR       - Folder for worktree disk images (default ~/.atomic/agent/snapshot-images)
   ATOMIC_SNAPSHOTS_BASE_CACHE_DIR  - Folder for verified prepared base images (default ~/.atomic/agent/snapshot-bases)
   ATOMIC_SNAPSHOTS_MOUNT_HELPER    - Mount helper socket (Unix) or named pipe (Windows) a host provides
+  ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR
+                                   - The mount helper's images folder (images are <folder>/<imageId>.img)
+  ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR
+                                   - The mount helper's slots folder (worktrees mount at <folder>/<slot>.root)
   ATOMIC_SNAPSHOTS_EXPECT          - Expected attestation a mount helper checks before mounting a restored image
   ATOMIC_SNAPSHOTS_SETTINGS_SOURCES
                                    - Comma-separated snapshot setting layers to read, e.g. env,flags to ignore

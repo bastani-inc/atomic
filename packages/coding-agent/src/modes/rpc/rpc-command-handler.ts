@@ -309,7 +309,7 @@ export function createRpcCommandHandler({
 				(cfg.credentialFile !== undefined ? { type: "file", source: "file" as const } : undefined);
 			let last: RpcSnapshotsState["last"];
 			try {
-				const { stateDir } = await resolveWorktreeStateDir(cfg.imageDir, layers.cwd);
+				const { stateDir } = await resolveWorktreeStateDir(cfg.imageDir, layers.cwd, cfg);
 				const marker = await readChainMarker(stateDir);
 				if (marker?.snapshotId) {
 					last = {

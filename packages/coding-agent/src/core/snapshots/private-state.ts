@@ -43,7 +43,7 @@ async function changeIdentity(folder: string): Promise<string> {
 }
 
 /** `value` as one POSIX shell word: single-quoted, each single quote written as '\''. */
-function shellWord(value: string): string {
+export function shellWord(value: string): string {
 	return `'${value.replace(/'/gu, "'\\''")}'`;
 }
 

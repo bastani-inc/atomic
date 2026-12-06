@@ -51,21 +51,35 @@ import {
 	invalidRawSha256SegmentStates,
 	loadBaseRefFromStore,
 } from "./base-image.js";
-import { materializeSingleChunkFromBdiff, runBounded, splitBdiffIntoAlignedChunks } from "./bdiff-chunks.js";
+import {
+	materializeSingleChunkFromBdiff,
+	readBdiffHeader,
+	runBounded,
+	splitBdiffIntoAlignedChunks,
+} from "./bdiff-chunks.js";
 import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
+import {
+	assertExpectedSnapshotBase,
+	assertGenerationOption,
+	assertHeadIsExpected,
+	assertMountHelperRecord,
+} from "./host-guards.js";
 import { LINUX_IMAGE_TOOLS, missingTools, missingToolsError } from "./host-tools.js";
 import {
 	assertImageHostRoom,
+	assertMountHelperTarget,
 	assertNoWorktreeWriteErrorSinceMount,
 	assertSaveRoom,
 	assignWorktreeImageIdentity,
 	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
+	defaultMountHelperImagePath,
 	fdatasyncFile,
 	formatBytesHuman,
 	imageExtensionForFormat,
 	linuxImageUnchangedSince,
 	measureImageHostSpace,
+	mountHelperFoldersOf,
 	noQuickCopyStatusNote,
 	platformImageFormat,
 	prepareMountFolder,
@@ -100,6 +114,7 @@ import {
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { ensurePrivateStateFolder } from "./private-state.js";
 import { lockWorktree, lockWorktreeIfSetUp, publishNewFile, type RestoreSlotLock } from "./restore-slot.js";
+import { assertNoSecretsInChangedRanges, readSecretScanValues, type SecretScanSource } from "./secret-scan.js";
 import { type TurnEndSupport, turnEndSupportForWorktree } from "./turn-end.js";
 import {
 	assertValidBaseId,
@@ -122,6 +137,7 @@ import {
 	type SnapshotHeadSummary,
 	type SnapshotImageDiskSpace,
 	type SnapshotMountController,
+	type SnapshotOmission,
 	type SnapshotSaveReport,
 	type SnapshotSdkOptions,
 	type SnapshotStatusOptions,
@@ -381,6 +397,8 @@ function sdkOptionsToRawInput(sdk: SnapshotSdkOptions | undefined): RawSnapshotS
 		...(sdk.baseCacheDir !== undefined ? { baseCacheDir: sdk.baseCacheDir } : {}),
 		...(sdk.imageDir !== undefined ? { imageDir: sdk.imageDir } : {}),
 		...(sdk.mountHelper !== undefined ? { mountHelper: sdk.mountHelper } : {}),
+		...(sdk.mountHelperImageDir !== undefined ? { mountHelperImageDir: sdk.mountHelperImageDir } : {}),
+		...(sdk.mountHelperSlotDir !== undefined ? { mountHelperSlotDir: sdk.mountHelperSlotDir } : {}),
 		...(sdk.cacheDir !== undefined ? { cacheDir: sdk.cacheDir } : {}),
 		...(sdk.cacheMaxBytes !== undefined ? { cacheMaxBytes: sdk.cacheMaxBytes } : {}),
 		...(sdk.credentialFile !== undefined ? { credentialFile: sdk.credentialFile } : {}),
@@ -1069,7 +1087,7 @@ export async function listSnapshotGenerationsInternal(
 	if (!config.storage) {
 		throw toSnapshotError(snapshotStorageError(config));
 	}
-	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd);
+	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd, config);
 	const localMarker = await readChainMarker(stateDir);
 	const chain = resolveChainKey({
 		config,
@@ -1193,8 +1211,8 @@ async function wayOutOf(
 /**
  * Refuses `imagePath`, given for a worktree image that init or restore is about to write, unless it is inside
  * `imageDir`, through folders that are really there: a later save or restore uses the image path a worktree records
- * only inside that folder, and a link on the way would have the image written elsewhere. When Atomic's own disk tools
- * attach the image (`builtInController`), it must also end in this machine's image extension: Windows mounts an image
+ * only inside that folder, and a link on the way would have the image written elsewhere. (A mount helper's image is
+ * checked against the helper's folders instead.) When Atomic's own disk tools attach the image (`builtInController`), it must also end in this machine's image extension: Windows mounts an image
  * by its extension, and hdiutil adds its own to any other name.
  */
 export async function assertWorktreeImagePathOption(
@@ -1243,16 +1261,22 @@ export async function assertWorktreeImagePathOption(
 }
 
 /**
- * The image `marker` records for the worktree at `mountPoint`, which must be inside `imageDir`. One outside it, as
+ * The image `marker` records for the worktree at `mountPoint`, which must be inside `imageDir`, or, when `settings`
+ * name the mount helper in use, directly in the helper's images folder. One outside it, as
  * when an earlier build set the worktree up with an image path there, is refused with how to save it; a path that
  * leaves `imageDir` through a link is refused as corrupt.
  */
 export async function recordedImagePath(
-	imageDir: string,
+	settings: { readonly imageDir: string; readonly mountHelper?: string; readonly mountHelperImageDir?: string },
 	marker: WorktreeChainMarker,
 	mountPoint: string,
 ): Promise<string> {
-	const folder = resolve(imageDir);
+	// A worktree in a mount helper's slot keeps its image in the helper's images folder.
+	const helperImages = settings.mountHelper ? settings.mountHelperImageDir : undefined;
+	if (helperImages !== undefined && dirname(resolve(marker.imagePath)) === resolve(helperImages)) {
+		return await assertConfinedImagePath(helperImages, marker.imagePath);
+	}
+	const folder = resolve(settings.imageDir);
 	const path = resolve(marker.imagePath);
 	if (!isPathConfinedUnder(folder, path)) {
 		throw new SnapshotError({
@@ -1366,7 +1390,7 @@ export async function prepareSnapshotBaseInternal(
 
 /**
  * Ensures a prepared base (`baseId`) is downloaded, SHA-256 verified, and cached read-only locally
- * (`atomic snapshots base ensure <baseId>`).
+ * (`atomic snapshots host ensure <baseId>`).
  */
 export async function ensureSnapshotBase(
 	options: EnsureSnapshotBaseOptions,
@@ -1449,21 +1473,65 @@ export async function initSnapshotWorktreeInternal(
 		chainOverride: options.chain,
 		requireStorageWhenEnabled: false,
 	});
-	if (options.imagePath !== undefined) {
-		await assertWorktreeImagePathOption(
-			config.imageDir,
-			options.imagePath,
-			(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper,
-		);
+	const explicitController = options.mountController ?? options.snapshots?.mountController;
+	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
+	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
+	// A mount helper's image is checked against the helper's own folders below.
+	if (options.imagePath !== undefined && !usesMountHelper) {
+		await assertWorktreeImagePathOption(config.imageDir, options.imagePath, explicitController === undefined);
 	}
+	assertGenerationOption("headMustBe", options.headMustBe);
+	assertGenerationOption("expectGeneration", options.expectGeneration);
+	for (const [name, value] of [
+		["headMustBe", options.headMustBe],
+		["expectGeneration", options.expectGeneration],
+	] as const) {
+		if (value !== undefined && value !== 0) {
+			throw new SnapshotError({
+				code: "invalid-setting",
+				message: `${name} on init must be 0: a new worktree starts at generation 0, before its chain has a head.`,
+				retryable: false,
+			});
+		}
+	}
+	assertMountHelperRecord(options.expect, config.mountHelper);
 	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
 	if (!baseStoreOpts && !config.storage) {
 		throw toSnapshotError(snapshotStorageError(config));
 	}
+	const chain = resolveChainKey({ config, mintIfMissing: true });
+	const namedImagePath =
+		options.imagePath ??
+		(usesMountHelper ? defaultMountHelperImagePath(mountHelperFoldersOf(config), mountPoint) : undefined);
+	if (usesMountHelper) {
+		assertMountHelperTarget(mountHelperFoldersOf(config), {
+			imagePath: namedImagePath,
+			mountPoint,
+			...(options.expect !== undefined ? { chain } : {}),
+		});
+	}
+	if (options.headMustBe !== undefined) {
+		if (!config.storage) throw toSnapshotError(snapshotStorageError(config));
+		const chainStore = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+		try {
+			const headState = await chainStore.getHead(chain, { signal: options.signal });
+			assertHeadIsExpected({
+				chain,
+				headMustBe: options.headMustBe,
+				observed: headState?.head.generation,
+				...(headState ? { headUpdatedAt: headState.head.updatedAt } : {}),
+				action: "init",
+			});
+		} finally {
+			await chainStore.close();
+		}
+	}
 	const format = platformImageFormat();
 	const controller = resolveMountController({
-		mountController: options.mountController ?? options.snapshots?.mountController,
+		mountController: explicitController,
 		mountHelper: config.mountHelper,
+		mountHelperImageDir: config.mountHelperImageDir,
+		mountHelperSlotDir: config.mountHelperSlotDir,
 	});
 	let worktreeLock: RestoreSlotLock | undefined;
 	const baseStore = await openSnapshotObjectStore(
@@ -1471,6 +1539,9 @@ export async function initSnapshotWorktreeInternal(
 	);
 	try {
 		const base = await loadBaseRefFromStore(baseStore, options.baseId, options.signal);
+		if (options.expectBase !== undefined) {
+			assertExpectedSnapshotBase(base, options.expectBase, `bases/${options.baseId}.json`);
+		}
 		if (base.os !== process.platform || base.imageFormat !== format) {
 			throw new SnapshotError({
 				code: "os-mismatch",
@@ -1485,20 +1556,19 @@ export async function initSnapshotWorktreeInternal(
 			signal: options.signal,
 		});
 
-		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
+		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint, config);
 		// No save or restore of the folder runs while init checks it, replaces its image and mounts it.
 		worktreeLock = await lockWorktree(mountPoint, stateDir, "init");
 		const alreadyMounted =
 			typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false;
-		if (!alreadyMounted && options.force !== true) {
+		if (!alreadyMounted && options.force !== true && !usesMountHelper) {
 			await assertMountPointEmptyBeforeFreshMount(mountPoint);
 		}
 		await ensurePrivateStateFolder(stateDir);
-		const imagePath = options.imagePath
-			? resolve(options.imagePath)
+		const imagePath = namedImagePath
+			? resolve(namedImagePath)
 			: join(stateDir, `worktree${imageExtensionForFormat(format)}`);
 		await assertImageHostRoom(dirname(imagePath), base.imageBytes);
-		const chain = resolveChainKey({ config, mintIfMissing: true });
 		// The chain's disk identity goes into a staged copy, so the worktree's image path only ever holds a whole image.
 		const stagedImagePath = join(dirname(imagePath), `.atomic-clone-${await tempOwnerName()}-${randomUUID()}.tmp`);
 		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, stagedImagePath, { mode: 0o600 });
@@ -1526,13 +1596,23 @@ export async function initSnapshotWorktreeInternal(
 			await unlink(stagedImagePath).catch(() => {});
 			throw error;
 		}
-		await prepareMountFolder(controller, mountPoint);
+		if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
 		const mountedAt = await readClock();
-		await controller.mount({ imagePath, mountPoint, format, signal: options.signal });
+		await controller.mount({
+			imagePath,
+			mountPoint,
+			format,
+			// A new worktree is generation 0, the generation its record names.
+			...(options.expect !== undefined
+				? { expect: options.expect, generation: options.expectGeneration ?? 0, chain }
+				: {}),
+			signal: options.signal,
+		});
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
-		const worktreeListingDigest = await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(
-			() => undefined,
-		);
+		// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
+		const worktreeListingDigest = usesMountHelper
+			? undefined
+			: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
 
 		await writeChainMarker(stateDir, {
 			version: 2,
@@ -1550,9 +1630,10 @@ export async function initSnapshotWorktreeInternal(
 			imageBytes: base.imageBytes,
 			...(imageStamp ? { imageStamp } : {}),
 			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			imageGeneration: 0,
 			updatedAt: new Date().toISOString(),
 		});
-		await registerMountBinding(config.imageDir, mountPoint, worktreeId);
+		await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
 
 		return {
 			chain,
@@ -1606,7 +1687,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			};
 		}
 
-		const { stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
+		const { stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint, config);
 		const localMarker = await readChainMarker(stateDir);
 		const chain = resolveChainKey({
 			config,
@@ -1629,6 +1710,17 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			};
 		}
 
+		/**
+		 * A mount helper's slot is the helper's: Atomic keeps no record of its files, and the helper may mount a copy of
+		 * the image, so neither the image file nor anything else tells whether the worktree changed. Head then keeps the
+		 * stored head's details but never claims the worktree is saved.
+		 */
+		const usesMountHelper = config.mountHelper !== undefined && options.snapshots?.mountController === undefined;
+		const unverified: SnapshotOmission = {
+			reason: "unverified",
+			message:
+				"Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed since it was last saved or restored.",
+		};
 		/**
 		 * Whether the worktree holds what `marker` recorded: its backing image is untouched since, or (when the image
 		 * file moved, as a pause, a detach and mount, or the file system's own writes move it, or when the marker recorded
@@ -1656,6 +1748,17 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			if (!headState) {
 				if (!localMarker || localMarker.generation === 0) {
 					// Nothing saved yet: the worktree is "saved" only while it still holds the base it was set up from.
+					if (usesMountHelper) {
+						return {
+							saved: false,
+							snapshotId: null,
+							chain,
+							...(localMarker !== undefined ? { baseId: localMarker.baseId } : {}),
+							omitted: [unverified],
+							changedPaths: [],
+							changedCount: 0,
+						};
+					}
 					if (localMarker !== undefined && !(await unchangedSince(localMarker))) {
 						return {
 							saved: false,
@@ -1717,6 +1820,19 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 				effectiveMarker.generation === headState.head.generation &&
 				effectiveMarker.snapshotId === headState.head.snapshotId &&
 				effectiveMarker.manifestSha256 === headState.head.manifestSha256;
+			if (matchesHead && effectiveMarker && usesMountHelper) {
+				return {
+					saved: false,
+					snapshotId: headState.head.snapshotId,
+					chain,
+					baseId: effectiveMarker.baseId,
+					...(headSummary ? { head: headSummary } : {}),
+					omitted: [unverified],
+					changedPaths: [],
+					changedCount: 0,
+					...(headManifestError ? { error: headManifestError } : {}),
+				};
+			}
 			if (matchesHead && effectiveMarker) {
 				// Verify the local backing image has not been modified since the marker's last save/restore
 				// so hosts never treat an image with unsaved local edits as already saved.
@@ -1753,7 +1869,8 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 						? { baseId: headManifest.base.baseId }
 						: {}),
 				...(headSummary ? { head: headSummary } : {}),
-				omitted: [],
+				// A helper's slot Atomic set nothing up in may still hold a worktree the helper mounted.
+				omitted: usesMountHelper && localMarker === undefined ? [unverified] : [],
 				changedPaths: [],
 				changedCount: 0,
 				...(headManifestError ? { error: headManifestError } : {}),
@@ -1831,14 +1948,67 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		};
 	}
 
+	let secretValues: readonly Buffer[] = [];
+	if (options.scanSecretsFile !== undefined) {
+		try {
+			secretValues = await readSecretScanValues(options.scanSecretsFile);
+		} catch (error) {
+			return {
+				saved: false,
+				omitted: [],
+				error: toSnapshotError(error),
+				ms: Math.round(performance.now() - started),
+			};
+		}
+	}
+	/** Refuses before any upload when a listed value overlaps a range the save would upload. */
+	const scanChangedRanges = async (source: SecretScanSource, bdiffPath: string): Promise<void> => {
+		if (secretValues.length === 0) return;
+		const header = await readBdiffHeader(bdiffPath);
+		await assertNoSecretsInChangedRanges({
+			source,
+			ranges: header.ranges,
+			size: header.targetSize,
+			values: secretValues,
+			signal: options.signal,
+		});
+	};
+	const reportCheckpoint = (generation: number, attestation: unknown): void => {
+		try {
+			options.onEvent?.({
+				type: "checkpoint-captured",
+				generation,
+				...(attestation !== undefined ? { attestation } : {}),
+			});
+		} catch {
+			// A listener's failure never changes what the save does.
+		}
+	};
+
 	const format = platformImageFormat();
 	const controller = resolveMountController({
 		mountController: options.mountController ?? options.snapshots?.mountController,
 		mountHelper: config.mountHelper,
+		mountHelperImageDir: config.mountHelperImageDir,
+		mountHelperSlotDir: config.mountHelperSlotDir,
 	});
 	const hasExplicitCheckpointHost = Boolean(
 		config.mountHelper || options.mountController?.checkpoint || options.snapshots?.mountController?.checkpoint,
 	);
+	// The host's mount helper owns its slot folder and images: Atomic never walks the slot.
+	const usesMountHelper =
+		config.mountHelper !== undefined &&
+		options.mountController === undefined &&
+		options.snapshots?.mountController === undefined;
+	/**
+	 * What a save records about the generation the image file holds: the saved one when the save diffed that file, the
+	 * earlier value when a mount helper's copy, which may live elsewhere, was read instead.
+	 */
+	const imageGenerationAfterSave = (generation: number): { imageGeneration?: number } => {
+		if (!usesMountHelper) return { imageGeneration: generation };
+		return localMarkerImageGeneration !== undefined ? { imageGeneration: localMarkerImageGeneration } : {};
+	};
+	let localMarkerImageGeneration: number | undefined;
 	let store: SnapshotObjectStore | undefined;
 	let baseStore: SnapshotObjectStore | undefined;
 	let tempDir: string | undefined;
@@ -1847,10 +2017,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 	let worktreeLock: RestoreSlotLock | undefined;
 
 	try {
-		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint);
+		assertGenerationOption("headMustBe", options.headMustBe);
+		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint, config);
 		// One save or restore of the worktree at a time, from before its markers and the chain head are read.
 		worktreeLock = await lockWorktreeIfSetUp(mountPoint, stateDir, "save");
 		let localMarker = await readChainMarker(stateDir);
+		localMarkerImageGeneration = localMarker?.imageGeneration;
 		const pendingSaveMarker = await readPendingSaveMarker(stateDir);
 		const restoreMarker = await readRestoreMarker(stateDir);
 
@@ -1879,7 +2051,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const imagePath = options.imagePath
 			? resolve(options.imagePath)
 			: localMarker?.imagePath
-				? await recordedImagePath(config.imageDir, localMarker, mountPoint)
+				? await recordedImagePath(usesMountHelper ? config : { imageDir: config.imageDir }, localMarker, mountPoint)
 				: undefined;
 		if (!imagePath) {
 			const elsewhere = await worktreeImageInOtherFolder(
@@ -1899,6 +2071,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				retryable: false,
 			});
 		}
+		// Refuse what the helper would refuse before any scratch file, download or upload.
+		if (usesMountHelper) assertMountHelperTarget(mountHelperFoldersOf(config), { imagePath, mountPoint, chain });
 		await assertNoWorktreeWriteErrorSinceMount(imagePath, mountPoint, undefined, chain);
 		// The room check guards the detach of a mounted worktree. One that isn't mounted (a full disk detached it, a save
 		// released it, the machine restarted) has nothing to detach, and the save refuses it below with what happened.
@@ -1913,6 +2087,14 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const hasExternalBaseStore = baseStoreOpts !== undefined;
 		baseStore = baseStoreOpts ? await openSnapshotObjectStore(baseStoreOpts) : store;
 		const headState = await store.getHead(chain, { signal: options.signal });
+		// The head the caller expects; the head swap below expects this same head, so the save publishes only the next one.
+		assertHeadIsExpected({
+			chain,
+			headMustBe: options.headMustBe,
+			observed: headState?.head.generation,
+			...(headState ? { headUpdatedAt: headState.head.updatedAt } : {}),
+			action: "save",
+		});
 
 		// Enforce single-writer ABA fencing (`chain`, `generation`, `snapshotId`, `manifestSha256`).
 		let expectedHeadGeneration = 0;
@@ -2049,12 +2231,14 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		let baseRef: BlockdiffImageBaseRef;
 		let localBasePath: string;
 		await ensurePrivateStateFolder(stateDir);
-		const tmpRoot = join(dirname(imagePath), ".atomic-save-tmp");
-		await ensurePrivateStateFolder(dirname(imagePath));
+		// With a mount helper the image folder is the helper's: keep this save's scratch files in the worktree's state folder.
+		const scratchParent = config.mountHelper ? stateDir : dirname(imagePath);
+		const tmpRoot = join(scratchParent, ".atomic-save-tmp");
+		if (!config.mountHelper) await ensurePrivateStateFolder(dirname(imagePath));
 		await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 		// Reclaim any stale temporary directories, image copies and probe files left by dead crashed save processes.
 		await sweepStalePidTempEntries(tmpRoot, "save-");
-		await sweepStaleImageTempFiles([dirname(imagePath), stateDir]);
+		await sweepStaleImageTempFiles(config.mountHelper ? [stateDir] : [dirname(imagePath), stateDir]);
 		await sweepStaleWorktreeFolders(config.imageDir);
 		tempDir = await mkdtemp(join(tmpRoot, `save-${await tempOwnerName()}-`));
 
@@ -2149,6 +2333,16 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					code: "base-unavailable",
 					message:
 						"When snapshots.baseStorage is configured, pass an existing prepared baseId instead of uploading a base from a document save.",
+					retryable: false,
+				});
+			}
+			if (secretValues.length > 0) {
+				// The scan reads only what changed against the base, so a base this save would upload is never scanned.
+				throw new SnapshotError({
+					code: "invalid-setting",
+					message:
+						"A save that scans for secrets can't also upload a new base, because the scan reads only what changed against the base. " +
+						"Publish the base first (`atomic snapshots base create`), then save with --base <baseId>. Nothing was uploaded.",
 					retryable: false,
 				});
 			}
@@ -2268,6 +2462,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			? (async () => {
 					await fdatasyncFile(imagePath);
 					const pre = await readBackingFileStamp(imagePath);
+					reportCheckpoint(nextGenNumber, undefined);
 					const created = await native.blockdiffCreate({
 						bdiffOutput: rawBdiffPath,
 						targetFile: imagePath,
@@ -2275,6 +2470,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						engine: config.engine,
 						verify: true,
 					});
+					await scanChangedRanges({ path: imagePath }, rawBdiffPath);
 					const post = await readBackingFileStamp(imagePath);
 					if (!backingFileUnchanged(pre, post)) {
 						throw new SnapshotError({
@@ -2306,6 +2502,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						baseId: baseRef.baseId,
 						...(options.force ? { force: true } : {}),
 						...(options.forceWhenOnlyHeldBy ? { forceWhenOnlyHeldBy: options.forceWhenOnlyHeldBy } : {}),
+						...(options.turn !== undefined ? { turn: options.turn } : {}),
+						...(options.helperBaseId !== undefined ? { helperBaseId: options.helperBaseId } : {}),
 						signal: options.signal,
 					},
 					{
@@ -2316,6 +2514,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						...(options.onDetached ? { onDetached: options.onDetached } : {}),
 					},
 					async (target) => {
+						reportCheckpoint(nextGenNumber, target.attestation);
 						if (target.fd !== undefined) {
 							const pre = await readFdStatStamp(target.fd);
 							const created = await native.blockdiffCreate({
@@ -2325,6 +2524,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								engine: config.engine,
 								verify: true,
 							});
+							await scanChangedRanges({ fd: target.fd }, rawBdiffPath);
 							const post = await readFdStatStamp(target.fd);
 							if (!backingFileUnchanged(pre, post)) {
 								throw new SnapshotError({
@@ -2347,6 +2547,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							engine: config.engine,
 							verify: true,
 						});
+						await scanChangedRanges({ path: targetPath }, rawBdiffPath);
 						const post = await readBackingFileStamp(targetPath);
 						if (!backingFileUnchanged(pre, post)) {
 							throw new SnapshotError({
@@ -2371,14 +2572,19 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// The listing of the worktree the snapshot was taken from, read now that it runs again and recorded
 		// with the generation; it reads only file metadata, so it runs while the diff is split and uploaded.
 		const listingToRecord =
-			fixedAt !== undefined && liveStillMounted
+			fixedAt !== undefined && liveStillMounted && !usesMountHelper
 				? readListingToRecord(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
 				: Promise.resolve(undefined);
 		if (releaseMount && "detachedForDiff" in quiescedOutcome && quiescedOutcome.detachedForDiff === true) {
 			releaseDismount = { imagePath, mountPoint, format, chain, generation: nextGenNumber, baseId: baseRef.baseId };
 			releaseBareFolder = quiescedOutcome.bareFolder === true;
 		}
-		const fallbackReason = created.fallbackReason;
+		// A mount helper's copy is read through its descriptor, which has no folder to probe for shared extents: changes
+		// are found by reading the image, which is the expected way here, not a fallback from a folder's limits.
+		const fallbackReason =
+			usesMountHelper && created.fallbackReason !== undefined
+				? "the mount helper's copy is read through its descriptor, which has no folder to probe for shared extents; using content diffing"
+				: created.fallbackReason;
 		const rawBdiffSha256 = created.bdiffSha256 ?? (await sha256FileStreaming(rawBdiffPath, options.signal)).sha256;
 		const rawBdiffBytes = created.bdiffFileBytes;
 
@@ -2728,6 +2934,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			lastRawBdiffSha256: rawBdiffSha256,
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
 			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			...imageGenerationAfterSave(nextGenNumber),
 			updatedAt: createdAt,
 		});
 
@@ -2878,10 +3085,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			lastRawBdiffSha256: rawBdiffSha256,
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
 			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			...imageGenerationAfterSave(nextGeneration),
 			updatedAt: createdAt,
 		});
 		await clearPendingSaveMarker(stateDir);
-		await registerMountBinding(config.imageDir, mountPoint, worktreeId);
+		await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
 
 		// Detach the live mount on release only after the new head and this worktree's marker are written,
 		// so a failed detach can be retried as an unchanged save.
@@ -3078,7 +3286,7 @@ export async function snapshotStatusInternal(
 	let markerChain: string | undefined;
 	let localMarker: Awaited<ReturnType<typeof readChainMarker>>;
 	try {
-		const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd);
+		const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd, config);
 		localMarker = await readChainMarker(stateDir);
 		if (localMarker) {
 			markerChain = localMarker.chain;
