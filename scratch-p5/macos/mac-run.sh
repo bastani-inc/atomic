@@ -68,6 +68,7 @@ t7178)
   python3 -m pip install --quiet --user pexpect 2>/dev/null || python3 -m pip install --quiet --break-system-packages pexpect
   bash "$S/t7178-setup.sh" $B/t7178 $HOME/p5t7178-img
   python3 "$S/tui7178.py" local x $B/t7178/home $B/t7178/home/work/app "$OUT/t7178-macos-$(uname -m).json" neg ;;
+snapfid) bash "$(dirname "$0")/macos-probe.sh" 2>&1 | tee "$OUT/macos-probe-$(uname -m).txt" ;;
 openover) bash "$S/openover.sh" $B/openover "$OUT/openover-macos-$(uname -m).txt" ;;
 newuser) P5_OUTDIR=$OUT bash "$(dirname "$0")/../linux/newuser.sh" "$HEAD" ;;
 *) echo "unknown step $STEP"; exit 2 ;;
