@@ -18,9 +18,15 @@ const store = vi.hoisted(() => ({
 	mounted: true,
 	/** Whether the stand-in save detaches the worktree. */
 	detaches: false,
+	/** Run by the stand-in save after it detached the worktree (a signal, a controller moving this process). */
+	duringSave: undefined as (() => void) | undefined,
 	imagePath: "",
 	/** The shutdown hooks that ran: `own` for Atomic's own extension, `added` for one the person added. */
 	hooks: [] as string[],
+	/** Called when the added extension's shutdown hook runs. */
+	onAdded: undefined as (() => void) | undefined,
+	/** Refusals that stand for Windows naming no program that uses the worktree. */
+	unnamedRefusals: new WeakSet<object>(),
 	saves: [] as Record<string, unknown>[],
 	outcomes: [] as unknown[],
 	openOutcome: undefined as unknown,
@@ -30,6 +36,9 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/index.js")>();
 	return {
 		...actual,
+		isUnnamedHolderRefusal: (error: unknown) =>
+			(typeof error === "object" && error !== null && store.unnamedRefusals.has(error)) ||
+			actual.isUnnamedHolderRefusal(error),
 		readChainMarker: async () =>
 			store.worktree ? { chain: "c", snapshotId: "previous", imagePath: store.imagePath } : undefined,
 		restoreSnapshotInternal: async (...args: Parameters<typeof actual.restoreSnapshotInternal>) =>
@@ -39,6 +48,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 			store.saves.push(options);
 			// A save that has to detach the worktree (no quick copy, or macOS and Windows) says so as it does.
 			if (store.detaches) options.onDetached?.();
+			store.duringSave?.();
 			return store.outcomes.shift();
 		},
 	};
@@ -69,6 +79,8 @@ afterEach(async () => {
 	store.worktree = true;
 	store.mounted = true;
 	store.detaches = false;
+	store.duringSave = undefined;
+	store.onAdded = undefined;
 	store.hooks = [];
 	store.saves = [];
 	store.outcomes = [];
@@ -114,12 +126,19 @@ const shutdownRecorders: InlineExtension[] = [
 	(atomic) => {
 		atomic.on("session_shutdown", () => {
 			store.hooks.push("added");
+			store.onAdded?.();
 		});
 	},
 ];
 
 async function session(
-	options: { readonly on?: boolean; readonly folder?: string; readonly extensions?: readonly InlineExtension[] } = {},
+	options: {
+		readonly on?: boolean;
+		readonly folder?: string;
+		readonly extensions?: readonly InlineExtension[];
+		/** A mount helper instead of the stand-in SDK controller: its saves never detach the worktree. */
+		readonly mountHelper?: string;
+	} = {},
 ) {
 	const cwd = options.folder
 		? join(makeTempDir("atomic-session-end-cwd-"), options.folder)
@@ -166,7 +185,7 @@ async function session(
 			on: options.on ?? true,
 			storage: pathToFileURL(makeTempDir("atomic-session-end-store-")).href,
 			imageDir,
-			mountController,
+			...(options.mountHelper ? { mountHelper: options.mountHelper } : { mountController }),
 		},
 	});
 	cleanups.push(() => created.session.dispose());
@@ -313,6 +332,83 @@ describe("the save a session makes when its person ends it", () => {
 		assert.deepEqual([...store.hooks].sort(), ["added", "own"]);
 	});
 
+	test("a save that can't detach the worktree (a mount helper's) asks nothing of the engine and holds back no hooks", async () => {
+		const { session: s } = await session({
+			extensions: shutdownRecorders,
+			mountHelper: join(tmpdir(), "no-helper.sock"),
+		});
+		store.outcomes = [saved(12)];
+		const asked: string[] = [];
+		const engine = {
+			leaveWorktreeFolder: async () => {
+				asked.push("leave");
+				return true;
+			},
+			returnToWorktreeFolder: async () => {
+				asked.push("return");
+				return true;
+			},
+		};
+
+		const ended = await saveSnapshotAtSessionEnd(s, { engine });
+		assert.deepEqual(asked, []);
+		assert.equal(ended?.shutdownHooksSkipped, undefined);
+
+		await s.dispose();
+		assert.deepEqual([...store.hooks].sort(), ["added", "own"]);
+	});
+
+	test("`atomic -p` interrupted after the save detached the worktree runs added hooks only back in the worktree", async () => {
+		for (const remounted of [true, false]) {
+			const { cwd, session: s } = await session({ extensions: shutdownRecorders });
+			const folderBefore = process.cwd();
+			store.outcomes = [saved(13)];
+			store.detaches = true;
+			store.hooks = [];
+			let quitting: Promise<void> | undefined;
+			store.duringSave = () => {
+				// The controller moved this process out of the worktree to detach it; then Ctrl+C.
+				process.chdir(dirname(cwd));
+				store.mounted = remounted;
+				quitting = s.dispose();
+			};
+			s.sessionManager.appendMessage({ role: "user", content: "seed", timestamp: 1 });
+			const scope = s.sessionManager.chatRecordScope();
+			assert.ok(scope);
+			const append = vi.spyOn(scope.store, "append");
+			const addedRanIn: string[] = [];
+			store.onAdded = () => addedRanIn.push(process.cwd());
+
+			await saveSnapshotAtSessionEnd(s);
+			await quitting;
+
+			const lines = append.mock.calls.flatMap(([, , record]) => (record.kind === "line" ? [record.text] : []));
+			if (remounted) {
+				assert.deepEqual([...store.hooks].sort(), ["added", "own"]);
+				assert.deepEqual(addedRanIn, [folderBefore], "a fresh folder: the one this process had before the save");
+				assert.deepEqual(lines, []);
+			} else {
+				assert.deepEqual(store.hooks, ["own"]);
+				assert.equal(lines.length, 1, "the skip is said");
+			}
+			process.chdir(folderBefore);
+			store.mounted = true;
+		}
+	});
+
+	test("`atomic -p` gets back into a fresh folder after the worktree is mounted again, even when the controller didn't", async () => {
+		const { cwd, session: s } = await session({ extensions: shutdownRecorders });
+		const folderBefore = process.cwd();
+		store.outcomes = [saved(14)];
+		store.detaches = true;
+		// A controller that moved this process out and left it there.
+		store.duringSave = () => process.chdir(dirname(cwd));
+
+		const ended = await saveSnapshotAtSessionEnd(s);
+		assert.equal(ended?.shutdownHooksSkipped, undefined);
+		assert.equal(process.cwd(), folderBefore);
+	});
+
 	test("at the end of `atomic -p`, a worktree mounted after the save runs every shutdown hook and says nothing more", async () => {
 		const { session: s } = await session({ extensions: shutdownRecorders });
 		store.outcomes = [saved(10)];
@@ -393,6 +489,42 @@ describe("the save a session makes when its person ends it", () => {
 		assert.equal(events.length, 1);
 		assert.ok(events[0]?.type === "snapshot_save_failed");
 		assert.equal(events[0].notice, expected);
+	});
+
+	test("when Windows names no program that uses the worktree, the notice names Atomic's own process that runs extensions", async () => {
+		for (const engine of [undefined, { pid: 4777 }] as const) {
+			const { cwd, session: s } = await session({ folder: "my work" });
+			const refusal = new SnapshotError({
+				code: "busy",
+				message: "Windows can't detach the worktree.",
+				retryable: true,
+			});
+			store.unnamedRefusals.add(refusal);
+			store.outcomes = [{ saved: false, omitted: [], error: refusal, ms: 1 }];
+
+			const ended = await saveSnapshotAtSessionEnd(
+				s,
+				engine === undefined
+					? {}
+					: {
+							engine: {
+								getReadyEngineChildPid: () => engine.pid,
+								leaveWorktreeFolder: async () => true,
+								returnToWorktreeFolder: async () => true,
+							},
+						},
+			);
+
+			const pid = engine?.pid ?? process.pid;
+			assert.equal(
+				ended?.notice,
+				"The worktree snapshot was not saved when the session ended: Windows can't detach the worktree. " +
+					"No program is named as using the folder. If no shell or editor has it open, an extension running in " +
+					`Atomic (pid ${pid}) may be watching a folder in it: stop that extension, or quit Atomic and run ` +
+					`\`${commandInFolder(dirname(cwd), `atomic snapshots save --worktree ${quoteShellWord(cwd)}`)}\`.`,
+				engine === undefined ? "atomic -p runs its extensions itself" : "the terminal UI's engine runs them",
+			);
+		}
 	});
 
 	test("the command in the notice works for a worktree whose path has spaces", async () => {

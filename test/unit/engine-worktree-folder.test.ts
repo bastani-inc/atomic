@@ -79,7 +79,7 @@ function worktree(): { readonly parent: string; readonly folder: string; readonl
 
 /** A worktree whose folder shows its own image while `mounted()` says so. */
 function standIn(folder: string, mounted: () => boolean = () => true): SessionWorktreeFolder {
-	return { folder, chain: "c", showsWorktreeImage: async () => mounted() };
+	return { folder, chain: "c", saveMayDetach: true, showsWorktreeImage: async () => mounted() };
 }
 
 describe("the terminal UI's engine stepping out of the worktree for the last save", () => {
@@ -101,6 +101,7 @@ describe("the terminal UI's engine stepping out of the worktree for the last sav
 		const worktreeSeen: SessionWorktreeFolder = {
 			folder,
 			chain: "c",
+			saveMayDetach: true,
 			showsWorktreeImage: async () => {
 				checkedFrom.push(process.cwd());
 				return true;
@@ -411,6 +412,21 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		assert.deepEqual(lines(), [
 			`warning: Warning: Skipped the shutdown hooks of extensions you added (<inline:2>): Atomic can't confirm that the worktree at "${folder}" is mounted.`,
 		]);
+	});
+
+	test("with an SDK controller that has no way to check, an engine whose host is gone skips the added hooks and says so", async () => {
+		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, hooks, lines, quit, imagePath } = await handlerFor(folder, "controller-without-check");
+		state.marker = { imagePath, chain: "c" };
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+
+		// The host is gone before anything was detached: the engine can't confirm the worktree is mounted.
+		await quit();
+		assert.deepEqual(hooks, ["own"]);
+		assert.equal(process.cwd(), parent);
+		assert.equal(lines().length, 1);
 	});
 
 	test("with a mount helper that reports the worktree mounted, the engine comes back and every hook runs", async () => {

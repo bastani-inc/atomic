@@ -18,7 +18,7 @@ import { getAgentDir } from "../config.js";
 import type { AgentSession } from "./agent-session.js";
 import type { AgentSessionInternalSurface } from "./agent-session-methods.ts";
 import { trackChatRecordSave } from "./chat-record-saves.ts";
-import { withholdQuitShutdownHooks } from "./extensions/runner.ts";
+import { releaseQuitShutdownHooks, withholdQuitShutdownHooks } from "./extensions/runner.ts";
 import type { SessionManager } from "./session-manager.ts";
 import { manifestObjectKey } from "./snapshot-storage/index.js";
 import { trustSnapshotWorktreeForGit } from "./snapshots/git-trust.js";
@@ -28,6 +28,7 @@ import {
 	changeFolderCommand,
 	commandInFolder,
 	isLegacySnapshotEntry,
+	isUnnamedHolderRefusal,
 	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
 	lowDiskSpaceNotice,
 	mountHelperReportsMounted,
@@ -475,10 +476,15 @@ export async function closeSessionWithSnapshots(
 }
 
 /** The notice for a save at the end of a session that did not happen, with how to save by hand when the worktree was busy. */
-function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError): string {
+function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError, extensionsPid: number): string {
 	const notice = `The worktree snapshot was not saved when the session ended: ${error.message}`;
 	if (error.code !== "busy") return notice;
-	return `${notice} To save it, leave the worktree in your shell, then run \`${commandInFolder(dirname(cwd), `atomic snapshots save --worktree ${quoteShellWord(cwd)}`)}\`.`;
+	const saveFromOutside = commandInFolder(dirname(cwd), `atomic snapshots save --worktree ${quoteShellWord(cwd)}`);
+	// Windows names no program that only has a folder in the worktree open; Atomic runs extensions that might.
+	if (isUnnamedHolderRefusal(error)) {
+		return `${notice} No program is named as using the folder. If no shell or editor has it open, an extension running in Atomic (pid ${extensionsPid}) may be watching a folder in it: stop that extension, or quit Atomic and run \`${saveFromOutside}\`.`;
+	}
+	return `${notice} To save it, leave the worktree in your shell, then run \`${saveFromOutside}\`.`;
 }
 
 /**
@@ -511,18 +517,20 @@ export function withholdAddedQuitHooks(
 }
 
 /**
- * Whether this process, which runs the session itself, is back in its worktree after the save: the worktree is seen
- * mounted, and the process's current folder is again the one it had before the save (it moves back there if it can).
+ * Moves this process back into the folder it had before the save, a fresh one (a remount makes a new mount, and a
+ * folder kept from before it is the old one), and, with `checkMount`, checks that the worktree is mounted there.
  */
-async function returnIntoMountedWorktree(worktree: SessionWorktreeFolder, folderBefore: string): Promise<boolean> {
-	if (!(await worktree.showsWorktreeImage().catch(() => false))) return false;
-	if (process.cwd() === folderBefore) return true;
+async function returnIntoWorktree(
+	worktree: SessionWorktreeFolder,
+	folderBefore: string,
+	options: { readonly checkMount: boolean },
+): Promise<boolean> {
 	try {
 		process.chdir(folderBefore);
 	} catch {
 		return false;
 	}
-	return process.cwd() === folderBefore;
+	return !options.checkMount || (await worktree.showsWorktreeImage().catch(() => false));
 }
 
 /** The line that says which extensions' shutdown hooks a quit skipped, and why: in the session, and on the screen. */
@@ -556,6 +564,8 @@ function reportSkippedQuitHooks(session: AgentSession, folder: string, extension
  * back. Each says whether the engine moved.
  */
 export interface SessionEngineFolder {
+	/** The engine's process ID, once it runs. */
+	getReadyEngineChildPid?(): number | undefined;
 	leaveWorktreeFolder(): Promise<boolean>;
 	/** `detached`: whether the save detached the worktree, so the engine checks it is mounted again before going back. */
 	returnToWorktreeFolder(detached: boolean): Promise<boolean>;
@@ -565,6 +575,12 @@ export interface SessionEngineFolder {
 export interface SessionWorktreeFolder {
 	readonly folder: string;
 	readonly chain: string;
+	/**
+	 * Whether a save may detach the worktree: Atomic's own controller on macOS and Windows, or an SDK controller without
+	 * a host checkpoint. On Linux the processes that run the session keep it in use, so the save copies it while paused
+	 * instead; a mount helper or a host checkpoint copies it without detaching it.
+	 */
+	readonly saveMayDetach: boolean;
 	/** Whether the worktree's own image is seen mounted at its folder: `false` too when that can't be told. */
 	showsWorktreeImage(): Promise<boolean>;
 }
@@ -593,6 +609,10 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 		return {
 			folder,
 			chain: marker.chain,
+			saveMayDetach:
+				sdkController !== undefined
+					? typeof sdkController.checkpoint !== "function"
+					: !mountHelper && (process.platform === "darwin" || process.platform === "win32"),
 			showsWorktreeImage: async () => {
 				// An image path outside the image folder is no image of this worktree.
 				const imagePath = await assertConfinedImagePath(config.imageDir, marker.imagePath);
@@ -683,8 +703,10 @@ export async function saveSnapshotAtSessionEnd(
 	options.onSaving?.();
 	// One message per cause: a failure the session already reported, when it opened or at a turn end, stays silent.
 	const reported = new Set(internal._snapshotNotices.reportedCodes);
+	// The process that runs the session's extensions: the terminal UI's engine, or this one.
+	const extensionsPid = options.engine?.getReadyEngineChildPid?.() ?? process.pid;
 	const failureNotice = (error: SnapshotError) =>
-		reported.has(error.code) ? undefined : sessionEndSaveFailedNotice(internal._cwd, error);
+		reported.has(error.code) ? undefined : sessionEndSaveFailedNotice(internal._cwd, error, extensionsPid);
 	// On macOS and Windows the save detaches the worktree, and the shell that started Atomic is usually inside it,
 	// holding only its current folder there: this process and the processes that started it don't stop this save. The
 	// session's background work stops first (stopBackgroundWork), and any program still using the worktree, a command
@@ -694,8 +716,20 @@ export async function saveSnapshotAtSessionEnd(
 		process.platform === "darwin" || process.platform === "win32"
 			? await sessionProcessIds().catch(() => [process.pid, process.ppid])
 			: undefined;
-	const engineLeft = options.engine ? await options.engine.leaveWorktreeFolder().catch(() => false) : false;
+	// Where the save may detach the worktree, the processes that run the session leave it for the save (the engine is
+	// asked to; the controller moves this process out). From before the save starts until each of them is back in the
+	// worktree it sees mounted, the shutdown hooks of extensions the person added don't run there. Where the save can't
+	// detach it, nothing leaves, nothing is held back, and nothing is checked.
+	const endWorktree = await sessionSnapshotWorktree(session);
+	const saveMayDetach = endWorktree?.saveMayDetach === true;
 	const folderBefore = process.cwd();
+	if (endWorktree !== undefined && saveMayDetach) {
+		withholdAddedQuitHooks(session, endWorktree, () =>
+			returnIntoWorktree(endWorktree, folderBefore, { checkMount: true }),
+		);
+	}
+	const engineLeft =
+		options.engine && saveMayDetach ? await options.engine.leaveWorktreeFolder().catch(() => false) : false;
 	let detached = false;
 	let report: SnapshotSaveReport;
 	let engineBack: boolean | undefined;
@@ -715,22 +749,19 @@ export async function saveSnapshotAtSessionEnd(
 		// then only Atomic's own extensions' shutdown hooks run in it.
 		if (engineLeft) engineBack = await options.engine?.returnToWorktreeFolder(detached).catch(() => undefined);
 	}
-	// A save that didn't detach the worktree left it as it was. One that did must have mounted it again, and the
-	// processes that run the session must be back in it: the engine says whether it got back in; this process, where it
-	// runs the session itself (`atomic -p`) or the engine's answer was lost, checks for itself.
-	const detachedFrom = detached ? await sessionSnapshotWorktree(session) : undefined;
-	const backIn = detachedFrom === undefined ? undefined : () => returnIntoMountedWorktree(detachedFrom, folderBefore);
-	const notMounted =
-		detached &&
-		(engineBack === false ||
-			((options.engine === undefined || (engineLeft && engineBack === undefined)) &&
-				backIn !== undefined &&
-				!(await backIn())));
+	// This process gets back into its folder (a fresh one: a remount is a new mount) and, after a save that detached the
+	// worktree, checks that it is mounted again; only then do all its shutdown hooks run again. The engine says whether
+	// it got back in the same way.
+	const back =
+		endWorktree === undefined ||
+		!saveMayDetach ||
+		(await returnIntoWorktree(endWorktree, folderBefore, { checkMount: detached }));
+	if (back) releaseQuitShutdownHooks(session.extensionRunner);
+	const notMounted = detached && (engineBack === false || !back);
 	if (notMounted) {
-		if (detachedFrom !== undefined && backIn !== undefined) withholdAddedQuitHooks(session, detachedFrom, backIn);
 		const skipped = hooksSkippedNotice(
 			resolve(internal._cwd),
-			detachedFrom?.chain ?? (report.saved ? report.chain : undefined),
+			endWorktree?.chain ?? (report.saved ? report.chain : undefined),
 		);
 		return {
 			report,

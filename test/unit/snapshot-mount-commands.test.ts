@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
 	createDefaultMountController,
 	isSnapshotError,
+	isUnnamedHolderRefusal,
 	runCommandAsync,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 
@@ -453,6 +454,29 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 			controller.mount({ imagePath, mountPoint: join(dir, "m"), format: "vhdx-ntfs" }),
 			snapshotErrorWith("io", `Failed to mount VHDX "${imagePath}" at "${join(dir, "m")}": exit 5`),
 		);
+	});
+
+	test("marks a refusal to detach that names no program, and not one that names them", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const target = { imagePath: join(dir, "image.vhdx"), mountPoint: join(dir, "m"), format: "vhdx-ntfs" as const };
+
+		respond("powershell.exe", { code: 3, stdout: "" });
+		const unnamed = await controller.unmount(target).then(
+			() => assert.fail("refused"),
+			(error: unknown) => error,
+		);
+		assert.ok(snapshotErrorWith("busy", /programs are using the folder \(a shell or editor/u, true)(unnamed));
+		assert.equal(isUnnamedHolderRefusal(unnamed), true);
+
+		respond("powershell.exe", { code: 3, stdout: "HOLDER\t4242\tcmd.exe\n" });
+		const named = await controller.unmount(target).then(
+			() => assert.fail("refused"),
+			(error: unknown) => error,
+		);
+		assert.ok(snapshotErrorWith("busy", /programs are using the folder: cmd\.exe \(pid 4242\)/u, true)(named));
+		assert.equal(isUnnamedHolderRefusal(named), false);
 	});
 
 	test("reports a mount script's refusal only with its tag line, and the other image it names", async () => {

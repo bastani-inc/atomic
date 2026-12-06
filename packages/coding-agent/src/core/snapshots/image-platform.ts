@@ -2298,12 +2298,23 @@ export async function prepareMountFolder(controller: SnapshotMountController, mo
 	else await mkdir(mountPoint, { recursive: true });
 }
 
+/** Windows' refusals to detach a worktree that something uses without Windows naming any program. */
+const unnamedHolderRefusals = new WeakSet<SnapshotError>();
+
+/**
+ * Whether `error` is Windows' refusal to detach a worktree that something is using without Windows naming it: a
+ * program whose current folder is inside the worktree, or one that watches a folder in it.
+ */
+export function isUnnamedHolderRefusal(error: unknown): boolean {
+	return error instanceof SnapshotError && unnamedHolderRefusals.has(error);
+}
+
 function windowsBusyError(mountPoint: string, holders: readonly string[]): SnapshotError {
 	const using =
 		holders.length > 0
 			? `: ${holders.join(", ")}`
 			: " (a shell or editor whose current folder is inside it, or a program watching it)";
-	return new SnapshotError({
+	const error = new SnapshotError({
 		code: "busy",
 		message:
 			`Windows can't detach the worktree image at "${mountPoint}" to save it, because programs are using the folder${using}. ` +
@@ -2311,6 +2322,8 @@ function windowsBusyError(mountPoint: string, holders: readonly string[]): Snaps
 			"those programs then lose their open files and fail their writes.",
 		retryable: true,
 	});
+	if (holders.length === 0) unnamedHolderRefusals.add(error);
+	return error;
 }
 
 function createWindowsMountController(): SnapshotMountController {

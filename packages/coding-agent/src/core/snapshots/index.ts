@@ -70,6 +70,7 @@ export {
 	fdatasyncFile,
 	formatBytesHuman,
 	imageExtensionForFormat,
+	isUnnamedHolderRefusal,
 	lowDiskSpaceNotice,
 	mountHelperReportsMounted,
 	PINNED_XFS_MKFS_ARGS,
