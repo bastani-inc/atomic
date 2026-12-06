@@ -79,3 +79,70 @@ test("an idle task subscription does not drain on a timer, and its owner's event
 		await host.close("session-close");
 	}
 });
+
+/**
+ * Makes the next drain that has events, of `lease` when given, carry events this host cannot read, as a native module
+ * with a newer event schema would.
+ */
+function unreadableNextDrain(lease?: native.SubscriptionLease): void {
+	const drain = native.TaskSupervisor.prototype.drainOwnerTasks;
+	let pending = true;
+	vi.spyOn(native.TaskSupervisor.prototype, "drainOwnerTasks").mockImplementation(function (
+		this: native.TaskSupervisor,
+		drained: native.SubscriptionLease,
+	) {
+		const result = drain.call(this, drained);
+		if (!pending || !result.ok || result.value.events.length === 0 || (lease !== undefined && drained !== lease))
+			return result;
+		pending = false;
+		const events = result.value.events.map((event) => ({ ...event, schemaVersion: 2 }));
+		return { ok: true, value: { ...result.value, events } };
+	});
+}
+
+const finishes = () => ({
+	result: Promise.resolve({ kind: "failed" as const, code: "Done", message: "done" }),
+	cleanup: Promise.resolve({ kind: "reaped" as const }),
+});
+
+test("a task subscription whose news check meets a drain it cannot apply keeps checking and catches up (#7133)", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: randomUUID() }, authorizeLaunch() {} });
+	const opened = vi.spyOn(native.TaskSupervisor.prototype, "watchOwnerTaskChanges");
+	const watched = host.watchOwnerTasks();
+	assert.ok(watched.ok);
+	const subscription = watched.value;
+	const lease = ok(opened.mock.results.at(-1)?.value as NativeResult<native.NativeTaskSubscription>).lease;
+	try {
+		// The task's admission reaches the journal now; no wake can run before this test yields.
+		const started = host.startAgentTask(agentIntent, "work" as never, finishes);
+		unreadableNextDrain(lease);
+		// The news check finds the admission, and its drain cannot apply it.
+		vi.advanceTimersByTime(1_000);
+		assert.match(subscription.failure?.message ?? "", /Unsupported native task event schema/);
+		assert.equal(subscription.snapshot.tasks.length, 0);
+		// The next check resets the subscription to the owner's tasks.
+		vi.advanceTimersByTime(1_000);
+		assert.equal(subscription.snapshot.tasks.length, 1, "the subscription has the task its failed drain carried");
+		vi.useRealTimers();
+		assert.ok((await started).ok, "the task starts");
+	} finally {
+		vi.useRealTimers();
+		subscription.dispose();
+		await host.close("session-close");
+	}
+});
+
+test("task records that met a drain they could not apply read the owner's tasks again (#7133)", async () => {
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: randomUUID() }, authorizeLaunch() {} });
+	try {
+		assert.deepEqual(host.taskRecords(), []);
+		const started = host.startAgentTask(agentIntent, "work" as never, finishes);
+		unreadableNextDrain();
+		assert.throws(() => host.taskRecords(), /Unsupported native task event schema/);
+		assert.equal(host.taskRecords().length, 1, "the next read has the task the failed one carried");
+		assert.ok((await started).ok, "the task starts");
+	} finally {
+		await host.close("session-close");
+	}
+});

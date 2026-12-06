@@ -253,6 +253,18 @@ impl Actor {
 			.ok_or_else(|| fail("OwnerClosed"))?;
 		Ok(s.has_news(sub))
 	}
+	/// Marks `lease` failed, as a wake whose callback threw: its next drain resets. Refuses what a drain refuses.
+	pub(super) fn mark_failed(&self, lease: &SubscriptionLease) -> Door<()> {
+		let mut s = self.state.lock().unwrap();
+		s.owner(self.id, &lease.cap, "StaleGeneration")?;
+		let sub = s
+			.subscriptions
+			.get_mut(&lease.index)
+			.filter(|sub| sub.cap == lease.cap)
+			.ok_or_else(|| fail("OwnerClosed"))?;
+		sub.failed = true;
+		Ok(())
+	}
 	pub(super) fn subscription_failed(&self, lease: &SubscriptionLease) {
 		let mut s = self.state.lock().unwrap();
 		if let Some(sub) = s.subscriptions.get_mut(&lease.index) {

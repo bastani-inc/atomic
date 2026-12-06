@@ -670,6 +670,13 @@ impl NapiTaskSupervisor {
 	pub fn owner_tasks_changed(&self, env: Env, lease: &SubscriptionLease) -> DoorValue<bool> {
 		DoorValue(self.check(&env, "StaleGeneration").and_then(|()| self.actor.changed(lease)))
 	}
+	/// Makes the next drain of `lease` a reset, with the owner's snapshot instead of events, as after a wake whose
+	/// callback threw. For a host that could not apply a drain it ran itself, such as one from a timer: the events of
+	/// that drain are then not lost (#7133). Refuses what `drainOwnerTasks` refuses.
+	#[napi(ts_return_type = "{ok:true,value:undefined}|{ok:false,error:TaskFailure}")]
+	pub fn mark_subscription_failed(&self, env: Env, lease: &SubscriptionLease) -> DoorValue<()> {
+		DoorValue(self.check(&env, "StaleGeneration").and_then(|()| self.actor.mark_failed(lease)))
+	}
 	#[napi(ts_return_type = "{ok:true,value:SubscriptionDrain}|{ok:false,error:TaskFailure}")]
 	pub fn drain_owner_tasks(
 		&self,
