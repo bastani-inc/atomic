@@ -1774,7 +1774,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			});
 		}
 		await assertNoWorktreeWriteErrorSinceMount(imagePath, mountPoint, undefined, chain);
-		await assertSaveRoom(imagePath, config.maxDiffBytes);
+		// The room check guards the detach of a mounted worktree. One that isn't mounted (a full disk detached it, a save
+		// released it, the machine restarted) has nothing to detach, and the save refuses it below with what happened.
+		await assertSaveRoom(imagePath, config.maxDiffBytes).catch(async (error: unknown) => {
+			if (typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint))) return;
+			throw error;
+		});
 
 		// Open and authorize storage BEFORE creating local state or temporary directories.
 		store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
