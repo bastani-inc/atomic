@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { describe, it } from "vitest";
+import { Worker } from "node:worker_threads";
+import { describe, it, vi } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
@@ -101,7 +102,7 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 		}
 	});
 
-	it("matches a slow pattern on a worker, so the engine thread stays mostly free during the search", async () => {
+	async function withSlowSession(run: (search: (signal?: AbortSignal) => Promise<string>) => Promise<void>) {
 		const dir = mkdtempSync(join(tmpdir(), "atomic-history-off-thread-"));
 		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 		const store = await SqlSessionStore.open(raw);
@@ -121,26 +122,69 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 				sessionStore: () => withoutSearchIndex(store),
 				budget: { timeMs: 120_000 },
 			});
-			const wallStart = performance.now();
-			const cpuStart = cpuMs();
-			const output =
-				(await router.search!("history://sessions/slow", {
-					pattern: "\\d{7}q",
-					ignoreCase: false,
-					literal: false,
-					contextBefore: 0,
-					contextAfter: 0,
-				})) ?? "";
-			const share = (cpuMs() - cpuStart) / (performance.now() - wallStart);
-			assert.equal(
-				output,
-				["history://sessions/slow:40: code 1234567q", "history://sessions/slow:140: code 1234567q"].join("\n"),
+			await run(
+				async (signal) =>
+					(await router.search!("history://sessions/slow", {
+						pattern: "\\d{7}q",
+						ignoreCase: false,
+						literal: false,
+						contextBefore: 0,
+						contextAfter: 0,
+						...(signal === undefined ? {} : { signal }),
+					})) ?? "",
 			);
-			assert.ok(share < 0.6, `the engine thread was busy ${Math.round(100 * share)}% of the search`);
 		} finally {
 			await store.close();
 			await raw.close();
 			rmSync(dir, { recursive: true, force: true });
 		}
+	}
+
+	const SLOW_MATCHES = [
+		"history://sessions/slow:40: code 1234567q",
+		"history://sessions/slow:140: code 1234567q",
+	].join("\n");
+
+	it("matches a slow pattern on a worker, so the engine thread stays mostly free during the search", async () => {
+		await withSlowSession(async (search) => {
+			const wallStart = performance.now();
+			const cpuStart = cpuMs();
+			const output = await search();
+			const share = (cpuMs() - cpuStart) / (performance.now() - wallStart);
+			assert.equal(output, SLOW_MATCHES);
+			assert.ok(share < 0.6, `the engine thread was busy ${Math.round(100 * share)}% of the search`);
+		});
+	}, 120_000);
+
+	it("matches on the engine thread when a pattern worker cannot take the batch", async () => {
+		const send = Worker.prototype.postMessage;
+		const refused = vi.spyOn(Worker.prototype, "postMessage").mockImplementation(function (
+			this: Worker,
+			message: unknown,
+			transfer?: readonly Transferable[],
+		) {
+			if ((message as { op?: string } | undefined)?.op === "native-lines") throw new Error("the worker refused it");
+			return send.call(this, message, transfer as never);
+		});
+		try {
+			await withSlowSession(async (search) => {
+				assert.equal(await search(), SLOW_MATCHES);
+			});
+			assert.ok(
+				refused.mock.calls.some(([message]) => (message as { op?: string } | undefined)?.op === "native-lines"),
+				"the search tried a worker",
+			);
+		} finally {
+			refused.mockRestore();
+		}
+	}, 120_000);
+
+	it("stops a search whose signal aborts while a worker matches its batch", async () => {
+		await withSlowSession(async (search) => {
+			const controller = new AbortController();
+			const searching = search(controller.signal);
+			setTimeout(() => controller.abort(new Error("stopped by kill")), 150);
+			await assert.rejects(searching, /stopped by kill/);
+		});
 	}, 120_000);
 });

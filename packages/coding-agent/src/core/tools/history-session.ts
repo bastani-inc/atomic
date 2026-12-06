@@ -22,6 +22,7 @@ import {
 	matchLinesInWorker,
 	matchLinesNativeInWorker,
 	matchMultilineInWorker,
+	type NativeLinesOutcome,
 	renderRawEntryInWorker,
 	type WorkerOutlineInfo,
 } from "./history-regex-worker.js";
@@ -1815,7 +1816,7 @@ class SessionSearcher {
 				const offThread =
 					nativePath === undefined || nativeWorkerUnavailable
 						? undefined
-						: await matchLinesNativeInWorker(safeText, options, nativePath, budget.remainingMs(), budget.signal);
+						: await this.matchOnWorker(safeText, options, nativePath);
 				if (offThread !== undefined && "timedOut" in offThread) return "timedOut";
 				if (offThread !== undefined && "lineNumbers" in offThread)
 					return offThread.lineNumbers.map((lineNumber) => lineNumber - 1);
@@ -1845,6 +1846,26 @@ class SessionSearcher {
 		);
 		if (workerResult.timedOut) return "timedOut";
 		return workerResult.matchedIndices;
+	}
+
+	/**
+	 * The native engine's answer for `text` from a pattern worker. A worker that cannot be started, sent the batch or
+	 * that fails counts as unavailable for this batch, which the engine thread then matches; a stopped call stays stopped.
+	 */
+	private async matchOnWorker(
+		text: string,
+		options: NativeTextSearchOptions,
+		nativePath: string,
+	): Promise<NativeLinesOutcome | undefined> {
+		const { budget } = this.search;
+		try {
+			return await matchLinesNativeInWorker(text, options, nativePath, budget.remainingMs(), budget.signal);
+		} catch (error) {
+			if (budget.signal?.aborted) throw error;
+			// The next batch that is slow on this thread tries a worker again.
+			this.nativeOffThread = false;
+			return undefined;
+		}
 	}
 
 	private async scanMultilineEntry(
