@@ -1681,8 +1681,18 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			const positions =
 				target.id === undefined ? new HistorySearchPositions(historyNoteWindows.get(rawRequest)) : undefined;
 			const render = (lines: string[]) => bounded(positions ? positions.render(lines) : lines.join("\n"));
-			// Room for a note about the search index, which only storage with one adds (`searchIndexNote`).
-			const widestIndexNote = multiline ? undefined : widestSearchIndexNote(prefilter, target.id !== undefined);
+			// Room for a note about the search index, which only storage with one adds (`searchIndexNote`), and only a
+			// search that reads entries.
+			const searched =
+				limits.rows === 0
+					? undefined
+					: target.id !== undefined && target.id === sources.currentSessionId
+						? sources.sessionStore()
+						: projectStore();
+			const widestIndexNote =
+				multiline || searched?.searchIndex === undefined
+					? undefined
+					: widestSearchIndexNote(prefilter, target.id !== undefined);
 			const budget = newBudget(
 				request.signal,
 				noteBytes(url, target, request.ranges, target.id === undefined ? 2 : 1, multiline, widestIndexNote),

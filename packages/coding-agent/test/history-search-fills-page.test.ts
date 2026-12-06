@@ -182,8 +182,17 @@ describe("history:// searches of one session fill their page", () => {
 
 	it("answers with the index exactly as a scan does", async () => {
 		assert.equal((await indexStoreHistory(store)).stopped, false);
-		for (const context of [0, 2])
-			assert.deepEqual(await searchAll(store, context), await searchAll(withoutIndex(store), context));
+		// A store with a search index keeps room on each page for a note about the index, so its pages can end a few
+		// lines sooner than a scan's: the lines they show, in order, are the same.
+		const shown = (pages: readonly string[]) =>
+			pages.flatMap((page) =>
+				page.split("\n").filter((line) => /^history:\/\/sessions\/many:[1-9]\d*[:-] /.test(line)),
+			);
+		for (const context of [0, 2]) {
+			const indexed = shown(await searchAll(store, context));
+			assert.ok(indexed.length >= 404, `${indexed.length} lines`);
+			assert.deepEqual(indexed, shown(await searchAll(withoutIndex(store), context)));
+		}
 	});
 
 	it("still shows at most 10 matches per session when it searches many sessions, and its note's URL shows the rest", async () => {
