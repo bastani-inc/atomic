@@ -1,12 +1,13 @@
 # CI guide
 
-This guide is for maintainers who change or debug Atomic's GitHub Actions workflows: what each one runs, on which runners, and how releases publish. Pull requests need `test (all platforms)`. Releases use a separate workflow that starts when a release tag is pushed.
+This guide is for maintainers who change or debug Atomic's GitHub Actions workflows: what each one runs, on which runners, and how releases publish. Pull requests reach `main` through the [merge queue](#merge-queue), which requires `test (all platforms)` and `approvals (exact head)`. Releases use a separate workflow that starts when a release tag is pushed.
 
 ## Workflow overview
 
 The repository has the following workflows:
 
-- [Tests](../.github/workflows/test.yml) runs on pushes to `main` and when a pull request opens, gets a push, reopens or changes draft status. It runs tests and archive smoke checks on Linux and Windows, and the root unit and integration suites on macOS.
+- [Tests](../.github/workflows/test.yml) runs on pushes to `main`, for each [merge queue](#merge-queue) entry, and when a pull request opens, gets a push, reopens or changes draft status. It runs tests and archive smoke checks on Linux and Windows, and the root unit and integration suites on macOS.
+- [Approvals](../.github/workflows/approvals.yml) runs for each merge queue entry, and for a pull request when it opens, gets a push or a label, or gets a review. Its `approvals (exact head)` check passes only when the pull request is approved at its exact head commit. See [Merge queue](#merge-queue).
 - [Cancel closed pull request runs](../.github/workflows/cancel-closed-pr-runs.yml) runs when a pull request closes, including after a merge. The `cancel` job stops queued and running `test.yml` runs for that PR without checking out its code.
 - [CodeQL](../.github/workflows/codeql.yml) runs once a week and on manual dispatch, not on pull requests. The `analyze` job runs the `security-and-quality` query suite across GitHub Actions, JavaScript and TypeScript, Python, and Rust. Keep both GitHub's CodeQL default setup and GitHub Code Quality default setup disabled so neither runs dynamic scans on pull requests or conflicts with this workflow's uploads.
 - [macOS tests](../.github/workflows/macos-tests.yml) runs selected root, coding-agent or native test files on a branch a maintainer dispatches. It is not a required check.
@@ -31,7 +32,39 @@ The `test (all platforms)` check requires every work job to pass. Keep `always()
 
 ### Draft pull requests
 
-Draft PRs skip the work jobs and do not report `test (all platforms)`. Keep the result gate's separate draft name so the skipped job cannot satisfy the required check. Mark a PR ready for review to start a full run. A new run cancels any in-progress run for the same PR. On `main`, a new run can replace a pending run but does not cancel one that has started.
+Draft PRs skip the work jobs and do not report `test (all platforms)`. Keep the result gate's separate draft name so the skipped job cannot satisfy the required check. Mark a PR ready for review to start a full run. A new run cancels any in-progress run for the same PR. Each push to `main` and each merge queue entry runs in its own concurrency group: a run that waits for a busy runner never holds back, replaces or cancels the run of a later commit.
+
+### Merge queue
+
+The `main` ruleset requires the merge queue. The queue squash merges pull requests in groups of up to five. For each pull request it builds a commit on a `gh-readonly-queue/main/*` branch that holds `main`, the pull requests ahead of it and this pull request: the exact tree `main` gets if they merge. A group merges only when every one of its commits passes both required checks:
+
+| Check | What it checks |
+| --- | --- |
+| `test (all platforms)` | Every job of `test.yml`, run on the queue commit with the same runners as a pull request. |
+| `approvals (exact head)` | The pull request has an approval of its exact head commit, and a clean security review of that commit when it is in security review scope. |
+
+`approvals (exact head)` counts a review only from an account in the `REVIEWERS` list of `scripts/exact-head-approvals.mjs`, and only when the review's first line names the full head commit:
+
+- A code review verdict starts with `**APPROVE**` or `**Changes requested**`. The latest one must be `**APPROVE**`.
+- A security review verdict starts with `Security review:` followed by `**Clean**` or `**Changes requested**`. A pull request is in security review scope when it has the `security` label or any security verdict, and then the latest security verdict must be `**Clean**`.
+- An approval of an earlier commit doesn't count after a push or a rebase. The reviewer posts a new verdict on the new head.
+
+The check reads its rule from `scripts/exact-head-approvals.mjs` on the base branch, so a pull request can't change how its own approval is checked. Pull request runs report it, and it runs again when a review is posted or dismissed. A pull request needs both checks green at its head before you can add it to the queue.
+
+To land an approved pull request, add it to the queue:
+
+1. Check that the pull request's head passed `test (all platforms)` and `approvals (exact head)`.
+2. Add the pull request to the queue:
+
+   ```sh
+   gh pr merge PR_NUMBER --match-head-commit HEAD_SHA
+   ```
+
+   Replace `PR_NUMBER` with the pull request number and `HEAD_SHA` with the full head commit that was approved, so a later push can't enter the queue unreviewed. The queue sets the merge method, so no `--squash` is needed. Run it only after step 1: while checks are still pending, `gh pr merge` turns on auto-merge instead of queueing.
+
+Confirm that the pull request shows **Merged** once its group passes. If a commit of the group fails, the queue removes that pull request and builds the ones after it again without it.
+
+Administrators can merge outside the queue, pinned to the head they read, with `gh pr merge PR_NUMBER --squash --admin --match-head-commit HEAD_SHA`. Use it only to repair a broken `main` when the queue can't, or while the maintainers' temporary test farm stands in for the queue's runners.
 
 ### Test suites and durations
 
