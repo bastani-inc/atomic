@@ -42,6 +42,8 @@ For servers without dynamic client registration, configure `oauth` fields in `mc
 
 `clientSecret` is optional. It can reference an environment variable or use a whole-value `!command` expression. The redirect URI must match the client's registration.
 
+When the authorization server takes the secret in a `Basic` header (`client_secret_basic`), Atomic form-encodes `clientId` and `clientSecret` before joining them, as RFC 6749 §2.3.1 requires. If that changes either value and the server answers `invalid_client`, Atomic sends the request once more with the values as you set them, for servers that don't decode them.
+
 The following table lists every supported `oauth` option:
 
 | Option | Meaning |

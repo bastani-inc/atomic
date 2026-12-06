@@ -164,10 +164,7 @@ function applyClientAuthentication(
 ): void {
 	if (method === "client_secret_basic") {
 		if (!information.client_secret) throw new Error("client_secret_basic requires a client secret");
-		headers.set(
-			"Authorization",
-			`Basic ${Buffer.from(`${information.client_id}:${information.client_secret}`).toString("base64")}`,
-		);
+		headers.set("Authorization", basicAuthorizations(information)[0]);
 	} else {
 		params.set("client_id", information.client_id);
 		if (method === "client_secret_post" && information.client_secret)
@@ -325,10 +322,33 @@ function revocationAuthMethod(
 const UNSUPPORTED_REVOCATION_AUTH =
 	"the revocation endpoint takes neither client_secret_basic nor client_secret_post, so nothing was sent";
 
-/** `client_secret_basic` as RFC 6749 §2.3.1 specifies it: each field form-encoded before they are joined. */
-function revocationBasicAuthorization(client: OAuthClientInformation): string {
+/**
+ * The `client_secret_basic` values to send, in order: the fields form-encoded before they are joined, as RFC 6749
+ * §2.3.1 specifies, then, only when that encoding changes a field, the fields as configured, for authorization
+ * servers that compare them without decoding.
+ */
+function basicAuthorizations(client: OAuthClientInformation): [string] | [string, string] {
 	const encode = (value: string) => new URLSearchParams({ value }).toString().slice("value=".length);
-	return `Basic ${Buffer.from(`${encode(client.client_id)}:${encode(client.client_secret ?? "")}`).toString("base64")}`;
+	const basic = (id: string, secret: string) => `Basic ${Buffer.from(`${id}:${secret}`).toString("base64")}`;
+	const secret = client.client_secret ?? "";
+	const encoded = basic(encode(client.client_id), encode(secret));
+	const asConfigured = basic(client.client_id, secret);
+	return encoded === asConfigured ? [encoded] : [encoded, asConfigured];
+}
+
+/** Sends once more with `fallback` as the `Authorization` header when the server refuses the client (`invalid_client`). */
+async function withBasicFallback<T>(
+	headers: Headers,
+	fallback: string | undefined,
+	send: () => Promise<T>,
+): Promise<T> {
+	try {
+		return await send();
+	} catch (error) {
+		if (fallback === undefined || !(error instanceof OAuthError) || error.code !== "invalid_client") throw error;
+		headers.set("Authorization", fallback);
+		return await send();
+	}
 }
 
 /**
@@ -398,19 +418,26 @@ async function tokenRequest(
 	const url = secureEndpoint(tokenEndpointUrl(authorizationServerUrl, options.metadata));
 	const headers = new Headers({ Accept: "application/json", "content-type": "application/x-www-form-urlencoded" });
 	if (options.resource) params.set("resource", options.resource);
+	let fallback: string | undefined;
 	if (options.addClientAuthentication) {
 		await options.addClientAuthentication(headers, params, url, options.metadata);
 	} else {
-		applyClientAuthentication(
-			selectClientAuthMethod(
-				options.clientInformation,
-				options.metadata?.token_endpoint_auth_methods_supported ?? [],
-			),
+		const method = selectClientAuthMethod(
 			options.clientInformation,
-			headers,
-			params,
+			options.metadata?.token_endpoint_auth_methods_supported ?? [],
 		);
+		applyClientAuthentication(method, options.clientInformation, headers, params);
+		if (method === "client_secret_basic") fallback = basicAuthorizations(options.clientInformation)[1];
 	}
+	return withBasicFallback(headers, fallback, () => sendTokenRequest(url, options, headers, params));
+}
+
+async function sendTokenRequest(
+	url: URL,
+	options: TokenRequestOptions,
+	headers: Headers,
+	params: URLSearchParams,
+): Promise<OAuthTokens> {
 	const requestSecrets = tokenRequestSecrets(options, headers, params);
 	let response: Response;
 	try {
@@ -559,9 +586,17 @@ export async function revokeToken(endpoint: string | URL, options: RevocationReq
 	const params = new URLSearchParams({ token: options.token, token_type_hint: options.tokenTypeHint });
 	const method = revocationAuthMethod(options.clientInformation, options.authMethods);
 	if (!method) throw new Error(UNSUPPORTED_REVOCATION_AUTH);
-	if (method === "client_secret_basic")
-		headers.set("Authorization", revocationBasicAuthorization(options.clientInformation));
-	else applyClientAuthentication(method, options.clientInformation, headers, params);
+	applyClientAuthentication(method, options.clientInformation, headers, params);
+	const fallback = method === "client_secret_basic" ? basicAuthorizations(options.clientInformation)[1] : undefined;
+	return withBasicFallback(headers, fallback, () => sendRevocationRequest(url, options, headers, params));
+}
+
+async function sendRevocationRequest(
+	url: URL,
+	options: RevocationRequestOptions,
+	headers: Headers,
+	params: URLSearchParams,
+): Promise<void> {
 	const secrets: string[] = [options.token];
 	if (options.clientInformation.client_secret) secrets.push(options.clientInformation.client_secret);
 	headers.forEach((value, name) => {
