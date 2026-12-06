@@ -25,22 +25,49 @@ function sorted(ids: Iterable<string>): string[] {
 	return [...ids].sort();
 }
 
-test("the shown messages follow the branch as it grows, moves to an earlier entry and resets", async () => {
+const COMPACTION_DETAILS = {
+	strategy: "verbatim-lines",
+	promptVersion: 7,
+	parameters: { query: "test" },
+	stats: {
+		linesBefore: 2,
+		linesDeleted: 1,
+		linesKept: 1,
+		rangeCount: 1,
+		tokensBefore: 100,
+		tokensAfter: 50,
+		percentReduction: 50,
+	},
+	form: "compacted",
+} as const;
+
+test("the shown messages follow the branch as it grows, compacts, moves to an earlier entry, resets and reopens", async () => {
+	// mulberry32: a seeded generator whose low bits are as random as its high ones.
 	let seed = 7;
 	const random = (n: number) => {
-		seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648;
-		return seed % n;
+		seed = (seed + 0x6d2b79f5) | 0;
+		let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+		return ((t ^ (t >>> 14)) >>> 0) % n;
 	};
 	for (let run = 0; run < 20; run++) {
-		const manager = SessionManager.inMemory("/project");
+		let manager = SessionManager.inMemory("/project");
 		const shown = new ConsumedIntercomMessages(() => manager);
-		const ids: string[] = [];
+		let ids: string[] = [];
 		for (let step = 0; step < 120; step++) {
-			const action = random(10);
+			const action = random(12);
 			if (action < 4) await card(manager, `m-${random(30)}`);
 			else if (action < 7) await manager.appendMessage({ role: "user", content: `turn ${step}`, timestamp: step });
 			else if (action < 9 && ids.length > 0) await manager.branch(ids[random(ids.length)]!);
 			else if (action === 9 && random(4) === 0) await manager.resetLeaf();
+			else if (action === 10) await manager.appendCompaction(`summary ${step}`, null, 100, COMPACTION_DETAILS);
+			else if (action === 11 && random(3) === 0) {
+				// The same session opened again, with only the tail of its history loaded.
+				manager = await SessionManager.open(manager.getSessionStore(), manager.getSessionId(), undefined, {
+					history: "tail",
+				});
+				ids = [];
+			}
 			const leaf = manager.getLeafId();
 			if (leaf !== null && !ids.includes(leaf)) ids.push(leaf);
 			assert.deepEqual(
