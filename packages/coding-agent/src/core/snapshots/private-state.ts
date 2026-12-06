@@ -17,6 +17,7 @@ import {
 	evaluateWindowsDirectoryAbove,
 	evaluateWindowsDirectorySecurity,
 	readWindowsDirectorySecurityAsync,
+	type WindowsDirectorySecurity,
 	windowsAccessEntries,
 } from "../tools/windows-directory-security.ts";
 import { SnapshotError } from "./types.js";
@@ -29,11 +30,17 @@ const TRUSTED_WINDOWS_SIDS = new Set(["S-1-5-18", "S-1-5-32-544", "S-1-3-0", "S-
 const ABOVE_FIX = "Choose a snapshot folder under your home folder (set snapshots.imageDir).";
 
 /**
- * Folders whose permissions were read and found safe, mapped to their identity (device, file ID, creation and change
- * time) then. Only this user, root or an administrator can change such a folder's permissions, so it is not read again
- * while it is the same folder and unchanged.
+ * macOS folders whose access control lists were read and found safe, mapped to their identity then, down to the change
+ * time, which only the kernel sets there; a change to the list moves it. Windows keeps no such memo: anyone who can
+ * write a folder's attributes can set its change time.
  */
 const foundSafe = new Map<string, string>();
+
+/** `folder`'s identity down to its change time in nanoseconds: a change to its owner, mode or permissions moves that. */
+async function changeIdentity(folder: string): Promise<string> {
+	const st = await lstat(folder, { bigint: true });
+	return `${st.dev}:${st.ino}:${st.birthtimeNs}:${st.ctimeNs}`;
+}
 
 /** `value` as one POSIX shell word: single-quoted, each single quote written as '\''. */
 function shellWord(value: string): string {
@@ -122,7 +129,7 @@ export async function assertPrivateStateFolder(folder: string): Promise<boolean>
 	if (process.platform === "win32") {
 		const foreign = await foreignFileSystem(path).catch((error: unknown) => `can't be checked (${errorCode(error)})`);
 		if (foreign !== undefined) throw notPrivate(path, `it ${foreign}`, LOCAL_DISK_FIX);
-		const refusal = await windowsStateFolderRefusal(path, st);
+		const refusal = await windowsStateFolderRefusal(path);
 		if (refusal !== undefined) throw notPrivate(path, refusal, await windowsFix(path));
 	} else {
 		const refusal = await posixFolderRefusal(path, st);
@@ -163,7 +170,7 @@ async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotErro
 		}
 	}
 	if (process.platform === "darwin") {
-		const grant = await macosAclGrant(path, st, true);
+		const grant = await macosAclGrant(path, true);
 		if (grant !== undefined) {
 			return notPrivate(
 				path,
@@ -312,7 +319,7 @@ async function posixFolderAboveRefusal(
 		}
 	}
 	if (process.platform === "darwin") {
-		const grant = await macosAclGrant(folder, st, false);
+		const grant = await macosAclGrant(folder, false);
 		if (grant !== undefined) {
 			const sudo = st.uid === 0 && uid !== 0 ? "sudo " : "";
 			return notPrivate(
@@ -326,22 +333,25 @@ async function posixFolderAboveRefusal(
 }
 
 /**
- * Why the Windows state folder `path` (its lstat `st`) isn't private, read again whenever its identity or change time
- * moves, as on Linux and macOS: a grant added later counts, and so does one on a folder inside a folder already
- * checked. The resolved access rules must match the SDDL entry by entry, as for the folders above.
+ * Why the Windows state folder `path` isn't private, read again on every check, as on Linux and macOS: a grant added
+ * later counts, and so does one on a folder inside a folder already checked. The resolved access rules must match the
+ * SDDL entry by entry, as for the folders above.
  */
-async function windowsStateFolderRefusal(path: string, st: Stats): Promise<string | undefined> {
-	const key = `itself:${path}`;
-	const identity = `${st.dev}:${st.ino}:${st.birthtimeMs}:${st.ctimeMs}`;
-	if (foundSafe.get(key) === identity) return undefined;
-	const security = await readWindowsDirectorySecurityAsync(path);
+async function windowsStateFolderRefusal(path: string): Promise<string | undefined> {
+	const security = await readWindowsSecurityNow(path);
 	if (security === undefined) return "its ownership could not be verified";
-	const refusal =
-		windowsAccessEntries(security) === undefined
-			? "its access control list could not be verified"
-			: evaluateWindowsDirectorySecurity(security);
-	if (refusal === undefined) foundSafe.set(key, identity);
-	return refusal;
+	return windowsAccessEntries(security) === undefined
+		? "its access control list could not be verified"
+		: evaluateWindowsDirectorySecurity(security);
+}
+
+/**
+ * `folder`'s security descriptor as it is now: a read of its own, shared with no other check and kept for none. A
+ * folder's change time can't key a cache of its permissions on Windows, where anyone who can write its attributes
+ * can set it.
+ */
+function readWindowsSecurityNow(folder: string): Promise<WindowsDirectorySecurity | undefined> {
+	return readWindowsDirectorySecurityAsync(folder, { fresh: true });
 }
 
 async function windowsFolderAboveRefusal(path: string, folder: string, st: Stats): Promise<SnapshotError | undefined> {
@@ -357,17 +367,12 @@ async function windowsFolderAboveRefusal(path: string, folder: string, st: Stats
 	}
 	const foreign = await foreignFileSystem(folder);
 	if (foreign !== undefined) return notPrivate(path, `the folder "${folder}" above it ${foreign}`, LOCAL_DISK_FIX);
-	const identity = `${st.dev}:${st.ino}:${st.birthtimeMs}:${st.ctimeMs}`;
-	if (foundSafe.get(folder) === identity) return undefined;
-	const security = await readWindowsDirectorySecurityAsync(folder);
+	const security = await readWindowsSecurityNow(folder);
 	if (security === undefined) {
 		return notPrivate(path, `Atomic couldn't read who can change the folder "${folder}" above it`, ABOVE_FIX);
 	}
 	const right = evaluateWindowsDirectoryAbove(security, dirname(folder) === folder);
-	if (right === undefined) {
-		foundSafe.set(folder, identity);
-		return undefined;
-	}
+	if (right === undefined) return undefined;
 	const at = `the folder "${folder}" above it`;
 	switch (right.kind) {
 		case "unverified":
@@ -701,10 +706,11 @@ const MACOS_CHANGE_RIGHTS = new Set([
  * it, read with `/bin/ls -led` (mode bits alone don't show these grants). For a folder above the state folder
  * (`itself` false), entries that only pass to new folders inside it are skipped.
  */
-async function macosAclGrant(folder: string, st: Stats, itself: boolean): Promise<MacosAclGrant | undefined> {
+async function macosAclGrant(folder: string, itself: boolean): Promise<MacosAclGrant | undefined> {
 	const key = `${itself ? "itself" : "above"}:${folder}`;
-	const identity = `${st.dev}:${st.ino}:${st.birthtimeMs}:${st.ctimeMs}`;
-	if (foundSafe.get(key) === identity) return undefined;
+	const unreadable = { text: "could not be read", index: undefined };
+	const before = await changeIdentity(folder);
+	if (foundSafe.get(key) === before) return undefined;
 	const output = await new Promise<string>((done, fail) => {
 		execFile(
 			"/bin/ls",
@@ -713,7 +719,9 @@ async function macosAclGrant(folder: string, st: Stats, itself: boolean): Promis
 			(error, stdout) => (error ? fail(error) : done(stdout)),
 		);
 	});
-	const unreadable = { text: "could not be read", index: undefined };
+	// Keep a pass only for an identity the folder had both before and after the read: a list that changed meanwhile
+	// was read for this check, but isn't the one kept.
+	const keep = (await changeIdentity(folder)) === before;
 	const lines = output.split("\n");
 	if (lines.at(-1) === "") lines.pop();
 	if (!/^[dl]/u.test(lines[0] ?? "")) return unreadable;
@@ -733,7 +741,7 @@ async function macosAclGrant(folder: string, st: Stats, itself: boolean): Promis
 		const granted = rights.filter((right) => MACOS_CHANGE_RIGHTS.has(right));
 		if (granted.length > 0) return { text: `gives ${account} ${granted.join(",")} (entry ${index})`, index };
 	}
-	foundSafe.set(key, identity);
+	if (keep) foundSafe.set(key, before);
 	return undefined;
 }
 
