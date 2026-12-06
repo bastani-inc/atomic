@@ -205,6 +205,28 @@ export async function discoverAuthorizationServerMetadata(
 	return undefined;
 }
 
+/** A configured metadata document. It is trusted as configured, so its issuer is not compared with its URL. */
+export async function loadAuthorizationServerMetadata(
+	url: URL,
+	options: { fetch?: McpFetch; signal?: AbortSignal } = {},
+): Promise<AuthorizationServerMetadata> {
+	const response = await fetchMetadata(
+		url,
+		options.fetch ?? globalThis.fetch,
+		LATEST_PROTOCOL_VERSION,
+		options.signal,
+	);
+	if (!response.ok) {
+		discard(response);
+		throw new Error(
+			`HTTP ${response.status} loading authorization server metadata from ${redactUrlForDisplay(url.href)}`,
+		);
+	}
+	const metadata = parseAuthorizationServerMetadata(await parseJsonBody(response, "authorization server metadata"));
+	requireSecureEndpoints(metadata);
+	return metadata;
+}
+
 export async function discoverOAuthServerInfo(
 	serverUrl: string | URL,
 	options: {
@@ -227,21 +249,7 @@ export async function discoverOAuthServerInfo(
 		if (error instanceof TypeError) throw error;
 	}
 	if (options.authorizationServerMetadataUrl) {
-		const url = options.authorizationServerMetadataUrl;
-		const response = await fetchMetadata(
-			url,
-			options.fetch ?? globalThis.fetch,
-			LATEST_PROTOCOL_VERSION,
-			options.signal,
-		);
-		if (!response.ok) {
-			discard(response);
-			throw new Error(
-				`HTTP ${response.status} loading authorization server metadata from ${redactUrlForDisplay(url.href)}`,
-			);
-		}
-		const metadata = parseAuthorizationServerMetadata(await parseJsonBody(response, "authorization server metadata"));
-		requireSecureEndpoints(metadata);
+		const metadata = await loadAuthorizationServerMetadata(options.authorizationServerMetadataUrl, options);
 		return { authorizationServerUrl: metadata.issuer, authorizationServerMetadata: metadata, resourceMetadata };
 	}
 	const fallbackOrigin = new URL("/", serverUrl);

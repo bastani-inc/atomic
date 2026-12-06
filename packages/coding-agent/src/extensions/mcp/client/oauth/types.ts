@@ -26,6 +26,9 @@ export interface AuthorizationServerMetadata {
 	client_id_metadata_document_supported?: boolean;
 	/** Whether authorization responses carry an `iss` parameter (RFC 9207). */
 	authorization_response_iss_parameter_supported?: boolean;
+	/** Token revocation endpoint (RFC 7009). */
+	revocation_endpoint?: string;
+	revocation_endpoint_auth_methods_supported?: string[];
 	[key: string]: unknown;
 }
 
@@ -77,6 +80,14 @@ export interface OAuthCredentialBinding {
 	issuer: string;
 	tokenEndpoint: string;
 	resource?: string;
+	/**
+	 * The revocation endpoint (RFC 7009) that the metadata advertised when the credentials were issued, with the
+	 * client authentication methods it advertised for it. Recorded at issuance and kept across refreshes, not
+	 * compared. A sign-out uses it only when the issuer publishes no metadata of its own.
+	 */
+	revocation?: { endpoint: string; authMethods?: string[] };
+	/** The client the credentials were issued to. Recorded, not compared; a sign-out revokes only with this client. */
+	clientId?: string;
 }
 
 export interface OAuthDiscoveryState {
@@ -190,6 +201,11 @@ export function parseAuthorizationServerMetadata(value: unknown): AuthorizationS
 			typeof input.authorization_response_iss_parameter_supported === "boolean"
 				? input.authorization_response_iss_parameter_supported
 				: undefined,
+		revocation_endpoint: optionalUrl(input.revocation_endpoint, "revocation endpoint"),
+		revocation_endpoint_auth_methods_supported: optionalStrings(
+			input.revocation_endpoint_auth_methods_supported,
+			"revocation_endpoint_auth_methods_supported",
+		),
 	});
 }
 

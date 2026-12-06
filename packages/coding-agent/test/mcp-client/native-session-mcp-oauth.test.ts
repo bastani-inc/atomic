@@ -130,8 +130,13 @@ describe("AgentSession MCP OAuth", () => {
 		expect(getMessageText(await callWhoami(harness))).toBe("token access-3");
 		expect(server.log.slice(-2)).toEqual(["token refresh", "call access-3"]);
 
+		// Signing out revokes the grant at the authorization server (#7226).
+		server.offerRevocation("ok");
 		await harness.session.prompt("/mcp logout issues");
-		expect(notifications.at(-1)).toBe('Signed out of MCP server "issues".');
+		expect(notifications.at(-1)).toBe(
+			`Signed out of MCP server "issues" and revoked its sign-in at ${new URL(server.url).origin}.`,
+		);
+		expect(server.revocations.map(({ token }) => token)).toEqual(["refresh-3", "access-3"]);
 		const result = await callWhoami(harness);
 		expect(result.isError).toBe(true);
 		expect(getMessageText(result)).toBe('MCP server "issues" requires sign-in. Run /mcp to sign in.');

@@ -349,6 +349,7 @@ describe("MCP OAuth credentials stay with the authorization server that issued t
 			issuer: origin,
 			tokenEndpoint: `${origin}/token`,
 			resource: server.url,
+			clientId: "client-1",
 		});
 
 		// From now on a refresh needs no sign-in.

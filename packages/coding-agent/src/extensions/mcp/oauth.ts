@@ -37,10 +37,12 @@ import {
 	type OAuthClientInformationMixed,
 	OAuthCredentialsDiscardedError,
 	type OAuthFlowResult,
+	type OAuthRevocationResult,
 	parseWwwAuthenticate,
+	revokeStoredGrant,
 	stepUpScope,
 } from "./client/oauth/index.js";
-import { redactAuthorizationUrlForDisplay, redactOAuthErrorText } from "./client/oauth/redact.js";
+import { redactAuthorizationUrlForDisplay, redactOAuthErrorText, redactUrlForDisplay } from "./client/oauth/redact.js";
 
 const CALLBACK_HOST = "127.0.0.1";
 const CALLBACK_PATH = "/callback";
@@ -293,7 +295,33 @@ export class McpOAuthCredentialStore {
 		return (states[key] ?? states[legacyKey])?.tokens;
 	}
 
-	/** Serialized logout: waits for rotated tokens to be saved before revoking the grant. */
+	/**
+	 * Serialized logout: under the refresh lock, so a refresh saves its rotated tokens first, hands the latest
+	 * stored state to `beforeRemoving` (to revoke the grant at the server) and then removes it, whatever
+	 * `beforeRemoving` did; if it throws, the state is still removed and the error is passed on.
+	 */
+	signOutAsync<T>(
+		name: string,
+		serverUrl: string,
+		beforeRemoving: (state: McpOAuthState | undefined) => Promise<T>,
+	): Promise<{ removed: boolean; result: T }> {
+		const { key, legacyKey } = storeKeys(name, serverUrl);
+		return this.withRefreshLock(key, async () => {
+			const states = await this.inWriteTurn(() => this.readAsync());
+			const stored = states[key] ?? states[legacyKey];
+			const { credentialGeneration: _generation, signInReason: _reason, ...state } = stored ?? { serverUrl };
+			const revocation = revoke(name, serverUrl);
+			let result: T;
+			try {
+				result = await beforeRemoving(stored ? state : undefined);
+			} finally {
+				await this.writeAsync(revocation.update);
+			}
+			return { removed: revocation.removed(), result };
+		});
+	}
+
+	/** Serialized logout without revoking the grant at the server; see `signOutAsync`. */
 	removeAsync(name: string, serverUrl: string): Promise<boolean> {
 		const { key } = storeKeys(name, serverUrl);
 		return this.withRefreshLock(key, async () => {
@@ -741,5 +769,107 @@ export async function signInMcpServer(options: {
 		throw error;
 	} finally {
 		await callback.close();
+	}
+}
+
+export interface McpSignOutResult {
+	/** Whether stored credentials were removed. */
+	removed: boolean;
+	/** What revoking them at the authorization server did. */
+	revocation: OAuthRevocationResult;
+}
+
+/**
+ * Sign out of an MCP server: revoke the stored grant at the authorization server that issued it (RFC 7009),
+ * when it offers revocation and its metadata still matches the stored binding, then delete the stored
+ * credentials. The credentials are deleted whatever the revocation did. `settings` is read only when there
+ * is something to revoke; when it fails, the revocation is reported as failed.
+ */
+export async function signOutMcpServer(options: {
+	name: string;
+	serverUrl: string;
+	credentials: McpOAuthCredentialStore;
+	settings: () => McpOAuthSettings | Promise<McpOAuthSettings>;
+	fetch?: McpFetch;
+}): Promise<McpSignOutResult> {
+	const { removed, result } = await options.credentials.signOutAsync(
+		options.name,
+		options.serverUrl,
+		async (state): Promise<OAuthRevocationResult> => {
+			const issuer = state?.issuedBy?.issuer;
+			let settings: McpOAuthSettings = {};
+			if (issuer && state?.tokens) {
+				try {
+					settings = await options.settings();
+				} catch (error) {
+					return { outcome: "failed", issuer, reason: error instanceof Error ? error.message : String(error) };
+				}
+			}
+			const configuredClient = settings.clientId
+				? {
+						client_id: settings.clientId,
+						...(settings.clientSecret ? { client_secret: settings.clientSecret } : {}),
+					}
+				: undefined;
+			return revokeStoredGrant({
+				tokens: state?.tokens,
+				binding: state?.issuedBy,
+				storedClient: state?.clientInformation,
+				configuredClient,
+				fetch: timedFetch(options.fetch),
+			});
+		},
+	);
+	return { removed, revocation: result };
+}
+
+/**
+ * What to tell the user after `signOutMcpServer`: one message, and whether it is a warning (the grant may
+ * still be valid at the authorization server).
+ */
+export function describeSignOut(name: string, result: McpSignOutResult): { message: string; warning: boolean } {
+	const server = `MCP server "${name}"`;
+	const show = (url: string) => redactUrlForDisplay(url).replace(/\/$/, "");
+	const revocation = result.revocation;
+	if (!result.removed && revocation.outcome === "nothing-stored")
+		return { message: `No stored credentials for ${server}.`, warning: false };
+	const signedOut = `Signed out of ${server}`;
+	const revokeYourself = (where: string) =>
+		`To end it now, revoke Atomic's access in your account settings at ${where}.`;
+	switch (revocation.outcome) {
+		case "revoked":
+			return { message: `${signedOut} and revoked its sign-in at ${show(revocation.issuer)}.`, warning: false };
+		case "refresh-revoked":
+			return {
+				message: `${signedOut} and revoked its refresh token at ${show(revocation.issuer)}. That server doesn't revoke access tokens, so the last access token may keep working until it expires.`,
+				warning: true,
+			};
+		case "nothing-stored":
+			return { message: `${signedOut}.`, warning: false };
+		case "not-offered":
+			return {
+				message: `${signedOut}. Its authorization server ${show(revocation.issuer)} doesn't offer token revocation, so the sign-in stays valid there until it expires. ${revokeYourself(show(revocation.issuer))}`,
+				warning: true,
+			};
+		case "failed":
+			return {
+				message: `${signedOut}, but ${show(revocation.issuer)} didn't revoke the sign-in (${revocation.reason}), so it may stay valid there until it expires. ${revokeYourself(show(revocation.issuer))}`,
+				warning: true,
+			};
+		case "server-changed":
+			return {
+				message: `${signedOut}. ${show(revocation.issuer)}, which issued the sign-in, now names another token endpoint (${show(revocation.current)}), so Atomic didn't send the sign-in anywhere to revoke it. ${revokeYourself(show(revocation.issuer))}`,
+				warning: true,
+			};
+		case "client-changed":
+			return {
+				message: `${signedOut}. Atomic can't confirm that the OAuth client set for this server is the one the sign-in was issued to, so it didn't send the sign-in anywhere to revoke it. ${revokeYourself(show(revocation.issuer))}`,
+				warning: true,
+			};
+		case "unrecorded":
+			return {
+				message: `${signedOut}. An older version of Atomic saved this sign-in without recording which authorization server issued it, so Atomic didn't send it anywhere to revoke it. To end it now, revoke Atomic's access in your account settings with the server's provider.`,
+				warning: true,
+			};
 	}
 }
