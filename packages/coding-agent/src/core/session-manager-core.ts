@@ -523,12 +523,16 @@ interface HeldModelProjection {
 	readonly projection: SessionProjection;
 }
 
-/** A projection whose lists are its own, so a caller's changes to them never reach the one held. */
+/**
+ * A projection whose lists and model record are its own, so a caller's changes to them never reach the one held. The
+ * messages are the session's, as a projection's messages of saved entries always were.
+ */
 function copyProjection(projection: SessionProjection): SessionProjection {
 	return {
 		...projection,
 		entries: projection.entries.map((entry) => ({ ...entry, messages: entry.messages.slice() })),
 		messages: projection.messages.slice(),
+		model: projection.model && { ...projection.model },
 	};
 }
 

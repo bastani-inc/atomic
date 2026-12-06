@@ -355,6 +355,7 @@ describe("a session's model projection, extended after appends", () => {
 				projected.messages.push({ role: "user", content: "pushed by a caller", timestamp: 0 });
 				projected.entries.at(-1)?.messages.push({ role: "user", content: "pushed by a caller", timestamp: 0 });
 				projected.entries.pop();
+				if (projected.model) projected.model.modelId = "changed by a caller";
 				if (next() < 0.3)
 					expect(shape(manager.buildSessionProjection()), context).toBe(shape(projectAgain(manager)));
 			}
