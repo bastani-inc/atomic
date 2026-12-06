@@ -362,6 +362,20 @@ export function createRpcCommandHandler({
 		await fallbackShortcutKeybindings.reloadAsync();
 		return fallbackShortcutKeybindings.getEffectiveConfig();
 	};
+	/**
+	 * Restoring files saves the worktree before and after, and on macOS and Windows those saves detach it; on Windows a
+	 * watch on a folder keeps its volume in use, so the session's git watching stops until the restore is done.
+	 */
+	const whileRestoringFiles = async <T>(restoreFiles: boolean | undefined, run: () => Promise<T>): Promise<T> => {
+		if (restoreFiles !== true) return await run();
+		gitWatching?.pause();
+		try {
+			return await run();
+		} finally {
+			gitWatching?.resume();
+		}
+	};
+
 	const runCommand = async (command: RpcCommand, phase?: SessionLoadPhase): Promise<RpcResponse | undefined> => {
 		const id = command.id;
 		const retryFailedResources = command.type === "reload" && shouldRetryResources?.() === true;
@@ -1106,7 +1120,9 @@ export function createRpcCommandHandler({
 			}
 			case "restore_files": {
 				try {
-					const report = await session.snapshots.restoreFiles({ generation: command.generation });
+					const report = await whileRestoringFiles(true, () =>
+						session.snapshots.restoreFiles({ generation: command.generation }),
+					);
 					return createRpcSuccessResponse(id, "restore_files", report);
 				} catch (error) {
 					return createRpcErrorResponse(id, "restore_files", formatRpcErrorMessage(error), error);
@@ -1258,9 +1274,8 @@ export function createRpcCommandHandler({
 			}
 
 			case "fork": {
-				const result = await runtimeHost.fork(
-					command.entryId,
-					command.restoreFiles === true ? { restoreFiles: true } : undefined,
+				const result = await whileRestoringFiles(command.restoreFiles, () =>
+					runtimeHost.fork(command.entryId, command.restoreFiles === true ? { restoreFiles: true } : undefined),
 				);
 				if (!result.cancelled) {
 					await rebindSession();
@@ -1427,7 +1442,9 @@ export function createRpcCommandHandler({
 			}
 
 			case "navigate_tree": {
-				const result = await session.navigateTree(command.targetId, command.options);
+				const result = await whileRestoringFiles(command.options?.restoreFiles, () =>
+					session.navigateTree(command.targetId, command.options),
+				);
 				return createRpcSuccessResponse(id, "navigate_tree", {
 					cancelled: result.cancelled,
 					aborted: result.aborted,

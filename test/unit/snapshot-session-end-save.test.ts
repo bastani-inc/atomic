@@ -39,6 +39,11 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		isUnnamedHolderRefusal: (error: unknown) =>
 			(typeof error === "object" && error !== null && store.unnamedRefusals.has(error)) ||
 			actual.isUnnamedHolderRefusal(error),
+		// A restore of files that only makes its two saves: before it changes files, and after.
+		beginRestoreFiles: async (options: {
+			readonly saveCurrent: () => Promise<number>;
+			readonly saveResult: () => Promise<number | undefined>;
+		}) => [await options.saveCurrent(), await options.saveResult()],
 		readChainMarker: async () =>
 			store.worktree ? { chain: "c", snapshotId: "previous", imagePath: store.imagePath } : undefined,
 		restoreSnapshotInternal: async (...args: Parameters<typeof actual.restoreSnapshotInternal>) =>
@@ -68,7 +73,9 @@ vi.mock("../../packages/coding-agent/src/core/tasks/stop-all.ts", async (importO
 const { SnapshotError, changeFolderCommand, commandInFolder, quoteShellWord } = await import(
 	"../../packages/coding-agent/src/core/snapshots/index.js"
 );
-const { saveSnapshotAtSessionEnd } = await import("../../packages/coding-agent/src/core/agent-session-snapshots.js");
+const { beginSessionRestoreFiles, saveSnapshotAtSessionEnd } = await import(
+	"../../packages/coding-agent/src/core/agent-session-snapshots.js"
+);
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -230,6 +237,32 @@ describe("the save a session makes when its person ends it", () => {
 		} else {
 			assert.equal(letGo, undefined, "Linux saves a busy worktree without detaching it");
 		}
+	});
+
+	test("on macOS and Windows a restore of files saves before and after it the same way, and on Linux it doesn't", async () => {
+		const { session: s, cwd, snapshotEvents } = await session();
+		// The save before the restore detached the worktree from under the shell that started Atomic.
+		store.outcomes = [{ ...saved(5), forcedWhileInUse: ["zsh (pid 4242)"] }, saved(6)];
+
+		await beginSessionRestoreFiles(s as unknown as Parameters<typeof beginSessionRestoreFiles>[0], { generation: 2 });
+
+		assert.equal(store.saves.length, 2);
+		for (const save of store.saves) {
+			const letGo = save.forceWhenOnlyHeldBy as readonly number[] | undefined;
+			if (process.platform === "darwin" || process.platform === "win32") {
+				assert.ok(letGo?.includes(process.pid), "Atomic's own process");
+				assert.ok(letGo?.includes(process.ppid), "the process that started it");
+			} else {
+				assert.equal(letGo, undefined, "Linux saves a busy worktree without detaching it");
+			}
+		}
+		assert.deepEqual(
+			snapshotEvents().map((event) => (event.type === "snapshot_saved" ? event.notice : event.type)),
+			[
+				`Your shell is still in the folder the worktree was detached from to save it; after you quit Atomic, run \`${changeFolderCommand(cwd)}\` to see the worktree again.`,
+				undefined,
+			],
+		);
 	});
 
 	test("the terminal UI's engine steps out of the worktree for the save and back in after, also when the save fails", async () => {
