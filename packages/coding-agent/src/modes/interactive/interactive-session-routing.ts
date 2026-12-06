@@ -83,10 +83,15 @@ export function showFilesRestoreOutcome(
 	}
 }
 
-/** Whether a move's result carries a failed restore of files, whose message says what happened to the worktree. */
-function failedToRestoreFiles(result: unknown): boolean {
+/**
+ * Whether a move's result carries a restore of files that failed because the worktree isn't mounted (`not-mounted`):
+ * its message already says so and how to mount it again. Any other failure says nothing about the mount.
+ */
+function failedForNotMounted(result: unknown): boolean {
 	return (
-		typeof result === "object" && result !== null && (result as FilesRestoreOutcome).filesRestoreError !== undefined
+		typeof result === "object" &&
+		result !== null &&
+		(result as FilesRestoreOutcome).filesRestoreError?.code === "not-mounted"
 	);
 }
 
@@ -98,7 +103,8 @@ interface FilesRestoreOutcome {
  * Runs `restore`, a move that restores files, with the terminal UI out of the worktree while the restore's saves detach
  * it (macOS and Windows): it stops watching git there and, when an engine runs the session, leaves the folder, since
  * either keeps Windows from detaching it. Afterwards it checks that the worktree is mounted again and goes back in;
- * when it isn't, it stays out and gives the command that mounts it, unless the failed restore already said so.
+ * when it isn't, it stays out and gives the command that mounts it, unless the restore failed with `not-mounted`,
+ * whose message says that already.
  */
 export async function outsideWorktreeWhileRestoring<T>(
 	mode: InteractiveModeBase,
@@ -120,7 +126,7 @@ export async function outsideWorktreeWhileRestoring<T>(
 			: await worktree.showsWorktreeImage().catch(() => false);
 		if (mounted) {
 			mode.footerDataProvider.resumeGitWatching();
-		} else if (!failedToRestoreFiles(result)) {
+		} else if (!failedForNotMounted(result)) {
 			const mountAgain = commandInFolder(
 				dirname(worktree.folder),
 				`atomic snapshots restore --chain ${quoteShellWord(worktree.chain)} --into ${quoteShellWord(worktree.folder)}`,
