@@ -222,3 +222,40 @@ test("the guard resolves shadowed constants and detects imported, assigned, and 
 		rmSync(root, { recursive: true, force: true });
 	}
 });
+
+test("the guard reports a delay narrowed from a table lookup instead of failing on its type (#6807)", () => {
+	const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-native-timer-guard-")));
+	const config = join(root, "tsconfig.json");
+	try {
+		writeFileSync(
+			config,
+			JSON.stringify({
+				compilerOptions: {
+					module: "NodeNext",
+					target: "ES2024",
+					strict: true,
+					noUncheckedIndexedAccess: true,
+					typeRoots: [fileURLToPath(new URL("../../node_modules/@types", import.meta.url))],
+					types: ["node"],
+				},
+				files: ["retry.mts"],
+			}),
+		);
+		writeFileSync(
+			join(root, "retry.mts"),
+			`import { setTimeout as sleep } from "node:timers/promises";
+			const DELAYS_MS = [10, 20, 50] as const;
+			export async function retry(attempt: number): Promise<void> {
+				const delay = DELAYS_MS[attempt];
+				if (delay === undefined) return;
+				await sleep(delay);
+			}`,
+		);
+		assert.deepEqual(
+			scanNativeTimers(root, config, ["retry.mts"]).map(({ expression }) => expression),
+			["delay"],
+		);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
