@@ -89,10 +89,13 @@ export {
 	readBackingFileStamp,
 	readFdStatStamp,
 	remountAfterFailedRelease,
+	removeLinkCommand,
 	resolveMountController,
 	runCommandAsync,
 	sessionProcessIds,
 	supportsTurnEndSnapshots,
+	unprotectedFolderNotice,
+	unprotectedWorktreeFolder,
 	withQuiescedImage,
 	writtenWhileDetachedNotice,
 } from "./image-platform.js";

@@ -33,6 +33,7 @@ import {
 	open,
 	readdir,
 	readFile,
+	readlink,
 	realpath,
 	rename,
 	rm,
@@ -902,6 +903,18 @@ export function commandInFolder(folder: string, command: string, platform: NodeJ
 	return platform === "win32"
 		? `${changeFolderCommand(folder, platform)} -ErrorAction Stop; ${command}`
 		: `${changeFolderCommand(folder, platform)} && ${command}`;
+}
+
+/**
+ * The command that removes the link `link` itself and leaves what it points to as it is: `rm -- LINK`, or on Windows
+ * `(Get-Item -LiteralPath 'LINK' -Force).Delete()`, which deletes a junction or symbolic link as one item. Windows
+ * PowerShell 5.1's `Remove-Item` instead asks about a junction's "children", and can delete them.
+ */
+export function removeLinkCommand(link: string, platform: NodeJS.Platform = process.platform): string {
+	const word = quoteShellWord(link, platform);
+	if (platform !== "win32") return `rm -- ${word}`;
+	// A bare word is only `[\w.\\/:-]`, so quoting one is literal; PowerShell would read a bare `-w` as a parameter.
+	return `(Get-Item -LiteralPath ${word.startsWith("-") ? `'${word}'` : word} -Force).Delete()`;
 }
 
 /**
@@ -2873,6 +2886,111 @@ export async function readWindowsAttachment(
 	};
 }
 
+/**
+ * PowerShell that makes the worktree folder `mountPoint` refuse new files and folders for everyone (see the Windows
+ * controller), then reads the folder's own rules back. It works on the folder itself (`icacls /L`), also while a volume
+ * is mounted at it, but only on a plain folder or, when `imagePath` is given, a folder with that image's own volume
+ * mounted at it: a file, a link, or another disk mounted there, is left alone. Prints `DENIED` once the folder's own rules
+ * (as icacls saves them, in SDDL, so by SID whatever the system's language) deny everyone both new files and new
+ * folders on the folder itself (not only on what it holds), else `NOT_DENIED<tab>reason`: what is at the folder
+ * instead, icacls's own exit status and words, or the account an Allow rule ahead of the deny still lets write there.
+ */
+export function windowsRefuseNewEntriesScript(mountPoint: string, imagePath?: string): string {
+	// Errors don't stop it (Windows PowerShell 5.1 turns a native program's standard error into errors): what the
+	// folder's own rules show afterwards decides.
+	return [
+		"$ErrorActionPreference = 'Continue'",
+		`$mp = ${psEscapeSingle(mountPoint)}`,
+		`$img = ${psEscapeSingle(imagePath ?? "")}`,
+		// A path as Windows spells it in different places (`/` or `\`, a `\\?\` prefix, a trailing `\`, any case).
+		"function Norm([string]$p) { (($p -replace '/', '\\') -replace '^\\\\\\\\\\?\\\\(?=[A-Za-z]:)', '').TrimEnd('\\') }",
+		// What is at the folder. A reparse point is a mount point only when mountvol reads a volume from the folder itself
+		// now; one that shows none is a link (a junction or symbolic link), whatever a partition still lists. That volume
+		// is the worktree's own only when its partition lists the folder (in any spelling) and is on the worktree's own
+		// image; a partition that lists the folder but holds another volume, or a volume whose partition doesn't list the
+		// folder, contradicts it, and the folder is left alone.
+		"function Kind { $item = Get-Item -LiteralPath $mp -Force -ErrorAction SilentlyContinue; if (-not $item) { return 'missing' }; if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { if ($item.Attributes -band [System.IO.FileAttributes]::Directory) { return 'folder' }; return 'file' }; $global:shownVolume = @(& mountvol.exe ((Norm $mp) + '\\') /L 2>$null | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -match '^\\\\\\\\\\?\\\\Volume\\{[^}]+\\}\\\\$' })[0]; if (-not $global:shownVolume) { return 'link' }; $parts = @(Get-Partition -ErrorAction SilentlyContinue); $byVolume = @($parts | Where-Object { @($_.AccessPaths) -icontains $global:shownVolume })[0]; $byPath = @($parts | Where-Object { @($_.AccessPaths | Where-Object { $_ -and (Norm $_) -ieq (Norm $mp) }) }); if (@($byPath | Where-Object { -not $byVolume -or $_.DiskNumber -ne $byVolume.DiskNumber -or $_.PartitionNumber -ne $byVolume.PartitionNumber }).Count -gt 0) { return 'contradiction' }; if (-not $byVolume) { return 'other-volume' }; if ($byPath.Count -eq 0) { return 'contradiction' }; if (-not $img) { return 'other-volume' }; $location = (Get-Disk -Number $byVolume.DiskNumber -ErrorAction SilentlyContinue).Location; if ($location -and [System.IO.Path]::GetFullPath((Norm $location)) -ieq [System.IO.Path]::GetFullPath((Norm $img))) { return 'mounted' }; return 'other-volume' }",
+		// The folder's own access rules (the DACL, `D:`, as icacls saves them for the folder itself), in their order: the
+		// refusal counts when a deny for everyone set on the folder itself (not inherited, not only for what it holds)
+		// comes before any rule that lets anyone at all add files or folders there (whoever it names may be the program
+		// writing). `Rules` answers `DENIED`, `ALLOW<tab>SID` for the first such rule ahead of it, or `NONE`.
+		"function Mask([string]$rights) { if ($rights -match '^0x') { $m = [Convert]::ToInt32($rights.Substring(2), 16); if ($m -band 0x50000000) { $m = $m -bor 6 }; return $m }; $m = 0; foreach ($r in [regex]::Matches($rights, '..')) { switch ($r.Value) { 'DC' { $m = $m -bor 2 } 'LC' { $m = $m -bor 4 } 'FA' { $m = $m -bor 6 } 'FW' { $m = $m -bor 6 } 'GA' { $m = $m -bor 6 } 'GW' { $m = $m -bor 6 } } }; return $m }",
+		"function Rules { $saved = Join-Path ([System.IO.Path]::GetTempPath()) ('atomic-rules-' + [guid]::NewGuid().ToString('N') + '.txt'); & icacls.exe $mp /save $saved /L 2>&1 | Out-Null; $sddl = ''; if (Test-Path -LiteralPath $saved) { $sddl = Get-Content -LiteralPath $saved -Raw -Encoding Unicode; Remove-Item -LiteralPath $saved -Force -ErrorAction SilentlyContinue }; $dacl = [regex]::Match($sddl, 'D:[A-Z]*((?:\\([^)]*\\))*)'); if (-not $dacl.Success) { return 'NONE' }; foreach ($ace in [regex]::Matches($dacl.Groups[1].Value, '\\(([A-Z]+);([A-Z]*);([^;]*);[^;]*;[^;]*;([^;)]*)\\)')) { $type = $ace.Groups[1].Value; $flags = @([regex]::Matches($ace.Groups[2].Value, '..') | ForEach-Object { $_.Value }); $mask = Mask $ace.Groups[3].Value; $sid = $ace.Groups[4].Value; if ($type -eq 'A' -and $flags -notcontains 'IO' -and ($mask -band 6)) { return 'ALLOW' + [char]9 + $sid }; if ($type -eq 'D' -and @('WD', 'S-1-1-0') -contains $sid -and $flags -notcontains 'ID' -and $flags -notcontains 'IO' -and (($mask -band 6) -eq 6)) { return 'DENIED' } }; return 'NONE' }",
+		// The account an SDDL SID (or its two-letter alias) names, by name where Windows knows it, else the SID itself.
+		"function Account([string]$sid) { try { $id = (New-Object System.Security.AccessControl.RawSecurityDescriptor ('D:(A;;0x1;;;' + $sid + ')')).DiscretionaryAcl[0].SecurityIdentifier } catch { return $sid }; try { return $id.Translate([System.Security.Principal.NTAccount]).Value } catch { return $id.Value } }",
+		"$before = Kind",
+		"if ($before -eq 'missing') { 'NOT_DENIED' + [char]9 + 'the folder isn''t there'; exit 0 }",
+		"if ($before -eq 'file') { 'NOT_DENIED' + [char]9 + 'it is a file, not a folder, so Atomic left it alone'; exit 0 }",
+		"if ($before -eq 'link') { 'NOT_DENIED' + [char]9 + 'it is a link, so Atomic left it alone'; exit 0 }",
+		"if ($before -eq 'other-volume') { 'NOT_DENIED' + [char]9 + 'a volume Atomic didn''t mount there is mounted at it, so Atomic left it alone'; exit 0 }",
+		"if ($before -eq 'contradiction') { 'NOT_DENIED' + [char]9 + ('the volume mounted at it (' + $global:shownVolume + ') isn''t one Windows lists for that folder, so Atomic left it alone'); exit 0 }",
+		// Set only when the folder doesn't refuse new entries yet, so the rule isn't added again at every mount or detach.
+		"if ((Rules) -eq 'DENIED') { 'DENIED'; exit 0 }",
+		// icacls's own words: an error line PowerShell wraps in an error record is taken by its message alone.
+		"$out = (& icacls.exe $mp /deny '*S-1-1-0:(OI)(CI)(WD,AD)' /L 2>&1 | ForEach-Object { if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { [string]$_ } } | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.Trim() }) -join ' '",
+		"$code = $LASTEXITCODE",
+		"if ((Kind) -ne $before) { 'NOT_DENIED' + [char]9 + 'it turned into a link, or something else, while Atomic set its rules'; exit 0 }",
+		// Only when this icacls run set it and the folder's own rules then show it.
+		"if ($code -ne 0) { 'NOT_DENIED' + [char]9 + ('icacls exited ' + $code + ': ' + $out); exit 0 }",
+		"$rules = Rules",
+		"if ($rules -eq 'DENIED') { 'DENIED' } elseif ($rules -like 'ALLOW*') { 'NOT_DENIED' + [char]9 + ('an Allow rule for ' + (Account $rules.Substring(6)) + ' comes before the deny, so that account can still write there') } else { 'NOT_DENIED' + [char]9 + ('icacls exited 0, but the folder''s own rules don''t show the deny' + $(if ($out) { ' (' + $out + ')' } else { '' })) }",
+	].join("; ");
+}
+
+/**
+ * Why a worktree can't be mounted at `mountPoint` because something other than a folder is there: a link (on Windows a
+ * junction or symbolic link), which the mount would cover while writes could still reach where it points, or a file.
+ * `undefined` for a folder, or nothing, there.
+ */
+export async function mountFolderKindRefusal(mountPoint: string): Promise<SnapshotError | undefined> {
+	const st = await lstat(mountPoint).catch(() => undefined);
+	if (st === undefined || st.isDirectory()) return undefined;
+	if (st.isSymbolicLink()) {
+		const pointsAt = await readlink(mountPoint)
+			.then((target) => target.replace(/^\\\\\?\\/u, "").replace(/(?<=[^:\\/])[\\/]+$/u, ""))
+			.catch(() => "another folder");
+		const removeLink = removeLinkCommand(mountPoint);
+		return new SnapshotError({
+			code: "target-not-empty",
+			message: `"${mountPoint}" is a link (a junction or symbolic link) to "${pointsAt}", so Atomic won't mount a worktree there. Remove the link itself (\`${removeLink}\`), which leaves "${pointsAt}" as it is, or choose another folder.`,
+			retryable: false,
+		});
+	}
+	return new SnapshotError({
+		code: "target-not-empty",
+		message: `"${mountPoint}" is a file, not a folder, so Atomic won't mount a worktree there. Move it aside or choose another folder.`,
+		retryable: false,
+	});
+}
+
+/** What a person reads when Windows wouldn't make the worktree folder refuse new files (see `unprotectedWorktreeFolder`). */
+export function unprotectedFolderNotice(folder: string, reason: string): string {
+	return `Windows wouldn't make "${folder}" refuse new files while the worktree is detached (${reason}), so a program can still write there while a save has it detached; the save then keeps what it finds beside the worktree and says so.`;
+}
+
+/** Worktree folders Windows wouldn't make refuse new files, with why, and the ones already reported. */
+const unprotectedFolders = new Map<string, string>();
+const reportedUnprotectedFolders = new Set<string>();
+
+function noteUnprotectedFolder(mountPoint: string, reason: string): void {
+	const key = resolve(mountPoint).toUpperCase();
+	if (!reportedUnprotectedFolders.has(key)) unprotectedFolders.set(key, reason);
+}
+
+/**
+ * Why Windows wouldn't make the worktree folder `mountPoint` refuse new files and folders while its image is detached,
+ * the first time this is asked after it happened; `undefined` when it did, or once that was reported. Saves keep
+ * beside the worktree what is written there meanwhile all the same.
+ */
+export function unprotectedWorktreeFolder(mountPoint: string): string | undefined {
+	const key = resolve(mountPoint).toUpperCase();
+	const reason = unprotectedFolders.get(key);
+	if (reason === undefined) return undefined;
+	unprotectedFolders.delete(key);
+	reportedUnprotectedFolders.add(key);
+	return reason;
+}
+
 function createWindowsMountController(): SnapshotMountController {
 	const cwdToRestoreByMount = new Map<string, string>();
 	const runPsRaw = (script: string, signal?: AbortSignal): Promise<CommandResult> =>
@@ -2887,7 +3005,37 @@ function createWindowsMountController(): SnapshotMountController {
 		return res;
 	};
 
+	// The worktree's own folder (what it shows while the image is detached) refuses new files and folders for
+	// everyone, from before the image is first mounted there and for good: Windows' counterpart of the read-only folder
+	// on macOS and Linux. A program writing into the worktree by path while it is detached (during a save, after one
+	// that ended a session, or after a crash) gets "Access is denied" instead of writing where mounting the image again
+	// would hide it. The volume mounts at the folder all the same, and inside the mounted worktree its own permissions
+	// apply. A program with its backup or restore privilege turned on can still make a folder there (new files stay
+	// refused); a save keeps what it finds beside the worktree.
+	// Whether that took is read back from the folder's own rules; when it didn't, the mount or save goes on (a save
+	// still keeps beside the worktree what it finds there) and the reason is reported once (`unprotectedWorktreeFolder`).
+	/** Sets the refusal on `mountPoint` (also while `imagePath`'s own volume is mounted there); why not, when it didn't. */
+	const refuseNewEntries = async (mountPoint: string, imagePath?: string): Promise<string | undefined> => {
+		const res = await runPsRaw(windowsRefuseNewEntriesScript(mountPoint, imagePath)).catch((error: unknown) => ({
+			exitCode: 1,
+			stdout: "",
+			stderr: error instanceof Error ? error.message : String(error),
+		}));
+		const answer = res.stdout.trim().split(/\r?\n/u).at(-1) ?? "";
+		if (res.exitCode === 0 && answer === "DENIED") return undefined;
+		return answer.startsWith("NOT_DENIED\t")
+			? answer.slice("NOT_DENIED\t".length).trim()
+			: res.stderr.trim().split(/\r?\n/u)[0] || `PowerShell exited ${res.exitCode}`;
+	};
+
 	const prepareMountPoint = async (mountPoint: string): Promise<void> => {
+		await prepareFolder(mountPoint);
+		const unprotected = await refuseNewEntries(mountPoint);
+		if (unprotected !== undefined) noteUnprotectedFolder(mountPoint, unprotected);
+	};
+	const prepareFolder = async (mountPoint: string): Promise<void> => {
+		const kind = await mountFolderKindRefusal(mountPoint);
+		if (kind !== undefined) throw kind;
 		try {
 			if ((await stat(mountPoint)).isDirectory()) return;
 		} catch {
@@ -2970,6 +3118,9 @@ function createWindowsMountController(): SnapshotMountController {
 		},
 
 		async unmount({ imagePath, mountPoint, force, forceWhenOnlyHeldBy, signal }) {
+			// The folder refuses new files from before the image leaves it, also a worktree an earlier version mounted
+			// without that: set on the folder itself while the worktree's own volume is still mounted there.
+			const unprotectedBefore = await refuseNewEntries(mountPoint, imagePath);
 			// This process's own current folder inside the worktree would keep the volume in use.
 			const previousCwd = process.cwd();
 			const movedOff = isSameOrInsidePath(mountPoint, previousCwd);
@@ -3021,6 +3172,11 @@ function createWindowsMountController(): SnapshotMountController {
 				throw windowsCommandFailure(`dismount VHDX "${imagePath}"`, res);
 			}
 			if (movedOff) cwdToRestoreByMount.set(resolve(mountPoint).toUpperCase(), previousCwd);
+			if (unprotectedBefore !== undefined) {
+				// This detach ran with the folder taking new files: that is reported even when it refuses them from now on.
+				noteUnprotectedFolder(mountPoint, unprotectedBefore);
+				await refuseNewEntries(mountPoint);
+			}
 			return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
 		},
 
