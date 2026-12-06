@@ -1,10 +1,10 @@
 ---
 title: "Manage security and project trust"
 sidebarTitle: "Security and project trust"
-description: "Configure project trust, restrict tools, understand local security boundaries, and safely export credentials."
+description: "Configure project trust, restrict tools, choose the variables shell commands get, understand local security boundaries, and safely export credentials."
 ---
 
-Use this guide to understand Atomic's local trust boundary, configure project trust, restrict enabled tools, review built-in data and network guardrails, and export credentials safely for scripts. To isolate Atomic inside a container, micro-VM, or managed sandbox, see [Run Atomic in containers](/containerization).
+Use this guide to understand Atomic's local trust boundary, configure project trust, restrict enabled tools, choose which environment variables shell commands get, review built-in data and network guardrails, and export credentials safely for scripts. To isolate Atomic inside a container, micro-VM, or managed sandbox, see [Run Atomic in containers](/containerization).
 
 Atomic is a local coding agent. It runs with the permissions of the OS user account that starts it and treats files writable by that user as inside the same local trust boundary.
 
@@ -98,6 +98,77 @@ atomic --exclude-tools bash,powershell
 ```
 
 Use a container, VM, remote sandbox, restricted OS account, or custom extension gate when you need command allowlisting or filesystem isolation. Extensions can inspect and block tool calls in [`tool_call` hooks](/extensions/events#tool_call); see `permission-gate.ts` and `protected-paths.ts` in [Extension examples](/extensions/examples#events-and-gates).
+
+## Choose which variables shell commands get {#shell-environment}
+
+Shell commands from the model's `bash` and `powershell` tools and your `!` and `!!` commands get Atomic's environment by default, including API keys such as `OPENAI_API_KEY`. The `shellEnvironmentPolicy` setting narrows that environment. It works like Codex's `shell_environment_policy`.
+
+Whatever the policy says, a command never gets the credentials Atomic keeps in its own environment for itself:
+
+- **Atomic's own processes:** the values Atomic uses to start its interactive engine and its Intercom broker.
+- **Storage:** `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, and every variable that a [storage selection's](/storage) `secrets` read with `{ "env": "NAME" }`.
+- **MCP sign-in:** every variable an MCP server's `oauth.clientSecret` reads.
+- **Anthropic workload identity:** `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, and `ANTHROPIC_SERVICE_ACCOUNT_ID`.
+
+Credentials that your own tools also use, such as `OPENAI_API_KEY`, `AWS_WEB_IDENTITY_TOKEN_FILE`, or `GOOGLE_APPLICATION_CREDENTIALS`, are left to the policy, because commands such as `aws` and `gcloud` read them too.
+
+### Keep API keys and tokens out of commands
+
+To drop every variable whose name contains `KEY`, `SECRET`, or `TOKEN` (ignoring case) from shell commands, set `ignoreDefaultExcludes` to `false`:
+
+1. Open `~/.atomic/agent/settings.json`, or a trusted project's `.atomic/settings.json`, and add the following setting:
+
+   ```json
+   {
+     "shellEnvironmentPolicy": {
+       "ignoreDefaultExcludes": false
+     }
+   }
+   ```
+
+2. In Atomic, run `/reload`.
+3. Run `!printenv OPENAI_API_KEY` and confirm that it prints nothing and exits with status 1.
+
+The patterns also match names such as `MONKEY` or `GH_TOKEN`. Variables in `set` are added after the drops, so a variable you set there reaches commands even when its name matches.
+
+### Build the environment from a short list
+
+The following setting starts from the platform's core variables (`PATH`, `HOME`, `USER`, `SHELL`, `TMPDIR`, and similar), drops `AWS_*`, and sets one variable:
+
+```json
+{
+  "shellEnvironmentPolicy": {
+    "inherit": "core",
+    "exclude": ["AWS_*"],
+    "set": { "CI": "1" }
+  }
+}
+```
+
+The following setting keeps only `PATH`, `HOME`, and names that start with `NODE_`:
+
+```json
+{
+  "shellEnvironmentPolicy": {
+    "includeOnly": ["PATH", "HOME", "NODE_*"]
+  }
+}
+```
+
+### How Atomic builds a command's environment
+
+Atomic builds each command's environment in this order:
+
+1. Start from `inherit`: `"all"` (the default) keeps every variable, `"core"` keeps the platform's core variables, and `"none"` keeps nothing.
+2. If `ignoreDefaultExcludes` is `false`, drop names that match `*KEY*`, `*SECRET*`, or `*TOKEN*`. The default is `true`, which keeps them.
+3. Drop names that match a pattern in `exclude`.
+4. Add the variables in `set`, replacing any with the same name.
+5. If `includeOnly` has patterns, keep only the names that match one.
+6. Drop Atomic's own credentials, listed in [Choose which variables shell commands get](#shell-environment).
+
+Patterns match whole names, ignoring case: `*` matches any run of characters and `?` matches one character. The policy applies to everything a command would get, including the variables from your [shell startup files](/shell-aliases) and the variables the model passes with a command. After the policy, Atomic adds its session variables, such as `ATOMIC_SESSION_ID`. On Windows, a command whose environment has no `PATHEXT` gets `.COM;.EXE;.BAT;.CMD`.
+
+The policy controls only the variables a command starts with. Atomic doesn't remove credentials from what a command prints, and a command can still read files your account can read, such as `~/.atomic/agent/auth.json`. To keep credentials away from commands, run Atomic in an isolated environment (see [Run untrusted or unattended work](#run-untrusted-or-unattended-work)).
 
 ## Built-in data and network protections
 

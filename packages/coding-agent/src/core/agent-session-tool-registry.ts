@@ -307,6 +307,7 @@ export function _buildRuntime(
 						},
 						shellPath,
 						shellStartup: (signal) => shellStartupFor(this, "bash", signal),
+						environmentPolicy: () => this.settingsManager.getShellEnvironmentPolicy(),
 						get taskOwner() {
 							return getTaskOwner();
 						},
@@ -320,6 +321,7 @@ export function _buildRuntime(
 					},
 					powershell: {
 						shellStartup: (signal) => shellStartupFor(this, "powershell", signal),
+						environmentPolicy: () => this.settingsManager.getShellEnvironmentPolicy(),
 						get taskOwner() {
 							return getTaskOwner();
 						},

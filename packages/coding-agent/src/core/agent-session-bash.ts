@@ -8,6 +8,7 @@ import { executeBashWithOperations } from "./bash-executor.ts";
 import type { BashExecutionMessage } from "./messages.ts";
 import { blueprintBuildPending, blueprintBuildSettled } from "./resume/blueprint/barrier.ts";
 import { sessionGenerationClosing, trackSessionWork } from "./session-lifecycle-work.ts";
+import { applyShellEnvironmentPolicy } from "./shell-environment-policy.ts";
 import { type BashOperations, type BashOutputChannel, createLocalBashOperations } from "./tools/bash.js";
 import { applyBashSessionEnvironment, snapshotBashSessionEnvironment } from "./tools/bash-session-environment.ts";
 import { createLocalPowerShellOperations } from "./tools/powershell.ts";
@@ -77,7 +78,8 @@ async function executeBashOperation(
 	const shellPath = this.settingsManager.getShellPath();
 	const resolvedCommand = prefix ? `${prefix}\n${command}` : command;
 	shellStartup?.applyEnvironment(env);
-	applyBashSessionEnvironment(env, snapshotBashSessionEnvironment(this, true));
+	const policed = applyShellEnvironmentPolicy(env, this.settingsManager.getShellEnvironmentPolicy());
+	applyBashSessionEnvironment(policed, snapshotBashSessionEnvironment(this, true));
 
 	try {
 		const result = await executeBashWithOperations(
@@ -95,7 +97,7 @@ async function executeBashOperation(
 					}
 				},
 				signal: abortController.signal,
-				env,
+				env: policed,
 				pty: options?.pty,
 				sessionTempDir: resolveSessionTempDirPath(this.sessionManager.getSessionId()),
 			},

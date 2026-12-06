@@ -32,6 +32,7 @@ function session() {
 			getShellCommandPrefix: () => "prefix",
 			getShellPath: () => "/custom/bash",
 			getLoadShellStartupFiles: () => false,
+			getShellEnvironmentPolicy: () => undefined,
 		},
 		sessionManager: {
 			getCwd: () => process.cwd(),

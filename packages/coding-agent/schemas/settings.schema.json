@@ -428,6 +428,56 @@
       "type": "string",
       "description": "Shell code run before every bash command, for example to activate a Python virtual environment."
     },
+    "shellEnvironmentPolicy": {
+      "type": "object",
+      "properties": {
+        "inherit": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "all"
+            },
+            {
+              "type": "string",
+              "const": "core"
+            },
+            {
+              "type": "string",
+              "const": "none"
+            }
+          ],
+          "description": "Where the variables a shell command gets start from: \"all\" (default), \"core\" (PATH, HOME, USER, SHELL, TMPDIR and the like), or \"none\"."
+        },
+        "ignoreDefaultExcludes": {
+          "type": "boolean",
+          "description": "If false, drop every variable whose name contains KEY, SECRET or TOKEN, ignoring case. Default true: keep them."
+        },
+        "exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Patterns of variable names to drop, with * and ?, ignoring case, such as AWS_*."
+        },
+        "set": {
+          "type": "object",
+          "patternProperties": {
+            "^.*$": {
+              "type": "string"
+            }
+          },
+          "description": "Variables to set, after the drops."
+        },
+        "includeOnly": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "If not empty, patterns of the only variable names to keep, ignoring case."
+        }
+      },
+      "additionalProperties": false
+    },
     "loadShellStartupFiles": {
       "type": "boolean",
       "description": "Give shell commands the aliases, functions and PATH from your interactive shell's startup files (~/.bashrc, ~/.zshrc, your PowerShell profile). Set false to run commands without them.",

@@ -8,6 +8,7 @@ import type {
 	Settings,
 	ThinkingBudgetsSettings,
 } from "./settings-types.ts";
+import type { ShellEnvironmentPolicy } from "./shell-environment-policy.ts";
 
 interface SettingsManagerResourceAccessors {
 	getHideThinkingBlock(): boolean;
@@ -24,6 +25,8 @@ interface SettingsManagerResourceAccessors {
 	setShellCommandPrefix(prefix: string | undefined): void;
 	/** Whether shell commands get what the user's interactive shell's startup files define. */
 	getLoadShellStartupFiles(): boolean;
+	/** Which environment variables shell commands get; undefined keeps the default (all of them). */
+	getShellEnvironmentPolicy(): ShellEnvironmentPolicy | undefined;
 	getSearchContextBefore(): number;
 	getSearchContextAfter(): number;
 	/** Default task heartbeat cadence in milliseconds; `0` disables. Invalid values use the default. */
@@ -134,6 +137,10 @@ const resourceAccessors: SettingsManagerResourceAccessors = {
 		state.globalSettings.shellCommandPrefix = prefix;
 		state.markModified("shellCommandPrefix");
 		state.save();
+	},
+
+	getShellEnvironmentPolicy() {
+		return settingsInternals(this).settings.shellEnvironmentPolicy;
 	},
 
 	getLoadShellStartupFiles() {
