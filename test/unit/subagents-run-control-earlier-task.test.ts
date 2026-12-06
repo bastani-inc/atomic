@@ -163,6 +163,26 @@ test("run control refuses an earlier task ID that two children ran as, and names
 	);
 });
 
+test("run control refuses a task ID that two children's saved records name as their latest task, and names both (#7374)", async () => {
+	const h = harness();
+	// Task numbers restart in each process: each child was paused as task-1-0-5 in a different process.
+	await pausedChildOfEarlierProcess(h, "first:0", ["task-1-0-2", "task-1-0-5"]);
+	await pausedChildOfEarlierProcess(h, "second:0", ["task-1-0-5"]);
+
+	for (const action of ["resume", "pause", "quit"] as const) {
+		const result = await h.call({ action, id: "task-1-0-5" });
+		assert.equal(result.isError, true, `${action}: ${text(result)}`);
+		assert.equal(
+			text(result),
+			"2 children ran as task task-1-0-5; target one by its child id: first:0, second:0.",
+			action,
+		);
+	}
+	assert.equal(h.runs.length, 0, "no child ran");
+	assert.equal(h.latest("first:0")?.terminalStatus, "paused");
+	assert.equal(h.latest("second:0")?.terminalStatus, "paused");
+});
+
 test("run control by an earlier task ID never reaches a child another session launched (#7374)", async () => {
 	const h = harness();
 	// A fork copies its original session's child records; those children stay the original's.

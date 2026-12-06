@@ -496,9 +496,29 @@ function resolveRecord<T extends Pick<SubagentChildRecord, "childId" | "runId" |
 }
 
 /**
+ * The children whose saved records name task `taskId` as their latest while no live child runs as it, and `taskId` is
+ * no child id: task numbers restart in each process, so records from different processes can name the same one.
+ */
+function savedChildrenOfTask(
+	records: ReadonlyMap<string, Pick<SubagentChildRecord, "childId" | "taskId">>,
+	live: ReadonlyMap<string, Pick<SubagentChildRecord, "childId" | "taskId">> | undefined,
+	taskId: string,
+): string[] {
+	if (records.has(taskId) || live?.has(taskId)) return [];
+	for (const child of live?.values() ?? []) if (child.taskId === taskId) return [];
+	return [...records.values()].filter((record) => record.taskId === taskId).map((record) => record.childId);
+}
+
+/** The refusal of a task id more than one child ran as: it names none of them. */
+function ranAsManyChildren(taskId: string, childIds: readonly string[]): string {
+	return `${childIds.length} children ran as task ${taskId}; target one by its child id: ${childIds.join(", ")}.`;
+}
+
+/**
  * The child `resume`, `pause` or `quit` targets: one {@link resolveRecord} finds, or else the child that ran earlier as
  * task `id`, which the action reaches as it does by child id: on its current task (#7374). `wait` is not run control and
- * keeps observing the task it names. An earlier task id more than one child ran as names none of them.
+ * keeps observing the task it names. A task id more than one child ran as, as its saved latest task with no live child
+ * running as it, or else as an earlier task, names none of them.
  */
 function resolveRunControlRecord<
 	T extends Pick<SubagentChildRecord, "childId" | "runId" | "taskId" | "intercomTarget">,
@@ -508,12 +528,13 @@ function resolveRunControlRecord<
 	id: string,
 	live?: ReadonlyMap<string, T>,
 ): T | string | undefined {
+	const target = id.trim();
+	const saved = savedChildrenOfTask(records, live, target);
+	if (saved.length > 1) return ranAsManyChildren(target, saved);
 	const resolved = resolveRecord(records, id, live);
 	if (resolved !== undefined) return resolved;
-	const target = id.trim();
-	const childIds = new Set(childIdsOfEarlierTask(ctx, target));
-	if (childIds.size > 1)
-		return `${childIds.size} children ran as task ${target}; target one by its child id: ${[...childIds].join(", ")}.`;
+	const childIds = [...new Set(childIdsOfEarlierTask(ctx, target))];
+	if (childIds.length > 1) return ranAsManyChildren(target, childIds);
 	const [childId] = childIds;
 	return childId === undefined ? undefined : (live?.get(childId) ?? records.get(childId));
 }
