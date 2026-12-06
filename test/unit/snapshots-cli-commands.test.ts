@@ -54,7 +54,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.ts", () => (
 
 /** The line `on` and `status --check` print when the mount check passes for `imageDir`. */
 const mountOk = (imageDir: string) =>
-	`Mount check: ok (2 ms) — Made, mounted and detached a test disk image in "${imageDir}".`;
+	`Mount check: ok (2 ms) - Made, mounted and detached a test disk image in "${imageDir}".`;
 
 const IMAGE_BYTES = 16 * 1024 * 1024;
 const UNKNOWN_BASE = `base-${"0".repeat(32)}`;
@@ -774,14 +774,16 @@ describe("atomic snapshots status", () => {
 		assert.match(
 			ok.out.at(-3)!,
 			exactly(
-				`Storage check: ok \\(${MS}\\) — Storage ${escapeRegExp(ws.storageUrl)} is reachable \\(read and write verified\\)\\.`,
+				`Storage check: ok \\(${MS}\\) - Storage ${escapeRegExp(ws.storageUrl)} is reachable \\(read and write verified\\)\\.`,
 			),
 		);
 		assert.match(
 			ok.out.at(-2)!,
-			exactly('Mount check: ok \\(2 ms\\) — Made, mounted and detached a test disk image in ".+"\\.'),
+			exactly('Mount check: ok \\(2 ms\\) - Made, mounted and detached a test disk image in ".+"\\.'),
 		);
 		assert.equal(ok.out.at(-1), "Check: ok");
+		// Windows PowerShell 5.1 shows characters outside ASCII in captured output as other characters.
+		for (const line of ok.out.slice(-3)) assert.match(line, /^[\x20-\x7e]*$/u, "the check lines are plain ASCII");
 		const okJson = json(await cli(ws, ["status", "--check", "--json", "--storage", ws.storageUrl], { env: {} }));
 		assert.equal((okJson.check as { ok: boolean }).ok, true);
 
@@ -795,7 +797,7 @@ describe("atomic snapshots status", () => {
 		const parsed = json(failedJson);
 		if (parsed.check) {
 			assert.equal((parsed.check as { ok: boolean }).ok, false);
-			assert.match(failed.out.at(-3)!, exactly(`Storage check: failed \\(${MS}\\) — .+`));
+			assert.match(failed.out.at(-3)!, exactly(`Storage check: failed \\(${MS}\\) - .+`));
 			assert.equal(failed.out.at(-1), "Check: failed");
 		} else {
 			assert.equal(typeof (parsed.checkError as { message: string }).message, "string");
@@ -810,7 +812,7 @@ describe("atomic snapshots status", () => {
 		const failed = await cli(ws, ["status", "--check", "--storage", ws.storageUrl]);
 		assert.equal(failed.code, 1);
 		assert.match(failed.out.at(-3)!, /^Storage check: ok /u);
-		assert.equal(failed.out.at(-2), `Mount check: failed (3 ms) — ${reason}`);
+		assert.equal(failed.out.at(-2), `Mount check: failed (3 ms) - ${reason}`);
 		assert.equal(failed.out.at(-1), "Check: failed");
 		assert.ok(!failed.out.some((line) => line.startsWith("Check: ok")), failed.out.join("\n"));
 		const failedJson = await cli(ws, ["status", "--check", "--json", "--storage", ws.storageUrl]);
@@ -1662,7 +1664,7 @@ describe("atomic snapshots flags reach the operation they name", () => {
 
 			const check = await cli(ws, ["status", "--check", "--storage", cloud, flag, missing], { env });
 			assert.equal(check.code, 1);
-			assert.match(check.out.at(-3)!, exactly(`Storage check: failed \\(${MS}\\) — .*${escapeRegExp(named)}.*`));
+			assert.match(check.out.at(-3)!, exactly(`Storage check: failed \\(${MS}\\) - .*${escapeRegExp(named)}.*`));
 			assert.equal(check.out.at(-1), "Check: failed");
 		}
 

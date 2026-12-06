@@ -236,7 +236,8 @@ const STATUS_JSON_KEYS = [
 /** The `Mount check:` line of `status --check` and `on`. */
 function mountCheckLine(mountCheck: SnapshotMountCheck): string {
 	if (mountCheck.ok === null) return `Mount check: ${mountCheck.message}`;
-	return `Mount check: ${mountCheck.ok ? "ok" : "failed"} (${mountCheck.ms} ms) — ${mountCheck.message}`;
+	// An ASCII separator: Windows PowerShell 5.1 shows a dash outside ASCII in captured output as other characters.
+	return `Mount check: ${mountCheck.ok ? "ok" : "failed"} (${mountCheck.ms} ms) - ${mountCheck.message}`;
 }
 
 function statusJson(
@@ -794,7 +795,7 @@ async function runSnapshotsSubcommand(
 				);
 			}
 			if (probe !== undefined)
-				out(`Storage check: ${probe.ok ? "ok" : "failed"} (${probe.latencyMs} ms) — ${probe.message}`);
+				out(`Storage check: ${probe.ok ? "ok" : "failed"} (${probe.latencyMs} ms) - ${probe.message}`);
 			if (checkError !== undefined) errOut(`Check failed: ${checkError.message}`);
 			if (mountCheck !== undefined) out(mountCheckLine(mountCheck));
 			if (check) {
