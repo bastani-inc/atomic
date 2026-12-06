@@ -16,6 +16,7 @@ const restore = vi.hoisted(() => ({
 	saves: [] as Record<string, unknown>[],
 	saveOutcomes: [] as unknown[],
 	baseProgress: [] as unknown[],
+	prepares: [] as Record<string, unknown>[],
 	forks: [] as Record<string, unknown>[],
 	forkOutcomes: [] as unknown[],
 	statusReport: undefined as Record<string, unknown> | undefined,
@@ -33,6 +34,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		return answer();
 	};
 	const preparing = async (options: { onProgress?: (step: unknown) => void }) => {
+		restore.prepares.push(options);
 		for (const step of restore.baseProgress) options.onProgress?.(step);
 		return answer();
 	};
@@ -145,6 +147,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		restore.saves = [];
 		restore.saveOutcomes = [];
 		restore.baseProgress = [];
+		restore.prepares = [];
 		restore.forks = [];
 		restore.forkOutcomes = [];
 		restore.statusReport = undefined;
@@ -749,6 +752,18 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			assert.equal(created.stderr, `Checking out ${shown} at main...`);
 			assert.doesNotMatch(created.stderr, /s3cret/u);
 		}
+	});
+
+	it("base create --rebuild asks for a new base even when the source has one", async () => {
+		const base = { baseId: "base-2", imageFormat: "xfs-raw", compactBytes: 2048, head: "0123456789abcdef0123" };
+		restore.outcome = { base, localBasePath: "/cache/base.img", reused: false };
+		const args = ["base", "create", "--repo", "https://example.com/r.git", "--ref", "main"];
+		assert.equal((await run([...args, "--rebuild"])).code, 0);
+		assert.equal((await run(args)).code, 0);
+		assert.deepEqual(
+			restore.prepares.map((options) => options.rebuild),
+			[true, undefined],
+		);
 	});
 
 	it("a save that fell back to comparing every block says so in plain words, and how to restore elsewhere", async () => {

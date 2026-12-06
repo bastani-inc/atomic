@@ -1082,6 +1082,12 @@ export interface PrepareSnapshotBaseOptions {
 	readonly envHash?: string;
 	/** Optional blueprint digest recorded in the base manifest. */
 	readonly blueprintHash?: string;
+	/**
+	 * Build a new base even when one made before from the same repository source is stored (for example to get a base
+	 * in the current image format), and have later creates for that source return the new one. The earlier base stays
+	 * stored for the worktrees made from it.
+	 */
+	readonly rebuild?: boolean;
 	readonly imageSizeBytes?: number;
 	readonly snapshots?: SnapshotSdkOptions;
 	readonly mountController?: SnapshotMountController;

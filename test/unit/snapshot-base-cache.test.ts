@@ -789,6 +789,31 @@ describe.skipIf(process.platform === "win32")("base create for a repository sour
 		assert.equal(again.base.baseId, rebuilt.base.baseId);
 	});
 
+	test("with rebuild, a create makes a new base for a source that has one, and later creates reuse the new base", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-rebuild-");
+		const { repo } = gitRepo(sandbox.root);
+		const common = {
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots: snapshotSettings(sandbox, controllerWithVolumeIds().controller),
+			agentDir: sandbox.agentDir,
+			env: { PATH: process.env.PATH ?? "" },
+			repoUrl: repo,
+			ref: "main",
+		};
+		const first = await prepareSnapshotBase(common);
+		const rebuilt = await prepareSnapshotBase({ ...common, rebuild: true });
+		assert.equal(rebuilt.reused, false);
+		assert.notEqual(rebuilt.base.baseId, first.base.baseId);
+		const again = await prepareSnapshotBase(common);
+		assert.equal(again.reused, true);
+		assert.equal(again.base.baseId, rebuilt.base.baseId);
+		// The earlier base stays stored for the worktrees made from it.
+		assert.deepEqual(
+			baseRecords(sandbox).sort(),
+			[`${first.base.baseId}.json`, `${rebuilt.base.baseId}.json`].sort(),
+		);
+	});
+
 	test("a source record that is malformed, not an object or too large is replaced by the next create's base", async () => {
 		const sandbox = createSnapshotSandbox("atomic-base-reuse-malformed-");
 		const { repo } = gitRepo(sandbox.root);

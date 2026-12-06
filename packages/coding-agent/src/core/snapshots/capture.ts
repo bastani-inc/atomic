@@ -1441,6 +1441,7 @@ export async function prepareSnapshotBaseInternal(
 			sourceImagePath: options.sourceImagePath,
 			envHash: options.envHash,
 			blueprintHash: options.blueprintHash,
+			...(options.rebuild === true ? { rebuild: true } : {}),
 			mountController,
 			env: options.env,
 			// A source record's name is a digest of the repository and commit that storage can see and guess at; with
