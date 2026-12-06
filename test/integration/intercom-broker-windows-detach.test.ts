@@ -175,6 +175,26 @@ async function queryBrokerPid(agentDir: string): Promise<number | undefined> {
 	return typeof pid === "number" && Number.isInteger(pid) && pid > 0 ? pid : undefined;
 }
 
+/**
+ * The broker `brokerPid` names, alive after its launcher's console closed, still answers; or, if no session ever
+ * registered with it, it has since stopped by itself in order: a broker nobody uses stops 5 s after its last connection,
+ * and a loaded runner can take that long to get here. An orderly stop removes its pid file; a broker killed with the
+ * console leaves it.
+ */
+async function assertBrokerAnsweredOrStoppedInOrder(agentDir: string, brokerPid: unknown): Promise<void> {
+	const deadline = Date.now() + 2 * BROKER_CONTROL_TIMEOUT_MS;
+	for (;;) {
+		const answered = await queryBrokerPid(agentDir);
+		if (answered !== undefined) {
+			assert.equal(answered, brokerPid);
+			return;
+		}
+		if (!existsSync(getBrokerPidPath(agentDir))) return;
+		assert.ok(Date.now() < deadline, "the broker neither answered nor stopped in order");
+		await sleep(250);
+	}
+}
+
 describe.skipIf(process.platform !== "win32")("Windows direct broker detachment and survival", () => {
 	function writeParentRunner(
 		dir: string,
@@ -734,7 +754,7 @@ describe.skipIf(process.platform !== "win32")("Windows direct broker detachment 
 						readyMarker,
 					);
 					assert.equal(conptyReport.survivedConsoleClose, true, JSON.stringify(conptyReport));
-					assert.equal(await queryBrokerPid(conptyAgentDir), conptyReport.brokerPid);
+					await assertBrokerAnsweredOrStoppedInOrder(conptyAgentDir, conptyReport.brokerPid);
 				} finally {
 					await removeTempRootReleasingBroker(conptyAgentDir, conptyAgentDir);
 				}
