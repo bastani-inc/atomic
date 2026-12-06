@@ -399,4 +399,150 @@ describe("history:// searches parse, render and match entries on a pattern worke
 		assert.doesNotMatch(output, /not searched/);
 		assert.equal(continuation(output), "history://sessions/queued?cursor=1");
 	}, 30_000);
+
+	function userEntries(texts: readonly string[]): SessionEntry[] {
+		return texts.map((content, index) => ({
+			type: "message",
+			id: `e${index + 1}`,
+			parentId: null,
+			timestamp: new Date(BASE + (index + 1) * 1000).toISOString(),
+			message: { role: "user", content, timestamp: BASE + (index + 1) * 1000 },
+		})) as SessionEntry[];
+	}
+
+	function search(pattern: string, literal = false): InternalSearchRequest {
+		return { pattern, ignoreCase: false, literal, contextBefore: 0, contextAfter: 0 };
+	}
+
+	it("keeps its place when the worker's answer comes after the time runs out without naming a slow entry", async () => {
+		await store.create(
+			{ id: "late", version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
+			userEntries(["first needle", "second needle"]),
+		);
+		const send = Worker.prototype.postMessage;
+		// The worker gets the page only after the search's time has run out.
+		const late = vi.spyOn(Worker.prototype, "postMessage").mockImplementation(function (
+			this: Worker,
+			message: unknown,
+			transfer?: readonly Transferable[],
+		) {
+			if ((message as { op?: string } | undefined)?.op !== "match-entries")
+				return send.call(this, message, transfer as never);
+			setTimeout(() => {
+				try {
+					send.call(this, message, transfer as never);
+				} catch {}
+			}, 1_500);
+		});
+		let output: string;
+		try {
+			const router = createHistoryRouter({
+				cwd: PROJECT,
+				sessionStore: () => withoutIndex(store),
+				budget: { bytes: 40_000, rows: 50_000, timeMs: 400 },
+			});
+			output = (await router.search!("history://sessions/late", search("needle", true))) ?? "";
+		} finally {
+			late.mockRestore();
+		}
+		assert.doesNotMatch(output, /not searched/);
+		assert.equal(continuation(output), "history://sessions/late?cursor=1");
+		const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => withoutIndex(store), budget: WIDE });
+		assert.equal(
+			(await router.search!(continuation(output)!, search("needle", true))) ?? "",
+			["history://sessions/late:1: first needle", "history://sessions/late:2: second needle"].join("\n"),
+		);
+	}, 30_000);
+
+	it("keeps its place when the worker has matched every batch but its answer comes after the time runs out", async () => {
+		await store.create(
+			{ id: "held", version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
+			userEntries(["first needle", "second needle"]),
+		);
+		const emit = Worker.prototype.emit;
+		let held = 0;
+		// The worker says where it is as it goes, but its answer arrives only after the search's time has run out.
+		const hold = vi.spyOn(Worker.prototype, "emit").mockImplementation(function (
+			this: Worker,
+			event: string | symbol,
+			...args: unknown[]
+		) {
+			if (event === "message" && (args[0] as { entries?: unknown } | undefined)?.entries !== undefined) {
+				held++;
+				setTimeout(() => emit.call(this, event, ...args), 1_500);
+				return true;
+			}
+			return emit.call(this, event, ...args);
+		});
+		let output: string;
+		try {
+			const router = createHistoryRouter({
+				cwd: PROJECT,
+				sessionStore: () => withoutIndex(store),
+				budget: { bytes: 40_000, rows: 50_000, timeMs: 400 },
+			});
+			output = (await router.search!("history://sessions/held", search("needle", true))) ?? "";
+		} finally {
+			hold.mockRestore();
+		}
+		assert.equal(held, 1, "the worker answered after matching");
+		assert.doesNotMatch(output, /not searched/);
+		assert.equal(continuation(output), "history://sessions/held?cursor=1");
+	}, 30_000);
+
+	it("says which entry the pattern ran past the time on, from the batch the worker was matching", async () => {
+		const runaway = `${"a".repeat(35)}!`;
+		await store.create(
+			{ id: "runaway", version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
+			userEntries([runaway, "safe-tail"]),
+		);
+		const router = createHistoryRouter({
+			cwd: PROJECT,
+			sessionStore: () => withoutIndex(store),
+			budget: { bytes: 40_000, rows: 50_000, timeMs: 1_000 },
+		});
+		// A lookahead keeps the pattern off the native engine; JavaScript backtracks on the run of a's for minutes.
+		const request = search("(?=a)(a+)+b|safe-tail");
+		const first = (await router.search!("history://sessions/runaway", request)) ?? "";
+		assert.match(first, /entry 1 not searched: the pattern ran past the time budget on it/);
+		assert.equal(continuation(first), "history://sessions/runaway?cursor=2");
+		const second = (await router.search!(continuation(first)!, request)) ?? "";
+		assert.equal(second, "history://sessions/runaway:2: safe-tail");
+	}, 30_000);
+
+	it("shows what the worker matched before the batch that ran past the time, and goes on from that batch", async () => {
+		// Entry 1 fills one 64 KB batch of lines, so entry 2 starts the next batch.
+		const filler = Array.from(
+			{ length: 655 },
+			(_, line) => `${line === 300 ? "needle" : "xxxxxx"} ${String(line).padStart(3, "0")} ${"y".repeat(88)}`,
+		).join("\n");
+		await store.create(
+			{ id: "batches", version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
+			userEntries([filler, `${"a".repeat(35)}!`, "needle again"]),
+		);
+		// Pages as long as the session, so one page holds both batches.
+		const longPages = new Proxy(withoutIndex(store), {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return (sessionId: string, query: SessionEntriesQuery) =>
+						target.readEntryRange!(sessionId, { ...query, maxChars: 10_000_000 });
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const router = createHistoryRouter({
+			cwd: PROJECT,
+			sessionStore: () => longPages,
+			budget: { bytes: 40_000, rows: 50_000, timeMs: 1_000 },
+		});
+		const request = search("(?=a)(a+)+b|needle");
+		const first = (await router.search!("history://sessions/batches", request)) ?? "";
+		assert.match(first, /^history:\/\/sessions\/batches:1: needle 300 y+$/m);
+		assert.doesNotMatch(first, /not searched/);
+		assert.equal(continuation(first), "history://sessions/batches?cursor=2");
+		const second = (await router.search!(continuation(first)!, request)) ?? "";
+		assert.match(second, /entry 2 not searched: the pattern ran past the time budget on it/);
+		const third = (await router.search!(continuation(second)!, request)) ?? "";
+		assert.equal(third, "history://sessions/batches:3: needle again");
+	}, 30_000);
 });

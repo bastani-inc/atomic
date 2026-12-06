@@ -11,6 +11,7 @@ import type {
 import { isMultilineSearchPattern, type LiteralQuery } from "./history-literals.js";
 import { nextHistoryTurn } from "./history-pacer.ts";
 import {
+	type EntriesMatched,
 	type EntryLinesKept,
 	type EntryMatchOutcome,
 	type EntryMatchRequest,
@@ -1555,7 +1556,7 @@ class SessionSearcher {
 			}
 			const items = page.entries.filter((item) => wanted.has(item.seq) && !isLargeRawEntry(item));
 			if (items.length > 0) {
-				const outcome = await this.matchEntriesOnWorker(items, "all");
+				const outcome = await this.matchEntriesOnWorker(items, "all", false);
 				if (outcome === undefined || "timedOut" in outcome) return;
 				const { lineCounts, chars, found } = outcome.matched;
 				const byIndex = new Map(found.map((each) => [each.index, each]));
@@ -1590,12 +1591,13 @@ class SessionSearcher {
 
 	/**
 	 * `items`, read as their stored JSON, parsed, rendered and matched on a pattern worker, with the lines of the entries
-	 * `keep` names. `undefined` where an entry is not raw or the worker cannot match them: this thread then does it. A
-	 * stopped call stays stopped.
+	 * `keep` names, and with the worker saying where it is as it goes when `progress`. `undefined` where an entry is not
+	 * raw or the worker cannot match them: this thread then does it. A stopped call stays stopped.
 	 */
 	private async matchEntriesOnWorker(
 		items: readonly SessionEntryAt[],
 		keep: EntryLinesKept,
+		progress: boolean,
 	): Promise<Exclude<EntryMatchOutcome, { readonly unavailable: true }> | undefined> {
 		const raw: RawEntryItem[] = [];
 		for (const item of items) {
@@ -1631,6 +1633,7 @@ class SessionSearcher {
 				this.matchRequest,
 				REGEX_BATCH_CHARS,
 				keep,
+				progress,
 				budget.remainingMs(),
 				budget.signal,
 			);
@@ -1879,28 +1882,53 @@ class SessionSearcher {
 	 * which is rendered alone, or the worker cannot match it: the page is then searched on this thread.
 	 */
 	private async scanPageOnWorker(pos: number, page: SessionEntriesPage): Promise<SearchStep | undefined> {
-		const { budget, request } = this.search;
+		const { request } = this.search;
 		if (page.entries.some(isLargeRawEntry)) return undefined;
 		const { entries } = page;
 		const outcome =
 			entries.length === 0
 				? { matched: { lineCounts: new Uint32Array(0), chars: new Float64Array(0), found: [] } }
-				: await this.matchEntriesOnWorker(entries, {
-						before: request.contextBefore,
-						after: request.contextAfter,
-						span: CONTEXT_SPAN_SEQS,
-						nextSeq: page.throughSeq + 1,
-					});
+				: await this.matchEntriesOnWorker(
+						entries,
+						{
+							before: request.contextBefore,
+							after: request.contextAfter,
+							span: CONTEXT_SPAN_SEQS,
+							nextSeq: page.throughSeq + 1,
+						},
+						true,
+					);
 		if (outcome === undefined) return undefined;
-		if ("timedOut" in outcome) {
-			// The time ran out with the page waiting for a worker: no entry of it was too slow to search.
-			if (outcome.queued) {
-				const matchIndex = pos === this.search.fromSeq ? (this.search.fromMatchIndex ?? 0) : 0;
-				return { stop: { reason: "time", resume: { seq: pos, matchIndex } } };
-			}
-			return this.timeoutOnEntry(entries[0]!.seq);
+		if (!("timedOut" in outcome)) return this.showMatched(pos, entries, page.throughSeq, outcome.matched);
+		// The time ran out. Only a batch the worker had said it was matching names an entry the pattern ran past the time
+		// on: the entries before it are shown, and the search stops at it as a search on this thread stops at a batch
+		// that runs past the time. Otherwise, as when the page waited for a worker or the worker's answer came too
+		// late, no entry of the page was too slow, and the search stops where the page starts.
+		const { progress } = outcome;
+		if (outcome.queued || progress === undefined || progress === "matched") {
+			const matchIndex = pos === this.search.fromSeq ? (this.search.fromMatchIndex ?? 0) : 0;
+			return { stop: { reason: "time", resume: { seq: pos, matchIndex } } };
 		}
-		const { lineCounts, chars, found } = outcome.matched;
+		if (progress.at > pos) {
+			const before = entries.filter((item) => item.seq < progress.at);
+			const step = await this.showMatched(pos, before, progress.at - 1, progress.prefix);
+			if ("stop" in step) return step;
+		}
+		return this.timeoutOnEntry(progress.at);
+	}
+
+	/**
+	 * Shows what a pattern worker matched in `entries`, read from `pos` through `throughSeq`, and charges their rows,
+	 * scan and coverage as {@link scanPage} does on this thread.
+	 */
+	private async showMatched(
+		pos: number,
+		entries: readonly SessionEntryAt[],
+		throughSeq: number,
+		matched: EntriesMatched,
+	): Promise<SearchStep> {
+		const { budget } = this.search;
+		const { lineCounts, chars, found } = matched;
 		const byIndex = new Map(found.map((each) => [each.index, each]));
 		const rendered = new Map<number, RenderedEntry>();
 		let scanned = 0;
@@ -1917,14 +1945,14 @@ class SessionSearcher {
 				this.rememberEntry(seq, entry);
 			}
 		});
-		for (let s = prev + 1; s <= page.throughSeq; s++) this.rememberEntry(s, null);
-		budget.takeRows(page.throughSeq - pos + 1);
+		for (let s = prev + 1; s <= throughSeq; s++) this.rememberEntry(s, null);
+		budget.takeRows(throughSeq - pos + 1);
 		for (let index = 0; index < entries.length; index++) {
 			if (lineCounts[index] === 0) continue;
 			const { seq } = entries[index]!;
-			const matched = byIndex.get(index)?.matched ?? [];
-			if (matched.length > 0) {
-				const units: EntryMatchUnit[] = matched.map((line) => ({ startLine: line, endSeq: seq, endLine: line }));
+			const lines = byIndex.get(index)?.matched ?? [];
+			if (lines.length > 0) {
+				const units: EntryMatchUnit[] = lines.map((line) => ({ startLine: line, endSeq: seq, endLine: line }));
 				const stop = await this.emitUnits(rendered.get(index)!, units);
 				if (stop !== undefined) return { stop };
 			}
@@ -1933,11 +1961,11 @@ class SessionSearcher {
 		}
 		// Charged once the page's matches are shown, so they show with the context lines an unbounded search shows.
 		budget.takeScan(scanned);
-		this.coveredThroughSeq = page.throughSeq;
-		this.countedThrough = page.throughSeq;
+		this.coveredThroughSeq = throughSeq;
+		this.countedThrough = throughSeq;
 		this.markExamined();
 		await budget.pace();
-		return { next: page.throughSeq + 1 };
+		return { next: throughSeq + 1 };
 	}
 
 	private async matchSingleEntryLines(

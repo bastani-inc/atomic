@@ -672,8 +672,62 @@ parentPort.on("message", (msg) => {
 			let batchLines = [];
 			let batchMeta = [];
 			let batchChars = 0;
+			// What the first count entries matched, with the lines of those the search may show: every one with lines,
+			// or the matched ones and those whose lines the search may show as their context, or as the context of a
+			// match in the entries from nextSeq on.
+			const keep = msg.keep;
+			const summary = (count, nextSeq) => {
+				const kept = new Set();
+				const keepBefore = (index, seq) => {
+					let needed = keep.before;
+					for (let j = index - 1; j >= 0 && needed > 0 && rendered[j].seq >= seq - keep.span; j--) {
+						if (rendered[j].lines.length === 0) continue;
+						kept.add(j);
+						needed -= rendered[j].lines.length;
+					}
+				};
+				for (let index = 0; index < count; index++) {
+					const { seq, lines } = rendered[index];
+					if (lines.length === 0) continue;
+					if (keep === "all") {
+						kept.add(index);
+						continue;
+					}
+					if (!matched.has(seq)) continue;
+					kept.add(index);
+					keepBefore(index, seq);
+					let needed = keep.after;
+					for (let j = index + 1; j < count && needed > 0 && rendered[j].seq <= seq + keep.span; j++) {
+						if (rendered[j].lines.length === 0) continue;
+						kept.add(j);
+						needed -= rendered[j].lines.length;
+					}
+				}
+				if (keep !== "all") keepBefore(count, nextSeq);
+				const lineCounts = new Uint32Array(count);
+				const chars = new Float64Array(count);
+				const found = [];
+				for (let index = 0; index < count; index++) {
+					const { seq, lines } = rendered[index];
+					lineCounts[index] = lines.length;
+					chars[index] = rendered[index].chars;
+					const hits = matched.get(seq);
+					if (hits || kept.has(index)) found.push({ index, matched: hits || [], ...(kept.has(index) ? { lines } : {}) });
+				}
+				return { lineCounts, chars, found };
+			};
+			// With msg.progress, the worker says where it is: before it matches a batch, the entry the batch starts in
+			// and what the entries before that matched, and once every batch is matched, "matched". A search whose
+			// time runs out then knows which entry the pattern ran past the time on, if any.
 			const flush = () => {
 				if (batchLines.length === 0) return;
+				if (msg.progress) {
+					const at = batchMeta[0].seq;
+					let count = 0;
+					while (count < rendered.length && rendered[count].seq < at) count++;
+					const prefix = summary(count, at);
+					parentPort.postMessage({ id: msg.id, progress: { at, prefix } }, [prefix.lineCounts.buffer, prefix.chars.buffer]);
+				}
 				for (const index of matchBatch(batchLines)) {
 					const at = batchMeta[index];
 					const list = matched.get(at.seq) || [];
@@ -700,47 +754,9 @@ parentPort.on("message", (msg) => {
 				rendered.push({ seq: item.seq, lines, chars });
 			}
 			flush();
-			// The entries whose lines come back: every one with lines, or the matched ones and those whose lines the
-			// search may show as their context, or as the context of a match in the entries after these.
-			const kept = new Set();
-			const keep = msg.keep;
-			const keepBefore = (index, seq) => {
-				let needed = keep.before;
-				for (let j = index - 1; j >= 0 && needed > 0 && rendered[j].seq >= seq - keep.span; j--) {
-					if (rendered[j].lines.length === 0) continue;
-					kept.add(j);
-					needed -= rendered[j].lines.length;
-				}
-			};
-			for (let index = 0; index < rendered.length; index++) {
-				const { seq, lines } = rendered[index];
-				if (lines.length === 0) continue;
-				if (keep === "all") {
-					kept.add(index);
-					continue;
-				}
-				if (!matched.has(seq)) continue;
-				kept.add(index);
-				keepBefore(index, seq);
-				let needed = keep.after;
-				for (let j = index + 1; j < rendered.length && needed > 0 && rendered[j].seq <= seq + keep.span; j++) {
-					if (rendered[j].lines.length === 0) continue;
-					kept.add(j);
-					needed -= rendered[j].lines.length;
-				}
-			}
-			if (keep !== "all") keepBefore(rendered.length, keep.nextSeq);
-			const lineCounts = new Uint32Array(rendered.length);
-			const chars = new Float64Array(rendered.length);
-			const found = [];
-			for (let index = 0; index < rendered.length; index++) {
-				const { seq, lines } = rendered[index];
-				lineCounts[index] = lines.length;
-				chars[index] = rendered[index].chars;
-				const hits = matched.get(seq);
-				if (hits || kept.has(index)) found.push({ index, matched: hits || [], ...(kept.has(index) ? { lines } : {}) });
-			}
-			parentPort.postMessage({ id: msg.id, entries: { lineCounts, chars, found } }, [lineCounts.buffer, chars.buffer]);
+			if (msg.progress) parentPort.postMessage({ id: msg.id, progress: "matched" });
+			const entries = summary(rendered.length, keep === "all" ? 0 : keep.nextSeq);
+			parentPort.postMessage({ id: msg.id, entries }, [entries.lineCounts.buffer, entries.chars.buffer]);
 			return;
 		}
 		if (msg.op === "texts") {
@@ -799,6 +815,7 @@ interface WorkerRequests {
 		readonly request: EntryMatchRequest;
 		readonly batchChars: number;
 		readonly keep: EntryLinesKept;
+		readonly progress: boolean;
 	};
 	readonly "native-lines": {
 		readonly op: "native-lines";
@@ -836,7 +853,7 @@ export interface RawEntryItem {
 
 type WorkerOp = keyof WorkerReplies;
 
-type WorkerReply = { readonly id: number; readonly error?: string } & Partial<
+type WorkerReply = { readonly id: number; readonly error?: string; readonly progress?: EntryMatchProgress } & Partial<
 	WorkerReplies["match-entries"] &
 		WorkerReplies["native-lines"] &
 		WorkerReplies["lines"] &
@@ -845,7 +862,7 @@ type WorkerReply = { readonly id: number; readonly error?: string } & Partial<
 		WorkerReplies["texts"]
 >;
 
-type TimedOut = { readonly timedOut: true; readonly queued?: true };
+type TimedOut = { readonly timedOut: true; readonly queued?: true; readonly progress?: EntryMatchProgress };
 
 type TaskOutcome = { readonly reply: WorkerReply } | TimedOut | { readonly error: Error };
 
@@ -860,6 +877,8 @@ interface PendingTask {
 	handOff?: ReturnType<typeof setTimeout>;
 	/** Ends the worker of a native batch its caller stopped waiting for, if it is still busy {@link NATIVE_BATCH_GRACE_MS} later. */
 	grace?: ReturnType<typeof setTimeout>;
+	/** Where the worker last said it was in the task (`matchEntriesInWorker`). */
+	progress?: EntryMatchProgress;
 }
 
 /**
@@ -901,6 +920,10 @@ function spawnWorker(): Worker {
 	worker.on("message", (message: WorkerReply) => {
 		const task = worker === activeWorker ? activeTask : ownWorkers.get(worker);
 		if (!task || !message || message.id !== task.id) return;
+		if (message.progress !== undefined) {
+			task.progress = message.progress;
+			return;
+		}
 		clearTimeout(task.grace);
 		if (worker === activeWorker) activeTask = undefined;
 		else endOwnWorker(worker);
@@ -1017,6 +1040,9 @@ function runWorkerTask<Op extends WorkerOp>(
 				task.settle("timedOut" in outcome ? { timedOut: true, queued: true } : outcome);
 				return;
 			}
+			// A task a worker was running ends with where the worker last said it was.
+			const ended =
+				"timedOut" in outcome && task.progress !== undefined ? { ...outcome, progress: task.progress } : outcome;
 			if (activeTask === task) {
 				if (!mayRunLong(task)) {
 					// The worker finishes the batch soon: its answer then frees it for the next task, and is dropped.
@@ -1032,14 +1058,14 @@ function runWorkerTask<Op extends WorkerOp>(
 				}
 				activeTask = undefined;
 				killActiveWorker();
-				task.settle(outcome);
+				task.settle(ended);
 				pumpQueue();
 				return;
 			}
 			for (const [worker, owner] of ownWorkers) {
 				if (owner !== task) continue;
 				endOwnWorker(worker);
-				task.settle(outcome);
+				task.settle(ended);
 				return;
 			}
 		};
@@ -1192,17 +1218,27 @@ export type EntryLinesKept =
 	| "all"
 	| { readonly before: number; readonly after: number; readonly span: number; readonly nextSeq: number };
 
-/** `queued` where the call's time ran out before a worker started on it. */
+/**
+ * Where a worker was in {@link matchEntriesInWorker} when it last said: about to match the batch of lines that starts in
+ * entry `at`, with what the entries before `at` matched, or done matching every batch.
+ */
+export type EntryMatchProgress = { readonly at: number; readonly prefix: EntriesMatched } | "matched";
+
+/**
+ * `queued` where the call's time ran out before a worker started on it; `progress` where the worker had said where it
+ * was when the time ran out.
+ */
 export type EntryMatchOutcome =
 	| { readonly matched: EntriesMatched }
 	| { readonly unavailable: true }
-	| { readonly timedOut: true; readonly queued?: true };
+	| { readonly timedOut: true; readonly queued?: true; readonly progress?: EntryMatchProgress };
 
 /**
  * Parses, renders and matches `items`, entries as their stored JSON, on the pattern worker, as a history search does on
  * its own thread: their lines in order, in batches of up to `batchChars` characters, each batch matched with the native
  * engine or JavaScript as `request` says. Entries of `skipTypes` render no line. Sends back what they matched, or
- * `unavailable` where the worker cannot load the native engine `request` needs.
+ * `unavailable` where the worker cannot load the native engine `request` needs. With `progress`, the worker also says
+ * where it is as it goes ({@link EntryMatchProgress}), so a call whose time runs out knows which batch was matching.
  */
 export async function matchEntriesInWorker(
 	items: readonly RawEntryItem[],
@@ -1210,11 +1246,12 @@ export async function matchEntriesInWorker(
 	request: EntryMatchRequest,
 	batchChars: number,
 	keep: EntryLinesKept,
+	progress: boolean,
 	timeoutMs: number,
 	signal?: AbortSignal,
 ): Promise<EntryMatchOutcome> {
 	const result = await runWorkerTask<"match-entries">(
-		{ op: "match-entries", items, skipTypes, request, batchChars, keep },
+		{ op: "match-entries", items, skipTypes, request, batchChars, keep, progress },
 		timeoutMs,
 		signal,
 	);
