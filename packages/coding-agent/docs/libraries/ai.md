@@ -27,7 +27,7 @@ npm install @bastani/atomic-ai
 
 The package exposes a minimal, side-effect-free root entry point plus focused subpaths:
 
-- **Root `@bastani/atomic-ai`:** `createModels`, `createProvider`, `Type`/`Static`/`TSchema` (re-exported from TypeBox), thinking helpers (`DEFAULT_THINKING_BUDGETS`, `fittedThinkingBudget`, `thinkingBudgetForLevel`, `getSupportedThinkingLevels`, `clampThinkingLevel`), `OAuthRefreshRejectedError`, `GitHubCopilot*Error`, `cleanupSessionResources`, and `PI_AI_VERSION` (intentionally retains its legacy `PI_` prefix for compatibility).
+- **Root `@bastani/atomic-ai`:** `createModels`, `createProvider`, `getApiKeyEnvVars`, `Type`/`Static`/`TSchema` (re-exported from TypeBox), thinking helpers (`DEFAULT_THINKING_BUDGETS`, `fittedThinkingBudget`, `thinkingBudgetForLevel`, `getSupportedThinkingLevels`, `clampThinkingLevel`), `OAuthRefreshRejectedError`, `GitHubCopilot*Error`, `cleanupSessionResources`, and `PI_AI_VERSION` (intentionally retains its legacy `PI_` prefix for compatibility).
 - **Subpaths:** `@bastani/atomic-ai/models`, `@bastani/atomic-ai/providers/<provider>` (for any provider ID), `@bastani/atomic-ai/providers/all`, `@bastani/atomic-ai/api/<api-id>` (for any API ID), `@bastani/atomic-ai/utils/*`, `@bastani/atomic-ai/session-resources`, `@bastani/atomic-ai/bedrock-provider`, `@bastani/atomic-ai/lazy-bedrock-provider`, `@bastani/atomic-ai/oauth`, `@bastani/atomic-ai/bun-oauth`, `@bastani/atomic-ai/lazy-oauth`, and `@bastani/atomic-ai/compat`.
 
 ## Quick start
@@ -572,8 +572,10 @@ To look up these names in code, call `getApiKeyEnvVars(providerId)`. It returns 
 import { getApiKeyEnvVars } from "@bastani/atomic-ai";
 
 getApiKeyEnvVars("openai"); // ["OPENAI_API_KEY"]
-getApiKeyEnvVars("amazon-bedrock"); // undefined: Bedrock uses ambient AWS credentials
-getApiKeyEnvVars("google-vertex"); // ["GOOGLE_CLOUD_API_KEY"]: Application Default Credentials aren't listed
+// undefined: Bedrock uses ambient AWS credentials
+getApiKeyEnvVars("amazon-bedrock");
+// ["GOOGLE_CLOUD_API_KEY"]: Application Default Credentials aren't listed
+getApiKeyEnvVars("google-vertex");
 ```
 
 ### Override environment variables per request
