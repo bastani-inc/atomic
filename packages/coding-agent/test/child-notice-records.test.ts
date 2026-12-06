@@ -1,0 +1,103 @@
+/**
+ * The records of a subagent's shell notices are written to its session while no session of this process runs it (#7111).
+ * A session opened while such a write is in progress reads the session after the write, so its own writes go on after
+ * the record instead of failing on it; a write that starts while the session is being opened goes through the manager
+ * that open returns.
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, test } from "vitest";
+import { SessionManager } from "../src/core/session-manager.js";
+import type { SessionEntry } from "../src/core/session-manager-types.js";
+import { childSessionNoticeRecords } from "../src/core/tasks/child-notice-records.ts";
+
+const roots: string[] = [];
+afterEach(() => {
+	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function tempRoot(): string {
+	const root = mkdtempSync(join(tmpdir(), "atomic-child-notice-records-"));
+	roots.push(root);
+	return root;
+}
+
+const intent = { customType: "task-completion-intent", data: { completionId: "completion-1", taskId: "task-1" } };
+
+function intents(entries: readonly SessionEntry[]): number {
+	return entries.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-intent").length;
+}
+
+function gate() {
+	const entered = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	return {
+		entered: entered.promise,
+		release: () => released.resolve(),
+		hold: async () => {
+			entered.resolve();
+			await released.promise;
+		},
+	};
+}
+
+function settled(promise: Promise<unknown>): Promise<boolean> {
+	return Promise.race([
+		promise.then(() => true),
+		new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 50)),
+	]);
+}
+
+test("a session opened while a notice record is written to it reads it after the record, and writes after it", async () => {
+	const root = tempRoot();
+	const child = await SessionManager.create(SessionManager.inMemory(root).getSessionStore(), root);
+	const store = child.getSessionStore();
+	const id = child.getSessionId();
+	const append = store.append.bind(store);
+	const writing = gate();
+	store.append = async (...args) => {
+		if (args[1].some((entry) => entry.type === "custom" && entry.customType === "task-completion-intent"))
+			await writing.hold();
+		return append(...args);
+	};
+
+	const write = childSessionNoticeRecords(store, id, { agentDir: root }).appendCustomEntries([intent]);
+	await writing.entered;
+	const opening = SessionManager.open(store, id, root, { history: "full" });
+	assert.equal(await settled(opening), false, "the session is not read while the record is written");
+	writing.release();
+	await write;
+	const resumed = await opening;
+
+	assert.equal(intents(resumed.getEntries()), 1);
+	await resumed.appendCustomEntry("after-resume", {});
+	assert.equal(intents((await store.load(id)).entries), 1);
+});
+
+test("a notice record written while the session is opened goes through the manager the open returns", async () => {
+	const root = tempRoot();
+	const child = await SessionManager.create(SessionManager.inMemory(root).getSessionStore(), root);
+	const store = child.getSessionStore();
+	const id = child.getSessionId();
+	const load = store.load.bind(store);
+	const reading = gate();
+	store.load = async (...args) => {
+		await reading.hold();
+		return load(...args);
+	};
+
+	const opening = SessionManager.open(store, id, root, { history: "full" });
+	await reading.entered;
+	const write = childSessionNoticeRecords(store, id, { agentDir: root }).appendCustomEntries([intent]);
+	assert.equal(await settled(write), false, "the record waits for the open");
+	reading.release();
+	const resumed = await opening;
+	await write;
+
+	assert.equal(intents(resumed.getEntries()), 1, "the opened manager holds the record it wrote");
+	assert.equal(intents(child.getEntries()), 0, "the record went through the manager the open returned");
+	await resumed.appendCustomEntry("after-resume", {});
+	assert.equal(intents((await store.load(id)).entries), 1);
+});

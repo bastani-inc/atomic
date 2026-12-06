@@ -238,7 +238,7 @@ The following table lists every `ReleasedChildError` code:
 | `child-unrestorable` | Saved session or agent definition is missing or invalid. | Fix the reported cause and `resume`, or launch a new subagent. |
 | `record-append-failed` | Could not persist subagent state to session storage (retryable). | Check session storage before relying on restart recovery. |
 | `hold-failed` | Intercom broker could not reserve the released subagent (retryable; verified against restored reservations on reconnect, up to 5 seconds delay). | Confirm Intercom connectivity; until held, sends fail as not found. |
-| `completion-not-held` | A subagent's shell finished after the subagent resumed or ended. | No action needed. The notice waits for the subagent's next run. |
+| `completion-not-held` | A subagent's shell finished after the subagent resumed or ended. | No action needed. The notice is saved in the subagent's own session and reaches it on its next run. |
 | `wake-failed` | Wake failed for another reason (retryable). | Results are preserved; call `resume` to retry. |
 
 ### Subagent lifecycle events
