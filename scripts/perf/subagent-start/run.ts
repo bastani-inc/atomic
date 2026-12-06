@@ -9,13 +9,23 @@
  */
 import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { StartModelServer } from "./model-server.ts";
 
 const args = new Map<string, string>();
 for (let i = 2; i < process.argv.length; i += 2)
 	args.set(process.argv[i]!.replace(/^--/, ""), process.argv[i + 1] ?? "");
-const bin = args.get("bin")!;
+const missing = ["bin", "root", "out"].filter((name) => !args.get(name));
+if (missing.length > 0) {
+	process.stderr.write(
+		`Missing ${missing.map((name) => `--${name}`).join(", ")}. See scripts/perf/subagent-start/README.md, for example:\n` +
+			"  bun run scripts/perf/subagent-start/run.ts --bin packages/coding-agent/dist/atomic --busy 100 --root /tmp/subagent-start/run --out /tmp/subagent-start-results/run\n",
+	);
+	process.exit(2);
+}
+// The CLI runs in the generated project: a path is taken from where this script was started, a bare name from PATH.
+const binArg = args.get("bin")!;
+const bin = /[\\/]/.test(binArg) ? resolve(binArg) : binArg;
 const label = args.get("label") ?? "run";
 const busy = Number(args.get("busy") ?? 0);
 const rounds = Number(args.get("rounds") ?? 5);
@@ -24,8 +34,8 @@ const bigBytes = Number(args.get("big-bytes") ?? 24_000);
 const files = Number(args.get("files") ?? 2000);
 const worktrees = Number(args.get("worktrees") ?? 0);
 const kinds = (args.get("kinds") ?? "new,fork,resume").split(",");
-const root = args.get("root")!;
-const out = args.get("out")!;
+const root = resolve(args.get("root")!);
+const out = resolve(args.get("out")!);
 const extraEnv = args.get("env") ?? "";
 const home = join(root, "home");
 const tmp = join(root, "tmp");
@@ -146,6 +156,10 @@ child.on("exit", (code) => {
 	exited = code;
 	log(`atomic exited with ${code}`);
 });
+child.on("error", (error) => {
+	exited ??= null;
+	log(`could not start ${bin}: ${error.message}. Pass --bin the path of an atomic executable.`);
+});
 let stdoutBuffer = "";
 child.stdout.on("data", (chunk: Buffer) => {
 	stdoutBuffer += chunk.toString("utf8");
@@ -185,6 +199,7 @@ try {
 	log(
 		`load up: busy live ${server.liveBusy(60_000)}/${busy}, big turns ${server.bigTurns}, after ${Math.round((Date.now() - startedAt) / 1000)} s`,
 	);
+	if (exited !== undefined) throw new Error("atomic is not running");
 	await sleep(30_000);
 	for (let round = 1; round <= rounds && exited === undefined; round++) {
 		for (const kind of kinds) {
@@ -252,5 +267,6 @@ try {
 	for (let waited = 0; waited < 60_000 && exited === undefined; waited += 500) await sleep(500);
 	if (exited === undefined) child.kill("SIGKILL");
 	await server.close();
-	process.exit(0);
+	// A kind whose probes never reached their child has no median: the run failed.
+	process.exit(Object.values(medians).includes(null) ? 1 : 0);
 }

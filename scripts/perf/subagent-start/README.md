@@ -40,8 +40,9 @@ model request. The run uses the built CLI in RPC mode and a scripted loopback mo
 | `--out DIR` | required | Where the results go |
 | `--env LIST` | none | Extra environment variables for the CLI, as `NAME=VALUE` pairs separated by commas |
 
-Confirm that the run's last line names a median for each kind; a `null` median means no probe of that kind reached its
-child, and `driver.log` and `stderr.log` in `--out` say why.
+Confirm that the run's last line names a median for each kind and that it exits with status 0. A `null` median means no
+probe of that kind reached its child, and the run exits with status 1; `driver.log` and `stderr.log` in `--out` say why.
+A missing `--bin`, `--root`, or `--out` exits with status 2 before anything starts.
 
 ## Results it writes
 
@@ -51,6 +52,8 @@ child, and `driver.log` and `stderr.log` in `--out` say why.
 | `summary.json` | The run's options, the request counts, the median per kind, and every probe |
 | `events.jsonl` | When each probe was emitted, answered, and first requested, as the model server saw it |
 | `driver.log` | Progress of the run |
+| `rpc.jsonl` | The CLI's RPC responses, agent start and end events, and errors |
+| `stderr.log` | The CLI's standard error, when it wrote any |
 
 ## Results
 
