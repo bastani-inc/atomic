@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, test, vi } from "vitest";
+import {
+	initSnapshotWorktree,
+	prepareSnapshotBase,
+	restoreSnapshot,
+	SnapshotError,
+	type SnapshotMountController,
+	saveSnapshot,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { mountFolderOlderThanRestore } from "../helpers/snapshot-image-fixtures.js";
+
+/** How a hard link into a worktree's image path fails, as on a file system without no-replace installs. */
+const io = vi.hoisted(() => ({
+	linkInto: undefined as
+		| { readonly matches: (path: string) => boolean; readonly code: string; readonly before?: (path: string) => void }
+		| undefined,
+	refused: [] as string[],
+}));
+vi.mock("node:fs/promises", async (original) => {
+	const fs = await original<typeof import("node:fs/promises")>();
+	return {
+		...fs,
+		link: (async (from: string, to: string) => {
+			const failing = io.linkInto;
+			if (failing?.matches(String(to))) {
+				io.refused.push(String(to));
+				failing.before?.(String(to));
+				throw Object.assign(new Error(`${failing.code}: link refused`), { code: failing.code });
+			}
+			return fs.link(from, to);
+		}) as typeof fs.link,
+	};
+});
+
+const IMAGE_BYTES = 16 * 1024 * 1024;
+const BLOCK = 4096;
+const CHAIN = "installs";
+const roots: string[] = [];
+
+afterEach(() => {
+	io.linkInto = undefined;
+	io.refused.length = 0;
+	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function mountController(): SnapshotMountController {
+	const mounted = new Map<string, string>();
+	return {
+		async createImage({ imagePath, sizeBytes }) {
+			writeFileSync(imagePath, Buffer.alloc(sizeBytes, 0));
+		},
+		async mount({ imagePath, mountPoint }) {
+			mkdirSync(mountPoint, { recursive: true });
+			mounted.set(resolve(mountPoint), resolve(imagePath));
+		},
+		async unmount({ mountPoint }) {
+			mounted.delete(resolve(mountPoint));
+		},
+		async isMounted(mountPoint) {
+			return mounted.has(resolve(mountPoint));
+		},
+		async mountedImagePath(mountPoint) {
+			return mounted.get(resolve(mountPoint));
+		},
+	};
+}
+
+function edit(imagePath: string, mountPoint: string, fill: number): void {
+	const data = readFileSync(imagePath);
+	data.fill(fill, BLOCK, 2 * BLOCK);
+	writeFileSync(imagePath, data);
+	writeFileSync(join(mountPoint, "edited.txt"), `${fill}\n`);
+}
+
+/** A chain at generation 2, and worktree B restored at generation 1 from another folder. */
+async function behindHead() {
+	const root = mkdtempSync(join(tmpdir(), "snap-no-clobber-"));
+	roots.push(root);
+	const storeDir = join(root, "store");
+	mkdirSync(storeDir, { recursive: true });
+	const snapshots = {
+		on: true,
+		storage: pathToFileURL(storeDir).toString(),
+		imageSizeBytes: IMAGE_BYTES,
+		baseCacheDir: join(root, "bases"),
+		imageDir: join(root, "images"),
+		mountController: mountController(),
+	};
+	const common = { agentDir: join(root, "agent"), env: {}, snapshots };
+	const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE_BYTES, envHash: "sha256:installs", ...common });
+	const workA = join(root, "work-a");
+	const init = await initSnapshotWorktree({ cwd: workA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+	edit(init.imagePath, workA, 0x10);
+	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
+	const workB = join(root, "work-b");
+	await mountFolderOlderThanRestore(workB);
+	const woke = await restoreSnapshot({ cwd: workB, chain: CHAIN, ...common });
+	if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+	edit(init.imagePath, workA, 0x20);
+	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
+	return { root, common, workB, imageB: woke.imagePath };
+}
+
+async function refusal(run: Promise<unknown>): Promise<SnapshotError> {
+	const error = await run.then(
+		() => assert.fail("the restore went ahead"),
+		(caught: unknown) => caught,
+	);
+	assert.ok(error instanceof SnapshotError, String(error));
+	return error;
+}
+
+const asideNames = (imagePath: string) =>
+	readdirSync(dirname(imagePath)).filter((name) => name.startsWith(".atomic-restore-prev-"));
+
+describe("a restore installs the new image only where nothing else is at its path", () => {
+	test("over an existing image on a file system that can't install without replacing, it puts the image back and says how to force it", async () => {
+		const env = await behindHead();
+		const before = readFileSync(env.imageB);
+		io.linkInto = { matches: (path) => path === env.imageB, code: "ENOTSUP" };
+		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(
+			error.message,
+			`Filesystem for "${env.imageB}" does not support atomic no-replace install (ENOTSUP); keeping local image ` +
+				"unchanged. Pass --force (force: true) to allow overwrite.",
+		);
+		assert.deepEqual(readFileSync(env.imageB), before);
+		assert.deepEqual(asideNames(env.imageB), []);
+	});
+
+	test("an image aside that another file replaced is not put back, and the refusal names both files", async () => {
+		const env = await behindHead();
+		io.linkInto = {
+			matches: (path) => path === env.imageB,
+			code: "ENOTSUP",
+			before: () => {
+				const [aside] = asideNames(env.imageB);
+				const path = join(dirname(env.imageB), aside!);
+				const bytes = readFileSync(path);
+				rmSync(path);
+				writeFileSync(path, bytes);
+			},
+		};
+		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+		const [aside] = asideNames(env.imageB);
+		const backup = join(dirname(env.imageB), aside!);
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(
+			error.message,
+			`Filesystem for "${env.imageB}" does not support atomic no-replace install (ENOTSUP), and the image it moved aside ` +
+				`to "${backup}" couldn't be put back safely: that name no longer holds the file the restore moved there, or a ` +
+				`file took its place at "${env.imageB}". Nothing was mounted or deleted. Check the files at both names: keep ` +
+				`the one that holds your work at "${env.imageB}", then retry.`,
+		);
+	});
+
+	test("forced, it replaces the existing image there", async () => {
+		const env = await behindHead();
+		io.linkInto = { matches: (path) => path === env.imageB, code: "ENOTSUP" };
+		const restored = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common });
+		assert.equal(restored.status, "restored", JSON.stringify(restored));
+		assert.equal(readFileSync(env.imageB)[BLOCK], 0x20);
+	});
+
+	test("a file that appears at the path while the image is aside is kept, and so is the image aside", async () => {
+		const env = await behindHead();
+		io.linkInto = {
+			matches: (path) => path === env.imageB,
+			code: "EEXIST",
+			before: () => writeFileSync(env.imageB, "someone else's file"),
+		};
+		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+		assert.equal(error.code, "chain-conflict");
+		const [aside] = asideNames(env.imageB);
+		assert.ok(aside, "the image moved aside is kept");
+		assert.equal(
+			error.message,
+			`A concurrent file appeared at "${env.imageB}" during swap; keeping both it and backup ` +
+				`"${join(dirname(env.imageB), aside)}" unchanged.`,
+		);
+		assert.equal(readFileSync(env.imageB, "utf8"), "someone else's file");
+	});
+
+	/** Restores the chain into a new folder, with the install of its image failing with `code`. */
+	async function intoNewFolder(code: string, before?: (path: string) => void) {
+		const env = await behindHead();
+		const workC = join(env.root, "work-c");
+		await mountFolderOlderThanRestore(workC);
+		const images = resolve(env.common.snapshots.imageDir);
+		io.linkInto = { matches: (path) => path.startsWith(images), code, ...(before ? { before } : {}) };
+		const error = await refusal(restoreSnapshot({ cwd: workC, chain: CHAIN, ...env.common }));
+		const [target] = io.refused;
+		assert.ok(target, "the install was tried");
+		return { error, target };
+	}
+
+	test("into a folder with no image yet, a file that appears at the path first is kept", async () => {
+		const { error, target } = await intoNewFolder("EEXIST", (path) => writeFileSync(path, "someone else's file"));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(
+			error.message,
+			`A local file appeared at "${target}" right before install; keeping it unchanged. Pass --force (force: true) to replace it.`,
+		);
+		assert.equal(readFileSync(target, "utf8"), "someone else's file");
+	});
+
+	test("into a folder with no image yet, on a file system that can't install without replacing, nothing is installed", async () => {
+		const { error, target } = await intoNewFolder("EPERM");
+		assert.equal(
+			error.message,
+			`Filesystem for "${target}" does not support atomic no-replace install (EPERM); refusing to clobber "${target}". ` +
+				"Pass --force (force: true) to allow overwrite.",
+		);
+	});
+});
