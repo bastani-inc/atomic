@@ -2398,9 +2398,27 @@ export function writtenWhileDetachedNotice(
 ): string {
 	const named = (entries: readonly string[]) =>
 		entries.slice(0, 5).join(", ") + (entries.length > 5 ? `, and ${entries.length - 5} more` : "");
-	const parts = [
-		"Files were written into the worktree's folder while the save had the worktree detached, where mounting it again would have hidden them.",
-	];
+	/** How to reach what is under the worktree's mount: leave it, unmount it, ..., then mount it again. */
+	const reach = (folder: string, step: string) => {
+		const unmount =
+			platform === "darwin"
+				? `hdiutil detach ${quoteShellWord(folder, platform)}`
+				: platform === "win32"
+					? undefined
+					: `sudo umount ${quoteShellWord(folder, platform)}`;
+		const remount = commandInFolder(
+			dirname(folder),
+			`atomic snapshots restore --into ${quoteShellWord(folder, platform)}`,
+			platform,
+		);
+		return `leave the worktree, unmount it${unmount ? ` (\`${unmount}\`)` : ""}, ${step}, then mount it again with \`${remount}\`.`;
+	};
+	const parts: string[] = [];
+	if (written.keptIn !== undefined || written.leftUnderMount !== undefined) {
+		parts.push(
+			"Files were written into the worktree's folder while the save had the worktree detached, where mounting it again would have hidden them.",
+		);
+	}
 	if (written.keptIn !== undefined) {
 		const { folder, entries } = written.keptIn;
 		const look =
@@ -2413,19 +2431,14 @@ export function writtenWhileDetachedNotice(
 	}
 	if (written.leftUnderMount !== undefined) {
 		const { folder, entries } = written.leftUnderMount;
-		const unmount =
-			platform === "darwin"
-				? `hdiutil detach ${quoteShellWord(folder, platform)}`
-				: platform === "win32"
-					? undefined
-					: `sudo umount ${quoteShellWord(folder, platform)}`;
-		const remount = commandInFolder(
-			dirname(folder),
-			`atomic snapshots restore --into ${quoteShellWord(folder, platform)}`,
-			platform,
-		);
 		parts.push(
-			`These couldn't be taken out and are hidden under the worktree at "${folder}": ${named(entries)}. To reach them, leave the worktree, unmount it${unmount ? ` (\`${unmount}\`)` : ""}, move them out of "${folder}", then mount it again with \`${remount}\`.`,
+			`These couldn't be taken out and are hidden under the worktree at "${folder}": ${named(entries)}. To reach them, ${reach(folder, `move them out of "${folder}"`)}`,
+		);
+	}
+	if (written.unchecked !== undefined) {
+		const { folder, reason } = written.unchecked;
+		parts.push(
+			`Atomic couldn't check the folder under the worktree at "${folder}" for files written just before it was mounted again (${reason}). If a program wrote into "${folder}" during the save, ${reach(folder, `look in "${folder}" and move what you find out of it`)}`,
 		);
 	}
 	return parts.join(" ");
@@ -2518,6 +2531,8 @@ interface TakenOut {
 	readonly left: readonly string[];
 	/** Set when new entries kept showing up until the last look: the image must not be mounted over that folder. */
 	readonly stillWritten?: true;
+	/** Why the folder under the mount couldn't be checked after mounting, when it couldn't. */
+	readonly unchecked?: string;
 }
 
 /**
@@ -2552,7 +2567,13 @@ async function setAsideBareEntries(mountPoint: string): Promise<TakenOut> {
  */
 async function setAsideLateEntries(under: string, mountPoint: string, taken: TakenOut): Promise<TakenOut> {
 	const known = new Set(taken.left);
-	const names = (await readdir(under).catch(() => [])).filter((name) => !known.has(name)).sort();
+	let listed: string[];
+	try {
+		listed = await readdir(under);
+	} catch (error) {
+		return { ...taken, unchecked: error instanceof Error ? error.message : String(error) };
+	}
+	const names = listed.filter((name) => !known.has(name)).sort();
 	if (names.length === 0) return taken;
 	const next = await withAsidePass(mountPoint, taken.aside);
 	return { aside: next.aside, left: [...taken.left, ...(await takeOut(under, names, next.pass))] };
@@ -2582,7 +2603,12 @@ async function mountKeepingDetachedWrites(
 	// Through a handle opened before mounting, Linux still lists the folder under the mount afterwards: what was
 	// written there between the last look and the mount is taken out then, instead of staying hidden.
 	const under =
-		bare && process.platform === "linux" ? await open(context.mountPoint, "r").catch(() => undefined) : undefined;
+		bare && process.platform === "linux"
+			? await open(context.mountPoint, "r").catch((error: unknown) => {
+					taken = { ...taken, unchecked: error instanceof Error ? error.message : String(error) };
+					return undefined;
+				})
+			: undefined;
 	try {
 		await controller.mount({ ...context, signal: undefined });
 		if (under !== undefined && (await controller.isMounted?.(context.mountPoint))) {
@@ -2641,8 +2667,8 @@ function folderInUseError(
 
 /** `writtenWhileDetached` for what a save took out of the folder under the worktree at `mountPoint`, if anything. */
 async function reportTakenOut(taken: TakenOut, mountPoint: string): Promise<SnapshotWrittenWhileDetached | undefined> {
-	const { aside, left } = taken;
-	if (aside === undefined && left.length === 0) return undefined;
+	const { aside, left, unchecked } = taken;
+	if (aside === undefined && left.length === 0 && unchecked === undefined) return undefined;
 	let keptIn: SnapshotWrittenWhileDetached["keptIn"];
 	if (aside !== undefined) {
 		// With one look, entries are named inside its subfolder; with several, by subfolder and name, in look order.
@@ -2657,6 +2683,7 @@ async function reportTakenOut(taken: TakenOut, mountPoint: string): Promise<Snap
 	return {
 		...(keptIn !== undefined ? { keptIn } : {}),
 		...(left.length > 0 ? { leftUnderMount: { folder: mountPoint, entries: left } } : {}),
+		...(unchecked !== undefined ? { unchecked: { folder: mountPoint, reason: unchecked } } : {}),
 	};
 }
 

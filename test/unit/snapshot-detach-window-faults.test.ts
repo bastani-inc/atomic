@@ -45,7 +45,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 vi.resetModules();
-const { withQuiescedImage } = await import("../../packages/coding-agent/src/core/snapshots/image-platform.js");
+const { withQuiescedImage, writtenWhileDetachedNotice } = await import(
+	"../../packages/coding-agent/src/core/snapshots/image-platform.js"
+);
 
 const tempDirs: string[] = [];
 
@@ -129,6 +131,31 @@ describe("a save whose worktree folder can't be checked or emptied while it is d
 		});
 		assert.equal(w.isMounted(), false, "the worktree isn't mounted over the folder");
 	});
+
+	test.runIf(process.platform === "linux")(
+		"on Linux, a save that can't open the folder before mounting says it couldn't check it, and how to",
+		async () => {
+			const w = worktree();
+			await w.controller.mount(w.context);
+			faults.failOpen = w.mountPoint;
+
+			const outcome = await w.save();
+
+			assert.deepEqual(outcome.writtenWhileDetached, {
+				unchecked: {
+					folder: w.mountPoint,
+					reason: `EMFILE: too many open files, open '${w.mountPoint}'`,
+				},
+			});
+			assert.equal(
+				writtenWhileDetachedNotice(outcome.writtenWhileDetached!, "linux"),
+				`Atomic couldn't check the folder under the worktree at "${w.mountPoint}" for files written just before it was mounted again ` +
+					`(EMFILE: too many open files, open '${w.mountPoint}'). If a program wrote into "${w.mountPoint}" during the save, ` +
+					`leave the worktree, unmount it (\`sudo umount ${w.mountPoint}\`), look in "${w.mountPoint}" and move what you find out of it, ` +
+					`then mount it again with \`cd ${w.root} && atomic snapshots restore --into ${w.mountPoint}\`.`,
+			);
+		},
+	);
 });
 
 function escapeRegExp(text: string): string {
