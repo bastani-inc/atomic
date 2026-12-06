@@ -55,7 +55,7 @@ describe.skipIf(process.platform === "win32")("the snapshots.encryption.keyFile 
 				error.summary,
 				`Snapshot encryption key file "${path}" has mode ${mode.toString(8)}; it must be 600`,
 			);
-			assert.equal(error.hint, `Run \`chmod 600 ${path}\` so that only you can read it.`);
+			assert.equal(error.hint, `Run \`chmod 600 ${path}\`.`);
 		});
 	}
 
@@ -63,7 +63,7 @@ describe.skipIf(process.platform === "win32")("the snapshots.encryption.keyFile 
 		const dir = join(folder(), "my keys");
 		mkdirSync(dir);
 		const path = keyFile(dir, 0o644);
-		assert.equal((await refusal(path)).hint, `Run \`chmod 600 '${path}'\` so that only you can read it.`);
+		assert.equal((await refusal(path)).hint, `Run \`chmod 600 '${path}'\`.`);
 	});
 
 	test("refuses a symbolic link, naming the file it points to", async () => {
@@ -80,6 +80,12 @@ describe.skipIf(process.platform === "win32")("the snapshots.encryption.keyFile 
 		const dir = folder();
 		const error = await refusal(dir);
 		assert.equal(error.summary, `Snapshot encryption key file "${dir}" is not a regular file`);
+	});
+
+	// /proc/self/mem is a regular 0600 file this process owns that opens, then fails every read from offset 0.
+	test.skipIf(process.platform !== "linux")("refuses a key file that opens but can't be read", async () => {
+		const error = await refusal("/proc/self/mem");
+		assert.equal(error.summary, 'Snapshot encryption key file "/proc/self/mem" could not be read');
 	});
 
 	test("refuses a key file another user owns, naming the chown that fixes it", async () => {

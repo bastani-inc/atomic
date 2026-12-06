@@ -543,7 +543,7 @@ Server-side encryption (SSE) is on by default on every cloud provider:
 
 To encrypt snapshot data chunks, manifests, and prepared base descriptors (`bases/BASE_ID.json`) before they leave the machine, opt in to AES-256-GCM client-side encryption (when enabled, Atomic rejects plaintext base descriptors with no fallback; chain heads remain plaintext—see [What stays visible with client-side encryption](#what-stays-visible-with-client-side-encryption)):
 
-1. Generate a 256-bit key and save it with owner-only permissions. On Linux and macOS, Atomic reads the key file only when it's a regular file you own with mode `0600`, not a link:
+1. Generate a 256-bit key and save it with owner-only permissions. On Linux and macOS, Atomic reads the key file only when it's a regular file you own with mode `0600`, not a link. It checks the mode and owner, not ACLs: on macOS, an ACL can still let others read a `0600` file, so check with `ls -le` that the file has none, and remove any with `chmod -N`:
 
    ```bash
    openssl rand -base64 32 > ~/.atomic/agent/snapshot.key

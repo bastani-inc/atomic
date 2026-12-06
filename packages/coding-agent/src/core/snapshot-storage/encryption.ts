@@ -167,9 +167,10 @@ function shellWord(path: string): string {
 }
 
 /**
- * Reads a key file as a host's secrets file is read: never through a link and never waiting on a named pipe, only a
- * regular file, and on Linux and macOS only one with mode 0600 that this user owns. A refusal names the file and the
- * command that fixes it.
+ * Reads a key file as a host's secrets file is read: only a regular file, and on Linux and macOS never through a link,
+ * never waiting on a named pipe, and only one with mode 0600 that this user owns. Windows has neither open flag, so
+ * there a link to a regular file is followed. A refusal names the file and the command that fixes it. Only the mode
+ * and owner are checked: an ACL that grants others access, as macOS allows next to mode 0600, is not read.
  */
 async function readKeyFile(path: string, source: SnapshotConfigSource): Promise<Buffer> {
 	const refuse = (summary: string, hint: string, cause?: unknown): SnapshotConfigError =>
@@ -181,6 +182,8 @@ async function readKeyFile(path: string, source: SnapshotConfigSource): Promise<
 			hint,
 			...(cause !== undefined ? { cause } : {}),
 		});
+	const unreadable = (error: unknown): SnapshotConfigError =>
+		refuse("could not be read", "Verify the key file exists and is readable by this user, with mode 0600.", error);
 	let handle: Awaited<ReturnType<typeof open>>;
 	try {
 		handle = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
@@ -195,22 +198,17 @@ async function readKeyFile(path: string, source: SnapshotConfigSource): Promise<
 				error,
 			);
 		}
-		throw refuse(
-			"could not be read",
-			"Verify the key file exists and is readable by this user, with mode 0600.",
-			error,
-		);
+		throw unreadable(error);
 	}
 	try {
-		const stat = await handle.stat();
+		const stat = await handle.stat().catch((error: unknown) => {
+			throw unreadable(error);
+		});
 		if (!stat.isFile()) throw refuse("is not a regular file", "Point snapshots.encryption.keyFile at the key file.");
 		if (process.platform !== "win32") {
 			const mode = stat.mode & 0o777;
 			if (mode !== 0o600) {
-				throw refuse(
-					`has mode ${mode.toString(8)}; it must be 600`,
-					`Run \`chmod 600 ${shellWord(path)}\` so that only you can read it.`,
-				);
+				throw refuse(`has mode ${mode.toString(8)}; it must be 600`, `Run \`chmod 600 ${shellWord(path)}\`.`);
 			}
 			if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
 				throw refuse(
@@ -219,7 +217,9 @@ async function readKeyFile(path: string, source: SnapshotConfigSource): Promise<
 				);
 			}
 		}
-		return await handle.readFile();
+		return await handle.readFile().catch((error: unknown) => {
+			throw unreadable(error);
+		});
 	} finally {
 		await handle.close().catch(() => {});
 	}
