@@ -127,6 +127,14 @@ describe("docs facts check", () => {
 			assert.equal(only(checkDocs(codeFacts, [doc]), "setting").length, 1);
 		});
 
+		it("skips a table of settings a release removed", () => {
+			const doc: DocFile = {
+				path: `${DOCS}/settings.md`,
+				text: "The following table lists the settings removed in 0.11:\n\n| Setting | Replacement |\n| --- | --- |\n| `snapshots.fullEvery` | None |\n",
+			};
+			assert.deepEqual(only(checkDocs(codeFacts, [doc]), "setting"), []);
+		});
+
 		it("skips a table of another file's options on other pages", () => {
 			const doc: DocFile = {
 				path: `${DOCS}/intercom/reference.md`,

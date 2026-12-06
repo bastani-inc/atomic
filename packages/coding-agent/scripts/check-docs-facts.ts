@@ -161,6 +161,8 @@ function tableCells(row: string): string[] {
 }
 
 interface Table {
+	/** The prose line just before the table, which says what it lists. */
+	readonly intro: string;
 	readonly header: string[];
 	readonly rows: { readonly line: number; readonly cells: string[] }[];
 }
@@ -168,9 +170,12 @@ interface Table {
 function tablesOf(lines: readonly Line[]): Table[] {
 	const tables: Table[] = [];
 	let run: Line[] = [];
+	let intro = "";
+	let lastProse = "";
 	const flush = () => {
 		if (run.length >= 2 && /^\s*\|?\s*:?-{3,}/.test(run[1]!.text)) {
 			tables.push({
+				intro,
 				header: tableCells(run[0]!.text),
 				rows: run.slice(2).map((line) => ({ line: line.number, cells: tableCells(line.text) })),
 			});
@@ -178,8 +183,13 @@ function tablesOf(lines: readonly Line[]): Table[] {
 		run = [];
 	};
 	for (const line of lines) {
-		if (line.fence === undefined && line.text.trimStart().startsWith("|")) run.push(line);
-		else flush();
+		if (line.fence === undefined && line.text.trimStart().startsWith("|")) {
+			if (run.length === 0) intro = lastProse;
+			run.push(line);
+		} else {
+			flush();
+			if (line.fence === undefined && line.text.trim() !== "") lastProse = line.text;
+		}
 	}
 	flush();
 	return tables;
@@ -369,6 +379,8 @@ function checkSettings(context: Context, doc: DocFile, lines: readonly Line[]): 
 	const canonical = doc.path === `${DOCS_DIR}/settings.md`;
 	for (const table of tablesOf(lines)) {
 		if (!/^settings?$/i.test(table.header[0] ?? "")) continue;
+		// A table of settings a release removed lists keys the schema no longer has, on purpose.
+		if (REMOVAL_WORDS.test(table.intro)) continue;
 		const keyOf = (cell: string) =>
 			codeSpans(cell).filter((span) => /^[$A-Za-z][\w.]*$/.test(span) && span !== span.toUpperCase());
 		const keys = table.rows.flatMap((row) => keyOf(row.cells[0] ?? ""));
