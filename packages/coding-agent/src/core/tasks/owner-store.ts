@@ -19,6 +19,7 @@ import {
 } from "./live-elapsed.js";
 import { belongsToSession, scopedBackgroundTasks, sessionTasks } from "./session-scope.js";
 import {
+	logTaskReset,
 	type OwnerLease,
 	type TaskLease,
 	type TaskSubscription,
@@ -239,7 +240,10 @@ export class OwnerTaskStore {
 		for (const task of snapshot.tasks) {
 			const previous = this.records.get(task.ref.taskId);
 			if (previous !== undefined) existingSeen++;
-			if (missedActivity && previous?.execution.kind !== "settled") this.omittedActivity.add(task.ref.taskId);
+			if (missedActivity && previous?.execution.kind !== "settled") {
+				this.omittedActivity.add(task.ref.taskId);
+				logTaskReset({ kind: "store-omitted", task: task.ref.taskId });
+			}
 			if (previous === task) continue;
 			if (
 				previous === undefined ||

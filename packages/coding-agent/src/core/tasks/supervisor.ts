@@ -1,4 +1,5 @@
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+import { appendFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type * as native from "@bastani/atomic-natives";
@@ -1101,6 +1102,14 @@ const FULL_RECONCILE_INTERVAL_MS = 1_000;
 function markDrainUnapplied(actor: native.TaskSupervisor, lease: native.SubscriptionLease): void {
 	(actor as Partial<Pick<native.TaskSupervisor, "markSubscriptionFailed">>).markSubscriptionFailed?.call(actor, lease);
 }
+/** Measurement builds only: one JSON line per event, to ATOMIC_TASK_RESET_LOG. */
+const TASK_RESET_LOG = process.env.ATOMIC_TASK_RESET_LOG;
+export function logTaskReset(line: Record<string, unknown>): void {
+	if (!TASK_RESET_LOG) return;
+	try {
+		appendFileSync(TASK_RESET_LOG, `${JSON.stringify({ t: Date.now(), ...line })}\n`);
+	} catch {}
+}
 export class TaskSubscription {
 	#native: native.TaskSupervisor;
 	#lease: native.SubscriptionLease;
@@ -1121,6 +1130,7 @@ export class TaskSubscription {
 	 */
 	#queuedByLastDrain = 0;
 	#epoch = 0;
+	#iteratedEpoch = -1;
 	#next?: (value: IteratorResult<C.NativeEvent>) => void;
 	#disposed = false;
 	#snapshot: C.OwnerSnapshot;
@@ -1155,6 +1165,7 @@ export class TaskSubscription {
 		this.events = {
 			[Symbol.asyncIterator]: () => {
 				const epoch = this.#epoch;
+				this.#iteratedEpoch = epoch;
 				return {
 					next: () => {
 						if (epoch !== this.#epoch) return Promise.resolve({ done: true, value: undefined });
@@ -1254,6 +1265,14 @@ export class TaskSubscription {
 		// The reader takes the oldest events first: more queued than the last drain left means some are older still.
 		const overflow = events.length > 0 && this.#queue.length > this.#queuedByLastDrain;
 		const reset = drained.value.reset || overflow;
+		if (reset)
+			logTaskReset({
+				kind: drained.value.reset ? "journal" : "reader",
+				reader: this.#iteratedEpoch === this.#epoch,
+				events: events.length,
+				queued: this.#queue.length,
+				owner: this.#snapshot.ownerId,
+			});
 		if (reset) {
 			this.#queue = [];
 			this.#queuedByLastDrain = 0;
