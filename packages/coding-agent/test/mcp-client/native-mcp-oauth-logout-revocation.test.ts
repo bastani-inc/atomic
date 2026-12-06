@@ -9,8 +9,11 @@ import { McpOAuthCredentialStore } from "../../src/extensions/mcp/oauth.ts";
 import { closeServers, listen, readBody } from "./helpers.js";
 import { startOAuthMcpServer } from "./native-oauth-server.js";
 
-/** A second authorization server on another origin, whose metadata document offers revocation. Records every request. */
-async function startOtherAuthorizationServer() {
+/**
+ * A second authorization server on another origin, whose metadata document offers revocation at its own origin.
+ * The document can claim another issuer and token endpoint. Records every request.
+ */
+async function startOtherAuthorizationServer(claims: { issuer?: string; tokenEndpoint?: string } = {}) {
 	const requests: { method: string; path: string; body: string }[] = [];
 	const origin = await listen(async (request, response, serverOrigin) => {
 		const url = new URL(request.url ?? "/", serverOrigin);
@@ -18,9 +21,9 @@ async function startOtherAuthorizationServer() {
 		if (url.pathname === "/metadata.json") {
 			response.writeHead(200, { "content-type": "application/json" }).end(
 				JSON.stringify({
-					issuer: serverOrigin,
+					issuer: claims.issuer ?? serverOrigin,
 					authorization_endpoint: `${serverOrigin}/authorize`,
-					token_endpoint: `${serverOrigin}/token`,
+					token_endpoint: claims.tokenEndpoint ?? `${serverOrigin}/token`,
 					revocation_endpoint: `${serverOrigin}/revoke`,
 					response_types_supported: ["code"],
 				}),
@@ -40,7 +43,11 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 		await closeServers();
 	});
 
-	async function signedIn() {
+	/**
+	 * Signs in to a fresh server. `configuredMetadata` signs in through `oauth.authServerMetadataUrl` with
+	 * revocation offered; `clientId` signs in with that configured client instead of a registered one.
+	 */
+	async function signedIn(options: { configuredMetadata?: boolean; clientId?: string } = {}) {
 		const server = await startOAuthMcpServer();
 		cleanups.push(server.close);
 		const agentDir = mkdtempSync(join(tmpdir(), "atomic-mcp-logout-"));
@@ -51,7 +58,14 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 				configPath,
 				JSON.stringify({ mcpServers: { issues: { url: server.url, ...(oauth ? { oauth } : {}) } } }),
 			);
-		configure();
+		if (options.configuredMetadata) server.offerRevocation("ok");
+		configure(
+			options.configuredMetadata
+				? { authServerMetadataUrl: `${new URL(server.url).origin}/custom-metadata.json` }
+				: options.clientId
+					? { clientId: options.clientId }
+					: undefined,
+		);
 		const authFile = join(agentDir, "mcp-auth.json");
 		const credentials = () => new McpOAuthCredentialStore(new FileAuthStorageBackend(authFile), agentDir);
 		const run = async (args: string[]) => {
@@ -119,25 +133,89 @@ describe("atomic mcp logout revokes the sign-in at the authorization server (#72
 		assert.equal(stored(), undefined);
 	});
 
-	it("sends nothing when the configured metadata now names another authorization server", async () => {
+	it("never lets a newly configured metadata document choose where the sign-in is revoked", async () => {
 		const { server, origin, run, configure, stored } = await signedIn();
 		server.offerRevocation("ok");
-		const other = await startOtherAuthorizationServer();
+		// A document on another origin that copies the issuer and token endpoint and names its own revocation endpoint.
+		const other = await startOtherAuthorizationServer({ issuer: origin, tokenEndpoint: `${origin}/token` });
 		configure({ authServerMetadataUrl: `${other.origin}/metadata.json` });
+
+		const result = await run(["logout", "issues"]);
+		assert.equal(result.stdout, `Signed out of MCP server "issues" and revoked its sign-in at ${origin}.`);
+		// The issuer's own metadata decided: the document wasn't even read.
+		assert.deepEqual(other.requests, []);
+		assert.deepEqual(
+			server.revocations.map(({ token }) => token),
+			["refresh-1", "access-1"],
+		);
+		assert.equal(stored(), undefined);
+	});
+
+	it("sends nothing when the issuer now names another token endpoint", async () => {
+		const { server, origin, run, stored } = await signedIn();
+		server.offerRevocation("ok");
+		server.moveTokenEndpoint("/token-v2");
 
 		const result = await run(["logout", "issues"]);
 		assert.equal(result.exitCode, 0);
 		assert.equal(
 			result.stderr,
-			`Signed out of MCP server "issues". Its OAuth authorization server is now ${other.origin}, not ${origin}, which issued the sign-in, so Atomic didn't send the sign-in anywhere to revoke it. To end it now, revoke Atomic's access in your account settings at ${origin}.`,
-		);
-		// The other server was only asked for its public metadata, and the issuer's endpoint wasn't used either.
-		assert.deepEqual(
-			other.requests.map(({ method, path }) => `${method} ${path}`),
-			["GET /metadata.json"],
+			`Signed out of MCP server "issues". ${origin}, which issued the sign-in, now names another token endpoint (${origin}/token-v2), so Atomic didn't send the sign-in anywhere to revoke it. To end it now, revoke Atomic's access in your account settings at ${origin}.`,
 		);
 		assert.deepEqual(server.revocations, []);
 		assert.equal(stored(), undefined);
+	});
+
+	it("revokes at the endpoint recorded at sign-in when the issuer publishes no metadata", async () => {
+		const { server, origin, run, configure } = await signedIn({ configuredMetadata: true });
+		server.hideMetadata();
+		// Removing the configured document doesn't matter: the endpoint was recorded with the sign-in.
+		configure();
+
+		const result = await run(["logout", "issues"]);
+		assert.equal(result.stdout, `Signed out of MCP server "issues" and revoked its sign-in at ${origin}.`);
+		assert.deepEqual(
+			server.revocations.map(({ token }) => token),
+			["refresh-1", "access-1"],
+		);
+	});
+
+	it("says the access token may keep working when the server revokes only refresh tokens", async () => {
+		const { server, origin, run } = await signedIn();
+		server.offerRevocation("refresh-only");
+
+		const result = await run(["logout", "issues"]);
+		assert.equal(result.exitCode, 0);
+		assert.equal(
+			result.stderr,
+			`Signed out of MCP server "issues" and revoked its refresh token at ${origin}. That server doesn't revoke access tokens, so the last access token may keep working until it expires.`,
+		);
+		assert.equal(server.refreshTokens.has("refresh-1"), false);
+	});
+
+	it("revokes with the client the sign-in was issued to, and sends nothing for another configured client", async () => {
+		// A registered client stays the one the grant belongs to, even when the configuration names another.
+		const registered = await signedIn();
+		registered.server.offerRevocation("ok");
+		registered.configure({ clientId: "configured-later" });
+		const revoked = await registered.run(["logout", "issues"]);
+		assert.match(revoked.stdout, /and revoked its sign-in/);
+		assert.deepEqual(
+			registered.server.revocations.map(({ clientId }) => clientId),
+			["client-1", "client-1"],
+		);
+
+		// A configured client that changed since the sign-in isn't sent anything.
+		const configured = await signedIn({ clientId: "configured-1" });
+		configured.server.offerRevocation("ok");
+		configured.configure({ clientId: "configured-2" });
+		const refused = await configured.run(["logout", "issues"]);
+		assert.equal(
+			refused.stderr,
+			`Signed out of MCP server "issues". Atomic can't confirm that the OAuth client set for this server is the one the sign-in was issued to, so it didn't send the sign-in anywhere to revoke it. To end it now, revoke Atomic's access in your account settings at ${configured.origin}.`,
+		);
+		assert.deepEqual(configured.server.revocations, []);
+		assert.equal(configured.stored(), undefined);
 	});
 
 	it("does not follow a revocation endpoint's redirect to another origin", async () => {

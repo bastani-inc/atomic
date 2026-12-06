@@ -320,12 +320,12 @@ Configure pre-registered OAuth fields as follows:
 
 ### Sign out of an MCP server
 
-Signing out ends the sign-in at the authorization server too, when that server offers token revocation (RFC 7009), so the saved tokens stop working everywhere, not only on this machine.
+Signing out also revokes the sign-in at the authorization server when that server offers token revocation (RFC 7009), so the refresh token stops working there, and the access token too when the server revokes access tokens.
 
 To sign out of an MCP server:
 
 1. Run `/mcp logout <server>` inside Atomic, choose **Sign out** for the server in `/mcp`, or run `atomic mcp logout <server>` in your shell.
-2. Read the message. Atomic revokes the refresh token and then the access token at the revocation endpoint that the authorization server's metadata advertises, and then deletes the stored credentials:
+2. Read the message. Atomic revokes the refresh token and then the access token, and then deletes the stored credentials. It revokes them only at the authorization server that issued them, at the revocation endpoint that server's own metadata names, or that its metadata named when you signed in, and only with the OAuth client they were issued to:
 
    ```text
    Signed out of MCP server "example" and revoked its sign-in at https://auth.example.com.
@@ -336,11 +336,13 @@ Atomic deletes the stored credentials in every case. When it can't revoke the si
 | Message says | What happened | What you can do |
 | --- | --- | --- |
 | `doesn't offer token revocation` | The authorization server's metadata advertises no `revocation_endpoint`. | Revoke Atomic's access in your account settings at the authorization server. |
+| `revoked its refresh token` and `may keep working until it expires` | The authorization server revoked the refresh token but doesn't revoke access tokens, so the last access token may work until it expires. | Wait for the access token to expire, or revoke Atomic's access in your account settings at the authorization server. |
 | `didn't revoke the sign-in (REASON)` | The revocation request failed, for example with an HTTP error, a timeout, or a redirect, which Atomic doesn't follow. | Revoke Atomic's access in your account settings at the authorization server. |
-| `Its OAuth authorization server is now NEW, not OLD` | The authorization server's metadata, or the document that `oauth.authServerMetadataUrl` names, no longer matches the server that issued the sign-in, so Atomic sent the tokens nowhere. | Revoke Atomic's access in your account settings at `OLD`. |
+| `now names another token endpoint (NEW)` | The authorization server's metadata no longer names the token endpoint that issued the sign-in, so Atomic sent the tokens nowhere. | Revoke Atomic's access in your account settings at the authorization server. |
+| `can't confirm that the OAuth client set for this server is the one the sign-in was issued to` | `oauth.clientId` names another client than the one the sign-in was issued to, so Atomic sent the tokens nowhere. | Revoke Atomic's access in your account settings at the authorization server. |
 | `An older version of Atomic saved this sign-in` | The sign-in doesn't record which authorization server issued it, so Atomic sent it nowhere. | Revoke Atomic's access in your account settings with the server's provider. |
 
-`atomic mcp logout` exits `0` once the stored credentials are deleted and prints these warnings on standard error. Confirm that `atomic mcp list` shows the server as `needs sign-in`.
+`atomic mcp logout` exits `0` once the stored credentials are deleted and prints these warnings on standard error. A metadata document that you set in `oauth.authServerMetadataUrl` after you signed in has no say in where the sign-in is revoked. Confirm that `atomic mcp list` shows the server as `needs sign-in`.
 
 ### Sign in again after the authorization server changes
 

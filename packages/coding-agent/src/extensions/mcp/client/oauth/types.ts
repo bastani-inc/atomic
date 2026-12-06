@@ -80,6 +80,14 @@ export interface OAuthCredentialBinding {
 	issuer: string;
 	tokenEndpoint: string;
 	resource?: string;
+	/**
+	 * The revocation endpoint (RFC 7009) that the metadata advertised when the credentials were issued. Recorded,
+	 * not compared: a sign-out revokes there or at the one the issuer's own metadata names, never at one that
+	 * another metadata source names later.
+	 */
+	revocationEndpoint?: string;
+	/** The client the credentials were issued to. Recorded, not compared; a sign-out revokes only with this client. */
+	clientId?: string;
 }
 
 export interface OAuthDiscoveryState {

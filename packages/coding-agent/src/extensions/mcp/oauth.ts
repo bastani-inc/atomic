@@ -814,8 +814,8 @@ export async function signOutMcpServer(options: {
 			return revokeStoredGrant({
 				tokens: state?.tokens,
 				binding: state?.issuedBy,
-				clientInformation: configuredClient ?? state?.clientInformation,
-				authorizationServerMetadataUrl: settings.authServerMetadataUrl,
+				storedClient: state?.clientInformation,
+				configuredClient,
 				fetch: timedFetch(options.fetch),
 			});
 		},
@@ -839,6 +839,11 @@ export function describeSignOut(name: string, result: McpSignOutResult): { messa
 	switch (revocation.outcome) {
 		case "revoked":
 			return { message: `${signedOut} and revoked its sign-in at ${show(revocation.issuer)}.`, warning: false };
+		case "refresh-revoked":
+			return {
+				message: `${signedOut} and revoked its refresh token at ${show(revocation.issuer)}. That server doesn't revoke access tokens, so the last access token may keep working until it expires.`,
+				warning: true,
+			};
 		case "nothing-stored":
 			return { message: `${signedOut}.`, warning: false };
 		case "not-offered":
@@ -853,7 +858,12 @@ export function describeSignOut(name: string, result: McpSignOutResult): { messa
 			};
 		case "server-changed":
 			return {
-				message: `${signedOut}. Its OAuth authorization server is now ${show(revocation.current)}, not ${show(revocation.issuer)}, which issued the sign-in, so Atomic didn't send the sign-in anywhere to revoke it. ${revokeYourself(show(revocation.issuer))}`,
+				message: `${signedOut}. ${show(revocation.issuer)}, which issued the sign-in, now names another token endpoint (${show(revocation.current)}), so Atomic didn't send the sign-in anywhere to revoke it. ${revokeYourself(show(revocation.issuer))}`,
+				warning: true,
+			};
+		case "client-changed":
+			return {
+				message: `${signedOut}. Atomic can't confirm that the OAuth client set for this server is the one the sign-in was issued to, so it didn't send the sign-in anywhere to revoke it. ${revokeYourself(show(revocation.issuer))}`,
 				warning: true,
 			};
 		case "unrecorded":

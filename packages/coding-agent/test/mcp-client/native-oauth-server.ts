@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { LATEST_PROTOCOL_VERSION } from "../../src/extensions/mcp/client/index.js";
 
+/** How a revocation endpoint answers. */
+export type RevocationMode = "ok" | "503" | "refresh-only" | { redirect: string };
+
 /** A 503 answer, a dropped connection, or no answer at all. */
 export type RefreshFailure = "503" | "network error" | "stall";
 
@@ -44,7 +47,9 @@ export async function startOAuthMcpServer(
 	let authorizationServers: string[] | undefined;
 	let tokenRedirect: string | undefined;
 	/** How the revocation endpoint answers; without one, the metadata advertises none. */
-	let revocation: "ok" | "503" | { redirect: string } | undefined;
+	let revocation: RevocationMode | undefined;
+	let tokenEndpointPath = "/token";
+	let metadataHidden = false;
 	const revocations: { token: string; hint: string | null; clientId: string | null }[] = [];
 	let acceptOther: ((token: string) => boolean) | undefined;
 
@@ -110,10 +115,13 @@ export async function startOAuthMcpServer(
 					authorization_servers: authorizationServers ?? [origin],
 				});
 			case "/.well-known/oauth-authorization-server":
+			// The same document, for `oauth.authServerMetadataUrl`; it stays when the well-known one is hidden.
+			case "/custom-metadata.json":
+				if (metadataHidden && url.pathname !== "/custom-metadata.json") break;
 				return json(response, 200, {
 					issuer: origin,
 					authorization_endpoint: `${origin}/authorize`,
-					token_endpoint: `${origin}/token`,
+					token_endpoint: `${origin}${tokenEndpointPath}`,
 					registration_endpoint: `${origin}/register`,
 					response_types_supported: ["code"],
 					code_challenge_methods_supported: ["S256"],
@@ -147,6 +155,9 @@ export async function startOAuthMcpServer(
 				if (revocation === "503") {
 					response.writeHead(503, { "content-type": "text/plain" }).end("Service Unavailable");
 					return;
+				}
+				if (revocation === "refresh-only" && params.get("token_type_hint") === "access_token") {
+					return json(response, 400, { error: "unsupported_token_type" });
 				}
 				refreshTokens.delete(token);
 				validTokens.delete(token);
@@ -189,9 +200,8 @@ export async function startOAuthMcpServer(
 				log.push("token refresh");
 				return json(response, 200, issueTokens());
 			}
-			default:
-				response.writeHead(404).end();
 		}
+		response.writeHead(404).end();
 	};
 
 	const server: Server = createServer((request, response) => {
@@ -235,9 +245,20 @@ export async function startOAuthMcpServer(
 		acceptTokens: (accept: ((token: string) => boolean) | undefined) => {
 			acceptOther = accept;
 		},
-		/** Advertise a revocation endpoint (RFC 7009) that revokes, fails with 503, or redirects; `undefined` advertises none. */
-		offerRevocation: (mode: "ok" | "503" | { redirect: string } | undefined) => {
+		/**
+		 * Advertise a revocation endpoint (RFC 7009) that revokes, fails with 503, redirects, or revokes only refresh
+		 * tokens; `undefined` advertises none.
+		 */
+		offerRevocation: (mode: RevocationMode | undefined) => {
 			revocation = mode;
+		},
+		/** The metadata names `path` as the token endpoint from now on. */
+		moveTokenEndpoint: (path: string) => {
+			tokenEndpointPath = path;
+		},
+		/** The well-known metadata answers 404 from now on, as for a server that publishes none. */
+		hideMetadata: () => {
+			metadataHidden = true;
 		},
 		/** Revocation requests, in the order they arrived. */
 		revocations,
