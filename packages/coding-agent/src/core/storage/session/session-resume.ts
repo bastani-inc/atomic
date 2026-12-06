@@ -44,8 +44,14 @@ const DELIVERY_OP_TYPE = "atomic-pooled-delivery-op";
 
 type ResumeJump = readonly [startSeq: number, endSeq: number, parentSeq: number];
 type ResumeCompaction = readonly [seq: number, firstKeptSeq: number, coveredSeq: number];
-/** Rebuild older projections once to recover prior task aliases and the exact records named by active checkouts. */
-const RESUME_INDEX_VERSION = 11;
+/**
+ * Version 12 no longer pairs each acknowledged task completion with its intent, so the index stays the same size however
+ * many completions a session acknowledged (#7133). Version 11 differs from it only by those pairs: see
+ * {@link resumeIndexAt}.
+ */
+const RESUME_INDEX_VERSION = 12;
+/** The index the releases before version 12 saved: a version 12 index with an `acks` list of intent/ack pairs. */
+const PAIRED_RESUME_INDEX_VERSION = 11;
 
 type SnapshotHead = readonly [seq: number, snapshotId: string];
 /**
@@ -93,12 +99,12 @@ export interface SessionResumeIndex {
 	readonly compactions: readonly ResumeCompaction[];
 	readonly nameSeq?: number;
 	readonly summarySeq?: number;
-	readonly intents: readonly (readonly [completionId: string, seq: number])[];
 	/**
-	 * The acknowledgement of each acknowledged completion intent, on any branch. A resume that loads the intent loads
-	 * its acknowledgement too, so a completion acknowledged on another branch is not delivered again.
+	 * The pending task completions: each completion whose latest intent or acknowledgement, over every branch in seq
+	 * order, is an intent, with that intent's seq. A whole read reports the same completions pending. A resume holds
+	 * each of these intents and reports the other intents it holds as acknowledged (`acknowledgedIntentIds`).
 	 */
-	readonly acks: readonly (readonly [intentSeq: number, ackSeq: number])[];
+	readonly intents: readonly (readonly [completionId: string, seq: number])[];
 	readonly state: string;
 	readonly universal: readonly number[];
 	readonly lastStateSeq: number;
@@ -359,7 +365,6 @@ type ResumeProtocolIndex = Pick<
 	| "pending"
 	| "parks"
 	| "intents"
-	| "acks"
 	| "snapshotHeads"
 	| "snapshotPins"
 >;
@@ -376,7 +381,6 @@ class ResumeProtocols {
 	readonly pending: Record<string, number>;
 	readonly parks: Record<string, { seq: number; remaining: readonly string[]; notified: readonly number[] }>;
 	readonly intents: Map<string, number>;
-	readonly acks: (readonly [number, number])[];
 	readonly snapshotHeads: Record<string, SnapshotHeads>;
 	readonly snapshotPins: Set<string>;
 	constructor(previous?: ResumeProtocolIndex) {
@@ -392,7 +396,6 @@ class ResumeProtocols {
 		this.pending = { ...previous?.pending };
 		this.parks = { ...previous?.parks };
 		this.intents = new Map(previous?.intents ?? []);
-		this.acks = [...(previous?.acks ?? [])];
 		this.snapshotHeads = { ...previous?.snapshotHeads };
 		this.snapshotPins = new Set(previous?.snapshotPins ?? []);
 	}
@@ -437,8 +440,6 @@ class ResumeProtocols {
 		const completionId = completionIdOf(entry);
 		if (completionId === undefined || entry.type !== "custom") return;
 		if (entry.customType === TASK_COMPLETION_ACK_TYPE) {
-			const intentSeq = this.intents.get(completionId);
-			if (intentSeq !== undefined) this.acks.push([intentSeq, seq]);
 			this.intents.delete(completionId);
 			this.settle(`notice:${completionId}`);
 		}
@@ -595,7 +596,6 @@ class ResumeProtocols {
 			pending: this.pending,
 			parks: this.parks,
 			intents: [...this.intents],
-			acks: this.acks,
 			snapshotHeads: this.snapshotHeads,
 			snapshotPins: [...this.snapshotPins],
 		};
@@ -829,9 +829,12 @@ const UPGRADABLE_RESUME_INDEX_VERSION = 5;
  * The format `sessionResumeUpgrade` produces. Any other current version disables the upgrade (a full rebuild
  * follows) until the upgrade is checked against that version's fold.
  */
-const UPGRADED_RESUME_INDEX_VERSION = 11;
+const UPGRADED_RESUME_INDEX_VERSION = 12;
 
-/** A version-5 index: admissions are keys, and the fields an upgrade derives are absent or in an older form. */
+/**
+ * A version-5 index: admissions are keys, the fields an upgrade derives are absent or in an older form, and the intent
+ * and acknowledgement pairs version 12 no longer keeps are present, which the upgrade drops.
+ */
 export type UpgradableSessionResumeIndex = Omit<
 	SessionResumeIndex,
 	| "version"
@@ -845,7 +848,11 @@ export type UpgradableSessionResumeIndex = Omit<
 	| "snapshotHeads"
 	| "snapshotPins"
 	| "snapshotRecords"
-> & { readonly version: typeof UPGRADABLE_RESUME_INDEX_VERSION; readonly admissions: readonly string[] };
+> & {
+	readonly version: typeof UPGRADABLE_RESUME_INDEX_VERSION;
+	readonly admissions: readonly string[];
+	readonly acks: readonly (readonly [number, number])[];
+};
 
 const isObject = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -990,7 +997,6 @@ export function isSessionResumeIndex(value: unknown, lastSeq: number): value is 
 			(index.damagedHistoryLinks !== true && index.jumps.every((jump) => jump?.[2] >= 0))) &&
 		Array.isArray(index.compactions) &&
 		Array.isArray(index.intents) &&
-		Array.isArray(index.acks) &&
 		typeof index.state === "string" &&
 		typeof index.lastStateSeq === "number" &&
 		typeof index.settingsHistory === "string" &&
@@ -1007,6 +1013,20 @@ export function isSessionResumeIndex(value: unknown, lastSeq: number): value is 
 		Array.isArray(index.extensionState) &&
 		index.extensionState.every((seq) => Number.isSafeInteger(seq) && seq > 0 && seq <= lastSeq)
 	);
+}
+
+/**
+ * The saved index `value` of a session whose last entry is `lastSeq`, in this version's format, or undefined when it is
+ * not a current one. A version 11 index, which only adds the intent/ack pairs, is read without them: the next write
+ * of the session saves it in this format, smaller, and nothing is folded again (#7133).
+ */
+export function resumeIndexAt(value: unknown, lastSeq: number): SessionResumeIndex | undefined {
+	if (isSessionResumeIndex(value, lastSeq)) return value;
+	if (!isObject(value)) return undefined;
+	const { acks, ...rest } = value as Record<string, unknown>;
+	if (rest.version !== PAIRED_RESUME_INDEX_VERSION || !Array.isArray(acks)) return undefined;
+	const index = { ...rest, version: RESUME_INDEX_VERSION };
+	return isSessionResumeIndex(index, lastSeq) ? index : undefined;
 }
 
 function branchJump(jumps: readonly ResumeJump[], high: number): number {
@@ -1176,7 +1196,6 @@ export function stateSeqsBefore(index: SessionResumeIndex, fromSeq: number, wind
 	};
 	if (!windowOnly) includeHistory(index.settingsHistory);
 	if (!windowOnly) includeHistory(index.snapshotRefs);
-	for (const [intentSeq, ackSeq] of index.acks) if (seqs.has(intentSeq) && ackSeq < fromSeq) seqs.add(ackSeq);
 	return [...seqs].sort((left, right) => left - right);
 }
 
@@ -1414,14 +1433,8 @@ export function sessionResumePlan(index: SessionResumeIndex, leafSeq = index.lea
 		.filter(([a, b]) => a <= b)
 		.reverse();
 	const inTail = (seq: number) => branch.some(([a, b]) => seq >= a && seq <= b);
-	// An intent in the tail keeps its acknowledgement, even one saved on another branch.
-	const acks = index.acks.filter(([intentSeq, ackSeq]) => inTail(intentSeq) && !inTail(ackSeq));
-	const state = [
-		...new Set([
-			...stateSeqsBefore(index, Number.MAX_SAFE_INTEGER, true).filter((seq) => !inTail(seq)),
-			...acks.map(([, ackSeq]) => ackSeq),
-		]),
-	].sort((left, right) => left - right);
+	// An intent the tail or the state holds whose acknowledgement it leaves out is reported acknowledged instead.
+	const state = stateSeqsBefore(index, Number.MAX_SAFE_INTEGER, true).filter((seq) => !inTail(seq));
 	const candidates = deferChildren ? new Set(childCatalogCut(index).seqs) : undefined;
 	const children = candidates ? state.filter((seq) => candidates.has(seq)) : [];
 	const settings =
@@ -1441,13 +1454,40 @@ export function sessionResumePlan(index: SessionResumeIndex, leafSeq = index.lea
 	};
 }
 
-/** The resume fold appends these pairs in acknowledgement sequence order. */
-export function intentForAcknowledgement(index: SessionResumeIndex, ack: number): number | undefined {
+/** A task completion record: the intent or the acknowledgement of completion `completionId`, at seq `seq`. */
+export interface SessionCompletionRecord {
+	readonly seq: number;
+	readonly kind: "intent" | "ack";
+	readonly completionId: string;
+}
+
+/** The completion records of a session before seq `before`, on every branch, in seq order. */
+export type ReadCompletionRecords = (before: number) => AsyncIterable<SessionCompletionRecord>;
+
+/** The completion record `entry` is at `seq`, if it is one. */
+export function completionRecordOf(entry: SessionEntry, seq: number): SessionCompletionRecord | undefined {
+	const completionId = completionIdOf(entry);
+	if (completionId === undefined || entry.type !== "custom") return undefined;
+	if (entry.customType === TASK_COMPLETION_INTENT_TYPE) return { seq, kind: "intent", completionId };
+	if (entry.customType === TASK_COMPLETION_ACK_TYPE) return { seq, kind: "ack", completionId };
+	return undefined;
+}
+
+/**
+ * The intent the acknowledgement at seq `ack` closed, from the pairs a version 11 index keeps in `acks`, in
+ * acknowledgement order. The code of an earlier release that an in-place update caught still calls it with the index it
+ * folded. This version's index keeps no pairs, so it finds none there: see {@link closedIntents}.
+ */
+export function intentForAcknowledgement(
+	index: { readonly acks?: readonly (readonly [intentSeq: number, ackSeq: number])[] },
+	ack: number,
+): number | undefined {
+	const acks = index.acks ?? [];
 	let low = 0;
-	let high = index.acks.length - 1;
+	let high = acks.length - 1;
 	while (low <= high) {
 		const mid = Math.floor((low + high) / 2);
-		const [intentSeq, ackSeq] = index.acks[mid]!;
+		const [intentSeq, ackSeq] = acks[mid]!;
 		if (ackSeq === ack) return intentSeq;
 		if (ackSeq < ack) low = mid + 1;
 		else high = mid - 1;
@@ -1455,20 +1495,62 @@ export function intentForAcknowledgement(index: SessionResumeIndex, ack: number)
 	return undefined;
 }
 
-/** A compaction can fall between intent and delivery. Keep just a display hint for the visible card, never bring an
- * acknowledged intent back into outbox recovery. The existing index pairs intent/ack positions across branches. */
-function* earlierCompletionBatches(
+/**
+ * The intent each acknowledgement of `acks` (its seq, to its completion) closed: the latest record of the same
+ * completion before it, on any branch, when that record is an intent. Add the records in seq order.
+ */
+export function closedIntents(acks: ReadonlyMap<number, string>): {
+	add(record: SessionCompletionRecord): void;
+	readonly closed: ReadonlyMap<number, number>;
+	readonly through: number;
+} {
+	const ids = new Set(acks.values());
+	const open = new Map<string, number>();
+	const closed = new Map<number, number>();
+	let through = 0;
+	for (const seq of acks.keys()) through = Math.max(through, seq);
+	return {
+		add({ seq, kind, completionId }) {
+			if (!ids.has(completionId)) return;
+			if (kind === "intent") {
+				open.set(completionId, seq);
+				return;
+			}
+			const intent = open.get(completionId);
+			if (intent !== undefined && acks.get(seq) === completionId) closed.set(seq, intent);
+			open.delete(completionId);
+		},
+		closed,
+		through,
+	};
+}
+
+/** The damaged legacy cards a resumed window holds after a compaction, and the acknowledgements it holds of them. */
+interface EarlierCompletionCards {
+	readonly wanted: Map<string, { entry: SessionEntry; target: LegacyCompletionTarget }[]>;
+	/** Each held acknowledgement of a wanted completion: its seq, to the completion. */
+	readonly acks: ReadonlyMap<number, string>;
+	/** The active branch's ranges of seqs. */
+	readonly ranges: readonly (readonly [number, number])[];
+}
+
+/**
+ * A compaction can fall between intent and delivery. Keep just a display hint for the visible card, never bring an
+ * acknowledged intent back into outbox recovery. Finds the cards and the acknowledgements the window holds of them;
+ * yields every 1024 entries it visits.
+ */
+function* earlierCompletionCards(
 	index: SessionResumeIndex,
 	resume: SessionResume,
 	isProxy?: CompletionProxyCheck,
-): Generator<number[], void, readonly SessionStoredEntry[]> {
+): Generator<void, EarlierCompletionCards | undefined> {
 	const { branch, state, compaction } = resume;
 	const first = branch[0]?.seq ?? 1;
-	if (!compaction || first <= 1 || index.acks.length === 0) return;
+	if (!compaction || first <= 1) return undefined;
 	const wanted = new Map<string, { entry: SessionEntry; target: LegacyCompletionTarget }[]>();
 	let visited = 0;
 	for (const { entry, seq } of branch) {
-		if (++visited % 1024 === 0) yield [];
+		if (++visited % 1024 === 0) yield;
 		if (seq < compaction.retainedStartSeq || entry.type !== "custom_message") continue;
 		const target = legacyCompletionTarget(entry, isProxy);
 		if (target) {
@@ -1477,24 +1559,34 @@ function* earlierCompletionBatches(
 			wanted.set(target.id, group);
 		}
 	}
-	if (!wanted.size) return;
+	if (!wanted.size) return undefined;
 	const ranges = branchRanges(index, index.leafSeq);
-	const knownAcks = new Map<number, string>();
+	const acks = new Map<number, string>();
 	for (const rows of [branch, state])
 		for (const { entry, seq } of rows) {
-			if (++visited % 1024 === 0) yield [];
-			if (entry.type !== "custom") continue;
-			const id = completionIdOf(entry);
-			if (id === undefined || !wanted.has(id)) continue;
-			if (entry.customType === TASK_COMPLETION_INTENT_TYPE && onBranch(ranges, seq)) wanted.delete(id);
-			if (entry.customType === TASK_COMPLETION_ACK_TYPE) knownAcks.set(seq, id);
+			if (++visited % 1024 === 0) yield;
+			const record = completionRecordOf(entry, seq);
+			if (record === undefined || !wanted.has(record.completionId)) continue;
+			if (record.kind === "intent" && onBranch(ranges, seq)) wanted.delete(record.completionId);
+			if (record.kind === "ack") acks.set(seq, record.completionId);
 		}
 	// Only a loaded acknowledgement identifies which earlier intent to read. Don't search other receipts.
-	if (!wanted.size || !knownAcks.size) return;
+	return wanted.size && acks.size ? { wanted, acks, ranges } : undefined;
+}
+
+/** Read, in batches, the earlier intents on the branch that the held acknowledgements of `cards` closed. */
+function* earlierCompletionBatches(
+	resume: SessionResume,
+	cards: EarlierCompletionCards,
+	closed: ReadonlyMap<number, number>,
+	isProxy?: CompletionProxyCheck,
+): Generator<number[], void, readonly SessionStoredEntry[]> {
+	const first = resume.branch[0]?.seq ?? 1;
+	const { wanted, acks, ranges } = cards;
 	let batch: number[] = [];
-	let remaining = knownAcks.size;
-	for (const [ack, id] of knownAcks) {
-		const intent = wanted.has(id) ? intentForAcknowledgement(index, ack) : undefined;
+	let remaining = acks.size;
+	for (const [ack, id] of acks) {
+		const intent = wanted.has(id) ? closed.get(ack) : undefined;
 		if (intent !== undefined && intent < first && onBranch(ranges, intent)) batch.push(intent);
 		remaining--;
 		if (batch.length < 16 && remaining % 1024 !== 0) continue;
@@ -1512,13 +1604,54 @@ function* earlierCompletionBatches(
 	}
 }
 
-/** Resolve old display evidence in the same store revision as the branch, without reading any intervening messages. */
+/** How many entries a store without {@link ReadCompletionRecords} reads at once to find completion records. */
+const COMPLETION_RECORD_BATCH = 256;
+
+/**
+ * Resolve old display evidence in the same store revision as the branch, without reading any intervening messages,
+ * unless the window holds a damaged legacy card after a compaction and an acknowledgement of it: then the session's
+ * completion records say which earlier intent each such acknowledgement closed. `records` finds them; without it they
+ * are read with `read`, a batch of entries at a time. False, as from `read`, when the store changed meanwhile.
+ */
 export async function readEarlierCompletionIntents(
 	index: SessionResumeIndex,
 	resume: SessionResume,
 	read: (seqs: number[]) => Promise<readonly SessionStoredEntry[] | undefined>,
+	records?: ReadCompletionRecords,
 ): Promise<boolean> {
-	const batches = earlierCompletionBatches(index, resume);
+	const finding = earlierCompletionCards(index, resume);
+	let found = finding.next();
+	while (!found.done) {
+		await yieldTurn();
+		found = finding.next();
+	}
+	const cards = found.value;
+	if (cards === undefined) return true;
+	const closing = closedIntents(cards.acks);
+	try {
+		if (records) {
+			let visited = 0;
+			for await (const record of records(closing.through + 1)) {
+				closing.add(record);
+				if (++visited % 1024 === 0) await yieldTurn();
+			}
+		} else {
+			for (let from = 1; from <= closing.through; from += COMPLETION_RECORD_BATCH) {
+				const count = Math.min(COMPLETION_RECORD_BATCH, closing.through - from + 1);
+				const rows = await read(Array.from({ length: count }, (_, i) => from + i));
+				if (!rows) return false;
+				for (const { entry, seq } of rows) {
+					const record = completionRecordOf(entry, seq);
+					if (record) closing.add(record);
+				}
+				await yieldTurn();
+			}
+		}
+	} catch {
+		// A damaged or unreadable old receipt must not make an otherwise readable conversation fail to open.
+		return true;
+	}
+	const batches = earlierCompletionBatches(resume, cards, closing.closed);
 	let batch = batches.next();
 	while (!batch.done) {
 		// A damaged or unreadable old receipt must not make an otherwise readable conversation fail to open.
@@ -1603,8 +1736,37 @@ export function sessionResumeFrom(
 				returned.map((held) => held.entry),
 				settledKey(index),
 			),
+			...acknowledgedIntentsOf(index, returned),
 		},
 	};
+}
+
+/**
+ * Of the task completion intents `held` holds, in seq order, the entry IDs of those whose completion is not pending
+ * and whose acknowledgement `held` leaves out: the session acknowledged the completion, or saved its intent again, in
+ * entries outside the window, on this branch or another (#7133). A whole read finds each of them settled.
+ */
+function acknowledgedIntentsOf(
+	index: Pick<SessionResumeIndex, "intents">,
+	held: readonly SessionStoredEntry[],
+): Pick<SessionRecoveryState, "acknowledgedIntentIds"> {
+	const pending = new Map(index.intents);
+	const unclosed = new Map<string, string[]>();
+	const pendingIds = new Set<string>();
+	for (const { entry, seq } of held) {
+		const record = completionRecordOf(entry, seq);
+		if (record === undefined) continue;
+		if (record.kind === "ack") {
+			unclosed.delete(record.completionId);
+			continue;
+		}
+		if (pending.get(record.completionId) === seq) pendingIds.add(entry.id);
+		else unclosed.set(record.completionId, [...(unclosed.get(record.completionId) ?? []), entry.id]);
+	}
+	const acknowledgedIntentIds: string[] = [];
+	for (const [completionId, ids] of unclosed)
+		if (!pending.has(completionId)) for (const id of ids) if (!pendingIds.has(id)) acknowledgedIntentIds.push(id);
+	return acknowledgedIntentIds.length > 0 ? { acknowledgedIntentIds } : {};
 }
 
 /** Whether the active branch settled `key`, read from the index once something asks. */
@@ -1685,9 +1847,20 @@ export function sessionResumeOf(
 	const state = plan.state.map((seq) => ({ seq, entry: entries[seq - 1]! }));
 	const resume = sessionResumeFrom(selected, header, branch, state, leafSeq > 0 ? entries[leafSeq - 1]!.id : null);
 	if (resume.compaction) {
-		const batches = earlierCompletionBatches(selected, resume, isProxy);
-		for (let batch = batches.next(); !batch.done; )
-			batch = batches.next(batch.value.map((seq) => ({ seq, entry: entries[seq - 1]! })));
+		const finding = earlierCompletionCards(selected, resume, isProxy);
+		let found = finding.next();
+		while (!found.done) found = finding.next();
+		const cards = found.value;
+		if (cards) {
+			const closing = closedIntents(cards.acks);
+			for (let seq = 1; seq <= closing.through; seq++) {
+				const record = completionRecordOf(entries[seq - 1]!, seq);
+				if (record) closing.add(record);
+			}
+			const batches = earlierCompletionBatches(resume, cards, closing.closed, isProxy);
+			for (let batch = batches.next(); !batch.done; )
+				batch = batches.next(batch.value.map((seq) => ({ seq, entry: entries[seq - 1]! })));
+		}
 	}
 	return resume;
 }
