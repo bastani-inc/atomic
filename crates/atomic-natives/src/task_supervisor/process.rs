@@ -4020,7 +4020,8 @@ mod tests {
 		let mut store = OutputStore::new(path, 4, 8, 20);
 		store.background();
 		let mode = std::fs::metadata(&store.path).unwrap().permissions().mode() & 0o777;
-		assert_eq!(mode, 0o600, "a spool other accounts can read: mode {mode:o}");
+		// A stricter umask may also clear owner bits; what matters is that the group and others get none.
+		assert_eq!(mode & 0o077, 0, "a spool other accounts can reach: mode {mode:o}");
 	}
 
 	/// What a page reads, as its chunks' bytes and its omitted ranges.
