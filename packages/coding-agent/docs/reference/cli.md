@@ -31,7 +31,6 @@ A subcommand does one job and exits without starting a session. The following ta
 | [`atomic intercom <command>`](#intercom-commands) | Show, restart, or upgrade this machine's Intercom broker |
 | [`atomic blueprint cache-key`](#blueprint-commands) | Print cache keys and paths for a runner's cache action (actions/cache) |
 | [`atomic blueprint prebuild`](#blueprint-commands) | Prebuild a repository into an idle worktree for later resume |
-| [`atomic blockdiff <command>`](#blockdiff) | Create, apply, inspect, or probe block-level file diffs (.bdiff) |
 
 Run `atomic <command> --help` to print a subcommand's full syntax and options.
 
@@ -39,7 +38,7 @@ Run `atomic <command> --help` to print a subcommand's full syntax and options.
 
 Atomic parses the command line by the following rules:
 
-- **Space-separated values:** Built-in CLI options require space-separated values (`--model gpt-4o`). Passing `--flag=value` (such as `--model=gpt-4o` or `--mode=json`) is not supported for built-in flags and fails with `Error: Unknown option`. Only extension-registered flags, `atomic auth print-bearer-token --min-expiry=...`, `atomic blueprint cache-key --format=...`, and `atomic blockdiff` options (`--base=...`, `--engine=...`, `--expected-base-sha256=...`) accept `=`.
+- **Space-separated values:** Built-in CLI options require space-separated values (`--model gpt-4o`). Passing `--flag=value` (such as `--model=gpt-4o` or `--mode=json`) is not supported for built-in flags and fails with `Error: Unknown option`. Only extension-registered flags, `atomic auth print-bearer-token --min-expiry=...`, and `atomic blueprint cache-key --format=...` accept `=`.
 - **End-of-options terminator (`--`):** Use `--` when positional prompt text begins with `-`, `--`, or `@`. Every argument after `--` is treated as literal message text rather than an option or `@file` argument:
 
   ```bash
@@ -609,77 +608,6 @@ Each entry includes a key, restore prefix, and paths. `--format github-output` (
 `atomic blueprint prebuild` restores the committed `HEAD` of `dir` (only committed files; untracked or ignored files such as `.env` are not copied) into a new restored worktree, runs its `initialize` and `maintenance` blueprints, and leaves the worktree idle for the next resume to claim. `--park` moves `"build"` paths from `resume.cache` into the seed directory saved by the `build` cache entry.
 
 Because `prebuild` executes project code, the project must be trusted or `--approve` (`-a`) must be passed (`--no-approve` / `-na` is not accepted). It prints restore and step timings on stderr, exits `2` on usage errors, and exits `1` if the project is untrusted, the checkout has no remote or has uncommitted changes to tracked files, or a step fails (keeping earlier worktrees and seeds). See [Prebuilt worktrees](/guides/resume-on-any-machine#prebuilt-worktrees).
-
-## Blockdiff commands {#blockdiff}
-
-The `atomic blockdiff` subcommands have the following syntax:
-
-```bash
-atomic blockdiff create <bdiff_output> <target_file> [--base <base_file>] [--engine auto|metadata-only|content] [--verify] [--json]
-atomic blockdiff apply <bdiff_input> <target_file> [--base <base_file> | --no-base] [--expected-base-sha256 <hex>] [--verify] [--json]
-atomic blockdiff view <input_file> [offset] [--json]
-atomic blockdiff probe [dir] [--json]
-```
-
-`atomic blockdiff` creates, applies, and inspects `.bdiff` files—a compact binary format that stores only the 4 KiB blocks where a file differs from a base file (or only the non-zero blocks of a sparse file when `--base` is omitted). Hosts that sleep and wake virtual machines can use `atomic blockdiff` directly to snapshot and restore VM disk images without copying unchanged blocks.
-
-### How engines are chosen
-
-Every engine produces and applies the exact same `.bdiff` file format, so a `.bdiff` created on one OS or filesystem can always be applied on another:
-
-| Engine | When selected by `--engine auto` | How it works |
-| --- | --- | --- |
-| `metadata-only` | Linux XFS (`reflink=1`), Linux btrfs (verified by a copy-on-write divergence probe) | Reads filesystem extent maps (`FIEMAP`) and reflinks changed blocks without copying file data. |
-| `content` | Linux ext4, tmpfs, overlayfs, XFS (`reflink=0`), macOS (APFS and HFS+), Windows (NTFS, ReFS, and Dev Drive), other filesystems | Compares 4 KiB blocks by content and writes only differing blocks. |
-
-Pass `--engine metadata-only` if you want `create` to fail fast rather than fall back to reading file bytes on a filesystem without reflink support.
-
-### Examples
-
-Check which engine Atomic uses for a directory:
-
-```bash
-atomic blockdiff probe /var/lib/vms
-```
-
-Snapshot a VM disk image relative to its base image:
-
-```bash
-atomic blockdiff create session.bdiff vm1.img --base base.img
-```
-
-Rebuild a disk image from the base and diff, verifying the base file's SHA-256 checksum first:
-
-```bash
-atomic blockdiff apply session.bdiff vm2.img --base base.img \
-  --expected-base-sha256 "$(sha256sum base.img | awk '{print $1}')"
-```
-
-Compactify a sparse file (omitting zero holes) and restore it later without `--base`:
-
-```bash
-atomic blockdiff create compact.bdiff sparse-disk.img
-atomic blockdiff apply compact.bdiff restored-disk.img
-```
-
-Inspect a `.bdiff` file's header and ranges (or highlight the range covering a hex offset), or inspect a regular file's filesystem extents (Linux only):
-
-```bash
-atomic blockdiff view session.bdiff
-atomic blockdiff view session.bdiff 0x10000
-atomic blockdiff view vm1.img   # Linux only (FIEMAP extents)
-```
-
-### Safety and exit codes
-
-`atomic blockdiff` protects its output files and reports failures as follows:
-
-- `create` and `apply` write to a temporary file (`O_TMPFILE` + `linkat` on Linux where supported, so a `SIGKILL` leaves no file behind; elsewhere a mode-`0600` `O_EXCL` temporary file with automatic dead-process orphan cleanup), sync it to disk, and atomically replace the destination.
-- On the `metadata-only` engine, `create` reflinks extents without reading data blocks; pass `--verify` to `create` or `apply` to read back and SHA-256 hash the output before publishing so unreadable storage blocks fail immediately without leaving a file at the destination path.
-- `apply` validates the `.bdiff` header, range alignment, bounds, file length, and the actual base file size before writing anything. Omitting `--base` when `header.base_size > 0` is refused with `Error (BASE_SIZE_MISMATCH): ...`.
-- Upstream `blockdiff create <out> <target>` (without `--base`) records `base_size = target_size` instead of `0`, which is indistinguishable in the header from a diff against a same-size base. Atomic writes `base_size = 0` for no-base compact files; to apply an upstream compact file without a base, pass `--no-base` explicitly. `--no-base` is a user assertion valid **only** for self-contained compact files made without `--base` (never pass `--no-base` on a delta diff created against a real base file, or Atomic fills the unchanged blocks with zeros).
-- Because the `.bdiff` format does not embed a base checksum, without `--expected-base-sha256` `apply` checks only the base file's size (so a different base file of the exact same size would apply without error). Always pass `--expected-base-sha256` whenever the base file is not content-addressed or could have changed.
-- Exit codes: `0` on success, `1` on an I/O, verification, corrupt-input, or unsupported-engine error, and `2` on invalid CLI arguments.
 
 ## Environment variables
 
