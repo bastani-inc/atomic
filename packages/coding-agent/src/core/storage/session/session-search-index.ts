@@ -763,8 +763,8 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	private merging: Promise<void> | undefined;
 	/** False once a merge found that this role may not merge the pending list, which autovacuum then merges. */
 	private mayMerge = true;
-	/** The connection the index's queries read on; see `readOn`. */
-	private reads: () => Promise<SqliteDatabase> | SqliteDatabase = () => this.database;
+	/** The connection the index's queries of a session read on; see `readOn`. */
+	private reads: (sessionId: string) => Promise<SqliteDatabase> | SqliteDatabase = () => this.database;
 
 	private constructor(database: SqliteDatabase, sessionTables: SessionTables, tables: SearchTables) {
 		this.database = database;
@@ -902,15 +902,16 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 	}
 
 	/**
-	 * Runs the index's read queries (`coverage`, `candidates`) on the connection `reader` gives, such as a store's reader
-	 * connection beside its writes; writes stay on the database the index opened on.
+	 * Runs the index's read queries of a session (`coverage`, `candidates`) on the connection `reader` gives for it, such
+	 * as a store's reader connection beside its writes once the session's own writes have settled; writes stay on the
+	 * database the index opened on.
 	 */
-	readOn(reader: () => Promise<SqliteDatabase> | SqliteDatabase): void {
+	readOn(reader: (sessionId: string) => Promise<SqliteDatabase> | SqliteDatabase): void {
 		this.reads = reader;
 	}
 
 	async coverage(sessionId: string, format: number): Promise<SessionSearchCoverage | undefined> {
-		const row = await (await this.reads()).get<CoverageRow>(
+		const row = await (await this.reads(sessionId)).get<CoverageRow>(
 			`SELECT s.last_seq, s.revision AS session_revision, st.sid, st.format, st.indexed_seq, st.revision AS generation
 			FROM ${this.sessionTables.sessions} s
 			LEFT JOIN ${this.tables.state} st ON st.session_id = s.id
@@ -1185,7 +1186,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 		const sets = normalizeSets(anyOf);
 		const cappedTo = Math.min(toSeq, SEQ_SPACE - 1);
 		const sqlFrom = Math.max(0, fromSeq);
-		const database = await this.reads();
+		const database = await this.reads(sessionId);
 		if (sets.length === 0 || limit <= 0 || sqlFrom > cappedTo) {
 			const state = await database.get<SearchStateRow>(stateStatement.sql, ...stateStatement.params);
 			signal?.throwIfAborted();

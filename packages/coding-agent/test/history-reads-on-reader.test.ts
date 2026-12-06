@@ -6,9 +6,11 @@ import { afterEach, beforeEach, describe, it } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
 import type { SqliteDatabase, SqliteRow, SqliteValue } from "../src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
+import { StoreClosedError } from "../src/core/storage/session/errors.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import { SESSION_FORMAT_VERSION, type SessionStore } from "../src/core/storage/session/types.js";
 import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
+import { HISTORY_TEXT_FORMAT } from "../src/core/tools/history-session.js";
 import type { InternalSearchRequest } from "../src/core/tools/resource-selectors.js";
 
 const PROJECT = resolve("/projects/history-reads");
@@ -131,23 +133,65 @@ describe("history:// reads beside appends (#7111)", () => {
 		}
 	}, 120_000);
 
-	it("finds an entry this store started appending before the search began", async () => {
-		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
-		const store = await SqlSessionStore.open(raw);
-		try {
-			await store.create(header("own"), [message(1, "first")]);
-			const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => withoutSearchIndex(store) });
-			for (let seq = 2; seq <= 21; seq++) {
-				const appended = store.append("own", [message(seq, `marker-${seq}`)], { expectSeq: seq - 1 });
-				const found = (await router.search!("history://sessions/own", request(`marker-${seq}\\b`))) ?? "";
-				await appended;
-				assert.match(found, new RegExp(`^history://sessions/own:${seq}: marker-${seq}$`, "m"));
+	for (const indexed of [false, true])
+		it(`finds an entry this store started appending before the search began${indexed ? ", through the search index" : ""}`, async () => {
+			const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+			const store = await SqlSessionStore.open(raw);
+			try {
+				await store.create(header("own"), [message(1, "first")]);
+				const router = createHistoryRouter({
+					cwd: PROJECT,
+					sessionStore: () => (indexed ? store : withoutSearchIndex(store)),
+				});
+				for (let seq = 2; seq <= 21; seq++) {
+					const appended = store.append("own", [message(seq, `marker-${seq}`)], { expectSeq: seq - 1 });
+					// A literal the index can look up, and a pattern it cannot.
+					const pattern = indexed ? `marker-${seq}` : `marker-${seq}\\b`;
+					const found = (await router.search!("history://sessions/own", request(pattern))) ?? "";
+					await appended;
+					assert.match(found, new RegExp(`^history://sessions/own:${seq}: marker-${seq}$`, "m"));
+				}
+			} finally {
+				await store.close();
+				await raw.close();
 			}
-		} finally {
+		});
+
+	it("opens no reader for a read that comes after the store closed", async () => {
+		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		let readersOpened = 0;
+		const counted = new Proxy(raw, {
+			get(target, key) {
+				if (key === "openReader" && target.openReader !== undefined)
+					return async () => {
+						readersOpened++;
+						return target.openReader!();
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const store = await SqlSessionStore.open(counted);
+		try {
+			await store.create(header("closing"), [message(1, "first")]);
+			const index = store.searchIndex!;
+			await index.coverage("closing", HISTORY_TEXT_FORMAT);
+			assert.equal(readersOpened, 1);
+			// A write that waits behind a long statement, so a page read of its session waits for it while the store closes.
+			const busy = raw.get(countingRows(await countingRowsFor(raw, 100)));
+			const appended = store.append("closing", [message(2, "second")], { expectSeq: 1 });
+			const read = store.readEntryRange!("closing", { fromSeq: 1, toSeq: 2 });
 			await store.close();
+			await busy;
+			await appended;
+			await assert.rejects(read, StoreClosedError);
+			await assert.rejects(index.coverage("closing", HISTORY_TEXT_FORMAT), StoreClosedError);
+			assert.equal(readersOpened, 1, "no reader opened after the store closed");
+		} finally {
 			await raw.close();
 		}
 	});
+
 	it("pages through a session that grows while it is searched, with no gap and no repeat", async () => {
 		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 		const store = await SqlSessionStore.open(raw);

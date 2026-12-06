@@ -925,7 +925,7 @@ export class SqlSessionStore implements SessionStore {
 		this.legacyBlobData = legacyBlobData;
 		if (searchIndex !== undefined) {
 			this.searchIndex = searchIndex;
-			searchIndex.readOn(() => this.readerDatabase());
+			searchIndex.readOn((sessionId) => this.readerFor(sessionId));
 		}
 		registerHistorySnapshot(this, (sessionId, project) => {
 			this.assertOpen();
@@ -1636,12 +1636,25 @@ export class SqlSessionStore implements SessionStore {
 	 * connection, as every read ran before readers, and the next read tries to open one again.
 	 */
 	private readerDatabase(): Promise<SqliteDatabase> | SqliteDatabase {
+		// A closed store opens no reader: none of its shutdown would close it.
+		this.assertOpen();
 		if (this.database.openReader === undefined) return this.database;
 		this.reader ??= this.database.openReader().catch((error: Error) => {
 			this.reader = undefined;
 			throw error;
 		});
 		return this.reader.catch(() => this.database);
+	}
+
+	/**
+	 * The connection a read of session `sessionId` outside a transaction runs on: the reader, beside the store's writes,
+	 * once every write of the session this store started has settled, so the read sees them as a read on the writer
+	 * would have.
+	 */
+	private async readerFor(sessionId: string): Promise<SqliteDatabase> {
+		const unfinished = this.unfinishedWrites.get(sessionId);
+		if (unfinished !== undefined) await Promise.all(unfinished);
+		return this.readerDatabase();
 	}
 
 	/**
@@ -3786,9 +3799,7 @@ $grant$`);
 		// The page is read on the store's reader connection, beside its writes: a burst of history searches would otherwise
 		// queue ahead of every append on the one connection that writes (#7111). It still sees every write of the session
 		// this store started before it.
-		const unfinished = this.unfinishedWrites.get(sessionId);
-		if (unfinished !== undefined) await Promise.all(unfinished);
-		const database = await this.readerDatabase();
+		const database = await this.readerFor(sessionId);
 		// The session's watermark and the page up to it, in one statement and so one snapshot: a read each, in turn, cost
 		// a search a second round trip for every page it reads (#6560). The session's row, joined to a page that may be
 		// empty, is a row with no entry; no row at all is a session that does not exist. The page reads the session's
