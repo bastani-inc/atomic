@@ -1,0 +1,3 @@
+### Added
+
+- Added `blockdiffCloneFile(source, destination)`. On Windows it clones a file into a new file on the same ReFS or Dev Drive volume with `FSCTL_DUPLICATE_EXTENTS_TO_FILE`, so both share the source's whole clusters; only the bytes of a last partial cluster (at most 4 or 64 KiB) are copied. It resolves `false` and leaves nothing where the volume can't share clusters (NTFS) or its file system refuses the clone. It rejects with `IN_USE` while another handle has the source open for writing, and with `IO` when the destination exists (leaving that file as it was) or the clone fails (removing only a partial destination it created). Other platforms reject it with `UNSUPPORTED` ([#7265](https://github.com/bastani-inc/atomic/pull/7265))
