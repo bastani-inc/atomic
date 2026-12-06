@@ -1515,6 +1515,7 @@ On Windows, the native module reads directory ownership and access lists directl
     listSnapshotGenerations, snapshotHead, snapshotStatus
     SnapshotError, isSnapshotError
     SNAPSHOT_POINTER_CUSTOM_TYPE, LEGACY_SNAPSHOT_TOMBSTONE_TYPE, type SessionSnapshotPointer
+    type PrepareSnapshotBaseResult, type SnapshotBasePhase, type SnapshotBaseProgress
 
     // Intercom policies and errors
     IntercomPolicyError, MAX_INTERCOM_REACHABLE_GROUPS
