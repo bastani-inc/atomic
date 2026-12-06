@@ -786,6 +786,46 @@ function windowsPrivilegesError(action: string, detail?: string): SnapshotError 
 	});
 }
 
+/** The guide's list of what each system needs to mount worktree images. */
+const MOUNT_PERMISSIONS_DOCS_URL = "https://docs.bastani.ai/worktree-snapshots#before-you-begin";
+
+/**
+ * PowerShell that stops a script with `NOTADMIN` and exit code 9 when it doesn't run elevated, before it makes or
+ * attaches anything: Windows lets only an Administrator attach a VHDX, and a refusal part way through comes back as a
+ * CIM error that doesn't say so.
+ */
+const WINDOWS_ADMINISTRATOR_GUARD =
+	"if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Write-Output 'NOTADMIN'; exit 9 }";
+
+/** The refusal for a process that isn't elevated, as `WINDOWS_ADMINISTRATOR_GUARD` reports it. */
+function windowsNotAdministratorError(): SnapshotError {
+	return new SnapshotError({
+		code: "privileges",
+		message: `Mounting worktree images on Windows needs an Administrator shell or a mount helper: run Atomic as Administrator, or set snapshots.mountHelper (see ${MOUNT_PERMISSIONS_DOCS_URL}).`,
+		retryable: false,
+	});
+}
+
+/**
+ * What a PowerShell error says, in its first line: without the error record PowerShell prints after it (`At line:`,
+ * the script excerpt, `CategoryInfo`, `FullyQualifiedErrorId`).
+ */
+function powershellErrorText(text: string): string {
+	const first = text.split(/\r?\n/u).find((line) => line.trim() !== "") ?? text;
+	const record = first.search(/\sAt line:/u);
+	return (record >= 0 ? first.slice(0, record) : first).trim();
+}
+
+/** The error for a PowerShell script that failed doing `action`. */
+function windowsCommandFailure(action: string, res: CommandResult): SnapshotError {
+	if (/^NOTADMIN\s*$/mu.test(res.stdout)) return windowsNotAdministratorError();
+	const msg = powershellErrorText(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
+	if (/access is denied|access denied|requires elevation|administrator|unauthorized/iu.test(msg)) {
+		return windowsPrivilegesError(action, msg);
+	}
+	return new SnapshotError({ code: "io", message: `Failed to ${action}: ${msg}`, retryable: false });
+}
+
 async function runLinuxPrivileged(
 	command: string,
 	args: readonly string[],
@@ -2039,6 +2079,7 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number): 
 	const maxMiB = Math.max(16, Math.ceil(sizeBytes / (1024 * 1024)));
 	return [
 		"$ErrorActionPreference = 'Stop'",
+		WINDOWS_ADMINISTRATOR_GUARD,
 		`$img = ${psEscapeSingle(imagePath)}`,
 		`if (Test-Path -LiteralPath $img) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null; Remove-Item -LiteralPath $img -Force }`,
 		`$dpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("atomic-dp-" + [Guid]::NewGuid().ToString("N") + ".txt")`,
@@ -2048,7 +2089,8 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number): 
 		`  $dpOut = (& diskpart.exe /s $dpFile 2>&1 | Out-String)`,
 		`  if ($LASTEXITCODE -ne 0) { throw ("diskpart failed (exit " + $LASTEXITCODE + "): " + $dpOut.Trim()) }`,
 		`} finally {`,
-		`  Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null`,
+		// A cleanup that fails must not replace the error that stopped the script.
+		`  try { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } catch { }`,
 		`  Remove-Item -LiteralPath $dpFile -Force -ErrorAction SilentlyContinue`,
 		`}`,
 	].join("; ");
@@ -2167,6 +2209,7 @@ export function windowsMountImageScript(
 	];
 	return [
 		"$ErrorActionPreference = 'Stop'",
+		WINDOWS_ADMINISTRATOR_GUARD,
 		`$img = ${psEscapeSingle(imagePath)}`,
 		`$mp = ${psEscapeSingle(windowsFolder(mountPoint))}`,
 		`$wantDisk = ${psEscapeSingle(expected ? `{${expected.diskGuid}}` : "")}`,
@@ -2177,7 +2220,7 @@ export function windowsMountImageScript(
 		"$attachedHere = [bool]($pre -and $pre.Attached)",
 		"if (-not $attachedHere) { $clash = $null; if ($wantDisk) { $clash = Get-Disk | Where-Object { $_.Guid -and $_.Guid -ieq $wantDisk } | Select-Object -First 1 }; if (-not $clash -and $wantParts.Count -gt 0) { $p = Get-Partition | Where-Object { $_.Guid -and ($wantParts -icontains $_.Guid) } | Select-Object -First 1; if ($p) { $clash = Get-Disk -Number $p.DiskNumber } }; if ($clash) { Write-Output ('CLASH' + [char]9 + $clash.Location); exit 5 } }",
 		"if (-not $attachedHere) { $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $acl = (& icacls.exe $img /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' ('*' + $sid + ':(M)') 2>&1 | Out-String); if ($LASTEXITCODE -ne 0) { throw ('icacls could not set the access list of ' + $img + ': ' + $acl.Trim()) } }",
-		`try { ${attachAndCheck.join("; ")} } finally { if (-not $ok) { if ($addedPath -and $part) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue }; if ($attachedNow) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } } }`,
+		`try { ${attachAndCheck.join("; ")} } finally { if (-not $ok) { if ($addedPath -and $part) { try { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } catch { } }; if ($attachedNow) { try { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } catch { } } } }`,
 	].join("; ");
 }
 
@@ -2269,7 +2312,9 @@ export async function attachImageReadOnly(
 		signal?.throwIfAborted();
 		const res = await powershell(windowsAttachReadOnlyScript(imagePath, folder));
 		if (res.exitCode !== 0) {
-			throw new Error(`Read-only attach failed for "${imagePath}": ${res.stderr.trim() || res.stdout.trim()}`);
+			throw new Error(
+				`Read-only attach failed for "${imagePath}": ${powershellErrorText(res.stderr.trim() || res.stdout.trim())}`,
+			);
 		}
 		const detach = async (): Promise<void> => {
 			const detached = await powershell(windowsDetachReadOnlyScript(imagePath, folder));
@@ -2653,13 +2698,7 @@ function createWindowsMountController(): SnapshotMountController {
 		);
 	const runPs = async (script: string, action: string, signal?: AbortSignal): Promise<CommandResult> => {
 		const res = await runPsRaw(script, signal);
-		if (res.exitCode !== 0) {
-			const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
-			if (/access is denied|requires elevation|administrator|unauthorized/iu.test(msg)) {
-				throw windowsPrivilegesError(action, msg);
-			}
-			throw new SnapshotError({ code: "io", message: `Failed to ${action}: ${msg}`, retryable: false });
-		}
+		if (res.exitCode !== 0) throw windowsCommandFailure(action, res);
 		return res;
 	};
 
@@ -2678,17 +2717,7 @@ function createWindowsMountController(): SnapshotMountController {
 		const res = await runPsRaw(windowsPrepareMountPointScript(mountPoint));
 		const refusal = windowsMountRefusal(res.exitCode, res.stdout, { imagePath: "", mountPoint });
 		if (refusal) throw refusal;
-		if (res.exitCode !== 0) {
-			const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
-			if (/access is denied|requires elevation|administrator|unauthorized/iu.test(msg)) {
-				throw windowsPrivilegesError(`prepare the mount folder "${mountPoint}"`, msg);
-			}
-			throw new SnapshotError({
-				code: "io",
-				message: `Failed to prepare the mount folder "${mountPoint}": ${msg}`,
-				retryable: false,
-			});
-		}
+		if (res.exitCode !== 0) throw windowsCommandFailure(`prepare the mount folder "${mountPoint}"`, res);
 	};
 
 	const isImageAttached = async (imagePath: string): Promise<boolean> => {
@@ -2736,17 +2765,7 @@ function createWindowsMountController(): SnapshotMountController {
 			const res = await runPsRaw(windowsMountImageScript(imagePath, mountPoint, expected), signal);
 			const refusal = windowsMountRefusal(res.exitCode, res.stdout, { imagePath, mountPoint });
 			if (refusal) throw refusal;
-			if (res.exitCode !== 0) {
-				const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
-				if (/access is denied|requires elevation|administrator|unauthorized/iu.test(msg)) {
-					throw windowsPrivilegesError(`mount VHDX "${imagePath}" at "${mountPoint}"`, msg);
-				}
-				throw new SnapshotError({
-					code: "io",
-					message: `Failed to mount VHDX "${imagePath}" at "${mountPoint}": ${msg}`,
-					retryable: false,
-				});
-			}
+			if (res.exitCode !== 0) throw windowsCommandFailure(`mount VHDX "${imagePath}" at "${mountPoint}"`, res);
 			const previousCwd = cwdToRestoreByMount.get(resolve(mountPoint).toUpperCase());
 			if (previousCwd !== undefined) {
 				cwdToRestoreByMount.delete(resolve(mountPoint).toUpperCase());
@@ -2762,14 +2781,7 @@ function createWindowsMountController(): SnapshotMountController {
 			const res = await runPsRaw(windowsVerifyMountScript(imagePath, mountPoint), signal);
 			const refusal = windowsMountRefusal(res.exitCode, res.stdout, { imagePath, mountPoint });
 			if (refusal) throw refusal;
-			if (res.exitCode !== 0) {
-				const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
-				throw new SnapshotError({
-					code: "io",
-					message: `Failed to check which volume "${mountPoint}" shows: ${msg}`,
-					retryable: false,
-				});
-			}
+			if (res.exitCode !== 0) throw windowsCommandFailure(`check which volume "${mountPoint}" shows`, res);
 		},
 
 		async unmount({ imagePath, mountPoint, force, forceWhenOnlyHeldBy, signal }) {
@@ -2817,15 +2829,7 @@ function createWindowsMountController(): SnapshotMountController {
 			}
 			if (res.exitCode !== 0) {
 				restoreCwd();
-				const msg = res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`;
-				if (/access is denied|requires elevation|administrator|unauthorized/iu.test(msg)) {
-					throw windowsPrivilegesError(`dismount VHDX "${imagePath}"`, msg);
-				}
-				throw new SnapshotError({
-					code: "io",
-					message: `Failed to dismount VHDX "${imagePath}": ${msg}`,
-					retryable: false,
-				});
+				throw windowsCommandFailure(`dismount VHDX "${imagePath}"`, res);
 			}
 			if (movedOff) cwdToRestoreByMount.set(resolve(mountPoint).toUpperCase(), previousCwd);
 			return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;

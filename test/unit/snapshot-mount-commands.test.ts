@@ -499,6 +499,68 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		assert.equal(await controller.isMounted!("C:\\work\\tree"), false);
 	});
 
+	test("a shell that isn't elevated is told at once to run as Administrator or use a mount helper", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const imagePath = join(dir, "image.vhdx");
+		const mountPoint = join(dir, "m");
+		const guard =
+			"if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { Write-Output 'NOTADMIN'; exit 9 }";
+		const refusal =
+			"Mounting worktree images on Windows needs an Administrator shell or a mount helper: run Atomic as Administrator, or set snapshots.mountHelper (see https://docs.bastani.ai/worktree-snapshots#before-you-begin).";
+		respond("powershell.exe", { code: 9, stdout: "NOTADMIN\n" });
+		await assert.rejects(
+			controller.createImage!({ imagePath, sizeBytes: 1024, format: "vhdx-ntfs" }),
+			snapshotErrorWith("privileges", refusal),
+		);
+		const createScript = lastScript();
+		assert.ok(createScript.indexOf(guard) > 0, createScript);
+		assert.ok(createScript.indexOf(guard) < createScript.indexOf("Dismount-DiskImage"), "checked before anything");
+		await assert.rejects(
+			controller.mount({ imagePath, mountPoint, format: "vhdx-ntfs" }),
+			snapshotErrorWith("privileges", refusal),
+		);
+		const mountScript = lastScript();
+		assert.ok(mountScript.indexOf(guard) > 0, mountScript);
+		assert.ok(mountScript.indexOf(guard) < mountScript.indexOf("Mount-DiskImage"), "checked before anything");
+	});
+
+	test("reports what a PowerShell error says, without its error record, and a CIM access denial as privileges", async () => {
+		assert.equal(await fakesAnswer(), true);
+		const dir = makeTempDir();
+		const controller = createDefaultMountController("win32");
+		const imagePath = join(dir, "image.vhdx");
+		const record = [
+			"Dismount-DiskImage : Cannot connect to CIM server. Access denied ",
+			"At line:1 char:923",
+			"+ ... inally {; Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyC ...",
+			"+                ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~",
+			"    + CategoryInfo          : ResourceUnavailable: (MSFT_DiskImage:String) [Dismount-DiskImage], CimJobException",
+			"    + FullyQualifiedErrorId : CimJob_BrokenCimSession,Dismount-DiskImage",
+		].join("\r\n");
+		respond("powershell.exe", { code: 1, stderr: record });
+		await assert.rejects(
+			controller.createImage!({ imagePath, sizeBytes: 1024, format: "vhdx-ntfs" }),
+			snapshotErrorWith(
+				"privileges",
+				`Windows VHDX create VHDX "${imagePath}" requires Administrator privileges. Run in an elevated shell, configure snapshots.mountHelper, or supply a custom mountController hook. (Dismount-DiskImage : Cannot connect to CIM server. Access denied)`,
+			),
+		);
+		respond("powershell.exe", {
+			code: 1,
+			stderr:
+				"Get-Partition : No matching MSFT_Partition objects found At line:1 char:40\r\n+ CategoryInfo : ObjectNotFound",
+		});
+		await assert.rejects(
+			controller.unmount({ imagePath, mountPoint: join(dir, "m"), format: "vhdx-ntfs" }),
+			snapshotErrorWith(
+				"io",
+				`Failed to dismount VHDX "${imagePath}": Get-Partition : No matching MSFT_Partition objects found`,
+			),
+		);
+	});
+
 	test("reports elevation failures as privilege errors and others as io", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const dir = makeTempDir();
