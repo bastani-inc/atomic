@@ -49,7 +49,15 @@ const DOWN = "\x1b[B";
 const ENTER = "\r";
 
 function run(id: string, state: AgentPanelItem["state"] = "running"): AgentPanelItem {
-	return { id, kind: "agent", state, name: id.slice(4), task: "stage build", elapsedMs: 1000 };
+	return {
+		id,
+		kind: "agent",
+		state,
+		name: id.slice(4),
+		task: "stage build",
+		elapsedMs: 1000,
+		...(state === "done" ? { endedAt: Date.now() } : {}),
+	};
 }
 const runs = (count: number) => Array.from({ length: count }, (_, index) => run(`run:a${index}`));
 
@@ -366,7 +374,10 @@ describe("the focused agent panel the host moves the cursor in", () => {
 		try {
 			await p.paint();
 			for (let press = 0; press < 12; press++) await p.key(DOWN);
+			// The cursor away from the edge it scrolled to: the rows shown are where the reader left them.
+			for (let press = 0; press < 3; press++) await p.key(UP);
 			const shown = names(await p.paint());
+			assert.equal(shown[1], "↑ 5 more");
 			await p.key("?");
 			assert.ok(
 				(await p.paint()).some((line) => line.includes("keys · agents")),
@@ -435,6 +446,19 @@ describe("the focused agent panel the host moves the cursor in", () => {
 			assert.ok(oneRow < 2_000, `one row's change sent ${oneRow} bytes`);
 			// The engine hears of the move and repaints only what names the selected row: the hint.
 			assert.ok(move < 1_000, `a cursor move sent ${move} bytes`);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("the hint follows the row the host moved to: stop on a running row, dismiss on a finished one", async () => {
+		const p = await panelPipe([...runs(3), run("run:shipped", "stopped")]);
+		try {
+			assert.match((await p.paint()).at(-1)!, /x stop/);
+			await p.key("\x1b[F");
+			const painted = await p.paint();
+			assert.equal(names(painted).at(-2), ">shipped");
+			assert.match(painted.at(-1)!, /x dismiss/);
 		} finally {
 			p.dispose();
 		}
