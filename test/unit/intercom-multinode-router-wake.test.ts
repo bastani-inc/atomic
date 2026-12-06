@@ -1209,6 +1209,46 @@ describe("released child sends queued across faults (#4401)", () => {
 		assert.deepEqual(messageIdsOf(back), ids);
 	});
 
+	test("sends held for a released child are handed on in the order they were held, also when a check of the holds read its reservation just before the child registered (#4326)", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode);
+		const first = remoteSend(sender, CHILD, true);
+		const second = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(first.request);
+		senderNode.router.routeSend(second.request);
+		await flush();
+		assert.deepEqual(
+			framesOf(sender).flatMap((frame) => (frame.type === "send_held" ? [frame.messageId] : [])),
+			[first.id, second.id],
+		);
+
+		// A check of the holds starts while the child is away. Its first read of the reservation answers that it is
+		// still reserved, but only after the child has registered and taken the reservation.
+		const reservations = senderNode.state.reservations;
+		const read = reservations.read.bind(reservations);
+		const registered = Promise.withResolvers<void>();
+		let late = true;
+		vi.spyOn(reservations, "read").mockImplementation(async (key) => {
+			const answer = await read(key);
+			if (late) {
+				late = false;
+				await registered.promise;
+			}
+			return answer;
+		});
+		const hints = await shared.connectBus();
+		cleanups.push(() => hints.close());
+		await hints.publish({ brokerId: senderNode.router.brokerId, reason: "outcome", version: 0 });
+		await flush();
+		assert.deepEqual(senderNode.dispatched, [], "held while the check waits for its read");
+
+		await wakeAndRegister(ownerNode, owner, child);
+		registered.resolve();
+		await flush();
+		assert.deepEqual(senderNode.dispatched, [first.id, second.id]);
+	});
+
 	test("a send held for a released child waits while its wake restores it, and is handed on as soon as the child registers with that wake's capability, not at its broker's next outcome poll (#4488)", async () => {
 		const shared = await cluster();
 		const ownerNode = await startNode(shared);
