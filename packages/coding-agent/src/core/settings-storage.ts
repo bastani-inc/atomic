@@ -569,7 +569,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 				const next = fn(current);
 				if (next === undefined) break;
 				// Only create directory when we actually need to write.
-				mkdirSync(dir, { recursive: true });
+				mkdirSync(dir, privateAgentFolder(scope));
 				if (!release) {
 					release = this.acquireLockSyncWithRetry(path);
 				}
@@ -604,7 +604,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 					const expected = { content: await this.primaryContentReadAsync(path, readPaths) };
 					const next = fn(current);
 					if (next === undefined) break;
-					await mkdir(dir, { recursive: true });
+					await mkdir(dir, privateAgentFolder(scope));
 					if (!release) {
 						release = await this.acquireLockWithRetry(path);
 					}

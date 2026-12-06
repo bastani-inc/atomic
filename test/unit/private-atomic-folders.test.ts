@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { resolveSessionStore } from "../../packages/coding-agent/src/core/session-storage.js";
 import { SettingsManager } from "../../packages/coding-agent/src/core/settings-manager.js";
+import { FileSettingsStorage } from "../../packages/coding-agent/src/core/settings-storage.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import { main } from "../../packages/coding-agent/src/main.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
@@ -89,6 +90,29 @@ describe.skipIf(process.platform === "win32")("folders Atomic creates under umas
 		settings.setTheme("dark");
 		await settings.flush();
 		assert.deepEqual([modeOf(atomicFolder), modeOf(agentDir)], ["0700", "0700"]);
+	});
+
+	test("each way of writing settings creates a missing agent folder private, and a project's folder as before", async () => {
+		const writes: Record<string, (storage: FileSettingsStorage, scope: "global" | "project") => unknown> = {
+			withLock: (storage, scope) => storage.withLock(scope, () => "{}"),
+			withLockAsync: (storage, scope) => storage.withLockAsync(scope, () => "{}"),
+			withPrimaryWriteLock: (storage, scope) => storage.withPrimaryWriteLock(scope, () => "{}"),
+			withPrimaryWriteLockAsync: (storage, scope) => storage.withPrimaryWriteLockAsync(scope, () => "{}"),
+		};
+		for (const [name, write] of Object.entries(writes)) {
+			const atomicFolder = join(root, name, ".atomic");
+			const agentDir = join(atomicFolder, "agent");
+			const project = join(root, name, "project");
+			mkdirSync(project, { recursive: true });
+			const storage = new FileSettingsStorage(project, agentDir);
+			await write(storage, "global");
+			await write(storage, "project");
+			assert.deepEqual(
+				[modeOf(atomicFolder), modeOf(agentDir), modeOf(join(project, ".atomic"))],
+				["0700", "0700", "0775"],
+				name,
+			);
+		}
 	});
 
 	test("the session store's agent folder is created private", async () => {
