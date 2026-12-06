@@ -278,6 +278,8 @@ type SubcommandContext = SnapshotsCommandContext & {
 	 * can't be left half done: the command exits with its own code instead of the stop's.
 	 */
 	readonly finishedDespiteStop: () => void;
+	/** The signal that stopped the command, once one has. */
+	readonly stoppedBy: () => StopSignal | undefined;
 	/** The verb after `snapshots host`, when the command is a host command. */
 	readonly hostVerb?: string;
 };
@@ -371,8 +373,9 @@ function stoppedAtOnceError(signal: StopSignal): SnapshotError {
 
 /**
  * Asks `question` with a `[y/N]` hint and reads one answer: `y` or `yes` (any case) is yes; anything else, an empty
- * line, Ctrl+D or Ctrl+C is no. A `signal` that aborts closes the question, as a no, so nothing keeps reading the
- * terminal after a stop.
+ * line or Ctrl+D is no. Ctrl+C, which the terminal hands to the question instead of sending SIGINT, closes it as a no
+ * and calls `onInterrupt`, so the caller can stop as SIGINT would. A `signal` that aborts closes the question, as a
+ * no, so nothing keeps reading the terminal after a stop.
  */
 export async function confirmOnTerminal(
 	question: string,
@@ -381,6 +384,7 @@ export async function confirmOnTerminal(
 		output: process.stdout,
 	},
 	signal?: AbortSignal,
+	onInterrupt?: () => void,
 ): Promise<boolean> {
 	if (signal?.aborted) return false;
 	const rl = createInterface({ input: streams.input, output: streams.output });
@@ -388,6 +392,10 @@ export async function confirmOnTerminal(
 	const ended = new Promise<string>((resolve) => rl.once("close", () => resolve("")));
 	const onStop = () => rl.close();
 	signal?.addEventListener("abort", onStop, { once: true });
+	rl.once("SIGINT", () => {
+		rl.close();
+		onInterrupt?.();
+	});
 	try {
 		return /^y(es)?$/iu.test((await Promise.race([rl.question(`${question} [y/N] `), ended])).trim());
 	} catch {
@@ -899,6 +907,7 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 				finishedDespiteStop: () => {
 					finishedDespiteStop = true;
 				},
+				stoppedBy: () => stoppedBy,
 				...(hostVerb !== undefined ? { hostVerb } : {}),
 			},
 			args,
@@ -2901,7 +2910,9 @@ async function runSnapshotsSubcommand(
 		const confirm =
 			context.confirm ??
 			(process.stdin.isTTY && process.stdout.isTTY && !asJson
-				? (q: string) => confirmOnTerminal(q, undefined, context.signal)
+				? (q: string) =>
+						// Ctrl+C at the question stops the command as SIGINT does (exit 130), not as an answer of no.
+						confirmOnTerminal(q, undefined, context.signal, () => process.emit("SIGINT", "SIGINT"))
 				: undefined);
 		if (!dryRun && !yes && confirm === undefined) {
 			throw new SnapshotsUsageError(
@@ -2915,6 +2926,19 @@ async function runSnapshotsSubcommand(
 			...(credFileOverride !== undefined ? ["--credential-file", quoteShellWord(credFileOverride)] : []),
 		].join(" ");
 		const withTarget = (command: string) => (targetArgs === "" ? command : `${command} ${targetArgs}`);
+		/** The report of a removal stopped before it deleted anything. */
+		const reportStoppedBeforeRemoving = (): number | undefined => {
+			if (!context.signal.aborted) return undefined;
+			const by = context.stoppedBy();
+			return reportFailure(
+				new SnapshotError({
+					code: "aborted",
+					message: `Stopped${by ? ` by ${by}` : ""} before removing anything; nothing was removed.`,
+					retryable: true,
+				}),
+				asJson,
+			);
+		};
 		const printChainRemoval = (report: RemoveSnapshotChainReport) => {
 			if (asJson) {
 				out(cliJson(report));
@@ -2943,7 +2967,7 @@ async function runSnapshotsSubcommand(
 		try {
 			if (!dryRun && !yes && confirm !== undefined) {
 				const preview = await removeSnapshotChain({ ...request, dryRun: true });
-				const stoppedBeforeAsking = reportIfStopped(asJson);
+				const stoppedBeforeAsking = reportStoppedBeforeRemoving();
 				if (stoppedBeforeAsking !== undefined) return stoppedBeforeAsking;
 				for (const line of describeChainRemoval(preview)) out(line);
 				// A stop while the question waits is not an answer: nothing is removed, and the command reports the stop.
@@ -2961,7 +2985,7 @@ async function runSnapshotsSubcommand(
 						},
 					);
 				});
-				const stoppedWhileAsking = reportIfStopped(asJson);
+				const stoppedWhileAsking = reportStoppedBeforeRemoving();
 				if (stoppedWhileAsking !== undefined) return stoppedWhileAsking;
 				if (!answered) {
 					out("Nothing was removed.");
@@ -2976,7 +3000,7 @@ async function runSnapshotsSubcommand(
 			}
 			const report = await removeSnapshotChain({ ...request, dryRun });
 			if (report.dryRun) {
-				const stopped = reportIfStopped(asJson);
+				const stopped = reportStoppedBeforeRemoving();
 				if (stopped !== undefined) return stopped;
 			} else {
 				context.finishedDespiteStop();
@@ -2993,6 +3017,10 @@ async function runSnapshotsSubcommand(
 			}
 			return 0;
 		} catch (error) {
+			// The removal takes a stop only before it starts deleting, so a stop it reports removed nothing.
+			if (context.signal.aborted && toSnapshotError(error).code === "aborted") {
+				return reportStoppedBeforeRemoving() ?? reportFailure(error, asJson);
+			}
 			return reportFailure(error, asJson);
 		}
 	}

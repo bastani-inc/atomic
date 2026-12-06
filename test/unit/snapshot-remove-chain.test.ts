@@ -563,7 +563,7 @@ describe("atomic snapshots remove", () => {
 		);
 		assert.equal(yesAfterStop.code, 143);
 		assert.doesNotMatch(yesAfterStop.stdout, /Removed chain/u);
-		assert.match(yesAfterStop.stderr, /aborted/u);
+		assert.match(yesAfterStop.stderr, /Stopped by SIGTERM before removing anything; nothing was removed\./u);
 		assert.equal(await headOf(env), 2);
 
 		// A question still waiting when the stop comes is left unanswered.
@@ -578,6 +578,7 @@ describe("atomic snapshots remove", () => {
 		);
 		assert.equal(waiting.code, 130);
 		assert.doesNotMatch(waiting.stdout, /Removed chain/u);
+		assert.match(waiting.stderr, /Stopped by SIGINT before removing anything; nothing was removed\./u);
 		assert.equal(await headOf(env), 2);
 	});
 
@@ -676,6 +677,19 @@ describe("atomic snapshots remove", () => {
 			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
 			2,
 		);
+	});
+
+	test("Ctrl+C at the terminal question closes it as a no and calls back to stop as SIGINT does", async () => {
+		const input = new PassThrough();
+		const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80 });
+		output.resume();
+		let interrupted = 0;
+		const asked = confirmOnTerminal("Remove chain source-chain?", { input, output }, undefined, () => {
+			interrupted += 1;
+		});
+		input.write("\x03");
+		assert.equal(await asked, false);
+		assert.equal(interrupted, 1);
 	});
 
 	test("a stop closes the terminal question as a no, and it stops reading the input", async () => {
