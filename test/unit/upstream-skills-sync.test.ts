@@ -676,13 +676,14 @@ describe("synced upstream skill trees", () => {
 		// Atomic's subagent tool instead of Cursor's Task tool, runs codebase-analyzer only when its tools are all on a read-only
 		// list (a project agent of that name replaces the bundled one), and explains directly otherwise.
 		const atomicExplainer = [
-			"Run one read-only explainer in fresh context that explores and explains in one pass.",
-			'First check with `subagent({ action: "get", agent: "codebase-analyzer" })` that its tools are all on this read-only list: `read`, `search`, `find`, `ls`, `todo`, `intercom`.',
-			"A project agent of the same name replaces the bundled one.",
-			'If every listed tool is on the list, run `subagent({ agent: "codebase-analyzer", task, context: "fresh" })`.',
-			"If it lists another tool or no tools, or no `subagent` tool is available, as inside a subagent, explore and explain yourself without changing anything.",
-			"Give the explainer, or follow yourself, the user's question and this brief:",
-		].join(" ");
+			"Run one read-only explainer in fresh context that explores and explains in one pass:",
+			"",
+			'1. Check with `subagent({ action: "get", agent: "codebase-analyzer" })` that every tool it lists is on this read-only list: `read`, `search`, `find`, `ls`, `todo`, `intercom`. A project agent of the same name replaces the bundled one.',
+			'2. If every listed tool is on the list, run `subagent({ agent: "codebase-analyzer", task, context: "fresh" })` with the user\'s question and the brief below.',
+			"3. If it lists another tool or no tools, or no `subagent` tool is available, as inside a subagent, explore and explain yourself without changing anything, following the same brief.",
+			"",
+			"The brief:",
+		].join("\n");
 		const cursorExplainer =
 			"Spawn one Task subagent with `subagent_type: generalPurpose` and `readonly: true` that explores and explains in one pass. Give it the user's question and this brief:";
 		const oneFile: ReadonlyArray<
