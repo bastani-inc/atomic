@@ -1489,6 +1489,70 @@ describe("released child sends queued across faults (#4401)", () => {
 		assert.deepEqual(senderNode.dispatched, [first.id, second.id]);
 	});
 
+	test("a held send handed on waits behind its sender's earlier send still held for the child's next restore (#4326)", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode, {
+			routesDispatched: true,
+		});
+		// Looking up the child's presence waits at a gate set before the send that should wait there.
+		const { leases } = senderNode.state;
+		const method = leases.listLiveFor === undefined ? "listLive" : "listLiveFor";
+		const lookUp = (leases[method] as (...args: unknown[]) => Promise<never>).bind(leases);
+		let gate: Promise<void> | undefined;
+		vi.spyOn(leases, method).mockImplementation(async (...args: unknown[]) => {
+			const waitFor = gate;
+			gate = undefined;
+			await waitFor;
+			return lookUp(...args);
+		});
+
+		// The sender's first send is slow to look for the child; its second finds the released child's reservation and
+		// waits for the first.
+		const firstLooks = Promise.withResolvers<void>();
+		gate = firstLooks.promise;
+		const first = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(first.request);
+		await flush();
+		const second = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(second.request);
+		await flush();
+
+		// Meanwhile the child is woken, comes back, leaves, and its owner restores it under a capability of its own.
+		const back = await wakeAndRegister(ownerNode, owner, child);
+		leave(ownerNode, back);
+		const capability = `${randomUUID()}.capability`;
+		ownerNode.router.restoringReserved(capability, owner.info.id, CHILD, CREW, aliasesOf(child), false);
+		await flush();
+
+		// The first send is held for that restore; the second for the released reservation the child took, so a check of
+		// the holds hands the second on while the first stays held.
+		const secondLooks = Promise.withResolvers<void>();
+		gate = secondLooks.promise;
+		firstLooks.resolve();
+		await flush();
+		// The sender's broker checks its holds again (the store's hint, or its backup poll).
+		const hints = await shared.connectBus();
+		cleanups.push(() => hints.close());
+		await hints.publish({ brokerId: senderNode.router.brokerId, reason: "outcome", version: 0 });
+		await flush();
+		assert.deepEqual(senderNode.dispatched, [second.id]);
+
+		// The child comes back under the capability before the second send finds it.
+		const again = reconnected(back);
+		ownerNode.sessions.set(again.info.id, again);
+		await ownerNode.router.sessionRegistered(again, {
+			capability,
+			childName: CHILD,
+			groups: new Set([CREW]),
+			authorizedBy: owner.info.id,
+		});
+		await flush();
+		secondLooks.resolve();
+		await flush();
+		assert.deepEqual(messageIdsOf(again), [first.id, second.id]);
+	});
+
 	test("a send for an expected recipient does not wait for its sender's earlier send on its way to be held (#4326)", async () => {
 		const shared = await cluster();
 		const ownerNode = await startNode(shared);

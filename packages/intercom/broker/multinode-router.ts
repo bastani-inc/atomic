@@ -635,6 +635,13 @@ const holdFrom = (hold: TrackedHold, senderId: string, target: string, arrivedBe
  */
 const heldForChild = (childName: string): string => `held-for:${normalizeTarget(childName)}`;
 
+/**
+ * Whether a send being handed on still has to be waited for by the send routed under `ticket`: until its new routing has
+ * a ticket before `ticket`, after which the send-order gate keeps the two in order.
+ */
+const stillHandingOn = (handOff: HandOff, ticket: SendOrderTicket): boolean =>
+	handOff.ticket === undefined || handOff.ticket.seq > ticket.seq;
+
 /** A held send a check of the holds is handing on: its row is being removed, or it is being routed again. */
 interface HandOff {
 	readonly hold: TrackedHold;
@@ -1160,8 +1167,8 @@ export class MultiNodeRouter {
 	/** Held sends a check of the holds hands on: routed again, they do not wait behind the holds that follow them. */
 	private readonly handedOn = new WeakSet<SendClientMessage>();
 	/**
-	 * The routing tickets of held sends a check of the holds handed on, with when each send first arrived: they never wait
-	 * behind a held send, and one held again keeps its first arrival.
+	 * The routing tickets of held sends a check of the holds handed on, with when each send first arrived: routed again,
+	 * a send waits only behind sends that arrived before it, and one held again keeps its first arrival.
 	 */
 	private readonly handedOnTickets = new WeakMap<SendOrderTicket, number>();
 	/**
@@ -5339,7 +5346,7 @@ export class MultiNodeRouter {
 		if (answering === UNCERTAIN_ALIAS) return this.refuseRouteUnavailable(request);
 		// A plain send also waits for its sender's earlier sends on their way to be held for a released child of that name,
 		// and then behind any of them now held (#4326).
-		const behindHolds = answering === undefined && this.mayWaitBehindHolds(request, ticket);
+		const behindHolds = answering === undefined && this.mayWaitBehindHolds(request);
 		const heldFor = behindHolds ? targetMatch?.names?.map(heldForChild) : undefined;
 		await this.waitForEarlierRemote(request, ticket, {
 			targetIdentity: target.identity,
@@ -5796,18 +5803,23 @@ export class MultiNodeRouter {
 
 	/**
 	 * Whether `request` is a plain send that may wait behind a send its sender has held: not a supervisor send, a reply
-	 * that needs its pending ask, one to an expected recipient, one from a client that cannot wait, or a held send handed
-	 * on.
+	 * that needs its pending ask, one to an expected recipient, or one from a client that cannot wait. A held send handed
+	 * on is one too: it may have arrived after a send that is held again (#4326).
 	 */
-	private mayWaitBehindHolds(request: RemoteSendRequest, ticket: SendOrderTicket): boolean {
+	private mayWaitBehindHolds(request: RemoteSendRequest): boolean {
 		if (request.supervisorSend || request.requirePendingReply || request.expectedRecipientId !== undefined) return false;
-		return request.awaitRestoringRecipient && !this.handedOnTickets.has(ticket);
+		return request.awaitRestoringRecipient;
+	}
+
+	/** When the send routed under `ticket` arrived: its first routing's ticket, also once a check handed it on. */
+	private arrivalOf(ticket: SendOrderTicket): number {
+		return this.handedOnTickets.get(ticket) ?? ticket.seq;
 	}
 
 	/** The send `request`'s sender holds here for the same target, or is handing on, that arrived before it. */
 	private earlierHoldFor(request: RemoteSendRequest, ticket: SendOrderTicket): TrackedHold | undefined {
-		if (!this.mayWaitBehindHolds(request, ticket)) return undefined;
-		return this.earlierHold(request.from.info.id, normalizeTarget(request.target), ticket.seq, request.message.id);
+		if (!this.mayWaitBehindHolds(request)) return undefined;
+		return this.earlierHold(request.from.info.id, normalizeTarget(request.target), ticket, request.message.id);
 	}
 
 	/** Holds `request` for `earlier`'s reservation, after it, while `earlier` is still held here or being handed on. */
@@ -5818,12 +5830,13 @@ export class MultiNodeRouter {
 		this.markRoutingProgress(request);
 		// A hold whose row is gone was taken up elsewhere, or dropped: only a send that arrived before this one and is
 		// still held here, or that this broker is handing on, is waited for.
+		const arrival = this.arrivalOf(ticket);
 		const stillHeld =
-			this.handingOn(senderId, target, ticket.seq) ||
+			this.handingOn(senderId, target, ticket) ||
 			(listed.status === "listed" &&
 				listed.sends.some((send) => {
 					const held = this.holds.get(send.request.message.id);
-					return held !== undefined && holdFrom(held, senderId, target, ticket.seq);
+					return held !== undefined && holdFrom(held, senderId, target, arrival);
 				}));
 		if (!stillHeld) return false;
 		if (listed.status === "listed" && listed.sends.length >= MAX_HELD_SENDS) {
@@ -5849,18 +5862,31 @@ export class MultiNodeRouter {
 
 	/**
 	 * A send other than `messageId` that `senderId` has held here for `target`, or one a check of the holds is handing on,
-	 * that arrived before `seq`.
+	 * that arrived before the send routed under `ticket`.
 	 */
-	private earlierHold(senderId: string, target: string, seq: number, messageId: string): TrackedHold | undefined {
-		const earlier = (hold: TrackedHold): boolean => hold.messageId !== messageId && holdFrom(hold, senderId, target, seq);
+	private earlierHold(
+		senderId: string,
+		target: string,
+		ticket: SendOrderTicket,
+		messageId: string,
+	): TrackedHold | undefined {
+		const arrival = this.arrivalOf(ticket);
+		const earlier = (hold: TrackedHold): boolean =>
+			hold.messageId !== messageId && holdFrom(hold, senderId, target, arrival);
 		for (const hold of this.holds.values()) if (earlier(hold)) return hold;
-		for (const { hold } of this.handOffs.values()) if (earlier(hold)) return hold;
+		for (const handOff of this.handOffs.values())
+			if (stillHandingOn(handOff, ticket) && earlier(handOff.hold)) return handOff.hold;
 		return undefined;
 	}
 
-	/** Whether a check of the holds is handing on a send `senderId` held here for `target` that arrived before `seq`. */
-	private handingOn(senderId: string, target: string, seq: number): boolean {
-		for (const { hold } of this.handOffs.values()) if (holdFrom(hold, senderId, target, seq)) return true;
+	/**
+	 * Whether a check of the holds is handing on a send `senderId` held here for `target` that arrived before the send
+	 * routed under `ticket`.
+	 */
+	private handingOn(senderId: string, target: string, ticket: SendOrderTicket): boolean {
+		const arrival = this.arrivalOf(ticket);
+		for (const handOff of this.handOffs.values())
+			if (stillHandingOn(handOff, ticket) && holdFrom(handOff.hold, senderId, target, arrival)) return true;
 		return false;
 	}
 
