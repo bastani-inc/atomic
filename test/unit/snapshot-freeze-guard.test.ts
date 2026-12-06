@@ -1,19 +1,34 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	closeSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	readlinkSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { freezeUnderGuard } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 
 const tempDirs: string[] = [];
+const openFds: number[] = [];
 
 afterEach(() => {
+	while (openFds.length > 0) closeSync(openFds.pop()!);
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
 /**
- * A stand-in for `fsfreeze` that records each call in a log. `slow` makes a freeze take half a second, and `busy`
- * makes it fail as freezing an already frozen file system does.
+ * A stand-in for `fsfreeze` that records each call in a log, naming the folder its path argument really leads to.
+ * `slow` makes a freeze take half a second, and `busy` makes it fail as freezing an already frozen file system does.
+ * The worktree folder is handed over open, as the save hands over the folder it verified.
  */
 function fakeFsfreeze(options: { readonly slow?: boolean; readonly busy?: boolean } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-freeze-guard-"));
@@ -24,17 +39,22 @@ function fakeFsfreeze(options: { readonly slow?: boolean; readonly busy?: boolea
 		command,
 		[
 			"#!/bin/sh",
-			`echo "$1 $2" >> "${log}"`,
+			'target=$(readlink -f "$2")',
+			`echo "$1 $target" >> "${log}"`,
 			'if [ "$1" = --freeze ]; then',
 			options.slow ? "  sleep 0.5" : "  :",
-			options.busy ? '  echo "fsfreeze: $2: freeze failed: Device or resource busy" >&2; exit 1' : "  :",
+			options.busy ? '  echo "fsfreeze: $target: freeze failed: Device or resource busy" >&2; exit 1' : "  :",
 			"fi",
-			`echo "$1 $2 done" >> "${log}"`,
+			`echo "$1 $target done" >> "${log}"`,
 		].join("\n"),
 	);
 	chmodSync(command, 0o755);
 	const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : []);
-	return { command, calls, mountPoint: join(dir, "worktree") };
+	const worktree = join(dir, "worktree");
+	mkdirSync(worktree);
+	const rootFd = openSync(worktree, "r");
+	openFds.push(rootFd);
+	return { command, calls, rootFd, mountPoint: realpathSync(worktree) };
 }
 
 async function until(condition: () => boolean, ms = 5_000): Promise<boolean> {
@@ -64,7 +84,7 @@ function groupAndSession(pid: number | "self"): { readonly group: string; readon
 describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree for a save", () => {
 	test("resumes the worktree when the save that paused it stops without resuming it", async () => {
 		const fake = fakeFsfreeze();
-		const guard = await freezeUnderGuard(fake.mountPoint, [fake.command]);
+		const guard = await freezeUnderGuard(fake.rootFd, [fake.command]);
 		assert.deepEqual(fake.calls(), [`--freeze ${fake.mountPoint}`, `--freeze ${fake.mountPoint} done`]);
 
 		guard.fire();
@@ -75,7 +95,7 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 	test("resumes the worktree once its pause is done when the save stops while the pause is still running", async () => {
 		const fake = fakeFsfreeze({ slow: true });
 		const stop = new AbortController();
-		const pausing = freezeUnderGuard(fake.mountPoint, [fake.command], stop.signal);
+		const pausing = freezeUnderGuard(fake.rootFd, [fake.command], stop.signal);
 		assert.ok(await until(() => fake.calls().length === 1), "the pause started");
 		stop.abort(new Error("the save stopped"));
 		await assert.rejects(pausing, /the save stopped/u);
@@ -91,7 +111,7 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 
 	test("does nothing more once the save resumed the worktree itself", async () => {
 		const fake = fakeFsfreeze();
-		const guard = await freezeUnderGuard(fake.mountPoint, [fake.command]);
+		const guard = await freezeUnderGuard(fake.rootFd, [fake.command]);
 		guard.disarm();
 		assert.ok(await until(() => !running(guard.pid)), "the guard exits");
 		assert.equal(fake.calls().length, 2);
@@ -100,7 +120,7 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 	test("reports a pause that fails, and has nothing to resume", async () => {
 		const fake = fakeFsfreeze({ busy: true });
 		await assert.rejects(
-			freezeUnderGuard(fake.mountPoint, [fake.command]),
+			freezeUnderGuard(fake.rootFd, [fake.command]),
 			(error) =>
 				error instanceof Error &&
 				error.message === `fsfreeze: ${fake.mountPoint}: freeze failed: Device or resource busy`,
@@ -111,7 +131,7 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 
 	test("outlives a signal to the saving process's group and never holds the worktree busy", async () => {
 		const fake = fakeFsfreeze();
-		const guard = await freezeUnderGuard(fake.mountPoint, [fake.command]);
+		const guard = await freezeUnderGuard(fake.rootFd, [fake.command]);
 		try {
 			const own = groupAndSession("self");
 			const its = groupAndSession(guard.pid);

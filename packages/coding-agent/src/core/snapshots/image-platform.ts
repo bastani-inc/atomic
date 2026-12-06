@@ -938,43 +938,53 @@ const LINUX_THAW_TIMEOUT_MS = 30_000;
  */
 export interface FreezeGuard {
 	readonly pid: number;
+	/** The paused file system, through the guard's own open handle to it: `/proc/<guard pid>/fd/3`. */
+	readonly root: string;
 	/** The worktree was unfrozen: the guard exits without unfreezing it. */
 	disarm(): void;
 	/** The guard unfreezes the worktree now, for a worktree that may still be frozen. */
 	fire(): void;
 }
 
+// The guard holds the worktree folder open as its descriptor 3 and names it only through that descriptor, so the pause
+// and its undo reach exactly the file system that was verified, whatever is mounted at the folder meanwhile. It stays
+// alive while the undo runs, so the descriptor's path stays valid.
 const FREEZE_GUARD_SCRIPT = [
 	"trap '' PIPE",
-	"mount_point=$1; shift",
-	'"$@" --freeze "$mount_point" || exit $?',
+	"root=/proc/$$/fd/3",
+	'"$@" --freeze "$root" || exit $?',
 	"echo frozen",
 	"IFS= read -r line",
-	'[ "$line" = thawed ] || exec "$@" --unfreeze "$mount_point"',
+	'[ "$line" = thawed ] || "$@" --unfreeze "$root"',
 ].join("\n");
 
 /**
- * Freezes `mountPoint` through a {@link FreezeGuard} that runs `command` (for example `sudo -n fsfreeze`). Resolves
- * once the worktree is frozen. When the freeze fails, rejects with the command's error text; an aborted `signal`
- * stops waiting, and the guard unfreezes the worktree once its freeze is done.
+ * Freezes the file system of the open folder `rootFd` through a {@link FreezeGuard} that runs `command` (for example
+ * `sudo -n fsfreeze`). Resolves once it is frozen. When the freeze fails, rejects with the command's error text; an
+ * aborted `signal` stops waiting, and the guard unfreezes the file system once its freeze is done.
  */
 export async function freezeUnderGuard(
-	mountPoint: string,
+	rootFd: number,
 	command: readonly string[],
 	signal?: AbortSignal,
 ): Promise<FreezeGuard> {
 	signal?.throwIfAborted();
-	const child = spawn("/bin/sh", ["-c", FREEZE_GUARD_SCRIPT, "atomic-freeze-guard", mountPoint, ...command], {
+	const child = spawn("/bin/sh", ["-c", FREEZE_GUARD_SCRIPT, "atomic-freeze-guard", ...command], {
 		cwd: "/",
 		detached: true,
-		stdio: ["pipe", "pipe", "pipe"],
+		stdio: ["pipe", "pipe", "pipe", rootFd],
 	});
 	const input = child.stdin!;
 	input.on("error", () => {});
 	const finish = (line: string) => {
 		if (!input.writableEnded) input.end(line);
 	};
-	const guard: FreezeGuard = { pid: child.pid ?? -1, disarm: () => finish("thawed\n"), fire: () => finish("") };
+	const guard: FreezeGuard = {
+		pid: child.pid ?? -1,
+		root: `/proc/${child.pid ?? -1}/fd/3`,
+		disarm: () => finish("thawed\n"),
+		fire: () => finish(""),
+	};
 	let errorText = "";
 	child.stderr!.on("data", (chunk: Buffer) => {
 		errorText += chunk.toString("utf8");
@@ -1021,11 +1031,11 @@ async function freezeLinuxMount(mountPoint: string, imagePath: string, signal?: 
 	const prefix = await linuxNeedsPrivilegePrefix();
 	const action = `freeze "${mountPoint}"`;
 	if (prefix === null) throw linuxPrivilegesError(action);
-	// Checked again right before the pause starts: the folder may show something else since the caller's checks.
-	await assertLinuxMountPointReadyForFreeze(mountPoint, imagePath);
+	// The pause acts through the folder opened and verified right here, so it can only reach the worktree's own image.
+	const root = await openWorktreeImageRootOrRefuse(mountPoint, imagePath);
 	let guard: FreezeGuard;
 	try {
-		guard = await freezeUnderGuard(mountPoint, [...prefix, "fsfreeze"], signal);
+		guard = await freezeUnderGuard(root.fd, [...prefix, "fsfreeze"], signal);
 	} catch (error) {
 		if (signal?.aborted) throw error;
 		const detail = error instanceof Error ? error.message : String(error);
@@ -1040,15 +1050,11 @@ async function freezeLinuxMount(mountPoint: string, imagePath: string, signal?: 
 			});
 		}
 		throw linuxCommandFailure(action, detail, error);
+	} finally {
+		// The guard holds its own copy of the folder for as long as the pause lasts.
+		await root.close().catch(() => {});
 	}
 	linuxFreezeGuards.set(resolve(mountPoint), guard);
-	// And once it holds: if the folder changed while the pause started, resume whatever it paused and refuse.
-	try {
-		await assertLinuxMountPointReadyForFreeze(mountPoint, imagePath);
-	} catch (error) {
-		await thawLinuxMount(mountPoint).catch(() => {});
-		throw error;
-	}
 }
 
 /**
@@ -1064,7 +1070,7 @@ async function thawLinuxMount(mountPoint: string): Promise<void> {
 		try {
 			await runLinuxPrivileged(
 				"fsfreeze",
-				["--unfreeze", mountPoint],
+				["--unfreeze", guard?.root ?? mountPoint],
 				`unfreeze "${mountPoint}"`,
 				AbortSignal.timeout(LINUX_THAW_TIMEOUT_MS),
 			);
@@ -1127,32 +1133,44 @@ async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
 	return (await getLinuxMountedBackingImage(mountPoint)) !== undefined;
 }
 
-/**
- * The disk image mounted at `mountPoint` when it is `imagePath` itself (the file behind its loop device), or what is
- * mounted there instead: another image or device, or `undefined` when nothing is.
- */
-async function linuxMountedImageCheck(
-	mountPoint: string,
-	imagePath: string,
-): Promise<{ readonly isImage: boolean; readonly mounted: string | undefined }> {
-	// Only a loop device whose backing file resolves to the image counts; any other source fails closed.
-	const [backing, image, mounted] = await Promise.all([
-		linuxLoopBackingFile(mountPoint).then((file) =>
-			file === undefined ? undefined : realpath(file).catch(() => undefined),
-		),
-		realpath(imagePath).catch(() => undefined),
-		getLinuxMountedBackingImage(mountPoint),
-	]);
-	return { isImage: backing !== undefined && image !== undefined && backing === image, mounted };
+/** The backing file of the loop device whose device number is `dev` (an `st_dev`), or `undefined` for any other device. */
+async function loopBackingFileOfDevice(dev: bigint): Promise<string | undefined> {
+	const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn);
+	const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
+	const backing = await readFile(`/sys/dev/block/${major}:${minor}/loop/backing_file`, "utf8").catch(() => "");
+	return backing.trim() === "" ? undefined : backing.trim();
 }
 
 /**
- * Refuses to pause `mountPoint` unless the disk image mounted there is the worktree's own image `imagePath`: a
- * privileged freeze never acts on another image or file system that happens to be mounted at the folder.
+ * Opens the worktree folder `mountPoint` when the file system it shows is the worktree's own disk image: a loop device
+ * whose backing file resolves to `imagePath`. Any other file system, or one Atomic can't identify, gives `undefined`.
+ * A privileged pause or trim then acts through this open folder (`/proc/<pid>/fd/<fd>`), so it reaches that file
+ * system only, whatever is mounted at the folder afterwards.
  */
-async function assertLinuxMountPointReadyForFreeze(mountPoint: string, imagePath: string): Promise<void> {
-	const { isImage, mounted } = await linuxMountedImageCheck(mountPoint, imagePath);
-	if (isImage) return;
+async function openWorktreeImageRoot(mountPoint: string, imagePath: string): Promise<FileHandle | undefined> {
+	const root = await open(mountPoint, "r").catch(() => undefined);
+	if (root === undefined) return undefined;
+	try {
+		const shown = await root.stat({ bigint: true });
+		const [backing, image] = await Promise.all([
+			loopBackingFileOfDevice(shown.dev).then((file) =>
+				file === undefined ? undefined : realpath(file).catch(() => undefined),
+			),
+			realpath(imagePath).catch(() => undefined),
+		]);
+		if (shown.isDirectory() && backing !== undefined && backing === image) return root;
+	} catch {
+		// Not identified: refused below.
+	}
+	await root.close().catch(() => {});
+	return undefined;
+}
+
+/** {@link openWorktreeImageRoot}, refusing with `not-mounted` and what the folder shows when it isn't the image. */
+async function openWorktreeImageRootOrRefuse(mountPoint: string, imagePath: string): Promise<FileHandle> {
+	const root = await openWorktreeImageRoot(mountPoint, imagePath);
+	if (root !== undefined) return root;
+	const mounted = await getLinuxMountedBackingImage(mountPoint);
 	throw new SnapshotError({
 		code: "not-mounted",
 		message:
@@ -1161,6 +1179,11 @@ async function assertLinuxMountPointReadyForFreeze(mountPoint: string, imagePath
 				: `Refusing to pause "${mountPoint}": it shows "${mounted}", not this worktree's disk image "${imagePath}".`,
 		retryable: false,
 	});
+}
+
+/** Refuses early, before any work, when the folder doesn't show the worktree's own image (see the pause itself). */
+async function assertLinuxMountPointReadyForFreeze(mountPoint: string, imagePath: string): Promise<void> {
+	await (await openWorktreeImageRootOrRefuse(mountPoint, imagePath)).close().catch(() => {});
 }
 
 interface LocalLinuxCheckpointHandle {
@@ -2816,15 +2839,20 @@ const TRIM_TIMEOUT_MS = 30_000;
  */
 async function trimLinuxWorktree(context: SnapshotCheckpointContext): Promise<void> {
 	if (process.platform !== "linux" || (await linuxNeedsPrivilegePrefix()) === null) return;
-	// Only the worktree's own image is trimmed, never another file system that happens to be mounted at the folder;
-	// checked last, right before the trim starts.
-	if (!(await linuxMountedImageCheck(context.mountPoint, context.imagePath)).isImage) return;
-	await runLinuxPrivileged(
-		"fstrim",
-		[context.mountPoint],
-		`trim the free space in "${context.mountPoint}"`,
-		AbortSignal.timeout(TRIM_TIMEOUT_MS),
-	).catch(() => {});
+	// Only the worktree's own image is trimmed: through the folder opened and verified here, never another file system
+	// that is (or becomes) mounted at the folder.
+	const root = await openWorktreeImageRoot(context.mountPoint, context.imagePath);
+	if (root === undefined) return;
+	try {
+		await runLinuxPrivileged(
+			"fstrim",
+			[`/proc/${process.pid}/fd/${root.fd}`],
+			`trim the free space in "${context.mountPoint}"`,
+			AbortSignal.timeout(TRIM_TIMEOUT_MS),
+		).catch(() => {});
+	} finally {
+		await root.close().catch(() => {});
+	}
 }
 
 /**

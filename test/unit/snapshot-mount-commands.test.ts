@@ -321,35 +321,6 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		);
 	});
 
-	test.skipIf(!process.env.ATOMIC_BLOCKDIFF_XFS_DIR)(
-		"hands back a read-only clone of the frozen image on a cloning filesystem",
-		async () => {
-			assert.equal(await fakesAnswer(), true);
-			const dir = mkdtempSync(join(process.env.ATOMIC_BLOCKDIFF_XFS_DIR!, "ckpt-"));
-			tempDirs.push(dir);
-			const controller = createDefaultMountController("linux");
-			const imagePath = join(dir, "worktree.img");
-			writeFileSync(imagePath, Buffer.alloc(8192, 3));
-			const ckpt = await controller.checkpoint!({
-				imagePath,
-				mountPoint: "/proc",
-				format: "xfs-raw",
-				chain: "c",
-				generation: 1,
-				baseId: "b",
-			});
-			assert.equal(typeof ckpt.fd, "number");
-			const clones = readdirSync(dir).filter((name) => name.startsWith(".atomic-checkpoint-"));
-			assert.equal(clones.length, 1);
-			assert.deepEqual(readFileSync(join(dir, clones[0]!)), Buffer.alloc(8192, 3));
-			await controller.release!({ fd: ckpt.fd, handle: ckpt.handle });
-			assert.deepEqual(
-				readdirSync(dir).filter((name) => name.startsWith(".atomic-checkpoint-")),
-				[],
-			);
-		},
-	);
-
 	test("formats images with options the installed mkfs understands and reports only the first error line", async () => {
 		assert.equal(await fakesAnswer(), true);
 		const dir = makeTempDir();

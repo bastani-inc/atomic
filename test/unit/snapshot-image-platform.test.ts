@@ -5,6 +5,7 @@ import {
 	existsSync,
 	fstatSync,
 	ftruncateSync,
+	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readdirSync,
@@ -948,6 +949,8 @@ describe("quiescing an image for a save", () => {
 			const dir = mkdtempSync(join(process.env.ATOMIC_BLOCKDIFF_XFS_DIR!, "freeze-"));
 			tempDirs.push(dir);
 			const { context, calls } = setup(dir);
+			// The save flushes the worktree folder before it pauses it.
+			mkdirSync(context.mountPoint);
 			let seenPath: string | undefined;
 			const result = await withQuiescedImage(
 				recorder(calls, { freeze: true, thaw: true }),

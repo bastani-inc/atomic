@@ -588,6 +588,42 @@ describe("pausing and trimming on a real XFS mount", () => {
 	);
 });
 
+describe("the built-in Linux checkpoint on a real XFS mount", () => {
+	test.skipIf(!canMountXfs)(
+		"hands back a read-only copy of the worktree's image and removes it on release",
+		async () => {
+			const root = makeTempDir("atomic-checkpoint-", xfsRoot);
+			const controller = createDefaultMountController("linux");
+			const imagePath = join(root, "worktree.img");
+			const mountPoint = join(root, "wt");
+			await controller.createImage!({ imagePath, sizeBytes: 512 * 1024 * 1024, format: "xfs-raw" });
+			mkdirSync(mountPoint);
+			await controller.mount({ imagePath, mountPoint, format: "xfs-raw" });
+			try {
+				const checkpoint = await controller.checkpoint!({
+					imagePath,
+					mountPoint,
+					format: "xfs-raw",
+					chain: "c",
+					generation: 1,
+					baseId: "b",
+				});
+				assert.equal(typeof checkpoint.fd, "number");
+				assert.throws(() => writeSync(checkpoint.fd!, Buffer.from("x"), 0, 1, 0), "the copy is read-only");
+				assert.equal(readdirSync(root).filter((name) => name.startsWith(".atomic-checkpoint-")).length, 1);
+				await controller.release!({ fd: checkpoint.fd, handle: checkpoint.handle });
+				assert.deepEqual(
+					readdirSync(root).filter((name) => name.startsWith(".atomic-checkpoint-")),
+					[],
+				);
+				writeFileSync(join(mountPoint, "after.txt"), "the worktree runs again\n");
+			} finally {
+				await controller.unmount({ imagePath, mountPoint, format: "xfs-raw" });
+			}
+		},
+	);
+});
+
 describe("a folder that changes while a save gets ready to pause it", () => {
 	test.skipIf(!canMountXfs)("is not paused when it shows another image by the time the pause starts", async () => {
 		const root = makeTempDir("atomic-swapped-mount-", xfsRoot);
