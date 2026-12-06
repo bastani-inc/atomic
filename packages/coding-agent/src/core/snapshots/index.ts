@@ -111,6 +111,7 @@ export {
 	readFdStatStamp,
 	releaseMountHelperCheckpoint,
 	remountAfterFailedRelease,
+	removeLinkCommand,
 	resolveMountController,
 	runCommandAsync,
 	sessionProcessIds,

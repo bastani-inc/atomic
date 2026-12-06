@@ -1146,6 +1146,18 @@ export function commandInFolder(folder: string, command: string, platform: NodeJ
 }
 
 /**
+ * The command that removes the link `link` itself and leaves what it points to as it is: `rm -- LINK`, or on Windows
+ * `(Get-Item -LiteralPath 'LINK' -Force).Delete()`, which deletes a junction or symbolic link as one item. Windows
+ * PowerShell 5.1's `Remove-Item` instead asks about a junction's "children", and can delete them.
+ */
+export function removeLinkCommand(link: string, platform: NodeJS.Platform = process.platform): string {
+	const word = quoteShellWord(link, platform);
+	if (platform !== "win32") return `rm -- ${word}`;
+	// A bare word is only `[\w.\\/:-]`, so quoting one is literal; PowerShell would read a bare `-w` as a parameter.
+	return `(Get-Item -LiteralPath ${word.startsWith("-") ? `'${word}'` : word} -Force).Delete()`;
+}
+
+/**
  * `name (pid N)` for up to `limit` processes using the file system mounted at `mountPoint`: the process IDs `fuser`
  * prints on standard output (its table and access letters go to standard error), named from `/proc`, else `lsof`.
  */
@@ -3164,7 +3176,7 @@ export async function mountFolderKindRefusal(mountPoint: string): Promise<Snapsh
 		const pointsAt = await readlink(mountPoint)
 			.then((target) => target.replace(/^\\\\\?\\/u, "").replace(/(?<=[^:\\/])[\\/]+$/u, ""))
 			.catch(() => "another folder");
-		const removeLink = process.platform === "win32" ? `cmd /c rmdir "${mountPoint}"` : `rm "${mountPoint}"`;
+		const removeLink = removeLinkCommand(mountPoint);
 		return new SnapshotError({
 			code: "target-not-empty",
 			message: `"${mountPoint}" is a link (a junction or symbolic link) to "${pointsAt}", so Atomic won't mount a worktree there. Remove the link itself (\`${removeLink}\`), which leaves "${pointsAt}" as it is, or choose another folder.`,
