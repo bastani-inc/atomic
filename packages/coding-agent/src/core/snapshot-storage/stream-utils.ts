@@ -9,7 +9,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { SnapshotStoreError } from "./errors.js";
-import type { SnapshotByteSource } from "./types.js";
+import { assertSha256Hex, type SnapshotByteSource } from "./types.js";
 
 const STREAM_BUFFER_BYTES = 256 * 1024;
 
@@ -356,6 +356,17 @@ export async function hashFileStreaming(
 	}
 }
 
+/** Refuses an expected digest that is not 64 lowercase hex characters before any file is opened or created. */
+function assertExpectedSha256(options: {
+	readonly expectedSha256?: string;
+	readonly storageUrl: string;
+	readonly key: string;
+}): void {
+	if (options.expectedSha256 !== undefined) {
+		assertSha256Hex(options.expectedSha256, options.storageUrl, options.key);
+	}
+}
+
 /** Verifies an on-disk file's size (optional) and SHA-256 without loading it into memory. */
 export async function verifyFileIntegrity(
 	filePath: string,
@@ -367,6 +378,7 @@ export async function verifyFileIntegrity(
 		readonly signal?: AbortSignal;
 	},
 ): Promise<{ readonly sha256: string; readonly bytes: number }> {
+	assertExpectedSha256(options);
 	const actual = await hashFileStreaming(filePath, options.signal);
 	if (options.expectedSize !== undefined && actual.bytes !== options.expectedSize) {
 		throw new SnapshotStoreError({
@@ -422,6 +434,7 @@ export async function writeStreamToFileAtomic(
 		readonly signal?: AbortSignal;
 	},
 ): Promise<{ readonly bytes: number; readonly sha256: string }> {
+	assertExpectedSha256(options);
 	const dir = dirname(destPath);
 	await mkdir(dir, { recursive: true });
 	const tmpPath = join(dir, `.atomic-tmp-${randomUUID()}`);
@@ -482,6 +495,7 @@ export async function collectStreamVerified(
 		readonly signal?: AbortSignal;
 	},
 ): Promise<Uint8Array> {
+	assertExpectedSha256(options);
 	const parts: Uint8Array[] = [];
 	const hash = options.expectedSha256 !== undefined ? createHash("sha256") : undefined;
 	let total = 0;
@@ -519,14 +533,11 @@ export async function collectStreamVerified(
 	return out;
 }
 
-/** Reads a byte range `[start, endInclusive]` from a local file without loading the rest of the file. */
-export async function readFileByteRange(
-	filePath: string,
+function assertValidByteRange(
 	range: { readonly start: number; readonly endInclusive: number },
 	storageUrl: string,
 	key: string,
-	signal?: AbortSignal,
-): Promise<Uint8Array> {
+): void {
 	if (
 		!Number.isSafeInteger(range.start) ||
 		!Number.isSafeInteger(range.endInclusive) ||
@@ -542,6 +553,69 @@ export async function readFileByteRange(
 			retryable: false,
 		});
 	}
+}
+
+/**
+ * Hashes a whole local file in one pass and returns the bytes of `[start, endInclusive]` read during that same
+ * pass, so every returned byte is covered by the checked digest. Throws `corrupt` when the file doesn't hash to
+ * `expectedSha256`.
+ */
+export async function readFileRangeVerified(
+	filePath: string,
+	range: { readonly start: number; readonly endInclusive: number },
+	expectedSha256: string,
+	storageUrl: string,
+	key: string,
+	signal?: AbortSignal,
+): Promise<Uint8Array> {
+	assertValidByteRange(range, storageUrl, key);
+	assertSha256Hex(expectedSha256, storageUrl, key);
+	const handle = await open(filePath, "r");
+	try {
+		const { size } = await handle.stat();
+		const start = Math.min(range.start, size);
+		const end = Math.min(range.endInclusive + 1, size);
+		const out = new Uint8Array(Math.max(0, end - start));
+		const hash = createHash("sha256");
+		const buffer = Buffer.allocUnsafe(STREAM_BUFFER_BYTES);
+		let offset = 0;
+		for (;;) {
+			signal?.throwIfAborted();
+			const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+			if (bytesRead === 0) break;
+			const chunk = buffer.subarray(0, bytesRead);
+			hash.update(chunk);
+			const from = Math.max(start, offset);
+			const to = Math.min(end, offset + bytesRead);
+			if (from < to) out.set(chunk.subarray(from - offset, to - offset), from - start);
+			offset += bytesRead;
+		}
+		const actual = hash.digest("hex");
+		if (actual !== expectedSha256) {
+			throw new SnapshotStoreError({
+				code: "corrupt",
+				storageUrl,
+				key,
+				summary: `Checksum mismatch reading snapshot object "${key}": expected SHA-256 ${expectedSha256}, got ${actual}`,
+				hint: "The local copy failed SHA-256 verification and no bytes were returned.",
+				retryable: true,
+			});
+		}
+		return out.subarray(0, Math.max(0, Math.min(end, offset) - start));
+	} finally {
+		await handle.close();
+	}
+}
+
+/** Reads a byte range `[start, endInclusive]` from a local file without loading the rest of the file. */
+export async function readFileByteRange(
+	filePath: string,
+	range: { readonly start: number; readonly endInclusive: number },
+	storageUrl: string,
+	key: string,
+	signal?: AbortSignal,
+): Promise<Uint8Array> {
+	assertValidByteRange(range, storageUrl, key);
 	const info = await stat(filePath);
 	if (info.size === 0 || range.start >= info.size) {
 		return new Uint8Array(0);
@@ -642,6 +716,7 @@ export async function downloadRangesToFileAtomic(options: {
 		signal: AbortSignal,
 	) => Promise<{ readonly bytes: Uint8Array; readonly status: number }>;
 }): Promise<{ readonly bytes: number }> {
+	assertExpectedSha256(options);
 	const { destPath, totalSize, rangeBytes, expectedSha256, storageUrl, key, signal, fetchRange } = options;
 	const abortedError = () =>
 		new SnapshotStoreError({

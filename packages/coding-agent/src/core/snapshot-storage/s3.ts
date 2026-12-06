@@ -98,6 +98,7 @@ import {
 	type SnapshotStorageTuning,
 	type SnapshotTouchOptions,
 	sha256FromDataObjectKey,
+	snapshotCacheNamespace,
 	validateRelativeKey,
 	validateRelativePrefix,
 } from "./types.js";
@@ -456,6 +457,7 @@ async function* webStreamToAsyncIterable(stream: ReadableStream<Uint8Array> | nu
 export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType = "s3" as const;
 	readonly url: string;
+	readonly cacheNamespace: string;
 	readonly usesHostCredential: boolean;
 	private readonly parsed: ParsedS3StorageUrl;
 	private readonly options: OpenSnapshotObjectStoreOptions;
@@ -480,7 +482,6 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		this.url = parsed.canonicalUrl;
 		this.tuning = { ...DEFAULT_SNAPSHOT_STORAGE_TUNING, ...options.tuning };
 		this.hasExplicitPartBytes = options.tuning?.multipartPartBytes !== undefined;
-		this.verifiedMemo = new SnapshotVerifiedMemo(this.url, options.cacheDir);
 		const hasHostCred = options.credential !== undefined || options.credentialFile !== undefined;
 		this.usesHostCredential = hasHostCred;
 		if (hasHostCred) {
@@ -513,6 +514,9 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 
 		const targetUrl = this.endpoint ?? `https://s3.${this.region}.amazonaws.com`;
 		this.proxy = resolveSnapshotProxy(targetUrl, { proxyUrl: options.proxyUrl, env });
+		// Path-style and virtual-hosted requests to one endpoint can reach different buckets on a custom gateway.
+		this.cacheNamespace = `${targetUrl} ${this.forcePathStyle ? "path-style" : "virtual-hosted"}`;
+		this.verifiedMemo = new SnapshotVerifiedMemo(snapshotCacheNamespace(this), options.cacheDir);
 	}
 
 	credentialSummary() {

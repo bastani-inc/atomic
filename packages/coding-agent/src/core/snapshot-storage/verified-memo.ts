@@ -1,10 +1,11 @@
 /**
  * Persistent verified-object memo for zero-download deduplication.
  *
- * Records `(storageUrl, key, sha256, size, token)` ONLY after full integrity verification
+ * Records `(location, key, sha256, size, token)` ONLY after full integrity verification
  * (verified upload-time commit or full streaming SHA-256 read-back), where `token` is a
- * non-empty backend version identifier guaranteed to change on any write to the object's
- * bytes (Azure ETag, S3 ETag, GCS generation).
+ * strong backend version identifier guaranteed to change on any write to the object's
+ * bytes (Azure ETag, S3 ETag, GCS generation), compared exactly. `location` is the store's
+ * `snapshotCacheNamespace`, so two endpoints (or encryption keys) serving the same URL never share a record.
  *
  * On dedupe, a HEAD whose version token and size match a recorded entry proves the object
  * has not been overwritten since full verification, avoiding redundant multi-megabyte
@@ -13,15 +14,15 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { stripEtagQuotes } from "./stream-utils.js";
+import { boundCacheRoot } from "./cache-root.js";
 
 const MAX_MEMORY_ENTRIES = 4096;
 
 interface VerifiedMemoRecord {
-	readonly version: 1;
-	readonly storageUrl: string;
+	readonly version: 2;
+	readonly location: string;
 	readonly key: string;
 	readonly sha256: string;
 	readonly size: number;
@@ -29,25 +30,46 @@ interface VerifiedMemoRecord {
 	readonly verifiedAt: string;
 }
 
-function normalizeVersionToken(token: string | undefined): string | undefined {
-	if (token === undefined) return undefined;
-	const cleaned = (stripEtagQuotes(token) ?? token).trim();
-	return cleaned.length > 0 ? cleaned : undefined;
+/**
+ * Returns a strong version token (an ETag or generation) without its surrounding quotes, keeping its case so that
+ * tokens compare exactly. A weak validator (`W/"..."`) or an empty token returns undefined: it never proves the
+ * bytes are unchanged, so it is never recorded or matched.
+ */
+export function strongVersionToken(token: string | undefined): string | undefined {
+	const trimmed = token?.trim();
+	if (trimmed === undefined || trimmed.startsWith("W/")) return undefined;
+	const unquoted =
+		trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"') ? trimmed.slice(1, -1) : trimmed;
+	return unquoted.length > 0 ? unquoted : undefined;
 }
 
-function memoFileName(storageUrl: string, key: string): string {
-	return `${createHash("sha256").update(`${storageUrl}\0${key}`).digest("hex")}.json`;
+function memoFileName(location: string, key: string): string {
+	return `${createHash("sha256").update(`${location}\0${key}`).digest("hex")}.json`;
 }
 
 export class SnapshotVerifiedMemo {
-	private readonly storageUrl: string;
-	private readonly memoDir: string | undefined;
+	private readonly location: string;
+	private readonly cacheDir: string | undefined;
 	private readonly entries = new Map<string, VerifiedMemoRecord>();
 
-	constructor(storageUrl: string, cacheDir?: string) {
-		this.storageUrl = storageUrl;
+	/** `location` is the store's `snapshotCacheNamespace`. */
+	constructor(location: string, cacheDir?: string) {
+		this.location = location;
 		const trimmed = cacheDir?.trim();
-		this.memoDir = trimmed ? join(resolve(trimmed), "verified-memo") : undefined;
+		this.cacheDir = trimmed ? resolve(trimmed) : undefined;
+	}
+
+	/**
+	 * The memo directory under the cache root bound on first use, checked on every call to be a real directory;
+	 * undefined (memory only) when there is no cache directory or it can't be used safely.
+	 */
+	private async memoDir(): Promise<string | undefined> {
+		if (this.cacheDir === undefined) return undefined;
+		const root = await boundCacheRoot(this.cacheDir);
+		if (root === undefined) return undefined;
+		const dir = join(root, "verified-memo");
+		await mkdir(dir, { mode: 0o700 }).catch(() => {});
+		return (await lstat(dir).catch(() => undefined))?.isDirectory() ? dir : undefined;
 	}
 
 	private setMemory(key: string, record: VerifiedMemoRecord): void {
@@ -69,8 +91,8 @@ export class SnapshotVerifiedMemo {
 	): boolean {
 		return (
 			record !== undefined &&
-			record.version === 1 &&
-			record.storageUrl === this.storageUrl &&
+			record.version === 2 &&
+			record.location === this.location &&
 			record.key === key &&
 			record.sha256 === expectedSha256 &&
 			record.size === expectedSize &&
@@ -79,7 +101,7 @@ export class SnapshotVerifiedMemo {
 	}
 
 	async has(key: string, expectedSha256: string, expectedSize: number, token: string | undefined): Promise<boolean> {
-		const normToken = normalizeVersionToken(token);
+		const normToken = strongVersionToken(token);
 		if (normToken === undefined) return false;
 
 		const inMem = this.entries.get(key);
@@ -88,14 +110,17 @@ export class SnapshotVerifiedMemo {
 			return true;
 		}
 
-		if (this.memoDir === undefined) return false;
-		const path = join(this.memoDir, memoFileName(this.storageUrl, key));
+		const memoDir = await this.memoDir();
+		if (memoDir === undefined) return false;
+		const path = join(memoDir, memoFileName(this.location, key));
 		try {
+			// A link or other non-regular entry is never read: only a record this memo wrote can skip verification.
+			if (!(await lstat(path)).isFile()) return false;
 			const raw = await readFile(path, "utf8");
 			const parsed = JSON.parse(raw) as Partial<VerifiedMemoRecord>;
 			if (
-				parsed.version === 1 &&
-				parsed.storageUrl === this.storageUrl &&
+				parsed.version === 2 &&
+				parsed.location === this.location &&
 				parsed.key === key &&
 				parsed.sha256 === expectedSha256 &&
 				parsed.size === expectedSize &&
@@ -103,8 +128,8 @@ export class SnapshotVerifiedMemo {
 				typeof parsed.verifiedAt === "string"
 			) {
 				const valid: VerifiedMemoRecord = {
-					version: 1,
-					storageUrl: parsed.storageUrl,
+					version: 2,
+					location: parsed.location,
 					key: parsed.key,
 					sha256: parsed.sha256,
 					size: parsed.size,
@@ -121,11 +146,11 @@ export class SnapshotVerifiedMemo {
 	}
 
 	async record(key: string, sha256: string, size: number, token: string | undefined): Promise<void> {
-		const normToken = normalizeVersionToken(token);
+		const normToken = strongVersionToken(token);
 		if (normToken === undefined) return;
 		const rec: VerifiedMemoRecord = {
-			version: 1,
-			storageUrl: this.storageUrl,
+			version: 2,
+			location: this.location,
 			key,
 			sha256,
 			size,
@@ -134,11 +159,11 @@ export class SnapshotVerifiedMemo {
 		};
 		this.setMemory(key, rec);
 
-		if (this.memoDir === undefined) return;
-		const target = join(this.memoDir, memoFileName(this.storageUrl, key));
+		const memoDir = await this.memoDir();
+		if (memoDir === undefined) return;
+		const target = join(memoDir, memoFileName(this.location, key));
 		const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
 		try {
-			await mkdir(this.memoDir, { recursive: true, mode: 0o700 });
 			await writeFile(tmp, JSON.stringify(rec), { mode: 0o600 });
 			await rename(tmp, target);
 		} catch {
@@ -157,7 +182,7 @@ export class SnapshotVerifiedMemo {
 		oldToken: string | undefined,
 		newToken: string | undefined,
 	): Promise<void> {
-		const normNew = normalizeVersionToken(newToken);
+		const normNew = strongVersionToken(newToken);
 		if (normNew === undefined) return;
 		if (!(await this.has(key, expectedSha256, expectedSize, oldToken))) return;
 		await this.record(key, expectedSha256, expectedSize, normNew);
