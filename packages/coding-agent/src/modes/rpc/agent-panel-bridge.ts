@@ -528,6 +528,11 @@ export const AGENT_PANEL_WIDGET_KEY = "atomic.agent-panel";
 const WIDGET_KEY = AGENT_PANEL_WIDGET_KEY;
 const TICK_MS = 1000;
 export const AGENT_PANEL_REFRESH_WINDOW_MS = 50;
+/**
+ * While the host moves the focused panel's cursor, its whole list refreshes at most once this often: no key waits for
+ * a refresh, and each one ranks and checks every row (not 8). A key the engine handles refreshes the rows first.
+ */
+const HOSTED_REFRESH_MS = 50;
 export const AGENT_PANEL_REFRESH_BUDGET_MS = 8;
 const REFRESH_BURST = 4;
 
@@ -1256,7 +1261,11 @@ export async function showAgentPanel(
 				});
 				focus.update(currentRows);
 				focus.enter(selectId, initialAnchor);
+				/** When the rows were last ranked, and the refresh that waits for the next turn while the host moves the cursor. */
+				let lastRefresh = Number.NEGATIVE_INFINITY;
+				let paced: ReturnType<typeof setTimeout> | undefined;
 				const refreshRows = () => {
+					lastRefresh = performance.now();
 					materializedScroll = focus.scroll;
 					hostedRows = hosted();
 					currentRows = focusedRows(materializedScroll, hostedRows);
@@ -1293,7 +1302,16 @@ export async function showAgentPanel(
 				const scheduleRefresh = () => {
 					if (disposed) return;
 					dirty = true;
-					if (scheduled) return;
+					if (scheduled || paced !== undefined) return;
+					// Within a refresh's 50 ms, the next one waits 50 ms: one refresh then covers every change meanwhile.
+					if (hostedRows && performance.now() - lastRefresh < HOSTED_REFRESH_MS) {
+						paced = setTimeout(() => {
+							paced = undefined;
+							if (dirty) refreshFocus();
+						}, HOSTED_REFRESH_MS);
+						paced.unref?.();
+						return;
+					}
 					scheduled = true;
 					queueMicrotask(() => {
 						scheduled = false;
@@ -1329,11 +1347,8 @@ export async function showAgentPanel(
 					onHostViewport(state: HostViewportState) {
 						if (shownDocument === undefined) return;
 						try {
-							// The rows the host's cursor names are the ones listed now.
-							if (dirty) {
-								dirty = false;
-								refreshRows();
-							}
+							// Against the rows the host was last sent: a key the engine handles next refreshes them first, and
+							// what the host's cursor names and is no longer listed then does nothing.
 							focus.followHost(state.cursorKey, state.seq, state.scrollTop);
 							syncTick();
 						} catch (error) {
@@ -1357,6 +1372,11 @@ export async function showAgentPanel(
 						}
 						if (id === undefined) return undefined;
 						try {
+							// As before a key, the rows first: a click on a row that has left does nothing.
+							if (dirty) {
+								dirty = false;
+								refreshRows();
+							}
 							focus.click(id);
 							syncTick();
 						} catch (error) {
@@ -1370,8 +1390,12 @@ export async function showAgentPanel(
 							const w = +width;
 							const whole = hosted();
 							focus.setHostMoves(whole);
-							// The whole list is ranked once per change; the window is ranked again as it scrolls.
-							if (dirty || (!whole && materializedScroll !== focus.scroll) || whole !== hostedRows) {
+							// The whole list is ranked once per change, at its pace; the window is ranked again as it scrolls.
+							if (
+								(dirty && !(whole && paced !== undefined)) ||
+								(!whole && materializedScroll !== focus.scroll) ||
+								whole !== hostedRows
+							) {
 								dirty = false;
 								refreshRows();
 								syncTick();
@@ -1484,6 +1508,7 @@ export async function showAgentPanel(
 						if (disposed) return;
 						disposed = true;
 						if (tick !== undefined) clearInterval(tick);
+						if (paced !== undefined) clearTimeout(paced);
 						modelColumn.dispose();
 						unsubscribe();
 						if (!finished) queueMicrotask(finish);
