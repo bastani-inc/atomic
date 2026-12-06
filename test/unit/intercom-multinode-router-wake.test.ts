@@ -1413,7 +1413,58 @@ describe("released child sends queued across faults (#4401)", () => {
 
 		checked.resolve();
 		await flush();
-		assert.deepEqual(senderNode.dispatched, [second.id, third.id]);
+		assert.deepEqual(senderNode.dispatched, [first.id, second.id, third.id]);
+	});
+
+	test("a send whose held row another broker dropped is still handed on by the broker that holds it, and a later send waits behind it (#4326)", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode);
+		const first = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(first.request);
+		await flush();
+		// Another broker took the sender's broker for gone and dropped the first send's held row.
+		assert.equal((await senderNode.state.heldSends.drop(first.id)).status, "dropped");
+		const second = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(second.request);
+		await flush();
+		assert.deepEqual(
+			framesOf(sender).flatMap((frame) => (frame.type === "send_held" ? [frame.messageId] : [])),
+			[first.id, second.id],
+		);
+
+		await wakeAndRegister(ownerNode, owner, child);
+		assert.deepEqual(senderNode.dispatched, [first.id, second.id], "both are handed on, in the order they were sent");
+	});
+
+	test("a send that finds no reservation waits behind its sender's earlier send still held here, also when another broker dropped that send's row (#4326)", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode);
+		const first = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(first.request);
+		await flush();
+		assert.equal((await senderNode.state.heldSends.drop(first.id)).status, "dropped");
+		// The next send's reservation lookup misses, as one made while the child's reservation is being taken over can.
+		const lookup = senderNode.state.reservations.lookup.bind(senderNode.state.reservations);
+		vi.spyOn(senderNode.state.reservations, "lookup").mockImplementationOnce(async () => ({ status: "none" }));
+		const second = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(second.request);
+		await flush();
+		vi.mocked(senderNode.state.reservations.lookup).mockImplementation(lookup);
+		assert.deepEqual(
+			framesOf(sender).flatMap((frame) =>
+				(frame.type === "send_held" || frame.type === "queued" || frame.type === "delivered") &&
+				frame.messageId === second.id
+					? [frame.type]
+					: [],
+			),
+			["send_held"],
+			"the second send is held behind the first, not sent on ahead of it",
+		);
+
+		await wakeAndRegister(ownerNode, owner, child);
+		assert.deepEqual(senderNode.dispatched, [first.id, second.id]);
 	});
 
 	test("a send that arrives while its sender's held send is being handed on to the released child that is back waits behind it (#4326)", async () => {

@@ -32,7 +32,6 @@ import { outsideReachReason, reachesAnyGroup } from "../reach-policy.js";
 import {
 	BROKER_LEASE_RENEW_INTERVAL_MS,
 	BROKER_LEASE_STALE_AFTER_MS,
-	type HeldSendListResult,
 	type HeldSendRequest,
 	type IntercomBrokerStateStore,
 	type IntercomDeliveryFrame,
@@ -5871,37 +5870,14 @@ export class MultiNodeRouter {
 	): Promise<boolean> {
 		const target = normalizeTarget(request.target);
 		const senderId = request.from.info.id;
-		const arrival = this.arrivalOf(ticket);
-		// A hold whose row is gone was taken up elsewhere, or dropped: only a send that arrived before this one and is
-		// still held here, or that this broker is handing on, is waited for. Each earlier hold's reservation is looked at,
-		// latest first: the earliest of them may have no row left while a later one, held for the reservation that took
-		// its own over, still does (#4326).
-		const looked = new Set<string>();
-		let behind: { readonly hold: TrackedHold; readonly listed: HeldSendListResult } | undefined;
-		for (const hold of earlier) {
-			if (looked.has(hold.reservationKey)) continue;
-			looked.add(hold.reservationKey);
-			const listed = await this.state.heldSends.list(hold.reservationKey);
-			this.markRoutingProgress(request);
-			const stillHeld =
-				listed.status === "listed" &&
-				listed.sends.some((send) => {
-					const held = this.holds.get(send.request.message.id);
-					return held !== undefined && holdFrom(held, senderId, target, arrival);
-				});
-			if (stillHeld) {
-				behind = { hold, listed };
-				break;
-			}
-		}
-		const latest = earlier[0];
-		if (behind === undefined && latest !== undefined && this.handingOn(senderId, target, ticket)) {
-			const listed = await this.state.heldSends.list(latest.reservationKey);
-			this.markRoutingProgress(request);
-			behind = { hold: latest, listed };
-		}
-		if (behind === undefined) return false;
-		const { hold: earlierHold, listed } = behind;
+		// A send that arrived before this one and is still held here, or that this broker is handing on, is waited for:
+		// held for the reservation of the latest of them. This broker hands on each send it holds, also one whose row
+		// another broker dropped, so what it holds is what is waited for (#4326).
+		const earlierHold = earlier.find((hold) => this.holds.get(hold.messageId) === hold) ??
+			(this.handingOn(senderId, target, ticket) ? earlier[0] : undefined);
+		if (earlierHold === undefined) return false;
+		const listed = await this.state.heldSends.list(earlierHold.reservationKey);
+		this.markRoutingProgress(request);
 		if (listed.status === "listed" && listed.sends.length >= MAX_HELD_SENDS) {
 			this.fail(request, restoringRecipientRetryReason(earlierHold.childName), earlierHold.reasonCode);
 			return true;
@@ -5920,6 +5896,12 @@ export class MultiNodeRouter {
 		this.markRoutingProgress(request);
 		if (result.status !== "held") return false;
 		this.trackHold(request, ticket, earlierHold.reservationKey, earlierHold.childName, earlierHold.reasonCode);
+		// The first row its reservation has, as when the earlier send's row was dropped meanwhile, asks for the wake that
+		// send's own row asked for (#4326).
+		if (listed.status === "listed" && listed.sends.length === 0) {
+			const current = await this.activeReservation(earlierHold.reservationKey);
+			if (current?.wake === true) await this.requestWake(current, request.message.id);
+		}
 		void this.guard(this.checkHolds());
 		return true;
 	}
@@ -6106,7 +6088,10 @@ export class MultiNodeRouter {
 					const handOff: HandOff = { hold };
 					if (decision.kind === "dispatch") this.handOffs.set(hold.messageId, handOff);
 					try {
-						if ((await this.state.heldSends.drop(hold.messageId)).status !== "dropped") continue;
+						// A row already gone was dropped by a broker that took this one for gone: this broker still holds the send
+						// and is the one that answers its sender, so it is refused or handed on all the same. Handed on, it keeps
+						// its message id, so a copy that went out some other way is not delivered twice.
+						if ((await this.state.heldSends.drop(hold.messageId)).status === "invalid") continue;
 						if (decision.kind === "refuse") {
 							this.writeHoldFailure(hold, decision.reason);
 							continue;
