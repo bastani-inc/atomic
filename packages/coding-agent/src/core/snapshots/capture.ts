@@ -100,6 +100,7 @@ import {
 	cannotWriteMessage,
 	type EnsureSnapshotBaseOptions,
 	type InitSnapshotWorktreeOptions,
+	isSnapshotError,
 	type ListSnapshotGenerationsOptions,
 	type PrepareSnapshotBaseOptions,
 	type PrepareSnapshotBaseResult,
@@ -1068,6 +1069,40 @@ const DEFINITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
 	"credentials-expired",
 ]);
 
+/**
+ * A missing base for a worktree that was set up with other snapshot storage than the one configured now: says the base
+ * is still in that earlier storage and how to reach it. Any other error passes through unchanged.
+ */
+function baseInEarlierStorageError(
+	error: unknown,
+	where: {
+		readonly baseId: string;
+		readonly setUpWith: string | undefined;
+		readonly storage: string | undefined;
+		readonly hasBaseStorage: boolean;
+	},
+): unknown {
+	if (
+		!isSnapshotError(error) ||
+		error.code !== "base-unavailable" ||
+		where.hasBaseStorage ||
+		where.setUpWith === undefined ||
+		where.storage === undefined ||
+		where.setUpWith === where.storage
+	) {
+		return error;
+	}
+	return new SnapshotError({
+		code: "base-unavailable",
+		message:
+			`This worktree's base "${where.baseId}" isn't in snapshot storage ${where.storage}: the worktree was set up with ` +
+			`${where.setUpWith}, and its base is still there. Set snapshots.baseStorage (or --base-storage) to ${where.setUpWith} ` +
+			"so saves read the base from there, or set snapshots.storage back to it.",
+		retryable: false,
+		cause: error,
+	});
+}
+
 export async function prepareSnapshotBase(options: PrepareSnapshotBaseOptions): Promise<PrepareSnapshotBaseResult> {
 	const config = await resolveEffectiveSnapshotConfig({
 		cwd: process.cwd(),
@@ -1737,7 +1772,14 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					...headManifest.base,
 				};
 			} else {
-				baseRef = await loadBaseRefFromStore(baseStore, targetBaseId, options.signal);
+				baseRef = await loadBaseRefFromStore(baseStore, targetBaseId, options.signal).catch((error: unknown) => {
+					throw baseInEarlierStorageError(error, {
+						baseId: targetBaseId,
+						setUpWith: localMarker?.storageUrl,
+						storage: config.storage,
+						hasBaseStorage: hasExternalBaseStore,
+					});
+				});
 			}
 			if (options.baseImagePath) {
 				const srcBasePath = resolve(options.baseImagePath);

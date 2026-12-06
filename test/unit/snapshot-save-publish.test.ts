@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
 import {
 	formatHeadAdvancedMessage,
@@ -304,6 +305,43 @@ describe("saving with an explicit base image", () => {
 		assert.equal(ok.saved, true, ok.saved ? "" : ok.error.message);
 		if (!ok.saved) throw new Error("unreachable");
 		assert.equal(ok.generation, 2);
+	});
+});
+
+describe("saving after snapshot storage changed", () => {
+	test("a worktree whose base is in the storage it was set up with says so and how to reach it", async () => {
+		const sandbox = createSnapshotSandbox("atomic-save-moved-");
+		const mock = createMockMount();
+		const common = { snapshots: snapshotSettings(sandbox, mock.controller), agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const mount = sandbox.mount("a");
+		const init = await initSnapshotWorktree({ cwd: mount, baseId: prepared.base.baseId, ...common });
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xab);
+
+		const newStoreDir = join(sandbox.root, "new-store");
+		mkdirSync(newStoreDir, { recursive: true });
+		const newStorage = pathToFileURL(newStoreDir).toString();
+		const moved = await saveSnapshot({
+			cwd: mount,
+			snapshots: { ...common.snapshots, storage: newStorage },
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(moved.saved, false);
+		if (moved.saved) throw new Error("unreachable");
+		assert.equal(moved.error.code, "base-unavailable");
+		assert.equal(
+			moved.error.message,
+			`This worktree's base "${prepared.base.baseId}" isn't in snapshot storage ${newStorage}: the worktree was set up with ${sandbox.storeUrl}, and its base is still there. Set snapshots.baseStorage (or --base-storage) to ${sandbox.storeUrl} so saves read the base from there, or set snapshots.storage back to it.`,
+		);
+
+		const readingOldBases = await saveSnapshot({
+			cwd: mount,
+			snapshots: { ...common.snapshots, storage: newStorage, baseStorage: sandbox.storeUrl },
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(readingOldBases.saved, true, readingOldBases.saved ? "" : readingOldBases.error.message);
 	});
 });
 
