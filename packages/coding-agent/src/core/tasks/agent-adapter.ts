@@ -68,24 +68,26 @@ export function returnedSettlementsOf(result: object): C.TaskId[] {
 	return Array.isArray(taskIds) ? taskIds.filter((taskId): taskId is C.TaskId => typeof taskId === "string") : [];
 }
 
+/** The task API of a supervisor: the methods its class defines, and nothing an object inherits. */
+const SUPERVISOR_METHODS = Object.getOwnPropertyNames(TaskSupervisor.prototype).filter(
+	(name) =>
+		name !== "constructor" &&
+		typeof Reflect.getOwnPropertyDescriptor(TaskSupervisor.prototype, name)?.value === "function",
+) as (keyof TaskSupervisor)[];
+
 /**
- * A view of `supervisor` whose every call runs `check` first and throws what it throws. In place of the supervisor, it
- * offers {@link TASK_RESUMER_ACCESS}, its access to the supervisor's resumers, checked the same way. The supervisor
- * itself is not reachable through the view.
+ * A view of `supervisor`: a plain object with the supervisor's task API, each method of which runs `check` first and
+ * throws what it throws, and, under {@link TASK_RESUMER_ACCESS}, its access to the supervisor's resumers, checked the
+ * same way. The view neither wraps the supervisor nor returns it: what it inherits is an ordinary object's.
  */
 function checkedSupervisor(supervisor: TaskSupervisor, check: () => void): TaskSupervisor {
-	const access = checkedTaskResumerAccess(supervisor, check);
-	return new Proxy(supervisor, {
-		get(target, property) {
-			if (property === TASK_RESUMER_ACCESS) return access;
-			const value = Reflect.get(target, property, target);
-			if (typeof value !== "function") return value;
-			return (...args: unknown[]) => {
-				check();
-				return value.apply(target, args);
-			};
-		},
-	});
+	const view: Record<PropertyKey, unknown> = { [TASK_RESUMER_ACCESS]: checkedTaskResumerAccess(supervisor, check) };
+	for (const name of SUPERVISOR_METHODS)
+		view[name] = (...args: unknown[]) => {
+			check();
+			return (supervisor[name] as (...args: unknown[]) => unknown).apply(supervisor, args);
+		};
+	return view as unknown as TaskSupervisor;
 }
 
 /** An extension generation's view of its session's task owner: see {@link AgentTaskHost.generationView}. */

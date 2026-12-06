@@ -127,9 +127,19 @@ async function startAgent(session: AgentSession): Promise<TaskId> {
 	return started.value.taskId;
 }
 
+/** What every object inherits that reads it, such as `valueOf`. */
+const INHERITED_READS = [
+	"valueOf",
+	"toString",
+	"toLocaleString",
+	"hasOwnProperty",
+	"isPrototypeOf",
+	"propertyIsEnumerable",
+];
+
 /**
- * Nothing reachable from `roots` without calling it (prototypes and properties) is the session's task host, its
- * supervisor or its owner capability.
+ * Nothing reachable from `roots` is the session's task host, its supervisor or its owner capability: not through
+ * prototypes or properties, nor through what each object answers to the read methods every object inherits.
  */
 function assertLeadsNowhere(session: AgentSession, roots: unknown[]): void {
 	const reached = new Set<unknown>();
@@ -142,6 +152,16 @@ function assertLeadsNowhere(session: AgentSession, roots: unknown[]): void {
 		for (const key of Reflect.ownKeys(value)) {
 			const property = Reflect.getOwnPropertyDescriptor(value, key);
 			pending.push(property?.value, property?.get, property?.set);
+		}
+		if (typeof value !== "object") continue;
+		for (const name of INHERITED_READS) {
+			const read = Reflect.get(value, name);
+			if (typeof read !== "function") continue;
+			try {
+				pending.push(read.call(value));
+			} catch {
+				// It refused: it handed out nothing.
+			}
 		}
 	}
 	const host = session.getAgentTaskHost();
