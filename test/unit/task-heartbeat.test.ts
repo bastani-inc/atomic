@@ -974,3 +974,55 @@ test.runIf(process.platform !== "win32")(
 		await shell.finish();
 	},
 );
+
+test.runIf(process.platform !== "win32")(
+	"a notice that takes long to prepare skips the boundaries that passed meanwhile, and the next chat is decided after it",
+	async () => {
+		const target = multiSessionHarness(75_000);
+		const child = target.child("child-a");
+		const mainShell = await startShell(target);
+		const childShell = await startShell(target, { launchedBy: "child-a" });
+		await advanceWithShells(target, 60_000);
+		assert.equal(target.delivered.length + child.delivered.length, 0);
+
+		// Both shells are due at 1m15s, between output checks; preparing the first chat's notice reads output for 80 seconds.
+		const { supervisor } = target.host.ownerBinding;
+		const read = supervisor.readTaskOutput.bind(supervisor);
+		let slow = true;
+		vi.spyOn(supervisor, "readTaskOutput").mockImplementation(async (...args) => {
+			if (slow) {
+				slow = false;
+				target.clock.elapse(80_000);
+			}
+			return read(...args);
+		});
+		await target.clock.advance(15_000);
+		await vi.waitFor(
+			() => {
+				assert.equal(target.delivered.length, 1);
+				assert.equal(child.delivered.length, 1);
+			},
+			{ timeout: 5000 },
+		);
+		const [first, second] = [target.delivered[0], child.delivered[0]]
+			.map((message) => message?.details.tasks[0]?.elapsedMs ?? 0)
+			.sort((a, b) => a - b);
+		assert.equal(first, 75_000, "the first chat's notice is decided at the boundary");
+		assert.ok((second ?? 0) >= 2 * MINUTE, `the other chat's notice is decided after the first: ${second} ms`);
+
+		// It is 2m35s: the 2m30s boundary passed while the first notice was prepared, and the next one is 3m45s.
+		await advanceWithShells(target, MINUTE);
+		assert.equal(target.delivered.length, 1, "main: no notice right after a late one");
+		assert.equal(child.delivered.length, 1, "child: no notice right after a late one");
+		await advanceWithShells(target, 15_000);
+		await vi.waitFor(
+			() => {
+				assert.equal(target.delivered.length, 2);
+				assert.equal(child.delivered.length, 2);
+			},
+			{ timeout: 5000 },
+		);
+		await mainShell.finish();
+		await childShell.finish();
+	},
+);
