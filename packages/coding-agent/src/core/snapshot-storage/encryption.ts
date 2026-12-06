@@ -100,6 +100,13 @@ export function assertSnapshotEncryptionOptions(encryption: SnapshotEncryptionOp
 	const refuse = (field: string, summary: string, hint: string): never => {
 		throw new SnapshotConfigError({ code: "invalid-setting", source: "sdk", field, summary, hint });
 	};
+	if (typeof encryption !== "object" || encryption === null) {
+		refuse(
+			"snapshots.encryption",
+			"snapshots.encryption must be an object",
+			'Pass { mode: "aes-256-gcm", key } or { mode: "sse" }, or leave snapshots.encryption out.',
+		);
+	}
 	const mode: unknown = encryption.mode;
 	if (mode !== "aes-256-gcm" && mode !== "sse") {
 		refuse(
