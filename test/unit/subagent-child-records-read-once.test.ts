@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SessionManager } from "@bastani/atomic";
+import { SessionManager, SessionNotFoundError } from "@bastani/atomic";
 import { test, vi } from "vitest";
 import {
 	SUBAGENT_CHILD_RECORD_TYPE,
@@ -205,7 +205,7 @@ const COMPACTION_DETAILS = {
 	form: "compacted",
 } as const;
 
-test("the children a session launched follow its appends, moves, resets, compactions, reopening and replaced histories", async () => {
+test("the children a session launched follow its appends, moves, resets, compactions, reopening, deletion and replaced histories", async () => {
 	// mulberry32: a seeded generator whose low bits are as random as its high ones.
 	let seed = 11;
 	const random = (n: number) => {
@@ -240,16 +240,26 @@ test("the children a session launched follow its appends, moves, resets, compact
 				return manager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, data);
 			};
 			const ids: string[] = [];
+			let deleted = false;
+			let replaced = false;
+			const branch = async (id: string) => {
+				try {
+					await manager.branch(id);
+				} catch (error) {
+					// A session deleted from its store can't read an entry outside its loaded window back from it.
+					if (!(deleted && error instanceof SessionNotFoundError)) throw error;
+				}
+			};
 			for (let step = 0; step < 100; step++) {
-				const action = random(14);
+				const action = random(15);
 				if (action < 4) await appendRecord();
 				else if (action < 6)
 					await manager.appendMessage({ role: "user", content: `turn ${step}`, timestamp: step });
-				else if (action < 8 && ids.length > 0) await manager.branch(ids[random(ids.length)]!);
+				else if (action < 8 && ids.length > 0) await branch(ids[random(ids.length)]!);
 				else if (action === 8 && random(3) === 0) await manager.resetLeaf();
 				else if (action === 9) await manager.appendCompaction(`summary ${step}`, null, 100, COMPACTION_DETAILS);
 				else if (action === 10) await manager.appendCustomEntry("other-extension", { step });
-				else if (action === 11 && random(3) === 0) {
+				else if (action === 11 && !deleted && random(3) === 0) {
 					// The same session opened again, with only the tail of its history loaded.
 					manager = await SessionManager.open(manager.getSessionStore(), manager.getSessionId(), undefined, {
 						history: "tail",
@@ -304,10 +314,24 @@ test("the children a session launched follow its appends, moves, resets, compact
 					await writeFile(path, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
 					await manager.setSessionFile(path);
 					ids.length = 0;
+					deleted = false;
+					replaced = true;
+				} else if (action === 14) {
+					if (!deleted && !replaced && random(3) === 0) {
+						// Deleted from its store: the next append fails, and later ones are kept only in memory.
+						await manager.getSessionStore().delete(manager.getSessionId());
+						await assert.rejects(appendRecord());
+						deleted = true;
+					} else {
+						// An append, then a move back to where the leaf was, with no question between.
+						const before = manager.getLeafId();
+						await appendRecord();
+						if (before !== null) await branch(before);
+					}
 				} else if (action === 12 && ids.length > 0) {
 					// Several changes between two questions, one of them off the branch the leaf ends on.
 					await appendRecord();
-					await manager.branch(ids[random(ids.length)]!);
+					await branch(ids[random(ids.length)]!);
 					await appendRecord();
 				}
 				const leaf = manager.getLeafId();
