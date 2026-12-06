@@ -124,7 +124,8 @@ async function splitIntoChunks(
 		tempDir: options.tempDir,
 		chunkSizeBytes: options.chunkSizeBytes,
 		compression: options.compression,
-		...(options.previousChunks ? { headBuckets: options.previousChunks.map(bucketFromV3Chunk) } : {}),
+		generation: 1,
+		...(options.previousChunks ? { headBuckets: options.previousChunks.map((c) => bucketFromV3Chunk(c, 1)) } : {}),
 		...(options.concurrency !== undefined ? { concurrency: options.concurrency } : {}),
 	});
 	return {
@@ -140,10 +141,11 @@ async function splitIntoChunks(
 /** Stores one whole bucket again from `path`, as a save does for a bucket whose stored object is gone. */
 async function rebuildChunk(path: string, chunk: BlockdiffManifestChunk, chunkSizeBytes: number, tempDir: string) {
 	return (
-		await materializeFullBucketLayer(path, bucketFromV3Chunk(chunk), {
+		await materializeFullBucketLayer(path, bucketFromV3Chunk(chunk, 1), {
 			chunkSizeBytes,
 			tempDir,
 			compression: chunk.encoding,
+			generation: 1,
 		})
 	).filePath;
 }
@@ -159,7 +161,7 @@ function reassembleChunks(
 	const { chunks, onChunkDone, ...rest } = options;
 	return reassembleBdiffFromBuckets(store, {
 		...rest,
-		buckets: chunks.map(bucketFromV3Chunk),
+		buckets: chunks.map((c) => bucketFromV3Chunk(c, 1)),
 		...(onChunkDone ? { onChunkDone: (bucket, done, total) => onChunkDone(chunkOf(bucket), done, total) } : {}),
 	});
 }

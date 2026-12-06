@@ -102,8 +102,11 @@ function storedObject(rng: Rng, ranges: { offset: number; length: number }[]): J
 	};
 }
 
-/** One to three layers that together hold every range of the chunk's bucket, patches holding at most one chunk size. */
-function layersFor(rng: Rng, chunk: Json, chunkSizeBytes: number): Json[] {
+/**
+ * One to three layers that together hold every range of the chunk's bucket, patches holding at most one chunk size,
+ * stored by generations in order, none after `generation`.
+ */
+function layersFor(rng: Rng, chunk: Json, chunkSizeBytes: number, generation: number): Json[] {
 	const ranges: { offset: number; length: number }[] = chunk.ranges;
 	const left = ranges.length > 1 && rng() < 0.2 ? int(rng, ranges.length) : -1;
 	const layers = [
@@ -123,6 +126,11 @@ function layersFor(rng: Rng, chunk: Json, chunkSizeBytes: number): Json[] {
 		layers.push(storedObject(rng, picked));
 	}
 	if (left >= 0 && layers.length === 1) layers.push(storedObject(rng, [ranges[left]!]));
+	let stored = 1 + int(rng, generation);
+	for (const layer of layers) {
+		layer.generation = stored;
+		stored += int(rng, generation - stored + 1);
+	}
 	return layers;
 }
 
@@ -170,6 +178,7 @@ function readAsCurrent(m: Json): Json {
 				encoding: c.encoding,
 				rawSha256: c.rawSha256,
 				rawBytes: c.rawBytes,
+				generation: m.generation,
 			},
 		],
 	}));
@@ -256,7 +265,7 @@ function validManifest(rng: Rng): Json {
 		ranges: c.ranges,
 		rawSha256: c.rawSha256,
 		rawBytes: c.rawBytes,
-		layers: layersFor(rng, c, chunkSizeBytes),
+		layers: layersFor(rng, c, chunkSizeBytes, generation),
 	}));
 	const layerKeys = buckets.flatMap((b) => b.layers.map((l: Json) => l.dataKey));
 	return {
@@ -444,6 +453,7 @@ function manifestProblems(m: Json, requestedId: string): string[] {
 				fail("a bucket has 1 to 8 layers");
 			} else {
 				let layerTotal = 0;
+				let layerGeneration = 1;
 				const held: [number, number][] = [];
 				for (const layer of entry.layers) {
 					if (!isObject(layer)) {
@@ -451,6 +461,15 @@ function manifestProblems(m: Json, requestedId: string): string[] {
 						continue;
 					}
 					layerTotal += checkObject(layer, "layer", bucketStart, bucketEnd);
+					if (
+						!isCount(layer.generation) ||
+						layer.generation < layerGeneration ||
+						layer.generation > m.generation
+					) {
+						fail("layers come from generations in order, none after the manifest's");
+					} else {
+						layerGeneration = layer.generation;
+					}
 					if (Array.isArray(layer.ranges)) {
 						for (const r of layer.ranges) {
 							if (isObject(r) && isCount(r.offset) && isCount(r.length))
@@ -631,7 +650,7 @@ function mutateManifest(rng: Rng, m: Json): string {
 	const object = layers ? pick(rng, layers) : chunk;
 	const kind = int(rng, 13);
 	if (kind === 12 && layers) {
-		const op = pick(rng, ["drop", "nine", "shift", "grow", "reorder", "empty"]);
+		const op = pick(rng, ["drop", "nine", "shift", "grow", "reorder", "empty", "generation"]);
 		const layer = pick(rng, layers);
 		if (op === "drop") layers.splice(layers.indexOf(layer), 1);
 		if (op === "nine") while (layers.length < 9) layers.push(JSON.parse(JSON.stringify(layer)));
@@ -643,6 +662,17 @@ function mutateManifest(rng: Rng, m: Json): string {
 		}
 		if (op === "reorder") layers.reverse();
 		if (op === "empty" && chunk) chunk.layers = [];
+		if (op === "generation" && isObject(layer))
+			layer.generation = pick(rng, [
+				0,
+				-1,
+				1.5,
+				"1",
+				null,
+				m.generation + 1,
+				layer.generation - 1,
+				layer.generation + 1,
+			]);
 		return `layers ${op}`;
 	}
 	if (kind <= 3) {

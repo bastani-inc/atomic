@@ -51,7 +51,7 @@ export async function readBlockDigests(
 	const headerBytes = raw.readUInt32LE(MAGIC.byteLength);
 	const bodyStart = MAGIC.byteLength + 4 + headerBytes;
 	if (headerBytes > MAX_HEADER_BYTES || bodyStart > raw.byteLength) return undefined;
-	let header: Partial<BlockDigestsBinding & { readonly blockCount: number }>;
+	let header: Partial<BlockDigestsBinding & { readonly blockCount: number }> | null;
 	try {
 		header = JSON.parse(raw.subarray(MAGIC.byteLength + 4, bodyStart).toString("utf8")) as typeof header;
 	} catch {
@@ -59,6 +59,8 @@ export async function readBlockDigests(
 	}
 	const blockCount = blockCountOf(ranges);
 	if (
+		typeof header !== "object" ||
+		header === null ||
 		header.chain !== binding.chain ||
 		header.generation !== binding.generation ||
 		header.snapshotId !== binding.snapshotId ||
