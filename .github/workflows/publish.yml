@@ -577,6 +577,8 @@ jobs:
           for path in app.js native-modifiers.js image-resize-worker.js builtin/subagents/package.json builtin/mcp/package.json builtin/web-access/package.json builtin/intercom/package.json node_modules/@bastani/atomic-natives/package.json node_modules/@bastani/atomic-natives/native/atomic_natives.linux-x64-gnu.node node_modules/mupdf/package.json node_modules/@bastani/atomic-ai/dist/models.generated.js node_modules/@bastani/atomic-ai/dist/providers/data/.manifest.json node_modules/@bastani/atomic-ai/dist/providers/data/amazon-bedrock.json node_modules/@bastani/atomic-ai/dist/providers/data/anthropic.json node_modules/@bastani/atomic-ai/dist/providers/data/kimi-coding.json node_modules/@bastani/atomic-ai/dist/providers/data/openrouter.json node_modules/@bastani/atomic-ai/dist/auth/oauth/kimi-coding.js node_modules/@bastani/atomic-ai/dist/auth/oauth/openrouter.js node_modules/@bastani/atomic-ai/dist/bun-oauth.js node_modules/@bastani/atomic-agent-core/package.json node_modules/@bastani/atomic-codemode/package.json node_modules/@bastani/atomic-schema/package.json node_modules/@bastani/atomic-telemetry/package.json node_modules/@bastani/atomic-tui/package.json; do
             test -f "$smoke/atomic/$path" || { echo "Missing release archive path: $path" >&2; exit 1; }
           done
+          # The binary loads the native search engine and its worker script differently from the source build.
+          bun run scripts/smoke-history-pattern-worker.ts "$smoke/atomic/atomic"
           mkdir -p "$RUNNER_TEMP/atomic-linux-cwd"
           set +e
           output=$(cd "$RUNNER_TEMP/atomic-linux-cwd" && printf '' | "$smoke/atomic/atomic" --no-session 2>&1)

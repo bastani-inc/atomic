@@ -18,6 +18,14 @@ import {
 import { cpuMs } from "./helpers/event-loop-turns.js";
 
 const PROJECT = resolve("/projects/matching-off-thread");
+/** Calls of the native engine compared with one pattern and with a new pattern each. */
+const CALLS = 200;
+/** Native batches whose answers the engine thread reads late. */
+const LATE_BATCHES = 8;
+/** Searches run together, as a swarm of subagents runs them. */
+const SEARCHES_AT_ONCE = 300;
+/** A pattern whose batches stay slow on the text of {@link withSlowSession} even once it is built. */
+const SLOW_PATTERN = "\\w+\\b \\d{7}q";
 const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 
 function seeded(seed: number): () => number {
@@ -66,6 +74,103 @@ const PATTERNS = [
 ];
 
 describe("history:// pattern matching off the engine thread (#7111)", () => {
+	it("matches one pattern against batch after batch for a fraction of building it each time", () => {
+		const native = loadNativeSearchBinding();
+		assert.ok(native?.search, "the native search engine is installed");
+		const text = "lorem ipsum dolor 12345 sit amet\n".repeat(120);
+		const timed = (pattern: (call: number) => string) => {
+			const started = performance.now();
+			for (let call = 0; call < CALLS; call++)
+				native.search(text, { pattern: pattern(call), multiline: false, contextBefore: 0, contextAfter: 0 });
+			return performance.now() - started;
+		};
+		// Patterns with Unicode classes, as `\d` is, take longest to build.
+		const fresh = timed((call) => `amet${call}\\d{3}`);
+		const repeated = timed(() => "amet\\d{3}");
+		assert.ok(
+			repeated * 4 < fresh,
+			`${CALLS} calls took ${repeated.toFixed(1)} ms with one pattern, ${fresh.toFixed(1)} ms with a new one each`,
+		);
+	});
+
+	it("keeps one pattern worker for native batches of long searches, however late the engine thread reads its answers", async () => {
+		const nativePath = nativeSearchBindingPath();
+		assert.ok(nativePath, "the native search engine is installed");
+		const ended = vi.spyOn(Worker.prototype, "terminate");
+		try {
+			const text = "lorem ipsum dolor 12345\n".repeat(400);
+			const options = {
+				pattern: "dolor \\d+",
+				ignoreCase: false,
+				multiline: false,
+				contextBefore: 0,
+				contextAfter: 0,
+			};
+			for (let batch = 0; batch < LATE_BATCHES; batch++) {
+				// A background search's batch: its call has minutes left.
+				const answer = matchLinesNativeInWorker(text, options, nativePath, 120_000);
+				// The engine thread is busy past the worker's answer, as under a swarm's load.
+				const busyUntil = performance.now() + 250;
+				while (performance.now() < busyUntil);
+				const outcome = await answer;
+				assert.ok(
+					"lineNumbers" in outcome && outcome.lineNumbers.length === 400,
+					JSON.stringify(outcome).slice(0, 200),
+				);
+			}
+			assert.equal(
+				ended.mock.calls.length,
+				0,
+				`${ended.mock.calls.length} pattern workers were ended for ${LATE_BATCHES} batches`,
+			);
+		} finally {
+			ended.mockRestore();
+		}
+	}, 120_000);
+
+	it("lets go of a native batch its caller stopped waiting for as soon as its worker answers", async () => {
+		const nativePath = nativeSearchBindingPath();
+		assert.ok(nativePath, "the native search engine is installed");
+		const text = "lorem ipsum dolor 12345\n".repeat(400);
+		const options = { pattern: "dolor \\d+", ignoreCase: false, multiline: false, contextBefore: 0, contextAfter: 0 };
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const controller = new AbortController();
+			const stopped = matchLinesNativeInWorker(text, options, nativePath, 120_000, controller.signal);
+			controller.abort(new Error("stopped by the caller"));
+			await assert.rejects(stopped, /stopped by the caller/);
+			// The next batch runs on the same worker once it has answered the stopped one.
+			const next = await matchLinesNativeInWorker(text, options, nativePath, 120_000);
+			assert.ok("lineNumbers" in next && next.lineNumbers.length === 400);
+			assert.equal(vi.getTimerCount(), 0, "a timer still holds the stopped batch");
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("ends the worker of a stopped native batch that has not answered after the grace, and the next batch runs", async () => {
+		const nativePath = nativeSearchBindingPath();
+		assert.ok(nativePath, "the native search engine is installed");
+		const text = "lorem ipsum dolor 12345\n".repeat(400);
+		const options = { pattern: "dolor \\d+", ignoreCase: false, multiline: false, contextBefore: 0, contextAfter: 0 };
+		const ended = vi.spyOn(Worker.prototype, "terminate");
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const controller = new AbortController();
+			const stopped = matchLinesNativeInWorker(text, options, nativePath, 120_000, controller.signal);
+			controller.abort(new Error("stopped by the caller"));
+			// Ten seconds pass before the engine thread reads the worker's answer.
+			vi.advanceTimersByTime(10_000);
+			await assert.rejects(stopped, /stopped by the caller/);
+			assert.equal(ended.mock.calls.length, 1, "the busy worker is ended once its grace is over");
+			const next = await matchLinesNativeInWorker(text, options, nativePath, 120_000);
+			assert.ok("lineNumbers" in next && next.lineNumbers.length === 400);
+		} finally {
+			vi.useRealTimers();
+			ended.mockRestore();
+		}
+	});
+
 	it("gives exactly the line numbers the engine thread gives, for the same text and pattern", async () => {
 		const native = loadNativeSearchBinding();
 		const nativePath = nativeSearchBindingPath();
@@ -107,13 +212,15 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 		const store = await SqlSessionStore.open(raw);
 		try {
-			// 150 entries of 2,000 lines; entries 40 and 140 hold the only line the pattern matches.
+			// 150 entries of 2,000 lines; entries 40 and 140 hold the only line the pattern matches. The text is not all
+			// ASCII, so the pattern's word boundary keeps the regex engine off its fast path: each batch stays slow even
+			// once the pattern is built.
 			await store.create(
 				{ id: "slow", version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
 				Array.from({ length: 150 }, (_, index) =>
 					message(
 						index + 1,
-						`${index + 1 === 40 || index + 1 === 140 ? "code 1234567q\n" : ""}${"lorem ipsum dolor 12345\n".repeat(2_000)}`,
+						`${index + 1 === 40 || index + 1 === 140 ? "code 1234567q\n" : ""}${"lörem ipsum dolor 12345\n".repeat(2_000)}`,
 					),
 				),
 			);
@@ -125,7 +232,7 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 			await run(
 				async (signal) =>
 					(await router.search!("history://sessions/slow", {
-						pattern: "\\d{7}q",
+						pattern: SLOW_PATTERN,
 						ignoreCase: false,
 						literal: false,
 						contextBefore: 0,
@@ -139,6 +246,46 @@ describe("history:// pattern matching off the engine thread (#7111)", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	}
+
+	it("sends batches to a worker once many searches together take their share of the engine thread", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-history-off-thread-share-"));
+		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+		const store = await SqlSessionStore.open(raw);
+		const sent = vi.spyOn(Worker.prototype, "postMessage");
+		try {
+			// One short entry: each search matches a single batch, so no search reaches a second batch that its own
+			// first one could send to a worker.
+			await store.create(
+				{ id: "busy", version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT },
+				[message(1, "lorem ipsum dolor 12345 sit amet\n".repeat(40))],
+			);
+			const router = createHistoryRouter({
+				cwd: PROJECT,
+				sessionStore: () => withoutSearchIndex(store),
+				budget: { timeMs: 120_000 },
+			});
+			// Each search has its own pattern, as searches for different words do, so each builds its pattern anew.
+			const search = async (_: unknown, index: number) =>
+				(await router.search!("history://sessions/busy", {
+					pattern: `dolor ${index}\\d+ \\w*amet`,
+					ignoreCase: false,
+					literal: false,
+					contextBefore: 0,
+					contextAfter: 0,
+				})) ?? "";
+			const outputs = await Promise.all(Array.from({ length: SEARCHES_AT_ONCE }, search));
+			assert.ok(outputs.every((output) => !output.includes("history://sessions/busy:1:")));
+			const offThread = sent.mock.calls.filter(
+				([message]) => (message as { op?: string } | undefined)?.op === "native-lines",
+			).length;
+			assert.ok(offThread > 0, `all ${SEARCHES_AT_ONCE} searches were matched on the engine thread`);
+		} finally {
+			sent.mockRestore();
+			await store.close();
+			await raw.close();
+			rmSync(dir, { recursive: true, force: true });
+		}
+	}, 120_000);
 
 	const SLOW_MATCHES = [
 		"history://sessions/slow:40: code 1234567q",
