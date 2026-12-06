@@ -13,8 +13,8 @@ use std::sync::{LazyLock, Mutex};
 
 use blockdiff::{
 	ApplyOptions, BlockdiffError, CapabilityReport, CaptureEngine, CreateOptions, EngineRequest,
-	ViewResult, apply_diff, compute_block_hashes, create_diff, create_diff_from_file, dup_target_fd,
-	format_view, parse_hex_offset, probe_capabilities,
+	ViewResult, apply_diff, clone_file, compute_block_hashes, create_diff, create_diff_from_file,
+	dup_target_fd, format_view, parse_hex_offset, probe_capabilities,
 	segment_hash::{hash_file_segments, verify_segment_hashes},
 	view_path,
 };
@@ -279,6 +279,21 @@ pub fn blockdiff_probe<'env>(
 		let report = probe_capabilities(&PathBuf::from(directory))?;
 		BlockdiffCapabilities::try_from(report)
 	})
+}
+
+/// Clones `source` into the new file `destination` on the same volume by sharing its whole clusters and copying only
+/// the bytes of a last partial cluster (ReFS and Dev Drive block cloning on Windows), on a Tokio blocking thread.
+/// Resolves `false` and leaves nothing when the volume can't share blocks (NTFS) or its file system refuses the clone.
+/// Rejects with code `IN_USE` while another handle has `source` open for writing, with `IO` when `destination` exists
+/// (it is left as it was) or the clone fails (a partial `destination` it created is removed), and with `UNSUPPORTED` on
+/// other operating systems.
+#[napi(js_name = "blockdiffCloneFile")]
+pub fn blockdiff_clone_file<'env>(
+	env: &'env Env,
+	source: String,
+	destination: String,
+) -> napi::Result<PromiseRaw<'env, bool>> {
+	spawn_blockdiff(env, move || clone_file(&PathBuf::from(source), &PathBuf::from(destination)))
 }
 
 /// Creates a `.bdiff` file atomically on a Tokio blocking thread.

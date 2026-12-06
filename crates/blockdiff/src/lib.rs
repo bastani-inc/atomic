@@ -24,7 +24,7 @@ pub use format::{
 };
 pub use platform::content::{compute_block_hashes, sha256_file};
 pub use platform::{
-	CapabilityReport, CaptureEngine, EngineRequest, FileExtent, ProbeFacts, TargetOs,
+	CapabilityReport, CaptureEngine, EngineRequest, FileExtent, ProbeFacts, TargetOs, clone_file,
 	probe_capabilities, select_engine,
 };
 pub use view::{ViewResult, format_view, parse_hex_offset, view_path};

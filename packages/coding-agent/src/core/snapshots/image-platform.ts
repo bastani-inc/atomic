@@ -2943,14 +2943,16 @@ function shortReason(error: unknown): string {
 }
 
 /**
- * What a person reads when a save detached the worktree, compared it with its last save, and couldn't mount it again
- * (`reason` says why, briefly): nothing was saved, every change is in the image, what the folder is meanwhile, and the
- * commands that mount the worktree again, keeping its unsaved changes, and save it.
+ * What a person reads when a save detached the worktree, compared it with its last save (`after` "diff") or copied its
+ * image to compare later (`after` "clone"), and couldn't mount it again (`reason` says why, briefly): nothing was
+ * saved, every change is in the image, what the folder is meanwhile, and the commands that mount the worktree again,
+ * keeping its unsaved changes, and save it.
  */
 function notMountedAgainMessage(
 	context: SnapshotCheckpointContext,
 	reason: string,
 	written?: SnapshotWrittenWhileDetached,
+	after: "diff" | "clone" = "diff",
 ): string {
 	const folder = context.mountPoint;
 	const mountAgain = commandInFolder(
@@ -2958,7 +2960,7 @@ function notMountedAgainMessage(
 		`atomic snapshots restore --chain ${quoteShellWord(context.chain)} --into ${quoteShellWord(folder)}`,
 	);
 	return (
-		`Nothing was saved: Atomic compared the worktree with its last save, but its image "${context.imagePath}" didn't come back at "${folder}" (${reason}). ` +
+		`Nothing was saved: Atomic ${after === "clone" ? "copied the worktree's image" : "compared the worktree with its last save"}, but its image "${context.imagePath}" didn't come back at "${folder}" (${reason}). ` +
 		"Every change is still in the image. " +
 		(written !== undefined ? `${writtenWhileDetachedNotice(written)} ` : "") +
 		`Until it's mounted again, "${folder}" isn't your worktree: files written there aren't saved, and mounting the image hides them, so move aside anything written there since. ` +
@@ -3815,7 +3817,10 @@ export interface QuiescedImageOutcome<T> {
  *   Without a quick copy it detaches, diffs and mounts again when `allowDetach` is set (a save at the
  *   end of a session, or one a person runs from outside the worktree), and otherwise fails with
  *   `no-quick-copy` before anything is paused or detached.
- * - Otherwise (macOS, Windows): detaches, diffs, and mounts again.
+ * - Otherwise (macOS, Windows): detaches, diffs, and mounts again. A VHDX image on a volume that block-clones
+ *   (Windows ReFS, Dev Drive) is cloned right after the detach and mounted again before the diff, which reads
+ *   the clone; the clone is deleted when `fn` ends or the mount fails. A clone that fails for any other reason
+ *   than the volume being unable to clone mounts the worktree again and saves nothing.
  *
  * A save that keeps the worktree mounted and detaches it returns only once the worktree is mounted
  * again; if that fails, it throws a `not-mounted` error that says the folder is not the worktree and
@@ -3897,6 +3902,42 @@ export async function withQuiescedImage<T>(
 		return await diffBoundedFullCopy(controller, context, fn, error, quickCopy);
 	}
 	const { cleanImageStamp, forcedWhileInUse, bareFolder } = detached;
+	// Where the image's volume block-clones (Windows ReFS, Dev Drive), the worktree is away only while the save detaches it,
+	// clones its image and mounts it again; the clone is diffed after. Elsewhere it stays detached for the whole diff.
+	let clonePath: string | undefined;
+	try {
+		clonePath = await cloneDetachedImage(context);
+	} catch (error) {
+		throw await remountAfterFailedRelease(controller, context, cloneRefusal(context, error), { bareFolder });
+	}
+	if (clonePath !== undefined) {
+		let writtenWhileDetached: SnapshotWrittenWhileDetached | undefined;
+		try {
+			writtenWhileDetached = await mountAgainAfterDetach(controller, context, bareFolder, "clone");
+		} catch (error) {
+			await unlink(clonePath).catch(() => {});
+			throw error;
+		}
+		let value: T;
+		try {
+			await checkImageCopy(controller, context, { path: clonePath });
+			value = await fn({ path: clonePath });
+		} catch (error) {
+			const failure = toQuiesceError(error);
+			throw writtenWhileDetached
+				? withMoreMessage(failure, writtenWhileDetachedNotice(writtenWhileDetached))
+				: failure;
+		} finally {
+			await unlink(clonePath).catch(() => {});
+		}
+		return {
+			value,
+			liveStillMounted: true,
+			cleanImageStamp,
+			...(forcedWhileInUse ? { forcedWhileInUse } : {}),
+			...(writtenWhileDetached ? { writtenWhileDetached } : {}),
+		};
+	}
 	let value: T;
 	try {
 		await checkImageCopy(controller, context, { path: context.imagePath });
@@ -3904,7 +3945,7 @@ export async function withQuiescedImage<T>(
 	} catch (error) {
 		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), { bareFolder });
 	}
-	const writtenWhileDetached = await mountAgainAfterDiff(controller, context, bareFolder);
+	const writtenWhileDetached = await mountAgainAfterDetach(controller, context, bareFolder, "diff");
 	return {
 		value,
 		liveStillMounted: true,
@@ -3912,6 +3953,53 @@ export async function withQuiescedImage<T>(
 		...(forcedWhileInUse ? { forcedWhileInUse } : {}),
 		...(writtenWhileDetached ? { writtenWhileDetached } : {}),
 	};
+}
+
+/**
+ * Block-clones a VHDX image a save has detached into a new file beside it, where the image's volume shares blocks
+ * between files (Windows ReFS and Dev Drive), so the save can mount the worktree again before it diffs the clone, as
+ * Hyper-V block-clones VHDX files on ReFS. The clone takes milliseconds: it shares the image's whole clusters, and a
+ * VHDX file (a whole number of MiB long) has no partial last cluster to copy. `undefined`, with nothing created, where
+ * the volume or its file system can't clone (NTFS): the save then reads the detached image itself, as before. Throws
+ * the native error otherwise, such as `IN_USE` while another program has the image open for writing; the save then
+ * refuses (see {@link cloneRefusal}), since the image may change while it is read. A save killed before it deletes its
+ * clone leaves it under an `.atomic-checkpoint-` name, which the next save or restore removes.
+ */
+async function cloneDetachedImage(context: SnapshotCheckpointContext): Promise<string | undefined> {
+	if (context.format !== "vhdx-ntfs") return undefined;
+	const clonePath = join(
+		dirname(context.imagePath),
+		`.atomic-checkpoint-${await tempOwnerName()}-${randomUUID()}.vhdx`,
+	);
+	try {
+		return (await loadNativeBlockdiff().blockdiffCloneFile(context.imagePath, clonePath)) ? clonePath : undefined;
+	} catch (error) {
+		// Another operating system has no block clone; the native call removes a clone it created and couldn't finish.
+		if ((error as { code?: unknown } | undefined)?.code === "UNSUPPORTED") return undefined;
+		throw error;
+	}
+}
+
+/** The refusal for a save whose block clone of the detached worktree image failed: nothing is saved. */
+function cloneRefusal(context: SnapshotCheckpointContext, error: unknown): SnapshotError {
+	const detail = error instanceof Error ? error.message : String(error);
+	if ((error as { code?: unknown } | undefined)?.code === "IN_USE") {
+		return new SnapshotError({
+			code: "busy",
+			message:
+				`Nothing was saved: another program had the worktree image "${context.imagePath}" open for writing while ` +
+				"the save had the worktree detached, so the image could change while it was read. Close the program that " +
+				"opens the image, such as a backup or sync tool, then save again.",
+			retryable: true,
+			cause: error,
+		});
+	}
+	return new SnapshotError({
+		code: "io",
+		message: `Nothing was saved: block-cloning the detached worktree image "${context.imagePath}" failed (${detail}).`,
+		retryable: false,
+		cause: error,
+	});
 }
 
 /** The command that mounts the worktree's own image at its folder again. */
@@ -4112,13 +4200,15 @@ async function worktreeNotMountedError(context: SnapshotCheckpointContext): Prom
 }
 
 /**
- * Mounts the worktree image again after a save detached it to diff it, ignoring the caller's abort signal,
- * and confirms the mount when the controller can tell. Throws `not-mounted` with what to do when it fails.
+ * Mounts the worktree image again after a save detached it to diff it (or to clone it), ignoring the caller's abort
+ * signal, and confirms the mount when the controller can tell. Throws `not-mounted` with what to do when it fails;
+ * its message says what the save did while the worktree was detached: diffed the image, or cloned it (`after`).
  */
-async function mountAgainAfterDiff(
+async function mountAgainAfterDetach(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 	bareFolder: boolean,
+	after: "diff" | "clone",
 ): Promise<SnapshotWrittenWhileDetached | undefined> {
 	let written: SnapshotWrittenWhileDetached | undefined;
 	try {
@@ -4138,6 +4228,7 @@ async function mountAgainAfterDiff(
 				context,
 				`mounting it failed: ${shortReason(error)}`,
 				error instanceof Error ? writtenBeforeFailedMount.get(error) : undefined,
+				after,
 			),
 			retryable: false,
 			cause: error,
@@ -4147,7 +4238,7 @@ async function mountAgainAfterDiff(
 	if (unconfirmed !== undefined) {
 		throw new SnapshotError({
 			code: "not-mounted",
-			message: notMountedAgainMessage(context, unconfirmed.reason, written),
+			message: notMountedAgainMessage(context, unconfirmed.reason, written, after),
 			retryable: false,
 			...(unconfirmed.cause !== undefined ? { cause: unconfirmed.cause } : {}),
 		});
