@@ -480,6 +480,34 @@ describe("scanning the changed ranges of an image", () => {
 		},
 	);
 
+	test.skipIf(process.platform === "win32")(
+		"stops a long scan even when a handler on the caller's signal stops the abort event",
+		async () => {
+			const sandbox = createSnapshotSandbox();
+			const image = join(sandbox.root, "huge.img");
+			const size = 1024 ** 4;
+			writeFileSync(image, "");
+			truncateSync(image, size);
+			const controller = new AbortController();
+			controller.signal.onabort = (event) => event.stopImmediatePropagation();
+			const reason = new Error("stopped by the test");
+			setTimeout(() => controller.abort(reason), 100).unref();
+			const started = performance.now();
+			const outcome = await assertNoSecretsInChangedRanges({
+				source: { path: image },
+				ranges: [{ offset: 0, length: size }],
+				size,
+				values: [Buffer.from("anything")],
+				signal: controller.signal,
+			}).then(
+				() => "finished",
+				(error: unknown) => error,
+			);
+			assert.equal(outcome, reason);
+			assert.ok(performance.now() - started < 10_000, "the scan went on after the signal aborted");
+		},
+	);
+
 	test("leaves a handler the caller set on its signal in place", async () => {
 		const sandbox = createSnapshotSandbox();
 		const image = join(sandbox.root, "small.img");
