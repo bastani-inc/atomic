@@ -161,13 +161,13 @@ Found the issue: UserService.validate() does not check for null input.
 See auth.ts:142-156.
 ```
 
-Because the reply hint is enabled by default, recipients can answer with `intercom({ action: "reply", message: "..." })` without tracking raw message IDs. Idle recipients start a new turn immediately; busy interactive main sessions receive incoming messages when they become idle. Attachment content appears inside the model-visible body, and messages are stored in session history.
+Because the reply hint is enabled by default, recipients can answer with `intercom({ action: "reply", message: "..." })` without tracking raw message IDs. Idle recipients start a new turn immediately; busy interactive main sessions receive incoming messages when they become idle, or once a message has waited 30 seconds while they stay busy: the session checks its waiting messages every half second, and those that have waited 30 seconds arrive together as one follow-up, read after the current answer, as task completion notices are. Attachment content appears inside the model-visible body, and messages are stored in session history.
 
 The recipient saves each message before confirming `delivered` to the sender. If a busy recipient closes or crashes before displaying a saved message, resuming it with `atomic --session <id|prefix>` or `/resume` replays unread messages once in arrival order when the sender is still connected. Messages from a sender that is gone are recorded once without starting a turn, and sessions started with `--no-session` can't recover unread messages after exit.
 
 ### Delivery modes for working subagents
 
-Working subagents act on incoming `send` and `ask` messages in their active session according to the sender's case-sensitive `delivery` option (busy interactive main sessions always wait until idle). The following table lists the three delivery modes:
+Working subagents act on incoming `send` and `ask` messages in their active session according to the sender's case-sensitive `delivery` option (busy interactive main sessions wait until idle, or until a message has waited 30 seconds). The following table lists the three delivery modes:
 
 | `delivery` | When a working subagent receives it | Use it for |
 | --- | --- | --- |
