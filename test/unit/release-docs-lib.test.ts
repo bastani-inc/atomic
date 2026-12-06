@@ -334,6 +334,7 @@ describe("release-docs PR verification", () => {
 			{ ...pullRequest, state: "CLOSED" },
 			{ ...pullRequest, url: "" },
 			{ ...pullRequest, url: 7 },
+			{ ...pullRequest, url: [pullRequest.url] },
 			noRepository,
 			null,
 		]) {
@@ -354,6 +355,7 @@ describe("release-docs PR verification", () => {
 			assert.equal(result.ok, false);
 			assert.equal(result.error, true);
 			assert.match(result.summary, /^Unable to parse gh PR verification output\./u);
+			if (output.startsWith("{")) assert.match(result.summary, /Parse error: Expected a list of pull requests\./u);
 		}
 	});
 
