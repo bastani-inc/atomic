@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
+import type { Component, SelectionRows } from "@bastani/atomic-tui";
 import {
-	type Component,
 	lineRowChanges,
 	mapSelectionRange,
-	type SelectionRows,
 	SelectionRowVersions,
-} from "@bastani/atomic-tui";
+} from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import { beforeAll, describe, test } from "vitest";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.ts";
 import { initTheme } from "../../packages/coding-agent/src/modes/interactive/theme/theme.ts";
