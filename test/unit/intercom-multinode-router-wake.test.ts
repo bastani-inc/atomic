@@ -1447,14 +1447,46 @@ describe("released child sends queued across faults (#4401)", () => {
 		senderNode.router.routeSend(second.request);
 		await flush();
 		dropped.resolve();
-		await writing.promise;
+		await flush();
 		listed.resolve();
+		await writing.promise;
 		await flush();
 		assert.deepEqual(messageIdsOf(back), [], "nothing reaches the child while the first send is being written");
 
 		written.resolve();
 		await flush();
 		assert.deepEqual(messageIdsOf(back), [first.id, second.id]);
+	});
+
+	test("a send that finds a released child back waits behind its sender's earlier send that is still being held for it (#4326)", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode);
+
+		// The sender's first send finds the child away, and writing its hold takes a while.
+		const { heldSends } = senderNode.state;
+		const hold = heldSends.hold.bind(heldSends);
+		const holding = Promise.withResolvers<void>();
+		const written = Promise.withResolvers<void>();
+		vi.spyOn(heldSends, "hold").mockImplementation(async (send) => {
+			holding.resolve();
+			await written.promise;
+			return hold(send);
+		});
+		const first = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(first.request);
+		await holding.promise;
+
+		// Meanwhile the child comes back, and the sender's next send finds it.
+		const back = await wakeAndRegister(ownerNode, owner, child);
+		const second = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(second.request);
+		await flush();
+		assert.deepEqual(messageIdsOf(back), [], "nothing reaches the child before the send being held");
+
+		written.resolve();
+		await flush();
+		assert.deepEqual(senderNode.dispatched, [first.id, second.id]);
 	});
 
 	test("a send held for a released child waits while its wake restores it, and is handed on as soon as the child registers with that wake's capability, not at its broker's next outcome poll (#4488)", async () => {
