@@ -344,7 +344,24 @@ On native Windows, Atomic enables `powershell` automatically when PowerShell 7 (
 Keep the following PowerShell-specific details in mind:
 
 - Resolved paths use PowerShell single-quoted literals (doubling ASCII apostrophes and `U+2018`–`U+201B` smart single quotes). `bash` always uses POSIX quoting, even on Windows.
-- PowerShell commands force UTF-8 console output (`[Console]::OutputEncoding`) and turn off progress output (`$ProgressPreference = 'SilentlyContinue'`). Errors and warnings that PowerShell writes as `#< CLIXML` appear as the console shows them, after the command's other output. Redirected stderr on a successful native command (such as `git push 2>&1 | Select-Object -Last 3`) still reports success; on Windows PowerShell 5.1, this exit-status handling is skipped if the command ends with a trailing backtick (`` ` ``).
+- PowerShell commands force UTF-8 console output (`[Console]::OutputEncoding`) and turn off progress output (`$ProgressPreference = 'SilentlyContinue'`). Errors and warnings that PowerShell writes as `#< CLIXML` appear as the console shows them, after the command's other output. Redirected stderr on a successful native command (such as `git push 2>&1 | Select-Object -Last 3`) still reports success.
+- Errors in the result are plain text without color codes. Their line numbers count from the command's own first line, not from the lines Atomic runs before it, such as the ones that load your profile.
+- On Windows PowerShell 5.1, an error from a command made of named blocks (`begin`, `process`, or `end`) points at Atomic's own line instead of your command. The error repeats your command with `$__atomicOk = $?` added, and its `At line:1` excerpt shows Atomic's script. The command's own output appears as usual. For example, `begin { 'start' } process { 'each' } end { Write-Error 'late' }` exits with code `1` and shows the following (the character number depends on the command):
+
+  ```text
+  start
+  each
+  begin { 'start' } process { 'each' } end { Write-Error 'late'
+  $__atomicOk = $?
+  } : late
+  At line:1 char:1698
+  + ... Scope -ScriptBlock $__atomicRun[0] } else { . $__atomicRun[0] }; if ( ...
+  +                                                 ~~~~~~~~~~~~~~~~~
+      + CategoryInfo          : NotSpecified: (:) [Write-Error], WriteErrorException
+      + FullyQualifiedErrorId : Microsoft.PowerShell.Commands.WriteErrorException
+  ```
+
+  PowerShell 7 shows the same error as `Write-Error: late`, with no line of Atomic's own. To get errors that point into your command, install PowerShell 7, which Atomic uses whenever it's available.
 - Unlike `bash`, standalone SDK PowerShell sessions don't fall back to pipes if the native PTY fails.
 
 ## `kill`
