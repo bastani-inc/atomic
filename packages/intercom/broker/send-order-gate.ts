@@ -86,6 +86,8 @@ export interface WaitForEarlierOptions {
 	readonly aliasId?: string;
 	/** Known identifiers for this target; earlier still-resolving sends that cannot match are skipped. */
 	readonly targetMatch?: TargetMatchInfo;
+	/** Other identities an earlier send may have resolved to that lead to this target: it is waited for as well. */
+	readonly sameTargetAs?: readonly string[];
 	/** Local lookup deadline promise: bounds a local send's wait behind earlier remote or unbounded tickets. */
 	readonly localBound?: Promise<"expired">;
 	/** True when `localBound` has already expired synchronously before entering `waitForEarlier`. */
@@ -287,7 +289,10 @@ export class SendOrderGate {
 	): "skip" | "target" | "finish" {
 		if (earlier.phase === "done") return "skip";
 		if (earlier.phase === "resolved") {
-			return earlier.targetIdentity === options.targetIdentity ? "finish" : "skip";
+			const same =
+				earlier.targetIdentity === options.targetIdentity ||
+				(earlier.targetIdentity !== undefined && options.sameTargetAs?.includes(earlier.targetIdentity) === true);
+			return same ? "finish" : "skip";
 		}
 		// Earlier remote send is still resolving its target identity.
 		if (earlier.previousTargetIdentity === options.targetIdentity) return "target";

@@ -1447,14 +1447,181 @@ describe("released child sends queued across faults (#4401)", () => {
 		senderNode.router.routeSend(second.request);
 		await flush();
 		dropped.resolve();
-		await writing.promise;
+		await flush();
 		listed.resolve();
+		await writing.promise;
 		await flush();
 		assert.deepEqual(messageIdsOf(back), [], "nothing reaches the child while the first send is being written");
 
 		written.resolve();
 		await flush();
 		assert.deepEqual(messageIdsOf(back), [first.id, second.id]);
+	});
+
+	test("a send that finds a released child back waits behind its sender's earlier send that is still being held for it (#4326)", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode);
+
+		// The sender's first send finds the child away, and writing its hold takes a while.
+		const { heldSends } = senderNode.state;
+		const hold = heldSends.hold.bind(heldSends);
+		const holding = Promise.withResolvers<void>();
+		const written = Promise.withResolvers<void>();
+		vi.spyOn(heldSends, "hold").mockImplementation(async (send) => {
+			holding.resolve();
+			await written.promise;
+			return hold(send);
+		});
+		const first = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(first.request);
+		await holding.promise;
+
+		// Meanwhile the child comes back, and the sender's next send finds it.
+		const back = await wakeAndRegister(ownerNode, owner, child);
+		const second = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(second.request);
+		await flush();
+		assert.deepEqual(messageIdsOf(back), [], "nothing reaches the child before the send being held");
+
+		written.resolve();
+		await flush();
+		assert.deepEqual(senderNode.dispatched, [first.id, second.id]);
+	});
+
+	test("a held send handed on waits behind its sender's earlier send still held for the child's next restore (#4326)", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode, {
+			routesDispatched: true,
+		});
+		// Looking up the child's presence waits at a gate set before the send that should wait there.
+		const { leases } = senderNode.state;
+		const method = leases.listLiveFor === undefined ? "listLive" : "listLiveFor";
+		const lookUp = (leases[method] as (...args: unknown[]) => Promise<never>).bind(leases);
+		let gate: Promise<void> | undefined;
+		vi.spyOn(leases, method).mockImplementation(async (...args: unknown[]) => {
+			const waitFor = gate;
+			gate = undefined;
+			await waitFor;
+			return lookUp(...args);
+		});
+
+		// The sender's first send is slow to look for the child; its second finds the released child's reservation and
+		// waits for the first.
+		const firstLooks = Promise.withResolvers<void>();
+		gate = firstLooks.promise;
+		const first = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(first.request);
+		await flush();
+		const second = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(second.request);
+		await flush();
+
+		// Meanwhile the child is woken, comes back, leaves, and its owner restores it under a capability of its own.
+		const back = await wakeAndRegister(ownerNode, owner, child);
+		leave(ownerNode, back);
+		const capability = `${randomUUID()}.capability`;
+		ownerNode.router.restoringReserved(capability, owner.info.id, CHILD, CREW, aliasesOf(child), false);
+		await flush();
+
+		// The first send is held for that restore; the second for the released reservation the child took, so a check of
+		// the holds hands the second on while the first stays held.
+		const secondLooks = Promise.withResolvers<void>();
+		gate = secondLooks.promise;
+		firstLooks.resolve();
+		await flush();
+		// The sender's broker checks its holds again (the store's hint, or its backup poll).
+		const hints = await shared.connectBus();
+		cleanups.push(() => hints.close());
+		await hints.publish({ brokerId: senderNode.router.brokerId, reason: "outcome", version: 0 });
+		await flush();
+		assert.deepEqual(senderNode.dispatched, [second.id]);
+
+		// The child comes back under the capability before the second send finds it.
+		const again = reconnected(back);
+		ownerNode.sessions.set(again.info.id, again);
+		await ownerNode.router.sessionRegistered(again, {
+			capability,
+			childName: CHILD,
+			groups: new Set([CREW]),
+			authorizedBy: owner.info.id,
+		});
+		await flush();
+		secondLooks.resolve();
+		await flush();
+		assert.deepEqual(messageIdsOf(again), [first.id, second.id]);
+	});
+
+	test("a send for an expected recipient does not wait for its sender's earlier send on its way to be held (#4326)", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode);
+		const { heldSends } = senderNode.state;
+		const hold = heldSends.hold.bind(heldSends);
+		const holding = Promise.withResolvers<void>();
+		const written = Promise.withResolvers<void>();
+		vi.spyOn(heldSends, "hold").mockImplementation(async (send) => {
+			holding.resolve();
+			await written.promise;
+			return hold(send);
+		});
+		const first = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(first.request);
+		await holding.promise;
+		const back = await wakeAndRegister(ownerNode, owner, child);
+
+		// A send that names the session it must reach is not one of the sends kept in order behind held ones.
+		const addressed = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend({ ...addressed.request, expectedRecipientId: back.info.id });
+		await flush();
+		assert.deepEqual(messageIdsOf(back), [addressed.id], "it is delivered while the first send's hold is written");
+		written.resolve();
+		await flush();
+	});
+
+	test("a send on its way to a released child that is back is not held behind its sender's later send held after the child left again (#4326)", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode, {
+			routesDispatched: true,
+		});
+		const back = await wakeAndRegister(ownerNode, owner, child);
+
+		// The sender's first send finds the child back, and reading the outbox for it takes a while.
+		const { outbox } = senderNode.state;
+		const read = outbox.read.bind(outbox);
+		const reading = Promise.withResolvers<void>();
+		const answered = Promise.withResolvers<void>();
+		const first = remoteSend(sender, CHILD, true);
+		vi.spyOn(outbox, "read").mockImplementation(async (messageId) => {
+			if (messageId === first.id) {
+				reading.resolve();
+				await answered.promise;
+			}
+			return read(messageId);
+		});
+		senderNode.router.routeSend(first.request);
+		await reading.promise;
+
+		// Meanwhile the child is released again, and the sender's second send is held for it.
+		leave(ownerNode, back);
+		reserveReleased(ownerNode, owner, back);
+		await flush();
+		const second = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(second.request);
+		await flush();
+		assert.deepEqual(
+			framesOf(sender).flatMap((frame) => (frame.type === "send_held" ? [frame.messageId] : [])),
+			[second.id],
+		);
+
+		answered.resolve();
+		await flush();
+		const again = await wakeAndRegister(ownerNode, owner, back);
+		await flush();
+		assert.deepEqual(senderNode.dispatched, [second.id], "the first send is not held behind the second");
+		assert.deepEqual(messageIdsOf(again), [first.id, second.id]);
 	});
 
 	test("a send held for a released child waits while its wake restores it, and is handed on as soon as the child registers with that wake's capability, not at its broker's next outcome poll (#4488)", async () => {
