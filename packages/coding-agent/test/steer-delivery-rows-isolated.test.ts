@@ -226,6 +226,13 @@ describe("a queued message the isolated engine's subagent takes", () => {
 		try {
 			const turn = child.session.prompt("first").catch(() => {});
 			await toolHold.entered.promise;
+			// The first message is on the host before anything is queued. A message that reaches the transcript after the
+			// queued row's status was sent would look, when a row goes, like the delivery of that row, whose frame is
+			// painted ahead of the status (#6071).
+			await waitFor(
+				"the first message in the host's transcript",
+				() => view.states.at(-1)?.transcript.includes("first") === true,
+			);
 			await child.session.prompt("later one", { streamingBehavior: "steer" });
 			await waitFor("the queued row on the host", () => view.states.at(-1)?.queued.includes("later one") === true);
 			await flush();
