@@ -166,6 +166,8 @@ The following table lists the JSON-line requests and responses for `snapshots.mo
 
 Error responses return `{ "ok": false, "code": ERROR_CODE, "message": MESSAGE }`. Atomic maps helper error codes `privileges`, `permission-denied`, and `access-denied` to `privileges`; `digest-mismatch`, `corrupt`, and `dirty-log` to `corrupt`; `not-mounted` to `not-mounted`; `image-too-large` and `enospc` to `image-too-large`; and `checkpoint-timeout`, `busy`, and `attached` to `busy` (retryable).
 
+When a Windows host attaches worktree images through a mount helper running as another account (such as `SYSTEM`) while Atomic runs as a non-admin account, the helper must grant that agent account write access to the attached disk (Windows gives an attached VHDX the image file's ACL, so grant the agent account Modify on the image file before attaching). Inside the Atomic session, Git trusts the restored worktree automatically through Atomic's environment config (`GIT_CONFIG_COUNT` / `safe.directory`) for Atomic's own Git calls and tool shells; a `git` command run outside any Atomic session in that folder still reports `dubious ownership` and needs `git config --global --add safe.directory WORKTREE_DIR` for that account.
+
 ## `AgentSession` integration
 
 The following methods and options integrate snapshots into a live `AgentSession`:
