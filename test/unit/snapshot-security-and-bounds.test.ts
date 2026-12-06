@@ -364,7 +364,7 @@ describe("snapshot security, encryption, bounds, and GC mark hardening", () => {
 			retryable: false,
 		});
 		const mappedMissing = toSnapshotError(missingBucket);
-		assert.equal(mappedMissing.code, "bad-storage-url");
+		assert.equal(mappedMissing.code, "storage-not-found");
 		assert.equal(mappedMissing.retryable, false);
 
 		const rejected = new SnapshotStoreError({
@@ -376,7 +376,7 @@ describe("snapshot security, encryption, bounds, and GC mark hardening", () => {
 			retryable: false,
 		});
 		const mappedRejected = toSnapshotError(rejected);
-		assert.equal(mappedRejected.code, "io");
+		assert.equal(mappedRejected.code, "request-rejected");
 		assert.equal(mappedRejected.retryable, false);
 	});
 });
