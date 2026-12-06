@@ -11,6 +11,7 @@ import type { AssistantMessage, ImageContent, ToolResultMessage } from "@bastani
 import { sessionConflictMessage } from "../cli/settings-startup.ts";
 import type { AgentSession, AgentSessionEvent } from "../core/agent-session.js";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
+import { announceSessionSnapshots, saveSnapshotAtSessionEnd } from "../core/agent-session-snapshots.js";
 import { type CommandAnswer, CommandDeliveries, collectCommandDeliveries } from "../core/command-deliveries.ts";
 import type { ExtensionError } from "../core/extensions/index.js";
 import type { ToolDefinition } from "../core/extensions/types.ts";
@@ -345,6 +346,13 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 					{ type: event.state === "waiting" ? "warning" : "info", message: formatAppendRecoveryNotice(event) },
 				]);
 			}
+			if (
+				mode !== "json" &&
+				(event.type === "snapshot_restored" || event.type === "snapshot_save_failed") &&
+				event.notice !== undefined
+			) {
+				console.error(`Warning: ${event.notice}`);
+			}
 			if (mode === "json") {
 				writeRawStdout(`${JSON.stringify(toJsonEvent(event))}\n`);
 			} else if (event.type === "message_end" && event.message.role === "assistant") {
@@ -373,6 +381,7 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 				console.error(`Model fallback: ${from} failed, continuing on ${to}: ${singleLine(event.reason)}`);
 			}
 		});
+		announceSessionSnapshots(session);
 	};
 
 	runtimeHost.setRebindSession(async () => {
@@ -500,6 +509,18 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		// A blueprint build may still run behind the first turn (#4748), also for a session opened since in its worktree:
 		// the run ends once every build it started has settled, so it never leaves a restored worktree half built.
 		await blueprintBuildsSettled();
+		// The run is over: save the worktree snapshot while the session's listeners still report a failure.
+		const ended = await saveSnapshotAtSessionEnd(runtimeHost.session).catch((error: unknown) => {
+			console.error(
+				`Warning: The worktree snapshot was not saved when the session ended: ${error instanceof Error ? error.message : String(error)}`,
+			);
+			return undefined;
+		});
+		// A failure's notice reaches the session's listeners; a saved worktree's note (the shell must `cd` back into
+		// it) goes to stderr here, as does the line saying a worktree that isn't mounted after the save kept the shutdown
+		// hooks of extensions the person added from running.
+		if (ended?.shutdownHooksSkipped !== undefined) console.error(`Warning: ${ended.shutdownHooksSkipped}`);
+		else if (ended?.report.saved && ended.notice !== undefined) console.error(ended.notice);
 		stopAnnouncing();
 		// Keep the signal handlers until disposal is done: without one, a signal would kill the
 		// process mid-dispose.

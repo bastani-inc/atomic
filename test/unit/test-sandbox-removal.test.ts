@@ -5,10 +5,10 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, vi } from "vitest";
 import setupTestDirectory from "../global-setup-test-directory.js";
+import { GitSandbox } from "../helpers/git-sandbox.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 import { removeTestDirectory } from "../helpers/test-directory-removal.js";
 import { workspaceSandbox } from "../helpers/workspace-repos.js";
-import { GitSandbox } from "../helpers/worktree-snapshot.js";
 
 const PROCESS_HOLD_MS = 4_000;
 const DISPOSE_BUDGET_MS = PROCESS_HOLD_MS / 2;

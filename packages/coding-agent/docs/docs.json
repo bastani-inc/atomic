@@ -35,6 +35,7 @@
               "guides/configuration",
               "sessions",
               "worktree-snapshots",
+              "worktree-snapshots/cloud-storage",
               "guides/resume-on-any-machine",
               {
                 "group": "Compaction",
@@ -220,6 +221,7 @@
               "session-format",
               "compaction/reference",
               "worktree-snapshots/reference",
+              "worktree-snapshots/host-integration",
               {
                 "group": "Storage",
                 "pages": [

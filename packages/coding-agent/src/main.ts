@@ -71,6 +71,7 @@ import {
 } from "./core/session-storage.js";
 import { deduplicateDiagnostics } from "./core/settings-diagnostics.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
+import { type BlockdiffEngine, setCliSnapshotFlags } from "./core/snapshots/index.js";
 import { recordStartupThinkingLevel, savedConversationThinkingLevel } from "./core/startup-thinking-level.ts";
 import { isTeamProfileError, StorageConfigError } from "./core/storage/errors.js";
 import { takeStorageAdoptionNotice } from "./core/storage/file-identity.js";
@@ -110,7 +111,6 @@ import {
 	type OpenedCliSession,
 	openCliSession,
 	openSessionInCurrentCwdOrExit,
-	promptForDirtyCheckout,
 	promptForMissingSessionCwd,
 	refreshSessionStorage,
 	SessionSelectorConflictError,
@@ -323,6 +323,13 @@ export async function main(argv: string[], options?: MainOptions) {
 		await exitAfterCommand();
 		return;
 	}
+	if (args[0] === "snapshots") {
+		const { endQuietlyWhenReaderCloses, runSnapshotsCommand } = await import("./cli/snapshots-command.js");
+		endQuietlyWhenReaderCloses(process.stdout);
+		process.exitCode = await runSnapshotsCommand(args.slice(1), { cwd, agentDir });
+		await exitAfterCommand();
+		return;
+	}
 	if (args[0] === "blueprint") {
 		const { runBlueprintCommand } = await import("./cli/blueprint-command.js");
 		process.exitCode = await runBlueprintCommand(args.slice(1), { cwd, agentDir });
@@ -391,6 +398,17 @@ export async function main(argv: string[], options?: MainOptions) {
 		return;
 	}
 	if (parsed.debug) setEnvValue(ENV_DEBUG, "1");
+	setCliSnapshotFlags({
+		...(parsed.snapshotsEnabled !== undefined ? { on: parsed.snapshotsEnabled } : {}),
+		...(parsed.snapshotsStorage !== undefined ? { storage: parsed.snapshotsStorage } : {}),
+		...(parsed.snapshotsCredentialFile !== undefined ? { credentialFile: parsed.snapshotsCredentialFile } : {}),
+		...(parsed.snapshotsBaseStorage !== undefined ? { baseStorage: parsed.snapshotsBaseStorage } : {}),
+		...(parsed.snapshotsBaseCredentialFile !== undefined
+			? { baseCredentialFile: parsed.snapshotsBaseCredentialFile }
+			: {}),
+		...(parsed.snapshotsChain !== undefined ? { chain: parsed.snapshotsChain } : {}),
+		...(parsed.snapshotsEngine !== undefined ? { engine: parsed.snapshotsEngine as BlockdiffEngine } : {}),
+	});
 	if (engineEnv.child === "1" && engineEnv.apiKey) parsed.apiKey = engineEnv.apiKey;
 	if (parsed.diagnostics.length > 0) {
 		for (const d of parsed.diagnostics) {
@@ -1074,6 +1092,8 @@ export async function main(argv: string[], options?: MainOptions) {
 					!parsed.provider &&
 					!parsed.models &&
 					!parsed.apiKey,
+				// An isolated host's engine child opens this session too and restores its worktree once.
+				!isolateInteractiveHost,
 			);
 			startupSession = created.session;
 			services.projectTrust = {
@@ -1455,8 +1475,6 @@ export async function main(argv: string[], options?: MainOptions) {
 			hostClaimPid:
 				engineEnv.child === "1" && engineEnv.hostPid !== undefined ? Number(engineEnv.hostPid) : undefined,
 			progress: startupProgress,
-			chooseDirtyCheckout:
-				appMode === "interactive" ? (prompt) => promptForDirtyCheckout(prompt, startupSettingsManager) : undefined,
 		});
 		stopAnnouncingWaits?.();
 		if (opened === "cancelled") {

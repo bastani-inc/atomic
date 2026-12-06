@@ -159,6 +159,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly url: string;
 	readonly cacheNamespace?: string;
 	readonly usesHostCredential?: boolean;
+	/** Present only when the wrapped store has one, so probes fall back to put/get/delete otherwise. */
 	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
 	private readonly inner: SnapshotObjectStore;
 	private readonly cacheDir: string;

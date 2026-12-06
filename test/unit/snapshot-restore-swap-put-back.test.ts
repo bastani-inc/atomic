@@ -1,0 +1,238 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { afterEach, describe, test, vi } from "vitest";
+
+/** Runs right before restore's next `link` or `rename` from the worktree image, like another program racing it. */
+const race: {
+	beforeInstallLink?: (src: string, dest: string) => void;
+	beforeMoveAside?: (from: string, to: string) => void;
+	beforeChainMarkerWrite?: () => void;
+} = {};
+
+vi.mock("node:fs/promises", async (original) => {
+	const fs = await original<typeof import("node:fs/promises")>();
+	return {
+		...fs,
+		async link(src: string, dest: string) {
+			const hook = race.beforeInstallLink;
+			if (hook) {
+				race.beforeInstallLink = undefined;
+				hook(src, dest);
+			}
+			return await fs.link(src, dest);
+		},
+		async rename(from: string, to: string) {
+			const hook = race.beforeMoveAside;
+			if (hook && basename(String(to)).startsWith(".atomic-restore-prev-")) {
+				race.beforeMoveAside = undefined;
+				hook(from, to);
+			}
+			const markerHook = race.beforeChainMarkerWrite;
+			if (markerHook && basename(String(to)) === "chain.json") {
+				race.beforeChainMarkerWrite = undefined;
+				markerHook();
+			}
+			return await fs.rename(from, to);
+		},
+	};
+});
+vi.resetModules();
+const { initSnapshotWorktree, prepareSnapshotBase, restoreSnapshot, SnapshotError, saveSnapshot } = await import(
+	"../../packages/coding-agent/src/core/snapshots/index.js"
+);
+const { readRestoreMarker, resolveWorktreeStateDir } = await import(
+	"../../packages/coding-agent/src/core/snapshots/markers.js"
+);
+const { CHANGE_TIME_MARGIN_MS } = await import("../../packages/coding-agent/src/core/snapshots/worktree-changes.js");
+type SnapshotMountController =
+	import("../../packages/coding-agent/src/core/snapshots/index.js").SnapshotMountController;
+
+const IMAGE_BYTES = 16 * 1024 * 1024;
+const BLOCK = 4096;
+const CHAIN = "put-back";
+const tempDirs: string[] = [];
+
+afterEach(() => {
+	race.beforeInstallLink = undefined;
+	race.beforeMoveAside = undefined;
+	race.beforeChainMarkerWrite = undefined;
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function mountController(hooks: { failMount?: (imagePath: string) => boolean } = {}) {
+	const mounted = new Map<string, string>();
+	const controller: SnapshotMountController = {
+		async createImage({ imagePath, sizeBytes }) {
+			writeFileSync(imagePath, Buffer.alloc(sizeBytes, 0));
+		},
+		async mount({ imagePath, mountPoint }) {
+			if (hooks.failMount?.(imagePath)) throw new Error("mount failed");
+			mkdirSync(mountPoint, { recursive: true });
+			mounted.set(resolve(mountPoint), resolve(imagePath));
+		},
+		async unmount({ mountPoint }) {
+			mounted.delete(resolve(mountPoint));
+		},
+		async isMounted(mountPoint) {
+			return mounted.has(resolve(mountPoint));
+		},
+		async mountedImagePath(mountPoint) {
+			return mounted.get(resolve(mountPoint));
+		},
+	};
+	return { controller, mounted };
+}
+
+/** An edit made through a mounted worktree: the image's bytes change, and so does a file in the folder. */
+function editWorktree(imagePath: string, mountPoint: string, offset: number, fill: number): void {
+	const data = readFileSync(imagePath);
+	data.fill(fill, offset, offset + BLOCK);
+	writeFileSync(imagePath, data);
+	writeFileSync(join(mountPoint, "edited.txt"), `${offset}:${fill}\n`);
+}
+
+/** Puts a new file with other bytes at `path`, the way a program saving a file replaces it. */
+function replaceWithOtherFile(path: string, fill: number): Buffer {
+	const bytes = Buffer.alloc(IMAGE_BYTES, fill);
+	const temp = join(dirname(path), `other-${fill}.tmp`);
+	writeFileSync(temp, bytes);
+	renameSync(temp, path);
+	return bytes;
+}
+
+/** Worktree B, restored at generation 1 and mounted, while the chain's head is at generation 2. */
+async function behindHeadWorktree(hooks: { failMount?: (imagePath: string) => boolean } = {}) {
+	const root = mkdtempSync(join(tmpdir(), "snap-put-back-"));
+	tempDirs.push(root);
+	const storeDir = join(root, "store");
+	mkdirSync(storeDir, { recursive: true });
+	const mount = mountController(hooks);
+	const snapshots = {
+		on: true,
+		storage: pathToFileURL(storeDir).toString(),
+		imageSizeBytes: IMAGE_BYTES,
+		baseCacheDir: join(root, "bases"),
+		imageDir: join(root, "images"),
+		mountController: mount.controller,
+	};
+	const common = { agentDir: join(root, "agent"), env: {}, snapshots };
+	const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE_BYTES, envHash: "sha256:put-back", ...common });
+	const workA = join(root, "work-a");
+	const workB = join(root, "work-b");
+	const init = await initSnapshotWorktree({ cwd: workA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+	editWorktree(init.imagePath, workA, BLOCK, 0x10);
+	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
+	// Older than the restore, as the root of a real mounted image is, so the restore records a listing of its files.
+	mkdirSync(workB, { recursive: true });
+	await new Promise((resolve) => setTimeout(resolve, CHANGE_TIME_MARGIN_MS + 50));
+	const woke = await restoreSnapshot({ cwd: workB, chain: CHAIN, ...common });
+	if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+	editWorktree(init.imagePath, workA, BLOCK, 0x20);
+	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
+	const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, workB);
+	return { mount, common, workB, imageB: woke.imagePath, stateDir };
+}
+
+function backupsBeside(imagePath: string): string[] {
+	return readdirSync(dirname(imagePath))
+		.filter((name) => name.startsWith(".atomic-restore-prev-"))
+		.map((name) => join(dirname(imagePath), name));
+}
+
+function unsupportedLink(): never {
+	throw Object.assign(new Error("operation not supported"), { code: "ENOTSUP" });
+}
+
+describe("a restore that must put the worktree's image back only puts back and mounts the image it moved aside", () => {
+	test("on a file system that can't install without replacing, the image goes back and is mounted again", async () => {
+		const env = await behindHeadWorktree();
+		const original = readFileSync(env.imageB);
+		race.beforeInstallLink = unsupportedLink;
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message.includes("does not support atomic no-replace install"),
+		);
+
+		assert.deepEqual(readFileSync(env.imageB), original);
+		assert.deepEqual(backupsBeside(env.imageB), []);
+		assert.equal(env.mount.mounted.get(resolve(env.workB)), resolve(env.imageB));
+		assert.equal(await readRestoreMarker(env.stateDir), undefined);
+	});
+
+	test("a file that took the moved-aside image's name is neither put in its place nor mounted", async () => {
+		const env = await behindHeadWorktree();
+		let backup = "";
+		let otherBytes: Buffer = Buffer.alloc(0);
+		race.beforeInstallLink = () => {
+			backup = backupsBeside(env.imageB)[0]!;
+			otherBytes = replaceWithOtherFile(backup, 0x5a);
+			unsupportedLink();
+		};
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError && error.code === "chain-conflict" && error.message.includes(`"${backup}"`),
+		);
+
+		assert.equal(readdirSync(dirname(env.imageB)).includes(basename(env.imageB)), false);
+		assert.deepEqual(readFileSync(backup), otherBytes);
+		assert.equal(env.mount.mounted.has(resolve(env.workB)), false);
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
+	});
+
+	test("a different file found at the image path as it is moved aside goes back, unmounted", async () => {
+		const env = await behindHeadWorktree();
+		let otherBytes: Buffer = Buffer.alloc(0);
+		race.beforeMoveAside = (from) => {
+			otherBytes = replaceWithOtherFile(from, 0x6b);
+		};
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message.includes("A different file appeared") &&
+				error.message.includes("isn't mounted"),
+		);
+
+		assert.deepEqual(readFileSync(env.imageB), otherBytes);
+		assert.deepEqual(backupsBeside(env.imageB), []);
+		assert.equal(env.mount.mounted.has(resolve(env.workB)), false);
+		assert.notEqual(await readRestoreMarker(env.stateDir), undefined);
+	});
+
+	test("after a failed mount, the previous image goes back but a file that replaces it before the mount isn't mounted", async () => {
+		let failing = false;
+		let otherBytes: Buffer = Buffer.alloc(0);
+		let imageB = "";
+		const env = await behindHeadWorktree({
+			failMount: () => {
+				if (!failing) return false;
+				failing = false;
+				// Lands after the previous image is back at its path, while the restore records it as clean again.
+				race.beforeChainMarkerWrite = () => {
+					otherBytes = replaceWithOtherFile(imageB, 0x7c);
+				};
+				return true;
+			},
+		});
+		imageB = env.imageB;
+		failing = true;
+
+		await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }).catch(() => undefined);
+
+		assert.ok(otherBytes.length > 0, "the previous image was never put back");
+		assert.deepEqual(readFileSync(env.imageB), otherBytes);
+		assert.equal(env.mount.mounted.has(resolve(env.workB)), false);
+		assert.notEqual(await readRestoreMarker(env.stateDir), undefined);
+	});
+});

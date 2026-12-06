@@ -28,7 +28,6 @@ export {
 	describeBlueprints,
 	needsRebuild,
 	runBlueprintBuild,
-	SETUP_COMMAND_ALIAS,
 } from "./blueprint/build.ts";
 export { BLUEPRINT_CONTEXT_TYPE, renderBlueprintContext } from "./blueprint/context.ts";
 export {
@@ -142,6 +141,10 @@ export {
 	currentWorktreeRootMappings,
 	mapPathForCwd,
 	mapPathForCwdAsync,
+	mapRestoredPath,
+	mapRestoredPathAsync,
+	type PathContinuation,
+	type WorktreeRootMapping,
 	withWorktreeRestoreNotices,
 	withWorktreeRootMappings,
 } from "./path-mapping.ts";
@@ -152,20 +155,7 @@ export {
 	storagePreconditionProblems,
 } from "./preflight.ts";
 export {
-	type RunRestoreHistory,
-	type RunResumeSetupOptions,
-	type RunWorktreeTarget,
-	restoreRunWorktree,
-	runRestorePreconditionError,
-	setUpRestoredRunWorktrees,
-	setUpResumedRunWorktrees,
-} from "./run-setup.ts";
-export {
 	continueSessionWhereItWorked,
-	type DirtyCheckoutChoice,
-	type DirtyCheckoutPrompt,
-	latestSessionSnapshot,
-	latestSessionSnapshotAsync,
 	type PreparedSessionResume,
 	type PrepareSessionResumeOptions,
 	prepareSessionResume,
@@ -174,7 +164,6 @@ export {
 	savedProjectTrust,
 	savedProjectTrustAsync,
 	sessionResumeOptions,
-	worktreeNeedsRestore,
 } from "./session-resume.ts";
 export {
 	type BlueprintStepExit,

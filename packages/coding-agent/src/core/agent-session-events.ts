@@ -69,7 +69,7 @@ import { emitSessionShutdownEvent } from "./extensions/runner.ts";
 import { STALE_EXTENSION_CONTEXT_MESSAGE } from "./extensions/stale-context.ts";
 import { TRANSPILE_CACHE_WRITE_WAIT_MS, transpileCacheWritesSettled } from "./extensions/transpile-cache-writes.js";
 import type { SessionShutdownEvent } from "./extensions/types.ts";
-import { hostNoticeForEvent } from "./host-notices.js";
+import { hostNoticeForEvent, isNoticeShownWithoutStoring } from "./host-notices.js";
 import type { StageAdmittedCustomMessage } from "./messages.ts";
 import { normalizeMessageContent } from "./messages.ts";
 import { normalizeModelFailureSignal } from "./model-fallback-failures.ts";
@@ -96,6 +96,7 @@ import { isSessionLoadEvent, replaySessionOpen } from "./session-load-events.js"
 import { physicalForkHeader } from "./session-manager-core.ts";
 import { retryStatusUpdate } from "./session-retry-status.js";
 import { assertSettingsWrites, ownedSettingsManagers } from "./settings-write-ownership.ts";
+import { cancelPendingLegacySweep } from "./snapshots/legacy-sweep-scheduler.js";
 import { saveChatRecord } from "./storage/session/chat-records.js";
 import { observeToolExecutionTiming } from "./tool-execution-timing.ts";
 import { releaseToolAbortGraceTimers } from "./tools/tool-abort-grace.ts";
@@ -146,7 +147,7 @@ export function _emit(this: AgentSession, event: AgentSessionEvent): void {
 	if (status !== undefined) this._retryStatus = status ?? undefined;
 	observeToolExecutionTiming(this, event);
 	const notice = hostNoticeForEvent(event, this._compactionReason);
-	if (notice && !this._disposed && !sessionGenerationClosing.has(this)) {
+	if (notice && !this._disposed && !sessionGenerationClosing.has(this) && !isNoticeShownWithoutStoring(event)) {
 		// Capture the branch position before listeners run. The event, not this best-effort record,
 		// owns the live line; persistence, subsequent prompts and model decisions never await it. Closing does.
 		const manager = this.sessionManager;
@@ -1004,8 +1005,6 @@ export function closeAgentSession(
 			const unfinished = await transpileCacheWritesSettled(session, TRANSPILE_CACHE_WRITE_WAIT_MS);
 			if (unfinished > 0) await reportDebugAsync("engine", "transpile-cache-writes-unfinished", { unfinished });
 		});
-		await attempt("snapshot collection", () => session._worktreeSnapshots.scheduleCollection());
-		await attempt("pooled worktrees", () => session._worktreeSnapshots.releaseWorktrees());
 		if (ownedSettingsManagers.get(session.settingsManager) === session)
 			ownedSettingsManagers.delete(session.settingsManager);
 		if (!handoff) await attempt("host subscriptions", () => beforeInvalidate?.());
@@ -1019,6 +1018,8 @@ export function closeAgentSession(
 		// #6128: a closed session no longer saves display records, and the ones it started finish while it is still
 		// marked open, so nothing it began writes to a store its caller may remove once dispose() resolves.
 		await attempt("notice lines", () => chatRecordSavesSettled(session));
+		// The pre-0.11 snapshot cleanup writes to the session store, so it stops before the store closes.
+		await attempt("legacy snapshot sweep", () => cancelPendingLegacySweep(session));
 		await attempt("subagent child records", () => sealBuiltinChildRecordWriter(session));
 		await attempt("storage", async () => {
 			session._tempStorageLease?.release();

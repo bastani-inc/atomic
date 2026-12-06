@@ -4,22 +4,19 @@
  */
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
-import * as snapshotErrors from "../../packages/coding-agent/src/core/worktree-snapshot/errors.ts";
+import * as workspaceErrors from "../../packages/coding-agent/src/core/workspace/errors.ts";
 import {
 	findWorkspaceError,
 	GitUnavailableError,
 	isRetryableWorkspaceError,
 	isWorkspaceBindingError,
 	isWorkspaceConfigError,
-	isWorkspaceDriftError,
 	isWorkspaceError,
 	isWorkspaceRestoreError,
 	rehydrateWorkspaceError,
 	serializeWorkspaceError,
 	WorkspaceBindingError,
-	WorkspaceCollectionError,
 	WorkspaceConfigError,
-	WorkspaceDriftError,
 	WorkspaceError,
 	WorkspaceRestoreError,
 } from "../../packages/coding-agent/src/index.ts";
@@ -27,16 +24,16 @@ import {
 const OID = "a".repeat(40);
 
 describe("the workspace error family (#3109, #4245)", () => {
-	test("the snapshot module and the package root export the same classes and guards", () => {
-		assert.equal(snapshotErrors.WorkspaceError, WorkspaceError);
-		assert.equal(snapshotErrors.WorkspaceRestoreError, WorkspaceRestoreError);
-		assert.equal(snapshotErrors.WorkspaceConfigError, WorkspaceConfigError);
-		assert.equal(snapshotErrors.serializeWorkspaceError, serializeWorkspaceError);
-		assert.equal(snapshotErrors.GitUnavailableError, GitUnavailableError);
+	test("the workspace module and the package root export the same classes and guards", () => {
+		assert.equal(workspaceErrors.WorkspaceError, WorkspaceError);
+		assert.equal(workspaceErrors.WorkspaceRestoreError, WorkspaceRestoreError);
+		assert.equal(workspaceErrors.WorkspaceConfigError, WorkspaceConfigError);
+		assert.equal(workspaceErrors.serializeWorkspaceError, serializeWorkspaceError);
+		assert.equal(workspaceErrors.GitUnavailableError, GitUnavailableError);
 	});
 
 	test("snapshot and binding errors share one base, guards and cause search", () => {
-		const drift = new WorkspaceDriftError({
+		const drift = new workspaceErrors.WorkspaceDriftError({
 			root: "/r",
 			expectedHead: OID,
 			actualHead: null,
@@ -45,12 +42,19 @@ describe("the workspace error family (#3109, #4245)", () => {
 			snapshotId: null,
 		});
 		const binding = new WorkspaceBindingError({ code: "writer-conflict", fields: { worktree: "/wt" }, cause: drift });
-		for (const error of [drift, binding, new WorkspaceCollectionError({ table: "t", phase: "sweep", deleted: 0 })]) {
+		for (const error of [
+			drift,
+			binding,
+			new workspaceErrors.WorkspaceCollectionError({ table: "t", phase: "sweep", deleted: 0 }),
+		]) {
 			assert.ok(error instanceof WorkspaceError);
 			assert.ok(isWorkspaceError(error));
 			assert.equal(error.message, `${error.summary} (${error.code}). ${error.hint}`);
 		}
-		assert.equal(findWorkspaceError(new Error("wrapped", { cause: binding }), isWorkspaceDriftError), drift);
+		assert.equal(
+			findWorkspaceError(new Error("wrapped", { cause: binding }), workspaceErrors.isWorkspaceDriftError),
+			drift,
+		);
 		assert.equal(isRetryableWorkspaceError(binding), true);
 	});
 
@@ -74,7 +78,7 @@ describe("the workspace error family (#3109, #4245)", () => {
 	});
 
 	test("one config class serves snapshot settings and workspace options", () => {
-		const setting = new WorkspaceConfigError("settings", "snapshots.fullEvery", "a positive integer");
+		const setting = new WorkspaceConfigError("settings", "snapshots.maxFileBytes", "a positive integer");
 		const option = new WorkspaceConfigError({
 			source: "sdk",
 			field: "workspace.repo",

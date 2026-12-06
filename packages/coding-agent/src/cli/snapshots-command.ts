@@ -1,0 +1,2852 @@
+/**
+ * `atomic snapshots` CLI command for disk-image worktree snapshots. Run `atomic snapshots --help` for every
+ * subcommand and option. Usage mistakes print one line and exit 2; failures print one line and exit 1.
+ */
+
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import { dirname, resolve, sep } from "node:path";
+import { APP_NAME } from "../config.js";
+import { SettingsManager } from "../core/settings-manager.ts";
+import { resolveSnapshotLocalPath } from "../core/snapshot-storage/config.js";
+import {
+	CachedSnapshotObjectStore,
+	collectSnapshotStoreGarbage,
+	DEFAULT_SNAPSHOT_GRACE_SECONDS,
+	formatSnapshotSettingSource,
+	isSnapshotConfigError,
+	isSnapshotStoreError,
+	MIN_SAFE_SNAPSHOT_GRACE_SECONDS,
+	openSnapshotObjectStore,
+	parseAllowedSettingsSources,
+	parseSnapshotStorageUrl,
+	probeSnapshotStorage,
+	type SnapshotStorageProbeResult,
+	snapshotStorageError,
+	toOpenSnapshotObjectStoreOptions,
+} from "../core/snapshot-storage/index.js";
+import { verifyLocalBaseCache } from "../core/snapshots/base-image.js";
+import {
+	changeFolderCommand,
+	checkpointSnapshotBase,
+	commandInFolder,
+	detachSnapshotImage,
+	ensureSnapshotBaseInternal,
+	fetchSnapshotBase,
+	forkSnapshotInternal,
+	formatBytesHuman,
+	initSnapshotWorktreeInternal,
+	isSnapshotError,
+	listSnapshotGenerationsInternal,
+	lowDiskSpaceNotice,
+	mountedAgainText,
+	prepareSnapshotBaseInternal,
+	publishSnapshotBaseFromHandle,
+	quoteShellWord,
+	readChainMarker,
+	releaseSnapshotBaseCheckpoint,
+	resolveWorktreeStateDir,
+	restoreSnapshotInternal,
+	rollbackSnapshotInternal,
+	SnapshotError,
+	saveSnapshotInternal,
+	snapshotHeadInternal,
+	snapshotStatusInternal,
+	toSnapshotError,
+	writtenWhileDetachedNotice,
+} from "../core/snapshots/index.js";
+import { checkSnapshotMounting, type SnapshotMountCheck } from "../core/snapshots/mount-check.js";
+import {
+	type ExpectedSnapshotBase,
+	type ForkSnapshotReport,
+	type SnapshotBaseProgress,
+	type SnapshotErrorCode,
+	type SnapshotSaveEvent,
+	type SnapshotSaveReport,
+	type SnapshotSdkOptions,
+	type SnapshotStatusReport,
+	UNUSABLE_STORAGE_ERROR_CODES,
+} from "../core/snapshots/types.js";
+import { projectTrust } from "../core/storage/storage-status.js";
+
+const HELP = `Usage:
+  ${APP_NAME} snapshots status [--check] [--json] [--worktree <dir>] [--snapshots | --no-snapshots] [--storage <url>] [--base-storage <url>] [--chain <chain-id>] [--credential-file <path>] [--base-credential-file <path>] [--mount-helper <path>]
+  ${APP_NAME} snapshots on [--storage <url>] [--project]
+  ${APP_NAME} snapshots off [--project]
+  ${APP_NAME} snapshots storage <url> [--project]
+  ${APP_NAME} snapshots base create [--repo <url|path>] [--ref <ref>] [--source-image <path>] [--size <bytes>] [--env-hash <hash>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--engine <mode>] [--json]
+  ${APP_NAME} snapshots restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots head [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--mount-helper <path>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n> | --snapshot <id>] | --new-chain) [--worktree <dir>] [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--into <dir>] [--image <path>] [--verify-base] [--json]
+  ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--credential-file <path>] [--json]
+
+Commands:
+  status   Show whether worktree snapshots are turned on and whether they are being saved, the storage URL, the
+           chain, image format, engine and file system, size limits, compression, turn-end support, a warning when
+           this worktree is behind the stored head, notices for removed pre-0.11 settings, and the last snapshot.
+           Pass --check to write and read one fixed key under the storage prefix, and to make, mount and detach a
+           small test disk image in the image folder (exit 1 if either fails).
+  on       Turn worktree snapshots on in global settings (or project settings with --project), then check the
+           storage and that a test disk image mounts here, and warn about what fails.
+  off      Turn worktree snapshots off in global settings (or project settings with --project).
+  storage  Validate and save snapshots.storage (az://, abfss://, https://<acct>.blob.core.windows.net/...,
+           s3://, gs://, or file://) without storing any credentials.
+  base     \`base create\` prepares a disk-image base from a repository (or packages --source-image) and stores it.
+  init     Clone a prepared base image into an empty worktree folder and mount it ready for snapshots. Run it
+           from outside that folder (--worktree <dir>), then cd into it.
+  save     Quiesce the worktree image, compute chunked .bdiff against its base, upload durably, and
+           advance the fenced chain head. Pass --new-chain to recover when a head is missing.
+           On macOS and Windows a save detaches the image and refuses while programs use the worktree;
+           pass --force to detach anyway (those programs lose their open files and fail their writes).
+           On Linux without quick copies (ext4, XFS without reflink) a save detaches the image and mounts it
+           again; while your shell or another program is inside the worktree it pauses the worktree instead,
+           for at most 10 seconds, to copy its image.
+  restore  Download the verified base + chunks, apply onto a reflink clone of the base, and mount.
+           Pass --generation <n> or --snapshot <id> to name the head explicitly; an older generation is refused,
+           and the chain isn't changed: fork it (fork --from-chain <chain-id> --generation <n> --into <dir>) to look
+           at it, or roll back to it (rollback --generation <n>) to move the chain back.
+           Pass --force to replace a local image that has unsaved changes.
+  head     Show whether this worktree matches the stored chain head, with the head's metadata (including attestation).
+  list     List every retained generation on a chain (plus store head summary and attestation).
+  rollback Publish a new generation equal to an earlier generation (after mount succeeds) under the usual fence.
+  fork     Start a new chain (generation 1) from a stored generation (--from-chain) or this worktree (--new-chain).
+  collect  Run mark-and-sweep garbage collection on snapshot storage, deleting unreferenced data
+           objects older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}, at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}). Pass --dry-run to preview.
+           --no-active-writers: you assert that no save runs against this storage while collect runs; it allows
+           a shorter --grace and stores that can't refuse a stale delete.
+           It exits 3 when it deleted nothing because saves might be running (run it again with
+           --no-active-writers when nothing saves to this storage).
+
+Examples:
+  Save a worktree; it prints how to restore it:
+  $ ${APP_NAME} snapshots save --worktree ~/work/repo
+  Restore that chain's head into another folder:
+  $ ${APP_NAME} snapshots restore --chain <chain-id> --into ~/work/copy
+
+Options:
+  --worktree <dir>      The worktree folder (default: the current directory). Use it to save or inspect a worktree
+                        without making it your shell's current directory. Relative paths in other options, such
+                        as --credential-file, still name files in the current directory.
+  --storage <url>       Snapshot storage for this command (default: snapshots.storage).
+  --base-storage <url>  Separate snapshot storage for shared prepared bases (default: --storage).
+  --credential-file <path>  A credential file a host writes for --storage (instead of your own sign-in).
+  --base-credential-file <path>  Credential file for --base-storage.
+  --from-storage <url>  (fork) Read the source chain from other storage.
+  --from-credential-file <path>  (fork) Credential file for --from-storage; it needs --from-storage.
+  --mount-helper <path> Program that mounts and unmounts worktree images (default: snapshots.mountHelper).
+  --engine <mode>       (save) How the diff finds changed blocks: auto, metadata-only, or content.
+  --snapshots, --no-snapshots  Turn snapshots on or off for this command only, as they do for an \`${APP_NAME}\`
+                        session. Only the commands that refuse while snapshots are off take them: status, save,
+                        restore, rollback and head.
+  --json                Print one JSON document on stdout, errors included: {"error": {"code", "message"}}.
+                        A usage mistake has code "usage".
+  --snapshots-<name>    --storage, --base-storage, --chain, --credential-file, --base-credential-file,
+                        --mount-helper and --engine also take the --snapshots-<name> spelling of \`${APP_NAME}\` runs.
+
+Exit status: 0 done, 1 failed, 2 usage mistake, 3 collect deleted nothing because saves might be running.
+
+SIGTERM or SIGINT stops a running command cleanly: it releases any checkpoint it holds, reports code "aborted", and
+exits 143 (SIGTERM) or 130 (SIGINT). It stops when the step it is in ends, which on a large save can take as long
+as that step (tens of seconds for gigabytes of changes). A second signal stops it within seconds, without waiting
+for the step and without releasing a checkpoint, which the mount helper then keeps until it lets it go.
+`;
+
+/** `atomic snapshots host --help`: the commands and options a host program (such as a pool runner) uses. */
+const HOST_HELP = `Usage:
+  ${APP_NAME} snapshots host checkpoint --image <helper image dir>/<imageId>.img [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
+  ${APP_NAME} snapshots host publish --handle <handle> [--mount-helper <socket>] [--env-hash <hash>] [--repo-url <url>] [--head <commit>] [--blueprint-hash <hash>] [--compression <zstd|none>] [--storage <url>] [--credential-file <path>] [--base-storage <url>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host release --handle <handle> [--mount-helper <socket>] [--json]
+  ${APP_NAME} snapshots host fetch <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>] --output <path> [--storage <url>] [--credential-file <path>] [--base-storage <url>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host ensure <baseId> [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host seed <file|baseId> [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host verify [--all] [--json]
+  ${APP_NAME} snapshots host detach --image <path> [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
+  ${APP_NAME} snapshots host init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--engine <mode>] [--scan-secrets-file <path>] [--json] [--json-events]
+  ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+
+Commands for a program that runs worktrees for others (a pool host), usually with a mount helper:
+  checkpoint  Have the mount helper copy an image it created and keep the copy; prints the helper's handle and
+              attestation.
+  publish     Publish the helper's kept copy (--handle) as a prepared base, reading it only through the descriptor
+              the helper sends; prints the base ID and its SHA-256s.
+  release     Have the helper delete its kept copy (--handle). Running it again is safe.
+  fetch       Write a prepared base read-only at --output, only when its ID and SHA-256s are the expected ones and
+              only in a folder no one but you or root can change (Linux only).
+  ensure      Download and verify a prepared base into snapshots.baseCacheDir.
+  seed        Add a prepared base file (or a base already in storage) to snapshots.baseCacheDir.
+  verify      Re-hash the cached bases that are due (all of them with --all) and remove any that no longer match.
+  detach      Ask the mount helper to detach one image, for example after a host run was killed. An image the
+              helper has nothing attached for counts as detached. It needs --mount-helper (or
+              ATOMIC_SNAPSHOTS_MOUNT_HELPER).
+  init, save, restore, rollback
+              The commands of the same name, with the host options below. host restore doesn't fork: to start a
+              new chain from a stored generation, run ${APP_NAME} snapshots fork --from-chain <chain-id>.
+
+Examples:
+  Start generation 0 in a helper slot, then save one turn (helper, folders and storage set by flags or
+  ATOMIC_SNAPSHOTS_* variables):
+  $ ${APP_NAME} snapshots host init --base <baseId> --worktree <slot dir>/<slot>.root --expect record.json --expect-generation 0 --head-must-be 0 --json
+  $ ${APP_NAME} snapshots host save --worktree <slot dir>/<slot>.root --turn <id> --head-must-be 0 --scan-secrets-file scan.json --json --json-events
+
+Host options (only these commands take them; the same commands without \`host\` refuse them):
+  --mount-helper-image-dir <dir>  The mount helper's images folder: an image is <dir>/<imageId>.img. The helper is sent
+                        only IDs.
+  --mount-helper-slot-dir <dir>  The mount helper's slots folder: a worktree is <dir>/<slot>.root, and Atomic never
+                        creates, lists or resolves it. Without --image, a slot's worktree uses <image dir>/<slot>.img.
+  --expect <file|json>  (init, restore, rollback) The record the mount helper checks before it attaches: a file
+                        holding it, or the value itself. With a mount helper it must be JSON.
+  --expect-generation <n>  (init, restore, rollback) The generation that record names; any other generation refuses
+                        before anything is mounted. init accepts only 0.
+  --head-must-be <n>    (init, restore, rollback, save) Refuse unless the stored chain head is generation <n> (0 = no
+                        head), before anything is mounted, checkpointed or written. init accepts only 0.
+  --expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]
+                        (init, restore, rollback) Refuse with wrong-base before any image is made unless the base
+                        is exactly this one.
+  --skip-unacknowledged  (restore, with --head-must-be) Restore an older --generation over that newer head: its
+                        files become the next generation. Without it, restore refuses rather than replace the head.
+  --scan-secrets-file <path>  (save) A file listing values that must never be uploaded: JSON {"values": ["..."]};
+                        each value at least 8 bytes. On Linux and macOS it must be a regular file with mode 0600,
+                        owned by you, and not a link; on Windows only that it is a regular file is checked. Before
+                        uploading, save reads every changed part of the image and refuses with secret-in-diff if a
+                        listed value appears in UTF-8, UTF-16LE or UTF-16BE; it never prints a value.
+  --json-events         (save) Print JSON lines: one {"type":"event","event":"checkpoint-captured",...} as soon as the
+                        copy being saved exists, then one {"type":"result",...} with the report.
+
+The other options are those of \`${APP_NAME} snapshots --help\`.
+
+Exit status: 0 done, 1 failed, 2 usage mistake.
+
+SIGTERM or SIGINT stops a running command cleanly: it releases any checkpoint it holds, reports code "aborted", and
+exits 143 (SIGTERM) or 130 (SIGINT). It stops when the step it is in ends, which on a large save can take as long
+as that step (tens of seconds for gigabytes of changes). A second signal stops it within seconds, without waiting
+for the step and without releasing a checkpoint, which the mount helper then keeps until it lets it go.
+`;
+
+export interface SnapshotsCommandContext {
+	readonly cwd: string;
+	readonly agentDir: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly stdout?: (line: string) => void;
+	readonly stderr?: (line: string) => void;
+	/** Where SIGTERM and SIGINT arrive (default: this process). Either one stops the running command cleanly. */
+	readonly signals?: SnapshotsCommandSignals;
+}
+
+/** The part of `process` the command listens on for SIGTERM and SIGINT. */
+export interface SnapshotsCommandSignals {
+	on(event: StopSignal, listener: (signal: StopSignal) => void): unknown;
+	off(event: StopSignal, listener: (signal: StopSignal) => void): unknown;
+}
+
+type StopSignal = "SIGTERM" | "SIGINT";
+
+/** The exit code a shell reports for a command stopped by this signal. */
+const STOP_EXIT_CODE: Readonly<Record<StopSignal, number>> = { SIGINT: 130, SIGTERM: 143 };
+
+type SubcommandContext = SnapshotsCommandContext & {
+	readonly signal: AbortSignal;
+	/** The verb after `snapshots host`, when the command is a host command. */
+	readonly hostVerb?: string;
+};
+
+/** The host commands (the verbs after `snapshots host`) and the command each one runs. */
+const HOST_VERBS: ReadonlyMap<string, readonly string[]> = new Map(
+	Object.entries({
+		checkpoint: ["base", "checkpoint"],
+		publish: ["base", "publish"],
+		release: ["base", "release"],
+		fetch: ["base", "fetch"],
+		ensure: ["base", "ensure"],
+		seed: ["base", "seed"],
+		verify: ["base", "verify"],
+		detach: ["detach"],
+		init: ["init"],
+		save: ["save"],
+		restore: ["restore"],
+		rollback: ["rollback"],
+	}),
+);
+
+/**
+ * The path options of `restore` that the command printed after a fork that published but couldn't mount its chain
+ * carries, each with the folder the fork found it from: the image and the helper's socket from this process's folder,
+ * credential files (and `~`) from the worktree's folder, as snapshot settings are. The printed command spells each one
+ * from the root, so it selects the same file whatever folder it runs from.
+ */
+export const FORK_MOUNT_PATH_OPTIONS = {
+	"--image": "process",
+	"--mount-helper": "process",
+	"--credential-file": "worktree",
+	"--base-credential-file": "worktree",
+} as const satisfies Readonly<Record<string, "process" | "worktree">>;
+
+/** The commands that take the host options under `snapshots host`, and refuse them without it. */
+const HOST_OPTION_COMMANDS: ReadonlySet<string> = new Set(["init", "save", "restore", "rollback"]);
+
+/** The `base` actions only a host command reaches. */
+const HOST_BASE_ACTIONS: ReadonlySet<string> = new Set([
+	"checkpoint",
+	"publish",
+	"release",
+	"fetch",
+	"ensure",
+	"seed",
+	"verify",
+]);
+
+/**
+ * The options only the host commands init, save, restore and rollback take: the guards and channels a host program
+ * uses. The same verbs without `host` refuse them, so a guard is never ignored.
+ */
+const HOST_ONLY_FLAGS: ReadonlySet<string> = new Set([
+	"--expect",
+	"--expect-generation",
+	"--head-must-be",
+	"--skip-unacknowledged",
+	"--expect-base",
+	"--expect-raw-sha256",
+	"--expect-compact-sha256",
+	"--scan-secrets-file",
+	"--json-events",
+	"--turn",
+	"--helper-base-id",
+	"--mount-helper-image-dir",
+	"--mount-helper-slot-dir",
+]);
+
+function stoppedError(signal: StopSignal): SnapshotError {
+	return new SnapshotError({
+		code: "aborted",
+		message:
+			`Stopped by ${signal} before it finished. Any checkpoint it held was released and nothing was reported as done; ` +
+			`if it got as far as updating the chain head, \`${APP_NAME} snapshots head\` shows it.`,
+		retryable: true,
+	});
+}
+
+/** The report of a run that a second signal stopped without the cleanup the first one started. */
+function stoppedAtOnceError(signal: StopSignal): SnapshotError {
+	return new SnapshotError({
+		code: "aborted",
+		message:
+			`Stopped by a second ${signal}, before it finished and before it released any checkpoint it held: the ` +
+			`mount helper keeps that copy until it lets it go. If it got as far as updating the chain head, ` +
+			`\`${APP_NAME} snapshots head\` shows it.`,
+		retryable: true,
+	});
+}
+
+/** A mistake in how a subcommand was called: reported in one line with a pointer to `--help`, exit code 2. */
+class SnapshotsUsageError extends Error {
+	/** Whether the message already says what to run, so no pointer to `--help` follows it. */
+	readonly complete: boolean;
+	constructor(message: string, options: { readonly complete?: boolean } = {}) {
+		super(message);
+		this.complete = options.complete === true;
+	}
+}
+
+function parseFlagValue(args: readonly string[], index: number, flag: string): string {
+	const value = args[index + 1];
+	if (value === undefined || value.startsWith("-")) {
+		throw new SnapshotsUsageError(`${flag} requires a value`);
+	}
+	return value;
+}
+
+/** Reads the positive generation number that follows `flag`. */
+function parseGenerationValue(args: readonly string[], index: number, flag: string): number {
+	const raw = args[index + 1];
+	if (raw === undefined) throw new SnapshotsUsageError(`${flag} requires a value`);
+	if (!/^\d+$/u.test(raw) || Number(raw) < 1) {
+		throw new SnapshotsUsageError(`Invalid ${flag} value "${raw}": expected a positive integer`);
+	}
+	return Number(raw);
+}
+
+/** An error's human line: `Error (code): message`, or `Error: message` for an error without a stable code. */
+function errorLine(code: string, message: string): string {
+	return code === "error" ? `Error: ${message}` : `Error (${code}): ${message}`;
+}
+
+function errorPayload(error: unknown): Record<string, unknown> & { readonly code: string; readonly message: string } {
+	if (isSnapshotError(error)) {
+		const { name: _name, ...fields } = error.toJSON();
+		return fields;
+	}
+	return {
+		code: isSnapshotConfigError(error) || isSnapshotStoreError(error) ? error.code : "error",
+		message: error instanceof Error ? error.message : String(error),
+		// Whether running the command again may succeed, as a save's report says: true for a worktree another command holds.
+		...(isSnapshotError(error) ? { retryable: error.retryable } : {}),
+	};
+}
+
+function isUnusableStorageCode(code: string | undefined): code is SnapshotErrorCode {
+	return code !== undefined && UNUSABLE_STORAGE_ERROR_CODES.has(code);
+}
+
+/** Every key `atomic snapshots status --json` prints, so a missing value is an explicit `null`, never a missing key. */
+const STATUS_JSON_KEYS = [
+	"on",
+	"active",
+	"source",
+	"configError",
+	"storage",
+	"storageType",
+	"storageSource",
+	"baseStorage",
+	"baseStorageType",
+	"baseStorageSource",
+	"chain",
+	"chainSource",
+	"engine",
+	"engineSource",
+	"availableEngine",
+	"fsType",
+	"imageFormat",
+	"imageSizeBytes",
+	"imageSizeBytesSource",
+	"maxDiffBytes",
+	"maxDiffBytesSource",
+	"chunkSizeBytes",
+	"chunkSizeBytesSource",
+	"compression",
+	"compressionSource",
+	"keepGenerations",
+	"keepGenerationsSource",
+	"baseCacheDir",
+	"imageDir",
+	"mountHelper",
+	"turnEndSupported",
+	"turnEndNote",
+	"quickCopy",
+	"quickCopyNote",
+	"behind",
+	"removedSettings",
+	"credential",
+	"last",
+	"imageInOtherFolder",
+	"notMounted",
+] as const satisfies readonly (keyof SnapshotStatusReport)[];
+
+/** The line `status --check` and `on` print to stderr as the mount check starts, which takes seconds on Windows. */
+function mountCheckStartLine(imageDir: string): string {
+	return `Checking that this machine can mount a worktree image in "${imageDir}"${process.platform === "win32" ? " (about 10 seconds on Windows)" : ""}...`;
+}
+
+/** The `Mount check:` line of `status --check` and `on`. */
+function mountCheckLine(mountCheck: SnapshotMountCheck): string {
+	if (mountCheck.ok === null) return `Mount check: ${mountCheck.message}`;
+	// An ASCII separator: Windows PowerShell 5.1 shows a dash outside ASCII in captured output as other characters.
+	return `Mount check: ${mountCheck.ok ? "ok" : "failed"} (${mountCheck.ms} ms) - ${mountCheck.message}`;
+}
+
+function statusJson(
+	status: SnapshotStatusReport,
+	extra: Readonly<Record<"worktree" | "cache" | "check" | "checkError" | "mountCheck", unknown>>,
+): Record<string, unknown> {
+	const json: Record<string, unknown> = {};
+	for (const key of STATUS_JSON_KEYS) json[key] = status[key] ?? null;
+	return { ...json, ...extra };
+}
+
+/** Subcommands that act on one worktree and take `--worktree <dir>` in place of the current directory. */
+const WORKTREE_SUBCOMMANDS: ReadonlySet<string> = new Set([
+	"status",
+	"save",
+	"head",
+	"init",
+	"list",
+	"rollback",
+	"fork",
+]);
+
+/**
+ * The folder a mount at `mountPoint` would cover while this process (and the shell that started it) is inside it, on
+ * systems where a shell keeps its old folder after something is mounted over it.
+ */
+function mountCoversShell(mountPoint: string): string | undefined {
+	if (process.platform === "win32") return undefined;
+	const target = resolve(mountPoint);
+	const shellCwd = resolve(process.cwd());
+	return shellCwd === target || shellCwd.startsWith(`${target}${sep}`) ? target : undefined;
+}
+
+/** Whether `folder` is where a file system is mounted (its device differs from its parent's). */
+async function isMountPoint(folder: string): Promise<boolean> {
+	try {
+		const [self, parent] = await Promise.all([stat(folder), stat(dirname(folder))]);
+		return self.dev !== parent.dev;
+	} catch {
+		return false;
+	}
+}
+
+/** `args` without `flag` and the value after it. */
+function withoutFlag(args: readonly string[], flag: string): readonly string[] {
+	const at = args.indexOf(flag);
+	return at < 0 ? args : [...args.slice(0, at), ...args.slice(at + 2)];
+}
+
+/**
+ * The refusal for a command that must detach the worktree image while the shell that ran it is inside the worktree,
+ * which keeps the image busy. It gives the command to run from the parent folder instead.
+ */
+function shellInsideWorktreeError(
+	command: string,
+	args: readonly string[],
+	dirFlag: string,
+	worktree: string,
+	ranIn: string,
+) {
+	return new SnapshotError({
+		code: "busy",
+		message: `Your shell is inside the worktree ${worktree}, so its image can't be detached for this. Run it from outside instead: \`${commandFromOutside(command, args, dirFlag, worktree, ranIn)}\`.`,
+		retryable: false,
+	});
+}
+
+/** Options whose value is a file or folder path, which a command run from another folder must give in full. */
+const PATH_VALUED_OPTIONS: ReadonlySet<string> = new Set([
+	"--image",
+	"--base-image",
+	"--into",
+	"--credential-file",
+	"--snapshots-credential-file",
+	"--base-credential-file",
+	"--snapshots-base-credential-file",
+	"--from-credential-file",
+	"--mount-helper",
+	"--snapshots-mount-helper",
+	"--mount-helper-image-dir",
+	"--mount-helper-slot-dir",
+	"--scan-secrets-file",
+]);
+
+/** A path option's value given in full from `ranIn`; `--expect` only when it names a file there, as it is read. */
+function pathFromOutside(option: string | undefined, value: string, ranIn: string): string {
+	if (option !== undefined && PATH_VALUED_OPTIONS.has(option)) return resolve(ranIn, value);
+	if (option === "--expect" && expectFileAt(value, ranIn) !== undefined) return resolve(ranIn, value);
+	return value;
+}
+
+/**
+ * The command that runs `command` (for example `atomic snapshots save`) with `args` on `worktree` from the folder that
+ * holds it. Path values the person typed relative to `ranIn`, the folder the command ran in, are given in full, because
+ * they'd mean another file there.
+ */
+function commandFromOutside(
+	command: string,
+	args: readonly string[],
+	dirFlag: string,
+	worktree: string,
+	ranIn: string,
+): string {
+	const rest = args
+		.slice(1)
+		.map((arg, i, all) => pathFromOutside(i > 0 ? all[i - 1] : undefined, arg, ranIn))
+		.map((arg) => quoteShellWord(arg))
+		.join(" ");
+	return commandInFolder(
+		dirname(worktree),
+		`${command}${rest ? ` ${rest}` : ""} ${dirFlag} ${quoteShellWord(worktree)}`,
+	);
+}
+
+/**
+ * A folder as the engine writes it into a suggested command (`quoteShellWord`): a POSIX single-quoted word, whose `'`
+ * is written `'\''`, a PowerShell single-quoted word, whose `'` is doubled, a double-quoted word, or a bare word.
+ */
+const ENGINE_QUOTED_WORD = String.raw`(?:'[^']*'(?:\\''[^']*')*|"(?:[^"\\]|\\.)*"|'(?:[^'\u2018-\u201b]|['\u2018-\u201b]{2})*'|[^\s\x60'"]+)`;
+
+/**
+ * A refusal to detach the worktree for `fork --new-chain`, in fork's words: the engine's busy text suggests saving,
+ * and `save --force`, which fork doesn't take. It gives the fork command to run from outside the worktree instead,
+ * and says so first when the shell running fork is inside it.
+ */
+function forkBusyError(error: SnapshotError, args: readonly string[], worktree: string, ranIn: string): SnapshotError {
+	const shellInside = mountCoversShell(worktree);
+	// With the shell inside, the sentence added below gives the command; otherwise this one does.
+	const forkFromOutside =
+		shellInside === undefined
+			? `run \`${commandFromOutside(`${APP_NAME} snapshots fork`, args, "--worktree", worktree, ranIn)}\``
+			: "fork it from outside the worktree";
+	const message = error.message
+		.replace(/ ?To detach anyway, run `atomic snapshots save --force`: [^.]*\./u, "")
+		.replace(/; to detach anyway, run `atomic snapshots save --force` \([^)]*\)/u, "")
+		.replace(
+			new RegExp(
+				String.raw`run \x60atomic snapshots save --worktree ${ENGINE_QUOTED_WORD}\x60 from outside the worktree`,
+				"u",
+			),
+			() => forkFromOutside,
+		)
+		.replace("then save again.", "then run the fork again.");
+	return new SnapshotError({
+		code: "busy",
+		message:
+			shellInside === undefined
+				? message
+				: `${message} Your shell is inside the worktree; to fork it from outside instead, run \`${commandFromOutside(`${APP_NAME} snapshots fork`, args, "--worktree", shellInside, ranIn)}\`.`,
+		retryable: error.retryable,
+		cause: error,
+	});
+}
+
+function untrustedProjectMessage(): string {
+	return (
+		"This project is not trusted, so Atomic won't change its .atomic/settings.json. Open Atomic in this folder " +
+		"and choose to trust the project, or leave out --project to change your global settings."
+	);
+}
+
+/** The stderr line `base create` prints as each step of preparing a base starts. */
+function baseProgressLine(step: SnapshotBaseProgress, repo: string | undefined, ref: string | undefined): string {
+	switch (step.phase) {
+		case "copying-image":
+			return "Copying the source image...";
+		case "creating-image":
+			return `Creating a ${formatBytesHuman(step.bytes ?? 0)} disk image...`;
+		case "checking-out":
+			return `Checking out ${repo ?? "the repository"}${ref !== undefined ? ` at ${ref}` : ""}...`;
+		case "running-setup":
+			return "Running setup in the image...";
+		case "reusing":
+			return `Base ${step.baseId} already holds this; reusing it...`;
+		case "hashing":
+			return "Hashing the image (it reads the whole image, so a large one takes a while)...";
+		case "packing":
+			return "Packing the image for upload...";
+		case "uploading":
+			return `Uploading ${formatBytesHuman(step.bytes ?? 0)}...`;
+		case "caching":
+			return "Caching the base on this machine...";
+	}
+}
+
+/** A duration for people: milliseconds under a second, then seconds with one decimal ("10.2 s"). */
+function formatDuration(ms: number): string {
+	return ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(1)} s`;
+}
+
+/** A value given inline: JSON when it parses, otherwise the text itself. */
+function parseJsonOrText(raw: string): unknown {
+	try {
+		return JSON.parse(raw);
+	} catch {
+		return raw;
+	}
+}
+
+/**
+ * Lets a snapshots command piped into a reader such as head end quietly: once the reader closes the pipe, output that can no longer be
+ * delivered is dropped instead of crashing with an unhandled `write EPIPE`. Any other stream error is thrown as before.
+ */
+export function endQuietlyWhenReaderCloses(stream: NodeJS.WritableStream & { destroy(): void }): void {
+	stream.on("error", (error: NodeJS.ErrnoException) => {
+		if (error.code !== "EPIPE") throw error;
+		stream.destroy();
+	});
+}
+
+/**
+ * Engine messages serve the SDK too: they offer `--force (force: true)` and suggest a bare
+ * `atomic snapshots restore --force`. On the command line, name only the flag, and only for a command that takes it,
+ * and suggest the command that was run, with `--force`.
+ */
+function commandLineText(message: string, typedArgs: readonly string[]): string {
+	// A host command is spelled `host VERB`.
+	const subcommand = (typedArgs[0] === "host" ? typedArgs[1] : typedArgs[0]) ?? "";
+	let text =
+		subcommand === "save" || subcommand === "restore" || subcommand === "rollback"
+			? message.replace(/ \(force: true(?: in the SDK)?\)/gu, "")
+			: message
+					.replace(/,? or pass --force \(force: true(?: in the SDK)?\) to [^.]*\./gu, ".")
+					.replace(/ ?Pass --force \(force: true\) to [^.]*\./gu, "")
+					// A restore the message gives in full is a command of its own, whatever command refused.
+					.replace(/(\x60atomic snapshots restore [^\x60]*\x60) \(force: true(?: in the SDK)?\)/gu, "$1");
+	if (subcommand === "restore" || subcommand === "rollback") {
+		const forced = typedArgs.includes("--force") ? typedArgs : [...typedArgs, "--force"];
+		const rerun = [
+			`${APP_NAME} snapshots`,
+			...forced.filter((arg) => arg !== "--json").map((arg) => quoteShellWord(arg)),
+		];
+		// A callback keeps `$` sequences in the suggested command literal.
+		const suggested = `\`${rerun.join(" ")}\``;
+		// The engine names the restore or rollback it would force: the head, or a generation or snapshot.
+		text = text.replace(
+			new RegExp(
+				String.raw`\x60atomic snapshots (?:restore|rollback)(?: --chain ${ENGINE_QUOTED_WORD})?(?: --(?:generation|snapshot) ${ENGINE_QUOTED_WORD})?(?: --(?:into|worktree) ${ENGINE_QUOTED_WORD})? --force(?: --into ${ENGINE_QUOTED_WORD})?\x60`,
+				"gu",
+			),
+			() => suggested,
+		);
+	}
+	return text;
+}
+
+/** The file `--expect RAW` names, relative to `ranIn`, the folder the command ran in; `undefined` when there is none. */
+function expectFileAt(raw: string, ranIn: string): string | undefined {
+	const path = resolve(ranIn, raw);
+	return existsSync(path) && statSync(path).isFile() ? path : undefined;
+}
+
+/**
+ * `--expect`: the path of a file holding the expected record, or the record itself (JSON, else plain text). A relative
+ * path is read from `ranIn`, the folder the command ran in, never from the worktree.
+ */
+function parseExpectArg(raw: string, ranIn: string): unknown {
+	const file = expectFileAt(raw, ranIn);
+	const text = file !== undefined ? readFileSync(file, "utf8") : raw;
+	try {
+		return JSON.parse(text);
+	} catch {
+		return text;
+	}
+}
+
+/** The flags that name the base a host expects: `--expect-base`, `--expect-raw-sha256` and `--expect-compact-sha256`. */
+const EXPECT_BASE_FLAGS = {
+	"--expect-base": "baseId",
+	"--expect-raw-sha256": "rawSha256",
+	"--expect-compact-sha256": "compactSha256",
+} as const;
+
+type ExpectBaseFlags = { -readonly [K in keyof ExpectedSnapshotBase]?: string };
+
+function isExpectBaseFlag(arg: string): arg is keyof typeof EXPECT_BASE_FLAGS {
+	return Object.hasOwn(EXPECT_BASE_FLAGS, arg);
+}
+
+/** The expected base the flags name, or `undefined` when none was given; the base ID and raw SHA-256 go together. */
+function expectBaseOption(flags: ExpectBaseFlags, command: string): ExpectedSnapshotBase | undefined {
+	if (flags.baseId === undefined && flags.rawSha256 === undefined && flags.compactSha256 === undefined)
+		return undefined;
+	if (flags.baseId === undefined || flags.rawSha256 === undefined) {
+		throw new SnapshotsUsageError(`"${command}" needs --expect-base <baseId> and --expect-raw-sha256 <hex> together`);
+	}
+	return {
+		baseId: flags.baseId,
+		rawSha256: flags.rawSha256,
+		...(flags.compactSha256 !== undefined ? { compactSha256: flags.compactSha256 } : {}),
+	};
+}
+
+/** Reads the whole number of 0 or more that follows `flag`. */
+function parseCountValue(args: readonly string[], index: number, flag: string): number {
+	const raw = args[index + 1];
+	if (raw === undefined) throw new SnapshotsUsageError(`${flag} requires a value`);
+	if (!/^\d+$/u.test(raw)) throw new SnapshotsUsageError(`Invalid ${flag} value "${raw}": expected a whole number`);
+	return Number(raw);
+}
+
+export async function runSnapshotsCommand(args: readonly string[], context: SnapshotsCommandContext): Promise<number> {
+	const out = context.stdout ?? ((line: string) => console.log(line));
+	const errOut = context.stderr ?? ((line: string) => console.error(line));
+	const signals: SnapshotsCommandSignals = context.signals ?? process;
+	const stop = new AbortController();
+	let stoppedBy: StopSignal | undefined;
+	const onStopSignal = (signal: StopSignal): void => {
+		if (stoppedBy !== undefined) {
+			// A second signal while the first one's cleanup runs: stop now, still with the one report a run prints.
+			// Exiting here doesn't wait for whatever the first signal is waiting for.
+			if (signals === process) {
+				const failure = errorPayload(stoppedAtOnceError(signal));
+				if (args.includes("--json-events")) out(JSON.stringify({ type: "result", error: failure }));
+				else if (args.includes("--json")) out(JSON.stringify({ error: failure }, null, 2));
+				else errOut(errorLine(failure.code, failure.message));
+				process.exit(STOP_EXIT_CODE[signal]);
+			}
+			return;
+		}
+		stoppedBy = signal;
+		stop.abort(stoppedError(signal));
+	};
+	signals.on("SIGTERM", onStopSignal);
+	signals.on("SIGINT", onStopSignal);
+	const hostVerb = args[0] === "host" ? (args[1] ?? "") : undefined;
+	try {
+		let commandArgs = args;
+		if (hostVerb !== undefined) {
+			if (hostVerb === "" || hostVerb === "--help" || hostVerb === "-h" || hostVerb === "help") {
+				(context.stdout ?? ((line: string) => console.log(line)))(HOST_HELP.trimEnd());
+				return 0;
+			}
+			const command = HOST_VERBS.get(hostVerb);
+			if (command === undefined) throw new SnapshotsUsageError(`Unknown snapshots host command "${hostVerb}"`);
+			commandArgs = [...command, ...args.slice(2)];
+		}
+		let cwd = context.cwd;
+		const worktreeAt = commandArgs.indexOf("--worktree");
+		if (worktreeAt > 0 && WORKTREE_SUBCOMMANDS.has(commandArgs[0] ?? "")) {
+			cwd = resolve(context.cwd, parseFlagValue(commandArgs, worktreeAt, "--worktree"));
+			// A relative path the person typed names a file in the folder the command ran in, not in the worktree.
+			commandArgs = [...commandArgs.slice(0, worktreeAt), ...commandArgs.slice(worktreeAt + 2)].map((arg, i, all) =>
+				i > 0 && PATH_VALUED_OPTIONS.has(all[i - 1]!) && !arg.startsWith("-") ? resolve(context.cwd, arg) : arg,
+			);
+		}
+		const code = await runSnapshotsSubcommand(
+			commandArgs,
+			{ ...context, cwd, signal: stop.signal, ...(hostVerb !== undefined ? { hostVerb } : {}) },
+			args,
+			context.cwd,
+		);
+		return stoppedBy !== undefined ? STOP_EXIT_CODE[stoppedBy] : code;
+	} catch (error) {
+		if (error instanceof SnapshotsUsageError) {
+			const message = error.complete
+				? error.message
+				: `${error.message}. Run "${APP_NAME} snapshots ${hostVerb !== undefined ? "host " : ""}--help" for usage.`;
+			// With --json-events too, a host reads JSON lines, so the refusal is one result line.
+			if (args.includes("--json") && args.includes("--json-events")) {
+				out(JSON.stringify({ type: "result", error: { code: "usage", message } }));
+			} else if (args.includes("--json")) out(JSON.stringify({ error: { code: "usage", message } }, null, 2));
+			else errOut(`Error: ${message}`);
+			return 2;
+		}
+		const failure = stoppedBy !== undefined ? stoppedError(stoppedBy) : error;
+		const payload = errorPayload(failure);
+		const message = commandLineText(payload.message, args);
+		if (args.includes("--json-events")) out(JSON.stringify({ type: "result", error: { ...payload, message } }));
+		else if (args.includes("--json")) out(JSON.stringify({ error: { ...payload, message } }, null, 2));
+		else errOut(errorLine(payload.code, message));
+		return stoppedBy !== undefined ? STOP_EXIT_CODE[stoppedBy] : 1;
+	} finally {
+		signals.off("SIGTERM", onStopSignal);
+		signals.off("SIGINT", onStopSignal);
+	}
+}
+
+async function runSnapshotsSubcommand(
+	args: readonly string[],
+	context: SubcommandContext,
+	typedArgs: readonly string[],
+	/** The folder the command ran in, which relative paths the person typed are relative to. */
+	ranIn: string,
+): Promise<number> {
+	const out = context.stdout ?? ((line: string) => console.log(line));
+	const errOut = context.stderr ?? ((line: string) => console.error(line));
+	const subcommand = args[0];
+	const cliText = (message: string): string => commandLineText(message, typedArgs);
+	/** JSON output, with every `message` in command-line words. */
+	const cliJson = (value: unknown): string =>
+		JSON.stringify(
+			value,
+			(key, field: unknown) => (key === "message" && typeof field === "string" ? cliText(field) : field),
+			2,
+		);
+	const reportFailure = (error: unknown, asJson: boolean): number => {
+		const payload = errorPayload(error);
+		if (asJson) out(cliJson({ error: payload }));
+		else errOut(errorLine(payload.code, cliText(payload.message)));
+		return 1;
+	};
+	/** A run stopped by SIGTERM or SIGINT never reports success, even when its last step finished. */
+	const reportIfStopped = (asJson: boolean): number | undefined =>
+		context.signal.aborted ? reportFailure(toSnapshotError(context.signal.reason), asJson) : undefined;
+	/**
+	 * A fork's outcome. A fork that published the new chain but couldn't mount it in `folder` fails (exit 1), so a
+	 * script never takes the chain as mounted, and says how to mount it.
+	 */
+	const reportForked = (
+		forked: ForkSnapshotReport,
+		done: string,
+		folder: string,
+		/** The options of the fork that the mount needs too: where the chain is stored, its path options, and `--verify-base`. */
+		mountOptions: {
+			readonly storage?: string;
+			readonly baseStorage?: string;
+			readonly paths: Readonly<Partial<Record<keyof typeof FORK_MOUNT_PATH_OPTIONS, string>>>;
+			readonly verifyBase?: boolean;
+		},
+		asJson: boolean,
+	): number => {
+		const stopped = reportIfStopped(asJson);
+		if (stopped !== undefined) return stopped;
+		const unmounted = forked.restored?.status === "conversation-only" ? forked.restored : undefined;
+		if (unmounted === undefined) {
+			out(asJson ? cliJson(forked) : done);
+			return 0;
+		}
+		// The fork turned snapshots on for its own mount, so the command that mounts it does too.
+		const worktree = resolve(folder);
+		const paths = Object.entries(FORK_MOUNT_PATH_OPTIONS).flatMap(([option, from]) => {
+			const value = mountOptions.paths[option as keyof typeof FORK_MOUNT_PATH_OPTIONS];
+			if (value === undefined) return [];
+			return [option, from === "process" ? resolve(value) : resolveSnapshotLocalPath(value, worktree)];
+		});
+		const words = [
+			"--snapshots",
+			"--chain",
+			forked.chain,
+			"--into",
+			worktree,
+			...(mountOptions.storage !== undefined ? ["--storage", mountOptions.storage] : []),
+			...(mountOptions.baseStorage !== undefined ? ["--base-storage", mountOptions.baseStorage] : []),
+			...paths,
+			...(mountOptions.verifyBase === true ? ["--verify-base"] : []),
+		];
+		const mount = commandInFolder(
+			dirname(resolve(folder)),
+			`${APP_NAME} snapshots restore ${words.map((word) => quoteShellWord(word)).join(" ")}`,
+		);
+		const message =
+			`Forked chain ${forked.forkedFrom.chain} generation ${forked.forkedFrom.generation} to the new chain ${forked.chain} ` +
+			`(${forked.snapshotId}), but its files couldn't be put in ${worktree}: ${cliText(unmounted.message)} ` +
+			`Fix that, then run \`${mount}\`.`;
+		const code = unmounted.error?.code ?? unmounted.why;
+		if (asJson) out(cliJson({ ...forked, error: { code, message } }));
+		else errOut(`Error (${code}): ${message}`);
+		return 1;
+	};
+
+	/** The help for this command: `snapshots host --help` for a host command. */
+	const help = (context.hostVerb !== undefined ? HOST_HELP : HELP).trimEnd();
+	if (!subcommand || subcommand === "--help" || subcommand === "-h" || subcommand === "help") {
+		out(help);
+		return 0;
+	}
+	if (context.hostVerb === undefined) {
+		// Host commands have one spelling, under `snapshots host`.
+		if (subcommand === "detach") throw new SnapshotsUsageError(`Unknown snapshots subcommand "${subcommand}"`);
+		if (subcommand === "base" && HOST_BASE_ACTIONS.has(args[1] ?? "")) {
+			throw new SnapshotsUsageError(`Unknown "${APP_NAME} snapshots base" action "${args[1]}"; expected create`);
+		}
+		// A value never starts with "-", so any host option in the arguments is one the person passed.
+		const hostOption = HOST_OPTION_COMMANDS.has(subcommand ?? "")
+			? args.find((arg) => HOST_ONLY_FLAGS.has(arg))
+			: undefined;
+		if (hostOption !== undefined) {
+			throw new SnapshotsUsageError(
+				`${hostOption} is a host option. Use "${APP_NAME} snapshots host ${subcommand} …"`,
+				{ complete: true },
+			);
+		}
+	}
+	/** How a message spells this command: `snapshots host save` for a host command. */
+	const named = (command: string): string =>
+		`${APP_NAME} snapshots ${context.hostVerb !== undefined ? `host ${context.hostVerb}` : command}`;
+
+	const allowedSources = parseAllowedSettingsSources(context.env ?? process.env);
+	const readDiskSettings =
+		allowedSources === undefined || allowedSources.has("global") || allowedSources.has("project");
+	let settings: SettingsManager;
+	let projectTrusted = false;
+	if (readDiskSettings) {
+		projectTrusted =
+			allowedSources === undefined || allowedSources.has("project")
+				? projectTrust(context.cwd, context.agentDir)
+				: false;
+		settings = await SettingsManager.createAsync(context.cwd, context.agentDir, { projectTrusted });
+	} else {
+		settings = SettingsManager.inMemory();
+	}
+	/** Why project settings can't be written here, or `undefined` when they can. */
+	const projectWriteRefusal = (): string | undefined =>
+		allowedSources !== undefined && !allowedSources.has("project")
+			? "ATOMIC_SNAPSHOTS_SETTINGS_SOURCES leaves out project settings, so Atomic won't change .atomic/settings.json here. Leave out --project to change your global settings."
+			: projectTrusted
+				? undefined
+				: untrustedProjectMessage();
+
+	if (subcommand === "status") {
+		let check = false;
+		let asJson = false;
+		const cliLayer: {
+			on?: boolean;
+			storage?: string;
+			baseStorage?: string;
+			chain?: string;
+			credentialFile?: string;
+			baseCredentialFile?: string;
+			mountHelper?: string;
+		} = {};
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--check") check = true;
+			else if (arg === "--json") asJson = true;
+			else if (arg === "--snapshots") cliLayer.on = true;
+			else if (arg === "--no-snapshots") cliLayer.on = false;
+			else if (arg === "--storage" || arg === "--snapshots-storage") {
+				cliLayer.storage = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+				cliLayer.baseStorage = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--chain" || arg === "--snapshots-chain") {
+				cliLayer.chain = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				cliLayer.credentialFile = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+				cliLayer.baseCredentialFile = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+				cliLayer.mountHelper = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots status": ${arg}`);
+			}
+		}
+
+		const sourcePaths = { agentDir: context.agentDir, cwd: context.cwd };
+		const liveStatus = await snapshotStatusInternal({
+			cwd: context.cwd,
+			agentDir: context.agentDir,
+			env: context.env,
+			cli: cliLayer,
+		});
+		const requestLabel = formatSnapshotSettingSource(liveStatus.source, sourcePaths);
+
+		let config: ReturnType<SettingsManager["getSnapshotStorageConfig"]> | undefined;
+		try {
+			config = settings.getSnapshotStorageConfig(
+				{ env: context.env, cwd: context.cwd, agentDir: context.agentDir, cli: cliLayer },
+				{ requireStorageWhenEnabled: false },
+			);
+		} catch {
+			// liveStatus.configError already says why the settings do not resolve.
+		}
+		let isWorktree = false;
+		if (liveStatus.imageDir !== undefined) {
+			const { stateDir } = await resolveWorktreeStateDir(liveStatus.imageDir, context.cwd, config);
+			isWorktree = (await readChainMarker(stateDir)) !== undefined;
+		}
+
+		let probe: SnapshotStorageProbeResult | undefined;
+		let cacheStats:
+			| { readonly dir: string; readonly files: number; readonly bytes: number; readonly maxBytes: number }
+			| undefined;
+		let checkError: { readonly code: string; readonly message: string } | undefined;
+		if (check) {
+			try {
+				if (config === undefined)
+					throw new Error(liveStatus.configError?.message ?? "Snapshot settings do not resolve");
+				const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, context.env));
+				try {
+					probe = await probeSnapshotStorage(store);
+					if (store instanceof CachedSnapshotObjectStore) {
+						const stats = await store.cacheStats();
+						cacheStats = { dir: stats.dir, files: stats.files, bytes: stats.bytes, maxBytes: stats.maxBytes };
+					}
+				} finally {
+					await store.close();
+				}
+			} catch (error) {
+				checkError = errorPayload(error);
+			}
+		}
+
+		if (check && liveStatus.imageDir !== undefined && !liveStatus.mountHelper && !asJson) {
+			errOut(mountCheckStartLine(liveStatus.imageDir));
+		}
+		const mountCheck =
+			check && liveStatus.imageDir !== undefined
+				? await checkSnapshotMounting({
+						imageDir: liveStatus.imageDir,
+						...(liveStatus.mountHelper ? { mountHelper: liveStatus.mountHelper } : {}),
+					})
+				: undefined;
+
+		// A check that finds the storage unusable (missing container, refused credentials) means nothing is saved.
+		const checkCode = checkError?.code ?? (probe?.ok === false ? probe.errorCode : undefined);
+		const shown: SnapshotStatusReport = isUnusableStorageCode(checkCode)
+			? {
+					...liveStatus,
+					active: false,
+					configError: { code: checkCode, message: checkError?.message ?? probe?.message ?? "" },
+				}
+			: liveStatus;
+
+		if (asJson) {
+			out(
+				JSON.stringify(
+					statusJson(shown, {
+						worktree: isWorktree,
+						cache:
+							cacheStats ??
+							(config?.cacheDir !== undefined ? { dir: config.cacheDir, maxBytes: config.cacheMaxBytes } : null),
+						check: probe ?? null,
+						checkError: checkError ?? null,
+						mountCheck: mountCheck ?? null,
+					}),
+					null,
+					2,
+				),
+			);
+		} else {
+			if (shown.on && !shown.active) {
+				const storageState =
+					shown.configError?.code === "no-storage" || shown.configError === undefined
+						? "not configured"
+						: shown.configError.code === "access-denied"
+							? "not writable"
+							: `invalid (${shown.configError.code})`;
+				out(`Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: off, nothing is being saved`);
+			} else if (shown.active && check && checkCode !== undefined) {
+				// The settings are usable, but this check couldn't reach or use the storage: nothing saves until it can.
+				const storageState = checkCode === "unreachable" ? "unreachable" : `failing (${checkCode})`;
+				out(
+					`Requested: on (${requestLabel}) · Storage: ${storageState} · Snapshots: not saving until the storage answers`,
+				);
+			} else if (!shown.on && shown.removedSettings?.some((removed) => removed.key === "snapshots.enabled")) {
+				out("Requested: off (snapshots.enabled from Atomic 0.10 is ignored) · Snapshots: off");
+			} else {
+				out(`Snapshots: ${shown.active ? "on" : "off"} (${requestLabel})`);
+			}
+			if (shown.storage !== undefined) {
+				out(
+					`Snapshot storage: ${shown.storage} (${shown.storageType}, from ${formatSnapshotSettingSource(shown.storageSource ?? "default", sourcePaths)})`,
+				);
+			} else if (!shown.on) {
+				out("Snapshot storage: not configured");
+			}
+			if (shown.configError !== undefined) out(shown.configError.message);
+			if (shown.baseStorage !== undefined) {
+				out(
+					`Base storage: ${shown.baseStorage} (${shown.baseStorageType}, from ${formatSnapshotSettingSource(shown.baseStorageSource ?? "default", sourcePaths)})`,
+				);
+			}
+			const engineSuffix = shown.availableEngine
+				? `, on ${shown.fsType ?? "file system"}: ${shown.availableEngine}`
+				: "";
+			out(
+				`Image format: ${shown.imageFormat} | Engine: ${shown.engine} (${formatSnapshotSettingSource(shown.engineSource ?? "default", sourcePaths)}${engineSuffix})${shown.compression ? ` | Compression: ${shown.compression}` : ""}`,
+			);
+			if (shown.imageSizeBytes !== undefined && shown.maxDiffBytes !== undefined) {
+				out(
+					`Limits: imageSizeBytes ${formatBytesHuman(shown.imageSizeBytes)} (${formatSnapshotSettingSource(shown.imageSizeBytesSource ?? "default", sourcePaths)}), ` +
+						`maxDiffBytes ${formatBytesHuman(shown.maxDiffBytes)} (${formatSnapshotSettingSource(shown.maxDiffBytesSource ?? "default", sourcePaths)})`,
+				);
+			}
+			// Turn-end saves are a property of a worktree; a plain folder gets the line that says how to make one.
+			if (shown.on && isWorktree) {
+				out(
+					shown.turnEndSupported
+						? "Turn-end snapshots: on (after each turn that writes files, and after a reply that runs no tool unless an earlier turn of that reply saved)"
+						: `Turn-end snapshots: ${shown.turnEndNote?.replace(/^Turn-end snapshots are /u, "") ?? "off"}`,
+				);
+			}
+			if (shown.on && shown.quickCopyNote !== undefined) out(shown.quickCopyNote);
+			if (shown.mountHelper) out(`Mount helper: ${shown.mountHelper}`);
+			if (shown.behind) {
+				out(
+					`Warning: this worktree is behind the store head (local generation ${shown.behind.localGeneration}, store head generation ${shown.behind.headGeneration} updated ${shown.behind.headUpdatedAt}). Run \`${APP_NAME} snapshots restore\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain\` to keep local work separately.`,
+				);
+			}
+			for (const removed of shown.removedSettings ?? []) {
+				out(`Removed setting (${removed.key}, ${removed.source}): ${removed.message}`);
+			}
+			if (shown.last) {
+				const enginePart = shown.last.engine ? `, engine ${shown.last.engine}` : "";
+				const basePart = shown.last.baseId ? `, base ${shown.last.baseId}` : "";
+				out(
+					`Last snapshot: ${shown.last.snapshotId} (generation ${shown.last.generation}${enginePart}${basePart}, saved ${shown.last.savedAt})`,
+				);
+			}
+			if (shown.chain && shown.chainSource !== undefined && shown.chainSource !== "default") {
+				out(`Chain: ${shown.chain} (${formatSnapshotSettingSource(shown.chainSource, sourcePaths)})`);
+			} else if (shown.chain) {
+				out(`Chain: ${shown.chain} (this worktree's saved chain; restore elsewhere with --chain ${shown.chain})`);
+			} else if (isWorktree) {
+				out("Chain: none yet (made on the first save, or pass --chain <chain-id> / ATOMIC_SNAPSHOTS_CHAIN)");
+			}
+			if (shown.notMounted !== undefined) {
+				out(`This folder: ${shown.notMounted.message}`);
+			}
+			if (!isWorktree && shown.imageInOtherFolder !== undefined) {
+				out(`This folder: ${shown.imageInOtherFolder.message}`);
+			} else if (!isWorktree) {
+				out(
+					`This folder: not a snapshot worktree, so nothing here is saved. To make one, prepare a base with \`${APP_NAME} snapshots base create --repo <url>\`, then run \`${APP_NAME} snapshots init --base <baseId> --worktree <empty-folder>\` and \`cd\` into that folder.`,
+				);
+			}
+			if (shown.credential !== undefined) {
+				out(`Credential: ${shown.credential.type} (from ${shown.credential.source})`);
+			}
+			const cacheLine =
+				cacheStats ??
+				(config?.cacheDir !== undefined ? { dir: config.cacheDir, maxBytes: config.cacheMaxBytes } : undefined);
+			if (cacheLine !== undefined) {
+				out(`Read-through cache: ${cacheLine.dir} (limit ${Math.round(cacheLine.maxBytes / (1024 * 1024))} MiB)`);
+			}
+			if (shown.active && !check) {
+				out(
+					`Run \`${APP_NAME} snapshots status --check\` to test that Atomic can reach and write to this storage and mount worktree images here.`,
+				);
+			}
+			if (probe !== undefined)
+				out(`Storage check: ${probe.ok ? "ok" : "failed"} (${probe.latencyMs} ms) - ${probe.message}`);
+			if (checkError !== undefined) errOut(`Check failed: ${checkError.message}`);
+			if (mountCheck !== undefined) out(mountCheckLine(mountCheck));
+			if (check) {
+				const storageOk = checkError === undefined && probe?.ok === true;
+				out(
+					!storageOk || mountCheck?.ok === false
+						? "Check: failed"
+						: mountCheck?.ok === true
+							? "Check: ok"
+							: "Check: storage ok; mounting not checked",
+				);
+			}
+		}
+
+		if (check && (checkError !== undefined || !probe?.ok || mountCheck?.ok === false || (shown.on && !shown.active)))
+			return 1;
+		return 0;
+	}
+
+	if (subcommand === "on") {
+		let storageUrl: string | undefined;
+		let scope: "global" | "project" = "global";
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--storage" || arg === "--snapshots-storage") {
+				storageUrl = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--project") {
+				scope = "project";
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots on": ${arg}`);
+			}
+		}
+		const refusal = scope === "project" ? projectWriteRefusal() : undefined;
+		if (refusal !== undefined) {
+			errOut(`Error: ${refusal}`);
+			return 1;
+		}
+
+		let canonicalStorage: string | undefined;
+		if (storageUrl !== undefined) {
+			canonicalStorage = parseSnapshotStorageUrl(storageUrl, "cli", "snapshots.storage").canonicalUrl;
+		} else {
+			const resolved = settings.getSnapshotStorageConfig(
+				{ env: context.env, cwd: context.cwd, agentDir: context.agentDir },
+				{ requireStorageWhenEnabled: false },
+			);
+			if (!resolved.storage) {
+				errOut(`Snapshots weren't turned on. ${snapshotStorageError({ ...resolved, on: false }).message}`);
+				return 1;
+			}
+		}
+
+		settings.setSnapshotStorageSettings(
+			{
+				on: true,
+				...(canonicalStorage !== undefined ? { storage: canonicalStorage } : {}),
+			},
+			scope,
+		);
+		await settings.flush();
+		const effective = settings.getSnapshotStorageConfig(
+			{ env: context.env, cwd: context.cwd, agentDir: context.agentDir },
+			{ requireStorageWhenEnabled: false },
+		);
+		out(`Snapshots turned on in ${scope} settings (storage: ${effective.storage}).`);
+		if (effective.active) {
+			let problem: string | undefined;
+			try {
+				const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(effective, context.env));
+				try {
+					const probe = await probeSnapshotStorage(store);
+					if (!probe.ok) problem = probe.message;
+				} finally {
+					await store.close();
+				}
+			} catch (error) {
+				problem = errorPayload(error).message;
+			}
+			if (problem !== undefined) {
+				errOut(
+					`Warning: Atomic can't use this storage yet, so nothing is saved until it can: ${problem} Check again with \`${APP_NAME} snapshots status --check\`.`,
+				);
+			}
+		}
+		if (!effective.mountHelper) errOut(mountCheckStartLine(effective.imageDir));
+		const mountCheck = await checkSnapshotMounting({
+			imageDir: effective.imageDir,
+			...(effective.mountHelper ? { mountHelper: effective.mountHelper } : {}),
+		});
+		if (mountCheck.ok === false) {
+			errOut(
+				`Warning: ${mountCheck.message} Until then, Atomic can't make, restore or save worktrees. Check again with \`${APP_NAME} snapshots status --check\`.`,
+			);
+		} else {
+			out(mountCheckLine(mountCheck));
+		}
+		if (!effective.active) {
+			out(
+				`Requested: on (${formatSnapshotSettingSource(effective.onSource, { agentDir: context.agentDir, cwd: context.cwd })}) · Snapshots: off, nothing is being saved`,
+			);
+		}
+		return 0;
+	}
+
+	if (subcommand === "off") {
+		let scope: "global" | "project" = "global";
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--project") scope = "project";
+			else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots off": ${arg}`);
+			}
+		}
+		const refusal = scope === "project" ? projectWriteRefusal() : undefined;
+		if (refusal !== undefined) {
+			errOut(`Error: ${refusal}`);
+			return 1;
+		}
+		settings.setSnapshotStorageSettings({ on: false }, scope);
+		await settings.flush();
+		out(`Snapshots turned off in ${scope} settings.`);
+		return 0;
+	}
+
+	if (subcommand === "storage") {
+		let urlArg: string | undefined;
+		let scope: "global" | "project" = "global";
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--project") scope = "project";
+			else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else if (arg.startsWith("-")) {
+				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots storage": ${arg}`);
+			} else if (urlArg === undefined) {
+				urlArg = arg;
+			} else {
+				throw new SnapshotsUsageError(`Unexpected argument for "${APP_NAME} snapshots storage": ${arg}`);
+			}
+		}
+		if (!urlArg) throw new SnapshotsUsageError(`"${APP_NAME} snapshots storage" needs a storage URL`);
+		const refusal = scope === "project" ? projectWriteRefusal() : undefined;
+		if (refusal !== undefined) {
+			errOut(`Error: ${refusal}`);
+			return 1;
+		}
+		try {
+			const parsed = parseSnapshotStorageUrl(urlArg, "cli", "snapshots.storage");
+			settings.setSnapshotStorageSettings({ storage: parsed.canonicalUrl }, scope);
+			await settings.flush();
+			out(`Saved snapshot storage ${parsed.canonicalUrl} (${parsed.storageType}) in ${scope} settings.`);
+			return 0;
+		} catch (error) {
+			return reportFailure(error, false);
+		}
+	}
+
+	if (subcommand === "base") {
+		const action = args[1];
+		if (!action || action === "--help" || action === "-h") {
+			out(help);
+			return 0;
+		}
+
+		if (action === "create") {
+			let asJson = false;
+			let repoUrl: string | undefined;
+			let ref: string | undefined;
+			let sourceImagePath: string | undefined;
+			let sizeBytes: number | undefined;
+			let envHash: string | undefined;
+			let storageOverride: string | undefined;
+			let credFileOverride: string | undefined;
+			let baseStorageOverride: string | undefined;
+			let baseCredFileOverride: string | undefined;
+			for (let i = 2; i < args.length; i++) {
+				const arg = args[i]!;
+				if (arg === "--json") asJson = true;
+				else if (arg === "--repo") {
+					repoUrl = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--ref") {
+					ref = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--source-image") {
+					sourceImagePath = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--size") {
+					const raw = parseFlagValue(args, i, arg);
+					i += 1;
+					if (!/^\d+$/u.test(raw) || Number(raw) < 1 || !Number.isSafeInteger(Number(raw))) {
+						throw new SnapshotsUsageError(
+							`Invalid --size value "${raw}": expected a positive whole number of bytes`,
+						);
+					}
+					sizeBytes = Number(raw);
+				} else if (arg === "--env-hash") {
+					envHash = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--storage" || arg === "--snapshots-storage") {
+					storageOverride = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+					credFileOverride = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+					baseStorageOverride = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+					baseCredFileOverride = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--help" || arg === "-h") {
+					out(help);
+					return 0;
+				} else {
+					throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots base create": ${arg}`);
+				}
+			}
+			try {
+				const res = await prepareSnapshotBaseInternal({
+					repoUrl,
+					ref,
+					sourceImagePath,
+					imageSizeBytes: sizeBytes,
+					envHash,
+					agentDir: context.agentDir,
+					env: context.env,
+					...(asJson
+						? {}
+						: { onProgress: (step: SnapshotBaseProgress) => errOut(baseProgressLine(step, repoUrl, ref)) }),
+					cli: {
+						...(storageOverride ? { storage: storageOverride } : {}),
+						...(credFileOverride ? { credentialFile: credFileOverride } : {}),
+						...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+						...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+					},
+				});
+				if (asJson) {
+					out(JSON.stringify({ base: res.base, localBasePath: res.localBasePath, reused: res.reused }, null, 2));
+				} else {
+					const commit = res.base.head !== undefined ? ` from commit ${res.base.head.slice(0, 12)}` : "";
+					out(
+						`${res.reused ? `reused base ${res.base.baseId}, prepared before${commit}` : `created base ${res.base.baseId}`} (${res.base.imageFormat}, ${formatBytesHuman(res.base.compactBytes)} stored, cached at ${res.localBasePath})`,
+					);
+				}
+				return 0;
+			} catch (error) {
+				return reportFailure(error, asJson);
+			}
+		}
+
+		if (action === "verify") {
+			let asJson = false;
+			let all = false;
+			for (let i = 2; i < args.length; i++) {
+				const arg = args[i]!;
+				if (arg === "--json") asJson = true;
+				else if (arg === "--all") all = true;
+				else if (arg === "--help" || arg === "-h") {
+					out(help);
+					return 0;
+				} else {
+					throw new SnapshotsUsageError(`Unknown option for "${named("base verify")}": ${arg}`);
+				}
+			}
+			const config = settings.getSnapshotStorageConfig(
+				{ env: context.env, cwd: context.cwd, agentDir: context.agentDir },
+				{ requireStorageWhenEnabled: false },
+			);
+			const result = await verifyLocalBaseCache(config.baseCacheDir, { all });
+			if (asJson) {
+				out(JSON.stringify({ baseCacheDir: config.baseCacheDir, ...result }, null, 2));
+			} else if (result.cached === 0) {
+				out(`No base images are cached in ${config.baseCacheDir}.`);
+			} else {
+				const notDue = result.cached - result.checked;
+				out(
+					`Checked ${result.checked} of ${result.cached} cached base image(s) in ${config.baseCacheDir}: ${result.valid} intact, ${result.evicted} removed because they no longer matched their recorded hash (they are downloaded again when needed).` +
+						(notDue > 0
+							? ` ${notDue} ${notDue === 1 ? "was" : "were"} checked in the last 24 hours and ${notDue === 1 ? "isn't" : "aren't"} due yet; run \`${named("base verify")} --all\` to check ${notDue === 1 ? "it" : "them"} now.`
+							: ""),
+				);
+			}
+			return 0;
+		}
+
+		if (action === "ensure" || action === "seed") {
+			const target = args[2];
+			if (target === "--help" || target === "-h") {
+				out(help);
+				return 0;
+			}
+			if (!target || target.startsWith("-")) {
+				throw new SnapshotsUsageError(
+					`"${named(`base ${action}`)}" needs a ${action === "ensure" ? "base ID" : "base image file or base ID"}`,
+				);
+			}
+			let asJson = false;
+			let verifyBase = false;
+			let storageOverride: string | undefined;
+			let credFileOverride: string | undefined;
+			let baseStorageOverride: string | undefined;
+			let baseCredFileOverride: string | undefined;
+			for (let i = 3; i < args.length; i++) {
+				const arg = args[i]!;
+				if (arg === "--json") asJson = true;
+				else if (arg === "--verify-base" && action === "ensure") verifyBase = true;
+				else if (arg === "--storage" || arg === "--snapshots-storage") {
+					storageOverride = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+					credFileOverride = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+					baseStorageOverride = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+					baseCredFileOverride = parseFlagValue(args, i, arg);
+					i += 1;
+				} else if (arg === "--help" || arg === "-h") {
+					out(help);
+					return 0;
+				} else {
+					throw new SnapshotsUsageError(`Unknown option for "${named(`base ${action}`)}": ${arg}`);
+				}
+			}
+			try {
+				if (action === "seed" && existsSync(target)) {
+					const seeded = await prepareSnapshotBaseInternal({
+						sourceImagePath: target,
+						agentDir: context.agentDir,
+						env: context.env,
+						cli: {
+							...(storageOverride ? { storage: storageOverride } : {}),
+							...(credFileOverride ? { credentialFile: credFileOverride } : {}),
+							...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+							...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+						},
+					});
+					if (asJson) out(JSON.stringify({ base: seeded.base, localBasePath: seeded.localBasePath }, null, 2));
+					else out(`seeded base ${seeded.base.baseId} at ${seeded.localBasePath}`);
+					return 0;
+				}
+				const ensured = await ensureSnapshotBaseInternal({
+					baseId: target,
+					verifyBase,
+					agentDir: context.agentDir,
+					env: context.env,
+					cli: {
+						...(storageOverride ? { storage: storageOverride } : {}),
+						...(credFileOverride ? { credentialFile: credFileOverride } : {}),
+						...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+						...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+					},
+				});
+				if (asJson) {
+					out(
+						JSON.stringify(
+							{ base: ensured.base, localBasePath: ensured.localBasePath, cacheHit: ensured.cacheHit },
+							null,
+							2,
+						),
+					);
+				} else {
+					out(
+						`ensured base ${ensured.base.baseId} (${ensured.cacheHit ? "cache hit" : "downloaded"}) at ${ensured.localBasePath}`,
+					);
+				}
+				return 0;
+			} catch (error) {
+				return reportFailure(error, asJson);
+			}
+		}
+
+		if (action === "checkpoint" || action === "publish" || action === "release" || action === "fetch") {
+			let asJson = false;
+			let imagePath: string | undefined;
+			let handleText: string | undefined;
+			let output: string | undefined;
+			let expectRawSha256: string | undefined;
+			let expectCompactSha256: string | undefined;
+			const metadata: { envHash?: string; repoUrl?: string; head?: string; blueprintHash?: string } = {};
+			const layer: { -readonly [K in keyof SnapshotSdkOptions]?: SnapshotSdkOptions[K] } = {};
+			const fetchBaseId = action === "fetch" ? args[2] : undefined;
+			if (action === "fetch" && (!fetchBaseId || fetchBaseId.startsWith("-"))) {
+				if (fetchBaseId === "--help" || fetchBaseId === "-h") {
+					out(help);
+					return 0;
+				}
+				throw new SnapshotsUsageError(`"${named("base fetch")}" needs a base ID`);
+			}
+			// Each action takes only the settings it uses: the helper for the helper's copy, storage to publish or fetch.
+			const talksToHelper = action !== "fetch";
+			const usesStorage = action === "publish" || action === "fetch";
+			for (let i = action === "fetch" ? 3 : 2; i < args.length; i++) {
+				const arg = args[i]!;
+				const value = () => {
+					const v = parseFlagValue(args, i, arg);
+					i += 1;
+					return v;
+				};
+				if (arg === "--json") asJson = true;
+				else if (arg === "--image" && action === "checkpoint") imagePath = value();
+				else if (arg === "--handle" && (action === "publish" || action === "release")) handleText = value();
+				else if (arg === "--output" && action === "fetch") output = value();
+				else if (arg === "--expect-raw-sha256" && action === "fetch") expectRawSha256 = value();
+				else if (arg === "--expect-compact-sha256" && action === "fetch") expectCompactSha256 = value();
+				else if (arg === "--env-hash" && action === "publish") metadata.envHash = value();
+				else if (arg === "--repo-url" && action === "publish") metadata.repoUrl = value();
+				else if (arg === "--head" && action === "publish") metadata.head = value();
+				else if (arg === "--blueprint-hash" && action === "publish") metadata.blueprintHash = value();
+				else if (arg === "--compression" && action === "publish")
+					layer.compression = value() as SnapshotSdkOptions["compression"];
+				else if ((arg === "--mount-helper" || arg === "--snapshots-mount-helper") && talksToHelper)
+					layer.mountHelper = value();
+				else if (arg === "--mount-helper-image-dir" && action === "checkpoint") layer.mountHelperImageDir = value();
+				else if ((arg === "--storage" || arg === "--snapshots-storage") && usesStorage) layer.storage = value();
+				else if ((arg === "--credential-file" || arg === "--snapshots-credential-file") && usesStorage)
+					layer.credentialFile = value();
+				else if ((arg === "--base-storage" || arg === "--snapshots-base-storage") && usesStorage)
+					layer.baseStorage = value();
+				else if ((arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") && usesStorage)
+					layer.baseCredentialFile = value();
+				else if (arg === "--help" || arg === "-h") {
+					out(help);
+					return 0;
+				} else {
+					throw new SnapshotsUsageError(`Unknown option for "${named(`base ${action}`)}": ${arg}`);
+				}
+			}
+			const hostOptions = { cli: layer, agentDir: context.agentDir, env: context.env, signal: context.signal };
+			try {
+				if (action === "checkpoint") {
+					if (!imagePath) {
+						throw new SnapshotsUsageError(`"${named("base checkpoint")}" needs --image <path>`);
+					}
+					const ckpt = await checkpointSnapshotBase({ ...hostOptions, imagePath });
+					if (asJson) out(JSON.stringify(ckpt, null, 2));
+					else {
+						const handle = JSON.stringify(ckpt.handle ?? null);
+						out(`checkpoint kept by the mount helper as ${handle}`);
+						out(
+							`Publish it with \`${APP_NAME} snapshots host publish --handle ${quoteShellWord(handle)}\`, or let the helper delete it with \`${APP_NAME} snapshots host release --handle ${quoteShellWord(handle)}\`.`,
+						);
+					}
+					return 0;
+				}
+				if (action === "publish" || action === "release") {
+					if (handleText === undefined) {
+						throw new SnapshotsUsageError(`"${APP_NAME} snapshots base ${action}" needs --handle <handle>`);
+					}
+					const handle = parseJsonOrText(handleText);
+					if (action === "release") {
+						const released = await releaseSnapshotBaseCheckpoint({ ...hostOptions, handle });
+						if (asJson) out(JSON.stringify(released, null, 2));
+						else out(released.alreadyReleased ? "the mount helper had already released it" : "released");
+						return 0;
+					}
+					const published = await publishSnapshotBaseFromHandle({ ...hostOptions, handle, ...metadata });
+					if (asJson) out(JSON.stringify(published, null, 2));
+					else
+						out(
+							`${published.reused ? "base already published" : "published base"} ${published.base.baseId} (${published.base.imageFormat}, ${formatBytesHuman(published.base.compactBytes)} stored)`,
+						);
+					return 0;
+				}
+				if (!output || !expectRawSha256) {
+					throw new SnapshotsUsageError(
+						`"${named("base fetch")}" needs --output <path> and --expect-raw-sha256 <hex>`,
+					);
+				}
+				const fetched = await fetchSnapshotBase({
+					...hostOptions,
+					output,
+					expected: {
+						baseId: fetchBaseId!,
+						rawSha256: expectRawSha256,
+						...(expectCompactSha256 !== undefined ? { compactSha256: expectCompactSha256 } : {}),
+					},
+				});
+				if (asJson) out(JSON.stringify(fetched, null, 2));
+				else
+					out(
+						`${fetched.alreadyPresent ? "already in place" : "fetched"} base ${fetched.base.baseId} at ${fetched.path}`,
+					);
+				return 0;
+			} catch (error) {
+				if (error instanceof SnapshotsUsageError) throw error;
+				return reportFailure(error, asJson);
+			}
+		}
+
+		throw new SnapshotsUsageError(`Unknown "${APP_NAME} snapshots base" action "${action}"; expected create`);
+	}
+
+	if (subcommand === "init") {
+		let asJson = false;
+		let force = false;
+		let baseId: string | undefined;
+		let chainOverride: string | undefined;
+		let imagePath: string | undefined;
+		let expectValue: unknown;
+		let expectGeneration: number | undefined;
+		let headMustBe: number | undefined;
+		let mountHelperOverride: string | undefined;
+		const helperDirs: { mountHelperImageDir?: string; mountHelperSlotDir?: string } = {};
+		let storageOverride: string | undefined;
+		let credFileOverride: string | undefined;
+		let baseStorageOverride: string | undefined;
+		let baseCredFileOverride: string | undefined;
+		const expectBaseFlags: ExpectBaseFlags = {};
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--json") asJson = true;
+			else if (arg === "--force") force = true;
+			else if (arg === "--base") {
+				baseId = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--chain" || arg === "--snapshots-chain") {
+				chainOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--image") {
+				imagePath = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+				storageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				credFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+				baseStorageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+				baseCredFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--expect") {
+				expectValue = parseExpectArg(parseFlagValue(args, i, arg), ranIn);
+				i += 1;
+			} else if (arg === "--expect-generation" || arg === "--head-must-be") {
+				const value = parseCountValue(args, i, arg);
+				if (value !== 0) {
+					throw new SnapshotsUsageError(
+						`${arg} on init must be 0: a new worktree starts at generation 0, before its chain has a head`,
+					);
+				}
+				if (arg === "--expect-generation") expectGeneration = value;
+				else headMustBe = value;
+				i += 1;
+			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+				mountHelperOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--mount-helper-image-dir" || arg === "--mount-helper-slot-dir") {
+				helperDirs[arg === "--mount-helper-image-dir" ? "mountHelperImageDir" : "mountHelperSlotDir"] = resolve(
+					ranIn,
+					parseFlagValue(args, i, arg),
+				);
+				i += 1;
+			} else if (isExpectBaseFlag(arg)) {
+				expectBaseFlags[EXPECT_BASE_FLAGS[arg]] = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${named("init")}": ${arg}`);
+			}
+		}
+		if (!baseId) throw new SnapshotsUsageError(`"${named("init")}" needs --base <baseId>`);
+		const expectBase = expectBaseOption(expectBaseFlags, named("init"));
+		const shellInside = mountCoversShell(context.cwd);
+		if (shellInside !== undefined) {
+			errOut(
+				`Error: Atomic would mount the worktree image over ${shellInside}, the folder your shell is in. Your shell would keep showing the empty folder underneath, and edits made there would never be saved. Run it from another folder instead: \`${commandInFolder(dirname(context.cwd), `${APP_NAME} snapshots init --base ${quoteShellWord(baseId)} --worktree ${quoteShellWord(context.cwd)}`)}\`, then \`${changeFolderCommand(context.cwd)}\`.`,
+			);
+			return 1;
+		}
+		try {
+			const res = await initSnapshotWorktreeInternal({
+				cwd: context.cwd,
+				baseId,
+				imagePath,
+				...(force ? { force: true } : {}),
+				agentDir: context.agentDir,
+				env: context.env,
+				signal: context.signal,
+				...(expectValue !== undefined ? { expect: expectValue } : {}),
+				...(expectGeneration !== undefined ? { expectGeneration } : {}),
+				...(headMustBe !== undefined ? { headMustBe } : {}),
+				...(expectBase !== undefined ? { expectBase } : {}),
+				cli: {
+					...(chainOverride !== undefined ? { chain: chainOverride } : {}),
+					...(storageOverride ? { storage: storageOverride } : {}),
+					...(credFileOverride ? { credentialFile: credFileOverride } : {}),
+					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+					...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+					...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
+					...helperDirs,
+				},
+			});
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
+			if (asJson) out(cliJson(res));
+			else out(`initialized worktree on chain ${res.chain} from base ${res.base.baseId} at ${res.mountPoint}`);
+			return 0;
+		} catch (error) {
+			return reportFailure(error, asJson);
+		}
+	}
+
+	if (subcommand === "save") {
+		let asJson = false;
+		let jsonEvents = false;
+		let scanSecretsFile: string | undefined;
+		let newChain = false;
+		let force = false;
+		let chainOverride: string | undefined;
+		let baseId: string | undefined;
+		let imagePath: string | undefined;
+		let baseImagePath: string | undefined;
+		let storageOverride: string | undefined;
+		let credFileOverride: string | undefined;
+		let baseStorageOverride: string | undefined;
+		let baseCredFileOverride: string | undefined;
+		let mountHelperOverride: string | undefined;
+		const helperDirs: { mountHelperImageDir?: string; mountHelperSlotDir?: string } = {};
+		let engineOverride: "auto" | "metadata-only" | "content" | undefined;
+		let turn: string | undefined;
+		let helperBaseId: string | undefined;
+		let headMustBe: number | undefined;
+		let onOverride: boolean | undefined;
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--json") asJson = true;
+			else if (arg === "--json-events") jsonEvents = true;
+			else if (arg === "--snapshots") onOverride = true;
+			else if (arg === "--no-snapshots") onOverride = false;
+			else if (arg === "--head-must-be") {
+				headMustBe = parseCountValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--scan-secrets-file") {
+				scanSecretsFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--new-chain") newChain = true;
+			else if (arg === "--force") force = true;
+			else if (arg === "--chain" || arg === "--snapshots-chain") {
+				chainOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base") {
+				baseId = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--image") {
+				imagePath = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-image") {
+				baseImagePath = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+				storageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				credFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+				baseStorageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+				baseCredFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+				mountHelperOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--mount-helper-image-dir" || arg === "--mount-helper-slot-dir") {
+				helperDirs[arg === "--mount-helper-image-dir" ? "mountHelperImageDir" : "mountHelperSlotDir"] = resolve(
+					ranIn,
+					parseFlagValue(args, i, arg),
+				);
+				i += 1;
+			} else if (arg === "--turn") {
+				turn = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--helper-base-id") {
+				helperBaseId = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--engine" || arg === "--snapshots-engine") {
+				const raw = parseFlagValue(args, i, arg);
+				i += 1;
+				if (raw !== "auto" && raw !== "metadata-only" && raw !== "content") {
+					throw new SnapshotsUsageError(`Invalid ${arg} value "${raw}": expected auto, metadata-only, or content`);
+				}
+				engineOverride = raw;
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${named("save")}": ${arg}`);
+			}
+		}
+
+		if (force) {
+			errOut(
+				"--force detaches the worktree even if programs are using it; those programs lose their open files and fail their writes.",
+			);
+		}
+		const saveOptions = {
+			cwd: context.cwd,
+			newChain,
+			...(force ? { force: true } : {}),
+			baseId,
+			imagePath,
+			baseImagePath,
+			...(turn !== undefined ? { turn } : {}),
+			...(helperBaseId !== undefined ? { helperBaseId } : {}),
+			...(headMustBe !== undefined ? { headMustBe } : {}),
+			agentDir: context.agentDir,
+			env: context.env,
+			signal: context.signal,
+			...(scanSecretsFile !== undefined ? { scanSecretsFile } : {}),
+			...(jsonEvents
+				? {
+						onEvent: (event: SnapshotSaveEvent) =>
+							out(
+								JSON.stringify({
+									type: "event",
+									event: event.type,
+									generation: event.generation,
+									...(event.attestation !== undefined ? { attestation: event.attestation } : {}),
+								}),
+							),
+					}
+				: {}),
+			cli: {
+				...(onOverride !== undefined ? { on: onOverride } : {}),
+				...(chainOverride !== undefined ? { chain: chainOverride } : {}),
+				...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+				...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
+				...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+				...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+				...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
+				...helperDirs,
+				...(engineOverride !== undefined ? { engine: engineOverride } : {}),
+			},
+		};
+		let saved = await saveSnapshotInternal({ ...saveOptions, reason: "manual" });
+		if (!saved.saved && saved.error.code === "no-quick-copy") {
+			// Without a quick copy the worktree can't stay mounted while it saves: detach it, save, and mount it again,
+			// as a save on macOS or Windows does. When the shell running this or another program keeps the worktree
+			// busy, the save pauses it briefly to copy its image instead, as the save at the end of a session does.
+			saved = await saveSnapshotInternal({ ...saveOptions, reason: "release", keepMounted: true });
+			const shellInside = mountCoversShell(context.cwd);
+			if (!saved.saved && saved.error.code === "busy" && shellInside !== undefined) {
+				saved = {
+					...saved,
+					error: new SnapshotError({
+						code: "busy",
+						message: `${saved.error.message} Your shell is inside the worktree; to save it from outside instead, run \`${commandFromOutside(named("save"), args, "--worktree", shellInside, ranIn)}\`.`,
+						retryable: saved.error.retryable,
+						cause: saved.error,
+					}),
+				};
+			}
+		}
+		// A stopped save never reports success: a head update that already committed stays, and `head` shows it.
+		const report: SnapshotSaveReport =
+			context.signal.aborted && !(saved.saved === false && saved.error.code === "aborted")
+				? { saved: false, omitted: [], error: toSnapshotError(context.signal.reason), ms: saved.ms }
+				: saved;
+		if (jsonEvents) {
+			out(JSON.stringify({ type: "result", ...(JSON.parse(JSON.stringify(report)) as object) }));
+			return report.saved ? 0 : 1;
+		}
+		if (asJson) {
+			out(cliJson(report));
+			return report.saved ? 0 : 1;
+		}
+		if (report.saved && report.unchanged) {
+			out(
+				`Nothing changed since generation ${report.generation} on chain ${report.chain}; nothing uploaded. Restore elsewhere with: ${APP_NAME} snapshots restore --chain ${report.chain} --into <empty-folder>`,
+			);
+			return 0;
+		}
+		if (report.saved) {
+			// The engine's own fallback reason is for --json and bug reports; people get what it means.
+			const engineNote = report.fallbackReason
+				? ` (${report.engine}: this file system can't report which blocks changed, so Atomic compared them all)`
+				: ` (${report.engine})`;
+			out(
+				`saved ${report.snapshotId} on chain ${report.chain} generation ${report.generation}${engineNote}, ${formatBytesHuman(report.uploadedBytes)} uploaded; restore elsewhere with: ${APP_NAME} snapshots restore --chain ${report.chain} --into <empty-folder>`,
+			);
+			if (report.forcedWhileInUse?.length) {
+				errOut(
+					`--force detached the worktree while these programs used it; they lost their open files: ${report.forcedWhileInUse.join(", ")}.`,
+				);
+			}
+			if (report.lowDiskSpace) errOut(`Warning: ${lowDiskSpaceNotice(report.lowDiskSpace)}`);
+			if (report.writtenWhileDetached) errOut(`Warning: ${writtenWhileDetachedNotice(report.writtenWhileDetached)}`);
+			return 0;
+		}
+		errOut(`Error (${report.error.code}): ${cliText(report.error.message)}`);
+		return 1;
+	}
+
+	if (subcommand === "head") {
+		let asJson = false;
+		let onOverride: boolean | undefined;
+		let chainOverride: string | undefined;
+		let storageOverride: string | undefined;
+		let credFileOverride: string | undefined;
+		let baseStorageOverride: string | undefined;
+		let baseCredFileOverride: string | undefined;
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--json") asJson = true;
+			else if (arg === "--snapshots") onOverride = true;
+			else if (arg === "--no-snapshots") onOverride = false;
+			else if (arg === "--chain" || arg === "--snapshots-chain") {
+				chainOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+				storageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				credFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+				baseStorageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+				baseCredFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots head": ${arg}`);
+			}
+		}
+		const report = await snapshotHeadInternal({
+			cwd: context.cwd,
+			agentDir: context.agentDir,
+			env: context.env,
+			cli: {
+				...(onOverride !== undefined ? { on: onOverride } : {}),
+				...(chainOverride !== undefined ? { chain: chainOverride } : {}),
+				...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+				...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
+				...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+				...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+			},
+		});
+		if (!report.saved && !report.chain) {
+			out(asJson ? "null" : "No snapshot chain for this worktree yet.");
+			return 0;
+		}
+		if (asJson) {
+			out(cliJson(report));
+		} else if (report.saved && report.snapshotId === null) {
+			out(
+				`head: nothing saved yet (chain ${report.chain}), and nothing to save: this worktree still holds base ${report.baseId ?? "its base"} as \`${APP_NAME} snapshots init\` set it up.`,
+			);
+		} else if (report.saved) {
+			out(
+				`head: saved (chain ${report.chain}, generation ${report.generation}, snapshot ${report.snapshotId ?? "none"})`,
+			);
+		} else if (report.omitted.some((omission) => omission.reason === "unverified") && report.error === undefined) {
+			const stored = report.head ? `store head gen ${report.head.generation}` : "nothing saved yet";
+			out(
+				`head: unknown (chain ${report.chain}, ${stored}): Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed. Save it to be sure.`,
+			);
+		} else if (report.snapshotId === null && report.head === undefined && report.error === undefined) {
+			out(
+				`head: unsaved (chain ${report.chain}, nothing saved yet): files changed since \`${APP_NAME} snapshots init\` set this worktree up from base ${report.baseId ?? "its base"}. Run \`${APP_NAME} snapshots save\` to save them as generation 1.`,
+			);
+		} else {
+			out(
+				`head: unsaved (chain ${report.chain}${report.head ? `, store head gen ${report.head.generation}` : ""}${report.error ? `, error: ${report.error.message}` : ""})`,
+			);
+		}
+		return report.saved ? 0 : 1;
+	}
+
+	if (subcommand === "list") {
+		let asJson = false;
+		let chainOverride: string | undefined;
+		let storageOverride: string | undefined;
+		let credFileOverride: string | undefined;
+		let baseStorageOverride: string | undefined;
+		let baseCredFileOverride: string | undefined;
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--json") asJson = true;
+			else if (arg === "--chain" || arg === "--snapshots-chain") {
+				chainOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+				storageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				credFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+				baseStorageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+				baseCredFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots list": ${arg}`);
+			}
+		}
+		try {
+			const listed = await listSnapshotGenerationsInternal({
+				cwd: context.cwd,
+				chain: chainOverride,
+				agentDir: context.agentDir,
+				env: context.env,
+				cli: {
+					...(chainOverride !== undefined ? { chain: chainOverride } : {}),
+					...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+					...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
+					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+					...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+				},
+			});
+			if (asJson) {
+				out(cliJson(listed));
+			} else if (listed.generations.length === 0) {
+				out(`no generations found on chain ${listed.chain}`);
+			} else {
+				for (const g of listed.generations) {
+					const suffix =
+						g.rolledBackFromGeneration !== undefined
+							? ` (rolled back from gen ${g.rolledBackFromGeneration})`
+							: g.forkedFrom !== undefined
+								? ` (forked from ${g.forkedFrom.chain} gen ${g.forkedFrom.generation})`
+								: "";
+					out(
+						`gen ${g.generation}\t${g.snapshotId}\t${g.createdAt}\t${formatBytesHuman(g.dataBytes)}\t${g.baseId}${suffix}`,
+					);
+				}
+			}
+			return 0;
+		} catch (error) {
+			return reportFailure(error, asJson);
+		}
+	}
+
+	if (subcommand === "rollback") {
+		let asJson = false;
+		let onOverride: boolean | undefined;
+		let verifyBase = false;
+		let force = false;
+		let headMustBe: number | undefined;
+		let expectGeneration: number | undefined;
+		const expectBaseFlags: ExpectBaseFlags = {};
+		let chainOverride: string | undefined;
+		let generationNum: number | undefined;
+		let snapshotId: string | undefined;
+		let intoDir: string | undefined;
+		let imagePath: string | undefined;
+		let expectValue: unknown;
+		let mountHelperOverride: string | undefined;
+		const helperDirs: { mountHelperImageDir?: string; mountHelperSlotDir?: string } = {};
+		let storageOverride: string | undefined;
+		let credFileOverride: string | undefined;
+		let baseStorageOverride: string | undefined;
+		let baseCredFileOverride: string | undefined;
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--json") asJson = true;
+			else if (arg === "--snapshots") onOverride = true;
+			else if (arg === "--no-snapshots") onOverride = false;
+			else if (arg === "--verify-base") verifyBase = true;
+			else if (arg === "--force") force = true;
+			else if (arg === "--chain" || arg === "--snapshots-chain") {
+				chainOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--generation") {
+				generationNum = parseGenerationValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--snapshot") {
+				snapshotId = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--into") {
+				intoDir = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--image") {
+				imagePath = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--expect") {
+				expectValue = parseExpectArg(parseFlagValue(args, i, arg), ranIn);
+				i += 1;
+			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+				mountHelperOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--mount-helper-image-dir" || arg === "--mount-helper-slot-dir") {
+				helperDirs[arg === "--mount-helper-image-dir" ? "mountHelperImageDir" : "mountHelperSlotDir"] = resolve(
+					ranIn,
+					parseFlagValue(args, i, arg),
+				);
+				i += 1;
+			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+				storageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				credFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+				baseStorageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+				baseCredFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--head-must-be") {
+				headMustBe = parseCountValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--expect-generation") {
+				expectGeneration = parseCountValue(args, i, arg);
+				i += 1;
+			} else if (isExpectBaseFlag(arg)) {
+				expectBaseFlags[EXPECT_BASE_FLAGS[arg]] = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${named("rollback")}": ${arg}`);
+			}
+		}
+		const expectBase = expectBaseOption(expectBaseFlags, named("rollback"));
+		if (generationNum === undefined && snapshotId === undefined) {
+			throw new SnapshotsUsageError(`"${named("rollback")}" needs --generation <n> or --snapshot <id>`);
+		}
+		const rollbackTarget = resolve(intoDir ?? context.cwd);
+		if (mountCoversShell(rollbackTarget) !== undefined && (await isMountPoint(rollbackTarget))) {
+			return reportFailure(
+				shellInsideWorktreeError(
+					named("rollback"),
+					intoDir === undefined ? args : withoutFlag(args, "--into"),
+					intoDir === undefined ? "--worktree" : "--into",
+					rollbackTarget,
+					ranIn,
+				),
+				asJson,
+			);
+		}
+		try {
+			const report = await rollbackSnapshotInternal({
+				cwd: context.cwd,
+				to: generationNum ?? snapshotId!,
+				into: intoDir,
+				imagePath,
+				expect: expectValue,
+				verifyBase,
+				force,
+				agentDir: context.agentDir,
+				env: context.env,
+				signal: context.signal,
+				...(headMustBe !== undefined ? { headMustBe } : {}),
+				...(expectGeneration !== undefined ? { expectGeneration } : {}),
+				...(expectBase !== undefined ? { expectBase } : {}),
+				cli: {
+					...(onOverride !== undefined ? { on: onOverride } : {}),
+					...(chainOverride !== undefined ? { chain: chainOverride } : {}),
+					...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+					...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
+					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+					...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+					...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
+					...helperDirs,
+				},
+			});
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
+			if (asJson) {
+				out(cliJson(report));
+				return report.status === "conversation-only" ? 1 : 0;
+			}
+			if (report.status === "restored") {
+				out(
+					`rolled back chain ${report.chain} -> generation ${report.generation} (${report.snapshotId} in ${formatDuration(report.ms)})`,
+				);
+				return 0;
+			}
+			errOut(
+				report.status === "conversation-only"
+					? `Error (${report.error?.code ?? report.why}): ${cliText(report.message)}`
+					: `Rollback status: ${report.status}`,
+			);
+			return 1;
+		} catch (error) {
+			return reportFailure(error, asJson);
+		}
+	}
+
+	if (subcommand === "fork") {
+		let asJson = false;
+		let verifyBase = false;
+		let newChainFlag = false;
+		let fromChain: string | undefined;
+		let generationNum: number | undefined;
+		let snapshotId: string | undefined;
+		let targetChain: string | undefined;
+		let fromStorage: string | undefined;
+		let fromCredFile: string | undefined;
+		let mountHelperOverride: string | undefined;
+		let storageOverride: string | undefined;
+		let credFileOverride: string | undefined;
+		let baseStorageOverride: string | undefined;
+		let baseCredFileOverride: string | undefined;
+		let intoDir: string | undefined;
+		let imagePath: string | undefined;
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--json") asJson = true;
+			else if (arg === "--verify-base") verifyBase = true;
+			else if (arg === "--new-chain") newChainFlag = true;
+			else if (arg === "--from-chain") {
+				fromChain = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--generation") {
+				generationNum = parseGenerationValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--snapshot") {
+				snapshotId = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--chain" || arg === "--snapshots-chain") {
+				targetChain = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--from-storage") {
+				fromStorage = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--from-credential-file") {
+				fromCredFile = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+				mountHelperOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+				storageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				credFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+				baseStorageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+				baseCredFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--into") {
+				intoDir = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--image") {
+				imagePath = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots fork": ${arg}`);
+			}
+		}
+		if (!fromChain && !newChainFlag) {
+			throw new SnapshotsUsageError(`"${APP_NAME} snapshots fork" needs --from-chain <chain-id> or --new-chain`);
+		}
+		if (fromCredFile !== undefined && fromStorage === undefined) {
+			throw new SnapshotsUsageError("--from-credential-file needs --from-storage <url>");
+		}
+		const fork = (detachToSave: boolean) =>
+			forkSnapshotInternal({
+				...(detachToSave ? { detachToSave: true } : {}),
+				...(fromChain ? { fromChain } : {}),
+				...(newChainFlag ? { newChain: true, cwd: intoDir ?? context.cwd } : {}),
+				generation: generationNum,
+				snapshotId,
+				chain: targetChain,
+				...(intoDir !== undefined ? { cwd: intoDir, into: intoDir } : {}),
+				imagePath,
+				verifyBase,
+				agentDir: context.agentDir,
+				env: context.env,
+				...(fromStorage !== undefined || fromCredFile !== undefined
+					? {
+							fromCli: {
+								...(fromStorage !== undefined ? { storage: fromStorage } : {}),
+								...(fromCredFile !== undefined ? { credentialFile: fromCredFile } : {}),
+							},
+						}
+					: {}),
+				cli: {
+					...(targetChain !== undefined ? { chain: targetChain } : {}),
+					...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+					...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
+					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+					...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+					...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
+				},
+				signal: context.signal,
+			});
+		try {
+			let forked: Awaited<ReturnType<typeof fork>>;
+			try {
+				forked = await fork(false);
+			} catch (error) {
+				// Without a quick copy the worktree can't stay mounted while its files are saved: detach it, save, and
+				// mount it again, as `save` does.
+				if (!newChainFlag || !isSnapshotError(error) || error.code !== "no-quick-copy") throw error;
+				forked = await fork(true);
+			}
+			const from = forked.forkedFrom;
+			const edits =
+				from.generation > 0 ? `, edits since generation ${from.generation} of chain ${from.chain} included,` : "";
+			return reportForked(
+				forked,
+				newChainFlag
+					? `Saved this worktree's current files${edits} as generation 1 of the new chain ${forked.chain} (${forked.snapshotId} in ${formatDuration(forked.ms)}). ` +
+							`This worktree now saves to ${forked.chain}; restore it elsewhere with: ${APP_NAME} snapshots restore --chain ${forked.chain} --into <empty-folder>`
+					: `forked ${forked.forkedFrom.chain} gen ${forked.forkedFrom.generation} -> new chain ${forked.chain} (${forked.snapshotId} in ${formatDuration(forked.ms)})`,
+				intoDir ?? context.cwd,
+				{
+					...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+					paths: {
+						"--image": imagePath,
+						"--mount-helper": mountHelperOverride,
+						"--credential-file": credFileOverride,
+						"--base-credential-file": baseCredFileOverride,
+					},
+					verifyBase,
+				},
+				asJson,
+			);
+		} catch (error) {
+			if (newChainFlag && isSnapshotError(error) && error.code === "busy") {
+				return reportFailure(forkBusyError(error, args, intoDir ?? context.cwd, ranIn), asJson);
+			}
+			return reportFailure(error, asJson);
+		}
+	}
+
+	if (subcommand === "restore") {
+		let asJson = false;
+		let onOverride: boolean | undefined;
+		let verifyBase = false;
+		let force = false;
+		let newChainFlag = false;
+		let headMustBe: number | undefined;
+		let skipUnacknowledged = false;
+		let expectGeneration: number | undefined;
+		const expectBaseFlags: ExpectBaseFlags = {};
+		let fromChain: string | undefined;
+		let generationNum: number | undefined;
+		let snapshotId: string | undefined;
+		let chainOverride: string | undefined;
+		let intoDir: string | undefined;
+		let imagePath: string | undefined;
+		let expectValue: unknown;
+		let mountHelperOverride: string | undefined;
+		const helperDirs: { mountHelperImageDir?: string; mountHelperSlotDir?: string } = {};
+		let storageOverride: string | undefined;
+		let credFileOverride: string | undefined;
+		let baseStorageOverride: string | undefined;
+		let baseCredFileOverride: string | undefined;
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if ((arg === "--from-chain" || arg === "--new-chain") && context.hostVerb !== undefined) {
+				// A host restores the generation it expects into its slot; forking starts a chain with none of those checks.
+				throw new SnapshotsUsageError(
+					`Unknown option for "${named("restore")}": ${arg}. It doesn't fork a chain; to start a new chain from a stored generation, run "${APP_NAME} snapshots fork --from-chain <chain-id>"`,
+				);
+			}
+			if (arg === "--json") asJson = true;
+			else if (arg === "--snapshots") onOverride = true;
+			else if (arg === "--no-snapshots") onOverride = false;
+			else if (arg === "--verify-base") verifyBase = true;
+			else if (arg === "--force") force = true;
+			else if (arg === "--new-chain") newChainFlag = true;
+			else if (arg === "--from-chain") {
+				fromChain = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--generation") {
+				generationNum = parseGenerationValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--snapshot") {
+				snapshotId = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--chain" || arg === "--snapshots-chain") {
+				chainOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--into") {
+				intoDir = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--image") {
+				imagePath = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--expect") {
+				expectValue = parseExpectArg(parseFlagValue(args, i, arg), ranIn);
+				i += 1;
+			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+				mountHelperOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--mount-helper-image-dir" || arg === "--mount-helper-slot-dir") {
+				helperDirs[arg === "--mount-helper-image-dir" ? "mountHelperImageDir" : "mountHelperSlotDir"] = resolve(
+					ranIn,
+					parseFlagValue(args, i, arg),
+				);
+				i += 1;
+			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+				storageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				credFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+				baseStorageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+				baseCredFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--head-must-be") {
+				headMustBe = parseCountValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--skip-unacknowledged") skipUnacknowledged = true;
+			else if (arg === "--expect-generation") {
+				expectGeneration = parseCountValue(args, i, arg);
+				i += 1;
+			} else if (isExpectBaseFlag(arg)) {
+				expectBaseFlags[EXPECT_BASE_FLAGS[arg]] = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${named("restore")}": ${arg}`);
+			}
+		}
+		const expectBase = expectBaseOption(expectBaseFlags, named("restore"));
+		if (skipUnacknowledged && headMustBe === undefined) {
+			throw new SnapshotsUsageError(
+				"--skip-unacknowledged needs --head-must-be <n>: name the unacknowledged head you expect, so no other head is replaced",
+			);
+		}
+
+		// Support `atomic snapshots restore --from-chain X [--generation N] --new-chain` fork form!
+		if (fromChain || newChainFlag) {
+			if (!fromChain) throw new SnapshotsUsageError("--new-chain on restore needs --from-chain <chain-id>");
+			try {
+				const forked = await forkSnapshotInternal({
+					fromChain,
+					generation: generationNum,
+					snapshotId,
+					chain: chainOverride,
+					cwd: context.cwd,
+					into: intoDir,
+					imagePath,
+					expect: expectValue,
+					verifyBase,
+					agentDir: context.agentDir,
+					env: context.env,
+					cli: {
+						...(chainOverride !== undefined ? { chain: chainOverride } : {}),
+						...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+						...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
+						...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+						...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+						...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
+					},
+					signal: context.signal,
+				});
+				return reportForked(
+					forked,
+					`forked ${forked.forkedFrom.chain} gen ${forked.forkedFrom.generation} -> new chain ${forked.chain} (${forked.snapshotId})`,
+					intoDir ?? context.cwd,
+					{
+						...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+						...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+						paths: {
+							"--image": imagePath,
+							"--mount-helper": mountHelperOverride,
+							"--credential-file": credFileOverride,
+							"--base-credential-file": baseCredFileOverride,
+						},
+						verifyBase,
+					},
+					asJson,
+				);
+			} catch (error) {
+				return reportFailure(error, asJson);
+			}
+		}
+
+		const restoreTarget = resolve(intoDir ?? context.cwd);
+		if (mountCoversShell(restoreTarget) !== undefined && (await isMountPoint(restoreTarget))) {
+			return reportFailure(
+				shellInsideWorktreeError(named("restore"), withoutFlag(args, "--into"), "--into", restoreTarget, ranIn),
+				asJson,
+			);
+		}
+		const report = await restoreSnapshotInternal({
+			cwd: context.cwd,
+			generation: generationNum,
+			snapshotId,
+			// A person's restore brings back only the head; a host's wake may publish an older generation it names.
+			...(context.hostVerb === undefined ? { refuseOlderGeneration: true } : {}),
+			into: intoDir,
+			imagePath,
+			expect: expectValue,
+			verifyBase,
+			force,
+			agentDir: context.agentDir,
+			env: context.env,
+			signal: context.signal,
+			...(headMustBe !== undefined ? { headMustBe } : {}),
+			...(skipUnacknowledged ? { skipUnacknowledged } : {}),
+			...(expectGeneration !== undefined ? { expectGeneration } : {}),
+			...(expectBase !== undefined ? { expectBase } : {}),
+			cli: {
+				...(onOverride !== undefined ? { on: onOverride } : {}),
+				...(chainOverride !== undefined ? { chain: chainOverride } : {}),
+				...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+				...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
+				...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+				...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+				...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
+				...helperDirs,
+			},
+		});
+		const stopped = reportIfStopped(asJson);
+		if (stopped !== undefined) return stopped;
+		// A chain or folder named on the command line with nothing to restore is a failed request, not an idle one,
+		// unless a host said it expects no head (--head-must-be 0).
+		if (report.status === "none" && (chainOverride !== undefined || intoDir !== undefined) && headMustBe !== 0) {
+			const chain = report.chain ?? chainOverride ?? "";
+			// The storage options the restore was given, so the command reads the same storage.
+			const list = [
+				`${APP_NAME} snapshots list --chain ${quoteShellWord(chain)}`,
+				...(storageOverride !== undefined ? [`--storage ${quoteShellWord(storageOverride)}`] : []),
+				...(credFileOverride !== undefined ? [`--credential-file ${quoteShellWord(credFileOverride)}`] : []),
+			].join(" ");
+			return reportFailure(
+				new SnapshotError({
+					code: "no-chain",
+					message:
+						`Chain ${chain} has no snapshots in ${report.storage ?? "the configured snapshot storage"}, so nothing was ` +
+						`restored. Check the chain ID (\`${list}\`) and snapshots.storage.`,
+					retryable: false,
+				}),
+				asJson,
+			);
+		}
+		// A host reads one error shape: a restore that couldn't mount reports its error as every refusal does.
+		if (context.hostVerb !== undefined && report.status === "conversation-only") {
+			return reportFailure(
+				report.error ?? new SnapshotError({ code: "io", message: report.message, retryable: false }),
+				asJson,
+			);
+		}
+		if (asJson) {
+			out(cliJson(report));
+			return report.status === "conversation-only" ? 1 : 0;
+		}
+		switch (report.status) {
+			case "restored": {
+				const skippedNote =
+					report.skippedUnacknowledged !== undefined
+						? `, skipping the unacknowledged head generation ${report.skippedUnacknowledged}`
+						: "";
+				const copied = report.usedReflink
+					? "Atomic made a quick copy of the base image"
+					: "Atomic copied the whole base image (this file system has no quick copy)";
+				out(
+					`Restored ${report.snapshotId} (chain ${report.chain}, generation ${report.generation}${skippedNote}, base ${report.baseId}) in ${formatDuration(report.ms)}: ${copied} and applied ${formatBytesHuman(report.bytes)} of changes.`,
+				);
+				const covered = mountCoversShell(intoDir ?? context.cwd);
+				if (covered !== undefined) {
+					out(
+						`Run \`${changeFolderCommand(covered)}\` before you edit: your shell is still in the folder the restored image now covers.`,
+					);
+				}
+				return 0;
+			}
+			case "current": {
+				if (report.mountedAgain === undefined) {
+					out(`current ${report.snapshotId} (generation ${report.generation}, base ${report.baseId})`);
+					return 0;
+				}
+				const folder = resolve(intoDir ?? context.cwd);
+				out(mountedAgainText(folder, { ...report, mountedAgain: report.mountedAgain }));
+				const covered = mountCoversShell(folder);
+				if (covered !== undefined) {
+					out(
+						`Run \`${changeFolderCommand(covered)}\` before you edit: your shell is still in the folder the mounted image now covers.`,
+					);
+				}
+				return 0;
+			}
+			case "none":
+				out(`no snapshots found${report.chain ? ` for chain ${report.chain}` : ""}`);
+				return 0;
+			case "conversation-only":
+				errOut(`Error (${report.error?.code ?? report.why}): ${cliText(report.message)}`);
+				return 1;
+		}
+	}
+
+	if (subcommand === "detach") {
+		let asJson = false;
+		let imagePath: string | undefined;
+		const layer: { -readonly [K in keyof SnapshotSdkOptions]?: SnapshotSdkOptions[K] } = {};
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--json") asJson = true;
+			else if (arg === "--image") {
+				imagePath = resolve(context.cwd, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+				layer.mountHelper = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--mount-helper-image-dir") {
+				layer.mountHelperImageDir = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${named("detach")}": ${arg}`);
+			}
+		}
+		if (!imagePath) throw new SnapshotsUsageError(`"${named("detach")}" needs --image <path>`);
+		try {
+			const { alreadyDetached } = await detachSnapshotImage({
+				imagePath,
+				cli: layer,
+				agentDir: context.agentDir,
+				env: context.env,
+				signal: context.signal,
+			});
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
+			if (asJson) out(JSON.stringify({ detached: true, alreadyDetached, imagePath }, null, 2));
+			else out(alreadyDetached ? `${imagePath} was not attached; nothing to detach` : `detached ${imagePath}`);
+			return 0;
+		} catch (error) {
+			return reportFailure(error, asJson);
+		}
+	}
+
+	if (subcommand === "collect") {
+		let dryRun = false;
+		let noActiveWriters = false;
+		let asJson = false;
+		let graceSeconds = DEFAULT_SNAPSHOT_GRACE_SECONDS;
+		let storageOverride: string | undefined;
+		let credFileOverride: string | undefined;
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--dry-run") dryRun = true;
+			else if (arg === "--no-active-writers") noActiveWriters = true;
+			else if (arg === "--json") asJson = true;
+			else if (arg === "--grace") {
+				const raw = args[i + 1];
+				if (raw === undefined) throw new SnapshotsUsageError(`${arg} requires a value`);
+				i += 1;
+				if (!/^\d+$/u.test(raw)) {
+					throw new SnapshotsUsageError(
+						`Invalid --grace value "${raw}": expected a non-negative integer number of seconds`,
+					);
+				}
+				graceSeconds = Number(raw);
+			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+				storageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				credFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${APP_NAME} snapshots collect": ${arg}`);
+			}
+		}
+
+		try {
+			const config = settings.getSnapshotStorageConfig(
+				{
+					env: context.env,
+					cwd: context.cwd,
+					agentDir: context.agentDir,
+					cli: {
+						...(storageOverride !== undefined ? { storage: storageOverride } : {}),
+						...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
+					},
+				},
+				{ requireStorageWhenEnabled: false },
+			);
+			const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, context.env));
+			try {
+				const result = await collectSnapshotStoreGarbage(store, { graceSeconds, dryRun, noActiveWriters });
+				if (asJson) {
+					out(JSON.stringify(result, null, 2));
+				} else if (result.status === "skipped") {
+					out(`Snapshot collection skipped (${result.skipReason ?? "busy"}) on ${store.url}.`);
+				} else if (result.dryRun) {
+					out(
+						`Dry run on ${store.url}: scanned ${result.manifestsScanned} manifest(s) and ${result.dataObjectsScanned} data object(s); ` +
+							`${result.liveObjects} live, ${result.candidateObjects.length} eligible for deletion (${result.bytesReclaimed} bytes) with grace ${graceSeconds}s.` +
+							(noActiveWriters ? "" : " A real run checks whether this storage needs --no-active-writers."),
+					);
+				} else {
+					out(
+						`Collected ${result.deleted.length} unreferenced object(s) (${result.bytesReclaimed} bytes) from ${store.url} ` +
+							`(${result.liveObjects} live retained, ${result.skippedPrecondition.length} kept because a save was using them, ${result.failed.length} failed).`,
+					);
+				}
+				return result.failed.length > 0 ? 1 : 0;
+			} finally {
+				await store.close();
+			}
+		} catch (error) {
+			if (!noActiveWriters && isSnapshotStoreError(error) && error.operation === "collectGarbage") {
+				const command = [
+					`${APP_NAME} snapshots collect`,
+					...args.slice(1).map((arg) => quoteShellWord(arg)),
+					"--no-active-writers",
+				].join(" ");
+				if (error.code === "conditional-delete-unsupported") {
+					// Refused safely: a scheduled job can tell this from a failure by its exit status.
+					const message =
+						`Nothing was deleted. ${error.storageUrl} can't refuse a delete that happens while a save reuses the same object, ` +
+						`so collect won't delete while saves might run (${error.code}). ` +
+						`When no machine is saving snapshots to this storage, run \`${command}\`.`;
+					out(asJson ? JSON.stringify({ error: { code: error.code, message } }, null, 2) : message);
+					return 3;
+				}
+				if (error.code === "invalid-setting" && graceSeconds < MIN_SAFE_SNAPSHOT_GRACE_SECONDS) {
+					const message =
+						`--grace ${graceSeconds} is shorter than ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS} seconds, the shortest grace that is safe while saves might run (${error.code}). ` +
+						`Nothing was deleted. Use --grace ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS} or longer, or, when no machine is saving snapshots to this storage, run \`${command}\`.`;
+					if (asJson) out(JSON.stringify({ error: { code: error.code, message } }, null, 2));
+					else errOut(`Error: ${message}`);
+					return 1;
+				}
+			}
+			return reportFailure(error, asJson);
+		}
+	}
+
+	throw new SnapshotsUsageError(`Unknown snapshots subcommand "${subcommand}"`);
+}

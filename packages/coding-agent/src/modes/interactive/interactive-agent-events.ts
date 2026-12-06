@@ -1,5 +1,6 @@
 import { APP_NAME, detectInstallChangeAsync, isBunBinary, VERSION } from "../../config.js";
 import { sessionCloseReason } from "../../core/agent-session-events.ts";
+import { announceSessionSnapshots } from "../../core/agent-session-snapshots.js";
 import { createCacheMissModelSource, detectCacheMiss, formatCacheMissNotice } from "../../core/cache-stats.ts";
 import { chatReceipt } from "../../core/chat-receipts.js";
 import { reportDebugAsync } from "../../core/debug.ts";
@@ -64,8 +65,6 @@ import { disposeInteractiveTasks, refreshInteractiveTasks } from "./interactive-
 import { notifyPostStartupPromptStreaming } from "./post-startup-highlight.ts";
 import { applyAssistantMessageDelta, beginStreamingAssistantMessage } from "./streaming-assistant-message.ts";
 
-/** Reasons that mean there is nothing to snapshot, which keep the session exactly as it behaves without snapshots. */
-const WORKSPACE_ABSENCE_CODES: ReadonlySet<string> = new Set(["not-installed", "not-a-repository", "unborn-head"]);
 interface MainTurnToolBatch {
 	readonly pending: Map<string, string>;
 	aborted: string[];
@@ -281,6 +280,9 @@ InteractiveModeBase.prototype.subscribeToAgent = function (this: InteractiveMode
 			this.workingRunMeter.awaitRetry(session.turnStartedAt, runInProgress(session.messages).settledTokens);
 		void deliverAgentEvent(frame, wait);
 	}
+	// An engine child announces its own session's snapshot outcome; a session in this process announces it here.
+	if (!(this.runtimeHost instanceof IsolatedInteractiveRuntime))
+		announceSessionSnapshots(session, { onlyWithNotice: true });
 	// The panel and `/tasks` of this session show its subagents on the single chat screen: bound before the panel.
 	const unbindAgentView = bindAgentViewSession(this, session);
 	const panelUi = this.runtimeHost instanceof IsolatedInteractiveRuntime ? undefined : this.createExtensionUIContext();
@@ -908,8 +910,9 @@ async function handleAgentEvent(this: InteractiveModeBase, event: StartupEvent, 
 			else this.showStatus(message);
 			break;
 		}
-		case "worktree_snapshot_unavailable": {
-			if (!WORKSPACE_ABSENCE_CODES.has(event.reason.code ?? "")) this.showWarning(event.reason.message);
+		case "snapshot_restored":
+		case "snapshot_save_failed": {
+			if (event.notice !== undefined) this.showWarning(event.notice);
 			break;
 		}
 		case "model_fallback_end": {

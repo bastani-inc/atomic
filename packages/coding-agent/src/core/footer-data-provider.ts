@@ -277,6 +277,7 @@ export class FooterDataProvider {
 	private refreshPending = false;
 	private disposed = false;
 	private gitWatchersStarted = false;
+	private gitWatchingPaused = false;
 	private cwdGeneration = 0;
 	private watcherGeneration = 0;
 	private readonly cwdBranches = new Map<string, { provider: FooterDataProvider; references: number }>();
@@ -294,6 +295,27 @@ export class FooterDataProvider {
 		for (const { provider } of this.cwdBranches.values()) {
 			if (provider !== this) provider.startGitWatcher();
 		}
+	}
+
+	/**
+	 * Stops watching git until {@link resumeGitWatching}. On Windows a watch on a folder keeps its volume in use, so the
+	 * save at the end of a session couldn't detach the worktree.
+	 */
+	pauseGitWatching(): void {
+		if (this.disposed || !this.gitWatchersStarted) return;
+		this.gitWatchersStarted = false;
+		this.gitWatchingPaused = true;
+		this.clearGitWatchers();
+		for (const { provider } of this.cwdBranches.values()) {
+			if (provider !== this) provider.pauseGitWatching();
+		}
+	}
+
+	/** Watches git again after {@link pauseGitWatching}. */
+	resumeGitWatching(): void {
+		if (!this.gitWatchingPaused) return;
+		this.gitWatchingPaused = false;
+		this.startGitWatcher();
 	}
 
 	getGitBranch(cwd = this.cwd): string | null {

@@ -3,6 +3,7 @@ import type { AgentSession } from "../../core/agent-session.js";
 import { queuedMessageReceiptId } from "../../core/agent-session-message-queue.ts";
 import type { AgentSessionInternalSurface } from "../../core/agent-session-methods.ts";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import { announceSessionSnapshots } from "../../core/agent-session-snapshots.js";
 import { chatReceipt } from "../../core/chat-receipts.js";
 import type { ProjectTrustContext } from "../../core/extensions/index.js";
 import { FooterDataProvider } from "../../core/footer-data-provider.ts";
@@ -139,6 +140,12 @@ export class RpcSessionBinding {
 			},
 		};
 	}
+
+	/** Stops and restarts the session's git watching in its folder (see {@link FooterDataProvider.pauseGitWatching}). */
+	readonly gitWatching = {
+		pause: () => this.footerDataProvider?.pauseGitWatching(),
+		resume: () => this.footerDataProvider?.resumeGitWatching(),
+	};
 
 	get currentSession(): AgentSession {
 		return this.session;
@@ -324,6 +331,7 @@ export class RpcSessionBinding {
 		});
 		this.reloadCoordinator?.publishCurrentState(session);
 		this.boundRunner = session.extensionRunner;
+		announceSessionSnapshots(session);
 	}
 
 	/** Load and atomically publish the optional resource set after the minimal interactive engine binds. */

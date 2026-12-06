@@ -287,14 +287,18 @@ export async function createAgentSessionFromServices(
 	return createSessionFromServices(options, createAgentSession);
 }
 
-/** Internal CLI assembly only; the UI starts the session after mounting. */
+/**
+ * Internal CLI assembly only; the UI starts the session after mounting. `restoreSnapshots` is false for a host whose
+ * engine child opens the same session and restores its worktree.
+ */
 export function createUnstartedAgentSessionFromServices(
 	options: CreateAgentSessionFromServicesOptions,
 	persistInitialState = true,
 	recoverMissingModel = false,
+	restoreSnapshots = true,
 ): Promise<CreateAgentSessionResult> {
 	return createSessionFromServices(options, (sessionOptions) =>
-		createUnstartedAgentSession(sessionOptions, persistInitialState, recoverMissingModel),
+		createUnstartedAgentSession(sessionOptions, persistInitialState, recoverMissingModel, restoreSnapshots),
 	);
 }
 

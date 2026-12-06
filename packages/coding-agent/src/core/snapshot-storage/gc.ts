@@ -16,8 +16,8 @@
  * 4. Collectors perform a second manifest+head mark pass before deleting any candidate.
  *
  * Rule 2 needs a store that refuses a delete whose precondition a re-stamp made stale. Before it marks anything, the
- * collector checks this on a probe object; where the store does not refuse it, the collector deletes only when the
- * caller confirms that no save runs during the collection (`noActiveWriters`).
+ * collector checks this on a probe object; where the store does not refuse it, the collector deletes (data objects
+ * and manifests alike) only when the caller confirms that no save runs during the collection (`noActiveWriters`).
  */
 
 import { randomUUID } from "node:crypto";
@@ -32,6 +32,7 @@ import {
 	type SnapshotByteSource,
 	type SnapshotChainHead,
 	type SnapshotDeleteFailure,
+	type SnapshotDeleteManyResult,
 	type SnapshotDeleteTarget,
 	type SnapshotObjectMeta,
 	type SnapshotObjectStore,
@@ -39,20 +40,32 @@ import {
 } from "./types.js";
 
 export const DEFAULT_SNAPSHOT_GRACE_SECONDS = 3600;
+/** Shortest grace `collect` accepts without `noActiveWriters`: the age past which writers re-stamp reused objects. */
+export const MIN_SAFE_SNAPSHOT_GRACE_SECONDS = DEFAULT_SNAPSHOT_GRACE_SECONDS / 2;
 export const DEFAULT_PUBLISH_CONCURRENCY = 32;
-/**
- * The shortest grace a collector may use while saves run: a save re-stamps a reused object only once it is half the
- * default grace old, so a shorter collector grace could delete an object a save uploaded before naming it.
- */
-const MIN_CONCURRENT_GRACE_SECONDS = DEFAULT_SNAPSHOT_GRACE_SECONDS / 2;
 const DEFAULT_GC_LOCK_TTL_SECONDS = 900;
-const GC_LOCK_PREFIX = "locks/gc-";
-const GC_LOCK_KEY = /^locks\/gc-[A-Za-z0-9._-]+\.json$/u;
 const DELETE_FENCE_PROBE_PREFIX = "locks/probe-";
-const DELETE_FENCE_PROBE_KEY = /^locks\/probe-([A-Za-z0-9._-]+)-[12]\.json$/u;
 /** Last-Modified has one-second resolution, so the probe re-stamps its object in a later second than the put. */
 const DELETE_FENCE_PROBE_WAIT_MS = 1100;
 const SHA256_HEX = /^[0-9a-f]{64}$/u;
+/** Listed keys outside these shapes are never read as marks and never deleted. */
+const HEAD_OBJECT_KEY = /^heads\/([A-Za-z0-9._-]+)\.json$/u;
+const MANIFEST_OBJECT_KEY = /^manifests\/[A-Za-z0-9._-]+\.json$/u;
+const BASE_OBJECT_KEY = /^bases\/[A-Za-z0-9._-]+\.json$/u;
+const GC_LOCK_OBJECT_KEY = /^locks\/gc-[A-Za-z0-9._-]+\.json$/u;
+/** A probe key carries its collector's lock ID and the attempt number. */
+const DELETE_FENCE_PROBE_OBJECT_KEY = /^locks\/probe-([A-Za-z0-9._-]+)-[12]\.json$/u;
+const GC_LOCK_PREFIX = "locks/gc-";
+
+/** The manifest key a snapshot id read from storage names, or `undefined` when the id is malformed. */
+function canonicalManifestKey(snapshotId: unknown): string | undefined {
+	if (typeof snapshotId !== "string") return undefined;
+	try {
+		return manifestObjectKey(snapshotId);
+	} catch {
+		return undefined;
+	}
+}
 
 async function runBoundedPool<T>(
 	items: readonly T[],
@@ -273,6 +286,44 @@ export function extractManifestDataKeys(manifestBytes: Uint8Array, storageUrl = 
 }
 
 /**
+ * Returns the compact base object key named by a prepared base record (`bases/<baseId>.json`).
+ * Throws `corrupt` when the record is unreadable or its key and hash disagree, so the collector
+ * stops before deleting anything a base may still need.
+ */
+function extractBaseCompactKey(recordBytes: Uint8Array, storageUrl = "", key = ""): string {
+	const corrupt = (summary: string, cause?: unknown): SnapshotStoreError =>
+		new SnapshotStoreError({
+			code: "corrupt",
+			storageUrl,
+			key,
+			operation: "parseBaseRecord",
+			summary,
+			hint: "Aborted garbage collection so the objects a prepared base needs are never deleted.",
+			retryable: false,
+			cause,
+		});
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(new TextDecoder().decode(recordBytes));
+	} catch (error) {
+		throw corrupt(`Prepared base record "${key}" is not valid JSON`, error);
+	}
+	if (typeof parsed !== "object" || parsed === null) {
+		throw corrupt(`Prepared base record "${key}" must be a JSON object`);
+	}
+	const { compactKey, compactSha256 } = parsed as { readonly compactKey?: unknown; readonly compactSha256?: unknown };
+	if (
+		typeof compactSha256 !== "string" ||
+		!SHA256_HEX.test(compactSha256) ||
+		typeof compactKey !== "string" ||
+		compactKey !== dataObjectKey(compactSha256)
+	) {
+		throw corrupt(`Prepared base record "${key}" does not name its compact object as data/sha256/<compactSha256>`);
+	}
+	return compactKey;
+}
+
+/**
  * Publishes a complete snapshot durably using ONLY hot-path operations (`putIfAbsent`, `touch`,
  * `compareAndSwapHead` — zero `list`, zero `delete`, zero writer locks):
  *
@@ -292,12 +343,12 @@ export async function publishSnapshot(
 			code: "invalid-setting",
 			storageUrl: store.url,
 			operation: "publishSnapshot",
-			summary: `Invalid publishSnapshot graceSeconds value ${String(graceSeconds)}`,
+			summary: `Invalid graceSeconds value ${String(graceSeconds)}`,
 			hint: "graceSeconds must be a non-negative integer.",
 			retryable: false,
 		});
 	}
-	const halfGraceMs = Math.floor((Math.min(Math.max(0, graceSeconds), DEFAULT_SNAPSHOT_GRACE_SECONDS) * 1000) / 2);
+	const halfGraceMs = Math.floor((Math.min(graceSeconds, DEFAULT_SNAPSHOT_GRACE_SECONDS) * 1000) / 2);
 	const concurrency = options.concurrency ?? DEFAULT_PUBLISH_CONCURRENCY;
 	if (!Number.isSafeInteger(concurrency) || concurrency < 1) {
 		throw new SnapshotStoreError({
@@ -406,7 +457,7 @@ export async function publishSnapshot(
 	const manifestRes = await putManifest(store, options.snapshotId, options.manifestBytes, {
 		signal: options.signal,
 	});
-	const manifestStoreTimeMs = manifestRes.storeNow?.getTime() ?? Date.now();
+	const manifestStoreTimeMs = await manifestStoreClockMs(store, manifestRes, options.signal);
 
 	// Step 3 (Rule 3): Post-manifest re-stamp keyed on store clock `m` against lower-bound `τ` (concurrently).
 	const staleStates = blobStates.filter((state) => manifestStoreTimeMs - state.lastStoreTimeMs >= halfGraceMs);
@@ -442,7 +493,9 @@ export async function publishSnapshot(
 			manifestKey: manifestRes.key,
 			manifestSha256: manifestRes.sha256,
 			baseFingerprint: options.chain.baseFingerprint,
-			updatedAt: options.chain.updatedAt ?? new Date(manifestStoreTimeMs).toISOString(),
+			updatedAt:
+				options.chain.updatedAt ??
+				new Date(Number.isFinite(manifestStoreTimeMs) ? manifestStoreTimeMs : Date.now()).toISOString(),
 		};
 		const casRes = await store.compareAndSwapHead(options.chain.chainId, nextHead, {
 			expectedHeadGeneration: options.chain.expectedHeadGeneration,
@@ -466,6 +519,24 @@ export async function publishSnapshot(
 	};
 }
 
+/**
+ * Store-clock time at or after the manifest became visible to collectors: the PUT's Date header, else the
+ * HEAD's Date header, else the manifest's own Last-Modified. When the store reports none of these it
+ * returns +Infinity, so every blob is re-stamped. The local clock is never used: it can run behind the
+ * store's and skip a re-stamp a concurrent collector made necessary.
+ */
+async function manifestStoreClockMs(
+	store: SnapshotObjectStore,
+	manifestRes: { readonly key: string; readonly storeNow?: Date },
+	signal: AbortSignal | undefined,
+): Promise<number> {
+	if (manifestRes.storeNow !== undefined) return manifestRes.storeNow.getTime();
+	const meta = await store.head(manifestRes.key, { signal });
+	if (meta?.storeNow !== undefined) return meta.storeNow.getTime();
+	const lastModifiedMs = meta?.lastModified.getTime();
+	return lastModifiedMs !== undefined && lastModifiedMs > 0 ? lastModifiedMs : Number.POSITIVE_INFINITY;
+}
+
 interface GcLockPayload {
 	readonly version: 1;
 	readonly gcId: string;
@@ -483,9 +554,11 @@ export interface CollectSnapshotStoreGarbageOptions {
 	/** Operator GC lock TTL in seconds. Default 900 s. */
 	readonly lockTtlSeconds?: number;
 	/**
-	 * Confirms that no snapshot save runs or starts during this collection. Required on stores that do not refuse a
-	 * delete whose precondition a re-stamp made stale, such as Amazon S3 general-purpose buckets and MinIO; without it
-	 * collection on those stores fails with `conditional-delete-unsupported` and deletes nothing.
+	 * The caller's assertion that no snapshot save runs or starts against this storage during this collection. It is
+	 * required for a grace shorter than `MIN_SAFE_SNAPSHOT_GRACE_SECONDS` (writers re-stamp reused objects only when
+	 * they are older than that) and on stores that do not refuse a delete whose precondition a re-stamp made stale,
+	 * such as Amazon S3 general-purpose buckets and MinIO, where collection otherwise fails with
+	 * `conditional-delete-unsupported` and deletes nothing. Safe only when the host has stopped every writer.
 	 */
 	readonly noActiveWriters?: boolean;
 	readonly signal?: AbortSignal;
@@ -501,10 +574,12 @@ export interface CollectSnapshotStoreGarbageResult {
 	readonly liveObjects: number;
 	readonly candidateObjects: readonly string[];
 	readonly deleted: readonly string[];
+	readonly prunedManifests?: readonly string[];
 	readonly skippedPrecondition: readonly string[];
 	readonly failed: readonly SnapshotDeleteFailure[];
 	readonly bytesReclaimed: number;
-	readonly storeNow: Date;
+	/** Store clock this run observed, when the store sent a Date header or listed any object. */
+	readonly storeNow?: Date;
 }
 
 function storeKindLabel(url: string): string {
@@ -516,16 +591,16 @@ function storeKindLabel(url: string): string {
 	return "storage";
 }
 
-/** Which version conditions the probe's verified delete carried, so every data delete carries them too. */
-interface FenceShape {
+/** The version tokens the probe's refused delete relied on besides the time condition. */
+interface DeleteFenceShape {
 	readonly generation: boolean;
 	readonly metageneration: boolean;
 }
 
 type DeleteFenceVerdict =
-	| { readonly outcome: "enforced"; readonly fence: FenceShape }
+	| { readonly outcome: "enforced"; readonly fence: DeleteFenceShape }
 	| { readonly outcome: "not-enforced"; readonly reason: string }
-	| { readonly outcome: "interrupted"; readonly lockExpired: boolean };
+	| { readonly outcome: "interrupted"; readonly cause: "vanished" | "lock-expired" };
 
 /**
  * The delete preconditions a collector sends on a store that refuses a stale delete: the store time (S3, Azure, local
@@ -566,11 +641,12 @@ async function probeDeleteFence(
 		});
 		await sleepAbortable(DELETE_FENCE_PROBE_WAIT_MS, signal);
 		const before = await store.head(probeKey, { signal });
-		if (before === undefined || !(await store.touch(probeKey, { signal })))
-			return { outcome: "interrupted", lockExpired: false };
-		if ((await store.head(probeKey, { signal })) === undefined) return { outcome: "interrupted", lockExpired: false };
+		if (before === undefined || !(await store.touch(probeKey, { signal }))) {
+			return { outcome: "interrupted", cause: "vanished" };
+		}
+		if ((await store.head(probeKey, { signal })) === undefined) return { outcome: "interrupted", cause: "vanished" };
 		const res = await store.deleteMany([fencedDeleteTarget(before)], { signal });
-		if (performance.now() > lockDeadlineMs) return { outcome: "interrupted", lockExpired: true };
+		if (performance.now() > lockDeadlineMs) return { outcome: "interrupted", cause: "lock-expired" };
 		if (res.skippedPrecondition.includes(probeKey)) {
 			return {
 				outcome: "enforced",
@@ -583,9 +659,10 @@ async function probeDeleteFence(
 				reason: "it deleted a re-stamped object using a precondition read before the re-stamp",
 			};
 		}
+		const failure = res.failed.find((f) => f.key === probeKey);
 		return {
 			outcome: "not-enforced",
-			reason: "it rejected a delete conditioned on the object's last-modified time",
+			reason: `it rejected a delete conditioned on the object's last-modified time (${failure?.message ?? "no answer"})`,
 		};
 	} finally {
 		// Not tied to the caller's signal, so an aborted collection still removes its probe.
@@ -593,50 +670,113 @@ async function probeDeleteFence(
 	}
 }
 
-/** Fails closed when a listing returns a key outside the prefix it was asked for. */
-function assertListedUnderPrefix(
+/**
+ * The collector's delete step. Data deletes and manifest prunes send the same preconditions: the fenced shape only
+ * when this run's check found the store refuses a stale delete, and the version conditions every store accepts only
+ * when the caller asserted that no save runs (`noActiveWriters`; Amazon S3 general-purpose buckets reject the time
+ * condition). Without either, it refuses and deletes nothing, so a run that skipped the check can never delete.
+ */
+export async function deleteCollectedObjects(
 	store: SnapshotObjectStore,
-	prefix: string,
-	objects: readonly SnapshotObjectMeta[],
-): void {
-	const stray = objects.find((o) => !o.key.startsWith(prefix));
-	if (stray === undefined) return;
-	throw new SnapshotStoreError({
-		code: "corrupt",
-		storageUrl: store.url,
-		key: stray.key,
-		operation: "collectGarbage",
-		summary: `Listing "${prefix}" returned "${stray.key}", which is outside that prefix`,
-		hint: "Garbage collection stopped before deleting anything. Check the storage endpoint and prefix.",
-		retryable: false,
-	});
+	options: {
+		readonly candidates: readonly SnapshotObjectMeta[];
+		readonly manifests: readonly SnapshotObjectMeta[];
+		readonly probeVerdict: DeleteFenceVerdict | undefined;
+		readonly noActiveWriters: boolean;
+		readonly signal?: AbortSignal;
+	},
+): Promise<{ readonly deleteRes: SnapshotDeleteManyResult; readonly manifestDeleteRes: SnapshotDeleteManyResult }> {
+	const verdict = options.probeVerdict;
+	if (verdict?.outcome !== "enforced" && !options.noActiveWriters) {
+		throw new SnapshotStoreError({
+			code: "conditional-delete-unsupported",
+			storageUrl: store.url,
+			operation: "collectGarbage",
+			summary: "Nothing was deleted: the check that this storage refuses a stale delete did not run",
+			hint: "Run garbage collection again, or pass noActiveWriters (--no-active-writers) while no save runs against this storage.",
+			retryable: false,
+		});
+	}
+	// On a fenced store, an object listed without a version token the fence relied on (GCS ignores the time condition
+	// on delete) cannot be deleted safely; it is kept and reported as skipped.
+	const fence = verdict?.outcome === "enforced" ? verdict.fence : undefined;
+	const unfenceable = (c: SnapshotObjectMeta): boolean =>
+		fence !== undefined &&
+		((fence.generation && c.generation === undefined) || (fence.metageneration && c.metageneration === undefined));
+	const toDeleteTarget = (c: SnapshotObjectMeta): SnapshotDeleteTarget =>
+		fence !== undefined
+			? fencedDeleteTarget(c)
+			: {
+					key: c.key,
+					...(c.etag === undefined ? {} : { ifMatchEtag: c.etag }),
+					...(c.generation === undefined ? {} : { ifGenerationMatch: c.generation }),
+					...(c.metageneration === undefined ? {} : { ifMetagenerationMatch: c.metageneration }),
+				};
+	const deleteFenced = async (objects: readonly SnapshotObjectMeta[]): Promise<SnapshotDeleteManyResult> => {
+		const kept = objects.filter(unfenceable).map((c) => c.key);
+		const targets = objects.filter((c) => !unfenceable(c)).map(toDeleteTarget);
+		const res =
+			targets.length === 0
+				? { deleted: [], skippedPrecondition: [], failed: [] }
+				: await store.deleteMany(targets, { signal: options.signal });
+		return kept.length === 0 ? res : { ...res, skippedPrecondition: [...res.skippedPrecondition, ...kept] };
+	};
+	const deleteRes = await deleteFenced(options.candidates);
+	const manifestDeleteRes = await deleteFenced(options.manifests);
+	return { deleteRes, manifestDeleteRes };
 }
 
+/**
+ * Lists every object under `prefix` with the store's clock: the first page's Date header, or else the newest
+ * listed Last-Modified. A listing that returns a key outside `prefix` stops the collection. Both are at most the store's true time, so grace and lock-expiry checks err toward
+ * keeping objects. The local clock is never used, since it can run ahead of the store's.
+ */
 async function listAllWithStoreClock(
 	store: SnapshotObjectStore,
 	prefix: string,
 	signal?: AbortSignal,
-): Promise<{ readonly objects: SnapshotObjectMeta[]; readonly storeNow: Date }> {
+): Promise<{ readonly objects: SnapshotObjectMeta[]; readonly storeNow?: Date }> {
 	const objects: SnapshotObjectMeta[] = [];
 	let cursor: string | undefined;
 	let storeNow: Date | undefined;
 	for (;;) {
 		const page = await store.listPage(prefix, { cursor, signal });
+		const stray = page.objects.find((object) => !object.key.startsWith(prefix));
+		if (stray !== undefined) {
+			throw new SnapshotStoreError({
+				code: "corrupt",
+				storageUrl: store.url,
+				key: stray.key,
+				operation: "collectGarbage",
+				summary: `Listing "${prefix}" returned "${stray.key}", which is outside that prefix`,
+				hint: "Garbage collection stopped before deleting anything. Check the storage endpoint and prefix.",
+				retryable: false,
+			});
+		}
 		storeNow ??= page.storeNow;
 		objects.push(...page.objects);
 		if (page.nextCursor === undefined) break;
 		cursor = page.nextCursor;
 	}
-	return { objects, storeNow: storeNow ?? new Date() };
+	return { objects, storeNow: storeNow ?? latestDate(...objects.map((object) => object.lastModified)) };
+}
+
+function latestDate(...dates: readonly (Date | undefined)[]): Date | undefined {
+	let latest: Date | undefined;
+	for (const date of dates) {
+		if (date === undefined || !(date.getTime() > 0)) continue;
+		if (latest === undefined || date.getTime() > latest.getTime()) latest = date;
+	}
+	return latest;
 }
 
 /**
  * Operator mark-and-sweep garbage collector over a SnapshotObjectStore prefix.
  *
- * Marks live blobs from every manifest under `manifests/` (and verifies every chain head under
- * `heads/`), selects unmarked objects older than `graceSeconds` on the store clock, re-lists
- * manifests in Mark Pass 2, and deletes remaining candidates conditionally using the precondition
- * tokens observed during scan.
+ * Marks live blobs from every manifest under `manifests/`, every chain head under `heads/`, and
+ * every prepared base under `bases/` (its compact object), selects unmarked objects older than
+ * `graceSeconds` on the store clock, re-lists manifests, heads and bases in Mark Pass 2, and deletes
+ * remaining candidates conditionally using the precondition tokens observed during scan.
  */
 export async function collectSnapshotStoreGarbage(
 	store: SnapshotObjectStore,
@@ -654,13 +794,13 @@ export async function collectSnapshotStoreGarbage(
 		});
 	}
 	const dryRun = options.dryRun === true;
-	if (graceSeconds < MIN_CONCURRENT_GRACE_SECONDS && !dryRun && options.noActiveWriters !== true) {
+	if (!dryRun && options.noActiveWriters !== true && graceSeconds < MIN_SAFE_SNAPSHOT_GRACE_SECONDS) {
 		throw new SnapshotStoreError({
 			code: "invalid-setting",
 			storageUrl: store.url,
 			operation: "collectGarbage",
 			summary: `graceSeconds ${graceSeconds} can delete data that a running save uploaded but hasn't named in a snapshot yet`,
-			hint: `Saves re-stamp only objects at least ${MIN_CONCURRENT_GRACE_SECONDS} seconds old. Use graceSeconds of at least ${MIN_CONCURRENT_GRACE_SECONDS}, or pass noActiveWriters: true while nothing is saving snapshots to this storage.`,
+			hint: `Saves re-stamp only objects at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS} seconds old. Use graceSeconds of at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}, or pass noActiveWriters: true (--no-active-writers) while nothing is saving snapshots to this storage.`,
 			retryable: false,
 		});
 	}
@@ -692,21 +832,27 @@ export async function collectSnapshotStoreGarbage(
 			});
 
 			const { objects: locks, storeNow } = await listAllWithStoreClock(store, GC_LOCK_PREFIX, options.signal);
-			assertListedUnderPrefix(store, GC_LOCK_PREFIX, locks);
 			const expiredLocks: string[] = [];
 			const liveLockIds = new Set<string>();
 			let competingLock: string | undefined;
 
+			// A lock expires on the store clock: its Last-Modified plus the shorter of our TTL and the TTL its holder
+			// chose (expiresAt - createdAt, a duration on the holder's own clock, so skew cancels out).
+			const storeNowMs = storeNow?.getTime();
 			for (const lockMeta of locks) {
-				if (lockMeta.key === ownLockKey || !GC_LOCK_KEY.test(lockMeta.key)) continue;
-				let expired = lockMeta.lastModified.getTime() <= storeNow.getTime() - lockTtlSeconds * 1000;
+				if (lockMeta.key === ownLockKey || !GC_LOCK_OBJECT_KEY.test(lockMeta.key)) continue;
+				const lockAgeMs = storeNowMs === undefined ? 0 : storeNowMs - lockMeta.lastModified.getTime();
+				let expired = lockAgeMs >= lockTtlSeconds * 1000;
 				if (!expired) {
 					const raw = await store.get(lockMeta.key, { signal: options.signal }).catch(() => undefined);
 					if (raw !== undefined) {
 						try {
 							const parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<GcLockPayload>;
-							const expMs = typeof parsed.expiresAt === "string" ? Date.parse(parsed.expiresAt) : Number.NaN;
-							if (!Number.isNaN(expMs) && expMs <= storeNow.getTime()) {
+							const holderTtlMs =
+								typeof parsed.expiresAt === "string" && typeof parsed.createdAt === "string"
+									? Date.parse(parsed.expiresAt) - Date.parse(parsed.createdAt)
+									: Number.NaN;
+							if (!Number.isNaN(holderTtlMs) && lockAgeMs >= holderTtlMs) {
 								expired = true;
 							}
 						} catch {
@@ -722,12 +868,19 @@ export async function collectSnapshotStoreGarbage(
 				}
 			}
 
+			// Probe objects an interrupted collection left behind expire like locks, unless the collector that owns
+			// them still holds a live lock (never when the store clock is unknown).
 			const { objects: probes } = await listAllWithStoreClock(store, DELETE_FENCE_PROBE_PREFIX, options.signal);
-			assertListedUnderPrefix(store, DELETE_FENCE_PROBE_PREFIX, probes);
 			for (const probe of probes) {
-				const owner = DELETE_FENCE_PROBE_KEY.exec(probe.key)?.[1];
-				const stale = probe.lastModified.getTime() <= storeNow.getTime() - lockTtlSeconds * 1000;
-				if (owner !== undefined && stale && !liveLockIds.has(owner)) expiredLocks.push(probe.key);
+				const owner = DELETE_FENCE_PROBE_OBJECT_KEY.exec(probe.key)?.[1];
+				if (
+					storeNowMs !== undefined &&
+					owner !== undefined &&
+					!liveLockIds.has(owner) &&
+					probe.lastModified.getTime() <= storeNowMs - lockTtlSeconds * 1000
+				) {
+					expiredLocks.push(probe.key);
+				}
 			}
 
 			if (expiredLocks.length > 0) {
@@ -752,9 +905,9 @@ export async function collectSnapshotStoreGarbage(
 			}
 		}
 
-		// Step 1b: Check that conditional deletes see a re-stamp before deleting anything (skipped in dry-run).
-		let deleteFenceEnforced = true;
-		let fence: FenceShape = { generation: false, metageneration: false };
+		// Step 1b: Check that conditional deletes see a re-stamp before marking or deleting anything (skipped in dry-run).
+		// The verdict is the one value the delete step reads, for data deletes and manifest prunes alike.
+		let probeVerdict: DeleteFenceVerdict | undefined;
 		if (!dryRun && gcId !== undefined) {
 			let verdict = await probeDeleteFence(store, gcId, 1, lockDeadlineMs, options.signal);
 			if (verdict.outcome === "interrupted") {
@@ -765,22 +918,22 @@ export async function collectSnapshotStoreGarbage(
 					code: "gc-active",
 					storageUrl: store.url,
 					operation: "collectGarbage",
-					summary: verdict.lockExpired
-						? "Garbage collection stopped: it took longer than its lock, so another collector may have taken over"
-						: "Garbage collection stopped: its check of this storage was interrupted twice because the check object disappeared",
-					hint: "Nothing was deleted. Run garbage collection again.",
+					summary:
+						verdict.cause === "lock-expired"
+							? "Garbage collection stopped: its check of this storage took longer than its lock, so another collector may have taken over"
+							: "Garbage collection stopped: its check of this storage was interrupted twice because the check object disappeared",
+					hint: "Nothing was deleted. Another collector may be cleaning up at the same time; run garbage collection again.",
 					retryable: true,
 				});
 			}
-			deleteFenceEnforced = verdict.outcome === "enforced";
-			if (verdict.outcome === "enforced") fence = verdict.fence;
+			probeVerdict = verdict;
 			if (verdict.outcome === "not-enforced" && options.noActiveWriters !== true) {
 				throw new SnapshotStoreError({
 					code: "conditional-delete-unsupported",
 					storageUrl: store.url,
 					operation: "collectGarbage",
 					summary: `Nothing was deleted: this ${storeKindLabel(store.url)} can't refuse a delete while a save reuses the same object, so garbage collection won't delete while saves might run`,
-					hint: "When nothing is saving snapshots to this storage, collect again with noActiveWriters: true.",
+					hint: "When nothing is saving snapshots to this storage, run `atomic snapshots collect --no-active-writers` (SDK: `noActiveWriters: true`).",
 					retryable: false,
 					// What the check observed, for diagnosis; the summary stays in plain words.
 					cause: new Error(`Delete check on ${store.url}: ${verdict.reason}`),
@@ -794,57 +947,299 @@ export async function collectSnapshotStoreGarbage(
 			else liveKeys.add(pinned);
 		}
 		const processedManifests = new Set<string>();
+		const manifestPayloadCache = new Map<
+			string,
+			{
+				readonly raw: Uint8Array;
+				readonly sha256: string;
+				readonly version?: number;
+				readonly chain?: string;
+				readonly generation?: number;
+			}
+		>();
+		const reachableChainManifests = new Set<string>();
 		let headsScanned = 0;
 
-		const markManifestsAndHeads = async (): Promise<{ readonly storeNow: Date }> => {
-			const [{ objects: manifestMetas, storeNow }, { objects: headMetas }] = await Promise.all([
+		const corruptMark = (key: string, summary: string, cause?: unknown): SnapshotStoreError =>
+			new SnapshotStoreError({
+				code: "corrupt",
+				storageUrl: store.url,
+				key,
+				operation: "collectGarbage",
+				summary,
+				hint: "Aborting garbage collection so blobs reachable from this chain head are preserved.",
+				retryable: false,
+				cause,
+			});
+
+		/** Reads a chain head's manifest key from its snapshot id, failing closed on anything malformed. */
+		const parseHead = (
+			headKey: string,
+			raw: Uint8Array,
+		): { readonly manifestKey: string; readonly manifestSha256: string; readonly generation: number } => {
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(new TextDecoder().decode(raw));
+			} catch (error) {
+				throw corruptMark(headKey, `Chain head "${headKey}" is unreadable during garbage collection`, error);
+			}
+			const head = (typeof parsed === "object" && parsed !== null ? parsed : {}) as {
+				readonly [K in keyof SnapshotChainHead]?: unknown;
+			};
+			const manifestKey = canonicalManifestKey(head.snapshotId);
+			if (
+				manifestKey === undefined ||
+				head.manifestKey !== manifestKey ||
+				typeof head.manifestSha256 !== "string" ||
+				!SHA256_HEX.test(head.manifestSha256) ||
+				typeof head.generation !== "number" ||
+				!Number.isSafeInteger(head.generation) ||
+				head.generation < 1
+			) {
+				throw corruptMark(headKey, `Chain head "${headKey}" does not name a valid snapshot manifest`);
+			}
+			return { manifestKey, manifestSha256: head.manifestSha256, generation: head.generation };
+		};
+
+		const readManifestCached = async (
+			manifestKey: string,
+		): Promise<
+			| {
+					readonly raw: Uint8Array;
+					readonly sha256: string;
+					readonly version?: number;
+					readonly chain?: string;
+					readonly generation?: number;
+			  }
+			| undefined
+		> => {
+			const cached = manifestPayloadCache.get(manifestKey);
+			if (cached !== undefined) return cached;
+			const raw = await store.get(manifestKey, { signal: options.signal });
+			if (raw === undefined) return undefined;
+			let version: number | undefined;
+			let chain: string | undefined;
+			let generation: number | undefined;
+			try {
+				const parsed = JSON.parse(new TextDecoder().decode(raw)) as {
+					readonly version?: unknown;
+					readonly chain?: unknown;
+					readonly generation?: unknown;
+				};
+				if (typeof parsed?.version === "number") version = parsed.version;
+				if (typeof parsed?.chain === "string" && parsed.chain.length > 0) chain = parsed.chain;
+				if (typeof parsed?.generation === "number" && Number.isSafeInteger(parsed.generation)) {
+					generation = parsed.generation;
+				}
+			} catch {
+				// Let extractManifestDataKeys raise the fail-closed corrupt SnapshotStoreError.
+			}
+			const entry = { raw, sha256: sha256Bytes(raw), version, chain, generation };
+			manifestPayloadCache.set(manifestKey, entry);
+			return entry;
+		};
+
+		/**
+		 * Reads a manifest a live head or its history names and checks it against the SHA-256,
+		 * chain, and generation recorded for it. Without it the collector cannot tell which objects
+		 * that snapshot still needs, so a missing or mismatched manifest stops the collection before
+		 * anything is deleted.
+		 */
+		const readReachableManifest = async (
+			manifestKey: string,
+			expectedSha256: string,
+			namedBy: string,
+			expected?: { readonly chain?: string; readonly generation?: number },
+		) => {
+			const entry = await readManifestCached(manifestKey);
+			let problem: string | undefined;
+			if (entry === undefined) {
+				problem = "is missing";
+			} else if (entry.sha256 !== expectedSha256) {
+				problem = "does not match the SHA-256 recorded for it";
+			} else if (expected?.chain !== undefined && entry.chain !== undefined && entry.chain !== expected.chain) {
+				problem = `belongs to chain "${entry.chain}" instead of "${expected.chain}"`;
+			} else if (
+				expected?.generation !== undefined &&
+				entry.version === 3 &&
+				entry.generation !== expected.generation
+			) {
+				problem = `has generation ${String(entry.generation)} instead of ${expected.generation}`;
+			}
+			if (entry === undefined || problem !== undefined) {
+				throw new SnapshotStoreError({
+					code: "corrupt",
+					storageUrl: store.url,
+					key: manifestKey,
+					operation: "collectGarbage",
+					summary: `Snapshot manifest "${manifestKey}", named by ${namedBy}, ${problem}`,
+					hint:
+						"Nothing was deleted, because the collector can't tell which objects that snapshot still needs. " +
+						"Restore the manifest, or remove the chain head that names it if that snapshot is lost.",
+					retryable: false,
+				});
+			}
+			return entry;
+		};
+
+		/** Manifests a v3 head manifest's history names, failing closed on any malformed record. */
+		const historyManifests = (
+			manifestKey: string,
+			raw: Uint8Array,
+		): { readonly key: string; readonly sha256: string; readonly generation?: number }[] => {
+			let parsed: { readonly version?: unknown; readonly history?: unknown };
+			try {
+				parsed = JSON.parse(new TextDecoder().decode(raw)) as typeof parsed;
+			} catch {
+				// extractManifestDataKeys raises the fail-closed corrupt error when this manifest is marked.
+				return [];
+			}
+			if (parsed?.version !== 3 || parsed.history === undefined) return [];
+			if (!Array.isArray(parsed.history)) {
+				throw corruptMark(manifestKey, `Snapshot manifest "${manifestKey}" has a history that is not a list`);
+			}
+			return parsed.history.map((record: unknown) => {
+				const entry = (typeof record === "object" && record !== null ? record : {}) as {
+					readonly generation?: unknown;
+					readonly snapshotId?: unknown;
+					readonly manifestKey?: unknown;
+					readonly manifestSha256?: unknown;
+				};
+				const key = canonicalManifestKey(entry.snapshotId);
+				if (
+					key === undefined ||
+					entry.manifestKey !== key ||
+					typeof entry.manifestSha256 !== "string" ||
+					!SHA256_HEX.test(entry.manifestSha256) ||
+					(entry.generation !== undefined &&
+						(typeof entry.generation !== "number" ||
+							!Number.isSafeInteger(entry.generation) ||
+							entry.generation < 1))
+				) {
+					throw corruptMark(
+						manifestKey,
+						`Snapshot manifest "${manifestKey}" has a history record that does not name a valid manifest`,
+					);
+				}
+				return {
+					key,
+					sha256: entry.manifestSha256,
+					...(typeof entry.generation === "number" ? { generation: entry.generation } : {}),
+				};
+			});
+		};
+
+		const markManifestsAndHeads = async (
+			prunableManifestCandidates: Map<string, SnapshotObjectMeta>,
+			recordPrunable: boolean,
+		): Promise<{ readonly storeNow?: Date }> => {
+			const [manifestList, headList, baseList] = await Promise.all([
 				listAllWithStoreClock(store, "manifests/", options.signal),
 				listAllWithStoreClock(store, "heads/", options.signal),
+				listAllWithStoreClock(store, "bases/", options.signal),
 			]);
-			assertListedUnderPrefix(store, "manifests/", manifestMetas);
-			assertListedUnderPrefix(store, "heads/", headMetas);
+			const manifestMetas = manifestList.objects.filter((meta) => MANIFEST_OBJECT_KEY.test(meta.key));
+			const headMetas = headList.objects.filter((meta) => HEAD_OBJECT_KEY.test(meta.key));
+			const baseMetas = baseList.objects.filter((meta) => BASE_OBJECT_KEY.test(meta.key));
+			const storeNow = latestDate(manifestList.storeNow, headList.storeNow, baseList.storeNow);
 			headsScanned = Math.max(headsScanned, headMetas.length);
+			// Each pass judges supersession only from the heads it lists itself.
+			const liveHeadGenByChain = new Map<string, number>();
+			const manifestGraceCutoffMs =
+				storeNow === undefined ? Number.NEGATIVE_INFINITY : storeNow.getTime() - graceSeconds * 1000;
 
-			const manifestKeysToRead = new Set<string>();
-			for (const meta of manifestMetas) {
-				if (!processedManifests.has(meta.key)) manifestKeysToRead.add(meta.key);
-			}
-			for (const headMeta of headMetas) {
-				const rawHead = await store.get(headMeta.key, { signal: options.signal });
-				if (rawHead === undefined) continue;
-				let parsedHead: Partial<SnapshotChainHead>;
-				try {
-					parsedHead = JSON.parse(new TextDecoder().decode(rawHead)) as Partial<SnapshotChainHead>;
-				} catch (error) {
-					throw new SnapshotStoreError({
-						code: "corrupt",
-						storageUrl: store.url,
-						key: headMeta.key,
-						operation: "collectGarbage",
-						summary: `Chain head "${headMeta.key}" is unreadable during garbage collection`,
-						hint: "Aborting garbage collection so blobs reachable from this chain head are preserved.",
-						retryable: false,
-						cause: error,
-					});
-				}
-				if (typeof parsedHead.manifestKey === "string" && !processedManifests.has(parsedHead.manifestKey)) {
-					manifestKeysToRead.add(parsedHead.manifestKey);
-				}
-			}
-
-			for (const manifestKey of manifestKeysToRead) {
+			// 0. Every prepared base keeps its compact object, with or without snapshots that use it.
+			for (const baseMeta of baseMetas) {
 				options.signal?.throwIfAborted();
-				const raw = await store.get(manifestKey, { signal: options.signal });
-				if (raw === undefined) continue;
-				const refs = extractManifestDataKeys(raw, store.url, manifestKey);
+				const rawBase = await store.get(baseMeta.key, { signal: options.signal });
+				if (rawBase === undefined) {
+					throw corruptMark(
+						baseMeta.key,
+						`Prepared base record "${baseMeta.key}" vanished during garbage collection`,
+					);
+				}
+				liveKeys.add(extractBaseCompactKey(rawBase, store.url, baseMeta.key));
+			}
+
+			// 1. Walk EVERY live chain head across the entire prefix (including fork chains!)
+			//    and collect EVERY manifest key reachable from head + head.history[].
+			for (const headMeta of headMetas) {
+				options.signal?.throwIfAborted();
+				const rawHead = await store.get(headMeta.key, { signal: options.signal });
+				if (rawHead === undefined) {
+					throw corruptMark(headMeta.key, `Chain head "${headMeta.key}" vanished during garbage collection`);
+				}
+				const head = parseHead(headMeta.key, rawHead);
+				const chainId = HEAD_OBJECT_KEY.exec(headMeta.key)![1]!;
+				liveHeadGenByChain.set(chainId, head.generation);
+				reachableChainManifests.add(head.manifestKey);
+				prunableManifestCandidates.delete(head.manifestKey);
+				const headManifestEntry = await readReachableManifest(
+					head.manifestKey,
+					head.manifestSha256,
+					`chain head "${headMeta.key}"`,
+					{ chain: chainId, generation: head.generation },
+				);
+				for (const record of historyManifests(head.manifestKey, headManifestEntry.raw)) {
+					await readReachableManifest(record.key, record.sha256, `the history in "${head.manifestKey}"`, {
+						chain: chainId,
+						...(record.generation !== undefined ? { generation: record.generation } : {}),
+					});
+					reachableChainManifests.add(record.key);
+					prunableManifestCandidates.delete(record.key);
+				}
+			}
+
+			// 2. Mark EVERY data key from EVERY reachable chain manifest (head + history[] of all chains).
+			for (const manifestKey of reachableChainManifests) {
+				if (processedManifests.has(manifestKey)) continue;
+				options.signal?.throwIfAborted();
+				const entry = await readManifestCached(manifestKey);
+				if (entry === undefined) {
+					throw corruptMark(manifestKey, `Reachable manifest "${manifestKey}" vanished during garbage collection`);
+				}
+				const refs = extractManifestDataKeys(entry.raw, store.url, manifestKey);
 				for (const ref of refs) liveKeys.add(ref);
 				processedManifests.add(manifestKey);
+			}
+
+			// 3. Inspect remaining manifests in `manifests/`:
+			//    - A v3 manifest is prunable ONLY when its own chain has a live head strictly past its
+			//      generation (`head.generation > manifest.generation`) AND it is older than `graceSeconds`,
+			//      in BOTH passes. This prevents pruning an in-flight save whose manifest landed before a
+			//      stalled head CAS, a manifest left behind after head loss (even between the two passes),
+			//      or a concurrent write at the current generation.
+			//    - Every other manifest is preserved and all of its referenced data keys are marked live.
+			for (const meta of manifestMetas) {
+				if (reachableChainManifests.has(meta.key) || processedManifests.has(meta.key)) continue;
+				options.signal?.throwIfAborted();
+				const entry = await readManifestCached(meta.key);
+				if (entry === undefined) continue;
+				const pastGrace = graceSeconds === 0 || meta.lastModified.getTime() <= manifestGraceCutoffMs;
+				const liveChainHeadGen = entry.chain !== undefined ? liveHeadGenByChain.get(entry.chain) : undefined;
+				const supersededByLiveHead =
+					entry.version === 3 &&
+					liveChainHeadGen !== undefined &&
+					entry.generation !== undefined &&
+					liveChainHeadGen > entry.generation;
+				if (supersededByLiveHead && pastGrace && (recordPrunable || prunableManifestCandidates.has(meta.key))) {
+					if (recordPrunable) {
+						prunableManifestCandidates.set(meta.key, meta);
+					}
+					continue;
+				}
+				prunableManifestCandidates.delete(meta.key);
+				const refs = extractManifestDataKeys(entry.raw, store.url, meta.key);
+				for (const ref of refs) liveKeys.add(ref);
+				processedManifests.add(meta.key);
 			}
 			return { storeNow };
 		};
 
-		// Step 2: Mark pass 1 (roots = every manifest + chain head under prefix).
-		const pass1 = await markManifestsAndHeads();
+		const prunableManifestCandidates = new Map<string, SnapshotObjectMeta>();
+
+		// Step 2: Mark pass 1 (roots = every live chain head + history[] + in-grace/non-v3 manifests).
+		const pass1 = await markManifestsAndHeads(prunableManifestCandidates, true);
 
 		// Step 3: Candidate scan of data/sha256/ using store clock `t_list`.
 		const { objects: dataObjects, storeNow: tList } = await listAllWithStoreClock(
@@ -852,9 +1247,8 @@ export async function collectSnapshotStoreGarbage(
 			"data/sha256/",
 			options.signal,
 		);
-		const graceCutoffMs = tList.getTime() - graceSeconds * 1000;
+		const graceCutoffMs = tList === undefined ? Number.NEGATIVE_INFINITY : tList.getTime() - graceSeconds * 1000;
 		const candidates = new Map<string, SnapshotObjectMeta>();
-		assertListedUnderPrefix(store, "data/sha256/", dataObjects);
 		for (const obj of dataObjects) {
 			if (liveKeys.has(obj.key) || sha256FromDataObjectKey(obj.key) === undefined) continue;
 			// graceSeconds === 0 explicitly disables grace protection (avoids sub-second HTTP Date header truncation).
@@ -863,14 +1257,19 @@ export async function collectSnapshotStoreGarbage(
 			}
 		}
 
-		// Step 4 (Rule 4): Mark pass 2 — re-list manifests and heads, sparing any newly referenced blobs.
-		const pass2 = await markManifestsAndHeads();
+		// Step 4 (Rule 4): Mark pass 2 — re-list manifests and heads, sparing any newly referenced
+		// manifests or blobs (including newly published heads or forks).
+		const pass2 = await markManifestsAndHeads(prunableManifestCandidates, false);
 		for (const key of liveKeys) {
 			candidates.delete(key);
+		}
+		for (const key of reachableChainManifests) {
+			prunableManifestCandidates.delete(key);
 		}
 
 		const candidateList = [...candidates.values()];
 		const candidateKeys = candidateList.map((c) => c.key);
+		const prunableManifestList = [...prunableManifestCandidates.values()];
 
 		if (dryRun) {
 			return {
@@ -882,41 +1281,30 @@ export async function collectSnapshotStoreGarbage(
 				liveObjects: liveKeys.size,
 				candidateObjects: candidateKeys,
 				deleted: [],
+				prunedManifests: prunableManifestList.map((m) => m.key),
 				skippedPrecondition: [],
 				failed: [],
-				bytesReclaimed: candidateList.reduce((sum, c) => sum + c.size, 0),
-				storeNow: pass2.storeNow ?? pass1.storeNow,
+				bytesReclaimed:
+					candidateList.reduce((sum, c) => sum + c.size, 0) +
+					prunableManifestList.reduce((sum, m) => sum + m.size, 0),
+				storeNow: latestDate(pass1.storeNow, tList, pass2.storeNow),
 			};
 		}
 
-		// Step 5 (Rule 2): Conditional delete using the precondition tokens captured during candidate scan.
-		// Without the fence (noActiveWriters), deletes keep only the version conditions every store accepts; Amazon S3
-		// general-purpose buckets reject the last-modified condition.
-		// A fenced delete needs every condition the probe verified; a candidate listed without one is never deleted.
-		const unfencedCandidates: SnapshotObjectMeta[] = [];
-		const deletable: SnapshotObjectMeta[] = [];
-		for (const c of candidateList) {
-			const missingVersion =
-				deleteFenceEnforced && ((fence.generation && !c.generation) || (fence.metageneration && !c.metageneration));
-			(missingVersion ? unfencedCandidates : deletable).push(c);
-		}
-		const deleteTargets: SnapshotDeleteTarget[] = deletable.map((c) =>
-			deleteFenceEnforced
-				? fencedDeleteTarget(c)
-				: {
-						key: c.key,
-						...(c.etag === undefined ? {} : { ifMatchEtag: c.etag }),
-						...(c.generation === undefined ? {} : { ifGenerationMatch: c.generation }),
-						...(c.metageneration === undefined ? {} : { ifMetagenerationMatch: c.metageneration }),
-					},
-		);
-		const deleteRes =
-			deleteTargets.length === 0
-				? { deleted: [], skippedPrecondition: [], failed: [] }
-				: await store.deleteMany(deleteTargets, { signal: options.signal });
+		// Step 5 (Rule 2): Conditional delete using the precondition tokens captured during scan.
+		const { deleteRes, manifestDeleteRes } = await deleteCollectedObjects(store, {
+			candidates: candidateList,
+			manifests: prunableManifestList,
+			probeVerdict,
+			noActiveWriters: options.noActiveWriters === true,
+			signal: options.signal,
+		});
 
 		const deletedSet = new Set(deleteRes.deleted);
-		const bytesReclaimed = candidateList.filter((c) => deletedSet.has(c.key)).reduce((sum, c) => sum + c.size, 0);
+		const deletedManifestSet = new Set(manifestDeleteRes.deleted);
+		const bytesReclaimed =
+			candidateList.filter((c) => deletedSet.has(c.key)).reduce((sum, c) => sum + c.size, 0) +
+			prunableManifestList.filter((m) => deletedManifestSet.has(m.key)).reduce((sum, m) => sum + m.size, 0);
 
 		return {
 			status: "collected",
@@ -927,10 +1315,11 @@ export async function collectSnapshotStoreGarbage(
 			liveObjects: liveKeys.size,
 			candidateObjects: candidateKeys,
 			deleted: deleteRes.deleted,
-			skippedPrecondition: [...deleteRes.skippedPrecondition, ...unfencedCandidates.map((c) => c.key)],
-			failed: deleteRes.failed,
+			...(manifestDeleteRes.deleted.length > 0 ? { prunedManifests: manifestDeleteRes.deleted } : {}),
+			skippedPrecondition: [...deleteRes.skippedPrecondition, ...manifestDeleteRes.skippedPrecondition],
+			failed: [...deleteRes.failed, ...manifestDeleteRes.failed],
 			bytesReclaimed,
-			storeNow: pass2.storeNow ?? pass1.storeNow,
+			storeNow: latestDate(pass1.storeNow, tList, pass2.storeNow),
 		};
 	} finally {
 		if (ownLockKey !== undefined) {

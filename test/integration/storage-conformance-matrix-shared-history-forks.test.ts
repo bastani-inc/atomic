@@ -13,19 +13,18 @@ import {
 	withStorageSchemaCatalog,
 } from "../../packages/coding-agent/src/core/storage/schema-catalog.js";
 import { completeSessionForkStream } from "../../packages/coding-agent/src/core/storage/session/branch-fork-source.js";
+import {
+	forkSessionLink,
+	legacyForkLinksTriggerName,
+	parentColumns,
+	sessionLinkTables,
+} from "../../packages/coding-agent/src/core/storage/session/entry-links.js";
 import { sessionForkTables } from "../../packages/coding-agent/src/core/storage/session/fork-schema.js";
 import {
 	SESSION_TABLES,
 	SqlSessionStore,
 } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import type { SessionRecordHeader } from "../../packages/coding-agent/src/core/storage/session/types.js";
-import { snapshotIndexTables } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
-import {
-	forkSessionLink,
-	legacyForkLinksTriggerName,
-	parentColumns,
-	snapshotEntryCondition,
-} from "../../packages/coding-agent/src/core/worktree-snapshot/fork-snapshot-index.js";
 import { holdOlderBuildMarker } from "../helpers/older-build-marker.js";
 import { storageBackends } from "../helpers/storage-backends.js";
 import {
@@ -51,17 +50,11 @@ import {
  * on PostgreSQL also the read-only reads of the schema catalog and of the snapshot index's state, then the sessions,
  * open-session and fillfactor steps, the snapshot tables with their index, and the search index.
  */
-const TRANSACTIONS_OF_A_NEW_STORE: Record<string, number> = { sqlite: 1, postgres: 7 };
+const TRANSACTIONS_OF_A_NEW_STORE: Record<string, number> = { sqlite: 1, postgres: 6 };
 
-/**
- * What the open of a store already switched sends, as an open before shared-history forks does, nothing of it for the
- * switch: on SQLite and libSQL the schema catalog and the session versions, then the snapshot and search index probes,
- * each a statement of its own; on PostgreSQL the schema catalog and the snapshot index's state, each read in a
- * read-only transaction of its own.
- */
 const WARM_OPEN: Record<string, { readonly transactions: number; readonly statements: number }> = {
-	sqlite: { transactions: 0, statements: 6 },
-	postgres: { transactions: 2, statements: 0 },
+	sqlite: { transactions: 0, statements: 4 },
+	postgres: { transactions: 1, statements: 0 },
 };
 
 /** A heartbeat older than any marker counts for. */
@@ -153,14 +146,7 @@ async function installLegacyTrigger(database: SqliteDatabase, prefix: string): P
 			timing: "AFTER",
 			event: "INSERT",
 			when: `EXISTS (SELECT 1 FROM ${segments} WHERE session_id = NEW.session_id)`,
-			statements: [
-				forkSessionLink(
-					snapshotIndexTables(prefix).sessionLinks,
-					segments,
-					row,
-					snapshotEntryCondition(dialect, (name) => `r.${name}`),
-				),
-			],
+			statements: [forkSessionLink(sessionLinkTables(prefix).sessionLinks, segments, row, dialect.literals.false)],
 		}),
 	);
 }
@@ -436,7 +422,7 @@ for (const backend of storageBackends) {
 						expectSeq: created.lastSeq,
 					});
 					const link = await database.get(
-						`SELECT anchor_seq, broken FROM ${snapshotIndexTables(scope.prefix).sessionLinks} WHERE session_id = ? AND seq = ?`,
+						`SELECT anchor_seq, broken FROM ${sessionLinkTables(scope.prefix).sessionLinks} WHERE session_id = ? AND seq = ?`,
 						"child",
 						created.lastSeq + 1,
 					);

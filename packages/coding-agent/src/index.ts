@@ -80,6 +80,77 @@ export {
 export { CACHE_WARMING_MODES, type CacheWarmingMode } from "./core/settings-manager.ts";
 export { SettingsFileChangedError } from "./core/settings-storage.ts";
 export { type ParsedSlashCommand, parseSlashCommand } from "./core/slash-commands.js";
+export { verifyLocalBaseCache } from "./core/snapshots/base-image.js";
+// Worktree snapshots: the documented SDK functions, their options and reports, the error, and the mount hook.
+export {
+	type AgentSessionCloseOptions,
+	type AgentSessionSnapshotsHandle,
+	type BlockdiffActiveEngine,
+	type BlockdiffEngine,
+	type BlockdiffImageBaseRef,
+	checkpointSnapshotBase,
+	type EnsureSnapshotBaseOptions,
+	type ExpectedSnapshotBase,
+	ensureSnapshotBase,
+	type ForkSnapshotOptions,
+	type ForkSnapshotReport,
+	fetchSnapshotBase,
+	forkSnapshot,
+	type InitSnapshotWorktreeOptions,
+	initSnapshotWorktree,
+	isSnapshotError,
+	LEGACY_SNAPSHOT_TOMBSTONE_TYPE,
+	type ListSnapshotGenerationsOptions,
+	listSnapshotGenerations,
+	type PrepareSnapshotBaseOptions,
+	type PrepareSnapshotBaseResult,
+	type PublishedSnapshotBase,
+	prepareSnapshotBase,
+	publishSnapshotBaseFromHandle,
+	type RestoreSnapshotOptions,
+	type RollbackSnapshotOptions,
+	releaseSnapshotBaseCheckpoint,
+	restoreSnapshot,
+	rollbackSnapshot,
+	type SaveSnapshotOptions,
+	type SessionSnapshotPointer,
+	SNAPSHOT_POINTER_CUSTOM_TYPE,
+	type SnapshotBaseCheckpoint,
+	type SnapshotBasePhase,
+	type SnapshotBaseProgress,
+	type SnapshotChainConflictDetail,
+	type SnapshotCheckpointContext,
+	type SnapshotCheckpointResult,
+	type SnapshotCompressionMode,
+	type SnapshotCredential,
+	type SnapshotCredentialProvider,
+	SnapshotError,
+	type SnapshotErrorCode,
+	type SnapshotGenerationRecord,
+	type SnapshotHeadOptions,
+	type SnapshotHeadReport,
+	type SnapshotHeadSummary,
+	type SnapshotHostOptions,
+	type SnapshotMountContext,
+	type SnapshotMountController,
+	type SnapshotNotPreserved,
+	type SnapshotOmission,
+	type SnapshotRestorePhase,
+	type SnapshotRestoreProgress,
+	type SnapshotRestoreReport,
+	type SnapshotSaveEvent,
+	type SnapshotSaveReason,
+	type SnapshotSaveReport,
+	type SnapshotSdkOptions,
+	type SnapshotStatusOptions,
+	type SnapshotStatusReport,
+	type SnapshotStorageKind,
+	type SnapshotWrittenWhileDetached,
+	saveSnapshot,
+	snapshotHead,
+	snapshotStatus,
+	type WorktreeImageFormat,
+} from "./core/snapshots/index.js";
 export * from "./core/storage/index.js";
 // Process-level storage selection is separate from the storage adapter entry point.
 export {
@@ -248,7 +319,6 @@ export {
 	type TranscriptToolResultFormat,
 } from "./core/transcript.js";
 export { hasRecordedTransformedPrompt, startedAsFork } from "./core/transformed-system-prompt.ts";
-export * from "./core/worktree-snapshot/index.ts";
 export { type CodemodeExtensionOptions, createCodemodeExtension } from "./extensions/codemode/index.js";
 export {
 	type CodemodeToolDetails,
@@ -978,8 +1048,6 @@ export {
 	type SessionTreeNode,
 	sessionEntryToContextMessages,
 	type ThinkingLevelChangeEntry,
-	type WorktreeRestoreHostWarning,
-	type WorktreeSnapshotEntry,
 } from "./core/session-manager.ts";
 export {
 	type PublishedChatActivity,
@@ -1015,27 +1083,6 @@ export {
 	serializeSessionStartError,
 	sessionStartStepText,
 } from "./core/session-start-errors.ts";
-export {
-	DEGRADED_RESTORE_RETENTION_DAYS,
-	type DegradedRestorePin,
-	type DiscardDegradedRestoreOptions,
-	degradedRestorePin,
-	discardDegradedRestore,
-	formatDegradedRestoreNotice,
-	formatUnrestoredNotice,
-	formatWorktreeRestoreNotice,
-	formatWorktreeRestoreWarning,
-	isRecoverableRestoreFailure,
-	type MissingSnapshotRecord,
-	mapRestoredPath,
-	mapRestoredPathAsync,
-	openSessionInWorktree,
-	type ResumeSessionWorktreeOptions,
-	resumeSessionWorktree,
-	type SessionWorktreeResume,
-	type UnrestoredWorktree,
-	type WorktreeRestoreOwner,
-} from "./core/session-worktree-snapshots.ts";
 export type { DefaultProjectTrust, QuietStartup } from "./core/settings-manager.ts";
 export {
 	type CompactionSettings,

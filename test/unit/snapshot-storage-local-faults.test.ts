@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { renameSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -88,6 +89,13 @@ const isAbort = (error: unknown): boolean =>
 	error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 
 const chainId = "wt-0123456789abcdef01234567";
+/**
+ * The native module. On Windows a replacing rename goes through its POSIX-semantics rename first, so a test that
+ * injects a refusal into Node's rename refuses that one too.
+ */
+const natives = createRequire(import.meta.url)("@bastani/atomic-natives") as {
+	renameReplacingAsync?: (from: string, to: string) => Promise<boolean>;
+};
 const headFile = `${sep}heads${sep}${chainId}.json`;
 const inTrash = `${sep}.trash${sep}`;
 
@@ -136,6 +144,39 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 		assert.equal((await store.getHead(chainId))?.head.writerId, "slow");
 		await store.compareAndSwapHead(chainId, chainHead(3, "fast"), { expectedHeadGeneration: 2 });
 		assert.equal((await store.getHead(chainId))?.head.generation, 3);
+	});
+
+	it("gives up waiting for the chain head lock after the usual time even when the wall clock steps back two hours", {
+		timeout: 60_000,
+	}, async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		await store.compareAndSwapHead(chainId, chainHead(1, "seed"), { expectedHeadGeneration: 0 });
+		const slowRead = gate();
+		faults.readFile = async (path) => {
+			if (!path.endsWith(headFile)) return;
+			faults.readFile = undefined;
+			await slowRead.hold();
+		};
+		const slow = store.compareAndSwapHead(chainId, chainHead(2, "slow"), { expectedHeadGeneration: 1 });
+		await slowRead.reached;
+		const realNow = Date.now.bind(Date);
+		let readings = 0;
+		// The waiting writer's first reading of the wall clock is the real time; every later one is two hours behind it.
+		const steppedBack = vi
+			.spyOn(Date, "now")
+			.mockImplementation(() => (readings++ === 0 ? realNow() : realNow() - 2 * 60 * 60 * 1000));
+		const started = performance.now();
+		try {
+			await assert.rejects(
+				() => store.compareAndSwapHead(chainId, chainHead(2, "fast"), { expectedHeadGeneration: 1 }),
+				(error: unknown) => error instanceof SnapshotStoreError && /Timed out waiting/u.test(error.message),
+			);
+		} finally {
+			steppedBack.mockRestore();
+			slowRead.release();
+			await slow;
+		}
+		assert.ok(performance.now() - started < 20_000, `waited ${Math.round(performance.now() - started)} ms`);
 	});
 
 	it("lets the next writer in at once when the process holding the chain head lock is killed", async () => {
@@ -292,13 +333,206 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 		faults.rename = (path) => {
 			if (path.includes(".atomic-tmp-")) throw errnoError("EACCES");
 		};
-		await assert.rejects(
-			() => store.writeProbe(new TextEncoder().encode("probe")),
-			(error: unknown) =>
-				error instanceof SnapshotStoreError &&
-				error.code === "access-denied" &&
-				error.message.startsWith(`Atomic can't write to ${rootDir}: permission denied (access-denied). `) &&
-				!/writeProbe|putIfAbsent|\.atomic-probe/u.test(error.message),
+		const nativeRename = natives.renameReplacingAsync;
+		natives.renameReplacingAsync = async () => false;
+		try {
+			await assert.rejects(
+				() => store.writeProbe(new TextEncoder().encode("probe")),
+				(error: unknown) =>
+					error instanceof SnapshotStoreError &&
+					error.code === "access-denied" &&
+					error.message.startsWith(`Atomic can't write to ${rootDir}: permission denied (access-denied). `) &&
+					!/writeProbe|putIfAbsent|\.atomic-probe/u.test(error.message),
+			);
+		} finally {
+			natives.renameReplacingAsync = nativeRename;
+		}
+	});
+});
+
+describe("local snapshot store replacing a file Windows holds open", () => {
+	let tempDir: string;
+	let rootDir: string;
+	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+
+	const nativeRename = natives.renameReplacingAsync;
+	let nativeRenames: string[];
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-held-"));
+		rootDir = join(tempDir, "store");
+		// Windows retries a rename refused while another handle has the file open; the refusal is injected below.
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		// The rename that replaces an open file is refused here, as on a file system without POSIX renames, so each
+		// attempt falls back to Node's rename, where the faults below apply.
+		nativeRenames = [];
+		natives.renameReplacingAsync = async (from) => {
+			nativeRenames.push(from);
+			return false;
+		};
+	});
+
+	afterEach(async () => {
+		Object.defineProperty(process, "platform", platform);
+		natives.renameReplacingAsync = nativeRename;
+		faults.rename = undefined;
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	it("replaces a chain head with the rename that keeps readers going, without Node's rename", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		await store.compareAndSwapHead(chainId, chainHead(1, "writer"), { expectedHeadGeneration: 0 });
+		natives.renameReplacingAsync = async (from, to) => {
+			nativeRenames.push(from);
+			renameSync(from, to);
+			return true;
+		};
+		faults.rename = (source) => {
+			if (source.includes(`${sep}heads${sep}`)) throw errnoError("EPERM");
+		};
+
+		await store.compareAndSwapHead(chainId, chainHead(2, "writer"), { expectedHeadGeneration: 1 });
+		assert.equal((await store.getHead(chainId))?.head.generation, 2);
+		assert.ok(nativeRenames.some((from) => from.includes(`${sep}heads${sep}`)));
+	});
+
+	it("falls back to Node's rename, tried again while held, where that rename is refused", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		await store.compareAndSwapHead(chainId, chainHead(1, "writer"), { expectedHeadGeneration: 0 });
+		nativeRenames = [];
+		let refusals = 0;
+		faults.rename = (source) => {
+			if (source.includes(`${sep}heads${sep}`) && refusals < 2) {
+				refusals += 1;
+				throw errnoError("EPERM");
+			}
+		};
+
+		await store.compareAndSwapHead(chainId, chainHead(2, "writer"), { expectedHeadGeneration: 1 });
+		assert.equal((await store.getHead(chainId))?.head.generation, 2);
+		assert.equal(refusals, 2);
+		assert.equal(
+			nativeRenames.filter((from) => from.includes(`${sep}heads${sep}`)).length,
+			3,
+			"asked first each time",
 		);
+	});
+
+	/** Refuses the first rename out of a path matching `from` with EBUSY, after running `meanwhile`. */
+	function holdFirstRename(from: RegExp, meanwhile: () => Promise<void>): void {
+		let held = false;
+		faults.rename = async (source) => {
+			if (held || !from.test(source)) return;
+			held = true;
+			await meanwhile();
+			throw errnoError("EBUSY");
+		};
+	}
+
+	it("a conditional overwrite held back gives way to a writer that replaced the object meanwhile", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		const original = Buffer.from("original manifest");
+		const put = await store.putIfAbsent("manifests/m", original, {
+			sha256: sha256Bytes(original),
+			size: original.byteLength,
+		});
+		const first = Buffer.from("first writer's manifest");
+		const second = Buffer.from("second writer's manifest");
+		let secondPut: Promise<unknown> | undefined;
+		holdFirstRename(/\.put-/u, async () => {
+			secondPut = store.putConditional("manifests/m", second, {
+				sha256: sha256Bytes(second),
+				size: second.byteLength,
+				ifMatchEtag: put.etag,
+			});
+			await secondPut;
+		});
+
+		await assert.rejects(
+			store.putConditional("manifests/m", first, {
+				sha256: sha256Bytes(first),
+				size: first.byteLength,
+				ifMatchEtag: put.etag,
+			}),
+			(error: unknown) => error instanceof SnapshotStoreError && error.code === "precondition-failed",
+		);
+		await secondPut;
+		assert.equal(await readFile(join(rootDir, "manifests", "m"), "utf8"), "second writer's manifest");
+	});
+
+	it("a conditional overwrite checks again after a refused native rename, before Node's rename", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		const original = Buffer.from("original manifest");
+		const put = await store.putIfAbsent("manifests/m", original, {
+			sha256: sha256Bytes(original),
+			size: original.byteLength,
+		});
+		const first = Buffer.from("first writer's manifest");
+		const second = Buffer.from("second writer's manifest");
+		let raced = false;
+		natives.renameReplacingAsync = async (from) => {
+			nativeRenames.push(from);
+			if (!raced && from.includes(".put-")) {
+				// While the first writer's native rename is under way, a second writer commits over the same version.
+				raced = true;
+				await store.putConditional("manifests/m", second, {
+					sha256: sha256Bytes(second),
+					size: second.byteLength,
+					ifMatchEtag: put.etag,
+				});
+			}
+			return false;
+		};
+
+		await assert.rejects(
+			store.putConditional("manifests/m", first, {
+				sha256: sha256Bytes(first),
+				size: first.byteLength,
+				ifMatchEtag: put.etag,
+			}),
+			(error: unknown) => error instanceof SnapshotStoreError && error.code === "precondition-failed",
+		);
+		assert.equal(await readFile(join(rootDir, "manifests", "m"), "utf8"), "second writer's manifest");
+	});
+
+	it("a destination the native rename refuses outright is not renamed by Node's rename either", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		await store.compareAndSwapHead(chainId, chainHead(1, "writer"), { expectedHeadGeneration: 0 });
+		natives.renameReplacingAsync = async () => {
+			throw new Error("the destination's folder is a link, junction or other reparse point, or not a folder");
+		};
+		const nodeRenames: string[] = [];
+		faults.rename = (source) => {
+			nodeRenames.push(source);
+		};
+
+		await assert.rejects(store.compareAndSwapHead(chainId, chainHead(2, "writer"), { expectedHeadGeneration: 1 }));
+		assert.deepEqual(
+			nodeRenames.filter((source) => source.includes(`${sep}heads${sep}`)),
+			[],
+		);
+		assert.equal((await store.getHead(chainId))?.head.generation, 1);
+	});
+
+	it("a repair of a corrupt object held back keeps the copy another writer put in place meanwhile", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		const payload = Buffer.from("chunk bytes");
+		const sha256 = sha256Bytes(payload);
+		const key = dataObjectKey(sha256);
+		const path = join(rootDir, ...key.split("/"));
+		await mkdir(join(path, ".."), { recursive: true });
+		await writeFile(path, "corrupt bytes");
+		let installed: number | undefined;
+		holdFirstRename(/[\\/]\.tmp[\\/]|\.atomic-|\.put-|\.upload-/u, async () => {
+			const other = join(tempDir, "other-writer");
+			await writeFile(other, payload);
+			await rename(other, path);
+			installed = (await stat(path)).ino;
+		});
+
+		const put = await store.putIfAbsent(key, payload, { sha256, size: payload.byteLength });
+		assert.equal(put.created, false);
+		assert.ok(installed !== undefined, "the repair's rename was held back");
+		assert.equal((await stat(path)).ino, installed, "the other writer's copy is the one in place");
 	});
 });

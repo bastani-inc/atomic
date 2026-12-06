@@ -178,6 +178,7 @@ async function probeStorageOnce(
 			if (
 				writeError.code === "not-found" ||
 				writeError.code === "storage-not-found" ||
+				writeError.code === "no-space" ||
 				writeError.code === "request-rejected" ||
 				writeError.code === "credentials-missing" ||
 				writeError.code === "credentials-invalid" ||

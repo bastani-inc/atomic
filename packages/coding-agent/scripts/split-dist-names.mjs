@@ -466,7 +466,123 @@ export function assignStartupGroups(allIds, inlineEntryIds, ownerEntryIds, tierR
 		groups.set(id, resolveGroup(id));
 	}
 
+	foldNestedOwnerMaskGroups(groups, mainReach, bundled, staticDepsOf, [
+		cliReach,
+		prewarmReach,
+		eligReach,
+		shellReach,
+		stagesReach,
+		httpReach,
+		settingsStartupReach,
+		mainReach,
+		interactiveReach,
+		rpcReach,
+		sdkReach,
+	]);
 	return groups;
+}
+
+/** The owner mask of a single-layer `startup-<mask>-0` group, or `undefined` for every other group. */
+function singleLayerOwnerMask(group) {
+	const match = /^startup-(\d+)-0$/u.exec(group);
+	if (!match) return undefined;
+	const mask = Number(match[1]);
+	return startupDepthBucket(Number.MAX_SAFE_INTEGER, mask) === 0 ? mask : undefined;
+}
+
+/** Number of owner entries in `mask`. */
+function ownerCount(mask) {
+	let count = 0;
+	for (let rest = mask; rest !== 0; rest &= rest - 1) count++;
+	return count;
+}
+
+/**
+ * Whether the shared file of `group` imports itself again through other files main loads, each module counted in the
+ * file it goes to: its group's shared file, or its own file when it has no group (entries, owner-private modules).
+ *
+ * @param {string} group
+ * @param {Iterable<string>} ids
+ * @param {ReadonlyMap<string, string>} groups
+ * @param {ReadonlySet<string>} bundled
+ * @param {(id: string) => readonly string[]} staticDepsOf
+ */
+function groupOnImportCycle(group, ids, groups, bundled, staticDepsOf) {
+	const fileOf = (id) => groups.get(id) ?? `module:${id}`;
+	/** @type {Map<string, Set<string>>} */
+	const edges = new Map();
+	for (const id of ids) {
+		const from = fileOf(id);
+		for (const dep of staticDepsOf(id)) {
+			if (!bundled.has(dep)) continue;
+			const to = fileOf(dep);
+			if (to === from) continue;
+			const targets = edges.get(from);
+			if (targets) targets.add(to);
+			else edges.set(from, new Set([to]));
+		}
+	}
+	const seen = new Set();
+	const stack = [...(edges.get(group) ?? [])];
+	while (stack.length > 0) {
+		const file = /** @type {string} */ (stack.pop());
+		if (file === group) return true;
+		if (seen.has(file)) continue;
+		seen.add(file);
+		stack.push(...(edges.get(file) ?? []));
+	}
+	return false;
+}
+
+/**
+ * Folds each single-layer owner-mask startup group into the group of the smallest owner mask that strictly contains
+ * its own, so a mask that only a few modules have (one that lost an owner when code that led to it was removed) does
+ * not cost startup a file of its own. A group folds only into one that every entry tier loads exactly when it loads
+ * the folded group, so no entry loads a byte it did not load before, and only when the merged file then imports
+ * nothing that imports it back.
+ *
+ * @param {Map<string, string>} groups
+ * @param {ReadonlySet<string>} mainReach
+ * @param {ReadonlySet<string>} bundled
+ * @param {(id: string) => readonly string[]} staticDepsOf
+ * @param {readonly ReadonlySet<string>[]} tierReaches
+ */
+function foldNestedOwnerMaskGroups(groups, mainReach, bundled, staticDepsOf, tierReaches) {
+	/** @type {Map<string, string[]>} */
+	const members = new Map();
+	for (const [id, group] of groups) {
+		if (singleLayerOwnerMask(group) === undefined) continue;
+		const list = members.get(group);
+		if (list) list.push(id);
+		else members.set(group, [id]);
+	}
+	if (members.size < 2) return;
+	const tiersOf = (group) =>
+		tierReaches
+			.map((reach, index) => ((members.get(group) ?? []).some((id) => reach.has(id)) ? index : -1))
+			.filter((index) => index >= 0)
+			.join(",");
+	const byMask = [...members.keys()].sort((a, b) => {
+		const maskA = /** @type {number} */ (singleLayerOwnerMask(a));
+		const maskB = /** @type {number} */ (singleLayerOwnerMask(b));
+		return ownerCount(maskA) - ownerCount(maskB) || maskA - maskB;
+	});
+	for (const group of byMask) {
+		const mask = /** @type {number} */ (singleLayerOwnerMask(group));
+		const target = byMask.find((other) => {
+			const otherMask = /** @type {number} */ (singleLayerOwnerMask(other));
+			return other !== group && (otherMask & mask) === mask && members.has(other) && members.has(group);
+		});
+		if (target === undefined || tiersOf(target) !== tiersOf(group)) continue;
+		const moved = members.get(group) ?? [];
+		for (const id of moved) groups.set(id, target);
+		if (!groupOnImportCycle(target, mainReach, groups, bundled, staticDepsOf)) {
+			members.get(target)?.push(...moved);
+			members.delete(group);
+		} else {
+			for (const id of moved) groups.set(id, group);
+		}
+	}
 }
 
 /** Placeholder string literal in `engine-prewarm.ts` replaced at build time with the split build's 30-hex digest. */

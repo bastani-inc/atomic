@@ -384,8 +384,14 @@ export declare function blockdiffCreate(options: BlockdiffCreateOptions): Promis
 export interface BlockdiffCreateOptions {
   /** Output path for the `.bdiff` file (written via temp file and atomic rename). */
   bdiffOutput: string
-  /** Path to the target file to snapshot or compactify. */
-  targetFile: string
+  /** Path to the target file to snapshot or compactify. Omit when passing `targetFd`. */
+  targetFile?: string
+  /**
+   * Already-open read-only OS file descriptor (Unix) or `HANDLE` (Windows) for the target file.
+   * Diffs directly from a duplicated handle without reopening any path (required when a privileged
+   * mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`).
+   */
+  targetFd?: number
   /** Optional path to the base file to diff against. */
   baseFile?: string
   /** Engine selection mode (default: `"auto"`). */
@@ -426,6 +432,12 @@ export interface BlockdiffExtentInfo {
 }
 
 /**
+ * Hashes a file in one pass on a Tokio blocking thread, returning its SHA-256 and the SHA-256 state at every
+ * `segmentBytes` boundary inside it, so [`blockdiff_verify_segment_hashes`] can later check it on several threads.
+ */
+export declare function blockdiffHashSegments(filePath: string, segmentBytes: number): Promise<BlockdiffSegmentHashesResult>
+
+/**
  * Probes the filesystem containing `directory` and returns available blockdiff primitives and
  * the recommended capture engine tier, on a Tokio blocking thread.
  */
@@ -436,6 +448,29 @@ export interface BlockdiffRangeInfo {
   logicalOffset: number
   length: number
 }
+
+/** What [`blockdiff_verify_segment_hashes`] found. */
+export interface BlockdiffSegmentCheckResult {
+  size: number
+  /** True only when SHA-256 of every byte of the file equals the expected digest. */
+  matches: boolean
+}
+
+/** SHA-256 of a file and its state at every segment boundary inside it (see [`blockdiff_hash_segments`]). */
+export interface BlockdiffSegmentHashesResult {
+  size: number
+  sha256: string
+  /** The SHA-256 state after each whole segment before the file's end, as 64 lowercase hex characters. */
+  segmentStates: Array<string>
+}
+
+/**
+ * Checks that SHA-256 of every byte of a file equals `expectedSha256`, hashing its `segmentBytes` segments on up
+ * to `maxThreads` threads (at most 8, one 1 MiB buffer each) from the states [`blockdiff_hash_segments`] wrote
+ * down. The first segment starts from SHA-256's initial state and the last is padded with the file's true length,
+ * so a wrong, missing, extra or reordered state is a mismatch, never a pass.
+ */
+export declare function blockdiffVerifySegmentHashes(filePath: string, expectedSha256: string, segmentBytes: number, segmentStates: Array<string>, maxThreads: number): Promise<BlockdiffSegmentCheckResult>
 
 /**
  * Inspects a `.bdiff` header and ranges, or a regular file's filesystem extents, on a Tokio blocking thread.
@@ -488,6 +523,9 @@ export type Cleanup =
   | { kind: 'reaped' }
   | { kind: 'quarantined'; resources: Array<ResourceFailure> }
   | { kind: 'failed'; resources: Array<ResourceFailure> }
+
+/** Closes a live descriptor issued by `mountHelperRequest`. Other numbers are ignored. */
+export declare function closeNativeFd(fd: number): void
 
 export interface CommandIntent {
   kind: CommandTaskKind
@@ -576,6 +614,26 @@ export type Execution =
   | { kind: 'running' }
   | { kind: 'cancelling'; cause: CancelCause }
   | { kind: 'settled'; result: TaskResult }
+
+/**
+ * The file system that holds `path` (a link is followed), read on a worker thread. Throws when it can't be read, and
+ * off macOS and Windows.
+ */
+export declare function fileSystemOf(path: string): Promise<FileSystemOf>
+
+/** The file system that holds a folder. */
+export interface FileSystemOf {
+  /**
+   * Its name as the platform reports it, such as "apfs", "smbfs" or "nfs" on macOS and "NTFS" or "ReFS" on
+   * Windows; empty when Windows can't read a network drive's.
+   */
+  name: string
+  /**
+   * True when the platform counts it as on this machine: `MNT_LOCAL` on macOS; a fixed, removable or RAM drive
+   * on Windows, not a network drive or share.
+   */
+  local: boolean
+}
 
 /** Resolved filesystem entry kind for glob filters and match metadata. */
 export declare enum FileType {
@@ -768,6 +826,13 @@ export interface GrepResult {
 }
 
 /**
+ * True when `path` itself (a link is not followed) has the extended attribute `name`, such as
+ * `system.posix_acl_access`; false when it has none by that name or its file system keeps no attributes of that kind.
+ * Runs on a worker thread. Throws on any other failure, and off Linux.
+ */
+export declare function hasExtendedAttribute(path: string, name: string): Promise<boolean>
+
+/**
  * Quick check if content matches a pattern.
  *
  * # Arguments
@@ -914,6 +979,33 @@ export interface Match {
   contextAfter?: Array<ContextLine>
   /** Whether the line was truncated. */
   truncated?: boolean
+}
+
+/**
+ * Sends one JSON-line request to a host mount helper Unix socket (receiving optional `SCM_RIGHTS`
+ * read-only file descriptors on Unix) or Windows named pipe, off the JS event loop.
+ */
+export declare function mountHelperRequest(options: MountHelperRequestOptions): Promise<MountHelperResponse>
+
+/** Input options for [`mount_helper_request`]. */
+export interface MountHelperRequestOptions {
+  /** Unix domain socket path on Linux/macOS or named pipe path (`\\.\pipe\...`) on Windows. */
+  socketPath: string
+  /** Single-line JSON request payload (at most 4096 UTF-8 bytes). */
+  requestJson: string
+  /**
+   * Timeout in milliseconds (default: 60000). On Windows it covers connect, write, and read;
+   * on Unix it applies to individual reads and writes.
+   */
+  timeoutMs?: number
+}
+
+/** Response returned by [`mount_helper_request`]. */
+export interface MountHelperResponse {
+  /** Single-line JSON response returned by the privileged mount helper. */
+  responseJson: string
+  /** Optional read-only file descriptor received via Unix `SCM_RIGHTS`. Release it only with `closeNativeFd`. */
+  fd?: number
 }
 
 export interface NativeAdmissionRefusal {
@@ -1110,6 +1202,13 @@ export declare function renameNoReplace(from: string, to: string): boolean
  * worker thread without blocking the JavaScript event loop.
  */
 export declare function renameNoReplaceAsync(from: string, to: string): Promise<boolean>
+
+/**
+ * Renames `from` to `to`, replacing a file at `to` even while other handles have it open, on a worker thread: `false`,
+ * with nothing moved, when the system refuses it (see `rename_replacing`), and the caller then renames by other
+ * means. Throws when the rename must not happen at all, such as a destination folder that is a junction.
+ */
+export declare function renameReplacingAsync(from: string, to: string): Promise<boolean>
 
 export interface ReportReceipt {
   reportId: string

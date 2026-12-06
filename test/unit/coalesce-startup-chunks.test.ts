@@ -143,6 +143,52 @@ test("assignStartupGroups keeps phases and tiers disjoint, isolates http/setting
 	assert.equal(g3.get("ownerSharedDep"), "settings-startup");
 });
 
+test("assignStartupGroups folds a startup group into the one whose owner mask contains its own only when no entry loads one without the other and no owner it adds imports it", () => {
+	const tierRoots = {
+		cli: [],
+		prewarm: [],
+		elig: [],
+		shell: [],
+		stages: [],
+		http: [],
+		settingsStartup: [],
+		main: ["main"],
+		modeInteractive: [],
+		modeRpc: [],
+		sdk: ["sdkEntry"],
+	};
+	const run = (graph: Record<string, string[]>) =>
+		assignStartupGroups(
+			Object.keys(graph),
+			new Set(["ownerA", "ownerB"]),
+			["ownerA", "ownerB"],
+			tierRoots,
+			(id) => graph[id] ?? [],
+		);
+	// `both` reaches both owners (mask 3) and `onlyA` reaches ownerA alone (mask 1); main loads both.
+	const nested: Record<string, string[]> = {
+		main: ["both", "onlyA"],
+		both: ["ownerA", "ownerB"],
+		onlyA: ["ownerA"],
+		ownerA: [],
+		ownerB: [],
+		sdkEntry: [],
+	};
+	const folded = run(nested);
+	assert.equal(folded.get("both"), "startup-3-0");
+	assert.equal(folded.get("onlyA"), "startup-3-0", "a nested mask's group goes into its superset's file");
+
+	// ownerB, which the merged file would import, imports onlyA: merging would make a file -> ownerB -> file cycle.
+	const ownerImportsIt = run({ ...nested, ownerB: ["onlyA"] });
+	assert.equal(ownerImportsIt.get("both"), "startup-3-0");
+	assert.equal(ownerImportsIt.get("onlyA"), "startup-1-0");
+
+	// The SDK loads onlyA but not both: merging would make it load both too.
+	const sdkLoadsOne = run({ ...nested, sdkEntry: ["onlyA"] });
+	assert.equal(sdkLoadsOne.get("both"), "startup-3-0");
+	assert.equal(sdkLoadsOne.get("onlyA"), "startup-1-0");
+});
+
 builtTest(
 	"dist/startup-files.json loads <= 35 dist/_shared chunks instead of ~130-170 Venn-diagram shards and keeps >= 8 startup stages",
 	() => {

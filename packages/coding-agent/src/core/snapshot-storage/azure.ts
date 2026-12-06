@@ -41,6 +41,7 @@ import {
 	SnapshotConfigError,
 	SnapshotStoreError,
 	snapshotEndpointOrigin,
+	storageFullError,
 } from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
@@ -771,13 +772,15 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				cause: error,
 			});
 		}
+		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
+		const doing = `${describeSnapshotStorageOperation(operation)} ${targetDesc}`;
 		if (timedOut) {
 			return new SnapshotStoreError({
 				code: "unreachable",
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `Azure snapshot storage ${operation} timed out after ${this.tuning.requestTimeoutMs} ms`,
+				summary: `${snapshotEndpointOrigin(this.authState.endpoint)} took longer than ${this.tuning.requestTimeoutMs} ms ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -789,7 +792,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `Azure snapshot storage ${operation} stalled: no data sent or received for ${this.tuning.idleTimeoutMs} ms`,
+				summary: `${snapshotEndpointOrigin(this.authState.endpoint)} sent and received nothing for ${this.tuning.idleTimeoutMs} ms while ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -799,7 +802,6 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		const status = httpErr?.statusCode;
 		const code = httpErr?.errorCode ?? "";
 		const rawMsg = error instanceof Error ? error.message : String(error);
-		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
 
 		if (this.hostCredentials !== undefined && isInvalidSasAzureError(error)) {
 			return new SnapshotStoreError({
@@ -822,13 +824,23 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status,
-				summary: `Azure authentication failed during ${operation} on ${targetDesc}`,
+				summary: `Azure authentication failed while ${doing}`,
 				hint:
 					this.hostCredentials !== undefined
 						? "The host-supplied SAS credential expired or was rejected; refresh the credential file and retry."
 						: `Sign in with \`az login\`, configure DefaultAzureCredential (managed identity, workload identity, or AZURE_* env vars), or check ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 				retryable: this.hostCredentials !== undefined,
 				cause: error,
+			});
+		}
+		if (status === 507) {
+			return storageFullError({
+				service: "Azure Blob Storage",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				errorCode: code,
 			});
 		}
 		if (status === 403 && code === "AuthorizationFailure") {
@@ -853,8 +865,8 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				operation,
 				statusCode: 403,
 				summary: unexpiredHostRefusal
-					? `The snapshot credential was refused during ${operation} on ${targetDesc}`
-					: `Azure access denied during ${operation} on ${targetDesc} (${code || "AuthorizationFailure"})`,
+					? `The snapshot credential was refused while ${doing}`
+					: `Azure access denied while ${doing} (${code || "AuthorizationFailure"})`,
 				hint: unexpiredHostRefusal
 					? "The credential is not expired, so check that its prefix scope and permissions match snapshots.storage."
 					: this.hostCredentials !== undefined
@@ -884,7 +896,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: 404,
-				summary: `Azure snapshot object not found during ${operation} on ${targetDesc}`,
+				summary: `Azure snapshot object not found while ${doing}`,
 				hint: `Ensure container "${this.parsed.container}" exists in account "${this.parsed.account}".`,
 				retryable: false,
 				cause: error,
@@ -897,7 +909,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status ?? 412,
-				summary: `Precondition failed during ${operation} on ${targetDesc}`,
+				summary: `Precondition failed while ${doing}`,
 				hint: "The target object already exists or its ETag changed concurrently.",
 				retryable: false,
 				cause: error,
@@ -910,7 +922,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: 400,
-				summary: `Azure rejected ${operation} on ${targetDesc} due to Content-MD5 mismatch`,
+				summary: `Azure rejected a request while ${doing} due to Content-MD5 mismatch`,
 				hint: "Payload corrupted in transit; retry the upload.",
 				retryable: true,
 				cause: error,
@@ -926,7 +938,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: 400,
-				summary: `Azure rejected ${operation} on ${targetDesc} (${code}: incompatible uncommitted block list)`,
+				summary: `Azure rejected a request while ${doing} (${code}: incompatible uncommitted block list)`,
 				hint: "Leftover uncommitted blocks with a different block ID length expire automatically after 7 days, or can be cleared with a single Put Blob (up to 5000 MiB) or delete permission.",
 				retryable: false,
 				cause: error,
@@ -941,7 +953,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					operation,
 					statusCode: status ?? 503,
-					summary: `Azure Blob Storage throttled ${operation} on ${targetDesc} (HTTP ${status ?? 503})`,
+					summary: `Azure Blob Storage throttled requests while ${doing} (HTTP ${status ?? 503})`,
 					hint: "Atomic retries throttled requests automatically with jittered backoff.",
 					retryable: true,
 					cause: error,
@@ -988,7 +1000,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					operation,
 					statusCode: status,
-					summary: `Azure Blob Storage returned HTTP ${status} during ${operation} on ${targetDesc}`,
+					summary: `${snapshotEndpointOrigin(this.authState.endpoint)} answered HTTP ${status} while ${doing}`,
 					hint: "Transient Azure Storage error; Atomic retries automatically.",
 					retryable: true,
 					cause: error,
@@ -1964,6 +1976,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 			if (expectedSha256 !== undefined) {
 				await this.verifiedMemo.record(key, expectedSha256, bytes.byteLength, etag);
 			}
+			if (options?.range === undefined) options?.onVersion?.({ etag });
 			return bytes;
 		} catch (error) {
 			if (error instanceof SnapshotStoreError && error.code === "not-found") return undefined;
@@ -1982,6 +1995,13 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		if (raw.size > this.tuning.multipartThresholdBytes && concurrency > 1) {
 			const rangeBytes = this.effectivePartBytes(raw.size);
 			if (raw.size > rangeBytes) {
+				// Unpinned ranges can come from a newer version than the HEAD saw (a re-stamp, or a repair of a bad copy):
+				// the downloaded file is verified either way, but the HEAD's ETag is remembered as verified only when every
+				// range came from that same version.
+				let rangesFromHeadVersion = raw.etag !== undefined;
+				const noteRangeEtag = (etag: string | null): void => {
+					if (etag !== raw.etag) rangesFromHeadVersion = false;
+				};
 				try {
 					const { bytes } = await downloadRangesToFileAtomic({
 						destPath,
@@ -1995,31 +2015,38 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						signal: options?.signal,
 						fetchRange: (start, endInclusive, reqSignal) => {
 							const rangeHeader = `bytes=${start}-${endInclusive}`;
+							// With an expected SHA-256 the finished file is checked byte for byte, so the ranges need not
+							// pin the ETag: a save re-stamping this object's metadata changes it while the bytes stay.
 							return this.sendAzureRequestWithBody(
 								"getToFile",
 								key,
 								"GET",
 								this.blobUrl(blobName),
-								async (res, bodySignal) => ({
-									status: res.status,
-									bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-										storageUrl: this.url,
-										key,
-										signal: bodySignal,
-									}),
-								}),
+								async (res, bodySignal) => {
+									noteRangeEtag(res.headers.get("etag"));
+									return {
+										status: res.status,
+										bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+											storageUrl: this.url,
+											key,
+											signal: bodySignal,
+										}),
+									};
+								},
 								{
 									headers: {
 										"x-ms-range": rangeHeader,
 										range: rangeHeader,
-										...(raw.etag !== undefined ? { "if-match": raw.etag } : {}),
+										...(raw.etag !== undefined && expectedSha256 === undefined
+											? { "if-match": raw.etag }
+											: {}),
 									},
 									signal: reqSignal,
 								},
 							);
 						},
 					});
-					if (expectedSha256 !== undefined) {
+					if (expectedSha256 !== undefined && rangesFromHeadVersion) {
 						await this.verifiedMemo.record(key, expectedSha256, bytes, raw.etag);
 					}
 					return true;

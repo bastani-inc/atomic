@@ -8,7 +8,7 @@ This reference is for developers who drive Atomic from another program over RPC 
 
 ## Commands
 
-Ordinary commands execute sequentially in FIFO order, while interrupts, `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `stop_all_background`) bypass the queue immediately. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
+Ordinary commands execute sequentially in FIFO order, while interrupts, `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `stop_all_background`) bypass the queue immediately. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
 
 | Category | Commands |
 | --- | --- |
@@ -17,13 +17,14 @@ Ordinary commands execute sequentially in FIFO order, while interrupts, `extensi
 | **Models & auth** | [`set_model`](#set_model), [`cycle_model`](#cycle_model), [`set_scoped_models`](#set_scoped_models), [`get_available_models`](#get_available_models), [`login_provider`](#login_provider), [`cancel_login_provider`](#cancel_login_provider), [`save_provider_credential`](#save_provider_credential), [`logout_provider`](#logout_provider), [`refresh_models`](#refresh_models) |
 | **Thinking** | [`set_thinking_level`](#set_thinking_level), [`cycle_thinking_level`](#cycle_thinking_level), [`get_available_thinking_levels`](#get_available_thinking_levels) |
 | **Compaction & retry** | [`compact`](#compact), [`set_auto_compaction`](#set_auto_compaction), [`set_compaction_model`](#set_compaction_model), [`set_decision_model`](#set_decision_model), [`abort_compaction`](#abort_compaction), [`abort_branch_summary`](#abort_branch_summary), [`set_auto_retry`](#set_auto_retry), [`abort_retry`](#abort_retry) |
+| **Snapshots** | [`set_snapshots`](#set_snapshots), [`save_snapshot`](#save_snapshot), [`list_snapshots`](#list_snapshots), [`rollback_snapshot`](#rollback_snapshot), [`fork_snapshot`](#fork_snapshot) |
 | **Extension UI & debug** | [`set_extension_ui_capabilities`](#set_extension_ui_capabilities), [`set_debug`](#set_debug) |
 | **Shell** | [`bash`](#bash), [`user_bash`](#user_bash), [`abort_bash`](#abort_bash) |
 | **Session & history** | [`get_session_summary` / `list_sessions`](#stored-session-summaries), [`new_session`](#new_session), [`delete_session`](#delete_session), [`switch_session`](#switch_session), [`import_session`](#import_session), [`start_pending_recovery`](#start_pending_recovery), [`fork`](#fork), [`clone`](#clone), [`get_fork_messages`](#get_fork_messages), [`get_entries`](#get_entries), [`get_context_window`](#get_context_window), [`get_history_page`](#get_history_page), [`get_history_chunk`](#get_history_chunk), [`get_tree`](#get_tree), [`navigate_tree`](#navigate_tree), [`set_label`](#set_label), [`get_last_assistant_text`](#get_last_assistant_text), [`set_session_name`](#set_session_name), [`get_session_stats`](#get_session_stats), [`export_html`](#export_html), [`find_queued_messages`](#find_queued_messages), [`reload`](#reload), [`get_shortcuts`](#get_shortcuts), [`invoke_shortcut`](#invoke_shortcut) |
 | **Slash commands** | [`get_commands`](#get_commands), [`get_command_completions`](#get_command_completions) |
 
 <Note>
-Several additional commands on the internal TypeScript `RpcCommand` union (`open_task_inspector`, `open_agent_panel`, `set_stop_all_notice`, `agent_view_*`, `get_task_prompts`, `set_viewed_agent`, and `start_pending_recovery_restore`) are internal to Atomic's interactive TUI engine and either reject with `"requires an interactive host"` or are not intended for standalone RPC clients.
+Several additional commands on the internal TypeScript `RpcCommand` union (`open_task_inspector`, `open_agent_panel`, `set_stop_all_notice`, `agent_view_*`, `get_task_prompts`, `set_viewed_agent`, `start_pending_recovery_restore`, `leave_worktree_folder`, and `return_to_worktree_folder`) are internal to Atomic's interactive TUI engine and either reject with `"requires an interactive host"` or aren't intended for standalone RPC clients.
 </Note>
 
 ### Prompting
@@ -252,13 +253,208 @@ Key fields on `data`:
 - `compactionReason` / `compactionStartedAt`: present only while `isCompacting` is `true`, reporting why compaction started and its start timestamp in Unix epoch milliseconds.
 - `projectTrusted`: current project trust state (`true` or `false`; omitted while undecided). `pendingProjectResourcesTrusted` appears only during deferred interactive-engine startup while trust is pending.
 - `resourceErrors` / `resourceWarnings`: extension load failures and warnings from the last startup or reload.
-- `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but could not read, one message each.
+- `snapshots`: requested and effective worktree snapshot configuration (`RpcSnapshotsState`):
+  - `on` (`boolean`): requested snapshot switch.
+  - `active` (`boolean`): `true` only when `on` is `true` and valid storage is configured.
+  - `source`, `storageSource`, `chainSource?` (`"rpc" | "sdk" | "cli" | "env" | "project" | "global" | "default"`): setting provenance.
+  - `storage?` (`string`), `storageType?` (`"azure" | "s3" | "gcs" | "local"`), `chain?` (`string`), `engine` (`string`).
+  - `credential?` (`{ type: string, expiresAt?: string, source: "file" | "sdk" | "rpc" }`): non-secret credential metadata.
+  - `last?` (`{ snapshotId: string, savedAt: string, generation: number, baseId?: string, engine?: string }`): last saved snapshot.
+  - `configError?` (`{ code: SnapshotErrorCode, message: string }`): present when snapshot settings don't resolve.
+  - `lastCheck?` (`{ ok: boolean, code?: string, message: string, at: string }`): outcome of the session's last storage check (from `set_snapshots`) or save, with `at` as an ISO 8601 UTC timestamp. A failed save or check records `ok: false`, its `code`, and its `message`, and a later successful save or check replaces it with `ok: true`. Absent until a check or save runs; never changes `active`. Secrets are never included.
+
+Example `data.snapshots` field on `get_state` after a successful save:
+
+```json
+{
+  "on": true,
+  "active": true,
+  "source": "rpc",
+  "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a",
+  "storageType": "azure",
+  "storageSource": "rpc",
+  "chain": "workspace-1",
+  "chainSource": "rpc",
+  "engine": "auto",
+  "last": {
+    "snapshotId": "snap-01j...",
+    "savedAt": "2026-12-06T04:12:00.000Z",
+    "generation": 2,
+    "baseId": "base-9f2a...",
+    "engine": "metadata-only"
+  },
+  "lastCheck": {
+    "ok": true,
+    "message": "Saved generation 2 on chain workspace-1.",
+    "at": "2026-12-06T04:12:00.000Z"
+  }
+}
+```
+- `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but couldn't read, one message each.
 - `resourceOverlaps`: array of `{ resourceType: "tool" | "command" | "prompt" | "flag" | "shortcut", name: string, bundled: SourceInfo, inherited: SourceInfo }` diagnostics when a bundled resource overlaps an inherited one.
 - `resourceExtensions`: loaded extension descriptors (`{ path: string, sourceInfo?: SourceInfo, hidden: boolean }`).
 
 <Note>
 `get_state` reports the session path as `sessionLocation`, whereas `get_session_stats` reports it as `sessionFile`. Neither field is a `switch_session` target — pass `sessionId` to `switch_session`.
 </Note>
+
+#### set_snapshots
+
+Configure worktree snapshots for the current session (default, `persist: false`), or persist to `settings.json` when `persist: true` (using `scope`: `"global"` or `"project"`).
+
+Example request:
+
+```json
+{
+  "type": "set_snapshots",
+  "on": true,
+  "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a",
+  "chain": "workspace-1",
+  "credential": {
+    "type": "azure-sas",
+    "sas": "sv=2025-01-05&sr=d&sdd=2&sp=rcw&se=2026-12-05T13:00:00Z&sig=SIGNATURE",
+    "expiresAt": "2026-12-05T13:00:00Z"
+  },
+  "scope": "global",
+  "persist": false
+}
+```
+
+Replace `ACCOUNT_NAME` with your Azure storage account name and `SIGNATURE` with your short-lived prefix-scoped Shared Access Signature (SAS).
+
+Supported options:
+
+- `on` (optional boolean): request worktree snapshots on or off (passing `enabled` is refused with a typed `snapshot_error` telling you to use `on`). Snapshots are effectively on (`active: true` in `get_state.snapshots`) only when valid storage is also configured.
+- `storage` (optional string or `null`): credential-free snapshot storage URL (`az://`, `abfss://`, `https://...`, `s3://`, `gs://`, or `file://`), or `null` to clear.
+- `chain` (optional string or `null`): explicit chain key for this session, or `null` to clear.
+- `credential` (optional object): in-memory host-supplied credential (`azure-sas`, `aws-session`, or `gcs-token`). Never written to disk or echoed back.
+- `persist` (optional boolean, default `false`): when `true`, saves `snapshots.on` (removing any leftover 0.10.x `snapshots.enabled` key), `storage`, and `chain` to `settings.json` in `scope` (`"global"` or `"project"`).
+- `scope` (optional `"global" | "project"`): target settings file when `persist` is `true`.
+
+Returns `data` (`RpcSetSnapshotsResult`) matching `get_state.snapshots`, plus `check` when snapshots are active afterward:
+
+- `check?` (`{ ok: boolean, code?: string, message: string, latencyMs?: number }`): present when `active` is `true`. Atomic writes and reads back one test object in storage, as `atomic snapshots status --check` does, waiting at most 15 seconds. When the check fails, `ok` is `false` and `code` names the reason (for example `"credentials-missing"`, `"access-denied"`, `"storage-not-found"`, or `"unreachable"`).
+- `lastCheck?` (`{ ok: boolean, code?: string, message: string, at: string }`): updated with the outcome of `check` (`at` is an ISO 8601 UTC timestamp) and preserved on later `get_state.snapshots` replies until the next check or save.
+
+A failed `check` doesn't change `active` or `configError`, here or in later `get_state.snapshots` replies: they describe the settings, and the next save tries the storage again, so storage that refuses during the check (for example while an access grant propagates) can accept a later save. Until then, saves fail with the same code.
+
+Example response when settings are valid (`active: true`) but the storage check is refused:
+
+```json
+{
+  "type": "response",
+  "command": "set_snapshots",
+  "success": true,
+  "data": {
+    "on": true,
+    "active": true,
+    "source": "rpc",
+    "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a",
+    "storageType": "azure",
+    "storageSource": "rpc",
+    "chain": "workspace-1",
+    "chainSource": "rpc",
+    "engine": "auto",
+    "check": {
+      "ok": false,
+      "code": "access-denied",
+      "message": "Storage rejected writing the test object (HTTP 403).",
+      "latencyMs": 142
+    },
+    "lastCheck": {
+      "ok": false,
+      "code": "access-denied",
+      "message": "Storage rejected writing the test object (HTTP 403).",
+      "at": "2026-12-06T04:10:00.000Z"
+    }
+  }
+}
+```
+
+Invalid URLs, inline secrets, unsupported fields (such as `encryption`, which must be configured through `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `settings.json`, or the SDK before the session starts), or enabling snapshots without a configured `storage` URL fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+
+#### save_snapshot
+
+Quiesce and durably upload a chunked disk-image `.bdiff` snapshot of the active session's worktree, answering only after every chunk, manifest, and fenced chain head are durable.
+
+Example request:
+
+```json
+{
+  "type": "save_snapshot",
+  "reason": "release",
+  "stopBackgroundWork": true
+}
+```
+
+Supported options:
+
+- `reason` (optional): `"manual"` (default), `"release"`, or `"turn-end"`.
+- `stopBackgroundWork` (optional boolean): when `true`, stops background subagents and shells before capturing.
+- `newChain` (optional boolean): when `true`, starts a fresh chain at generation 1 when the prior chain head is missing (`conflict: "head-missing"`). Always refuses with `chain-conflict` (`conflict: "head-advanced"`) if a live head exists in storage.
+
+Refuses with `errorCode: "snapshot_error"` (`errorDetails: { code, retryable, conflict?, headGeneration?, expectedGeneration?, headUpdatedAt? }`) if a turn is streaming or save fails, or returns `data` matching `SnapshotSaveReport`. See [Worktree snapshots reference](/worktree-snapshots/reference).
+
+#### list_snapshots
+
+List every retained generation and the current store head summary (including opaque `attestation`) for the active or named chain.
+
+Example request:
+
+```json
+{
+  "type": "list_snapshots",
+  "chain": "workspace-1"
+}
+```
+
+Supported options and response:
+
+- `chain` (optional string): chain identifier to inspect (defaults to the active session chain).
+- Returns `data: { chain, head?, generations }`.
+
+#### rollback_snapshot
+
+Restore an earlier (or specified) generation on the active or named chain, mounting first and then publishing a new head at `head + 1` without deleting prior generations.
+
+Example request:
+
+```json
+{
+  "type": "rollback_snapshot",
+  "to": 1,
+  "chain": "workspace-1"
+}
+```
+
+Supported options and response:
+
+- `to` (required number or string): target generation number or snapshot ID.
+- `chain` (optional string): chain identifier (defaults to the active session chain).
+- Returns `data` matching `SnapshotRestoreReport`.
+
+#### fork_snapshot
+
+Create generation 1 of a new chain from a stored generation (`fromChain`) or from the active worktree's current local state (`newChain: true`). Refuses with `chain-conflict` if the target chain already has a live head.
+
+Example request:
+
+```json
+{
+  "type": "fork_snapshot",
+  "fromChain": "workspace-1",
+  "generation": 1,
+  "chain": "workspace-1-experiment"
+}
+```
+
+Supported options and response:
+
+- `fromChain` (optional string): source chain to fork from.
+- `newChain` (optional boolean): when `true` without `fromChain`, saves the current local worktree image as generation 1 of a new chain.
+- `generation` / `snapshotId` (optional): specific source generation or snapshot ID to fork.
+- `chain` (optional string): target chain ID (mints a random `chain-HEX` ID when omitted).
+- Returns `data` matching `ForkSnapshotReport`.
 
 #### get_usage
 
@@ -1940,9 +2136,11 @@ Events stream to stdout as JSON lines. Most events carry no `id`. Shell updates 
 | `summarization_retry_attempt_start` | Retried branch-summary request starts |
 | `summarization_retry_finished` | Branch-summary retry loop completed |
 | `task_cleanup_quarantined` | Background task cleanup failed and was quarantined (`taskId`, `resources`) |
+| `snapshot_saved` | Worktree snapshot saved durably (`reason`, `report`, optional `notice`) |
+| `snapshot_save_failed` | Worktree snapshot save failed, conflicted, or was skipped; emitted once per error code (`reason`, `report`, optional `notice`) |
+| `snapshot_restored` | Worktree snapshot open report emitted once per session after a mode subscribes (`report`, optional `notice`) |
 | `delivery_overdue` | A background task's completion notice has waited 60 s without reaching its session, once per notice (`kind`, `taskId`, `completionId`, `subagentSessionId?`, `agentName?`, `waitedMs`) |
 | `delivery_recovered` | A notice reported by `delivery_overdue` reached its session (same fields; `waitedMs` is the total wait) |
-| `worktree_snapshot_unavailable` | Worktree snapshot could not be captured (`reason`) |
 | `extension_error` | Extension threw an error or failed to load |
 | `shutdown_error` | Session disposal failed during shutdown (last line before exit) |
 | `blueprint_build_waiting` | Resume is waiting on another process's blueprint build of the same worktree (may arrive before the first response) |
@@ -2036,12 +2234,52 @@ Emitted when a PostgreSQL-backed session's ordered write queue waits on a droppe
 }
 ```
 
-`worktree_snapshot_unavailable`: emitted when a worktree snapshot could not be recorded for a turn:
+`snapshot_saved`, `snapshot_save_failed`, and `snapshot_restored`: emitted for worktree snapshot lifecycle events (`snapshot_restored` fires once per session after the mode binds with the session open report):
 
 ```json
 {
-  "type": "worktree_snapshot_unavailable",
-  "reason": {"name": "WorkspaceGitError", "code": "git-failed", "message": "...", "hint": "...", "retryable": false, "fields": {}}
+  "type": "snapshot_saved",
+  "reason": "turn-end",
+  "report": {
+    "saved": true,
+    "partial": false,
+    "snapshotId": "snap-...",
+    "chain": "workspace-1",
+    "generation": 2,
+    "baseId": "base-...",
+    "engine": "metadata-only",
+    "compression": "zstd",
+    "diffDataBytes": 8192,
+    "uploadedBytes": 4210,
+    "totalBytes": 21474836480,
+    "unchanged": false,
+    "omitted": [],
+    "notPreserved": [],
+    "ms": 48
+  }
+}
+{
+  "type": "snapshot_save_failed",
+  "reason": "manual",
+  "report": {
+    "saved": false,
+    "omitted": [],
+    "error": {
+      "name": "SnapshotError",
+      "code": "no-storage",
+      "message": "...",
+      "retryable": false
+    },
+    "ms": 2
+  }
+}
+{
+  "type": "snapshot_restored",
+  "report": {
+    "status": "conversation-only",
+    "why": "no-storage",
+    "message": "..."
+  }
 }
 ```
 
@@ -2050,12 +2288,21 @@ Emitted when a PostgreSQL-backed session's ordered write queue waits on a droppe
 Emitted when resuming a worktree whose environment blueprint build runs asynchronously behind the first turn (`blueprint_build_waiting` may arrive before the first command response if waiting on another process's build of the same worktree):
 
 ```json
-{"type": "blueprint_build_waiting", "root": "/home/u/.atomic/agent/worktree-snapshots/worktrees/...", "message": "Waiting for blueprint build..."}
+{
+  "type": "blueprint_build_waiting",
+  "root": "/home/dev/work/my-repo",
+  "message": "Waiting for blueprint build..."
+}
 {
   "type": "blueprint_build_finished",
   "sessionId": "abc123",
-  "roots": ["/home/u/.atomic/agent/worktree-snapshots/worktrees/..."],
-  "notices": [{"type": "warning", "message": "Partial build: step 2 exited with status 1"}]
+  "roots": ["/home/dev/work/my-repo"],
+  "notices": [
+    {
+      "type": "warning",
+      "message": "Partial build: step 2 exited with status 1"
+    }
+  ]
 }
 ```
 

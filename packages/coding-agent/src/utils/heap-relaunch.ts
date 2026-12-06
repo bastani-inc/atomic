@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { Socket } from "node:net";
 import { totalmem } from "node:os";
+import { parse } from "node:path";
 import { getHeapStatistics } from "node:v8";
 import { ENV_HEAP_MB, getEnvValue } from "../config.js";
 import { commandLineSetsHeapSize, engineHeapRuntimeArgs } from "../modes/interactive-engine/engine-heap.ts";
@@ -58,6 +59,13 @@ export function relaunchWithHeap(heapArgs: readonly string[], args: readonly str
 		stdio: LIFELINE ? ["inherit", "inherit", "inherit", "pipe"] : "inherit",
 		env: { ...process.env, [HEAP_RELAUNCHED_ENV]: "1", ...(LIFELINE ? { [LIFELINE_ENV]: "3" } : {}) },
 	});
+	// From here this process only waits for the child, so it leaves the folder it was started in: a snapshot save
+	// in the child detaches the worktree image, which a process whose current folder is inside it keeps busy.
+	try {
+		process.chdir(parse(process.execPath).root);
+	} catch {
+		// The process keeps its current folder.
+	}
 	// A spawn that fails at once (EMFILE) returns no stdio; the error handler below reports it.
 	(child.stdio?.[3] as Socket | null | undefined)?.on("error", () => {}).unref();
 	for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => child.kill(signal));

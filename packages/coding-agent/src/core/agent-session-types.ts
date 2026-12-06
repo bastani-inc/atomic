@@ -140,12 +140,33 @@ export type AgentSessionEvent =
 			resources: readonly ResourceFailure[];
 	  }
 	/**
-	 * Once per distinct reason a turn's worktree snapshot could not be recorded; the turn itself is unaffected. `reason`
-	 * is the typed error in JSON form, so it crosses RPC; `rehydrateWorkspaceError(reason)` restores its class.
+	 * A worktree snapshot was saved. `notice` is the line to show the user, when there is one: once per session, a
+	 * warning that the disk holding the worktree image is running out of room.
 	 */
 	| {
-			type: "worktree_snapshot_unavailable";
-			reason: import("./worktree-snapshot/errors.ts").SerializedWorkspaceError;
+			type: "snapshot_saved";
+			reason: import("./snapshots/types.js").SnapshotSaveReason;
+			report: Extract<import("./snapshots/types.js").SnapshotSaveReport, { saved: true }>;
+			notice?: string;
+	  }
+	/**
+	 * A worktree snapshot was not saved; the turn itself is unaffected. A turn-end failure is reported once per error
+	 * code until a save succeeds. `notice` is the line to show the user, when there is one.
+	 */
+	| {
+			type: "snapshot_save_failed";
+			reason: import("./snapshots/types.js").SnapshotSaveReason;
+			report: Extract<import("./snapshots/types.js").SnapshotSaveReport, { saved: false }>;
+			notice?: string;
+	  }
+	/**
+	 * The outcome of the worktree snapshot restore that ran while the session opened, once per session after a mode
+	 * subscribes. `notice` is the line to show the user, when there is one.
+	 */
+	| {
+			type: "snapshot_restored";
+			report: import("./snapshots/types.js").SnapshotRestoreReport;
+			notice?: string;
 	  };
 
 /** What a `delivery_overdue` or `delivery_recovered` event is about. */
@@ -318,8 +339,10 @@ export interface AgentSessionConfig {
 	 */
 	contextProjectionTransform?: (messages: AgentMessage[]) => AgentMessage[];
 	intercomPolicy?: import("./intercom-policy.ts").SessionIntercomPolicy;
-	/** Resolved worktree snapshot settings; default: the settings manager's `snapshots.*`. */
-	worktreeSnapshots?: import("./worktree-snapshot/types.ts").WorktreeSnapshotSettings;
+	/** SDK-level blockdiff snapshot options overriding settings.json and env vars for this session. */
+	snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
+	/** The outcome of the worktree snapshot restore that ran while the session opened, and the line to show about it. */
+	snapshotOpening?: import("./agent-session-snapshots.js").SessionSnapshotsOpening;
 }
 
 export interface ExtensionBindings {

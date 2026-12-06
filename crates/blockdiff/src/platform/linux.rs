@@ -60,6 +60,9 @@ const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 const EXT4_SUPER_MAGIC: i64 = 0xEF53;
 const TMPFS_MAGIC: i64 = 0x0102_1994;
 const OVERLAYFS_SUPER_MAGIC: i64 = 0x794C_7630;
+const SMB2_MAGIC_NUMBER: i64 = 0xFE53_4D42;
+const CIFS_MAGIC_NUMBER: i64 = 0xFF53_4D42;
+const NFS_SUPER_MAGIC: i64 = 0x6969;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -150,6 +153,9 @@ fn fs_info_from_statfs(buf: &libc::statfs) -> FsInfo {
 		EXT4_SUPER_MAGIC => "ext4",
 		TMPFS_MAGIC => "tmpfs",
 		OVERLAYFS_SUPER_MAGIC => "overlayfs",
+		SMB2_MAGIC_NUMBER => "smb2",
+		CIFS_MAGIC_NUMBER => "cifs",
+		NFS_SUPER_MAGIC => "nfs",
 		_ => "other",
 	};
 	// `statfs.f_bsize` is `i64` on glibc and `u64` on musl.
@@ -251,9 +257,11 @@ fn check_unsafe_fiemap_flags(
 	extents: &[RawFiemapExtent],
 	file_size: u64,
 ) -> Result<(), BlockdiffError> {
-	const UNSAFE_FLAGS: [(u32, &str, &str); 9] = [
+	// After `sync_file_all` + `FIEMAP_FLAG_SYNC`, `FIEMAP_EXTENT_UNWRITTEN` reads strictly as zeros
+	// on Linux XFS/btrfs/ext4 and is handled as zero bytes in `raw_to_extents` (not refused here),
+	// while every other unsafe flag (including combined `UNWRITTEN | DELALLOC`) remains refused.
+	const UNSAFE_FLAGS: [(u32, &str, &str); 8] = [
 		(FIEMAP_EXTENT_DELALLOC, "DELALLOC", "File has pending delayed allocations after fsync"),
-		(FIEMAP_EXTENT_UNWRITTEN, "UNWRITTEN", "File has unwritten preallocated extents within EOF"),
 		(
 			FIEMAP_EXTENT_NOT_ALIGNED,
 			"NOT_ALIGNED",
@@ -317,8 +325,16 @@ fn format_fiemap_flags(flags: u32) -> String {
 	if parts.is_empty() { "NONE".to_string() } else { parts.join("|") }
 }
 
+/// Converts validated FIEMAP extents to logical `Extent`s for `diff_ranges`.
+///
+/// Extents marked `FIEMAP_EXTENT_UNWRITTEN` (already fsynced and checked against all other unsafe
+/// flags) read as zeros and are omitted just like sparse holes, so:
+/// - target unwritten over base data -> range emitted (zeros copied into `.bdiff`, zeroing base);
+/// - target data over base unwritten -> range emitted (target bytes copied into `.bdiff`);
+/// - both unwritten or hole -> equal zeros, nothing emitted.
 fn raw_to_extents(raw: &[RawFiemapExtent]) -> Vec<Extent> {
 	raw.iter()
+		.filter(|e| (e.fe_flags & FIEMAP_EXTENT_UNWRITTEN) == 0)
 		.map(|e| Extent {
 			logical_offset: e.fe_logical,
 			physical_offset: e.fe_physical,
@@ -326,6 +342,33 @@ fn raw_to_extents(raw: &[RawFiemapExtent]) -> Vec<Extent> {
 			shared: (e.fe_flags & FIEMAP_EXTENT_SHARED) != 0,
 		})
 		.collect()
+}
+
+fn share_extent_at_same_offset(target: &[Extent], base: &[Extent], limit: u64) -> bool {
+	let mut ti = 0;
+	let mut bi = 0;
+	while let (Some(t), Some(b)) = (target.get(ti), base.get(bi)) {
+		let start = t.logical_offset.max(b.logical_offset);
+		if start >= limit {
+			break;
+		}
+		let target_end = t.logical_offset.saturating_add(t.length);
+		let base_end = b.logical_offset.saturating_add(b.length);
+		if t.shared
+			&& b.shared
+			&& start < target_end.min(base_end)
+			&& t.physical_offset.checked_add(start - t.logical_offset).is_some_and(|phys| {
+				Some(phys) == b.physical_offset.checked_add(start - b.logical_offset)
+			}) {
+			return true;
+		}
+		if target_end <= base_end {
+			ti += 1;
+		} else {
+			bi += 1;
+		}
+	}
+	false
 }
 
 fn ficlone(src: &File, dst: &File) -> io::Result<()> {
@@ -648,9 +691,37 @@ pub fn create_diff_metadata(
 	require_shared_with_base: bool,
 	verify: bool,
 ) -> Result<CreateResult, BlockdiffError> {
-	create_diff_metadata_with_cache(
+	let mut target = File::open(target_path).map_err(|err| {
+		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
+	})?;
+	create_diff_metadata_from_file_with_cache(
 		bdiff_output,
+		&mut target,
 		target_path,
+		false,
+		base_path,
+		require_shared_with_base,
+		verify,
+		global_probe_cache(),
+	)
+}
+
+/// Same as [`create_diff_metadata`], operating on an already-open `target` descriptor without
+/// reopening any path (safe for read-only root-owned clones received over `SCM_RIGHTS`).
+pub fn create_diff_metadata_from_file(
+	bdiff_output: &Path,
+	target: &mut File,
+	target_label: &Path,
+	is_fd_only: bool,
+	base_path: Option<&Path>,
+	require_shared_with_base: bool,
+	verify: bool,
+) -> Result<CreateResult, BlockdiffError> {
+	create_diff_metadata_from_file_with_cache(
+		bdiff_output,
+		target,
+		target_label,
+		is_fd_only,
 		base_path,
 		require_shared_with_base,
 		verify,
@@ -666,9 +737,14 @@ pub(crate) fn create_diff_metadata_cold_for_test(
 	require_shared_with_base: bool,
 	verify: bool,
 ) -> Result<CreateResult, BlockdiffError> {
-	create_diff_metadata_with_cache(
+	let mut target = File::open(target_path).map_err(|err| {
+		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
+	})?;
+	create_diff_metadata_from_file_with_cache(
 		bdiff_output,
+		&mut target,
 		target_path,
+		false,
 		base_path,
 		require_shared_with_base,
 		verify,
@@ -676,44 +752,73 @@ pub(crate) fn create_diff_metadata_cold_for_test(
 	)
 }
 
-fn create_diff_metadata_with_cache(
+#[allow(clippy::too_many_arguments)]
+fn create_diff_metadata_from_file_with_cache(
 	bdiff_output: &Path,
+	target: &mut File,
 	target_path: &Path,
+	is_fd_only: bool,
 	base_path: Option<&Path>,
 	require_shared_with_base: bool,
 	verify: bool,
 	cache: &ProbeCache,
 ) -> Result<CreateResult, BlockdiffError> {
-	let mut target = File::open(target_path).map_err(|err| {
-		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
-	})?;
 	let target_meta = target.metadata().map_err(|err| {
 		BlockdiffError::io(format!("Failed to stat '{}'", target_path.display()), err)
 	})?;
+	if !target_meta.is_file() {
+		return Err(BlockdiffError::invalid_input(format!(
+			"target '{}' is not a regular file",
+			target_path.display()
+		)));
+	}
 	let target_size = target_meta.len();
 	if target_size > i64::MAX as u64 {
 		return Err(BlockdiffError::invalid_input("target file size exceeds i64::MAX"));
 	}
 
 	let target_fs = statfs_fd(target.as_raw_fd(), target_path)?;
+	let check_metadata = |facts: &ProbeFacts| {
+		select_engine(TargetOs::Linux, target_fs.fs_type, facts, EngineRequest::MetadataOnly).map_err(
+			|err| {
+				if require_shared_with_base {
+					err
+				} else {
+					BlockdiffError::unsupported(format!(
+						"filesystem '{}': metadata-only requires Linux XFS (reflink=1) or btrfs; use --engine auto",
+						target_fs.fs_type
+					))
+				}
+			},
+		)
+	};
 	if !is_safe_cow_fs(target_fs.magic) {
-		let _ = select_engine(
-			TargetOs::Linux,
-			target_fs.fs_type,
-			&ProbeFacts::default(),
-			EngineRequest::MetadataOnly,
-		)?;
+		check_metadata(&ProbeFacts::default())?;
 	}
 	let dir = crate::atomic_file::parent_dir_of(target_path);
-	let mut outcome = probe_device_cow_divergence(dir, target_meta.dev(), target_fs.magic, cache);
-	// If the target lives on a read-only mount/directory while the output directory is writable on
-	// the same filesystem device, probe in the output directory instead.
+	let mut outcome = if is_fd_only {
+		CowProbeOutcome::NotWritable
+	} else {
+		probe_device_cow_divergence(dir, target_meta.dev(), target_fs.magic, cache)
+	};
+	// If the target lives on a read-only mount/directory (or was supplied as an fd only) while the
+	// output or base directory is writable on the same filesystem device, probe there instead.
 	if !matches!(outcome, CowProbeOutcome::Measured(f) if f.rewrite_verified) {
 		let out_dir = crate::atomic_file::parent_dir_of(bdiff_output);
 		if let Ok(out_meta) = std::fs::metadata(out_dir)
 			&& out_meta.dev() == target_meta.dev()
 		{
 			outcome = probe_device_cow_divergence(out_dir, target_meta.dev(), target_fs.magic, cache);
+		}
+	}
+	if !matches!(outcome, CowProbeOutcome::Measured(f) if f.rewrite_verified)
+		&& let Some(bp) = base_path
+	{
+		let base_dir = crate::atomic_file::parent_dir_of(bp);
+		if let Ok(base_dir_meta) = std::fs::metadata(base_dir)
+			&& base_dir_meta.dev() == target_meta.dev()
+		{
+			outcome = probe_device_cow_divergence(base_dir, target_meta.dev(), target_fs.magic, cache);
 		}
 	}
 	let facts = match outcome {
@@ -725,10 +830,10 @@ fn create_diff_metadata_with_cache(
 			)));
 		},
 	};
-	let _ = select_engine(TargetOs::Linux, target_fs.fs_type, &facts, EngineRequest::MetadataOnly)?;
-	check_not_xfs_realtime(&target, target_path, target_fs.magic)?;
+	check_metadata(&facts)?;
+	check_not_xfs_realtime(target, target_path, target_fs.magic)?;
 
-	let target_raw = read_raw_fiemap(&target, target_path)?;
+	let target_raw = read_raw_fiemap(target, target_path)?;
 	check_unsafe_fiemap_flags(&target_raw, target_size)?;
 	let target_extents = raw_to_extents(&target_raw);
 
@@ -760,8 +865,11 @@ fn create_diff_metadata_with_cache(
 		let base_raw = read_raw_fiemap(&base, bp)?;
 		check_unsafe_fiemap_flags(&base_raw, b_size)?;
 		let b_exts = raw_to_extents(&base_raw);
-		let any_shared = target_extents.iter().any(|e| e.shared) && b_exts.iter().any(|e| e.shared);
-		if require_shared_with_base && !any_shared && target_size > 0 && b_size > 0 {
+		let any_shared =
+			share_extent_at_same_offset(&target_extents, &b_exts, target_size.min(b_size));
+		let both_all_zero = target_extents.is_empty() && b_exts.is_empty();
+		if require_shared_with_base && !any_shared && !both_all_zero && target_size > 0 && b_size > 0
+		{
 			return Err(BlockdiffError::unsupported(
 				"no shared CoW extents between target and base (for example reflink=0 or separate copy); using content diffing",
 			));
@@ -779,7 +887,7 @@ fn create_diff_metadata_with_cache(
 		.checked_add(diff_data_bytes)
 		.ok_or_else(|| BlockdiffError::corrupt("bdiff file size overflows u64"))?;
 
-	let target_mode = file_permission_mode(&target);
+	let target_mode = if is_fd_only { None } else { file_permission_mode(target) };
 	let mut temp = TempOutput::create_next_to(bdiff_output, "create")?;
 	temp.file_mut().write_all(&header_bytes).map_err(|err| {
 		BlockdiffError::io(
@@ -792,7 +900,7 @@ fn create_diff_metadata_with_cache(
 	let temp_path = temp.path().to_path_buf();
 	for range in &header.ranges {
 		copy_range(
-			&mut target,
+			target,
 			target_path,
 			Some(range.logical_offset),
 			temp.file_mut(),

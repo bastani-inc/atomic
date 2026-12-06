@@ -7,7 +7,11 @@
 
 import { AzureSnapshotObjectStore } from "./azure.js";
 import { CachedSnapshotObjectStore, DEFAULT_SNAPSHOT_CACHE_MAX_BYTES } from "./cache.js";
-import { EncryptedSnapshotObjectStore, loadSnapshotEncryptionKey } from "./encryption.js";
+import {
+	assertSnapshotEncryptionOptions,
+	EncryptedSnapshotObjectStore,
+	loadSnapshotEncryptionKey,
+} from "./encryption.js";
 import { SnapshotConfigError } from "./errors.js";
 import { GcsSnapshotObjectStore } from "./gcs.js";
 import { LocalSnapshotObjectStore } from "./local.js";
@@ -59,6 +63,12 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 		tuning: validatedTuning,
 	};
 
+	assertSnapshotEncryptionOptions(options.encryption);
+	const encryptionKey =
+		options.encryption !== undefined && options.encryption.mode === "aes-256-gcm"
+			? await loadSnapshotEncryptionKey(options.encryption, options.env)
+			: undefined;
+
 	let rawStore: SnapshotObjectStore;
 	const customFactory = customProviders.get(parsed.canonicalUrl.slice(0, parsed.canonicalUrl.indexOf(":")));
 	if (customFactory !== undefined) {
@@ -83,9 +93,8 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 
 	let store: SnapshotObjectStore = rawStore;
 
-	if (options.encryption !== undefined && options.encryption.mode === "aes-256-gcm") {
-		const keyBytes = await loadSnapshotEncryptionKey(options.encryption, options.env);
-		store = new EncryptedSnapshotObjectStore(store, keyBytes, options.cacheDir);
+	if (encryptionKey !== undefined) {
+		store = new EncryptedSnapshotObjectStore(store, encryptionKey, options.cacheDir);
 	}
 
 	if (options.cacheDir !== undefined && options.cacheDir.trim() !== "") {

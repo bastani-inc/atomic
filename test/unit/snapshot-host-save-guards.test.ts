@@ -1,0 +1,667 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+import {
+	appendFileSync,
+	chmodSync,
+	closeSync,
+	existsSync,
+	openSync,
+	readdirSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, test } from "vitest";
+import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
+import {
+	initSnapshotWorktree,
+	listSnapshotGenerations,
+	restoreSnapshotInternal,
+	type SnapshotSaveEvent,
+	saveSnapshot,
+	saveSnapshotInternal,
+	toSnapshotError,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	assertNoSecretsInChangedRanges,
+	readSecretScanValues,
+} from "../../packages/coding-agent/src/core/snapshots/secret-scan.js";
+import {
+	BLOCK,
+	createMockMount,
+	createSnapshotSandbox,
+	type MockMountOptions,
+	prepareTestBase,
+	removeSnapshotSandboxes,
+	snapshotSettings,
+	writeImageBlock,
+} from "../helpers/snapshot-image-fixtures.js";
+
+afterEach(() => {
+	removeSnapshotSandboxes();
+});
+
+const CHAIN = "host-guards";
+const SECRET = "ghs_hostguard_7f3a9c21d0b84e56";
+
+function writeBytes(path: string, offset: number, bytes: Buffer): void {
+	const fd = openSync(path, "r+");
+	try {
+		writeSync(fd, bytes, 0, bytes.length, offset);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** A value's bytes as a program on the guest would store it: UTF-8, or UTF-16 in either byte order. */
+const ENCODINGS = {
+	"UTF-8": (text: string) => Buffer.from(text, "utf8"),
+	"UTF-16LE": (text: string) => Buffer.from(text, "utf16le"),
+	"UTF-16BE": (text: string) => Buffer.from(text, "utf16le").swap16(),
+} as const;
+
+function writeSecretsFile(dir: string, values: readonly unknown[], mode = 0o600): string {
+	const path = join(dir, `secrets-${Math.random().toString(16).slice(2)}.json`);
+	writeFileSync(path, JSON.stringify({ values }), { mode });
+	chmodSync(path, mode);
+	return path;
+}
+
+function filesUnder(dir: string): string[] {
+	if (!existsSync(dir)) return [];
+	return readdirSync(dir, { recursive: true, withFileTypes: true })
+		.filter((entry) => entry.isFile())
+		.map((entry) => join(entry.parentPath, entry.name))
+		.sort();
+}
+
+async function savedChain(mockOptions: MockMountOptions = {}, extraSettings: object = {}) {
+	const sandbox = createSnapshotSandbox("atomic-host-guards-");
+	const mock = createMockMount(mockOptions);
+	const snapshots = snapshotSettings(sandbox, mock.controller, extraSettings);
+	const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
+	const prepared = await prepareTestBase(sandbox, mock.controller);
+	const mountA = sandbox.mount("a");
+	const init = await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+	writeImageBlock(init.imagePath, BLOCK * 4, 0xaa);
+	const gen1 = await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common });
+	if (!gen1.saved) throw gen1.error;
+	return { sandbox, mock, common, mountA, imageA: init.imagePath };
+}
+
+async function headGeneration(env: Awaited<ReturnType<typeof savedChain>>): Promise<number | undefined> {
+	return (await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common })).head?.generation;
+}
+
+describe("the secrets file a host passes to save", () => {
+	test("reads a 0600 file it owns, keeping every value in the file's order", async () => {
+		const sandbox = createSnapshotSandbox();
+		const values = await readSecretScanValues(writeSecretsFile(sandbox.root, [SECRET, "second-value", SECRET]));
+		assert.deepEqual(
+			values.map((v) => v.toString("utf8")),
+			[SECRET, "second-value", SECRET],
+		);
+	});
+
+	// Mode, owner and links are checked on Linux and macOS.
+	const onWindows = process.platform === "win32";
+	const refusals: readonly {
+		readonly name: string;
+		readonly make: (dir: string) => string;
+		readonly why: RegExp;
+		readonly posix?: true;
+	}[] = [
+		{
+			name: "a file others can read",
+			make: (dir) => writeSecretsFile(dir, [SECRET], 0o644),
+			why: /mode is 644/u,
+			posix: true,
+		},
+		{
+			name: "a symbolic link",
+			posix: true,
+			make: (dir) => {
+				const link = join(dir, "link.json");
+				symlinkSync(writeSecretsFile(dir, [SECRET]), link);
+				return link;
+			},
+			why: /symbolic link/u,
+		},
+		{ name: "a missing file", make: (dir) => join(dir, "absent.json"), why: /doesn't exist/u },
+		{
+			// JSON can carry half of a UTF-16 surrogate pair, which has no UTF-8 form, so no form the scan matches is the value.
+			name: "a value with an unpaired surrogate",
+			make: (dir) => writeSecretsFile(dir, [SECRET, "half-\ud800-of-a-pair"]),
+			why: /value #2 is not valid Unicode text/u,
+		},
+		{
+			name: "a path through a file, which can't be opened",
+			posix: true,
+			make: (dir) => join(writeSecretsFile(dir, [SECRET]), "values.json"),
+			why: /: it can't be opened \(ENOTDIR\)\. Nothing was saved\.$/u,
+		},
+		{
+			name: "a file larger than 1 MiB",
+			make: (dir) => {
+				const path = writeSecretsFile(dir, [SECRET]);
+				appendFileSync(path, " ".repeat(1024 * 1024));
+				return path;
+			},
+			why: /: it is larger than 1048576 bytes\. Nothing was saved\.$/u,
+		},
+		{ name: "an empty list", make: (dir) => writeSecretsFile(dir, []), why: /list is empty/u },
+		{ name: "an empty value", make: (dir) => writeSecretsFile(dir, [SECRET, ""]), why: /value #2/u },
+		{
+			name: "a value too short to tell from ordinary data",
+			make: (dir) => writeSecretsFile(dir, [SECRET, "1234567"]),
+			why: /value #2 is shorter than 8 bytes/u,
+		},
+		{
+			name: "text that is not JSON",
+			make: (dir) => {
+				const path = join(dir, "plain.txt");
+				writeFileSync(path, SECRET, { mode: 0o600 });
+				return path;
+			},
+			why: /not JSON/u,
+		},
+	];
+	test.skipIf(process.platform === "win32")(
+		"refuses a named pipe nobody writes to at once, without waiting for a writer",
+		async () => {
+			const sandbox = createSnapshotSandbox();
+			const fifo = join(sandbox.root, "secrets.fifo");
+			execFileSync("mkfifo", ["-m", "600", fifo]);
+			const outcome = await Promise.race([
+				readSecretScanValues(fifo).then(
+					() => "read",
+					(e: unknown) => toSnapshotError(e),
+				),
+				new Promise<string>((resolveLater) => setTimeout(() => resolveLater("still waiting"), 5_000).unref()),
+			]);
+			assert.ok(typeof outcome !== "string", `expected a refusal, got: ${String(outcome)}`);
+			assert.equal(outcome.code, "invalid-setting");
+			assert.match(outcome.message, /not a regular file/u);
+		},
+	);
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"refuses a file it may not read as permission denied, not as a link",
+		async () => {
+			const sandbox = createSnapshotSandbox();
+			const path = writeSecretsFile(sandbox.root, [SECRET], 0o000);
+			const error = await readSecretScanValues(path).then(
+				() => undefined,
+				(e: unknown) => toSnapshotError(e),
+			);
+			assert.equal(
+				error?.message,
+				`The secrets file "${path}" can't be used: permission denied. Nothing was saved.`,
+			);
+		},
+	);
+
+	test("reads a file of exactly 1 MiB, the most it reads", async () => {
+		const sandbox = createSnapshotSandbox();
+		const path = writeSecretsFile(sandbox.root, [SECRET]);
+		appendFileSync(path, " ".repeat(1024 * 1024 - statSync(path).size));
+		assert.equal(statSync(path).size, 1024 * 1024);
+		const values = await readSecretScanValues(path);
+		assert.deepEqual(
+			values.map((v) => v.toString("utf8")),
+			[SECRET],
+		);
+	});
+
+	for (const refusal of refusals) {
+		test.skipIf(refusal.posix === true && onWindows)(
+			`refuses ${refusal.name} with invalid-setting, never naming a value`,
+			async () => {
+				const sandbox = createSnapshotSandbox();
+				const error = await readSecretScanValues(refusal.make(sandbox.root)).then(
+					() => undefined,
+					(e: unknown) => toSnapshotError(e),
+				);
+				assert.ok(error, "expected a refusal");
+				assert.equal(error.code, "invalid-setting");
+				assert.match(error.message, refusal.why);
+				assert.doesNotMatch(error.message, new RegExp(SECRET, "u"));
+			},
+		);
+	}
+});
+
+describe("scanning the changed ranges of an image", () => {
+	test("finds a value that crosses the edge between two reads of a long changed range", async () => {
+		const sandbox = createSnapshotSandbox();
+		const image = join(sandbox.root, "long.img");
+		const size = 16 * 1024 * 1024;
+		writeFileSync(image, Buffer.alloc(size, 0x20));
+		const value = Buffer.from("SPLITVAL");
+		// One read covers 8 MiB plus 7 bytes; the next starts 7 bytes before that end.
+		writeBytes(image, 8 * 1024 * 1024 + 3, value);
+		const error = await assertNoSecretsInChangedRanges({
+			source: { path: image },
+			ranges: [{ offset: 0, length: size }],
+			size,
+			values: [value],
+		}).then(
+			() => undefined,
+			(e: unknown) => toSnapshotError(e),
+		);
+		assert.equal(error?.code, "secret-in-diff");
+		assert.match(error?.message ?? "", /value #1 .* at byte 8388611 /u);
+	});
+
+	for (const [encoding, encode] of Object.entries(ENCODINGS)) {
+		test(`finds a ${encoding} copy that crosses the edge between two reads, and names its encoding`, async () => {
+			const sandbox = createSnapshotSandbox();
+			const image = join(sandbox.root, "long.img");
+			const size = 16 * 1024 * 1024;
+			writeFileSync(image, Buffer.alloc(size, 0x20));
+			// The second read starts at 8 MiB. This copy starts 4 bytes before it, and its UTF-16 forms end past
+			// 8 MiB + 7, where a read overlap sized for the 8-byte UTF-8 value would end the first read.
+			writeBytes(image, 8 * 1024 * 1024 - 4, encode("SPLITVAL"));
+			const error = await assertNoSecretsInChangedRanges({
+				source: { path: image },
+				ranges: [{ offset: 0, length: size }],
+				size,
+				values: [Buffer.from("SPLITVAL")],
+			}).then(
+				() => undefined,
+				(e: unknown) => toSnapshotError(e),
+			);
+			assert.equal(error?.code, "secret-in-diff");
+			assert.match(error?.message ?? "", new RegExp(`value #1 \\(${encoding}\\) .* at byte 8388604 `, "u"));
+		});
+	}
+
+	test("ignores a value that lies wholly in unchanged bytes next to a changed range", async () => {
+		const sandbox = createSnapshotSandbox();
+		const image = join(sandbox.root, "edge.img");
+		writeFileSync(image, Buffer.alloc(4 * BLOCK, 0x20));
+		writeBytes(image, BLOCK - 6, Buffer.from("NEARBY"));
+		await assertNoSecretsInChangedRanges({
+			source: { path: image },
+			ranges: [{ offset: BLOCK, length: BLOCK }],
+			size: 4 * BLOCK,
+			values: [Buffer.from("NEARBY"), Buffer.from("a-much-longer-value-widens")],
+		});
+	});
+
+	test("refuses when the image can't be read in full, rather than passing", async () => {
+		const sandbox = createSnapshotSandbox();
+		const image = join(sandbox.root, "short.img");
+		writeFileSync(image, Buffer.alloc(BLOCK, 0x20));
+		const error = await assertNoSecretsInChangedRanges({
+			source: { path: image },
+			ranges: [{ offset: 0, length: 2 * BLOCK }],
+			size: 2 * BLOCK,
+			values: [Buffer.from("anything")],
+		}).then(
+			() => undefined,
+			(e: unknown) => toSnapshotError(e),
+		);
+		assert.equal(error?.code, "io");
+		assert.match(error?.message ?? "", /couldn't read the image/u);
+	});
+});
+
+describe("saving with a secret scan", () => {
+	test("refuses with secret-in-diff when a changed block holds a listed value, uploading nothing", async () => {
+		const env = await savedChain();
+		const storeBefore = filesUnder(env.sandbox.storeDir);
+		writeBytes(env.imageA, BLOCK * 6 + 100, Buffer.from(`token=${SECRET}\n`));
+		const callsBefore = env.mock.calls.length;
+
+		const report = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			scanSecretsFile: writeSecretsFile(env.sandbox.root, ["unrelated-value", SECRET]),
+			...env.common,
+		});
+
+		assert.equal(report.saved, false);
+		if (report.saved) throw new Error("unreachable");
+		assert.equal(report.error.code, "secret-in-diff");
+		assert.match(report.error.message, /value #2 .*nothing was uploaded/u);
+		assert.doesNotMatch(report.error.message, new RegExp(SECRET, "u"));
+		// The fix a deleted file needs too, and never a save that skips the scan.
+		assert.match(
+			report.error.message,
+			/Overwrite the value where it is.*free space.*save again with the same scan\.$/su,
+		);
+		assert.deepEqual(env.mock.calls.slice(callsBefore), ["checkpoint", "release"]);
+		assert.deepEqual(filesUnder(env.sandbox.storeDir), storeBefore);
+		assert.equal(await headGeneration(env), 1);
+	});
+
+	for (const encoding of ["UTF-16LE", "UTF-16BE"] as const) {
+		test(`refuses with secret-in-diff when a changed block holds only a ${encoding} copy, uploading nothing`, async () => {
+			const env = await savedChain();
+			const storeBefore = filesUnder(env.sandbox.storeDir);
+			// No zero byte next to the copy: one would complete the other byte order's form of an ASCII value too.
+			writeImageBlock(env.imageA, BLOCK * 6, 0xcd);
+			writeBytes(env.imageA, BLOCK * 6 + 100, ENCODINGS[encoding](SECRET));
+			const callsBefore = env.mock.calls.length;
+
+			const report = await saveSnapshotInternal({
+				cwd: env.mountA,
+				chain: CHAIN,
+				scanSecretsFile: writeSecretsFile(env.sandbox.root, [SECRET]),
+				...env.common,
+			});
+
+			assert.equal(report.saved, false);
+			if (report.saved) throw new Error("unreachable");
+			assert.equal(report.error.code, "secret-in-diff");
+			assert.match(report.error.message, new RegExp(`value #1 \\(${encoding}\\) .*nothing was uploaded`, "u"));
+			assert.doesNotMatch(report.error.message, new RegExp(SECRET, "u"));
+			assert.deepEqual(env.mock.calls.slice(callsBefore), ["checkpoint", "release"]);
+			assert.deepEqual(filesUnder(env.sandbox.storeDir), storeBefore);
+			assert.equal(await headGeneration(env), 1);
+		});
+	}
+
+	test("numbers a found value by its position in the secrets file, duplicates included", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 6, 0xcd);
+		writeBytes(env.imageA, BLOCK * 6 + 100, ENCODINGS["UTF-16BE"](SECRET));
+
+		const report = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			scanSecretsFile: writeSecretsFile(env.sandbox.root, ["unrelated-value", "unrelated-value", SECRET]),
+			...env.common,
+		});
+
+		assert.equal(report.saved, false);
+		if (report.saved) throw new Error("unreachable");
+		assert.equal(report.error.code, "secret-in-diff");
+		assert.match(report.error.message, /value #3 \(UTF-16BE\) /u);
+	});
+
+	test("refuses a value that starts in unchanged base bytes and ends in a changed block", async () => {
+		const env = await savedChain();
+		// The base's first block is filled with 0x11, so its last four bytes are unchanged base data.
+		writeBytes(env.imageA, BLOCK, Buffer.from("TAIL-of-the-secret"));
+		const straddling = `\u0011\u0011\u0011\u0011TAIL-of`;
+
+		const report = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			scanSecretsFile: writeSecretsFile(env.sandbox.root, [straddling]),
+			...env.common,
+		});
+
+		assert.equal(report.saved, false);
+		if (report.saved) throw new Error("unreachable");
+		assert.equal(report.error.code, "secret-in-diff");
+		assert.match(report.error.message, /at byte 4092 /u);
+		assert.equal(await headGeneration(env), 1);
+	});
+
+	test("refuses a save that would also upload a new base, which the scan can't read, uploading nothing", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-guards-");
+		const mock = createMockMount();
+		const common = { snapshots: snapshotSettings(sandbox, mock.controller), agentDir: sandbox.agentDir, env: {} };
+		const baseImage = join(sandbox.root, "base.img");
+		writeFileSync(baseImage, Buffer.alloc(4 * BLOCK, 0x20));
+		writeBytes(baseImage, BLOCK, Buffer.from(SECRET));
+		const image = join(sandbox.root, "worktree.img");
+		writeFileSync(image, Buffer.alloc(4 * BLOCK, 0x20));
+		const storeBefore = filesUnder(sandbox.storeDir);
+
+		const report = await saveSnapshotInternal({
+			cwd: sandbox.mount("a"),
+			chain: CHAIN,
+			imagePath: image,
+			baseImagePath: baseImage,
+			scanSecretsFile: writeSecretsFile(sandbox.root, [SECRET]),
+			...common,
+		});
+
+		assert.equal(report.saved, false);
+		if (report.saved) throw new Error("unreachable");
+		assert.equal(report.error.code, "invalid-setting");
+		assert.match(report.error.message, /can't also upload a new base/u);
+		assert.deepEqual(filesUnder(sandbox.storeDir), storeBefore);
+	});
+
+	test("saves when no listed value is in the changed data", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 7, 0xcd);
+
+		const report = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			scanSecretsFile: writeSecretsFile(env.sandbox.root, [SECRET]),
+			...env.common,
+		});
+
+		assert.equal(report.saved, true);
+		assert.equal(await headGeneration(env), 2);
+	});
+
+	test("refuses before checkpointing when the secrets file can't be used", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 7, 0xcd);
+		const callsBefore = env.mock.calls.length;
+
+		const report = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			scanSecretsFile: writeSecretsFile(env.sandbox.root, []),
+			...env.common,
+		});
+
+		assert.equal(report.saved, false);
+		if (report.saved) throw new Error("unreachable");
+		assert.equal(report.error.code, "invalid-setting");
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+	});
+});
+
+describe("the checkpoint-captured event", () => {
+	test("is reported once, with the new generation and the helper's attestation, before the manifest is written", async () => {
+		const env = await savedChain({ attestation: ({ generation }) => ({ signedFor: generation }) });
+		writeImageBlock(env.imageA, BLOCK * 7, 0xcd);
+		const order: string[] = [];
+		const events: SnapshotSaveEvent[] = [];
+
+		const report = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			onEvent: (event) => {
+				events.push(event);
+				order.push("event");
+			},
+			onBeforeManifestPut: () => {
+				order.push("manifest");
+			},
+			...env.common,
+		});
+
+		assert.equal(report.saved, true);
+		assert.deepEqual(events, [{ type: "checkpoint-captured", generation: 2, attestation: { signedFor: 2 } }]);
+		assert.deepEqual(order, ["event", "manifest"]);
+	});
+});
+
+describe("the head a host save expects", () => {
+	test("--head-must-be refuses another head before the checkpoint, and the head stays", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 7, 0xcd);
+		const callsBefore = env.mock.calls.length;
+
+		const report = await saveSnapshotInternal({ cwd: env.mountA, chain: CHAIN, headMustBe: 2, ...env.common });
+
+		assert.equal(report.saved, false);
+		if (report.saved) throw new Error("unreachable");
+		assert.equal(report.error.code, "chain-conflict");
+		assert.equal(report.error.headGeneration, 1);
+		assert.equal(report.error.expectedGeneration, 2);
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+		assert.equal(await headGeneration(env), 1);
+	});
+
+	test("--head-must-be with the stored head publishes exactly the next generation", async () => {
+		const env = await savedChain({ attestation: ({ generation }) => ({ signedFor: generation }) });
+		writeImageBlock(env.imageA, BLOCK * 7, 0xcd);
+
+		const report = await saveSnapshotInternal({ cwd: env.mountA, chain: CHAIN, headMustBe: 1, ...env.common });
+
+		assert.equal(report.saved, true, report.saved ? "" : report.error.message);
+		if (!report.saved) throw new Error("unreachable");
+		assert.equal(report.generation, 2);
+		assert.deepEqual(report.attestation, { signedFor: 2 });
+	});
+
+	test("a save whose head moves after its checkpoint publishes nothing, not a later generation", async () => {
+		const env = await savedChain({ attestation: ({ generation }) => ({ signedFor: generation }) });
+		const mountB = env.sandbox.mount("b");
+		const restored = await restoreSnapshotInternal({ cwd: mountB, chain: CHAIN, ...env.common });
+		assert.equal(restored.status, "restored");
+		if (restored.status !== "restored") throw new Error("unreachable");
+		writeImageBlock(env.imageA, BLOCK * 7, 0xcd);
+		let competing: Awaited<ReturnType<typeof saveSnapshot>> | undefined;
+
+		const report = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			headMustBe: 1,
+			onBeforeManifestPut: async () => {
+				writeImageBlock(restored.imagePath, BLOCK * 8, 0xee);
+				competing = await saveSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+			},
+			...env.common,
+		});
+
+		assert.equal(competing?.saved, true);
+		assert.equal(report.saved, false);
+		if (report.saved) throw new Error("unreachable");
+		assert.equal(report.error.code, "chain-conflict");
+		const listed = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(listed.head?.generation, 2);
+		assert.equal(listed.head?.snapshotId, competing?.saved ? competing.snapshotId : undefined);
+	});
+});
+
+describe("stopping a save", () => {
+	test("an abort after the checkpoint releases it, reports aborted, and leaves the head alone", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 7, 0xcd);
+		const stop = new AbortController();
+		const callsBefore = env.mock.calls.length;
+
+		const report = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			signal: stop.signal,
+			onEvent: () => stop.abort(),
+			...env.common,
+		});
+
+		assert.equal(report.saved, false);
+		if (report.saved) throw new Error("unreachable");
+		assert.equal(report.error.code, "aborted");
+		assert.deepEqual(env.mock.calls.slice(callsBefore), ["checkpoint", "release"]);
+		assert.equal(await headGeneration(env), 1);
+	});
+});
+
+describe("saving through a mount helper", () => {
+	test("never reads the --image file or writes scratch files beside it", async () => {
+		const env = await savedChain({}, { mountHelper: "/run/no-such-helper.sock" });
+		// The helper's checkpoint reads its own copy, so the image file the host names may be gone.
+		const liveCopy = join(env.sandbox.root, "helper-live.img");
+		const { copyFileSync, mkdirSync } = await import("node:fs");
+		copyFileSync(env.imageA, liveCopy);
+		writeImageBlock(liveCopy, BLOCK * 7, 0xcd);
+		const checkpoint = env.mock.controller.checkpoint!;
+		env.mock.controller.checkpoint = (ctx) => checkpoint({ ...ctx, imagePath: liveCopy });
+		const helperImages = join(env.sandbox.root, "helper-images");
+		mkdirSync(helperImages);
+		const namedImage = join(helperImages, "wt1.img");
+
+		const report = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			imagePath: namedImage,
+			...env.common,
+		});
+
+		assert.equal(report.saved, true, report.saved ? "" : report.error.message);
+		assert.equal(await headGeneration(env), 2);
+		assert.deepEqual(readdirSync(helperImages), []);
+	});
+});
+
+describe("atomic snapshots save from a host", () => {
+	async function hostRun(stopOnEvent: boolean) {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 7, 0xcd);
+		const signals = new EventEmitter();
+		const lines: string[] = [];
+		const code = await runSnapshotsCommand(
+			[
+				"host",
+				"save",
+				"--worktree",
+				env.mountA,
+				"--image",
+				env.imageA,
+				"--storage",
+				env.sandbox.storeUrl,
+				"--json-events",
+			],
+			{
+				cwd: env.sandbox.root,
+				agentDir: env.sandbox.agentDir,
+				env: {
+					ATOMIC_SNAPSHOTS: "1",
+					ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags",
+					ATOMIC_SNAPSHOTS_CHAIN: CHAIN,
+					ATOMIC_SNAPSHOTS_IMAGE_DIR: env.sandbox.imageDir,
+					ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: env.sandbox.baseCacheDir,
+				},
+				signals,
+				stdout: (line) => {
+					lines.push(line);
+					if (stopOnEvent && line.includes("checkpoint-captured")) signals.emit("SIGTERM", "SIGTERM");
+				},
+				stderr: (line) => lines.push(`stderr: ${line}`),
+			},
+		);
+		return { env, code, lines, signals };
+	}
+
+	test("--json-events prints one event line, then one result line", async () => {
+		const { code, lines, signals } = await hostRun(false);
+
+		assert.equal(code, 0, lines.join("\n"));
+		assert.equal(lines.length, 2, lines.join("\n"));
+		const event = JSON.parse(lines[0]!) as Record<string, unknown>;
+		const result = JSON.parse(lines[1]!) as Record<string, unknown>;
+		assert.deepEqual(event, { type: "event", event: "checkpoint-captured", generation: 2 });
+		assert.equal(result.type, "result");
+		assert.equal(result.saved, true);
+		assert.equal(result.generation, 2);
+		assert.equal(signals.listenerCount("SIGTERM"), 0);
+		assert.equal(signals.listenerCount("SIGINT"), 0);
+	});
+
+	test("SIGTERM during the save reports aborted, exits 143, and leaves the head where it was", async () => {
+		const { env, code, lines } = await hostRun(true);
+
+		assert.equal(code, 143, lines.join("\n"));
+		const result = JSON.parse(lines.at(-1)!) as { type: string; saved: boolean; error: { code: string } };
+		assert.equal(result.type, "result");
+		assert.equal(result.saved, false);
+		assert.equal(result.error.code, "aborted");
+		assert.equal(await headGeneration(env), 1);
+	});
+});

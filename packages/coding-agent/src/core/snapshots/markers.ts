@@ -1,0 +1,571 @@
+/**
+ * Worktree-image local markers and mountpoint registry stored outside the mounted worktree under
+ * `<imageDir>`:
+ * - `<imageDir>/mounts.json`: maps normalized `mountPoint` paths to `<worktreeId>` directories.
+ * - `<imageDir>/<worktreeId>/chain.json`: records chain id, fencing generation, snapshotId,
+ *   manifestSha256, base identity, image path, stat stamp, and format for this worktree.
+ * - `<imageDir>/<worktreeId>/restore.json`: written before wake replaces the worktree image and
+ *   removed only after mount succeeds so interrupted restores are detected before any save.
+ */
+
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, open, readdir, readFile, readlink, realpath, rename, rm, unlink } from "node:fs/promises";
+import { hostname } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import type { BackingFileStatStamp } from "./image-platform.js";
+import { assertPrivateStateFolder, ensurePrivateStateFolder } from "./private-state.js";
+import { type BlockdiffActiveEngine, SnapshotError, type WorktreeImageFormat } from "./types.js";
+
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
+const WORKTREE_ID_PATTERN = /^wt-[0-9a-f]{24}$/u;
+
+/** Verifies that `candidatePath` stays strictly inside `rootDir` (and is not a symlink escape). */
+export function isPathConfinedUnder(rootDir: string, candidatePath: string): boolean {
+	const root = resolve(rootDir);
+	const target = resolve(candidatePath);
+	const rel = relative(root, target);
+	return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+/** Verifies `candidatePath` is confined under `rootDir` and rejects symlinks along the path. */
+export async function assertConfinedImagePath(rootDir: string, candidatePath: string): Promise<string> {
+	const resolvedRoot = resolve(rootDir);
+	const resolvedCandidate = resolve(candidatePath);
+	if (!isPathConfinedUnder(resolvedRoot, resolvedCandidate)) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Stored worktree image path "${candidatePath}" escapes snapshot image directory "${resolvedRoot}".`,
+			retryable: false,
+		});
+	}
+	try {
+		const rootReal = await realpath(resolvedRoot);
+		const parentReal = await realpath(dirname(resolvedCandidate)).catch(() => undefined);
+		if (parentReal !== undefined && parentReal !== rootReal && !isPathConfinedUnder(rootReal, parentReal)) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Stored worktree image directory "${dirname(resolvedCandidate)}" resolves outside "${resolvedRoot}".`,
+				retryable: false,
+			});
+		}
+		const st = await lstat(resolvedCandidate).catch(() => undefined);
+		if (st?.isSymbolicLink()) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Stored worktree image path "${resolvedCandidate}" must not be a symbolic link.`,
+				retryable: false,
+			});
+		}
+	} catch (error) {
+		if (error instanceof SnapshotError) throw error;
+	}
+	return resolvedCandidate;
+}
+
+export const CHAIN_MARKER_FILENAME = "chain.json";
+export const PENDING_SAVE_MARKER_FILENAME = "pending-save.json";
+export const RESTORE_MARKER_FILENAME = "restore.json";
+export const MOUNTS_INDEX_FILENAME = "mounts.json";
+
+export interface WorktreeChainMarker {
+	readonly version: 2;
+	readonly worktreeId: string;
+	readonly chain: string;
+	readonly storageUrl?: string;
+	readonly generation: number;
+	readonly snapshotId: string;
+	readonly manifestSha256: string;
+	readonly baseId: string;
+	readonly baseRawSha256: string;
+	readonly imagePath: string;
+	readonly mountPoint: string;
+	readonly imageFormat: WorktreeImageFormat;
+	readonly imageBytes: number;
+	readonly engine?: BlockdiffActiveEngine;
+	readonly lastRawBdiffSha256?: string;
+	readonly imageStamp?: BackingFileStatStamp;
+	/**
+	 * Digest of the mounted worktree's listing while it held exactly this generation's content (see
+	 * worktree-changes.ts). Absent when Atomic could not be sure of that.
+	 */
+	readonly worktreeListingDigest?: string;
+	/**
+	 * The generation the image file itself holds: set when Atomic wrote it (init and restore) or diffed it in place (a
+	 * save without a mount helper). A save through a mount helper reads the helper's copy, which may live elsewhere,
+	 * so it keeps the earlier value. Absent when unknown.
+	 */
+	readonly imageGeneration?: number;
+	readonly updatedAt: string;
+}
+
+export interface WorktreeRestoreMarker {
+	readonly version: 2;
+	readonly chain: string;
+	readonly snapshotId: string;
+	readonly generation: number;
+	/** The image path this restore replaces. A marker without it, or for another path, permits nothing. */
+	readonly targetImagePath?: string;
+	readonly backupImagePath?: string;
+	/**
+	 * `"staged"`: written before unmount/dirty checks; nothing at the target has moved.
+	 * `"swapping"`: written immediately before renaming the live target image to backup / installing staged.
+	 * `"installed"`: the restored image sits at the target, the image it replaced (if any) at `backupImagePath`.
+	 * No phase authorizes bypassing dirty guards.
+	 */
+	readonly phase?: "staged" | "swapping" | "installed";
+	/** The image moved aside to `backupImagePath`, as it was right before the move. */
+	readonly originalStamp?: BackingFileStatStamp;
+	/** Whether that image matched the worktree's last clean save when it was moved aside. */
+	readonly originalClean?: boolean;
+	/** The restored image right after it was put in place, marked clean before anything mounted it. */
+	readonly installedStamp?: BackingFileStatStamp;
+	readonly startedAt: string;
+}
+
+interface MountsIndexFile {
+	readonly version: 1;
+	readonly byMountPoint: Record<string, string>;
+}
+
+async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void> {
+	await ensurePrivateStateFolder(dirname(filePath));
+	const tmp = join(dirname(filePath), `.atomic-marker-${await tempOwnerName()}-${randomUUID()}.tmp`);
+	const bytes = new TextEncoder().encode(`${JSON.stringify(payload, null, 2)}\n`);
+	const handle = await open(tmp, "wx", 0o600);
+	try {
+		await handle.writeFile(bytes);
+		await handle.sync();
+	} catch (error) {
+		await handle.close().catch(() => {});
+		await unlink(tmp).catch(() => {});
+		throw error;
+	}
+	await handle.close();
+	await rename(tmp, filePath);
+}
+
+function withoutWindowsDevicePrefix(path: string): string {
+	if (path.startsWith("\\\\?\\UNC\\")) return `\\\\${path.slice(8)}`;
+	return path.startsWith("\\\\?\\") ? path.slice(4) : path;
+}
+
+/**
+ * The spelling of a worktree folder its identity comes from: links and aliases resolved through the real path of
+ * the folder (on Windows, of its parent: a folder with a volume mounted on it resolves to the volume), Windows'
+ * `\\?\` prefix removed. For a folder that doesn't exist yet, the nearest existing parent is resolved.
+ */
+export async function canonicalWorktreePath(folder: string): Promise<string> {
+	const absolute = resolve(withoutWindowsDevicePrefix(folder));
+	const missing: string[] = process.platform === "win32" ? [basename(absolute)] : [];
+	let existing = process.platform === "win32" ? dirname(absolute) : absolute;
+	for (;;) {
+		try {
+			return join(withoutWindowsDevicePrefix(await realpath(existing)), ...missing);
+		} catch {
+			const parent = dirname(existing);
+			if (parent === existing) return absolute;
+			missing.unshift(basename(existing));
+			existing = parent;
+		}
+	}
+}
+
+/**
+ * Stable directory identifier for a worktree folder, from its canonical path (`canonicalWorktreePath`). Letter
+ * case is folded on Windows and macOS, and Unicode normalization on macOS, as their filesystems do by default.
+ */
+export function worktreeIdForMountPoint(mountPoint: string): string {
+	let key = resolve(withoutWindowsDevicePrefix(mountPoint));
+	if (process.platform === "win32") key = key.toUpperCase();
+	if (process.platform === "darwin") key = key.normalize("NFD").toUpperCase();
+	return `wt-${createHash("sha256").update(key).digest("hex").slice(0, 24)}`;
+}
+
+export function worktreeStateDir(imageDir: string, worktreeId: string): string {
+	if (!WORKTREE_ID_PATTERN.test(worktreeId)) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Invalid worktree state identifier "${worktreeId}".`,
+			retryable: false,
+		});
+	}
+	return join(resolve(imageDir), worktreeId);
+}
+
+export function chainMarkerPath(stateDir: string): string {
+	return join(stateDir, CHAIN_MARKER_FILENAME);
+}
+
+export function pendingSaveMarkerPath(stateDir: string): string {
+	return join(stateDir, PENDING_SAVE_MARKER_FILENAME);
+}
+
+export function restoreMarkerPath(stateDir: string): string {
+	return join(stateDir, RESTORE_MARKER_FILENAME);
+}
+
+/**
+ * Checks the image folder and a worktree's state folder before a marker in them is trusted. False when either is
+ * missing: a reader then reads nothing, since a folder created after this check (by anyone who can write a folder
+ * above it, even a sticky one such as /tmp) would not have been checked.
+ */
+async function assertPrivateMarkerFolders(stateDir: string): Promise<boolean> {
+	return (await assertPrivateStateFolder(dirname(resolve(stateDir)))) && (await assertPrivateStateFolder(stateDir));
+}
+
+/** Creates the image folder and a worktree's state folder private when missing, and checks both before a marker is written. */
+async function ensurePrivateMarkerFolders(stateDir: string): Promise<void> {
+	await ensurePrivateStateFolder(stateDir);
+	await assertPrivateMarkerFolders(stateDir);
+}
+
+export async function readMountsIndex(imageDir: string): Promise<Record<string, string>> {
+	if (!(await assertPrivateStateFolder(imageDir))) return {};
+	try {
+		const raw = await readFile(join(imageDir, MOUNTS_INDEX_FILENAME), "utf8");
+		const parsed = JSON.parse(raw) as Partial<MountsIndexFile>;
+		if (parsed.version === 1 && parsed.byMountPoint && typeof parsed.byMountPoint === "object") {
+			const safe: Record<string, string> = {};
+			for (const [mountKey, wtId] of Object.entries(parsed.byMountPoint)) {
+				if (typeof wtId === "string" && WORKTREE_ID_PATTERN.test(wtId)) {
+					safe[mountKey] = wtId;
+				}
+			}
+			return safe;
+		}
+	} catch {
+		// Index absent or corrupt.
+	}
+	return {};
+}
+
+/** What a mount helper accepts as an image ID, a slot or a chain: lowercase letters, digits and dashes, not starting with a dash. */
+export const MOUNT_HELPER_ID = /^[a-z0-9][a-z0-9-]{0,62}$/u;
+
+/** The mount helper settings that decide how a worktree folder is identified. */
+export interface WorktreeIdentitySettings {
+	readonly mountHelper?: string;
+	readonly mountHelperSlotDir?: string;
+}
+
+/**
+ * The slot `<slot>` a folder `<slotDir>/<slot>.root` names, by its spelling alone; `undefined` for any other folder.
+ * The folder itself is never read, created or resolved: the mount helper owns it.
+ */
+export function mountHelperSlotIn(slotDir: string | undefined, mountPoint: string): string | undefined {
+	if (slotDir === undefined) return undefined;
+	const folder = resolve(mountPoint);
+	if (dirname(folder) !== resolve(slotDir)) return undefined;
+	const name = basename(folder);
+	const slot = name.endsWith(".root") ? name.slice(0, -".root".length) : "";
+	return MOUNT_HELPER_ID.test(slot) ? slot : undefined;
+}
+
+/** The slot a worktree folder is in under a mount helper (see `mountHelperSlotIn`); `undefined` without one. */
+export function mountHelperSlotOf(
+	mountPoint: string,
+	settings: WorktreeIdentitySettings | undefined,
+): string | undefined {
+	return settings?.mountHelper ? mountHelperSlotIn(settings.mountHelperSlotDir, mountPoint) : undefined;
+}
+
+/** Stable directory identifier for the worktree a mount helper keeps in `slot`. */
+export function worktreeIdForHelperSlot(slot: string): string {
+	return `wt-${createHash("sha256").update(`mount-helper-slot\0${slot}`).digest("hex").slice(0, 24)}`;
+}
+
+export async function registerMountBinding(
+	imageDir: string,
+	mountPoint: string,
+	worktreeId: string,
+	settings?: WorktreeIdentitySettings,
+): Promise<void> {
+	if (!WORKTREE_ID_PATTERN.test(worktreeId)) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Invalid worktree state identifier "${worktreeId}".`,
+			retryable: false,
+		});
+	}
+	const index = await readMountsIndex(imageDir);
+	const key =
+		mountHelperSlotOf(mountPoint, settings) !== undefined
+			? resolve(mountPoint)
+			: await canonicalWorktreePath(mountPoint);
+	if (index[key] === worktreeId) return;
+	index[key] = worktreeId;
+	await writeJsonAtomic(join(imageDir, MOUNTS_INDEX_FILENAME), { version: 1, byMountPoint: index });
+}
+
+/**
+ * The state folder of the worktree at `mountPoint`. Under a mount helper, a folder in the helper's slots folder is
+ * identified by its slot name alone, without reading or resolving the folder; any other folder by its canonical path.
+ */
+export async function resolveWorktreeStateDir(
+	imageDir: string,
+	mountPoint: string,
+	settings?: WorktreeIdentitySettings,
+): Promise<{
+	readonly worktreeId: string;
+	readonly stateDir: string;
+}> {
+	// Always derive the slot deterministically from `mountPoint` so a tampered `mounts.json`
+	// can never redirect one worktree into another worktree's state directory.
+	const slot = mountHelperSlotOf(mountPoint, settings);
+	const worktreeId =
+		slot !== undefined
+			? worktreeIdForHelperSlot(slot)
+			: worktreeIdForMountPoint(await canonicalWorktreePath(mountPoint));
+	return { worktreeId, stateDir: worktreeStateDir(imageDir, worktreeId) };
+}
+
+export async function readChainMarker(stateDir: string): Promise<WorktreeChainMarker | undefined> {
+	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
+	try {
+		const raw = await readFile(chainMarkerPath(stateDir), "utf8");
+		const parsed = JSON.parse(raw) as Partial<WorktreeChainMarker>;
+		if (
+			parsed.version === 2 &&
+			typeof parsed.chain === "string" &&
+			typeof parsed.generation === "number" &&
+			Number.isSafeInteger(parsed.generation) &&
+			parsed.generation >= 0 &&
+			typeof parsed.snapshotId === "string" &&
+			typeof parsed.baseId === "string" &&
+			typeof parsed.baseRawSha256 === "string" &&
+			SHA256_HEX_PATTERN.test(parsed.baseRawSha256) &&
+			(parsed.manifestSha256 === "" ||
+				(typeof parsed.manifestSha256 === "string" && SHA256_HEX_PATTERN.test(parsed.manifestSha256))) &&
+			typeof parsed.imagePath === "string"
+		) {
+			return parsed as WorktreeChainMarker;
+		}
+		return undefined;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+export async function writeChainMarker(stateDir: string, marker: WorktreeChainMarker): Promise<void> {
+	await ensurePrivateMarkerFolders(stateDir);
+	await writeJsonAtomic(chainMarkerPath(stateDir), marker);
+}
+
+export async function readPendingSaveMarker(stateDir: string): Promise<WorktreeChainMarker | undefined> {
+	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
+	try {
+		const raw = await readFile(pendingSaveMarkerPath(stateDir), "utf8");
+		const parsed = JSON.parse(raw) as Partial<WorktreeChainMarker>;
+		if (
+			parsed.version === 2 &&
+			typeof parsed.chain === "string" &&
+			typeof parsed.generation === "number" &&
+			Number.isSafeInteger(parsed.generation) &&
+			parsed.generation >= 1 &&
+			typeof parsed.snapshotId === "string" &&
+			parsed.snapshotId.length > 0 &&
+			typeof parsed.manifestSha256 === "string" &&
+			SHA256_HEX_PATTERN.test(parsed.manifestSha256) &&
+			typeof parsed.baseId === "string" &&
+			typeof parsed.baseRawSha256 === "string" &&
+			SHA256_HEX_PATTERN.test(parsed.baseRawSha256) &&
+			typeof parsed.imagePath === "string"
+		) {
+			return parsed as WorktreeChainMarker;
+		}
+		return undefined;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+		return undefined;
+	}
+}
+
+export async function writePendingSaveMarker(stateDir: string, marker: WorktreeChainMarker): Promise<void> {
+	await ensurePrivateMarkerFolders(stateDir);
+	await writeJsonAtomic(pendingSaveMarkerPath(stateDir), marker);
+}
+
+export async function clearPendingSaveMarker(stateDir: string): Promise<void> {
+	try {
+		await unlink(pendingSaveMarkerPath(stateDir));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+	}
+}
+
+function isProcessAlive(pid: number): boolean {
+	if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+	if (pid === process.pid) return true;
+	try {
+		process.kill(pid, 0);
+		return true;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		// EPERM means the process exists but belongs to another user; ESRCH means dead.
+		return code === "EPERM";
+	}
+}
+
+let ownerTag: Promise<string> | undefined;
+
+/**
+ * Eight hex characters for this machine and its process ID space: on Linux its machine ID, host name and PID
+ * namespace, elsewhere its host name. Temporary names carry it after the process ID that made them, so a sweep judges
+ * a process ID only where that ID names the same process: never for a file another machine sharing a network folder,
+ * or another container sharing a volume, is still writing.
+ */
+export function tempOwnerTag(): Promise<string> {
+	ownerTag ??= (async () => {
+		const parts = [hostname()];
+		if (process.platform === "linux") {
+			parts.push(
+				await readFile("/etc/machine-id", "utf8").then(
+					(id) => id.trim(),
+					() => "",
+				),
+			);
+			parts.push(await readlink("/proc/self/ns/pid").catch(() => ""));
+		}
+		return createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 8);
+	})();
+	return ownerTag;
+}
+
+/** What follows a temporary name's prefix for the files this process makes: `<process ID>-<owner tag>`. */
+export async function tempOwnerName(): Promise<string> {
+	return `${process.pid}-${await tempOwnerTag()}`;
+}
+
+/**
+ * Reclaims temporary files and folders (`<prefix><pid>-<owner tag>-...`) that a killed save, restore or download left,
+ * when the process that made them ran on this machine in this process ID space and is no longer running. Entries made
+ * elsewhere, or named without an owner tag, are never removed: their process can't be judged from here.
+ */
+export async function sweepStalePidTempEntries(
+	dir: string,
+	prefix: string | readonly string[],
+	options: {
+		/** Leaves a stale entry in place when it answers true, for example while a volume is still mounted in it. */
+		readonly keep?: (path: string) => Promise<boolean>;
+	} = {},
+): Promise<void> {
+	const prefixes = typeof prefix === "string" ? [prefix] : prefix;
+	let names: string[];
+	try {
+		names = await readdir(dir);
+	} catch {
+		return;
+	}
+	const tag = await tempOwnerTag();
+	for (const name of names) {
+		const matched = prefixes.find((candidate) => name.startsWith(candidate));
+		if (matched === undefined) continue;
+		const match = name.slice(matched.length).match(/^(\d+)-([0-9a-f]{8})-/u);
+		if (!match || match[2] !== tag) continue;
+		const pid = Number(match[1]);
+		if (isProcessAlive(pid)) continue;
+		if (options.keep !== undefined && (await options.keep(join(dir, name)))) continue;
+		await rm(join(dir, name), { recursive: true, force: true }).catch(() => {});
+	}
+}
+
+const IMAGE_TEMP_PREFIXES = [
+	".atomic-clone-",
+	".atomic-checkpoint-",
+	".atomic-mkfs-",
+	".atomic-clean-",
+	".atomic-copy-probe-",
+	".atomic-logclean-",
+	".atomic-marker-",
+	".atomic-fscheck-",
+] as const;
+
+/**
+ * Removes the temporary images and marker files a killed process left beside a worktree image: clone, checkpoint,
+ * mkfs, clean, log-cleaning and file-system-check images, quick-copy probes and half-written markers. Only entries
+ * whose process ID is no longer running.
+ */
+export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise<void> {
+	for (const dir of new Set(dirs)) {
+		await sweepStalePidTempEntries(dir, IMAGE_TEMP_PREFIXES);
+	}
+}
+
+/**
+ * Removes what killed saves, restores and forks left in every worktree folder under `imageDir`, not only the one the
+ * caller works on: a killed save in one worktree must not hold its checkpoint copy (a full image) until that same
+ * worktree is saved again. Covers the image temp files, staged restore images, and the save, restore and fork scratch
+ * folders. Only entries whose process ID is no longer running; images a restore moved aside are never touched.
+ */
+export async function sweepStaleWorktreeFolders(imageDir: string): Promise<void> {
+	const root = resolve(imageDir);
+	// Only an image folder no other account can change is swept: in a shared one, a worktree-named link another
+	// account put there would point the sweep at any folder of yours.
+	if (!(await assertPrivateStateFolder(root))) return;
+	let names: string[];
+	try {
+		names = await readdir(root);
+	} catch {
+		return;
+	}
+	await sweepStaleImageTempFiles([root]);
+	await sweepStalePidTempEntries(join(root, ".atomic-fork-tmp"), "fork-");
+	for (const name of names) {
+		if (!WORKTREE_ID_PATTERN.test(name)) continue;
+		const folder = join(root, name);
+		if (
+			!(await lstat(folder).then(
+				(st) => st.isDirectory(),
+				() => false,
+			))
+		)
+			continue;
+		await sweepStalePidTempEntries(folder, [
+			...IMAGE_TEMP_PREFIXES,
+			".atomic-restore-stage-",
+			".atomic-restore-discard-",
+		]);
+		await sweepStalePidTempEntries(join(folder, ".atomic-save-tmp"), "save-");
+		await sweepStalePidTempEntries(join(folder, ".atomic-restore-tmp"), "wake-");
+	}
+}
+
+export async function readRestoreMarker(stateDir: string): Promise<WorktreeRestoreMarker | undefined> {
+	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
+	try {
+		const raw = await readFile(restoreMarkerPath(stateDir), "utf8");
+		const parsed = JSON.parse(raw) as Partial<WorktreeRestoreMarker>;
+		if (
+			parsed.version === 2 &&
+			typeof parsed.chain === "string" &&
+			typeof parsed.snapshotId === "string" &&
+			typeof parsed.generation === "number"
+		) {
+			return parsed as WorktreeRestoreMarker;
+		}
+		return {
+			version: 2,
+			chain: "",
+			snapshotId: "",
+			generation: 0,
+			startedAt: new Date(0).toISOString(),
+		};
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+		throw error;
+	}
+}
+
+export async function writeRestoreMarker(stateDir: string, marker: WorktreeRestoreMarker): Promise<void> {
+	await ensurePrivateMarkerFolders(stateDir);
+	await writeJsonAtomic(restoreMarkerPath(stateDir), marker);
+}
+
+export async function clearRestoreMarker(stateDir: string): Promise<void> {
+	try {
+		await unlink(restoreMarkerPath(stateDir));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+	}
+}

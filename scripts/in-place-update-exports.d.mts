@@ -21,7 +21,17 @@ export interface ReleaseRecord {
 	packages: Record<string, PackageRecord>;
 }
 
+export interface RetiredDeclarations {
+	modules?: Record<string, Record<string, string>>;
+	exports?: Record<string, Record<string, string[]>>;
+}
+
 export function recordRelease(dirs: string[]): ReleaseRecord;
-export function checkRelease(earlier: ReleaseRecord, dirs: string[], allowed?: Record<string, string>): string[];
+export function checkRelease(
+	earlier: ReleaseRecord,
+	dirs: string[],
+	allowed?: Record<string, string>,
+	retired?: RetiredDeclarations,
+): string[];
 export function checkDeferredChunkDisjointness(earlier: ReleaseRecord, dirs: string[]): string[];
 export function formatRecord(record: ReleaseRecord): string;

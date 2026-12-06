@@ -15,9 +15,9 @@ import {
 	subscribeToSessionLoads,
 } from "../src/index.js";
 import { createRpcCommandHandler } from "../src/modes/rpc/rpc-command-handler.js";
-import { useResumeEntryPointsFixture } from "./resume-entry-points-helpers.js";
+import { useSessionRuntimeFixture } from "./session-runtime-fixture.ts";
 
-const fixture = useResumeEntryPointsFixture();
+const fixture = useSessionRuntimeFixture();
 const started = { type: "session_load_started" } as const;
 const finished = { type: "session_load_finished", cancelled: false } as const;
 const cancelled = { type: "session_load_finished", cancelled: true } as const;
@@ -261,10 +261,10 @@ test("SDK session creation publishes an initial open outcome even when it fails 
 			await session.dispose();
 		}
 		events.length = 0;
-		await assert.rejects(createAgentSession({ ...opts, snapshots: { maxFileBytes: 0 } }), /positive integer/);
+		await assert.rejects(createAgentSession({ ...opts, tools: ["read", "+bash"] }), /Invalid tools option/);
 		const last = events.at(-1);
 		assert.ok(last?.type === "session_load_failed");
-		assert.match(last.message, /positive integer/);
+		assert.match(last.message, /Invalid tools option/);
 		assertDone(events, state(last));
 	} finally {
 		stop();

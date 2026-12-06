@@ -1,0 +1,134 @@
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, test, vi } from "vitest";
+import {
+	initSnapshotWorktree,
+	isSnapshotError,
+	listSnapshotGenerations,
+	resolveWorktreeStateDir,
+	restoreSnapshot,
+	saveSnapshot,
+	saveSnapshotInternal,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	BLOCK,
+	createMockMount,
+	createSnapshotSandbox,
+	prepareTestBase,
+	readImageSlice,
+	removeSnapshotSandboxes,
+	type SnapshotSandbox,
+	snapshotSettings,
+	writeImageBlock,
+} from "../helpers/snapshot-image-fixtures.js";
+
+afterEach(() => {
+	vi.useRealTimers();
+	removeSnapshotSandboxes();
+});
+
+const CHAIN = "aging-chain";
+const FAR = BLOCK * 3000;
+const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
+
+function objectPath(sandbox: SnapshotSandbox, key: string): string {
+	return join(sandbox.storeDir, ...key.split("/"));
+}
+
+function manifestChunks(sandbox: SnapshotSandbox, snapshotId: string): { bucket: number; dataKey: string }[] {
+	const manifest = JSON.parse(readFileSync(join(sandbox.storeDir, "manifests", `${snapshotId}.json`), "utf8")) as {
+		diff: { chunks: { bucket: number; dataKey: string }[] };
+	};
+	return manifest.diff.chunks;
+}
+
+async function savedChain() {
+	const sandbox = createSnapshotSandbox("atomic-aging-");
+	const hooks: { onMount?: (mountPoint: string) => void } = {};
+	const mock = createMockMount({
+		failMount: (ctx) => {
+			hooks.onMount?.(ctx.mountPoint);
+			return undefined;
+		},
+	});
+	const snapshots = snapshotSettings(sandbox, mock.controller);
+	const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
+	const prepared = await prepareTestBase(sandbox, mock.controller);
+	const mountA = sandbox.mount("a");
+	const initA = await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, chain: CHAIN, ...common });
+	writeImageBlock(initA.imagePath, BLOCK * 4, 0xaa);
+	const gen1 = await saveSnapshot({ cwd: mountA, chain: CHAIN, ...common });
+	if (!gen1.saved) throw gen1.error;
+	return { sandbox, mock, hooks, snapshots, common, prepared, mountA, imageA: initA.imagePath, gen1 };
+}
+
+describe("objects shared with earlier generations that age while a save or rollback runs", () => {
+	test("a save re-stamps or re-uploads them before moving the head", async () => {
+		const env = await savedChain();
+		const reusedChunk = manifestChunks(env.sandbox, env.gen1.snapshotId).find((c) => c.bucket === 0)!;
+		writeImageBlock(env.imageA, FAR, 0xcc);
+		vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+
+		const saved = await saveSnapshotInternal({
+			cwd: env.mountA,
+			chain: CHAIN,
+			onBeforeManifestPut: () => {
+				vi.setSystemTime(Date.now() + TWO_HOURS_MS);
+				rmSync(objectPath(env.sandbox, reusedChunk.dataKey));
+				rmSync(objectPath(env.sandbox, env.prepared.base.compactKey));
+			},
+			...env.common,
+		});
+		vi.useRealTimers();
+
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		if (!saved.saved) throw new Error("unreachable");
+		assert.ok(existsSync(objectPath(env.sandbox, reusedChunk.dataKey)));
+		assert.ok(existsSync(objectPath(env.sandbox, env.prepared.base.compactKey)));
+		assert.ok(manifestChunks(env.sandbox, saved.snapshotId).some((c) => c.dataKey === reusedChunk.dataKey));
+
+		const woke = await restoreSnapshot({
+			cwd: env.sandbox.mount("fresh"),
+			chain: CHAIN,
+			...env.common,
+			snapshots: { ...env.snapshots, baseCacheDir: join(env.sandbox.root, "fresh-bases") },
+		});
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.equal(woke.generation, 2);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xaa));
+		assert.deepEqual(readImageSlice(woke.imagePath, FAR), Buffer.alloc(BLOCK, 0xcc));
+	});
+
+	test("a rollback stops before moving the head when an object it needs vanished meanwhile", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 4, 0xbb);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(gen2.saved, true);
+		const gen1Chunk = manifestChunks(env.sandbox, env.gen1.snapshotId).find((c) => c.bucket === 0)!;
+		const mountD = env.sandbox.mount("d");
+		vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
+		env.hooks.onMount = (mountPoint) => {
+			if (mountPoint !== mountD) return;
+			vi.setSystemTime(Date.now() + TWO_HOURS_MS);
+			rmSync(objectPath(env.sandbox, gen1Chunk.dataKey), { force: true });
+		};
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: mountD, chain: CHAIN, generation: 1, ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "base-unavailable" &&
+				error.message ===
+					`Rollback object "${gen1Chunk.dataKey}" disappeared before head CAS; rollback aborted safely.`,
+		);
+		vi.useRealTimers();
+		env.hooks.onMount = undefined;
+
+		const listed = await listSnapshotGenerations({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(listed.head?.generation, 2);
+		const { stateDir } = await resolveWorktreeStateDir(env.sandbox.imageDir, mountD);
+		assert.equal(existsSync(join(stateDir, "worktree.img")), false);
+		assert.equal(env.mock.mounted.has(mountD), false);
+	});
+});

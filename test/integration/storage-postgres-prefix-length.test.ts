@@ -11,7 +11,6 @@ import {
 import { ensureForkStagingTable } from "../../packages/coding-agent/src/core/storage/session/fork-staging.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { UsageObservationStore } from "../../packages/coding-agent/src/core/storage/session/usage-observations.js";
-import { SqlSnapshotBlobStore } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.ts";
 import { openDatabaseWakeUpBus } from "../../packages/intercom/broker/database-wake-up-bus.js";
 import {
 	ensureLazyIntercomSchemas,
@@ -59,21 +58,61 @@ const POSTGRES_IDENTIFIER_BYTES = 63;
 
 const prefixOfLength = (length: number) => `${"p".repeat(length - 1)}_`;
 
-/** The name builds before #5219 gave a name too long to keep whole: its first 54 characters and FNV-1a folded to 32 bits. */
-function legacyIdentifier(name: string): string {
-	let hash = 0xcbf29ce484222325n;
-	for (const character of name)
-		hash = ((hash ^ BigInt(character.charCodeAt(0))) * 0x100000001b3n) & ((1n << 64n) - 1n);
-	return `${name.slice(0, 54)}_${((hash ^ (hash >> 32n)) & 0xffffffffn).toString(16).padStart(8, "0")}`;
-}
-
 /** Objects earlier releases created, no longer created on fresh opens: still listed, as those releases may share the prefix. */
 const RETIRED_SUFFIXES = [
 	"intercom_outbox_target",
 	"intercom_outbox_target_bytes",
+	"session_capture_headings",
+	"session_entries_capture_del",
+	"session_entries_capture_del_fn",
 	"session_entries_capture_head",
 	"session_entries_capture_head_fn",
 	"session_entries_capture_heading",
+	"session_entries_capture_ins",
+	"session_entries_capture_ins_fn",
+	"session_entries_capture_upd",
+	"session_entries_capture_upd_fn",
+	"session_entries_snapshot_refs",
+	"session_entries_snapshot_refs_fn",
+	"snapshot_blob_chunks",
+	"snapshot_blobs",
+	"snapshot_blobs_age",
+	"snapshot_blobs_chunks_delete_all",
+	"snapshot_blobs_chunks_delete_all_fn",
+	"snapshot_blobs_fork_keep",
+	"snapshot_blobs_fork_keep_fn",
+	"snapshot_blobs_inline_size",
+	"snapshot_carried_refs",
+	"snapshot_carried_refs_hash",
+	"snapshot_collection",
+	"snapshot_run_refs",
+	"snapshot_run_refs_hash",
+	"snapshot_run_state",
+	"snapshot_session_records",
+	"snapshot_session_records_hash",
+	"snapshot_session_refs",
+	"wf_events_snapshot_refs",
+	"wf_events_snapshot_refs_fn",
+	"wf_events_snapshot_state",
+	"wf_events_snapshot_state_fn",
+	"wf_runs_snapshot_refs_delete",
+	"wf_runs_snapshot_refs_delete_fn",
+	"wf_runs_snapshot_state_insert",
+	"wf_runs_snapshot_state_insert_fn",
+	"wf_runs_snapshot_state_status",
+	"wf_runs_snapshot_state_status_fn",
+	"wf_runs_work_snapshot_carried_delete",
+	"wf_runs_work_snapshot_carried_delete_fn",
+	"wf_runs_work_snapshot_carried_insert",
+	"wf_runs_work_snapshot_carried_insert_fn",
+	"wf_runs_work_snapshot_carried_update",
+	"wf_runs_work_snapshot_carried_update_fn",
+	"wf_runs_pool_root_snapshot_snapshot_carried_delete",
+	"wf_runs_pool_root_snapshot_snapshot_carried_delete_fn",
+	"wf_runs_pool_root_snapshot_snapshot_carried_insert",
+	"wf_runs_pool_root_snapshot_snapshot_carried_insert_fn",
+	"wf_runs_pool_root_snapshot_snapshot_carried_update",
+	"wf_runs_pool_root_snapshot_snapshot_carried_update_fn",
 ];
 
 /**
@@ -234,101 +273,6 @@ describe.skipIf(postgresSkipReason !== undefined)("Postgres storage prefix lengt
 				});
 			});
 		});
-
-	test("under a prefix whose long names once shared a shortened name, each trigger is its own and indexes what it should (#5219)", async () => {
-		await withPostgresDatabase(async (scope) => {
-			// A valid prefix under which the root snapshot's insert and delete triggers once got one name.
-			const prefix = "atomic_team_bmuhhgaaaaaa";
-			await openEveryStore(scope, prefix);
-			const database = await scope.open();
-			const rootSnapshots = `${prefix}wf_runs_pool_root_snapshot`;
-			const triggers = await database.all(
-				"SELECT tgname FROM pg_trigger WHERE tgrelid = to_regclass(?) AND NOT tgisinternal",
-				rootSnapshots,
-			);
-			assert.equal(triggers.length, 3, "the root snapshot's insert, update and delete triggers");
-			const created = await createdIdentifiers(database);
-			assert.deepEqual(created.map((name) => name.slice(prefix.length)).sort(), expectedSuffixes(prefix));
-
-			// The insert trigger records the blob a root's snapshot carries, and the delete trigger lets go of it.
-			await database.run(
-				`INSERT INTO ${prefix}wf_runs(run_id, name, cwd, created_at, status, header_json) VALUES ('root', 'root', '/', 0, 'running', '{}')`,
-			);
-			await database.run(
-				`INSERT INTO ${rootSnapshots}(root, epoch, snapshot) VALUES ('root', 1, ?)`,
-				JSON.stringify({ bundle: { blob: "carried-hash" } }),
-			);
-			const carried = () => database.all(`SELECT owner, hash FROM ${prefix}snapshot_carried_refs`);
-			assert.deepEqual(await carried(), [{ owner: "root:root", hash: "carried-hash" }]);
-			await database.run(`DELETE FROM ${rootSnapshots} WHERE root = 'root'`);
-			assert.deepEqual(await carried(), []);
-		});
-	});
-
-	test("a database an earlier build left with one of two colliding triggers gets all three, and indexes what it missed (#5219)", async () => {
-		await withPostgresDatabase(async (scope) => {
-			const prefix = "atomic_team_bmuhhgaaaaaa";
-			await openEveryStore(scope, prefix);
-			const database = await scope.open();
-			const rootSnapshots = `${prefix}wf_runs_pool_root_snapshot`;
-			const trigger = (event: string) => `${rootSnapshots}_snapshot_carried_${event}`;
-			// What an earlier build left: its insert trigger replaced by its delete trigger of the same name, and the names
-			// it gave the others and their functions.
-			const insert = trigger("insert");
-			assert.equal(legacyIdentifier(insert), legacyIdentifier(trigger("delete")));
-			await database.exec(`DROP TRIGGER ${postgresDialect.identifier(insert)} ON ${rootSnapshots}`);
-			for (const event of ["update", "delete"])
-				await database.exec(
-					`ALTER TRIGGER ${postgresDialect.identifier(trigger(event))} ON ${rootSnapshots} RENAME TO ${legacyIdentifier(trigger(event))}`,
-				);
-			for (const event of ["insert", "update", "delete"])
-				await database.exec(
-					`ALTER FUNCTION ${postgresDialect.identifier(`${trigger(event)}_fn`)}() RENAME TO ${legacyIdentifier(`${trigger(event)}_fn`)}`,
-				);
-			await database.run(
-				`INSERT INTO ${prefix}wf_runs(run_id, name, cwd, created_at, status, header_json) VALUES ('root', 'root', '/', 0, 'running', '{}')`,
-			);
-			await database.run(
-				`INSERT INTO ${rootSnapshots}(root, epoch, snapshot) VALUES ('root', 1, ?)`,
-				JSON.stringify({ bundle: { blob: "missed-hash" } }),
-			);
-			const carried = () => database.all(`SELECT owner, hash FROM ${prefix}snapshot_carried_refs ORDER BY hash`);
-			assert.deepEqual(await carried(), [], "the earlier build's missing insert trigger indexed nothing");
-
-			await openEveryStore(scope, prefix);
-			const triggers = await database.all<{ tgname: string }>(
-				"SELECT tgname FROM pg_trigger WHERE tgrelid = to_regclass(?) AND NOT tgisinternal ORDER BY 1",
-				rootSnapshots,
-			);
-			assert.deepEqual(
-				triggers.map((row) => row.tgname),
-				["insert", "update", "delete"].map((event) => postgresDialect.identifier(trigger(event))).sort(),
-				"the three triggers under this build's names, none of the earlier build's beside them",
-			);
-			assert.deepEqual(
-				(await createdIdentifiers(database)).map((name) => name.slice(prefix.length)).sort(),
-				expectedSuffixes(prefix),
-				"no function of the earlier build's is left",
-			);
-			await (await SqlSnapshotBlobStore.open(database, prefix)).completeIndex();
-			assert.deepEqual(
-				await carried(),
-				[{ owner: "root:root", hash: "missed-hash" }],
-				"collection's backfill indexes the row the earlier build missed",
-			);
-			await database.run(
-				`UPDATE ${rootSnapshots} SET snapshot = ? WHERE root = 'root'`,
-				JSON.stringify({ bundle: { blob: "new-hash" } }),
-			);
-			assert.deepEqual(await carried(), [{ owner: "root:root", hash: "new-hash" }]);
-			await database.run(`DELETE FROM ${rootSnapshots}`);
-			await database.run(
-				`INSERT INTO ${rootSnapshots}(root, epoch, snapshot) VALUES ('root', 2, ?)`,
-				JSON.stringify({ bundle: { blob: "inserted-hash" } }),
-			);
-			assert.deepEqual(await carried(), [{ owner: "root:root", hash: "inserted-hash" }]);
-		});
-	});
 
 	test("the longest prefix allowed opens every store, and every identifier created is listed (#5067)", async () => {
 		await withPostgresDatabase(async (scope) => {

@@ -1,6 +1,7 @@
 import { type KeyId, matchesKey } from "@bastani/atomic-tui";
 import type { ClearedQueue } from "../../core/agent-session.js";
 import type { AgentSessionRuntime } from "../../core/agent-session-runtime.ts";
+import type { SessionEngineFolder } from "../../core/agent-session-snapshots.js";
 import type { ResourceOverlap } from "../../core/diagnostics.ts";
 import type { UIPromptEndEvent, UIPromptStartEvent } from "../../core/extensions/agent-events.ts";
 import type { ExtensionUIContext } from "../../core/extensions/index.js";
@@ -183,6 +184,11 @@ export function terminateInteractiveEngine(runtime: AgentSessionRuntime): boolea
 export function gracefullyStoppedEnginePids(runtime: AgentSessionRuntime): ReadonlySet<number> {
 	const pid = runtime instanceof IsolatedInteractiveRuntime ? runtime.getReadyEngineChildPid() : undefined;
 	return new Set(pid === undefined ? [] : [pid]);
+}
+
+/** The interactive engine that runs the session, as a save at its end asks it to step out of the worktree; none in process. */
+export function interactiveEngineFolder(runtime: AgentSessionRuntime): SessionEngineFolder | undefined {
+	return runtime instanceof IsolatedInteractiveRuntime ? runtime : undefined;
 }
 
 /** Whether the session runs in an interactive engine process rather than in this one. */

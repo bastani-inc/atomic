@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { saveSnapshotAtSessionEnd } from "../../core/agent-session-snapshots.js";
 import { findExtensionStackMatches } from "../../core/crash-log.ts";
 import { markEventLoopShutdown } from "../../core/event-loop-monitor.ts";
 import { quitAsInteractiveApp } from "../../core/interactive-quit.js";
@@ -8,6 +9,7 @@ import { isModuleLoadFailure, UpdatedInstallError, updatedInstallError } from ".
 import { CONSOLE_CLOSED_EXIT_CODE, CONSOLE_CLOSED_SHUTDOWN_MS } from "../../utils/windows-console-close.js";
 import {
 	gracefullyStoppedEnginePids,
+	interactiveEngineFolder,
 	onEngineConsoleClosed,
 	runsInteractiveEngine,
 	terminateInteractiveEngine,
@@ -339,6 +341,7 @@ InteractiveModeBase.prototype.shutdown = async function (
 		registerEndingHandlers(this, this.signalCleanupHandlers);
 	}
 	await Promise.race([this.exitOutputWritten, ending.terminalLoss]);
+	await saveWorktreeSnapshotAtQuit(this, ending);
 	const failure = await runtimeShutdownFailure(this, false);
 	if (ending.terminalLost) return exitAsTerminalLost(ending);
 	ending.quitDisposed = true;
@@ -355,6 +358,53 @@ InteractiveModeBase.prototype.shutdown = async function (
 	}
 	process.exit(shutdownStatus(failure));
 };
+
+/**
+ * Saves the worktree snapshot when the person quits, while snapshots are active in a snapshot worktree, and says how it
+ * went now that the screen has stopped.
+ */
+async function saveWorktreeSnapshotAtQuit(
+	mode: InteractiveModeBase,
+	ending: { readonly terminalLost: boolean; readonly stdoutLost: boolean },
+): Promise<void> {
+	const write = (stream: NodeJS.WriteStream, line: string) => {
+		if (ending.terminalLost || ending.stdoutLost) return;
+		try {
+			stream.write(`${line}\n`);
+		} catch (error) {
+			if (!isDeadTerminalError(error)) throw error;
+		}
+	};
+	const saved = await saveSnapshotAtSessionEnd(mode.session, {
+		onSaving: () => write(process.stdout, chalk.dim("Saving the worktree snapshot…")),
+		// The terminal UI's engine runs this session; it holds the worktree only as its current folder, and steps out of
+		// it for the save.
+		engine: interactiveEngineFolder(mode.runtimeHost),
+	}).catch((error: unknown) => {
+		const detail = error instanceof Error ? error.message : String(error);
+		write(process.stderr, `The worktree snapshot was not saved when the session ended: ${detail}`);
+		return undefined;
+	});
+	if (saved === undefined) return;
+	const { report, notice } = saved;
+	if (!report.saved) {
+		// A cause the session already reported has no notice: it is said once.
+		if (notice !== undefined) write(process.stderr, notice);
+	} else if (report.unchanged) {
+		write(
+			process.stdout,
+			chalk.dim(`The worktree snapshot is up to date: generation ${report.generation} on chain ${report.chain}.`),
+		);
+	} else {
+		write(
+			process.stdout,
+			chalk.dim(`Saved the worktree snapshot: generation ${report.generation} on chain ${report.chain}.`),
+		);
+	}
+	// A worktree that isn't mounted afterwards is a failure even after a save: its notice goes with the errors.
+	if (report.saved && notice !== undefined)
+		write(saved.shutdownHooksSkipped ? process.stderr : process.stdout, notice);
+}
 
 /** Keep genuine disposal failures out of the uncaught-exception path; only a summary belongs on the terminal. */
 async function runtimeShutdownFailure(mode: InteractiveModeBase, fromSignal: boolean): Promise<string | undefined> {

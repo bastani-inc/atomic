@@ -15,7 +15,7 @@ import { dirname, join, resolve } from "node:path";
 import type { Duplex } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { afterEach, beforeEach, describe, it } from "vitest";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import {
 	dataObjectKey,
 	openSnapshotObjectStore,
@@ -31,7 +31,6 @@ const execFileAsync = promisify(execFile);
 
 const IDLE_MS = 1000;
 const REQUEST_TIMEOUT_MS = 20_000;
-const MARGIN_MS = 2000;
 const TEST_TIMEOUT_MS = 60_000;
 
 type Backend = "s3" | "azure" | "gcs";
@@ -102,6 +101,17 @@ async function startObjectServer(backend: Backend) {
 	const skip: Record<StallKind, number> = { get: 0, list: 0, meta: 0, put: 0 };
 	const seen: Record<StallKind, number> = { get: 0, list: 0, meta: 0, put: 0 };
 	const stalledUploadBytes: number[] = [];
+	/** For each response that stalled, how long it stayed open before the client gave it up, in milliseconds. */
+	const stalledResponseMs: number[] = [];
+	/**
+	 * For each upload the server stopped reading, how long until the client's next upload arrived, in milliseconds: the
+	 * client sends that retry only once it has given the stalled one up. (A server that has stopped reading a connection
+	 * doesn't see its client close it.)
+	 */
+	const stalledUploadMs: number[] = [];
+	let uploadStalledAt: number | undefined;
+	/** For each body served slowly, how long it took from its headers to its last byte. */
+	const slowResponseMs: number[] = [];
 	let slowChunkGapMs: number | undefined;
 	let stalledGetStatus: number | undefined;
 
@@ -126,6 +136,8 @@ async function startObjectServer(backend: Backend) {
 	) => {
 		res.writeHead(status, { ...headers, "content-length": String(body.byteLength), date: new Date().toUTCString() });
 		if (stalls) {
+			const stalledAt = performance.now();
+			res.on("close", () => stalledResponseMs.push(performance.now() - stalledAt));
 			res.write(body.subarray(0, Math.floor(body.byteLength / 2)));
 			return;
 		}
@@ -134,6 +146,8 @@ async function startObjectServer(backend: Backend) {
 			return;
 		}
 		const piece = 16 * 1024;
+		const startedAt = performance.now();
+		res.on("finish", () => slowResponseMs.push(performance.now() - startedAt));
 		let offset = 0;
 		const next = () => {
 			if (res.destroyed) return;
@@ -186,10 +200,15 @@ async function startObjectServer(backend: Backend) {
 		const sha = /([0-9a-f]{64})$/u.exec(decodeURIComponent(url.pathname))?.[1];
 
 		if (req.method === "PUT" && sha !== undefined) {
+			if (uploadStalledAt !== undefined) {
+				stalledUploadMs.push(performance.now() - uploadStalledAt);
+				uploadStalledAt = undefined;
+			}
 			if (takeStall("put")) {
 				req.once("data", (chunk: Buffer) => {
 					stalledUploadBytes.push(chunk.byteLength);
 					req.pause();
+					uploadStalledAt = performance.now();
 				});
 				return;
 			}
@@ -289,6 +308,9 @@ async function startObjectServer(backend: Backend) {
 		skip,
 		seen,
 		stalledUploadBytes,
+		stalledResponseMs,
+		stalledUploadMs,
+		slowResponseMs,
 		serveSlowly: (gapMs: number) => {
 			slowChunkGapMs = gapMs;
 		},
@@ -347,10 +369,46 @@ function payload(size: number, seed: number): Buffer {
 	return out;
 }
 
-async function elapsedMs<T>(run: () => Promise<T>): Promise<{ readonly value: T; readonly ms: number }> {
-	const t0 = performance.now();
-	const value = await run();
-	return { value, ms: performance.now() - t0 };
+/**
+ * The `count` lifetimes recorded in `recorded` from index `from` on, once they are all in: how long each stalled
+ * exchange stayed open on the server, in milliseconds. A close can reach the server just after the client's call
+ * returns.
+ */
+async function lifetimes(recorded: readonly number[], from: number, count: number): Promise<number[]> {
+	await vi.waitFor(() => assert.ok(recorded.length >= from + count, "the stalled exchanges were closed"), {
+		timeout: REQUEST_TIMEOUT_MS,
+		interval: 10,
+	});
+	return recorded.slice(from, from + count);
+}
+
+/**
+ * Asserts that a call whose `attempts` attempts each waited on a CONNECT the proxy never answered spent at least
+ * idleTimeoutMs on each and ended well before requestTimeoutMs (20 s) could have ended the first, the other way an
+ * attempt could end. The whole call is timed here: Node's HTTP client opens the next CONNECT only once its own timer
+ * has closed the previous one, about half a second after the store gave that attempt up, so the CONNECTs the proxy
+ * sees don't line up with the store's attempts. The call writes no file and checks no hash, so a busy machine adds
+ * little to it.
+ */
+function assertEachAttemptGivenUpAfterIdle(callMs: number, attempts: number): void {
+	assert.ok(
+		callMs >= attempts * IDLE_MS && callMs < REQUEST_TIMEOUT_MS / 2,
+		`${attempts} attempts on unanswered CONNECTs took ${Math.round(callMs)} ms with idleTimeoutMs ${IDLE_MS} and requestTimeoutMs ${REQUEST_TIMEOUT_MS}`,
+	);
+}
+
+/**
+ * Asserts that each stalled exchange in `ms` was given up because nothing moved for idleTimeoutMs (at least that long
+ * after the server saw it stall), and not when requestTimeoutMs (20 s) ran out, the other way it could end. Timed on
+ * the server, so a retry's transfer and a busy machine's slower file and connection work don't count.
+ */
+function assertGivenUpAfterIdle(ms: readonly number[], what: string): void {
+	for (const value of ms) {
+		assert.ok(
+			value >= IDLE_MS && value < REQUEST_TIMEOUT_MS / 2,
+			`${what} stayed open ${Math.round(value)} ms with idleTimeoutMs ${IDLE_MS} and requestTimeoutMs ${REQUEST_TIMEOUT_MS}`,
+		);
+	}
 }
 
 describe("snapshot storage stalled transfers", () => {
@@ -405,11 +463,11 @@ describe("snapshot storage stalled transfers", () => {
 			server.bodies.set(sha, body);
 			server.stall.get = 1;
 
-			const { value, ms } = await elapsedMs(() => store.get(dataObjectKey(sha), { expectedSha256: sha }));
+			const value = await store.get(dataObjectKey(sha), { expectedSha256: sha });
 
 			assert.ok(value !== undefined && Buffer.from(value).equals(body), "the retried read returns the stored bytes");
 			assert.equal(server.seen.get, 2, "one stalled attempt, then one retry");
-			assert.ok(ms < 2 * IDLE_MS + MARGIN_MS, `took ${Math.round(ms)} ms with idleTimeoutMs ${IDLE_MS}`);
+			assertGivenUpAfterIdle(await lifetimes(server.stalledResponseMs, 0, 1), "the stalled response");
 			if (route === "proxy") assert.ok(proxied() >= 2, "requests went through the proxy");
 		});
 	}
@@ -423,15 +481,13 @@ describe("snapshot storage stalled transfers", () => {
 			const sha = sha256Bytes(body);
 			server.stall.put = 1;
 
-			const { value, ms } = await elapsedMs(() =>
-				store.putIfAbsent(dataObjectKey(sha), body, { sha256: sha, size: body.byteLength }),
-			);
+			const value = await store.putIfAbsent(dataObjectKey(sha), body, { sha256: sha, size: body.byteLength });
 
 			assert.equal(value.created, true);
 			assert.equal(server.seen.put, 2, "one stalled upload, then one retry");
 			assert.ok(server.stalledUploadBytes[0]! < body.byteLength, "the server stopped reading before the end");
 			assert.ok(server.bodies.get(sha)?.equals(body), "the retried upload stored the whole payload");
-			assert.ok(ms < 2 * IDLE_MS + MARGIN_MS, `took ${Math.round(ms)} ms with idleTimeoutMs ${IDLE_MS}`);
+			assertGivenUpAfterIdle(await lifetimes(server.stalledUploadMs, 0, 1), "the stalled upload");
 			if (route === "proxy") assert.ok(proxied() >= 2, "requests went through the proxy");
 		});
 	}
@@ -452,18 +508,20 @@ describe("snapshot storage stalled transfers", () => {
 			server.bodies.set(sha, body);
 			server.stall.get = 1;
 			const getsBefore = server.seen.get;
+			const stalledBefore = server.stalledResponseMs.length;
 			const dir = join(tempDir, name);
 			const dest = join(dir, "object.bin");
 
-			const { value, ms } = await elapsedMs(() =>
-				store.getToFile(dataObjectKey(sha), dest, { expectedSha256: sha }),
-			);
+			const value = await store.getToFile(dataObjectKey(sha), dest, { expectedSha256: sha });
 
 			assert.equal(value, true, name);
 			assert.ok((await readFile(dest)).equals(body), `${name}: the file holds the stored bytes`);
 			assert.deepEqual(await readdir(dir), ["object.bin"], `${name}: no temporary file is left behind`);
 			assert.ok(server.seen.get - getsBefore >= 2, `${name}: the stalled request was retried`);
-			assert.ok(ms < 2 * IDLE_MS + MARGIN_MS, `${name}: took ${Math.round(ms)} ms with idleTimeoutMs ${IDLE_MS}`);
+			assertGivenUpAfterIdle(
+				await lifetimes(server.stalledResponseMs, stalledBefore, 1),
+				`${name}: the stalled response`,
+			);
 		}
 	});
 
@@ -521,11 +579,11 @@ describe("snapshot storage stalled transfers", () => {
 			server.stallWithStatus(403);
 			server.stall.get = 1;
 
-			const { value, ms } = await elapsedMs(() => store.get(dataObjectKey(sha), { expectedSha256: sha }));
+			const value = await store.get(dataObjectKey(sha), { expectedSha256: sha });
 
 			assert.ok(value !== undefined && Buffer.from(value).equals(body), "the retried read returns the stored bytes");
 			assert.equal(server.seen.get, 2, "the 403 whose body stalled was retried");
-			assert.ok(ms < 2 * IDLE_MS + MARGIN_MS, `took ${Math.round(ms)} ms with idleTimeoutMs ${IDLE_MS}`);
+			assertGivenUpAfterIdle(await lifetimes(server.stalledResponseMs, 0, 1), "the stalled error response");
 		});
 	}
 
@@ -537,20 +595,20 @@ describe("snapshot storage stalled transfers", () => {
 		const listedSha = sha256Bytes(listed);
 		s3.server.bodies.set(listedSha, listed);
 		s3.server.stall.list = 1;
-		const page = await elapsedMs(() => s3.store.listPage("data/"));
+		const page = await s3.store.listPage("data/");
 		assert.equal(s3.server.seen.list, 2);
-		assert.ok(page.value.objects.some((o) => o.key.endsWith(listedSha)));
-		assert.ok(page.ms < 2 * IDLE_MS + MARGIN_MS, `listPage took ${Math.round(page.ms)} ms`);
+		assert.ok(page.objects.some((o) => o.key.endsWith(listedSha)));
+		assertGivenUpAfterIdle(await lifetimes(s3.server.stalledResponseMs, 0, 1), "the stalled listing");
 
 		const gcs = await setup("gcs", "proxy");
 		const body = payload(4096, 4);
 		const sha = sha256Bytes(body);
 		gcs.server.bodies.set(sha, body);
 		gcs.server.stall.meta = 1;
-		const meta = await elapsedMs(() => gcs.store.head(dataObjectKey(sha)));
+		const meta = await gcs.store.head(dataObjectKey(sha));
 		assert.equal(gcs.server.seen.meta, 2);
-		assert.equal(meta.value?.size, body.byteLength);
-		assert.ok(meta.ms < 2 * IDLE_MS + MARGIN_MS, `head took ${Math.round(meta.ms)} ms`);
+		assert.equal(meta?.size, body.byteLength);
+		assertGivenUpAfterIdle(await lifetimes(gcs.server.stalledResponseMs, 0, 1), "the stalled metadata");
 	});
 
 	for (const route of ["direct", "proxy"] as const) {
@@ -563,11 +621,12 @@ describe("snapshot storage stalled transfers", () => {
 			server.bodies.set(sha, body);
 			server.serveSlowly(IDLE_MS / 4);
 
-			const { value, ms } = await elapsedMs(() => store.get(dataObjectKey(sha), { expectedSha256: sha }));
+			const value = await store.get(dataObjectKey(sha), { expectedSha256: sha });
 
 			assert.ok(value !== undefined && Buffer.from(value).equals(body));
 			assert.equal(server.seen.get, 1, "the slow body was never abandoned");
-			assert.ok(ms > 3 * IDLE_MS, `the body took ${Math.round(ms)} ms, longer than several idle periods`);
+			const [slowMs] = await lifetimes(server.slowResponseMs, 0, 1);
+			assert.ok(slowMs! > 3 * IDLE_MS, `the body took ${Math.round(slowMs!)} ms, longer than several idle periods`);
 		});
 	}
 
@@ -581,20 +640,18 @@ describe("snapshot storage stalled transfers", () => {
 			server.bodies.set(sha, body);
 			server.stall.get = 2;
 
-			const t0 = performance.now();
 			const error = await store.get(dataObjectKey(sha), { expectedSha256: sha }).then(
 				() => undefined,
 				(err: unknown) => err,
 			);
-			const ms = performance.now() - t0;
 
 			assert.ok(error instanceof SnapshotStoreError, `expected SnapshotStoreError, got ${String(error)}`);
 			assert.equal(error.code, "unreachable");
 			assert.equal(error.retryable, true);
-			assert.match(error.message, /no data sent or received for 1000 ms/u);
+			assert.match(error.message, /sent and received nothing for 1000 ms/u);
 			assert.match(error.message, /snapshots\.tuning\.idleTimeoutMs/u);
 			assert.equal(server.seen.get, 2);
-			assert.ok(ms < 2 * (IDLE_MS + 1000) + MARGIN_MS, `took ${Math.round(ms)} ms for two stalled attempts`);
+			assertGivenUpAfterIdle(await lifetimes(server.stalledResponseMs, 0, 2), "each stalled response");
 		});
 	}
 
@@ -624,19 +681,19 @@ describe("snapshot storage stalled transfers", () => {
 		});
 		cleanups.push(() => store.close());
 
-		const t0 = performance.now();
+		const startedAt = performance.now();
 		const error = await store.head(dataObjectKey("0".repeat(64))).then(
 			() => undefined,
 			(err: unknown) => err,
 		);
-		const ms = performance.now() - t0;
+		const callMs = performance.now() - startedAt;
 
 		assert.ok(error instanceof SnapshotStoreError, `expected SnapshotStoreError, got ${String(error)}`);
 		assert.equal(error.code, "unreachable");
 		assert.equal(error.retryable, true);
 		assert.match(error.message, /snapshots\.tuning\.idleTimeoutMs/u);
 		assert.equal(connects, 2, "one CONNECT per attempt");
-		assert.ok(ms < 2 * (IDLE_MS + 1000) + MARGIN_MS, `took ${Math.round(ms)} ms for two unanswered CONNECTs`);
+		assertEachAttemptGivenUpAfterIdle(callMs, 2);
 	});
 
 	describe("in the Bun runtime of the released binary", () => {
@@ -690,7 +747,7 @@ describe("snapshot storage stalled transfers", () => {
 				assert.equal(outcome.ok, true, outcome.message);
 				assert.equal(outcome.sha256, sha);
 				assert.equal(server.seen.get, 2, "one stalled attempt, then one retry");
-				assert.ok(outcome.ms < 2 * IDLE_MS + MARGIN_MS, `took ${Math.round(outcome.ms)} ms`);
+				assertGivenUpAfterIdle(await lifetimes(server.stalledResponseMs, 0, 1), "the stalled response");
 				if (route === "proxy") assert.ok(proxied() >= 2, "requests went through the configured proxy");
 			});
 		}
@@ -728,7 +785,7 @@ describe("snapshot storage stalled transfers", () => {
 			assert.equal(outcome.created, true);
 			assert.equal(server.seen.put, 2, "one stalled upload, then one retry");
 			assert.equal(sha256Bytes(server.bodies.get(outcome.sha256 ?? "") ?? Buffer.alloc(0)), outcome.sha256);
-			assert.ok(outcome.ms < 2 * IDLE_MS + MARGIN_MS, `took ${Math.round(outcome.ms)} ms`);
+			assertGivenUpAfterIdle(await lifetimes(server.stalledUploadMs, 0, 1), "the stalled upload");
 			assert.ok(proxied() >= 2, "requests went through the configured proxy");
 		});
 
@@ -745,7 +802,8 @@ describe("snapshot storage stalled transfers", () => {
 
 			assert.equal(outcome.ok, true, outcome.message);
 			assert.equal(server.seen.get, 1);
-			assert.ok(outcome.ms > 3 * IDLE_MS, `the body took ${Math.round(outcome.ms)} ms`);
+			const [slowMs] = await lifetimes(server.slowResponseMs, 0, 1);
+			assert.ok(slowMs! > 3 * IDLE_MS, `the body took ${Math.round(slowMs!)} ms, longer than several idle periods`);
 		});
 
 		it("an error response whose body stalls is retried", { timeout: TEST_TIMEOUT_MS }, async () => {
@@ -760,7 +818,7 @@ describe("snapshot storage stalled transfers", () => {
 
 			assert.equal(outcome.ok, true, outcome.message);
 			assert.equal(server.seen.get, 2);
-			assert.ok(outcome.ms < 2 * IDLE_MS + MARGIN_MS, `took ${Math.round(outcome.ms)} ms`);
+			assertGivenUpAfterIdle(await lifetimes(server.stalledResponseMs, 0, 1), "the stalled error response");
 		});
 
 		it("a proxy that never answers CONNECT for an https endpoint costs idleTimeoutMs per attempt", {
@@ -785,7 +843,7 @@ describe("snapshot storage stalled transfers", () => {
 			assert.equal(outcome.retryable, true);
 			assert.match(outcome.message ?? "", /snapshots\.tuning\.idleTimeoutMs/u);
 			assert.equal(connects, 2, "one CONNECT per attempt");
-			assert.ok(outcome.ms < 2 * (IDLE_MS + 1000) + MARGIN_MS, `took ${Math.round(outcome.ms)} ms`);
+			assertEachAttemptGivenUpAfterIdle(outcome.ms, 2);
 		});
 
 		it("a body that stalls on every attempt fails with a retryable error naming idleTimeoutMs", {
@@ -804,7 +862,7 @@ describe("snapshot storage stalled transfers", () => {
 			assert.equal(outcome.retryable, true);
 			assert.match(outcome.message ?? "", /snapshots\.tuning\.idleTimeoutMs/u);
 			assert.equal(server.seen.get, 2);
-			assert.ok(outcome.ms < 2 * (IDLE_MS + 1000) + MARGIN_MS, `took ${Math.round(outcome.ms)} ms`);
+			assertGivenUpAfterIdle(await lifetimes(server.stalledResponseMs, 0, 2), "each stalled response");
 		});
 	});
 });

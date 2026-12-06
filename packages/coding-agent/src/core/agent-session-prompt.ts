@@ -56,6 +56,7 @@ import {
 } from "./session-lifecycle-work.ts";
 import { expandSkillCommand, getSkillCatalog } from "./skill-catalog.ts";
 import { parseSlashCommand } from "./slash-commands.js";
+import { runLegacySweepAfterFirstPrompt } from "./snapshots/legacy-sweep-scheduler.js";
 import { prepareSessionMemoryGuideline } from "./system-prompt.ts";
 import { ToolDetachmentError } from "./tool-detachment-errors.ts";
 import { holdToolAbortGraceWhenObserved } from "./tools/tool-abort-grace.ts";
@@ -933,6 +934,7 @@ async function settleAgentRun(session: AgentSession, keepMessageAdmissionOpen = 
 		await session._agentEventQueue;
 		// #4254: once the run stopped on an unsaved message, settling neither saves again nor rethrows its error.
 		await session._flushPendingCustomMessages(true);
+		await runLegacySweepAfterFirstPrompt(session);
 	} finally {
 		// A failed event or flush must still close and settle the run; otherwise the open-run
 		// marker and active prompt count leak and later interactive messages stay queued forever.

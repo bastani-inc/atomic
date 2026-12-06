@@ -14,13 +14,27 @@ import {
 	unlink,
 	writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import lockfile from "proper-lockfile";
 import { createSessionCwdMatcherAsync } from "../../../utils/canonical-path.ts";
 import { resolvePath } from "../../../utils/paths.ts";
 import { sessionFolderName } from "../../session-manager-paths.ts";
 import type { SessionEntry } from "../../session-manager-types.ts";
+import {
+	LEGACY_SWEEP_LOOK_INTERVAL_MS,
+	LEGACY_SWEEP_QUIET_WINDOW_MS,
+	type LegacyBackgroundSweepOptions,
+	type LegacySqlSweepResult,
+} from "../../snapshots/legacy-cleanup.js";
+import {
+	jsonlFileToken,
+	jsonlMayHoldLegacyEntries,
+	readLegacyJsonlSweepMarker,
+	sweepLegacySessionInJsonl,
+	writeLegacyJsonlSweepMarker,
+} from "../../snapshots/legacy-cleanup-jsonl.js";
+import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-stores.js";
 import { learnCreationTime } from "../creation-time.js";
 import { syncDirectory, syncFile, syncPath } from "../file-sync.js";
 import { branchStatePages } from "./branch-state-pages.js";
@@ -106,7 +120,6 @@ import {
 	sessionResumeOf,
 	sessionResumePlan,
 	sessionTailFrom,
-	snapshotCutOf,
 	stateSeqsBefore,
 	transcriptBranchSpan,
 } from "./session-resume.js";
@@ -136,7 +149,6 @@ import type {
 	SessionResume,
 	SessionSelectedPage,
 	SessionSnapshot,
-	SessionSnapshotCut,
 	SessionStore,
 	SessionStoredEntry,
 	SessionSummary,
@@ -1131,6 +1143,8 @@ export class JsonlSessionStore implements SessionStore {
 		}
 	}
 	private readonly fileStates = new Map<string, SessionFileState>();
+	/** The legacy cleanup's looks at session files from this process, on its monotonic clock, by relative path. */
+	private readonly legacyLooksSeen = new Map<string, { readonly token: string; readonly monoMs: number }>();
 	private readonly rangeIndexes = new Map<string, RangeIndex>();
 	private readonly indexes = new Map<string, JsonlIndex>();
 
@@ -2574,19 +2588,162 @@ export class JsonlSessionStore implements SessionStore {
 			sessionIds: () => [sessionId],
 		});
 	}
-	/** The snapshot entries the session's index locates; no line of the file is read (#5554). */
-	readSnapshotCut(
-		sessionId: string,
-		options: { readonly leafSeq?: number } = {},
-	): Promise<SessionSnapshotCut | undefined> {
+	async sweepLegacySession(sessionId: string): Promise<LegacySqlSweepResult> {
+		if (this.closed) return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
+		if (loadNativeSessionLocks() === null) {
+			return {
+				tombstonedEntries: 0,
+				sessionsTouched: 0,
+				deletedBlobs: 0,
+				skippedReason: "lock-unavailable",
+			};
+		}
 		return this.run(
 			async () => {
-				const { index } = (await this.indexed(sessionId)).jsonl;
-				if (options.leafSeq !== undefined && options.leafSeq > index.seq) return undefined;
-				return snapshotCutOf(index, options.leafSeq);
+				const located = await this.locate(sessionId);
+				if (!located) return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
+				await this.closeKept(located.path);
+				const res = await sweepLegacySessionInJsonl(located.path, {
+					withExclusiveAdvisoryLock: async (fn) => ({ acquired: true, value: await fn() }),
+					indexFilePath: `${located.path}${SIDECAR_SUFFIX}`,
+				});
+				if (!res.rewritten) {
+					return {
+						tombstonedEntries: 0,
+						sessionsTouched: 0,
+						deletedBlobs: 0,
+						...(res.skippedReason ? { skippedReason: res.skippedReason } : {}),
+					};
+				}
+				this.fileStates.delete(located.path);
+				this.rangeIndexes.delete(located.path);
+				this.indexes.delete(located.path);
+				const newStats = await stat(located.path, { bigint: true });
+				const epoch = fileEpochOf(newStats, JSON.stringify(located.header));
+				return {
+					tombstonedEntries: res.tombstonedEntries,
+					sessionsTouched: 1,
+					deletedBlobs: 0,
+					epoch,
+				};
 			},
 			{ kind: "sessions", sessionIds: () => [sessionId] },
 		);
+	}
+	async sweepLegacyBackground(options: LegacyBackgroundSweepOptions = {}): Promise<LegacySqlSweepResult> {
+		if (this.closed) return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
+		if (loadNativeSessionLocks() === null) {
+			return {
+				tombstonedEntries: 0,
+				sessionsTouched: 0,
+				deletedBlobs: 0,
+				skippedReason: "lock-unavailable",
+			};
+		}
+		const maxSessions = options.maxSessions ?? 16;
+		const quietWindowMs = options.quietWindowMs ?? LEGACY_SWEEP_QUIET_WINDOW_MS;
+		const nowMs = options.nowMs ?? Date.now();
+		if (maxSessions <= 0) return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
+
+		// Files whose status last changed before the marker were found free of old snapshot entries by an earlier pass.
+		const passStartMs = Date.now();
+		const marker = await readLegacyJsonlSweepMarker(this.directory);
+		const cleanBeforeMs = marker.cleanBeforeMs;
+		// A file is quiet once a look at least the quiet window after its mark, on this machine's clock, finds it unchanged,
+		// and two looks of this process at least the look interval apart on its monotonic clock found it so too. The mark
+		// is shared by every process and replaced only when the file changes. The file's modification time is the
+		// writer's and only tells that it may have changed.
+		const lookIntervalMs = Math.max(0, options.lookIntervalMs ?? LEGACY_SWEEP_LOOK_INTERVAL_MS);
+		const looks = new Map(Object.entries(marker.looks));
+		const allPaths = await this.paths();
+		let tombstonedEntries = 0;
+		let sessionsTouched = 0;
+		let scannedFiles = 0;
+		let complete = true;
+		let unverifiedFromMs = Number.POSITIVE_INFINITY;
+		const visited = new Set<string>();
+		for (const path of allPaths) {
+			if (this.closed) {
+				complete = false;
+				break;
+			}
+			const st = await stat(path).catch(() => undefined);
+			if (!st || st.ctimeMs < cleanBeforeMs) continue;
+			if (sessionsTouched >= maxSessions) {
+				complete = false;
+				break;
+			}
+			const key = relative(this.directory, path);
+			visited.add(key);
+			const token = await jsonlFileToken(path);
+			if (token === undefined) continue;
+			const look = looks.get(key);
+			const monoNow = performance.now();
+			const seen = this.legacyLooksSeen.get(key);
+			if (seen === undefined || seen.token !== token) this.legacyLooksSeen.set(key, { token, monoMs: monoNow });
+			if (look === undefined || look.token !== token) {
+				scannedFiles += 1;
+				if (await jsonlMayHoldLegacyEntries(path)) {
+					looks.set(key, { token, atMs: nowMs });
+					unverifiedFromMs = Math.min(unverifiedFromMs, st.ctimeMs);
+				} else {
+					looks.delete(key);
+				}
+				continue;
+			}
+			if (
+				nowMs - look.atMs < quietWindowMs ||
+				seen === undefined ||
+				seen.token !== token ||
+				monoNow - seen.monoMs < lookIntervalMs
+			) {
+				unverifiedFromMs = Math.min(unverifiedFromMs, st.ctimeMs);
+				continue;
+			}
+			scannedFiles += 1;
+			looks.delete(key);
+			const res = await this.run(
+				async () => {
+					await this.closeKept(path);
+					const swept = await sweepLegacySessionInJsonl(path, {
+						withExclusiveAdvisoryLock: async (fn) => ({ acquired: true, value: await fn() }),
+						unchangedSince: token,
+						indexFilePath: `${path}${SIDECAR_SUFFIX}`,
+					});
+					if (swept.rewritten) {
+						this.fileStates.delete(path);
+						this.rangeIndexes.delete(path);
+						this.indexes.delete(path);
+					}
+					return swept;
+				},
+				{ kind: "stripes", stripes: sortedStripesForPaths([path]), create: false },
+			);
+			if (res.skippedReason === "within-quiet-window" || res.skippedReason === "lock-unavailable") {
+				unverifiedFromMs = Math.min(unverifiedFromMs, st.ctimeMs);
+			}
+			if (res.rewritten) {
+				tombstonedEntries += res.tombstonedEntries;
+				sessionsTouched += 1;
+			}
+		}
+		// A pass that read every file forgets looks at files that are gone or found clean.
+		if (complete) for (const key of [...looks.keys()]) if (!visited.has(key)) looks.delete(key);
+		let done = false;
+		let nextCleanBeforeMs = cleanBeforeMs;
+		if (complete && !this.closed) {
+			// Two seconds below the pass's start covers file systems that keep coarse timestamps.
+			nextCleanBeforeMs = Math.max(cleanBeforeMs, Math.min(passStartMs - 2_000, unverifiedFromMs));
+			done = tombstonedEntries === 0 && unverifiedFromMs === Number.POSITIVE_INFINITY;
+		}
+		const nextLooks = Object.fromEntries(looks);
+		if (
+			!this.closed &&
+			(nextCleanBeforeMs > cleanBeforeMs || JSON.stringify(nextLooks) !== JSON.stringify(marker.looks))
+		) {
+			await writeLegacyJsonlSweepMarker(this.directory, { cleanBeforeMs: nextCleanBeforeMs, looks: nextLooks });
+		}
+		return { tombstonedEntries, sessionsTouched, deletedBlobs: 0, scannedRows: scannedFiles, done };
 	}
 	/** The lines at `seqs`, each read from where the index places it, without reading the lines between them. */
 	readSelectedPage(
@@ -3562,6 +3719,7 @@ export class JsonlSessionStore implements SessionStore {
 	close(): Promise<void> {
 		if (this.closed) return Promise.reject(new StoreClosedError(this.descriptor));
 		this.closed = true;
+		cancelStoreBackgroundLegacySweep(this);
 		return this.queue.then(async () => {
 			for (const path of [...this.keptFiles.keys()]) await this.closeKept(path);
 		});

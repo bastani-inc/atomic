@@ -569,7 +569,7 @@ export function getBinDir(): string {
 /** The file name of a blueprint inside a `.atomic` directory. */
 export const BLUEPRINT_FILE_NAME = "blueprint.yaml";
 
-/** Get path to the global blueprint, which replaces the `resume.setupCommand` setting: `~/.atomic/agent/blueprint.yaml`. */
+/** Get path to the global blueprint: `~/.atomic/agent/blueprint.yaml`. */
 export function getGlobalBlueprintPath(agentDir: string = getAgentDir()): string {
 	return join(agentDir, BLUEPRINT_FILE_NAME);
 }

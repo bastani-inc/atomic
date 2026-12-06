@@ -1,0 +1,3466 @@
+/**
+ * Disk-image worktree snapshot capture (`saveSnapshot`), prepared-base lifecycle
+ * (`prepareSnapshotBase`, `ensureSnapshotBase`, `initSnapshotWorktree`), generation history
+ * (`listSnapshotGenerations`), read-only chain head (`snapshotHead`), and status (`snapshotStatus`).
+ *
+ * Manifest v3 stores `.bdiff` range data as fixed logical-bucket content-addressed chunks
+ * (default 8 MiB, 4 KiB-aligned, per-chunk zstd level 1) so unchanged regions across generations
+ * are stored once, wakes reassemble in parallel for one `blockdiffApply`, and rollback/fork
+ * share chunks safely alongside concurrent garbage collection.
+ */
+
+import { randomBytes, randomUUID } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
+import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { BlockdiffActiveEngine } from "@bastani/atomic-natives";
+import { getAgentDir, getProjectConfigPaths } from "../../config.js";
+import { parseJsonFileContent } from "../../utils/json.ts";
+import { SettingsManager } from "../settings-manager.ts";
+import {
+	DEFAULT_SNAPSHOT_GRACE_SECONDS,
+	dataObjectKey,
+	getManifest,
+	isSnapshotStoreError,
+	MAX_SNAPSHOT_CHUNK_SIZE_BYTES,
+	manifestObjectKey,
+	openSnapshotObjectStore,
+	type PublishSnapshotBlobInput,
+	parseAllowedSettingsSources,
+	publishSnapshot,
+	type RawSnapshotSettingsInput,
+	type ResolvedSnapshotStorageConfig,
+	type SnapshotConfigResolutionInput,
+	type SnapshotObjectStore,
+	type SnapshotRemovedSettingNotice,
+	type SnapshotSettingLayer,
+	sha256Bytes,
+	snapshotStorageError,
+	toOpenSnapshotBaseStoreOptions,
+	toOpenSnapshotObjectStoreOptions,
+} from "../snapshot-storage/index.js";
+import { hasProjectTrustInputsAsync, ProjectTrustStore } from "../trust-manager.ts";
+import {
+	assertRemoteBaseIntact,
+	buildAndUploadSnapshotBase,
+	buildCompactBaseBlobFromLocalImage,
+	computeBaseId,
+	ensureLocalBaseImage,
+	invalidRawSha256SegmentStates,
+	loadBaseRefFromStore,
+} from "./base-image.js";
+import {
+	materializeSingleChunkFromBdiff,
+	readBdiffHeader,
+	runBounded,
+	splitBdiffIntoAlignedChunks,
+} from "./bdiff-chunks.js";
+import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
+import {
+	assertExpectedSnapshotBase,
+	assertGenerationOption,
+	assertHeadIsExpected,
+	assertMountHelperRecord,
+} from "./host-guards.js";
+import { LINUX_IMAGE_TOOLS, missingTools, missingToolsError } from "./host-tools.js";
+import {
+	assertImageHostRoom,
+	assertMountHelperTarget,
+	assertNoWorktreeWriteErrorSinceMount,
+	assertSaveRoom,
+	assignWorktreeImageIdentity,
+	backingFileUnchanged,
+	cloneImageReflinkOrCopy,
+	defaultMountHelperImagePath,
+	fdatasyncFile,
+	formatBytesHuman,
+	imageExtensionForFormat,
+	linuxImageUnchangedSince,
+	measureImageHostSpace,
+	mountHelperFoldersOf,
+	noQuickCopyStatusNote,
+	platformImageFormat,
+	prepareMountFolder,
+	quoteShellWord,
+	readBackingFileStamp,
+	readFdStatStamp,
+	remountAfterFailedRelease,
+	renameNewFile,
+	resolveMountController,
+	supportsTurnEndSnapshots,
+	withQuiescedImage,
+	worktreeNotMountedMessage,
+} from "./image-platform.js";
+import {
+	assertConfinedImagePath,
+	chainMarkerPath,
+	clearPendingSaveMarker,
+	isPathConfinedUnder,
+	readChainMarker,
+	readPendingSaveMarker,
+	readRestoreMarker,
+	registerMountBinding,
+	resolveWorktreeStateDir,
+	sweepStaleImageTempFiles,
+	sweepStalePidTempEntries,
+	sweepStaleWorktreeFolders,
+	tempOwnerName,
+	type WorktreeChainMarker,
+	writeChainMarker,
+	writePendingSaveMarker,
+} from "./markers.js";
+import { loadNativeBlockdiff } from "./native-blockdiff.js";
+import { ensurePrivateStateFolder } from "./private-state.js";
+import { lockWorktree, lockWorktreeIfSetUp, publishNewFile, type RestoreSlotLock } from "./restore-slot.js";
+import { assertNoSecretsInChangedRanges, readSecretScanValues, type SecretScanSource } from "./secret-scan.js";
+import { type TurnEndSupport, turnEndSupportForWorktree } from "./turn-end.js";
+import {
+	assertValidBaseId,
+	type BlockdiffImageBaseRef,
+	type BlockdiffImageManifestV3,
+	type BlockdiffManifestChunk,
+	cannotWriteMessage,
+	type EnsureSnapshotBaseOptions,
+	type InitSnapshotWorktreeOptions,
+	isSnapshotError,
+	type ListSnapshotGenerationsOptions,
+	type PrepareSnapshotBaseOptions,
+	type PrepareSnapshotBaseResult,
+	type SaveSnapshotOptions,
+	type SnapshotCheckpointContext,
+	SnapshotError,
+	type SnapshotGenerationRecord,
+	type SnapshotHeadOptions,
+	type SnapshotHeadReport,
+	type SnapshotHeadSummary,
+	type SnapshotImageDiskSpace,
+	type SnapshotMountController,
+	type SnapshotOmission,
+	type SnapshotSaveReport,
+	type SnapshotSdkOptions,
+	type SnapshotStatusOptions,
+	type SnapshotStatusReport,
+	toSnapshotError,
+} from "./types.js";
+import {
+	readClock,
+	readListingToRecord,
+	waitOutChangeTimeMargin,
+	worktreeMatchesRecordedListing,
+} from "./worktree-changes.js";
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/u;
+const SAFE_SNAPSHOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+const MAX_MANIFEST_IMAGE_BYTES = 1024 * 1024 * 1024 * 1024; // 1 TiB upper bound against hostile manifests
+const MAX_MANIFEST_JSON_BYTES = 16 * 1024 * 1024; // 16 MiB upper bound before buffering a manifest into memory
+const ALLOWED_MANIFEST_V3_KEYS = new Set<string>([
+	"version",
+	"chain",
+	"snapshotId",
+	"generation",
+	"baseId",
+	"createdAt",
+	"os",
+	"arch",
+	"imageFormat",
+	"imageBytes",
+	"attestation",
+	"base",
+	"diff",
+	"engine",
+	"rolledBackFromGeneration",
+	"forkedFrom",
+	"history",
+	"blobs",
+]);
+
+export function assertValidSnapshotId(snapshotId: string): string {
+	if (
+		typeof snapshotId !== "string" ||
+		snapshotId.length === 0 ||
+		snapshotId === "." ||
+		snapshotId === ".." ||
+		snapshotId.includes("..") ||
+		!SAFE_SNAPSHOT_ID_RE.test(snapshotId)
+	) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Invalid snapshot identifier "${String(snapshotId)}".`,
+			retryable: false,
+		});
+	}
+	return snapshotId;
+}
+
+function isValidIsoTimestamp(value: unknown): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= 64 && !Number.isNaN(Date.parse(value));
+}
+
+function isSafeShortString(value: unknown, maxLen: number): value is string {
+	return typeof value === "string" && value.length > 0 && value.length <= maxLen;
+}
+
+/**
+ * Refuses mounting a worktree image over a non-empty unmounted directory so existing files are not hidden: a fresh
+ * image, or (`released`) the image of a worktree whose folder someone wrote to after the worktree was released.
+ */
+export async function assertMountPointEmptyBeforeFreshMount(
+	mountPoint: string,
+	options: { readonly released?: boolean } = {},
+): Promise<void> {
+	let entries: string[];
+	try {
+		entries = await readdir(mountPoint);
+	} catch {
+		return;
+	}
+	if (entries.length > 0) {
+		const sample = entries.slice(0, 3).join(", ");
+		const suffix = entries.length > 3 ? ` (+${entries.length - 3} more)` : "";
+		throw new SnapshotError({
+			code: "target-not-empty",
+			message: options.released
+				? `The worktree folder "${mountPoint}" has files that were written after the worktree was released (${sample}${suffix}); mounting its image again would hide them, and they aren't in any snapshot. Move them out of the folder, then open the session or run the restore again, or pass --force (force: true in the SDK) to mount over them anyway.`
+				: `The folder "${mountPoint}" is not empty (${sample}${suffix}), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force (force: true in the SDK) to mount over it anyway.`,
+			retryable: false,
+		});
+	}
+}
+
+export function assertValidChainHead(
+	head: {
+		readonly version?: unknown;
+		readonly generation?: unknown;
+		readonly writerId?: unknown;
+		readonly snapshotId?: unknown;
+		readonly manifestKey?: unknown;
+		readonly manifestSha256?: unknown;
+		readonly baseFingerprint?: unknown;
+		readonly updatedAt?: unknown;
+	},
+	chain?: string,
+): void {
+	const prefix = chain ? `Chain "${chain}" head metadata is corrupt` : "Chain head metadata is corrupt";
+	const fail = (detail: string): never => {
+		throw new SnapshotError({ code: "corrupt", message: `${prefix}: ${detail}`, retryable: false });
+	};
+	if (typeof head !== "object" || head === null) {
+		fail("expected a JSON object");
+	}
+	if (head.version !== 1) {
+		fail(`version must be 1 (got ${String(head.version)})`);
+	}
+	if (typeof head.generation !== "number" || !Number.isSafeInteger(head.generation) || head.generation < 1) {
+		fail(`generation must be a positive integer (got ${String(head.generation)})`);
+	}
+	if (
+		typeof head.snapshotId !== "string" ||
+		!SAFE_SNAPSHOT_ID_RE.test(head.snapshotId) ||
+		head.snapshotId.includes("..")
+	) {
+		fail(`snapshotId "${String(head.snapshotId)}" is invalid`);
+	}
+	const snapId = head.snapshotId as string;
+	if (typeof head.manifestSha256 !== "string" || !SHA256_HEX_RE.test(head.manifestSha256)) {
+		fail(`manifestSha256 for "${snapId}" is not a valid 64-character hex digest`);
+	}
+	if (head.manifestKey !== manifestObjectKey(snapId)) {
+		fail(`manifestKey "${String(head.manifestKey)}" does not match snapshotId "${snapId}"`);
+	}
+	if (!isSafeShortString(head.writerId, 128)) {
+		fail("writerId must be a non-empty string up to 128 characters");
+	}
+	if (!isSafeShortString(head.baseFingerprint, 128)) {
+		fail("baseFingerprint must be a non-empty string up to 128 characters");
+	}
+	if (!isValidIsoTimestamp(head.updatedAt)) {
+		fail("updatedAt must be a valid timestamp");
+	}
+}
+
+export function assertHeadMatchesManifest(
+	chain: string,
+	head: { readonly generation: number; readonly snapshotId: string },
+	manifest: BlockdiffImageManifestV3,
+): void {
+	if (manifest.generation !== head.generation) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Chain "${chain}" head generation (${head.generation}) disagrees with manifest "${manifest.snapshotId}" generation (${manifest.generation}).`,
+			retryable: false,
+		});
+	}
+	if (manifest.chain !== undefined && manifest.chain !== chain) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Chain "${chain}" head points to manifest "${manifest.snapshotId}" belonging to chain "${manifest.chain}".`,
+			retryable: false,
+		});
+	}
+}
+
+export function assertHistoryRecordMatchesManifest(
+	chain: string,
+	record: Pick<SnapshotGenerationRecord, "generation" | "snapshotId" | "baseId">,
+	manifest: BlockdiffImageManifestV3,
+): void {
+	if (manifest.snapshotId !== record.snapshotId) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `History record for chain "${chain}" generation ${record.generation} names snapshot "${record.snapshotId}", but manifest declares "${manifest.snapshotId}".`,
+			retryable: false,
+		});
+	}
+	if (manifest.generation !== record.generation) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `History record for chain "${chain}" generation ${record.generation} disagrees with manifest "${manifest.snapshotId}" generation (${manifest.generation}).`,
+			retryable: false,
+		});
+	}
+	if (manifest.baseId !== record.baseId || manifest.base.baseId !== record.baseId) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `History record for chain "${chain}" generation ${record.generation} names base "${record.baseId}", but manifest "${manifest.snapshotId}" declares "${manifest.baseId}".`,
+			retryable: false,
+		});
+	}
+	if (manifest.chain !== undefined && manifest.chain !== chain) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `History record for chain "${chain}" generation ${record.generation} points to manifest "${manifest.snapshotId}" belonging to chain "${manifest.chain}".`,
+			retryable: false,
+		});
+	}
+}
+
+/**
+ * Generates a random per-worktree chain identifier persisted in `chain.json`: `chain-` and 16 hex characters, a
+ * prefix of its own so it never reads like a worktree's image folder (`wt-` and 24 hex characters).
+ */
+export function mintWorktreeChainId(): string {
+	return `chain-${randomBytes(8).toString("hex")}`;
+}
+
+/**
+ * Resolves the effective chain key in priority order:
+ *   1. Configured layer (`rpc > sdk > cli > env > project > global`)
+ *   2. Existing worktree marker chain (`chain.json`) unless `forceNewRandom` is set (keeps one history per worktree across sessions)
+ *   3. Optional session-scoped `defaultChain` (lowest-priority default for `AgentSession` on a worktree with no chain yet)
+ *   4. On `save` only (`mintIfMissing: true`), mints a fresh random `chain-<hex>` id for this worktree
+ */
+export function resolveChainKey(options: {
+	readonly config: Pick<ResolvedSnapshotStorageConfig, "chain">;
+	readonly defaultChain?: string;
+	readonly markerChain?: string;
+	readonly mintIfMissing: boolean;
+	readonly forceNewRandom?: boolean;
+}): string {
+	const configured = options.config.chain?.trim();
+	if (configured) return configured;
+	if (!options.forceNewRandom) {
+		const fromMarker = options.markerChain?.trim();
+		if (fromMarker) return fromMarker;
+	}
+	const sessionDefault = options.defaultChain?.trim();
+	if (sessionDefault) return sessionDefault;
+	if (options.mintIfMissing) return mintWorktreeChainId();
+	throw new SnapshotError({
+		code: "no-chain",
+		message:
+			"This checkout has no snapshot chain yet. Pass --chain <id> (or set ATOMIC_SNAPSHOTS_CHAIN); `atomic snapshots status` or the `atomic snapshots save` output in the worktree you saved from prints it.",
+		retryable: false,
+	});
+}
+
+/** An opaque per-save writer id: chain heads may sit unencrypted in shared storage, so it names no host. */
+function defaultWriterId(): string {
+	return `writer-${randomUUID()}`;
+}
+
+function sdkOptionsToRawInput(sdk: SnapshotSdkOptions | undefined): RawSnapshotSettingsInput | undefined {
+	if (!sdk) return undefined;
+	return {
+		...(sdk.on !== undefined ? { on: sdk.on } : {}),
+		...("enabled" in sdk ? { enabled: (sdk as { readonly enabled?: unknown }).enabled } : {}),
+		...(sdk.storage !== undefined ? { storage: sdk.storage } : {}),
+		...(sdk.baseStorage !== undefined ? { baseStorage: sdk.baseStorage } : {}),
+		...(sdk.engine !== undefined ? { engine: sdk.engine } : {}),
+		...(sdk.chain !== undefined ? { chain: sdk.chain } : {}),
+		...(sdk.imageSizeBytes !== undefined ? { imageSizeBytes: sdk.imageSizeBytes } : {}),
+		...(sdk.maxDiffBytes !== undefined ? { maxDiffBytes: sdk.maxDiffBytes } : {}),
+		...(sdk.chunkSizeBytes !== undefined ? { chunkSizeBytes: sdk.chunkSizeBytes } : {}),
+		...(sdk.compression !== undefined ? { compression: sdk.compression } : {}),
+		...(sdk.keepGenerations !== undefined ? { keepGenerations: sdk.keepGenerations } : {}),
+		...(sdk.baseCacheDir !== undefined ? { baseCacheDir: sdk.baseCacheDir } : {}),
+		...(sdk.imageDir !== undefined ? { imageDir: sdk.imageDir } : {}),
+		...(sdk.mountHelper !== undefined ? { mountHelper: sdk.mountHelper } : {}),
+		...(sdk.mountHelperImageDir !== undefined ? { mountHelperImageDir: sdk.mountHelperImageDir } : {}),
+		...(sdk.mountHelperSlotDir !== undefined ? { mountHelperSlotDir: sdk.mountHelperSlotDir } : {}),
+		...(sdk.cacheDir !== undefined ? { cacheDir: sdk.cacheDir } : {}),
+		...(sdk.cacheMaxBytes !== undefined ? { cacheMaxBytes: sdk.cacheMaxBytes } : {}),
+		...(sdk.credentialFile !== undefined ? { credentialFile: sdk.credentialFile } : {}),
+		...(sdk.credential !== undefined ? { credential: sdk.credential } : {}),
+		...(sdk.baseCredentialFile !== undefined ? { baseCredentialFile: sdk.baseCredentialFile } : {}),
+		...(sdk.baseCredential !== undefined ? { baseCredential: sdk.baseCredential } : {}),
+		...(sdk.encryption !== undefined ? { encryption: sdk.encryption } : {}),
+		...(sdk.azure !== undefined ? { azure: sdk.azure } : {}),
+		...(sdk.s3 !== undefined ? { s3: sdk.s3 } : {}),
+		...(sdk.gcs !== undefined ? { gcs: sdk.gcs } : {}),
+		...(sdk.tuning !== undefined ? { tuning: sdk.tuning } : {}),
+	};
+}
+
+async function projectTrustAsync(cwd: string, agentDir: string): Promise<boolean> {
+	if (!(await hasProjectTrustInputsAsync(cwd))) return true;
+	const saved = await new ProjectTrustStore(agentDir).getAsync(cwd);
+	if (saved !== null) return saved;
+	const globalOnly = await SettingsManager.createAsync(cwd, agentDir, { projectTrusted: false });
+	return globalOnly.getDefaultProjectTrust() === "always";
+}
+
+/**
+ * Whether a project settings file of `cwd` sets snapshot settings, or can't be read or parsed to tell. Project trust only
+ * decides whether those settings count, so a project without any needs no trust lookup, which reads every folder above
+ * `cwd` (a subagent's start pays it for every child).
+ */
+async function projectMaySetSnapshots(cwd: string): Promise<boolean> {
+	const files = await Promise.all(
+		getProjectConfigPaths(cwd, "settings.json").map(async (path): Promise<boolean> => {
+			let text: string;
+			try {
+				text = await readFile(path, "utf8");
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				return code !== "ENOENT" && code !== "ENOTDIR";
+			}
+			try {
+				const settings = parseJsonFileContent(text);
+				return (
+					typeof settings !== "object" || settings === null || Array.isArray(settings) || "snapshots" in settings
+				);
+			} catch {
+				return true;
+			}
+		}),
+	);
+	return files.includes(true);
+}
+
+/** Whether snapshot settings may come from `cwd`'s `.atomic/settings.json`: the project layer is allowed and trusted. */
+async function projectSettingsTrusted(cwd: string, agentDir: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+	const allowedSources = parseAllowedSettingsSources(env);
+	if (allowedSources !== undefined && !allowedSources.has("project")) return false;
+	return projectTrustAsync(cwd, agentDir);
+}
+
+let cliSnapshotFlags: SnapshotSdkOptions | undefined;
+
+/**
+ * Records the `--snapshots`, `--no-snapshots` and `--snapshots-*` flags of this `atomic` run. They are the CLI layer of
+ * every session the run opens, unless a caller passes its own `cli` layer.
+ */
+export function setCliSnapshotFlags(flags: SnapshotSdkOptions | undefined): void {
+	cliSnapshotFlags = flags !== undefined && Object.keys(flags).length > 0 ? flags : undefined;
+}
+
+interface EffectiveSnapshotConfigOptions {
+	readonly cwd: string;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly cli?: SnapshotSdkOptions;
+	readonly sdk?: SnapshotSdkOptions;
+	readonly rpc?: SnapshotSdkOptions;
+	readonly chainOverride?: string;
+	readonly requireStorageWhenEnabled?: boolean;
+}
+
+/** Loads SettingsManager (unless disabled by `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES`) and the other layers for snapshot settings. */
+async function loadSnapshotSettingLayers(options: EffectiveSnapshotConfigOptions): Promise<{
+	readonly settings: SettingsManager;
+	readonly overrides: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">;
+}> {
+	const env = options.env ?? process.env;
+	const agentDir = options.agentDir ?? getAgentDir();
+	const allowedSources = parseAllowedSettingsSources(env);
+	const readDiskSettings =
+		allowedSources === undefined || allowedSources.has("global") || allowedSources.has("project");
+	let settings: SettingsManager;
+	if (readDiskSettings) {
+		// Without project snapshot settings the project layer adds nothing here, trusted or not.
+		const trusted =
+			(await projectMaySetSnapshots(options.cwd)) && (await projectSettingsTrusted(options.cwd, agentDir, env));
+		settings = await SettingsManager.createAsync(options.cwd, agentDir, { projectTrusted: trusted });
+	} else {
+		settings = SettingsManager.inMemory();
+	}
+	// The chain a call names goes in its caller's layer: the CLI's flags layer for Atomic's CLI, so a filter of settings
+	// sources keeps it with the other flags, and the SDK's otherwise, or when the SDK layer names a chain of its own,
+	// which it overrides as before.
+	const chainInCli =
+		options.chainOverride !== undefined && options.cli !== undefined && options.sdk?.chain === undefined;
+	const cliInput = sdkOptionsToRawInput(
+		chainInCli ? { ...options.cli, chain: options.chainOverride } : (options.cli ?? cliSnapshotFlags),
+	);
+	const sdkInput = sdkOptionsToRawInput(options.sdk);
+	const rpcInput = sdkOptionsToRawInput(options.rpc);
+	const sdkWithChain: RawSnapshotSettingsInput | undefined =
+		options.chainOverride !== undefined && !chainInCli
+			? { ...(sdkInput ?? {}), chain: options.chainOverride }
+			: sdkInput;
+	return {
+		settings,
+		overrides: {
+			env,
+			cwd: options.cwd,
+			agentDir,
+			...(cliInput ? { cli: cliInput } : {}),
+			...(sdkWithChain ? { sdk: sdkWithChain } : {}),
+			...(rpcInput ? { rpc: rpcInput } : {}),
+		},
+	};
+}
+
+/** Loads SettingsManager (unless disabled by `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES`) and resolves unified snapshot configuration. */
+export async function resolveEffectiveSnapshotConfig(
+	options: EffectiveSnapshotConfigOptions,
+): Promise<ResolvedSnapshotStorageConfig> {
+	try {
+		const { settings, overrides } = await loadSnapshotSettingLayers(options);
+		return settings.getSnapshotStorageConfig(overrides, {
+			requireStorageWhenEnabled: options.requireStorageWhenEnabled ?? true,
+		});
+	} catch (error) {
+		throw toSnapshotError(error);
+	}
+}
+
+/**
+ * Whether snapshots were turned on, read leniently through the same trusted layers as `resolveEffectiveSnapshotConfig`,
+ * for reports that must still say what was asked for when another snapshot setting does not resolve.
+ */
+export async function resolveEffectiveSnapshotsOnRequest(
+	options: EffectiveSnapshotConfigOptions,
+): Promise<{ readonly on: boolean; readonly source: SnapshotSettingLayer }> {
+	try {
+		const { settings, overrides } = await loadSnapshotSettingLayers(options);
+		return settings.getSnapshotsOnRequest(overrides);
+	} catch {
+		return { on: false, source: "default" };
+	}
+}
+
+export interface InternalSaveSnapshotOptions extends SaveSnapshotOptions {
+	/** Processes that may keep the worktree busy without stopping its detach (see `SnapshotMountContext`). */
+	readonly forceWhenOnlyHeldBy?: readonly number[];
+	/** Called as soon as the save has detached the worktree (before it mounts it again, or fails to). */
+	readonly onDetached?: () => void;
+	readonly defaultChain?: string;
+	readonly cli?: SnapshotSdkOptions;
+	readonly rpc?: SnapshotSdkOptions;
+	readonly onBeforeManifestPut?: () => Promise<void> | void;
+}
+
+export interface InternalSnapshotHeadOptions extends SnapshotHeadOptions {
+	readonly defaultChain?: string;
+	readonly cli?: SnapshotSdkOptions;
+	readonly rpc?: SnapshotSdkOptions;
+}
+
+export interface InternalSnapshotStatusOptions extends SnapshotStatusOptions {
+	readonly defaultChain?: string;
+	readonly cli?: SnapshotSdkOptions;
+	readonly rpc?: SnapshotSdkOptions;
+}
+
+/** Which chain and generation named a manifest, so a failure to load it can say what to restore instead. */
+export interface ManifestLoadContext {
+	readonly chain?: string;
+	readonly generation?: number;
+	/** True when the chain head names this manifest: its history is the only list of the chain's earlier generations. */
+	readonly isHead?: boolean;
+}
+
+function corruptManifestError(
+	snapshotId: string,
+	context: ManifestLoadContext | undefined,
+	problem: string,
+	cause?: unknown,
+): SnapshotError {
+	const chain = context?.chain;
+	const which =
+		chain !== undefined && context?.generation !== undefined
+			? `Generation ${context.generation} of chain "${chain}" (snapshot "${snapshotId}")`
+			: chain !== undefined
+				? `Snapshot "${snapshotId}" on chain "${chain}"`
+				: `Snapshot "${snapshotId}"`;
+	const chainFlag = chain !== undefined ? chain : "<chain>";
+	const advice = context?.isHead
+		? `This is the chain's head, and its earlier generations are listed only in it, so none of them can be restored through this chain. ` +
+			`From a worktree that still has the files, save them as a new chain with \`atomic snapshots save --new-chain\` ` +
+			`(or \`atomic snapshots fork --new-chain\`), or start over with \`--chain <new id>\`.`
+		: `Run \`atomic snapshots list --chain ${chainFlag}\` to see its other generations, then restore a good one with ` +
+			`\`atomic snapshots rollback --chain ${chainFlag} --generation N\`, or continue from it on a new chain with ` +
+			`\`atomic snapshots fork --from-chain ${chainFlag} --generation N\`.`;
+	return new SnapshotError({
+		code: "corrupt",
+		message: `${which} cannot be used: ${problem}. ${advice}`,
+		retryable: false,
+		...(cause !== undefined ? { cause } : {}),
+	});
+}
+
+/** Loads and strictly validates a v3 chunked disk-image manifest from storage (verifying SHA-256, hashes, keys, and bounds). */
+export async function loadImageManifestV3(
+	store: SnapshotObjectStore,
+	snapshotId: string,
+	expectedSha256?: string,
+	signal?: AbortSignal,
+	context?: ManifestLoadContext,
+): Promise<BlockdiffImageManifestV3> {
+	assertValidSnapshotId(snapshotId);
+	if (expectedSha256 !== undefined && !SHA256_HEX_RE.test(expectedSha256)) {
+		throw corruptManifestError(snapshotId, context, "the manifest checksum recorded for it is not a SHA-256 digest");
+	}
+	let raw: Uint8Array | undefined;
+	try {
+		const manifestMeta = await store.head(manifestObjectKey(snapshotId), { signal });
+		if (!manifestMeta) {
+			throw corruptManifestError(snapshotId, context, "its manifest is missing from storage");
+		}
+		if (manifestMeta.size > MAX_MANIFEST_JSON_BYTES) {
+			throw corruptManifestError(
+				snapshotId,
+				context,
+				`its manifest is ${manifestMeta.size} bytes, over the ${MAX_MANIFEST_JSON_BYTES}-byte limit for a manifest`,
+			);
+		}
+		raw = await getManifest(store, snapshotId, { expectedSha256, signal });
+	} catch (error) {
+		if (error instanceof SnapshotError) throw error;
+		if (isSnapshotStoreError(error) && error.code === "corrupt") {
+			throw corruptManifestError(
+				snapshotId,
+				context,
+				"its stored manifest does not match the checksum recorded for it",
+				error,
+			);
+		}
+		throw toSnapshotError(error);
+	}
+	if (!raw) {
+		throw corruptManifestError(snapshotId, context, "its manifest is missing from storage");
+	}
+	let parsed: Partial<BlockdiffImageManifestV3>;
+	try {
+		parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<BlockdiffImageManifestV3>;
+	} catch {
+		throw corruptManifestError(snapshotId, context, "its manifest is not valid JSON");
+	}
+	return validateImageManifestV3(parsed, snapshotId, context);
+}
+
+/** Validates an in-memory or parsed Manifest v3 payload before publication or restore. */
+export function validateImageManifestV3(
+	parsed: Partial<BlockdiffImageManifestV3>,
+	snapshotId: string,
+	context?: ManifestLoadContext,
+): BlockdiffImageManifestV3 {
+	const failCorrupt = (detail: string): never => {
+		throw corruptManifestError(snapshotId, context, `its manifest is invalid (${detail})`);
+	};
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		failCorrupt("manifest root must be a JSON object");
+	}
+	for (const key of Object.keys(parsed as Record<string, unknown>)) {
+		if (!ALLOWED_MANIFEST_V3_KEYS.has(key)) {
+			failCorrupt(`unexpected top-level field "${key}"`);
+		}
+	}
+	if (
+		parsed.version !== 3 ||
+		parsed.snapshotId !== snapshotId ||
+		typeof parsed.generation !== "number" ||
+		!Number.isSafeInteger(parsed.generation) ||
+		parsed.generation < 1 ||
+		!isValidIsoTimestamp(parsed.createdAt) ||
+		typeof parsed.os !== "string" ||
+		!/^[a-z0-9]{1,32}$/u.test(parsed.os) ||
+		typeof parsed.arch !== "string" ||
+		!/^[a-z0-9_]{1,32}$/u.test(parsed.arch) ||
+		(parsed.imageFormat !== "xfs-raw" &&
+			parsed.imageFormat !== "vhdx-ntfs" &&
+			parsed.imageFormat !== "apfs-sparseimage") ||
+		typeof parsed.imageBytes !== "number" ||
+		!Number.isSafeInteger(parsed.imageBytes) ||
+		parsed.imageBytes < 1 ||
+		parsed.imageBytes > MAX_MANIFEST_IMAGE_BYTES ||
+		(parsed.engine !== "metadata-only" && parsed.engine !== "clone-base" && parsed.engine !== "content") ||
+		(parsed.chain !== undefined &&
+			(typeof parsed.chain !== "string" ||
+				!SAFE_SNAPSHOT_ID_RE.test(parsed.chain) ||
+				parsed.chain.includes(".."))) ||
+		!parsed.base ||
+		typeof parsed.base !== "object" ||
+		!parsed.diff ||
+		typeof parsed.diff !== "object" ||
+		!Array.isArray(parsed.diff.chunks)
+	) {
+		failCorrupt("does not match chunked disk-image schema v3");
+	}
+	const manifest = parsed as BlockdiffImageManifestV3;
+	try {
+		assertValidBaseId(manifest.base.baseId);
+	} catch {
+		failCorrupt(`base.baseId "${String(manifest.base.baseId)}" is invalid`);
+	}
+	if (manifest.baseId !== manifest.base.baseId) {
+		failCorrupt("top-level baseId does not match base.baseId");
+	}
+	if (
+		typeof manifest.base.rawSha256 !== "string" ||
+		!SHA256_HEX_RE.test(manifest.base.rawSha256) ||
+		typeof manifest.base.compactSha256 !== "string" ||
+		!SHA256_HEX_RE.test(manifest.base.compactSha256) ||
+		typeof manifest.base.compactRawSha256 !== "string" ||
+		!SHA256_HEX_RE.test(manifest.base.compactRawSha256)
+	) {
+		failCorrupt("base digest fields must be 64-character lowercase hex SHA-256 strings");
+	}
+	if (manifest.base.baseId !== computeBaseId(manifest.imageFormat, manifest.base.rawSha256)) {
+		failCorrupt("base.baseId does not match imageFormat and base.rawSha256");
+	}
+	if (manifest.base.compactEncoding !== "bdiff" && manifest.base.compactEncoding !== "bdiff+zstd") {
+		failCorrupt(`base.compactEncoding "${String(manifest.base.compactEncoding)}" must be "bdiff" or "bdiff+zstd"`);
+	}
+	if (typeof manifest.base.envHash !== "string" || manifest.base.envHash.length > 256) {
+		failCorrupt("base.envHash must be a string up to 256 characters");
+	}
+	if (manifest.base.compactKey !== dataObjectKey(manifest.base.compactSha256)) {
+		failCorrupt("base.compactKey does not match canonical data key for base.compactSha256");
+	}
+	if (
+		typeof manifest.base.imageBytes !== "number" ||
+		!Number.isSafeInteger(manifest.base.imageBytes) ||
+		manifest.base.imageBytes < 1 ||
+		manifest.base.imageBytes > MAX_MANIFEST_IMAGE_BYTES ||
+		typeof manifest.base.compactBytes !== "number" ||
+		!Number.isSafeInteger(manifest.base.compactBytes) ||
+		manifest.base.compactBytes < 0 ||
+		typeof manifest.base.compactRawBytes !== "number" ||
+		!Number.isSafeInteger(manifest.base.compactRawBytes) ||
+		manifest.base.compactRawBytes < 0
+	) {
+		failCorrupt("base size fields must be bounded non-negative integers");
+	}
+	// A raw image keeps its base's size. A sparse bundle (macOS) or dynamic disk file (Windows) grows as the worktree
+	// fills, so only the 1 TiB bound applies to it.
+	if (manifest.imageFormat === "xfs-raw" && manifest.imageBytes !== manifest.base.imageBytes) {
+		failCorrupt(
+			`the image size (${manifest.imageBytes} bytes) differs from its base's (${manifest.base.imageBytes} bytes)`,
+		);
+	}
+	const segmentStatesProblem = invalidRawSha256SegmentStates(
+		manifest.base.rawSha256SegmentStates,
+		manifest.base.imageBytes,
+	);
+	if (segmentStatesProblem !== undefined) failCorrupt(`base.${segmentStatesProblem}`);
+	if (
+		typeof manifest.diff.chunkSizeBytes !== "number" ||
+		!Number.isSafeInteger(manifest.diff.chunkSizeBytes) ||
+		manifest.diff.chunkSizeBytes < 4096 ||
+		manifest.diff.chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES ||
+		manifest.diff.chunkSizeBytes % 4096 !== 0 ||
+		typeof manifest.diff.rangeCount !== "number" ||
+		!Number.isSafeInteger(manifest.diff.rangeCount) ||
+		manifest.diff.rangeCount < 0 ||
+		typeof manifest.diff.rawBdiffSha256 !== "string" ||
+		!SHA256_HEX_RE.test(manifest.diff.rawBdiffSha256) ||
+		(manifest.diff.targetRawSha256 !== undefined &&
+			(typeof manifest.diff.targetRawSha256 !== "string" || !SHA256_HEX_RE.test(manifest.diff.targetRawSha256))) ||
+		typeof manifest.diff.diffDataBytes !== "number" ||
+		!Number.isSafeInteger(manifest.diff.diffDataBytes) ||
+		manifest.diff.diffDataBytes < 0 ||
+		manifest.diff.diffDataBytes > manifest.imageBytes ||
+		typeof manifest.diff.storedBytes !== "number" ||
+		!Number.isSafeInteger(manifest.diff.storedBytes) ||
+		manifest.diff.storedBytes < 0
+	) {
+		failCorrupt("diff header fields are invalid or out of bounds");
+	}
+	let prevBucket = -1;
+	let totalChunkRawBytes = 0;
+	let totalChunkDataBytes = 0;
+	let totalRangeCount = 0;
+	const chunkDataKeys = new Set<string>();
+	for (const chunk of manifest.diff.chunks) {
+		const zstdMaxBytes =
+			typeof chunk?.rawBytes === "number" && Number.isSafeInteger(chunk.rawBytes)
+				? chunk.rawBytes + Math.floor(chunk.rawBytes / 128) + 512
+				: -1;
+		if (
+			typeof chunk !== "object" ||
+			chunk === null ||
+			typeof chunk.bucket !== "number" ||
+			!Number.isSafeInteger(chunk.bucket) ||
+			chunk.bucket <= prevBucket ||
+			typeof chunk.dataSha256 !== "string" ||
+			!SHA256_HEX_RE.test(chunk.dataSha256) ||
+			typeof chunk.rawSha256 !== "string" ||
+			!SHA256_HEX_RE.test(chunk.rawSha256) ||
+			chunk.dataKey !== dataObjectKey(chunk.dataSha256) ||
+			(chunk.encoding !== "zstd" && chunk.encoding !== "none") ||
+			typeof chunk.dataBytes !== "number" ||
+			!Number.isSafeInteger(chunk.dataBytes) ||
+			chunk.dataBytes < 0 ||
+			typeof chunk.rawBytes !== "number" ||
+			!Number.isSafeInteger(chunk.rawBytes) ||
+			chunk.rawBytes < 0 ||
+			chunk.rawBytes > manifest.diff.chunkSizeBytes ||
+			(chunk.encoding === "none" && chunk.dataBytes !== chunk.rawBytes) ||
+			(chunk.encoding === "zstd" && (chunk.dataBytes < 1 || chunk.dataBytes > zstdMaxBytes)) ||
+			!Array.isArray(chunk.ranges) ||
+			chunk.ranges.length === 0
+		) {
+			failCorrupt("chunk entry has invalid bucket, digest, key namespace, encoding, or size bounds");
+		}
+		prevBucket = chunk.bucket;
+		chunkDataKeys.add(chunk.dataKey);
+		const bucketStart = chunk.bucket * manifest.diff.chunkSizeBytes;
+		const bucketEnd = Math.min(bucketStart + manifest.diff.chunkSizeBytes, manifest.imageBytes);
+		if (!(bucketStart < bucketEnd)) {
+			failCorrupt("chunk bucket lies outside imageBytes");
+		}
+		let sumRangeBytes = 0;
+		let prevEnd = -1;
+		for (const r of chunk.ranges) {
+			if (
+				typeof r !== "object" ||
+				r === null ||
+				typeof r.offset !== "number" ||
+				!Number.isSafeInteger(r.offset) ||
+				r.offset < bucketStart ||
+				r.offset % 4096 !== 0 ||
+				typeof r.length !== "number" ||
+				!Number.isSafeInteger(r.length) ||
+				r.length <= 0 ||
+				(r.length % 4096 !== 0 && r.offset + r.length !== manifest.imageBytes) ||
+				r.offset < prevEnd ||
+				r.offset + r.length > bucketEnd
+			) {
+				failCorrupt("chunk range is misaligned, overlapping, or out of bucket/image bounds");
+			}
+			prevEnd = r.offset + r.length;
+			sumRangeBytes += r.length;
+			totalRangeCount += 1;
+		}
+		if (sumRangeBytes !== chunk.rawBytes) {
+			failCorrupt("chunk rawBytes does not match sum of range lengths");
+		}
+		totalChunkRawBytes += chunk.rawBytes;
+		totalChunkDataBytes += chunk.dataBytes;
+	}
+	if (
+		totalRangeCount !== manifest.diff.rangeCount ||
+		totalChunkRawBytes !== manifest.diff.diffDataBytes ||
+		totalChunkDataBytes !== manifest.diff.storedBytes
+	) {
+		failCorrupt("manifest diff totals or rangeCount do not match chunks");
+	}
+	if (!Array.isArray(manifest.blobs) || !manifest.blobs.every((b) => typeof b === "string")) {
+		failCorrupt("blobs must be an array of canonical data keys");
+	}
+	const declaredBlobs = new Set(manifest.blobs);
+	const expectedWithBase = new Set<string>([manifest.base.compactKey, ...chunkDataKeys]);
+	const matchesChunksOnly =
+		declaredBlobs.size === chunkDataKeys.size && [...chunkDataKeys].every((k) => declaredBlobs.has(k));
+	const matchesWithBase =
+		declaredBlobs.size === expectedWithBase.size && [...expectedWithBase].every((k) => declaredBlobs.has(k));
+	if (manifest.blobs.length !== declaredBlobs.size || (!matchesWithBase && !matchesChunksOnly)) {
+		failCorrupt("blobs must list exactly the referenced chunk keys (and optional base compact key)");
+	}
+	if (manifest.rolledBackFromGeneration !== undefined) {
+		if (
+			typeof manifest.rolledBackFromGeneration !== "number" ||
+			!Number.isSafeInteger(manifest.rolledBackFromGeneration) ||
+			manifest.rolledBackFromGeneration < 1 ||
+			manifest.rolledBackFromGeneration >= manifest.generation
+		) {
+			failCorrupt("rolledBackFromGeneration must be an integer generation older than this manifest");
+		}
+	}
+	if (manifest.forkedFrom !== undefined) {
+		const ff = manifest.forkedFrom;
+		if (
+			typeof ff !== "object" ||
+			ff === null ||
+			typeof ff.chain !== "string" ||
+			!SAFE_SNAPSHOT_ID_RE.test(ff.chain) ||
+			ff.chain.includes("..") ||
+			typeof ff.generation !== "number" ||
+			!Number.isSafeInteger(ff.generation) ||
+			ff.generation < 1 ||
+			typeof ff.snapshotId !== "string" ||
+			!SAFE_SNAPSHOT_ID_RE.test(ff.snapshotId) ||
+			ff.snapshotId.includes("..")
+		) {
+			failCorrupt("forkedFrom must name a valid source chain, generation, and snapshotId");
+		}
+		if (
+			manifest.generation !== 1 ||
+			(manifest.history !== undefined && (!Array.isArray(manifest.history) || manifest.history.length > 0)) ||
+			manifest.rolledBackFromGeneration !== undefined
+		) {
+			failCorrupt("forkedFrom is only allowed on generation 1 of a forked chain, with no history and no rollback");
+		}
+	}
+	if (
+		manifest.attestation !== undefined &&
+		(manifest.rolledBackFromGeneration !== undefined || manifest.forkedFrom !== undefined)
+	) {
+		failCorrupt("a rollback or fork generation carries an attestation the mount helper never made for it");
+	}
+	if (manifest.history !== undefined) {
+		if (!Array.isArray(manifest.history)) {
+			failCorrupt("history must be an array");
+		}
+		let prevHistGen = 0;
+		for (const h of manifest.history) {
+			if (
+				typeof h !== "object" ||
+				h === null ||
+				typeof h.generation !== "number" ||
+				!Number.isSafeInteger(h.generation) ||
+				h.generation <= prevHistGen ||
+				h.generation >= manifest.generation ||
+				typeof h.snapshotId !== "string" ||
+				!SAFE_SNAPSHOT_ID_RE.test(h.snapshotId) ||
+				h.snapshotId.includes("..") ||
+				typeof h.manifestSha256 !== "string" ||
+				!SHA256_HEX_RE.test(h.manifestSha256) ||
+				typeof h.baseId !== "string" ||
+				typeof h.dataBytes !== "number" ||
+				!Number.isSafeInteger(h.dataBytes) ||
+				h.dataBytes < 0 ||
+				typeof h.diffDataBytes !== "number" ||
+				!Number.isSafeInteger(h.diffDataBytes) ||
+				h.diffDataBytes < 0 ||
+				!isValidIsoTimestamp(h.createdAt)
+			) {
+				failCorrupt("history entry has invalid generation order, identifiers, sizes, timestamp, or manifestSha256");
+			}
+			try {
+				assertValidBaseId(h.baseId);
+			} catch {
+				failCorrupt(`history entry baseId "${String(h.baseId)}" is invalid`);
+			}
+			if (h.manifestKey !== manifestObjectKey(h.snapshotId)) {
+				failCorrupt(`history manifestKey "${String(h.manifestKey)}" does not match snapshotId "${h.snapshotId}"`);
+			}
+			prevHistGen = h.generation;
+		}
+	}
+	return manifest;
+}
+
+/** Normalizes chronological chain history records, falling back to the head itself if absent. */
+export function extractChainHistory(
+	headManifest: BlockdiffImageManifestV3,
+	headGeneration: number,
+	headManifestSha256: string,
+): readonly SnapshotGenerationRecord[] {
+	const prior = (headManifest.history ?? []).filter(
+		(r) => !(r.generation === headGeneration && r.snapshotId === headManifest.snapshotId),
+	);
+	return [
+		...prior,
+		{
+			generation: headGeneration,
+			snapshotId: headManifest.snapshotId,
+			manifestKey: manifestObjectKey(headManifest.snapshotId),
+			manifestSha256: headManifestSha256,
+			baseId: headManifest.base.baseId,
+			dataBytes: headManifest.diff.storedBytes,
+			diffDataBytes: headManifest.diff.diffDataBytes,
+			createdAt: headManifest.createdAt,
+			...(headManifest.attestation !== undefined ? { attestation: headManifest.attestation } : {}),
+			...(headManifest.rolledBackFromGeneration !== undefined
+				? { rolledBackFromGeneration: headManifest.rolledBackFromGeneration }
+				: {}),
+			...(headManifest.forkedFrom !== undefined ? { forkedFrom: headManifest.forkedFrom } : {}),
+		},
+	];
+}
+
+export function buildHeadSummary(
+	headState: {
+		readonly head: {
+			readonly generation: number;
+			readonly snapshotId: string;
+			readonly manifestSha256: string;
+			readonly updatedAt: string;
+		};
+	},
+	headManifest: BlockdiffImageManifestV3,
+): SnapshotHeadSummary {
+	return {
+		generation: headState.head.generation,
+		snapshotId: headState.head.snapshotId,
+		manifestSha256: headState.head.manifestSha256,
+		baseId: headManifest.base.baseId,
+		updatedAt: headState.head.updatedAt,
+		...(headManifest.attestation !== undefined ? { attestation: headManifest.attestation } : {}),
+	};
+}
+
+/**
+ * Why a save, restore or rollback of the worktree at `worktree` was refused: the chain's head in storage is past the
+ * generation the worktree holds. Whatever moved the head may have run on this machine or another one.
+ */
+export function formatHeadAdvancedMessage(options: {
+	readonly chain: string;
+	readonly worktree: string;
+	readonly headGeneration: number;
+	readonly expectedGeneration: number;
+	readonly headUpdatedAt?: string;
+}): string {
+	const when = options.headUpdatedAt ? ` (updated ${options.headUpdatedAt})` : "";
+	return (
+		`The head of chain "${options.chain}" is generation ${options.headGeneration}${when}, but the worktree at ` +
+		`${options.worktree} is at generation ${options.expectedGeneration}: another save, restore or rollback of the ` +
+		"chain, on this machine or another, moved the head since. " +
+		`Your local changes are untouched in this worktree and were not saved to "${options.chain}". ` +
+		`Run \`atomic snapshots fork --new-chain\` to save this worktree as generation 1 of a new chain, ` +
+		`or move your local changes aside and run \`atomic snapshots restore\` to switch to generation ${options.headGeneration}.`
+	);
+}
+
+/** Appends a new generation record and applies optional `keepGenerations` retention cap. */
+export function appendGenerationHistory(
+	prior: readonly SnapshotGenerationRecord[],
+	next: SnapshotGenerationRecord,
+	keepGenerations?: number,
+): readonly SnapshotGenerationRecord[] {
+	const combined = [...prior, next];
+	if (keepGenerations !== undefined && combined.length > keepGenerations) {
+		return combined.slice(combined.length - keepGenerations);
+	}
+	return combined;
+}
+
+/** What Atomic's own CLI passes besides the SDK options: its flags, a settings layer of their own. */
+export interface SnapshotCliLayerOptions {
+	readonly cli?: SnapshotSdkOptions;
+}
+
+/**
+ * Lists every retained generation on a chain (`atomic snapshots list --json`), requiring only
+ * hot-path read permissions (no `list` permission needed).
+ */
+export async function listSnapshotGenerations(options: ListSnapshotGenerationsOptions = {}): Promise<{
+	readonly chain: string;
+	readonly head?: SnapshotHeadSummary;
+	readonly generations: readonly SnapshotGenerationRecord[];
+}> {
+	return listSnapshotGenerationsInternal(options);
+}
+
+export async function listSnapshotGenerationsInternal(
+	options: ListSnapshotGenerationsOptions & SnapshotCliLayerOptions = {},
+): Promise<{
+	readonly chain: string;
+	readonly head?: SnapshotHeadSummary;
+	readonly generations: readonly SnapshotGenerationRecord[];
+}> {
+	const cwd = resolve(options.cwd ?? process.cwd());
+	const config = await resolveEffectiveSnapshotConfig({
+		cwd,
+		agentDir: options.agentDir,
+		env: options.env,
+		cli: options.cli,
+		sdk: options.snapshots,
+		chainOverride: options.chain,
+		requireStorageWhenEnabled: false,
+	});
+	if (!config.storage) {
+		throw toSnapshotError(snapshotStorageError(config));
+	}
+	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd, config);
+	const localMarker = await readChainMarker(stateDir);
+	const chain = resolveChainKey({
+		config,
+		markerChain: localMarker?.chain,
+		mintIfMissing: false,
+	});
+	const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+	try {
+		const headState = await store.getHead(chain, { signal: options.signal });
+		if (!headState) {
+			return { chain, generations: [] };
+		}
+		assertValidChainHead(headState.head, chain);
+		const headManifest = await loadImageManifestV3(
+			store,
+			headState.head.snapshotId,
+			headState.head.manifestSha256,
+			options.signal,
+			{ chain, generation: headState.head.generation, isHead: true },
+		);
+		assertHeadMatchesManifest(chain, headState.head, headManifest);
+		return {
+			chain,
+			head: buildHeadSummary(headState, headManifest),
+			generations: extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256),
+		};
+	} finally {
+		await store.close();
+	}
+}
+
+/**
+ * Builds, uploads, and locally caches a prepared repository disk-image base (`atomic snapshots base create`).
+ */
+/** Store errors that mean a request was refused, so it changed nothing. */
+const DEFINITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
+	"access-denied",
+	"credentials-missing",
+	"credentials-invalid",
+	"credentials-expired",
+]);
+
+/** A worktree image mounted at a folder from an image folder other than the configured `snapshots.imageDir`. */
+export interface WorktreeImageInOtherFolder {
+	readonly imagePath: string;
+	/** The image folder that holds it. */
+	readonly imageDir: string;
+	/** The chain its marker there names, when the marker can be read. */
+	readonly chain?: string;
+}
+
+/**
+ * When `mountPoint` holds a worktree image from another image folder than `imageDir`, as after `snapshots.imageDir`
+ * changed while worktrees were set up, that image, its folder and its chain. `undefined` for any other folder.
+ */
+export async function worktreeImageInOtherFolder(
+	mountPoint: string,
+	imageDir: string,
+	controller: SnapshotMountController,
+): Promise<WorktreeImageInOtherFolder | undefined> {
+	if (typeof controller.mountedImagePath !== "function") return undefined;
+	const imagePath = await controller.mountedImagePath(mountPoint).catch(() => undefined);
+	if (imagePath === undefined || !isAbsolute(imagePath)) return undefined;
+	const stateDir = dirname(imagePath);
+	const otherImageDir = dirname(stateDir);
+	if (resolve(otherImageDir) === resolve(imageDir) || !/^wt-[0-9a-f]{24}$/u.test(basename(stateDir))) return undefined;
+	const marker = await readChainMarker(stateDir).catch(() => undefined);
+	return { imagePath, imageDir: otherImageDir, ...(marker !== undefined ? { chain: marker.chain } : {}) };
+}
+
+/** What to do about a worktree whose image is in another image folder than `snapshots.imageDir`. */
+export function worktreeInOtherImageFolderMessage(
+	mountPoint: string,
+	imageDir: string,
+	elsewhere: WorktreeImageInOtherFolder,
+): string {
+	const unmount =
+		process.platform === "darwin"
+			? `hdiutil detach ${quoteShellWord(mountPoint)}`
+			: process.platform === "win32"
+				? `Dismount-DiskImage -ImagePath ${quoteShellWord(elsewhere.imagePath)}`
+				: `sudo umount ${quoteShellWord(mountPoint)}`;
+	const chain = elsewhere.chain ?? "CHAIN_ID";
+	return (
+		`${mountPoint} is a snapshot worktree whose image is in ${elsewhere.imageDir}, but snapshots.imageDir is now ` +
+		`${imageDir}, so Atomic doesn't save it. To keep using it, set snapshots.imageDir back to ${elsewhere.imageDir}. ` +
+		`To move it to ${imageDir}: with snapshots.imageDir set back, save it, set snapshots.imageDir to ${imageDir} again, ` +
+		`unmount it (\`${unmount}\`), and from outside it run \`atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(mountPoint)}\`.`
+	);
+}
+
+/**
+ * Where the way from `folder` down to `path` (`path` included) leaves `folder` in fact: the first part of it that is a
+ * link, or the deepest part that exists when it resolves outside `folder`'s real path. `undefined` when every part that
+ * exists is a real folder (or file) inside `folder`; parts that don't exist yet are created inside the last one that does.
+ */
+async function wayOutOf(
+	folder: string,
+	path: string,
+): Promise<{ readonly link: string } | { readonly at: string; readonly resolved: string } | undefined> {
+	let at = folder;
+	let deepest: string | undefined;
+	for (const part of relative(folder, path).split(sep)) {
+		at = join(at, part);
+		let entry: Awaited<ReturnType<typeof lstat>>;
+		try {
+			entry = await lstat(at);
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") break;
+			throw error;
+		}
+		if (entry.isSymbolicLink()) return { link: at };
+		deepest = at;
+	}
+	if (deepest === undefined) return undefined;
+	const [folderReal, deepestReal] = await Promise.all([realpath(folder), realpath(deepest)]);
+	return isPathConfinedUnder(folderReal, deepestReal) ? undefined : { at: deepest, resolved: deepestReal };
+}
+
+/**
+ * Refuses `imagePath`, given for a worktree image that init or restore is about to write, unless it is inside
+ * `imageDir`, through folders that are really there: a later save or restore uses the image path a worktree records
+ * only inside that folder, and a link on the way would have the image written elsewhere. (A mount helper's image is
+ * checked against the helper's folders instead.) When Atomic's own disk tools attach the image (`builtInController`), it must also end in this machine's image extension: Windows mounts an image
+ * by its extension, and hdiutil adds its own to any other name.
+ */
+export async function assertWorktreeImagePathOption(
+	imageDir: string,
+	imagePath: string,
+	builtInController: boolean,
+): Promise<void> {
+	const folder = resolve(imageDir);
+	const path = resolve(imagePath);
+	if (!isPathConfinedUnder(folder, path)) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				`The image path "${path}" is outside snapshots.imageDir (${folder}), where Atomic keeps worktree images. ` +
+				`Choose a path in ${folder}, leave --image (imagePath) out to use the default one there, or set ` +
+				`snapshots.imageDir to ${dirname(path)}.`,
+			retryable: false,
+		});
+	}
+	const way = await wayOutOf(folder, path);
+	if (way !== undefined) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				("link" in way
+					? `The image path "${path}" goes through "${way.link}", a link, and Atomic writes worktree images only into `
+					: `The image path "${path}" goes through "${way.at}", which is "${way.resolved}", and Atomic writes worktree images only into `) +
+				`folders inside snapshots.imageDir (${folder}). Choose a path in ${folder} that goes through no link, or leave ` +
+				"--image (imagePath) out to use the default one there.",
+			retryable: false,
+		});
+	}
+	if (!builtInController) return;
+	const format = platformImageFormat();
+	const extension = imageExtensionForFormat(format);
+	if (extname(path).toLowerCase() === extension) return;
+	throw new SnapshotError({
+		code: "invalid-setting",
+		message:
+			`The image path "${path}" doesn't end in "${extension}", the extension of worktree images on this machine ` +
+			`(${format}), which the disk tools use to tell the image type. Use ` +
+			`"${path.slice(0, path.length - extname(path).length)}${extension}", or leave --image (imagePath) out to use ` +
+			"the default one.",
+		retryable: false,
+	});
+}
+
+/**
+ * The image `marker` records for the worktree at `mountPoint`, which must be inside `imageDir`, or, when `settings`
+ * name the mount helper in use, directly in the helper's images folder. One outside it, as
+ * when an earlier build set the worktree up with an image path there, is refused with how to save it; a path that
+ * leaves `imageDir` through a link is refused as corrupt.
+ */
+export async function recordedImagePath(
+	settings: { readonly imageDir: string; readonly mountHelper?: string; readonly mountHelperImageDir?: string },
+	marker: WorktreeChainMarker,
+	mountPoint: string,
+): Promise<string> {
+	// A worktree in a mount helper's slot keeps its image in the helper's images folder.
+	const helperImages = settings.mountHelper ? settings.mountHelperImageDir : undefined;
+	if (helperImages !== undefined && dirname(resolve(marker.imagePath)) === resolve(helperImages)) {
+		return await assertConfinedImagePath(helperImages, marker.imagePath);
+	}
+	const folder = resolve(settings.imageDir);
+	const path = resolve(marker.imagePath);
+	if (!isPathConfinedUnder(folder, path)) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				`The worktree at ${mountPoint} keeps its image at "${path}", outside snapshots.imageDir (${folder}), so ` +
+				`Atomic doesn't use that image from the worktree's record. Save it by naming the image: ` +
+				`\`atomic snapshots save --worktree ${quoteShellWord(mountPoint)} --image ${quoteShellWord(path)}\` ` +
+				`(imagePath in the SDK). Then restore the chain into a new folder, which keeps its image in ${folder}: ` +
+				`\`atomic snapshots restore --chain ${quoteShellWord(marker.chain)} --into NEW_DIR\`.`,
+			retryable: false,
+		});
+	}
+	return await assertConfinedImagePath(folder, path);
+}
+
+/**
+ * A missing base for a worktree that was set up with other snapshot storage than the one configured now: says the base
+ * is still in that earlier storage and how to reach it. Any other error passes through unchanged.
+ */
+function baseInEarlierStorageError(
+	error: unknown,
+	where: {
+		readonly baseId: string;
+		readonly setUpWith: string | undefined;
+		readonly storage: string | undefined;
+		readonly hasBaseStorage: boolean;
+	},
+): unknown {
+	if (
+		!isSnapshotError(error) ||
+		error.code !== "base-unavailable" ||
+		where.hasBaseStorage ||
+		where.setUpWith === undefined ||
+		where.storage === undefined ||
+		where.setUpWith === where.storage
+	) {
+		return error;
+	}
+	return new SnapshotError({
+		code: "base-unavailable",
+		message:
+			`This worktree's base "${where.baseId}" isn't in snapshot storage ${where.storage}: the worktree was set up with ` +
+			`${where.setUpWith}, and its base is still there. Set snapshots.baseStorage (or --base-storage) to ${where.setUpWith} ` +
+			"so saves read the base from there, or set snapshots.storage back to it.",
+		retryable: false,
+		cause: error,
+	});
+}
+
+export async function prepareSnapshotBase(options: PrepareSnapshotBaseOptions): Promise<PrepareSnapshotBaseResult> {
+	return prepareSnapshotBaseInternal(options);
+}
+
+export async function prepareSnapshotBaseInternal(
+	options: PrepareSnapshotBaseOptions & SnapshotCliLayerOptions,
+): Promise<PrepareSnapshotBaseResult> {
+	const config = await resolveEffectiveSnapshotConfig({
+		cwd: process.cwd(),
+		agentDir: options.agentDir,
+		env: options.env,
+		cli: options.cli,
+		sdk: options.snapshots,
+		requireStorageWhenEnabled: false,
+	});
+	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
+	if (!baseStoreOpts && !config.storage) {
+		throw toSnapshotError(snapshotStorageError(config));
+	}
+	const mountController = options.mountController ?? options.snapshots?.mountController;
+	if (process.platform === "linux") {
+		// Every program the build and later saves run here, named at once before anything is made or cloned.
+		const missing = [
+			...(mountController === undefined && options.sourceImagePath === undefined
+				? await missingTools(LINUX_IMAGE_TOOLS)
+				: []),
+			...(options.repoUrl !== undefined ? await missingTools(["git"], options.env ?? process.env) : []),
+		];
+		if (missing.length > 0) throw await missingToolsError(missing);
+	}
+	const store = await openSnapshotObjectStore(baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env));
+	try {
+		// Fail fast on missing credentials, missing optional cloud auth SDKs, or unreachable/denied
+		// storage BEFORE formatting or cloning a repository (read-only HEAD avoids racing on shared probe keys).
+		await store.head("bases/.atomic-preflight", { signal: options.signal });
+		return await buildAndUploadSnapshotBase(store, {
+			baseCacheDir: config.baseCacheDir,
+			imageSizeBytes: options.imageSizeBytes ?? config.imageSizeBytes,
+			maxImageBytes: config.imageSizeBytes,
+			compression: config.compression,
+			repoUrl: options.repoUrl,
+			ref: options.ref,
+			setup: options.setup,
+			sourceImagePath: options.sourceImagePath,
+			envHash: options.envHash,
+			blueprintHash: options.blueprintHash,
+			mountController,
+			env: options.env,
+			// A source record's name is a digest of the repository and commit that storage can see and guess at; with
+			// client-side encryption, storage learns nothing about either, so bases aren't looked up by source there.
+			reuseSameSource: config.encryption?.mode !== "aes-256-gcm",
+			...(options.onProgress !== undefined ? { onProgress: options.onProgress } : {}),
+			signal: options.signal,
+		});
+	} catch (error) {
+		throw toSnapshotError(error);
+	} finally {
+		await store.close();
+	}
+}
+
+/**
+ * Ensures a prepared base (`baseId`) is downloaded, SHA-256 verified, and cached read-only locally
+ * (`atomic snapshots host ensure <baseId>`).
+ */
+export async function ensureSnapshotBase(
+	options: EnsureSnapshotBaseOptions,
+): Promise<{ readonly base: BlockdiffImageBaseRef; readonly localBasePath: string; readonly cacheHit: boolean }> {
+	return ensureSnapshotBaseInternal(options);
+}
+
+export async function ensureSnapshotBaseInternal(
+	options: EnsureSnapshotBaseOptions & SnapshotCliLayerOptions,
+): Promise<{ readonly base: BlockdiffImageBaseRef; readonly localBasePath: string; readonly cacheHit: boolean }> {
+	const config = await resolveEffectiveSnapshotConfig({
+		cwd: process.cwd(),
+		agentDir: options.agentDir,
+		env: options.env,
+		cli: options.cli,
+		sdk: options.snapshots,
+		requireStorageWhenEnabled: false,
+	});
+	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
+	if (!baseStoreOpts && !config.storage) {
+		throw toSnapshotError(snapshotStorageError(config));
+	}
+	const store = await openSnapshotObjectStore(baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env));
+	try {
+		const base = await loadBaseRefFromStore(store, options.baseId, options.signal);
+		const localFormat = platformImageFormat();
+		if (base.os !== process.platform || base.imageFormat !== localFormat) {
+			throw new SnapshotError({
+				code: "os-mismatch",
+				message: `Prepared base "${base.baseId}" is for ${base.os} (${base.imageFormat}) and cannot be used on ${process.platform} (${localFormat}).`,
+				retryable: false,
+			});
+		}
+		const ensured = await ensureLocalBaseImage(store, base, {
+			baseCacheDir: config.baseCacheDir,
+			verifyBase: options.verifyBase,
+			onProgress: options.onProgress,
+			signal: options.signal,
+		});
+		return { base, localBasePath: ensured.filePath, cacheHit: ensured.cacheHit };
+	} catch (error) {
+		throw toSnapshotError(error);
+	} finally {
+		await store.close();
+	}
+}
+
+/**
+ * Initializes a snapshot-enabled worktree at `options.cwd` by reflink-cloning the prepared base
+ * `options.baseId`, mounting it at `options.cwd`, and writing its initial `chain.json` marker.
+ */
+export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions): Promise<{
+	readonly chain: string;
+	readonly base: BlockdiffImageBaseRef;
+	readonly imagePath: string;
+	readonly mountPoint: string;
+	readonly usedReflink: boolean;
+	readonly baseCacheHit: boolean;
+}> {
+	return initSnapshotWorktreeInternal(options);
+}
+
+export async function initSnapshotWorktreeInternal(
+	options: InitSnapshotWorktreeOptions & SnapshotCliLayerOptions,
+): Promise<{
+	readonly chain: string;
+	readonly base: BlockdiffImageBaseRef;
+	readonly imagePath: string;
+	readonly mountPoint: string;
+	readonly usedReflink: boolean;
+	readonly baseCacheHit: boolean;
+}> {
+	const mountPoint = resolve(options.cwd);
+	const config = await resolveEffectiveSnapshotConfig({
+		cwd: mountPoint,
+		agentDir: options.agentDir,
+		env: options.env,
+		cli: options.cli,
+		sdk: options.snapshots,
+		chainOverride: options.chain,
+		requireStorageWhenEnabled: false,
+	});
+	const explicitController = options.mountController ?? options.snapshots?.mountController;
+	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
+	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
+	// A mount helper's image is checked against the helper's own folders below.
+	if (options.imagePath !== undefined && !usesMountHelper) {
+		await assertWorktreeImagePathOption(config.imageDir, options.imagePath, explicitController === undefined);
+	}
+	assertGenerationOption("headMustBe", options.headMustBe);
+	assertGenerationOption("expectGeneration", options.expectGeneration);
+	for (const [name, value] of [
+		["headMustBe", options.headMustBe],
+		["expectGeneration", options.expectGeneration],
+	] as const) {
+		if (value !== undefined && value !== 0) {
+			throw new SnapshotError({
+				code: "invalid-setting",
+				message: `${name} on init must be 0: a new worktree starts at generation 0, before its chain has a head.`,
+				retryable: false,
+			});
+		}
+	}
+	assertMountHelperRecord(options.expect, config.mountHelper);
+	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
+	if (!baseStoreOpts && !config.storage) {
+		throw toSnapshotError(snapshotStorageError(config));
+	}
+	const chain = resolveChainKey({ config, mintIfMissing: true });
+	const namedImagePath =
+		options.imagePath ??
+		(usesMountHelper ? defaultMountHelperImagePath(mountHelperFoldersOf(config), mountPoint) : undefined);
+	if (usesMountHelper) {
+		assertMountHelperTarget(mountHelperFoldersOf(config), {
+			imagePath: namedImagePath,
+			mountPoint,
+			...(options.expect !== undefined ? { chain } : {}),
+		});
+	}
+	if (options.headMustBe !== undefined) {
+		if (!config.storage) throw toSnapshotError(snapshotStorageError(config));
+		const chainStore = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+		try {
+			const headState = await chainStore.getHead(chain, { signal: options.signal });
+			assertHeadIsExpected({
+				chain,
+				headMustBe: options.headMustBe,
+				observed: headState?.head.generation,
+				...(headState ? { headUpdatedAt: headState.head.updatedAt } : {}),
+				action: "init",
+			});
+		} finally {
+			await chainStore.close();
+		}
+	}
+	const format = platformImageFormat();
+	const controller = resolveMountController({
+		mountController: explicitController,
+		mountHelper: config.mountHelper,
+		mountHelperImageDir: config.mountHelperImageDir,
+		mountHelperSlotDir: config.mountHelperSlotDir,
+	});
+	let worktreeLock: RestoreSlotLock | undefined;
+	const baseStore = await openSnapshotObjectStore(
+		baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env),
+	);
+	try {
+		const base = await loadBaseRefFromStore(baseStore, options.baseId, options.signal);
+		if (options.expectBase !== undefined) {
+			assertExpectedSnapshotBase(base, options.expectBase, `bases/${options.baseId}.json`);
+		}
+		if (base.os !== process.platform || base.imageFormat !== format) {
+			throw new SnapshotError({
+				code: "os-mismatch",
+				message: `Prepared base "${base.baseId}" is for ${base.os} (${base.imageFormat}) and cannot be initialized on ${process.platform} (${format}).`,
+				retryable: false,
+			});
+		}
+		const ensured = await ensureLocalBaseImage(baseStore, base, {
+			baseCacheDir: config.baseCacheDir,
+			maxImageBytes: config.imageSizeBytes,
+			onProgress: options.onProgress,
+			signal: options.signal,
+		});
+
+		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint, config);
+		// No save or restore of the folder runs while init checks it, replaces its image and mounts it.
+		worktreeLock = await lockWorktree(mountPoint, stateDir, "init");
+		const alreadyMounted =
+			typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false;
+		if (!alreadyMounted && options.force !== true && !usesMountHelper) {
+			await assertMountPointEmptyBeforeFreshMount(mountPoint);
+		}
+		await ensurePrivateStateFolder(stateDir);
+		const imagePath = namedImagePath
+			? resolve(namedImagePath)
+			: join(stateDir, `worktree${imageExtensionForFormat(format)}`);
+		await assertImageHostRoom(dirname(imagePath), base.imageBytes);
+		// The chain's disk identity goes into a staged copy, so the worktree's image path only ever holds a whole image.
+		const stagedImagePath = join(dirname(imagePath), `.atomic-clone-${await tempOwnerName()}-${randomUUID()}.tmp`);
+		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, stagedImagePath, { mode: 0o600 });
+		try {
+			// Only images Atomic's own controller attaches get the chain's disk identity: a host's controller or mount
+			// helper owns its image bytes.
+			const builtInController =
+				(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper;
+			if (builtInController) await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain });
+			// The image path never has another image replaced by surprise: one there (an earlier init, or a file that
+			// appeared meanwhile) is kept unless the caller forces a fresh copy of the base.
+			if (options.force === true) {
+				await renameNewFile(stagedImagePath, imagePath, options.signal);
+			} else if (!(await publishNewFile(stagedImagePath, imagePath, options.signal))) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					message:
+						`"${imagePath}" already holds a worktree image, so init left it as it is. To keep it, mount it with ` +
+						`\`atomic snapshots restore --into ${quoteShellWord(mountPoint)}\`; to replace it with a fresh copy of base ` +
+						`${base.baseId}, losing what it holds that no snapshot saved, run init again with --force.`,
+					retryable: false,
+				});
+			}
+		} catch (error) {
+			await unlink(stagedImagePath).catch(() => {});
+			throw error;
+		}
+		if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
+		const mountedAt = await readClock();
+		await controller.mount({
+			imagePath,
+			mountPoint,
+			format,
+			// A new worktree is generation 0, the generation its record names.
+			...(options.expect !== undefined
+				? { expect: options.expect, generation: options.expectGeneration ?? 0, chain }
+				: {}),
+			signal: options.signal,
+		});
+		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
+		// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
+		const worktreeListingDigest = usesMountHelper
+			? undefined
+			: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
+
+		await writeChainMarker(stateDir, {
+			version: 2,
+			worktreeId,
+			chain,
+			...(config.storage ? { storageUrl: config.storage } : {}),
+			generation: 0,
+			snapshotId: "",
+			manifestSha256: "",
+			baseId: base.baseId,
+			baseRawSha256: base.rawSha256,
+			imagePath,
+			mountPoint,
+			imageFormat: format,
+			imageBytes: base.imageBytes,
+			...(imageStamp ? { imageStamp } : {}),
+			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			imageGeneration: 0,
+			updatedAt: new Date().toISOString(),
+		});
+		await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
+
+		return {
+			chain,
+			base,
+			imagePath,
+			mountPoint,
+			usedReflink: cloned.usedReflink,
+			baseCacheHit: ensured.cacheHit,
+		};
+	} finally {
+		await worktreeLock?.release();
+		await baseStore.close();
+	}
+}
+
+/**
+ * Checks whether the worktree's chain marker matches the remote chain head without creating a diff.
+ * Returns a report rather than throwing on `snapshots-off` or configuration errors.
+ */
+export async function snapshotHead(options: SnapshotHeadOptions): Promise<SnapshotHeadReport> {
+	return snapshotHeadInternal(options);
+}
+
+export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions): Promise<SnapshotHeadReport> {
+	const mountPoint = resolve(options.cwd);
+	let resolvedChain = options.chain?.trim() || options.snapshots?.chain?.trim() || options.defaultChain?.trim() || "";
+	try {
+		const config = await resolveEffectiveSnapshotConfig({
+			cwd: mountPoint,
+			agentDir: options.agentDir,
+			env: options.env,
+			cli: options.cli,
+			sdk: options.snapshots,
+			rpc: options.rpc,
+			chainOverride: options.chain,
+			requireStorageWhenEnabled: true,
+		});
+		if (!config.on) {
+			return {
+				saved: false,
+				snapshotId: null,
+				chain: config.chain ?? resolvedChain,
+				omitted: [],
+				changedPaths: [],
+				changedCount: 0,
+				error: new SnapshotError({
+					code: "snapshots-off",
+					message: "Snapshots are turned off. Enable them with `atomic snapshots on --storage <url>`.",
+					retryable: false,
+				}),
+			};
+		}
+
+		const { stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint, config);
+		const localMarker = await readChainMarker(stateDir);
+		const chain = resolveChainKey({
+			config,
+			defaultChain: options.defaultChain,
+			markerChain: localMarker?.chain,
+			mintIfMissing: false,
+		});
+		resolvedChain = chain;
+
+		const restoreMarker = await readRestoreMarker(stateDir);
+		if (restoreMarker) {
+			return {
+				saved: false,
+				snapshotId: restoreMarker.snapshotId || null,
+				chain,
+				...(localMarker?.baseId ? { baseId: localMarker.baseId } : {}),
+				omitted: [{ reason: "restore-incomplete" }],
+				changedPaths: [],
+				changedCount: 0,
+			};
+		}
+
+		/**
+		 * A mount helper's slot is the helper's: Atomic keeps no record of its files, and the helper may mount a copy of
+		 * the image, so neither the image file nor anything else tells whether the worktree changed. Head then keeps the
+		 * stored head's details but never claims the worktree is saved.
+		 */
+		const usesMountHelper = config.mountHelper !== undefined && options.snapshots?.mountController === undefined;
+		const unverified: SnapshotOmission = {
+			reason: "unverified",
+			message:
+				"Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed since it was last saved or restored.",
+		};
+		/**
+		 * Whether the worktree holds what `marker` recorded: its backing image is untouched since, or (when the image
+		 * file moved, as a pause, a detach and mount, or the file system's own writes move it, or when the marker recorded
+		 * no stamp) its files match the listing it recorded. With neither, it isn't known to be unchanged.
+		 */
+		const unchangedSince = async (marker: WorktreeChainMarker): Promise<boolean> => {
+			// A marker that recorded no image stamp proves nothing by itself: only a matching listing says unchanged.
+			if (marker.imageStamp !== undefined) {
+				const liveStamp = await readBackingFileStamp(marker.imagePath).catch(() => undefined);
+				if (liveStamp !== undefined && backingFileUnchanged(marker.imageStamp, liveStamp)) return true;
+			}
+			const controller = resolveMountController({
+				mountController: options.snapshots?.mountController,
+				mountHelper: config.mountHelper,
+			});
+			return worktreeMatchesRecordedListing(mountPoint, marker.worktreeListingDigest, {
+				...(typeof controller.isMounted === "function" ? { isMounted: controller.isMounted.bind(controller) } : {}),
+				signal: options.signal,
+			});
+		};
+
+		const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+		try {
+			const headState = await store.getHead(chain, { signal: options.signal });
+			if (!headState) {
+				if (!localMarker || localMarker.generation === 0) {
+					// Nothing saved yet: the worktree is "saved" only while it still holds the base it was set up from.
+					if (usesMountHelper) {
+						return {
+							saved: false,
+							snapshotId: null,
+							chain,
+							...(localMarker !== undefined ? { baseId: localMarker.baseId } : {}),
+							omitted: [unverified],
+							changedPaths: [],
+							changedCount: 0,
+						};
+					}
+					if (localMarker !== undefined && !(await unchangedSince(localMarker))) {
+						return {
+							saved: false,
+							snapshotId: null,
+							chain,
+							baseId: localMarker.baseId,
+							omitted: [],
+							changedPaths: [localMarker.imagePath],
+							changedCount: 1,
+						};
+					}
+					return {
+						saved: true,
+						snapshotId: null,
+						chain,
+						generation: 0,
+						...(localMarker?.baseId ? { baseId: localMarker.baseId } : {}),
+					};
+				}
+				return {
+					saved: false,
+					snapshotId: localMarker.snapshotId || null,
+					chain,
+					baseId: localMarker.baseId,
+					omitted: [],
+					changedPaths: [],
+					changedCount: 0,
+				};
+			}
+			let headManifestError: SnapshotError | undefined;
+			const headManifest = await loadImageManifestV3(
+				store,
+				headState.head.snapshotId,
+				headState.head.manifestSha256,
+				options.signal,
+				{ chain, generation: headState.head.generation, isHead: true },
+			).catch((error: unknown) => {
+				headManifestError = toSnapshotError(error);
+				return undefined;
+			});
+			const headSummary = headManifest ? buildHeadSummary(headState, headManifest) : undefined;
+			let effectiveMarker = localMarker;
+			const pendingSave = await readPendingSaveMarker(stateDir);
+			if (
+				pendingSave &&
+				pendingSave.chain === chain &&
+				pendingSave.generation === headState.head.generation &&
+				pendingSave.snapshotId === headState.head.snapshotId &&
+				pendingSave.manifestSha256 === headState.head.manifestSha256
+			) {
+				// Crash recovery: our previous save's head CAS succeeded before chain.json was updated.
+				await writeChainMarker(stateDir, pendingSave).catch(() => {});
+				await clearPendingSaveMarker(stateDir).catch(() => {});
+				effectiveMarker = pendingSave;
+			}
+			const matchesHead =
+				effectiveMarker !== undefined &&
+				effectiveMarker.chain === chain &&
+				effectiveMarker.generation === headState.head.generation &&
+				effectiveMarker.snapshotId === headState.head.snapshotId &&
+				effectiveMarker.manifestSha256 === headState.head.manifestSha256;
+			if (matchesHead && effectiveMarker && usesMountHelper) {
+				return {
+					saved: false,
+					snapshotId: headState.head.snapshotId,
+					chain,
+					baseId: effectiveMarker.baseId,
+					...(headSummary ? { head: headSummary } : {}),
+					omitted: [unverified],
+					changedPaths: [],
+					changedCount: 0,
+					...(headManifestError ? { error: headManifestError } : {}),
+				};
+			}
+			if (matchesHead && effectiveMarker) {
+				// Verify the local backing image has not been modified since the marker's last save/restore
+				// so hosts never treat an image with unsaved local edits as already saved.
+				const imageClean = await unchangedSince(effectiveMarker);
+				if (imageClean && !headManifestError) {
+					return {
+						saved: true,
+						snapshotId: headState.head.snapshotId,
+						chain,
+						generation: headState.head.generation,
+						baseId: effectiveMarker.baseId,
+						...(headSummary ? { head: headSummary } : {}),
+					};
+				}
+				return {
+					saved: false,
+					snapshotId: headState.head.snapshotId,
+					chain,
+					baseId: effectiveMarker.baseId,
+					...(headSummary ? { head: headSummary } : {}),
+					omitted: [],
+					changedPaths: imageClean ? [] : [effectiveMarker.imagePath],
+					changedCount: imageClean ? 0 : 1,
+					...(headManifestError ? { error: headManifestError } : {}),
+				};
+			}
+			return {
+				saved: false,
+				snapshotId: headState.head.snapshotId,
+				chain,
+				...(localMarker?.baseId
+					? { baseId: localMarker.baseId }
+					: headManifest
+						? { baseId: headManifest.base.baseId }
+						: {}),
+				...(headSummary ? { head: headSummary } : {}),
+				// A helper's slot Atomic set nothing up in may still hold a worktree the helper mounted.
+				omitted: usesMountHelper && localMarker === undefined ? [unverified] : [],
+				changedPaths: [],
+				changedCount: 0,
+				...(headManifestError ? { error: headManifestError } : {}),
+			};
+		} finally {
+			await store.close();
+		}
+	} catch (error) {
+		return {
+			saved: false,
+			snapshotId: null,
+			chain: resolvedChain,
+			omitted: [],
+			changedPaths: [],
+			changedCount: 0,
+			error: toSnapshotError(error),
+		};
+	}
+}
+
+/**
+ * Quiesces the worktree's sparse disk image, computes `.bdiff` against its prepared base, splits
+ * into fixed logical-bucket content-addressed chunks (~8 MiB, zstd level 1), deduplicates
+ * unchanged chunks against the current chain head, re-stamps the base and reused chunks safely
+ * against concurrent garbage collection, and advances the fenced chain head with history.
+ */
+export async function saveSnapshot(options: SaveSnapshotOptions): Promise<SnapshotSaveReport> {
+	return saveSnapshotInternal(options);
+}
+
+/**
+ * `lowDiskSpace` for a save report when the disk holding the worktree image no longer has room for the image to
+ * reach its full size plus the spare (see `measureImageHostSpace`); empty when it does or can't be measured.
+ */
+async function lowDiskSpaceOf(imagePath: string): Promise<{ readonly lowDiskSpace?: SnapshotImageDiskSpace }> {
+	try {
+		const st = await stat(imagePath);
+		const space = await measureImageHostSpace(dirname(imagePath), st.size, st.blocks * 512);
+		return space.freeBytes < space.neededBytes ? { lowDiskSpace: space } : {};
+	} catch {
+		return {};
+	}
+}
+
+export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions): Promise<SnapshotSaveReport> {
+	const started = performance.now();
+	const mountPoint = resolve(options.cwd);
+
+	let config: ResolvedSnapshotStorageConfig;
+	try {
+		config = await resolveEffectiveSnapshotConfig({
+			cwd: mountPoint,
+			agentDir: options.agentDir,
+			env: options.env,
+			cli: options.cli,
+			sdk: options.snapshots,
+			rpc: options.rpc,
+			chainOverride: options.chain,
+			requireStorageWhenEnabled: true,
+		});
+	} catch (error) {
+		return { saved: false, omitted: [], error: toSnapshotError(error), ms: Math.round(performance.now() - started) };
+	}
+
+	if (!config.on) {
+		return {
+			saved: false,
+			omitted: [],
+			error: new SnapshotError({
+				code: "snapshots-off",
+				message: "Snapshots are turned off. Enable them with `atomic snapshots on --storage <url>`.",
+				retryable: false,
+			}),
+			ms: Math.round(performance.now() - started),
+		};
+	}
+
+	let secretValues: readonly Buffer[] = [];
+	if (options.scanSecretsFile !== undefined) {
+		try {
+			secretValues = await readSecretScanValues(options.scanSecretsFile);
+		} catch (error) {
+			return {
+				saved: false,
+				omitted: [],
+				error: toSnapshotError(error),
+				ms: Math.round(performance.now() - started),
+			};
+		}
+	}
+	/** Refuses before any upload when a listed value overlaps a range the save would upload. */
+	const scanChangedRanges = async (source: SecretScanSource, bdiffPath: string): Promise<void> => {
+		if (secretValues.length === 0) return;
+		const header = await readBdiffHeader(bdiffPath);
+		await assertNoSecretsInChangedRanges({
+			source,
+			ranges: header.ranges,
+			size: header.targetSize,
+			values: secretValues,
+			signal: options.signal,
+		});
+	};
+	const reportCheckpoint = (generation: number, attestation: unknown): void => {
+		try {
+			options.onEvent?.({
+				type: "checkpoint-captured",
+				generation,
+				...(attestation !== undefined ? { attestation } : {}),
+			});
+		} catch {
+			// A listener's failure never changes what the save does.
+		}
+	};
+
+	const format = platformImageFormat();
+	const controller = resolveMountController({
+		mountController: options.mountController ?? options.snapshots?.mountController,
+		mountHelper: config.mountHelper,
+		mountHelperImageDir: config.mountHelperImageDir,
+		mountHelperSlotDir: config.mountHelperSlotDir,
+	});
+	const hasExplicitCheckpointHost = Boolean(
+		config.mountHelper || options.mountController?.checkpoint || options.snapshots?.mountController?.checkpoint,
+	);
+	// The host's mount helper owns its slot folder and images: Atomic never walks the slot.
+	const usesMountHelper =
+		config.mountHelper !== undefined &&
+		options.mountController === undefined &&
+		options.snapshots?.mountController === undefined;
+	/**
+	 * What a save records about the generation the image file holds: the saved one when the save diffed that file, the
+	 * earlier value when a mount helper's copy, which may live elsewhere, was read instead.
+	 */
+	const imageGenerationAfterSave = (generation: number): { imageGeneration?: number } => {
+		if (!usesMountHelper) return { imageGeneration: generation };
+		return localMarkerImageGeneration !== undefined ? { imageGeneration: localMarkerImageGeneration } : {};
+	};
+	let localMarkerImageGeneration: number | undefined;
+	let store: SnapshotObjectStore | undefined;
+	let baseStore: SnapshotObjectStore | undefined;
+	let tempDir: string | undefined;
+	let releaseDismount: SnapshotCheckpointContext | undefined;
+	let releaseBareFolder = false;
+	let worktreeLock: RestoreSlotLock | undefined;
+
+	try {
+		assertGenerationOption("headMustBe", options.headMustBe);
+		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint, config);
+		// One save or restore of the worktree at a time, from before its markers and the chain head are read.
+		worktreeLock = await lockWorktreeIfSetUp(mountPoint, stateDir, "save");
+		let localMarker = await readChainMarker(stateDir);
+		localMarkerImageGeneration = localMarker?.imageGeneration;
+		const pendingSaveMarker = await readPendingSaveMarker(stateDir);
+		const restoreMarker = await readRestoreMarker(stateDir);
+
+		if (restoreMarker) {
+			return {
+				saved: false,
+				omitted: [{ reason: "restore-incomplete" }],
+				error: new SnapshotError({
+					code: "restore-incomplete",
+					message:
+						"An earlier worktree restore did not finish. Re-run restore before saving so a partial image is never recorded.",
+					retryable: false,
+				}),
+				ms: Math.round(performance.now() - started),
+			};
+		}
+
+		const chain = resolveChainKey({
+			config,
+			defaultChain: options.defaultChain,
+			markerChain: localMarker?.chain,
+			mintIfMissing: true,
+			forceNewRandom: options.newChain === true,
+		});
+
+		const imagePath = options.imagePath
+			? resolve(options.imagePath)
+			: localMarker?.imagePath
+				? await recordedImagePath(usesMountHelper ? config : { imageDir: config.imageDir }, localMarker, mountPoint)
+				: undefined;
+		if (!imagePath) {
+			const elsewhere = await worktreeImageInOtherFolder(
+				mountPoint,
+				config.imageDir,
+				resolveMountController({
+					mountController: options.mountController ?? options.snapshots?.mountController,
+					mountHelper: config.mountHelper,
+				}),
+			);
+			throw new SnapshotError({
+				code: "not-mounted",
+				message:
+					elsewhere !== undefined
+						? worktreeInOtherImageFolderMessage(mountPoint, config.imageDir, elsewhere)
+						: `${mountPoint} isn't a snapshot worktree, so there is nothing to save. To make one, create a base with \`atomic snapshots base create --repo <url>\`, then run \`atomic snapshots init --base <baseId> --worktree <dir>\` and work in that folder.`,
+				retryable: false,
+			});
+		}
+		// Refuse what the helper would refuse before any scratch file, download or upload.
+		if (usesMountHelper) assertMountHelperTarget(mountHelperFoldersOf(config), { imagePath, mountPoint, chain });
+		await assertNoWorktreeWriteErrorSinceMount(imagePath, mountPoint, undefined, chain);
+		// The room check guards the detach of a mounted worktree. One that isn't mounted (a full disk detached it, a save
+		// released it, the machine restarted) has nothing to detach, and the save refuses it below with what happened.
+		await assertSaveRoom(imagePath, config.maxDiffBytes).catch(async (error: unknown) => {
+			if (typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint))) return;
+			throw error;
+		});
+
+		// Open and authorize storage BEFORE creating local state or temporary directories.
+		store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+		const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
+		const hasExternalBaseStore = baseStoreOpts !== undefined;
+		baseStore = baseStoreOpts ? await openSnapshotObjectStore(baseStoreOpts) : store;
+		const headState = await store.getHead(chain, { signal: options.signal });
+		// The head the caller expects; the head swap below expects this same head, so the save publishes only the next one.
+		assertHeadIsExpected({
+			chain,
+			headMustBe: options.headMustBe,
+			observed: headState?.head.generation,
+			...(headState ? { headUpdatedAt: headState.head.updatedAt } : {}),
+			action: "save",
+		});
+
+		// Enforce single-writer ABA fencing (`chain`, `generation`, `snapshotId`, `manifestSha256`).
+		let expectedHeadGeneration = 0;
+		let expectedEtag: string | undefined;
+		let expectedGeneration: string | undefined;
+		let headManifest: BlockdiffImageManifestV3 | undefined;
+
+		if (headState) {
+			assertValidChainHead(headState.head, chain);
+			// Crash recovery: if our previous process committed the head CAS and exited before
+			// updating chain.json, pending-save.json matches this exact head -> repair chain.json idempotently.
+			if (
+				pendingSaveMarker &&
+				pendingSaveMarker.chain === chain &&
+				pendingSaveMarker.generation === headState.head.generation &&
+				pendingSaveMarker.snapshotId === headState.head.snapshotId &&
+				pendingSaveMarker.manifestSha256 === headState.head.manifestSha256
+			) {
+				await writeChainMarker(stateDir, pendingSaveMarker);
+				await clearPendingSaveMarker(stateDir);
+				localMarker = pendingSaveMarker;
+			} else if (pendingSaveMarker) {
+				await clearPendingSaveMarker(stateDir).catch(() => {});
+			}
+			if (options.newChain === true) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-advanced",
+					headGeneration: headState.head.generation,
+					expectedGeneration: 0,
+					headUpdatedAt: headState.head.updatedAt,
+					message: `Chain "${chain}" already has a live head in storage (generation ${headState.head.generation}, updated ${headState.head.updatedAt}); newChain refuses to overwrite an existing chain.`,
+					retryable: false,
+				});
+			}
+			if (
+				!localMarker ||
+				localMarker.chain !== chain ||
+				localMarker.generation !== headState.head.generation ||
+				localMarker.snapshotId !== headState.head.snapshotId ||
+				localMarker.manifestSha256 !== headState.head.manifestSha256
+			) {
+				const expectedGen = localMarker?.chain === chain ? localMarker.generation : 0;
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-advanced",
+					headGeneration: headState.head.generation,
+					expectedGeneration: expectedGen,
+					headUpdatedAt: headState.head.updatedAt,
+					message: formatHeadAdvancedMessage({
+						chain,
+						worktree: mountPoint,
+						headGeneration: headState.head.generation,
+						expectedGeneration: expectedGen,
+						headUpdatedAt: headState.head.updatedAt,
+					}),
+					retryable: false,
+				});
+			}
+			expectedHeadGeneration = localMarker.generation;
+			expectedEtag = headState.etag;
+			expectedGeneration = headState.generation;
+			try {
+				headManifest = await loadImageManifestV3(
+					store,
+					headState.head.snapshotId,
+					headState.head.manifestSha256,
+					options.signal,
+					{ chain, generation: headState.head.generation, isHead: true },
+				);
+			} catch (loadErr) {
+				const mapped = toSnapshotError(loadErr);
+				if (mapped.code === "corrupt" && mapped.message.includes("missing from storage")) {
+					const latest = await store.getHead(chain, { signal: options.signal }).catch(() => undefined);
+					if (!latest) {
+						throw new SnapshotError({
+							code: "chain-conflict",
+							conflict: "head-missing",
+							expectedGeneration: localMarker.generation,
+							message: `Chain "${chain}" head disappeared while loading generation ${headState.head.generation}.`,
+							retryable: false,
+							cause: loadErr,
+						});
+					}
+					if (
+						latest.head.generation !== headState.head.generation ||
+						latest.head.snapshotId !== headState.head.snapshotId ||
+						latest.head.manifestSha256 !== headState.head.manifestSha256
+					) {
+						throw new SnapshotError({
+							code: "chain-conflict",
+							conflict: "head-advanced",
+							headGeneration: latest.head.generation,
+							expectedGeneration: localMarker.generation,
+							headUpdatedAt: latest.head.updatedAt,
+							message: formatHeadAdvancedMessage({
+								chain,
+								worktree: mountPoint,
+								headGeneration: latest.head.generation,
+								expectedGeneration: localMarker.generation,
+								headUpdatedAt: latest.head.updatedAt,
+							}),
+							retryable: false,
+							cause: loadErr,
+						});
+					}
+				}
+				throw loadErr;
+			}
+			assertHeadMatchesManifest(chain, headState.head, headManifest);
+		} else if (localMarker && localMarker.chain === chain && localMarker.generation > 0) {
+			if (options.newChain !== true) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-missing",
+					expectedGeneration: localMarker.generation,
+					message: `Chain "${chain}" head is missing from storage although this worktree holds generation ${localMarker.generation}. If this storage is new or was emptied on purpose, start a new chain: run \`atomic snapshots save --new-chain\` (or pass \`newChain: true\`), pass --chain <new id> (ATOMIC_SNAPSHOTS_CHAIN), or delete ${chainMarkerPath(stateDir)}.`,
+					retryable: false,
+				});
+			}
+		}
+
+		// Resolve base metadata + verified local base image path.
+		const targetBaseId = options.baseId ?? localMarker?.baseId ?? headManifest?.base.baseId;
+		if (!targetBaseId && !options.baseImagePath) {
+			throw new SnapshotError({
+				code: "base-unavailable",
+				message:
+					"No prepared base image is associated with this worktree. Initialize with `atomic snapshots init --base <baseId>` or pass `baseId`.",
+				retryable: false,
+			});
+		}
+
+		let baseRef: BlockdiffImageBaseRef;
+		let localBasePath: string;
+		await ensurePrivateStateFolder(stateDir);
+		// With a mount helper the image folder is the helper's: keep this save's scratch files in the worktree's state folder.
+		const scratchParent = config.mountHelper ? stateDir : dirname(imagePath);
+		const tmpRoot = join(scratchParent, ".atomic-save-tmp");
+		if (!config.mountHelper) await ensurePrivateStateFolder(dirname(imagePath));
+		await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
+		// Reclaim any stale temporary directories, image copies and probe files left by dead crashed save processes.
+		await sweepStalePidTempEntries(tmpRoot, "save-");
+		await sweepStaleImageTempFiles(config.mountHelper ? [stateDir] : [dirname(imagePath), stateDir]);
+		await sweepStaleWorktreeFolders(config.imageDir);
+		tempDir = await mkdtemp(join(tmpRoot, `save-${await tempOwnerName()}-`));
+
+		if (targetBaseId) {
+			assertValidBaseId(targetBaseId);
+			if (headManifest && headManifest.base.baseId === targetBaseId) {
+				baseRef = {
+					version: 1,
+					os: headManifest.os,
+					arch: headManifest.arch,
+					imageFormat: headManifest.imageFormat,
+					createdAt: headManifest.createdAt,
+					...headManifest.base,
+				};
+			} else {
+				baseRef = await loadBaseRefFromStore(baseStore, targetBaseId, options.signal).catch((error: unknown) => {
+					throw baseInEarlierStorageError(error, {
+						baseId: targetBaseId,
+						setUpWith: localMarker?.storageUrl,
+						storage: config.storage,
+						hasBaseStorage: hasExternalBaseStore,
+					});
+				});
+			}
+			if (options.baseImagePath) {
+				const srcBasePath = resolve(options.baseImagePath);
+				// Clone caller-supplied explicit base into a private read-only sibling temp file FIRST,
+				// then verify size + SHA-256 on THAT immutable copy and pass THAT copy to blockdiffCreate
+				// so a concurrent modification to the caller's path can never produce a silent wrong diff.
+				const baseStat = await lstat(srcBasePath).catch(() => undefined);
+				if (!baseStat?.isFile()) {
+					throw new SnapshotError({
+						code: "wrong-base",
+						message: `Explicit base image "${srcBasePath}" does not exist or is not a regular file.`,
+						retryable: false,
+					});
+				}
+				if (baseStat.size !== baseRef.imageBytes) {
+					throw new SnapshotError({
+						code: "wrong-base",
+						message: `Explicit base image "${srcBasePath}" size (${baseStat.size} bytes) does not match base "${baseRef.baseId}" (${baseRef.imageBytes} bytes).`,
+						retryable: false,
+					});
+				}
+				const privateBaseCopy = join(tempDir, `explicit-base-${randomUUID()}${imageExtensionForFormat(format)}`);
+				await cloneImageReflinkOrCopy(srcBasePath, privateBaseCopy, { mode: 0o444 });
+				const actualBaseHash = await sha256FileStreaming(privateBaseCopy, options.signal);
+				if (actualBaseHash.size !== baseRef.imageBytes || actualBaseHash.sha256 !== baseRef.rawSha256) {
+					throw new SnapshotError({
+						code: "wrong-base",
+						message: `Explicit base image "${srcBasePath}" digest (${actualBaseHash.sha256}) does not match base "${baseRef.baseId}" (${baseRef.rawSha256}).`,
+						retryable: false,
+					});
+				}
+				localBasePath = privateBaseCopy;
+			} else {
+				const ensured = await ensureLocalBaseImage(baseStore, baseRef, {
+					baseCacheDir: config.baseCacheDir,
+					signal: options.signal,
+				});
+				localBasePath = ensured.filePath;
+			}
+			// A separate, read-only base store: check the remote compact base before publishing a head that names it, even
+			// when the local cache already holds the base.
+			if (hasExternalBaseStore && baseStoreOpts) {
+				const { cacheDir: _readThroughCache, ...originOpts } = baseStoreOpts;
+				const originStore = await openSnapshotObjectStore(originOpts);
+				try {
+					await assertRemoteBaseIntact(originStore, baseRef, {
+						baseCacheDir: config.baseCacheDir,
+						scope: sha256Bytes(
+							new TextEncoder().encode(
+								JSON.stringify({
+									url: originOpts.url,
+									credentialFile: originOpts.credentialFile ?? null,
+									credential: originOpts.credential ?? null,
+									encryption: originOpts.encryption ?? null,
+								}),
+							),
+						),
+						encrypted: originOpts.encryption?.mode === "aes-256-gcm",
+						workDir: tempDir,
+						signal: options.signal,
+					});
+				} finally {
+					await originStore.close().catch(() => {});
+				}
+			}
+		} else {
+			if (hasExternalBaseStore) {
+				throw new SnapshotError({
+					code: "base-unavailable",
+					message:
+						"When snapshots.baseStorage is configured, pass an existing prepared baseId instead of uploading a base from a document save.",
+					retryable: false,
+				});
+			}
+			if (secretValues.length > 0) {
+				// The scan reads only what changed against the base, so a base this save would upload is never scanned.
+				throw new SnapshotError({
+					code: "invalid-setting",
+					message:
+						"A save that scans for secrets can't also upload a new base, because the scan reads only what changed against the base. " +
+						"Publish the base first (`atomic snapshots base create`), then save with --base <baseId>. Nothing was uploaded.",
+					retryable: false,
+				});
+			}
+			const built = await buildAndUploadSnapshotBase(store, {
+				baseCacheDir: config.baseCacheDir,
+				imageSizeBytes: config.imageSizeBytes,
+				maxImageBytes: config.imageSizeBytes,
+				compression: config.compression,
+				sourceImagePath: resolve(options.baseImagePath!),
+				mountController: controller,
+				env: options.env,
+				signal: options.signal,
+			});
+			baseRef = built.base;
+			localBasePath = built.localBasePath;
+		}
+
+		// A release save leaves the worktree detached unless its caller keeps it mounted; then, like a save a person
+		// runs from outside the worktree, it may still detach it to diff it where no quick copy is possible, and
+		// mounts it again.
+		const keepMountedAfterSave = options.keepMounted ?? options.reason !== "release";
+		const releaseMount = !keepMountedAfterSave;
+
+		// Nothing in the worktree changed since the head generation's content was fixed: skip the pause, the
+		// diff and the upload, so an idle worktree does not add a generation (pausing, detaching and mounting
+		// alone rewrite file system bookkeeping in the image). First the image stamp, which proves that
+		// nothing at all reached the image, then the files themselves (see worktree-changes.ts). A host
+		// that attests each checkpoint always gets a checkpoint, and so a generation of its own.
+		const usesBuiltInMount =
+			options.mountController === undefined &&
+			options.snapshots?.mountController === undefined &&
+			!config.mountHelper;
+		const idleContext: SnapshotCheckpointContext = {
+			imagePath,
+			mountPoint,
+			format,
+			chain,
+			generation: expectedHeadGeneration,
+			baseId: baseRef.baseId,
+			signal: options.signal,
+		};
+		if (
+			headState &&
+			headManifest &&
+			!hasExplicitCheckpointHost &&
+			!releaseMount &&
+			localMarker !== undefined &&
+			localMarker.chain === chain &&
+			localMarker.generation === headState.head.generation &&
+			localMarker.snapshotId === headState.head.snapshotId &&
+			resolve(localMarker.imagePath) === imagePath &&
+			headManifest.base.rawSha256 === baseRef.rawSha256 &&
+			((usesBuiltInMount &&
+				localMarker.imageStamp !== undefined &&
+				(await linuxImageUnchangedSince(idleContext, localMarker.imageStamp))) ||
+				(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, {
+					...(typeof controller.isMounted === "function"
+						? { isMounted: controller.isMounted.bind(controller) }
+						: {}),
+					signal: options.signal,
+				})))
+		) {
+			const liveHead = await store.getHead(chain, { signal: options.signal });
+			const baseAlive =
+				liveHead !== undefined &&
+				liveHead.head.generation === headState.head.generation &&
+				liveHead.head.snapshotId === headState.head.snapshotId &&
+				liveHead.head.manifestSha256 === headState.head.manifestSha256 &&
+				(hasExternalBaseStore ||
+					(await store.touch(baseRef.compactKey, {
+						expectedSha256: baseRef.compactSha256,
+						signal: options.signal,
+					})));
+			if (baseAlive) {
+				return {
+					saved: true,
+					partial: false,
+					snapshotId: headState.head.snapshotId,
+					chain,
+					generation: headState.head.generation,
+					baseId: baseRef.baseId,
+					engine: headManifest.engine,
+					compression: config.compression,
+					diffDataBytes: headManifest.diff.diffDataBytes,
+					uploadedBytes: 0,
+					totalBytes: headManifest.imageBytes,
+					unchanged: true,
+					...(headManifest.attestation !== undefined ? { attestation: headManifest.attestation } : {}),
+					omitted: [],
+					notPreserved: [],
+					...(await lowDiskSpaceOf(imagePath)),
+					ms: Math.round(performance.now() - started),
+				};
+			}
+		}
+
+		const rawBdiffPath = join(tempDir, `diff-${randomUUID()}.bdiff`);
+		const native = loadNativeBlockdiff();
+		const nextGenNumber = expectedHeadGeneration + 1;
+
+		const preMountedRawOnly = Boolean(
+			options.imagePath &&
+				options.mountController === undefined &&
+				options.snapshots?.mountController === undefined &&
+				!config.mountHelper &&
+				!(typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false),
+		);
+		// The moment this save fixes the worktree's content, read before the pause or detach, so a write that
+		// races it only ever makes the next save run in full. Waiting out the margin first keeps every write
+		// the caller made before this save older than that moment.
+		let fixedAt: Awaited<ReturnType<typeof readClock>> | undefined;
+		if (!preMountedRawOnly) {
+			await waitOutChangeTimeMargin(started);
+			fixedAt = await readClock();
+		}
+		const quiescedOutcome = await (preMountedRawOnly
+			? (async () => {
+					await fdatasyncFile(imagePath);
+					const pre = await readBackingFileStamp(imagePath);
+					reportCheckpoint(nextGenNumber, undefined);
+					const created = await native.blockdiffCreate({
+						bdiffOutput: rawBdiffPath,
+						targetFile: imagePath,
+						baseFile: localBasePath,
+						engine: config.engine,
+						verify: true,
+					});
+					await scanChangedRanges({ path: imagePath }, rawBdiffPath);
+					const post = await readBackingFileStamp(imagePath);
+					if (!backingFileUnchanged(pre, post)) {
+						throw new SnapshotError({
+							code: "changed-during-save",
+							message: `Backing image "${imagePath}" changed during blockdiff creation; chain head was not advanced.`,
+							retryable: true,
+						});
+					}
+					const targetRawSha256 = options.verifyTarget
+						? (await sha256FileStreaming(imagePath, options.signal)).sha256
+						: undefined;
+					return {
+						value: { created, targetRawSha256, attestation: undefined as unknown },
+						liveStillMounted: false,
+						cleanImageStamp: pre,
+					};
+				})()
+			: withQuiescedImage(
+					controller,
+					{
+						imagePath,
+						mountPoint,
+						format,
+						chain,
+						...(localMarker !== undefined && localMarker.chain !== chain
+							? { restoreChain: localMarker.chain }
+							: {}),
+						generation: nextGenNumber,
+						baseId: baseRef.baseId,
+						...(options.force ? { force: true } : {}),
+						...(options.forceWhenOnlyHeldBy ? { forceWhenOnlyHeldBy: options.forceWhenOnlyHeldBy } : {}),
+						...(options.turn !== undefined ? { turn: options.turn } : {}),
+						...(options.helperBaseId !== undefined ? { helperBaseId: options.helperBaseId } : {}),
+						signal: options.signal,
+					},
+					{
+						releaseMount,
+						keepMountedAfterSave,
+						strictCheckpoint: hasExplicitCheckpointHost,
+						allowDetach: options.reason === "release",
+						...(options.onDetached ? { onDetached: options.onDetached } : {}),
+					},
+					async (target) => {
+						reportCheckpoint(nextGenNumber, target.attestation);
+						if (target.fd !== undefined) {
+							const pre = await readFdStatStamp(target.fd);
+							const created = await native.blockdiffCreate({
+								bdiffOutput: rawBdiffPath,
+								targetFd: target.fd,
+								baseFile: localBasePath,
+								engine: config.engine,
+								verify: true,
+							});
+							await scanChangedRanges({ fd: target.fd }, rawBdiffPath);
+							const post = await readFdStatStamp(target.fd);
+							if (!backingFileUnchanged(pre, post)) {
+								throw new SnapshotError({
+									code: "changed-during-save",
+									message: `Checkpoint descriptor fd:${target.fd} changed during blockdiff creation; chain head was not advanced.`,
+									retryable: true,
+								});
+							}
+							const targetRawSha256 = options.verifyTarget
+								? (await sha256FdStreaming(target.fd, options.signal)).sha256
+								: undefined;
+							return { created, targetRawSha256, attestation: target.attestation };
+						}
+						const targetPath = target.path ?? imagePath;
+						const pre = await readBackingFileStamp(targetPath);
+						const created = await native.blockdiffCreate({
+							bdiffOutput: rawBdiffPath,
+							targetFile: targetPath,
+							baseFile: localBasePath,
+							engine: config.engine,
+							verify: true,
+						});
+						await scanChangedRanges({ path: targetPath }, rawBdiffPath);
+						const post = await readBackingFileStamp(targetPath);
+						if (!backingFileUnchanged(pre, post)) {
+							throw new SnapshotError({
+								code: "changed-during-save",
+								message: `Backing image "${targetPath}" changed during blockdiff creation; chain head was not advanced.`,
+								retryable: true,
+							});
+						}
+						const targetRawSha256 = options.verifyTarget
+							? (await sha256FileStreaming(targetPath, options.signal)).sha256
+							: undefined;
+						return { created, targetRawSha256, attestation: target.attestation };
+					},
+				));
+
+		const { created, targetRawSha256, attestation } = quiescedOutcome.value;
+		// The clean stamp is the image's stamp when the diffed content was fixed (see withQuiescedImage), so
+		// a write made while the snapshot uploads still counts as unsaved, also when a restart adopts the
+		// pending save below.
+		const cleanImageStamp = quiescedOutcome.cleanImageStamp;
+		const liveStillMounted = quiescedOutcome.liveStillMounted;
+		// The listing of the worktree the snapshot was taken from, read now that it runs again and recorded
+		// with the generation; it reads only file metadata, so it runs while the diff is split and uploaded.
+		const listingToRecord =
+			fixedAt !== undefined && liveStillMounted && !usesMountHelper
+				? readListingToRecord(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
+				: Promise.resolve(undefined);
+		if (releaseMount && "detachedForDiff" in quiescedOutcome && quiescedOutcome.detachedForDiff === true) {
+			releaseDismount = { imagePath, mountPoint, format, chain, generation: nextGenNumber, baseId: baseRef.baseId };
+			releaseBareFolder = quiescedOutcome.bareFolder === true;
+		}
+		// A mount helper's copy is read through its descriptor, which has no folder to probe for shared extents: changes
+		// are found by reading the image, which is the expected way here, not a fallback from a folder's limits.
+		const fallbackReason =
+			usesMountHelper && created.fallbackReason !== undefined
+				? "the mount helper's copy is read through its descriptor, which has no folder to probe for shared extents; using content diffing"
+				: created.fallbackReason;
+		const rawBdiffSha256 = created.bdiffSha256 ?? (await sha256FileStreaming(rawBdiffPath, options.signal)).sha256;
+		const rawBdiffBytes = created.bdiffFileBytes;
+
+		// Only a raw image must keep its base's size; a sparse bundle or dynamic disk file grows as the worktree fills.
+		if (format === "xfs-raw" && created.targetSize !== baseRef.imageBytes) {
+			throw new SnapshotError({
+				code: "wrong-base",
+				message:
+					`Worktree image "${imagePath}" is ${created.targetSize} bytes, but its base "${baseRef.baseId}" is ${baseRef.imageBytes} bytes. ` +
+					"A snapshot stores an image as changes to its base, so the image must stay the size of its base, and this one can't be saved. " +
+					"Restore the chain to get an image of the right size, or start a new chain from a base of this size.",
+				retryable: false,
+			});
+		}
+
+		if (rawBdiffBytes > config.maxDiffBytes) {
+			throw new SnapshotError({
+				code: "image-too-large",
+				message:
+					`Snapshot diff is ${formatBytesHuman(rawBdiffBytes)}, exceeding snapshots.maxDiffBytes ` +
+					`(${formatBytesHuman(config.maxDiffBytes)}, ${config.maxDiffBytesSource}). ` +
+					"Raise snapshots.maxDiffBytes or clean large temporary files inside the worktree.",
+				retryable: false,
+			});
+		}
+
+		// Unchanged fast-path: identical raw .bdiff + identical base against the current head manifest.
+		// Revalidate that the live store head still matches generation G, return G's committed attestation,
+		// and detach only after verifying durability. A checkpoint the host attested never takes this exit:
+		// it publishes G+1 below, reusing every chunk, so each attested checkpoint has its own generation.
+		if (
+			headState &&
+			headManifest &&
+			attestation === undefined &&
+			headManifest.base.rawSha256 === baseRef.rawSha256 &&
+			headManifest.diff.rawBdiffSha256 === rawBdiffSha256
+		) {
+			const liveHead = await store.getHead(chain, { signal: options.signal });
+			if (!liveHead) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-missing",
+					expectedGeneration: headState.head.generation,
+					message: `Chain "${chain}" head disappeared while verifying unchanged save (expected generation ${headState.head.generation}).`,
+					retryable: false,
+				});
+			}
+			assertValidChainHead(liveHead.head, chain);
+			if (
+				liveHead.head.generation !== headState.head.generation ||
+				liveHead.head.snapshotId !== headState.head.snapshotId ||
+				liveHead.head.manifestSha256 !== headState.head.manifestSha256
+			) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-advanced",
+					headGeneration: liveHead.head.generation,
+					expectedGeneration: headState.head.generation,
+					headUpdatedAt: liveHead.head.updatedAt,
+					message: formatHeadAdvancedMessage({
+						chain,
+						worktree: mountPoint,
+						headGeneration: liveHead.head.generation,
+						expectedGeneration: headState.head.generation,
+						headUpdatedAt: liveHead.head.updatedAt,
+					}),
+					retryable: false,
+				});
+			}
+			const baseAlive = hasExternalBaseStore
+				? true
+				: await store.touch(baseRef.compactKey, {
+						expectedSha256: baseRef.compactSha256,
+						signal: options.signal,
+					});
+			if (baseAlive) {
+				if (localMarker) {
+					const worktreeListingDigest = await listingToRecord;
+					const { worktreeListingDigest: _previousListing, ...markerFields } = localMarker;
+					await writeChainMarker(stateDir, {
+						...markerFields,
+						...(quiescedOutcome.cleanImageStamp ? { imageStamp: quiescedOutcome.cleanImageStamp } : {}),
+						...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+					});
+				}
+				const detached =
+					releaseMount && liveStillMounted
+						? await controller.unmount({
+								imagePath,
+								mountPoint,
+								format,
+								...(options.force ? { force: true } : {}),
+							})
+						: undefined;
+				const forcedWhileInUse = [
+					...(("forcedWhileInUse" in quiescedOutcome ? quiescedOutcome.forcedWhileInUse : undefined) ?? []),
+					...(detached?.forcedWhileInUse ?? []),
+				];
+				return {
+					saved: true,
+					partial: false,
+					snapshotId: headState.head.snapshotId,
+					chain,
+					generation: headState.head.generation,
+					baseId: baseRef.baseId,
+					engine: created.engine,
+					...(fallbackReason ? { fallbackReason } : {}),
+					compression: config.compression,
+					diffDataBytes: created.diffDataBytes,
+					uploadedBytes: 0,
+					totalBytes: created.targetSize,
+					unchanged: true,
+					...(headManifest.attestation !== undefined ? { attestation: headManifest.attestation } : {}),
+					omitted: [],
+					notPreserved: [],
+					...(forcedWhileInUse.length > 0 ? { forcedWhileInUse } : {}),
+					...("writtenWhileDetached" in quiescedOutcome && quiescedOutcome.writtenWhileDetached
+						? { writtenWhileDetached: quiescedOutcome.writtenWhileDetached }
+						: {}),
+					...(await lowDiskSpaceOf(imagePath)),
+					ms: Math.round(performance.now() - started),
+				};
+			}
+		}
+
+		// Split `.bdiff` into fixed logical-bucket chunks (reusing unchanged chunks from `headManifest`).
+		const split = await splitBdiffIntoAlignedChunks(rawBdiffPath, {
+			tempDir,
+			chunkSizeBytes: config.chunkSizeBytes,
+			compression: config.compression,
+			previousChunks:
+				headManifest && headManifest.diff.chunkSizeBytes === config.chunkSizeBytes
+					? headManifest.diff.chunks
+					: undefined,
+			concurrency: 16,
+			signal: options.signal,
+		});
+
+		if (split.totalStoredBytes > config.maxDiffBytes) {
+			throw new SnapshotError({
+				code: "image-too-large",
+				message:
+					`Chunked snapshot diff is ${formatBytesHuman(split.totalStoredBytes)}, exceeding snapshots.maxDiffBytes ` +
+					`(${formatBytesHuman(config.maxDiffBytes)}, ${config.maxDiffBytesSource}). Raise snapshots.maxDiffBytes to allow larger snapshots.`,
+				retryable: false,
+			});
+		}
+
+		// Re-stamp reused objects (and `base.compactKey` when using single-prefix storage) so concurrent
+		// garbage collection cannot collect them. Missing objects are rebuilt and uploaded under their
+		// freshly computed content hash before the manifest is written.
+		const storeRef = store;
+		let effectiveBase = baseRef;
+		const restampTrackers: {
+			readonly key: string;
+			readonly sha256: string;
+			readonly size: number;
+			stampMs: number | undefined;
+			readonly rebuildPath: () => Promise<string>;
+		}[] = [];
+		const blobsToPublish: PublishSnapshotBlobInput[] = [];
+		const publishedKeys = new Set<string>();
+		let newBytesUploaded = 0;
+
+		const addBlobToPublish = (sha256: string, size: number, filePath: string): void => {
+			if (publishedKeys.has(sha256)) return;
+			publishedKeys.add(sha256);
+			blobsToPublish.push({ sha256, size, source: { filePath, size } });
+			newBytesUploaded += size;
+		};
+
+		// 1. Base object re-stamp / recovery (single-prefix storage only; external baseStorage is read-only).
+		if (!hasExternalBaseStore) {
+			const baseTouched = await storeRef.touch(effectiveBase.compactKey, {
+				expectedSha256: effectiveBase.compactSha256,
+				signal: options.signal,
+			});
+			if (baseTouched) {
+				const meta = await storeRef.head(effectiveBase.compactKey, { signal: options.signal });
+				restampTrackers.push({
+					key: effectiveBase.compactKey,
+					sha256: effectiveBase.compactSha256,
+					size: effectiveBase.compactBytes,
+					stampMs: meta?.lastModified ? meta.lastModified.getTime() : undefined,
+					rebuildPath: async () =>
+						(
+							await buildCompactBaseBlobFromLocalImage(
+								localBasePath,
+								tempDir!,
+								effectiveBase.compactEncoding === "bdiff+zstd" ? "zstd" : "none",
+								options.signal,
+							)
+						).uploadPath,
+				});
+			} else {
+				const rebuilt = await buildCompactBaseBlobFromLocalImage(
+					localBasePath,
+					tempDir,
+					effectiveBase.compactEncoding === "bdiff+zstd" ? "zstd" : "none",
+					options.signal,
+				);
+				effectiveBase = {
+					...effectiveBase,
+					compactKey: rebuilt.compactKey,
+					compactSha256: rebuilt.compactSha256,
+					compactBytes: rebuilt.compactBytes,
+					compactEncoding: rebuilt.compactEncoding,
+					compactRawSha256: rebuilt.compactRawSha256,
+					compactRawBytes: rebuilt.compactRawBytes,
+				};
+				addBlobToPublish(rebuilt.compactSha256, rebuilt.compactBytes, rebuilt.uploadPath);
+			}
+		}
+
+		// 2. Chunks re-stamp / upload (parallel touch for reused chunks; upload fresh hash if rebuilt).
+		const finalChunks: BlockdiffManifestChunk[] = split.chunks.map((m) => m.chunk);
+		await runBounded(
+			split.chunks,
+			16,
+			async (item, idx): Promise<void> => {
+				if (item.reusedFromHead) {
+					const touched = await storeRef.touch(item.chunk.dataKey, {
+						expectedSha256: item.chunk.dataSha256,
+						signal: options.signal,
+					});
+					if (touched) {
+						const meta = await storeRef.head(item.chunk.dataKey, { signal: options.signal });
+						restampTrackers.push({
+							key: item.chunk.dataKey,
+							sha256: item.chunk.dataSha256,
+							size: item.chunk.dataBytes,
+							stampMs: meta?.lastModified ? meta.lastModified.getTime() : undefined,
+							rebuildPath: () =>
+								materializeSingleChunkFromBdiff(rawBdiffPath, item.chunk, config.chunkSizeBytes, tempDir!),
+						});
+						return;
+					}
+					// Reused chunk was deleted from storage: materialize and publish under its freshly computed hash
+					// so compression differences across zstd/runtime versions never trigger a hash mismatch.
+					const rebuiltPath = await materializeSingleChunkFromBdiff(
+						rawBdiffPath,
+						item.chunk,
+						config.chunkSizeBytes,
+						tempDir!,
+					);
+					const rebuiltDigest = await sha256FileStreaming(rebuiltPath, options.signal);
+					const rebuiltKey = dataObjectKey(rebuiltDigest.sha256);
+					finalChunks[idx] = {
+						...item.chunk,
+						dataKey: rebuiltKey,
+						dataSha256: rebuiltDigest.sha256,
+						dataBytes: rebuiltDigest.size,
+					};
+					addBlobToPublish(rebuiltDigest.sha256, rebuiltDigest.size, rebuiltPath);
+					return;
+				}
+				if (item.filePath) {
+					addBlobToPublish(item.chunk.dataSha256, item.chunk.dataBytes, item.filePath);
+				}
+			},
+			options.signal,
+		);
+
+		const createdAt = new Date().toISOString();
+		const manifestBlobs = hasExternalBaseStore
+			? [...new Set(finalChunks.map((c) => c.dataKey))].sort()
+			: [...new Set([effectiveBase.compactKey, ...finalChunks.map((c) => c.dataKey)])].sort();
+		const priorHistory =
+			headState && headManifest
+				? extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256)
+				: [];
+
+		const snapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`${createdAt}\0${rawBdiffSha256}\0${randomUUID()}`)).slice(0, 32)}`;
+		const manifestKey = manifestObjectKey(snapshotId);
+
+		// History stores all prior generations with their verified manifestSha256; current generation is read from head.
+		const keptHistory =
+			config.keepGenerations !== undefined
+				? priorHistory.slice(Math.max(0, priorHistory.length - Math.max(0, config.keepGenerations - 1)))
+				: priorHistory;
+
+		const totalStoredBytes = finalChunks.reduce((sum, c) => sum + c.dataBytes, 0);
+		const manifest: BlockdiffImageManifestV3 = {
+			version: 3,
+			chain,
+			snapshotId,
+			generation: nextGenNumber,
+			baseId: effectiveBase.baseId,
+			createdAt,
+			os: process.platform,
+			arch: process.arch,
+			imageFormat: format,
+			imageBytes: created.targetSize,
+			...(attestation !== undefined ? { attestation } : {}),
+			base: {
+				baseId: effectiveBase.baseId,
+				rawSha256: effectiveBase.rawSha256,
+				...(effectiveBase.rawSha256SegmentStates
+					? { rawSha256SegmentStates: effectiveBase.rawSha256SegmentStates }
+					: {}),
+				imageBytes: effectiveBase.imageBytes,
+				compactKey: effectiveBase.compactKey,
+				compactSha256: effectiveBase.compactSha256,
+				compactBytes: effectiveBase.compactBytes,
+				compactEncoding: effectiveBase.compactEncoding,
+				compactRawSha256: effectiveBase.compactRawSha256,
+				compactRawBytes: effectiveBase.compactRawBytes,
+				envHash: effectiveBase.envHash,
+				...(effectiveBase.repoUrl ? { repoUrl: effectiveBase.repoUrl } : {}),
+				...(effectiveBase.head ? { head: effectiveBase.head } : {}),
+				...(effectiveBase.blueprintHash ? { blueprintHash: effectiveBase.blueprintHash } : {}),
+			},
+			diff: {
+				chunkSizeBytes: config.chunkSizeBytes,
+				chunks: finalChunks,
+				rangeCount: split.totalRangeCount,
+				diffDataBytes: split.totalDiffDataBytes,
+				storedBytes: totalStoredBytes,
+				rawBdiffSha256,
+				...(targetRawSha256 ? { targetRawSha256 } : {}),
+			},
+			engine: created.engine,
+			...(keptHistory.length > 0 ? { history: keptHistory } : {}),
+			blobs: manifestBlobs,
+		};
+		validateImageManifestV3(manifest, snapshotId);
+		const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
+		const expectedManifestSha256 = sha256Bytes(manifestBytes);
+		// Record pending save intent BEFORE head CAS so a crash or lost reply after CAS succeeds
+		// is recognized as this worktree's own write and repairs chain.json idempotently on restart.
+		const worktreeListingDigest = await listingToRecord;
+		await writePendingSaveMarker(stateDir, {
+			version: 2,
+			worktreeId,
+			chain,
+			...(config.storage ? { storageUrl: config.storage } : {}),
+			generation: nextGenNumber,
+			snapshotId,
+			manifestSha256: expectedManifestSha256,
+			baseId: effectiveBase.baseId,
+			baseRawSha256: effectiveBase.rawSha256,
+			imagePath,
+			mountPoint,
+			imageFormat: format,
+			imageBytes: created.targetSize,
+			engine: created.engine,
+			lastRawBdiffSha256: rawBdiffSha256,
+			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
+			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			...imageGenerationAfterSave(nextGenNumber),
+			updatedAt: createdAt,
+		});
+
+		const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
+		let manifestStoreTimeMs: number | undefined;
+		let headSwapSent = false;
+		const guardedStore: SnapshotObjectStore = {
+			storageType: storeRef.storageType,
+			url: storeRef.url,
+			usesHostCredential: storeRef.usesHostCredential,
+			putIfAbsent: async (key, data, putOpts) => {
+				if (key === manifestKey && options.onBeforeManifestPut) {
+					await options.onBeforeManifestPut();
+				}
+				const res = await storeRef.putIfAbsent(key, data, putOpts);
+				if (key === manifestKey) {
+					if (res.storeNow !== undefined) {
+						manifestStoreTimeMs = res.storeNow.getTime();
+					} else {
+						const mHead = await storeRef.head(manifestKey, { signal: options.signal }).catch(() => undefined);
+						manifestStoreTimeMs = mHead?.lastModified ? mHead.lastModified.getTime() : Number.POSITIVE_INFINITY;
+					}
+				}
+				return res;
+			},
+			get: (key, opts) => storeRef.get(key, opts),
+			getToFile: (key, dest, opts) => storeRef.getToFile(key, dest, opts),
+			head: (key, opts) => storeRef.head(key, opts),
+			touch: (key, opts) => storeRef.touch(key, opts),
+			list: (prefix, opts) => storeRef.list(prefix, opts),
+			listPage: (prefix, opts) => storeRef.listPage(prefix, opts),
+			deleteMany: (targets, opts) => storeRef.deleteMany(targets, opts),
+			getHead: (chainId, opts) => storeRef.getHead(chainId, opts),
+			compareAndSwapHead: async (chainId, headVal, opts) => {
+				// Post-manifest re-stamp (or recreate if gone) for base and every reused chunk before CAS.
+				if (manifestStoreTimeMs !== undefined && restampTrackers.length > 0) {
+					await runBounded(
+						restampTrackers,
+						16,
+						async (tracker): Promise<void> => {
+							if (
+								Number.isFinite(manifestStoreTimeMs) &&
+								tracker.stampMs !== undefined &&
+								manifestStoreTimeMs! - tracker.stampMs < halfGraceMs
+							) {
+								return;
+							}
+							const restamped = await storeRef.touch(tracker.key, {
+								expectedSha256: tracker.sha256,
+								signal: options.signal,
+							});
+							if (!restamped) {
+								const rebuiltPath = await tracker.rebuildPath();
+								const rebuiltDigest = await sha256FileStreaming(rebuiltPath, options.signal);
+								if (rebuiltDigest.sha256 !== tracker.sha256 || rebuiltDigest.size !== tracker.size) {
+									throw new SnapshotError({
+										code: "unreachable",
+										message: `Object "${tracker.key}" was deleted before commit and rebuilt with different compressed bytes; retry save to publish cleanly.`,
+										retryable: true,
+									});
+								}
+								await storeRef.putIfAbsent(
+									tracker.key,
+									{ filePath: rebuiltPath, size: tracker.size },
+									{ sha256: tracker.sha256, size: tracker.size, signal: options.signal },
+								);
+							}
+						},
+						options.signal,
+					);
+				}
+				headSwapSent = true;
+				return storeRef.compareAndSwapHead(chainId, headVal, opts);
+			},
+			close: () => storeRef.close(),
+		};
+
+		let published: Awaited<ReturnType<typeof publishSnapshot>>;
+		try {
+			published = await publishSnapshot(guardedStore, {
+				snapshotId,
+				blobs: blobsToPublish,
+				manifestBytes,
+				chain: {
+					chainId: chain,
+					writerId: defaultWriterId(),
+					baseFingerprint: effectiveBase.rawSha256,
+					expectedHeadGeneration,
+					expectedEtag,
+					expectedGeneration,
+					updatedAt: createdAt,
+				},
+				signal: options.signal,
+			});
+		} catch (publishErr) {
+			const mapped = toSnapshotError(publishErr);
+			const latest =
+				mapped.code === "chain-conflict"
+					? await storeRef.getHead(chain, { signal: options.signal }).catch(() => undefined)
+					: undefined;
+			// Keep pending-save.json only while the head may hold this save: the head swap was sent and its outcome is
+			// unknown, or the head now names this snapshot. A refused or never-sent swap left the head untouched.
+			const headUntouched =
+				!headSwapSent ||
+				(mapped.code === "chain-conflict" && latest !== undefined && latest.head.snapshotId !== snapshotId) ||
+				DEFINITE_REFUSAL_CODES.has(mapped.code);
+			if (headUntouched) {
+				await clearPendingSaveMarker(stateDir).catch(() => {});
+			}
+			if (mapped.code === "chain-conflict") {
+				const latestGen = latest?.head.generation ?? expectedHeadGeneration + 1;
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-advanced",
+					headGeneration: latestGen,
+					expectedGeneration: expectedHeadGeneration,
+					...(latest?.head.updatedAt ? { headUpdatedAt: latest.head.updatedAt } : {}),
+					message: formatHeadAdvancedMessage({
+						chain,
+						worktree: mountPoint,
+						headGeneration: latestGen,
+						expectedGeneration: expectedHeadGeneration,
+						headUpdatedAt: latest?.head.updatedAt,
+					}),
+					retryable: false,
+					cause: publishErr,
+				});
+			}
+			throw publishErr;
+		}
+
+		const nextGeneration = published.headGeneration ?? nextGenNumber;
+		await writeChainMarker(stateDir, {
+			version: 2,
+			worktreeId,
+			chain,
+			...(config.storage ? { storageUrl: config.storage } : {}),
+			generation: nextGeneration,
+			snapshotId,
+			manifestSha256: published.manifestSha256,
+			baseId: effectiveBase.baseId,
+			baseRawSha256: effectiveBase.rawSha256,
+			imagePath,
+			mountPoint,
+			imageFormat: format,
+			imageBytes: created.targetSize,
+			engine: created.engine,
+			lastRawBdiffSha256: rawBdiffSha256,
+			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
+			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			...imageGenerationAfterSave(nextGeneration),
+			updatedAt: createdAt,
+		});
+		await clearPendingSaveMarker(stateDir);
+		await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
+
+		// Detach the live mount on release only after the new head and this worktree's marker are written,
+		// so a failed detach can be retried as an unchanged save.
+		const detached =
+			releaseMount && liveStillMounted
+				? await controller.unmount({ imagePath, mountPoint, format, ...(options.force ? { force: true } : {}) })
+				: undefined;
+		const forcedWhileInUse = [
+			...(("forcedWhileInUse" in quiescedOutcome ? quiescedOutcome.forcedWhileInUse : undefined) ?? []),
+			...(detached?.forcedWhileInUse ?? []),
+		];
+
+		return {
+			saved: true,
+			partial: false,
+			snapshotId,
+			chain,
+			generation: nextGeneration,
+			baseId: effectiveBase.baseId,
+			engine: created.engine,
+			...(fallbackReason ? { fallbackReason } : {}),
+			compression: config.compression,
+			diffDataBytes: split.totalDiffDataBytes,
+			uploadedBytes: published.uploadedBlobs > 0 ? newBytesUploaded : 0,
+			totalBytes: created.targetSize,
+			unchanged: false,
+			...(attestation !== undefined ? { attestation } : {}),
+			omitted: [],
+			notPreserved: [],
+			...(forcedWhileInUse.length > 0 ? { forcedWhileInUse } : {}),
+			...("writtenWhileDetached" in quiescedOutcome && quiescedOutcome.writtenWhileDetached
+				? { writtenWhileDetached: quiescedOutcome.writtenWhileDetached }
+				: {}),
+			...(await lowDiskSpaceOf(imagePath)),
+			ms: Math.round(performance.now() - started),
+		};
+	} catch (error) {
+		const err = releaseDismount
+			? await remountAfterFailedRelease(controller, releaseDismount, toSnapshotError(error), {
+					bareFolder: releaseBareFolder,
+				})
+			: toSnapshotError(error);
+		return {
+			saved: false,
+			omitted: err.code === "changed-during-save" ? [{ reason: "changed-during-save" }] : [],
+			error: err,
+			ms: Math.round(performance.now() - started),
+		};
+	} finally {
+		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
+		if (store) await store.close().catch(() => {});
+		await worktreeLock?.release();
+	}
+}
+
+/**
+ * Whether the worktree at `cwd` takes automatic turn-end snapshots, and a plain note when it does
+ * not. The session's turn-end gate and `snapshots status` both use this, so they always agree.
+ * Never throws: settings that fail to load mean no turn-end snapshots.
+ */
+export async function turnEndSnapshotSupport(options: {
+	readonly cwd: string;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly cli?: SnapshotSdkOptions;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly rpc?: SnapshotSdkOptions;
+}): Promise<TurnEndSupport> {
+	const controller = options.snapshots?.mountController;
+	try {
+		const config = await resolveEffectiveSnapshotConfig({
+			cwd: resolve(options.cwd),
+			agentDir: options.agentDir ?? getAgentDir(),
+			env: options.env ?? process.env,
+			cli: options.cli,
+			sdk: options.snapshots,
+			rpc: options.rpc,
+			requireStorageWhenEnabled: false,
+		});
+		return await turnEndSupportForWorktree({
+			cwd: resolve(options.cwd),
+			imageDir: config.imageDir,
+			...(config.mountHelper ? { mountHelper: config.mountHelper } : {}),
+			...(controller ? { controller } : {}),
+		});
+	} catch {
+		return supportsTurnEndSnapshots(process.platform, controller);
+	}
+}
+
+/** The status report's `quickCopy` fields, from the probe the turn-end decision made. */
+function quickCopyFields(turnEnd: TurnEndSupport): Pick<SnapshotStatusReport, "quickCopy" | "quickCopyNote"> {
+	const probe = turnEnd.quickCopy;
+	if (probe === undefined) return {};
+	return probe.supported ? { quickCopy: true } : { quickCopy: false, quickCopyNote: noQuickCopyStatusNote(probe) };
+}
+
+/**
+ * Returns the unified disk-image snapshot status report.
+ */
+export async function snapshotStatus(options: SnapshotStatusOptions = {}): Promise<SnapshotStatusReport> {
+	return snapshotStatusInternal(options);
+}
+
+/** Why Atomic can't write to a file:// snapshot storage folder (or the parent it would be created in), if it can't. */
+async function localStorageWriteProblem(storageUrl: string): Promise<SnapshotError | undefined> {
+	const folder = await nearestExistingFolder(fileURLToPath(storageUrl));
+	try {
+		await access(folder, fsConstants.W_OK);
+		return undefined;
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return new SnapshotError({
+			code: "access-denied",
+			message: cannotWriteMessage(folder, code === "EROFS" ? "the file system is read-only" : "permission denied"),
+			retryable: false,
+		});
+	}
+}
+
+/** `folder`, or its nearest parent that exists: the file system a folder that will be created ends up on. */
+async function nearestExistingFolder(folder: string): Promise<string> {
+	let current = resolve(folder);
+	while (!(await stat(current).catch(() => undefined))) {
+		const parent = dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return current;
+}
+
+export async function snapshotStatusInternal(
+	options: InternalSnapshotStatusOptions = {},
+): Promise<SnapshotStatusReport> {
+	const cwd = resolve(options.cwd ?? process.cwd());
+	const agentDir = options.agentDir ?? getAgentDir();
+	const env = options.env ?? process.env;
+	const imageFormat = platformImageFormat();
+	const turnEnd = await turnEndSnapshotSupport({
+		cwd,
+		agentDir,
+		env,
+		cli: options.cli,
+		snapshots: options.snapshots,
+		rpc: options.rpc,
+	});
+
+	let config: ResolvedSnapshotStorageConfig;
+	try {
+		config = await resolveEffectiveSnapshotConfig({
+			cwd,
+			agentDir,
+			env,
+			cli: options.cli,
+			sdk: options.snapshots,
+			rpc: options.rpc,
+			requireStorageWhenEnabled: false,
+		});
+	} catch (error) {
+		const err = toSnapshotError(error);
+		const request = await resolveEffectiveSnapshotsOnRequest({
+			cwd,
+			agentDir,
+			env,
+			cli: options.cli,
+			sdk: options.snapshots,
+			rpc: options.rpc,
+		});
+		return {
+			on: request.on,
+			active: false,
+			source: request.source,
+			engine: "auto",
+			imageFormat,
+			turnEndSupported: turnEnd.supported,
+			...(turnEnd.note ? { turnEndNote: turnEnd.note } : {}),
+			...quickCopyFields(turnEnd),
+			configError: { code: err.code, message: err.message },
+		};
+	}
+
+	let availableEngine: BlockdiffActiveEngine | undefined;
+	let fsType: string | undefined;
+	try {
+		const probed = await loadNativeBlockdiff().blockdiffProbe(await nearestExistingFolder(config.imageDir));
+		availableEngine = probed.recommendedEngine;
+		fsType = probed.fsType;
+	} catch {
+		// Directory may not exist or be unreadable.
+	}
+
+	let last: SnapshotStatusReport["last"];
+	let markerChain: string | undefined;
+	let localMarker: Awaited<ReturnType<typeof readChainMarker>>;
+	try {
+		const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd, config);
+		localMarker = await readChainMarker(stateDir);
+		if (localMarker) {
+			markerChain = localMarker.chain;
+			if (localMarker.snapshotId) {
+				last = {
+					snapshotId: localMarker.snapshotId,
+					savedAt: localMarker.updatedAt,
+					generation: localMarker.generation,
+					baseId: localMarker.baseId,
+					...(localMarker.engine ? { engine: localMarker.engine } : {}),
+				};
+			}
+		}
+	} catch {
+		// No marker yet.
+	}
+
+	let imageInOtherFolder: SnapshotStatusReport["imageInOtherFolder"];
+	if (localMarker === undefined) {
+		const elsewhere = await worktreeImageInOtherFolder(
+			cwd,
+			config.imageDir,
+			resolveMountController({
+				mountController: options.snapshots?.mountController,
+				mountHelper: config.mountHelper,
+			}),
+		).catch(() => undefined);
+		if (elsewhere !== undefined) {
+			imageInOtherFolder = {
+				...elsewhere,
+				message: worktreeInOtherImageFolderMessage(cwd, config.imageDir, elsewhere),
+			};
+		}
+	}
+
+	// A worktree set up here whose image is there but isn't mounted at its folder, as after a save that was stopped while
+	// the image was detached. Only a controller that can tell is asked.
+	let notMounted: SnapshotStatusReport["notMounted"];
+	if (localMarker !== undefined) {
+		const marker = localMarker;
+		const controller = resolveMountController({
+			mountController: options.snapshots?.mountController,
+			mountHelper: config.mountHelper,
+		});
+		const imageThere = await lstat(marker.imagePath).then(
+			(image) => image.isFile(),
+			() => false,
+		);
+		if (
+			imageThere &&
+			typeof controller.isMounted === "function" &&
+			!(await controller.isMounted(cwd, marker.imagePath).catch(() => true))
+		) {
+			notMounted = {
+				imagePath: marker.imagePath,
+				chain: marker.chain,
+				message: worktreeNotMountedMessage({ mountPoint: cwd, imagePath: marker.imagePath, chain: marker.chain }),
+			};
+		}
+	}
+
+	// Collect any removed pre-0.11 `resume.setupCommand` keys alongside removed `snapshots.*` keys (G1).
+	const removedSettings: SnapshotRemovedSettingNotice[] = [...config.removedSettings];
+	const allowedSources = parseAllowedSettingsSources(env);
+	const checkRemovedResumeKey = async (filePath: string, source: "global" | "project"): Promise<void> => {
+		if (allowedSources !== undefined && !allowedSources.has(source)) return;
+		try {
+			const raw = JSON.parse(await readFile(filePath, "utf8")) as {
+				readonly resume?: { readonly setupCommand?: unknown };
+			};
+			if (raw?.resume && raw.resume.setupCommand !== undefined) {
+				removedSettings.push({
+					key: "resume.setupCommand",
+					source,
+					message:
+						"`resume.setupCommand` was removed in 0.11.0; move setup commands into `.atomic/blueprint.yaml` (or `~/.atomic/agent/blueprint.yaml`) under `maintenance`.",
+				});
+			}
+		} catch {
+			// File absent or unreadable.
+		}
+	};
+	await Promise.all([
+		checkRemovedResumeKey(join(agentDir, "settings.json"), "global"),
+		(await projectSettingsTrusted(cwd, agentDir, env))
+			? checkRemovedResumeKey(join(cwd, ".atomic", "settings.json"), "project")
+			: undefined,
+	]);
+
+	const storageErr = config.storageError
+		? toSnapshotError(config.storageError)
+		: config.storageType === "local" && config.storage !== undefined
+			? await localStorageWriteProblem(config.storage)
+			: undefined;
+	const configError = storageErr ? { code: storageErr.code, message: storageErr.message } : undefined;
+
+	const effectiveChain = config.chain ?? markerChain ?? options.defaultChain;
+	const effectiveChainSource = config.chain !== undefined ? config.chainSource : "default";
+
+	// Check if this worktree's local marker is behind the remote store head (claim-free wake UX).
+	let behind: SnapshotStatusReport["behind"];
+	if (config.storage && effectiveChain && localMarker && localMarker.chain === effectiveChain) {
+		try {
+			const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, env));
+			try {
+				const headState = await store.getHead(effectiveChain);
+				if (
+					headState &&
+					(headState.head.generation > localMarker.generation ||
+						(headState.head.generation === localMarker.generation &&
+							headState.head.snapshotId !== localMarker.snapshotId))
+				) {
+					behind = {
+						localGeneration: localMarker.generation,
+						headGeneration: headState.head.generation,
+						headSnapshotId: headState.head.snapshotId,
+						headUpdatedAt: headState.head.updatedAt,
+					};
+				}
+			} finally {
+				await store.close();
+			}
+		} catch {
+			// Offline or credential unavailable: omit `behind` cleanly rather than failing `status`.
+		}
+	}
+
+	return {
+		on: config.on,
+		active: config.active && storageErr === undefined,
+		source: config.onSource,
+		...(config.storage ? { storage: config.storage } : {}),
+		...(config.storageType ? { storageType: config.storageType } : {}),
+		storageSource: config.storageSource,
+		...(config.baseStorage ? { baseStorage: config.baseStorage } : {}),
+		...(config.baseStorageType ? { baseStorageType: config.baseStorageType } : {}),
+		baseStorageSource: config.baseStorageSource,
+		...(effectiveChain ? { chain: effectiveChain } : {}),
+		chainSource: effectiveChainSource,
+		engine: config.engine,
+		engineSource: config.engineSource,
+		...(availableEngine ? { availableEngine } : {}),
+		...(fsType ? { fsType } : {}),
+		imageFormat,
+		imageSizeBytes: config.imageSizeBytes,
+		imageSizeBytesSource: config.imageSizeBytesSource,
+		maxDiffBytes: config.maxDiffBytes,
+		maxDiffBytesSource: config.maxDiffBytesSource,
+		chunkSizeBytes: config.chunkSizeBytes,
+		chunkSizeBytesSource: config.chunkSizeBytesSource,
+		compression: config.compression,
+		compressionSource: config.compressionSource,
+		...(config.keepGenerations !== undefined ? { keepGenerations: config.keepGenerations } : {}),
+		keepGenerationsSource: config.keepGenerationsSource,
+		baseCacheDir: config.baseCacheDir,
+		imageDir: config.imageDir,
+		...(config.mountHelper ? { mountHelper: config.mountHelper } : {}),
+		turnEndSupported: turnEnd.supported,
+		...(turnEnd.note ? { turnEndNote: turnEnd.note } : {}),
+		...quickCopyFields(turnEnd),
+		...(behind ? { behind } : {}),
+		...(removedSettings.length > 0 ? { removedSettings } : {}),
+		...(config.credentialSummary
+			? { credential: config.credentialSummary }
+			: config.credentialFile
+				? { credential: { type: "file", source: "file" as const } }
+				: {}),
+		...(last ? { last } : {}),
+		...(configError ? { configError } : {}),
+		...(imageInOtherFolder ? { imageInOtherFolder } : {}),
+		...(notMounted ? { notMounted } : {}),
+	};
+}
+
+export function snapshotTempRoot(): string {
+	return tmpdir();
+}

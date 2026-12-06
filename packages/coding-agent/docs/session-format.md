@@ -369,6 +369,8 @@ Use a unique `customType` to identify your extension's entries on reload. Atomic
 {"type":"custom","id":"j0k1l2m3","parentId":"c3d4e5f6","timestamp":"2024-12-03T14:22:00.000Z","customType":"atomic.leaf"}
 ```
 
+- `atomic.snapshot`: small worktree snapshot pointer (`SessionSnapshotPointer`: `version`, `snapshotId`, `chain`, `generation`, `storageUrl`, `manifestKey`, `manifestSha256`, `baseId`, `baseRawSha256`, `savedAt`) referencing a disk-image snapshot stored in external [snapshot storage](/worktree-snapshots/cloud-storage). Snapshot data itself never goes into session history.
+- `atomic.snapshot.removed`: lightweight tombstone that lazily replaces pre-0.11.0 `worktree_snapshot` entries in place while preserving `id`, `parentId`, and `timestamp`.
 - `resume_timings`: records millisecond restore and blueprint durations for `/session snapshot`. `phases` holds only the phases that ran (`fetch`, `reconstruct`, `materialize`, `lfs`, `verify`, `publish`, `seed`), `mode` is `"fresh"`, `"claimed"`, `"seeded"`, `"in-place"`, or `"degraded"`, `fetch` is `"none"`, `"shallow"`, `"full"`, or `"bundle"`, and `exit` is `"ok"`, `"failed"`, or `"timed-out"`. Read it with `latestResumeTimings(sessionManager)` and format it with `formatResumeTimings()`.
 
 ```json
@@ -422,24 +424,9 @@ Generated one-line session summary written when the agent goes idle and shown in
 - `summarizedThroughId`: entry ID of the latest user or assistant message covered by the summary. Tool results do not invalidate it, but any newer user or assistant message or a later `branch_summary` retires it.
 - `usage`: optional token usage from the summary request, counted toward session totals.
 
-### WorktreeSnapshotEntry {#worktreesnapshotentry}
+### WorktreeSnapshotEntry (retired in 0.11.0) {#worktreesnapshotentry}
 
-Repository state of one checkout at the end of a turn that ran a file-writing tool. Never sent to the LLM. See [Worktree snapshots](/worktree-snapshots) and [Worktree snapshots reference](/worktree-snapshots/reference).
-
-```json
-{"type":"worktree_snapshot","id":"m3n4o5p6","parentId":"l2m3n4o5","timestamp":"2024-12-03T14:37:00.000Z","root":"/home/me/project","snapshotId":"3f9a...","snapshot":{"version":1,"id":"3f9a...","root":"/home/me/project","remotes":["https://github.com/me/project.git"],"branch":"main","head":"...","tree":"...","envHash":"...","delta":{"base":"head","patch":"...","bytes":412},"chain":[{"tree":"...","patch":"...","bytes":412}],"bundle":null,"omitted":[],"filters":null,"capturedAt":"2024-12-03T14:37:00.000Z","snapshot":"..."}}
-```
-
-- `snapshot`: present when the state changed; an entry without `snapshot` references an earlier entry with the same `snapshotId`.
-- `restore`: present when a resume restored the snapshot into a new worktree (`{ from, to, snapshotId, tree, restoredAt }`). Later resumes map `from` to `to`.
-- `restore.degraded`: present when a resume restored less than the full snapshot (`{ stage, head, tree, basis?, missingLinks, missingPaths, missingCommits, cause, causeReason?, hint }`). `stage` is `"partial-changes"` or `"closest-commit"`, and `basis` (`"pushed-base"`, `"earlier-snapshot"`, or `"branch-tip"`) identifies the commit source for a closest-commit restore.
-- `restore.degradedWork`: present on a full restore that followed a partial restore in which the session modified files (`{ snapshotId, root, outcome, paths, base?, commit?, ref?, reason? }`). `outcome` is `"applied"` (edits applied cleanly on top), `"kept"` (conflicting edits saved at `commit` / `ref` from `base`), or `"unavailable"` (partial-restore edits could not be read on this machine, with `reason`).
-- `degradedFrom`: present on entries captured in a partly restored worktree to pin the original snapshot ID as the checkout's restore target until a full restore succeeds, `discardDegradedRestore()` releases it, or 30 days pass. On a full restore that carried over edits from a partly restored worktree, `degradedFrom` names the snapshot of those carried-over edits until the merged worktree is recorded or released.
-- `unrestored`: present instead of `restore` when a resume continued without restoring `root` (`{ snapshotId, continuedIn, place, from?, cause, causeReason?, detail, hint, at }`). `place` is `"recorded"` or `"launch"`. When `from` is set on the active checkout, file tools map paths under `from` to `continuedIn` until a later resume restores the checkout.
-- `restoreWarnings`: optional host warnings paired with `restore`, such as `{ code: "lfs-objects-unavailable", paths }` or `{ code: "stale-restore-retained", path, kind }`. Fresh-worktree LFS downloads run after the restore entry is written, so their warnings appear in resume notices instead.
-- `captureMs`: capture duration in milliseconds for a turn capture.
-- `capturedAt`: recording timestamp when a resume adopts a subagent's newer snapshot for a checkout.
-- `blobs`: present only in exported JSONL files, holding base64 patch and bundle payloads keyed by SHA-256. Import verifies and stores them, then drops `blobs`.
+Atomic 0.10.x and earlier wrote `type: "worktree_snapshot"` entries storing Git-patch worktree state inside session history. Atomic 0.11.0+ no longer writes `worktree_snapshot` entries; active disk-image snapshots store data in external `snapshots.storage` and record only small `custom` (`customType: "atomic.snapshot"`) pointers in session history. Existing pre-0.11.0 `worktree_snapshot` entries are lazily replaced in place with `custom` (`customType: "atomic.snapshot.removed"`) tombstones after your first prompt while keeping conversations, branches, and forks intact. See [Save and restore worktree snapshots](/worktree-snapshots) and [Worktree snapshots reference](/worktree-snapshots/reference).
 
 ## Saved diagnostic notices
 
@@ -535,9 +522,6 @@ for (const line of lines) {
       break;
     case "session_summary":
       console.log(`[${entry.id}] Summary: ${entry.summary}`);
-      break;
-    case "worktree_snapshot":
-      console.log(`[${entry.id}] Snapshot ${entry.snapshotId} for ${entry.root}`);
       break;
   }
 }
@@ -643,9 +627,6 @@ Await `branch`, `resetLeaf`, `recordBranch`, and `branchWithSummary`. All read m
 - `getLastSeq()`: return the session's last stored sequence number, including entries not loaded in memory.
 - `getEntrySeq(id)` and `findEntrySeq(id)`: return a loaded entry's sequence synchronously (`getEntrySeq`) or look up any entry's sequence in the store without loading earlier transcript entries (`findEntrySeq`).
 - `forEachStoredEntry(fromSeq, visit)`: visit every stored entry from `fromSeq` in store order, paging older entries without holding them in memory, and resolve to the last visited sequence.
-- `getWorktreeSnapshotRecords()` and `getLatestWorktreeSnapshots()`: return loaded snapshot records (`getWorktreeSnapshotRecords`) or the latest snapshot per checkout root on the active branch (`getLatestWorktreeSnapshots`).
-- `loadWorktreeSnapshotRecords(ids, { signal? }?)`: resolve snapshot records by ID across any branch, reading the store for records outside the loaded window and omitting unknown IDs.
-- `readWorktreeSnapshotPages({ branch?, direction?, signal? }?)`: iterate `worktree_snapshot` entries in pages of `{ seq, entry }` across all branches or the active branch (`branch: true`) without retaining them in memory.
 - `getAdmissionKeys()` and `getSessionRecoveryState()`: inspect persisted deduplication state used when recovering interrupted sessions. An **admission key** is a durable deduplication token recorded for delivered peer messages, queued prompts, or subagent completions so replaying interrupted deliveries after a crash never processes the same event twice. `getAdmissionKeys().has(key)` checks synchronously whether a key is already recorded; `getSessionRecoveryState()` returns the persisted admission keys and delivered Intercom message IDs, and for a tail window, in `acknowledgedIntentIds`, the IDs of loaded `task-completion-intent` entries whose completion was acknowledged outside the window, so those completions are not delivered again.
 - `getHeader()`: return the session header metadata.
 - `getSessionName()` and `getSessionNameState()`: return the display name (`undefined` if unset or cleared), or the durable name state (`{ hasName: false }`, `{ hasName: true }`, or `{ hasName: true, name }`).

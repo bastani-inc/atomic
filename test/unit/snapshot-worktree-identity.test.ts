@@ -1,0 +1,167 @@
+import assert from "node:assert/strict";
+import {
+	closeSync,
+	copyFileSync,
+	ftruncateSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import {
+	initSnapshotWorktree,
+	prepareSnapshotBase,
+	restoreSnapshot,
+	type SnapshotMountController,
+	saveSnapshot,
+} from "@bastani/atomic";
+import { afterEach, describe, test } from "vitest";
+import {
+	canonicalWorktreePath,
+	resolveWorktreeStateDir,
+	worktreeIdForMountPoint,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+function makeTempDir(prefix: string): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+function writeBlock(path: string, offset: number, fill: number): void {
+	const fd = openSync(path, "r+");
+	try {
+		writeSync(fd, Buffer.alloc(4096, fill), 0, 4096, offset);
+	} finally {
+		closeSync(fd);
+	}
+}
+
+/** A folder reached through a symlinked parent (`link/work`) and through its real path (`real/work`). */
+function aliasedFolder(): { readonly root: string; readonly viaLink: string; readonly viaReal: string } {
+	const root = makeTempDir("atomic-identity-");
+	mkdirSync(join(root, "real", "work"), { recursive: true });
+	symlinkSync(join(root, "real"), join(root, "link"), "dir");
+	return { root, viaLink: join(root, "link", "work"), viaReal: join(root, "real", "work") };
+}
+
+describe("one worktree per folder, whatever path reaches it", () => {
+	test.skipIf(process.platform === "win32")(
+		"a symlinked path and the real path of a folder share one worktree identity",
+		async () => {
+			const { root, viaLink, viaReal } = aliasedFolder();
+			const imageDir = join(root, "images");
+
+			const throughLink = await resolveWorktreeStateDir(imageDir, viaLink);
+			const throughReal = await resolveWorktreeStateDir(imageDir, viaReal);
+
+			assert.equal(throughLink.stateDir, throughReal.stateDir);
+			assert.equal(
+				await canonicalWorktreePath(join(viaLink, "not-created-yet")),
+				join(realpathSync(viaReal), "not-created-yet"),
+			);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"a worktree initialized through a symlinked path saves, and protects its unsaved changes, through its real path",
+		async () => {
+			const { root, viaLink, viaReal } = aliasedFolder();
+			let mounted = false;
+			const controller: SnapshotMountController = {
+				async mount() {
+					mounted = true;
+				},
+				async unmount() {
+					mounted = false;
+				},
+				async checkpoint({ imagePath }) {
+					const clonePath = `${imagePath}.checkpoint`;
+					copyFileSync(imagePath, clonePath);
+					return { clonePath, handle: clonePath };
+				},
+				async release({ handle }) {
+					rmSync(handle as string, { force: true });
+				},
+				async isMounted() {
+					return mounted;
+				},
+			};
+			const storeDir = join(root, "store");
+			mkdirSync(storeDir);
+			const snapshots = {
+				on: true,
+				storage: pathToFileURL(storeDir).href,
+				baseCacheDir: join(root, "bases"),
+				imageDir: join(root, "images"),
+				imageSizeBytes: 16 * 1024 * 1024,
+				mountController: controller,
+			};
+			const sourceImagePath = join(root, "base.img");
+			const fd = openSync(sourceImagePath, "w");
+			writeSync(fd, Buffer.alloc(4096, 1), 0, 4096, 0);
+			ftruncateSync(fd, 16 * 1024 * 1024);
+			closeSync(fd);
+			const prepared = await prepareSnapshotBase({ sourceImagePath, snapshots, env: {} });
+			const init = await initSnapshotWorktree({
+				cwd: viaLink,
+				baseId: prepared.base.baseId,
+				chain: "doc",
+				snapshots,
+				env: {},
+			});
+			writeBlock(init.imagePath, 4096 * 3, 0xaa);
+
+			const saved = await saveSnapshot({ cwd: viaReal, chain: "doc", reason: "manual", snapshots, env: {} });
+
+			assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+			writeBlock(init.imagePath, 4096 * 5, 0xbb);
+			const restored = await restoreSnapshot({ cwd: viaReal, chain: "doc", snapshots, env: {} }).catch(
+				(error: unknown) => error,
+			);
+			assert.ok(
+				!(
+					typeof restored === "object" &&
+					restored !== null &&
+					"status" in restored &&
+					restored.status === "restored"
+				),
+				"a restore through the real path must not mount a second image over the folder",
+			);
+		},
+	);
+
+	test.skipIf(process.platform !== "win32")(
+		"on Windows, drive-letter case, path case and the \\\\?\\ prefix name the same worktree",
+		() => {
+			const ids = ["c:\\Work\\Repo", "C:\\work\\repo", "\\\\?\\C:\\WORK\\REPO", "C:\\work\\repo\\"].map(
+				worktreeIdForMountPoint,
+			);
+
+			assert.equal(new Set(ids).size, 1, ids.join(", "));
+		},
+	);
+
+	test.skipIf(process.platform !== "darwin")("on macOS, /tmp and /private/tmp name the same worktree", async () => {
+		const folder = mkdtempSync("/tmp/atomic-identity-");
+		tempDirs.push(folder);
+		const imageDir = join(folder, "images");
+
+		const viaTmp = await resolveWorktreeStateDir(imageDir, join(folder, "work"));
+		const viaPrivate = await resolveWorktreeStateDir(imageDir, join("/private", folder, "work"));
+
+		assert.equal(viaTmp.worktreeId, viaPrivate.worktreeId);
+	});
+});

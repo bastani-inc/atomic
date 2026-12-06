@@ -7,7 +7,9 @@
 
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { SETTINGS_DEFAULTS } from "../settings-defaults.ts";
 import { DEFAULT_SNAPSHOT_CACHE_MAX_BYTES } from "./cache.js";
+import { assertSnapshotEncryptionKey, SNAPSHOT_ENCRYPTION_KEY_ENV } from "./encryption.js";
 import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotConfigError,
@@ -32,16 +34,117 @@ import { parseSnapshotStorageUrl } from "./url.js";
 export const ENV_SNAPSHOTS = "ATOMIC_SNAPSHOTS";
 export const ENV_SNAPSHOTS_STORAGE = "ATOMIC_SNAPSHOTS_STORAGE";
 export const ENV_SNAPSHOTS_CREDENTIAL_FILE = "ATOMIC_SNAPSHOTS_CREDENTIAL_FILE";
+export const ENV_SNAPSHOTS_BASE_STORAGE = "ATOMIC_SNAPSHOTS_BASE_STORAGE";
+export const ENV_SNAPSHOTS_BASE_CREDENTIAL_FILE = "ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE";
 export const ENV_SNAPSHOTS_CHAIN = "ATOMIC_SNAPSHOTS_CHAIN";
 export const ENV_SNAPSHOTS_ENGINE = "ATOMIC_SNAPSHOTS_ENGINE";
+export const ENV_SNAPSHOTS_COMPRESSION = "ATOMIC_SNAPSHOTS_COMPRESSION";
+export const ENV_SNAPSHOTS_BASE_CACHE_DIR = "ATOMIC_SNAPSHOTS_BASE_CACHE_DIR";
+export const ENV_SNAPSHOTS_IMAGE_DIR = "ATOMIC_SNAPSHOTS_IMAGE_DIR";
+export const ENV_SNAPSHOTS_MOUNT_HELPER = "ATOMIC_SNAPSHOTS_MOUNT_HELPER";
+export const ENV_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR = "ATOMIC_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR";
+export const ENV_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR = "ATOMIC_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR";
+export const ENV_SNAPSHOTS_EXPECT = "ATOMIC_SNAPSHOTS_EXPECT";
+export const ENV_SNAPSHOTS_SETTINGS_SOURCES = "ATOMIC_SNAPSHOTS_SETTINGS_SOURCES";
+
+/**
+ * Parses `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` (for example `"env,flags"` for host runs where project
+ * `.atomic/settings.json` and user `~/.atomic/agent/settings.json` must never be read or applied).
+ * Returns `undefined` when unset (all layers allowed).
+ */
+export function parseAllowedSettingsSources(
+	env: NodeJS.ProcessEnv | undefined,
+): ReadonlySet<SnapshotSettingLayer> | undefined {
+	const raw = env?.[ENV_SNAPSHOTS_SETTINGS_SOURCES]?.trim();
+	if (!raw) return undefined;
+	const allowed = new Set<SnapshotSettingLayer>();
+	for (const part of raw.split(",")) {
+		const token = part.trim().toLowerCase();
+		if (!token) continue;
+		if (token === "flags" || token === "cli") allowed.add("cli");
+		else if (token === "env") allowed.add("env");
+		else if (token === "user" || token === "global") allowed.add("global");
+		else if (token === "project") allowed.add("project");
+		else if (token === "sdk") allowed.add("sdk");
+		else if (token === "rpc") allowed.add("rpc");
+		else {
+			throw new SnapshotConfigError({
+				code: "invalid-setting",
+				source: "env",
+				field: ENV_SNAPSHOTS_SETTINGS_SOURCES,
+				summary: `Invalid ${ENV_SNAPSHOTS_SETTINGS_SOURCES} token "${token}"`,
+				hint: "Use a comma-separated list of: env, flags (or cli), sdk, rpc, project, user (or global).",
+			});
+		}
+	}
+	return allowed;
+}
+
+export interface SnapshotRemovedSettingNotice {
+	readonly key: string;
+	readonly source: SnapshotSettingLayer;
+	readonly message: string;
+}
+
+const REMOVED_SNAPSHOT_SETTING_MESSAGES: Readonly<Record<string, string>> = {
+	fullEvery:
+		"`snapshots.fullEvery` was removed in 0.11.0; every disk-image snapshot diffs against its prepared base directly.",
+	autoCollect:
+		"`snapshots.autoCollect` was removed in 0.11.0; run `atomic snapshots collect` (for example on a schedule) to reclaim unreferenced storage.",
+	collectIntervalSeconds:
+		"`snapshots.collectIntervalSeconds` was removed in 0.11.0; schedule `atomic snapshots collect` externally.",
+	graceSeconds:
+		"`snapshots.graceSeconds` was removed in 0.11.0; pass `--grace <seconds>` to `atomic snapshots collect`.",
+	pool: "`snapshots.pool` (including `maxIdlePerRepository`) was removed in 0.11.0; disk-image snapshots manage worktree images under `snapshots.imageDir`.",
+	includeUntracked:
+		"`snapshots.includeUntracked` was removed in 0.11.0; disk-image snapshots capture every file inside the mounted image.",
+	includeIgnored:
+		"`snapshots.includeIgnored` was removed in 0.11.0; disk-image snapshots capture every file inside the mounted image, including build artifacts.",
+	maxFileBytes:
+		"`snapshots.maxFileBytes` was removed in 0.11.0; use `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes` instead.",
+	maxSnapshotBytes: "`snapshots.maxSnapshotBytes` was removed in 0.11.0; use `snapshots.maxDiffBytes` instead.",
+	exclude:
+		"`snapshots.exclude` was removed in 0.11.0; disk-image snapshots capture the whole image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`.",
+	baseFrom:
+		"`snapshots.baseFrom` was removed in 0.11.0; use `atomic snapshots base create` / `ensure` / `seed` and `snapshots.baseCacheDir` instead.",
+};
 
 export type SnapshotSettingLayer = "rpc" | "sdk" | "cli" | "env" | "project" | "global" | "default";
+
+/** The settings.json key that turns worktree snapshots on. Atomic 0.10 never wrote it, so a 0.10 file can't turn them on. */
+export const SNAPSHOTS_ON_SETTING = "on";
+
+/** The removed-setting notice for the 0.10 switch `snapshots.enabled`, which 0.11 ignores in settings.json. */
+export const LEGACY_SNAPSHOTS_ENABLED_MESSAGE =
+	"`snapshots.enabled` is the switch of Atomic 0.10's older snapshots and no longer turns snapshots on. To turn worktree snapshots on, run `atomic snapshots on --storage <url>` (it writes `snapshots.on` and removes this key); otherwise delete the key.";
+
+/** A settings.json `snapshots` block as the resolver reads it: the 0.10 key `enabled` is ignored (and reported). */
+function settingsFileLayer(raw: RawSnapshotSettingsInput | undefined): RawSnapshotSettingsInput | undefined {
+	if (raw === undefined || raw === null || typeof raw !== "object") return raw;
+	const { enabled: _legacyEnabled, ...rest } = raw;
+	return rest;
+}
+
+/** RPC, SDK and CLI options are new in 0.11 and never had `enabled`: refuse it instead of ignoring it. */
+function refuseEnabledOption(layer: RawSnapshotSettingsInput | undefined, source: "rpc" | "sdk" | "cli"): void {
+	if (layer === undefined || layer === null || typeof layer !== "object" || !("enabled" in layer)) return;
+	if (layer.enabled === undefined) return;
+	throw new SnapshotConfigError({
+		code: "invalid-setting",
+		source,
+		field: source === "rpc" ? "set_snapshots.enabled" : "snapshots.enabled",
+		summary: `The snapshots option \`enabled\` is named \`${SNAPSHOTS_ON_SETTING}\``,
+		hint: `Use \`${SNAPSHOTS_ON_SETTING}: true\` to turn worktree snapshots on, or \`${SNAPSHOTS_ON_SETTING}: false\` to turn them off.`,
+	});
+}
 
 /** Forbidden secret-looking keys that must never appear inside `snapshots.*` in settings.json. */
 const FORBIDDEN_SETTINGS_CREDENTIAL_KEYS = new Set([
 	"credential",
 	"credentials",
 	"credentialFile",
+	"baseCredential",
+	"baseCredentialFile",
 	"sas",
 	"sasToken",
 	"sasUrl",
@@ -57,16 +160,42 @@ const FORBIDDEN_SETTINGS_CREDENTIAL_KEYS = new Set([
 	"encryptionKey",
 ]);
 
+export const DEFAULT_SNAPSHOT_IMAGE_SIZE_BYTES = SETTINGS_DEFAULTS.snapshots.imageSizeBytes;
+export const MAX_SNAPSHOT_IMAGE_SIZE_BYTES = 1024 * 1024 * 1024 * 1024;
+export const DEFAULT_SNAPSHOT_MAX_DIFF_BYTES = SETTINGS_DEFAULTS.snapshots.maxDiffBytes;
+export const DEFAULT_SNAPSHOT_CHUNK_SIZE_BYTES = SETTINGS_DEFAULTS.snapshots.chunkSizeBytes;
+export const MAX_SNAPSHOT_CHUNK_SIZE_BYTES = 64 * 1024 * 1024;
+const VALID_BLOCKDIFF_ENGINES = new Set<string>(["auto", "metadata-only", "content"]);
+const VALID_SNAPSHOT_COMPRESSIONS = new Set<string>(["zstd", "none"]);
+
 /** Raw snapshot settings shape as read from `settings.json` or passed from CLI/SDK/RPC. */
 export interface RawSnapshotSettingsInput {
-	readonly enabled?: boolean;
+	/** Whether snapshots are turned on. */
+	readonly on?: boolean;
+	/** The 0.10 settings.json switch: ignored there, and refused as an RPC, SDK or CLI option. */
+	readonly enabled?: unknown;
 	readonly storage?: string;
+	readonly baseStorage?: string;
 	readonly chain?: string;
 	readonly engine?: string;
+	readonly imageSizeBytes?: number;
+	readonly maxDiffBytes?: number;
+	readonly chunkSizeBytes?: number;
+	readonly compression?: string;
+	readonly keepGenerations?: number;
+	readonly baseCacheDir?: string;
+	readonly imageDir?: string;
+	readonly mountHelper?: string;
+	readonly mountHelperImageDir?: string;
+	readonly mountHelperSlotDir?: string;
 	/** Env/CLI/SDK only; refused if placed in settings.json. */
 	readonly credentialFile?: string;
 	/** SDK/RPC only; refused if placed in settings.json. */
 	readonly credential?: SnapshotCredential | SnapshotCredentialProvider;
+	/** Env/CLI/SDK only; refused if placed in settings.json. */
+	readonly baseCredentialFile?: string;
+	/** SDK/RPC only; refused if placed in settings.json. */
+	readonly baseCredential?: SnapshotCredential | SnapshotCredentialProvider;
 	readonly cacheDir?: string;
 	readonly cacheMaxBytes?: number;
 	readonly azure?: AzureSnapshotStorageOptions;
@@ -90,19 +219,55 @@ export interface SnapshotConfigResolutionInput {
 }
 
 export interface ResolvedSnapshotStorageConfig {
-	readonly enabled: boolean;
-	readonly enabledSource: SnapshotSettingLayer;
+	/** Whether the highest layer that turns snapshots on or off asks for them. */
+	readonly on: boolean;
+	/** The layer `on` came from. */
+	readonly onSource: SnapshotSettingLayer;
+	/** True only when snapshots are on AND `storage` is a valid snapshot storage URL: snapshots are saved. */
+	readonly active: boolean;
+	/** Why `storage` is unusable: unset while on, or set to a value that is not a valid storage URL. */
+	readonly storageError?: SnapshotConfigError;
 	readonly storage?: string;
 	readonly storageType?: SnapshotStorageKind;
 	readonly storageSource: SnapshotSettingLayer;
+	readonly baseStorage?: string;
+	readonly baseStorageType?: SnapshotStorageKind;
+	readonly baseStorageSource: SnapshotSettingLayer;
 	readonly chain?: string;
 	readonly chainSource: SnapshotSettingLayer;
-	readonly engine: string;
+	readonly engine: "auto" | "metadata-only" | "content";
 	readonly engineSource: SnapshotSettingLayer;
+	readonly imageSizeBytes: number;
+	readonly imageSizeBytesSource: SnapshotSettingLayer;
+	readonly maxDiffBytes: number;
+	readonly maxDiffBytesSource: SnapshotSettingLayer;
+	readonly chunkSizeBytes: number;
+	readonly chunkSizeBytesSource: SnapshotSettingLayer;
+	readonly compression: "zstd" | "none";
+	readonly compressionSource: SnapshotSettingLayer;
+	/** Optional cap on retained generations per chain; unset means unlimited (keep every generation). */
+	readonly keepGenerations?: number;
+	readonly keepGenerationsSource: SnapshotSettingLayer;
+	/** The agent directory the settings were resolved for; its `npm` folder holds optional cloud sign-in packages. */
+	readonly agentDir: string;
+	readonly baseCacheDir: string;
+	readonly baseCacheDirSource: SnapshotSettingLayer;
+	readonly imageDir: string;
+	readonly imageDirSource: SnapshotSettingLayer;
+	readonly mountHelper?: string;
+	readonly mountHelperSource: SnapshotSettingLayer;
+	/** The mount helper's images folder: an image it attaches or checkpoints is `<mountHelperImageDir>/<imageId>.img`. */
+	readonly mountHelperImageDir?: string;
+	/** The mount helper's slots folder: it mounts an image at `<mountHelperSlotDir>/<slot>.root`. */
+	readonly mountHelperSlotDir?: string;
+	readonly removedSettings: readonly SnapshotRemovedSettingNotice[];
 	readonly credentialFile?: string;
 	readonly credentialFileSource: SnapshotSettingLayer;
 	readonly credential?: SnapshotCredential | SnapshotCredentialProvider;
 	readonly credentialSummary?: SnapshotCredentialSummary;
+	readonly baseCredentialFile?: string;
+	readonly baseCredentialFileSource: SnapshotSettingLayer;
+	readonly baseCredential?: SnapshotCredential | SnapshotCredentialProvider;
 	readonly cacheDir?: string;
 	readonly cacheMaxBytes: number;
 	readonly tuning: SnapshotStorageTuning;
@@ -112,7 +277,8 @@ export interface ResolvedSnapshotStorageConfig {
 	readonly encryption?: SnapshotEncryptionOptions;
 }
 
-function resolveSnapshotLocalPath(rawPath: string, cwd: string): string {
+/** A local path from snapshot settings, as Atomic finds it: `~` is the home folder, and a relative path is under `cwd`. */
+export function resolveSnapshotLocalPath(rawPath: string, cwd: string): string {
 	const trimmed = rawPath.trim();
 	if (trimmed === "~") return homedir();
 	if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
@@ -188,42 +354,58 @@ function validateNonNegativeInt(value: unknown, source: SnapshotConfigSource, fi
 }
 
 /**
- * Resolves effective snapshot storage configuration across all layers using strict precedence:
- *   RPC / SDK > CLI > Env > Project (trusted) > Global > Default (enabled: false, storage: undefined).
+ * Resolves snapshot storage configuration across all layers using strict precedence:
+ *   RPC / SDK > CLI > Env > Project (trusted) > Global > Default (on: false, storage: undefined).
  *
- * When `requireStorageWhenEnabled` is true (default), enabling snapshots without a configured
- * `snapshots.storage` throws `SnapshotConfigError("no-storage")`.
+ * `on` is what the highest layer that sets it asks for. `active` is true only when snapshots are on AND `storage` is a
+ * valid storage URL; otherwise `storageError` says why. When `requireStorageWhenEnabled` is true (default), turning
+ * snapshots on without valid storage throws that error.
  */
 export function resolveSnapshotStorageConfig(
 	input: SnapshotConfigResolutionInput,
 	options: { readonly requireStorageWhenEnabled?: boolean } = {},
 ): ResolvedSnapshotStorageConfig {
-	assertNoInlineSecretsInSettingsLayer(input.globalSettings, "global");
-	const trustedProject = input.projectTrusted === true ? input.projectSettings : undefined;
-	assertNoInlineSecretsInSettingsLayer(trustedProject, "project");
-
 	const env = input.env ?? process.env;
+	const allowedSources = parseAllowedSettingsSources(env);
+	const layerAllowed = (source: SnapshotSettingLayer): boolean =>
+		allowedSources === undefined || allowedSources.has(source);
+	const globalFile = layerAllowed("global") ? input.globalSettings : undefined;
+	const projectFile = layerAllowed("project") && input.projectTrusted === true ? input.projectSettings : undefined;
+
+	assertNoInlineSecretsInSettingsLayer(globalFile, "global");
+	assertNoInlineSecretsInSettingsLayer(projectFile, "project");
+	const effectiveGlobal = settingsFileLayer(globalFile);
+	const trustedProject = settingsFileLayer(projectFile);
+
 	const cwd = input.cwd ?? process.cwd();
 	const agentDir = input.agentDir ?? defaultSnapshotAgentDir(env);
 
 	const envLayer: RawSnapshotSettingsInput = {
-		enabled: parseEnvBoolean(env[ENV_SNAPSHOTS], ENV_SNAPSHOTS),
+		on: parseEnvBoolean(env[ENV_SNAPSHOTS], ENV_SNAPSHOTS),
 		storage: env[ENV_SNAPSHOTS_STORAGE]?.trim() || undefined,
 		credentialFile: env[ENV_SNAPSHOTS_CREDENTIAL_FILE]?.trim() || undefined,
+		baseStorage: env[ENV_SNAPSHOTS_BASE_STORAGE]?.trim() || undefined,
+		baseCredentialFile: env[ENV_SNAPSHOTS_BASE_CREDENTIAL_FILE]?.trim() || undefined,
 		chain: env[ENV_SNAPSHOTS_CHAIN]?.trim() || undefined,
 		engine: env[ENV_SNAPSHOTS_ENGINE]?.trim() || undefined,
+		compression: env[ENV_SNAPSHOTS_COMPRESSION]?.trim() || undefined,
+		baseCacheDir: env[ENV_SNAPSHOTS_BASE_CACHE_DIR]?.trim() || undefined,
+		imageDir: env[ENV_SNAPSHOTS_IMAGE_DIR]?.trim() || undefined,
+		mountHelper: env[ENV_SNAPSHOTS_MOUNT_HELPER]?.trim() || undefined,
+		mountHelperImageDir: env[ENV_SNAPSHOTS_MOUNT_HELPER_IMAGE_DIR]?.trim() || undefined,
+		mountHelperSlotDir: env[ENV_SNAPSHOTS_MOUNT_HELPER_SLOT_DIR]?.trim() || undefined,
 	};
 
 	const layers: readonly {
 		readonly source: Exclude<SnapshotSettingLayer, "default">;
 		readonly data: RawSnapshotSettingsInput | undefined;
 	}[] = [
-		{ source: "rpc", data: input.rpc },
-		{ source: "sdk", data: input.sdk },
-		{ source: "cli", data: input.cli },
-		{ source: "env", data: envLayer },
+		{ source: "rpc", data: layerAllowed("rpc") ? input.rpc : undefined },
+		{ source: "sdk", data: layerAllowed("sdk") ? input.sdk : undefined },
+		{ source: "cli", data: layerAllowed("cli") ? input.cli : undefined },
+		{ source: "env", data: layerAllowed("env") ? envLayer : undefined },
 		{ source: "project", data: trustedProject },
-		{ source: "global", data: input.globalSettings },
+		{ source: "global", data: effectiveGlobal },
 	];
 
 	function pick<K extends keyof RawSnapshotSettingsInput>(
@@ -238,51 +420,186 @@ export function resolveSnapshotStorageConfig(
 		return { value: undefined, source: "default" };
 	}
 
-	const enabledPicked = pick("enabled");
-	if (enabledPicked.value !== undefined && typeof enabledPicked.value !== "boolean") {
+	refuseEnabledOption(layerAllowed("rpc") ? input.rpc : undefined, "rpc");
+	refuseEnabledOption(layerAllowed("sdk") ? input.sdk : undefined, "sdk");
+	refuseEnabledOption(layerAllowed("cli") ? input.cli : undefined, "cli");
+	const onPicked = pick("on");
+	if (onPicked.value !== undefined && typeof onPicked.value !== "boolean") {
 		throw new SnapshotConfigError({
 			code: "invalid-setting",
-			source: enabledPicked.source === "default" ? "settings" : enabledPicked.source,
-			field: "snapshots.enabled",
-			summary: `Invalid snapshots.enabled value "${String(enabledPicked.value)}"`,
-			hint: "Set snapshots.enabled to true or false.",
+			source: onPicked.source === "default" ? "settings" : onPicked.source,
+			field: `snapshots.${SNAPSHOTS_ON_SETTING}`,
+			summary: `Invalid snapshots.${SNAPSHOTS_ON_SETTING} value "${String(onPicked.value)}"`,
+			hint: `Set snapshots.${SNAPSHOTS_ON_SETTING} to true or false.`,
 		});
 	}
-	const enabled = (enabledPicked.value as boolean | undefined) ?? false;
+	const on = (onPicked.value as boolean | undefined) ?? SETTINGS_DEFAULTS.snapshots.on;
+	const onSource: SnapshotConfigSource = onPicked.source === "default" ? "settings" : onPicked.source;
 
 	const storagePicked = pick("storage");
 	let canonicalStorage: string | undefined;
 	let storageType: SnapshotStorageKind | undefined;
+	let storageError: SnapshotConfigError | undefined;
 	if (storagePicked.value !== undefined) {
+		const storageSource: SnapshotConfigSource =
+			storagePicked.source === "default" ? "settings" : storagePicked.source;
 		if (typeof storagePicked.value !== "string") {
-			throw new SnapshotConfigError({
+			storageError = new SnapshotConfigError({
 				code: "bad-storage-url",
-				source: storagePicked.source === "default" ? "settings" : storagePicked.source,
+				source: storageSource,
 				field: "snapshots.storage",
 				summary: "snapshots.storage must be a URL string",
 				hint: `Set snapshots.storage to an az://, s3://, gs://, or file:// URL. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 			});
+		} else {
+			try {
+				const parsed = parseSnapshotStorageUrl(storagePicked.value, storageSource, "snapshots.storage");
+				canonicalStorage = parsed.canonicalUrl;
+				storageType = parsed.storageType;
+			} catch (error) {
+				if (!(error instanceof SnapshotConfigError)) throw error;
+				storageError = error;
+			}
 		}
-		const parsed = parseSnapshotStorageUrl(
-			storagePicked.value,
-			storagePicked.source === "default" ? "settings" : storagePicked.source,
-			"snapshots.storage",
-		);
-		canonicalStorage = parsed.canonicalUrl;
-		storageType = parsed.storageType;
+	} else if (on) {
+		storageError = storageNotConfiguredError(onSource);
 	}
 
 	const requireStorage = options.requireStorageWhenEnabled ?? true;
-	if (enabled && canonicalStorage === undefined && requireStorage) {
-		const enabledSource: SnapshotConfigSource =
-			enabledPicked.source === "default" ? "settings" : enabledPicked.source;
-		throw storageNotConfiguredError(enabledSource);
+	if (on && storageError !== undefined && requireStorage) {
+		throw storageError;
+	}
+
+	const baseStoragePicked = pick("baseStorage");
+	let canonicalBaseStorage: string | undefined;
+	let baseStorageType: SnapshotStorageKind | undefined;
+	if (baseStoragePicked.value !== undefined) {
+		if (typeof baseStoragePicked.value !== "string") {
+			throw new SnapshotConfigError({
+				code: "bad-storage-url",
+				source: baseStoragePicked.source === "default" ? "settings" : baseStoragePicked.source,
+				field: "snapshots.baseStorage",
+				summary: "snapshots.baseStorage must be a URL string",
+				hint: `Set snapshots.baseStorage to an az://, s3://, gs://, or file:// URL. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+			});
+		}
+		const parsedBase = parseSnapshotStorageUrl(
+			baseStoragePicked.value,
+			baseStoragePicked.source === "default" ? "settings" : baseStoragePicked.source,
+			"snapshots.baseStorage",
+		);
+		canonicalBaseStorage = parsedBase.canonicalUrl;
+		baseStorageType = parsedBase.storageType;
 	}
 
 	const chainPicked = pick("chain");
 	const enginePicked = pick("engine");
+	const rawEngine = enginePicked.value === undefined ? "auto" : String(enginePicked.value).trim();
+	if (!VALID_BLOCKDIFF_ENGINES.has(rawEngine)) {
+		throw new SnapshotConfigError({
+			code: "invalid-setting",
+			source: enginePicked.source === "default" ? "settings" : enginePicked.source,
+			field: "snapshots.engine",
+			summary: `Invalid snapshots.engine value "${rawEngine}"`,
+			hint: "Set snapshots.engine to one of: auto, metadata-only, or content.",
+		});
+	}
+	const engine = rawEngine as "auto" | "metadata-only" | "content";
+
+	const imageSizePicked = pick("imageSizeBytes");
+	const imageSizeBytes =
+		imageSizePicked.value !== undefined
+			? validateNonNegativeInt(
+					imageSizePicked.value,
+					imageSizePicked.source === "default" ? "settings" : imageSizePicked.source,
+					"snapshots.imageSizeBytes",
+					16 * 1024 * 1024,
+				)
+			: DEFAULT_SNAPSHOT_IMAGE_SIZE_BYTES;
+	if (imageSizeBytes > MAX_SNAPSHOT_IMAGE_SIZE_BYTES) {
+		throw new SnapshotConfigError({
+			code: "invalid-setting",
+			source: imageSizePicked.source === "default" ? "settings" : imageSizePicked.source,
+			field: "snapshots.imageSizeBytes",
+			summary: `Invalid snapshots.imageSizeBytes value "${imageSizeBytes}"`,
+			hint: `snapshots.imageSizeBytes must be at most 1 TiB (${MAX_SNAPSHOT_IMAGE_SIZE_BYTES} bytes).`,
+		});
+	}
+
+	const maxDiffPicked = pick("maxDiffBytes");
+	const maxDiffBytes =
+		maxDiffPicked.value !== undefined
+			? validateNonNegativeInt(
+					maxDiffPicked.value,
+					maxDiffPicked.source === "default" ? "settings" : maxDiffPicked.source,
+					"snapshots.maxDiffBytes",
+					1,
+				)
+			: DEFAULT_SNAPSHOT_MAX_DIFF_BYTES;
+
+	const chunkSizePicked = pick("chunkSizeBytes");
+	const chunkSizeBytes =
+		chunkSizePicked.value !== undefined
+			? validateNonNegativeInt(
+					chunkSizePicked.value,
+					chunkSizePicked.source === "default" ? "settings" : chunkSizePicked.source,
+					"snapshots.chunkSizeBytes",
+					4096,
+				)
+			: DEFAULT_SNAPSHOT_CHUNK_SIZE_BYTES;
+	if (chunkSizeBytes % 4096 !== 0 || chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES) {
+		throw new SnapshotConfigError({
+			code: "invalid-setting",
+			source: chunkSizePicked.source === "default" ? "settings" : chunkSizePicked.source,
+			field: "snapshots.chunkSizeBytes",
+			summary: `Invalid snapshots.chunkSizeBytes value "${chunkSizeBytes}"`,
+			hint: `snapshots.chunkSizeBytes must be a multiple of 4096 bytes between 4096 and ${MAX_SNAPSHOT_CHUNK_SIZE_BYTES}.`,
+		});
+	}
+
+	const compressionPicked = pick("compression");
+	const rawCompression =
+		compressionPicked.value === undefined
+			? SETTINGS_DEFAULTS.snapshots.compression
+			: String(compressionPicked.value).trim().toLowerCase();
+	if (!VALID_SNAPSHOT_COMPRESSIONS.has(rawCompression)) {
+		throw new SnapshotConfigError({
+			code: "invalid-setting",
+			source: compressionPicked.source === "default" ? "settings" : compressionPicked.source,
+			field: "snapshots.compression",
+			summary: `Invalid snapshots.compression value "${rawCompression}"`,
+			hint: 'Set snapshots.compression to "zstd" or "none".',
+		});
+	}
+	const compression = rawCompression as "zstd" | "none";
+
+	const keepGenerationsPicked = pick("keepGenerations");
+	const keepGenerations =
+		keepGenerationsPicked.value !== undefined
+			? validateNonNegativeInt(
+					keepGenerationsPicked.value,
+					keepGenerationsPicked.source === "default" ? "settings" : keepGenerationsPicked.source,
+					"snapshots.keepGenerations",
+					1,
+				)
+			: undefined;
+
+	const baseCacheDirPicked = pick("baseCacheDir");
+	const baseCacheDir =
+		typeof baseCacheDirPicked.value === "string" && baseCacheDirPicked.value.trim() !== ""
+			? resolveSnapshotLocalPath(baseCacheDirPicked.value, cwd)
+			: join(agentDir, "snapshot-bases");
+
+	const imageDirPicked = pick("imageDir");
+	const imageDir =
+		typeof imageDirPicked.value === "string" && imageDirPicked.value.trim() !== ""
+			? resolveSnapshotLocalPath(imageDirPicked.value, cwd)
+			: join(agentDir, "snapshot-images");
+
 	const credFilePicked = pick("credentialFile");
 	const credPicked = pick("credential");
+	const baseCredFilePicked = pick("baseCredentialFile");
+	const baseCredPicked = pick("baseCredential");
 
 	const cacheDirPicked = pick("cacheDir");
 	const cacheDir =
@@ -310,9 +627,47 @@ export function resolveSnapshotStorageConfig(
 		tuningPicked.source === "default" ? "settings" : tuningPicked.source,
 	);
 
+	const mountHelperPicked = pick("mountHelper");
+	const mountHelper =
+		typeof mountHelperPicked.value === "string" && mountHelperPicked.value.trim() !== ""
+			? mountHelperPicked.value.trim()
+			: undefined;
+
+	const mountHelperDir = (key: "mountHelperImageDir" | "mountHelperSlotDir"): string | undefined => {
+		const picked = pick(key);
+		return typeof picked.value === "string" && picked.value.trim() !== ""
+			? resolveSnapshotLocalPath(picked.value, cwd)
+			: undefined;
+	};
+	const mountHelperImageDir = mountHelperDir("mountHelperImageDir");
+	const mountHelperSlotDir = mountHelperDir("mountHelperSlotDir");
+
+	const removedSettings: SnapshotRemovedSettingNotice[] = [];
+	const collectRemovedFrom = (raw: RawSnapshotSettingsInput | undefined, source: SnapshotSettingLayer): void => {
+		if (!raw || typeof raw !== "object") return;
+		for (const [k, msg] of Object.entries(REMOVED_SNAPSHOT_SETTING_MESSAGES)) {
+			if (raw[k] !== undefined) {
+				removedSettings.push({ key: `snapshots.${k}`, source, message: msg });
+			}
+		}
+	};
+	const collectLegacyEnabled = (raw: RawSnapshotSettingsInput | undefined, source: SnapshotSettingLayer): void => {
+		if (raw !== undefined && raw !== null && typeof raw === "object" && raw.enabled !== undefined) {
+			removedSettings.push({ key: "snapshots.enabled", source, message: LEGACY_SNAPSHOTS_ENABLED_MESSAGE });
+		}
+	};
+	collectLegacyEnabled(globalFile, "global");
+	collectRemovedFrom(globalFile, "global");
+	collectLegacyEnabled(projectFile, "project");
+	collectRemovedFrom(projectFile, "project");
+
 	const credentialFile =
 		typeof credFilePicked.value === "string" && credFilePicked.value.trim() !== ""
 			? resolveSnapshotLocalPath(credFilePicked.value, cwd)
+			: undefined;
+	const baseCredentialFile =
+		typeof baseCredFilePicked.value === "string" && baseCredFilePicked.value.trim() !== ""
+			? resolveSnapshotLocalPath(baseCredFilePicked.value, cwd)
 			: undefined;
 
 	let credentialSummary: SnapshotCredentialSummary | undefined;
@@ -326,26 +681,203 @@ export function resolveSnapshotStorageConfig(
 	}
 
 	return {
-		enabled,
-		enabledSource: enabledPicked.source,
+		on,
+		onSource: onPicked.source,
+		active: on && canonicalStorage !== undefined,
+		...(storageError !== undefined ? { storageError } : {}),
 		storage: canonicalStorage,
 		storageType,
 		storageSource: storagePicked.source,
+		...(canonicalBaseStorage !== undefined ? { baseStorage: canonicalBaseStorage } : {}),
+		...(baseStorageType !== undefined ? { baseStorageType } : {}),
+		baseStorageSource: baseStoragePicked.source,
 		chain: typeof chainPicked.value === "string" ? chainPicked.value : undefined,
 		chainSource: chainPicked.source,
-		engine: typeof enginePicked.value === "string" ? enginePicked.value : "auto",
+		engine,
 		engineSource: enginePicked.source,
+		imageSizeBytes,
+		imageSizeBytesSource: imageSizePicked.source,
+		maxDiffBytes,
+		maxDiffBytesSource: maxDiffPicked.source,
+		chunkSizeBytes,
+		chunkSizeBytesSource: chunkSizePicked.source,
+		compression,
+		compressionSource: compressionPicked.source,
+		...(keepGenerations !== undefined ? { keepGenerations } : {}),
+		keepGenerationsSource: keepGenerationsPicked.source,
+		agentDir,
+		baseCacheDir,
+		baseCacheDirSource: baseCacheDirPicked.source,
+		imageDir,
+		imageDirSource: imageDirPicked.source,
+		...(mountHelper !== undefined ? { mountHelper } : {}),
+		mountHelperSource: mountHelperPicked.source,
+		...(mountHelperImageDir !== undefined ? { mountHelperImageDir } : {}),
+		...(mountHelperSlotDir !== undefined ? { mountHelperSlotDir } : {}),
+		removedSettings,
 		credentialFile,
 		credentialFileSource: credFilePicked.source,
 		credential: credPicked.value as SnapshotCredential | SnapshotCredentialProvider | undefined,
 		credentialSummary,
+		...(baseCredentialFile !== undefined ? { baseCredentialFile } : {}),
+		baseCredentialFileSource: baseCredFilePicked.source,
+		...(baseCredPicked.value !== undefined
+			? { baseCredential: baseCredPicked.value as SnapshotCredential | SnapshotCredentialProvider }
+			: {}),
 		cacheDir,
 		cacheMaxBytes,
 		tuning,
 		azure: pick("azure").value as AzureSnapshotStorageOptions | undefined,
 		s3: pick("s3").value as S3SnapshotStorageOptions | undefined,
 		gcs: pick("gcs").value as GcsSnapshotStorageOptions | undefined,
-		encryption: pick("encryption").value as SnapshotEncryptionOptions | undefined,
+		encryption: resolveEncryption(pick("encryption"), env),
+	};
+}
+
+/**
+ * Whether the highest layer turns snapshots on, read leniently: a value that is not a boolean counts as unset. `status`
+ * uses it to say what was asked for even when another snapshot setting does not resolve. Layers excluded by
+ * `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES`, or untrusted project settings, are never read; an unreadable source list reads only the
+ * RPC, SDK, CLI and environment layers.
+ */
+export function resolveSnapshotsOnRequest(input: SnapshotConfigResolutionInput): {
+	readonly on: boolean;
+	readonly source: SnapshotSettingLayer;
+} {
+	const env = input.env ?? process.env;
+	let allowedSources: ReadonlySet<SnapshotSettingLayer> | undefined;
+	try {
+		allowedSources = parseAllowedSettingsSources(env);
+	} catch {
+		allowedSources = new Set<SnapshotSettingLayer>(["rpc", "sdk", "cli", "env"]);
+	}
+	const layerAllowed = (source: SnapshotSettingLayer): boolean =>
+		allowedSources === undefined || allowedSources.has(source);
+	let envOn: boolean | undefined;
+	try {
+		envOn = parseEnvBoolean(env[ENV_SNAPSHOTS], ENV_SNAPSHOTS);
+	} catch {
+		envOn = undefined;
+	}
+	const candidates: readonly (readonly [Exclude<SnapshotSettingLayer, "default">, unknown])[] = [
+		["rpc", input.rpc?.on],
+		["sdk", input.sdk?.on],
+		["cli", input.cli?.on],
+		["env", envOn],
+		["project", input.projectTrusted === true ? input.projectSettings?.[SNAPSHOTS_ON_SETTING] : undefined],
+		["global", input.globalSettings?.[SNAPSHOTS_ON_SETTING]],
+	];
+	for (const [source, value] of candidates) {
+		if (layerAllowed(source) && typeof value === "boolean") return { on: value, source };
+	}
+	return { on: SETTINGS_DEFAULTS.snapshots.on, source: "default" };
+}
+
+/**
+ * Why `config` has no usable storage: the URL's own error when it is not a valid storage URL, otherwise the standard
+ * no-storage error that names every way to set it.
+ */
+export function snapshotStorageError(
+	config: Pick<ResolvedSnapshotStorageConfig, "storageError" | "onSource" | "on">,
+): SnapshotConfigError {
+	if (config.storageError !== undefined && config.storageError.code !== "no-storage") return config.storageError;
+	return storageNotConfiguredError(config.onSource === "default" ? "settings" : config.onSource, config.on);
+}
+
+/** Returns the configured storage URL, or throws `snapshotStorageError(config)`. */
+export function requireSnapshotStorage(
+	config: Pick<ResolvedSnapshotStorageConfig, "storage" | "storageError" | "onSource" | "on">,
+): string {
+	if (config.storage !== undefined) return config.storage;
+	throw snapshotStorageError(config);
+}
+
+/**
+ * The encryption to apply. Anything that could end in plaintext, or in a key that can't be loaded, is refused here,
+ * before any store is opened: an unknown or missing mode, a key next to server-side mode, client-side mode with no key,
+ * or a key given as bytes or in `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` that isn't 32 bytes. A key file is read when the store
+ * opens. The key alone in `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` turns client-side encryption on.
+ */
+function resolveEncryption(
+	picked: { readonly value: unknown; readonly source: SnapshotSettingLayer },
+	env: NodeJS.ProcessEnv,
+): SnapshotEncryptionOptions | undefined {
+	const envKey = env[SNAPSHOT_ENCRYPTION_KEY_ENV]?.trim() || undefined;
+	if (envKey !== undefined) assertSnapshotEncryptionKey(envKey, "env", SNAPSHOT_ENCRYPTION_KEY_ENV);
+	const source: SnapshotConfigSource = picked.source === "default" ? "env" : picked.source;
+	const refuse = (field: string, summary: string, hint: string): never => {
+		throw new SnapshotConfigError({ code: "invalid-setting", source, field, summary, hint });
+	};
+	if (picked.value === undefined) return envKey === undefined ? undefined : { mode: "aes-256-gcm" };
+	if (typeof picked.value !== "object" || picked.value === null) {
+		return refuse(
+			"snapshots.encryption",
+			"snapshots.encryption must be an object",
+			'Set snapshots.encryption to { "mode": "aes-256-gcm", "keyFile": "<path>" } or { "mode": "sse" }.',
+		);
+	}
+	const encryption = picked.value as Partial<SnapshotEncryptionOptions>;
+	const hasKey = encryption.key !== undefined || encryption.keyFile !== undefined;
+	if (encryption.mode === undefined) {
+		return hasKey
+			? refuse(
+					"snapshots.encryption.mode",
+					"An encryption key is set, but snapshots.encryption.mode is missing",
+					'Set snapshots.encryption.mode to "aes-256-gcm" to encrypt with that key.',
+				)
+			: refuse(
+					"snapshots.encryption.mode",
+					"snapshots.encryption is set without a mode",
+					'Set snapshots.encryption.mode to "aes-256-gcm" for client-side encryption, or "sse" for the store\'s own.',
+				);
+	}
+	if (encryption.mode !== "aes-256-gcm" && encryption.mode !== "sse") {
+		return refuse(
+			"snapshots.encryption.mode",
+			`Invalid snapshots.encryption.mode "${String(encryption.mode)}"`,
+			'Set snapshots.encryption.mode to "aes-256-gcm" for client-side encryption, or "sse" for the store\'s own.',
+		);
+	}
+	if (encryption.mode === "sse") {
+		if (hasKey || envKey !== undefined) {
+			return refuse(
+				"snapshots.encryption.mode",
+				'An encryption key is set, but snapshots.encryption.mode is "sse", so it would not be used',
+				'Set snapshots.encryption.mode to "aes-256-gcm" to encrypt with that key, or remove the key.',
+			);
+		}
+		return { mode: "sse" };
+	}
+	if (
+		encryption.keyFile !== undefined &&
+		(typeof encryption.keyFile !== "string" || encryption.keyFile.trim() === "")
+	) {
+		return refuse(
+			"snapshots.encryption.keyFile",
+			"snapshots.encryption.keyFile must be a path",
+			"Set snapshots.encryption.keyFile to the path of a mode-0600 file holding a 32-byte key.",
+		);
+	}
+	if (encryption.key !== undefined) {
+		if (!(encryption.key instanceof Uint8Array)) {
+			return refuse(
+				"snapshots.encryption.key",
+				"snapshots.encryption.key must be the key's bytes (a Uint8Array)",
+				`Pass the 32 key bytes as a Uint8Array, or set ${SNAPSHOT_ENCRYPTION_KEY_ENV} or snapshots.encryption.keyFile.`,
+			);
+		}
+		assertSnapshotEncryptionKey(encryption.key, source, "snapshots.encryption.key");
+	} else if (envKey === undefined && encryption.keyFile === undefined) {
+		return refuse(
+			"snapshots.encryption",
+			'Client-side snapshot encryption ("aes-256-gcm") is on, but no encryption key is configured',
+			`Set ${SNAPSHOT_ENCRYPTION_KEY_ENV} or snapshots.encryption.keyFile to a 32-byte key (generate one with \`openssl rand -base64 32\`), or set snapshots.encryption.mode to "sse". See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+		);
+	}
+	return {
+		mode: "aes-256-gcm",
+		...(encryption.key !== undefined ? { key: encryption.key } : {}),
+		...(encryption.keyFile !== undefined ? { keyFile: encryption.keyFile } : {}),
 	};
 }
 
@@ -354,15 +886,35 @@ export function toOpenSnapshotObjectStoreOptions(
 	config: ResolvedSnapshotStorageConfig,
 	env?: NodeJS.ProcessEnv,
 ): OpenSnapshotObjectStoreOptions {
-	if (!config.storage) {
-		throw storageNotConfiguredError(config.enabledSource === "default" ? "settings" : config.enabledSource);
-	}
 	return {
-		url: config.storage,
+		url: requireSnapshotStorage(config),
+		agentDir: config.agentDir,
 		...(config.cacheDir !== undefined ? { cacheDir: config.cacheDir } : {}),
 		cacheMaxBytes: config.cacheMaxBytes,
 		...(config.credentialFile !== undefined ? { credentialFile: config.credentialFile } : {}),
 		...(config.credential !== undefined ? { credential: config.credential } : {}),
+		...(config.azure !== undefined ? { azure: config.azure } : {}),
+		...(config.s3 !== undefined ? { s3: config.s3 } : {}),
+		...(config.gcs !== undefined ? { gcs: config.gcs } : {}),
+		...(config.encryption !== undefined ? { encryption: config.encryption } : {}),
+		tuning: config.tuning,
+		...(env !== undefined ? { env } : {}),
+	};
+}
+
+/** Converts a resolved config into options for opening the separate prepared-base store, if configured. */
+export function toOpenSnapshotBaseStoreOptions(
+	config: ResolvedSnapshotStorageConfig,
+	env?: NodeJS.ProcessEnv,
+): OpenSnapshotObjectStoreOptions | undefined {
+	if (!config.baseStorage) return undefined;
+	return {
+		url: config.baseStorage,
+		agentDir: config.agentDir,
+		...(config.cacheDir !== undefined ? { cacheDir: config.cacheDir } : {}),
+		cacheMaxBytes: config.cacheMaxBytes,
+		...(config.baseCredentialFile !== undefined ? { credentialFile: config.baseCredentialFile } : {}),
+		...(config.baseCredential !== undefined ? { credential: config.baseCredential } : {}),
 		...(config.azure !== undefined ? { azure: config.azure } : {}),
 		...(config.s3 !== undefined ? { s3: config.s3 } : {}),
 		...(config.gcs !== undefined ? { gcs: config.gcs } : {}),
@@ -387,13 +939,9 @@ export function formatSnapshotSettingSource(
 		case "env":
 			return "environment variable";
 		case "project":
-			return paths?.cwd
-				? `project settings (${join(paths.cwd, ".atomic", "settings.json")})`
-				: "project settings (.atomic/settings.json)";
+			return `project settings: ${paths?.cwd ? join(paths.cwd, ".atomic", "settings.json") : ".atomic/settings.json"}`;
 		case "global":
-			return paths?.agentDir
-				? `global settings (${join(paths.agentDir, "settings.json")})`
-				: "global settings (~/.atomic/agent/settings.json)";
+			return `global settings: ${paths?.agentDir ? join(paths.agentDir, "settings.json") : "~/.atomic/agent/settings.json"}`;
 		case "default":
 			return "default";
 	}

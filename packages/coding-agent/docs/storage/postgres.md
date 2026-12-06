@@ -6,6 +6,8 @@ description: "Share Atomic sessions and Intercom across machines, teams, or CI w
 
 Use PostgreSQL when multiple machines need to share sessions and Intercom messages—such as a team, a CI fleet, or one person working across several computers. Every joined machine sees the same sessions and can message agents on other joined machines. For one person on one machine, keep the zero-setup [local SQLite](/storage/sqlite) store.
 
+PostgreSQL stores conversations, Intercom messages, and small worktree snapshot pointers. Worktree snapshot data itself (prepared bases, chunked diffs, manifests, and chain heads) lives in external object storage (`snapshots.storage`), never in PostgreSQL. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+
 **Requirements:**
 
 - **PostgreSQL 16 or newer.** While the standalone `@bastani/atomic-storage-postgres` adapter connects to PostgreSQL 14+, Atomic's session store requires PostgreSQL 16 or newer (for `IS JSON` and `pg_input_is_valid`).
@@ -111,22 +113,9 @@ Run `atomic storage migrate` once as the owner role after upgrading Atomic and b
 
 Running `atomic storage migrate` on an already up-to-date database is a no-op.
 
-### Enable faster worktree snapshot cleanup
+### Pre-0.11.0 snapshot cleanup compatibility {#enable-faster-worktree-snapshot-cleanup}
 
-By default, shared databases keep the cleanup behavior that works with older Atomic releases. After all clients are upgraded and restarted, you can enable faster cleanup so it no longer pauses unrelated session saves across the database. Snapshots still needed by sessions, forks, or older saved workflow runs are kept. Local SQLite storage needs no change.
-
-1. Upgrade and restart every Atomic client using this storage, including automated jobs and long-running sessions. Run the usual `atomic storage migrate` as the database owner.
-2. Check the cleanup mode. Atomic reports recently seen clients on other or unknown versions. This check cannot see paused or disconnected clients, so confirm those are upgraded too.
-3. As the database owner, enable the new mode. Run it at a quiet time; if the database is busy, the switch leaves the mode unchanged so you can retry.
-
-```bash
-atomic storage migrate --db 'postgresql://atomic_owner@db.example.com:5432/atomic' \
-  --password-file ~/atomic-owner-password --snapshot-cleanup status
-atomic storage migrate --db 'postgresql://atomic_owner@db.example.com:5432/atomic' \
-  --password-file ~/atomic-owner-password --snapshot-cleanup enable
-```
-
-If your storage uses a prefix, include the same `--prefix` here. The mode is saved for that storage, not per machine. Older clients that return after the switch cannot save or change snapshot references; upgrade and restart them. If you need to run an older client again, run the same owner command with `--snapshot-cleanup disable` **before** you start it. Disabling restores the older cleanup behavior without changing stored snapshots, sessions, or forks. It does not reverse other storage upgrades.
+Existing PostgreSQL databases upgraded from Atomic 0.10.x—including databases where an earlier Atomic enabled the retired `--snapshot-cleanup` mode—continue working without changes for normal session writes and lazy cleanup of pre-0.11.0 snapshot data (old `worktree_snapshot` entries are replaced in place with tombstones after a session's first prompt, and unreferenced legacy blobs sweep in the background once a session has stayed unchanged for 24 hours after the sweep marked it, measured on the database server's clock at the mark and at the later look, so older clients on machines with other clocks never lose a session they are using). Worktree snapshots stay off by default after upgrading until you configure `snapshots.storage` and turn them on.
 
 ### Share one database between teams
 
@@ -546,7 +535,7 @@ GROUP BY 1, 2
 ORDER BY 3 DESC;
 ```
 
-Total client connections vs. `max_connections`:
+Total client connections compared with `max_connections`:
 
 ```sql
 SELECT count(*) AS used, current_setting('max_connections')::int AS max

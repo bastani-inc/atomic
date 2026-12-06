@@ -1,0 +1,20 @@
+{
+	"snapshots": {
+		"enabled": true,
+		"fullEvery": 10,
+		"autoCollect": true,
+		"collectIntervalSeconds": 3600,
+		"graceSeconds": 3600,
+		"includeUntracked": true,
+		"maxFileBytes": 5242880,
+		"maxSnapshotBytes": 52428800,
+		"pool": {
+			"maxIdlePerRepository": 2
+		}
+	},
+	"resume": {
+		"setupCommand": "npm ci",
+		"cache": true,
+		"waitForBlueprint": true
+	}
+}

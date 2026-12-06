@@ -1,0 +1,2497 @@
+/**
+ * Disk-image worktree restore, rollback (`rollbackSnapshot` / `restore --generation N`),
+ * and fork (`forkSnapshot` / `atomic snapshots fork`) on chunked Manifest v3:
+ *
+ * - Refuses cross-OS or mismatched `imageFormat` before touching mounts or chain heads.
+ * - Claim-free wakes: waking the current head leaves the store head at generation `G`;
+ *   single-writer safety is enforced by save-time CAS (`G -> G+1`) fenced on `chain`,
+ *   `generation`, `snapshotId`, and `manifestSha256`.
+ * - Restoring an explicit older generation (`head.generation > G`, rollback or skipping an
+ *   unacknowledged newer head): verifies objects, applies onto a reflink clone of the base, calls
+ *   `mount` first (so a privileged mount helper can verify any signed expected digest), and only
+ *   after `mount` succeeds publishes `G`'s content as new head `head + 1` via `publishSnapshot`
+ *   and CAS, reporting `skippedUnacknowledged: head.generation`.
+ * - Fork supports both stored-generation forks (`fromChain`, same-store or cross-prefix with two
+ *   credentials, publishing generation 1 through `publishSnapshot` and refusing if target already
+ *   has a head) and local-worktree forks (`newChain: true` without `fromChain`, saving this
+ *   worktree's current local state as generation 1 of a new chain without discarding local edits).
+ */
+
+import { randomUUID } from "node:crypto";
+import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, rmdir, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import {
+	DEFAULT_SNAPSHOT_GRACE_SECONDS,
+	ENV_SNAPSHOTS_EXPECT,
+	manifestObjectKey,
+	openSnapshotObjectStore,
+	type PublishSnapshotBlobInput,
+	publishSnapshot,
+	type ResolvedSnapshotStorageConfig,
+	type SnapshotObjectStore,
+	sha256Bytes,
+	snapshotStorageError,
+	toOpenSnapshotBaseStoreOptions,
+	toOpenSnapshotObjectStoreOptions,
+} from "../snapshot-storage/index.js";
+import { ensureLocalBaseImage } from "./base-image.js";
+import { reassembleBdiffFromChunks, runBounded } from "./bdiff-chunks.js";
+import {
+	assertHeadMatchesManifest,
+	assertHistoryRecordMatchesManifest,
+	assertMountPointEmptyBeforeFreshMount,
+	assertValidChainHead,
+	assertWorktreeImagePathOption,
+	extractChainHistory,
+	formatHeadAdvancedMessage,
+	loadImageManifestV3,
+	mintWorktreeChainId,
+	recordedImagePath,
+	resolveChainKey,
+	resolveEffectiveSnapshotConfig,
+	type SnapshotCliLayerOptions,
+	saveSnapshotInternal,
+	validateImageManifestV3,
+} from "./capture.js";
+import {
+	assertExpectedGeneration,
+	assertExpectedSnapshotBase,
+	assertGenerationOption,
+	assertHeadIsExpected,
+	assertMountHelperRecord,
+} from "./host-guards.js";
+import {
+	assertImageHostRoom,
+	assertMountHelperTarget,
+	assignWorktreeImageIdentity,
+	attachImageReadOnly,
+	type BackingFileStatStamp,
+	backingFileUnchanged,
+	defaultMountHelperImagePath,
+	imageExtensionForFormat,
+	markImageClean,
+	mountHelperFoldersOf,
+	platformImageFormat,
+	prepareMountFolder,
+	quoteShellWord,
+	readBackingFileStamp,
+	remountLinuxReadOnly,
+	remountLinuxReadWrite,
+	resolveMountController,
+	sameBackingFile,
+} from "./image-platform.js";
+import {
+	canonicalWorktreePath,
+	clearPendingSaveMarker,
+	clearRestoreMarker,
+	readChainMarker,
+	readPendingSaveMarker,
+	readRestoreMarker,
+	registerMountBinding,
+	resolveWorktreeStateDir,
+	sweepStaleImageTempFiles,
+	sweepStalePidTempEntries,
+	sweepStaleWorktreeFolders,
+	tempOwnerName,
+	type WorktreeChainMarker,
+	type WorktreeRestoreMarker,
+	worktreeIdForMountPoint,
+	writeChainMarker,
+	writeRestoreMarker,
+} from "./markers.js";
+import { loadNativeBlockdiff } from "./native-blockdiff.js";
+import { ensurePrivateStateFolder } from "./private-state.js";
+import {
+	lockRestoreSlot,
+	lockWorktreeIfSetUp,
+	moveNoReplace,
+	type RestoreSlotLock,
+	sameFileContentStamp,
+} from "./restore-slot.js";
+import {
+	type BlockdiffImageManifestV3,
+	type ForkSnapshotOptions,
+	type ForkSnapshotReport,
+	type RestoreSnapshotOptions,
+	type RollbackSnapshotOptions,
+	SnapshotError,
+	type SnapshotGenerationRecord,
+	type SnapshotMountController,
+	type SnapshotRestorePhase,
+	type SnapshotRestoreProgress,
+	type SnapshotRestoreReport,
+	type SnapshotSdkOptions,
+	toSnapshotError,
+	type WorktreeImageFormat,
+} from "./types.js";
+import { readClock, readListingToRecord, worktreeMatchesRecordedListing } from "./worktree-changes.js";
+
+/**
+ * Whether the image file at a worktree's path is still the one `recorded` describes, with nothing written to it
+ * since. A matching file listing (`filesUnchanged`) proves the files of the image that was mounted, so then only the
+ * file's identity must match: mounting and unmounting move its times without changing a file. Otherwise its times
+ * must say nothing wrote to it either.
+ */
+export function localImageUntouched(
+	recorded: BackingFileStatStamp | undefined,
+	live: BackingFileStatStamp | undefined,
+	filesUnchanged: boolean,
+): boolean {
+	if (recorded === undefined || live === undefined) return false;
+	return filesUnchanged ? sameBackingFile(recorded, live) : backingFileUnchanged(recorded, live);
+}
+
+/**
+ * The stamp of the detached Windows or macOS image at `imagePath` when its files show it is untouched although its stamp
+ * moved (detaching rewrites the image's own bookkeeping): attached read-only at a private folder, it shows exactly the
+ * listing `expectedDigest`, it is the file `expectedFile` names (same device and inode), the attach left it unchanged,
+ * and the detach is confirmed. `undefined` whenever that can't be shown, so the caller keeps its stricter rule. An
+ * aborted `signal` rejects with its reason once the check is cleaned up.
+ */
+export async function detachedImageShowsListing(
+	imagePath: string,
+	format: WorktreeImageFormat,
+	expectedDigest: string | undefined,
+	expectedFile: Pick<BackingFileStatStamp, "dev" | "ino"> | undefined,
+	signal: AbortSignal | undefined,
+): Promise<BackingFileStatStamp | undefined> {
+	if (format !== "apfs-sparseimage" && format !== "vhdx-ntfs") return undefined;
+	if (expectedDigest === undefined || expectedFile === undefined) return undefined;
+	signal?.throwIfAborted();
+	const before = await readBackingFileStamp(imagePath).catch(() => undefined);
+	if (before === undefined || before.dev !== expectedFile.dev || before.ino !== expectedFile.ino) return undefined;
+	const folder = await mkdtemp(join(tmpdir(), "atomic-restore-check-"));
+	let shown = false;
+	let cleanedUp = false;
+	try {
+		const detach = await attachImageReadOnly(imagePath, format, folder, signal);
+		try {
+			shown = await worktreeMatchesRecordedListing(folder, expectedDigest, { signal });
+		} finally {
+			// Throws unless the detach is confirmed, and then nothing below counts the image as untouched.
+			await detach();
+		}
+		// Only an empty folder that is no longer a mount point can be removed.
+		await rmdir(folder);
+		cleanedUp = true;
+	} catch {
+		shown = false;
+	} finally {
+		if (!cleanedUp) await rmdir(folder).catch(() => {});
+	}
+	signal?.throwIfAborted();
+	if (!shown || !cleanedUp) return undefined;
+	const after = await readBackingFileStamp(imagePath).catch(() => undefined);
+	if (after === undefined || !sameBackingFile(before, after) || after.mtimeNs !== before.mtimeNs) return undefined;
+	return after;
+}
+
+const PROGRESS_HEARTBEAT_MS = 4000;
+
+/** An opaque per-save writer id: chain heads may sit unencrypted in shared storage, so it names no host. */
+function defaultWriterId(): string {
+	return `writer-${randomUUID()}`;
+}
+
+function parseExpectOption(explicit: unknown, env: NodeJS.ProcessEnv | undefined): unknown {
+	if (explicit !== undefined) return explicit;
+	const raw = (env ?? process.env)[ENV_SNAPSHOTS_EXPECT]?.trim();
+	if (!raw) return undefined;
+	try {
+		return JSON.parse(raw);
+	} catch {
+		return raw;
+	}
+}
+
+function withoutLineage(
+	manifest: BlockdiffImageManifestV3,
+): Omit<BlockdiffImageManifestV3, "forkedFrom" | "rolledBackFromGeneration" | "attestation"> {
+	const {
+		forkedFrom: _forkedFrom,
+		rolledBackFromGeneration: _rolledBackFromGeneration,
+		attestation: _attestation,
+		...content
+	} = manifest;
+	return content;
+}
+
+function findGenerationRecord(
+	history: readonly SnapshotGenerationRecord[],
+	target: { readonly generation?: number; readonly snapshotId?: string },
+	chain: string,
+): SnapshotGenerationRecord {
+	const found = history.find(
+		(entry) =>
+			(target.generation !== undefined && entry.generation === target.generation) ||
+			(target.snapshotId !== undefined && entry.snapshotId === target.snapshotId),
+	);
+	const oldestKept = history.reduce((oldest, entry) => Math.min(oldest, entry.generation), Number.POSITIVE_INFINITY);
+	if (!found && target.generation !== undefined && target.generation >= 1 && target.generation < oldestKept) {
+		throw new SnapshotError({
+			code: "generation-pruned",
+			message:
+				`Generation ${target.generation} of chain "${chain}" is no longer kept (snapshots.keepGenerations removed it); ` +
+				`the oldest generation still kept is ${oldestKept}. ` +
+				`Run \`atomic snapshots list --chain ${chain}\` to see the generations you can restore or fork.`,
+			retryable: false,
+		});
+	}
+	if (!found) {
+		const newest = history.reduce((latest, entry) => Math.max(latest, entry.generation), 0);
+		const label =
+			target.generation !== undefined ? `Generation ${target.generation}` : `Snapshot "${target.snapshotId}"`;
+		throw new SnapshotError({
+			code: "generation-not-found",
+			message:
+				`${label} does not exist on chain "${chain}"; its newest generation is ${newest}. ` +
+				`Run \`atomic snapshots list --chain ${chain}\` to see the generations you can restore or fork.`,
+			retryable: false,
+		});
+	}
+	return found;
+}
+
+/** A generation or snapshot asked for by name on a chain that has no snapshots in this storage. */
+function notFoundOnEmptyChain(
+	target: { readonly generation?: number; readonly snapshotId?: string },
+	chain: string,
+): SnapshotError {
+	const label =
+		target.generation !== undefined ? `Generation ${target.generation}` : `Snapshot "${target.snapshotId}"`;
+	return new SnapshotError({
+		code: "generation-not-found",
+		message:
+			`${label} does not exist on chain "${chain}", which has no snapshots in this storage. Check the chain ID and ` +
+			"snapshots.storage; `atomic snapshots list --chain CHAIN_ID` lists a chain's generations.",
+		retryable: false,
+	});
+}
+
+export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
+	readonly defaultChain?: string;
+	readonly cli?: SnapshotSdkOptions;
+	readonly rpc?: SnapshotSdkOptions;
+	readonly hadLegacySnapshots?: boolean;
+	readonly legacySnapshotsAlreadyRemoved?: boolean;
+	/** When true (automatic session open), map storage/auth/network errors to conversation-only instead of throwing. */
+	readonly degradeOnError?: boolean;
+	/** When false (automatic session open), never overwrite an existing/dirty local image; return why: "kept". */
+	readonly allowOverwrite?: boolean;
+	readonly onAfterMarkerWritten?: () => Promise<void> | void;
+	/**
+	 * When true (`atomic snapshots restore`), a generation older than the head is refused before anything changes:
+	 * restoring it would publish it as a new head. `rollbackSnapshot` and host wakes leave this off.
+	 */
+	readonly refuseOlderGeneration?: boolean;
+	/**
+	 * Set by `rollbackSnapshot`: publishing an older generation is the point, so `headMustBe` alone allows it, and a
+	 * refusal names the rollback to force rather than a restore.
+	 */
+	readonly rollback?: boolean;
+}
+
+/**
+ * Restores a chain's latest snapshot (claim-free, leaving store head at `G`) or restores an
+ * explicit generation (`options.generation` / `options.snapshotId`). Stages the new image in a
+ * sibling temp file and verifies checksums BEFORE touching any existing local image, preserves
+ * dirty/unowned local images unless `force: true`, and rolls back to the previous image if
+ * mounting or rollback CAS fails.
+ */
+/**
+ * The refusal of an explicit restore over the worktree at `mountPoint` when Atomic can't compare its files with what
+ * it recorded (`why`): nothing tells unsaved edits from none, so nothing is restored unless the caller forces it. It
+ * names the command that forces what was `asked` on that folder: the head, a generation or snapshot, or a rollback to one.
+ */
+export function unconfirmedWorktreeError(
+	mountPoint: string,
+	chain: string,
+	generation: number,
+	why: string,
+	asked: { readonly rollback?: boolean; readonly generation?: number; readonly snapshotId?: string },
+): SnapshotError {
+	const target =
+		asked.snapshotId !== undefined
+			? ["--snapshot", quoteShellWord(asked.snapshotId)]
+			: asked.generation !== undefined
+				? ["--generation", String(asked.generation)]
+				: [];
+	// The folder is named, so the command forces the same worktree from any folder it is run in.
+	const folder = [asked.rollback === true ? "--worktree" : "--into", quoteShellWord(mountPoint)];
+	const forced = [
+		"atomic snapshots",
+		asked.rollback === true ? "rollback" : "restore",
+		...target,
+		...folder,
+		"--force",
+	].join(" ");
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored. ` +
+			`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`,
+		retryable: false,
+	});
+}
+
+export async function restoreSnapshot(options: RestoreSnapshotOptions): Promise<SnapshotRestoreReport> {
+	return restoreSnapshotInternal(options);
+}
+
+/**
+ * What a restore that mounted the worktree's own image at `folder` again says, in the CLI and when a session opens
+ * there.
+ */
+export function mountedAgainText(
+	folder: string,
+	report: {
+		readonly chain: string;
+		readonly generation: number;
+		readonly baseId: string;
+		readonly mountedAgain: { readonly unsavedChanges: boolean };
+	},
+): string {
+	return report.mountedAgain.unsavedChanges
+		? `Mounted ${folder} again; its unsaved changes are kept (changes since generation ${report.generation} of chain ${report.chain}, base ${report.baseId}).`
+		: `Mounted ${folder} again (generation ${report.generation} of chain ${report.chain}, base ${report.baseId}, as saved).`;
+}
+
+/** What to do about a worktree's unsaved changes that a restore of `chain` into `mountPoint` kept. */
+function keepLocalAdvice(chain: string, mountPoint: string): string {
+	return (
+		`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountPoint)}\` to save local edits on a new chain, ` +
+		`or \`atomic snapshots restore --chain ${quoteShellWord(chain)} --into ${quoteShellWord(mountPoint)} --force\` (force: true) to discard local edits and restore.`
+	);
+}
+
+/** Convenience wrapper for explicit rollback to an earlier (or later) generation or snapshotId. */
+export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promise<SnapshotRestoreReport> {
+	return rollbackSnapshotInternal(options);
+}
+
+export async function rollbackSnapshotInternal(
+	options: RollbackSnapshotOptions & SnapshotCliLayerOptions,
+): Promise<SnapshotRestoreReport> {
+	return restoreSnapshotInternal({
+		cwd: options.cwd,
+		chain: options.chain,
+		...(typeof options.to === "number" ? { generation: options.to } : { snapshotId: options.to }),
+		into: options.into,
+		imagePath: options.imagePath,
+		expect: options.expect,
+		verifyBase: options.verifyBase,
+		force: options.force,
+		snapshots: options.snapshots,
+		cli: options.cli,
+		mountController: options.mountController,
+		agentDir: options.agentDir,
+		env: options.env,
+		onProgress: options.onProgress,
+		signal: options.signal,
+		...(options.headMustBe !== undefined ? { headMustBe: options.headMustBe } : {}),
+		...(options.expectGeneration !== undefined ? { expectGeneration: options.expectGeneration } : {}),
+		...(options.expectBase !== undefined ? { expectBase: options.expectBase } : {}),
+		rollback: true,
+	});
+}
+
+/**
+ * Atomically installs `srcPath` at `destPath` ONLY if `destPath` does not exist, removing `srcPath`
+ * after the hard link succeeds. Never falls back to an overwriting `rename`.
+ */
+async function installFileNoClobber(
+	srcPath: string,
+	destPath: string,
+): Promise<{ readonly status: "installed" | "exists" | "unsupported"; readonly code?: string }> {
+	try {
+		await link(srcPath, destPath);
+		await unlink(srcPath).catch(() => {});
+		return { status: "installed" };
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException)?.code;
+		if (code === "EEXIST") return { status: "exists", code };
+		return { status: "unsupported", code };
+	}
+}
+
+const RESTORE_BACKUP_PREFIX = ".atomic-restore-prev-";
+
+/** Refuses when the controller reports another image mounted at `mountPoint`: restoring would hide or detach it. */
+async function assertNoOtherImageMounted(
+	controller: SnapshotMountController,
+	mountPoint: string,
+	targetImagePath: string,
+): Promise<void> {
+	if (typeof controller.mountedImagePath !== "function") return;
+	const mounted = await controller.mountedImagePath(mountPoint);
+	if (mounted === undefined) return;
+	const [actual, expected] = await Promise.all([
+		canonicalWorktreePath(mounted),
+		canonicalWorktreePath(targetImagePath),
+	]);
+	if (actual !== expected) {
+		throw new SnapshotError({
+			code: "chain-conflict",
+			message: `"${mountPoint}" already has another disk image mounted ("${mounted}"); restoring here would hide or detach it. Unmount it first, or restore into another directory with --into.`,
+			retryable: false,
+		});
+	}
+}
+
+/** The marker of an interrupted restore into exactly this target, or `undefined` when it names another or none. */
+function boundRestoreMarker(
+	marker: WorktreeRestoreMarker | undefined,
+	targetImagePath: string,
+): WorktreeRestoreMarker | undefined {
+	if (!marker?.targetImagePath) return undefined;
+	return resolve(marker.targetImagePath) === resolve(targetImagePath) ? marker : undefined;
+}
+
+type RecordedBackup =
+	| { readonly kind: "none" }
+	| { readonly kind: "ours"; readonly path: string }
+	| { readonly kind: "unsafe"; readonly path: string; readonly reason: string };
+
+const BACKUP_NAME_BODY = /^\d+-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+/**
+ * The image a bound marker says was moved aside: none when the marker names none or nothing is there; ours only when it
+ * is a regular file beside the target, named as a restore of this image names its backup, and unchanged since the move
+ * (`originalStamp`); unsafe otherwise, so it is neither moved nor deleted.
+ */
+async function recordedBackup(
+	marker: WorktreeRestoreMarker,
+	targetImagePath: string,
+	imageExtension: string,
+): Promise<RecordedBackup> {
+	if (!marker.backupImagePath) return { kind: "none" };
+	const backup = resolve(marker.backupImagePath);
+	let st: Awaited<ReturnType<typeof lstat>>;
+	try {
+		st = await lstat(backup);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { kind: "none" };
+		return { kind: "unsafe", path: backup, reason: `it can't be inspected (${(error as Error).message})` };
+	}
+	const name = basename(backup);
+	if (
+		dirname(backup) !== dirname(resolve(targetImagePath)) ||
+		!name.startsWith(RESTORE_BACKUP_PREFIX) ||
+		!name.endsWith(imageExtension) ||
+		!BACKUP_NAME_BODY.test(name.slice(RESTORE_BACKUP_PREFIX.length, name.length - imageExtension.length))
+	) {
+		return { kind: "unsafe", path: backup, reason: "it isn't where or how a restore of this image names its backup" };
+	}
+	if (!st.isFile()) return { kind: "unsafe", path: backup, reason: "it isn't a regular file" };
+	if (
+		marker.originalStamp === undefined ||
+		!sameFileContentStamp(await readBackingFileStamp(backup), marker.originalStamp)
+	) {
+		return { kind: "unsafe", path: backup, reason: "it isn't the image that restore moved aside, unchanged" };
+	}
+	return { kind: "ours", path: backup };
+}
+
+function unsafeBackupKept(
+	targetImagePath: string,
+	backup: { readonly path: string; readonly reason: string },
+): SnapshotError {
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`An earlier restore into "${targetImagePath}" names "${backup.path}" as the image it moved aside, but ${backup.reason}; ` +
+			`nothing was moved or deleted. Check that file: move it back to "${targetImagePath}" if it holds your work, or delete it, then retry.`,
+		retryable: false,
+	});
+}
+
+/** A restore that moved the worktree's image aside and couldn't be sure what it would put back: it moved nothing more. */
+function backupNotPutBack(cause: string, backupPath: string, targetImagePath: string): SnapshotError {
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`${cause}, and the image it moved aside to "${backupPath}" couldn't be put back safely: that name no longer holds ` +
+			`the file the restore moved there, or a file took its place at "${targetImagePath}". Nothing was mounted or deleted. ` +
+			`Check the files at both names: keep the one that holds your work at "${targetImagePath}", then retry.`,
+		retryable: false,
+	});
+}
+
+function interruptedRestoreKept(
+	targetImagePath: string,
+	backupPath: string,
+	marker: WorktreeRestoreMarker,
+): SnapshotError {
+	const atTarget =
+		marker.phase === "installed"
+			? `the restored generation ${marker.generation} of chain "${marker.chain}", changed since that restore placed it`
+			: `the restored generation ${marker.generation} of chain "${marker.chain}", or a file that appeared there`;
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`An earlier restore into "${targetImagePath}" was interrupted. The image at that path is ${atTarget}; ` +
+			`your previous image is kept at "${backupPath}". Keep the one you want at "${targetImagePath}", delete the other, then retry, ` +
+			`or pass --force (force: true) to restore over "${targetImagePath}" and delete "${backupPath}".`,
+		retryable: false,
+	});
+}
+
+/**
+ * Moves an interrupted restore's backup back to the target, never replacing anything there. When it is the image the
+ * worktree's last clean save recorded, unchanged, the chain marker is stamped again so it still counts as clean
+ * (moving a file changes its change time, not its bytes).
+ */
+async function putOriginalBack(
+	stateDir: string,
+	backupPath: string,
+	targetImagePath: string,
+	marker: WorktreeRestoreMarker,
+	localMarker: WorktreeChainMarker | undefined,
+): Promise<WorktreeChainMarker | undefined> {
+	if (!(await moveNoReplace(backupPath, targetImagePath))) {
+		throw new SnapshotError({
+			code: "chain-conflict",
+			message: `A file appeared at "${targetImagePath}" while putting back the image an interrupted restore had moved aside; both are kept. Your previous image is at "${backupPath}".`,
+			retryable: false,
+		});
+	}
+	return await readoptCleanOriginal(stateDir, targetImagePath, marker, localMarker);
+}
+
+async function readoptCleanOriginal(
+	stateDir: string,
+	targetImagePath: string,
+	marker: WorktreeRestoreMarker,
+	localMarker: WorktreeChainMarker | undefined,
+): Promise<WorktreeChainMarker | undefined> {
+	if (
+		marker.originalClean !== true ||
+		marker.originalStamp === undefined ||
+		localMarker === undefined ||
+		resolve(localMarker.imagePath) !== resolve(targetImagePath)
+	) {
+		return localMarker;
+	}
+	if (!sameFileContentStamp(await readBackingFileStamp(targetImagePath), marker.originalStamp)) return localMarker;
+	const readopted: WorktreeChainMarker = { ...localMarker, imageStamp: await markImageClean(targetImagePath) };
+	await writeChainMarker(stateDir, readopted);
+	return readopted;
+}
+
+export async function restoreSnapshotInternal(options: InternalRestoreSnapshotOptions): Promise<SnapshotRestoreReport> {
+	return await restoreSnapshotAttempt(options, true);
+}
+
+async function restoreSnapshotAttempt(
+	options: InternalRestoreSnapshotOptions,
+	allowStaleHeadRetry: boolean,
+): Promise<SnapshotRestoreReport> {
+	const started = performance.now();
+	const mountPoint = resolve(options.into ?? options.cwd);
+	const requestedSpecific = options.generation !== undefined || options.snapshotId !== undefined;
+
+	let config: ResolvedSnapshotStorageConfig;
+	try {
+		config = await resolveEffectiveSnapshotConfig({
+			cwd: mountPoint,
+			agentDir: options.agentDir,
+			env: options.env,
+			cli: options.cli,
+			sdk: options.snapshots,
+			rpc: options.rpc,
+			chainOverride: options.chain,
+			requireStorageWhenEnabled: false,
+		});
+	} catch (error) {
+		const err = toSnapshotError(error);
+		return { status: "conversation-only", why: "error", message: err.message, error: err };
+	}
+
+	if (!config.on) {
+		return {
+			status: "conversation-only",
+			why: "snapshots-off",
+			message:
+				"Worktree snapshots are turned off, so only the conversation was opened; files in this directory were left unchanged.",
+		};
+	}
+
+	if (!config.active) {
+		const err = toSnapshotError(snapshotStorageError(config));
+		return {
+			status: "conversation-only",
+			why: "no-storage",
+			message: `The conversation continues without restoring files. ${err.message}`,
+			error: err,
+		};
+	}
+
+	const localFormat = platformImageFormat();
+	const explicitController = options.mountController ?? options.snapshots?.mountController;
+	// A mount helper's image is checked against the helper's own folders once the target is known.
+	if (options.imagePath !== undefined && (explicitController !== undefined || config.mountHelper === undefined)) {
+		await assertWorktreeImagePathOption(config.imageDir, options.imagePath, explicitController === undefined);
+	}
+	const controller = resolveMountController({
+		mountController: explicitController,
+		mountHelper: config.mountHelper,
+		mountHelperImageDir: config.mountHelperImageDir,
+		mountHelperSlotDir: config.mountHelperSlotDir,
+	});
+	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
+	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
+	const expectPayload = parseExpectOption(options.expect, options.env);
+	try {
+		assertGenerationOption("headMustBe", options.headMustBe);
+		assertGenerationOption("expectGeneration", options.expectGeneration);
+		if (options.skipUnacknowledged === true && options.headMustBe === undefined) {
+			throw new SnapshotError({
+				code: "invalid-setting",
+				message:
+					"skipUnacknowledged needs headMustBe: name the unacknowledged head you expect, so no other head is replaced.",
+				retryable: false,
+			});
+		}
+		assertMountHelperRecord(expectPayload, config.mountHelper);
+	} catch (error) {
+		const err = toSnapshotError(error);
+		return { status: "conversation-only", why: "error", message: err.message, error: err };
+	}
+	let store: SnapshotObjectStore | undefined;
+	let baseStore: SnapshotObjectStore | undefined;
+	let tempDir: string | undefined;
+	let stagedImagePath: string | undefined;
+	let backupImagePath: string | undefined;
+	let discardedBackupPath: string | undefined;
+	let worktreeLock: RestoreSlotLock | undefined;
+	let slotLock: RestoreSlotLock | undefined;
+	let heartbeat: ReturnType<typeof setInterval> | undefined;
+	let mountedAt: Awaited<ReturnType<typeof readClock>> | undefined;
+	let mountedListing: string | undefined;
+	const filesCheck = {
+		...(typeof controller.isMounted === "function" ? { isMounted: controller.isMounted.bind(controller) } : {}),
+		signal: options.signal,
+	};
+
+	try {
+		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint, config);
+		// One save or restore of the worktree at a time, from before its markers and the chain head are read. A folder
+		// Atomic hasn't set up yet is locked once this restore creates its state folder.
+		worktreeLock = await lockWorktreeIfSetUp(mountPoint, stateDir, "restore");
+		let localMarker = await readChainMarker(stateDir);
+		const pendingSaveMarker = await readPendingSaveMarker(stateDir);
+		const chain = resolveChainKey({
+			config,
+			defaultChain: options.defaultChain,
+			markerChain: localMarker?.chain,
+			mintIfMissing: false,
+		});
+
+		// Authorize and read storage BEFORE creating local state directories or touching mounts.
+		store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
+		const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
+		const hasExternalBaseStore = baseStoreOpts !== undefined;
+		baseStore = baseStoreOpts ? await openSnapshotObjectStore(baseStoreOpts) : store;
+
+		const headState = await store.getHead(chain, { signal: options.signal });
+		assertHeadIsExpected({
+			chain,
+			headMustBe: options.headMustBe,
+			observed: headState?.head.generation,
+			...(headState ? { headUpdatedAt: headState.head.updatedAt } : {}),
+			action: "restore",
+		});
+		if (!headState) {
+			if (requestedSpecific) {
+				throw notFoundOnEmptyChain({ generation: options.generation, snapshotId: options.snapshotId }, chain);
+			}
+			if (options.hadLegacySnapshots) {
+				return {
+					status: "conversation-only",
+					why: "older-format",
+					message: options.legacySnapshotsAlreadyRemoved
+						? "This session's saved files were made by an older Atomic and were removed; the conversation continues without them."
+						: "This session's earlier worktree snapshots use an older format and are no longer restored; the conversation continues without them, and old snapshot data will be cleared after your first prompt.",
+				};
+			}
+			return { status: "none", chain, ...(config.storage ? { storage: config.storage } : {}) };
+		}
+		assertValidChainHead(headState.head, chain);
+		if (
+			pendingSaveMarker &&
+			pendingSaveMarker.chain === chain &&
+			pendingSaveMarker.generation === headState.head.generation &&
+			pendingSaveMarker.snapshotId === headState.head.snapshotId &&
+			pendingSaveMarker.manifestSha256 === headState.head.manifestSha256
+		) {
+			await writeChainMarker(stateDir, pendingSaveMarker).catch(() => {});
+			await clearPendingSaveMarker(stateDir).catch(() => {});
+			localMarker = pendingSaveMarker;
+		} else if (pendingSaveMarker) {
+			await clearPendingSaveMarker(stateDir).catch(() => {});
+		}
+
+		const shouldRetryStalePrunedRead = async (err: unknown): Promise<boolean> => {
+			if (!allowStaleHeadRetry || requestedSpecific || !store) return false;
+			const mapped = toSnapshotError(err);
+			if (mapped.code !== "corrupt" || !mapped.message.includes("missing from storage")) return false;
+			const latest = await store.getHead(chain, { signal: options.signal }).catch(() => undefined);
+			return Boolean(
+				latest &&
+					(latest.head.generation !== headState.head.generation ||
+						latest.head.snapshotId !== headState.head.snapshotId ||
+						latest.head.manifestSha256 !== headState.head.manifestSha256),
+			);
+		};
+
+		let headManifest: BlockdiffImageManifestV3;
+		try {
+			headManifest = await loadImageManifestV3(
+				store,
+				headState.head.snapshotId,
+				headState.head.manifestSha256,
+				options.signal,
+				{ chain, generation: headState.head.generation, isHead: true },
+			);
+		} catch (loadErr) {
+			if (await shouldRetryStalePrunedRead(loadErr)) {
+				await worktreeLock?.release();
+				worktreeLock = undefined;
+				return await restoreSnapshotAttempt(options, false);
+			}
+			throw loadErr;
+		}
+		assertHeadMatchesManifest(chain, headState.head, headManifest);
+		const fullHistory = extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256);
+
+		let manifestToApply = headManifest;
+		let targetGenNumber = headState.head.generation;
+		if (requestedSpecific) {
+			const record = findGenerationRecord(
+				fullHistory,
+				{ generation: options.generation, snapshotId: options.snapshotId },
+				chain,
+			);
+			targetGenNumber = record.generation;
+			manifestToApply =
+				record.snapshotId === headManifest.snapshotId
+					? headManifest
+					: await loadImageManifestV3(store, record.snapshotId, record.manifestSha256, options.signal, {
+							chain,
+							generation: record.generation,
+						});
+			assertHistoryRecordMatchesManifest(chain, record, manifestToApply);
+		}
+
+		const isOlderThanHead =
+			requestedSpecific &&
+			(targetGenNumber !== headState.head.generation || manifestToApply.snapshotId !== headManifest.snapshotId);
+		if (isOlderThanHead && options.refuseOlderGeneration === true) {
+			const fork = [
+				"atomic snapshots fork --from-chain",
+				quoteShellWord(chain),
+				"--generation",
+				String(targetGenNumber),
+				"--into",
+				options.into !== undefined ? quoteShellWord(mountPoint) : "<empty-folder>",
+			].join(" ");
+			const rollback = [
+				"atomic snapshots rollback --generation",
+				String(targetGenNumber),
+				"--worktree",
+				localMarker?.chain === chain ? quoteShellWord(mountPoint) : "<worktree>",
+			].join(" ");
+			throw new SnapshotError({
+				code: "generation-not-head",
+				message:
+					`Generation ${targetGenNumber} is older than the head of chain ${chain} (generation ${headState.head.generation}), ` +
+					"and restore only brings back the head; nothing was restored and the chain was not changed. " +
+					`To look at generation ${targetGenNumber}, or keep working from it on a new chain, run \`${fork}\`. ` +
+					`To move chain ${chain} back to it on purpose, run \`${rollback}\`.`,
+				retryable: false,
+			});
+		}
+		// Under `headMustBe`, a restore publishes an older generation over the head only when the caller says so.
+		if (
+			isOlderThanHead &&
+			options.headMustBe !== undefined &&
+			options.skipUnacknowledged !== true &&
+			options.rollback !== true
+		) {
+			throw new SnapshotError({
+				code: "chain-conflict",
+				conflict: "head-advanced",
+				headGeneration: headState.head.generation,
+				expectedGeneration: options.headMustBe,
+				headUpdatedAt: headState.head.updatedAt,
+				message:
+					`Restoring generation ${targetGenNumber} of chain "${chain}" would publish it over head generation ${headState.head.generation}; ` +
+					"nothing was mounted or changed. Pass --skip-unacknowledged (skipUnacknowledged) to replace that head on purpose.",
+				retryable: false,
+			});
+		}
+		assertExpectedGeneration({ chain, expectGeneration: options.expectGeneration, generation: targetGenNumber });
+		if (options.expectBase !== undefined) {
+			assertExpectedSnapshotBase(
+				manifestToApply.base,
+				options.expectBase,
+				`Generation ${targetGenNumber} of chain "${chain}"`,
+			);
+		}
+		// The generation the host's record names: the one asked for, else the one restored.
+		const attachGeneration = options.expectGeneration ?? targetGenNumber;
+
+		// Same-OS enforcement: refuse before touching mounts, local files, or chain heads.
+		if (manifestToApply.os !== process.platform || manifestToApply.imageFormat !== localFormat) {
+			const osErr = new SnapshotError({
+				code: "os-mismatch",
+				message:
+					`This worktree snapshot was created on ${manifestToApply.os} (${manifestToApply.imageFormat}) and cannot be mounted on ${process.platform} (${localFormat}). ` +
+					"Continuing conversation-only.",
+				retryable: false,
+			});
+			return {
+				status: "conversation-only",
+				why: "os-mismatch",
+				message: osErr.message,
+				error: osErr,
+			};
+		}
+
+		// Enforce configured maxDiffBytes BEFORE downloading chunks or allocating staging space. snapshots.imageSizeBytes
+		// sizes only images this machine creates, so a stored snapshot of any valid size wakes here.
+		if (
+			manifestToApply.diff.diffDataBytes > config.maxDiffBytes ||
+			manifestToApply.diff.storedBytes > config.maxDiffBytes
+		) {
+			throw new SnapshotError({
+				code: "image-too-large",
+				message: `Snapshot "${manifestToApply.snapshotId}" needs ${manifestToApply.diff.diffDataBytes} diff bytes (${manifestToApply.diff.storedBytes} stored), exceeding snapshots.maxDiffBytes (${config.maxDiffBytes} bytes, ${config.maxDiffBytesSource}). Raise snapshots.maxDiffBytes to restore it.`,
+				retryable: false,
+			});
+		}
+
+		const targetImagePath = options.imagePath
+			? resolve(options.imagePath)
+			: localMarker?.imagePath
+				? await recordedImagePath(usesMountHelper ? config : { imageDir: config.imageDir }, localMarker, mountPoint)
+				: ((usesMountHelper ? defaultMountHelperImagePath(mountHelperFoldersOf(config), mountPoint) : undefined) ??
+					join(stateDir, `worktree${imageExtensionForFormat(localFormat)}`));
+		if (usesMountHelper) {
+			assertMountHelperTarget(mountHelperFoldersOf(config), {
+				imagePath: targetImagePath,
+				mountPoint,
+				...(expectPayload !== undefined ? { chain } : {}),
+			});
+			// A slot Atomic set a worktree up in may still hold that worktree with edits no save holds, in the image or in
+			// a copy the helper keeps, and Atomic keeps no record of a slot's files to tell. Without force nothing there is
+			// touched: no image is built, and the helper is asked for nothing. Opening a session keeps the worktree as it
+			// is; an explicit restore refuses.
+			if (localMarker !== undefined && options.force !== true) {
+				const why =
+					"it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image.";
+				if (options.allowOverwrite === false) {
+					return {
+						status: "conversation-only",
+						why: "kept",
+						message: `"${mountPoint}" holds a worktree of chain "${localMarker.chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Atomic kept it as it is.`,
+					};
+				}
+				throw unconfirmedWorktreeError(mountPoint, localMarker.chain, targetGenNumber, why, options);
+			}
+		}
+		// A worktree a host's controller mounted, with no record of its files, leaves nothing to tell unsaved edits from
+		// none, whichever generation is asked for: an explicit restore or rollback without force touches nothing while
+		// the controller says it is mounted, or can't say. One the controller reports unmounted holds no live files, so its
+		// own image is mounted again or replaced as usual (a current one keeps its changes and says so below).
+		if (
+			localMarker !== undefined &&
+			localMarker.worktreeListingDigest === undefined &&
+			(options.mountController ?? options.snapshots?.mountController) !== undefined &&
+			options.allowOverwrite !== false &&
+			options.force !== true
+		) {
+			const live =
+				typeof controller.mountedImagePath === "function"
+					? (await controller.mountedImagePath(mountPoint)) !== undefined
+					: typeof controller.isMounted === "function"
+						? await controller.isMounted(mountPoint)
+						: undefined;
+			if (live !== false) {
+				throw unconfirmedWorktreeError(
+					mountPoint,
+					localMarker.chain,
+					targetGenNumber,
+					"Atomic has no record of its files to compare with.",
+					options,
+				);
+			}
+		}
+		slotLock = await lockRestoreSlot(mountPoint, stateDir, targetImagePath, worktreeLock);
+		// Reclaim stale temporary directories, staged images and markers left by dead crashed processes, on every
+		// restore including one that finds the worktree already current (never sweep `.atomic-restore-prev-*` blindly;
+		// an orphaned backup may hold unsaved local work).
+		await sweepStalePidTempEntries(dirname(targetImagePath), [".atomic-restore-stage-", ".atomic-restore-discard-"]);
+		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir]);
+		await sweepStalePidTempEntries(join(dirname(targetImagePath), ".atomic-restore-tmp"), "wake-");
+		await sweepStaleWorktreeFolders(config.imageDir);
+		await assertNoOtherImageMounted(controller, mountPoint, targetImagePath);
+		let pendingRestoreMarker = await readRestoreMarker(stateDir);
+		let targetImageStat: Awaited<ReturnType<typeof lstat>> | undefined;
+		try {
+			targetImageStat = await lstat(targetImagePath);
+		} catch (statErr) {
+			if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					message: `Cannot inspect existing target image "${targetImagePath}": ${statErr instanceof Error ? statErr.message : String(statErr)}`,
+					retryable: false,
+					cause: statErr,
+				});
+			}
+		}
+		if (targetImageStat && !targetImageStat.isFile()) {
+			throw new SnapshotError({
+				code: "chain-conflict",
+				message: `Target image path "${targetImagePath}" exists and is not a regular file; refusing to overwrite it.`,
+				retryable: false,
+			});
+		}
+		let targetImageExists = Boolean(targetImageStat?.isFile());
+
+		// An interrupted restore into this target: only the backup its own marker names is ever moved, never replacing
+		// anything there; what can't be settled is kept and named, and no marker stands in for the dirty guards below.
+		const boundMarker = boundRestoreMarker(pendingRestoreMarker, targetImagePath);
+		if (boundMarker) {
+			const imageExtension = imageExtensionForFormat(localFormat);
+			const backup = await recordedBackup(boundMarker, targetImagePath, imageExtension);
+			if (backup.kind === "unsafe") {
+				throw unsafeBackupKept(targetImagePath, backup);
+			}
+			const backupPath = backup.kind === "ours" ? backup.path : undefined;
+			const finishedButNotCleaned =
+				targetImageExists &&
+				boundMarker.phase === "installed" &&
+				localMarker !== undefined &&
+				localMarker.chain === boundMarker.chain &&
+				localMarker.generation === boundMarker.generation &&
+				resolve(localMarker.imagePath) === resolve(targetImagePath) &&
+				localMarker.imageStamp !== undefined &&
+				backingFileUnchanged(localMarker.imageStamp, await readBackingFileStamp(targetImagePath));
+			if (finishedButNotCleaned) {
+				// The restore finished and recorded its image; only deleting the previous image and the marker was left.
+				if (backupPath) await unlink(backupPath);
+			} else if (targetImageExists) {
+				const installedStamp = boundMarker.phase === "installed" ? boundMarker.installedStamp : undefined;
+				let ownReplacement =
+					installedStamp !== undefined &&
+					backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
+				if (ownReplacement && installedStamp !== undefined) {
+					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after.
+					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+					ownReplacement = backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
+				}
+				if (ownReplacement) {
+					await unlink(targetImagePath);
+					targetImageExists = false;
+				} else if (backupPath) {
+					if (options.force !== true) {
+						const kept = interruptedRestoreKept(targetImagePath, backupPath, boundMarker);
+						if (options.allowOverwrite === false) {
+							return { status: "conversation-only", why: "kept", message: kept.message };
+						}
+						throw kept;
+					}
+					discardedBackupPath = backupPath;
+				}
+			}
+			if (!targetImageExists && backupPath) {
+				localMarker = await putOriginalBack(stateDir, backupPath, targetImagePath, boundMarker, localMarker);
+				targetImageStat = await lstat(targetImagePath).catch(() => undefined);
+				targetImageExists = Boolean(targetImageStat?.isFile());
+			}
+			if ((await recordedBackup(boundMarker, targetImagePath, imageExtension)).kind === "none") {
+				await clearRestoreMarker(stateDir);
+				pendingRestoreMarker = undefined;
+			}
+		}
+
+		const markerMatchesHead =
+			localMarker !== undefined &&
+			localMarker.chain === chain &&
+			localMarker.generation === headState.head.generation &&
+			localMarker.snapshotId === headState.head.snapshotId &&
+			localMarker.manifestSha256 === headState.head.manifestSha256 &&
+			resolve(localMarker.imagePath) === resolve(targetImagePath);
+
+		// Already current fast-path: ONLY when the target image actually exists on disk AND we confirm
+		// that THIS exact backing image is mounted (or mount it now if unmounted). With a mount helper, only when the file
+		// itself holds the head: the helper may attach a copy and its saves read that copy, so after one the file here
+		// can still hold the generation restored into it. Otherwise the image is built again from storage.
+		const imageHoldsHead = !usesMountHelper || localMarker?.imageGeneration === headState.head.generation;
+		if (!isOlderThanHead && !pendingRestoreMarker && markerMatchesHead && targetImageExists && imageHoldsHead) {
+			let confirmedMounted = false;
+			let mountedAgain = false;
+			if (typeof controller.mountedImagePath === "function") {
+				const actualBacking = await controller.mountedImagePath(mountPoint);
+				if (actualBacking !== undefined) {
+					const [actualCanon, expectedCanon] = await Promise.all([
+						canonicalWorktreePath(actualBacking),
+						canonicalWorktreePath(targetImagePath),
+					]);
+					if (worktreeIdForMountPoint(actualCanon) !== worktreeIdForMountPoint(expectedCanon)) {
+						throw new SnapshotError({
+							code: "chain-conflict",
+							message: `Mount point "${mountPoint}" is currently mounted from "${actualBacking}" instead of "${targetImagePath}"; refusing to treat it as current or overwrite it.`,
+							retryable: false,
+						});
+					}
+					confirmedMounted = true;
+				}
+			} else if (typeof controller.isMounted === "function") {
+				confirmedMounted = await controller.isMounted(mountPoint, targetImagePath);
+			}
+			const recordedListing = localMarker?.worktreeListingDigest;
+			const controllerTells =
+				typeof controller.mountedImagePath === "function" || typeof controller.isMounted === "function";
+			if (!confirmedMounted) {
+				// Files written into the folder while the worktree was released would vanish under the mount. A helper's slot
+				// is the helper's: Atomic never reads it.
+				if (options.force !== true && !usesMountHelper) {
+					await assertMountPointEmptyBeforeFreshMount(mountPoint, { released: true });
+				}
+				// Mounting writes bookkeeping into the image, so its stamp no longer matches the marker's; the marker
+				// keeps its clean stamp and file listing, and the listing tells that bookkeeping from a write.
+				if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
+				await controller.mount({
+					imagePath: targetImagePath,
+					mountPoint,
+					format: localFormat,
+					...(expectPayload !== undefined ? { expect: expectPayload, generation: attachGeneration, chain } : {}),
+					signal: options.signal,
+				});
+				// Only a controller that can tell says the image wasn't mounted; one that can't is asked to mount it anyway.
+				mountedAgain = controllerTells;
+			}
+			// An explicit restore answers `current` when the files are those the head recorded, and when it mounted the
+			// worktree's own image again (as after a save stopped while the image was detached): the changes since are the
+			// worktree's own, kept. Over unsaved edits of a mounted worktree it refuses, or with force restores the head over
+			// them below. Opening a session (allowOverwrite: false) keeps the worktree as it is, and so does a restore without
+			// force when no listing was recorded to compare with.
+			const filesAsRecorded =
+				recordedListing !== undefined &&
+				(await worktreeMatchesRecordedListing(mountPoint, recordedListing, filesCheck));
+			if (
+				options.allowOverwrite === false ||
+				filesAsRecorded ||
+				(mountedAgain && options.force !== true) ||
+				(recordedListing === undefined && options.force !== true)
+			) {
+				return {
+					status: "current",
+					snapshotId: headManifest.snapshotId,
+					chain,
+					generation: headState.head.generation,
+					baseId: headManifest.base.baseId,
+					...(mountedAgain ? { mountedAgain: { unsavedChanges: !filesAsRecorded } } : {}),
+				};
+			}
+			if (options.force !== true) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					message:
+						`"${mountPoint}" already holds generation ${headState.head.generation} of chain "${chain}", and it has unsaved changes; nothing was restored. ` +
+						`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountPoint)}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${quoteShellWord(mountPoint)}\` (force: true) to discard them and restore generation ${headState.head.generation}.`,
+					retryable: false,
+				});
+			}
+		}
+
+		// Protect non-empty unmounted target directories from being hidden by a fresh mount unless `force: true`.
+		if (options.force !== true && !usesMountHelper) {
+			const alreadyMounted =
+				typeof controller.isMounted === "function"
+					? await controller.isMounted(mountPoint, targetImagePath)
+					: false;
+			if (!alreadyMounted) {
+				await assertMountPointEmptyBeforeFreshMount(mountPoint, { released: targetImageExists });
+			}
+		}
+
+		// Protect existing / dirty local images from silent overwrite unless `force: true` is passed.
+		// No restore marker, in any phase, stands in for this check.
+		if (targetImageExists && options.force !== true) {
+			const ownedByMarker = localMarker !== undefined && resolve(localMarker.imagePath) === resolve(targetImagePath);
+			let hasUnsavedLocalEdits = false;
+			if (!ownedByMarker || !localMarker || localMarker.chain !== chain) {
+				hasUnsavedLocalEdits = true;
+			} else {
+				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+				if (liveStamp && localMarker.imageStamp) {
+					hasUnsavedLocalEdits = !backingFileUnchanged(localMarker.imageStamp, liveStamp);
+				} else if (!markerMatchesHead && localMarker.generation > 0) {
+					// Behind-head worktree with no recorded clean stamp: treat conservatively as potentially dirty.
+					hasUnsavedLocalEdits = true;
+				}
+				// The image file also moves when the worktree is only paused, detached and mounted again, so for a
+				// mounted worktree the files decide (see worktree-changes.ts).
+				if (
+					hasUnsavedLocalEdits &&
+					(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, filesCheck))
+				) {
+					hasUnsavedLocalEdits = false;
+				}
+				// A detached image on Windows or macOS: detaching rewrote the image's own bookkeeping, so its files decide,
+				// read from a private read-only attach.
+				if (
+					hasUnsavedLocalEdits &&
+					options.mountController === undefined &&
+					options.snapshots?.mountController === undefined &&
+					!config.mountHelper &&
+					!(
+						typeof controller.isMounted === "function" &&
+						(await controller.isMounted(mountPoint, targetImagePath))
+					) &&
+					(await detachedImageShowsListing(
+						targetImagePath,
+						localFormat,
+						localMarker.worktreeListingDigest,
+						localMarker.imageStamp,
+						options.signal,
+					)) !== undefined
+				) {
+					hasUnsavedLocalEdits = false;
+				}
+			}
+			if (hasUnsavedLocalEdits) {
+				// The worktree's own image, detached (as by a save stopped while it was detached) while the chain moved on:
+				// an explicit restore mounts it again with its unsaved changes before refusing, as when the head hasn't
+				// moved, so the folder is the worktree again and a fork onto a new chain can save them.
+				let mountedAgain = false;
+				if (
+					options.allowOverwrite !== false &&
+					ownedByMarker &&
+					localMarker?.chain === chain &&
+					!pendingRestoreMarker &&
+					(typeof controller.mountedImagePath === "function"
+						? (await controller.mountedImagePath(mountPoint)) === undefined
+						: typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint)))
+				) {
+					await prepareMountFolder(controller, mountPoint);
+					await controller.mount({
+						imagePath: targetImagePath,
+						mountPoint,
+						format: localFormat,
+						...(expectPayload !== undefined ? { expect: expectPayload } : {}),
+						signal: options.signal,
+					});
+					mountedAgain = true;
+				}
+				const headMoved =
+					localMarker?.chain === chain && localMarker.generation !== headState.head.generation
+						? `Chain "${chain}" moved on to generation ${headState.head.generation} (saved ${headState.head.updatedAt} from another worktree or machine) since this worktree's generation ${localMarker.generation}. `
+						: "";
+				const keepMessage = mountedAgain
+					? `Mounted the worktree at "${mountPoint}" again from its image "${targetImagePath}", with its unsaved changes; nothing was restored. ${headMoved}${keepLocalAdvice(chain, mountPoint)}`
+					: `Local worktree image "${targetImagePath}" has unsaved changes or belongs to another state; keeping local files unchanged. ${headMoved}${keepLocalAdvice(chain, mountPoint)}`;
+				if (options.allowOverwrite === false) {
+					return {
+						status: "conversation-only",
+						why: "kept",
+						message: keepMessage,
+					};
+				}
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-advanced",
+					headGeneration: headState.head.generation,
+					expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
+					headUpdatedAt: headState.head.updatedAt,
+					message: keepMessage,
+					retryable: false,
+				});
+			}
+		}
+
+		// When restoring an explicit older generation (`head.generation > G`):
+		// 1. If this worktree already holds a chain marker for this chain that doesn't match the head, refuse.
+		// 2. Pre-touch base (single-store only) + every chunk before touching mounts so missing objects fail cleanly.
+		const requiredRollbackObjects: { readonly key: string; readonly sha256: string }[] = [];
+		const rollbackStampMap = new Map<string, number | undefined>();
+		if (isOlderThanHead) {
+			if (
+				localMarker &&
+				localMarker.chain === chain &&
+				localMarker.generation > 0 &&
+				(localMarker.generation !== headState.head.generation ||
+					localMarker.snapshotId !== headState.head.snapshotId ||
+					localMarker.manifestSha256 !== headState.head.manifestSha256)
+			) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-advanced",
+					headGeneration: headState.head.generation,
+					expectedGeneration: localMarker.generation,
+					headUpdatedAt: headState.head.updatedAt,
+					message: formatHeadAdvancedMessage({
+						chain,
+						worktree: mountPoint,
+						headGeneration: headState.head.generation,
+						expectedGeneration: localMarker.generation,
+						headUpdatedAt: headState.head.updatedAt,
+					}),
+					retryable: false,
+				});
+			}
+			if (!hasExternalBaseStore) {
+				requiredRollbackObjects.push({
+					key: manifestToApply.base.compactKey,
+					sha256: manifestToApply.base.compactSha256,
+				});
+			}
+			requiredRollbackObjects.push(
+				...manifestToApply.diff.chunks.map((c) => ({ key: c.dataKey, sha256: c.dataSha256 })),
+			);
+			const storeRef = store;
+			await runBounded(
+				requiredRollbackObjects,
+				16,
+				async (obj): Promise<void> => {
+					const touched = await storeRef.touch(obj.key, {
+						expectedSha256: obj.sha256,
+						signal: options.signal,
+					});
+					if (!touched) {
+						throw new SnapshotError({
+							code: "base-unavailable",
+							message: `Cannot restore chain "${chain}" generation ${targetGenNumber}: object "${obj.key}" is no longer in storage.`,
+							retryable: false,
+						});
+					}
+					const meta = await storeRef.head(obj.key, { signal: options.signal });
+					rollbackStampMap.set(obj.key, meta?.lastModified ? meta.lastModified.getTime() : undefined);
+				},
+				options.signal,
+			);
+		}
+
+		const restoreTimeIso = new Date().toISOString();
+		const targetFinalGeneration = isOlderThanHead ? headState.head.generation + 1 : headState.head.generation;
+
+		let currentPhase: SnapshotRestorePhase = "base-download";
+		let bytesDone = 0;
+		let bytesTotal = manifestToApply.diff.storedBytes;
+		const emitProgress = (override?: Partial<SnapshotRestoreProgress>): void => {
+			if (!options.onProgress) return;
+			if (override?.phase !== undefined) currentPhase = override.phase;
+			if (override?.bytesDone !== undefined) bytesDone = override.bytesDone;
+			if (override?.bytesTotal !== undefined) bytesTotal = override.bytesTotal;
+			options.onProgress({
+				phase: currentPhase,
+				bytesDone,
+				bytesTotal,
+				filesDone: currentPhase === "mount" ? 1 : 0,
+				filesTotal: 1,
+			});
+		};
+		emitProgress({ phase: "base-download", bytesDone: 0, bytesTotal: manifestToApply.base.compactBytes });
+		if (options.onProgress) {
+			heartbeat = setInterval(() => emitProgress(), PROGRESS_HEARTBEAT_MS);
+			heartbeat.unref?.();
+		}
+
+		// The restored image takes disk space as the worktree fills; refuse now, before any download, when its disk can't hold it.
+		await assertImageHostRoom(dirname(targetImagePath), manifestToApply.imageBytes);
+
+		// Step 1: ensure local verified base image (from baseStore if configured, else store) BEFORE touching live mounts.
+		const ensuredBase = await ensureLocalBaseImage(
+			baseStore,
+			{ ...manifestToApply.base, imageFormat: manifestToApply.imageFormat },
+			{
+				baseCacheDir: config.baseCacheDir,
+				verifyBase: options.verifyBase,
+				onProgress: (p) => emitProgress(p),
+				signal: options.signal,
+			},
+		);
+
+		// Step 2: download all chunks in parallel, verify every chunk, and reassemble ONE `BDIFFv1\0`
+		// on the same filesystem as `targetImagePath` so `blockdiffApply` uses `copy_file_range` reflinks.
+		await ensurePrivateStateFolder(stateDir);
+		await mkdir(dirname(targetImagePath), { recursive: true });
+		const tmpRoot = join(dirname(targetImagePath), ".atomic-restore-tmp");
+		await mkdir(tmpRoot, { recursive: true });
+		tempDir = await mkdtemp(join(tmpRoot, `wake-${await tempOwnerName()}-`));
+
+		const reassembledBdiffPath = join(tempDir, "reassembled.bdiff");
+		emitProgress({ phase: "diff-download", bytesDone: 0, bytesTotal: manifestToApply.diff.storedBytes });
+		try {
+			await reassembleBdiffFromChunks(store, {
+				targetSize: manifestToApply.imageBytes,
+				baseSize: manifestToApply.base.imageBytes,
+				chunkSizeBytes: manifestToApply.diff.chunkSizeBytes,
+				chunks: manifestToApply.diff.chunks,
+				outBdiffPath: reassembledBdiffPath,
+				maxDiffBytes: config.maxDiffBytes,
+				concurrency: 16,
+				onChunkDone: (_chunk, done, total) =>
+					emitProgress({ phase: "diff-download", bytesDone: done, bytesTotal: total }),
+				signal: options.signal,
+			});
+		} catch (chunkErr) {
+			if (await shouldRetryStalePrunedRead(chunkErr)) {
+				await slotLock.release();
+				slotLock = undefined;
+				await worktreeLock?.release();
+				worktreeLock = undefined;
+				return await restoreSnapshotAttempt(options, false);
+			}
+			throw chunkErr;
+		}
+		emitProgress({
+			phase: "diff-download",
+			bytesDone: manifestToApply.diff.storedBytes,
+			bytesTotal: manifestToApply.diff.storedBytes,
+		});
+
+		// Step 3: apply `.bdiff` into a STAGED sibling image and verify checksum BEFORE unmounting or modifying `targetImagePath`.
+		emitProgress({ phase: "apply", bytesDone: 0, bytesTotal: manifestToApply.diff.diffDataBytes });
+		stagedImagePath = join(
+			dirname(targetImagePath),
+			`.atomic-restore-stage-${await tempOwnerName()}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
+		);
+		const native = loadNativeBlockdiff();
+		const applied = await native.blockdiffApply({
+			bdiffInput: reassembledBdiffPath,
+			targetFile: stagedImagePath,
+			baseFile: ensuredBase.filePath,
+			verify: Boolean(manifestToApply.diff.targetRawSha256),
+		});
+		if (manifestToApply.diff.targetRawSha256 && applied.targetSha256 !== manifestToApply.diff.targetRawSha256) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `Restored worktree image checksum mismatch (expected ${manifestToApply.diff.targetRawSha256}, got ${applied.targetSha256 ?? "none"}).`,
+				retryable: false,
+			});
+		}
+		// Cached bases are stored read-only (0444); ensure the staged worktree image is writable.
+		await chmod(stagedImagePath, process.platform === "win32" ? 0o666 : 0o600);
+		// Only after the checksum check: this changes the image's disk identity fields to the chain's own.
+		// Only images Atomic's own controller attaches get the chain's disk identity: a host's controller or mount helper
+		// owns its image bytes.
+		if ((options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper) {
+			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format: localFormat, chain });
+		}
+		emitProgress({
+			phase: "apply",
+			bytesDone: manifestToApply.diff.diffDataBytes,
+			bytesTotal: manifestToApply.diff.diffDataBytes,
+		});
+
+		// Step 4: serialize writes to this worktree slot, record a pre-swap `staged` marker,
+		// unmount and re-verify live target cleanliness, promote the marker to `swapping`, atomically
+		// back up and install without clobbering, and mount (rolling back cleanly on failure).
+		{
+			const plannedBackupPath = join(
+				dirname(targetImagePath),
+				`.atomic-restore-prev-${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
+			);
+			await ensurePrivateStateFolder(stateDir);
+			// With --force, the image an interrupted restore had moved aside is discarded here, before the new marker
+			// stops naming it, so no backup is ever left on disk that no marker names.
+			if (discardedBackupPath) {
+				await unlink(discardedBackupPath);
+				discardedBackupPath = undefined;
+			}
+			await writeRestoreMarker(stateDir, {
+				version: 2,
+				chain,
+				snapshotId: manifestToApply.snapshotId,
+				generation: targetFinalGeneration,
+				targetImagePath,
+				backupImagePath: plannedBackupPath,
+				phase: "staged",
+				startedAt: restoreTimeIso,
+			});
+			if (options.onAfterMarkerWritten) {
+				await options.onAfterMarkerWritten();
+			}
+
+			const wasMounted =
+				typeof controller.isMounted === "function"
+					? await controller.isMounted(mountPoint, targetImagePath)
+					: false;
+			// Unmounting rewrites file system bookkeeping in the image, so the stamp check below can't tell those
+			// writes from unsaved edits, while the files can. The files only count when nothing can write them
+			// between the check and the detach: the built-in Linux mount is made read-only first (refused while a
+			// file is open for writing). Other mounts keep the stamp check.
+			const usesBuiltInMount =
+				options.mountController === undefined &&
+				options.snapshots?.mountController === undefined &&
+				!config.mountHelper;
+			const madeReadOnly =
+				wasMounted &&
+				usesBuiltInMount &&
+				options.force !== true &&
+				localMarker !== undefined &&
+				localMarker.chain === chain &&
+				localMarker.worktreeListingDigest !== undefined &&
+				(await remountLinuxReadOnly(mountPoint, targetImagePath, options.signal));
+			// Every way out that doesn't detach the worktree leaves it writable again.
+			let filesUnchangedAtUnmount = false;
+			try {
+				filesUnchangedAtUnmount =
+					madeReadOnly &&
+					(await worktreeMatchesRecordedListing(mountPoint, localMarker?.worktreeListingDigest, filesCheck));
+				if (madeReadOnly && !filesUnchangedAtUnmount) await remountLinuxReadWrite(mountPoint);
+				await controller.unmount({
+					imagePath: targetImagePath,
+					mountPoint,
+					format: localFormat,
+					signal: options.signal,
+				});
+			} catch (error) {
+				if (madeReadOnly) await remountLinuxReadWrite(mountPoint).catch(() => {});
+				throw error;
+			}
+
+			// Post-unmount live re-check: unmounting flushes any mounted filesystem page-cache writes
+			// into the backing image, and a concurrent actor may have created or modified targetImagePath
+			// while chunks were downloading and staging. Re-verify identity & clean stamp right before swap.
+			let liveTargetStat: Awaited<ReturnType<typeof lstat>> | undefined;
+			try {
+				liveTargetStat = await lstat(targetImagePath);
+			} catch (statErr) {
+				if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") {
+					if (wasMounted) {
+						await controller
+							.mount({ imagePath: targetImagePath, mountPoint, format: localFormat })
+							.catch(() => {});
+					}
+					throw new SnapshotError({
+						code: "chain-conflict",
+						message: `Cannot stat target image "${targetImagePath}" before swap: ${statErr instanceof Error ? statErr.message : String(statErr)}`,
+						retryable: false,
+						cause: statErr,
+					});
+				}
+			}
+			if (liveTargetStat && !liveTargetStat.isFile()) {
+				throw new SnapshotError({
+					code: "chain-conflict",
+					message: `Target image path "${targetImagePath}" is not a regular file; refusing to overwrite it.`,
+					retryable: false,
+				});
+			}
+			const liveTargetExists = Boolean(liveTargetStat?.isFile());
+
+			// The image the checks below found at the path: only that file is ever moved aside, deleted or mounted again.
+			let checkedStamp: BackingFileStatStamp | undefined;
+			// Set when the image's own files, not its stamp, showed it holds the worktree's recorded generation.
+			let filesShowedCleanStamp: BackingFileStatStamp | undefined;
+			const abortKeepLocal = async (keepMessage: string): Promise<SnapshotRestoreReport> => {
+				let remountOk = true;
+				if (wasMounted && liveTargetExists) {
+					const atPath = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+					if (checkedStamp === undefined || atPath === undefined || !sameBackingFile(checkedStamp, atPath)) {
+						// restore.json stays, so a save refuses until a restore settles what is at the path.
+						remountOk = false;
+						keepMessage += ` "${mountPoint}" isn't mounted again, because "${targetImagePath}" isn't the image that was mounted there.`;
+					} else {
+						try {
+							await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+						} catch {
+							remountOk = false;
+						}
+					}
+				}
+				if (remountOk) {
+					await clearRestoreMarker(stateDir).catch(() => {});
+				}
+				if (options.allowOverwrite === false) {
+					return { status: "conversation-only", why: "kept", message: keepMessage };
+				}
+				throw new SnapshotError({
+					code: "chain-conflict",
+					conflict: "head-advanced",
+					headGeneration: headState.head.generation,
+					expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
+					headUpdatedAt: headState.head.updatedAt,
+					message: keepMessage,
+					retryable: false,
+				});
+			};
+
+			if (liveTargetExists && options.force !== true) {
+				if (!targetImageExists) {
+					return await abortKeepLocal(
+						`A local file appeared at "${targetImagePath}" during restore staging; keeping it unchanged. Pass --force (force: true) to replace it.`,
+					);
+				}
+				const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+				checkedStamp = flushedStamp;
+				if (!localImageUntouched(localMarker?.imageStamp, flushedStamp, filesUnchangedAtUnmount)) {
+					// Detaching on Windows and macOS rewrites the image's own bookkeeping, so there the files decide, read
+					// from a private read-only attach of the detached image.
+					const shownUntouched =
+						usesBuiltInMount &&
+						localMarker !== undefined &&
+						localMarker.chain === chain &&
+						resolve(localMarker.imagePath) === resolve(targetImagePath)
+							? await detachedImageShowsListing(
+									targetImagePath,
+									localFormat,
+									localMarker.worktreeListingDigest,
+									localMarker.imageStamp,
+									options.signal,
+								)
+							: undefined;
+					if (shownUntouched === undefined) {
+						return await abortKeepLocal(
+							`Local worktree image "${targetImagePath}" had uncommitted writes flushed on unmount or changed during staging; keeping local files unchanged. ${keepLocalAdvice(chain, mountPoint)}`,
+						);
+					}
+					checkedStamp = shownUntouched;
+					filesShowedCleanStamp = shownUntouched;
+				} else if (filesUnchangedAtUnmount) {
+					filesShowedCleanStamp = flushedStamp;
+				}
+			}
+
+			// Promote restore marker to `swapping` immediately before touching `targetImagePath`, recording the
+			// image about to move aside so a retry can tell it, unchanged, from anything written since.
+			const originalStamp = liveTargetExists ? await readBackingFileStamp(targetImagePath) : undefined;
+			if (
+				checkedStamp !== undefined &&
+				(originalStamp === undefined || !sameBackingFile(checkedStamp, originalStamp))
+			) {
+				return await abortKeepLocal(
+					`A different file appeared at "${targetImagePath}" while the restore checked it; keeping it unchanged. Pass --force (force: true) to replace it.`,
+				);
+			}
+			const swappingMarker: WorktreeRestoreMarker = {
+				version: 2,
+				chain,
+				snapshotId: manifestToApply.snapshotId,
+				generation: targetFinalGeneration,
+				targetImagePath,
+				backupImagePath: plannedBackupPath,
+				phase: "swapping",
+				...(originalStamp
+					? {
+							originalStamp,
+							originalClean:
+								(filesShowedCleanStamp !== undefined &&
+									sameBackingFile(filesShowedCleanStamp, originalStamp)) ||
+								(localMarker?.imageStamp !== undefined &&
+									resolve(localMarker.imagePath) === resolve(targetImagePath) &&
+									backingFileUnchanged(localMarker.imageStamp, originalStamp)),
+						}
+					: {}),
+				startedAt: restoreTimeIso,
+			};
+			await writeRestoreMarker(stateDir, swappingMarker);
+
+			const stagedPath = stagedImagePath!;
+			// The file moved aside, as found right after the move: only that file is ever put back or deleted.
+			let backupStamp: BackingFileStatStamp | undefined;
+			const backupStillOurs = async (path: string): Promise<boolean> => {
+				const now = await readBackingFileStamp(path).catch(() => undefined);
+				return backupStamp !== undefined && now !== undefined && sameBackingFile(backupStamp, now);
+			};
+			// Puts back only the file that was moved aside, never replacing anything: `false` when its name no longer holds
+			// it or the path doesn't hold it after the move. Then nothing is mounted and restore.json keeps naming the backup.
+			const putBackupBack = async (): Promise<boolean> => {
+				const prevPath = backupImagePath;
+				if (!prevPath) return true;
+				if (!(await backupStillOurs(prevPath))) return false;
+				if (!(await moveNoReplace(prevPath, targetImagePath).catch(() => false))) return false;
+				if (!(await backupStillOurs(targetImagePath))) {
+					await moveNoReplace(targetImagePath, prevPath).catch(() => false);
+					return false;
+				}
+				backupImagePath = undefined;
+				return true;
+			};
+			if (liveTargetExists) {
+				backupImagePath = plannedBackupPath;
+				await rename(targetImagePath, backupImagePath);
+				const movedStamp = await readBackingFileStamp(backupImagePath).catch(() => undefined);
+				backupStamp = movedStamp;
+				if (checkedStamp !== undefined) {
+					if (movedStamp === undefined || !sameBackingFile(checkedStamp, movedStamp)) {
+						// The path changed between the check and the move: put that file back and touch nothing else.
+						if (await putBackupBack()) {
+							return await abortKeepLocal(
+								`A different file appeared at "${targetImagePath}" while the restore moved it aside; keeping it unchanged. Pass --force (force: true) to replace it.`,
+							);
+						}
+						throw backupNotPutBack(
+							`A different file appeared at "${targetImagePath}" while the restore moved it aside`,
+							backupImagePath,
+							targetImagePath,
+						);
+					}
+				}
+				const installed = await installFileNoClobber(stagedPath, targetImagePath);
+				if (installed.status === "installed") {
+					stagedImagePath = undefined;
+				} else if (installed.status === "exists") {
+					// A concurrent actor created a brand-new target in the gap after rename(target -> backup).
+					// Preserve BOTH the concurrent target and our backup, and abort without overwriting either.
+					throw new SnapshotError({
+						code: "chain-conflict",
+						conflict: "head-advanced",
+						headGeneration: headState.head.generation,
+						expectedGeneration: localMarker?.chain === chain ? localMarker.generation : 0,
+						headUpdatedAt: headState.head.updatedAt,
+						message: `A concurrent file appeared at "${targetImagePath}" during swap; keeping both it and backup "${backupImagePath}" unchanged.`,
+						retryable: false,
+					});
+				} else if (options.force === true) {
+					await rename(stagedPath, targetImagePath);
+					stagedImagePath = undefined;
+				} else {
+					if (!(await putBackupBack())) {
+						throw backupNotPutBack(
+							`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"})`,
+							backupImagePath,
+							targetImagePath,
+						);
+					}
+					return await abortKeepLocal(
+						`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}); keeping local image unchanged. Pass --force (force: true) to allow overwrite.`,
+					);
+				}
+			} else if (options.force !== true) {
+				const installed = await installFileNoClobber(stagedPath, targetImagePath);
+				if (installed.status === "installed") {
+					stagedImagePath = undefined;
+				} else if (installed.status === "exists") {
+					return await abortKeepLocal(
+						`A local file appeared at "${targetImagePath}" right before install; keeping it unchanged. Pass --force (force: true) to replace it.`,
+					);
+				} else {
+					return await abortKeepLocal(
+						`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}); refusing to clobber "${targetImagePath}". Pass --force (force: true) to allow overwrite.`,
+					);
+				}
+			} else {
+				await rename(stagedPath, targetImagePath);
+				stagedImagePath = undefined;
+			}
+			// Marked clean before anything mounts it, so a retry can tell this untouched replacement from an image
+			// anyone wrote to since.
+			const installedMarker: WorktreeRestoreMarker = {
+				...swappingMarker,
+				...(backupImagePath ? {} : { backupImagePath: undefined }),
+				phase: "installed",
+				installedStamp: await markImageClean(targetImagePath),
+			};
+			await writeRestoreMarker(stateDir, installedMarker);
+
+			let finalSnapshotId = headState.head.snapshotId;
+			let finalManifestSha256 = headState.head.manifestSha256;
+			let finalGeneration = headState.head.generation;
+			let skippedUnacknowledged: number | undefined;
+
+			// Puts the previous image back, `false` when it can't be sure the restored image is still untouched (it
+			// stays, the previous image stays aside, and restore.json keeps naming both).
+			const rollbackLocalSwap = async (): Promise<boolean> => {
+				const installedStamp = installedMarker.installedStamp!;
+				// Mounting writes bookkeeping into the image, so on the built-in Linux mount the files decide, under the
+				// same read-only fence as the check before the swap; elsewhere the image's own stamp does.
+				const fenced =
+					usesBuiltInMount &&
+					mountedListing !== undefined &&
+					(await remountLinuxReadOnly(mountPoint, targetImagePath).catch(() => false));
+				let filesUntouched = false;
+				try {
+					filesUntouched =
+						fenced && (await worktreeMatchesRecordedListing(mountPoint, mountedListing, filesCheck));
+					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+				} catch {
+					if (fenced) await remountLinuxReadWrite(mountPoint).catch(() => {});
+					return false;
+				}
+				let liveStamp: BackingFileStatStamp | undefined;
+				try {
+					liveStamp = await readBackingFileStamp(targetImagePath);
+				} catch (statErr) {
+					if ((statErr as NodeJS.ErrnoException)?.code !== "ENOENT") return false;
+				}
+				if (liveStamp !== undefined) {
+					// The restored image's file, as checked: its installed stamp, or what a read-only attach showed.
+					let checkedFile = installedStamp;
+					if (!localImageUntouched(installedStamp, liveStamp, filesUntouched)) {
+						// Detaching on Windows and macOS rewrites the image's own bookkeeping: there its files decide, read
+						// from a private read-only attach, against the listing read right after it was mounted.
+						const shown =
+							usesBuiltInMount && !fenced
+								? await detachedImageShowsListing(
+										targetImagePath,
+										localFormat,
+										mountedListing,
+										installedStamp,
+										options.signal,
+									)
+								: undefined;
+						if (shown === undefined) return false;
+						checkedFile = shown;
+					}
+					// Move it aside under a private name and delete it only once that name holds the checked file.
+					const discardPath = join(
+						dirname(targetImagePath),
+						`.atomic-restore-discard-${await tempOwnerName()}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
+					);
+					try {
+						await rename(targetImagePath, discardPath);
+					} catch {
+						return false;
+					}
+					const discarded = await readBackingFileStamp(discardPath).catch(() => undefined);
+					if (discarded === undefined || !sameBackingFile(checkedFile, discarded)) {
+						await moveNoReplace(discardPath, targetImagePath).catch(() => false);
+						return false;
+					}
+					await unlink(discardPath).catch(() => {});
+				}
+				if (!backupImagePath) return true;
+				// Mount the previous image only once the path holds it.
+				if (!(await putBackupBack())) return false;
+				localMarker = await readoptCleanOriginal(stateDir, targetImagePath, installedMarker, localMarker).catch(
+					() => localMarker,
+				);
+				let remountedPrev = true;
+				if (wasMounted) {
+					// Read again right before the mount: only the image put back is mounted; otherwise restore.json stays.
+					if (!(await backupStillOurs(targetImagePath))) {
+						remountedPrev = false;
+					} else {
+						try {
+							await controller.mount({ imagePath: targetImagePath, mountPoint, format: localFormat });
+						} catch {
+							remountedPrev = false;
+						}
+					}
+				}
+				if (remountedPrev) {
+					await clearRestoreMarker(stateDir).catch(() => {});
+				}
+				return true;
+			};
+
+			try {
+				emitProgress({
+					phase: "mount",
+					bytesDone: manifestToApply.diff.diffDataBytes,
+					bytesTotal: manifestToApply.diff.diffDataBytes,
+				});
+				if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
+				mountedAt = await readClock();
+				await controller.mount({
+					imagePath: targetImagePath,
+					mountPoint,
+					format: localFormat,
+					...(expectPayload !== undefined ? { expect: expectPayload, generation: attachGeneration, chain } : {}),
+					signal: options.signal,
+				});
+				// The restored generation's files, read before anything below waits on storage: a write that lands
+				// while a rollback publishes is not part of the generation, so it must not become the baseline.
+				// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
+				mountedListing = usesMountHelper
+					? undefined
+					: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
+
+				// Step 5: ONLY AFTER `mount` succeeds, if restoring an explicit older generation (`head > G`),
+				// publish `G`'s content as new head `head + 1` via `publishSnapshot` + CAS.
+				if (isOlderThanHead) {
+					const storeRef = store!;
+					const newGen = headState.head.generation + 1;
+					const newSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`rollback\0${restoreTimeIso}\0${manifestToApply.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
+					const keptHistory =
+						config.keepGenerations !== undefined
+							? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
+							: fullHistory;
+
+					const rollbackManifest: BlockdiffImageManifestV3 = {
+						...withoutLineage(manifestToApply),
+						chain,
+						snapshotId: newSnapshotId,
+						generation: newGen,
+						baseId: manifestToApply.base.baseId,
+						createdAt: restoreTimeIso,
+						rolledBackFromGeneration: targetGenNumber,
+						history: keptHistory,
+						blobs: hasExternalBaseStore
+							? [...new Set(manifestToApply.diff.chunks.map((c) => c.dataKey))].sort()
+							: manifestToApply.blobs,
+					};
+					validateImageManifestV3(rollbackManifest, newSnapshotId);
+					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
+					const rollbackManifestKey = manifestObjectKey(newSnapshotId);
+					const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
+					let manifestTimeMs: number | undefined;
+
+					const guardedStore: SnapshotObjectStore = {
+						storageType: storeRef.storageType,
+						url: storeRef.url,
+						usesHostCredential: storeRef.usesHostCredential,
+						putIfAbsent: async (key, data, putOpts) => {
+							const res = await storeRef.putIfAbsent(key, data, putOpts);
+							if (key === rollbackManifestKey) {
+								if (res.storeNow !== undefined) {
+									manifestTimeMs = res.storeNow.getTime();
+								} else {
+									const mHead = await storeRef
+										.head(rollbackManifestKey, { signal: options.signal })
+										.catch(() => undefined);
+									manifestTimeMs = mHead?.lastModified
+										? mHead.lastModified.getTime()
+										: Number.POSITIVE_INFINITY;
+								}
+							}
+							return res;
+						},
+						get: (key, opts) => storeRef.get(key, opts),
+						getToFile: (key, dest, opts) => storeRef.getToFile(key, dest, opts),
+						head: (key, opts) => storeRef.head(key, opts),
+						touch: (key, opts) => storeRef.touch(key, opts),
+						list: (prefix, opts) => storeRef.list(prefix, opts),
+						listPage: (prefix, opts) => storeRef.listPage(prefix, opts),
+						deleteMany: (targets, opts) => storeRef.deleteMany(targets, opts),
+						getHead: (c, opts) => storeRef.getHead(c, opts),
+						compareAndSwapHead: async (c, headVal, opts) => {
+							if (manifestTimeMs !== undefined && requiredRollbackObjects.length > 0) {
+								await runBounded(
+									requiredRollbackObjects,
+									16,
+									async (obj): Promise<void> => {
+										const prevMs = rollbackStampMap.get(obj.key);
+										if (
+											Number.isFinite(manifestTimeMs) &&
+											prevMs !== undefined &&
+											manifestTimeMs! - prevMs < halfGraceMs
+										) {
+											return;
+										}
+										const ok = await storeRef.touch(obj.key, {
+											expectedSha256: obj.sha256,
+											signal: options.signal,
+										});
+										if (!ok) {
+											throw new SnapshotError({
+												code: "base-unavailable",
+												message: `Rollback object "${obj.key}" disappeared before head CAS; rollback aborted safely.`,
+												retryable: false,
+											});
+										}
+									},
+									options.signal,
+								);
+							}
+							return storeRef.compareAndSwapHead(c, headVal, opts);
+						},
+						close: () => storeRef.close(),
+					};
+
+					try {
+						const published = await publishSnapshot(guardedStore, {
+							snapshotId: newSnapshotId,
+							blobs: [],
+							manifestBytes: rollbackManifestBytes,
+							chain: {
+								chainId: chain,
+								writerId: defaultWriterId(),
+								baseFingerprint: manifestToApply.base.rawSha256,
+								expectedHeadGeneration: headState.head.generation,
+								expectedEtag: headState.etag,
+								expectedGeneration: headState.generation,
+								updatedAt: restoreTimeIso,
+							},
+							signal: options.signal,
+						});
+						finalSnapshotId = newSnapshotId;
+						finalManifestSha256 = published.manifestSha256;
+						finalGeneration = published.headGeneration ?? newGen;
+						skippedUnacknowledged = headState.head.generation;
+					} catch (casErr) {
+						const mapped = toSnapshotError(casErr);
+						if (mapped.code === "chain-conflict") {
+							const latest = await storeRef.getHead(chain, { signal: options.signal }).catch(() => undefined);
+							const latestGen = latest?.head.generation ?? headState.head.generation + 1;
+							throw new SnapshotError({
+								code: "chain-conflict",
+								conflict: "head-advanced",
+								headGeneration: latestGen,
+								expectedGeneration: headState.head.generation,
+								...(latest?.head.updatedAt ? { headUpdatedAt: latest.head.updatedAt } : {}),
+								message: formatHeadAdvancedMessage({
+									chain,
+									worktree: mountPoint,
+									headGeneration: latestGen,
+									expectedGeneration: headState.head.generation,
+									headUpdatedAt: latest?.head.updatedAt,
+								}),
+								retryable: false,
+								cause: casErr,
+							});
+						}
+						throw casErr;
+					}
+				}
+			} catch (mountOrCasErr) {
+				if (!(await rollbackLocalSwap()) && backupImagePath) {
+					const failure = toSnapshotError(mountOrCasErr);
+					throw new SnapshotError({
+						code: failure.code,
+						...(failure.conflict !== undefined ? { conflict: failure.conflict } : {}),
+						...(failure.headGeneration !== undefined ? { headGeneration: failure.headGeneration } : {}),
+						...(failure.expectedGeneration !== undefined
+							? { expectedGeneration: failure.expectedGeneration }
+							: {}),
+						...(failure.headUpdatedAt !== undefined ? { headUpdatedAt: failure.headUpdatedAt } : {}),
+						message:
+							`${failure.message} The restored image stays at "${targetImagePath}" because it may have been written to while mounted; ` +
+							`your previous image is kept at "${backupImagePath}". Keep the one you want at "${targetImagePath}", delete the other, then retry.`,
+						retryable: false,
+						cause: mountOrCasErr,
+					});
+				}
+				throw mountOrCasErr;
+			}
+
+			// The clean stamp is the one taken before the mount, while nothing could write the image; the mount's
+			// bookkeeping moves it, and the listing read right after the mount tells that from a write.
+			const restoredStamp = installedMarker.installedStamp;
+			const worktreeListingDigest = mountedListing;
+			await writeChainMarker(stateDir, {
+				version: 2,
+				worktreeId,
+				chain,
+				...(config.storage ? { storageUrl: config.storage } : {}),
+				generation: finalGeneration,
+				snapshotId: finalSnapshotId,
+				manifestSha256: finalManifestSha256,
+				baseId: manifestToApply.base.baseId,
+				baseRawSha256: manifestToApply.base.rawSha256,
+				imagePath: targetImagePath,
+				mountPoint,
+				imageFormat: localFormat,
+				imageBytes: applied.targetSize,
+				engine: manifestToApply.engine,
+				lastRawBdiffSha256: manifestToApply.diff.rawBdiffSha256,
+				...(restoredStamp ? { imageStamp: restoredStamp } : {}),
+				...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+				imageGeneration: finalGeneration,
+				updatedAt: isOlderThanHead ? restoreTimeIso : manifestToApply.createdAt,
+			});
+			await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
+			// The previous image is deleted only once the chain marker durably records the restored one, and only while
+			// its name still holds the file moved aside; otherwise restore.json keeps naming it, so the next open reports it.
+			let backupKept = false;
+			if (backupImagePath) {
+				if (await backupStillOurs(backupImagePath)) {
+					await unlink(backupImagePath).catch(() => {});
+				} else {
+					backupKept = true;
+				}
+				backupImagePath = undefined;
+			}
+			if (!backupKept) await clearRestoreMarker(stateDir);
+
+			return {
+				status: "restored",
+				snapshotId: finalSnapshotId,
+				chain,
+				generation: finalGeneration,
+				baseId: manifestToApply.base.baseId,
+				imagePath: targetImagePath,
+				bytes: manifestToApply.diff.storedBytes,
+				usedReflink: applied.usedReflink,
+				baseCacheHit: ensuredBase.cacheHit,
+				files: 1,
+				ms: Math.round(performance.now() - started),
+				...(skippedUnacknowledged !== undefined ? { skippedUnacknowledged } : {}),
+				omitted: [],
+				notPreserved: [],
+			};
+		}
+	} catch (error) {
+		const err = toSnapshotError(error);
+		if (options.degradeOnError === true) {
+			return {
+				status: "conversation-only",
+				why: "error",
+				message: err.message,
+				error: err,
+			};
+		}
+		if (
+			err.code === "chain-conflict" ||
+			err.code === "base-unavailable" ||
+			err.code === "generation-pruned" ||
+			err.code === "generation-not-found" ||
+			err.code === "generation-not-head" ||
+			err.code === "wrong-base" ||
+			err.code === "corrupt" ||
+			err.code === "privileges" ||
+			err.code === "credentials-missing" ||
+			err.code === "credentials-invalid" ||
+			err.code === "credentials-expired" ||
+			err.code === "access-denied" ||
+			err.code === "unreachable" ||
+			err.code === "throttled" ||
+			err.code === "target-not-empty" ||
+			err.code === "busy" ||
+			err.code === "storage-not-found" ||
+			err.code === "request-rejected"
+		) {
+			throw err;
+		}
+		return {
+			status: "conversation-only",
+			why: "error",
+			message: err.message,
+			error: err,
+		};
+	} finally {
+		if (heartbeat) clearInterval(heartbeat);
+		if (stagedImagePath) await unlink(stagedImagePath).catch(() => {});
+		await slotLock?.release();
+		await worktreeLock?.release();
+		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
+		if (store) await store.close().catch(() => {});
+	}
+}
+
+/**
+ * Forks either:
+ * 1. A stored generation from `options.fromChain` into a brand-new chain (`options.chain` or
+ *    minted `chain-<16-hex>`), leaving the source chain untouched (supporting same-store and
+ *    cross-prefix / two-credential forks safely alongside concurrent garbage collection); OR
+ * 2. This worktree's current local image state (`options.newChain: true` without `options.fromChain`)
+ *    into generation 1 of a brand-new chain — the one-step recovery after `head-advanced`.
+ */
+/** `forkSnapshot` options only the CLI uses. */
+export interface InternalForkSnapshotOptions extends ForkSnapshotOptions, SnapshotCliLayerOptions {
+	/** The flags naming the storage to fork from, a settings layer of their own as `cli` is for the target. */
+	readonly fromCli?: SnapshotSdkOptions;
+	/**
+	 * For `newChain`: detach the worktree to save it and mount it again, as a save run from outside the worktree does,
+	 * where its image folder can't make a quick copy.
+	 */
+	readonly detachToSave?: boolean;
+}
+
+/**
+ * The settings a fork sets for the save or restore it runs, in the layer its caller's settings came in: the CLI's flags
+ * layer for Atomic's CLI, the SDK's otherwise, so a filter of settings sources keeps them with the caller's own.
+ */
+function withForkSettings(
+	options: InternalForkSnapshotOptions,
+	values: SnapshotSdkOptions,
+): { readonly snapshots?: SnapshotSdkOptions; readonly cli?: SnapshotSdkOptions } {
+	return options.cli !== undefined
+		? {
+				cli: { ...options.cli, ...values },
+				...(options.snapshots !== undefined ? { snapshots: options.snapshots } : {}),
+			}
+		: { snapshots: { ...(options.snapshots ?? {}), ...values } };
+}
+
+export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSnapshotReport> {
+	return forkSnapshotInternal(options);
+}
+
+export async function forkSnapshotInternal(options: InternalForkSnapshotOptions): Promise<ForkSnapshotReport> {
+	const started = performance.now();
+	const cwd = resolve(options.into ?? options.cwd ?? process.cwd());
+
+	// Local worktree fork (`atomic snapshots fork --new-chain`): save this worktree's current state
+	// onto generation 1 of a brand-new chain without touching or overwriting the advanced chain!
+	if (!options.fromChain) {
+		if (!options.newChain) {
+			throw new SnapshotError({
+				code: "no-chain",
+				message:
+					"Specify --from-chain <source> to fork a stored generation, or --new-chain to fork this worktree's local state into a new chain.",
+				retryable: false,
+			});
+		}
+		const targetConfig = await resolveEffectiveSnapshotConfig({
+			cwd,
+			agentDir: options.agentDir,
+			env: options.env,
+			cli: options.cli,
+			sdk: options.snapshots,
+			chainOverride: options.chain,
+			requireStorageWhenEnabled: false,
+		});
+		const { stateDir } = await resolveWorktreeStateDir(targetConfig.imageDir, cwd, targetConfig);
+		const priorMarker = await readChainMarker(stateDir);
+		const targetChain = options.chain?.trim() || mintWorktreeChainId();
+		const saved = await saveSnapshotInternal({
+			cwd,
+			chain: targetChain,
+			newChain: true,
+			...(options.detachToSave === true
+				? { reason: "release" as const, keepMounted: true }
+				: { reason: "manual" as const }),
+			imagePath: options.imagePath,
+			baseImagePath: options.baseImagePath,
+			...withForkSettings(options, { on: true, chain: targetChain }),
+			mountController: options.mountController,
+			agentDir: options.agentDir,
+			env: options.env,
+			signal: options.signal,
+		});
+		if (!saved.saved) {
+			throw saved.error;
+		}
+		return {
+			chain: saved.chain,
+			generation: 1,
+			snapshotId: saved.snapshotId,
+			baseId: saved.baseId,
+			forkedFrom: {
+				chain: priorMarker?.chain ?? "local",
+				generation: priorMarker?.generation ?? 0,
+				snapshotId: priorMarker?.snapshotId ?? "",
+			},
+			ms: Math.round(performance.now() - started),
+		};
+	}
+
+	const targetConfig = await resolveEffectiveSnapshotConfig({
+		cwd,
+		agentDir: options.agentDir,
+		env: options.env,
+		cli: options.cli,
+		sdk: options.snapshots,
+		chainOverride: options.chain,
+		requireStorageWhenEnabled: false,
+	});
+	if (!targetConfig.storage) {
+		throw toSnapshotError(snapshotStorageError(targetConfig));
+	}
+	// The fork is restored into the folder after its chain is published, so its image path is checked first.
+	const forkController = options.mountController ?? options.snapshots?.mountController;
+	if (
+		options.imagePath !== undefined &&
+		(options.cwd !== undefined || options.into !== undefined) &&
+		(forkController !== undefined || targetConfig.mountHelper === undefined)
+	) {
+		await assertWorktreeImagePathOption(targetConfig.imageDir, options.imagePath, forkController === undefined);
+	}
+
+	const fromElsewhere = options.fromSnapshots !== undefined || options.fromCli !== undefined;
+	const sourceConfig = fromElsewhere
+		? await resolveEffectiveSnapshotConfig({
+				cwd,
+				agentDir: options.agentDir,
+				env: options.env,
+				cli: options.fromCli,
+				sdk: options.fromSnapshots,
+				requireStorageWhenEnabled: false,
+			})
+		: targetConfig;
+	if (!sourceConfig.storage) {
+		throw toSnapshotError(snapshotStorageError(sourceConfig));
+	}
+
+	const hasExternalBaseStore = targetConfig.baseStorage !== undefined;
+
+	const targetChain = targetConfig.chain?.trim() || mintWorktreeChainId();
+	const targetStore = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(targetConfig, options.env));
+	const sameStore = sourceConfig.storage === targetConfig.storage && !fromElsewhere;
+	const sourceStore = sameStore
+		? targetStore
+		: await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(sourceConfig, options.env));
+
+	const tmpRoot = join(targetConfig.imageDir, ".atomic-fork-tmp");
+	let tempDir: string | undefined;
+
+	try {
+		// 1. Refuse immediately if target chain already has a live head!
+		const existingTargetHead = await targetStore.getHead(targetChain, { signal: options.signal });
+		if (existingTargetHead) {
+			throw new SnapshotError({
+				code: "chain-conflict",
+				conflict: "head-advanced",
+				headGeneration: existingTargetHead.head.generation,
+				expectedGeneration: 0,
+				headUpdatedAt: existingTargetHead.head.updatedAt,
+				message: `Target fork chain "${targetChain}" already has a live head (generation ${existingTargetHead.head.generation}); fork refuses to overwrite an existing chain.`,
+				retryable: false,
+			});
+		}
+
+		// 2. Read source chain head & resolve target generation manifest.
+		const sourceHead = await sourceStore.getHead(options.fromChain, { signal: options.signal });
+		if (!sourceHead) {
+			if (options.generation !== undefined || options.snapshotId !== undefined) {
+				throw notFoundOnEmptyChain(
+					{ generation: options.generation, snapshotId: options.snapshotId },
+					options.fromChain,
+				);
+			}
+			throw new SnapshotError({
+				code: "base-unavailable",
+				message: `Source chain "${options.fromChain}" has no snapshots to fork.`,
+				retryable: false,
+			});
+		}
+		assertValidChainHead(sourceHead.head, options.fromChain);
+		const sourceHeadManifest = await loadImageManifestV3(
+			sourceStore,
+			sourceHead.head.snapshotId,
+			sourceHead.head.manifestSha256,
+			options.signal,
+			{ chain: options.fromChain, generation: sourceHead.head.generation, isHead: true },
+		);
+		assertHeadMatchesManifest(options.fromChain, sourceHead.head, sourceHeadManifest);
+		const sourceHistory = extractChainHistory(
+			sourceHeadManifest,
+			sourceHead.head.generation,
+			sourceHead.head.manifestSha256,
+		);
+		const sourceRecord =
+			options.generation !== undefined || options.snapshotId !== undefined
+				? findGenerationRecord(
+						sourceHistory,
+						{ generation: options.generation, snapshotId: options.snapshotId },
+						options.fromChain,
+					)
+				: sourceHistory[sourceHistory.length - 1]!;
+
+		const sourceManifest =
+			sourceRecord.snapshotId === sourceHeadManifest.snapshotId
+				? sourceHeadManifest
+				: await loadImageManifestV3(
+						sourceStore,
+						sourceRecord.snapshotId,
+						sourceRecord.manifestSha256,
+						options.signal,
+						{ chain: options.fromChain, generation: sourceRecord.generation },
+					);
+		assertHistoryRecordMatchesManifest(options.fromChain, sourceRecord, sourceManifest);
+		if (options.cwd !== undefined || options.into !== undefined) {
+			// The fork is restored into a worktree below: refuse before publishing anything when its disk can't hold the image.
+			const restoredImageFolder = options.imagePath
+				? dirname(resolve(options.imagePath))
+				: (await resolveWorktreeStateDir(targetConfig.imageDir, cwd, targetConfig)).stateDir;
+			await assertImageHostRoom(restoredImageFolder, sourceManifest.imageBytes);
+		}
+
+		// 3. Copy missing objects (chunks, plus base when using single-prefix storage) into target prefix
+		//    with SHA-256 verification and publish through `publishSnapshot` (manifest last, post-manifest
+		//    re-stamp, gen-1 `If-None-Match` head CAS).
+		await ensurePrivateStateFolder(targetConfig.imageDir);
+		await mkdir(tmpRoot, { recursive: true });
+		await sweepStalePidTempEntries(tmpRoot, "fork-");
+		tempDir = await mkdtemp(join(tmpRoot, `fork-${await tempOwnerName()}-`));
+
+		const requiredObjects: { readonly key: string; readonly sha256: string; readonly size: number }[] = [
+			...(hasExternalBaseStore
+				? []
+				: [
+						{
+							key: sourceManifest.base.compactKey,
+							sha256: sourceManifest.base.compactSha256,
+							size: sourceManifest.base.compactBytes,
+						},
+					]),
+			...sourceManifest.diff.chunks.map((c) => ({
+				key: c.dataKey,
+				sha256: c.dataSha256,
+				size: c.dataBytes,
+			})),
+		];
+		const uniqueObjects = [...new Map(requiredObjects.map((o) => [o.key, o])).values()];
+
+		const blobsToPublish: PublishSnapshotBlobInput[] = [];
+		const restampTrackers: {
+			readonly key: string;
+			readonly sha256: string;
+			readonly size: number;
+			readonly stampMs: number | undefined;
+		}[] = [];
+
+		await runBounded(
+			uniqueObjects,
+			16,
+			async (obj): Promise<void> => {
+				// If object ALREADY exists in target prefix, re-stamp it (Rule 1) instead of copying!
+				const targetTouched = await targetStore.touch(obj.key, {
+					expectedSha256: obj.sha256,
+					signal: options.signal,
+				});
+				if (targetTouched) {
+					const meta = await targetStore.head(obj.key, { signal: options.signal });
+					restampTrackers.push({
+						key: obj.key,
+						sha256: obj.sha256,
+						size: obj.size,
+						stampMs: meta?.lastModified ? meta.lastModified.getTime() : undefined,
+					});
+					return;
+				}
+				// Missing from target prefix: fetch & verify exact SHA-256 from source store, aborting if missing!
+				const tmpObjPath = join(tempDir!, `obj-${randomUUID()}.tmp`);
+				const found = await sourceStore.getToFile(obj.key, tmpObjPath, {
+					expectedSha256: obj.sha256,
+					signal: options.signal,
+				});
+				if (!found) {
+					throw new SnapshotError({
+						code: "base-unavailable",
+						message: `Cannot fork chain "${options.fromChain}" generation ${sourceRecord.generation}: source object "${obj.key}" is missing (it may have been pruned; retry the fork).`,
+						retryable: true,
+					});
+				}
+				blobsToPublish.push({
+					sha256: obj.sha256,
+					size: obj.size,
+					source: { filePath: tmpObjPath, size: obj.size },
+				});
+			},
+			options.signal,
+		);
+
+		const createdAt = new Date().toISOString();
+		const forkedSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`fork\0${createdAt}\0${sourceManifest.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
+		const forkedFrom = {
+			chain: options.fromChain,
+			generation: sourceRecord.generation,
+			snapshotId: sourceRecord.snapshotId,
+		};
+		const forkedManifest: BlockdiffImageManifestV3 = {
+			...withoutLineage(sourceManifest),
+			chain: targetChain,
+			snapshotId: forkedSnapshotId,
+			generation: 1,
+			baseId: sourceManifest.base.baseId,
+			createdAt,
+			forkedFrom,
+			history: [],
+			blobs: hasExternalBaseStore
+				? [...new Set(sourceManifest.diff.chunks.map((c) => c.dataKey))].sort()
+				: sourceManifest.blobs,
+		};
+		validateImageManifestV3(forkedManifest, forkedSnapshotId);
+		const forkedManifestBytes = new TextEncoder().encode(JSON.stringify(forkedManifest));
+		const forkedManifestKey = manifestObjectKey(forkedSnapshotId);
+		const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
+		let manifestTimeMs: number | undefined;
+
+		const guardedTargetStore: SnapshotObjectStore = {
+			storageType: targetStore.storageType,
+			url: targetStore.url,
+			usesHostCredential: targetStore.usesHostCredential,
+			putIfAbsent: async (key, data, putOpts) => {
+				const res = await targetStore.putIfAbsent(key, data, putOpts);
+				if (key === forkedManifestKey) {
+					if (res.storeNow !== undefined) {
+						manifestTimeMs = res.storeNow.getTime();
+					} else {
+						const mHead = await targetStore
+							.head(forkedManifestKey, { signal: options.signal })
+							.catch(() => undefined);
+						manifestTimeMs = mHead?.lastModified ? mHead.lastModified.getTime() : Number.POSITIVE_INFINITY;
+					}
+				}
+				return res;
+			},
+			get: (key, opts) => targetStore.get(key, opts),
+			getToFile: (key, dest, opts) => targetStore.getToFile(key, dest, opts),
+			head: (key, opts) => targetStore.head(key, opts),
+			touch: (key, opts) => targetStore.touch(key, opts),
+			list: (prefix, opts) => targetStore.list(prefix, opts),
+			listPage: (prefix, opts) => targetStore.listPage(prefix, opts),
+			deleteMany: (targets, opts) => targetStore.deleteMany(targets, opts),
+			getHead: (c, opts) => targetStore.getHead(c, opts),
+			compareAndSwapHead: async (c, headVal, opts) => {
+				if (manifestTimeMs !== undefined && restampTrackers.length > 0) {
+					await runBounded(
+						restampTrackers,
+						16,
+						async (t): Promise<void> => {
+							if (
+								Number.isFinite(manifestTimeMs) &&
+								t.stampMs !== undefined &&
+								manifestTimeMs! - t.stampMs < halfGraceMs
+							) {
+								return;
+							}
+							const ok = await targetStore.touch(t.key, {
+								expectedSha256: t.sha256,
+								signal: options.signal,
+							});
+							if (!ok) {
+								throw new SnapshotError({
+									code: "base-unavailable",
+									message: `Fork target object "${t.key}" disappeared before head publish; fork aborted safely.`,
+									retryable: true,
+								});
+							}
+						},
+						options.signal,
+					);
+				}
+				return targetStore.compareAndSwapHead(c, headVal, opts);
+			},
+			close: () => targetStore.close(),
+		};
+
+		await publishSnapshot(guardedTargetStore, {
+			snapshotId: forkedSnapshotId,
+			blobs: blobsToPublish,
+			manifestBytes: forkedManifestBytes,
+			chain: {
+				chainId: targetChain,
+				writerId: defaultWriterId(),
+				baseFingerprint: sourceManifest.base.rawSha256,
+				expectedHeadGeneration: 0,
+				updatedAt: createdAt,
+			},
+			signal: options.signal,
+		});
+
+		let restored: SnapshotRestoreReport | undefined;
+		if (options.cwd !== undefined || options.into !== undefined) {
+			restored = await restoreSnapshotInternal({
+				cwd: options.cwd ?? cwd,
+				into: options.into,
+				chain: targetChain,
+				imagePath: options.imagePath,
+				expect: options.expect,
+				verifyBase: options.verifyBase,
+				...withForkSettings(options, { on: true, storage: targetConfig.storage }),
+				mountController: options.mountController,
+				agentDir: options.agentDir,
+				env: options.env,
+				onProgress: options.onProgress,
+				signal: options.signal,
+			});
+		}
+
+		return {
+			chain: targetChain,
+			generation: 1,
+			snapshotId: forkedSnapshotId,
+			baseId: sourceManifest.base.baseId,
+			forkedFrom,
+			...(restored ? { restored } : {}),
+			ms: Math.round(performance.now() - started),
+		};
+	} finally {
+		// Windows refuses to remove a file another program still holds, such as an antivirus scan of a download that
+		// just finished: retry for about a second and a half before giving up.
+		if (tempDir) await rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
+		await targetStore.close().catch(() => {});
+		if (!sameStore) await sourceStore.close().catch(() => {});
+	}
+}

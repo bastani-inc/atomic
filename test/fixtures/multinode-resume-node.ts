@@ -75,7 +75,7 @@ async function record(args: RecordArgs): Promise<void> {
 		fauxAssistantMessage(`wrote ${args.file}`),
 	]);
 	await harness.session.prompt("write the file");
-	emit({ sessionId: sessionManager.getSessionId(), snapshots: sessionManager.getLatestWorktreeSnapshots().size });
+	emit({ sessionId: sessionManager.getSessionId() });
 	await new Promise(() => {});
 }
 
@@ -99,7 +99,6 @@ async function sdkOpen(args: SdkOpenArgs): Promise<void> {
 	const cwd = session.sessionManager.getCwd();
 	emit({
 		cwd: realpathSync(cwd),
-		mappings: session.sessionManager.getWorktreeRootMappings(),
 		readFile: readFileSync(join(cwd, args.readFile), "utf8"),
 	});
 	await session.dispose();
@@ -119,7 +118,7 @@ async function resume(args: ResumeArgs): Promise<void> {
 	if (opened === "cancelled") throw new Error("resume was cancelled");
 	const { sessionManager, notices } = opened;
 	if (args.openOnly) {
-		emit({ cwd: sessionManager.getCwd(), notices, mappings: sessionManager.getWorktreeRootMappings() });
+		emit({ cwd: sessionManager.getCwd(), notices });
 		await sessionManager.getSessionStore().close();
 		return;
 	}
@@ -138,7 +137,6 @@ async function resume(args: ResumeArgs): Promise<void> {
 	emit({
 		cwd: realpathSync(sessionManager.getCwd()),
 		notices,
-		mappings: sessionManager.getWorktreeRootMappings(),
 		userMessages: sessionManager
 			.getEntries()
 			.filter((entry) => entry.type === "message" && entry.message.role === "user").length,

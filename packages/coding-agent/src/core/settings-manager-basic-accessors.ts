@@ -10,10 +10,16 @@ import { resolveDefaultTools, resolveDefaultToolsWith } from "./settings-merge.j
 import type { Settings } from "./settings-schema.ts";
 import type { CompactionSettings, TransportSetting } from "./settings-types.ts";
 import { CACHE_WARMING_MODES, type CacheWarmingMode } from "./settings-types.ts";
+import {
+	type RawSnapshotSettingsInput,
+	type ResolvedSnapshotStorageConfig,
+	resolveSnapshotStorageConfig,
+	resolveSnapshotsOnRequest,
+	type SnapshotConfigResolutionInput,
+	type SnapshotSettingLayer,
+} from "./snapshot-storage/config.js";
+import { parseSnapshotStorageUrl } from "./snapshot-storage/url.js";
 import { validateDecisionModelFormat } from "./structured-output/resolver.js";
-import type { WorktreePoolSettings } from "./worktree-snapshot/pool.ts";
-import { resolveWorktreeSnapshotSettings } from "./worktree-snapshot/settings.ts";
-import type { WorktreeSnapshotSettings } from "./worktree-snapshot/types.ts";
 
 type CompactionModel = Pick<Model<string>, "provider" | "id">;
 
@@ -104,16 +110,28 @@ interface SettingsManagerBasicAccessors {
 	getBranchSummarySettings(): { reserveTokens: number; skipPrompt: boolean };
 	getBranchSummarySkipPrompt(): boolean;
 	getSessionSummarySettings(): { enabled: boolean };
-	/** Merged `snapshots.*` settings; throws WorkspaceConfigError (source "settings") for an invalid value. */
-	getWorktreeSnapshotSettings(): WorktreeSnapshotSettings;
-	/** `snapshots.pool.*` settings; an invalid value falls back to its default, so a resume is never refused for it. */
-	getWorktreePoolSettings(): WorktreePoolSettings;
+	/** Resolves effective snapshot storage config across global/project settings, env, CLI, SDK, and RPC layers. */
+	getSnapshotStorageConfig(
+		overrides?: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">,
+		options?: { readonly requireStorageWhenEnabled?: boolean },
+	): ResolvedSnapshotStorageConfig;
+	/** Whether the highest layer turns snapshots on, read leniently for `status` when other settings do not resolve. */
+	getSnapshotsOnRequest(
+		overrides?: Pick<SnapshotConfigResolutionInput, "env" | "cli" | "sdk" | "rpc" | "agentDir" | "cwd">,
+	): { readonly on: boolean; readonly source: SnapshotSettingLayer };
 	/**
-	 * Deprecated `resume.setupCommand` from the global settings, trimmed; undefined when unset or blank. It runs as one
-	 * global maintenance step of the blueprint build. A project's own value is ignored: it would run a
-	 * repository-chosen command on a machine that never trusted the repository.
+	 * Persists whether snapshots are on (as `snapshots.on`, removing the ignored 0.10 key `snapshots.enabled`),
+	 * `snapshots.storage`, or `snapshots.chain` to global or project settings.json.
 	 */
-	getResumeSetupCommand(): string | undefined;
+	setSnapshotStorageSettings(
+		patch: {
+			readonly on?: boolean;
+			readonly storage?: string | null;
+			readonly chain?: string | null;
+		},
+		scope?: "global" | "project",
+		options?: { readonly persist?: boolean },
+	): void;
 	/**
 	 * `resume.waitForBlueprint`: `"prompt"` holds the session until the blueprint build ends; `"tools"` holds only its
 	 * tool calls. Unset, it is `"prompt"` for a session with a UI (`interactive`, the default) and `"tools"` without one.
@@ -548,23 +566,78 @@ const basicAccessors: SettingsManagerBasicAccessors = {
 		};
 	},
 
-	getWorktreeSnapshotSettings() {
-		return resolveWorktreeSnapshotSettings(settingsInternals(this).settings.snapshots, "settings", "snapshots");
+	getSnapshotStorageConfig(overrides, options) {
+		const state = settingsInternals(this);
+		return resolveSnapshotStorageConfig(
+			{
+				globalSettings: state.globalSettings.snapshots as RawSnapshotSettingsInput | undefined,
+				projectSettings: state.projectSettings.snapshots as RawSnapshotSettingsInput | undefined,
+				projectTrusted: state.projectTrusted,
+				...overrides,
+			},
+			options,
+		);
 	},
 
-	getWorktreePoolSettings() {
-		const configured = settingsInternals(this).settings.snapshots?.pool?.maxIdlePerRepository;
-		return {
-			maxIdlePerRepository:
-				Number.isSafeInteger(configured) && (configured as number) >= 0
-					? (configured as number)
-					: SETTINGS_DEFAULTS.snapshots.pool.maxIdlePerRepository,
+	getSnapshotsOnRequest(overrides) {
+		const state = settingsInternals(this);
+		return resolveSnapshotsOnRequest({
+			globalSettings: state.globalSettings.snapshots as RawSnapshotSettingsInput | undefined,
+			projectSettings: state.projectSettings.snapshots as RawSnapshotSettingsInput | undefined,
+			projectTrusted: state.projectTrusted,
+			...overrides,
+		});
+	},
+
+	setSnapshotStorageSettings(patch, scope = "global", options) {
+		const state = settingsInternals(this);
+		if (patch.storage !== undefined && patch.storage !== null) {
+			parseSnapshotStorageUrl(patch.storage, scope === "project" ? "project" : "global", "snapshots.storage");
+		}
+		const applyPatch = (existing: Settings["snapshots"] | undefined): NonNullable<Settings["snapshots"]> => {
+			const next: Record<string, unknown> = { ...(existing ?? {}) };
+			if (patch.on !== undefined) {
+				next.on = patch.on;
+				delete next.enabled;
+			}
+			if (patch.storage === null) delete next.storage;
+			else if (patch.storage !== undefined) {
+				next.storage = parseSnapshotStorageUrl(
+					patch.storage,
+					scope === "project" ? "project" : "global",
+					"snapshots.storage",
+				).canonicalUrl;
+			}
+			if (patch.chain === null) delete next.chain;
+			else if (patch.chain !== undefined) next.chain = patch.chain;
+			return next as NonNullable<Settings["snapshots"]>;
 		};
-	},
 
-	getResumeSetupCommand() {
-		const command = settingsInternals(this).globalSettings.resume?.setupCommand?.trim();
-		return command ? command : undefined;
+		if (options?.persist === false) {
+			if (scope === "project") {
+				state.assertProjectTrustedForWrite();
+				state.projectSettings = {
+					...state.projectSettings,
+					snapshots: applyPatch(state.projectSettings.snapshots),
+				};
+			} else {
+				state.globalSettings.snapshots = applyPatch(state.globalSettings.snapshots);
+			}
+			state.settings = state.mergeEffectiveSettings();
+			return;
+		}
+
+		if (scope === "project") {
+			state.markProjectModified("snapshots");
+			state.saveProjectSettings({
+				...state.projectSettings,
+				snapshots: applyPatch(state.projectSettings.snapshots),
+			});
+			return;
+		}
+		state.globalSettings.snapshots = applyPatch(state.globalSettings.snapshots);
+		state.markModified("snapshots");
+		state.save();
 	},
 
 	getResumeWaitForBlueprint(interactive = true) {

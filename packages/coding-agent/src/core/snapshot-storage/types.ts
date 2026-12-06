@@ -61,6 +61,12 @@ export interface SnapshotGetOptions {
 	 */
 	readonly expectedSha256?: string | null;
 	readonly signal?: AbortSignal;
+	/**
+	 * Called, for a read of the whole object, with the version of the response whose bytes `get` returns (its ETag, or
+	 * its GCS generation) when the store reports one. A caller that checks those bytes can then vouch for exactly that
+	 * version, never one an earlier `head` saw.
+	 */
+	readonly onVersion?: (version: { readonly etag?: string; readonly generation?: string }) => void;
 }
 
 export interface SnapshotGetToFileOptions {
@@ -191,25 +197,6 @@ export interface SnapshotObjectStore {
 	/** Overwrites one fixed `.atomic-probe` key under the prefix without listing or deleting (`sp=rcw` safe). */
 	writeProbe?(payload: Uint8Array, signal?: AbortSignal): Promise<void>;
 	close(): Promise<void>;
-}
-
-/**
- * Small pointer recorded in the session database (NoSnapshotDataInSessionDB).
- */
-export interface SnapshotSessionPointer {
-	readonly version: 2;
-	readonly snapshotId: string;
-	readonly root: string;
-	readonly storageUrl: string;
-	readonly manifestKey: string;
-	readonly manifestSha256: string;
-	readonly baseFingerprint: string;
-	readonly head: string;
-	readonly branch: string | null;
-	readonly remotes: readonly string[];
-	readonly engine: string;
-	readonly envHash: string;
-	readonly capturedAt: string;
 }
 
 export interface SnapshotStorageTuning {

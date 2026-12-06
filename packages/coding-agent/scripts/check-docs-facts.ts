@@ -553,7 +553,13 @@ function checkCommands(context: Context, doc: DocFile, line: Line): void {
 		// `atomic snapshots`, `atomic snapshots help` and `atomic snapshots base [--help]` print the help text.
 		const helpOnly = (word: string | undefined) => word === undefined || word === "help" || word.startsWith("-");
 		if (first === "snapshots" && !helpOnly(second) && facts.snapshotFlags.size > 0) {
-			scope = second === "base" ? (helpOnly(words[3]) ? undefined : `base ${words[3]}`) : second;
+			// `atomic snapshots base ACTION` and `atomic snapshots host VERB` name their command in the next word.
+			scope =
+				second === "base" || second === "host"
+					? helpOnly(words[3])
+						? undefined
+						: `${second} ${words[3]}`
+					: second;
 			if (scope !== undefined && /^[a-z][a-z -]*$/.test(scope) && !facts.snapshotFlags.has(scope) && !removal) {
 				report(
 					context,
@@ -1822,11 +1828,18 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 	const snapshotsCli = text("packages/coding-agent/src/cli/snapshots-command.ts");
 	const worktreeList = /WORKTREE_SUBCOMMANDS[^=]*=\s*new Set\(\[([^\]]*)\]/.exec(snapshotsCli);
 	const blocks = [...snapshotsCli.matchAll(/if \(subcommand === "([a-z-]+)"\)/g)];
+	// Flags a parser names through a constant of the file, such as `EXPECT_BASE_FLAGS[arg]`.
+	const flagConstants = [...snapshotsCli.matchAll(/^const ([A-Z][A-Z0-9_]*) = \{\n([\s\S]*?)\n\} as const;/gm)].map(
+		(constant) => ({ name: constant[1]!, flags: [...constant[2]!.matchAll(/"(--[a-z0-9-]+)":/g)].map((m) => m[1]!) }),
+	);
 	blocks.forEach((block, index) => {
 		const body = snapshotsCli.slice(block.index, blocks[index + 1]?.index ?? snapshotsCli.length);
 		const add = (name: string, part: string) => {
 			const flags = snapshotFlags.get(name) ?? new Set<string>();
-			for (const match of part.matchAll(/"(--[a-z-]+)"/g)) flags.add(match[1]!);
+			for (const match of part.matchAll(/"(--[a-z0-9-]+)"/g)) flags.add(match[1]!);
+			for (const constant of flagConstants) {
+				if (part.includes(`${constant.name}[`)) for (const flag of constant.flags) flags.add(flag);
+			}
 			snapshotFlags.set(name, flags);
 		};
 		if (block[1] !== "base") {
@@ -1839,6 +1852,16 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 			for (const name of action[0].match(/"([a-z]+)"/g) ?? []) add(`base ${name.slice(1, -1)}`, part);
 		});
 	});
+	// `atomic snapshots host VERB` runs the command HOST_VERBS maps it to, with that command's flags, and takes
+	// `--worktree` where that command does.
+	const worktreeCommands = new Set([...(worktreeList?.[1] ?? "").matchAll(/"([a-z-]+)"/g)].map((m) => m[1]!));
+	const hostVerbs = /const HOST_VERBS\b[\s\S]*?Object\.entries\(\{([\s\S]*?)\}\)/.exec(snapshotsCli)?.[1] ?? "";
+	for (const verb of hostVerbs.matchAll(/([a-z]+): \[([^\]]*)\]/g)) {
+		const command = [...verb[2]!.matchAll(/"([a-z]+)"/g)].map((word) => word[1]).join(" ");
+		const flags = snapshotFlags.get(command);
+		if (flags === undefined) continue;
+		snapshotFlags.set(`host ${verb[1]}`, new Set([...flags, ...(worktreeCommands.has(command) ? ["--worktree"] : [])]));
+	}
 
 	const definedAt = new Map<string, Location>();
 	// The RpcCommand union and the unions it names, such as AgentViewRpcCommand.

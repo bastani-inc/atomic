@@ -9,6 +9,7 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { GitSandbox, gitConfigPath } from "../../../test/helpers/git-sandbox.js";
 import {
 	isGone,
 	type RecordedProcess,
@@ -18,7 +19,6 @@ import {
 	waitUntilGone,
 } from "../../../test/helpers/recorded-process.js";
 import { bunExecutable, spawnProcess } from "../../../test/helpers/runtime.js";
-import { GitSandbox, gitConfigPath } from "../../../test/helpers/worktree-snapshot.js";
 
 /** Controls fake native containment / descendant holding / creation-time termination for cross-platform unit tests. */
 const fakes = vi.hoisted(() => ({
@@ -204,7 +204,7 @@ const { nativeProcessCreationTime, processStartToken } = await import("../src/co
 const { getPowerShellConfig } = await import("../src/utils/shell.js");
 const { resolveGit } = await import("../src/utils/tools-manager.ts");
 const { runWorkspaceProcess } = await import("../src/core/workspace/process.ts");
-const { runGit, setWorktreeSnapshotGit } = await import("../src/core/worktree-snapshot/git.ts");
+const { runGit, setWorktreeSnapshotGit } = await import("../src/core/resume/git.ts");
 const { renameWithRetry } = await import("../src/core/rename-retry.ts");
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
