@@ -323,8 +323,13 @@ async function checkCredentialBinding(provider: OAuthClientProvider, current: OA
 		if (bound) throw new OAuthAuthorizationServerChangedError(bound, current);
 		throw new OAuthCredentialsDiscardedError(UNRECORDED_ISSUER_REASON);
 	}
-	await provider.invalidateCredentials("all");
-	if (bound) throw new OAuthAuthorizationServerChangedError(bound, current);
+	if (bound) {
+		await provider.invalidateCredentials("all");
+		throw new OAuthAuthorizationServerChangedError(bound, current);
+	}
+	// The pending sign-in (PKCE verifier and where it started) stays: it has its own check.
+	await provider.invalidateCredentials("tokens");
+	await provider.invalidateCredentials("client");
 	// A client the user configured stays, and goes on to sign in; saved tokens or a registered client don't.
 	if (tokens || (await provider.clientInformation())?.client_id !== client?.client_id)
 		throw new OAuthCredentialsDiscardedError(UNRECORDED_ISSUER_REASON);
