@@ -108,7 +108,7 @@ Run results report each subagent's Intercom target as `Run intercom target` or `
 
 ### Delivery ordering
 
-In standard interactive and background sessions, single and parallel subagent launches run without cancelling siblings. An `intercom` `ask` returns at delivery and delivers late replies as messages in the same subagent; a `contact_supervisor` decision or interview waits only inside the requesting subagent and resumes that subagent when answered. Sends and progress updates wait for no reply: each returns once the recipient's session saves the message, which can take up to 2 minutes while that session is busy (see [Delivery receipts and crash recovery](#delivery-receipts-and-crash-recovery)).
+In standard interactive and background sessions, single and parallel subagent launches run without cancelling siblings. An `intercom` `ask` returns at delivery and delivers late replies as messages in the same subagent; a `contact_supervisor` decision or interview waits only inside the requesting subagent and resumes that subagent when answered. Sends and progress updates wait for no reply. A send to a live recipient does wait for the recipient to confirm it saved the message, for up to about 2 minutes while the recipient is busy; a queued or refused send returns without that confirmation, and one still unconfirmed when the window ends returns as uncertain (see [Delivery receipts and crash recovery](#delivery-receipts-and-crash-recovery)).
 
 Queued messages from a subagent arrive before its completion notice. Delivery retries never rerun work or change its outcome, and messages from one sender always arrive in order whether delivered immediately or queued until idle.
 
