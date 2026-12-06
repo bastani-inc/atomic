@@ -37,6 +37,7 @@ import {
 	createSessionSnapshotsHandle,
 	saveTurnEndSnapshotIfEnabled,
 	setRuntimeSnapshotsOverride,
+	snapshotsMayBeOnAfterOpen,
 } from "./agent-session-snapshots.js";
 import { agentSessionStateMethods } from "./agent-session-state.ts";
 import { agentSessionSummaryMethods, type SessionSummaryRun } from "./agent-session-summary.ts";
@@ -336,6 +337,7 @@ class AgentSessionBase {
 	protected _snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
 	protected _rpcSnapshotsOverride?: import("./snapshots/types.js").SnapshotSdkOptions;
 	protected readonly _snapshotNotices: import("./agent-session-snapshots.js").SessionSnapshotNotices;
+	protected _snapshotsMayBeOn: boolean;
 	readonly snapshots: import("./snapshots/types.js").AgentSessionSnapshotsHandle;
 	get cacheWarmingStatus(): import("./cache-warmer.ts").CacheWarmingStatus | undefined {
 		return this._cacheWarmer?.status;
@@ -412,6 +414,7 @@ class AgentSessionBase {
 		this._modelRuntime = config.modelRuntime;
 		this._snapshotsOptions = config.snapshotsOptions;
 		this._snapshotNotices = createSessionSnapshotNotices(config.snapshotOpening);
+		this._snapshotsMayBeOn = snapshotsMayBeOnAfterOpen(config.snapshotOpening);
 		this.snapshots = createSessionSnapshotsHandle(this as unknown as AgentSessionInternalSurface);
 		this._cacheWarmer = config.cacheWarmer;
 		if (this._cacheWarmer)

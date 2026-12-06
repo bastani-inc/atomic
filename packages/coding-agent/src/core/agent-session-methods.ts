@@ -724,6 +724,11 @@ export interface AgentSessionInternalSurface extends AgentSessionMethodSurface, 
 	_snapshotsOptions?: import("./snapshots/types.js").SnapshotSdkOptions;
 	_rpcSnapshotsOverride?: import("./snapshots/types.js").SnapshotSdkOptions;
 	readonly _snapshotNotices: import("./agent-session-snapshots.js").SessionSnapshotNotices;
+	/**
+	 * Whether snapshots may be on: false once the session opened with them off or without storage, or a turn end found
+	 * them so, until `set_snapshots` or `/reload`. While false, a turn end reads no settings file.
+	 */
+	_snapshotsMayBeOn: boolean;
 	readonly _reissuedToolCallIds: Set<string>;
 	_lastAssistantToolResults: AgentMessage[];
 	_lastActivityOutcome: AgentActivityOutcome;

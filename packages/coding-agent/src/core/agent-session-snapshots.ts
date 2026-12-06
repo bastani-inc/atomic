@@ -103,6 +103,17 @@ export function recordSessionSnapshotCheck(
 	session._snapshotNotices.lastCheck = { ...check, at: new Date().toISOString() };
 }
 
+/**
+ * Whether snapshots may be on in a session that opened with `open`. The open resolved the snapshot settings once: they
+ * were off, or on without storage, only when it came back conversation-only for that reason. A session that opened no
+ * snapshots (a host whose engine child opens them) saves none either.
+ */
+export function snapshotsMayBeOnAfterOpen(open: SessionSnapshotsOpening | undefined): boolean {
+	const report = open?.report;
+	if (report === undefined) return false;
+	return !(report.status === "conversation-only" && (report.why === "snapshots-off" || report.why === "no-storage"));
+}
+
 export function createSessionSnapshotNotices(open: SessionSnapshotsOpening | undefined): SessionSnapshotNotices {
 	const report = open?.report;
 	return {
@@ -820,7 +831,13 @@ export async function saveSnapshotAtSessionEnd(
 
 export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message: AssistantMessage): Promise<void> {
 	const internal = this as unknown as AgentSessionInternalSurface;
-	let active = false;
+	// Snapshots were off (or on without storage) when the session opened, or when a turn end last looked: like every
+	// other setting, turning them on applies after `/reload`, `set_snapshots` or in a new session. A turn end reads no
+	// settings file meanwhile, so it costs nothing and the run goes on at once.
+	if (!internal._snapshotsMayBeOn) return;
+	// They may be on: read the settings again before saving, so snapshots turned off from another shell (`atomic
+	// snapshots off`) save nothing from the next turn on.
+	let active: boolean;
 	try {
 		const config = await resolveEffectiveSnapshotConfig({
 			cwd: internal._cwd,
@@ -831,10 +848,14 @@ export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message:
 		});
 		active = config.active;
 	} catch {
-		// Settings that do not resolve were reported when the session opened; nothing is saved.
+		// Settings that do not resolve were reported when the session opened; nothing is saved this time.
+		return;
 	}
 	// Off, or on without valid storage: nothing is written and nothing is repeated; the open notice said why.
-	if (!active) return;
+	if (!active) {
+		internal._snapshotsMayBeOn = false;
+		return;
+	}
 	// Where a save would detach the worktree, or its image folder can't make a quick copy, the session saves when it
 	// sleeps or closes instead; status says so.
 	const turnEnd = await turnEndSnapshotSupport({
@@ -857,6 +878,8 @@ export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message:
 export function setRuntimeSnapshotsOverride(this: AgentSession, override: SnapshotSdkOptions | undefined): void {
 	const internal = this as unknown as AgentSessionInternalSurface;
 	internal._rpcSnapshotsOverride = override;
-	// New settings from the host get a fresh start: a failure reported before may no longer apply.
+	// New settings from the host get a fresh start: a failure reported before may no longer apply, and the next turn end
+	// reads the settings again.
 	internal._snapshotNotices.reportedCodes.clear();
+	internal._snapshotsMayBeOn = true;
 }

@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { type AgentSessionEvent, AuthStorage, createAgentSession, ModelRuntime, SessionManager } from "@bastani/atomic";
-import { fauxAssistantMessage, fauxText, fauxToolCall, registerFauxProvider } from "@bastani/atomic-ai/compat";
+import {
+	fauxAssistantMessage,
+	fauxText,
+	fauxToolCall,
+	getApiProvider,
+	registerApiProvider,
+	registerFauxProvider,
+} from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test, vi } from "vitest";
 
 const turnEnd = vi.hoisted(() => ({
@@ -26,6 +34,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 });
 
 const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+const { runSnapshotsCommand } = await import("../../packages/coding-agent/src/cli/snapshots-command.js");
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -73,9 +82,14 @@ const saved = (generation: number) => ({
 	ms: 1,
 });
 
-async function activeSession() {
+/**
+ * A session with a write tool. By default snapshots are on through the SDK; `options.settings` instead writes the
+ * global settings file before the session opens, as a person's settings would, and opens without SDK snapshot options.
+ */
+async function activeSession(options: { readonly settings?: Record<string, unknown> } = {}) {
 	const cwd = makeTempDir("atomic-turn-end-cwd-");
 	const agentDir = makeTempDir("atomic-turn-end-agent-");
+	if (options.settings !== undefined) writeFileSync(join(agentDir, "settings.json"), JSON.stringify(options.settings));
 	const faux = registerFauxProvider();
 	cleanups.push(() => faux.unregister());
 	const authStorage = AuthStorage.inMemory();
@@ -94,7 +108,9 @@ async function activeSession() {
 		model,
 		tools: ["write"],
 		builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
-		snapshots: { on: true, storage: pathToFileURL(makeTempDir("atomic-turn-end-store-")).href },
+		...(options.settings === undefined
+			? { snapshots: { on: true, storage: pathToFileURL(makeTempDir("atomic-turn-end-store-")).href } }
+			: {}),
 	});
 	cleanups.push(() => created.session.dispose());
 	const events: AgentSessionEvent[] = [];
@@ -120,7 +136,40 @@ async function activeSession() {
 	};
 	const snapshotEvents = () =>
 		events.filter((event) => event.type === "snapshot_save_failed" || event.type === "snapshot_saved");
-	return { turn, reply, failedCall, snapshotEvents };
+	/** `/reload`, which resets the model API providers: the faux one is registered again afterwards. */
+	const reload = async () => {
+		const provider = getApiProvider(model.api);
+		await created.session.reload();
+		if (provider !== undefined && getApiProvider(model.api) === undefined) registerApiProvider(provider);
+	};
+	return { turn, reply, failedCall, snapshotEvents, reload, cwd, agentDir };
+}
+
+/** Counts reads of settings files (`settings.json`) from now until `stop`. */
+function countSettingsReads(): { readonly count: () => number; readonly stop: () => void } {
+	const fs = createRequire(import.meta.url)("node:fs") as typeof import("node:fs");
+	const readFile = fs.promises.readFile;
+	const readFileSync = fs.readFileSync;
+	let reads = 0;
+	const counted = (target: unknown) => {
+		if (String(target).endsWith("settings.json")) reads += 1;
+	};
+	fs.promises.readFile = function countedReadFile(this: unknown, ...args: Parameters<typeof readFile>) {
+		counted(args[0]);
+		return Reflect.apply(readFile, this, args);
+	} as typeof readFile;
+	fs.readFileSync = function countedReadFileSync(this: unknown, ...args: Parameters<typeof readFileSync>) {
+		counted(args[0]);
+		return Reflect.apply(readFileSync, this, args);
+	} as typeof readFileSync;
+	syncBuiltinESMExports();
+	const stop = () => {
+		fs.promises.readFile = readFile;
+		fs.readFileSync = readFileSync;
+		syncBuiltinESMExports();
+	};
+	cleanups.push(stop);
+	return { count: () => reads, stop };
 }
 
 describe("turn-end snapshots of an active session", () => {
@@ -189,5 +238,50 @@ describe("turn-end snapshots of an active session", () => {
 		await turn("one");
 		assert.equal(turnEnd.saves, 0);
 		assert.deepEqual(snapshotEvents(), []);
+	});
+});
+
+describe("turn-end snapshots follow the settings the session opened with", () => {
+	test("with snapshots off, a turn end reads no settings file and saves nothing", async () => {
+		const { turn, reply } = await activeSession({ settings: {} });
+		const reads = countSettingsReads();
+		await turn("one");
+		await reply("anything else?");
+		reads.stop();
+		assert.equal(reads.count(), 0);
+		assert.equal(turnEnd.saves, 0);
+	});
+
+	test("snapshots turned off from another shell stop the next save of a running session", async () => {
+		const storage = pathToFileURL(makeTempDir("atomic-turn-end-store-")).href;
+		const { turn, cwd, agentDir } = await activeSession({ settings: { snapshots: { on: true, storage } } });
+		turnEnd.outcomes = [saved(1), saved(2)];
+		await turn("one");
+		assert.equal(turnEnd.saves, 1);
+
+		const out: string[] = [];
+		const off = await runSnapshotsCommand(["off"], {
+			cwd,
+			agentDir,
+			env: {},
+			stdout: (line) => out.push(line),
+			stderr: (line) => out.push(line),
+		});
+		assert.equal(off, 0, out.join("\n"));
+		await turn("two");
+		assert.equal(turnEnd.saves, 1);
+	});
+
+	test("snapshots turned on from another shell apply after /reload", async () => {
+		const { turn, reload, agentDir } = await activeSession({ settings: {} });
+		turnEnd.outcomes = [saved(1)];
+		const storage = pathToFileURL(makeTempDir("atomic-turn-end-store-")).href;
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ snapshots: { on: true, storage } }));
+		await turn("one");
+		assert.equal(turnEnd.saves, 0, "a running session keeps the settings it opened with");
+
+		await reload();
+		await turn("two");
+		assert.equal(turnEnd.saves, 1);
 	});
 });

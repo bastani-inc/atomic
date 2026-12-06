@@ -842,6 +842,9 @@ async function reloadAdmitted(this: AgentSession, options?: AgentSessionReloadOp
 		replaceSessionTaskOwner(this);
 		if (this._disposed) throw hostInputError("SessionClosed");
 		await reloadGeneration.call(this, options);
+		// A reload rereads the settings, the snapshot settings too: the next turn end looks at them again. The reload at
+		// startup follows the open, which just read them.
+		if (options?.reason !== "startup") this._snapshotsMayBeOn = true;
 		if (
 			!this._disposed &&
 			!sessionGenerationClosing.has(this) &&

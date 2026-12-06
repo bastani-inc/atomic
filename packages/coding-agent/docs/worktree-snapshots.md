@@ -57,6 +57,8 @@ Before turning worktree snapshots on, confirm you have:
 
 Snapshots require an explicit storage URL. Never put credentials or Shared Access Signature (SAS) tokens in `settings.json` or storage URLs; see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
+A running session keeps the snapshot settings it opened with, as it does every other setting: turning snapshots on (from another shell, or by editing `settings.json`) applies to sessions started afterwards, or after `/reload`. Turning them off stops the next save in running sessions too.
+
 Settings resolve from highest to lowest precedence across surfaces: **RPC** (`set_snapshots`) → **SDK** (`createAgentSession({ snapshots })`) → **CLI flags** (`--snapshots*`) → **environment variables** (`ATOMIC_SNAPSHOTS*`) → **trusted project `.atomic/settings.json`** → **global `~/.atomic/agent/settings.json`** → **default (off)**.
 
 In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure storage account name, `BUCKET_NAME` with your S3 bucket name, or `USERNAME` with your Windows user name (or choose any absolute local path for `file://`).
