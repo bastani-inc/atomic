@@ -695,8 +695,33 @@ describe("docs facts check on a small repository", () => {
 				"\tlet value = 4;",
 				"\tvalue",
 				"}",
+				"",
+				"#[cfg(test)]",
+				"#[allow(dead_code)]",
+				"fn generic_after_allow<A, B>() {",
+				'\tlet _ = std::env::var("ATOMIC_FIXTURE_ALLOW_TEST");',
+				"}",
 			].join("\n"),
 		);
+		write(
+			"crates/fixture/Cargo.toml",
+			'[package]\nname = "fixture"\n\n[[bin]]\nname = "custom"\npath = "tools/custom.rs"\n\n[dependencies]\nother = { path = "../other" }\n',
+		);
+		write(
+			"crates/fixture/tools/custom.rs",
+			'#[cfg(test)]\nmod custom_helper;\n\nfn main() { let _ = std::env::var("ATOMIC_FIXTURE_CUSTOM_BIN"); }\n',
+		);
+		write(
+			"crates/fixture/tools/custom_helper.rs",
+			'fn helper() { let _ = std::env::var("ATOMIC_FIXTURE_CUSTOM_HELPER_TEST"); }\n',
+		);
+		write("crates/fixture/src/bin/tool/main.rs", "#[cfg(test)]\nmod helper;\n\nfn main() {}\n");
+		write(
+			"crates/fixture/src/bin/tool/helper.rs",
+			'fn helper() { let _ = std::env::var("ATOMIC_FIXTURE_BIN_HELPER_TEST"); }\n',
+		);
+		write("crates/fixture/src/bin/direct.rs", 'fn main() { let _ = std::env::var("ATOMIC_FIXTURE_BIN_SHIPPED"); }\n');
+		write("crates/fixture/benches/speed.rs", 'fn main() { let _ = std::env::var("ATOMIC_FIXTURE_BENCH"); }\n');
 		write("crates/fixture/src/parent.rs", "#[cfg(test)]\nmod helper;\n");
 		write(
 			"crates/fixture/src/parent/helper.rs",
@@ -741,7 +766,9 @@ describe("docs facts check on a small repository", () => {
 		assert.deepEqual([...real.snapshotFlags.keys()].sort(), ["base verify", "collect"]);
 		assert.deepEqual([...real.envReads.keys()].sort(), [
 			"ATOMIC_FIXTURE_ARM_AFTER",
+			"ATOMIC_FIXTURE_BIN_SHIPPED",
 			"ATOMIC_FIXTURE_CRASH",
+			"ATOMIC_FIXTURE_CUSTOM_BIN",
 			"ATOMIC_FIXTURE_DEBUG",
 			"ATOMIC_FIXTURE_FIELD_AFTER",
 			"ATOMIC_FIXTURE_MOD_SHIPPED",
@@ -774,6 +801,9 @@ describe("docs facts check on a small repository", () => {
 			"ATOMIC_FIXTURE_NESTED_TEST",
 			"ATOMIC_FIXTURE_LET_ELSE_TEST",
 			"ATOMIC_FIXTURE_INNER_TEST",
+			"ATOMIC_FIXTURE_ALLOW_TEST",
+			"ATOMIC_FIXTURE_BIN_HELPER_TEST",
+			"ATOMIC_FIXTURE_CUSTOM_HELPER_TEST",
 		]) {
 			assert.ok(!real.envReads.has(name), `${name} is read only by tests`);
 			assert.ok(real.testEnvVars.has(name), `${name} is a test variable`);

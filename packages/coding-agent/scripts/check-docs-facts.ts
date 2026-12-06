@@ -1123,8 +1123,11 @@ function rustCodeKind(tokens: readonly RustToken[], start: number): "terminated"
 	return qualified && isPunct(tokens[index], "{") ? "item" : "part";
 }
 
-/** The index of the last token of the code an attribute applies to, which starts at token `start`. */
-function rustCodeEnd(tokens: readonly RustToken[], start: number): number {
+/** The index of the last token of the code an attribute applies to, from the token after that attribute. */
+function rustCodeEnd(tokens: readonly RustToken[], afterAttribute: number): number {
+	let start = afterAttribute;
+	// Other outer attributes, such as #[allow(dead_code)], come before the code itself.
+	while (isPunct(tokens[start], "#") && isPunct(tokens[start + 1], "[")) start = rustAttributeEnd(tokens, start);
 	const kind = rustCodeKind(tokens, start);
 	let depth = 0;
 	for (let index = start; index < tokens.length; index++) {
@@ -1243,15 +1246,13 @@ interface RustFile {
 }
 
 /**
- * Rust files only test builds compile: reached from a crate root (`src/lib.rs`, `src/main.rs`, `src/bin/*.rs`,
- * `build.rs`) only through a test-only `mod` declaration or a file reached that way. A file no crate root reaches
- * counts as shipped. Module paths follow Rust's rules: `mod x;` in `a/b.rs` loads `a/b/x.rs` or `a/b/x/mod.rs`; in a
- * crate root, a `mod.rs` or a file loaded through `#[path]`, it loads `x.rs` or `x/mod.rs` beside the file.
+ * Rust files only test builds compile: reached from a crate root only through a test-only `mod` declaration or a
+ * file reached that way. A file no crate root reaches counts as shipped. Module paths follow Rust's rules: `mod x;`
+ * in `a/b.rs` loads `a/b/x.rs` or `a/b/x/mod.rs`; in a crate root, a `mod.rs` or a file loaded through `#[path]`, it
+ * loads `x.rs` or `x/mod.rs` beside the file.
  */
-function rustTestOnlyFiles(files: ReadonlyMap<string, RustFile>): Set<string> {
-	const roots = [...files.keys()].filter((file) =>
-		/(?:^|\/)(?:src\/lib\.rs|src\/main\.rs|build\.rs|src\/bin\/.+\.rs)$/.test(file),
-	);
+function rustTestOnlyFiles(files: ReadonlyMap<string, RustFile>, crateRoots: ReadonlySet<string>): Set<string> {
+	const roots = [...files.keys()].filter((file) => crateRoots.has(file));
 	const reached = new Set<string>();
 	const shipped = new Set<string>();
 	const seen = new Set<string>();
@@ -1289,13 +1290,16 @@ function rustTestOnlyFiles(files: ReadonlyMap<string, RustFile>): Set<string> {
 }
 
 /** The shipped and test-only parts of each Rust file, blanking the other part's lines so line numbers stay. */
-function splitRustFiles(contents: ReadonlyMap<string, string>): Map<string, { shipped: string; tests: string }> {
+function splitRustFiles(
+	contents: ReadonlyMap<string, string>,
+	crateRoots: ReadonlySet<string>,
+): Map<string, { shipped: string; tests: string }> {
 	const files = new Map<string, RustFile>();
 	for (const [file, content] of contents) {
 		const tokens = rustTokens(content);
 		files.set(file, { content, testLines: rustTestLines(tokens), modules: rustModuleDeclarations(tokens) });
 	}
-	const testOnly = rustTestOnlyFiles(files);
+	const testOnly = rustTestOnlyFiles(files, crateRoots);
 	return new Map(
 		[...files].map(([file, rust]) => {
 			if (testOnly.has(file)) return [file, { shipped: "", tests: rust.content }];
@@ -1512,7 +1516,22 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		(file) => /\.(?:ts|mts|js|mjs)$/.test(file) && !/\.(?:test|spec|d)\.[mc]?[tj]s$/.test(file),
 		SOURCE_SKIPPED_DIRS,
 	);
-	const rust = walk(repoRoot, "crates", (file) => file.endsWith(".rs"));
+	// Benchmarks, like integration tests and examples, are never shipped.
+	const rust = walk(repoRoot, "crates", (file) => file.endsWith(".rs"), new Set([...SKIPPED_DIRS, "benches"]));
+	// A crate's roots: its library, binaries and build script, where Cargo.toml puts them or by Cargo's defaults.
+	const crateRoots = new Set<string>();
+	for (const manifest of walk(repoRoot, "crates", (file) => file.endsWith("/Cargo.toml"))) {
+		const dir = path.posix.dirname(manifest);
+		for (const match of text(manifest).matchAll(/^\s*(?:path|build)\s*=\s*"([^"]+)"/gm)) {
+			crateRoots.add(path.posix.normalize(path.posix.join(dir, match[1]!)));
+		}
+		for (const file of rust) {
+			const inCrate = file.startsWith(`${dir}/`) ? file.slice(dir.length + 1) : "";
+			if (/^(?:src\/lib\.rs|src\/main\.rs|build\.rs|src\/bin\/[^/]+\.rs|src\/bin\/[^/]+\/main\.rs)$/.test(inCrate)) {
+				crateRoots.add(file);
+			}
+		}
+	}
 	const installers = ["install.sh", "install.ps1"].filter((file) => existsSync(path.join(repoRoot, file)));
 	const tests = [
 		...walk(
@@ -1523,7 +1542,7 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 		),
 		...walk(repoRoot, "test", (file) => /\.[mc]?[tj]s$/.test(file), new Set(["node_modules", "dist", ".git"])),
 	];
-	const rustParts = splitRustFiles(new Map(rust.map((file) => [file, text(file)])));
+	const rustParts = splitRustFiles(new Map(rust.map((file) => [file, text(file)])), crateRoots);
 	const contents = new Map([
 		...[...sources, ...installers].map((file): [string, string] => [file, text(file)]),
 		...[...rustParts].map(([file, parts]): [string, string] => [file, parts.shipped]),
