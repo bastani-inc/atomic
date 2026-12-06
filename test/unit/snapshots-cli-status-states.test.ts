@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import {
+	closeSync,
+	copyFileSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -16,6 +26,7 @@ import {
 	prepareSnapshotBase,
 	type SnapshotMountController,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { chainMarkerPath, resolveWorktreeStateDir } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 
 /** These tests mount nothing: the mount check `--check` runs always passes. */
 vi.mock("../../packages/coding-agent/src/core/snapshots/mount-check.ts", () => ({
@@ -355,5 +366,34 @@ describe("atomic snapshots status in a worktree", () => {
 		const on = await cli(ws, ["status", "--snapshots", "--storage", ws.storageUrl]);
 		assert.equal(on.out.filter((line) => line.startsWith("Turn-end snapshots")).length, 1, on.out.join("\n"));
 		assert.ok(!on.out.includes(NOT_A_WORKTREE), on.out.join("\n"));
+	});
+
+	test("a hand-edited worktree record that names no chain says there's none yet and how to give one, unless one is given", async () => {
+		const ws = newWorkspace("atomic-status-worktree-no-chain-");
+		await initWorktreeWithoutChain(ws);
+		const { stateDir } = await resolveWorktreeStateDir(ws.imageDir, ws.cwd);
+		const markerPath = chainMarkerPath(stateDir);
+		const marker = JSON.parse(readFileSync(markerPath, "utf8")) as { chain: string };
+		writeFileSync(markerPath, JSON.stringify({ ...marker, chain: "" }));
+
+		const none = await cli(ws, ["status"]);
+		assert.equal(none.code, 0, none.err.join("\n"));
+		assert.deepEqual(
+			none.out.filter((line) => line.startsWith("Chain:")),
+			["Chain: none yet (made on the first save, or pass --chain <chain-id> / ATOMIC_SNAPSHOTS_CHAIN)"],
+		);
+		assert.ok(!none.out.includes(NOT_A_WORKTREE), none.out.join("\n"));
+
+		const given = await cli(ws, ["status"], { ...ws.env, ATOMIC_SNAPSHOTS_CHAIN: "chain-from-env" });
+		assert.equal(given.code, 0, given.err.join("\n"));
+		assert.deepEqual(
+			given.out.filter((line) => line.startsWith("Chain:")),
+			["Chain: chain-from-env (environment variable)"],
+		);
+
+		const plain = newWorkspace("atomic-status-plain-folder-no-chain-");
+		const folder = await cli(plain, ["status"]);
+		assert.ok(!folder.out.some((line) => line.startsWith("Chain:")), folder.out.join("\n"));
+		assert.ok(folder.out.includes(NOT_A_WORKTREE), folder.out.join("\n"));
 	});
 });
