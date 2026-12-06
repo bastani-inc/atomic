@@ -35,6 +35,17 @@ export function shellStartupFor(
 	return startupFilesOf(session).prepare(tool, session.settingsManager.getShellPath(), signal);
 }
 
+/**
+ * Start loading the startup files for the session's shell tools in the background, as its model turn starts, so its
+ * first command waits only for what is left of the load. Called on every turn; only the first one starts anything.
+ */
+export function preloadShellStartupFiles(session: AgentSession): void {
+	const tools = new Set(session.agent.state.tools.map((tool) => tool.name));
+	const shellPath = session.settingsManager.getShellPath();
+	for (const tool of ["bash", "powershell"] as const)
+		if (tools.has(tool)) startupFilesOf(session).preload(tool, shellPath);
+}
+
 /** Stop a load still running and delete the session's copies. Later commands get one note saying so. */
 export async function disposeShellStartupFiles(session: AgentSession): Promise<void> {
 	await sessionStartupFiles.get(session)?.dispose();

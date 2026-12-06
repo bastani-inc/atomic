@@ -504,6 +504,11 @@ function applyStartupVariables(env: NodeJS.ProcessEnv, definitions: ShellDefinit
 }
 
 /** How a note names what was read: "bash startup files", "zsh startup files" or "PowerShell profile". */
+/** One load per pair of shells: the one whose startup files are read, and the one that runs commands. */
+function targetKey(target: ShellStartupTarget): string {
+	return [target.family, target.source, target.runner, target.runnerPath].join("\0");
+}
+
 function startupFilesLabel(target: ShellStartupTarget): string {
 	return target.family === "powershell" ? "PowerShell profile" : `${target.family} startup files`;
 }
@@ -575,33 +580,8 @@ export class ShellStartupFiles {
 		const target = found;
 		// The session may have closed while the shell was looked up.
 		if (this.isClosed()) return this.skipped(tool, "this session has closed");
-		const key = [target.family, target.source, target.runner, target.runnerPath].join("\0");
-		let entry = this.entries.get(key);
-		if (entry === undefined) {
-			const controller = new AbortController();
-			this.loading.add(controller);
-			const resolved = target;
-			const done = (async () => {
-				try {
-					const loaded = await loadShellStartup(resolved, {
-						dir: this.options.tempDir(),
-						cwd: this.options.cwd(),
-						env: await this.options.env(),
-						signal: controller.signal,
-					});
-					if (this.disposed)
-						await Promise.all(loaded.files.map((file) => rm(file, { force: true, recursive: true })));
-					else this.entries.set(key, { state: "ready", loaded, noticePending: loadNotes(loaded).length > 0 });
-				} catch (error) {
-					const reason = error instanceof ShellStartupError ? error.message : "the load failed";
-					this.entries.set(key, { state: "failed", reason, noticePending: true });
-				} finally {
-					this.loading.delete(controller);
-				}
-			})();
-			entry = { state: "loading", done };
-			this.entries.set(key, entry);
-		}
+		const key = targetKey(target);
+		let entry: Entry | undefined = this.startLoad(key, target);
 		if (entry.state === "loading") {
 			const { done } = entry;
 			if (signal !== undefined) {
@@ -648,6 +628,52 @@ export class ShellStartupFiles {
 			explain: (command, output, exitCode) =>
 				explainMissingCommands(loaded.definitions, command, output, exitCode, loaded.target.runner),
 		};
+	}
+
+	/**
+	 * Start loading the startup files for `tool`'s shell in the background, as its first command would, without waiting
+	 * and without using up a note: a session calls it as its model turn starts, so that command waits only for what is
+	 * left. Nothing happens when the setting is off, the session has closed, or no shell is found; the command's own
+	 * `prepare` then says why, as before.
+	 */
+	preload(tool: "bash" | "powershell", shellPath: string | undefined): void {
+		if (!this.options.enabled() || this.isClosed()) return;
+		void resolveShellStartupTarget(tool, shellPath).then(
+			(found) => {
+				if (!("skipped" in found) && this.options.enabled() && !this.isClosed())
+					this.startLoad(targetKey(found), found);
+			},
+			() => {},
+		);
+	}
+
+	/** The load of `target`'s startup files, started if none has been. */
+	private startLoad(key: string, target: ShellStartupTarget): Entry {
+		const existing = this.entries.get(key);
+		if (existing !== undefined) return existing;
+		const controller = new AbortController();
+		this.loading.add(controller);
+		const done = (async () => {
+			try {
+				const loaded = await loadShellStartup(target, {
+					dir: this.options.tempDir(),
+					cwd: this.options.cwd(),
+					env: await this.options.env(),
+					signal: controller.signal,
+				});
+				if (this.disposed)
+					await Promise.all(loaded.files.map((file) => rm(file, { force: true, recursive: true })));
+				else this.entries.set(key, { state: "ready", loaded, noticePending: loadNotes(loaded).length > 0 });
+			} catch (error) {
+				const reason = error instanceof ShellStartupError ? error.message : "the load failed";
+				this.entries.set(key, { state: "failed", reason, noticePending: true });
+			} finally {
+				this.loading.delete(controller);
+			}
+		})();
+		const entry: Entry = { state: "loading", done };
+		this.entries.set(key, entry);
+		return entry;
 	}
 
 	private isClosed(): boolean {

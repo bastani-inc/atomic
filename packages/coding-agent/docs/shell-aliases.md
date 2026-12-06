@@ -18,7 +18,7 @@ print("hello")
 PY
 ```
 
-The first command of a session waits while your shell reads its startup files. If your shell takes longer than 10 seconds, Atomic stops it and runs commands without your definitions. Atomic reads the files once per session, so a change to a startup file applies after you start a new session with `/new` or restart Atomic.
+Your shell starts reading its startup files when the session sends the model its first message, so they usually load while the model answers. A command that runs before they finish waits for the rest. If your shell takes longer than 10 seconds, Atomic stops it and runs commands without your definitions. Atomic reads the files once per session, so a change to a startup file applies after you start a new session with `/new` or restart Atomic.
 
 ### What commands get
 
@@ -177,7 +177,7 @@ To stop the note without fixing the startup file, set `"loadShellStartupFiles": 
 
 ### The first command of a session is slow
 
-The first command waits while your shell reads its startup files, for at most 10 seconds. Tools that set themselves up at shell start, such as version managers, can take seconds. Skip the parts commands don't need with an `ATOMIC_SESSION_ID` check.
+Your shell starts reading its startup files when the model gets the session's first message. The first command waits for whatever is left, for at most 10 seconds in all. A `!` command you run before the first message waits for all of it. Tools that set themselves up at shell start, such as version managers, can take seconds. Skip the parts commands don't need with an `ATOMIC_SESSION_ID` check.
 
 ### An alias would prompt or behaves differently than you expect
 
