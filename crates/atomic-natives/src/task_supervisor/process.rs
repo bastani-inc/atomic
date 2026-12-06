@@ -169,15 +169,16 @@ pub(super) struct CommandTask {
 	reused_group: std::sync::atomic::AtomicI32,
 	#[cfg(all(test, unix))]
 	loop_iterations: std::sync::atomic::AtomicUsize,
-	/// Wakes the worker from its wait when a host request changes what it must do (#7111).
+	/// Wakes the worker from its wait when a host request changes what it must do (#7111). Open only while the
+	/// worker runs: a finished command keeps no descriptors for it, however long its record is kept.
 	#[cfg(unix)]
-	wake: Option<WakePipe>,
+	wake: Mutex<Option<WakePipe>>,
 }
 impl CommandTask {
 	/// Tells the worker that something it acts on changed: queued input, a resize, a stop or the background flag.
 	pub(super) fn wake(&self) {
 		#[cfg(unix)]
-		if let Some(wake) = &self.wake {
+		if let Some(wake) = self.wake.lock().unwrap().as_ref() {
 			wake.wake();
 		}
 	}
@@ -412,7 +413,7 @@ impl Actor {
 			#[cfg(all(test, unix))]
 			loop_iterations: std::sync::atomic::AtomicUsize::new(0),
 			#[cfg(unix)]
-			wake: WakePipe::new().ok(),
+			wake: Mutex::new(None),
 		});
 		let record = TaskRecord {
 			reference: reference.clone(),
@@ -470,7 +471,14 @@ impl Actor {
 		let resource = command.clone();
 		let runner = RunnerLease { cap: cap.clone() };
 		let spawn = std::thread::Builder::new().name("task-command".into()).spawn(move || {
+			// Opened before the worker first looks at its state, so a request it has not seen yet finds the pipe.
+			#[cfg(unix)]
+			{
+				*resource.wake.lock().unwrap() = WakePipe::new().ok();
+			}
 			actor.run_command(&runner, &resource);
+			#[cfg(unix)]
+			drop(resource.wake.lock().unwrap().take());
 			resource.output.lock().unwrap().settle();
 			let mut worker = resource.worker.lock().unwrap();
 			resource.finished.store(true, Ordering::Release);
@@ -934,20 +942,18 @@ impl Actor {
 				// Sleep until something happens (#7111): output, the leader's exit, a host request on the wake pipe
 				// or the execution deadline. Without a way to see the exit, or with input the command has not taken
 				// yet, keep the short poll.
-				let wake = command.wake.as_ref().map(WakePipe::fd);
+				// Only this worker closes the pipe, after the loop, so its descriptor stays valid through the wait.
+				let wake = command.wake.lock().unwrap().as_ref().map(WakePipe::fd);
 				let timeout = if wake.is_some()
 					&& group.watches_exit()
 					&& !command.input.lock().unwrap().has_pending()
 				{
-					let deadline = command.intent.execution_timeout_ms.map(|budget| {
-						Duration::from_secs_f64(budget / 1000.0).saturating_sub(started.elapsed())
-					});
-					deadline.map_or(PROCESS_IDLE_WAIT, |left| left.min(PROCESS_IDLE_WAIT))
+					idle_wait(command.intent.execution_timeout_ms, started.elapsed())
 				} else {
 					PROCESS_POLL
 				};
 				group.wait(timeout, &readable, wake);
-				if let Some(wake) = &command.wake {
+				if let Some(wake) = command.wake.lock().unwrap().as_ref() {
 					wake.drain();
 				}
 			} else {
@@ -1328,6 +1334,20 @@ fn exit_descriptor(pid: libc::pid_t) -> Option<std::os::fd::OwnedFd> {
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn exit_descriptor(_pid: libc::pid_t) -> Option<std::os::fd::OwnedFd> {
 	None
+}
+/// How long an idle worker may sleep: the safety tick, or less when the execution timeout comes sooner. Any
+/// timeout the host may pass works, including ones far beyond what a `Duration` holds.
+#[cfg(unix)]
+fn idle_wait(execution_timeout_ms: Option<f64>, elapsed: Duration) -> Duration {
+	let Some(budget) = execution_timeout_ms else {
+		return PROCESS_IDLE_WAIT;
+	};
+	let left_ms = budget - elapsed.as_secs_f64() * 1000.0;
+	if left_ms < PROCESS_IDLE_WAIT.as_secs_f64() * 1000.0 {
+		Duration::from_secs_f64(left_ms.max(0.0) / 1000.0)
+	} else {
+		PROCESS_IDLE_WAIT
+	}
 }
 /// A non-blocking pipe that wakes a command's worker from its wait: writers add a byte, the worker drains them (#7111).
 #[cfg(unix)]
@@ -3737,6 +3757,14 @@ mod tests {
 			matches!(actor.snapshot(&owner).unwrap().tasks[0].execution, Execution::Running {})
 		});
 		std::thread::sleep(Duration::from_millis(100));
+		// The worker's wake pipe, by inode: a descriptor number may be reused once it is closed.
+		let wake_inode = {
+			let wake = command.wake.lock().unwrap();
+			let fd = wake.as_ref().expect("a running worker has its wake pipe").fd();
+			let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+			assert_eq!(unsafe { libc::fstat(fd, &mut stat) }, 0);
+			stat.st_ino
+		};
 		let before = command.loop_iterations.load(Ordering::Acquire);
 		std::thread::sleep(PROCESS_IDLE_WAIT);
 		let idle = command.loop_iterations.load(Ordering::Acquire) - before;
@@ -3759,7 +3787,40 @@ mod tests {
 		within(Duration::from_millis(200) + prompt, "seeing the exit", || {
 			quiet_command.finished.load(Ordering::Acquire)
 		});
+		// Finished commands keep their records but none of their wake pipes' descriptors.
+		within(prompt, "the first worker ending", || command.finished.load(Ordering::Acquire));
+		assert!(command.wake.lock().unwrap().is_none());
+		assert!(quiet_command.wake.lock().unwrap().is_none());
+		#[cfg(target_os = "linux")]
+		{
+			let open_wake_ends = std::fs::read_dir("/proc/self/fd")
+				.unwrap()
+				.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+				.filter(|target| target.to_string_lossy() == format!("pipe:[{wake_inode}]"))
+				.count();
+			assert_eq!(open_wake_ends, 0, "a finished command kept its wake pipe open");
+		}
+		#[cfg(not(target_os = "linux"))]
+		let _ = wake_inode;
+		assert_eq!(actor.snapshot(&owner).unwrap().tasks.len(), 2, "both records are still kept");
 		actor.shutdown();
+	}
+	// #7111: the idle wait is bounded by the execution timeout, which may be any number the host passes.
+	#[cfg(any(target_os = "linux", target_os = "macos"))]
+	#[test]
+	fn a_command_with_a_timeout_beyond_any_duration_runs_and_settles_7111() {
+		for budget in [1e300, f64::MAX] {
+			let (actor, owner) = command_owner();
+			let intent =
+				CommandIntent { execution_timeout_ms: Some(budget), ..pipe_intent("printf done") };
+			actor.start_command(&owner, intent, "far".into()).unwrap();
+			let record = settled_record(&actor, &owner);
+			assert!(
+				matches!(record.execution, Execution::Settled { result: TaskResult::Completed { .. } }),
+				"{budget}: {record:?}"
+			);
+			actor.shutdown();
+		}
 	}
 
 	#[test]
