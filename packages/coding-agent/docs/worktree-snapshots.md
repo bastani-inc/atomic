@@ -30,6 +30,8 @@ Three layers keep snapshot transfers small:
 2. **Prepared repository base:** One shared sparse disk image per repository and OS holding a checkout and installed dependencies, downloaded once and cached read-only on each machine.
 3. **Per-session diffs:** Compact 8 MiB zstd-compressed `.bdiff` chunks recording only changed 4 KiB blocks relative to the base.
 
+Disk-image snapshots use the block-level diff format from Cognition's open-source [blockdiff](https://github.com/CognitionAI/blockdiff) ([design post](https://cognition.com/blog/blockdiff)).
+
 **Session storage** (SQLite or PostgreSQL) keeps conversations and a small pointer to each snapshot. **Snapshot storage** (`snapshots.storage`) keeps prepared bases, chunked diffs, manifests, and chain heads. Snapshot data never goes into SQLite or PostgreSQL.
 
 Worktree snapshots are **off by default** on fresh installs and after upgrading from Atomic 0.10.x (a leftover 0.10.x `snapshots.enabled` key is ignored and never turns snapshots on). Across every surface (`settings.json`, CLI, environment variables, SDK, and RPC), snapshots are effectively on only when you request them on **and** configure valid `snapshots.storage` with resolvable credentials. If snapshots are requested on without valid storage, Atomic writes no snapshot data anywhere, shows one plain notice naming the enabling surface and its fix, and continues the session normally:
