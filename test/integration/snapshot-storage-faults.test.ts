@@ -326,6 +326,8 @@ async function startCopyS3Server(): Promise<{
 	readonly copies: Record<string, string | undefined>[];
 	/** Changes applied to the source object just before the next copy requests are evaluated, one per copy. */
 	readonly beforeNextCopy: ((object: CopyS3Object) => CopyS3Object)[];
+	/** Changes applied to the object just before the next GET requests are answered, one per GET. */
+	readonly beforeNextGet: ((object: CopyS3Object) => CopyS3Object)[];
 	/** `embedded-error` answers the next copy requests with HTTP 200 and an `<Error>` document, one per copy. */
 	readonly copyAnswers: "embedded-error"[];
 	readonly etagFor: (bytes: Uint8Array) => string;
@@ -333,11 +335,15 @@ async function startCopyS3Server(): Promise<{
 	const objects = new Map<string, CopyS3Object>();
 	const copies: Record<string, string | undefined>[] = [];
 	const beforeNextCopy: ((object: CopyS3Object) => CopyS3Object)[] = [];
+	const beforeNextGet: ((object: CopyS3Object) => CopyS3Object)[] = [];
 	const copyAnswers: "embedded-error"[] = [];
 	const etagFor = (bytes: Uint8Array) => `"${createHash("md5").update(bytes).digest("hex")}"`;
 	let copySeq = 0;
 	const srv = await startHttpServer(async (req, res) => {
 		const key = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+		const getChange = req.method === "GET" ? beforeNextGet.shift() : undefined;
+		const stored = objects.get(key);
+		if (getChange && stored) objects.set(key, getChange(stored));
 		const existing = objects.get(key);
 		if (req.method === "PUT") {
 			const body = await readBody(req);
@@ -399,7 +405,7 @@ async function startCopyS3Server(): Promise<{
 		});
 		res.end(req.method === "GET" ? existing.data : undefined);
 	});
-	return { ...srv, objects, copies, beforeNextCopy, copyAnswers, etagFor };
+	return { ...srv, objects, copies, beforeNextCopy, beforeNextGet, copyAnswers, etagFor };
 }
 
 describe("Snapshot storage fault injection, resumed multipart, credential rotation, and tenant isolation", () => {
@@ -2589,12 +2595,58 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			retryable: true,
 			cause: retryable,
 		});
-		for (const thrown of [retryable, wrapping]) {
+		// A typed refusal that shares a code with an S3 answer isn't handled as one: no head re-read after a
+		// precondition failure, no second copy, and no "missing object" for a not-found.
+		const refusal = (code: "precondition-failed" | "not-found") =>
+			new SnapshotStoreError({
+				code,
+				storageUrl: "s3://presign-bucket/tenant-b",
+				summary: `Host signer refused (${code})`,
+				hint: "Ask the host.",
+				retryable: false,
+			});
+		const preconditionRefusal = refusal("precondition-failed");
+		for (const thrown of [retryable, wrapping, preconditionRefusal]) {
 			const { error, presignCalls } = await casThrowing(thrown);
 			assert.equal(error, thrown);
 			assert.equal(presignCalls, 1, `presign must not be retried after throwing "${thrown.summary}"`);
 		}
 		assert.equal(serverRequests, 0);
+
+		const copyServer = await startCopyS3Server();
+		serversToClose.push(copyServer.close);
+		const objectKey = dataObjectKey("e".repeat(64));
+		copyServer.objects.set(`/presign-bucket/tenant-b/${objectKey}`, {
+			data: Buffer.from("e"),
+			etag: '"e1"',
+			sha256: "e".repeat(64),
+			size: 1,
+		});
+		for (const [refusedMethod, thrown, signedBeforeRefusal] of [
+			["PUT", preconditionRefusal, ["HEAD", "PUT"]],
+			["HEAD", refusal("not-found"), ["HEAD"]],
+		] as const) {
+			const signed: string[] = [];
+			const store = await openSnapshotObjectStore({
+				url: "s3://presign-bucket/tenant-b",
+				credential: {
+					type: "aws-presigned",
+					presign: async (r) => {
+						signed.push(r.method);
+						if (r.method === refusedMethod) throw thrown;
+						return `${copyServer.url}/${r.bucket}/${r.key}?X-Amz-Signature=ok`;
+					},
+				},
+				tuning: { maxRetries: 3, retryBaseDelayMs: 1, retryMaxDelayMs: 2 },
+			});
+			await assert.rejects(
+				() => store.touch(objectKey),
+				(err: unknown) => err === thrown,
+			);
+			assert.deepEqual(signed, signedBeforeRefusal);
+			await store.close();
+		}
+		assert.deepEqual(copyServer.copies, []);
 	});
 
 	it("S3 presigned: touch re-stamps through a presigned same-key copy and refuses objects too large for one copy", async () => {
@@ -2696,9 +2748,14 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				credentialType,
 			);
 
-			// The object is replaced with other bytes between the HEAD and the copy: the re-check refuses it.
+			// Other bytes replace the object between the HEAD and the copy, keeping its SHA-256 metadata: the
+			// re-check reads the new version, refuses it, and nothing is copied without the checked ETag.
 			srv.copies.length = 0;
-			srv.beforeNextCopy.push((object) => ({ ...object, etag: '"replaced"', sha256: "c".repeat(64) }));
+			srv.beforeNextCopy.push((object) => ({
+				...object,
+				etag: '"replaced"',
+				data: Buffer.alloc(object.size, 0x58),
+			}));
 			await assert.rejects(
 				() => store.touch(key, { expectedSha256: sha }),
 				(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
@@ -2715,6 +2772,26 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				sha256: sha,
 				size: bytes.byteLength,
 			});
+
+			// An object this store never verified is read back; when the GET sees a newer version than the HEAD did,
+			// the copy names the version the GET hashed.
+			const otherBytes = new TextEncoder().encode(`written by another writer (${credentialType})`);
+			const otherSha = sha256Bytes(otherBytes);
+			const otherKey = dataObjectKey(otherSha);
+			srv.objects.set(`/presign-bucket/touch-tenant/${otherKey}`, {
+				data: Buffer.from(otherBytes),
+				etag: '"seen-by-head"',
+				sha256: otherSha,
+				size: otherBytes.byteLength,
+			});
+			srv.copies.length = 0;
+			srv.beforeNextGet.push((object) => ({ ...object, etag: '"seen-by-get"' }));
+			assert.equal(await store.touch(otherKey, { expectedSha256: otherSha }), true, credentialType);
+			assert.deepEqual(
+				srv.copies.map((c) => [c["x-amz-copy-source-if-match"], c.answer]),
+				[['"seen-by-get"', "copied"]],
+				credentialType,
+			);
 
 			// HTTP 200 with an embedded error is a failed copy: retried, and never reported as a touch.
 			srv.copies.length = 0;
@@ -2739,6 +2816,114 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			);
 			await store.close();
 		}
+	});
+
+	it("S3: a multipart touch copies every part from the checked version and aborts when the object changes", async () => {
+		const size = 5 * 1024 * 1024 * 1024;
+		const sha = "d".repeat(64);
+		const checksum = Buffer.from(sha, "hex").toString("base64");
+		let etag = '"v1"';
+		let uploads = 0;
+		let changesLeft = 0;
+		const partCopies: { uploadId: string; part: number; ifMatch: string | undefined; answer: number }[] = [];
+		const completes: { uploadId: string; ifMatch: string | undefined }[] = [];
+		const aborted: string[] = [];
+		const srv = await startHttpServer(async (req, res) => {
+			const url = new URL(req.url ?? "/", "http://127.0.0.1");
+			await readBody(req);
+			const uploadId = url.searchParams.get("uploadId") ?? "";
+			if (req.method === "HEAD") {
+				res.writeHead(200, {
+					"content-length": String(size),
+					etag,
+					"x-amz-meta-sha256": sha,
+					"x-amz-checksum-sha256": checksum,
+					"last-modified": new Date().toUTCString(),
+				});
+				res.end();
+				return;
+			}
+			if (req.method === "POST" && url.searchParams.has("uploads")) {
+				uploads += 1;
+				res.writeHead(200, { "content-type": "application/xml" });
+				res.end(
+					`<InitiateMultipartUploadResult><UploadId>upload-${uploads}</UploadId></InitiateMultipartUploadResult>`,
+				);
+				return;
+			}
+			if (req.method === "PUT" && url.searchParams.has("partNumber")) {
+				const part = Number(url.searchParams.get("partNumber"));
+				const ifMatch = req.headers["x-amz-copy-source-if-match"] as string | undefined;
+				// Another writer replaces the object right after part 2 of each upload while changes are left.
+				if (part === 3 && changesLeft > 0) {
+					changesLeft -= 1;
+					etag = `"v${Number(etag.slice(2, -1)) + 1}"`;
+				}
+				const answer = ifMatch === etag ? 200 : 412;
+				partCopies.push({ uploadId, part, ifMatch, answer });
+				if (answer === 412) {
+					res.writeHead(412, { "content-type": "application/xml" });
+					res.end("<Error><Code>PreconditionFailed</Code></Error>");
+					return;
+				}
+				res.writeHead(200, { "content-type": "application/xml" });
+				res.end(`<CopyPartResult><ETag>"part-${part}"</ETag></CopyPartResult>`);
+				return;
+			}
+			if (req.method === "POST" && uploadId) {
+				const ifMatch = req.headers["if-match"] as string | undefined;
+				completes.push({ uploadId, ifMatch });
+				res.writeHead(200, { "content-type": "application/xml" });
+				res.end(`<CompleteMultipartUploadResult><ETag>"touched"</ETag></CompleteMultipartUploadResult>`);
+				return;
+			}
+			if (req.method === "DELETE" && uploadId) {
+				aborted.push(uploadId);
+				res.writeHead(204);
+				res.end();
+				return;
+			}
+			res.writeHead(400);
+			res.end();
+		});
+		serversToClose.push(srv.close);
+		const store = await openSnapshotObjectStore({
+			url: "s3://multipart-bucket/touch",
+			s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+			env: { AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" },
+			tuning: { maxRetries: 0 },
+		});
+		const key = dataObjectKey(sha);
+
+		// One change mid-copy: the first upload stops at part 3 and is aborted; the second copies all 10 parts of v2.
+		changesLeft = 1;
+		assert.equal(await store.touch(key, { expectedSha256: sha }), true);
+		assert.deepEqual(aborted, ["upload-1"]);
+		assert.deepEqual(
+			partCopies.filter((c) => c.uploadId === "upload-1").map((c) => [c.part, c.ifMatch, c.answer]),
+			[
+				[1, '"v1"', 200],
+				[2, '"v1"', 200],
+				[3, '"v1"', 412],
+			],
+		);
+		const secondUpload = partCopies.filter((c) => c.uploadId === "upload-2");
+		assert.equal(secondUpload.length, 10);
+		assert.ok(secondUpload.every((c) => c.ifMatch === '"v2"' && c.answer === 200));
+		assert.deepEqual(completes, [{ uploadId: "upload-2", ifMatch: '"v2"' }]);
+
+		// A change during both attempts: both uploads are aborted, nothing completes, and touch fails.
+		partCopies.length = 0;
+		completes.length = 0;
+		aborted.length = 0;
+		changesLeft = 2;
+		await assert.rejects(
+			() => store.touch(key, { expectedSha256: sha }),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "precondition-failed",
+		);
+		assert.deepEqual(aborted, ["upload-3", "upload-4"]);
+		assert.deepEqual(completes, []);
+		await store.close();
 	});
 
 	it("S3 presigned: listing objects fails with a message that names aws-session as the fix", async () => {
