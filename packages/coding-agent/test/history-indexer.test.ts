@@ -362,6 +362,67 @@ describe("the history search indexer", () => {
 		);
 	});
 
+	/** How many documents the index holds for each entry of session `id`, by entry. */
+	async function partsPerEntry(id: string): Promise<Record<number, number>> {
+		const rows = await database.all<{ seq: number | bigint; parts: number | bigint }>(
+			`SELECT (d.id >> 14) & 67108863 AS seq, count(*) AS parts FROM session_search_fts_docsize d
+			JOIN session_search_state s ON d.id >> 40 = s.sid WHERE s.session_id = ? GROUP BY seq ORDER BY seq`,
+			id,
+		);
+		return Object.fromEntries(rows.map((row) => [Number(row.seq), Number(row.parts)]));
+	}
+
+	it("indexes an entry longer than 65,536 characters in large parts, and a shorter one in small parts", async () => {
+		// Lines short enough that rendering keeps them whole, so each entry's text is about as long as its content.
+		const text = (chars: number) =>
+			"lorem ipsum dolor sit amet consectetur\n".repeat(Math.ceil(chars / 39)).slice(0, chars);
+		const user = (seq: number, content: string): SessionEntry => ({
+			type: "message",
+			id: `sizes-${seq}`,
+			parentId: null,
+			timestamp: new Date(BASE + seq * 1000).toISOString(),
+			message: { role: "user", content, timestamp: BASE + seq * 1000 },
+		});
+		await store.create(header("sizes", BASE), [
+			user(1, text(60_000)),
+			user(2, text(70_000)),
+			user(3, text(600_000)),
+			user(4, "a short question"),
+		]);
+		assert.equal((await indexSessionHistory(store, "sizes")).outcome, "complete");
+		// 60,000 characters in parts of 4,096 with 512 more of overlap: parts start every 4,096 characters until one
+		// reaches the end, at the 15th. Longer entries are one part of up to 1,048,576 characters.
+		assert.deepEqual(await partsPerEntry("sizes"), { 1: 15, 2: 1, 3: 1, 4: 1 });
+		await assertSearchesMatchScans(["sizes"], ["dolor sit", "short question"]);
+	});
+
+	it("stores a part whole only when its caller marks the parts whole, and never an empty part", async () => {
+		await store.create(
+			header("whole", BASE),
+			[1, 2, 3].map((seq) => ({
+				type: "message",
+				id: `whole-${seq}`,
+				parentId: null,
+				timestamp: new Date(BASE + seq * 1000).toISOString(),
+				message: { role: "user", content: `entry ${seq}`, timestamp: BASE + seq * 1000 },
+			})),
+		);
+		const long = "abc def ghi ".repeat(700);
+		assert.equal(long.length, 8_400);
+		const index = store.searchIndex!;
+		assert.equal(
+			await index.extend("whole", HISTORY_TEXT_FORMAT, 0, 3, [
+				// Without the mark, a part is split again into parts of 4,096 characters with 512 of overlap: parts of
+				// 8,400 characters start at 0 and at 4,096, and the second reaches the end.
+				{ seq: 1, parts: [long] },
+				{ seq: 2, parts: [long, "", "a short tail"], wholeParts: true },
+				{ seq: 3, parts: ["", long], wholeParts: true },
+			]),
+			true,
+		);
+		assert.deepEqual(await partsPerEntry("whole"), { 1: 2, 2: 2, 3: 1 });
+	});
+
 	it("resumes where a stopped run left off, and its watermark only moves forward", async () => {
 		const next = random(7);
 		await store.create(header("long", BASE), randomSession(next, "long", 1_200, BASE));
