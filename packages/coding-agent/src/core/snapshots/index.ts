@@ -89,6 +89,7 @@ export {
 	readBackingFileStamp,
 	readFdStatStamp,
 	remountAfterFailedRelease,
+	removeLinkCommand,
 	resolveMountController,
 	runCommandAsync,
 	sessionProcessIds,

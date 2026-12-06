@@ -24,6 +24,7 @@ import {
 	isSnapshotError,
 	loadImageManifestV3,
 	mintWorktreeChainId,
+	removeLinkCommand,
 	resolveChainKey,
 	type SnapshotGenerationRecord,
 	saveSnapshot,
@@ -184,7 +185,7 @@ describe("mounting over an existing directory", () => {
 				error.code === "target-not-empty" &&
 				error.message ===
 					`"${link}" is a link (a junction or symbolic link) to "${target}", so Atomic won't mount a worktree there. ` +
-						`Remove the link itself (${process.platform === "win32" ? `\`cmd /c rmdir "${link}"\`` : `\`rm "${link}"\``}), which leaves "${target}" as it is, or choose another folder.`,
+						`Remove the link itself (\`${removeLinkCommand(link)}\`), which leaves "${target}" as it is, or choose another folder.`,
 		);
 		const file = join(sandbox.root, "file");
 		writeFileSync(file, "x");
