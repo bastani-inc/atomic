@@ -95,15 +95,53 @@ function taskResultPhrase(result: TaskResult): string {
 }
 
 /** Status line for a `wait` result. `hasOutput` says whether any output is shown below it. */
-export function waitStatus(observation: WaitOutcome, hasOutput: boolean): TaskStatus {
+export function waitStatus(observation: WaitOutcome, hasOutput: boolean, queued?: CommandQueuedPlace): TaskStatus {
 	if (observation.kind === "settled") return taskResultStatus(observation.result);
+	if (queued) return { mark: TASK_MARKS.shell, tone: "warning", label: "queued for a command slot" };
 	return withDetail(
 		{ mark: TASK_MARKS.shell, tone: "warning", label: "still running" },
 		hasOutput ? "showing output so far" : undefined,
 	);
 }
 
-function waitSentence(observation: WaitOutcome): string {
+/** Where a command that waits for a free shell-command slot stands. */
+export interface CommandQueuedPlace {
+	/** Commands of the same session ahead of it. */
+	readonly ahead: number;
+	/** Shell commands running now, across the process. */
+	readonly running: number;
+	/** Shell commands this session runs now. */
+	readonly sessionRunning: number;
+	readonly limits: {
+		readonly total: number;
+		readonly perSession: number;
+		readonly totalSource: "setting" | "machine";
+		readonly perSessionSource: "setting" | "default";
+	};
+}
+
+/** Why a queued command has not started, and what starts it: the end of `Task … is queued: …` and its receipt. */
+export function queuedReason(place: CommandQueuedPlace): string {
+	const { limits } = place;
+	const full =
+		place.running >= limits.total
+			? `${place.running} shell command${place.running === 1 ? " is" : "s are"} running, the most Atomic runs at once (${
+					limits.totalSource === "setting"
+						? "set by tasks.maxShellCommands"
+						: "sized for this machine; tasks.maxShellCommands changes it"
+				})`
+			: `this session already runs ${place.sessionRunning} shell command${place.sessionRunning === 1 ? "" : "s"}, the most one session runs at once (${
+					limits.perSessionSource === "setting"
+						? "set by tasks.maxShellCommandsPerSession"
+						: `half of the ${limits.total} Atomic runs; tasks.maxShellCommandsPerSession changes it`
+				})`;
+	const earlier =
+		place.ahead === 0 ? "" : `, after ${place.ahead} earlier command${place.ahead === 1 ? "" : "s"} of this session`;
+	return `${full}. It starts by itself when one ends${earlier}; kill stops it before it starts.`;
+}
+
+function waitSentence(observation: WaitOutcome, queued: CommandQueuedPlace | undefined): string {
+	if (observation.kind === "yielded" && queued) return `Task ${observation.taskId} is queued: ${queuedReason(queued)}`;
 	if (observation.kind === "yielded")
 		return `Task ${observation.taskId} is still running (yielded: ${observation.reason}).`;
 	return `Task ${observation.taskId} ${taskResultPhrase(observation.result)}.`;
@@ -113,14 +151,16 @@ export interface WaitResultTail {
 	observation: WaitOutcome;
 	truncated: boolean;
 	fullOutputPath?: string;
+	/** The command still waits for a free shell-command slot. */
+	queued?: CommandQueuedPlace;
 }
 
 /**
  * Everything the model reads after a wait's output: the truncation marker, one sentence with the task's state and
  * exit code, and the path of the full output when it was truncated. The renderer strips the same tail.
  */
-export function waitResultTail({ observation, truncated, fullOutputPath }: WaitResultTail): string {
-	return `${truncated ? "\n[Output truncated.]" : ""}\n\n${waitSentence(observation)}${fullOutputPath ? `\nFull output: ${fullOutputPath}` : ""}`;
+export function waitResultTail({ observation, truncated, fullOutputPath, queued }: WaitResultTail): string {
+	return `${truncated ? "\n[Output truncated.]" : ""}\n\n${waitSentence(observation, queued)}${fullOutputPath ? `\nFull output: ${fullOutputPath}` : ""}`;
 }
 
 function cleanupSentence(cleanup: Cleanup): string {
