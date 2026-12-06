@@ -840,9 +840,10 @@ export async function ensureLocalBaseImage(
 			filesTotal: 1,
 		});
 		const downloadedPath = join(workDir, base.compactEncoding === "bdiff+zstd" ? "base.bdiff.zst" : "base.bdiff");
-		// A scratch copy removed once the image is built: flushing it to disk would only slow the wake down.
+		// A scratch copy removed once the image is built: flushing it to disk would only slow the wake down. Its SHA-256
+		// is checked below on a native thread, so the download doesn't hash gigabytes on the main thread.
 		const found = await store.getToFile(base.compactKey, downloadedPath, {
-			expectedSha256: base.compactSha256,
+			expectedSha256: null,
 			sizeBytes: base.compactBytes,
 			sync: false,
 			signal: options.signal,
@@ -853,6 +854,17 @@ export async function ensureLocalBaseImage(
 				message: `Base image object "${base.compactKey}" for base "${base.baseId}" is missing from snapshot storage.`,
 				retryable: false,
 			});
+		}
+		const downloaded = await loadNativeBlockdiff().blockdiffHashSegments(
+			downloadedPath,
+			Math.max(64, Math.ceil(base.compactBytes / 64) * 64),
+		);
+		options.signal?.throwIfAborted();
+		if (downloaded.size !== base.compactBytes || downloaded.sha256 !== base.compactSha256) {
+			throw corruptBase(
+				`Base image object "${base.compactKey}" for base "${base.baseId}" is ${downloaded.size} bytes with SHA-256 ` +
+					`${downloaded.sha256}, not the ${base.compactBytes} bytes with SHA-256 ${base.compactSha256} its record names.`,
+			);
 		}
 		options.onProgress?.({
 			phase: "base-download",

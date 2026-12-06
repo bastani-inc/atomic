@@ -2270,6 +2270,35 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 			);
 		});
 
+		it("refuses a compact base object whose stored bytes changed, before building any image", async () => {
+			const storeRoot = join(tempDir, "store");
+			const prepared = await prepareTestBase(tempDir, storeRoot);
+			const objectPath = join(storeRoot, ...prepared.base.compactKey.split("/"));
+			const bytes = await readFile(objectPath);
+			bytes[bytes.byteLength - 1] = bytes[bytes.byteLength - 1]! ^ 0x01;
+			await rm(objectPath, { force: true });
+			await writeFile(objectPath, bytes);
+			const cacheRoot = join(tempDir, "fresh-bases");
+
+			await assert.rejects(
+				() =>
+					ensureLocalBaseImage(new LocalSnapshotObjectStore(storeRoot), prepared.base, {
+						baseCacheDir: cacheRoot,
+					}),
+				(err: unknown) =>
+					err instanceof SnapshotError &&
+					err.code === "corrupt" &&
+					err.message.includes(
+						`not the ${prepared.base.compactBytes} bytes with SHA-256 ${prepared.base.compactSha256}`,
+					),
+			);
+			assert.deepEqual(
+				(await readdir(cacheRoot)).filter((name) => !name.startsWith(".")),
+				[],
+				"a refused base leaves nothing in the cache",
+			);
+		});
+
 		it("never serves a base cached from one store to a session that uses another store", async () => {
 			const prepared = await prepareTestBase(tempDir, join(tempDir, "store-a"), "a");
 			const otherStore = new LocalSnapshotObjectStore(join(tempDir, "store-b"));
