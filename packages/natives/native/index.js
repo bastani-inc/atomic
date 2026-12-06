@@ -934,6 +934,7 @@ module.exports.readWindowsClockProbe = nativeBinding.readWindowsClockProbe
 module.exports.removeWindowsFileOlderThan = nativeBinding.removeWindowsFileOlderThan
 module.exports.renameNoReplace = nativeBinding.renameNoReplace
 module.exports.renameNoReplaceAsync = nativeBinding.renameNoReplaceAsync
+module.exports.renameReplacingAsync = nativeBinding.renameReplacingAsync
 module.exports.search = nativeBinding.search
 module.exports.setPanicOutput = nativeBinding.setPanicOutput
 module.exports.signalIgnored = nativeBinding.signalIgnored

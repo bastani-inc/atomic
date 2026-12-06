@@ -317,6 +317,136 @@ fn platform_rename_no_replace(_from: &Path, _to: &Path) -> io::Result<()> {
 	))
 }
 
+/// Renames `from` to `to`, replacing a file at `to` even while other handles have it open: they keep reading the file
+/// they opened, and `to` names the new one at once. `false`, with nothing moved, when the file system or a holder
+/// refuses that; the caller then renames by other means.
+///
+/// On Windows, a rename that replaces (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`, which Node's `rename` uses)
+/// fails while any handle has `to` open, even one opened with `FILE_SHARE_DELETE`. This rename uses POSIX semantics
+/// instead (`FileRenameInfoEx` with `FILE_RENAME_FLAG_POSIX_SEMANTICS | FILE_RENAME_FLAG_REPLACE_IF_EXISTS`, NTFS on
+/// Windows 10 1607 or later), as Rust's own `std::fs::rename` does when `MoveFileExW` is refused. It opens `from` with
+/// only `DELETE` access and without following a reparse point there, so it moves the file or link at `from` itself.
+/// Elsewhere it is the platform's `rename`, which already replaces a file that others have open.
+pub fn rename_replacing(from: &Path, to: &Path) -> io::Result<bool> {
+	platform_rename_replacing(from, to)
+}
+
+#[cfg(not(windows))]
+fn platform_rename_replacing(from: &Path, to: &Path) -> io::Result<bool> {
+	std::fs::rename(from, to).map(|()| true)
+}
+
+#[cfg(windows)]
+fn platform_rename_replacing(from: &Path, to: &Path) -> io::Result<bool> {
+	use std::os::windows::ffi::OsStrExt;
+
+	use windows_sys::Win32::{
+		Foundation::{
+			CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+			ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, INVALID_HANDLE_VALUE,
+		},
+		Storage::FileSystem::{
+			CreateFileW, DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_SHARE_DELETE,
+			FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx, OPEN_EXISTING,
+			SetFileInformationByHandle,
+		},
+		System::WindowsProgramming::{
+			FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
+		},
+	};
+
+	/// Refusals that leave nothing moved and that another rename may get past: a file system without POSIX
+	/// renames, and a holder that didn't let others delete the file.
+	fn refused(error: &io::Error) -> bool {
+		matches!(
+			error.raw_os_error().map(|code| code as u32),
+			Some(
+				ERROR_ACCESS_DENIED
+					| ERROR_SHARING_VIOLATION
+					| ERROR_INVALID_PARAMETER
+					| ERROR_NOT_SUPPORTED
+					| ERROR_INVALID_FUNCTION
+			)
+		)
+	}
+
+	let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+	let source = wide(from);
+	// SAFETY: `source` is NUL-terminated; the handle is closed below on every path.
+	let handle = unsafe {
+		CreateFileW(
+			source.as_ptr(),
+			DELETE,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			std::ptr::null(),
+			OPEN_EXISTING,
+			FILE_FLAG_OPEN_REPARSE_POINT,
+			std::ptr::null_mut(),
+		)
+	};
+	if handle == INVALID_HANDLE_VALUE {
+		let error = io::Error::last_os_error();
+		return if refused(&error) { Ok(false) } else { Err(error) };
+	}
+
+	// The new name in full, as the rename takes it without a root directory: `\\?\C:\...` or `\\?\UNC\server\...`.
+	let target = verbatim(&std::path::absolute(to)?);
+	let name: Vec<u16> = target.as_os_str().encode_wide().collect();
+	let name_bytes = name.len() * 2;
+	let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+	let size = offset + name_bytes + 2;
+	// Whole u64 words, so the buffer is aligned for the struct's handle field on every target.
+	let mut buffer = vec![0u64; size.div_ceil(8)];
+	let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+	let result = match u32::try_from(name_bytes) {
+		Err(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "path too long")),
+		Ok(length) => {
+			// SAFETY: `buffer` holds `size` zeroed bytes, enough for the struct and `name` plus a NUL; every write
+			// stays inside it.
+			unsafe {
+				(*info).Anonymous.Flags =
+					FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+				(*info).RootDirectory = std::ptr::null_mut();
+				(*info).FileNameLength = length;
+				std::ptr::copy_nonoverlapping(
+					name.as_ptr(),
+					buffer.as_mut_ptr().cast::<u8>().add(offset).cast::<u16>(),
+					name.len(),
+				);
+			}
+			// SAFETY: `info` points to a FILE_RENAME_INFO of `size` bytes; `handle` is open.
+			if unsafe {
+				SetFileInformationByHandle(handle, FileRenameInfoEx, info.cast(), size as u32)
+			} != 0
+			{
+				Ok(true)
+			} else {
+				let error = io::Error::last_os_error();
+				if refused(&error) { Ok(false) } else { Err(error) }
+			}
+		},
+	};
+	// SAFETY: `handle` came from CreateFileW above and is closed once.
+	unsafe { CloseHandle(handle) };
+	result
+}
+
+/// `path` (absolute) in the `\\?\` form that takes it as written: `\\?\C:\...` for a drive, `\\?\UNC\server\share\...`
+/// for a share, and unchanged when it already is one.
+#[cfg(windows)]
+fn verbatim(path: &Path) -> std::path::PathBuf {
+	use std::path::{Component, Prefix};
+	let text = path.as_os_str().to_string_lossy();
+	match path.components().next() {
+		Some(Component::Prefix(prefix)) => match prefix.kind() {
+			Prefix::Disk(_) => format!(r"\\?\{text}").into(),
+			Prefix::UNC(..) => format!(r"\\?\UNC\{}", text.trim_start_matches('\\')).into(),
+			_ => path.to_path_buf(),
+		},
+		_ => path.to_path_buf(),
+	}
+}
+
 fn napi_error(error: io::Error) -> napi::Error {
 	napi::Error::new(napi::Status::GenericFailure, error.to_string())
 }
@@ -407,6 +537,17 @@ pub fn rename_no_replace_napi(from: String, to: String) -> napi::Result<bool> {
 #[napi(js_name = "renameNoReplaceAsync")]
 pub async fn rename_no_replace_async(from: String, to: String) -> napi::Result<bool> {
 	napi::tokio::task::spawn_blocking(move || rename_no_replace(Path::new(&from), Path::new(&to)))
+		.await
+		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))?
+		.map_err(napi_error)
+}
+
+/// Renames `from` to `to`, replacing a file at `to` even while other handles have it open, on a worker thread: `false`,
+/// with nothing moved, when the file system or a holder refuses that (see `rename_replacing`). Throws on any other
+/// failure.
+#[napi(js_name = "renameReplacingAsync")]
+pub async fn rename_replacing_async(from: String, to: String) -> napi::Result<bool> {
+	napi::tokio::task::spawn_blocking(move || rename_replacing(Path::new(&from), Path::new(&to)))
 		.await
 		.map_err(|error| napi::Error::new(napi::Status::GenericFailure, error.to_string()))?
 		.map_err(napi_error)

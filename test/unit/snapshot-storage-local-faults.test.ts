@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { renameSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -88,6 +89,13 @@ const isAbort = (error: unknown): boolean =>
 	error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
 
 const chainId = "wt-0123456789abcdef01234567";
+/**
+ * The native module. On Windows a replacing rename goes through its POSIX-semantics rename first, so a test that
+ * injects a refusal into Node's rename refuses that one too.
+ */
+const natives = createRequire(import.meta.url)("@bastani/atomic-natives") as {
+	renameReplacingAsync?: (from: string, to: string) => Promise<boolean>;
+};
 const headFile = `${sep}heads${sep}${chainId}.json`;
 const inTrash = `${sep}.trash${sep}`;
 
@@ -325,14 +333,20 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 		faults.rename = (path) => {
 			if (path.includes(".atomic-tmp-")) throw errnoError("EACCES");
 		};
-		await assert.rejects(
-			() => store.writeProbe(new TextEncoder().encode("probe")),
-			(error: unknown) =>
-				error instanceof SnapshotStoreError &&
-				error.code === "access-denied" &&
-				error.message.startsWith(`Atomic can't write to ${rootDir}: permission denied (access-denied). `) &&
-				!/writeProbe|putIfAbsent|\.atomic-probe/u.test(error.message),
-		);
+		const nativeRename = natives.renameReplacingAsync;
+		natives.renameReplacingAsync = async () => false;
+		try {
+			await assert.rejects(
+				() => store.writeProbe(new TextEncoder().encode("probe")),
+				(error: unknown) =>
+					error instanceof SnapshotStoreError &&
+					error.code === "access-denied" &&
+					error.message.startsWith(`Atomic can't write to ${rootDir}: permission denied (access-denied). `) &&
+					!/writeProbe|putIfAbsent|\.atomic-probe/u.test(error.message),
+			);
+		} finally {
+			natives.renameReplacingAsync = nativeRename;
+		}
 	});
 });
 
@@ -341,17 +355,67 @@ describe("local snapshot store replacing a file Windows holds open", () => {
 	let rootDir: string;
 	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
 
+	const nativeRename = natives.renameReplacingAsync;
+	let nativeRenames: string[];
+
 	beforeEach(async () => {
 		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-held-"));
 		rootDir = join(tempDir, "store");
 		// Windows retries a rename refused while another handle has the file open; the refusal is injected below.
 		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+		// The rename that replaces an open file is refused here, as on a file system without POSIX renames, so each
+		// attempt falls back to Node's rename, where the faults below apply.
+		nativeRenames = [];
+		natives.renameReplacingAsync = async (from) => {
+			nativeRenames.push(from);
+			return false;
+		};
 	});
 
 	afterEach(async () => {
 		Object.defineProperty(process, "platform", platform);
+		natives.renameReplacingAsync = nativeRename;
 		faults.rename = undefined;
 		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	it("replaces a chain head with the rename that keeps readers going, without Node's rename", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		await store.compareAndSwapHead(chainId, chainHead(1, "writer"), { expectedHeadGeneration: 0 });
+		natives.renameReplacingAsync = async (from, to) => {
+			nativeRenames.push(from);
+			renameSync(from, to);
+			return true;
+		};
+		faults.rename = (source) => {
+			if (source.includes(`${sep}heads${sep}`)) throw errnoError("EPERM");
+		};
+
+		await store.compareAndSwapHead(chainId, chainHead(2, "writer"), { expectedHeadGeneration: 1 });
+		assert.equal((await store.getHead(chainId))?.head.generation, 2);
+		assert.ok(nativeRenames.some((from) => from.includes(`${sep}heads${sep}`)));
+	});
+
+	it("falls back to Node's rename, tried again while held, where that rename is refused", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		await store.compareAndSwapHead(chainId, chainHead(1, "writer"), { expectedHeadGeneration: 0 });
+		nativeRenames = [];
+		let refusals = 0;
+		faults.rename = (source) => {
+			if (source.includes(`${sep}heads${sep}`) && refusals < 2) {
+				refusals += 1;
+				throw errnoError("EPERM");
+			}
+		};
+
+		await store.compareAndSwapHead(chainId, chainHead(2, "writer"), { expectedHeadGeneration: 1 });
+		assert.equal((await store.getHead(chainId))?.head.generation, 2);
+		assert.equal(refusals, 2);
+		assert.equal(
+			nativeRenames.filter((from) => from.includes(`${sep}heads${sep}`)).length,
+			3,
+			"asked first each time",
+		);
 	});
 
 	/** Refuses the first rename out of a path matching `from` with EBUSY, after running `meanwhile`. */

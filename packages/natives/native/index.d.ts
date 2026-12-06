@@ -1185,6 +1185,13 @@ export declare function renameNoReplace(from: string, to: string): boolean
  */
 export declare function renameNoReplaceAsync(from: string, to: string): Promise<boolean>
 
+/**
+ * Renames `from` to `to`, replacing a file at `to` even while other handles have it open, on a worker thread: `false`,
+ * with nothing moved, when the file system or a holder refuses that (see `rename_replacing`). Throws on any other
+ * failure.
+ */
+export declare function renameReplacingAsync(from: string, to: string): Promise<boolean>
+
 export interface ReportReceipt {
   reportId: string
   cursor: Cursor

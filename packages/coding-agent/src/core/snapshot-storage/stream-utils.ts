@@ -9,6 +9,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, rename, stat, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { sleepFor } from "@bastani/atomic-timers";
+import { createModuleRequire } from "../../utils/module-require.js";
 import { SnapshotStoreError } from "./errors.js";
 import { assertSha256Hex, type SnapshotByteSource } from "./types.js";
 
@@ -418,14 +419,42 @@ export async function syncDirectoryBestEffort(dirPath: string): Promise<void> {
 	}
 }
 
+/** The native rename that replaces a file other handles have open, loaded on first use; `null` when unavailable. */
+let replaceWhileOpen: ((from: string, to: string) => Promise<boolean>) | null | undefined;
+
+/**
+ * On Windows, renames `from` to `to` with POSIX semantics, replacing a file at `to` that readers have open: they keep
+ * the file they opened. Node's `rename` there is `MoveFileExW`, which refuses while any handle has `to` open, so a busy
+ * reader could keep a writer out for good. `false` when the native module is missing or the file system or a holder
+ * refuses it; the caller then uses `rename`.
+ */
+async function renameWhileOpenOnWindows(from: string, to: string): Promise<boolean> {
+	if (replaceWhileOpen === undefined) {
+		try {
+			const natives = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as {
+				renameReplacingAsync?: (from: string, to: string) => Promise<boolean>;
+			};
+			replaceWhileOpen =
+				typeof natives.renameReplacingAsync === "function"
+					? (source, target) => natives.renameReplacingAsync!(source, target)
+					: null;
+		} catch {
+			replaceWhileOpen = null;
+		}
+	}
+	return replaceWhileOpen === null ? false : replaceWhileOpen(from, to).catch(() => false);
+}
+
 /** Waits before each retry of a rename Windows refused while another handle had a file open: about 7 seconds in all. */
 const WINDOWS_HELD_RENAME_RETRY_DELAYS_MS = [10, 20, 50, 100, 200, 500, 1_000, 2_000, 3_000] as const;
 
 /**
- * Renames `from` to `to`, replacing `to`, and returns whether it did. On Windows a rename fails with EPERM, EACCES or
- * EBUSY while another handle has either file open: a reader of the file being replaced (such as a chain head another
- * save or status is reading), or an antivirus scan or the search indexer holding the new file. They hold it briefly, so
- * the rename is tried again for about 7 seconds before its error is returned.
+ * Renames `from` to `to`, replacing `to`, and returns whether it did. On Windows each attempt first renames with POSIX
+ * semantics, which replaces `to` while readers have it open (such as a chain head another save or status is reading).
+ * Where the file system or a holder refuses that (FAT, some network shares, a program that didn't let others delete
+ * the file, such as an antivirus scan of the new file), Node's rename fails with EPERM, EACCES or EBUSY while another
+ * handle has either file open; such holders let go soon, so the attempt is repeated for about 7 seconds before the
+ * error is returned.
  *
  * A retry can come seconds after the caller last looked at `to`. A replace that is right only while `to` is still what
  * the caller saw passes `beforeEachAttempt`, which is asked before every attempt, the first included: when it answers
@@ -439,6 +468,7 @@ export async function renameReplacing(
 	const { signal, beforeEachAttempt } = options;
 	for (let attempt = 0; ; attempt += 1) {
 		if (beforeEachAttempt !== undefined && !(await beforeEachAttempt())) return false;
+		if (process.platform === "win32" && (await renameWhileOpenOnWindows(from, to))) return true;
 		try {
 			await rename(from, to);
 			return true;
