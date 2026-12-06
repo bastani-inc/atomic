@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setLongTimeout, sleepFor } from "@bastani/atomic-timers";
 import { tryNativeAdvisoryLock } from "../lock-takeover.ts";
 import { SessionNotFoundError, StoreClosedError } from "../storage/session/errors.js";
 import type {
@@ -353,10 +353,9 @@ export class HistoryIndexing {
 	private async rest(ms: number): Promise<void> {
 		if (this.stopped) return;
 		await new Promise<void>((resolve) => {
-			const timer = setTimeout(done, ms);
-			timer.unref?.();
+			const timer = setLongTimeout(done, ms, { ref: false });
 			function done() {
-				clearTimeout(timer);
+				timer.clear();
 				resolve();
 			}
 			this.wakeBackfill = done;
@@ -369,7 +368,7 @@ export class HistoryIndexing {
 		for (;;) {
 			const since = performance.now() - this.lastWriteAt;
 			if (since >= BACKFILL_QUIET_MS || this.stopped) return;
-			await sleep(BACKFILL_QUIET_MS - since, undefined, { ref: false, signal: this.controller.signal });
+			await sleepFor(BACKFILL_QUIET_MS - since, { ref: false, signal: this.controller.signal });
 		}
 	}
 
@@ -397,7 +396,7 @@ export class HistoryIndexing {
 	private async backfillOnce(): Promise<void> {
 		const signal = this.controller.signal;
 		const pace = async (_entries: number, elapsedMs: number) => {
-			await sleep(elapsedMs * BACKFILL_REST_FACTOR, undefined, { ref: false, signal });
+			await sleepFor(elapsedMs * BACKFILL_REST_FACTOR, { ref: false, signal });
 			await this.quiet();
 		};
 		const lagging = [...this.lagging];
