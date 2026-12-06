@@ -488,8 +488,10 @@ describe("a released worktree's image never hides files written into its folder"
 		assert.equal(env.mount.mounted.has(resolve(workC)), false, "nothing was mounted over the file");
 		assert.equal(readFileSync(join(workC, "notes.txt"), "utf8"), "written after the release\n");
 
+		// The stand-in mount leaves the folder's own files in view, so the forced restore sees notes.txt as an unsaved
+		// edit and restores the head over it; a real mount hides the file and answers current.
 		const forced = await restoreSnapshot({ cwd: workC, chain: CHAIN, force: true, ...env.common });
-		assert.equal(forced.status, "current");
+		assert.equal(forced.status, "restored");
 		assert.equal(env.mount.mounted.has(resolve(workC)), true);
 	});
 });

@@ -395,6 +395,57 @@ describe("a macOS restore that fails after mounting", () => {
 	);
 });
 
+describe("restoring a macOS worktree that already holds the head", () => {
+	test.skipIf(process.platform !== "darwin")(
+		"refuses over unsaved edits, and with force puts the head's files back",
+		async () => {
+			const root = makeTempDir("atomic-macos-current-");
+			const repo = makeRepo(root, ["package.json"]);
+			const snapshots = snapshotSettings(root);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const prepared = await prepareSnapshotBase({ repoUrl: repo.url, snapshots, agentDir, env: repo.env });
+			const worktree = join(root, "a");
+			const init = await initSnapshotWorktree({
+				cwd: worktree,
+				baseId: prepared.base.baseId,
+				snapshots,
+				agentDir,
+				env: repo.env,
+			});
+			unmountLater(init.imagePath, worktree);
+			writeFileSync(join(worktree, "package.json"), '{ "saved": true }\n');
+			const saved = await saveSnapshot({
+				cwd: worktree,
+				chain: init.chain,
+				reason: "manual",
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+			const restore = (force: boolean) =>
+				restoreSnapshot({ cwd: worktree, chain: init.chain, force, snapshots, agentDir, env: {} });
+			assert.equal((await restore(false)).status, "current");
+
+			writeFileSync(join(worktree, "package.json"), '{ "unsaved": true }\n');
+			await assert.rejects(
+				restore(false),
+				(error: unknown) =>
+					error instanceof SnapshotError &&
+					error.code === "chain-conflict" &&
+					error.message.includes("has unsaved changes; nothing was restored"),
+			);
+			assert.equal(readFileSync(join(worktree, "package.json"), "utf8"), '{ "unsaved": true }\n');
+
+			const forced = await restore(true);
+			assert.equal(forced.status, "restored", JSON.stringify(forced));
+			assert.equal(readFileSync(join(worktree, "package.json"), "utf8"), '{ "saved": true }\n');
+		},
+		300_000,
+	);
+});
+
 describe("detaching a macOS worktree image", () => {
 	const format = "apfs-sparseimage" as const;
 
