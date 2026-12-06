@@ -1,0 +1,170 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { type AgentSessionEvent, AuthStorage, createAgentSession, ModelRuntime, SessionManager } from "@bastani/atomic";
+import { registerFauxProvider } from "@bastani/atomic-ai/compat";
+import { afterEach, describe, test, vi } from "vitest";
+
+const store = vi.hoisted(() => ({
+	worktree: true,
+	saves: [] as Record<string, unknown>[],
+	outcomes: [] as unknown[],
+}));
+
+vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/index.js")>();
+	return {
+		...actual,
+		readChainMarker: async () => (store.worktree ? { chain: "c", snapshotId: "previous" } : undefined),
+		saveSnapshotInternal: async (options: Record<string, unknown>) => {
+			store.saves.push(options);
+			return store.outcomes.shift();
+		},
+	};
+});
+
+const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+const { saveSnapshotAtSessionEnd } = await import("../../packages/coding-agent/src/core/agent-session-snapshots.js");
+
+const tempDirs: string[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
+
+afterEach(async () => {
+	while (cleanups.length > 0) await cleanups.pop()!();
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	store.worktree = true;
+	store.saves = [];
+	store.outcomes = [];
+});
+
+function makeTempDir(prefix: string): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	tempDirs.push(dir);
+	return dir;
+}
+
+const saved = (generation: number) => ({
+	saved: true,
+	partial: false,
+	snapshotId: `s${generation}`,
+	chain: "c",
+	generation,
+	baseId: "b",
+	engine: "content",
+	compression: "zstd",
+	diffDataBytes: 1,
+	uploadedBytes: 1,
+	totalBytes: 1,
+	unchanged: false,
+	omitted: [],
+	notPreserved: [],
+	ms: 1,
+});
+
+async function session(options: { readonly on?: boolean } = {}) {
+	const cwd = makeTempDir("atomic-session-end-cwd-");
+	const agentDir = makeTempDir("atomic-session-end-agent-");
+	const faux = registerFauxProvider();
+	cleanups.push(() => faux.unregister());
+	const authStorage = AuthStorage.inMemory();
+	await authStorage.modify(faux.getModel().provider, async () => ({ type: "api_key", key: "faux-key" }));
+	const modelRuntime = await ModelRuntime.create({
+		credentials: authStorage,
+		modelsPath: join(agentDir, "models.json"),
+	});
+	const model = faux.getModel();
+	modelRuntime.registerProvider(model.provider, { baseUrl: model.baseUrl, api: model.api, models: [{ ...model }] });
+	const created = await createAgentSession({
+		cwd,
+		agentDir,
+		sessionManager: SessionManager.inMemory(cwd),
+		modelRuntime,
+		model,
+		tools: [],
+		builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+		snapshots: { on: options.on ?? true, storage: pathToFileURL(makeTempDir("atomic-session-end-store-")).href },
+	});
+	cleanups.push(() => created.session.dispose());
+	const events: AgentSessionEvent[] = [];
+	cleanups.push(created.session.subscribe((event) => events.push(event)));
+	const snapshotEvents = () =>
+		events.filter((event) => event.type === "snapshot_save_failed" || event.type === "snapshot_saved");
+	return { cwd, session: created.session, snapshotEvents };
+}
+
+describe("the save a session makes when its person ends it", () => {
+	test("saves the worktree once and keeps it mounted", async () => {
+		const { session: s, snapshotEvents } = await session();
+		store.outcomes = [saved(3)];
+		let announced = 0;
+
+		const outcome = await saveSnapshotAtSessionEnd(s, { onSaving: () => announced++ });
+
+		assert.equal(store.saves.length, 1);
+		assert.equal(store.saves[0]?.reason, "release");
+		assert.equal(store.saves[0]?.keepMounted, true, "the worktree stays the person's folder after the session");
+		assert.equal(announced, 1);
+		assert.equal(outcome?.report.saved, true);
+		assert.equal(outcome?.notice, undefined);
+		assert.deepEqual(
+			snapshotEvents().map((event) => event.type),
+			["snapshot_saved"],
+		);
+	});
+
+	test("a worktree programs still use is reported once, with the command that saves it from outside", async () => {
+		const { cwd, session: s, snapshotEvents } = await session();
+		store.outcomes = [
+			{
+				saved: false,
+				omitted: [],
+				error: new SnapshotError({
+					code: "busy",
+					message: `Cannot unmount "${cwd}" because it is busy. Active processes holding the mount: bash (4242).`,
+					retryable: true,
+				}),
+				ms: 1,
+			},
+		];
+
+		const outcome = await saveSnapshotAtSessionEnd(s);
+
+		const expected =
+			`The worktree snapshot was not saved when the session ended: Cannot unmount "${cwd}" because it is busy. ` +
+			"Active processes holding the mount: bash (4242). To save it, leave the worktree in your shell, then run " +
+			`\`cd ${dirname(cwd)} && atomic snapshots save --worktree ${cwd}\`.`;
+		assert.equal(outcome?.notice, expected);
+		const events = snapshotEvents();
+		assert.equal(events.length, 1);
+		assert.ok(events[0]?.type === "snapshot_save_failed");
+		assert.equal(events[0].notice, expected);
+	});
+
+	test("any other failure is reported once as it is", async () => {
+		const { cwd, session: s, snapshotEvents } = await session();
+		const message = `Nothing was saved: mounting the worktree image again at "${cwd}" failed (no loop device).`;
+		store.outcomes = [
+			{ saved: false, omitted: [], error: new SnapshotError({ code: "not-mounted", message }), ms: 1 },
+		];
+
+		const outcome = await saveSnapshotAtSessionEnd(s);
+
+		assert.equal(outcome?.notice, `The worktree snapshot was not saved when the session ended: ${message}`);
+		assert.equal(snapshotEvents().length, 1);
+	});
+
+	test("saves nothing, and says nothing, outside a snapshot worktree or with snapshots off", async () => {
+		const outside = await session();
+		store.worktree = false;
+		assert.equal(await saveSnapshotAtSessionEnd(outside.session), undefined);
+		assert.deepEqual(outside.snapshotEvents(), []);
+
+		store.worktree = true;
+		const off = await session({ on: false });
+		assert.equal(await saveSnapshotAtSessionEnd(off.session), undefined);
+		assert.deepEqual(off.snapshotEvents(), []);
+		assert.equal(store.saves.length, 0);
+	});
+});

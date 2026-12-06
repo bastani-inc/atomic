@@ -12,7 +12,9 @@
  * again at the next turn end, so rotated credentials or a store that comes back are picked up.
  */
 
+import { dirname } from "node:path";
 import type { AssistantMessage } from "@bastani/atomic-ai/compat";
+import { getAgentDir } from "../config.js";
 import type { AgentSession } from "./agent-session.js";
 import type { AgentSessionInternalSurface } from "./agent-session-methods.ts";
 import type { SessionManager } from "./session-manager.js";
@@ -272,6 +274,9 @@ export async function runSessionSnapshotSave(
 		readonly newChain?: boolean;
 		readonly signal?: AbortSignal;
 		readonly allowWhileTurnFinishing?: boolean;
+		readonly keepMounted?: boolean;
+		/** The notice a failure of this save carries, for a save the person did not ask for by name. */
+		readonly failureNotice?: (error: SnapshotError) => string;
 	} = {},
 ): Promise<SnapshotSaveReport> {
 	const reason: SnapshotSaveReason = options.reason ?? "manual";
@@ -302,6 +307,7 @@ export async function runSessionSnapshotSave(
 			defaultChain: sessionDefaultChain(session),
 			newChain: options.newChain,
 			reason,
+			...(options.keepMounted !== undefined ? { keepMounted: options.keepMounted } : {}),
 			snapshots: session._snapshotsOptions,
 			rpc: session._rpcSnapshotsOverride,
 			agentDir: session._storageAgentDir,
@@ -327,7 +333,12 @@ export async function runSessionSnapshotSave(
 		return report;
 	}
 	if (reason !== "turn-end") {
-		session._emit({ type: "snapshot_save_failed", reason, report });
+		session._emit({
+			type: "snapshot_save_failed",
+			reason,
+			report,
+			...(options.failureNotice ? { notice: options.failureNotice(report.error) } : {}),
+		});
 		return report;
 	}
 	const code = report.error.code;
@@ -376,6 +387,60 @@ export async function closeSessionWithSnapshots(
 	}
 	await this.dispose();
 	return report;
+}
+
+/** The notice for a save at the end of a session that did not happen, with how to save by hand when the worktree was busy. */
+function sessionEndSaveFailedNotice(cwd: string, error: SnapshotError): string {
+	const notice = `The worktree snapshot was not saved when the session ended: ${error.message}`;
+	if (error.code !== "busy") return notice;
+	return `${notice} To save it, leave the worktree in your shell, then run \`cd ${dirname(cwd)} && atomic snapshots save --worktree ${cwd}\`.`;
+}
+
+/**
+ * The save a session makes when its person ends it: `/quit` in the terminal UI, or the end of `atomic -p`. It runs
+ * only while snapshots are active in a snapshot worktree, and it keeps the worktree mounted: where the worktree's image
+ * folder can't make a quick copy, it detaches the worktree, saves it and mounts it again, as a CLI save run from
+ * outside the worktree does. A turn still running stops first, so the save never captures it halfway. The
+ * outcome is emitted once, as `snapshot_saved` or as `snapshot_save_failed` with a notice, and returned with that
+ * notice. `undefined` when there was nothing to save.
+ */
+export async function saveSnapshotAtSessionEnd(
+	session: AgentSession,
+	options: { readonly onSaving?: () => void } = {},
+): Promise<{ readonly report: SnapshotSaveReport; readonly notice?: string } | undefined> {
+	const internal = session as unknown as AgentSessionInternalSurface;
+	// Sessions that did not open through createAgentSession (stand-ins for a remote engine) save nothing here.
+	if (internal._snapshotNotices === undefined) return undefined;
+	let active = false;
+	try {
+		const config = await resolveEffectiveSnapshotConfig({
+			cwd: internal._cwd,
+			agentDir: internal._storageAgentDir,
+			sdk: internal._snapshotsOptions,
+			rpc: internal._rpcSnapshotsOverride,
+			requireStorageWhenEnabled: false,
+		});
+		active = config.active;
+	} catch {
+		// Settings that do not resolve were reported when the session opened.
+	}
+	if (!active) return undefined;
+	const worktree = {
+		cwd: internal._cwd,
+		agentDir: internal._storageAgentDir ?? getAgentDir(),
+		snapshots: internal._snapshotsOptions,
+	};
+	if (!(await isSnapshotWorktree(worktree))) return undefined;
+	if (session.isStreaming) await session.abort();
+	options.onSaving?.();
+	const failureNotice = (error: SnapshotError) => sessionEndSaveFailedNotice(internal._cwd, error);
+	const report = await runSessionSnapshotSave(internal, {
+		reason: "release",
+		keepMounted: true,
+		stopBackgroundWork: true,
+		failureNotice,
+	});
+	return report.saved ? { report } : { report, notice: failureNotice(report.error) };
 }
 
 export async function saveTurnEndSnapshotIfEnabled(this: AgentSession, _message: AssistantMessage): Promise<void> {

@@ -11,7 +11,7 @@ import type { AssistantMessage, ImageContent, ToolResultMessage } from "@bastani
 import { sessionConflictMessage } from "../cli/settings-startup.ts";
 import type { AgentSession, AgentSessionEvent } from "../core/agent-session.js";
 import type { AgentSessionRuntime } from "../core/agent-session-runtime.ts";
-import { announceSessionSnapshots } from "../core/agent-session-snapshots.js";
+import { announceSessionSnapshots, saveSnapshotAtSessionEnd } from "../core/agent-session-snapshots.js";
 import { type CommandAnswer, CommandDeliveries, collectCommandDeliveries } from "../core/command-deliveries.ts";
 import type { ExtensionError } from "../core/extensions/index.js";
 import type { ToolDefinition } from "../core/extensions/types.ts";
@@ -493,6 +493,12 @@ export async function runPrintMode(runtimeHost: AgentSessionRuntime, options: Pr
 		// A blueprint build may still run behind the first turn (#4748), also for a session opened since in its worktree:
 		// the run ends once every build it started has settled, so it never leaves a restored worktree half built.
 		await blueprintBuildsSettled();
+		// The run is over: save the worktree snapshot while the session's listeners still report a failure.
+		await saveSnapshotAtSessionEnd(runtimeHost.session).catch((error: unknown) => {
+			console.error(
+				`Warning: The worktree snapshot was not saved when the session ended: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		});
 		stopAnnouncing();
 		// Keep the signal handlers until disposal is done: without one, a signal would kill the
 		// process mid-dispose.
