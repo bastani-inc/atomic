@@ -574,6 +574,81 @@ describe("the history search indexer", () => {
 		}
 	});
 
+	it("indexes a session for the first time while it is saved to every few milliseconds", async () => {
+		const next = random(47);
+		await store.create(header("chatty", BASE), randomSession(next, "chatty", 5, BASE));
+		let saved = 5;
+		let saving = true;
+		// Saves a few milliseconds apart, as a busy session's are, each landing while the indexer reads and renders.
+		const saves = (async () => {
+			while (saving) {
+				await store.append("chatty", randomSession(next, `chatty-${saved}`, 1, BASE + saved * 1000), {
+					expectSeq: saved,
+				});
+				saved++;
+				await sleep(3);
+			}
+		})();
+		const slowReads: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return async (...args: Parameters<SqlSessionStore["readEntryRange"]>) => {
+						const page = await target.readEntryRange(...args);
+						await sleep(20);
+						return page;
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(slowReads)!;
+		try {
+			const started = performance.now();
+			while (((await coverageOf(store, "chatty"))?.indexedSeq ?? 0) < 5) {
+				assert.ok(
+					performance.now() - started < 10_000,
+					"the session got its first index write while it was saved to",
+				);
+				await sleep(20);
+			}
+		} finally {
+			saving = false;
+			await saves;
+			await indexing.stop();
+		}
+	});
+
+	it("indexes every session up to its end as of the listing, and leaves entries saved meanwhile for later", async () => {
+		const next = random(53);
+		await store.create(header("growing", BASE), randomSession(next, "growing", 100, BASE));
+		// Modified later, so it is indexed first: the session that grows gets entries after the listing and before its
+		// turn.
+		await store.create(header("still", BASE), randomSession(next, "still", 50, BASE + 10_000_000));
+		let saved = 100;
+		const appending: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "readEntryRange")
+					return async (...args: Parameters<SqlSessionStore["readEntryRange"]>) => {
+						if (args[0] === "still" && saved < 400) {
+							await target.append("growing", randomSession(next, `growing-${saved}`, 100, BASE + saved * 1000), {
+								expectSeq: saved,
+							});
+							saved += 100;
+						}
+						return target.readEntryRange(...args);
+					};
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const result = await indexStoreHistory(appending);
+		assert.equal(result.stopped, false);
+		assert.equal(result.sessions, 2);
+		assert.equal((await coverageOf(store, "growing"))!.indexedSeq, 100, "indexed to its end as of the listing");
+		assert.ok((await coverageOf(store, "growing"))!.lastSeq > 100, "entries were saved meanwhile");
+		assert.equal((await coverageOf(store, "still"))!.indexedSeq, 50);
+	});
+
 	it("catches up older sessions in the background in one process at a time, newest first", async () => {
 		const next = random(37);
 		for (const [index, minute] of [20, 50, 10].entries()) {

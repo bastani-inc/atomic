@@ -56,6 +56,8 @@ export interface HistoryIndexOptions {
 	 * the indexer to a share of the machine.
 	 */
 	readonly afterWrite?: (entries: number, elapsedMs: number, chars: number) => Promise<void> | void;
+	/** Indexes no further than this entry, as when the session held only this many: a list of sessions taken earlier. */
+	readonly untilSeq?: number;
 }
 
 /** The characters of search text `texts` holds, in all their parts. */
@@ -114,7 +116,24 @@ export async function indexSessionHistory(
 		// The entries the session holds now. Entries saved during this pass wait for the next one, which their save
 		// queues: a session saved to as fast as it is indexed would otherwise hold the pass, and every session written
 		// after it, for as long as it keeps growing.
-		lastSeq = coverage.lastSeq;
+		lastSeq = Math.min(coverage.lastSeq, options.untilSeq ?? Number.POSITIVE_INFINITY);
+		// A session's index starts empty, in a write of its own that, unlike the writes of text, doesn't compare the
+		// session's revision, which every save changes: on a session saved to every few milliseconds that comparison
+		// refuses every first write of text. The generation this write starts fences the writes after it instead, and a
+		// rewrite of the session forgets it, so text read before a rewrite is never written after it.
+		if (indexedSeq === 0 && lastSeq > 0) {
+			const begun = await index.extend(sessionId, HISTORY_TEXT_FORMAT, 0, 0, [], {
+				...(coverage.generation === undefined ? {} : { generation: coverage.generation }),
+				...(options.signal === undefined ? {} : { signal: options.signal }),
+				...(options.lease === undefined ? {} : { lease: options.lease }),
+			});
+			if (!begun) {
+				coverage = await index.coverage(sessionId, HISTORY_TEXT_FORMAT);
+				if (coverage === undefined) return result("gone", 0, 0);
+				indexedSeq = coverage.indexedSeq;
+				lastSeq = Math.min(lastSeq, coverage.lastSeq);
+			}
+		}
 		let refused = 0;
 		while (indexedSeq < lastSeq) {
 			if (options.signal?.aborted) return result("stopped", indexedSeq, lastSeq);
@@ -231,7 +250,12 @@ async function indexSessions(
 		if (options.signal?.aborted) return { sessions, addedEntries, stopped: true };
 		let ended: SessionIndexResult;
 		try {
-			ended = await indexSessionHistory(store, item.sessionId, options);
+			// A session listed with its last entry goes no further than that entry: what it held when it was listed.
+			ended = await indexSessionHistory(
+				store,
+				item.sessionId,
+				item.lastSeq > 0 ? { ...options, untilSeq: item.lastSeq } : options,
+			);
 		} catch (error) {
 			if (options.signal?.aborted) return { sessions, addedEntries, stopped: true };
 			const failed = error instanceof Error ? error : new Error(String(error));

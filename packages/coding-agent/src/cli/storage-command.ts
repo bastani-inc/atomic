@@ -120,8 +120,11 @@ Commands:
            most recently first, then print how much of the history it covers. A search of an indexed
            session reads only the entries that can match. Interactive Atomic sessions index what they
            save as they save it and catch up older sessions in the background, so this only finishes
-           that work now; sessions run with -p, RPC or the SDK are indexed by that catch-up or by this. Sessions stay usable meanwhile; Ctrl+C stops it, keeping what it
-           indexed, and the next run goes on from there. Progress goes to stderr, at most every 10 s.
+           that work now; sessions run with -p, RPC or the SDK are indexed by that catch-up or by this.
+           It indexes each session up to the last entry it held when the command started, then exits;
+           entries saved while it runs are indexed by interactive sessions, or by the next run.
+           Sessions stay usable meanwhile; Ctrl+C stops it, keeping what it indexed, and the next run
+           goes on from there. Progress goes to stderr, at most every 10 s.
            index status: show how much of the history the index covers and whether a running Atomic
            session is indexing the rest. JSONL and in-memory storage keep no index.
 
