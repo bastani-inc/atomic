@@ -102,6 +102,8 @@ async function startObjectServer(backend: Backend) {
 	const skip: Record<StallKind, number> = { get: 0, list: 0, meta: 0, put: 0 };
 	const seen: Record<StallKind, number> = { get: 0, list: 0, meta: 0, put: 0 };
 	const stalledUploadBytes: number[] = [];
+	/** For each response that stalled, how long it stayed open before the client gave it up, in milliseconds. */
+	const stalledResponseMs: number[] = [];
 	let slowChunkGapMs: number | undefined;
 	let stalledGetStatus: number | undefined;
 
@@ -126,6 +128,8 @@ async function startObjectServer(backend: Backend) {
 	) => {
 		res.writeHead(status, { ...headers, "content-length": String(body.byteLength), date: new Date().toUTCString() });
 		if (stalls) {
+			const stalledAt = performance.now();
+			res.on("close", () => stalledResponseMs.push(performance.now() - stalledAt));
 			res.write(body.subarray(0, Math.floor(body.byteLength / 2)));
 			return;
 		}
@@ -289,6 +293,7 @@ async function startObjectServer(backend: Backend) {
 		skip,
 		seen,
 		stalledUploadBytes,
+		stalledResponseMs,
 		serveSlowly: (gapMs: number) => {
 			slowChunkGapMs = gapMs;
 		},
@@ -452,18 +457,25 @@ describe("snapshot storage stalled transfers", () => {
 			server.bodies.set(sha, body);
 			server.stall.get = 1;
 			const getsBefore = server.seen.get;
+			const stalledBefore = server.stalledResponseMs.length;
 			const dir = join(tempDir, name);
 			const dest = join(dir, "object.bin");
 
-			const { value, ms } = await elapsedMs(() =>
-				store.getToFile(dataObjectKey(sha), dest, { expectedSha256: sha }),
-			);
+			const value = await store.getToFile(dataObjectKey(sha), dest, { expectedSha256: sha });
 
 			assert.equal(value, true, name);
 			assert.ok((await readFile(dest)).equals(body), `${name}: the file holds the stored bytes`);
 			assert.deepEqual(await readdir(dir), ["object.bin"], `${name}: no temporary file is left behind`);
 			assert.ok(server.seen.get - getsBefore >= 2, `${name}: the stalled request was retried`);
-			assert.ok(ms < 2 * IDLE_MS + MARGIN_MS, `${name}: took ${Math.round(ms)} ms with idleTimeoutMs ${IDLE_MS}`);
+			// The stalled response was given up because nothing moved for idleTimeoutMs, not when requestTimeoutMs ran
+			// out. Timed on the server, from the stalled response to its close, so the retry's transfer and a busy
+			// machine's slower file work don't count.
+			const [stalledMs] = server.stalledResponseMs.slice(stalledBefore);
+			assert.ok(stalledMs !== undefined, `${name}: the stalled response was closed`);
+			assert.ok(
+				stalledMs >= IDLE_MS && stalledMs < REQUEST_TIMEOUT_MS / 2,
+				`${name}: the stalled response stayed open ${Math.round(stalledMs)} ms with idleTimeoutMs ${IDLE_MS} and requestTimeoutMs ${REQUEST_TIMEOUT_MS}`,
+			);
 		}
 	});
 
