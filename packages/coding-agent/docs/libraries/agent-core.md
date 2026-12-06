@@ -514,7 +514,7 @@ The wording depends on where the call failed:
 
 No call is ever skipped. The loop prepares, validates, and runs every call as usual, and adds the line only to a failure that has already happened, so polling a server until it starts keeps working.
 
-After 25 identical failures in a row, the loop ends the run once the tool calls of that response finish, instead of asking the model for another response. The loop still handles the 25th call normally: it runs unless its arguments were rejected. Its result's line says that the agent stopped and what to change. "In a row" means no other tool result and no user message came between the failures. The run ends even when the response's other calls succeed or a `finishTurn` hook asks to continue. For example, a model that keeps polling a server that never starts gets this line on its 25th identical `curl` call (wrapped here for readability):
+After 25 identical failures in a row, the loop ends the run after the tool calls of that response finish, instead of asking the model for another response. The loop still handles the 25th call normally: it runs unless its arguments were rejected. Its result's line says that the agent stopped and what to change. "In a row" means no other tool result and no user message came between the failures. The run ends even when the response's other calls succeed or a `finishTurn` hook asks to continue. For example, a model that keeps polling a server that never starts gets this line on its 25th identical `curl` call (wrapped here for readability):
 
 ```text
 This exact call failed the same way 25 times in a row, so the agent stopped
