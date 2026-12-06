@@ -885,6 +885,11 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 					.replace(/ ?Pass --force \(force: true\) to [^.]*\./gu, "")
 					// A restore the message gives in full is a command of its own, whatever command refused.
 					.replace(/(\x60atomic snapshots restore [^\x60]*\x60) \(force: true(?: in the SDK)?\)/gu, "$1");
+	// A command run from inside a busy worktree can name it from outside instead.
+	text = text.replace(
+		"Change directory outside the worktree, close running processes inside it, and retry.",
+		"Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.",
+	);
 	if (subcommand === "restore" || subcommand === "rollback") {
 		const forced = typedArgs.includes("--force") ? typedArgs : [...typedArgs, "--force"];
 		const rerun = [

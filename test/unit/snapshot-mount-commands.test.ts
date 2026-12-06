@@ -462,7 +462,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 			controller.unmount(context),
 			snapshotErrorWith(
 				"busy",
-				'Cannot unmount "/proc" because it is busy. Another process (such as an open shell or running command) still has files or its working directory inside the worktree. Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.',
+				'Cannot unmount "/proc" because it is busy. Another process (such as an open shell or running command) still has files or its working directory inside the worktree. Change directory outside the worktree, close running processes inside it, and retry.',
 				true,
 			),
 		);
@@ -482,7 +482,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 				controller.unmount(context),
 				snapshotErrorWith(
 					"busy",
-					`Cannot unmount "/proc" because it is busy. Active processes holding the mount: sleep (pid ${holder.pid}). Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.`,
+					`Cannot unmount "/proc" because it is busy. Active processes holding the mount: sleep (pid ${holder.pid}). Change directory outside the worktree, close running processes inside it, and retry.`,
 					true,
 				),
 			);
@@ -518,7 +518,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 				createDefaultMountController("linux").unmount(context),
 				snapshotErrorWith(
 					"busy",
-					`Cannot unmount "/proc" because it is busy. Active processes holding the mount: x?[2Jy (pid ${holder.pid}). Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.`,
+					`Cannot unmount "/proc" because it is busy. Active processes holding the mount: x?[2Jy (pid ${holder.pid}). Change directory outside the worktree, close running processes inside it, and retry.`,
 					true,
 				),
 			);

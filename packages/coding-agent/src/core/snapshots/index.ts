@@ -43,6 +43,7 @@ export {
 	listSnapshotsInternal,
 	loadImageManifestV3,
 	mintWorktreeChainId,
+	ownChainInStorage,
 	prepareSnapshotBase,
 	prepareSnapshotBaseInternal,
 	resolveChainKey,

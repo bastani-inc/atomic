@@ -47,10 +47,13 @@ import {
 	formatHeadAdvancedMessage,
 	loadImageManifestV3,
 	mintWorktreeChainId,
+	ownChainInStorage,
 	recordedImagePath,
 	resolveChainKey,
 	resolveEffectiveSnapshotConfig,
+	resolveEffectiveSnapshotConfigWithAndWithoutChain,
 	type SnapshotCliLayerOptions,
+	type SnapshotSessionChainOptions,
 	saveSnapshotInternal,
 	validateImageManifestV3,
 } from "./capture.js";
@@ -273,6 +276,8 @@ function notFoundOnEmptyChain(
 
 export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
 	readonly defaultChain?: string;
+	/** Take the worktree's recorded chain only when it was recorded with the storage in use (see `ownChainInStorage`). */
+	readonly ownChainInStorageOnly?: boolean;
 	readonly cli?: SnapshotSdkOptions;
 	readonly rpc?: SnapshotSdkOptions;
 	readonly hadLegacySnapshots?: boolean;
@@ -411,12 +416,15 @@ export async function rollbackSnapshot(options: RollbackSnapshotOptions): Promis
 }
 
 export async function rollbackSnapshotInternal(
-	options: RollbackSnapshotOptions & SnapshotCliLayerOptions,
+	options: RollbackSnapshotOptions & SnapshotCliLayerOptions & SnapshotSessionChainOptions,
 ): Promise<SnapshotRestoreReport> {
 	const target = rollbackTarget(options as { readonly generation?: unknown; readonly snapshotId?: unknown });
 	return restoreSnapshotInternal({
 		cwd: options.cwd,
 		chain: options.chain,
+		defaultChain: options.defaultChain,
+		...(options.rpc !== undefined ? { rpc: options.rpc } : {}),
+		...(options.ownChainInStorageOnly ? { ownChainInStorageOnly: true } : {}),
 		...target,
 		into: options.into,
 		imagePath: options.imagePath,
@@ -801,7 +809,9 @@ async function restoreSnapshotAttempt(
 		const chain = resolveChainKey({
 			config,
 			defaultChain: options.defaultChain,
-			markerChain: localMarker?.chain,
+			markerChain: options.ownChainInStorageOnly
+				? ownChainInStorage(localMarker, config.storage)
+				: localMarker?.chain,
 			mintIfMissing: false,
 		});
 
@@ -2193,6 +2203,16 @@ async function restoreSnapshotAttempt(
  */
 /** `forkSnapshot` options only the CLI uses. */
 export interface InternalForkSnapshotOptions extends ForkSnapshotOptions, SnapshotCliLayerOptions {
+	/** A session's RPC layer, apart from its SDK options, for a fork an RPC command asks for. */
+	readonly rpc?: SnapshotSdkOptions;
+	/** The folder whose settings the fork reads when it puts the fork in no folder (`cwd` and `into` put it in theirs). */
+	readonly configCwd?: string;
+	/**
+	 * Without `fromChain` or `newChain`: fork a generation of the session's chain, a chain a setting names, then the
+	 * worktree's own when it was recorded with the storage in use, then `defaultChain` (the session ID). The chain and
+	 * the storage it is read from come from one reading of the settings.
+	 */
+	readonly sourceFromSession?: { readonly defaultChain?: string };
 	/** The flags naming the storage to fork from, a settings layer of their own as `cli` is for the target. */
 	readonly fromCli?: SnapshotSdkOptions;
 	/**
@@ -2203,13 +2223,25 @@ export interface InternalForkSnapshotOptions extends ForkSnapshotOptions, Snapsh
 }
 
 /**
- * The settings a fork sets for the save or restore it runs, in the layer its caller's settings came in: the CLI's flags
- * layer for Atomic's CLI, the SDK's otherwise, so a filter of settings sources keeps them with the caller's own.
+ * The settings a fork sets for the save or restore it runs, in the layer its caller's settings came in: RPC's for an RPC
+ * command, the CLI's flags layer for Atomic's CLI, the SDK's otherwise, so a filter of settings sources keeps them with
+ * the caller's own.
  */
 function withForkSettings(
 	options: InternalForkSnapshotOptions,
 	values: SnapshotSdkOptions,
-): { readonly snapshots?: SnapshotSdkOptions; readonly cli?: SnapshotSdkOptions } {
+): {
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly cli?: SnapshotSdkOptions;
+	readonly rpc?: SnapshotSdkOptions;
+} {
+	if (options.rpc !== undefined) {
+		return {
+			rpc: { ...options.rpc, ...values },
+			...(options.snapshots !== undefined ? { snapshots: options.snapshots } : {}),
+			...(options.cli !== undefined ? { cli: options.cli } : {}),
+		};
+	}
 	return options.cli !== undefined
 		? {
 				cli: { ...options.cli, ...values },
@@ -2224,11 +2256,13 @@ export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSn
 
 export async function forkSnapshotInternal(options: InternalForkSnapshotOptions): Promise<ForkSnapshotReport> {
 	const started = performance.now();
-	const cwd = resolve(options.into ?? options.cwd ?? process.cwd());
+	const cwd = resolve(options.into ?? options.cwd ?? options.configCwd ?? process.cwd());
+	const sessionSource =
+		options.fromChain === undefined && options.newChain !== true && options.sourceFromSession !== undefined;
 
 	// Local worktree fork (`atomic snapshots fork --new-chain`): save this worktree's current state
 	// onto generation 1 of a brand-new chain without touching or overwriting the advanced chain!
-	if (!options.fromChain) {
+	if (!options.fromChain && !sessionSource) {
 		if (!options.newChain) {
 			throw new SnapshotError({
 				code: "no-chain",
@@ -2243,6 +2277,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			env: options.env,
 			cli: options.cli,
 			sdk: options.snapshots,
+			rpc: options.rpc,
 			chainOverride: options.chain,
 			requireStorageWhenEnabled: false,
 		});
@@ -2281,15 +2316,35 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		};
 	}
 
-	const targetConfig = await resolveEffectiveSnapshotConfig({
-		cwd,
-		agentDir: options.agentDir,
-		env: options.env,
-		cli: options.cli,
-		sdk: options.snapshots,
-		chainOverride: options.chain,
-		requireStorageWhenEnabled: false,
-	});
+	const fromElsewhere = options.fromSnapshots !== undefined || options.fromCli !== undefined;
+	// A fork from the session's chain reads the settings once: the chain to copy, the storage it is read from and the
+	// storage the fork is written to all come from that one reading, so a chain name is never carried into another
+	// storage. The target is the chain the call names, in its caller's layer as for any fork, or a new one.
+	const oneReading = sessionSource
+		? await resolveEffectiveSnapshotConfigWithAndWithoutChain({
+				cwd,
+				agentDir: options.agentDir,
+				env: options.env,
+				cli: options.cli,
+				sdk: options.snapshots,
+				rpc: options.rpc,
+				chainOverride: options.chain,
+				requireStorageWhenEnabled: false,
+			})
+		: undefined;
+	const sessionConfig = oneReading?.withoutChain;
+	const targetConfig =
+		oneReading?.withChain ??
+		(await resolveEffectiveSnapshotConfig({
+			cwd,
+			agentDir: options.agentDir,
+			env: options.env,
+			cli: options.cli,
+			sdk: options.snapshots,
+			rpc: options.rpc,
+			chainOverride: options.chain,
+			requireStorageWhenEnabled: false,
+		}));
 	if (!targetConfig.storage) {
 		throw toSnapshotError(snapshotStorageError(targetConfig));
 	}
@@ -2303,24 +2358,40 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		await assertWorktreeImagePathOption(targetConfig.imageDir, options.imagePath, forkController === undefined);
 	}
 
-	const fromElsewhere = options.fromSnapshots !== undefined || options.fromCli !== undefined;
-	const sourceConfig = fromElsewhere
-		? await resolveEffectiveSnapshotConfig({
-				cwd,
-				agentDir: options.agentDir,
-				env: options.env,
-				cli: options.fromCli,
-				sdk: options.fromSnapshots,
-				requireStorageWhenEnabled: false,
-			})
-		: targetConfig;
-	if (!sourceConfig.storage) {
+	let sourceChain = options.fromChain;
+	let sourceConfig = targetConfig;
+	if (sessionConfig !== undefined) {
+		const { stateDir } = await resolveWorktreeStateDir(sessionConfig.imageDir, cwd, sessionConfig);
+		sourceChain = resolveChainKey({
+			config: sessionConfig,
+			markerChain: ownChainInStorage(await readChainMarker(stateDir), sessionConfig.storage),
+			defaultChain: options.sourceFromSession?.defaultChain,
+			mintIfMissing: false,
+		});
+	} else if (fromElsewhere) {
+		sourceConfig = await resolveEffectiveSnapshotConfig({
+			cwd,
+			agentDir: options.agentDir,
+			env: options.env,
+			cli: options.fromCli,
+			sdk: options.fromSnapshots,
+			requireStorageWhenEnabled: false,
+		});
+	}
+	if (!sourceConfig.storage || sourceChain === undefined) {
 		throw toSnapshotError(snapshotStorageError(sourceConfig));
 	}
 
 	const hasExternalBaseStore = targetConfig.baseStorage !== undefined;
 
-	const targetChain = targetConfig.chain?.trim() || mintWorktreeChainId();
+	// A fork from the session's chain goes to the chain the call names, when the settings-source filter keeps the layer
+	// it is put in, and otherwise to a new one: never to the session's own chain, which it copies from.
+	const targetChain =
+		(oneReading !== undefined
+			? oneReading.namedChainKept
+				? targetConfig.chain?.trim()
+				: undefined
+			: targetConfig.chain?.trim()) || mintWorktreeChainId();
 	const targetStore = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(targetConfig, options.env));
 	const sameStore = sourceConfig.storage === targetConfig.storage && !fromElsewhere;
 	const sourceStore = sameStore
@@ -2346,29 +2417,26 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		}
 
 		// 2. Read source chain head & resolve target generation manifest.
-		const sourceHead = await sourceStore.getHead(options.fromChain, { signal: options.signal });
+		const sourceHead = await sourceStore.getHead(sourceChain, { signal: options.signal });
 		if (!sourceHead) {
 			if (options.generation !== undefined || options.snapshotId !== undefined) {
-				throw notFoundOnEmptyChain(
-					{ generation: options.generation, snapshotId: options.snapshotId },
-					options.fromChain,
-				);
+				throw notFoundOnEmptyChain({ generation: options.generation, snapshotId: options.snapshotId }, sourceChain);
 			}
 			throw new SnapshotError({
 				code: "base-unavailable",
-				message: `Source chain "${options.fromChain}" has no snapshots to fork.`,
+				message: `Source chain "${sourceChain}" has no snapshots to fork.`,
 				retryable: false,
 			});
 		}
-		assertValidChainHead(sourceHead.head, options.fromChain);
+		assertValidChainHead(sourceHead.head, sourceChain);
 		const sourceHeadManifest = await loadImageManifestV3(
 			sourceStore,
 			sourceHead.head.snapshotId,
 			sourceHead.head.manifestSha256,
 			options.signal,
-			{ chain: options.fromChain, generation: sourceHead.head.generation, isHead: true },
+			{ chain: sourceChain, generation: sourceHead.head.generation, isHead: true },
 		);
-		assertHeadMatchesManifest(options.fromChain, sourceHead.head, sourceHeadManifest);
+		assertHeadMatchesManifest(sourceChain, sourceHead.head, sourceHeadManifest);
 		const sourceHistory = extractChainHistory(
 			sourceHeadManifest,
 			sourceHead.head.generation,
@@ -2379,7 +2447,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 				? findGenerationRecord(
 						sourceHistory,
 						{ generation: options.generation, snapshotId: options.snapshotId },
-						options.fromChain,
+						sourceChain,
 					)
 				: sourceHistory[sourceHistory.length - 1]!;
 
@@ -2391,9 +2459,9 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 						sourceRecord.snapshotId,
 						sourceRecord.manifestSha256,
 						options.signal,
-						{ chain: options.fromChain, generation: sourceRecord.generation },
+						{ chain: sourceChain, generation: sourceRecord.generation },
 					);
-		assertHistoryRecordMatchesManifest(options.fromChain, sourceRecord, sourceManifest);
+		assertHistoryRecordMatchesManifest(sourceChain, sourceRecord, sourceManifest);
 		if (options.cwd !== undefined || options.into !== undefined) {
 			// The fork is restored into a worktree below: refuse before publishing anything when its disk can't hold the image.
 			const restoredImageFolder = options.imagePath
@@ -2464,7 +2532,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 				if (!found) {
 					throw new SnapshotError({
 						code: "base-unavailable",
-						message: `Cannot fork chain "${options.fromChain}" generation ${sourceRecord.generation}: source object "${obj.key}" is missing (it may have been pruned; retry the fork).`,
+						message: `Cannot fork chain "${sourceChain}" generation ${sourceRecord.generation}: source object "${obj.key}" is missing (it may have been pruned; retry the fork).`,
 						retryable: true,
 					});
 				}
@@ -2480,7 +2548,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		const createdAt = new Date().toISOString();
 		const forkedSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`fork\0${createdAt}\0${sourceManifest.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
 		const forkedFrom = {
-			chain: options.fromChain,
+			chain: sourceChain,
 			generation: sourceRecord.generation,
 			snapshotId: sourceRecord.snapshotId,
 		};
