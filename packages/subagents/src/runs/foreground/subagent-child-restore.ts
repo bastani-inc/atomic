@@ -1579,7 +1579,7 @@ export async function restoreSubagentChild(
 	if (signal?.aborted) throw new RestoreAbortedError();
 	const ownerSessionId = subagentChildOwner(ctx).sessionId;
 	// Read while the owner is open: its new-attempt notice is decided once the child runs again, maybe after it closed.
-	const host = ctx.getAgentTaskHost?.();
+	const host = resume?.reason === undefined ? undefined : ctx.getAgentTaskHost?.();
 	indexSubagentChildOwner(ctx);
 	// The owner's own session when the index's latest record is in a copy of it that is no longer open. A child whose
 	// records left the owner's window is read from it, and kept until its relaunch records it again over that record.
