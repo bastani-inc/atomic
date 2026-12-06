@@ -949,14 +949,39 @@ describe.skipIf(scriptShell === undefined)("the script that makes a worktree fol
 		assert.equal(run({ kinds: ["folder"], rules: "D:AI(D;OICI;0x6;;;S-1-1-0)" }).answer, "DENIED");
 	});
 
-	test("only a deny set on the folder itself, ahead of anything that lets everyone add entries, counts", () => {
+	test("only a deny set on the folder itself, ahead of anything that lets anyone add entries, counts", () => {
 		const answer = (rules: string) => run({ kinds: ["folder"], rules }).answer!;
 		assert.match(answer("D:AI(D;OICIID;0x6;;;WD)(A;OICIID;FA;;;BA)"), /^NOT_DENIED\t/u, "inherited");
 		assert.match(answer("D:(A;OICI;0x6;;;WD)(D;OICI;0x6;;;WD)"), /^NOT_DENIED\t/u, "everyone allowed first");
 		assert.match(answer("D:(A;OICI;FA;;;BU)(D;OICI;0x6;;;WD)"), /^NOT_DENIED\t/u, "users allowed first");
 		assert.match(answer("D:(A;OICI;0x1301bf;;;AU)(D;OICI;DCLC;;;WD)"), /^NOT_DENIED\t/u, "signed-in users first");
 		assert.equal(answer("D:PAI(D;OICI;0x6;;;WD)(A;OICI;FA;;;BU)(A;OICIID;FA;;;BA)"), "DENIED", "deny first");
-		assert.equal(answer("D:(A;OICI;FA;;;BA)(D;OICI;0x6;;;WD)"), "DENIED", "administrators alone allowed first");
+		assert.match(answer("D:(A;OICI;FA;;;BA)(D;OICI;0x6;;;WD)"), /^NOT_DENIED\t/u, "administrators allowed first");
+		assert.match(
+			answer("D:(A;OICI;FA;;;S-1-5-21-1004336348-1177238915-682003330-1001)(D;OICI;0x6;;;WD)"),
+			/^NOT_DENIED\t/u,
+			"a named user allowed first",
+		);
+		assert.match(
+			answer("D:(A;OICI;0x1301bf;;;S-1-5-21-1004336348-1177238915-682003330-1234)(D;OICI;0x6;;;WD)"),
+			/^NOT_DENIED\t/u,
+			"a group of the user's own allowed first",
+		);
+		assert.match(
+			answer("D:(A;;0x40000000;;;S-1-5-21-1004336348-1177238915-682003330-1001)(D;OICI;0x6;;;WD)"),
+			/^NOT_DENIED\t/u,
+			"generic write allowed first",
+		);
+		assert.equal(
+			answer("D:(A;OICIIO;FA;;;S-1-5-21-1004336348-1177238915-682003330-1001)(D;OICI;0x6;;;WD)"),
+			"DENIED",
+			"an allow only for what the folder holds doesn't come into it",
+		);
+		assert.equal(
+			answer("D:(A;OICI;FR;;;S-1-5-21-1004336348-1177238915-682003330-1001)(D;OICI;0x6;;;WD)"),
+			"DENIED",
+			"an allow that adds nothing doesn't either",
+		);
 		assert.equal(
 			answer("O:BAG:SYD:(D;OICI;0x6;;;WD)S:(D;OICI;0x6;;;WD)"),
 			"DENIED",

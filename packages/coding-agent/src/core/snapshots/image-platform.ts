@@ -3141,12 +3141,12 @@ export function windowsRefuseNewEntriesScript(mountPoint: string, imagePath?: st
 		"& icacls.exe $mp /save $saved /L 2>&1 | Out-Null",
 		"$sddl = ''; if (Test-Path -LiteralPath $saved) { $sddl = Get-Content -LiteralPath $saved -Raw -Encoding Unicode; Remove-Item -LiteralPath $saved -Force -ErrorAction SilentlyContinue }",
 		// Only the folder's own access rules (the DACL, `D:`), in their order: the deny counts when it is set on the
-		// folder itself (not inherited, not only for what the folder holds) and nothing before it lets everyone, or a
-		// group everyone is in, add files or folders.
+		// folder itself (not inherited, not only for what the folder holds) and no rule before it lets anyone at all add
+		// files or folders there (whoever it names may be the program writing).
 		"$denied = $false",
 		"$dacl = [regex]::Match($sddl, 'D:[A-Z]*((?:\\([^)]*\\))*)')",
-		"function Mask([string]$rights) { if ($rights -match '^0x') { return [Convert]::ToInt32($rights.Substring(2), 16) }; $m = 0; foreach ($r in [regex]::Matches($rights, '..')) { switch ($r.Value) { 'DC' { $m = $m -bor 2 } 'LC' { $m = $m -bor 4 } 'FA' { $m = $m -bor 6 } 'FW' { $m = $m -bor 6 } 'GA' { $m = $m -bor 6 } 'GW' { $m = $m -bor 6 } } }; return $m }",
-		"if ($dacl.Success) { foreach ($ace in [regex]::Matches($dacl.Groups[1].Value, '\\(([A-Z]+);([A-Z]*);([^;]*);[^;]*;[^;]*;([^;)]*)\\)')) { $type = $ace.Groups[1].Value; $flags = @([regex]::Matches($ace.Groups[2].Value, '..') | ForEach-Object { $_.Value }); $mask = Mask $ace.Groups[3].Value; $sid = $ace.Groups[4].Value; $everyone = @('WD', 'S-1-1-0') -contains $sid; if ($type -eq 'A' -and ($everyone -or @('BU', 'AU', 'IU', 'S-1-5-32-545', 'S-1-5-11', 'S-1-5-4') -contains $sid) -and ($mask -band 6)) { break }; if ($type -eq 'D' -and $everyone -and $flags -notcontains 'ID' -and $flags -notcontains 'IO' -and (($mask -band 6) -eq 6)) { $denied = $true; break } } }",
+		"function Mask([string]$rights) { if ($rights -match '^0x') { $m = [Convert]::ToInt32($rights.Substring(2), 16); if ($m -band 0x50000000) { $m = $m -bor 6 }; return $m }; $m = 0; foreach ($r in [regex]::Matches($rights, '..')) { switch ($r.Value) { 'DC' { $m = $m -bor 2 } 'LC' { $m = $m -bor 4 } 'FA' { $m = $m -bor 6 } 'FW' { $m = $m -bor 6 } 'GA' { $m = $m -bor 6 } 'GW' { $m = $m -bor 6 } } }; return $m }",
+		"if ($dacl.Success) { foreach ($ace in [regex]::Matches($dacl.Groups[1].Value, '\\(([A-Z]+);([A-Z]*);([^;]*);[^;]*;[^;]*;([^;)]*)\\)')) { $type = $ace.Groups[1].Value; $flags = @([regex]::Matches($ace.Groups[2].Value, '..') | ForEach-Object { $_.Value }); $mask = Mask $ace.Groups[3].Value; $sid = $ace.Groups[4].Value; $everyone = @('WD', 'S-1-1-0') -contains $sid; if ($type -eq 'A' -and $flags -notcontains 'IO' -and ($mask -band 6)) { break }; if ($type -eq 'D' -and $everyone -and $flags -notcontains 'ID' -and $flags -notcontains 'IO' -and (($mask -band 6) -eq 6)) { $denied = $true; break } } }",
 		"if ($denied) { 'DENIED' } else { 'NOT_DENIED' + [char]9 + ('icacls exited ' + $code + ': ' + (($out -split \"`r?`n\" | Where-Object { $_.Trim() }) -join ' ')) }",
 	].join("; ");
 }
