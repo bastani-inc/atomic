@@ -41,7 +41,7 @@ import { buildSearchDetails, type SearchToolDetails } from "./search-details.ts"
 import { filterSearchOutputByLineRange, type SearchLineRange, splitLineRangeSelector } from "./search-line-ranges.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, formatSize, truncateHead } from "./truncate.ts";
-import { isPlainObject, observationWaitSchema, showsAsWait } from "./wait-args.js";
+import { isPlainObject, observationWaitSchema, showsAsWait, waitableCallIntent } from "./wait-args.js";
 
 export type { SearchToolDetails } from "./search-details.ts";
 
@@ -103,12 +103,13 @@ function booleanFlag(value: unknown): unknown {
  * `i` is the one case flag the schema lists. Models that still send the older `case` keep working as before: a
  * `case` the validator reads as false asks for a case-insensitive search, as `i: true` does, and one it reads as true
  * changes nothing. A malformed `i` is kept, so the schema still refuses it, and a `case` that isn't a Boolean is
- * refused here.
+ * refused here. Only a search reads `case`: a wait leaves it out with the other search fields, whatever its value.
  */
 function withCaseAsI(args: unknown): unknown {
 	if (!isPlainObject(args) || !Object.hasOwn(args, "case")) return args;
 	const { case: legacyCase, ...rest } = args;
 	if (legacyCase === undefined || legacyCase === null) return rest;
+	if (waitableCallIntent(rest, ["pattern"], HistoryTaskRegistry.isTaskId) !== "call") return rest;
 	const caseSensitive = booleanFlag(legacyCase);
 	if (typeof caseSensitive !== "boolean") {
 		throw new Error(

@@ -69,6 +69,12 @@ describe("find and search builtins", () => {
 		expect(() => prepare({ pattern: "hello", case: "yes" })).toThrow(
 			"Invalid search call: case must be true or false. search lists i instead: pass i: true for a case-insensitive search.",
 		);
+		// Only a search reads case: a wait leaves it out with the other search fields, whatever its value.
+		expect(prepare({ action: "wait", id: "history-1", case: "yes" })).toEqual({ action: "wait", id: "history-1" });
+		expect(prepare({ action: "wait", id: "history-1", pattern: "hello", case: "yes" })).toEqual({
+			action: "wait",
+			id: "history-1",
+		});
 		const run = async (args: Record<string, unknown>) => textOutput(await search.execute("case-flag", prepare(args)));
 		expect(await run({ pattern: "hello", i: true })).toContain("Hello there");
 		expect(await run({ pattern: "hello", case: false })).toContain("Hello there");
