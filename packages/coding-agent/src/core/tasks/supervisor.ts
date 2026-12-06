@@ -1196,8 +1196,12 @@ export class TaskSubscription {
 		this.#timer = setTimeout(() => {
 			this.#timer = undefined;
 			this.#wakeScheduled = false;
-			this.#resource.runInAsyncScope(() => this.drain());
-			this.#arm();
+			try {
+				this.#resource.runInAsyncScope(() => this.drain());
+			} finally {
+				// Also after a drain that threw: the periodic check is the subscription's only timer.
+				this.#arm();
+			}
 		}, wait);
 		this.#timer.unref();
 	}
