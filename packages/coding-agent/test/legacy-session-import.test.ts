@@ -8,6 +8,7 @@ import {
 	readFileSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
@@ -1223,6 +1224,28 @@ describe("legacy JSONL sessions in the default store", () => {
 			assert.doesNotMatch(paged, /continue with/);
 		});
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"declines a page of a project a symlink now names when an unimported legacy session is in it",
+		async () => {
+			writeLegacy(fixtures.v4);
+			const other = join(root, "other-project");
+			mkdirSync(other, { recursive: true });
+			const link = join(root, "linked-project");
+			symlinkSync(other, link);
+			await withDefaultStore(async (store) => {
+				// The link names a project without legacy sessions: the database pages it.
+				assert.deepEqual(await store.listPage!({ cwd: link, limit: 5 }), { total: 0, start: 0, items: [], end: 0 });
+				// Pointed at the project of the unimported legacy session, the link's scope must be listed whole.
+				rmSync(link);
+				symlinkSync(cwd, link);
+				assert.equal(await store.listPage!({ cwd: link, limit: 5 }), undefined);
+				const listed: string[] = [];
+				for await (const summary of store.list({ cwd: link, withoutSearchText: true })) listed.push(summary.id);
+				assert.deepEqual(listed, [ids.v4]);
+			});
+		},
+	);
 
 	it("lets --session and --continue reach imported sessions", async () => {
 		const { paths } = writeAllFormats();

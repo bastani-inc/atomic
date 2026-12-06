@@ -221,10 +221,6 @@ const entryLinkers: Partial<Pick<typeof blobStore, "sessionEntryLinks">> = blobS
 /** `ensureStorageSchemaOnce` of `migrations.ts`, which copies earlier releases loaded may lack (see `entryLinkers`). */
 const setupOnce: Partial<Pick<typeof migrations, "ensureStorageSchemaOnce">> = migrations;
 
-/** How long a project's resolved spellings stay cached for `listPage`. */
-const PAGE_CWD_MATCHER_MS = 60_000;
-/** Projects whose spellings `listPage` keeps resolved at once. */
-const PAGE_CWD_MATCHERS = 16;
 /** How long after a failed setup of the indexes `listPage` reads a page tries it again. */
 const PAGE_INDEXES_RETRY_MS = 10 * 60_000;
 
@@ -908,11 +904,6 @@ export class SqlSessionStore implements SessionStore {
 	private pageIndexes?: Promise<boolean>;
 	/** When setting those indexes up last failed. */
 	private pageIndexesFailedAt?: number;
-	/** Each recently paged project's spelling matcher, which keeps the file system answers it got, with its expiry. */
-	private readonly pageCwdMatchers = new Map<
-		string,
-		{ readonly matches: (candidate: string) => boolean | Promise<boolean>; readonly expires: number }
-	>();
 
 	private readonly resumeIndexes = new Map<
 		string,
@@ -4575,21 +4566,9 @@ $grant$`);
 		indexed: boolean,
 	): Promise<readonly string[] | undefined> {
 		if (query.cwd === undefined) return undefined;
-		const now = Date.now();
-		let cached = this.pageCwdMatchers.get(query.cwd);
-		if (cached === undefined || cached.expires <= now) {
-			const cwd = query.cwd;
-			cached = {
-				matches: this.cwdMatcher?.(cwd) ?? ((candidate: string) => candidate === cwd),
-				expires: now + PAGE_CWD_MATCHER_MS,
-			};
-			this.pageCwdMatchers.delete(cwd);
-			this.pageCwdMatchers.set(cwd, cached);
-			for (const oldest of this.pageCwdMatchers.keys()) {
-				if (this.pageCwdMatchers.size <= PAGE_CWD_MATCHERS) break;
-				this.pageCwdMatchers.delete(oldest);
-			}
-		}
+		// A fresh matcher each time, as `list` makes: a project's spellings resolve as the file system has them now.
+		const cwd = query.cwd;
+		const matches = this.cwdMatcher?.(cwd) ?? ((candidate: string | undefined) => candidate === cwd);
 		const statement = sessionPageCwdsStatement(this.tables, indexed);
 		const spellings = (await database.all<SqliteRow & { cwd: string }>(statement.sql, ...statement.params)).map(
 			(row) => row.cwd,
@@ -4598,7 +4577,7 @@ $grant$`);
 		for (let start = 0; start < spellings.length; start += LISTING_CWD_MATCHES) {
 			this.assertListing(query);
 			const slice = spellings.slice(start, start + LISTING_CWD_MATCHES);
-			const answers = await Promise.all(slice.map((cwd) => cached.matches(cwd)));
+			const answers = await Promise.all(slice.map((spelling) => matches(spelling)));
 			for (const [index, cwd] of slice.entries()) if (answers[index]) matched.push(cwd);
 		}
 		return matched;

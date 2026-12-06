@@ -46,8 +46,6 @@ import { entrySizeLimit, matchesSessionIdPrefix } from "./types.js";
 import { setUsageObservationStore, usageObservationStore } from "./usage-observations.js";
 
 const DELETED_TABLE = "session_legacy_deleted";
-/** Projects whose matchers `legacyUnconverted` keeps. */
-const PAGE_CWD_MATCHERS = 16;
 
 /**
  * The default session store, plus the JSONL sessions saved before it existed.
@@ -85,8 +83,6 @@ export class LegacySessionStore implements SessionStore {
 	readonly matchSessions?: SessionStore["matchSessions"];
 	/** Legacy sessions found in the database or deleted: neither is ever undone (a deletion is recorded for good). */
 	private readonly settledLegacy = new Set<string>();
-	/** The project matchers `legacyUnconverted` used, which keep the file system answers they got. */
-	private readonly pageCwdMatchers = new Map<string, (candidate: string | undefined) => Promise<boolean>>();
 
 	constructor(inner: SessionStore, options: { readonly legacyDirectory: string; readonly databasePath: string }) {
 		this.inner = inner;
@@ -413,19 +409,8 @@ export class LegacySessionStore implements SessionStore {
 	 * nothing more than the cached index of legacy files.
 	 */
 	private async legacyUnconverted(query: SessionPageQuery): Promise<boolean> {
-		const cwd = query.cwd;
-		let matchesCwd: ((candidate: string | undefined) => Promise<boolean>) | undefined;
-		if (cwd !== undefined) {
-			matchesCwd = this.pageCwdMatchers.get(cwd);
-			if (matchesCwd === undefined) {
-				matchesCwd = createSessionCwdMatcherAsync(cwd);
-				this.pageCwdMatchers.set(cwd, matchesCwd);
-				for (const oldest of this.pageCwdMatchers.keys()) {
-					if (this.pageCwdMatchers.size <= PAGE_CWD_MATCHERS) break;
-					this.pageCwdMatchers.delete(oldest);
-				}
-			}
-		}
+		// A fresh matcher each time: a project's spellings resolve as the file system has them now.
+		const matchesCwd = query.cwd === undefined ? undefined : createSessionCwdMatcherAsync(query.cwd);
 		for (const [file] of (await this.legacyIndex()).values()) {
 			if (file === undefined) continue;
 			const id = file.header.id;
