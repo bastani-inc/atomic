@@ -469,6 +469,32 @@ Factory-created `createBashTool()` instances receive the same execution-time `AT
 
 Normal sessions expose `kill({ id: taskId })` for owned `bash` and `powershell` background tasks, and for `history://` reads or searches that continued in the background (`history-N` task IDs). Include `kill` in any explicit `tools` allowlist if the agent should be able to stop tasks. `createKillTool` and `createKillToolDefinition` accept `KillToolOptions.taskOwner` (the same trusted binding used by shell launches) and `KillToolOptions.historyTasks` (the session's history task registry); a shell task is rejected without `taskOwner`, and a history task without `historyTasks`. A subagent's task ID is rejected with a pointer to `subagent({ action: "quit", id })`. Result details carry the supervisor's `CancelReceipt` for shell tasks. See [Stopping tasks and `CancelReceipt`](/background-tasks/reference#stop-a-shell-task-from-a-tool-call).
 
+#### Render state of built-in tool definitions {#render-state-of-built-in-tool-definitions}
+
+`createBashToolDefinition()`, `createPowerShellToolDefinition()`, and `createEditToolDefinition()` return a `ToolDefinition` whose render state type is `unknown`: the built-in renderers keep no state you can read in `context.state`. If you wrap one of these definitions with your own `renderCall` or `renderResult` that keeps state between renders of one call, declare that state's type and pass it as the third type argument of `ToolDefinition`:
+
+```typescript
+import { type BashToolDetails, createBashToolDefinition, type ToolDefinition } from "@bastani/atomic";
+import { Text } from "@bastani/atomic-tui";
+
+// The state your own renderers keep for one call.
+interface BashRenderState {
+  startedAt?: number;
+}
+
+const builtin = createBashToolDefinition(process.cwd());
+
+export const bash: ToolDefinition<typeof builtin.parameters, BashToolDetails | undefined, BashRenderState> = {
+  ...builtin,
+  renderCall(_args, theme, context) {
+    context.state.startedAt ??= Date.now();
+    return new Text(theme.fg("toolTitle", "bash"), 0, 0);
+  },
+};
+```
+
+For PowerShell use `PowerShellToolDetails`, and for edit use `EditToolDetails`. For an extension that replaces a built-in tool, see [Keep render state in an override](/extensions/authoring#render-state-in-an-override).
+
 #### Detachable tool calls
 
 A tool whose work does not need the session once started (such as a CI run, deployment, or external job) can set `detachable: true`. Re-running it with the same call ID and arguments after a restart must be safe, because a host may re-dispatch it if the previous process died.
