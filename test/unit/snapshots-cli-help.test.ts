@@ -132,7 +132,8 @@ describe("atomic snapshots --help, the parser and the CLI reference agree", () =
 			assert.ok(text.includes(alias.replace("--snapshots-", "--")), alias);
 		}
 		assert.match(text, /--snapshots-<name>/u);
-		assert.match(text, /Exit status: 0 done, 1 failed, 2 usage mistake, 3 /u);
+		assert.match(text, /\nExit codes:\n {2}0 {2}Done, a dry run included\.\n {2}1 {2}Failed/u);
+		assert.match(text, /\n {2}2 {2}Usage mistake[^\n]*\n {2}3 {2}collect deleted nothing/u);
 	});
 });
 

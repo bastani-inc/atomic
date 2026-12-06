@@ -304,6 +304,95 @@ When two machines share one chain without a coordinator (such as two laptops):
    atomic snapshots fork --new-chain --worktree "$HOME/work/REPO_NAME"
    ```
 
+### Remove a deleted file from your snapshots
+
+A file you delete from the worktree can stay in snapshot storage: the generations saved before you deleted it still hold it, and on macOS and Windows its blocks can stay in the worktree's image, so later generations hold it too. If the file held a credential, revoke or rotate the credential first; removing the file from storage doesn't undo a copy someone already made.
+
+Choose the steps for your case:
+
+- **Linux:** Trim the deleted file's blocks and keep fewer generations; see [On Linux](#on-linux).
+- **Windows, before you delete the file:** Zero the file in place, delete it, and keep fewer generations; see [On Windows, before you delete the file](#on-windows-before-you-delete-the-file).
+- **macOS, or a file you already deleted on Windows:** Atomic can't remove the blocks from the image, so move to a fresh chain and remove the old one; see [Start a fresh chain and remove the old one](#start-a-fresh-chain-and-remove-the-old-one).
+
+#### On Linux
+
+1. In `~/.atomic/agent/settings.json`, add `"keepGenerations": 1` to the `snapshots` object, next to any snapshot settings you already have, so only the newest generation is kept.
+2. Delete the file. Then, from the worktree's top folder, check that the folder is the mounted worktree:
+
+   ```bash
+   findmnt --mountpoint "$PWD"
+   ```
+
+   Confirm that the output shows a `/dev/loop` device with file system `xfs`. If it prints nothing or shows another device, stop: the folder isn't the mounted worktree.
+
+3. Trim the worktree's free space, which frees the deleted file's blocks in the image, and save; the save runs only if the trim succeeded:
+
+   ```bash
+   sudo fstrim "$PWD" && atomic snapshots save
+   ```
+
+4. If the save printed `Nothing changed since generation N`, it saved and pruned nothing, because a trim alone doesn't count as a change. Change any file in the worktree, for example `touch .snapshot-prune`, and run `atomic snapshots save` again.
+5. Delete the objects no kept generation refers to, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave).
+
+#### On Windows, before you delete the file
+
+1. In `~/.atomic/agent/settings.json` (under your user profile), add `"keepGenerations": 1` to the `snapshots` object, next to any snapshot settings you already have.
+2. From an Administrator PowerShell prompt in the worktree, overwrite the file's data with zeros where it is stored, delete it, and save:
+
+   ```powershell
+   $size = (Get-Item FILE).Length
+   fsutil file setzerodata offset=0 length=$size FILE
+   Remove-Item FILE
+   atomic snapshots save
+   ```
+
+   Replace `FILE` with the path of the file. A plain delete or a trim isn't enough on Windows: the worktree's image keeps the deleted file's bytes.
+
+3. Delete the objects no kept generation refers to, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave).
+
+#### Start a fresh chain and remove the old one
+
+1. Run `atomic snapshots list --json` in the old worktree, and note its `chain` and `head.baseId`.
+2. From the old worktree's parent folder, create a new worktree from the same base on a new chain:
+
+   ```bash
+   atomic snapshots init --base BASE_ID --worktree NEW_DIR --chain NEW_CHAIN
+   ```
+
+   Replace `BASE_ID` with the base ID you noted, `NEW_DIR` with a folder that doesn't exist yet, and `NEW_CHAIN` with a new chain ID.
+
+3. Copy your files from the old worktree to `NEW_DIR`, leaving out the file. If you committed the file to Git, it is in the repository's history too; remove it from the history before you copy the `.git` folder.
+4. In `NEW_DIR`, run `atomic snapshots save`.
+5. From outside the old worktree, see what removing the old chain removes, and then remove it:
+
+   ```bash
+   atomic snapshots remove --chain OLD_CHAIN --dry-run
+   atomic snapshots remove --chain OLD_CHAIN --yes
+   ```
+
+   Replace `OLD_CHAIN` with the chain you noted. From inside the old worktree, the command also needs `--force`.
+
+6. Delete the objects no chain refers to any more, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave).
+
+#### Delete what removed generations and chains leave
+
+1. From an identity that can list and delete objects in snapshot storage, run:
+
+   ```bash
+   atomic snapshots collect
+   ```
+
+   `collect` deletes only objects older than its grace period, 1 hour by default. To delete them now, run `atomic snapshots collect --grace 0 --no-active-writers` while no machine saves to this storage.
+
+2. Run `atomic snapshots collect --dry-run --grace 0 --json` and confirm that both `candidateObjects` and `prunedManifests` are empty. If a list isn't empty, the objects were too new for step 1, a collection was refused or failed, or a save ran meanwhile: run step 1 again.
+
+Empty lists mean `collect` has nothing left to delete, not that no stored object holds the file's bytes: `collect` keeps every object that a kept generation, a published base, or a manifest it can't prune yet refers to. The file can also still be in these places, which the steps don't change:
+
+- **Chains forked before you deleted the file:** A fork keeps the generation it forked, the file included. Follow the same steps for each forked chain.
+- **The prepared base:** A file that was in the repository when the base was prepared is part of the base. `collect` never deletes a published base; see [Manage the local cache and run garbage collection](/worktree-snapshots/cloud-storage#manage-the-local-cache-and-run-garbage-collection) for how to retire one.
+- **Local caches:** Machines that restored the chain keep downloaded objects in `snapshots.cacheDir` (default `~/.atomic/agent/snapshot-cache`). Delete that folder on those machines.
+- **The storage service:** Soft delete or versioning on your bucket or container keeps deleted objects for its retention period.
+
 ## Operating system and filesystem summary
 
 The following table summarizes snapshot support across operating systems. For full platform details (Windows VHDX ACLs, `NETWORK SERVICE` volume roots, antivirus rename retries, `path-collision`, macOS Case-sensitive APFS, and Linux containers/overlayfs), see [Platform details and state-folder security](/worktree-snapshots/reference#platform-details):
@@ -530,7 +619,7 @@ Worktree snapshots use both local disk space and external object storage:
 - **When snapshot storage is full:** A full disk under `file://` snapshot storage, or cloud storage that answers it's full or over its quota (HTTP `507`, or a MinIO or Ceph storage-full or quota code), fails `save` with `no-space` without changing earlier saves; Atomic doesn't retry it. Free space (or raise the storage's quota), then save again; run `atomic snapshots collect` (or `atomic snapshots collect --grace 0 --no-active-writers` while nothing saves) to delete chunks left by a stopped save.
 - **Cloud storage and transfer:** Only changed 4 KiB blocks grouped into 8 MiB zstd-compressed chunks upload, capped at `4 GiB` per diff (`snapshots.maxDiffBytes`) and deduplicated by SHA-256. Keep storage in the same cloud region as your machines to avoid egress charges.
 - **Typical speed (Linux XFS `reflink=1` + Azure Blob):** On a medium TypeScript repository (such as `nestjs/nest`), `init` from a cached base takes ~1–2 s, `save` takes ~1–5 s (~3.5 MB for small edits), and `restore` on a fresh VM takes ~3 s warm (or 40–60 s cold).
-- **Retention and cleanup:** Every generation of a live chain is kept unless you set `snapshots.keepGenerations`. Run `atomic snapshots collect` periodically (default `--grace 3600` s; `--grace` under `1800` s or stores that can't refuse a stale delete—which exit `3` without deleting—require `--no-active-writers`). See [Manage the local cache and run garbage collection](/worktree-snapshots/cloud-storage#manage-the-local-cache-and-run-garbage-collection).
+- **Retention and cleanup:** Every generation of a live chain is kept unless you set `snapshots.keepGenerations`. Run `atomic snapshots collect` periodically (default `--grace 3600` s; `--grace` under `1800` s or stores that can't refuse a stale delete—which exit `3` without deleting—require `--no-active-writers`). See [Manage the local cache and run garbage collection](/worktree-snapshots/cloud-storage#manage-the-local-cache-and-run-garbage-collection). A file you delete can stay in snapshot storage; see [Remove a deleted file from your snapshots](#remove-a-deleted-file-from-your-snapshots).
 
 ## Upgrading from Atomic 0.10.x
 

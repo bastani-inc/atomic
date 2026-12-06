@@ -1,0 +1,211 @@
+import assert from "node:assert/strict";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, test, vi } from "vitest";
+import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
+import {
+	collectSnapshotStoreGarbage,
+	LocalSnapshotObjectStore,
+	openSnapshotObjectStore,
+} from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import {
+	forkSnapshot,
+	initSnapshotWorktree,
+	isSnapshotError,
+	listSnapshotGenerations,
+	removeSnapshotChain,
+	restoreSnapshot,
+	saveSnapshot,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	BLOCK,
+	createMockMount,
+	createSnapshotSandbox,
+	prepareTestBase,
+	readImageSlice,
+	removeSnapshotSandboxes,
+	snapshotSettings,
+	writeImageBlock,
+} from "../helpers/snapshot-image-fixtures.js";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+	removeSnapshotSandboxes();
+});
+
+const SOURCE = "source-chain";
+
+/** A chain of two generations, saved from worktree `a`, and a fork of it in the same storage. */
+async function twoChains() {
+	const sandbox = createSnapshotSandbox("atomic-remove-");
+	const mock = createMockMount();
+	const snapshots = snapshotSettings(sandbox, mock.controller);
+	const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
+	const prepared = await prepareTestBase(sandbox, mock.controller);
+	const mountA = sandbox.mount("a");
+	const initA = await initSnapshotWorktree({ cwd: mountA, baseId: prepared.base.baseId, chain: SOURCE, ...common });
+	writeImageBlock(initA.imagePath, BLOCK * 4, 0xa1);
+	const gen1 = await saveSnapshot({ cwd: mountA, chain: SOURCE, ...common });
+	if (!gen1.saved) throw gen1.error;
+	writeImageBlock(initA.imagePath, BLOCK * 5, 0xa2);
+	const gen2 = await saveSnapshot({ cwd: mountA, chain: SOURCE, ...common });
+	if (!gen2.saved) throw gen2.error;
+	await forkSnapshot({ fromChain: SOURCE, chain: "kept", generation: 1, ...common });
+	return { sandbox, common, mountA, imageA: initA.imagePath, outside: sandbox.root };
+}
+
+describe("removing a chain", () => {
+	test("a dry run reports the head, the generations and the bytes collect would reclaim, and removes nothing", async () => {
+		const env = await twoChains();
+		const report = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, dryRun: true, ...env.common });
+		assert.equal(report.removed, false);
+		assert.equal(report.dryRun, true);
+		assert.equal(report.head.generation, 2);
+		assert.deepEqual(
+			report.generations.map((g) => g.generation),
+			[1, 2],
+		);
+		// Generation 2's block 5 is named by no other chain; generation 1's objects are shared with the fork.
+		assert.ok(report.reclaimableBytes > 0, `reclaimable ${report.reclaimableBytes}`);
+		assert.match(report.collectCommand, /^atomic snapshots collect --storage file:\/\//u);
+		const listed = await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common });
+		assert.equal(listed.head?.generation, 2);
+	});
+
+	test("removes only the head; after collect the other chain still restores, and the removed one is gone", async () => {
+		const env = await twoChains();
+		const report = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, ...env.common });
+		assert.equal(report.removed, true);
+		assert.deepEqual(
+			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).generations,
+			[],
+		);
+
+		const store = await openSnapshotObjectStore({ url: env.common.snapshots.storage as string });
+		try {
+			const collected = await collectSnapshotStoreGarbage(store, { graceSeconds: 0, noActiveWriters: true });
+			assert.ok(collected.deleted.length > 0);
+		} finally {
+			await store.close();
+		}
+		const woke = await restoreSnapshot({ cwd: env.sandbox.mount("k"), chain: "kept", ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xa1));
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, cwd: env.outside, ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "no-chain",
+		);
+	});
+
+	test("refuses the chain this worktree saves to unless forced, and then its next save starts the chain afresh", async () => {
+		const env = await twoChains();
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "busy" && /add --force/u.test(error.message),
+		);
+		assert.equal(
+			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
+			2,
+		);
+
+		const report = await removeSnapshotChain({ chain: SOURCE, cwd: env.mountA, force: true, ...env.common });
+		assert.equal(report.worktreeChain, true);
+		writeImageBlock(env.imageA, BLOCK * 6, 0xa3);
+		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		if (!next.saved) throw next.error;
+		assert.equal(next.generation, 1);
+		const listed = await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common });
+		assert.deepEqual(
+			listed.generations.map((g) => g.generation),
+			[1],
+		);
+	});
+
+	test("a save that lands after the head was read makes the removal fail and keeps the chain", async () => {
+		const env = await twoChains();
+		const original = LocalSnapshotObjectStore.prototype.deleteMany;
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "deleteMany").mockImplementation(async function (
+			this: LocalSnapshotObjectStore,
+			targets,
+			options,
+		) {
+			const head = targets.find((t) => typeof t !== "string" && t.key === `heads/${SOURCE}.json`);
+			if (head) {
+				// Another machine's save moves the head between the read and the delete.
+				const path = join(env.sandbox.storeDir, "heads", `${SOURCE}.json`);
+				const moved = JSON.parse(readFileSync(path, "utf8"));
+				writeFileSync(path, JSON.stringify({ ...moved, updatedAt: new Date(Date.now() + 1000).toISOString() }));
+			}
+			return original.call(this, targets, options);
+		});
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, cwd: env.outside, ...env.common }),
+			(error) =>
+				isSnapshotError(error) && error.code === "chain-conflict" && /nothing was removed/u.test(error.message),
+		);
+		vi.restoreAllMocks();
+		assert.equal(
+			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
+			2,
+		);
+	});
+});
+
+describe("atomic snapshots remove", () => {
+	const cli = async (
+		env: Awaited<ReturnType<typeof twoChains>>,
+		args: string[],
+		confirm?: (q: string) => Promise<boolean>,
+	) => {
+		const stdout: string[] = [];
+		const stderr: string[] = [];
+		const code = await runSnapshotsCommand(["remove", ...args, "--storage", env.common.snapshots.storage as string], {
+			cwd: env.outside,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+			stdout: (line) => stdout.push(line),
+			stderr: (line) => stderr.push(line),
+			...(confirm ? { confirm } : {}),
+		});
+		return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
+	};
+
+	test("needs --chain, and --yes where there is no terminal to confirm on", async () => {
+		const env = await twoChains();
+		const noChain = await cli(env, []);
+		assert.equal(noChain.code, 2);
+		assert.match(noChain.stderr, /needs --chain <chain-id>/u);
+		const noYes = await cli(env, ["--chain", SOURCE]);
+		assert.equal(noYes.code, 2);
+		assert.match(noYes.stderr, /--dry-run[^\n]*--yes/u);
+	});
+
+	test("a dry run shows what it removes and ends with the command that removes it", async () => {
+		const env = await twoChains();
+		const dry = await cli(env, ["--chain", SOURCE, "--dry-run"]);
+		assert.equal(dry.code, 0);
+		assert.match(dry.stdout, /head generation 2/u);
+		assert.match(
+			dry.stdout,
+			/Nothing was removed\. To remove it, run: atomic snapshots remove --chain source-chain --yes$/u,
+		);
+		const json = await cli(env, ["--chain", SOURCE, "--dry-run", "--json"]);
+		assert.equal(json.code, 0);
+		const parsed = JSON.parse(json.stdout) as { dryRun: boolean; removed: boolean; chain: string };
+		assert.deepEqual([parsed.dryRun, parsed.removed, parsed.chain], [true, false, SOURCE]);
+	});
+
+	test("asks before removing; no keeps the chain, yes removes it and names the collect command", async () => {
+		const env = await twoChains();
+		const declined = await cli(env, ["--chain", SOURCE], async () => false);
+		assert.equal(declined.code, 1);
+		assert.match(declined.stdout, /Nothing was removed\./u);
+		const removed = await cli(env, ["--chain", SOURCE], async () => true);
+		assert.equal(removed.code, 0);
+		assert.match(removed.stdout, /Removed chain source-chain/u);
+		assert.match(removed.stdout, /To delete its stored objects, run: atomic snapshots collect --storage file:\/\//u);
+		const again = await cli(env, ["--chain", SOURCE, "--yes", "--json"]);
+		assert.equal(again.code, 1);
+		assert.equal((JSON.parse(again.stdout) as { error: { code: string } }).error.code, "no-chain");
+	});
+});
