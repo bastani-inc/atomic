@@ -1303,12 +1303,12 @@ export async function showAgentPanel(
 					if (disposed) return;
 					dirty = true;
 					if (scheduled || paced !== undefined) return;
-					const wait = hostedRows ? lastRefresh + HOSTED_REFRESH_MS - performance.now() : 0;
-					if (wait > 0) {
+					// Within a refresh's 50 ms, the next one waits 50 ms: one refresh then covers every change meanwhile.
+					if (hostedRows && performance.now() - lastRefresh < HOSTED_REFRESH_MS) {
 						paced = setTimeout(() => {
 							paced = undefined;
 							if (dirty) refreshFocus();
-						}, wait);
+						}, HOSTED_REFRESH_MS);
 						paced.unref?.();
 						return;
 					}
