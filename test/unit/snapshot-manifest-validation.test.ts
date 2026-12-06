@@ -241,19 +241,20 @@ describe("chain key choice", () => {
 
 describe("chain history helpers", () => {
 	test("explain a head that moved ahead, with and without its update time", () => {
-		const base = { chain: "c1", headGeneration: 5, expectedGeneration: 3 };
+		const base = { chain: "c1", worktree: "/work/wt", headGeneration: 5, expectedGeneration: 3 };
 		const tail =
 			'Your local changes are untouched in this worktree and were not saved to "c1". ' +
 			"Run `atomic snapshots fork --new-chain` to save this worktree as generation 1 of a new chain, " +
 			"or move your local changes aside and run `atomic snapshots restore` to switch to generation 5.";
+		const why = "another save, restore or rollback of the chain, on this machine or another, moved the head since.";
 		assert.equal(
 			formatHeadAdvancedMessage({ ...base, headUpdatedAt: "2026-01-02T03:04:05Z" }),
-			'Chain "c1" moved ahead on another machine (store head is generation 5, updated 2026-01-02T03:04:05Z; ' +
-				`this worktree is at generation 3). ${tail}`,
+			'The head of chain "c1" is generation 5 (updated 2026-01-02T03:04:05Z), but the worktree at /work/wt is at ' +
+				`generation 3: ${why} ${tail}`,
 		);
 		assert.equal(
 			formatHeadAdvancedMessage(base),
-			`Chain "c1" moved ahead on another machine (store head is generation 5; this worktree is at generation 3). ${tail}`,
+			`The head of chain "c1" is generation 5, but the worktree at /work/wt is at generation 3: ${why} ${tail}`,
 		);
 	});
 

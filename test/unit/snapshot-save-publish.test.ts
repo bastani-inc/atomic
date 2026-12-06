@@ -255,10 +255,59 @@ describe("saving while another machine moves the chain", () => {
 		assert.equal(raced.error.headUpdatedAt, headUpdatedAt);
 		assert.equal(
 			raced.error.message,
-			formatHeadAdvancedMessage({ chain: CHAIN, headGeneration: 2, expectedGeneration: 1, headUpdatedAt }),
+			formatHeadAdvancedMessage({
+				chain: CHAIN,
+				worktree: env.mountA,
+				headGeneration: 2,
+				expectedGeneration: 1,
+				headUpdatedAt,
+			}),
 		);
 		assert.equal((await markerOf(env.sandbox, env.mountA))?.generation, 1);
 		assert.equal(env.mock.mounted.get(env.mountA), env.imageA);
+	});
+});
+
+describe("a worktree behind a head that moved on this machine", () => {
+	test("a save and a restore name the worktree's own generation, not another machine", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 5, 0xbb);
+		const gen2 = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(gen2.saved, true, gen2.saved ? "" : gen2.error.message);
+		// Restoring generation 1 into another folder of this machine publishes it as generation 3.
+		const r1 = env.sandbox.mount("r1");
+		const rolled = await restoreSnapshot({ cwd: r1, chain: CHAIN, generation: 1, ...env.common });
+		assert.equal(rolled.status, "restored");
+		const headUpdatedAt = (await listSnapshotGenerations({ cwd: r1, chain: CHAIN, ...env.common })).head?.updatedAt;
+		const tail = (head: number) =>
+			`Your local changes are untouched in this worktree and were not saved to "${CHAIN}". Run ` +
+			"`atomic snapshots fork --new-chain` to save this worktree as generation 1 of a new chain, or move your local " +
+			`changes aside and run \`atomic snapshots restore\` to switch to generation ${head}.`;
+
+		writeImageBlock(env.imageA, BLOCK * 6, 0xcc);
+		const behind = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(behind.saved, false);
+		if (behind.saved) throw new Error("unreachable");
+		assert.equal(behind.error.code, "chain-conflict");
+		assert.equal(
+			behind.error.message,
+			`The head of chain "${CHAIN}" is generation 3 (updated ${headUpdatedAt}), but the worktree at ${env.mountA} is ` +
+				"at generation 2: another save, restore or rollback of the chain, on this machine or another, moved the head " +
+				`since. ${tail(3)}`,
+		);
+
+		// Restoring generation 2 into a third folder publishes generation 4; restoring generation 1 into r1 again is refused,
+		// naming r1's own generation.
+		const r2 = env.sandbox.mount("r2");
+		assert.equal((await restoreSnapshot({ cwd: r2, chain: CHAIN, generation: 2, ...env.common })).status, "restored");
+		await assert.rejects(
+			restoreSnapshot({ cwd: r1, chain: CHAIN, generation: 1, ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				error.message.startsWith(`The head of chain "${CHAIN}" is generation 4 (updated `) &&
+				error.message.includes(`but the worktree at ${r1} is at generation 3: another save,`),
+		);
 	});
 });
 
