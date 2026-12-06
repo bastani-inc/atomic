@@ -536,7 +536,7 @@ jobs:
           intercom-outbox-claim in-place-update-forks snapshot-storage-conformance --maxWorkers=8
       # The snapshot storage fault-injection suite writes and reads several GiB through the emulators (its 1 GiB
       # round trips). Run it after the PostgreSQL tests, never beside them: some of those tests time their transactions,
-      # such as a snapshot collection delete batch against 100 ms, and went over budget only while the transfers ran.
+      # such as a snapshot collection delete batch against 100 ms, and the transfers' load would land on those times.
       - name: Snapshot storage fault-injection tests
         if: ${{ !cancelled() && (steps.storage-conformance.outcome == 'success' || steps.storage-conformance.outcome == 'failure') }}
         env:
