@@ -612,8 +612,15 @@ describe("atomic snapshots command line rough edges", () => {
 		]) {
 			const result = await cli(ws, args);
 			assert.equal(result.code, 2, args.join(" "));
+			if (args.at(-1) === "--json") {
+				assert.equal(result.err.length, 0, args.join(" "));
+				const error = JSON.parse(result.out.join("\n")).error as { code: string; message: string };
+				assert.equal(error.code, "usage");
+				assert.ok(error.message.startsWith("--chain requires a value."), error.message);
+				continue;
+			}
 			assert.equal(result.err.length, 1, args.join(" "));
-			assert.ok(result.err[0]!.includes(args.at(-1) === "--json" ? "--chain" : args.at(-1)!), result.err[0]);
+			assert.ok(result.err[0]!.includes(args.at(-1)!), result.err[0]);
 		}
 	});
 

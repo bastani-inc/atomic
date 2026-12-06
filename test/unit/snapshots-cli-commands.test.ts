@@ -377,7 +377,20 @@ describe("atomic snapshots usage and argument errors", () => {
 			[["collect", "--grace", "1.5"], badGrace("1.5")],
 		];
 		for (const [args, message] of cases) {
-			assert.deepEqual(await cli(ws, args), { code: 2, out: [], err: [usageError(message)] }, args.join(" "));
+			const expected = args.includes("--json")
+				? {
+						code: 2,
+						out: [
+							JSON.stringify(
+								{ error: { code: "usage", message: usageError(message).slice("Error: ".length) } },
+								null,
+								2,
+							),
+						],
+						err: [],
+					}
+				: { code: 2, out: [], err: [usageError(message)] };
+			assert.deepEqual(await cli(ws, args), expected, args.join(" "));
 		}
 	});
 });
@@ -1497,9 +1510,15 @@ describe("atomic snapshots flags reach the operation they name", () => {
 
 		for (const flag of ["--engine", "--snapshots-engine"]) {
 			const bogus = await cli(ws, ["save", flag, "bogus"], { env });
-			assert.equal(bogus.code, 1, flag);
-			assert.ok(bogus.err[0]!.startsWith("Error (invalid-setting): "), bogus.err[0]);
-			assert.ok(bogus.err[0]!.includes('Invalid snapshots.engine value "bogus"'), bogus.err[0]);
+			assert.deepEqual(
+				bogus,
+				{
+					code: 2,
+					out: [],
+					err: [usageError(`Invalid ${flag} value "bogus": expected auto, metadata-only, or content.`)],
+				},
+				flag,
+			);
 		}
 
 		writeImageBlock(a.imagePath, 4096 * 2, 0x61);

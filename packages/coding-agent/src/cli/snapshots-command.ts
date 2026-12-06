@@ -47,21 +47,21 @@ import type { SnapshotErrorCode, SnapshotStatusReport } from "../core/snapshots/
 import { projectTrust } from "../core/storage/storage-status.js";
 
 const HELP = `Usage:
-  ${APP_NAME} snapshots status [--check] [--json] [--worktree <dir>] [--snapshots | --no-snapshots] [--storage <url>] [--base-storage <url>] [--chain <chain-id>]
+  ${APP_NAME} snapshots status [--check] [--json] [--worktree <dir>] [--snapshots | --no-snapshots] [--storage <url>] [--base-storage <url>] [--chain <chain-id>] [--credential-file <path>] [--base-credential-file <path>] [--mount-helper <path>]
   ${APP_NAME} snapshots on [--storage <url>] [--project]
   ${APP_NAME} snapshots off [--project]
   ${APP_NAME} snapshots storage <url> [--project]
-  ${APP_NAME} snapshots base create [--repo <url|path>] [--ref <ref>] [--source-image <path>] [--size <bytes>] [--env-hash <hash>] [--storage <url>] [--base-storage <url>] [--json]
-  ${APP_NAME} snapshots base ensure <baseId> [--verify-base] [--storage <url>] [--base-storage <url>] [--json]
-  ${APP_NAME} snapshots base seed <file|baseId> [--storage <url>] [--base-storage <url>] [--json]
+  ${APP_NAME} snapshots base create [--repo <url|path>] [--ref <ref>] [--source-image <path>] [--size <bytes>] [--env-hash <hash>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots base ensure <baseId> [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots base seed <file|baseId> [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots base verify [--all] [--json]
-  ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--storage <url>] [--base-storage <url>] [--json]
-  ${APP_NAME} snapshots save [--worktree <dir>] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--engine <mode>] [--json]
-  ${APP_NAME} snapshots restore [--chain <chain-id>] [--generation <n>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
-  ${APP_NAME} snapshots head [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
-  ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
-  ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--chain <chain-id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--into <dir>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--json]
-  ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n>] | --new-chain) [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--into <dir>] [--json]
+  ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots save [--worktree <dir>] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--engine <mode>] [--json]
+  ${APP_NAME} snapshots restore [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots head [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--chain <chain-id>] [--force] [--expect <json|str>] [--mount-helper <path>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n> | --snapshot <id>] | --new-chain) [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--into <dir>] [--image <path>] [--verify-base] [--json]
   ${APP_NAME} snapshots collect [--dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--credential-file <path>] [--json]
 
 Commands:
@@ -93,16 +93,26 @@ Commands:
            objects older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}, at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}). Pass --dry-run to preview.
            --no-active-writers: you assert that no save runs against this storage while collect runs; it allows
            a shorter --grace and stores that can't refuse a stale delete.
-           Exit status: 0 done, 1 failed, 3 nothing deleted because saves might be running (run again with
+           It exits 3 when it deleted nothing because saves might be running (run it again with
            --no-active-writers when nothing saves to this storage).
 
 Options:
   --worktree <dir>      The worktree folder (default: the current directory). Use it to save or inspect a worktree
                         without making it your shell's current directory.
+  --storage <url>       Snapshot storage for this command (default: snapshots.storage).
   --base-storage <url>  Separate snapshot storage for shared prepared bases (default: --storage).
+  --credential-file <path>  A credential file a host writes for --storage (instead of your own sign-in).
   --base-credential-file <path>  Credential file for --base-storage.
   --from-storage <url>  (fork) Read the source chain from other storage.
   --from-credential-file <path>  (fork) Credential file for --from-storage; it needs --from-storage.
+  --mount-helper <path> Program that mounts and unmounts worktree images (default: snapshots.mountHelper).
+  --engine <mode>       (save) How the diff finds changed blocks: auto, metadata-only, or content.
+  --json                Print one JSON document on stdout, errors included: {"error": {"code", "message"}}.
+                        A usage mistake has code "usage".
+  --snapshots-<name>    --storage, --base-storage, --chain, --credential-file, --base-credential-file,
+                        --mount-helper and --engine also take the --snapshots-<name> spelling of \`${APP_NAME}\` runs.
+
+Exit status: 0 done, 1 failed, 2 usage mistake, 3 collect deleted nothing because saves might be running.
 `;
 
 export interface SnapshotsCommandContext {
@@ -284,7 +294,9 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 		return await runSnapshotsSubcommand(commandArgs, { ...context, cwd });
 	} catch (error) {
 		if (error instanceof SnapshotsUsageError) {
-			errOut(`Error: ${error.message}. Run "${APP_NAME} snapshots --help" for usage.`);
+			const message = `${error.message}. Run "${APP_NAME} snapshots --help" for usage.`;
+			if (args.includes("--json")) out(JSON.stringify({ error: { code: "usage", message } }, null, 2));
+			else errOut(`Error: ${message}`);
 			return 2;
 		}
 		if (args.includes("--json")) out(JSON.stringify({ error: errorPayload(error) }, null, 2));
@@ -543,7 +555,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 		let scope: "global" | "project" = "global";
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
-			if (arg === "--storage") {
+			if (arg === "--storage" || arg === "--snapshots-storage") {
 				storageUrl = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--project") {
@@ -705,6 +717,11 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				} else if (arg === "--size") {
 					const raw = parseFlagValue(args, i, arg);
 					i += 1;
+					if (!/^\d+$/u.test(raw) || Number(raw) < 1 || !Number.isSafeInteger(Number(raw))) {
+						throw new SnapshotsUsageError(
+							`Invalid --size value "${raw}": expected a positive whole number of bytes`,
+						);
+					}
 					sizeBytes = Number(raw);
 				} else if (arg === "--env-hash") {
 					envHash = parseFlagValue(args, i, arg);
@@ -806,7 +823,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			for (let i = 3; i < args.length; i++) {
 				const arg = args[i]!;
 				if (arg === "--json") asJson = true;
-				else if (arg === "--verify-base") verifyBase = true;
+				else if (arg === "--verify-base" && action === "ensure") verifyBase = true;
 				else if (arg === "--storage" || arg === "--snapshots-storage") {
 					storageOverride = parseFlagValue(args, i, arg);
 					i += 1;
@@ -997,8 +1014,12 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 				mountHelperOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--engine" || arg === "--snapshots-engine") {
-				engineOverride = parseFlagValue(args, i, arg) as "auto" | "metadata-only" | "content";
+				const raw = parseFlagValue(args, i, arg);
 				i += 1;
+				if (raw !== "auto" && raw !== "metadata-only" && raw !== "content") {
+					throw new SnapshotsUsageError(`Invalid ${arg} value "${raw}": expected auto, metadata-only, or content`);
+				}
+				engineOverride = raw;
 			} else if (arg === "--help" || arg === "-h") {
 				out(HELP.trimEnd());
 				return 0;
