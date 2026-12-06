@@ -342,6 +342,27 @@ describe("TuiAltScreen selection over scrolled content (#7379)", () => {
 		}
 	});
 
+	it("reaches the row under a held pointer as the wheel scrolls the component, as the release there copies (#7379)", async () => {
+		const { terminal, tui, view, rowOf, copied } = await viewer();
+		try {
+			view.top = 85;
+			tui.requestRender();
+			await terminal.waitForRender();
+			const row = rowOf("88");
+			terminal.sendInput(press(2, row));
+			for (let step = 0; step < 3; step++) terminal.sendInput(wheelDown(5, row));
+			await terminal.waitForRender();
+			assert.strictEqual(rowOf("91"), row, "the text moved three rows under the pointer");
+			assert.deepStrictEqual([...highlighted(tui).values()], ["89", "90", "9"], "88 scrolled out above the frame");
+			terminal.sendInput(release(2, row));
+			await terminal.waitForRender();
+			assert.strictEqual(await tui.copyActiveSelectionToClipboard(), true);
+			assert.deepStrictEqual(copied.at(-1), "88\n89\n90\n9");
+		} finally {
+			tui.stop();
+		}
+	});
+
 	it("follows the selected rows when rows are added above them, and ends when its rows are removed (#7379)", async () => {
 		const { terminal, tui, view, rowOf, copy } = await viewer();
 		try {
