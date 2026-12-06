@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
-import { type BlueprintNotice, blueprintNotices } from "../src/core/resume/blueprint/notices.ts";
+import { blueprintNotices } from "../src/core/resume/blueprint/notices.ts";
 import {
 	BlueprintBuildFailedError,
 	type BlueprintBuildOutcome,
@@ -8,7 +8,6 @@ import {
 	BlueprintInvalidError,
 	type BlueprintScope,
 	BlueprintStepFailedError,
-	SETUP_COMMAND_ALIAS,
 } from "../src/core/resume/index.ts";
 
 function failure(scope: BlueprintScope, blueprint: string, step = "install"): BlueprintFailure {
@@ -42,20 +41,15 @@ const CLONE_WARNING = {
 	message: "'clone' is ignored: a resume restores the recorded tree instead of cloning the repository",
 } as const;
 
-const DEPRECATION: BlueprintNotice = {
-	type: "warning",
-	message: `Deprecation warning: ${SETUP_COMMAND_ALIAS} is deprecated and will be removed in the next release. Move its command into the maintenance section of .atomic/blueprint.yaml.`,
-};
-
 describe("blueprint notices (#4588)", () => {
 	test("a build that ran and found nothing wrong says nothing (#4588)", () => {
-		assert.deepEqual(blueprintNotices(outcome({ kind: "full" }), false), []);
-		assert.deepEqual(blueprintNotices(outcome({ kind: "differential" }), false), []);
+		assert.deepEqual(blueprintNotices(outcome({ kind: "full" })), []);
+		assert.deepEqual(blueprintNotices(outcome({ kind: "differential" })), []);
 	});
 
 	test("a repository failure is one Partial build warning with the failure's own message (#4588)", () => {
 		const repository = failure("repository", "/repo/.atomic/blueprint.yaml", "Install toolchain");
-		const [notice, ...rest] = blueprintNotices(outcome({ status: "partial", failures: [repository] }), false);
+		const [notice, ...rest] = blueprintNotices(outcome({ status: "partial", failures: [repository] }));
 		assert.deepEqual(rest, []);
 		assert.deepEqual(notice, {
 			type: "warning",
@@ -67,14 +61,14 @@ describe("blueprint notices (#4588)", () => {
 
 	test("a workspace failure is a Partial build warning too (#4588)", () => {
 		const workspace = failure("workspace", "/repo/services/api/.atomic/blueprint.yaml");
-		const [notice] = blueprintNotices(outcome({ status: "partial", failures: [workspace] }), false);
+		const [notice] = blueprintNotices(outcome({ status: "partial", failures: [workspace] }));
 		assert.equal(notice?.type, "warning");
 		assert.ok(notice?.message.startsWith(`Partial build: ${workspace.error.message} `));
 	});
 
 	test("a global failure is a FAILED warning that says the session resumed anyway and what may be missing (#4588)", () => {
 		const global = failure("global", "/home/a/.atomic/agent/blueprint.yaml", "Install tools");
-		const [notice, ...rest] = blueprintNotices(outcome({ status: "failed", failures: [global] }), false);
+		const [notice, ...rest] = blueprintNotices(outcome({ status: "failed", failures: [global] }));
 		assert.deepEqual(rest, []);
 		assert.deepEqual(notice, {
 			type: "warning",
@@ -96,7 +90,7 @@ describe("blueprint notices (#4588)", () => {
 				logPath: "/store/step.log",
 			}),
 		};
-		const [notice] = blueprintNotices(outcome({ status: "failed", failures: [postBuild] }), false);
+		const [notice] = blueprintNotices(outcome({ status: "failed", failures: [postBuild] }));
 		assert.equal(
 			notice?.message,
 			`Blueprint build FAILED: ${postBuild.error.message} The session resumed anyway, and the repositories were set up before it ran.`,
@@ -128,7 +122,7 @@ describe("blueprint notices (#4588)", () => {
 			}),
 		};
 		for (const failed of [withSection("initialize"), withSection("maintenance"), invalid]) {
-			const [notice] = blueprintNotices(outcome({ status: "failed", failures: [failed] }), false);
+			const [notice] = blueprintNotices(outcome({ status: "failed", failures: [failed] }));
 			assert.ok(
 				notice?.message.endsWith("The session resumed anyway, but repository setup did not run."),
 				notice?.message,
@@ -141,7 +135,7 @@ describe("blueprint notices (#4588)", () => {
 			...failure("global", "/g.yaml"),
 			error: new BlueprintBuildFailedError({ phase: "unknown", detail: "boom" }),
 		};
-		const [notice] = blueprintNotices(outcome({ status: "failed", failures: [crash] }), false);
+		const [notice] = blueprintNotices(outcome({ status: "failed", failures: [crash] }));
 		assert.ok(notice?.message.endsWith("The session resumed anyway, but repository setup may not have run."));
 	});
 
@@ -151,7 +145,7 @@ describe("blueprint notices (#4588)", () => {
 			failure("repository", "/repo/.atomic/blueprint.yaml"),
 			failure("workspace", "/repo/w/.atomic/blueprint.yaml"),
 		];
-		const notices = blueprintNotices(outcome({ status: "failed", failures }), false);
+		const notices = blueprintNotices(outcome({ status: "failed", failures }));
 		assert.deepEqual(
 			notices.map((notice) => notice.message.split(":")[0]),
 			["Blueprint build FAILED", "Partial build", "Partial build"],
@@ -163,7 +157,7 @@ describe("blueprint notices (#4588)", () => {
 	});
 
 	test("a build warning names its blueprint and ends with a period (#4588)", () => {
-		assert.deepEqual(blueprintNotices(outcome({ warnings: [CLONE_WARNING] }), false), [
+		assert.deepEqual(blueprintNotices(outcome({ warnings: [CLONE_WARNING] })), [
 			{
 				type: "warning",
 				message: `Blueprint /repo/.atomic/blueprint.yaml: ${CLONE_WARNING.message}.`,
@@ -171,7 +165,7 @@ describe("blueprint notices (#4588)", () => {
 		]);
 	});
 
-	test("failures come first, then build warnings, then the deprecation notice (#4588)", () => {
+	test("failures come first, then build warnings (#4588)", () => {
 		const repository = failure("repository", "/repo/.atomic/blueprint.yaml");
 		const notices = blueprintNotices(
 			outcome({
@@ -179,30 +173,21 @@ describe("blueprint notices (#4588)", () => {
 				failures: [repository],
 				warnings: [CLONE_WARNING, { ...CLONE_WARNING, blueprint: "/w.yaml" }],
 			}),
-			true,
 		);
 		assert.deepEqual(
 			notices.map((notice) => notice.message.split(":")[0]),
-			["Partial build", "Blueprint /repo/.atomic/blueprint.yaml", "Blueprint /w.yaml", "Deprecation warning"],
+			["Partial build", "Blueprint /repo/.atomic/blueprint.yaml", "Blueprint /w.yaml"],
 		);
-		assert.deepEqual(notices.at(-1), DEPRECATION);
 		assert.ok(notices.every((notice) => notice.type === "warning"));
-	});
-
-	test("the deprecation notice needs both the configured alias and a build that ran (#4588)", () => {
-		assert.deepEqual(blueprintNotices(outcome({ kind: "full" }), true), [DEPRECATION]);
-		assert.deepEqual(blueprintNotices(outcome({ kind: "differential" }), true), [DEPRECATION]);
-		assert.deepEqual(blueprintNotices(outcome({ kind: "full" }), false), []);
-		assert.deepEqual(blueprintNotices(outcome({ kind: undefined, status: "skipped" }), true), []);
 	});
 
 	test("a build that ran nothing says nothing, however much it still carries (#4588)", () => {
 		const nothing = outcome({ kind: undefined, status: "skipped", warnings: [CLONE_WARNING] });
-		assert.deepEqual(blueprintNotices(nothing, true), []);
-		assert.deepEqual(blueprintNotices(nothing, false), []);
+		assert.deepEqual(blueprintNotices(nothing), []);
+		assert.deepEqual(blueprintNotices(nothing), []);
 	});
 
-	test("a failure that precedes any build step still earns its warning, without a deprecation notice (#4588)", () => {
+	test("a failure that precedes any build step still earns its warning (#4588)", () => {
 		const unreadable = new BlueprintBuildFailedError({ phase: "read-blueprint", detail: "EACCES" });
 		const failed: BlueprintFailure = {
 			scope: "global",

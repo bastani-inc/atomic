@@ -209,11 +209,18 @@ async function isSnapshotWorktree(options: {
  * Announces the outcome of the session's automatic restore once, as a `snapshot_restored` event, to the listeners a
  * mode has just subscribed. Later calls do nothing.
  */
-export function announceSessionSnapshots(session: AgentSession): void {
+export function announceSessionSnapshots(
+	session: AgentSession,
+	options: {
+		/** Announce only an opening that carries a line to show (the interactive screen shows nothing else). */
+		readonly onlyWithNotice?: boolean;
+	} = {},
+): void {
 	const internal = session as unknown as AgentSessionInternalSurface;
 	const notices: SessionSnapshotNotices | undefined = internal._snapshotNotices;
 	// Sessions that did not open through createAgentSession (stand-ins for a remote engine) have nothing to announce.
 	if (notices === undefined || notices.openAnnounced || notices.open === undefined) return;
+	if (options.onlyWithNotice && notices.open.notice === undefined) return;
 	notices.openAnnounced = true;
 	internal._emit({
 		type: "snapshot_restored",

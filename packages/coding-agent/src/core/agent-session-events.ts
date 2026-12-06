@@ -1003,7 +1003,6 @@ export function closeAgentSession(
 			const unfinished = await transpileCacheWritesSettled(session, TRANSPILE_CACHE_WRITE_WAIT_MS);
 			if (unfinished > 0) await reportDebugAsync("engine", "transpile-cache-writes-unfinished", { unfinished });
 		});
-		await attempt("legacy snapshot sweep", () => cancelPendingLegacySweep(session));
 		if (ownedSettingsManagers.get(session.settingsManager) === session)
 			ownedSettingsManagers.delete(session.settingsManager);
 		if (!handoff) await attempt("host subscriptions", () => beforeInvalidate?.());
@@ -1017,6 +1016,8 @@ export function closeAgentSession(
 		// #6128: a closed session no longer saves display records, and the ones it started finish while it is still
 		// marked open, so nothing it began writes to a store its caller may remove once dispose() resolves.
 		await attempt("notice lines", () => chatRecordSavesSettled(session));
+		// The pre-0.11 snapshot cleanup writes to the session store, so it stops before the store closes.
+		await attempt("legacy snapshot sweep", () => cancelPendingLegacySweep(session));
 		await attempt("subagent child records", () => sealBuiltinChildRecordWriter(session));
 		await attempt("storage", async () => {
 			session._tempStorageLease?.release();

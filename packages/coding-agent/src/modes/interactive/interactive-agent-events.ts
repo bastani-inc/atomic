@@ -264,7 +264,7 @@ InteractiveModeBase.prototype.subscribeToAgent = function (this: InteractiveMode
 		void deliverAgentEvent(frame, wait);
 	}
 	// An engine child announces its own session's snapshot outcome; a session in this process announces it here.
-	if (!(this.runtimeHost instanceof IsolatedInteractiveRuntime)) announceSessionSnapshots(session);
+	if (!(this.runtimeHost instanceof IsolatedInteractiveRuntime)) announceSessionSnapshots(session, { onlyWithNotice: true });
 	// The panel and `/tasks` of this session show its subagents on the single chat screen: bound before the panel.
 	const unbindAgentView = bindAgentViewSession(this, session);
 	const panelUi = this.runtimeHost instanceof IsolatedInteractiveRuntime ? undefined : this.createExtensionUIContext();
