@@ -10,6 +10,7 @@ import {
 } from "../../shared/types.js";
 import { subagentChildIdOfPath } from "../inprocess/control-registry.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
+import { attemptRanHere, type SubagentAttemptReason } from "./attempt-notice.js";
 import {
 	isLiveOwnerlessChild,
 	isQueuedOwnerlessChild,
@@ -96,6 +97,12 @@ export interface SubagentRunControlRequest {
 	readonly id?: string;
 	readonly message?: string;
 	readonly all?: boolean;
+	/**
+	 * Why a resumed child runs again, when no one who reads this call's result asked for it (a resume from the child's
+	 * chat, startup recovery, a message to an ended child): its owner is then told the task it runs as. Never set from
+	 * the tool's parameters: the model reads the new task in the result.
+	 */
+	readonly reason?: SubagentAttemptReason;
 }
 
 function controlResult(
@@ -1030,12 +1037,13 @@ async function resumeChild(
 		return interruptedResume(record, true, message);
 	}
 	const interrupted = record.state === "running" || INTERRUPTED_STATUSES.has(record.terminalStatus ?? "");
+	const reason = request.reason === undefined ? {} : { reason: request.reason };
 	const resumeRequest =
 		message && interrupted
-			? { prompt: message, continuation: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT, message }
+			? { prompt: message, continuation: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT, message, ...reason }
 			: message
-				? { prompt: message, message }
-				: { prompt: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT, continuationOnly: true as const };
+				? { prompt: message, message, ...reason }
+				: { prompt: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT, continuationOnly: true as const, ...reason };
 	const queued =
 		waking || isReleased(record) || ((record.waitingOn?.length ?? 0) > 0 && stoppedAs(record))
 			? resumeReleasedChild(ownerSessionId, record.childId, resumeRequest, signal)
@@ -1070,11 +1078,16 @@ async function resumeChild(
 				: "";
 	const heldMessages =
 		record.heldMessages && record.heldMessages.taskId === record.taskId ? record.heldMessages.messages : [];
+	// The task it ran as until now, which a wait or a stored id may still name; numbers start again in every process.
+	const replacing =
+		record.taskId !== undefined && record.taskId !== outcome.taskId
+			? `, replacing task ${record.taskId}${attemptRanHere(ctx.getAgentTaskHost?.(), ownerSessionId, record.childId, record.taskId) ? "" : " from before Atomic restarted"}`
+			: "";
 	if (outcome.fresh) {
 		// It never started, so there is no session to resume: it starts on its launch, its task first (#4029).
 		const sent = heldMessages[0] === record.launch?.task ? heldMessages.slice(1) : heldMessages;
 		return controlResult(
-			`Started ${label(record)} fresh with its task as task ${outcome.taskId}, since it stopped before it began${message ? ", with your message added to its task" : ""}.${sent.length > 0 ? " The messages it was sent and had not yet read are delivered after its task, once." : ""}${intercom}`,
+			`Started ${label(record)} fresh with its task as task ${outcome.taskId}${replacing}, since it stopped before it began${message ? ", with your message added to its task" : ""}.${sent.length > 0 ? " The messages it was sent and had not yet read are delivered after its task, once." : ""}${intercom}`,
 			{
 				action,
 				children: [childDetails(record, "running", outcome.taskId)],
@@ -1087,7 +1100,7 @@ async function resumeChild(
 			? " The messages it had queued and not yet read when it stopped are delivered first, once."
 			: "";
 	return controlResult(
-		`Resumed ${label(record)} from its own session as task ${outcome.taskId}${message ? (interrupted ? ", with your message delivered before it continues its interrupted turn" : ", with your message as its new prompt") : ""}.${held}${intercom}`,
+		`Resumed ${label(record)} from its own session as task ${outcome.taskId}${replacing}${message ? (interrupted ? ", with your message delivered before it continues its interrupted turn" : ", with your message as its new prompt") : ""}.${held}${intercom}`,
 		{
 			action,
 			children: [childDetails(record, "running", outcome.taskId)],
@@ -1212,6 +1225,7 @@ export async function wakeSubagentChildForMessage(
 			action: "resume",
 			id: childId,
 			message: subagentMessageWakePrompt(waker),
+			reason: "intercom-message",
 		});
 		if (result.isError && !reopening())
 			answer(false, result.content.map((part) => (part.type === "text" ? part.text : "")).join(" "));
@@ -1355,7 +1369,11 @@ export async function resumeAwaitingSubagentChildren(
 			return;
 		for (const record of awaiting) {
 			if (!isCurrent()) return;
-			const result = await controlSubagentChildren(deps, ctx, { action: "resume", id: record.childId });
+			const result = await controlSubagentChildren(deps, ctx, {
+				action: "resume",
+				id: record.childId,
+				reason: "session-restore",
+			});
 			notify(
 				result.content.map((part) => (part.type === "text" ? part.text : "")).join("\n"),
 				result.isError ? "warning" : "info",

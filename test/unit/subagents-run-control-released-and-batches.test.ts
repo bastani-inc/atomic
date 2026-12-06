@@ -52,7 +52,6 @@ import {
 	SUBAGENT_OWNER_GENERATION,
 	SUBAGENT_RELEASE_AFTER_MS,
 	SUBAGENT_RELEASED_WAKE_PROMPT,
-	SUBAGENT_STILL_RUNNING_RESULT,
 	subagentWakeKey,
 } from "../../packages/subagents/src/runs/foreground/released-children.js";
 import {
@@ -1876,7 +1875,7 @@ test("after an owner restart, a resume before the ask's reply keeps the ask wait
 	const ask = results.find((result) => result.toolCallId === ASK_CALL.toolCallId);
 	assert.equal(
 		resultText(ask),
-		SUBAGENT_STILL_RUNNING_RESULT,
+		"This question is still waiting for its answer (pending ask ID question-2). Do not ask it again: the answer arrives later as a message.",
 		"the question's reply still arrives through the broker",
 	);
 	assert.equal(ask?.isError, false);

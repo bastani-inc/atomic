@@ -254,7 +254,7 @@ export function bindReleasedChildWakes(
 	const disposeHandler = handleReleasedChildWakes(
 		ctx,
 		{
-			wake: async (record, decision, slot) => {
+			wake: async (record, decision, slot, reason) => {
 				// What the record holds already, by the number it holds it under or as a repeat of one not bound yet.
 				const unsaved = decision.toolResults.filter(
 					(result) => !(record.heldToolResults ?? []).some((held) => sameHeldResult(record, held, result)),
@@ -280,6 +280,7 @@ export function bindReleasedChildWakes(
 						// or a timer may start one with it: a wake by results alone is promptless.
 						wakeFallback: true,
 						...(decision.prompt ? {} : { promptless: true }),
+						...(reason === undefined ? {} : { reason }),
 					},
 					slot,
 				);
@@ -303,7 +304,16 @@ export function bindReleasedChildWakes(
 				return outcome;
 			},
 			redispatch: (record, slot) =>
-				restore(record, { prompt: SUBAGENT_RELEASED_WAKE_PROMPT, wakeFallback: true, redispatch: true }, slot),
+				restore(
+					record,
+					{
+						prompt: SUBAGENT_RELEASED_WAKE_PROMPT,
+						wakeFallback: true,
+						redispatch: true,
+						reason: "session-restore",
+					},
+					slot,
+				),
 			fail: (record, toolResults, failure) =>
 				recordSubagentChildWakeFailure(deps.pi, ownerSessionId, record.childId, toolResults, failure),
 		},

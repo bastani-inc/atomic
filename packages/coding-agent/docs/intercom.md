@@ -150,18 +150,19 @@ intercom({
 
 ### Receive messages
 
-Incoming messages appear inline in chat with the sender's details and a reply hint:
+Incoming messages appear inline in chat with the sender's details. An ask also carries a reply hint and its pending ask ID:
 
 ```text
 **From research** (~/projects/api)
 
 To reply, use the intercom tool: intercom({ action: "reply", message: "..." })
+Pending ask ID: 4c4d8427-0f6e-4f4a-9a52-2f0c8e1b7d31 (pass it as replyTo when more than one ask is pending; to names a session, not an ask).
 
 Found the issue: UserService.validate() does not check for null input.
-See auth.ts:142-156.
+Should I patch it or leave it for you?
 ```
 
-Because the reply hint is enabled by default, recipients can answer with `intercom({ action: "reply", message: "..." })` without tracking raw message IDs. Idle recipients start a new turn immediately; busy interactive main sessions receive incoming messages when they become idle. While such a session stays busy, the messages waiting for it arrive as one steering batch at its next step, after at most 30 s, the same way task notices do: the session checks its waiting messages every half second. Attachment content appears inside the model-visible body, and messages are stored in session history.
+Because the reply hint is enabled by default, recipients can answer with `intercom({ action: "reply", message: "..." })` without tracking raw message IDs. With more than one pending ask, pass the ask's ID as `replyTo`; a run ID, task ID, or tool-call ID is not an ask ID. In the chat, the ask's card shows its ID beside the reply hint when you expand it (`Ctrl+O`). Idle recipients start a new turn immediately; busy interactive main sessions receive incoming messages when they become idle. While such a session stays busy, the messages waiting for it arrive as one steering batch at its next step, after at most 30 s, the same way task notices do: the session checks its waiting messages every half second. Attachment content appears inside the model-visible body, and messages are stored in session history.
 
 The recipient saves each message before confirming `delivered` to the sender. The recipient saves the messages that arrive during a save together in its next write, in arrival order, so a busy recipient keeps up with many senders. If a busy recipient closes or crashes before displaying a saved message, resuming it with `atomic --session <id|prefix>` or `/resume` replays unread messages once in arrival order when the sender is still connected. Messages from a sender that is gone are recorded once without starting a turn, and sessions started with `--no-session` can't recover unread messages after exit.
 
@@ -306,7 +307,7 @@ contact_supervisor({
 
 ### Answer a subagent as the supervisor
 
-The supervisor receives the question with child and run identity plus a reply hint. Answer through `intercom({ action: "reply", message: "..." })`. If several questions are pending, run `intercom({ action: "pending" })` and pass the exact `replyTo`. Your answer returns as the subagent's tool result; don't launch a replacement subagent just to answer it.
+The supervisor receives the question with child and run identity, a reply hint, and its pending ask ID. Answer through `intercom({ action: "reply", message: "..." })`. If several questions are pending, pass that ID as `replyTo` (`intercom({ action: "pending" })` lists every pending ask). Your answer returns as the subagent's tool result; don't launch a replacement subagent just to answer it.
 
 ### Structured interview replies
 

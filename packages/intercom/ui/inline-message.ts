@@ -189,7 +189,12 @@ export class InlineMessageComponent implements Component {
 			}
 		}
 		if (!deliveryFailed && (this.message.expectsReply || this.replyCommand)) {
-			records.push(singleLineRecord(this.theme.fg("dim", "Reply with intercom reply")));
+			// #7375: expanded, an ask names its pending ask ID, which replyTo takes when more than one ask is pending.
+			const askId =
+				this.expanded && this.message.expectsReply
+					? ` · pending ask ID ${terminalSafeLabel(this.message.id)}`
+					: "";
+			records.push(singleLineRecord(this.theme.fg("dim", `Reply with intercom reply${askId}`)));
 		}
 
 		return new ToolBlock({

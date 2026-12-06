@@ -47,6 +47,7 @@ import { currentModelFullId } from "../shared/model-fallback.js";
 import { resolveSessionModelScope } from "../shared/model-scope.js";
 import { createExecutionScheduler, type ExecutionScheduler } from "../shared/parallel-utils.js";
 import { subagentStartHoldMs } from "../shared/start-progress.js";
+import { attemptRanHere, queueSubagentAttemptNotice, type SubagentAttemptReason } from "./attempt-notice.js";
 import { issuingCallEntries } from "./branch-read-back.js";
 import { savedNoticeIds, unreadNotices, withoutLegacyLateMessages } from "./late-tool-result-notice.js";
 import { type OwnerlessChildLaunch, runOwnerlessChild, takeStoppedQueuedOwnerlessChild } from "./ownerless-children.js";
@@ -54,6 +55,7 @@ import { formatReleasedReplyResults } from "./released-child-replies.js";
 import {
 	interruptedByRestart,
 	interruptedStillRunningResult,
+	pendingQuestions,
 	pendingToolCalls,
 	planReleasedChildWake,
 	type ReadBackToolResult,
@@ -180,6 +182,12 @@ export interface SubagentChildResumeRequest {
 	 */
 	readonly wakeFallback?: true;
 	readonly redispatch?: true;
+	/**
+	 * Why the child runs again, for the notice that tells its owner the task it now runs as. Left out when whoever asked
+	 * reads the new task in its own result (a resume the model called) and for a restore after a restart, which the
+	 * session's recovery notice reports.
+	 */
+	readonly reason?: SubagentAttemptReason;
 	/**
 	 * Leave the wake's dispatcher slot while `wait` settles: a relaunch whose run has no free slot waits for one outside
 	 * it, so other runs' wakes are not held behind it (#4856).
@@ -1111,7 +1119,14 @@ async function relaunchChild(
 	const wakePlan =
 		pending === undefined
 			? undefined
-			: planReleasedChildWake(pending, toolResults, !promptless, interruptedByRestart(record), older);
+			: planReleasedChildWake(
+					pending,
+					toolResults,
+					!promptless,
+					interruptedByRestart(record),
+					older,
+					pendingQuestions(record),
+				);
 	// Each reaches it as the notice a running child gets, with its next turn, once. A paused child keeps them held.
 	const notices =
 		!redispatch && !restoredPaused && !fresh && sessionManager
@@ -1681,6 +1696,22 @@ export async function restoreSubagentChild(
 			await worktreeReleased(outcome.kind === "unrestorable");
 			if (outcome.kind === "unrestorable") return failedRestore(outcome.reason, deadline);
 			if (outcome.kind !== "restored") release();
+			else if (resume?.reason !== undefined)
+				queueSubagentAttemptNotice(deps.pi.events, ownerSessionId, {
+					childId: record.childId,
+					agent: record.agent,
+					taskId: outcome.taskId,
+					...(record.taskId !== undefined && record.taskId !== outcome.taskId
+						? {
+								previousTaskId: record.taskId,
+								...(attemptRanHere(ctx.getAgentTaskHost?.(), ownerSessionId, record.childId, record.taskId)
+									? {}
+									: { previousTaskBeforeRestart: true as const }),
+							}
+						: {}),
+					...(record.intercomTarget ? { intercomTarget: record.intercomTarget } : {}),
+					reason: resume.reason,
+				});
 			return outcome;
 		},
 		async (error: Error) => {
@@ -1972,12 +2003,15 @@ export function subagentChildRestoreNotices(outcomes: readonly SubagentChildRest
 		const how = outcome.fresh
 			? "started fresh with its task, since it had not started before the restart,"
 			: "relaunched from its own session";
+		// #7375: the task it ran as before the restart, which a stored id may still name; numbers start again per process.
+		const previous = outcome.record.taskId;
+		const task = `task ${outcome.taskId}${previous !== undefined && previous !== outcome.taskId ? `, replacing task ${previous} from before the restart` : ""} (child ID ${outcome.record.childId})`;
 		if (outcome.intercomLive === false)
 			return [
-				`${label} was ${how} as task ${outcome.taskId} and is still starting: it has not registered on Intercom yet. Messages sent to it now wait for it and reach it before its first turn; \`subagent({ action: "status", id: "${outcome.taskId}" })\` shows where its start is. Its result arrives as a task completion.`,
+				`${label} was ${how} as ${task} and is still starting: it has not registered on Intercom yet. Messages sent to it now wait for it and reach it before its first turn; \`subagent({ action: "status", id: "${outcome.taskId}" })\` shows where its start is. Its result arrives as a task completion.`,
 			];
 		return [
-			`${label} was interrupted by the restart and has been ${how} as task ${outcome.taskId}${outcome.intercomLive ? "; it is live on Intercom under the same name" : ""}.`,
+			`${label} was interrupted by the restart and has been ${how} as ${task}${outcome.intercomLive ? "; it is live on Intercom under the same name" : ""}.`,
 		];
 	});
 }
