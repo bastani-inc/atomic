@@ -49,9 +49,11 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: stable
         run: |
+          set +e
           mkdir -p ../out
           sw_vers > ../out/host.txt; uname -m >> ../out/host.txt
           for d in "${TMPDIR:-/tmp}" "$PWD" "$HOME"; do dev=$(df "$d" | tail -n 1 | awk '{print $1}'); echo "== $d on $dev ($(df -h "$d" | tail -n 1 | awk '{print $2, $4}'))"; diskutil info "$dev" | grep -E "File System Personality|Encrypted|FileVault|Device Location|Solid State|Protocol|APFS Container Reference|Volume Name|Mount Point"; done >> ../out/host.txt 2>&1
+          { node --version; for d in "${TMPDIR:-/tmp}" "$HOME"; do f="$d/p5clone-src"; head -c 1048576 /dev/urandom > "$f"; echo "== clone probe in $d"; node -e "const fs = require('fs'); try { fs.copyFileSync(process.argv[1], process.argv[2], fs.constants.COPYFILE_FICLONE_FORCE); console.log('node copyFile FICLONE_FORCE: ok'); } catch (e) { console.log('node copyFile FICLONE_FORCE:', e.code, e.message); }" "$f" "$f.n"; cp -c "$f" "$f.c" && echo "cp -c (clonefile): ok"; rm -f "$f" "$f.n" "$f.c"; done; } >> ../out/host.txt 2>&1
           cat ../out/host.txt
           cargo test --locked -p blockdiff --lib -- --nocapture > ../out/cargo-blockdiff.txt 2>&1; echo "exit=$?" >> ../out/cargo-blockdiff.txt
           cargo test --locked -p atomic-natives --lib file_sync > ../out/cargo-natives-file-sync.txt 2>&1; echo "exit=$?" >> ../out/cargo-natives-file-sync.txt
@@ -80,6 +82,7 @@ jobs:
       - name: Unit file
         working-directory: src
         run: |
+          set +e
           npx vitest --run --project unit test/unit/snapshot-platform-images.test.ts -t "turn-end saves on macOS" > ../out/vitest.txt 2>&1; echo "exit=$?" >> ../out/vitest.txt
           tail -n 25 ../out/vitest.txt
       - name: Upload results
