@@ -163,6 +163,9 @@ describe.runIf(shells.length > 0).each(shells.length > 0 ? shells : ["pwsh"])("P
 				"begin { Write-Error 'first' }",
 				"process { 'each'; Write-Error 'failed' }",
 				"begin { 'start' } process { Write-Error 'failed' }",
+				// A clean block, PowerShell 7.3 and later, runs last.
+				"end { 'done' } clean { Write-Error 'cleanup failed' }",
+				"end { Write-Error 'failed' } clean { 'cleaned' }",
 				"param($x = 'default')\n$x",
 				// Unfinished: nothing runs, as when PowerShell parses the command by itself.
 				"Write-Output ran; Write-Output a,",
