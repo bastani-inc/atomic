@@ -21,6 +21,13 @@ import type { HistoryBudget } from "../src/core/tools/history-session.js";
 import type { InternalSearchRequest } from "../src/core/tools/resource-selectors.js";
 import { cpuMs } from "./helpers/event-loop-turns.js";
 
+// A page that waits for a busy pattern worker needs the one shared worker that a machine with three cores runs.
+vi.mock("node:os", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:os")>();
+	const availableParallelism = () => 3;
+	return { ...actual, availableParallelism, default: { ...actual, availableParallelism } };
+});
+
 const PROJECT = resolve("/projects/history-search-on-worker");
 const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 const WIDE: HistoryBudget = { bytes: 8_000_000, rows: 50_000_000, timeMs: 120_000 };
