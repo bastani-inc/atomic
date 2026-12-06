@@ -16,9 +16,14 @@ on:
         default: 20
         type: number
       minutes:
-        description: Length of the run in minutes (6-30)
+        description: Length of the run in minutes (6-120)
         required: true
         default: 10
+        type: number
+      context_window:
+        description: The scripted model's context window in tokens (32768-10000000). The release gate uses 200000
+        required: true
+        default: 65536
         type: number
 
 permissions:
@@ -34,9 +39,9 @@ jobs:
     if: github.repository == 'bastani-inc/atomic'
     runs-on: namespace-profile-atomic-ci-linux-amd64-8x16;overrides.cache-tag=bastani-inc.atomic.ci.delivery-smoke.linux-amd64
     # The release-archive build (1 to 3 minutes warm, up to about 15 on a cold native cache), setup, and the run with
-    # its import and teardown (the run's minutes plus about 1): a dispatched run of up to 30 minutes still finishes and
+    # its import and teardown (the run's minutes plus about 1): a dispatched run of up to 120 minutes still finishes and
     # publishes its verdict.
-    timeout-minutes: 60
+    timeout-minutes: 150
     steps:
       # Checked before the build, so a dispatch the job can't finish fails at once. smoke.ts checks both again.
       - name: Check the dispatch inputs
@@ -45,13 +50,18 @@ jobs:
         env:
           CHILDREN: ${{ inputs.children }}
           MINUTES: ${{ inputs.minutes }}
+          CONTEXT_WINDOW: ${{ inputs.context_window }}
         run: |
           if ! [[ "$CHILDREN" =~ ^[0-9]+$ ]] || (( CHILDREN < 1 || CHILDREN > 200 )); then
             echo "::error::children must be a whole number from 1 to 200, not $CHILDREN"
             exit 1
           fi
-          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || (( MINUTES < 6 || MINUTES > 30 )); then
-            echo "::error::minutes must be a whole number from 6 to 30 in CI, not $MINUTES: the job stops after 60 minutes, build included"
+          if ! [[ "$MINUTES" =~ ^[0-9]+$ ]] || (( MINUTES < 6 || MINUTES > 120 )); then
+            echo "::error::minutes must be a whole number from 6 to 120 in CI, not $MINUTES: the job stops after 150 minutes, build included"
+            exit 1
+          fi
+          if ! [[ "$CONTEXT_WINDOW" =~ ^[0-9]+$ ]] || (( CONTEXT_WINDOW < 32768 || CONTEXT_WINDOW > 10000000 )); then
+            echo "::error::context_window must be a whole number from 32768 to 10000000, not $CONTEXT_WINDOW"
             exit 1
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -172,9 +182,11 @@ jobs:
         env:
           CHILDREN: ${{ inputs.children || 20 }}
           MINUTES: ${{ inputs.minutes || 10 }}
+          CONTEXT_WINDOW: ${{ inputs.context_window || 65536 }}
         run: |
           bun run scripts/perf/delivery-smoke/smoke.ts --bin "$RUNNER_TEMP/delivery-smoke-binary/atomic/atomic" \
-            --out "$RUNNER_TEMP/delivery-smoke-out" --children "$CHILDREN" --minutes "$MINUTES"
+            --out "$RUNNER_TEMP/delivery-smoke-out" --children "$CHILDREN" --minutes "$MINUTES" \
+            --context-window "$CONTEXT_WINDOW"
       - name: Write the job summary
         if: ${{ always() && steps.smoke.outcome != 'skipped' }}
         shell: bash

@@ -21,8 +21,13 @@ export interface CheckResult {
 export interface Bounds {
 	/** D2: the latest STEER-1 may first appear after the foreground tool's result, in ms. */
 	readonly steerMs: number;
-	/** D4: the largest growth of the engine's heap after a full collection, in MB per minute, from minute 3. */
-	readonly heapMbPerMinute: number;
+	/**
+	 * D4: the largest growth of the engine's heap after a full collection, in MB per minute for 100 background
+	 * subagents, and never less than this for fewer: 3.5 allows 7 MB a minute at 200 subagents and 3.5 at 20.
+	 */
+	readonly heapMbPerMinutePer100Subagents: number;
+	/** D4: the first minute of the run it judges, after the engine has loaded sessions and its code has warmed up. */
+	readonly heapFromMinute: number;
 	/** D5: the largest share of one core the engine's own thread may use. */
 	readonly engineThreadShare: number;
 }
@@ -32,10 +37,38 @@ export interface Bounds {
  * minute and builds with it 4.8 to 5.3; builds that match history off the engine's thread used 21% to 27% of a core
  * on it, and builds that match on it 80% to 83%. Each bound sits about halfway between the two.
  */
-export const DEFAULT_BOUNDS: Bounds = { steerMs: 2000, heapMbPerMinute: 3.5, engineThreadShare: 0.5 };
+export const DEFAULT_BOUNDS: Bounds = {
+	steerMs: 2000,
+	heapMbPerMinutePer100Subagents: 3.5,
+	heapFromMinute: 3,
+	engineThreadShare: 0.5,
+};
 
-/** D4 ignores the first minutes, while the engine loads sessions and fills its caches. */
-export const HEAP_FIRST_MINUTE = 3;
+/** D4's bound for a run with `subagents` background subagents, in MB per minute: never less than for 100. */
+export function heapBound(bounds: Bounds, subagents: number): number {
+	return bounds.heapMbPerMinutePer100Subagents * Math.max(1, subagents / 100);
+}
+
+/** Runs this long judge the heap only from {@link LONG_RUN_HEAP_FROM_MINUTE}, when the engine's code has warmed up. */
+export const LONG_RUN_MINUTES = 60;
+export const LONG_RUN_HEAP_FROM_MINUTE = 30;
+
+/** The first minute D4 judges in a run of `minutes`: minute 30 for runs of an hour or more, else minute 3. */
+export function heapFromMinuteFor(minutes: number): number {
+	return minutes >= LONG_RUN_MINUTES ? LONG_RUN_HEAP_FROM_MINUTE : DEFAULT_BOUNDS.heapFromMinute;
+}
+
+/** The largest context window, in tokens, at which the main session must compact for the run to count. */
+export const COMPACTION_REQUIRED_WINDOW = 200_000;
+
+/**
+ * Whether the main session must compact for the run to count: with a window of 200,000 tokens or fewer the smoke's
+ * main session fills its context, so a run whose main session never compacted didn't measure it releasing history.
+ * A larger window, such as a 1,000,000-token report run, needn't compact.
+ */
+export function compactionRequired(contextWindow: number): boolean {
+	return contextWindow <= COMPACTION_REQUIRED_WINDOW;
+}
 /** D1: a shell launched this close to the end of the run may still be on its way, so it is not counted missing. */
 export const IN_FLIGHT_MS = 120_000;
 
@@ -52,6 +85,12 @@ export interface RunEvidence {
 	readonly shells: number;
 	readonly searches: number;
 	readonly broadcasts: number;
+	/** Compactions in the main session's store, and whether the run needed at least one (see compactionRequired). */
+	readonly parentCompactions: number;
+	readonly compactionRequired: boolean;
+	readonly childCompactions: number;
+	/** Size of the main session's requests to the model, in bytes, last and largest. */
+	readonly parentRequestBytes: { readonly last: number; readonly max: number };
 }
 
 /** D1 counts, from the session store: see {@link countNotices}. */
@@ -191,17 +230,20 @@ export interface Evidence {
 	readonly heap: readonly HeapSample[];
 	readonly threads: readonly ThreadSample[];
 	readonly clockTicksPerSecond: number;
+	/** The background subagents the run kept running: D4's bound scales with them. */
+	readonly children: number;
 	readonly searches?: SearchEvidence;
 }
 
 export function judge(evidence: Evidence, bounds: Bounds = DEFAULT_BOUNDS): CheckResult[] {
+	const heap = checkHeap(evidence.heap, bounds, evidence.children);
 	return [
 		checkRun(evidence.run),
 		checkEngine(evidence.engineStarts),
 		checkNotices(evidence.notices),
 		checkSteers(evidence.steer, bounds),
 		checkIntercom(evidence.intercom),
-		checkHeap(evidence.heap, bounds),
+		heap,
 		checkEngineThread(evidence.threads, evidence.clockTicksPerSecond, evidence.searches, bounds),
 	];
 }
@@ -268,12 +310,18 @@ function checkRun(run: RunEvidence | undefined): CheckResult {
 		run.importsFailed === 0 &&
 		run.imported > 0 &&
 		run.launched > 0 &&
-		run.shells > 0;
+		run.shells > 0 &&
+		(!run.compactionRequired || run.parentCompactions > 0);
+	const kb = (bytes: number): string => `${Math.round(bytes / 1024).toLocaleString("en-US")} KB`;
 	const parts = [
 		run.exitedEarly ? `Atomic exited early with ${run.exitCode}` : "Atomic ran to the end",
 		`sessions imported ${run.imported} (failed ${run.importsFailed})`,
 		`subagents launched ${run.launched}, finished ${run.finished}`,
 		`shells ${run.shells}, searches ${run.searches}, broadcasts ${run.broadcasts}`,
+		run.parentCompactions > 0 || !run.compactionRequired
+			? `the main session compacted ${run.parentCompactions} times, subagents ${run.childCompactions} times`
+			: "the main session never compacted, so the run doesn't show it releasing history: raise --children or --minutes, or lower --context-window",
+		`main session requests ${kb(run.parentRequestBytes.last)} at the end, largest ${kb(run.parentRequestBytes.max)}`,
 	];
 	if (run.driverError !== undefined) parts.push(`driver stopped: ${run.driverError.split("\n")[0]}`);
 	return { name: "run", title, pass, detail: parts.join("; ") };
@@ -381,10 +429,10 @@ export function slope(points: readonly (readonly [number, number])[]): number {
 	return points.reduce((sum, [x, y]) => sum + (x - meanX) * (y - meanY), 0) / spread;
 }
 
-function checkHeap(samples: readonly HeapSample[], bounds: Bounds): CheckResult {
+function checkHeap(samples: readonly HeapSample[], bounds: Bounds, subagents: number): CheckResult {
 	const title = "The engine's memory does not grow with time or finished work";
 	const points = samples
-		.filter((sample) => sample.minute >= HEAP_FIRST_MINUTE)
+		.filter((sample) => sample.minute >= bounds.heapFromMinute)
 		.map((sample) => [sample.minute, sample.heapUsedBytes / 1048576] as const);
 	const minutes = new Set(points.map(([minute]) => minute)).size;
 	if (minutes < 3)
@@ -392,16 +440,20 @@ function checkHeap(samples: readonly HeapSample[], bounds: Bounds): CheckResult 
 			name: "D4",
 			title,
 			pass: false,
-			detail: `heap samples after a full collection in only ${minutes} different minutes from minute ${HEAP_FIRST_MINUTE} on; 3 are needed`,
+			detail: `heap samples after a full collection in only ${minutes} different minutes from minute ${bounds.heapFromMinute} on; 3 are needed`,
 		};
 	const growth = slope(points);
+	const bound = heapBound(bounds, subagents);
+	const shown = points.length <= 12 ? points : [...points.slice(0, 4), undefined, ...points.slice(-4)];
+	const signed = (value: number): string => `${value >= 0 ? "+" : ""}${value.toFixed(1)}`;
 	return {
 		name: "D4",
 		title,
-		pass: growth <= bounds.heapMbPerMinute,
+		pass: growth <= bound,
 		detail:
-			`heap after a full collection ${points.map(([minute, mb]) => `m${minute} ${mb.toFixed(0)} MB`).join(", ")}; ` +
-			`growth ${growth >= 0 ? "+" : ""}${growth.toFixed(1)} MB/min (bound ${bounds.heapMbPerMinute})`,
+			`heap after a full collection ${shown.map((point) => (point === undefined ? "…" : `m${point[0]} ${point[1].toFixed(0)} MB`)).join(", ")}; ` +
+			`growth ${signed(growth)} MB/min from minute ${bounds.heapFromMinute} ` +
+			`(bound ${bound.toFixed(1)}: ${bounds.heapMbPerMinutePer100Subagents} per 100 subagents, and at least that for fewer)`,
 	};
 }
 
