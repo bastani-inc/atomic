@@ -1124,7 +1124,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		const lockName = `head-${chainId}.lock`;
 		const lockPath = join(await this.privateDir(".locks"), lockName);
 		const native = localStoreNatives(this.url);
-		const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
+		// On the clock that never steps, so a wall clock stepped back or forward neither stretches nor cuts the wait.
+		const deadline = performance.now() + LOCK_WAIT_TIMEOUT_MS;
 		let lock: NativeAdvisoryLock | null = null;
 		while (lock === null) {
 			signal?.throwIfAborted();
@@ -1147,7 +1148,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					retryable: false,
 				});
 			}
-			const waitMs = Math.max(0, Math.min(LOCK_WAIT_SLICE_MS, deadline - Date.now()));
+			const waitMs = Math.max(0, Math.min(LOCK_WAIT_SLICE_MS, deadline - performance.now()));
 			try {
 				lock = await native.tryAdvisoryLockAsync(toNamespacedPath(lockPath), waitMs);
 			} catch (error) {
@@ -1163,7 +1164,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					cause: error,
 				});
 			}
-			if (lock === null && Date.now() >= deadline) {
+			if (lock === null && performance.now() >= deadline) {
 				throw new SnapshotStoreError({
 					code: "unreachable",
 					storageUrl: this.url,

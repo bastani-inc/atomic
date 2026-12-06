@@ -233,6 +233,30 @@ describe("a save with no changes since the last one", () => {
 		assert.equal(second.generation, first.generation + 1);
 	});
 
+	test("a save during which the wall clock steps back two hours still finishes in seconds", {
+		timeout: 30_000,
+	}, async () => {
+		const { controller } = churningController();
+		const wt = await worktree(controller);
+		wt.edit("notes.txt", 0xd1, 2 * 1024 * 1024);
+		const realNow = Date.now.bind(Date);
+		let readings = 0;
+		// The save's first reading of the wall clock is the real time; every later one is two hours behind it.
+		const steppedBack = vi
+			.spyOn(Date, "now")
+			.mockImplementation(() => (readings++ === 0 ? realNow() : realNow() - 2 * 60 * 60 * 1000));
+		const started = performance.now();
+		let saved: Awaited<ReturnType<typeof wt.save>>;
+		try {
+			saved = await wt.save();
+		} finally {
+			steppedBack.mockRestore();
+		}
+		assert.ok(readings > 1, "the save read the wall clock after it started");
+		assert.ok(performance.now() - started < 10_000, `the save took ${Math.round(performance.now() - started)} ms`);
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+	});
+
 	test("a real edit after a save is saved as a new generation", async () => {
 		const { controller } = churningController();
 		const wt = await worktree(controller);

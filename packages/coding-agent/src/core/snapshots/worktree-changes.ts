@@ -185,11 +185,14 @@ export async function worktreeMatchesRecordedListing(
 }
 
 /**
- * Waits until `CHANGE_TIME_MARGIN_MS` have passed since `startedAtMs`, so every write a caller made before
- * starting a save is older than the content the save fixes by more than the margin.
+ * Waits until `CHANGE_TIME_MARGIN_MS` have passed since `startedAt`, the `performance.now()` reading taken when the
+ * save started, so every write a caller made before starting a save is older than the content the save fixes by more
+ * than the margin. Measured on the clock that never steps: a wall clock that steps back or forward while it waits never
+ * lengthens or shortens the wait, and a step back makes such a write look newer, so the listing isn't recorded.
  */
-export async function waitOutChangeTimeMargin(startedAtMs: number): Promise<void> {
-	const remaining = startedAtMs + CHANGE_TIME_MARGIN_MS + FILE_TIME_LEAD_MS - Date.now();
+export async function waitOutChangeTimeMargin(startedAt: number): Promise<void> {
+	const margin = CHANGE_TIME_MARGIN_MS + FILE_TIME_LEAD_MS;
+	const remaining = Math.min(margin, startedAt + margin - performance.now());
 	if (remaining > 0) await sleepFor(remaining);
 }
 

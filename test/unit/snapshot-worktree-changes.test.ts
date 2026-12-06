@@ -149,8 +149,8 @@ describe("what counts as a change to a mounted worktree", () => {
 		for (let write = 0; write < 30; write += 1) {
 			writeFileSync(join(root, "README.md"), `write ${write}\n`);
 			// What a save does first: note when it started, wait out the margin, then fix its content.
-			const startedAtMs = Date.now();
-			await waitOutChangeTimeMargin(startedAtMs);
+			const startedAt = performance.now();
+			await waitOutChangeTimeMargin(startedAt);
 			const fixedAt = await readClock();
 			assert.notEqual(await readListingToRecord(root, fixedAt), undefined, `write ${write}`);
 		}
