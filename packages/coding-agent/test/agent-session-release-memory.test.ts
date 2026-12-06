@@ -27,8 +27,11 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.ts";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.ts";
 
-/** Turns of the session released and rehydrated: each a tool call whose result is {@link TOOL_OUTPUT_BYTES}. */
-const TURNS = 20;
+/**
+ * Turns of the session released and rehydrated: each a tool call whose result is {@link TOOL_OUTPUT_BYTES}. Few enough
+ * that the session's context never fills up, so the whole session is what a rehydration loads.
+ */
+const TURNS = 5;
 const TOOL_OUTPUT_BYTES = 20 * 1024;
 /** Releases and rehydrations of that session. */
 const CYCLES = 30;
@@ -95,6 +98,28 @@ const outputTool: ToolDefinition = {
 		return { content: [{ type: "text", text: `${params.turn} ${"o".repeat(TOOL_OUTPUT_BYTES)}` }], details: {} };
 	},
 };
+
+/** A session's messages as role and text, with each tool result's first word, which names its turn. */
+function conversation(session: AgentSession): string[] {
+	return session.messages.map((message) => {
+		const content = "content" in message ? message.content : undefined;
+		const text =
+			typeof content === "string"
+				? content
+				: Array.isArray(content)
+					? content
+							.map((part) =>
+								part.type === "text"
+									? part.text
+									: part.type === "toolCall"
+										? `${part.name}(${JSON.stringify(part.arguments)})`
+										: part.type,
+							)
+							.join(" ")
+					: "";
+		return `${message.role}: ${message.role === "toolResult" ? text.split(" ")[0] : text}`;
+	});
+}
 
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -176,7 +201,12 @@ describe("a session's memory across release and rehydration (#7111)", () => {
 		cleanups.push(() => runtime.dispose());
 		for (let turn = 0; turn < TURNS; turn++) await prompt(runtime.session, turn);
 		const sessionId = runtime.session.sessionId;
-		const history = runtime.session.messages.length;
+		const history = conversation(runtime.session);
+		assert.equal(
+			history.filter((message) => message.startsWith("toolResult:")).length,
+			TURNS,
+			"the whole session is loaded",
+		);
 		await runtime.session.release();
 
 		const rehydrated = trackCollection();
@@ -185,7 +215,7 @@ describe("a session's memory across release and rehydration (#7111)", () => {
 		const cycle = async () => {
 			released.push(await retainedDataBytes());
 			const session = await runtime.rehydrate(sessionId);
-			assert.equal(session.messages.length, history, "the rehydrated session has every message back");
+			assert.deepEqual(conversation(session), history, "the rehydrated session has every message back, in order");
 			rehydrated.track(session);
 			rehydrated.track(session.agent);
 			rehydrated.track(session.sessionManager);
