@@ -27,6 +27,7 @@ import { afterEach, describe, test } from "vitest";
 import {
 	readRestoreFilesMarker,
 	resolveWorktreeStateDir,
+	tempOwnerTag,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import {
 	beginRestoreFiles,
@@ -120,11 +121,38 @@ function shellInside(cwd: string): ChildProcess {
 }
 
 describe("restoring an earlier version's files into a worktree that stays mounted", () => {
-	test("the files become version 1's while a shell sits inside, and the files from before are a version too", async (context) => {
+	test("another program using the worktree refuses the restore by name, and no file changes", async (context) => {
 		const xfsRoot = linuxXfsRoot();
 		if (xfsRoot === undefined) return context.skip();
 		const wt = await realWorktreeWithTwoVersions(xfsRoot);
-		shellInside(wt.cwd);
+		const shell = shellInside(wt.cwd);
+		writeFileSync(join(wt.cwd, "unsaved.txt"), "edited after the last save\n");
+
+		await assert.rejects(
+			restoreFilesInPlace({
+				cwd: wt.cwd,
+				generation: 1,
+				snapshots: wt.snapshots,
+				agentDir: wt.agentDir,
+				env: {},
+				saveCurrent: wt.save,
+				saveResult: wt.save,
+			}),
+			(error: { code?: string; message?: string }) =>
+				error.code === "busy" &&
+				(error.message ?? "").includes(`sleep (pid ${shell.pid})`) &&
+				(error.message ?? "").includes("atomic snapshots fork --from-chain restore-files --generation 1 --into"),
+		);
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v2\n");
+		assert.equal(readFileSync(join(wt.cwd, "unsaved.txt"), "utf8"), "edited after the last save\n");
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		assert.equal(await readRestoreFilesMarker(stateDir), undefined);
+	});
+
+	test("the files become version 1's, and the files from before are a version too", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
 		writeFileSync(join(wt.cwd, "unsaved.txt"), "edited after the last save\n");
 
 		const report = await restoreFilesInPlace({
@@ -138,6 +166,7 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		});
 
 		assert.equal(report.status, "restored", report.differences.join(", "));
+		assert.deepEqual(report.programs, []);
 		assert.equal(report.generation, 1);
 		assert.equal(report.previousGeneration, 3, "the edited files were saved before anything changed");
 		assert.equal(report.savedGeneration, 4);
@@ -159,6 +188,32 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		assert.equal(undo.status, "restored", undo.differences.join(", "));
 		assert.equal(readFileSync(join(wt.cwd, "unsaved.txt"), "utf8"), "edited after the last save\n");
 		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v2\n");
+	});
+
+	test("the private copies a killed restore left are removed by the next one, and a running one's are not", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const tag = await tempOwnerTag();
+		const killed = join(stateDir, `.atomic-restore-files-2147483646-${tag}-AbCdEf`);
+		const running = join(stateDir, `.atomic-restore-files-${process.ppid}-${tag}-AbCdEf`);
+		mkdirSync(join(killed, "target", "files"), { recursive: true });
+		mkdirSync(join(running, "target", "files"), { recursive: true });
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+		});
+
+		assert.equal(report.status, "restored", report.differences.join(", "));
+		assert.equal(existsSync(killed), false);
+		assert.equal(existsSync(running), true);
 	});
 
 	test("a file a running program writes after the first save is kept and reported, never overwritten", async (context) => {

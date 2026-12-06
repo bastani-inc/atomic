@@ -136,8 +136,9 @@ describe("going back in a conversation and restoring that point's files", () => 
 		const offer = await session.snapshots.savedFilesAt(secondPrompt);
 		assert.equal(offer?.generation, 1);
 		assert.equal(offer?.isCurrent, false);
-		const leaf = sessionManager.getLeafId();
-		assert.ok(leaf !== null);
+		// Where the conversation is: an entry after the last turn's save, with an edit made since in a shell.
+		const leaf = await sessionManager.appendCustomEntry("test.where-it-was", {});
+		writeFileSync(join(ws.cwd, "notes.txt"), "edited in a shell after the last save\n");
 		assert.equal((await session.snapshots.savedFilesAt(leaf))?.isCurrent, true);
 
 		const result = await session.navigateTree(secondPrompt, { restoreFiles: true });
@@ -148,11 +149,25 @@ describe("going back in a conversation and restoring that point's files", () => 
 		assert.equal(result.filesRestored?.generation, 1);
 		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v1\n");
 		assert.equal(result.editorText, "write version two");
-		const previous = result.filesRestored?.previousGeneration;
-		assert.equal(
-			(await session.snapshots.savedFilesAt(leaf))?.generation,
-			previous,
-			"the files from before are reachable from where the conversation was",
+		assert.equal(result.filesRestored?.previousGeneration, 3, "the shell edit was saved first");
+		const back = await session.snapshots.savedFilesAt(leaf);
+		assert.equal(back?.generation, 3, "where the conversation was offers the files saved right before the restore");
+		assert.equal(back?.isCurrent, false);
+
+		await session.navigateTree(leaf, { restoreFiles: true });
+		assert.equal(readFileSync(join(ws.cwd, "notes.txt"), "utf8"), "edited in a shell after the last save\n");
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v2\n");
+	});
+
+	test("asking for the saved files at an entry the session doesn't have is an error", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session } = await sessionWithTwoSavedTurns(ws);
+
+		await assert.rejects(
+			session.snapshots.savedFilesAt("no-such-entry"),
+			/This session has no entry "no-such-entry"/,
 		);
 	});
 
