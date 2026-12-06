@@ -9,6 +9,7 @@ import type {
 } from "../cache-warmer.ts";
 import type { ExecuteToolOptions, ExtensionToolContext } from "./context-types.ts";
 import { snapshotEventHandlers } from "./runner-events.ts";
+import type { SessionStartEvent } from "./session-events.ts";
 
 /**
  * Extension runner - executes extensions and manages their lifecycle.
@@ -1132,10 +1133,18 @@ export class ExtensionRunner {
 		);
 	}
 
-	/** Keep startup reporters bound while adding the now-authorized extension set. */
+	/**
+	 * Keep startup reporters bound while adding the now-authorized extension set. The newcomers see `startEvent`, the
+	 * session's own start (a session reopened from its snapshot is a resume).
+	 */
 	attachStartupExtensions(
 		extensions: Extension[],
 		onError: (error: ExtensionError) => void = (error) => this.emitError(error),
+		startEvent: SessionStartEvent = {
+			type: "session_start",
+			reason: "startup",
+			...(interactiveEngineStartupEnv().restarted ? { engineRestart: true as const } : {}),
+		},
 	): () => Promise<void> {
 		const newcomers = extensions.filter((extension) => !this.extensions.includes(extension));
 		const retained = this.extensions.filter((extension) => !extensions.includes(extension));
@@ -1146,11 +1155,7 @@ export class ExtensionRunner {
 					runGenericHandlers(
 						this.extensions.filter((extension) => newcomers.includes(extension)),
 						this.createContext(),
-						{
-							type: "session_start",
-							reason: "startup",
-							...(interactiveEngineStartupEnv().restarted ? { engineRestart: true as const } : {}),
-						},
+						startEvent,
 						onError,
 					),
 				);
