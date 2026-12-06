@@ -133,6 +133,46 @@ describe("snapshot state folders are private to this account", () => {
 		}
 	});
 
+	test.skipIf(!posix)(
+		"a private state folder below a folder other accounts can write is refused, naming that folder",
+		async () => {
+			const shared = join(tempRoot(), "shared");
+			mkdirSync(shared);
+			chmodSync(shared, 0o777);
+			const imageDir = join(shared, "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			const error = await writeChainMarker(stateDir, marker(imageDir)).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			const refusal = refusalOf(error, shared);
+			assert.match(refusal.message, /other accounts can write the folder .* above it \(mode 0777\)/u);
+			assert.ok(refusal.message.includes(`chmod go-w '${shared}'`), refusal.message);
+			assert.equal(lstatSync(shared).mode & 0o777, 0o777, "the folder's permissions were changed");
+		},
+	);
+
+	test.skipIf(!posix)(
+		"a sticky shared folder, or this account's own link, above the state folder is fine",
+		async () => {
+			const sticky = join(tempRoot(), "sticky");
+			mkdirSync(sticky);
+			chmodSync(sticky, 0o1777);
+			const imageDir = join(sticky, "images");
+			const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+			await writeChainMarker(stateDir, marker(imageDir));
+			assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+
+			const root = tempRoot();
+			mkdirSync(join(root, "real"));
+			symlinkSync(join(root, "real"), join(root, "link"));
+			const linkedImageDir = join(root, "link", "images");
+			const linkedStateDir = worktreeStateDir(linkedImageDir, WORKTREE_ID);
+			await writeChainMarker(linkedStateDir, marker(linkedImageDir));
+			assert.equal((await readChainMarker(linkedStateDir))?.chain, "c1");
+		},
+	);
+
 	test.skipIf(!posix)("the suggested command fixes a folder whose name the shell would otherwise expand", async () => {
 		const imageDir = join(tempRoot(), 'it\'s $HOME `id` "x"; y');
 		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);

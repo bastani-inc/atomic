@@ -7,7 +7,7 @@
  */
 
 import { execFile } from "node:child_process";
-import { lstat, mkdir, readFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import {
 	readWindowsDirectorySecurityAsync,
@@ -104,7 +104,45 @@ export async function assertPrivateStateFolder(folder: string): Promise<boolean>
 			`Fix it with: chmod go-w ${shellWord(path)}`,
 		);
 	}
+	if (uid !== undefined) await assertAncestorsKeepPath(path, uid);
 	return true;
+}
+
+/**
+ * Refuses a state folder that another account could swap out by renaming or replacing a folder above it, as OpenSSH
+ * checks the folders above a key file: every folder on the way to it, as written and as resolved, must belong to this
+ * account or root and be writable by no other account, unless it is a sticky folder such as /tmp, where nobody else
+ * can rename or remove what this account made. A link on the way must belong to this account or root.
+ */
+async function assertAncestorsKeepPath(path: string, uid: number): Promise<void> {
+	const resolvedParent = await realpath(dirname(path)).catch(() => dirname(path));
+	for (const start of new Set([dirname(path), resolvedParent])) {
+		for (let folder = start; ; folder = dirname(folder)) {
+			const st = await lstat(folder).catch(() => undefined);
+			if (st !== undefined) {
+				if (st.uid !== 0 && st.uid !== uid) {
+					throw notPrivate(
+						path,
+						`the folder "${folder}" above it belongs to another account (uid ${st.uid}), which could replace it`,
+						"Choose a snapshot folder under your home folder (set snapshots.imageDir), or have that folder's owner hand it to you or to root.",
+					);
+				}
+				const sticky = (st.mode & 0o1000) !== 0;
+				const groupWriteIsPrivate =
+					(st.mode & 0o020) !== 0 && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
+				const othersCanWrite = (st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate);
+				if (!st.isSymbolicLink() && othersCanWrite && !sticky) {
+					throw notPrivate(
+						path,
+						`other accounts can write the folder "${folder}" above it (mode ${(st.mode & 0o777).toString(8).padStart(4, "0")}), so they could rename or replace it`,
+						`Fix it with: chmod go-w ${shellWord(folder)}, or choose a snapshot folder under your home folder (set snapshots.imageDir).`,
+					);
+				}
+			}
+			const parent = dirname(folder);
+			if (parent === folder) break;
+		}
+	}
 }
 
 const privateGroupAnswers = new Map<string, boolean>();
