@@ -1,0 +1,3 @@
+### Fixed
+
+- A notice Intercom makes for the session itself is no longer lost when saving it keeps failing. Three notices come from the session, not from a broker: an ask's failure from a broker of an older Atomic, a subagent's late progress-update outcome, and the loss of a message queued for an ended subagent after Intercom restarted. The session saves each arriving message before it shows it, and gave such a notice up after its third failed try, as it does with a broker's message, but no broker sends these again. The notice was never shown, the ask stayed pending for good, and for a lost queued message the session also dropped its connection to Intercom. Such a notice is now shown even when it could not be saved, the ask ends as failed, and the connection stays up.

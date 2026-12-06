@@ -203,13 +203,25 @@ const SAVE_RETRY_DELAYS_MS = [100, 500] as const;
 /** `fresh`: saved now, show it. `redelivered`: already saved, only confirmed again. `unsaved`: not confirmed. */
 export type DurableInboxArrival = "fresh" | "redelivered" | "unsaved";
 
+/**
+ * Whether a message this session made itself (one received with no connection) is shown once its save settled as
+ * `arrival`. No broker sends such a message again, so it is shown even when it could not be saved; only a restart
+ * before its card is written loses it. A copy saved earlier is not shown again.
+ */
+export function showsOwnArrival(arrival: DurableInboxArrival): boolean {
+	return arrival !== "redelivered";
+}
+
 interface WaitingArrival {
 	readonly from: SessionInfo;
 	readonly message: Message;
 	readonly channel: "supervisor" | undefined;
 	readonly acknowledge: () => void;
 	readonly settle: (arrival: DurableInboxArrival) => void;
-	/** The connection it came on, when the broker sends it again on the next one if it is not confirmed on this one. */
+	/**
+	 * The connection it came on, when the broker sends it again on the next one if it is not confirmed on this one.
+	 * Undefined for a message this session made itself, which nobody sends again: see {@link showsOwnArrival}.
+	 */
 	readonly connection: object | undefined;
 }
 
@@ -293,7 +305,8 @@ export class DurableInbox {
 				}
 				// Given up: nothing of it was confirmed, so the broker sends it again. A later arrival on its connection must
 				// not be saved ahead of it, so that connection ends, and the broker sends all of it again, in order, on the
-				// next one. The senders' places in line are given up rather than left waiting.
+				// next one. The senders' places in line are given up rather than left waiting. An arrival that came on no
+				// connection is this session's own: no broker sends it again, so its caller shows it ({@link showsOwnArrival}).
 				retries = 0;
 				for (const arrival of unwritten) {
 					arrival.settle("unsaved");
