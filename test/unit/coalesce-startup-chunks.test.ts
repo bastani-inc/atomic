@@ -273,7 +273,8 @@ console.log(JSON.stringify({ shared, files, kb: Math.round(bytes / 1024), extern
 			0,
 			`startup-shell-eligibility pulled startup-* chunks: ${elig.shared.join(", ")}`,
 		);
-		assert.ok(elig.kb <= 400, `expected startup-shell-eligibility <= 400 KB, got ${elig.kb} KB`);
+		// 402 KB once child-process.ts leaves Atomic's credentials out of every program it starts (#7298).
+		assert.ok(elig.kb <= 405, `expected startup-shell-eligibility <= 405 KB, got ${elig.kb} KB`);
 
 		const shell = audit("modes/interactive/startup-shell.js");
 		assert.equal(

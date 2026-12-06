@@ -7,6 +7,7 @@ import { hostname, release } from "node:os";
 import { join } from "node:path";
 import { BroadcastChannel, isMainThread, receiveMessageOnPort } from "node:worker_threads";
 import { helperLaunchAsync, missingHelperOptions } from "../../../utils/helper-command.ts";
+import { removeAtomicCredentials } from "../../atomic-credential-variables.ts";
 import * as processStartToken from "../../process-start-token.js";
 import { getErrnoCode } from "../../tools/errno.ts";
 import {
@@ -243,7 +244,7 @@ async function run(
 	args: readonly string[],
 	env?: NodeJS.ProcessEnv,
 ): Promise<{ readonly ran: boolean; readonly exitCode: number; readonly stdout: string }> {
-	const childEnv = env === undefined ? process.env : { ...process.env, ...env };
+	const childEnv = removeAtomicCredentials({ ...process.env, ...env });
 	const cwd = probeWorkingDirectory();
 	const launch = await helperLaunchAsync(command, { env: childEnv, cwd });
 	return new Promise((resolve) => {

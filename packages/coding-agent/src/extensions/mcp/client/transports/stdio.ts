@@ -4,6 +4,7 @@ import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import process from "node:process";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import crossSpawn from "cross-spawn";
+import { removeAtomicCredentials } from "../../../../core/atomic-credential-variables.ts";
 import * as processTreeContainment from "../../../../core/process-tree-containment.ts";
 import {
 	findHelperExecutableAsync,
@@ -57,6 +58,7 @@ function spawnWindowsTaskkill(
 	try {
 		const kill = spawn(join(systemRoot, "System32", "taskkill.exe"), ["/pid", String(pid), "/T", "/F"], {
 			...(cwd === undefined ? {} : { cwd }),
+			env: removeAtomicCredentials(process.env),
 			stdio: "ignore",
 			windowsHide: true,
 		});
@@ -437,7 +439,10 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 		if (this.started) throw new Error("MCP stdio transport already started");
 		if (this.closed) throw new McpConnectionClosedError();
 		this.started = true;
-		const env = serverEnvironment(this.options.inheritEnv === false ? {} : process.env, this.options.env);
+		const env = serverEnvironment(
+			this.options.inheritEnv === false ? {} : removeAtomicCredentials(process.env),
+			this.options.env,
+		);
 		const projectCwd = this.options.projectCwd ?? this.options.cwd;
 		const { cwd } = this.options;
 		let launch: HelperLaunch;

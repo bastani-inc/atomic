@@ -8,6 +8,7 @@ import { open, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { resolve as resolvePath } from "node:path";
+import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import {
 	findHelperExecutable,
 	type HelperLaunch,
@@ -702,6 +703,7 @@ function requireGhLogin(): void {
 	try {
 		const launch = helperLaunch("gh");
 		execFileSync(launch.file, ["auth", "token"], {
+			env: createChildProcessEnvironment(),
 			stdio: "ignore",
 			timeout: ghAuthCheck.timeoutMs,
 			windowsHide: true,
@@ -741,7 +743,13 @@ const runGh: GitHubCommandRunner = async (args, signal) => {
 		execFile(
 			launch.file,
 			[...args],
-			{ signal, maxBuffer: GH_MAX_OUTPUT_BYTES, windowsHide: true, ...missingHelperOptions(launch) },
+			{
+				signal,
+				env: createChildProcessEnvironment(),
+				maxBuffer: GH_MAX_OUTPUT_BYTES,
+				windowsHide: true,
+				...missingHelperOptions(launch),
+			},
 			(error, stdout, stderr) => {
 				if (error === null) {
 					resolve(stdout);

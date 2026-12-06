@@ -19,6 +19,7 @@ import { constants as osConstants } from "node:os";
 import { Readable, Writable } from "node:stream";
 import { getSystemErrorMap } from "node:util";
 import type * as native from "@bastani/atomic-natives";
+import { removeAtomicCredentials } from "../core/atomic-credential-variables.ts";
 import { markNativeContainedChild } from "./child-process.ts";
 import { createModuleRequire } from "./module-require.js";
 
@@ -139,7 +140,7 @@ export function spawnHostProcess(
 	if (start === null) {
 		return nodeSpawn(file, [...args], {
 			cwd: options.cwd,
-			env: options.env,
+			env: removeAtomicCredentials(options.env ?? process.env),
 			stdio: [...stdioOf(options)],
 			detached: options.detached,
 			windowsHide: options.windowsHide,
@@ -346,7 +347,7 @@ function spawnError(code: string, file: string, args: readonly string[]): NodeJS
  */
 function environmentOf(env: NodeJS.ProcessEnv | undefined): Record<string, string> {
 	const complete: Record<string, string> = {};
-	const source = env ?? process.env;
+	const source = removeAtomicCredentials(env ?? process.env);
 	let keys = Object.keys(source);
 	if (process.platform === "win32") {
 		const seen = new Set<string>();
