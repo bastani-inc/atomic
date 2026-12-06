@@ -95,6 +95,37 @@ pub(super) struct Subscription {
 	pub hold_eviction: bool,
 }
 impl State {
+	/// The journal's entries with a sequence after `cursor`, found by binary search: the journal is in sequence order.
+	pub fn journal_after(
+		&self,
+		cursor: u64,
+	) -> std::collections::vec_deque::Iter<'_, (u64, usize, usize, NativeEvent)> {
+		let start = self.journal.partition_point(|(sequence, ..)| *sequence <= cursor);
+		#[cfg(test)]
+		{
+			self.journal_reads.fetch_add(self.journal.len() - start, Ordering::Relaxed);
+		}
+		self.journal.range(start..)
+	}
+	/// Owner `oi`'s latest event while the journal still holds it.
+	pub fn latest_event(&self, oi: usize) -> Option<&NativeEvent> {
+		let latest = self.owners[oi].latest_sequence;
+		let at = self.journal.partition_point(|(sequence, ..)| *sequence < latest);
+		self
+			.journal
+			.get(at)
+			.filter(|(sequence, _, owner, _)| *sequence == latest && *owner == oi)
+			.map(|(.., event)| event)
+	}
+	/// Whether `sub` should drain: it failed, fell behind an eviction, its owner has a newer event, or the drain's
+	/// acknowledgement of its last delivery would let a finished task go, which nothing else would drain it for.
+	pub fn has_news(&self, sub: &Subscription) -> bool {
+		let owner = &self.owners[sub.cap.owner];
+		sub.failed
+			|| sub.cursor < owner.journal_evicted_through
+			|| owner.latest_sequence > sub.cursor
+			|| self.acknowledgement_frees(sub)
+	}
 	pub fn cursor(&self, oi: usize) -> Cursor {
 		Cursor {
 			generation: self.owners[oi].cap.generation.to_string().into(),
@@ -112,6 +143,7 @@ impl State {
 			payload,
 		};
 		let bytes = format!("{event:?}").len();
+		self.owners[oi].latest_sequence = self.sequence;
 		self.journal.push_back((self.sequence, bytes, oi, event));
 		self.journal_bytes += bytes;
 		while self.journal_bytes > JOURNAL_BYTES {
@@ -188,12 +220,13 @@ impl Actor {
 			.ok_or_else(|| fail("OwnerClosed"))?;
 		let reset = sub.cursor < s.owners[oi].journal_evicted_through || sub.failed;
 		let failed = sub.failed;
-		let events = if reset {
+		// Only entries after the cursor can be new, and none are when the owner's latest event is not after it: the
+		// journal is ordered by sequence, so a drain reads no more of it than it delivers from (#7133).
+		let events = if reset || s.owners[oi].latest_sequence <= sub.cursor {
 			vec![]
 		} else {
-			s.journal
-				.iter()
-				.filter(|(seq, _, owner, _)| *seq > sub.cursor && *owner == oi)
+			s.journal_after(sub.cursor)
+				.filter(|(_, _, owner, _)| *owner == oi)
 				.map(|(_, _, _, event)| event.clone())
 				.collect()
 		};
@@ -208,6 +241,17 @@ impl Actor {
 		drop(s);
 		drop(evicted);
 		Ok(SubscriptionDrain { reset, snapshot, cursor, events, failed })
+	}
+	/// Whether draining `lease` now would deliver anything, without draining it or reading the journal (#7133).
+	pub(super) fn changed(&self, lease: &SubscriptionLease) -> Door<bool> {
+		let s = self.state.lock().unwrap();
+		s.owner(self.id, &lease.cap, "StaleGeneration")?;
+		let sub = s
+			.subscriptions
+			.get(&lease.index)
+			.filter(|sub| sub.cap == lease.cap)
+			.ok_or_else(|| fail("OwnerClosed"))?;
+		Ok(s.has_news(sub))
 	}
 	pub(super) fn subscription_failed(&self, lease: &SubscriptionLease) {
 		let mut s = self.state.lock().unwrap();

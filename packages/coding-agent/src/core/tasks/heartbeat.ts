@@ -320,9 +320,11 @@ export class TaskHeartbeatMonitor {
 		if (this.disposed || this.busy) return;
 		this.busy = true;
 		try {
-			const at = this.clock.now();
+			let at = this.clock.now();
 			if (this.nextSampleAt !== undefined && this.nextSampleAt <= at) {
 				await this.sampleShellOutput(at);
+				// Reading output can take a while: what is due, and the next boundary, are decided when it ends (#7133).
+				at = this.clock.now();
 				this.nextSampleAt = this.hasSampledShells() ? at + TASK_HEARTBEAT_OUTPUT_SAMPLE_MS : undefined;
 			}
 			await this.beat(at);
@@ -356,10 +358,13 @@ export class TaskHeartbeatMonitor {
 		const ordered = [...sessionKeys].sort((a, b) =>
 			a === b ? 0 : a === undefined ? -1 : b === undefined ? 1 : a < b ? -1 : 1,
 		);
-		for (const sessionKey of ordered) {
+		let sessionAt = at;
+		for (const [index, sessionKey] of ordered.entries()) {
 			if (this.disposed) return;
+			// A later chat's turn comes after the earlier notices were prepared and delivered: it is decided then (#7133).
+			if (index > 0) sessionAt = this.clock.now();
 			try {
-				await this.beatSession(sessionKey, at);
+				await this.beatSession(sessionKey, sessionAt);
 			} catch {
 				// One session's failed delivery skips this boundary without blocking other sessions.
 			}
@@ -400,21 +405,30 @@ export class TaskHeartbeatMonitor {
 			.sort(byBoundary);
 		for (const entry of batch)
 			entry.nextAt = nextBoundary(entry.startedAt, entry.intervalMs, Math.max(at, entry.nextAt ?? at));
-		const details = await this.describe(batch, at);
-		// A task that finished while its notice was being prepared is no longer mentioned.
-		const live = (taskId: string) => this.tracked.has(taskId as TaskId);
-		details.tasks = details.tasks.filter((task) => live(task.taskId));
-		details.more = details.more.filter((task) => live(task.taskId));
-		details.moreCount = batch.slice(TASK_HEARTBEAT_DETAIL_LIMIT).filter((entry) => live(entry.taskId)).length;
-		if (details.tasks.length === 0 || this.disposed) return;
-		const liveTarget = this.resolveTarget(sessionKey);
-		if (!liveTarget) return;
-		await liveTarget.deliver({
-			customType: TASK_HEARTBEAT_MESSAGE_TYPE,
-			content: formatTaskHeartbeat(details),
-			display: true,
-			details,
-		});
+		try {
+			const details = await this.describe(batch, at);
+			// A task that finished while its notice was being prepared is no longer mentioned.
+			const live = (taskId: string) => this.tracked.has(taskId as TaskId);
+			details.tasks = details.tasks.filter((task) => live(task.taskId));
+			details.more = details.more.filter((task) => live(task.taskId));
+			details.moreCount = batch.slice(TASK_HEARTBEAT_DETAIL_LIMIT).filter((entry) => live(entry.taskId)).length;
+			if (details.tasks.length === 0 || this.disposed) return;
+			const liveTarget = this.resolveTarget(sessionKey);
+			if (!liveTarget) return;
+			await liveTarget.deliver({
+				customType: TASK_HEARTBEAT_MESSAGE_TYPE,
+				content: formatTaskHeartbeat(details),
+				display: true,
+				details,
+			});
+		} finally {
+			// Preparing and delivering the notice can take a while: these tasks' boundaries that passed meanwhile are not
+			// owed, or the next notice would follow this one at once (#7133).
+			const now = this.clock.now();
+			for (const entry of batch)
+				if (entry.nextAt !== undefined && entry.nextAt <= now)
+					entry.nextAt = nextBoundary(entry.startedAt, entry.intervalMs, now);
+		}
 	}
 
 	private async describe(batch: readonly Tracked[], at: number): Promise<TaskHeartbeatDetails> {

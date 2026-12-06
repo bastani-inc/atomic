@@ -54,6 +54,8 @@ pub(super) struct Owner {
 	pub superseded: bool,
 	/// The sequence of this owner's latest event the bounded journal dropped: a watcher behind it needs a snapshot.
 	pub journal_evicted_through: u64,
+	/// The sequence of this owner's latest event, kept or evicted: a watcher whose cursor is behind it has news (#7133).
+	pub latest_sequence: u64,
 }
 impl Actor {
 	pub(super) fn bind(&self, scope: OwnerScope) -> HostSession {
@@ -89,6 +91,7 @@ impl Actor {
 			settlements_drained: false,
 			superseded: false,
 			journal_evicted_through: 0,
+			latest_sequence: 0,
 		});
 		Ok(OwnerLease { cap })
 	}

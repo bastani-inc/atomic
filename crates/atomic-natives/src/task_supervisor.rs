@@ -26,6 +26,8 @@ mod task;
 #[cfg(test)]
 mod tests;
 mod waits;
+#[cfg(test)]
+mod watch_tests;
 pub use events::*;
 pub use owner::*;
 pub use process::{
@@ -163,6 +165,9 @@ struct State {
 	/// Recent events of every owner: sequence, accounted size, owner index and event.
 	journal: VecDeque<(u64, usize, usize, NativeEvent)>,
 	journal_bytes: usize,
+	/// Journal entries drains examined, for tests of what a drain costs.
+	#[cfg(test)]
+	journal_reads: std::sync::atomic::AtomicUsize,
 	/// The closed owner trimmed last: the only closed owner that keeps finished tasks (#7111).
 	last_trimmed: Option<usize>,
 	subscriptions: BTreeMap<u64, Subscription>,
@@ -219,8 +224,15 @@ fn environment_actor(env: &Env) -> napi::Result<Arc<Actor>> {
 		Ok(actor)
 	})
 }
-type EventCallback =
-	ThreadsafeFunction<NativeEvent, Unknown<'static>, NativeEvent, Status, false, true, 1>;
+type EventCallback = ThreadsafeFunction<
+	Option<NativeEvent>,
+	Unknown<'static>,
+	Option<NativeEvent>,
+	Status,
+	false,
+	true,
+	1,
+>;
 /// A single serialized native actor is shared by all instances in this environment.
 #[napi(js_name = "TaskSupervisor")]
 pub struct NapiTaskSupervisor {
@@ -235,6 +247,25 @@ impl NapiTaskSupervisor {
 				Err(fail(code))
 			}
 		})
+	}
+	/// Opens a watcher; `wake_without_event` also wakes it, with `None`, for an event the journal already dropped.
+	fn watch(
+		&self,
+		env: &Env,
+		owner: &OwnerLease,
+		callback: EventCallback,
+		cursor: Option<Cursor>,
+		options: Option<WatchOwnerTasksOptions>,
+		wake_without_event: bool,
+	) -> Door<NativeTaskSubscription> {
+		self.check(env, "EnvironmentClosing")?;
+		let read_only = options.and_then(|options| options.read_only) == Some(true);
+		let (lease, snapshot) = self.actor.watch_with(owner, cursor, !read_only)?;
+		// Nothing drains a read-only watcher on a wake: waking it would repeat the same event every poll (#7111).
+		if !read_only {
+			spawn_subscription(&self.actor, lease.clone(), callback, wake_without_event);
+		}
+		Ok(NativeTaskSubscription { lease, cursor: snapshot.cursor.clone(), snapshot })
 	}
 }
 #[napi]
@@ -600,8 +631,9 @@ impl NapiTaskSupervisor {
 				.and_then(|()| self.actor.acknowledge_cleanup(runner, cleanup)),
 		)
 	}
-	/// The callback wakes a drain. The host must also keep one bounded reconciliation poll
-	/// until disposal/owner closure: an oversized evicted event has no authentic wake payload.
+	/// The callback wakes a drain, with the owner's latest event as a hint. The host must also keep one bounded
+	/// reconciliation poll until disposal: an event the bounded journal already dropped has no wake payload, so it wakes
+	/// no watcher of this kind. `watchOwnerTaskChanges` wakes for those too.
 	/// A finished task is evicted only after every watcher processed it, except one opened with
 	/// `{ readOnly: true }`: such a watcher, drained only when its host reads it, never keeps finished tasks past the
 	/// retention and never calls `callback`.
@@ -614,16 +646,29 @@ impl NapiTaskSupervisor {
 		cursor: Option<Cursor>,
 		options: Option<WatchOwnerTasksOptions>,
 	) -> DoorValue<NativeTaskSubscription> {
-		DoorValue((|| {
-			self.check(&env, "EnvironmentClosing")?;
-			let read_only = options.and_then(|options| options.read_only) == Some(true);
-			let (lease, snapshot) = self.actor.watch_with(owner, cursor, !read_only)?;
-			// Nothing drains a read-only watcher on a wake: waking it would repeat the same event every poll (#7111).
-			if !read_only {
-				spawn_subscription(&self.actor, lease.clone(), callback);
-			}
-			Ok(NativeTaskSubscription { lease, cursor: snapshot.cursor.clone(), snapshot })
-		})())
+		DoorValue(self.watch(&env, owner, callback, cursor, options, false))
+	}
+	/// Watches an owner as `watchOwnerTasks` does, except that the callback wakes a drain whenever `ownerTasksChanged`
+	/// would answer `true`, also for an event of the owner that the bounded journal already dropped: the callback then
+	/// gets `null` instead of the event, and the drain resets. The host needs no reconciliation poll; it may keep a slow
+	/// safety check with `ownerTasksChanged` until disposal (#7133).
+	#[napi(ts_return_type = "{ok:true,value:NativeTaskSubscription}|{ok:false,error:TaskFailure}")]
+	pub fn watch_owner_task_changes(
+		&self,
+		env: Env,
+		owner: &OwnerLease,
+		#[napi(ts_arg_type = "(event: NativeEvent | null) => void")] callback: EventCallback,
+		cursor: Option<Cursor>,
+		options: Option<WatchOwnerTasksOptions>,
+	) -> DoorValue<NativeTaskSubscription> {
+		DoorValue(self.watch(&env, owner, callback, cursor, options, true))
+	}
+	/// Whether `lease` should drain now: its owner has an event after its cursor, it fell behind the journal, its last
+	/// wake failed, or the drain's acknowledgement of its last delivery would let a finished task go. Reads no event, so
+	/// a host may ask it often (#7133).
+	#[napi(ts_return_type = "{ok:true,value:boolean}|{ok:false,error:TaskFailure}")]
+	pub fn owner_tasks_changed(&self, env: Env, lease: &SubscriptionLease) -> DoorValue<bool> {
+		DoorValue(self.check(&env, "StaleGeneration").and_then(|()| self.actor.changed(lease)))
 	}
 	#[napi(ts_return_type = "{ok:true,value:SubscriptionDrain}|{ok:false,error:TaskFailure}")]
 	pub fn drain_owner_tasks(
@@ -640,7 +685,12 @@ impl NapiTaskSupervisor {
 		}
 	}
 }
-fn spawn_subscription(actor: &Arc<Actor>, lease: SubscriptionLease, callback: EventCallback) {
+fn spawn_subscription(
+	actor: &Arc<Actor>,
+	lease: SubscriptionLease,
+	callback: EventCallback,
+	wake_without_event: bool,
+) {
 	let weak = Arc::downgrade(actor);
 	let pending = Arc::new(AtomicBool::new(false));
 	let task = napi::bindgen_prelude::spawn(async move {
@@ -657,19 +707,18 @@ fn spawn_subscription(actor: &Arc<Actor>, lease: SubscriptionLease, callback: Ev
 				if s.closing {
 					return;
 				}
-				if sub.cursor == s.sequence && !sub.failed {
-					if s.owners[lease.cap.owner].state == "closed" {
-						return;
-					}
+				// Only this owner's events wake its watcher: other owners' activity leaves it asleep (#7111). The owner's
+				// latest sequence says so without reading the journal. An event the journal already dropped wakes only a
+				// watcher of task changes, with no hint: its drain then resets. A closed owner's watcher keeps waking for the
+				// evictions its host's trim makes, until the host disposes it (#7133).
+				if !s.has_news(sub) {
 					None
 				} else {
-					// Only this owner's events wake its watcher: other owners' activity leaves it asleep (#7111).
-					s.journal
-						.iter()
-						.rev()
-						.find(|(_, _, owner, _)| *owner == lease.cap.owner)
-						.filter(|(sequence, ..)| sub.failed || *sequence > sub.cursor)
-						.map(|(_, _, _, e)| e.clone())
+					match s.latest_event(lease.cap.owner) {
+						Some(event) => Some(Some(event.clone())),
+						None if wake_without_event => Some(None),
+						None => None,
+					}
 				}
 			};
 			let Some(event) = event else {

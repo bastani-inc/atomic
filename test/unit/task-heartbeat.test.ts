@@ -51,6 +51,10 @@ class ManualClock implements TaskHeartbeatClock {
 	get pending(): number {
 		return this.timers.size;
 	}
+	/** Let `ms` pass without firing timers, as a slow call does while the monitor waits for it. */
+	elapse(ms: number): void {
+		this.current += ms;
+	}
 	/** Fire every timer due up to `ms` from now, in time order, letting async work settle between fires. */
 	async advance(ms: number): Promise<void> {
 		const target = this.current + ms;
@@ -65,7 +69,7 @@ class ManualClock implements TaskHeartbeatClock {
 			first[1].run();
 			await settle();
 		}
-		this.current = target;
+		this.current = Math.max(this.current, target);
 	}
 }
 
@@ -933,3 +937,93 @@ test("a report from one running subagent re-reads only that subagent's activity,
 		stringify.mockRestore();
 	}
 });
+
+test.runIf(process.platform !== "win32")(
+	"a heartbeat after a slow output check is decided when the check ends, so the next one keeps its cadence",
+	async () => {
+		const target = harness(MINUTE);
+		const shell = await startShell(target);
+		await advanceWithShells(target, MINUTE);
+		await vi.waitFor(() => assert.equal(target.delivered.length, 1), { timeout: 5000 });
+		target.delivery.unread = true;
+		// At 2 minutes the notice is still unread: the monitor checks again 30 seconds later.
+		await advanceWithShells(target, MINUTE);
+		assert.equal(target.delivered.length, 1);
+
+		// That check reads the shell's output first, and the read takes 100 seconds, during which the notice is read.
+		const { supervisor } = target.host.ownerBinding;
+		const read = supervisor.readTaskOutput.bind(supervisor);
+		let slow = true;
+		vi.spyOn(supervisor, "readTaskOutput").mockImplementation(async (...args) => {
+			if (slow) {
+				slow = false;
+				target.delivery.unread = false;
+				target.clock.elapse(100_000);
+			}
+			return read(...args);
+		});
+		await target.clock.advance(30_000);
+		await vi.waitFor(() => assert.equal(target.delivered.length, 2), { timeout: 5000 });
+		const elapsedMs = target.delivered[1]?.details.tasks[0]?.elapsedMs ?? 0;
+		assert.ok(elapsedMs >= 4 * MINUTE, `the notice reports the time it was sent: ${elapsedMs} ms`);
+
+		// The next boundary after 4m10s is 5 minutes: nothing before it.
+		await advanceWithShells(target, 45_000);
+		assert.equal(target.delivered.length, 2, "no notice right after a late one");
+		await advanceWithShells(target, 15_000);
+		await vi.waitFor(() => assert.equal(target.delivered.length, 3), { timeout: 5000 });
+		await shell.finish();
+	},
+);
+
+test.runIf(process.platform !== "win32")(
+	"a notice that takes long to prepare skips the boundaries that passed meanwhile, and the next chat is decided after it",
+	async () => {
+		const target = multiSessionHarness(75_000);
+		const child = target.child("child-a");
+		const mainShell = await startShell(target);
+		const childShell = await startShell(target, { launchedBy: "child-a" });
+		await advanceWithShells(target, 60_000);
+		assert.equal(target.delivered.length + child.delivered.length, 0);
+
+		// Both shells are due at 1m15s, between output checks; preparing the first chat's notice reads output for 80 seconds.
+		const { supervisor } = target.host.ownerBinding;
+		const read = supervisor.readTaskOutput.bind(supervisor);
+		let slow = true;
+		vi.spyOn(supervisor, "readTaskOutput").mockImplementation(async (...args) => {
+			if (slow) {
+				slow = false;
+				target.clock.elapse(80_000);
+			}
+			return read(...args);
+		});
+		await target.clock.advance(15_000);
+		await vi.waitFor(
+			() => {
+				assert.equal(target.delivered.length, 1);
+				assert.equal(child.delivered.length, 1);
+			},
+			{ timeout: 5000 },
+		);
+		const [first, second] = [target.delivered[0], child.delivered[0]]
+			.map((message) => message?.details.tasks[0]?.elapsedMs ?? 0)
+			.sort((a, b) => a - b);
+		assert.equal(first, 75_000, "the first chat's notice is decided at the boundary");
+		assert.ok((second ?? 0) >= 2 * MINUTE, `the other chat's notice is decided after the first: ${second} ms`);
+
+		// It is 2m35s: the 2m30s boundary passed while the first notice was prepared, and the next one is 3m45s.
+		await advanceWithShells(target, MINUTE);
+		assert.equal(target.delivered.length, 1, "main: no notice right after a late one");
+		assert.equal(child.delivered.length, 1, "child: no notice right after a late one");
+		await advanceWithShells(target, 15_000);
+		await vi.waitFor(
+			() => {
+				assert.equal(target.delivered.length, 2);
+				assert.equal(child.delivered.length, 2);
+			},
+			{ timeout: 5000 },
+		);
+		await mainShell.finish();
+		await childShell.finish();
+	},
+);
