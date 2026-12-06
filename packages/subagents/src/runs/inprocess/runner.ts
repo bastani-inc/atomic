@@ -1585,13 +1585,19 @@ function releasedIntercomId(manager: SessionManager): { intercomId: string } | R
 }
 
 /**
- * What a released child keeps for task inspection: its session id and commands. Its history is in its session store,
- * which a task view reads when asked, the same way it reads a finished child's, without reopening the session: reading
- * it never wakes the child.
+ * What a released child keeps for task inspection: its session id and commands, and the prompt and answer of the run
+ * that released it, as it left them, which its notice shows. Its history is in its session store, which a task view
+ * reads when asked, the same way it reads a finished child's, without reopening the session: reading it never wakes
+ * the child. Read after the child wakes, that history also holds what its next run wrote.
  */
-function releasedTranscript(manager: SessionManager, commands: TranscriptCommands | undefined): TranscriptSource {
+function releasedTranscript(
+	manager: SessionManager,
+	commands: TranscriptCommands | undefined,
+	inherited: string | null,
+): TranscriptSource {
 	const sessionId = manager.getSessionId();
 	const sessionFile = manager.getSessionFile();
+	const kept = promptAndAnswer(manager, inherited);
 	const store =
 		sessionFile === undefined && typeof manager.getSessionStore === "function"
 			? manager.getSessionStore()
@@ -1600,6 +1606,7 @@ function releasedTranscript(manager: SessionManager, commands: TranscriptCommand
 		getSessionId: () => sessionId,
 		...(sessionFile === undefined ? {} : { getSessionFile: () => sessionFile }),
 		getEntries: () => [],
+		getFallbackEntries: () => kept,
 		...(store !== undefined
 			? {
 					readHistory: (options) => readSessionHistory(store, sessionId, options),
@@ -3712,7 +3719,7 @@ export class SubagentControlRuntime {
 				const commands = await keptCommands;
 				taskHooks?.bindTranscript?.(
 					releasedAttempt
-						? releasedTranscript(transcriptManager, commands)
+						? releasedTranscript(transcriptManager, commands, openedThroughId)
 						: settledTranscript(transcriptManager, commands, openedThroughId, unsavedAnswer),
 				);
 			};
