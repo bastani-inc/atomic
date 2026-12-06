@@ -79,8 +79,9 @@ mod macos {
 		pub size: u64,
 	}
 
+	/// Opens `path` for reading without following a link at it, and without waiting on a named pipe or device.
 	fn open_no_follow(path: &str) -> io::Result<File> {
-		OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)
+		OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
 	}
 
 	pub fn clone(source: &str, destination: &str) -> Result<Cloned, (&'static str, io::Error)> {
@@ -104,20 +105,33 @@ mod macos {
 		if rc != 0 {
 			return Err(failed(io::Error::last_os_error()));
 		}
-		let after = source_file.metadata().map_err(failed)?;
-		let clone = open_no_follow(destination).and_then(|file| file.metadata()).map_err(failed)?;
-		if !clone.file_type().is_file() || clone.len() < before.len() || clone.len() > after.len() {
-			return Err((
-				"EIO",
-				io::Error::other(format!(
-					"the clone is not a regular file of the source's size ({} bytes, source {}..{} bytes)",
-					clone.len(),
-					before.len(),
-					after.len()
-				)),
-			));
+		// The clone exists now and is this call's: a check that fails below removes it, so a refused clone leaves
+		// nothing behind.
+		let checked = (|| {
+			let after = source_file.metadata().map_err(failed)?;
+			let clone =
+				open_no_follow(destination).and_then(|file| file.metadata()).map_err(failed)?;
+			if !clone.file_type().is_file() || clone.len() < before.len() || clone.len() > after.len()
+			{
+				return Err((
+					"EIO",
+					io::Error::other(format!(
+						"the clone is not a regular file of the source's size ({} bytes, source {}..{} bytes)",
+						clone.len(),
+						before.len(),
+						after.len()
+					)),
+				));
+			}
+			Ok(clone.len())
+		})();
+		match checked {
+			Ok(size) => Ok(Cloned { device: before.dev(), inode: before.ino(), size }),
+			Err(error) => {
+				let _ = std::fs::remove_file(destination);
+				Err(error)
+			},
 		}
-		Ok(Cloned { device: before.dev(), inode: before.ino(), size: clone.len() })
 	}
 
 	pub fn errno_name(errno: Option<i32>) -> &'static str {
@@ -179,6 +193,16 @@ mod tests {
 		let (code, _) =
 			clone(&dir.to_string_lossy(), &dir.join("from-folder").to_string_lossy()).err().unwrap();
 		assert_eq!(code, "EFTYPE");
+
+		// A named pipe with no writer is refused at once instead of waiting for one.
+		let pipe = dir.join("pipe");
+		let c_pipe = std::ffi::CString::new(pipe.to_string_lossy().as_bytes()).unwrap();
+		// SAFETY: `c_pipe` is NUL-terminated.
+		assert_eq!(unsafe { libc::mkfifo(c_pipe.as_ptr(), 0o600) }, 0);
+		let (code, _) =
+			clone(&pipe.to_string_lossy(), &dir.join("from-pipe").to_string_lossy()).err().unwrap();
+		assert_eq!(code, "EFTYPE");
+		assert!(!dir.join("from-pipe").exists());
 		std::fs::remove_dir_all(&dir).unwrap();
 	}
 }

@@ -35,6 +35,7 @@ import { afterEach, describe, test, vi } from "vitest";
 import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
+	cloneImageReflinkOrCopy,
 	quoteShellWord,
 	readBackingFileStamp,
 	windowsAttachmentScript,
@@ -430,6 +431,22 @@ describe("turn-end saves on macOS", () => {
 					/not a regular file/u.test(error.message),
 			);
 			assert.deepEqual(clones(), []);
+
+			// A clone that names another file than the one the caller checked is refused and removed.
+			const otherFile = statSync(other, { bigint: true });
+			await assert.rejects(
+				cloneImageReflinkOrCopy(shown, join(root, "images", "copy.sparseimage"), {
+					requireReflink: true,
+					expectSource: { dev: otherFile.dev, ino: otherFile.ino },
+				}),
+				(error: unknown) => error instanceof SnapshotError && error.code === "not-mounted",
+			);
+			assert.deepEqual(
+				readdirSync(join(root, "images")).filter(
+					(name) => name.startsWith(".atomic-clone-") || name === "copy.sparseimage",
+				),
+				[],
+			);
 
 			writeFileSync(join(mountPoint, "note.txt"), "flushed before the clone\n");
 			const checkpoint = await controller.checkpoint!({ ...context, imagePath: shown });

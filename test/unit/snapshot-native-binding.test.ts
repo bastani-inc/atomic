@@ -19,6 +19,8 @@ const BLOCKDIFF_FUNCTIONS = [
 	"blockdiffVerifySegmentHashes",
 	"mountHelperRequest",
 	"closeNativeFd",
+	"syncVolume",
+	"cloneFile",
 ] as const;
 
 function completeBinding(): Record<string, unknown> {
