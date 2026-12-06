@@ -38,8 +38,8 @@ import {
 	snapshotHead,
 	snapshotStatus,
 } from "@bastani/atomic";
+import { blockdiffCreate, blockdiffView } from "@bastani/atomic-natives";
 import { afterEach, describe, test } from "vitest";
-import { runBlockdiffCommand } from "../../packages/coding-agent/src/cli/blockdiff-command.js";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
 	collectSnapshotStoreGarbage,
@@ -1482,20 +1482,13 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		assert.equal(savedJson.chain, "isolated-chain");
 		assert.equal(savedJson.generation, 1);
 
-		// 3. `atomic blockdiff create --json` on unreflinked copies reports a non-empty `fallbackReason` when falling back to `content`.
+		// 3. A diff of unreflinked copies reports a non-empty `fallbackReason` when it falls back to `content`.
 		const baseFile = join(root, "b.bin");
 		const targetFile = join(root, "t.bin");
 		const diffOut = join(root, "out.bdiff");
 		writeFileSync(baseFile, Buffer.alloc(16 * 1024, 0x11));
 		writeFileSync(targetFile, Buffer.alloc(16 * 1024, 0x22));
-		const bdOut: string[] = [];
-		const bdCode = await runBlockdiffCommand(["create", diffOut, targetFile, "--base", baseFile, "--json"], {
-			cwd: root,
-			stdout: (s) => bdOut.push(s),
-			stderr: () => {},
-		});
-		assert.equal(bdCode, 0);
-		const bdJson = JSON.parse(bdOut.join("")) as { engine: string; fallbackReason?: string };
+		const bdJson = await blockdiffCreate({ bdiffOutput: diffOut, targetFile, baseFile });
 		if (process.platform === "linux") {
 			assert.equal(bdJson.engine, "content");
 			assert.ok(bdJson.fallbackReason && bdJson.fallbackReason.length > 0, "fallback must report fallbackReason");
@@ -1736,15 +1729,8 @@ while True:
 			assert.ok(text.includes(token), `expected xfs_info to include "${token}", got:\n${text}`);
 		}
 
-		// Verify reflink-copied fresh image has zero UNWRITTEN extents in `blockdiff view`.
-		const viewOut: string[] = [];
-		const viewCode = await runBlockdiffCommand(["view", imgPath, "--json"], {
-			cwd: root,
-			stdout: (s) => viewOut.push(s),
-			stderr: () => {},
-		});
-		assert.equal(viewCode, 0);
-		const viewed = JSON.parse(viewOut.join("")) as { extents?: { flags: string }[] };
+		// Verify reflink-copied fresh image has zero UNWRITTEN extents in its extent map.
+		const viewed = await blockdiffView(imgPath);
 		const unwritten = (viewed.extents ?? []).filter((e) => e.flags.includes("UNWRITTEN"));
 		assert.equal(
 			unwritten.length,

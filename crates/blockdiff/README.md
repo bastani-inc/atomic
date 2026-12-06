@@ -1,6 +1,6 @@
 # blockdiff
 
-Fast block-level file diffs (`.bdiff`) using copy-on-write (CoW) filesystem metadata, with portable fallbacks across Linux, macOS, and Windows. This internal Rust crate powers `@bastani/atomic-natives` and the `atomic blockdiff` and `atomic snapshots` commands.
+Fast block-level file diffs (`.bdiff`) using copy-on-write (CoW) filesystem metadata, with portable fallbacks across Linux, macOS, and Windows. This internal Rust crate powers the `@bastani/atomic-natives` blockdiff bindings, which worktree snapshots use.
 
 ## Attribution and notice
 

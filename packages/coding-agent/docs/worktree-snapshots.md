@@ -8,15 +8,12 @@ Turn worktree snapshots on with one setting (`snapshots.on`, or `atomic snapshot
 
 This page is a task guide for day-to-day workflows. For cloud storage setup, roles, and encryption, see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage). For SDK functions, RPC commands, platform internals, error codes, and 0.10.x migration details, see [Worktree snapshots reference](/worktree-snapshots/reference).
 
-<Columns cols={3}>
+<Columns cols={2}>
   <Card title="Configure snapshot storage" href="/worktree-snapshots/cloud-storage">
     Set up Azure Blob or ADLS Gen2, Amazon S3, Google Cloud Storage, or local `file://` storage, credentials, and encryption.
   </Card>
   <Card title="Worktree snapshots reference" href="/worktree-snapshots/reference">
     CLI/SDK/RPC mapping, SDK functions, mount-helper protocol, platform details, `SnapshotError` codes, and storage layout.
-  </Card>
-  <Card title="blockdiff CLI reference" href="/reference/cli#blockdiff">
-    Use `atomic blockdiff create|apply|view|probe` directly on files or VM disk images.
   </Card>
 </Columns>
 
@@ -313,10 +310,9 @@ Automatic turn-end saves don't run on macOS, Windows, or Linux without reflink: 
 
 Where automatic turn-end saves are on (Linux with reflink or a host `checkpoint` helper), Atomic saves after each turn that calls a file-writing tool (`bash`, `edit`, `write`, `powershell`, or an extension tool marked `writesFiles`) and after each reply that calls no tool, so files you change from your own shell between prompts are saved at the end of the next reply. A save decides from the worktree's files whether anything changed since the last save; if nothing did, it uploads nothing and makes no new generation. A reply that calls no tool isn't saved again when an earlier turn of the same reply already saved, so a program that turn started in the background (a dev server or a long build) can still be writing after that save: its writes are saved by the next save, or run `atomic snapshots save` to save them right away.
 
-Run the following commands to check which engine, image format, and turn-end mode Atomic selects for your directory:
+To check which engine, image format, and turn-end mode Atomic selects for your directory, run the following command:
 
 ```bash
-atomic blockdiff probe .
 atomic snapshots status
 ```
 
