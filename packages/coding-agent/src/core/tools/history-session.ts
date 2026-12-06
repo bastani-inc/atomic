@@ -1,5 +1,5 @@
 import { createTimeoutSignal } from "@bastani/atomic-timers";
-import { warnDeprecation } from "../../utils/deprecation.ts";
+import { warnDeprecation } from "../../utils/deprecation.js";
 import { asyncScope } from "../async-scope.ts";
 import type { SessionEntry } from "../session-manager-types.ts";
 import type {
