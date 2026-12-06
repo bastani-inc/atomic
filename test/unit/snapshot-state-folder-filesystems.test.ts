@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,9 +13,10 @@ import {
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 /**
- * On Linux, Atomic trusts a snapshot state folder's permission bits and POSIX access control lists only where this
- * machine's kernel enforces exactly those: on a network or userspace file system the server or daemon decides who can
- * rename or replace a folder. The file system type each folder reports is replaced here to put a folder on one.
+ * Atomic trusts a snapshot state folder's permissions only on a local disk whose file system keeps the permissions it
+ * checks: on a network share or a userspace file system the server or daemon decides who can rename or replace a
+ * folder. On Linux the file system type each folder reports is replaced here to put a folder on one; macOS mounts a
+ * FAT disk image; Windows uses a network share path.
  */
 
 const fileSystemTypes = vi.hoisted(() => new Map<string, number>());
@@ -38,8 +40,10 @@ const UNKNOWN = 0x12345678;
 const WORKTREE_ID = "wt-0123456789abcdef01234567";
 
 const roots: string[] = [];
+const mounts: string[] = [];
 afterEach(() => {
 	fileSystemTypes.clear();
+	for (const mount of mounts.splice(0)) execFileSync("hdiutil", ["detach", mount, "-force"], { stdio: "ignore" });
 	for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -75,7 +79,12 @@ async function refusalFrom(work: Promise<unknown>, folder: string): Promise<stri
 	assert.ok(error instanceof SnapshotError, String(error));
 	assert.equal(error.code, "state-folder-not-private", error.message);
 	assert.ok(error.message.includes(`"${folder}"`), error.message);
-	assert.ok(error.message.includes("Set snapshots.imageDir to a folder on a local disk"), error.message);
+	assert.ok(
+		error.message.includes(
+			"Set snapshots.imageDir to a folder on a local disk; snapshot storage (file://, s3://, …) can still live on a network share.",
+		),
+		error.message,
+	);
 	return error.message;
 }
 
@@ -120,3 +129,38 @@ describe.skipIf(process.platform !== "linux")("snapshot state folders on Linux f
 		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
 	});
 });
+
+test.skipIf(process.platform !== "darwin")(
+	"on macOS, a folder above on a file system without the permissions Atomic checks (FAT) is refused before anything is created",
+	async () => {
+		const root = tempRoot();
+		const image = join(root, "fat.dmg");
+		execFileSync("hdiutil", ["create", "-size", "32m", "-fs", "MS-DOS", "-volname", "ATOMICFAT", image], {
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		const mount = join(root, "mnt");
+		mkdirSync(mount);
+		execFileSync("hdiutil", ["attach", "-nobrowse", "-mountpoint", mount, image], {
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+		mounts.push(mount);
+		const imageDir = join(mount, "images");
+		const message = await refusalFrom(
+			writeChainMarker(worktreeStateDir(imageDir, WORKTREE_ID), marker(imageDir)),
+			mount,
+		);
+		assert.match(message, /above it is on a file system that doesn't keep the permissions Atomic checks \(msdos\)/u);
+		assert.ok(!readdirSync(mount).includes("images"), "a folder was created on the refused file system");
+	},
+);
+
+test.skipIf(process.platform !== "win32")(
+	"on Windows, a state folder on a network share is refused before Atomic opens anything there",
+	async () => {
+		const imageDir = "\\\\atomic-test.invalid\\share\\images";
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		const message = await refusalFrom(writeChainMarker(stateDir, marker(imageDir)), stateDir);
+		assert.match(message, /because it is on a network share/u);
+		assert.match(await refusalFrom(readChainMarker(stateDir), imageDir), /because it is on a network share/u);
+	},
+);

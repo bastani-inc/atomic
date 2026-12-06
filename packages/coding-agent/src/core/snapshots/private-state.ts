@@ -107,6 +107,7 @@ async function windowsFix(folder: string): Promise<string> {
  */
 export async function assertPrivateStateFolder(folder: string): Promise<boolean> {
 	const path = resolve(folder);
+	if (isNetworkSharePath(path)) throw notPrivate(path, "it is on a network share", LOCAL_DISK_FIX);
 	let st: Stats;
 	try {
 		st = await lstat(path);
@@ -118,6 +119,8 @@ export async function assertPrivateStateFolder(folder: string): Promise<boolean>
 		throw notPrivate(path, "it is not a real folder", "Move it aside and let Atomic create the folder again.");
 	}
 	if (process.platform === "win32") {
+		const foreign = await foreignFileSystem(path).catch((error: unknown) => `can't be checked (${errorCode(error)})`);
+		if (foreign !== undefined) throw notPrivate(path, `it ${foreign}`, LOCAL_DISK_FIX);
 		const refusal = await verifyWindowsDirectorySecurityAsync(path);
 		if (refusal !== undefined) throw notPrivate(path, refusal, await windowsFix(path));
 	} else {
@@ -224,6 +227,10 @@ async function assertFoldersAboveKeepPath(path: string, creating: boolean): Prom
 async function posixFolderAboveRefusal(path: string, folder: string, st: Stats): Promise<SnapshotError | undefined> {
 	const uid = process.getuid?.();
 	if (uid === undefined) return undefined;
+	if (!st.isSymbolicLink()) {
+		const foreign = await foreignFileSystem(folder);
+		if (foreign !== undefined) return notPrivate(path, `the folder "${folder}" above it ${foreign}`, LOCAL_DISK_FIX);
+	}
 	if (st.uid !== 0 && st.uid !== uid) {
 		return notPrivate(
 			path,
@@ -232,8 +239,6 @@ async function posixFolderAboveRefusal(path: string, folder: string, st: Stats):
 		);
 	}
 	if (st.isSymbolicLink()) return undefined;
-	const foreign = await foreignFileSystem(folder);
-	if (foreign !== undefined) return notPrivate(path, `the folder "${folder}" above it ${foreign}`, LOCAL_DISK_FIX);
 	const sticky = (st.mode & 0o1000) !== 0;
 	const groupWriteIsPrivate = (st.mode & 0o020) !== 0 && st.uid === uid && (await isUserPrivateGroup(st.gid, uid));
 	const othersCanWrite = (st.mode & 0o002) !== 0 || ((st.mode & 0o020) !== 0 && !groupWriteIsPrivate);
@@ -279,6 +284,8 @@ async function windowsFolderAboveRefusal(path: string, folder: string, st: Stats
 				: `Set snapshots.imageDir to a path without links, such as one under "${target}".`,
 		);
 	}
+	const foreign = await foreignFileSystem(folder);
+	if (foreign !== undefined) return notPrivate(path, `the folder "${folder}" above it ${foreign}`, LOCAL_DISK_FIX);
 	const identity = `${st.dev}:${st.ino}:${st.birthtimeMs}:${st.ctimeMs}`;
 	if (foundSafe.get(folder) === identity) return undefined;
 	const security = await readWindowsDirectorySecurityAsync(folder);
@@ -382,28 +389,69 @@ const LINUX_FILE_SYSTEM_NAMES: ReadonlyMap<number, string> = new Map([
 	[0x0187, "an autofs"],
 ]);
 
-const LOCAL_DISK_FIX = "Set snapshots.imageDir to a folder on a local disk (such as one formatted ext4, XFS or btrfs).";
+const LOCAL_DISK_FIX =
+	"Set snapshots.imageDir to a folder on a local disk; snapshot storage (file://, s3://, …) can still live on a network share.";
+
+/** File systems with the permissions Atomic checks: on macOS, besides being local (`MNT_LOCAL`); on Windows, on a local drive. */
+const MACOS_FILE_SYSTEMS = new Set(["apfs", "hfs"]);
+const WINDOWS_FILE_SYSTEMS = new Set(["NTFS", "ReFS"]);
+
+interface NativeFileSystemBinding {
+	fileSystemOf?: (path: string) => Promise<{ name: string; local: boolean }>;
+}
+
+/** The file system holding `folder` on macOS or Windows, through Atomic's native module. */
+async function nativeFileSystemOf(folder: string): Promise<{ name: string; local: boolean }> {
+	const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as NativeFileSystemBinding;
+	if (typeof binding.fileSystemOf !== "function") {
+		throw new Error("this build of Atomic can't read file systems; reinstall Atomic");
+	}
+	return binding.fileSystemOf(folder);
+}
+
+/** True for a Windows path on a network share (`\\server\share\...` or `\\?\UNC\...`), not a local device path. */
+function isNetworkSharePath(path: string): boolean {
+	return process.platform === "win32" && path.startsWith("\\\\") && !/^\\\\[?.]\\[a-z]:/iu.test(path);
+}
 
 /**
- * Why Linux mode bits and POSIX access control lists can't tell who may change `folder`, or `undefined` when they can:
- * a network or userspace file system (NFS, SMB, FUSE, 9p...), whose server or daemon decides, or any file system not
- * known to be local. Says what it is, such as "is on an NFS file system".
+ * Why the permissions Atomic checks can't tell who may change `folder`, or `undefined` when they
+ * can: it must be on a local disk whose file system keeps them. On a network share (NFS, SMB, AFP, WebDAV) or a
+ * userspace file system (FUSE), the server or daemon decides, whatever this machine shows. Says what it is, such as
+ * "is on an NFS file system".
+ *
+ * - Linux: the statfs type must be a local file system Atomic knows (and ZFS must carry no NFSv4 access control list).
+ * - macOS: the file system must be marked local and be APFS or HFS+.
+ * - Windows: the folder's volume must be a local drive (not a network drive or share) formatted NTFS or ReFS.
  */
 async function foreignFileSystem(folder: string): Promise<string | undefined> {
-	if (process.platform !== "linux") return undefined;
-	const { type } = await statfs(folder);
-	if (!LOCAL_LINUX_FILE_SYSTEMS.has(type)) {
-		const name = LINUX_FILE_SYSTEM_NAMES.get(type);
-		return name === undefined
-			? `is on a file system Atomic doesn't know to be a local disk (type 0x${type.toString(16)})`
-			: `is on ${name} file system, where the permissions Atomic can see don't decide who can change it`;
-	}
-	if (type === ZFS) {
-		for (const name of ["system.nfs4_acl", "system.nfs4_acl_xdr"]) {
-			if (await hasExtendedAttribute(folder, name)) {
-				return "has an NFSv4 access control list, which its permissions don't describe";
+	if (process.platform === "linux") {
+		const { type } = await statfs(folder);
+		if (!LOCAL_LINUX_FILE_SYSTEMS.has(type)) {
+			const name = LINUX_FILE_SYSTEM_NAMES.get(type);
+			return name === undefined
+				? `is on a file system Atomic doesn't know to be a local disk (type 0x${type.toString(16)})`
+				: `is on ${name} file system, where the permissions Atomic can see don't decide who can change it`;
+		}
+		if (type === ZFS) {
+			for (const name of ["system.nfs4_acl", "system.nfs4_acl_xdr"]) {
+				if (await hasExtendedAttribute(folder, name)) {
+					return "has an NFSv4 access control list, which its permissions don't describe";
+				}
 			}
 		}
+		return undefined;
+	}
+	if (process.platform !== "darwin" && process.platform !== "win32") return undefined;
+	if (isNetworkSharePath(folder)) return "is on a network share";
+	const { name, local } = await nativeFileSystemOf(folder);
+	if (!local) {
+		return process.platform === "win32"
+			? `is on a network drive${name === "" ? "" : ` (${name})`}`
+			: `is on a file system that isn't a local disk (${name})`;
+	}
+	if (!(process.platform === "win32" ? WINDOWS_FILE_SYSTEMS : MACOS_FILE_SYSTEMS).has(name)) {
+		return `is on a file system that doesn't keep the permissions Atomic checks (${name})`;
 	}
 	return undefined;
 }
