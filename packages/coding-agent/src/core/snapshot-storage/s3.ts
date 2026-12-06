@@ -741,10 +741,16 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			readonly body?: Uint8Array | string;
 			readonly maxRetries?: number;
 			readonly signal?: AbortSignal;
+			/** Send the request once: no retry, and no credential refresh and resend. */
+			readonly singleAttempt?: boolean;
 		},
 	): Promise<T> {
 		const retryTuning =
-			options?.maxRetries !== undefined ? { ...this.tuning, maxRetries: options.maxRetries } : this.tuning;
+			options?.singleAttempt === true
+				? { ...this.tuning, maxRetries: 0 }
+				: options?.maxRetries !== undefined
+					? { ...this.tuning, maxRetries: options.maxRetries }
+					: this.tuning;
 		return withSnapshotRetry(
 			async () => {
 				let refreshedHostCred = false;
@@ -802,6 +808,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 						if (
 							this.hostCredentials !== undefined &&
 							!refreshedHostCred &&
+							options?.singleAttempt !== true &&
 							isExpiredAuthS3Error(err, this.hostCredentials)
 						) {
 							refreshedHostCred = true;
@@ -813,6 +820,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 						if (
 							this.hostCredentials !== undefined &&
 							!refreshedHostCred &&
+							options?.singleAttempt !== true &&
 							isExpiredAuthS3Error(error, this.hostCredentials)
 						) {
 							refreshedHostCred = true;
@@ -2869,9 +2877,10 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	}
 
 	/**
-	 * A refused HEAD answer has no body, so it can't say whether the signature or a permission is wrong. A one-byte
-	 * ranged GET of the same object gets the answer with its code; its classification replaces the HEAD's when it names
-	 * an authentication or storage cause, and the HEAD's error stands otherwise.
+	 * A refused HEAD answer has no body, so it can't say whether the signature or a permission is wrong. One ranged GET
+	 * of the same object, sent once and with its body released, gets the answer with its code; its error replaces the
+	 * HEAD's only when it names a credential or storage cause, and the caller's cancellation stands. Presigned requests
+	 * aren't probed: each URL is signed for one method.
 	 */
 	private async explainHeadRefusal(
 		key: string,
@@ -2879,17 +2888,24 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		error: unknown,
 		signal?: AbortSignal,
 	): Promise<never> {
-		if (!(error instanceof SnapshotStoreError) || error.statusCode !== 403) throw error;
+		if (!(error instanceof SnapshotStoreError) || error.statusCode !== 403 || error.code !== "access-denied")
+			throw error;
 		try {
-			await this.sendS3Request("head", key, "GET", this.buildObjectUrl(fullKey), {
-				headers: { range: "bytes=0-0" },
-				maxRetries: 0,
-				signal,
-			});
+			await this.sendS3RequestWithBody(
+				"head",
+				key,
+				"GET",
+				this.buildObjectUrl(fullKey),
+				async (res) => {
+					await res.body?.cancel().catch(() => {});
+				},
+				{ headers: { range: "bytes=0-0" }, signal, singleAttempt: true },
+			);
 		} catch (explained) {
 			if (
 				explained instanceof SnapshotStoreError &&
-				(explained.code === "credentials-invalid" ||
+				(explained.code === "aborted" ||
+					explained.code === "credentials-invalid" ||
 					explained.code === "credentials-expired" ||
 					explained.code === "storage-not-found")
 			) {

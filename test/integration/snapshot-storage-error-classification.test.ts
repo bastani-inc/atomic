@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { inspect } from "node:util";
 import { afterEach, describe, it } from "vitest";
 import {
 	dataObjectKey,
@@ -51,6 +52,57 @@ const fastRetries = { maxRetries: 2, retryBaseDelayMs: 5, retryMaxDelayMs: 20 };
 
 function isStoreError(code: string, retryable: boolean) {
 	return (err: unknown) => err instanceof SnapshotStoreError && err.code === code && err.retryable === retryable;
+}
+
+/** Everything an error shows a caller, hidden fields and causes included. */
+function shown(err: unknown): string {
+	return inspect(err, { depth: 8, showHidden: true });
+}
+
+/** The rejection of `run`, which must reject. */
+async function rejection(run: () => Promise<unknown>): Promise<unknown> {
+	return run().then(
+		() => assert.fail("expected a rejection"),
+		(err: unknown) => err,
+	);
+}
+
+/**
+ * A server that refuses every HEAD with a bodiless 403 (with `headCode` as Azure's error-code header, if any) and
+ * answers the GET that explains it with `onGet`.
+ */
+function refusedHeadServer(
+	onGet: (req: IncomingMessage, res: ServerResponse) => void,
+	headCode?: string,
+): ReturnType<typeof startHttpServer> {
+	return startHttpServer(async (req, res) => {
+		await drain(req);
+		if (req.method === "HEAD") {
+			res.writeHead(403, headCode === undefined ? {} : { "x-ms-error-code": headCode });
+			res.end();
+			return;
+		}
+		onGet(req, res);
+	});
+}
+
+/** A GET answer that sends its headers and the start of a large body, then stalls; `closed` settles when it ends. */
+function stalledBody(): {
+	readonly onGet: (req: IncomingMessage, res: ServerResponse) => void;
+	readonly closed: Promise<void>;
+} {
+	let ended!: () => void;
+	const closed = new Promise<void>((resolve) => {
+		ended = resolve;
+	});
+	return {
+		closed,
+		onGet: (_req, res) => {
+			res.on("close", ended);
+			res.writeHead(200, { "content-length": String(64 * 1024 * 1024) });
+			res.write(Buffer.alloc(64 * 1024));
+		},
+	};
 }
 
 describe("snapshot storage error classification", () => {
@@ -329,6 +381,38 @@ describe("snapshot storage error classification", () => {
 			await store.close();
 		});
 
+		it("explains a refused HEAD with one GET only, releases a GET that succeeds, and keeps a cancellation", async () => {
+			const busy = await refusedHeadServer((_req, res) => {
+				res.writeHead(503, { "content-type": "application/xml" });
+				res.end("<Error><Code>ServiceUnavailable</Code></Error>");
+			});
+			closers.push(busy.close);
+			const busyStore = await openS3(busy.url);
+			await assert.rejects(() => busyStore.head("manifests/a.json"), isStoreError("access-denied", false));
+			assert.deepEqual(
+				busy.requests.map((r) => r.split(" ")[0]),
+				["HEAD", "GET"],
+				"the explaining GET is sent once, not retried",
+			);
+			await busyStore.close();
+
+			const body = stalledBody();
+			const open = await refusedHeadServer(body.onGet);
+			closers.push(open.close);
+			const openStore = await openS3(open.url);
+			await assert.rejects(() => openStore.head("manifests/a.json"), isStoreError("access-denied", false));
+			await body.closed;
+			await openStore.close();
+
+			const controller = new AbortController();
+			const slow = await refusedHeadServer(() => controller.abort());
+			closers.push(slow.close);
+			const slowStore = await openS3(slow.url);
+			const aborted = await rejection(() => slowStore.head("manifests/a.json", { signal: controller.signal }));
+			assert.ok(aborted instanceof SnapshotStoreError && aborted.code === "aborted", shown(aborted));
+			await slowStore.close();
+		});
+
 		it("names the endpoint it couldn't reach and where it came from, in plain words", async () => {
 			const srv = await startHttpServer(() => undefined);
 			const closedUrl = srv.url;
@@ -496,6 +580,103 @@ describe("snapshot storage error classification", () => {
 				"one HEAD, one ranged GET, and no refreshed resend",
 			);
 			await store.close();
+		});
+
+		it("keeps Azure's authentication detail out of a refusal and an expiry, and their causes", async () => {
+			const detailed = (code: string, message: string, detail: string) =>
+				startHttpServer(async (req, res) => {
+					await drain(req);
+					res.writeHead(403, { "content-type": "application/xml", "x-ms-error-code": code });
+					res.end(
+						`<?xml version="1.0" encoding="utf-8"?><Error><Code>${code}</Code><Message>${message}</Message><AuthenticationErrorDetail>${detail}</AuthenticationErrorDetail></Error>`,
+					);
+				});
+			const refused = await detailed(
+				"AuthorizationPermissionMismatch",
+				"This request is not authorized to perform this operation using this permission.",
+				"CanaryDetail-1",
+			);
+			closers.push(refused.close);
+			const refusedStore = await openAzure(refused.url);
+			const refusal = await rejection(() => refusedStore.get("manifests/a.json"));
+			assert.ok(isStoreError("access-denied", false)(refusal), shown(refusal));
+			assert.doesNotMatch(shown(refusal), /CanaryDetail/u);
+			await refusedStore.close();
+
+			const expired = await detailed(
+				"AuthenticationFailed",
+				"Server failed to authenticate the request.",
+				"Signature not valid in the specified time frame: Start [x] - Expiry [y] - Current [z] CanaryDetail-2",
+			);
+			closers.push(expired.close);
+			const expiredStore = await openAzure(expired.url);
+			const expiry = await rejection(() => expiredStore.get("manifests/a.json"));
+			assert.ok(expiry instanceof SnapshotStoreError && expiry.code === "credentials-expired", shown(expiry));
+			assert.doesNotMatch(shown(expiry), /CanaryDetail/u);
+			await expiredStore.close();
+
+			const noMessage = await startHttpServer(async (req, res) => {
+				await drain(req);
+				res.writeHead(403, {
+					"content-type": "application/xml",
+					"x-ms-error-code": "AuthorizationPermissionMismatch",
+				});
+				res.end(
+					"<Error><Code>AuthorizationPermissionMismatch</Code><AuthenticationErrorDetail>CanaryDetail-3</AuthenticationErrorDetail></Error>",
+				);
+			});
+			closers.push(noMessage.close);
+			const noMessageStore = await openAzure(noMessage.url);
+			const bare = await rejection(() => noMessageStore.get("manifests/a.json"));
+			assert.doesNotMatch(shown(bare), /CanaryDetail/u, "an error document without a Message isn't quoted");
+			await noMessageStore.close();
+		});
+
+		it("explains only an ambiguous refused HEAD, with one GET that it releases, and keeps a cancellation", async () => {
+			const firewall = await refusedHeadServer(
+				() => assert.fail("a named refusal isn't probed"),
+				"AuthorizationFailure",
+			);
+			closers.push(firewall.close);
+			const firewallStore = await openAzure(firewall.url);
+			const network = await rejection(() => firewallStore.head("manifests/a.json"));
+			assert.ok(isStoreError("access-denied", false)(network));
+			assert.match((network as SnapshotStoreError).hint, /network rules/u, "the firewall diagnosis stands");
+			assert.deepEqual(
+				firewall.requests.map((r) => r.split(" ")[0]),
+				["HEAD"],
+			);
+			await firewallStore.close();
+
+			const busy = await refusedHeadServer((_req, res) => {
+				res.writeHead(503, { "x-ms-error-code": "ServerBusy" });
+				res.end();
+			}, "AuthenticationFailed");
+			closers.push(busy.close);
+			const busyStore = await openAzure(busy.url);
+			await rejection(() => busyStore.head("manifests/a.json"));
+			assert.deepEqual(
+				busy.requests.map((r) => r.split(" ")[0]),
+				["HEAD", "GET"],
+				"the explaining GET is sent once, not retried",
+			);
+			await busyStore.close();
+
+			const body = stalledBody();
+			const open = await refusedHeadServer(body.onGet, "AuthenticationFailed");
+			closers.push(open.close);
+			const openStore = await openAzure(open.url);
+			await rejection(() => openStore.head("manifests/a.json"));
+			await body.closed;
+			await openStore.close();
+
+			const controller = new AbortController();
+			const slow = await refusedHeadServer(() => controller.abort(), "AuthenticationFailed");
+			closers.push(slow.close);
+			const slowStore = await openAzure(slow.url);
+			const aborted = await rejection(() => slowStore.head("manifests/a.json", { signal: controller.signal }));
+			assert.ok(aborted instanceof SnapshotStoreError && aborted.code === "aborted", shown(aborted));
+			await slowStore.close();
 		});
 
 		it("refuses a SAS without a signature before sending any request", async () => {
