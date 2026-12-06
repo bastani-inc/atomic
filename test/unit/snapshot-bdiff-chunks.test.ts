@@ -859,8 +859,8 @@ describe("reassembling a bdiff from stored chunks", () => {
 		const big = 64 * 1024 * 1024;
 		const payload = filled(KIB4, 9);
 		const digest = sha256(payload);
-		const makeChunks = (chunkSize: number) =>
-			Array.from({ length: 12 }, (_, bucket) => ({
+		const makeChunks = (chunkSize: number, count: number) =>
+			Array.from({ length: count }, (_, bucket) => ({
 				bucket,
 				ranges: [{ offset: bucket * chunkSize, length: KIB4 }],
 				dataKey: dataObjectKey(digest),
@@ -870,7 +870,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 				rawSha256: digest,
 				rawBytes: KIB4,
 			}));
-		const peakFor = async (chunkSize: number): Promise<number> => {
+		const peakFor = async (chunkSize: number, count: number, concurrency?: number): Promise<number> => {
 			let inFlight = 0;
 			let peak = 0;
 			const store = {
@@ -883,19 +883,72 @@ describe("reassembling a bdiff from stored chunks", () => {
 					return true;
 				},
 			} as unknown as SnapshotObjectStore;
-			const out = join(dir, `peak-${chunkSize}.bdiff`);
+			const out = join(dir, `peak-${chunkSize}-${count}.bdiff`);
 			await reassembleBdiffFromChunks(store, {
-				targetSize: 12 * chunkSize,
-				baseSize: 12 * chunkSize,
+				targetSize: count * chunkSize,
+				baseSize: count * chunkSize,
 				chunkSizeBytes: chunkSize,
-				chunks: makeChunks(chunkSize),
+				chunks: makeChunks(chunkSize, count),
 				outBdiffPath: out,
-				concurrency: 16,
+				...(concurrency !== undefined ? { concurrency } : {}),
 			});
 			return peak;
 		};
-		assert.equal(await peakFor(big), 1);
-		assert.equal(await peakFor(CHUNK), 12);
+		// 256 MiB of chunks in flight at most: three 64 MiB chunks (each counted with 1 MiB of compression overhead).
+		assert.equal(await peakFor(big, 12, 16), 3);
+		assert.equal(await peakFor(CHUNK, 12, 16), 12);
+		// Small chunks download 32 at a time unless the caller asks for fewer.
+		assert.equal(await peakFor(CHUNK, 40), 32);
+	});
+
+	test("a failed chunk download stops the others and starts no more, and nothing is left running", async () => {
+		const dir = makeTempDir();
+		const payload = filled(KIB4, 4);
+		const digest = sha256(payload);
+		const chunks = Array.from({ length: 40 }, (_, bucket) => ({
+			bucket,
+			ranges: [{ offset: bucket * CHUNK, length: KIB4 }],
+			dataKey: dataObjectKey(digest),
+			dataSha256: digest,
+			dataBytes: KIB4,
+			encoding: "none" as const,
+			rawSha256: digest,
+			rawBytes: KIB4,
+		}));
+		let started = 0;
+		let running = 0;
+		const store = {
+			getToFile: async (_key: string, _dest: string, options?: { signal?: AbortSignal }) => {
+				started += 1;
+				running += 1;
+				try {
+					if (started === 1) {
+						await new Promise((resolve) => setTimeout(resolve, 5));
+						throw new Error("storage went away");
+					}
+					await new Promise<void>((_resolve, reject) => {
+						options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+					});
+					return true;
+				} finally {
+					running -= 1;
+				}
+			},
+		} as unknown as SnapshotObjectStore;
+		const out = join(dir, "stopped.bdiff");
+		await assert.rejects(
+			reassembleBdiffFromChunks(store, {
+				targetSize: 40 * CHUNK,
+				baseSize: 40 * CHUNK,
+				chunkSizeBytes: CHUNK,
+				chunks,
+				outBdiffPath: out,
+			}),
+			/^Error: storage went away$/u,
+		);
+		assert.equal(started, 32);
+		assert.equal(running, 0);
+		assert.equal(existsSync(out), false);
 	});
 
 	test("refuses a stored chunk whose bytes no longer match its digest", async () => {

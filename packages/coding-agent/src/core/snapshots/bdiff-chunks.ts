@@ -8,7 +8,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, unlink, writeFile } from "node:fs/promises";
+import { type FileHandle, mkdir, open, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { constants as zlibConstants, zstdCompress } from "node:zlib";
@@ -18,7 +18,8 @@ import {
 	type SnapshotObjectStore,
 	sha256Bytes,
 } from "../snapshot-storage/index.js";
-import { DEFAULT_ZSTD_LEVEL, decompressFileZstd } from "./compression.js";
+import { streamChunkObject } from "./chunk-download.js";
+import { DEFAULT_ZSTD_LEVEL } from "./compression.js";
 import {
 	type BlockdiffChunkRange,
 	type BlockdiffManifestChunk,
@@ -31,8 +32,6 @@ const zstdCompressAsync = promisify(zstdCompress);
 const BDIFF_MAGIC = Buffer.from("BDIFFv1\0", "ascii");
 const BLOCK_SIZE = 4096;
 const HEADER_FIXED_BYTES = 32;
-const REASSEMBLE_STREAM_COPY_BYTES = 1024 * 1024;
-const MAX_REASSEMBLE_IN_FLIGHT_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_BDIFF_CHUNK_SIZE_BYTES = 8 * 1024 * 1024;
 
 export interface ParsedBdiffHeader {
@@ -47,7 +46,11 @@ function alignUp4096(n: number): number {
 	return Math.ceil(n / BLOCK_SIZE) * BLOCK_SIZE;
 }
 
-/** Runs `fn` over `items` with at most `concurrency` promises in flight, preserving input order. */
+/**
+ * Runs `fn` over `items` with at most `concurrency` promises in flight, preserving input order. After the first failure
+ * no further item starts, and the call rejects with that failure only once every call already started has finished,
+ * so nothing it began is still running when it returns.
+ */
 export async function runBounded<T, R>(
 	items: readonly T[],
 	concurrency: number,
@@ -57,17 +60,24 @@ export async function runBounded<T, R>(
 	const results = new Array<R>(items.length);
 	const limit = Math.max(1, Math.min(concurrency, items.length || 1));
 	let nextIndex = 0;
+	let failure: { readonly error: unknown } | undefined;
 
 	const worker = async (): Promise<void> => {
-		for (;;) {
-			signal?.throwIfAborted();
-			const idx = nextIndex++;
-			if (idx >= items.length) return;
-			results[idx] = await fn(items[idx]!, idx);
+		while (failure === undefined) {
+			try {
+				signal?.throwIfAborted();
+				const idx = nextIndex++;
+				if (idx >= items.length) return;
+				results[idx] = await fn(items[idx]!, idx);
+			} catch (error) {
+				failure ??= { error };
+				return;
+			}
 		}
 	};
 
 	await Promise.all(Array.from({ length: limit }, () => worker()));
+	if (failure !== undefined) throw failure.error;
 	return results;
 }
 
@@ -385,6 +395,55 @@ export async function materializeSingleChunkFromBdiff(
 	return outPath;
 }
 
+/** Most buckets downloaded at once: from a cloud VM, 16 parallel requests reach about 0.5 GB/s and 64 about 1.4 GB/s. */
+export const REASSEMBLE_CONCURRENCY = 32;
+
+/**
+ * Bytes the buckets in flight may hold in memory together. A stored object larger than the store's single-request limit
+ * is downloaded in ranges held in memory, so each bucket counts as a whole chunk plus the most zstd adds to one.
+ */
+const MAX_REASSEMBLE_IN_FLIGHT_BYTES = 256 * 1024 * 1024;
+
+function reassembleConcurrency(chunkSizeBytes: number, requested: number | undefined): number {
+	const perBucketBytes = chunkSizeBytes + 1024 * 1024;
+	const memoryBound = Math.max(1, Math.floor(MAX_REASSEMBLE_IN_FLIGHT_BYTES / perBucketBytes));
+	return Math.max(1, Math.min(requested ?? REASSEMBLE_CONCURRENCY, memoryBound));
+}
+
+async function writeAllAt(output: FileHandle, bytes: Buffer, position: number): Promise<void> {
+	let written = 0;
+	while (written < bytes.byteLength) {
+		const { bytesWritten } = await output.write(bytes, written, bytes.byteLength - written, position + written);
+		written += bytesWritten;
+	}
+}
+
+/**
+ * Downloads one bucket's stored object and writes its uncompressed bytes at `destOffset` of `output` (the bucket's place
+ * in the `.bdiff` data region), checking the stored and uncompressed SHA-256 on the way.
+ */
+export async function writeBucket(
+	output: FileHandle,
+	destOffset: number,
+	bucket: BlockdiffManifestChunk,
+	context: { readonly store: SnapshotObjectStore; readonly scratchDir: string; readonly signal?: AbortSignal },
+): Promise<void> {
+	const found = await streamChunkObject(
+		context.store,
+		bucket,
+		context.scratchDir,
+		(bytes, rawOffset) => writeAllAt(output, bytes, destOffset + rawOffset),
+		context.signal,
+	);
+	if (!found) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Snapshot chunk "${bucket.dataKey}" (bucket ${bucket.bucket}) is missing from storage.`,
+			retryable: false,
+		});
+	}
+}
+
 /**
  * Downloads all manifest chunks in parallel, verifies every chunk's stored SHA-256 and uncompressed
  * `rawSha256`, and writes one complete standard `BDIFFv1\0` file at `outBdiffPath` (on the target
@@ -504,134 +563,40 @@ export async function reassembleBdiffFromChunks(
 	const stagingDir = dirname(options.outBdiffPath);
 	const handle = await open(options.outBdiffPath, "w", 0o600);
 	let downloadedStoredBytes = 0;
-	const memoryBoundedConcurrency = Math.min(
-		options.concurrency ?? 16,
-		Math.max(
-			1,
-			Math.floor(MAX_REASSEMBLE_IN_FLIGHT_BYTES / Math.max(REASSEMBLE_STREAM_COPY_BYTES, options.chunkSizeBytes)),
-		),
-	);
 	try {
 		await handle.write(headerBuf, 0, headerBuf.byteLength, 0);
 		if (totalRawBytes > 0) {
 			await handle.truncate(paddedHeaderLen + totalRawBytes);
 		}
 
-		await runBounded(
-			options.chunks,
-			memoryBoundedConcurrency,
-			async (chunk, idx): Promise<void> => {
-				// Stream download -> bounded streaming decompression -> fixed 1 MiB copy into output .bdiff
-				// so peak RSS stays strictly bounded regardless of chunk size or compression ratio.
-				const storedTmp = join(stagingDir, `.chunk-in-${process.pid}-${idx}-${randomUUID()}.tmp`);
-				const rawTmp = join(stagingDir, `.chunk-raw-${process.pid}-${idx}-${randomUUID()}.tmp`);
-				try {
-					// A scratch copy removed below: flushing it to disk would only slow every chunk down.
-					const found = await store.getToFile(chunk.dataKey, storedTmp, {
-						expectedSha256: chunk.dataSha256,
-						sync: false,
-						signal: options.signal,
-					});
-					if (!found) {
-						throw new SnapshotError({
-							code: "corrupt",
-							message: `Snapshot chunk "${chunk.dataKey}" (bucket ${chunk.bucket}) is missing from storage.`,
-							retryable: false,
-						});
-					}
-
-					let rawSourcePath: string;
-					if (chunk.encoding === "zstd") {
-						let decompressed: { readonly sha256: string; readonly size: number };
-						try {
-							decompressed = await decompressFileZstd(storedTmp, rawTmp, {
-								maxOutputBytes: chunk.rawBytes,
-								signal: options.signal,
-							});
-						} catch (error) {
-							throw new SnapshotError({
-								code: "corrupt",
-								message: `Failed to decompress snapshot chunk "${chunk.dataKey}": ${error instanceof Error ? error.message : String(error)}`,
-								retryable: false,
-								cause: error,
-							});
-						}
-						if (decompressed.size !== chunk.rawBytes) {
-							throw new SnapshotError({
-								code: "corrupt",
-								message: `Decompressed chunk "${chunk.dataKey}" size mismatch (expected ${chunk.rawBytes}, got ${decompressed.size}).`,
-								retryable: false,
-							});
-						}
-						if (decompressed.sha256 !== chunk.rawSha256) {
-							throw new SnapshotError({
-								code: "corrupt",
-								message: `Decompressed chunk "${chunk.dataKey}" SHA-256 mismatch (expected ${chunk.rawSha256}, got ${decompressed.sha256}).`,
-								retryable: false,
-							});
-						}
-						rawSourcePath = rawTmp;
-					} else {
-						if (chunk.dataSha256 !== chunk.rawSha256) {
-							throw new SnapshotError({
-								code: "corrupt",
-								message: `Uncompressed chunk "${chunk.dataKey}" SHA-256 mismatch (expected ${chunk.rawSha256}, got ${chunk.dataSha256}).`,
-								retryable: false,
-							});
-						}
-						rawSourcePath = storedTmp;
-					}
-
-					const srcHandle = await open(rawSourcePath, "r");
+		// The first failed bucket stops the downloads still running instead of letting them finish for nothing.
+		const stop = new AbortController();
+		const stopWithCaller = () => stop.abort(options.signal?.reason);
+		options.signal?.addEventListener("abort", stopWithCaller, { once: true });
+		if (options.signal?.aborted) stopWithCaller();
+		try {
+			await runBounded(
+				options.chunks,
+				reassembleConcurrency(options.chunkSizeBytes, options.concurrency),
+				async (chunk, idx): Promise<void> => {
 					try {
-						const srcStat = await srcHandle.stat();
-						if (srcStat.size !== chunk.rawBytes) {
-							throw new SnapshotError({
-								code: "corrupt",
-								message: `Chunk "${chunk.dataKey}" byte length mismatch (expected ${chunk.rawBytes}, got ${srcStat.size}).`,
-								retryable: false,
-							});
-						}
-						const copyBuf = Buffer.allocUnsafe(
-							Math.min(REASSEMBLE_STREAM_COPY_BYTES, Math.max(4096, chunk.rawBytes)),
-						);
-						const baseOffset = paddedHeaderLen + chunkDestOffsets[idx]!;
-						let copied = 0;
-						while (copied < chunk.rawBytes) {
-							const want = Math.min(copyBuf.length, chunk.rawBytes - copied);
-							const { bytesRead } = await srcHandle.read(copyBuf, 0, want, copied);
-							if (bytesRead === 0) break;
-							let written = 0;
-							while (written < bytesRead) {
-								const res = await handle.write(
-									copyBuf,
-									written,
-									bytesRead - written,
-									baseOffset + copied + written,
-								);
-								written += res.bytesWritten;
-							}
-							copied += bytesRead;
-						}
-						if (copied !== chunk.rawBytes) {
-							throw new SnapshotError({
-								code: "corrupt",
-								message: `Chunk "${chunk.dataKey}" truncated during reassembly (${copied} vs ${chunk.rawBytes}).`,
-								retryable: false,
-							});
-						}
-					} finally {
-						await srcHandle.close();
+						await writeBucket(handle, paddedHeaderLen + chunkDestOffsets[idx]!, chunk, {
+							store,
+							scratchDir: stagingDir,
+							signal: stop.signal,
+						});
+					} catch (error) {
+						stop.abort(error);
+						throw error;
 					}
 					downloadedStoredBytes += chunk.dataBytes;
 					options.onChunkDone?.(chunk, downloadedStoredBytes, totalStoredBytes);
-				} finally {
-					await unlink(storedTmp).catch(() => {});
-					await unlink(rawTmp).catch(() => {});
-				}
-			},
-			options.signal,
-		);
+				},
+				stop.signal,
+			);
+		} finally {
+			options.signal?.removeEventListener("abort", stopWithCaller);
+		}
 	} catch (error) {
 		await handle.close().catch(() => {});
 		await unlink(options.outBdiffPath).catch(() => {});
