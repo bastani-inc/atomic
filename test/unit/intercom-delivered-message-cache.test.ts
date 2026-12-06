@@ -20,12 +20,13 @@ import {
 } from "../../packages/intercom/broker/delivered-message-cache.js";
 import { buildMessageSendSignature, buildSendSignature } from "../../packages/intercom/broker/send-signature.js";
 
-test("a delete blocked by another writer fails within its short busy timeout, and later deletes still land (#5096)", () => {
+test("a delete blocked by another writer fails within its short busy timeout, and later deletes still land (#5096)", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "intercom-forget-busy-"));
 	const path = join(directory, "delivered.db");
 	try {
 		const cache = new DeliveredMessageCache(undefined, undefined, path);
 		assert.equal(cache.reserve("held", "signature-held"), "recorded");
+		await cache.durable();
 		const other = new DatabaseSync(path);
 		other.exec("BEGIN IMMEDIATE");
 		const started = Date.now();
@@ -43,7 +44,7 @@ test("a delete blocked by another writer fails within its short busy timeout, an
 	}
 });
 
-test("other durable writes keep the full busy timeout, before and after a short-timeout delete (#5096)", () => {
+test("other durable writes keep the full busy timeout, before and after a short-timeout delete (#5096)", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "intercom-forget-busy-restore-"));
 	const path = join(directory, "delivered.db");
 	const cache = new DeliveredMessageCache(undefined, undefined, path);
@@ -62,6 +63,7 @@ test("other durable writes keep the full busy timeout, before and after a short-
 		const minimumWaitMs = FORGET_BUSY_TIMEOUT_MS * 20;
 		assert.ok(lockedWriteWaits("before") >= minimumWaitMs, "a write waits out the full busy timeout");
 		assert.equal(cache.reserve("held", "signature-held"), "recorded");
+		await cache.durable();
 		other.exec("BEGIN IMMEDIATE");
 		assert.throws(() => cache.forget("held", "signature-held"), /database is locked/);
 		other.exec("ROLLBACK");
@@ -72,6 +74,39 @@ test("other durable writes keep the full busy timeout, before and after a short-
 		rmSync(directory, { recursive: true, force: true });
 	}
 }, 30_000);
+
+test("the writes of one turn become durable together, once their commit runs, and not before", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-group-"));
+	const path = join(dir, "delivered.sqlite");
+	try {
+		const cache = new DeliveredMessageCache(undefined, undefined, path);
+		assert.equal(cache.durable(), undefined, "nothing waits to be committed before a write");
+		assert.equal(cache.reserve("one", "signature-one"), "recorded");
+		assert.equal(cache.reserve("two", "signature-two"), "recorded");
+		assert.equal(cache.accept("one", "signature-one"), "accepted");
+		const durable = cache.durable();
+		assert.ok(durable !== undefined, "the writes wait for one commit");
+		assert.equal(
+			cache.lookup("two", "signature-two"),
+			"uncertain",
+			"the cache reads its own writes before they commit",
+		);
+		const outside = new DatabaseSync(path);
+		const count = () => Number(outside.prepare("SELECT count(*) AS n FROM delivered_messages").get()?.n);
+		assert.equal(count(), 0, "another connection sees none of them yet");
+		await durable;
+		assert.equal(cache.durable(), undefined);
+		assert.equal(count(), 2, "both records are durable after the one commit");
+		assert.equal(
+			outside.prepare("SELECT state FROM delivered_messages WHERE message_id = 'one'").get()?.state,
+			"accepted",
+		);
+		outside.close();
+		cache.close();
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 
 test("successful message ids fail closed at capacity without evicting live acceptance proof", () => {
 	const cache = new DeliveredMessageCache(100, 2);
@@ -229,14 +264,16 @@ test("a crash between durable reservation and proven forwarding stays uncertain 
 	}
 });
 
-test("concurrent durable authorities serialize acceptance without losing records", () => {
+test("concurrent durable authorities serialize acceptance without losing records", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-concurrent-"));
 	const path = join(dir, "accepted.sqlite");
 	try {
 		const first = new DeliveredMessageCache(100, 3, path);
 		const second = new DeliveredMessageCache(100, 3, path);
 		assert.equal(first.record("one", "signature-one", 1), "recorded");
+		await first.durable();
 		assert.equal(second.record("two", "signature-two", 2), "recorded");
+		await second.durable();
 		assert.equal(first.lookup("two", "signature-two", 3), "match");
 		assert.equal(second.lookup("one", "signature-one", 3), "match");
 		first.close();
@@ -382,7 +419,7 @@ test("durable storage prunes stale records and reopens their bounded capacity", 
 	}
 });
 
-test("durable authority stores only a keyed fixed digest and owner-only artifacts", () => {
+test("durable authority stores only a keyed fixed digest and owner-only artifacts", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-private-"));
 	const intercomDir = join(dir, "intercom");
 	const path = join(intercomDir, "delivered-messages.sqlite");
@@ -394,6 +431,7 @@ test("durable authority stores only a keyed fixed digest and owner-only artifact
 	try {
 		const cache = new DeliveredMessageCache(100, 3, path);
 		assert.equal(cache.record("sensitive", signature, 1, "recipient-return"), "recorded");
+		await cache.durable();
 		const database = new DatabaseSync(path);
 		const row = database.prepare("SELECT signature FROM delivered_messages WHERE message_id = 'sensitive'").get();
 		assert.match(String(row?.signature), /^[a-f0-9]{64}$/);

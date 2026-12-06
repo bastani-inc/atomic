@@ -104,6 +104,10 @@ function parseStoredMessage(row: Record<string, unknown> | undefined): Delivered
 	};
 }
 
+/** A send whose delivery record could not be saved was not forwarded: sending it again is safe. */
+export const DELIVERY_NOT_RECORDED_REASON =
+	"Intercom could not save this message's delivery record, so it was not sent; send it again";
+
 /** Authority-key path derived without introducing another user setting. */
 export function getDeliveredMessageAuthorityKeyPath(storagePath: string): string {
 	return storagePath.endsWith(".sqlite") ? `${storagePath.slice(0, -".sqlite".length)}.key` : `${storagePath}.key`;
@@ -413,6 +417,11 @@ export class DeliveredMessageCache {
 	private readonly authorityKey?: Buffer;
 	private readonly storagePath?: string;
 	private storageInvalid = false;
+	/**
+	 * The writes made since the last commit: they share one transaction, committed (one sync) once the current turn's
+	 * other work is done. `durable` resolves when it commits; nothing a write decides goes out before then.
+	 */
+	private batch?: { readonly committed: Promise<void>; resolve(): void; reject(error: unknown): void };
 
 	constructor(
 		private readonly ttlMs = DELIVERED_MESSAGE_TTL_MS,
@@ -535,10 +544,10 @@ export class DeliveredMessageCache {
 				delivered.questionAnswered = true;
 				return;
 			}
+			this.joinBatch(this.database);
 			this.database
 				.prepare("UPDATE delivered_messages SET question_answered = 1 WHERE message_id = ?")
 				.run(messageId);
-			this.restrictArtifacts();
 		} catch {
 			this.storageInvalid = true;
 		}
@@ -605,10 +614,10 @@ export class DeliveredMessageCache {
 			existing.state = "accepted";
 			return "accepted";
 		}
+		this.joinBatch(this.database);
 		const updated = this.database
 			.prepare("UPDATE delivered_messages SET state = 'accepted' WHERE message_id = ? AND signature = ?")
 			.run(messageId, authority);
-		this.restrictArtifacts();
 		return Number(updated.changes) === 1 ? "accepted" : "invalid";
 	}
 
@@ -627,19 +636,64 @@ export class DeliveredMessageCache {
 		// A held write lock fails this delete in milliseconds rather than stalling the caller; the caller retries it.
 		this.database.exec(`PRAGMA busy_timeout = ${FORGET_BUSY_TIMEOUT_MS}`);
 		try {
+			this.joinBatch(this.database);
 			this.database
 				.prepare("DELETE FROM delivered_messages WHERE message_id = ? AND signature = ?")
 				.run(messageId, authority);
 		} finally {
 			this.database.exec(`PRAGMA busy_timeout = ${DATABASE_BUSY_TIMEOUT_MS}`);
 		}
-		this.restrictArtifacts();
+	}
+
+	/**
+	 * Resolves once every write made so far is durable, or rejects when its commit failed; undefined when no write is
+	 * waiting to be committed. A message forwarded or confirmed on a decision this cache made waits for it first.
+	 */
+	durable(): Promise<void> | undefined {
+		return this.batch?.committed;
 	}
 
 	close(): void {
+		this.commitBatch();
 		this.restrictArtifacts();
 		this.database?.close();
 		this.restrictArtifacts();
+	}
+
+	/** Makes the next write part of the open batch, opening one (and scheduling its commit) when none is open. */
+	private joinBatch(database: SqliteDatabase): void {
+		if (this.batch !== undefined) return;
+		database.exec("BEGIN IMMEDIATE");
+		let resolve = (): void => {};
+		let reject = (_error: unknown): void => {};
+		const committed = new Promise<void>((settle, fail) => {
+			resolve = settle;
+			reject = fail;
+		});
+		// A batch nobody waits for may still fail; its failure is reported to whoever waits, not as unhandled.
+		committed.catch(() => {});
+		this.batch = { committed, resolve, reject };
+		setImmediate(() => this.commitBatch());
+	}
+
+	/** Commits the open batch: every write since it opened becomes durable at once, with one sync. */
+	private commitBatch(): void {
+		const batch = this.batch;
+		if (batch === undefined || this.database === undefined) return;
+		this.batch = undefined;
+		try {
+			this.database.exec("COMMIT");
+		} catch (error) {
+			try {
+				this.database.exec("ROLLBACK");
+			} catch {
+				// SQLite already rolled the transaction back.
+			}
+			batch.reject(error);
+			return;
+		}
+		this.restrictArtifacts();
+		batch.resolve();
 	}
 
 	private signatureAuthority(signature: string): string | undefined {
@@ -705,12 +759,13 @@ export class DeliveredMessageCache {
 	private recordDurable(messageId: string, delivered: DeliveredMessage): DeliveredMessageRecordResult {
 		const database = this.database;
 		if (database === undefined) return "invalid";
-		database.exec("BEGIN IMMEDIATE");
+		this.joinBatch(database);
+		database.exec("SAVEPOINT record");
 		try {
 			this.pruneDurable(delivered.deliveredAt);
 			const existing = this.readDurable(messageId);
 			if (existing !== undefined) {
-				database.exec("COMMIT");
+				database.exec("RELEASE record");
 				return existing === "invalid" ? "invalid" : this.compare(existing, delivered);
 			}
 			const totals = database.prepare(`
@@ -733,11 +788,11 @@ export class DeliveredMessageCache {
 				!Number.isSafeInteger(bytes) ||
 				bytes < 0
 			) {
-				database.exec("COMMIT");
+				database.exec("RELEASE record");
 				return "invalid";
 			}
 			if (count >= this.maxEntries || bytes + entryByteSize(messageId, delivered) > this.maxBytes) {
-				database.exec("COMMIT");
+				database.exec("RELEASE record");
 				return "capacity";
 			}
 			database
@@ -756,12 +811,12 @@ export class DeliveredMessageCache {
 					delivered.questionRoute?.targetSessionId ?? null,
 					delivered.questionRoute?.senderGroupIdentity ?? null,
 				);
-			database.exec("COMMIT");
-			this.restrictArtifacts();
+			database.exec("RELEASE record");
 			return "recorded";
 		} catch (error) {
 			try {
-				database.exec("ROLLBACK");
+				database.exec("ROLLBACK TO record");
+				database.exec("RELEASE record");
 			} catch {
 				// Preserve the original storage failure.
 			}

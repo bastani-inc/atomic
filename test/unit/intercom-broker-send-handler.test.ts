@@ -1508,3 +1508,94 @@ test("a send to a released child that is back waits behind the send its sender s
 		"the sender's sends are handed on once, in the order they were sent",
 	);
 });
+
+test("a send reaches a live recipient only once its delivery record is durable, and its sender hears delivered only once the record of its arrival is", async () => {
+	const { mkdtempSync, rmSync } = await import("node:fs");
+	const { tmpdir } = await import("node:os");
+	const { join } = await import("node:path");
+	const dir = mkdtempSync(join(tmpdir(), "intercom-send-durable-"));
+	const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+	try {
+		const senderSocket = {} as net.Socket;
+		const recipientSocket = {} as net.Socket;
+		const sender = session("sender", "sender", senderSocket);
+		const recipient = session("recipient", "recipient", recipientSocket);
+		const sessions = new Map([
+			[sender.info.id, sender],
+			[recipient.info.id, recipient],
+		]);
+		const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+		const send = (id: string) =>
+			handleBrokerSend(
+				senderSocket,
+				{ type: "send", to: "recipient", message: message(id) },
+				sender.info.id,
+				sessions,
+				cache,
+				(socket, outgoing) => {
+					writes.push({ socket, message: outgoing });
+					return true;
+				},
+				new SupervisorChannelCache(),
+				new PendingQuestionIndex(),
+			);
+		const received = () =>
+			writes.flatMap(({ socket, message: frame }) =>
+				socket === recipientSocket && frame.type === "message" ? [frame.message.id] : [],
+			);
+		const answers = () =>
+			writes.flatMap(({ socket, message: frame }) =>
+				socket === senderSocket && "messageId" in frame ? [`${frame.type}:${frame.messageId}`] : [],
+			);
+		send("first");
+		send("second");
+		assert.deepEqual(received(), [], "nothing is forwarded before the reservations commit");
+		await cache.durable();
+		assert.deepEqual(received(), ["first", "second"], "both go out after their shared commit, in order");
+		assert.deepEqual(answers(), [], "the sender waits for the record of their arrival");
+		await cache.durable();
+		assert.deepEqual(answers(), ["delivered:first", "delivered:second"]);
+	} finally {
+		cache.close();
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a send whose delivery record could not be saved is not forwarded, and its sender may send it again", async () => {
+	class UnsavedRecords extends DeliveredMessageCache {
+		override durable(): Promise<void> {
+			return Promise.reject(new Error("disk I/O error"));
+		}
+	}
+	const senderSocket = {} as net.Socket;
+	const recipientSocket = {} as net.Socket;
+	const sender = session("sender", "sender", senderSocket);
+	const recipient = session("recipient", "recipient", recipientSocket);
+	const sessions = new Map([
+		[sender.info.id, sender],
+		[recipient.info.id, recipient],
+	]);
+	const writes: Array<{ socket: net.Socket; message: BrokerMessage }> = [];
+	handleBrokerSend(
+		senderSocket,
+		{ type: "send", to: "recipient", message: message("unsaved") },
+		sender.info.id,
+		sessions,
+		new UnsavedRecords(),
+		(socket, outgoing) => {
+			writes.push({ socket, message: outgoing });
+			return true;
+		},
+		new SupervisorChannelCache(),
+		new PendingQuestionIndex(),
+	);
+	await new Promise((resolve) => setImmediate(resolve));
+	assert.deepEqual(
+		writes.filter(({ socket }) => socket === recipientSocket),
+		[],
+		"nothing reaches the recipient",
+	);
+	const answer = writes.find(({ socket }) => socket === senderSocket)?.message;
+	assert.equal(answer?.type, "delivery_failed");
+	assert.match(answer?.type === "delivery_failed" ? answer.reason : "", /was not sent; send it again/);
+});
