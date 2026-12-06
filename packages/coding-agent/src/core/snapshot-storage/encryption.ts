@@ -135,6 +135,7 @@ export function assertSnapshotEncryptionOptions(encryption: SnapshotEncryptionOp
 
 /** Atomic's own settings for a store's client-side key, as messages name them. */
 const DEFAULT_KEY_NAMES: SnapshotKeySettingNames = {
+	source: "settings",
 	keyFile: "snapshots.encryption.keyFile",
 	key: "snapshots.encryption.key",
 };

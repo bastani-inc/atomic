@@ -387,8 +387,10 @@ export interface SnapshotCredentialSummary {
 	readonly source: "file" | "sdk" | "rpc";
 }
 
-/** How messages name the settings a store's client-side key came from: a flag, an SDK option or a setting. */
+/** Where a store's client-side key came from, as a refusal names it: its layer, and its flag, SDK option or setting. */
 export interface SnapshotKeySettingNames {
+	/** The layer the key came from. */
+	readonly source: SnapshotConfigSource;
 	/** The key file's setting, such as `--base-encryption-key-file` or `snapshots.encryption.keyFile`. */
 	readonly keyFile: string;
 	/** The key bytes' setting, such as `encryption.key`. */

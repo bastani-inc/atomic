@@ -143,6 +143,37 @@ describe("a host's storage key and base store key, each from its own file", () =
 		},
 	);
 
+	it.skipIf(process.platform === "win32")(
+		"names where a refused key file came from, its layer and its flag or SDK option, for either store",
+		async () => {
+			await chmod(storageKeyFile, 0o644);
+			await chmod(baseKeyFile, 0o644);
+			const refusal = async (config: ReturnType<typeof resolveSnapshotStorageConfig>, base: boolean) => {
+				const options = base ? toOpenSnapshotBaseStoreOptions(config)! : toOpenSnapshotObjectStoreOptions(config);
+				const error = await openSnapshotObjectStore({ ...options, cacheMaxBytes: 0 }).then(
+					() => undefined,
+					(caught: unknown) => caught,
+				);
+				assert.ok(error instanceof SnapshotConfigError, String(error));
+				return { source: error.source, field: error.field };
+			};
+			const keys = (layer: "cli" | "sdk") =>
+				resolveSnapshotStorageConfig({
+					[layer]: {
+						storage: storage(),
+						baseStorage: baseStorage(),
+						encryption: { mode: "aes-256-gcm", keyFile: storageKeyFile },
+						baseEncryption: { mode: "aes-256-gcm", keyFile: baseKeyFile },
+					},
+					env: {},
+				});
+			assert.deepEqual(await refusal(keys("cli"), false), { source: "cli", field: "--encryption-key-file" });
+			assert.deepEqual(await refusal(keys("cli"), true), { source: "cli", field: "--base-encryption-key-file" });
+			assert.deepEqual(await refusal(keys("sdk"), false), { source: "sdk", field: "encryption.keyFile" });
+			assert.deepEqual(await refusal(keys("sdk"), true), { source: "sdk", field: "baseEncryption.keyFile" });
+		},
+	);
+
 	it("refuses a base key with no base store to use it on", () => {
 		assert.throws(
 			() =>

@@ -743,7 +743,7 @@ export function resolveSnapshotStorageConfig(
 		s3: pick("s3").value as S3SnapshotStorageOptions | undefined,
 		gcs: pick("gcs").value as GcsSnapshotStorageOptions | undefined,
 		encryption: resolveEncryption(pick("encryption"), env),
-		...keyNames(pick("encryption").source, "encryption"),
+		...keyNames(encryptionSource(pick("encryption").source), "encryption"),
 		...resolveBaseEncryption(layers, baseStoragePicked.value, env),
 	};
 }
@@ -805,21 +805,25 @@ function resolveBaseEncryption(
  * The settings a store's client-side key came from, as messages name them: a flag, or an SDK option. Settings files
  * and the environment use Atomic's own names, so none are given for them.
  */
+/** The layer a store's key came from: with no `encryption` set, the environment's key is the only one. */
+function encryptionSource(layer: SnapshotSettingLayer): SnapshotConfigSource {
+	return layer === "default" ? "env" : layer;
+}
+
 function keyNames(
-	source: SnapshotSettingLayer,
+	source: SnapshotConfigSource,
 	option: "encryption" | "baseEncryption",
 ): {
 	readonly encryptionKeyNames?: SnapshotKeySettingNames;
 	readonly baseEncryptionKeyNames?: SnapshotKeySettingNames;
 } {
 	const flag = option === "encryption" ? "--encryption-key-file" : "--base-encryption-key-file";
-	const names: SnapshotKeySettingNames | undefined =
+	const names: SnapshotKeySettingNames =
 		source === "cli"
-			? { keyFile: flag, key: flag }
+			? { source, keyFile: flag, key: flag }
 			: source === "sdk" || source === "rpc"
-				? { keyFile: `${option}.keyFile`, key: `${option}.key` }
-				: undefined;
-	if (names === undefined) return {};
+				? { source, keyFile: `${option}.keyFile`, key: `${option}.key` }
+				: { source, keyFile: "snapshots.encryption.keyFile", key: "snapshots.encryption.key" };
 	return option === "encryption" ? { encryptionKeyNames: names } : { baseEncryptionKeyNames: names };
 }
 

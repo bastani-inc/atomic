@@ -66,7 +66,12 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 	assertSnapshotEncryptionOptions(options.encryption);
 	const encryptionKey =
 		options.encryption !== undefined && options.encryption.mode === "aes-256-gcm"
-			? await loadSnapshotEncryptionKey(options.encryption, options.env, undefined, options.encryptionKeyNames)
+			? await loadSnapshotEncryptionKey(
+					options.encryption,
+					options.env,
+					options.encryptionKeyNames?.source,
+					options.encryptionKeyNames,
+				)
 			: undefined;
 
 	let rawStore: SnapshotObjectStore;
