@@ -1,5 +1,5 @@
 import type { Component } from "@bastani/atomic-tui";
-import type { ToolRenderContext } from "./tool-types.js";
+import type { ToolRenderContext } from "./tool-types.ts";
 
 /**
  * A tool render context whose `lastComponent` is the renderer's previous component during the call, and `undefined`
