@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
@@ -232,16 +232,15 @@ for (const how of ["open", "wrap"] as const) {
 }
 
 /**
- * Makes the first read of every read-only open fail as Apple's SQLite fails it for a WAL-mode file without its `-wal`:
- * SQLITE_CANTOPEN (code 14), after creating the `-shm` (#6622) when `createsShm` says so. Later reads run as usual.
+ * Makes the first read of every read-only open fail with SQLITE_CANTOPEN (code 14), as Apple's SQLite fails it for a
+ * WAL-mode file without its `-wal` (#6622). Later reads run as usual.
  */
-function refuseFirstReadOnlyRead(path: string, createsShm: boolean): void {
+function refuseFirstReadOnlyRead(): void {
 	let refused = false;
 	interceptions.push(
 		interceptConnectionRequests((request, send) => {
 			if (refused || request.kind !== "exec" || !request.sql.includes("FROM sqlite_master")) return send(request);
 			refused = true;
-			if (createsShm) writeFileSync(`${path}-shm`, "");
 			return Promise.reject(
 				Object.assign(new Error("unable to open database file"), {
 					code: "ERR_SQLITE_ERROR",
@@ -267,31 +266,21 @@ database.close();`;
 	return answer === "free";
 }
 
-test("a read-only open refused for a WAL-mode store's missing -wal creates the -wal and reads the store", async () => {
-	const path = storeWithOneRow();
-	refuseFirstReadOnlyRead(path, true);
-	const reader = await openNodeSqliteDatabase(path, { readOnly: true });
-	try {
-		assert.equal(existsSync(`${path}-wal`), true);
-		assert.deepEqual(await reader.get("SELECT COUNT(*) AS count FROM items"), { count: 1 });
-	} finally {
-		await reader.close();
-	}
-});
-
-test("a read-only open refused for another reason fails as SQLite failed it, and leaves this process's locks in place", async () => {
+// Under Bun on macOS a refused read creates the missing -wal: storage-status-closed-wal.test.ts and
+// macos-bundled-sqlite.test.ts cover that with Apple's SQLite. This process runs under Node, where nothing is created.
+test("a read-only open SQLite refuses fails as SQLite failed it, creating nothing and leaving this process's locks in place", async () => {
 	const path = join(tempDirectory(), "store.sqlite");
 	// A connection of this process in the middle of a write, in the rollback journal: no -wal, no -shm.
 	const writer = new DatabaseSync(path);
 	try {
 		writer.exec("CREATE TABLE items (pid INTEGER NOT NULL); BEGIN IMMEDIATE; INSERT INTO items VALUES (1)");
-		refuseFirstReadOnlyRead(path, false);
+		refuseFirstReadOnlyRead();
 		await assert.rejects(openNodeSqliteDatabase(path, { readOnly: true }), (error: unknown) => {
 			assert.ok(error instanceof StorageUnavailableError);
 			assert.equal((error.cause as { errcode?: unknown }).errcode, 14);
 			return true;
 		});
-		assert.equal(existsSync(`${path}-wal`), false, "no -wal beside a store that isn't in WAL mode");
+		assert.equal(existsSync(`${path}-wal`), false, "no -wal was created");
 		assert.equal(writeLockFreeElsewhere(path), false, "another process took the write lock this process holds");
 	} finally {
 		writer.exec("ROLLBACK");
@@ -361,7 +350,8 @@ test.skipIf(process.platform === "win32")(
 			[at("links", "past-file"), "ENOTDIR"],
 		] as const;
 		for (const [path, code] of failures) {
-			assert.throws(() => realpathSync.native(path), { code }, `the system refuses ${path}`);
+			// The kernel's lookup is the reference: macOS's realpath(3) takes `file/..` as the folder the file is in.
+			assert.throws(() => statSync(path), { code }, `the system refuses ${path}`);
 			await assert.rejects(databaseRealPath(path), { code }, path);
 			assert.throws(() => databaseRealPathSync(path), { code }, path);
 		}
