@@ -1667,12 +1667,15 @@ export async function initSnapshotWorktreeInternal(
 			imageBytes: base.imageBytes,
 			updatedAt: new Date().toISOString(),
 		};
-		// Before the image path holds the fresh copy, nothing may still describe the image it replaces: a pending marker
-		// of a save that stopped before recording its generation, or the chain marker. Otherwise an init that stops after
+		// Before the image path holds the fresh copy, nothing may still describe the image it replaces: the chain marker,
+		// or a pending marker of a save that stopped before recording its generation. Otherwise an init that stops after
 		// the copy is in place (a failed mount, a crash) would leave a later save adopting that generation for the copy.
+		// The chain marker goes first: while the pending marker still names a listing, replacing the chain marker keeps
+		// it, so the pending marker can be put back whole if the copy never takes the image path. Until the pending marker
+		// is cleared, the image is still the one it describes.
 		const supersedeMarkers = async (): Promise<void> => {
-			await clearPendingSaveMarker(stateDir);
 			await writeChainMarker(stateDir, initMarker);
+			await clearPendingSaveMarker(stateDir);
 		};
 		try {
 			if (builtInController) await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain });
