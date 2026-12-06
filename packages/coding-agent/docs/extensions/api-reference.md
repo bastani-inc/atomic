@@ -521,6 +521,19 @@ During `session_start` on `/reload`, `appendEntry()`, `setSessionName()`, and `s
 await atomic.appendEntry("my-state", { count: 42 });
 ```
 
+### atomic.appendEntries(entries)
+
+Saves several custom entries in one write, in array order, each after the one before it on the branch. The session keeps all of them or none: if the write fails, the promise rejects and no entry is saved. Each entry needs a string `customType` (otherwise the call rejects with `TypeError` and saves none). Appending emits one `entry_appended` per entry, in order. An empty array saves nothing.
+
+Use it instead of calling `appendEntry()` in a loop when an extension saves many small entries at once. A busy session then pays one write for the batch instead of one per entry, so saves keep up. For example, Intercom saves the messages that arrive during a slow write together in the next one:
+
+```typescript
+await atomic.appendEntries([
+  { customType: "my-state", data: { count: 42 } },
+  { customType: "my-state", data: { count: 43 } },
+]);
+```
+
 ### atomic.registerEntryRenderer(customType, renderer)
 
 Registers a TUI renderer for durable custom entries created by `atomic.appendEntry()`. `Ctrl+O` or clicking the entry in fullscreen mode switches `expanded`:

@@ -75,6 +75,9 @@ const pi = {
 	registerCommand() {},
 	registerShortcut() {},
 	registerMessageRenderer() {},
+	async appendEntries(entries: readonly { customType: string; data?: object }[]) {
+		for (const { customType, data } of entries) await this.appendEntry(customType, data);
+	},
 	async appendEntry(customType: string, data?: object) {
 		entries.push({ type: "custom", customType, data });
 	},

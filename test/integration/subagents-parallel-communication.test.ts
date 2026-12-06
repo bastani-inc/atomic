@@ -135,6 +135,7 @@ function fixture(wait: { kind: "background" } | undefined, owned = true, resourc
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		sendMessage(value: { details: { message: Message } }) {
 			surfaced.push(value.details.message);
 			changed();
@@ -288,6 +289,7 @@ function fixture(wait: { kind: "background" } | undefined, owned = true, resourc
 				registered = tool;
 			},
 			async appendEntry() {},
+			async appendEntries() {},
 		};
 		if (kind === "intercom")
 			registerIntercomTool(

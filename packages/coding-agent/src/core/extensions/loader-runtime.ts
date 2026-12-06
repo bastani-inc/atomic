@@ -70,6 +70,7 @@ export function createExtensionRuntime(): ExtensionRuntime {
 		sendMessages: notInitialized,
 		sendUserMessage: notInitialized,
 		appendEntry: notInitialized,
+		appendEntries: notInitialized,
 		setSessionName: notInitialized,
 		getSessionName: notInitialized,
 		setLabel: notInitialized,

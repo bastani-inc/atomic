@@ -5,6 +5,7 @@
 ### Breaking Changes
 
 - `ExtensionAPI` has a new required method, `callMcpTool()`, so TypeScript code that implements `ExtensionAPI` itself, such as a test double, must add it ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
+- `ExtensionAPI` has a new required method, `appendEntries()`, so TypeScript code that implements `ExtensionAPI` itself, such as a test double, must add it
 - `atomic.getMcpServerContributions()` returns copies of the contributions, so changing them no longer changes the session's MCP servers ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
 - `getDefaultSessionDirPath(cwd)` and the per-project folders of a `JsonlSessionStore` opened without `exactDirectory` add a hash of the working directory to the folder name, such as `--work-a-b--812eaaeb954a` for `/work/a-b`; on Windows the whole name is lowercase. If your code builds these folder names itself, call `getDefaultSessionDirPath()` instead. Sessions in folders named by earlier versions stay where they are and still load ([#7117](https://github.com/bastani-inc/atomic/pull/7117))
 
@@ -22,6 +23,7 @@
 - Added `extensionAccess` to the global `mcp.json`, which lets an extension package that your user settings install, named by its `packages` entry, call named servers of that file with `atomic.callMcpTool()`; none by default, and shown in `atomic mcp list` and `/mcp` ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
 - A streamable HTTP MCP server's tool result marked `isError` keeps only its text blocks and structured content, and its JSON-RPC errors' `data` has the request's credentials removed from its keys and values at any depth, or is dropped ([#7066](https://github.com/bastani-inc/atomic/pull/7066))
 - Added `--oauth-scope <scopes>` and repeatable `--tool-exposure <TOOL=MODE>` to `atomic mcp add`, which write `oauth.scope` and `toolExposure` ([#7094](https://github.com/bastani-inc/atomic/pull/7094))
+- Added `atomic.appendEntries(entries)`, the batch partner of `atomic.appendEntry()`: it saves several custom entries in one write, in array order, and the session keeps all of them or none. An extension that saves many small entries at once, such as Intercom saving arriving messages, pays one write for the batch instead of one per entry
 
 ### Changed
 

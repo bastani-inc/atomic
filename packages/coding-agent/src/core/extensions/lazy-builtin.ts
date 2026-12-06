@@ -391,6 +391,7 @@ const FENCED_ACTION_PROPS: ReadonlySet<string | symbol> = new Set([
 	"sendMessages",
 	"sendUserMessage",
 	"appendEntry",
+	"appendEntries",
 	"setSessionName",
 	"setLabel",
 	"setActiveTools",

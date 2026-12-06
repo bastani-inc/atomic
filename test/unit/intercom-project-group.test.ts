@@ -283,6 +283,7 @@ function loadExtension() {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => undefined,
 		events: createEventBus(),
 	};
@@ -501,6 +502,7 @@ describe("joining a group directly (#4320)", () => {
 			{
 				registerTool: (registered: IntercomTool) => tools.set(registered.name, registered),
 				async appendEntry() {},
+				async appendEntries() {},
 			} as never,
 			{
 				ensureConnected: async () => client,

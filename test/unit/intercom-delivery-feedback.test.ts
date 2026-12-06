@@ -48,6 +48,7 @@ async function fixture() {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => undefined,
 		sendMessage: send,
 		sendMessages: (messages: Array<{ content: string }>, options?: SendMessageOptions) => {

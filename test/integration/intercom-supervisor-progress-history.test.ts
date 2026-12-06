@@ -43,6 +43,7 @@ function fixture() {
 		registerCommand() {},
 		registerShortcut() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => undefined,
 		registerMessageRenderer(name: string, render: Parameters<ExtensionAPI["registerMessageRenderer"]>[1]) {
 			renderers.set(name, render);

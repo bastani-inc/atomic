@@ -73,6 +73,7 @@ export type {
 	// Re-exports
 	AgentToolResult,
 	AgentToolUpdateCallback,
+	AppendEntriesHandler,
 	AppendEntryHandler,
 	// App keybindings (for custom editors)
 	AppKeybinding,

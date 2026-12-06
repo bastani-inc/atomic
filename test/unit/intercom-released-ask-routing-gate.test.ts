@@ -68,6 +68,7 @@ async function startedTools(connect = true): Promise<Map<string, ToolDefinition>
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => undefined,
 		events: createEventBus(),
 	} as never);

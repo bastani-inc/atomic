@@ -48,6 +48,7 @@ function loadGeneration(events: ReturnType<typeof createEventBus>) {
 		registerShortcut() {},
 		registerMessageRenderer() {},
 		async appendEntry() {},
+		async appendEntries() {},
 		getSessionName: () => undefined,
 		events,
 	};
