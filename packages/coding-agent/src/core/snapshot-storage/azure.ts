@@ -122,6 +122,8 @@ interface AzureHttpError extends Error {
 	readonly statusCode?: number;
 	readonly errorCode?: string;
 	readonly retryAfter?: string;
+	/** Azure's `AuthenticationErrorDetail`, read only to classify the answer and never shown. */
+	readonly authDetail?: string;
 }
 
 interface AzureRawObjectMeta {
@@ -215,12 +217,22 @@ function extractXmlTag(xml: string, tag: string): string | undefined {
 	return match ? unescapeXml(match[1]!) : undefined;
 }
 
-function parseAzureErrorBody(text: string): { readonly code?: string; readonly message?: string } {
-	const code = extractXmlTag(text, "Code");
-	const message = extractXmlTag(text, "Message");
+function parseAzureErrorBody(text: string): {
+	readonly code?: string;
+	readonly message?: string;
+	readonly detail?: string;
+} {
 	// Azure explains a refused SAS in AuthenticationErrorDetail, not in Message.
-	const detail = extractXmlTag(text, "AuthenticationErrorDetail");
-	return { code, message: detail === undefined ? message : `${message ?? ""} ${detail}`.trim() };
+	return {
+		code: extractXmlTag(text, "Code"),
+		message: extractXmlTag(text, "Message"),
+		detail: extractXmlTag(text, "AuthenticationErrorDetail"),
+	};
+}
+
+/** The text an Azure answer is classified by: its message and its authentication detail. */
+function azureAnswerText(err: AzureHttpError): string {
+	return `${err.message ?? ""} ${err.authDetail ?? ""}`.toLowerCase();
 }
 
 /** Codes a body-carrying answer can name more precisely than a HEAD answer, which has no body. */
@@ -308,7 +320,7 @@ function isExplicitlyExpiredAzureError(error: unknown): boolean {
 	const err = error as AzureHttpError | undefined;
 	const status = err?.statusCode;
 	if (status !== 401 && status !== 403) return false;
-	const msg = String(err?.message ?? "").toLowerCase();
+	const msg = azureAnswerText(err as AzureHttpError);
 	return (
 		msg.includes("expired") ||
 		msg.includes("lifetime validation failed") ||
@@ -322,7 +334,7 @@ function isExplicitlyExpiredAzureError(error: unknown): boolean {
 function isInvalidSasAzureError(error: unknown): boolean {
 	const err = error as AzureHttpError | undefined;
 	if (err?.statusCode !== 403 || err.errorCode !== "AuthenticationFailed") return false;
-	const msg = String(err.message ?? "").toLowerCase();
+	const msg = azureAnswerText(err);
 	return msg.includes("signature did not match") || msg.includes("not well formed") || msg.includes("is mandatory");
 }
 
@@ -646,6 +658,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						(err as { statusCode?: number }).statusCode = res.status;
 						(err as { errorCode?: string }).errorCode = errorCode;
 						(err as { retryAfter?: string }).retryAfter = res.headers.get("retry-after") ?? undefined;
+						(err as { authDetail?: string }).authDetail = parsedErr.detail;
 
 						if (
 							this.hostCredentials !== undefined &&

@@ -483,7 +483,13 @@ describe("snapshot storage error classification", () => {
 			});
 			closers.push(srv.close);
 			const store = await openAzure(srv.url);
-			await assert.rejects(() => store.head("manifests/a.json"), isStoreError("credentials-invalid", false));
+			const refusal = await store.head("manifests/a.json").then(
+				() => assert.fail("head should be refused"),
+				(err: unknown) => err,
+			);
+			assert.ok(isStoreError("credentials-invalid", false)(refusal));
+			const shown = `${(refusal as Error).message} ${String(((refusal as Error).cause as Error | undefined)?.message)}`;
+			assert.doesNotMatch(shown, /String to sign|Server failed to authenticate/u, "Azure's own text stays out");
 			assert.deepEqual(
 				srv.requests.map((r) => r.split(" ")[0]),
 				["HEAD", "GET"],
