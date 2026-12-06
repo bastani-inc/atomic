@@ -1488,4 +1488,19 @@ export interface WindowsProcessExitStatus {
   unknown: boolean
 }
 
+/**
+ * Walks the worktree mounted at `mount_point`, skipping the top-level entries named in `skip_at_top`, and returns the
+ * digest of its listing. Each entry is read with `lstat`, so a link it lists is recorded, not followed. Like the
+ * in-process walk, it opens folders by path, so a folder replaced by a link while the walk runs is read through that
+ * link. Runs on worker threads. Throws when any entry can't be read or a name isn't UTF-8, and off Linux and macOS.
+ */
+export declare function worktreeListing(mountPoint: string, skipAtTop: Array<string>): Promise<WorktreeListing>
+
+export interface WorktreeListing {
+  /** SHA-256 of the sorted listing lines, lowercase hex. */
+  digest: string
+  /** The newest change time in the listing, in nanoseconds since the epoch, as a decimal string. */
+  newestCtimeNs: string
+}
+
 export type YieldReason = 'explicit' | 'default-background' | 'elapsed' | 'intercom-coordination' | 'input-needed'
