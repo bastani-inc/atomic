@@ -148,9 +148,12 @@ function newWorkspace(prefix: string): Workspace {
 }
 
 /** Prepares a base and initializes `cwd` as a snapshot worktree, returning the base and its image path. */
-async function initWorktree(
-	ws: Workspace,
-): Promise<{ readonly baseId: string; readonly baseRawSha256: string; readonly imagePath: string }> {
+async function initWorktree(ws: Workspace): Promise<{
+	readonly chain: string;
+	readonly baseId: string;
+	readonly baseRawSha256: string;
+	readonly imagePath: string;
+}> {
 	const prepared = await prepareSnapshotBase({
 		imageSizeBytes: IMAGE_BYTES,
 		snapshots: ws.snapshots,
@@ -165,7 +168,12 @@ async function initWorktree(
 		env: {},
 	});
 	writeImageBlock(init.imagePath, 4096 * 3, 0x42);
-	return { baseId: prepared.base.baseId, baseRawSha256: prepared.base.rawSha256, imagePath: init.imagePath };
+	return {
+		chain: init.chain,
+		baseId: prepared.base.baseId,
+		baseRawSha256: prepared.base.rawSha256,
+		imagePath: init.imagePath,
+	};
 }
 
 type SnapshotEvent = Extract<AgentSessionEvent, { type: "snapshot_saved" | "snapshot_save_failed" }>;
@@ -326,7 +334,7 @@ describe("session snapshots at turn end, on save and on close", () => {
 	test("on platforms that must dismount the image, turn ends skip saving unless the mount controller can checkpoint", async () => {
 		if (process.platform === "linux") return;
 		const ws = newWorkspace("atomic-session-dismount-only-");
-		await initWorktree(ws);
+		const { chain } = await initWorktree(ws);
 		const { checkpoint: _checkpoint, release: _release, ...dismountOnly } = ws.snapshots.mountController!;
 		const { session, faux, events } = await openSession(ws, {
 			snapshots: { ...ws.snapshots, mountController: dismountOnly },
@@ -335,12 +343,12 @@ describe("session snapshots at turn end, on save and on close", () => {
 		await promptWithFileWrite(session, faux, "first");
 
 		assert.deepEqual(events, []);
-		assert.equal(storeHead(ws, session.sessionId), undefined);
+		assert.equal(storeHead(ws, chain), undefined);
 		const status = await session.snapshots.status();
 		assert.equal(status.turnEndSupported, false);
 	});
 
-	test("a file-writing turn saves one snapshot on the session's chain and records a pointer to it", async () => {
+	test("a file-writing turn saves one snapshot on the worktree's chain and records a pointer to it", async () => {
 		const ws = newWorkspace("atomic-session-turn-end-");
 		const base = await initWorktree(ws);
 		const { session, faux, events } = await openSession(ws, { snapshots: ws.snapshots });
@@ -353,11 +361,11 @@ describe("session snapshots at turn end, on save and on close", () => {
 		assert.equal(event.reason, "turn-end");
 		assert.equal(event.report.saved, true);
 		if (!event.report.saved) throw new Error("unreachable");
-		assert.equal(event.report.chain, session.sessionId);
+		assert.equal(event.report.chain, base.chain);
 		assert.equal(event.report.generation, 1);
 		assert.equal(event.report.baseId, base.baseId);
 
-		const head = storeHead(ws, session.sessionId);
+		const head = storeHead(ws, base.chain);
 		assert.equal(head?.generation, 1);
 		assert.equal(head?.snapshotId, event.report.snapshotId);
 
@@ -370,7 +378,7 @@ describe("session snapshots at turn end, on save and on close", () => {
 			{
 				version: 3,
 				snapshotId: event.report.snapshotId,
-				chain: session.sessionId,
+				chain: base.chain,
 				generation: 1,
 				storageUrl: ws.storageUrl,
 				manifestKey: `manifests/${event.report.snapshotId}.json`,
@@ -388,13 +396,13 @@ describe("session snapshots at turn end, on save and on close", () => {
 
 	test("an idle manual save records a snapshot and names its reason", async () => {
 		const ws = newWorkspace("atomic-session-manual-");
-		const { imagePath } = await initWorktree(ws);
+		const { chain, imagePath } = await initWorktree(ws);
 		const { session, events } = await openSession(ws, { snapshots: ws.snapshots });
 
 		const manual = await session.snapshots.save();
 		assert.equal(manual.saved, true, manual.saved ? "" : manual.error.message);
 		if (!manual.saved) throw new Error("unreachable");
-		assert.equal(manual.chain, session.sessionId);
+		assert.equal(manual.chain, chain);
 		assert.equal(manual.generation, 1);
 
 		writeImageBlock(imagePath, 4096 * 5, 0x43);
@@ -410,11 +418,11 @@ describe("session snapshots at turn end, on save and on close", () => {
 				["snapshot_saved", "release"],
 			],
 		);
-		assert.equal(storeHead(ws, session.sessionId)?.generation, 2);
+		assert.equal(storeHead(ws, chain)?.generation, 2);
 
 		const head = await session.snapshots.head();
 		assert.equal(head.saved, true);
-		assert.equal(head.chain, session.sessionId);
+		assert.equal(head.chain, chain);
 		if (head.saved) assert.equal(head.generation, 2);
 
 		const status = await session.snapshots.status();
@@ -422,13 +430,13 @@ describe("session snapshots at turn end, on save and on close", () => {
 		assert.equal(status.active, true);
 		assert.equal(status.source, "sdk");
 		assert.equal(status.storage, ws.storageUrl);
-		assert.equal(status.chain, session.sessionId);
+		assert.equal(status.chain, chain);
 		assert.equal(status.last?.generation, 2);
 	});
 
 	test("a save requested while a turn is running is refused as busy and stores nothing", async () => {
 		const ws = newWorkspace("atomic-session-busy-");
-		await initWorktree(ws);
+		const { chain } = await initWorktree(ws);
 		const { session, faux, events } = await openSession(ws, { snapshots: ws.snapshots });
 
 		let midTurn: SnapshotSaveReport | undefined;
@@ -453,15 +461,14 @@ describe("session snapshots at turn end, on save and on close", () => {
 			[["snapshot_save_failed", "manual"]],
 		);
 		assert.equal(events[0]!.report, midTurn);
-		assert.equal(storeHead(ws, session.sessionId), undefined);
+		assert.equal(storeHead(ws, chain), undefined);
 		assert.deepEqual(pointerEntries(session), []);
 	});
 
 	test("close with snapshots set to save records a release snapshot before the session ends", async () => {
 		const ws = newWorkspace("atomic-session-close-save-");
-		await initWorktree(ws);
+		const { chain } = await initWorktree(ws);
 		const { session, events } = await openSession(ws, { snapshots: ws.snapshots });
-		const chain = session.sessionId;
 
 		const report = await session.close({ snapshots: "save" });
 
@@ -477,15 +484,14 @@ describe("session snapshots at turn end, on save and on close", () => {
 
 	test("close without a save request ends the session without saving", async () => {
 		const ws = newWorkspace("atomic-session-close-skip-");
-		await initWorktree(ws);
+		const { chain } = await initWorktree(ws);
 		const skipped = await openSession(ws, { snapshots: ws.snapshots });
 		assert.equal(await skipped.session.close({ snapshots: "skip" }), undefined);
 		const plain = await openSession(ws, { snapshots: ws.snapshots });
 		assert.equal(await plain.session.close(), undefined);
 
 		assert.deepEqual([...skipped.events, ...plain.events], []);
-		assert.equal(storeHead(ws, skipped.session.sessionId), undefined);
-		assert.equal(storeHead(ws, plain.session.sessionId), undefined);
+		assert.equal(storeHead(ws, chain), undefined);
 	});
 
 	test("a save that asks to stop background work stops running background shells first; an ordinary save leaves them running", async () => {
@@ -533,7 +539,7 @@ describe("session snapshots at turn end, on save and on close", () => {
 
 	test("snapshots turned on for a live session over RPC start saving at turn end, and turning them off stops it", async () => {
 		const ws = newWorkspace("atomic-session-rpc-toggle-");
-		await initWorktree(ws);
+		const { chain } = await initWorktree(ws);
 		const { session, faux, events } = await openSession(ws, { snapshots: { ...ws.snapshots, on: false } });
 		const handler = createRpcCommandHandler({
 			runtimeHost: { services: { agentDir: ws.agentDir, cwd: ws.cwd } } as never,
@@ -558,7 +564,7 @@ describe("session snapshots at turn end, on save and on close", () => {
 		assert.ok(off?.success, JSON.stringify(off));
 		await promptWithFileWrite(session, faux, "off again");
 		assert.equal(events.length, 1);
-		assert.equal(storeHead(ws, session.sessionId)?.generation, 1);
+		assert.equal(storeHead(ws, chain)?.generation, 1);
 	});
 
 	test("an unusable storage setting skips turn-end saves, writes nothing, and is reported once when the session opens", async () => {
@@ -728,7 +734,7 @@ describe("snapshots are off unless a setting turns them on", () => {
 
 	test("a 0.10.31 snapshots.enabled stays ignored after snapshot storage is set, so a session still stores nothing", async () => {
 		const ws = newWorkspace("atomic-off-upgrade-enabled-storage-");
-		await initWorktree(ws);
+		const { chain } = await initWorktree(ws);
 		writeFileSync(
 			join(ws.agentDir, "settings.json"),
 			JSON.stringify({ ...SETTINGS_0_10_31, snapshots: { ...SNAPSHOTS_0_10_31, storage: ws.storageUrl } }),
@@ -745,7 +751,7 @@ describe("snapshots are off unless a setting turns them on", () => {
 		assert.equal(events.length, 0);
 		assert.equal(lastAssistantText(session), "wrote first");
 		assert.deepEqual(pointerEntries(session), []);
-		assert.equal(storeHead(ws, session.sessionId), undefined);
+		assert.equal(storeHead(ws, chain), undefined);
 		const status = await session.snapshots.status();
 		assert.equal(status.on, false);
 		assert.equal(status.active, false);
