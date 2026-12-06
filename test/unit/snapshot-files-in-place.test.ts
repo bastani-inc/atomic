@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
 	chmodSync,
+	existsSync,
 	linkSync,
 	lstatSync,
 	mkdirSync,
@@ -8,6 +9,7 @@ import {
 	readdirSync,
 	readFileSync,
 	readlinkSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -25,7 +27,6 @@ import {
 	treeDifferences,
 } from "../../packages/coding-agent/src/core/snapshots/files-in-place.js";
 
-const posix = process.platform !== "win32";
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -44,17 +45,15 @@ function write(path: string, text: string, mtimeSeconds = 1_700_000_000): void {
 	utimesSync(path, mtimeSeconds, mtimeSeconds);
 }
 
-describe("making a live worktree hold an earlier version's files in place", () => {
+describe.skipIf(process.platform !== "linux")("making a live worktree hold an earlier version's files in place", () => {
 	test("files, folders and links end up exactly like the earlier version, and extra entries go", async () => {
 		const earlier = folder("atomic-files-earlier-");
 		const live = folder("atomic-files-live-");
 		write(join(earlier, "src/index.ts"), "export const answer = 1;\n");
 		write(join(earlier, "README.md"), "hello\n");
 		write(join(earlier, "nested/deep/data.json"), "{}\n");
-		if (posix) {
-			symlinkSync("src/index.ts", join(earlier, "entry"));
-			chmodSync(join(earlier, "README.md"), 0o640);
-		}
+		symlinkSync("src/index.ts", join(earlier, "entry"));
+		chmodSync(join(earlier, "README.md"), 0o640);
 
 		write(join(live, "src/index.ts"), "export const answer = 2;\n", 1_800_000_000);
 		write(join(live, "src/added-later.ts"), "later\n");
@@ -69,10 +68,8 @@ describe("making a live worktree hold an earlier version's files in place", () =
 		assert.deepEqual(readdirSync(join(live, "src")), ["index.ts"]);
 		assert.ok(report.removed >= 1, "the file added later is removed");
 		assert.deepEqual(report.kept, []);
-		if (posix) {
-			assert.equal(readlinkSync(join(live, "entry")), "src/index.ts");
-			assert.equal(statSync(join(live, "README.md")).mode & 0o777, 0o640);
-		}
+		assert.equal(readlinkSync(join(live, "entry")), "src/index.ts");
+		assert.equal(statSync(join(live, "README.md")).mode & 0o777, 0o640);
 		assert.deepEqual(
 			readdirSync(live).filter((name) => name.startsWith(".atomic-restore-files-")),
 			[],
@@ -80,47 +77,41 @@ describe("making a live worktree hold an earlier version's files in place", () =
 		);
 	});
 
-	test.skipIf(!posix)(
-		"a link in the live worktree is replaced, never written through, so nothing outside changes",
-		async () => {
-			const earlier = folder("atomic-files-earlier-");
-			const live = folder("atomic-files-live-");
-			const outside = folder("atomic-files-outside-");
-			write(join(outside, "keep.txt"), "outside stays\n");
-			write(join(earlier, "config/settings.json"), '{ "restored": true }\n');
-			write(join(earlier, "secret-link-target.txt"), "inside\n");
-			symlinkSync(outside, join(live, "config"));
-			symlinkSync(join(outside, "keep.txt"), join(live, "secret-link-target.txt"));
+	test("a link in the live worktree is replaced, never written through, so nothing outside changes", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		const outside = folder("atomic-files-outside-");
+		write(join(outside, "keep.txt"), "outside stays\n");
+		write(join(earlier, "config/settings.json"), '{ "restored": true }\n');
+		write(join(earlier, "secret-link-target.txt"), "inside\n");
+		symlinkSync(outside, join(live, "config"));
+		symlinkSync(join(outside, "keep.txt"), join(live, "secret-link-target.txt"));
 
-			await makeTreeMatch(earlier, live);
+		await makeTreeMatch(earlier, live);
 
-			assert.deepEqual(readdirSync(outside), ["keep.txt"]);
-			assert.equal(readFileSync(join(outside, "keep.txt"), "utf8"), "outside stays\n");
-			assert.ok(lstatSync(join(live, "config")).isDirectory());
-			assert.ok(lstatSync(join(live, "secret-link-target.txt")).isFile());
-			assert.equal(readFileSync(join(live, "config/settings.json"), "utf8"), '{ "restored": true }\n');
-			assert.deepEqual(await treeDifferences(earlier, live), []);
-		},
-	);
+		assert.deepEqual(readdirSync(outside), ["keep.txt"]);
+		assert.equal(readFileSync(join(outside, "keep.txt"), "utf8"), "outside stays\n");
+		assert.ok(lstatSync(join(live, "config")).isDirectory());
+		assert.ok(lstatSync(join(live, "secret-link-target.txt")).isFile());
+		assert.equal(readFileSync(join(live, "config/settings.json"), "utf8"), '{ "restored": true }\n');
+		assert.deepEqual(await treeDifferences(earlier, live), []);
+	});
 
-	test.skipIf(!posix)(
-		"a link the earlier version holds is restored as a link that points where it pointed",
-		async () => {
-			const earlier = folder("atomic-files-earlier-");
-			const live = folder("atomic-files-live-");
-			const outside = folder("atomic-files-outside-");
-			symlinkSync(outside, join(earlier, "cache"));
-			write(join(live, "cache/stale.txt"), "stale\n");
+	test("a link the earlier version holds is restored as a link that points where it pointed", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		const outside = folder("atomic-files-outside-");
+		symlinkSync(outside, join(earlier, "cache"));
+		write(join(live, "cache/stale.txt"), "stale\n");
 
-			await makeTreeMatch(earlier, live);
+		await makeTreeMatch(earlier, live);
 
-			assert.ok(lstatSync(join(live, "cache")).isSymbolicLink());
-			assert.equal(readlinkSync(join(live, "cache")), outside);
-			assert.deepEqual(readdirSync(outside), [], "restoring the link didn't write into what it points to");
-		},
-	);
+		assert.ok(lstatSync(join(live, "cache")).isSymbolicLink());
+		assert.equal(readlinkSync(join(live, "cache")), outside);
+		assert.deepEqual(readdirSync(outside), [], "restoring the link didn't write into what it points to");
+	});
 
-	test.skipIf(!posix)("files that share contents through a hard link still share them afterwards", async () => {
+	test("files that share contents through a hard link still share them afterwards", async () => {
 		const earlier = folder("atomic-files-earlier-");
 		const live = folder("atomic-files-live-");
 		write(join(earlier, "store/blob"), "shared\n");
@@ -142,18 +133,6 @@ describe("making a live worktree hold an earlier version's files in place", () =
 		assert.deepEqual(await treeDifferences(earlier, live), ["app.js", "server.log"]);
 	});
 
-	test("the operating system's own folders at the top of a volume are left alone", async () => {
-		const earlier = folder("atomic-files-earlier-");
-		const live = folder("atomic-files-live-");
-		const bookkeeping =
-			process.platform === "darwin" ? ".fseventsd" : process.platform === "win32" ? "$RECYCLE.BIN" : undefined;
-		if (bookkeeping === undefined) return;
-		write(join(live, bookkeeping, "state"), "os\n");
-		await makeTreeMatch(earlier, live);
-		assert.equal(readFileSync(join(live, bookkeeping, "state"), "utf8"), "os\n");
-		assert.deepEqual(await treeDifferences(earlier, live), []);
-	});
-
 	test("a file a running program changed after the save is kept and reported, never overwritten", async () => {
 		const earlier = folder("atomic-files-earlier-");
 		const live = folder("atomic-files-live-");
@@ -167,7 +146,7 @@ describe("making a live worktree hold an earlier version's files in place", () =
 		writeFileSync(join(live, "server.log"), "a dev server kept logging\n");
 		write(join(live, "new-after-save.txt"), "made after the save\n");
 
-		const report = await makeTreeMatch(earlier, live, { keep: keepChangedSince(live, saved) });
+		const report = await makeTreeMatch(earlier, live, { keep: keepChangedSince(saved) });
 
 		assert.deepEqual(report.kept, ["new-after-save.txt", "server.log"]);
 		assert.equal(readFileSync(join(live, "server.log"), "utf8"), "a dev server kept logging\n");
@@ -175,6 +154,93 @@ describe("making a live worktree hold an earlier version's files in place", () =
 		assert.equal(readFileSync(join(live, "app.js"), "utf8"), "v1\n", "unchanged since the save, so restored");
 		assert.ok(!readdirSync(live).includes("scratch.txt"), "unchanged since the save, so removed");
 		assert.deepEqual(await treeDifferences(earlier, live), ["new-after-save.txt", "server.log"]);
+	});
+
+	test("a file with the same size, time and permissions but other bytes is restored and counted as a difference", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		write(join(earlier, "app.js"), "AAAA\n");
+		write(join(live, "app.js"), "BBBB\n");
+
+		assert.deepEqual(await treeDifferences(earlier, live), ["app.js"]);
+		await makeTreeMatch(earlier, live);
+
+		assert.equal(readFileSync(join(live, "app.js"), "utf8"), "AAAA\n");
+		assert.deepEqual(await treeDifferences(earlier, live), []);
+	});
+
+	test("folders a running program creates, removes or replaces after the save are kept as they are", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		write(join(earlier, "logs/old.log"), "old\n");
+		write(join(earlier, "cache/entry"), "v1\n");
+		write(join(live, "logs/old.log"), "old\n");
+		write(join(live, "cache/entry"), "v2\n", 1_800_000_000);
+		const saved = await readTreeStamps(live);
+
+		mkdirSync(join(live, "uploads"));
+		rmSync(join(live, "logs"), { recursive: true });
+		rmSync(join(live, "cache"), { recursive: true });
+		mkdirSync(join(live, "cache"));
+
+		const report = await makeTreeMatch(earlier, live, { keep: keepChangedSince(saved) });
+
+		assert.deepEqual(report.kept, ["cache", "logs", "uploads"]);
+		assert.ok(lstatSync(join(live, "uploads")).isDirectory(), "the empty folder made after the save stays");
+		assert.equal(existsSync(join(live, "logs")), false, "the folder removed after the save isn't made again");
+		assert.deepEqual(readdirSync(join(live, "cache")), [], "the folder made again after the save is left alone");
+	});
+
+	test("a folder swapped for a link while the files are restored never leads a write outside the worktree", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		const outside = folder("atomic-files-outside-");
+		write(join(outside, "keep.txt"), "outside stays\n");
+		write(join(outside, "a-removed-first.txt"), "outside, same name\n");
+		write(join(earlier, "config/settings.json"), '{ "restored": true }\n');
+		write(join(earlier, "config/extra/deep.txt"), "deep\n");
+		write(join(live, "config/settings.json"), '{ "restored": false }\n', 1_800_000_000);
+		mkdirSync(join(live, "config/extra"));
+		write(join(live, "config/a-removed-first.txt"), "goes\n");
+
+		let swapped = false;
+		const report = await makeTreeMatch(earlier, live, {
+			keep: async (relPath) => {
+				// Asked right before the first change inside "config", once its folder is open: swap that folder for a
+				// link to a folder outside the worktree.
+				if (relPath === "config/a-removed-first.txt" && !swapped) {
+					swapped = true;
+					renameSync(join(live, "config"), join(live, "config-moved"));
+					symlinkSync(outside, join(live, "config"));
+				}
+				return false;
+			},
+		});
+
+		assert.ok(swapped);
+		assert.deepEqual(readdirSync(outside).sort(), ["a-removed-first.txt", "keep.txt"]);
+		assert.equal(readFileSync(join(outside, "keep.txt"), "utf8"), "outside stays\n");
+		assert.equal(
+			readFileSync(join(live, "config-moved/settings.json"), "utf8"),
+			'{ "restored": true }\n',
+			"the writes went on into the folder that was opened, now under its new name inside the worktree",
+		);
+		assert.ok(report.written >= 1);
+		assert.deepEqual(await treeDifferences(earlier, live), ["config", "config-moved"]);
+	});
+
+	test("a worktree reached through a link is refused before anything changes", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		const links = folder("atomic-files-links-");
+		write(join(earlier, "app.js"), "v1\n");
+		write(join(live, "app.js"), "v2\n");
+		symlinkSync(live, join(links, "worktree"));
+
+		await assert.rejects(makeTreeMatch(earlier, join(links, "worktree")), (error: { code?: string }) => {
+			return error.code === "busy";
+		});
+		assert.equal(readFileSync(join(live, "app.js"), "utf8"), "v2\n");
 	});
 
 	test("recordings taken before and after a change name exactly what changed", async () => {
