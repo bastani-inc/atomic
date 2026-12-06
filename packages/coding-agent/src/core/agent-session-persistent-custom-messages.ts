@@ -271,6 +271,10 @@ export function recoverProtectedStreamingCustomMessages(
 	session: AgentSession,
 	pending: readonly PendingRecoveryDelivery[],
 ): number {
+	// The cards a restart left unread reach the model together, in one turn per lane, as they would have before it.
+	const batches = new Map<ProtectedDelivery, object>();
+	for (const delivery of ["steer", "followUp"] as const)
+		if (pending.filter((entry) => entry.delivery === delivery).length > 1) batches.set(delivery, {});
 	for (const entry of pending) {
 		const parsedTimestamp = Date.parse(entry.timestamp);
 		const reconciliation: CustomMessage = {
@@ -281,6 +285,8 @@ export function recoverProtectedStreamingCustomMessages(
 			details: { protectedReconciliationOf: entry.entryId } satisfies ProtectedReconciliationDetails,
 			timestamp: Number.isFinite(parsedTimestamp) ? parsedTimestamp : Date.now(),
 		};
+		const batch = batches.get(entry.delivery);
+		if (batch !== undefined) reconciliationBatches.set(reconciliation, batch);
 		protectedMessages(session).push({ message: reconciliation, delivery: entry.delivery, phase: "queued" });
 		session._queueAgentMessage(reconciliation, entry.delivery);
 	}
