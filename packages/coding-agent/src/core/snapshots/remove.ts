@@ -172,7 +172,11 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 	const headKey = chainHeadObjectKey(chain);
 	const { stateDir } = await resolveWorktreeStateDir(config.imageDir, cwd);
 	const localMarker = await readChainMarker(stateDir).catch(() => undefined);
-	const worktreeChain = localMarker?.chain === chain;
+	// The worktree saves to this chain only when its marker names the chain in this storage (a marker written before
+	// storage URLs were recorded counts as this storage, which only makes the removal ask for --force).
+	const worktreeChain =
+		localMarker?.chain === chain &&
+		(localMarker.storageUrl === undefined || localMarker.storageUrl === config.storage);
 	const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
 	try {
 		const headState = await store.getHead(chain, { signal: options.signal });
@@ -291,10 +295,17 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 				});
 			}
 		}
-		if (worktreeChain && localMarker && localMarker.generation > 0) {
-			// The head is gone: from now on the next save finds no head and, with generation 0 recorded, starts the chain
-			// afresh instead of refusing, also when deleting the manifests below fails and the removal is run again.
-			await writeChainMarker(stateDir, { ...localMarker, generation: 0, updatedAt: new Date().toISOString() });
+		// The head is gone: from now on the next save finds no head and, with generation 0 recorded, starts the chain
+		// afresh instead of refusing, also when deleting the manifests below fails and the removal is run again. Only a
+		// marker that still names this chain in this storage is reset.
+		const liveMarker = worktreeChain ? await readChainMarker(stateDir).catch(() => undefined) : undefined;
+		if (
+			liveMarker !== undefined &&
+			liveMarker.chain === chain &&
+			liveMarker.storageUrl === config.storage &&
+			liveMarker.generation > 0
+		) {
+			await writeChainMarker(stateDir, { ...liveMarker, generation: 0, updatedAt: new Date().toISOString() });
 		}
 		// The collector keeps every manifest whose chain has no head, so the removal deletes them. A failure here leaves
 		// the head removed; running the same command again deletes what is left.

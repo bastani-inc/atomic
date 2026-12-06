@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
@@ -150,6 +151,35 @@ describe("removing a chain", () => {
 			removeSnapshotChain({ chain: SOURCE, cwd: env.outside, noActiveWriters: true, ...env.common }),
 			(error) => isSnapshotError(error) && error.code === "no-chain",
 		);
+	});
+
+	test("a chain of the same name in other storage isn't this worktree's chain, and removing it leaves the worktree alone", async () => {
+		const env = await twoChains();
+		const other = {
+			...env.common.snapshots,
+			storage: pathToFileURL(join(env.sandbox.root, "other-store")).toString(),
+		};
+		await forkSnapshot({
+			fromChain: SOURCE,
+			chain: SOURCE,
+			fromSnapshots: env.common.snapshots,
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		const removed = await removeSnapshotChain({
+			chain: SOURCE,
+			cwd: env.mountA,
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(removed.worktreeChain, false);
+		assert.equal(removed.removed, true);
+		writeImageBlock(env.imageA, BLOCK * 9, 0xa9);
+		const next = await saveSnapshot({ cwd: env.mountA, chain: SOURCE, ...env.common });
+		if (!next.saved) throw next.error;
+		assert.equal(next.generation, 3);
 	});
 
 	test("a forced removal whose manifests fail to delete still lets the worktree's next save start the chain afresh", async () => {
