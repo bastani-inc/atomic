@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -157,6 +157,35 @@ describe("going back in a conversation and restoring that point's files", () => 
 		await session.navigateTree(leaf, { restoreFiles: true });
 		assert.equal(readFileSync(join(ws.cwd, "notes.txt"), "utf8"), "edited in a shell after the last save\n");
 		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v2\n");
+	});
+
+	test("a restore refused because another program uses the worktree moves only the conversation, and the files can follow later", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const ws = await snapshotWorktree(xfsRoot);
+		const { session, sessionManager, secondPrompt } = await sessionWithTwoSavedTurns(ws);
+		const program = spawn("sleep", ["300"], { cwd: ws.cwd, stdio: "ignore" });
+		cleanups.push(() => {
+			program.kill();
+		});
+
+		const refused = await session.navigateTree(secondPrompt, { restoreFiles: true });
+
+		assert.equal(refused.filesRestoreError?.code, "busy");
+		assert.match(refused.filesRestoreError?.message ?? "", new RegExp(`sleep \\(pid ${program.pid}\\)`));
+		assert.equal(refused.filesRestoreError?.previousGeneration, undefined, "no file changed");
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v2\n");
+		const here = sessionManager.getLeafId()!;
+		const saved = await session.snapshots.savedFilesAt(here);
+		assert.equal(saved?.generation, 1);
+		assert.equal(saved?.isCurrent, false, "the files here aren't the ones saved here");
+
+		program.kill();
+		await new Promise((resolve) => program.once("exit", resolve));
+		const later = await session.navigateTree(here, { restoreFiles: true });
+
+		assert.equal(later.filesRestored?.status, "restored");
+		assert.equal(readFileSync(join(ws.cwd, "app.js"), "utf8"), "v1\n");
 	});
 
 	test("asking for the saved files at an entry the session doesn't have is an error", async (context) => {
