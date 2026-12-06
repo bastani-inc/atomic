@@ -54,8 +54,11 @@ async function engineWithSubagents(count: number, checkEverySubagent: boolean) {
 		const sessionManager = SessionManager.inMemory();
 		const listeners = new Set<(event: AgentSessionEvent) => void>();
 		let running = true;
+		// The session the transcript names, which it can change in place.
+		const sessionIds = [sessionManager.getSessionId()];
 		const transcript: TaskTranscriptSource = Object.assign(sessionManager, {
-			getSessionFile: () => `/tmp/${sessionManager.getSessionId()}.jsonl`,
+			getSessionId: () => sessionIds.at(-1)!,
+			getSessionFile: () => `/tmp/${sessionIds.at(-1)}.jsonl`,
 			subscribe: (listener: (event: AgentSessionEvent) => void) => {
 				listeners.add(listener);
 				return () => listeners.delete(listener);
@@ -69,7 +72,10 @@ async function engineWithSubagents(count: number, checkEverySubagent: boolean) {
 		fixture.runners[index]!.context.bindTranscript(transcript);
 		return {
 			taskId: task.ref.taskId,
-			sessionId: sessionManager.getSessionId(),
+			sessionIds,
+			renameSession() {
+				sessionIds.push(`${sessionIds[0]}-${sessionIds.length}`);
+			},
 			lease: leases[index]!,
 			isRunning: () => running,
 			startTurn() {
@@ -127,11 +133,15 @@ async function engineWithSubagents(count: number, checkEverySubagent: boolean) {
 	await flush();
 	/** What the engine told the host, each notice by the index of the subagent it names. */
 	const notices = () =>
-		messages.flatMap((message) =>
-			message.type === "engine_agent_queue_invalidated"
-				? [`${children.findIndex((child) => child.sessionId === message.sessionId)}:${message.reason}`]
-				: [],
-		);
+		messages.flatMap((message) => {
+			if (message.type !== "engine_agent_queue_invalidated") return [];
+			const index = children.findIndex((child) => child.sessionIds.includes(message.sessionId));
+			const ids = children[index]?.sessionIds ?? [];
+			// Which of its child's sessions the notice names, and which session's file.
+			const session = ids.indexOf(message.sessionId);
+			const file = ids.findIndex((id) => message.sessionFile === `/tmp/${id}.jsonl`);
+			return [`${index}.${session}.${file}:${message.reason}`];
+		});
 	return { fixture, children, ownerSession, notices, ended };
 }
 
@@ -142,7 +152,7 @@ async function step(engine: Awaited<ReturnType<typeof engineWithSubagents>>, rng
 	const child = children[index]!;
 	const running = fixture.store.taskRecord(child.taskId)?.execution.kind === "running";
 	const source = ownerTaskViewSource(fixture.store);
-	switch (rng.int(10)) {
+	switch (rng.int(11)) {
 		case 0:
 		case 1:
 			// A report the owner refuses, as for a task that just ended, changes nothing.
@@ -186,6 +196,10 @@ async function step(engine: Awaited<ReturnType<typeof engineWithSubagents>>, rng
 			// The panel changes without the task list: an extension's row, say.
 			notifyAgentPanelChanged(ownerSession);
 			break;
+		case 9:
+			// The transcript names another session in place, with nothing else about its task changing.
+			child.renameSession();
+			break;
 		default:
 			child.intercomMessage();
 	}
@@ -222,4 +236,20 @@ test("activity from running subagents makes the engine check none of them", asyn
 	engine.fixture.store.drain();
 	await flush();
 	assert.equal(checks.mock.calls.length, 0, `subagents were checked ${checks.mock.calls.length} times`);
+});
+
+test("a transcript that names another session in place is followed from the next change on", async () => {
+	const engine = await engineWithSubagents(2, false);
+	const [child] = engine.children;
+	child!.renameSession();
+	// Progress from the subagent: a change to the task list that a check of it would come out of the same.
+	engine.fixture.runners[0]!.context.reportActivity({
+		reportId: "after-rename",
+		change: { kind: "metrics", elapsedMs: 1_000, tokenCount: 10 },
+	});
+	engine.fixture.store.drain();
+	await flush();
+	child!.intercomMessage();
+	await flush();
+	assert.deepEqual(engine.notices(), ["0.1.1:sent-elsewhere"]);
 });

@@ -73,7 +73,7 @@ interface TrackedChildTask {
 	/** What `followedSession` was looked up for: it is looked up again once the record or the owner's state changes. */
 	followedFor?: { readonly record: TaskRecord; readonly ownerState: OwnerSnapshot["state"] | undefined };
 	unsubscribeSession?: () => void;
-	/** The session id the followed transcript had when the task was last checked. */
+	/** The session id the followed transcript gave when it was last asked. */
 	followedSessionId?: string;
 	/** The store's panel revision and dismissed count when the task was last checked (see {@link StoreView}). */
 	checkedAt?: { readonly panelRevision: number; readonly dismissed: number };
@@ -230,6 +230,19 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 			});
 		};
 
+		/**
+		 * Ask a followed transcript for its session id and file again, as every check does: a transcript can change them
+		 * in place, with nothing else about its task changing.
+		 */
+		const refreshIdentity = (entry: TrackedChildTask): string | undefined => {
+			const sid = entry.followedSession?.getSessionId?.();
+			const sfile = entry.followedSession?.getSessionFile?.();
+			if (sid !== undefined) entry.sessionId = sid;
+			if (sfile !== undefined) entry.sessionFile = sfile;
+			entry.followedSessionId = sid;
+			return sid;
+		};
+
 		/** Check one subagent: follow its transcript and say what changed for its session since its last check. */
 		const syncTask = (
 			task: TaskRecord,
@@ -326,7 +339,7 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 			};
 			const ownerState = view.snapshot?.state;
 			// Most store changes are activity from running subagents, which changes none of what a check reads: then only
-			// the subagents that can change without the store are checked.
+			// the subagents that can change without the store are checked, and every transcript is asked for its session.
 			if (
 				stale.size === 0 &&
 				lastView !== undefined &&
@@ -334,9 +347,10 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 				lastView.panelRevision === view.panelRevision &&
 				lastView.dismissed === view.dismissed
 			) {
-				for (const taskId of [...watched]) {
-					const task = store.taskRecord(taskId);
+				for (const [taskId, entry] of [...tracked]) {
+					const task = watched.has(taskId) ? store.taskRecord(taskId) : undefined;
 					if (task !== undefined) syncTask(task, source, view, dismissedPanel);
+					else refreshIdentity(entry);
 				}
 				return;
 			}
@@ -359,7 +373,8 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 					existing.followedFor.ownerState === ownerState &&
 					existing.checkedAt?.panelRevision === view.panelRevision &&
 					existing.checkedAt.dismissed === view.dismissed;
-				if (!unchanged) syncTask(task, source, view, dismissedPanel);
+				if (unchanged && existing !== undefined) refreshIdentity(existing);
+				else syncTask(task, source, view, dismissedPanel);
 				const sid = tracked.get(taskId)?.followedSessionId;
 				if (sid !== undefined) liveSessions.add(sid);
 			}
