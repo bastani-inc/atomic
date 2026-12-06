@@ -2453,9 +2453,9 @@ async function setAsideBareEntries(
 
 /**
  * Moves `from` into `to` inside the mounted worktree: what isn't there yet, and files newer than the worktree's
- * (a file replaces the worktree's file or link, never follows it). A file where the worktree has a folder (or the
- * other way round), a file older than the worktree's, and anything that fails to move stay in `from`. Returns how
- * many entries were added or replaced and the paths that stayed (relative to the top of `from`).
+ * (a file replaces the worktree's file or link, never follows it; see `placeInWorktree`). A file where the worktree
+ * has a folder (or the other way round), a file older than the worktree's, and anything that fails to move stay in
+ * `from`. Returns how many entries were added or replaced and the paths that stayed (relative to the top of `from`).
  */
 async function mergeIntoWorktree(from: string, to: string, prefix = ""): Promise<{ moved: number; stayed: string[] }> {
 	let moved = 0;
@@ -2477,13 +2477,7 @@ async function mergeIntoWorktree(from: string, to: string, prefix = ""): Promise
 				stayed.push(...inner.stayed);
 				if (inner.stayed.length === 0) await rm(source, { recursive: true, force: true });
 			} else if (!src.isDirectory() && (dst === undefined || (!dst.isDirectory() && src.mtimeMs > dst.mtimeMs))) {
-				if (dst !== undefined) await rm(target, { force: true });
-				await cp(source, target, {
-					preserveTimestamps: true,
-					verbatimSymlinks: true,
-					errorOnExist: true,
-					force: false,
-				});
+				await placeInWorktree(source, target, src.isFile());
 				await rm(source, { force: true });
 				moved++;
 			} else {
@@ -2494,6 +2488,30 @@ async function mergeIntoWorktree(from: string, to: string, prefix = ""): Promise
 		}
 	}
 	return { moved, stayed };
+}
+
+/**
+ * Copies the file or link `source` to `target` in the worktree: first to a new name beside `target`, written to the
+ * disk, then renamed over `target`, so the worktree's own entry stays as it was until the copy is complete (a copy
+ * that fails leaves both). Renaming replaces a link at `target` instead of writing where it points.
+ */
+async function placeInWorktree(source: string, target: string, isFile: boolean): Promise<void> {
+	const staged = join(dirname(target), `.${basename(target)}.${randomUUID()}.atomic-merge`);
+	try {
+		await cp(source, staged, { preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
+		if (isFile) {
+			const handle = await open(staged, "r");
+			try {
+				await handle.sync();
+			} finally {
+				await handle.close();
+			}
+		}
+		await rename(staged, target);
+	} catch (error) {
+		await rm(staged, { force: true }).catch(() => {});
+		throw error;
+	}
 }
 
 /**
