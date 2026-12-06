@@ -141,6 +141,8 @@ interface Pipe {
 	latestSetAside(): boolean;
 	deliver(message: InteractiveEngineMessage): void;
 	commands: InteractiveEngineCommand[];
+	/** Hold the host's commands until released, as an engine busy with other work does. */
+	holdCommands(hold: boolean): void;
 	dispose(): void;
 }
 
@@ -151,6 +153,8 @@ async function pipe(frameDiffs = true): Promise<Pipe> {
 	const commands: InteractiveEngineCommand[] = [];
 	let drop = () => false;
 	let setAside = false;
+	let holding = false;
+	const heldCommands: InteractiveEngineCommand[] = [];
 	let rows: readonly Row[] = [];
 	const deliver = (message: InteractiveEngineMessage) => {
 		for (const listener of [...listeners]) listener(message);
@@ -176,7 +180,8 @@ async function pipe(frameDiffs = true): Promise<Pipe> {
 			const sent =
 				!frameDiffs && command.type === "engine_custom_render" ? { ...command, frameDiffs: undefined } : command;
 			commands.push(sent);
-			service.handleLine(serializeInteractiveEngineFrame(sent));
+			if (holding) heldCommands.push(sent);
+			else service.handleLine(serializeInteractiveEngineFrame(sent));
 		},
 	};
 	let hostComponent: Component | undefined;
@@ -222,6 +227,11 @@ async function pipe(frameDiffs = true): Promise<Pipe> {
 			drop = next;
 		},
 		latestSetAside: () => setAside,
+		holdCommands: (hold) => {
+			holding = hold;
+			if (!hold)
+				for (const command of heldCommands.splice(0)) service.handleLine(serializeInteractiveEngineFrame(command));
+		},
 		deliver,
 		dispose: () => {
 			controller.dispose();
@@ -307,6 +317,48 @@ describe("a component's frames between the engine and the host", () => {
 			assert.ok(
 				p.commands.filter((c) => c.type === "engine_custom_render").length > requests,
 				"the host asked for the whole frame again",
+			);
+		} finally {
+			p.dispose();
+		}
+	});
+
+	test("a whole frame the host sets aside does not make its stream the base of later changes", async () => {
+		const p = await pipe();
+		try {
+			const rows = Array.from({ length: 3 }, () => row());
+			p.setRows(rows);
+			assert.deepEqual(
+				hostLines(p),
+				rows.map((r) => r.text),
+			);
+			const held = p.engineFrames.at(-1);
+			assert.ok(held?.type === "engine_custom_frame" && held.frame !== undefined && held.stream !== undefined);
+			const other = `${held.stream}-other`;
+			// The host asks for a frame the engine has not answered yet.
+			p.holdCommands(true);
+			p.deliver({ type: "engine_custom_invalidate", componentId: held.componentId });
+			p.host().render(100);
+			// A preview frame the host's gate refuses: whole, of another stream, with the frame number the host holds.
+			p.deliver({ ...held, stream: other, lines: ["other 1", "other 2"], rowKeys: ["o1", "o2"], previewSeq: 99 });
+			p.deliver({
+				...held,
+				stream: other,
+				frame: held.frame + 1,
+				base: held.frame,
+				splice: { at: 0, remove: 0 },
+				lines: ["other 0"],
+				rowKeys: ["o0"],
+			});
+			// What the host draws before the engine answers: still the frame it holds, never rows of two streams.
+			assert.deepEqual(
+				p.host().render(100),
+				rows.map((r) => r.text),
+			);
+			p.holdCommands(false);
+			assert.deepEqual(
+				hostLines(p),
+				rows.map((r) => r.text),
 			);
 		} finally {
 			p.dispose();

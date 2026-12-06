@@ -174,6 +174,7 @@ class RemoteComponent implements Component {
 	private clearBufferedFrame(): void {
 		this.lines = [];
 		this.frame = undefined;
+		this.stream = undefined;
 		this.rowKeys = undefined;
 		this.layout = undefined;
 		this.scrollRequest = undefined;
@@ -580,7 +581,6 @@ class RemoteComponent implements Component {
 			lines = changed.lines;
 			rowKeys = changed.rowKeys;
 		}
-		this.stream = stream;
 		const decision = classifyWidgetFrame(this.previewGate, previewSeq);
 		if (decision === "drop") {
 			if (requestId === this.requestId) {
@@ -594,6 +594,7 @@ class RemoteComponent implements Component {
 		if (decision === "accept-staged") {
 			this.lines = lines;
 			this.frame = frame;
+			this.stream = stream;
 			this.rowKeys = rowKeys;
 			this.layout = layout;
 			this.scrollRequest = scrollRequest;
@@ -604,6 +605,7 @@ class RemoteComponent implements Component {
 		if (this.hiddenUpTo !== undefined && requestId > this.hiddenUpTo) this.showFramesAgain();
 		this.lines = lines;
 		this.frame = frame;
+		this.stream = stream;
 		this.rowKeys = rowKeys;
 		this.layout = layout;
 		this.scrollRequest = scrollRequest;
