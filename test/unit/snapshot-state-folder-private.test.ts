@@ -13,6 +13,10 @@ import {
 	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
+import {
+	evaluateWindowsDirectoryAbove,
+	type WindowsDirectorySecurity,
+} from "../../packages/coding-agent/src/core/tools/windows-directory-security.ts";
 
 /**
  * Snapshot state folders decide which disk image a save reads and a restore replaces. Atomic creates them private to
@@ -99,6 +103,21 @@ function localGroups(): { readonly privateGid?: number; readonly sharedGid?: num
 	}
 }
 const groupsHere = localGroups();
+
+/** A Windows security descriptor as the reader returns it: SDDL entries paired with their resolved SIDs, in order. */
+function windowsSecurity(ownerSid: string, dacl: string, sids: readonly string[]): WindowsDirectorySecurity {
+	const types = [...dacl.matchAll(/\(([AD]);/gu)].map((match) => match[1]);
+	return {
+		currentSid: ME,
+		ownerSid,
+		dacl,
+		accessRules: sids.map((sid, index) => ({ allow: types[index] === "A", sid })),
+	};
+}
+const ME = "S-1-5-21-1111111111-2222222222-3333333333-500";
+const TRUSTED_INSTALLER = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+const CAPABILITY =
+	"S-1-15-3-65536-1888954469-739942743-1668119174-2468466756-4239452838-1296943325-355587736-700089176";
 
 describe("snapshot state folders are private to this account", () => {
 	test("folders Atomic creates for markers are private, and markers in them are read back", async () => {
@@ -290,5 +309,82 @@ describe("snapshot state folders are private to this account", () => {
 		assert.ok(command, "the refusal names a PowerShell command");
 		execFileSync("powershell.exe", ["-NoProfile", "-Command", command], { windowsHide: true });
 		assert.equal((await readChainMarker(looseState))?.chain ?? "none", "none");
+	});
+
+	test("on Windows, the stock folders above a profile and a Dev Drive are accepted, and a folder others can rename is not", () => {
+		// C:\ as Windows ships it: TrustedInstaller owns it, Authenticated Users may create folders in it, and their
+		// Modify entry is inherit-only, so it applies to what is created inside, not to C:\ itself.
+		const systemDrive = windowsSecurity(
+			TRUSTED_INSTALLER,
+			`D:(A;OICIIO;SDGXGWGR;;;AU)(A;;LC;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)(A;;0x1000a1;;;${CAPABILITY})`,
+			["S-1-5-11", "S-1-5-11", "S-1-5-18", "S-1-5-32-544", "S-1-5-32-545", CAPABILITY],
+		);
+		assert.equal(evaluateWindowsDirectoryAbove(systemDrive, true), undefined);
+		const users = windowsSecurity(
+			"S-1-5-18",
+			"D:PAI(A;OICIIO;GXGR;;;WD)(A;;0x1200a9;;;WD)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)(A;OICIIO;GXGR;;;BU)",
+			["S-1-1-0", "S-1-1-0", "S-1-5-18", "S-1-5-32-544", "S-1-5-32-545", "S-1-5-32-545"],
+		);
+		assert.equal(evaluateWindowsDirectoryAbove(users, false), undefined);
+		// The profile names an Azure VM's user with the built-in administrator's alias LA; the resolved rules spell it out.
+		const profile = windowsSecurity("S-1-5-32-544", "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;LA)", [
+			"S-1-5-18",
+			"S-1-5-32-544",
+			ME,
+		]);
+		assert.equal(evaluateWindowsDirectoryAbove(profile, false), undefined);
+		const devDrive = windowsSecurity(
+			"S-1-5-32-544",
+			"D:(A;OICI;0x1200a9;;;WD)(A;OICIIO;GA;;;CO)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;CI;LC;;;BU)(A;OICI;0x1200ab;;;BU)",
+			["S-1-1-0", "S-1-3-0", "S-1-5-18", "S-1-5-32-544", "S-1-5-32-545", "S-1-5-32-545"],
+		);
+		assert.equal(evaluateWindowsDirectoryAbove(devDrive, true), undefined);
+		// A folder made at the top of C:\ inherits Modify for Authenticated Users, and Modify includes DELETE.
+		const madeAtTop = windowsSecurity(ME, "D:(A;ID;0x1301bf;;;AU)(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)", [
+			"S-1-5-11",
+			"S-1-5-18",
+			"S-1-5-32-544",
+		]);
+		assert.deepEqual(evaluateWindowsDirectoryAbove(madeAtTop, false), { kind: "delete", sid: "S-1-5-11" });
+		// DELETE on a drive's root folder renames nothing.
+		assert.equal(evaluateWindowsDirectoryAbove(madeAtTop, true), undefined);
+	});
+
+	test("on Windows, a right that lets another account remove what a folder above holds, or grant itself that, is refused", () => {
+		const users = "S-1-5-32-545";
+		const authenticated = "S-1-5-11";
+		const cases: [string, string, ReturnType<typeof evaluateWindowsDirectoryAbove>][] = [
+			["(A;;DT;;;BU)", users, { kind: "delete-child", sid: users }],
+			["(A;;0x1200e9;;;BU)", users, { kind: "delete-child", sid: users }],
+			["(A;;WD;;;WD)", "S-1-1-0", { kind: "permissions", sid: "S-1-1-0" }],
+			["(A;;WO;;;AU)", authenticated, { kind: "permissions", sid: authenticated }],
+			["(A;;GA;;;AU)", authenticated, { kind: "permissions", sid: authenticated }],
+			["(A;;FA;;;S-1-5-21-9-9-9-1001)", "S-1-5-21-9-9-9-1001", { kind: "permissions", sid: "S-1-5-21-9-9-9-1001" }],
+			// Creating files and folders removes nothing that is already there.
+			["(A;;0x1200ab;;;BU)", users, undefined],
+			["(A;;GW;;;BU)", users, undefined],
+			// A deny entry only takes access away; an inherit-only entry applies to new entries only.
+			["(D;;FA;;;WD)", "S-1-1-0", undefined],
+			["(A;OICIIO;FA;;;AU)", authenticated, undefined],
+			// Anything Atomic can't read is refused: an unknown right, an object entry, or an entry and its resolved rule
+			// that name different accounts.
+			["(A;;ZZ;;;BU)", users, { kind: "unverified" }],
+			["(OA;;FA;;;BU)", users, { kind: "unverified" }],
+			["(A;;FA;;;S-1-5-11)", users, { kind: "unverified" }],
+		];
+		for (const [entry, sid, expected] of cases) {
+			const security = windowsSecurity("S-1-5-18", `D:(A;OICI;FA;;;SY)${entry}`, ["S-1-5-18", sid]);
+			assert.deepEqual(evaluateWindowsDirectoryAbove(security, false), expected, entry);
+		}
+		assert.deepEqual(
+			evaluateWindowsDirectoryAbove(windowsSecurity("S-1-5-20", "D:(A;OICI;FA;;;SY)", ["S-1-5-18"]), true),
+			{
+				kind: "owner",
+				sid: "S-1-5-20",
+			},
+		);
+		assert.deepEqual(evaluateWindowsDirectoryAbove(windowsSecurity("S-1-5-18", "", []), true), {
+			kind: "unverified",
+		});
 	});
 });
