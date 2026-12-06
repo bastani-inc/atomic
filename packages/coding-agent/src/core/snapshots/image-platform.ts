@@ -1901,6 +1901,7 @@ function createWindowsMountController(): SnapshotMountController {
 				const own = chainVhdxIdentity(chain);
 				const foreign =
 					identity.diskGuid !== own.diskGuid ||
+					identity.virtualDiskId !== own.virtualDiskId ||
 					identity.partitions.some((p) => p.uniqueGuid !== own.partitionGuid(p.index));
 				if (foreign && !(await isImageAttached(imagePath))) {
 					await setVhdxIdentity(imagePath, own);

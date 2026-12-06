@@ -7,6 +7,7 @@ import { afterEach, describe, test } from "vitest";
 import {
 	chainVhdxIdentity,
 	gptCrc32,
+	gptWriteOrder,
 	readGuid,
 	readVhdxIdentity,
 	setVhdxIdentity,
@@ -390,6 +391,32 @@ describe("VHDX disk identity", () => {
 		const crc = check.readUInt32LE(16);
 		check.writeUInt32LE(0, 16);
 		assert.equal(gptCrc32(check), crc);
+	});
+
+	test("a torn primary is written first while the backup is the only whole copy; otherwise the backup goes first", () => {
+		assert.deepEqual(gptWriteOrder(false), ["primary", "backup"]);
+		assert.deepEqual(gptWriteOrder(true), ["backup", "primary"]);
+	});
+
+	test("an image whose only whole copy is the backup is repaired, and both copies end up whole", async () => {
+		const image = buildVhdx();
+		const file = readFileSync(image);
+		file.fill(0, LAYOUT.primaryHeader, LAYOUT.primaryHeader + SECTOR);
+		writeFileSync(image, file);
+
+		await setVhdxIdentity(image, chainVhdxIdentity("chain-a"));
+
+		const after = readFileSync(image);
+		const primary = after.subarray(LAYOUT.primaryHeader, LAYOUT.primaryHeader + SECTOR);
+		assert.equal(primary.toString("latin1", 0, 8), "EFI PART");
+		assert.equal(primary.readBigUInt64LE(24), 1n);
+		assert.equal(primary.readBigUInt64LE(32), BigInt(LAST_LBA));
+		assert.equal(primary.readBigUInt64LE(72), 2n);
+		const check = Buffer.from(primary.subarray(0, 92));
+		const crc = check.readUInt32LE(16);
+		check.writeUInt32LE(0, 16);
+		assert.equal(gptCrc32(check), crc);
+		assert.equal((await readVhdxIdentity(image)).diskGuid, chainVhdxIdentity("chain-a").diskGuid);
 	});
 
 	test("refuses two whole copies that hold different partition tables, and leaves the image untouched", async () => {
