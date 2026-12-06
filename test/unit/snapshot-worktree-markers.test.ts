@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+	chmodSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -792,6 +793,41 @@ describe("stale temporary entries", () => {
 		assert.deepEqual(readdirSync(attached).sort(), ["copy.img", "mnt"]);
 		assert.deepEqual(readdirSync(live).sort(), ["copy.img", "mnt"]);
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"never enters a listing folder that is a link, a file, or a folder other accounts can change",
+		async () => {
+			const dir = makeTempDir();
+			const elsewhere = makeTempDir();
+			const dead = 2 ** 22 + 12345;
+			const tag = await tempOwnerTag();
+			// A link to another folder that holds what a listing folder would.
+			mkdirSync(join(elsewhere, "mnt"), { mode: 0o700 });
+			writeFileSync(join(elsewhere, "copy.img"), "not ours to remove");
+			const link = join(dir, `.atomic-listing-${dead}-${tag}-link`);
+			symlinkSync(elsewhere, link);
+			// A folder others can write to: anyone could have put a link in it.
+			const open = join(dir, `.atomic-listing-${dead}-${tag}-open`);
+			mkdirSync(join(open, "mnt"), { recursive: true });
+			chmodSync(open, 0o777);
+			writeFileSync(join(open, "copy.img"), "copy");
+			const file = join(dir, `.atomic-listing-${dead}-${tag}-file`);
+			writeFileSync(file, "a file, not a folder");
+			const reclaimed: string[] = [];
+
+			await sweepStalePidTempEntries(dir, ".atomic-listing-", {
+				reclaimStaleAttach: async (staging) => {
+					reclaimed.push(staging);
+				},
+			});
+
+			assert.deepEqual(reclaimed, []);
+			assert.deepEqual(readdirSync(elsewhere).sort(), ["copy.img", "mnt"]);
+			assert.ok(existsSync(link));
+			assert.deepEqual(readdirSync(open).sort(), ["copy.img", "mnt"]);
+			assert.ok(existsSync(file));
+		},
+	);
 
 	test("keeps entries another machine or process ID space made, whatever their process ID is here", async () => {
 		const dir = makeTempDir();
