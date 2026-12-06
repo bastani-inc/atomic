@@ -1487,3 +1487,81 @@ mod seek_probe_tests {
 		assert_eq!(actual, expected);
 	}
 }
+
+#[cfg(test)]
+mod window_tests {
+	use super::compute_aligned_window_end;
+
+	const MIB: u64 = 1024 * 1024;
+
+	#[test]
+	fn a_scan_window_is_at_most_4_mib_and_ends_on_a_block_boundary() {
+		// A whole 4 MiB window from the start of a larger file.
+		assert_eq!(compute_aligned_window_end(0, u64::MAX, 10 * MIB), 4 * MIB);
+		// A limit inside a block is rounded down to the block's start.
+		assert_eq!(compute_aligned_window_end(4096, 4096 + 5000, 10 * MIB), 8192);
+		// A limit inside the window's first block still takes that whole block.
+		assert_eq!(compute_aligned_window_end(4096, 4096 + 100, 10 * MIB), 8192);
+		// The file's end ends the window, aligned or not.
+		assert_eq!(compute_aligned_window_end(0, u64::MAX, 5000), 5000);
+		assert_eq!(compute_aligned_window_end(4096, 4096 + 100, 4096 + 50), 4096 + 50);
+	}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_seek_data_tests {
+	use std::fs::File;
+	use std::os::unix::fs::PermissionsExt;
+
+	use super::{linux_seek_data_trusted, probe_linux_seek_data};
+
+	fn temp_dir(name: &str) -> std::path::PathBuf {
+		let dir = std::env::temp_dir().join(format!("blockdiff-seek-{name}-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		dir
+	}
+
+	/// The descriptors of this process that name something in `dir`, as `/proc/self/fd` shows them.
+	fn descriptors_in(dir: &std::path::Path) -> usize {
+		std::fs::read_dir("/proc/self/fd")
+			.unwrap()
+			.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+			.filter(|target| target.starts_with(dir))
+			.count()
+	}
+
+	#[test]
+	fn file_systems_that_misreport_holes_are_never_trusted_and_the_known_local_ones_always_are() {
+		let dir = temp_dir("lists");
+		let file = File::create(dir.join("f")).unwrap();
+		// NFS and FUSE, by the magic numbers of linux/magic.h.
+		assert!(!linux_seek_data_trusted(&file, 0x6969));
+		assert!(!linux_seek_data_trusted(&file, 0x6573_5546));
+		// XFS and ext4.
+		assert!(linux_seek_data_trusted(&file, 0x5846_5342));
+		assert!(linux_seek_data_trusted(&file, 0xEF53));
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[test]
+	fn a_folder_that_reports_holes_exactly_passes_the_probe_and_leaves_nothing_behind() {
+		let dir = temp_dir("probe");
+		assert_eq!(probe_linux_seek_data(&dir), Some(true));
+		assert_eq!(descriptors_in(&dir), 0, "the probe closes its file");
+		assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the probe leaves no file");
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[test]
+	fn a_folder_no_probe_file_can_be_made_in_gives_no_verdict() {
+		let dir = temp_dir("readonly");
+		std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+		// Root can write anywhere, so only an unprivileged run can see the refusal.
+		if std::fs::File::create(dir.join("x")).is_err() {
+			assert_eq!(probe_linux_seek_data(&dir), None);
+		}
+		std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+}
