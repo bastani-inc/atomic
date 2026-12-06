@@ -172,21 +172,15 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 		// Dev Drive may refuse the setting; the clone then says whether the volume needed it.
 		let _ = set_integrity_information(&dest, &integrity);
 		dest.set_len(length)?;
-		// A clone region begins and ends on a cluster boundary and stays within the destination's end of file, so
-		// the clusters before the last partial one are cloned and that partial cluster's bytes are copied.
-		let aligned = length / cluster * cluster;
-		let most = (4u64 << 30) - cluster;
-		let mut offset = 0u64;
-		while offset < aligned {
-			let count = most.min(aligned - offset);
+		let (regions, tail) = clone_regions(length, cluster);
+		for (offset, count) in regions {
 			duplicate_extents(&src, &dest, offset, count)?;
-			offset += count;
 		}
 		copy_range(
 			|buf, at| src.seek_read(buf, at),
 			|buf, at| dest.seek_write(buf, at),
-			aligned,
-			length - aligned,
+			tail,
+			length - tail,
 		)?;
 		if !source_sparse {
 			set_sparse(&dest, false)?;
@@ -211,6 +205,23 @@ pub fn clone_file(source: &Path, destination: &Path) -> Result<bool, BlockdiffEr
 		));
 	}
 	Ok(true)
+}
+
+/// The regions to block-clone for a file of `length` bytes on a volume with `cluster`-byte clusters, as `(offset,
+/// count)` pairs, and the offset where the bytes to copy instead begin. Each region begins and ends on a cluster
+/// boundary, stays within the file, and is under 4 GiB; together they cover the whole clusters from the start of the
+/// file, and the bytes after them (less than one cluster) are copied.
+fn clone_regions(length: u64, cluster: u64) -> (Vec<(u64, u64)>, u64) {
+	let aligned = length / cluster * cluster;
+	let most = (4u64 << 30) - cluster;
+	let mut regions = Vec::new();
+	let mut offset = 0u64;
+	while offset < aligned {
+		let count = most.min(aligned - offset);
+		regions.push((offset, count));
+		offset += count;
+	}
+	(regions, aligned)
 }
 
 /// Copies `len` bytes at `offset` with `read_at` and writes them at the same offset with `write_at` (each takes a
@@ -471,24 +482,27 @@ mod tests {
 	#[test]
 	fn clone_file_shares_the_whole_file_where_the_volume_can_and_creates_nothing_elsewhere() {
 		let (dir, on_refs) = clone_test_dir("copy");
-		let source = dir.join("image.vhdx");
-		// Not a whole number of clusters: the last clone call runs past the end of the file.
-		let bytes = pattern(3 * 65_536 + 12_345);
-		fs::write(&source, &bytes).unwrap();
-		let dest = dir.join("clone.vhdx");
+		// Lengths that end inside a cluster (all of a 1-byte file; one byte past 4 KiB; part way into a 64 KiB
+		// cluster) and one that ends on a cluster boundary.
+		for length in [1, 4_097, 3 * 65_536 + 12_345, 2 * 65_536] {
+			let source = dir.join(format!("image-{length}.vhdx"));
+			let bytes = pattern(length);
+			fs::write(&source, &bytes).unwrap();
+			let dest = dir.join(format!("clone-{length}.vhdx"));
 
-		let cloned = clone_file(&source, &dest).unwrap();
+			let cloned = clone_file(&source, &dest).unwrap();
 
-		if on_refs {
-			assert!(cloned, "ATOMIC_BLOCKDIFF_REFS_DIR is on a volume that can't block-clone");
-		}
-		if cloned {
-			assert_eq!(fs::read(&dest).unwrap(), bytes);
-			// The clone is a file of its own: writing it leaves the source as it was.
-			fs::write(&dest, b"changed").unwrap();
-			assert_eq!(fs::read(&source).unwrap(), bytes);
-		} else {
-			assert!(!dest.exists());
+			if on_refs {
+				assert!(cloned, "ATOMIC_BLOCKDIFF_REFS_DIR is on a volume that can't block-clone");
+			}
+			if cloned {
+				assert_eq!(fs::read(&dest).unwrap(), bytes, "a clone of {length} bytes");
+				// The clone is a file of its own: writing it leaves the source as it was.
+				fs::write(&dest, b"changed").unwrap();
+				assert_eq!(fs::read(&source).unwrap(), bytes);
+			} else {
+				assert!(!dest.exists());
+			}
 		}
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -527,6 +541,40 @@ mod tests {
 		}
 		assert_eq!(fs::read(&dest).unwrap(), b"keep");
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn clone_regions_stay_on_cluster_boundaries_inside_the_file_and_leave_only_a_partial_cluster_to_copy()
+	 {
+		let gib = 1u64 << 30;
+		for cluster in [4_096u64, 65_536] {
+			for length in [0, 1, 4_095, 4_096, 4_097, 3 * 65_536 + 12_345, 4 * gib, 9 * gib + 5] {
+				let (regions, tail) = clone_regions(length, cluster);
+				let mut next = 0u64;
+				for (offset, count) in &regions {
+					assert_eq!(
+						*offset, next,
+						"regions follow each other from the start ({length}, {cluster})"
+					);
+					assert!(
+						*count > 0 && *count < 4 * gib,
+						"each region is under 4 GiB ({length}, {cluster})"
+					);
+					assert_eq!(offset % cluster, 0);
+					assert_eq!((offset + count) % cluster, 0, "each region ends on a cluster boundary");
+					assert!(
+						offset + count <= length,
+						"no region runs past the end of the file ({length}, {cluster})"
+					);
+					next = offset + count;
+				}
+				assert_eq!(tail, next, "the copied bytes start where the regions end");
+				assert!(
+					length - tail < cluster,
+					"only a partial cluster is copied ({length}, {cluster})"
+				);
+			}
+		}
 	}
 
 	#[test]
