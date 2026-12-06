@@ -199,19 +199,39 @@ describe("atomic storage and atomic intercom arguments", () => {
 		assert.match(help.out, /intercom upgrade/);
 		const extraUpgrade = await run((log, error) => runIntercomCommand(["upgrade", "now"], { agentDir, log, error }));
 		assert.equal(extraUpgrade.code, 2);
-		assert.equal(extraUpgrade.err, "Usage: atomic intercom upgrade");
+		assert.equal(
+			extraUpgrade.err,
+			'Unexpected argument "now" for "atomic intercom upgrade". Usage: atomic intercom upgrade',
+		);
 		const unknown = await run((log, error) => runIntercomCommand(["stop"], { agentDir, log, error }));
 		assert.equal(unknown.code, 2);
-		assert.match(unknown.err, /Unknown intercom command "stop"/);
+		assert.equal(
+			unknown.err,
+			'Unknown intercom command "stop". Use status, restart, or upgrade; see "atomic intercom --help".',
+		);
 		const extra = await run((log, error) => runIntercomCommand(["restart", "now"], { agentDir, log, error }));
 		assert.equal(extra.code, 2);
-		assert.equal(extra.err, "Usage: atomic intercom restart");
+		assert.equal(
+			extra.err,
+			'Unexpected argument "now" for "atomic intercom restart". Usage: atomic intercom restart',
+		);
 		const extraStatus = await run((log, error) => runIntercomCommand(["status", "now"], { agentDir, log, error }));
-		assert.deepEqual([extraStatus.code, extraStatus.err], [2, "Usage: atomic intercom status [--json]"]);
+		assert.deepEqual(
+			[extraStatus.code, extraStatus.err],
+			[2, 'Unexpected argument "now" for "atomic intercom status". Usage: atomic intercom status [--json]'],
+		);
+		const badOption = await run((log, error) => runIntercomCommand(["status", "--bogus"], { agentDir, log, error }));
+		assert.deepEqual(
+			[badOption.code, badOption.err],
+			[2, 'Unknown option --bogus for "atomic intercom status". Usage: atomic intercom status [--json]'],
+		);
 		const jsonRestart = await run((log, error) =>
 			runIntercomCommand(["restart", "--json"], { agentDir, log, error }),
 		);
-		assert.deepEqual([jsonRestart.code, jsonRestart.err], [2, "Usage: atomic intercom restart"]);
+		assert.deepEqual(
+			[jsonRestart.code, jsonRestart.err],
+			[2, 'Unknown option --json for "atomic intercom restart". Usage: atomic intercom restart'],
+		);
 	});
 });
 

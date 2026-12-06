@@ -105,6 +105,11 @@ async function queryBroker(
 	for (let attempt = 0; attempt < 2; attempt += 1) {
 		const pidBefore = await snapshotBrokerPidBeforeRequest(agentDir);
 		const answer = await controlRequest(socketPath, "broker_status", "broker_status", timeoutMs);
+		if (!answer.connected && answer.denied !== undefined) {
+			throw new Error(
+				`Can't open the Intercom broker socket ${socketPath} (${answer.denied}): another account owns it, or its permissions keep this account out, so whether a broker runs is unknown. Run Atomic as the account that started the broker, or give this account read and write access to the socket.`,
+			);
+		}
 		if (!answer.connected) return { query: { state: "stopped" } };
 		const reply = answer.reply;
 		if (typeof reply === "object" && reply !== null && !Array.isArray(reply) && isBrokerStatusReport(reply.report)) {

@@ -110,14 +110,17 @@ export async function runIntercomCommand(args: readonly string[], options: Inter
 		log(HELP);
 		return 0;
 	}
-	const json = command === "status" && rest.length === 1 && rest[0] === "--json";
-	if ((command !== "restart" && command !== "status" && command !== "upgrade") || (rest.length > 0 && !json)) {
+	if (command !== "restart" && command !== "status" && command !== "upgrade") {
 		error(
-			command === "restart" || command === "upgrade"
-				? `Usage: ${APP_NAME} intercom ${command}`
-				: command === "status"
-					? `Usage: ${APP_NAME} intercom status [--json]`
-					: `Unknown intercom command "${command}". Use "${APP_NAME} intercom --help" for usage.`,
+			`Unknown intercom command "${command}". Use status, restart, or upgrade; see "${APP_NAME} intercom --help".`,
+		);
+		return USAGE_EXIT_CODE;
+	}
+	const json = command === "status" && rest.length === 1 && rest[0] === "--json";
+	if (rest.length > 0 && !json) {
+		const extra = rest.find((arg) => !(command === "status" && arg === "--json")) ?? rest[0]!;
+		error(
+			`${extra.startsWith("-") ? `Unknown option ${extra}` : `Unexpected argument "${extra}"`} for "${APP_NAME} intercom ${command}". Usage: ${APP_NAME} intercom ${command}${command === "status" ? " [--json]" : ""}`,
 		);
 		return USAGE_EXIT_CODE;
 	}

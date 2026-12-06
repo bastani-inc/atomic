@@ -6,7 +6,8 @@ import { createMessageReader, type JsonWireValue, writeMessage } from "./framing
 export const BROKER_CONTROL_TIMEOUT_MS = 5_000;
 
 export type ControlReply =
-	| { readonly connected: false }
+	/** `denied`: the socket is there but this process may not open it (`EACCES` or `EPERM`), so it can't tell. */
+	| { readonly connected: false; readonly denied?: "EACCES" | "EPERM" }
 	| { readonly connected: true; readonly reply?: JsonWireValue; readonly timedOut?: true };
 
 /**
@@ -61,7 +62,15 @@ export function controlRequest(
 				() => finish({ connected }),
 			),
 		);
-		socket.on("error", () => finish(connected ? { connected } : { connected: false }));
+		socket.on("error", (error: NodeJS.ErrnoException) =>
+			finish(
+				connected
+					? { connected }
+					: error.code === "EACCES" || error.code === "EPERM"
+						? { connected: false, denied: error.code }
+						: { connected: false },
+			),
+		);
 		socket.on("close", () => finish(connected ? { connected } : { connected: false }));
 	});
 }

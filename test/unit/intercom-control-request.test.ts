@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import net from "node:net";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
@@ -195,6 +195,15 @@ describe("controlRequest over a socket the test drives", () => {
 		assert.equal(socket.destroyed, true);
 	});
 
+	test.each(["EACCES", "EPERM"] as const)(
+		"a socket this process may not open (%s) reports not connected and denied",
+		async (code) => {
+			const current = start(REQUEST_KINDS[0]);
+			socket.emit("error", Object.assign(new Error(`connect ${code}`), { code }));
+			assert.deepStrictEqual(await current.outcome(), { connected: false, denied: code });
+		},
+	);
+
 	test("a connection error after connecting reports connected without a reply", async () => {
 		const current = start(REQUEST_KINDS[0]);
 		current.connect();
@@ -293,6 +302,20 @@ describe("controlRequest against a real private socket", () => {
 			},
 		);
 	});
+
+	// An account's permissions don't bind root, and Windows pipes take no file mode.
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"a listening socket this account may not open reports denied, not stopped",
+		async () => {
+			const broker = await listen(() => {});
+			chmodSync(broker.path, 0o000);
+			assert.deepStrictEqual(
+				await controlRequest(broker.path, "broker_status", "broker_status", BROKER_CONTROL_TIMEOUT_MS),
+				{ connected: false, denied: "EACCES" },
+			);
+			assert.deepEqual(broker.received, []);
+		},
+	);
 
 	test("a socket path nothing listens on reports not connected", async () => {
 		assert.deepStrictEqual(

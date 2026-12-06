@@ -240,6 +240,22 @@ describe("atomic intercom status --json", () => {
 		assert.deepEqual(err, []);
 	});
 
+	test("reports a broker it may not ask as unknown and exits 1, in JSON and in text", async () => {
+		const denied = "Can't open the Intercom broker socket /run/broker.sock (EACCES): another account owns it";
+		const broker: IntercomBrokerControl = {
+			...control({ status: "not-running" }).control,
+			queryIntercomBroker: async () => {
+				throw new Error(denied);
+			},
+		};
+		const json = await intercom(["status", "--json"], broker);
+		assert.equal(json.code, 1);
+		assert.deepEqual(JSON.parse(json.out.join("\n")), { state: "unknown", error: denied });
+		const text = await intercom(["status"], broker);
+		assert.equal(text.code, 1);
+		assert.deepEqual(text.err, [`Error: ${denied}`]);
+	});
+
 	test("help lists the exit codes and keeps the upgrade line installers look for", async () => {
 		const { code, out } = await intercom(["--help"], control({ status: "not-running" }).control);
 		assert.equal(code, 0);
