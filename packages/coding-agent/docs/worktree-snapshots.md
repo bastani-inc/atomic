@@ -313,7 +313,7 @@ When you go back in a conversation, you can also take the worktree's files back 
 Before you begin:
 
 - Use Linux. On macOS and Windows, Atomic doesn't offer this yet (see [Restore files on macOS and Windows](#restore-files-on-macos-and-windows)).
-- Stop the dev servers, file watchers, editors, and other programs that use the worktree, and leave the worktree in your other shells. The shell you started Atomic from can stay where it is. If another program has a file open in the worktree, its current folder there, or its program file there, Atomic restores nothing and names it, for example `vim (pid 4127)`.
+- Stop the dev servers, file watchers, editors, and other programs that use the worktree, and leave the worktree in your other shells. The shell you started Atomic from can stay where it is. If another program has a file open in the worktree, its current folder there, or its program file there, Atomic restores nothing and names it, for example `vim (pid 4127)`. Atomic can only see the programs your account runs and may inspect, so stop programs that other accounts or containers run in the worktree yourself.
 
 To restore an earlier point's files from the terminal UI:
 

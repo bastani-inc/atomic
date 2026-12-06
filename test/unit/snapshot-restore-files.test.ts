@@ -218,6 +218,43 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		assert.equal(readFileSync(join(wt.cwd, report.keptIn, "kept/app.js"), "utf8"), "v2\n");
 	});
 
+	test("a copy that can't be detached stays with its folder, the other is detached, and the files are restored", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		let staging: string | undefined;
+		let holder: ChildProcess | undefined;
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+			onProgress: (progress) => {
+				if (progress.phase !== "checking" || staging !== undefined) return;
+				// A program sits in the copy being restored from, so detaching it fails.
+				staging = join(stateDir, readdirSync(stateDir).find((name) => name.startsWith(".atomic-restore-files-"))!);
+				holder = spawn("sleep", ["300"], { cwd: join(staging, "target", "files"), stdio: "ignore" });
+			},
+		});
+		cleanups.push(() => {
+			holder?.kill("SIGKILL");
+			spawnSync("sleep", ["0.5"]);
+			unmount(join(staging!, "target", "files"));
+		});
+
+		assert.equal(report.status, "restored", report.differences.join(", "));
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v1\n");
+		const mounts = readFileSync("/proc/self/mountinfo", "utf8");
+		assert.ok(mounts.includes(join(staging!, "target", "files")), "the busy copy stays attached");
+		assert.ok(!mounts.includes(join(staging!, "saved", "files")), "the other copy was still detached");
+		assert.equal(existsSync(join(staging!, "target", "generation.img")), true, "its folder stays");
+	});
+
 	test("the private copies a killed restore left are removed by the next one, and a running one's are not", async (context) => {
 		const xfsRoot = linuxXfsRoot();
 		if (xfsRoot === undefined) return context.skip();

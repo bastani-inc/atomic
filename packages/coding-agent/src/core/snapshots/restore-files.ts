@@ -219,6 +219,19 @@ interface SyncResult {
 	readonly savedGeneration: number | undefined;
 }
 
+/** Detaches every copy, each whatever happens to the others; returns the first failure. */
+async function detachEach(detachers: ReadonlyArray<() => Promise<void>>): Promise<unknown> {
+	let failure: unknown;
+	for (const detachOne of detachers) {
+		try {
+			await detachOne();
+		} catch (error) {
+			failure ??= error;
+		}
+	}
+	return failure;
+}
+
 /** Makes the mounted worktree at `cwd` hold `generation`'s files, through a private read-only copy. */
 async function syncFromGeneration(options: {
 	readonly cwd: string;
@@ -263,9 +276,6 @@ async function syncFromGeneration(options: {
 		};
 		const readOnlyFolder = await attachCopy("target", options.generation);
 		const savedFolder = await attachCopy("saved", options.savedGeneration);
-		const detach = async (): Promise<void> => {
-			for (const detachOne of detachers.splice(0)) await detachOne();
-		};
 		let result: SyncResult = { differences: [], programs: [], keptIn: undefined, savedGeneration: undefined };
 		let failure: unknown;
 		try {
@@ -317,22 +327,14 @@ async function syncFromGeneration(options: {
 		} catch (error) {
 			failure = error;
 		}
-		try {
-			await detach();
-		} catch (error) {
-			// The copy stays attached at its private folder; keep the folder so nothing is removed from under it.
-			keepStaging = true;
-			failure ??= error;
-		}
+		// A copy that stays attached keeps its private folder, so nothing is removed from under it; a later restore in
+		// this worktree removes it once this process has ended. The files are restored either way.
+		if ((await detachEach(detachers.splice(0))) !== undefined) keepStaging = true;
 		if (failure !== undefined) throw failure;
 		return result;
 	} catch (error) {
 		// A copy attached before a later step failed: detach it before its folder goes.
-		for (const detachOne of detachers.splice(0)) {
-			await detachOne().catch(() => {
-				keepStaging = true;
-			});
-		}
+		if ((await detachEach(detachers.splice(0))) !== undefined) keepStaging = true;
 		throw error;
 	} finally {
 		if (!keepStaging) await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
