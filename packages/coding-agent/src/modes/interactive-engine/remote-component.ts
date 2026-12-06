@@ -29,11 +29,12 @@ import { isSingleLeftClick } from "../interactive/components/single-click.ts";
 import { WheelScrollAccelerator } from "../interactive/components/wheel-scroll-accelerator.ts";
 import { AGENT_PANEL_WIDGET_KEY } from "../rpc/agent-panel-bridge.ts";
 import { applyFrameChange } from "./frame-change.ts";
-import { HeldViewport, type HostViewportFrame, type HostViewportMove } from "./host-viewport.ts";
+import { HeldViewport, type HostViewportFrame, type HostViewportMove, rowsChangeOf } from "./host-viewport.ts";
 import type { IsolatedInteractiveRuntime } from "./isolated-runtime.js";
 import type {
 	EngineBlockedStatus,
 	EngineHostRenderSettings,
+	FrameHunkFields,
 	FrameSplice,
 	InteractiveEngineMessage,
 	JsonValue,
@@ -570,6 +571,7 @@ class RemoteComponent implements Component {
 			...(renderSettings === undefined ? {} : { renderSettings }),
 			frameDiffs: true,
 			hostViewports: true,
+			frameHunks: true,
 			...(this.stream !== undefined && this.frame !== undefined
 				? { held: { stream: this.stream, frame: this.frame } }
 				: {}),
@@ -709,23 +711,25 @@ class RemoteComponent implements Component {
 		layout?: TranscriptFrameLayout,
 		previewSeq?: number,
 		stream?: string,
-		change?: { readonly base: number; readonly splice: FrameSplice },
+		change?: { readonly base: number; readonly splice?: FrameSplice; readonly hunks?: readonly FrameHunkFields[] },
 		viewport?: HostViewportFrame,
 	): void {
 		if (this.disposed || requestId < this.appliedRequestId) return;
 		let lines = frameLines;
 		let rowKeys = frameRowKeys;
-		if (change !== undefined) {
+		const hunks =
+			change === undefined
+				? undefined
+				: (change.hunks ?? [
+						{ at: change.splice?.at ?? 0, remove: change.splice?.remove ?? 0, count: frameLines.length },
+					]);
+		if (change !== undefined && hunks !== undefined) {
 			// A change applies only to the frame it was made to; anything else asks for the whole frame again.
 			const changed =
 				stream !== undefined && stream === this.stream && change.base === this.frame
 					? applyFrameChange(
 							{ lines: this.lines, rowKeys: this.rowKeys },
-							{
-								splice: change.splice,
-								lines: frameLines,
-								rowKeys: frameRowKeys ? [...frameRowKeys] : undefined,
-							},
+							{ hunks, lines: frameLines, rowKeys: frameRowKeys ? [...frameRowKeys] : undefined },
 						)
 					: undefined;
 			if (changed === undefined) {
@@ -745,15 +749,7 @@ class RemoteComponent implements Component {
 		}
 		this.appliedRequestId = requestId;
 		registerKittyImageLines(lines);
-		this.held.frame(
-			lines,
-			rowKeys,
-			viewport,
-			this.getRows(),
-			change === undefined
-				? undefined
-				: { at: change.splice.at, remove: change.splice.remove, insert: frameLines.length },
-		);
+		this.held.frame(lines, rowKeys, viewport, this.getRows(), hunks === undefined ? undefined : rowsChangeOf(hunks));
 		if (decision === "accept-staged") {
 			this.lines = lines;
 			this.frame = frame;
@@ -1300,8 +1296,8 @@ export class RemoteComponentController {
 					message.layout,
 					message.previewSeq,
 					message.stream,
-					message.base !== undefined && message.splice !== undefined
-						? { base: message.base, splice: message.splice }
+					message.base !== undefined && (message.splice !== undefined || message.hunks !== undefined)
+						? { base: message.base, splice: message.splice, hunks: message.hunks }
 						: undefined,
 					message.viewport,
 				);
