@@ -36,6 +36,7 @@ import {
 import { afterEach, describe, test, vi } from "vitest";
 import { detachedImageShowsListing } from "../../packages/coding-agent/src/core/snapshots/detached-image.js";
 import {
+	assertUnmountedFolder,
 	assignWorktreeImageIdentity,
 	attachedDiskImages,
 	attachImageReadOnly,
@@ -249,6 +250,17 @@ describe("read-only copies a killed restore left attached", () => {
 		]);
 	});
 
+	test("a folder tree is removed only when its folder is ordinary, with nothing mounted at it", async () => {
+		const root = makeTempDir("atomic-unmounted-folder-");
+		mkdirSync(join(root, "plain"));
+		await assertUnmountedFolder(join(root, "plain"));
+		await assertUnmountedFolder(join(root, "missing"));
+		if (process.platform !== "win32") {
+			symlinkSync(join(root, "plain"), join(root, "link"));
+			await assert.rejects(assertUnmountedFolder(join(root, "link")), /isn't a plain folder/u);
+		}
+	});
+
 	test.skipIf(process.platform !== "darwin")(
 		"on macOS the named copy is detached, and a folder holding another image is left as it is",
 		async () => {
@@ -276,6 +288,7 @@ describe("read-only copies a killed restore left attached", () => {
 			const detachOther = await attachImageReadOnly(other, "apfs-sparseimage", folder);
 			cleanups.push(() => detachOther().catch(() => {}));
 			await assert.rejects(detachLeftoverReadOnlyCopy(folder, ours, "apfs-sparseimage"), /leaves it attached/u);
+			await assert.rejects(assertUnmountedFolder(folder), /has something mounted at it/u);
 		},
 		120_000,
 	);
