@@ -144,3 +144,105 @@ test("HTML export calls a tool's renderers on the tool, so a renderer can read t
 	assert.ok(result?.collapsed?.includes("collapsed result of Labelled tool"), JSON.stringify(result));
 	assert.ok(result?.expanded?.includes("expanded result of Labelled tool"), JSON.stringify(result));
 });
+
+test("HTML export tells a renderer the state of the row it draws: a finished call, its collapsed and expanded result, and a failure", () => {
+	type Seen = Pick<
+		ToolRenderContext,
+		"executionStarted" | "argsComplete" | "showImages" | "isPartial" | "expanded" | "isError"
+	>;
+	const seen: Array<{ hook: string; context: Seen; options?: { expanded: boolean; isPartial: boolean } }> = [];
+	const record = (context: ToolRenderContext): Seen => ({
+		executionStarted: context.executionStarted,
+		argsComplete: context.argsComplete,
+		showImages: context.showImages,
+		isPartial: context.isPartial,
+		expanded: context.expanded,
+		isError: context.isError,
+	});
+	const tool: ToolDefinition = {
+		name: "recorded",
+		label: "Recorded",
+		description: "A tool whose renderers record what they are told",
+		parameters: Type.Object({}),
+		execute: async () => {
+			throw new Error("Rendering must not execute the tool");
+		},
+		renderCall: (_args, _theme, context) => {
+			seen.push({ hook: "call", context: record(context) });
+			return { render: () => ["call"], invalidate() {} };
+		},
+		renderResult: (_result, options, _theme, context) => {
+			seen.push({ hook: "result", context: record(context), options: { ...options } });
+			return { render: () => [options.expanded ? "expanded" : "collapsed"], invalidate() {} };
+		},
+	};
+	const renderer = createToolHtmlRenderer({ getToolRenderers: () => tool, theme: {} as Theme, cwd: process.cwd() });
+	renderer.renderCall("call-ok", "recorded", {});
+	renderer.renderResult("call-ok", "recorded", [], undefined, false);
+	renderer.renderResult("call-failed", "recorded", [], undefined, true);
+	const drawn = { executionStarted: true, argsComplete: true, showImages: false };
+	assert.deepEqual(seen, [
+		{ hook: "call", context: { ...drawn, isPartial: true, expanded: false, isError: false } },
+		{
+			hook: "result",
+			context: { ...drawn, isPartial: false, expanded: false, isError: false },
+			options: { expanded: false, isPartial: false },
+		},
+		{
+			hook: "result",
+			context: { ...drawn, isPartial: false, expanded: true, isError: false },
+			options: { expanded: true, isPartial: false },
+		},
+		{
+			hook: "result",
+			context: { ...drawn, isPartial: false, expanded: false, isError: true },
+			options: { expanded: false, isPartial: false },
+		},
+		{
+			hook: "result",
+			context: { ...drawn, isPartial: false, expanded: true, isError: true },
+			options: { expanded: true, isPartial: false },
+		},
+	]);
+});
+
+test("a renderer's invalidate redraws its row until the row is disposed", () => {
+	initTheme("dark");
+	let invalidate: (() => void) | undefined;
+	let requested = 0;
+	const tool: ToolDefinition = {
+		name: "live",
+		label: "Live",
+		description: "A tool whose result asks for redraws",
+		parameters: Type.Object({}),
+		execute: async () => {
+			throw new Error("Rendering must not execute the tool");
+		},
+		renderResult: (_result, _options, _theme, context) => {
+			invalidate = context.invalidate;
+			return { render: () => ["live"], invalidate() {} };
+		},
+	};
+	const row = new ToolExecutionComponent(
+		"live",
+		"call-live",
+		{},
+		{},
+		tool,
+		{
+			requestRender() {
+				requested++;
+			},
+		} as unknown as TUI,
+		process.cwd(),
+	);
+	row.updateResult({ content: [{ type: "text", text: "done" }], isError: false }, false);
+	row.render(80);
+	assert.ok(invalidate, "the renderer got its context");
+	const before = requested;
+	invalidate();
+	assert.equal(requested, before + 1, "a live row redraws when its renderer asks");
+	row.dispose();
+	invalidate();
+	assert.equal(requested, before + 1, "a disposed row ignores its renderer's requests");
+});
