@@ -1222,21 +1222,37 @@ pub fn apply_diff_portable(options: &ApplyOptions<'_>) -> Result<ApplyResult, Bl
 	let mut buf = vec![0u8; COPY_BUF_LEN];
 
 	let mut base_mode = None;
+	let mut used_reflink = false;
 	if let Some(base_path) = options.base_file {
 		let mut base = File::open(base_path).map_err(|err| {
 			BlockdiffError::io(format!("Failed to open base file '{}'", base_path.display()), err)
 		})?;
 		base_mode = file_permission_mode(&base);
-		// Copy and verify size + SHA-256 into the private temp file in one pass (no verify-then-copy race).
-		copy_and_verify_base(
-			&mut base,
+		// On a Windows volume that shares clusters (ReFS, Dev Drive), the temp file starts as a block clone of the base,
+		// checked by reading the clone back, instead of a copy.
+		#[cfg(windows)]
+		let cloned = super::windows::clone_base_into(
 			base_path,
 			temp.file_mut(),
 			&temp_path,
 			header.base_size,
 			options.expected_base_sha256,
-			&mut buf,
 		)?;
+		#[cfg(not(windows))]
+		let cloned = false;
+		if !cloned {
+			// Copy and verify size + SHA-256 into the private temp file in one pass (no verify-then-copy race).
+			copy_and_verify_base(
+				&mut base,
+				base_path,
+				temp.file_mut(),
+				&temp_path,
+				header.base_size,
+				options.expected_base_sha256,
+				&mut buf,
+			)?;
+		}
+		used_reflink = cloned;
 	}
 
 	// Unconditionally set exact target length to cover shrink, grow, and sparse initialization.
@@ -1269,7 +1285,7 @@ pub fn apply_diff_portable(options: &ApplyOptions<'_>) -> Result<ApplyResult, Bl
 		base_size: header.base_size,
 		range_count: header.ranges.len(),
 		diff_data_bytes,
-		used_reflink: false,
+		used_reflink,
 		target_sha256,
 	})
 }

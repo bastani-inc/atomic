@@ -120,6 +120,9 @@ export interface QuickImageCopyProbe {
 }
 
 const quickCopyProbeCache = new Map<string, QuickImageCopyProbe>();
+
+/** The largest cluster size a ReFS volume can have. */
+const REFS_LARGEST_CLUSTER_BYTES = 64 * 1024;
 const NO_REFLINK_ERROR_CODES = new Set(["EOPNOTSUPP", "ENOTSUP", "EXDEV", "EINVAL", "ENOSYS", "ENOTTY"]);
 
 async function nearestExistingDir(dir: string): Promise<string> {
@@ -145,20 +148,31 @@ export async function probeQuickImageCopy(dir: string): Promise<QuickImageCopyPr
 	if (cached) return cached;
 
 	let fsType: string | undefined;
+	let clusterBytes = 0;
 	try {
-		fsType = (await loadNativeBlockdiff().blockdiffProbe(probeDir)).fsType || undefined;
+		const capabilities = await loadNativeBlockdiff().blockdiffProbe(probeDir);
+		fsType = capabilities.fsType || undefined;
+		clusterBytes = capabilities.clusterSize;
 	} catch {
-		// File system type is only used in messages.
+		// The file system type is only used in messages, and the cluster size only sizes the Windows probe.
 	}
+	// On Windows the probe holds two whole clusters, at least the largest ReFS cluster size, and the native clone
+	// answers true only when it shared a cluster: a smaller file would only have its bytes copied.
+	const probeBytes = process.platform === "win32" ? 2 * Math.max(clusterBytes || 0, REFS_LARGEST_CLUSTER_BYTES) : 4096;
 	const source = join(probeDir, `.atomic-copy-probe-${await tempOwnerName()}-${randomUUID()}`);
 	const copy = `${source}.copy`;
 	let supported = false;
 	let definitive = true;
 	try {
-		await writeFile(source, Buffer.alloc(4096, 0x61), { flag: "wx", mode: 0o600 });
+		await writeFile(source, Buffer.alloc(probeBytes, 0x61), { flag: "wx", mode: 0o600 });
 		try {
-			await copyFile(source, copy, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
-			supported = true;
+			if (process.platform === "win32") {
+				// Windows copies by block cloning on ReFS and Dev Drive volumes, which Node's copyFile doesn't ask for.
+				supported = await loadNativeBlockdiff().blockdiffCloneFile(source, copy);
+			} else {
+				await copyFile(source, copy, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+				supported = true;
+			}
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			definitive = code !== undefined && NO_REFLINK_ERROR_CODES.has(code);
@@ -528,8 +542,14 @@ export async function cloneImageReflinkOrCopy(
 	let usedReflink = false;
 	try {
 		try {
-			await copyFile(srcPath, tmpPath, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
-			usedReflink = true;
+			if (process.platform === "win32") {
+				// A block clone on ReFS and Dev Drive volumes; `false` where the volume can't, so the copy below runs.
+				usedReflink = await loadNativeBlockdiff().blockdiffCloneFile(srcPath, tmpPath);
+				if (!usedReflink) throw Object.assign(new Error("this volume can't block-clone"), { code: "ENOTSUP" });
+			} else {
+				await copyFile(srcPath, tmpPath, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE_FORCE);
+				usedReflink = true;
+			}
 		} catch (reflinkErr) {
 			if (options.requireReflink) {
 				throw reflinkErr;
