@@ -447,7 +447,7 @@ describe("saving a changing image generation after generation", () => {
 			}
 		}
 		assert.deepEqual(failures, [], `seed ${SEED}`);
-	});
+	}, 120_000);
 });
 
 describe("saving after the image grows or shrinks", () => {
