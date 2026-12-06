@@ -5,14 +5,17 @@ import {
 	countIntercomLoss,
 	countNotices,
 	type Evidence,
+	type ExpectedFailures,
 	engineThreadShares,
 	exitCodeOf,
 	judge,
 	type NoticeReport,
+	outcomeOf,
 	renderSummary,
 	type StoredEntry,
 	slope,
 	type ThreadSample,
+	verdictOf,
 } from "../../scripts/perf/delivery-smoke/checks.js";
 
 const MB = 1048576;
@@ -100,7 +103,7 @@ test("a run with every guarantee kept passes every check and exits 0", () => {
 			["D5", true],
 		],
 	);
-	assert.equal(exitCodeOf(results), 0);
+	assert.equal(exitCodeOf(results, {}), 0);
 });
 
 /** For each check: evidence it passes on, evidence it fails on, and the same evidence missing. */
@@ -155,7 +158,7 @@ test("the smoke exits 1 whenever any check fails or has no data to decide, in ev
 		names.forEach((name, index) => {
 			assert.equal(results[name], choice[index] === 0, `${name} with variant ${choice[index]}`);
 		});
-		assert.equal(exitCodeOf(judge(input)), choice.every((value) => value === 0) ? 0 : 1);
+		assert.equal(exitCodeOf(judge(input), {}), choice.every((value) => value === 0) ? 0 : 1);
 		combinations++;
 	}
 	assert.equal(combinations, 2187);
@@ -458,14 +461,68 @@ test("a launch the command limit refused is left out, so its missing notice is n
 
 test("the job summary has one row per check with its verdict and numbers", () => {
 	const results = judge(evidence({ steer: { ...passing.steer, order: [2, 1, 3] } }));
-	const summary = renderSummary(results, {
-		heading: "Delivery smoke",
-		lines: ["Atomic 0.0.0, 20 background subagents."],
-	});
+	const summary = renderSummary(
+		results,
+		{},
+		{
+			heading: "Delivery smoke",
+			lines: ["Atomic 0.0.0, 20 background subagents."],
+		},
+	);
 	const lines = summary.split("\n");
 	assert.equal(lines[0], "## Delivery smoke: FAIL: D2");
 	assert.equal(lines.filter((line) => /^\| (run|engine|D[1-5]) \|/.test(line)).length, 7);
 	assert.match(summary, /\| D2 \| .* \| ❌ FAIL \| order \[2, 1, 3\]/);
 	assert.match(summary, /\| D4 \| .* \| ✅ PASS \| heap after a full collection m3 151 MB/);
 	assert.ok(lines.includes("Atomic 0.0.0, 20 background subagents."));
+});
+
+const KNOWN_BUGS: ExpectedFailures = { D3: "lost progress updates (fixed by #1)", D4: "heap leak (fixed by #2)" };
+
+test("a run passes when exactly the checks expected to fail fail, in every combination", () => {
+	const names = Object.keys(variants) as CheckName[];
+	let passingRuns = 0;
+	for (let code = 0; code < 2 ** names.length; code++) {
+		const failing = names.filter((_, index) => Math.floor(code / 2 ** index) % 2 === 1);
+		const input = evidence(Object.assign({}, ...failing.map((name) => variants[name][1])));
+		const shouldPass = names.every((name) => failing.includes(name) === (KNOWN_BUGS[name] !== undefined));
+		assert.equal(
+			exitCodeOf(judge(input), KNOWN_BUGS),
+			shouldPass ? 0 : 1,
+			`failing: ${failing.join(", ") || "none"}`,
+		);
+		if (shouldPass) passingRuns++;
+	}
+	assert.equal(passingRuns, 1, "only the run where D3 and D4 alone fail passes");
+});
+
+test("a check expected to fail that passes fails the run and says to remove its entry", () => {
+	const leakOnly = judge(evidence({ heap: variants.D4[1].heap }));
+	assert.deepEqual(
+		leakOnly.map((result) => outcomeOf(result, KNOWN_BUGS)),
+		["pass", "pass", "pass", "pass", "unexpected pass", "expected failure", "pass"],
+	);
+	const summary = renderSummary(leakOnly, KNOWN_BUGS, { heading: "Delivery smoke", lines: [] });
+	const lines = summary.split("\n");
+	assert.equal(lines[0], "## Delivery smoke: FAIL: D3 passed but is expected to fail");
+	assert.match(
+		summary,
+		/\| D3 \| .* \| ❌ PASS, but expected to fail: remove D3 from EXPECTED_FAILURES in checks\.ts \|/,
+	);
+	assert.match(summary, /\| D4 \| .* \| 🟡 FAIL, expected: heap leak \(fixed by #2\) \| heap after a full collection/);
+
+	const bothKnown = judge(
+		evidence({ heap: variants.D4[1].heap, intercom: { ...passing.intercom, progressMissing: 3 } }),
+	);
+	const passed = renderSummary(bothKnown, KNOWN_BUGS, { heading: "Delivery smoke", lines: [] }).split("\n")[0];
+	assert.equal(passed, "## Delivery smoke: PASS, with D3, D4 failing as expected");
+	assert.equal(exitCodeOf(bothKnown, KNOWN_BUGS), 0);
+
+	const withoutD3 = bothKnown.filter((result) => result.name !== "D3");
+	assert.equal(exitCodeOf(withoutD3, KNOWN_BUGS), 1, "a check expected to fail must run and fail");
+	assert.equal(verdictOf(withoutD3, KNOWN_BUGS), "FAIL: D3 is expected to fail but didn't run");
+
+	const alsoBroken = judge(evidence({ heap: variants.D4[1].heap, steer: undefined }));
+	const failed = renderSummary(alsoBroken, KNOWN_BUGS, { heading: "Delivery smoke", lines: [] }).split("\n")[0];
+	assert.equal(failed, "## Delivery smoke: FAIL: D2; D3 passed but is expected to fail");
 });
