@@ -6,7 +6,6 @@ import type { Jiti, JitiResolveOptions } from "jiti";
 import { createSessionCwdMatcherAsync } from "../../utils/canonical-path.ts";
 import { pathExists } from "../../utils/path-exists.ts";
 import { noteAtomicCredentialVariable } from "../atomic-credential-variables.ts";
-import { abortSnapshotCollectionsOn, runningSnapshotCollectionsOn } from "../worktree-snapshot/blob-store.ts";
 import type { SqliteDatabase, SqliteValue } from "./database.js";
 import {
 	StorageAdapterLoadError,
@@ -14,7 +13,6 @@ import {
 	StorageError,
 	type StorageFailureCause,
 	StorageUnavailableError,
-	StoreClosedError,
 } from "./errors.js";
 import { storageHomeDir, storageHomeDirAsync } from "./file-identity.js";
 import { openNodeSqliteDatabase } from "./node-sqlite.js";
@@ -387,19 +385,6 @@ export function adapterOpenContext(
 	};
 }
 
-async function closeAfterSnapshotCollections(database: SqliteDatabase): Promise<void> {
-	const running = runningSnapshotCollectionsOn(database.descriptor);
-	if (running.length === 0) return database.close();
-	abortSnapshotCollectionsOn(database.descriptor, new StoreClosedError(database.descriptor));
-	await Promise.all(running);
-	try {
-		await database.close();
-	} catch (cause) {
-		if (cause instanceof StorageError) throw cause;
-		throw new StorageUnavailableError(database.descriptor, cause as StorageFailureCause);
-	}
-}
-
 function withIdempotentClose<T extends { close(): Promise<void> }>(store: T, release?: () => Promise<void>): T {
 	const close = store.close.bind(store);
 	let closing: Promise<void> | undefined;
@@ -555,7 +540,7 @@ export const StorageProvider: new () => StorageProvider = class {
 		const release = async () => {
 			if (--entry.references === 0) {
 				if (this.databases.get(key) === entry) this.databases.delete(key);
-				await closeAfterSnapshotCollections(database);
+				await database.close();
 			}
 		};
 		try {

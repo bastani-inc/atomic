@@ -96,24 +96,11 @@ export function evaluateWindowsDirectorySecurity(security: WindowsDirectorySecur
 	if (!trusted(security.ownerSid)) {
 		return "it is owned by another account";
 	}
-	// `Get-Acl` renders a null DACL (everyone has full control) as an absent
-	// `D:` section; an empty DACL (`D:` with no ACEs) grants nobody anything
-	// and is fine.
-	const dacl = security.dacl.trim();
-	if (!dacl.startsWith("D:")) {
-		return "it has no access control list";
+	const parsed = daclAces(security.dacl);
+	if ("problem" in parsed) {
+		return parsed.problem;
 	}
-	let rest = dacl.slice(2);
-	const flagsEnd = rest.indexOf("(");
-	const flags = flagsEnd === -1 ? rest : rest.slice(0, flagsEnd);
-	if (!/^[A-Z]*$/.test(flags)) {
-		return "its access control list could not be parsed";
-	}
-	rest = flagsEnd === -1 ? "" : rest.slice(flagsEnd);
-	const aces = rest.match(/\([^()]*\)/g) ?? [];
-	if (aces.join("") !== rest) {
-		return "its access control list could not be parsed";
-	}
+	const { aces } = parsed;
 	for (const ace of aces) {
 		const type = ace.slice(1, -1).split(";")[0];
 		if (type !== "A" && type !== "D") {
@@ -137,6 +124,190 @@ export function evaluateWindowsDirectorySecurity(security: WindowsDirectorySecur
 		}
 		if (!trusted(rule.sid)) {
 			return "it grants access to another account";
+		}
+	}
+	return undefined;
+}
+
+/** The ACE strings of an SDDL DACL, such as `(A;OICI;FA;;;SY)`, or why they could not be read. */
+function daclAces(sddl: string): { aces: string[] } | { problem: string } {
+	// `Get-Acl` renders a null DACL (everyone has full control) as an absent
+	// `D:` section; an empty DACL (`D:` with no ACEs) grants nobody anything
+	// and is fine.
+	const dacl = sddl.trim();
+	if (!dacl.startsWith("D:")) {
+		return { problem: "it has no access control list" };
+	}
+	let rest = dacl.slice(2);
+	const flagsEnd = rest.indexOf("(");
+	const flags = flagsEnd === -1 ? rest : rest.slice(0, flagsEnd);
+	if (!/^[A-Z]*$/.test(flags)) {
+		return { problem: "its access control list could not be parsed" };
+	}
+	rest = flagsEnd === -1 ? "" : rest.slice(flagsEnd);
+	const aces = rest.match(/\([^()]*\)/g) ?? [];
+	if (aces.join("") !== rest) {
+		return { problem: "its access control list could not be parsed" };
+	}
+	return { aces };
+}
+
+/** One DACL entry with the rights it grants and whether it applies to the directory itself. */
+export interface WindowsAccessEntry {
+	allow: boolean;
+	sid: string;
+	/** The access mask, such as 0x1301bf for Modify. */
+	mask: number;
+	/** True when the entry only passes to folders and files created inside later (SDDL flag `IO`). */
+	inheritOnly: boolean;
+}
+
+/** SDDL right abbreviations (ConvertSecurityDescriptorToStringSecurityDescriptor writes a mask as these or as hex). */
+const SDDL_RIGHTS: Readonly<Record<string, number>> = {
+	GA: 0x10000000,
+	GR: 0x80000000,
+	GW: 0x40000000,
+	GX: 0x20000000,
+	RC: 0x20000,
+	SD: 0x10000,
+	WD: 0x40000,
+	WO: 0x80000,
+	CC: 0x1,
+	DC: 0x2,
+	LC: 0x4,
+	SW: 0x8,
+	RP: 0x10,
+	WP: 0x20,
+	DT: 0x40,
+	LO: 0x80,
+	CR: 0x100,
+	FA: 0x1f01ff,
+	FR: 0x120089,
+	FW: 0x120116,
+	FX: 0x1200a0,
+	KA: 0xf003f,
+	KR: 0x20019,
+	KW: 0x20006,
+	KX: 0x20019,
+};
+
+const SDDL_ACE_FLAGS = new Set(["OI", "CI", "NP", "IO", "ID", "SA", "FA"]);
+
+/** SDDL abbreviations of well-known SIDs, to check that each ACE and its resolved rule describe the same account. */
+const SDDL_SIDS: Readonly<Record<string, string>> = {
+	WD: "S-1-1-0",
+	CO: "S-1-3-0",
+	OW: "S-1-3-4",
+	NU: "S-1-5-2",
+	IU: "S-1-5-4",
+	AU: "S-1-5-11",
+	SY: "S-1-5-18",
+	LS: "S-1-5-19",
+	NS: "S-1-5-20",
+	BA: "S-1-5-32-544",
+	BU: "S-1-5-32-545",
+	BG: "S-1-5-32-546",
+	PU: "S-1-5-32-547",
+};
+
+/** Two-letter tokens of `text`, or `undefined` when one is not in `known`. */
+function sddlTokens(text: string, known: (token: string) => boolean): string[] | undefined {
+	const tokens = text.match(/../g) ?? [];
+	return tokens.join("") === text && tokens.every(known) ? tokens : undefined;
+}
+
+/**
+ * Every DACL entry with its access mask, inheritance and resolved SID, or `undefined` when the DACL holds an entry
+ * other than a plain allow or deny, or a part that cannot be read. The SDDL gives each entry's mask and flags and the
+ * resolved rules give its SID, in the same order; where the SDDL names the SID too, the two must agree.
+ */
+export function windowsAccessEntries(security: WindowsDirectorySecurity): WindowsAccessEntry[] | undefined {
+	const parsed = daclAces(security.dacl);
+	if ("problem" in parsed || parsed.aces.length !== security.accessRules.length) {
+		return undefined;
+	}
+	const entries: WindowsAccessEntry[] = [];
+	for (const [index, ace] of parsed.aces.entries()) {
+		const fields = ace.slice(1, -1).split(";");
+		const [type, flags = "", rights = "", objectType, inheritedObjectType, sid = ""] = fields;
+		const rule = security.accessRules[index]!;
+		if (fields.length !== 6 || objectType || inheritedObjectType || rule.allow !== (type === "A")) {
+			return undefined;
+		}
+		const namedSid = Object.hasOwn(SDDL_SIDS, sid) ? SDDL_SIDS[sid] : sid.startsWith("S-1-") ? sid : rule.sid;
+		if ((type !== "A" && type !== "D") || namedSid !== rule.sid) {
+			return undefined;
+		}
+		const flagTokens = sddlTokens(flags, (token) => SDDL_ACE_FLAGS.has(token));
+		let mask: number | undefined;
+		if (/^0x[0-9a-f]{1,8}$/iu.test(rights)) {
+			mask = Number.parseInt(rights.slice(2), 16);
+		} else {
+			mask = sddlTokens(rights, (token) => Object.hasOwn(SDDL_RIGHTS, token))?.reduce(
+				(all, token) => (all | SDDL_RIGHTS[token]!) >>> 0,
+				0,
+			);
+		}
+		if (flagTokens === undefined || mask === undefined || rights === "") {
+			return undefined;
+		}
+		entries.push({ allow: rule.allow, sid: rule.sid, mask, inheritOnly: flagTokens.includes("IO") });
+	}
+	return entries;
+}
+
+/** NT SERVICE\TrustedInstaller, which owns the system drive's root folder. */
+const TRUSTED_INSTALLER_SID = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+const DELETE = 0x10000;
+const FILE_DELETE_CHILD = 0x40;
+const WRITE_DAC = 0x40000;
+const WRITE_OWNER = 0x80000;
+const GENERIC_ALL = 0x10000000;
+
+/** What lets another account rename or replace a directory, or give itself that right. */
+export type WindowsReplaceRight =
+	| { kind: "owner"; sid: string }
+	| { kind: "permissions" | "delete" | "delete-child"; sid: string }
+	| { kind: "unverified" };
+
+/**
+ * Decide whether another account could rename or replace `security`'s directory, or anything in it, as a folder above
+ * a private folder must not allow. That takes DELETE on the directory, FILE_DELETE_CHILD on the folder that holds it,
+ * or ownership, WRITE_DAC, WRITE_OWNER or GENERIC_ALL on either, which let an account grant itself the rest. Rights
+ * to create folders and files (what C:\ gives Authenticated Users) cannot remove an existing entry, and inherit-only
+ * entries apply to new entries only, so neither counts. A volume root cannot be renamed, so DELETE on it does not
+ * count. Trusted: this user, SYSTEM, Administrators and TrustedInstaller (owner of C:\). Exported as a pure function so
+ * the decision table is testable on any host.
+ */
+export function evaluateWindowsDirectoryAbove(
+	security: WindowsDirectorySecurity,
+	volumeRoot: boolean,
+): WindowsReplaceRight | undefined {
+	const trusted = (sid: string): boolean =>
+		sid === security.currentSid || sid === TRUSTED_INSTALLER_SID || TRUSTED_STATIC_SIDS.has(sid);
+	if (!security.ownerSid.startsWith("S-1-")) {
+		return { kind: "unverified" };
+	}
+	if (!trusted(security.ownerSid)) {
+		return { kind: "owner", sid: security.ownerSid };
+	}
+	const entries = windowsAccessEntries(security);
+	if (entries === undefined) {
+		return { kind: "unverified" };
+	}
+	for (const entry of entries) {
+		if (!entry.allow || entry.inheritOnly || trusted(entry.sid)) {
+			continue;
+		}
+		if ((entry.mask & (WRITE_DAC | WRITE_OWNER | GENERIC_ALL)) !== 0) {
+			return { kind: "permissions", sid: entry.sid };
+		}
+		if ((entry.mask & FILE_DELETE_CHILD) !== 0) {
+			return { kind: "delete-child", sid: entry.sid };
+		}
+		if (!volumeRoot && (entry.mask & DELETE) !== 0) {
+			return { kind: "delete", sid: entry.sid };
 		}
 	}
 	return undefined;
@@ -234,6 +405,8 @@ export interface ReadWindowsDirectorySecurityOptions {
 	timeoutMs?: number;
 	background?: boolean;
 	identity?: string;
+	/** Read the descriptor afresh: neither join a read already in flight for this directory nor let later calls join this one. */
+	fresh?: boolean;
 }
 
 type SecurityAttempt = { security: WindowsDirectorySecurity } | { failure: string };
@@ -464,10 +637,10 @@ export function readWindowsDirectorySecurityAsync(
 		const identity = options.identity ?? (await identityOfAsync(resolvedPath));
 		if (identity === undefined || signal?.aborted || generation !== stateGeneration) return undefined;
 		const key = `${identity}\0${resolvedPath}`;
-		let read = sharedReads.get(key);
+		let read = options.fresh ? undefined : sharedReads.get(key);
 		if (read === undefined) {
 			read = new SharedSecurityRead(resolvedPath, key);
-			sharedReads.set(key, read);
+			if (!options.fresh) sharedReads.set(key, read);
 		}
 		return read.join(options.timeoutMs ?? READ_SECURITY_TIMEOUT_MS, signal, options.background ?? false);
 	});

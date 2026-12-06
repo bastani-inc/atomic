@@ -37,6 +37,7 @@ import {
 	hashFileStreaming,
 	iterateSourceChunks,
 	readFileByteRange,
+	renameReplacing,
 	sha256Bytes,
 	syncDirectoryBestEffort,
 	verifyFileIntegrity,
@@ -475,10 +476,17 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			) {
 				const badStat = await stat(destPath).catch(() => undefined);
 				const badEtag = badStat ? formatLocalEtag(badStat) : undefined;
-				// Re-check before replacing so we only overwrite the observed corrupt file version.
-				const currentStat = await stat(destPath).catch(() => undefined);
-				if (badEtag !== undefined && currentStat !== undefined && formatLocalEtag(currentStat) === badEtag) {
-					await rename(tmpPath, destPath);
+				// Replace only the corrupt version observed. It is checked again before every attempt: on Windows a rename
+				// held back by an open handle is tried again later, and another writer may have put a copy in place by then.
+				const stillCorrupt = async (): Promise<boolean> => {
+					await this.resolveConfinedPath(key);
+					const current = await stat(destPath).catch(() => undefined);
+					return current !== undefined && formatLocalEtag(current) === badEtag;
+				};
+				if (
+					badEtag !== undefined &&
+					(await renameReplacing(tmpPath, destPath, { signal: options.signal, beforeEachAttempt: stillCorrupt }))
+				) {
 					await syncDirectoryBestEffort(parentDir);
 					const verified = await verifyFileIntegrity(destPath, {
 						expectedSha256,
@@ -966,7 +974,17 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		const key = chainHeadObjectKey(chainId);
 		const target = await this.resolveConfinedPath(key);
 		try {
-			const [raw, st] = await Promise.all([readFile(target, "utf8"), stat(target)]);
+			// Read the bytes and the version from one open file: a head swap renames a new file into place, so a separate
+			// stat could give the next head's ETag with this head's bytes.
+			const handle = await open(target, "r");
+			let raw: string;
+			let st: Awaited<ReturnType<typeof handle.stat>>;
+			try {
+				st = await handle.stat();
+				raw = await handle.readFile("utf8");
+			} finally {
+				await handle.close();
+			}
 			const head = JSON.parse(raw) as SnapshotChainHead;
 			return {
 				head,
@@ -1139,11 +1157,18 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			{ expectedSha256, storageUrl: this.url, key, mode: 0o600, signal: options.signal },
 		);
 		try {
-			await this.resolveConfinedPath(key);
-			const recheck = await stat(destPath).catch(() => undefined);
+			// The condition and the path are checked again right before every attempt to rename: on Windows a rename held
+			// back by an open handle is tried again later, and another writer may have replaced the object by then.
+			const stillExpected = async (): Promise<boolean> => {
+				await this.resolveConfinedPath(key);
+				const current = await stat(destPath).catch(() => undefined);
+				return (
+					current !== undefined &&
+					(options.ifMatchEtag === undefined || formatLocalEtag(current) === options.ifMatchEtag)
+				);
+			};
 			if (
-				recheck === undefined ||
-				(options.ifMatchEtag !== undefined && formatLocalEtag(recheck) !== options.ifMatchEtag)
+				!(await renameReplacing(tmpPath, destPath, { signal: options.signal, beforeEachAttempt: stillExpected }))
 			) {
 				throw new SnapshotStoreError({
 					code: "precondition-failed",
@@ -1155,7 +1180,6 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					retryable: false,
 				});
 			}
-			await rename(tmpPath, destPath);
 			await syncDirectoryBestEffort(parentDir);
 			const st = await stat(destPath);
 			return {
@@ -1201,7 +1225,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		this.closed = true;
 		if (this.activeOperations > 0) await new Promise<void>((resolve) => this.idleWaiters.push(resolve));
 		const bound = await this.rootBinding?.catch(() => undefined);
-		bound?.release();
+		await bound?.release();
 	}
 
 	/** Runs one public operation, counted so that `close()` releases the root folder only once none is in progress. */
@@ -1224,7 +1248,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		const lockName = `head-${chainId}.lock`;
 		const lockPath = join(await this.privateDir(".locks"), lockName);
 		const native = localStoreNatives(this.url);
-		const deadline = Date.now() + LOCK_WAIT_TIMEOUT_MS;
+		// On the clock that never steps, so a wall clock stepped back or forward neither stretches nor cuts the wait.
+		const deadline = performance.now() + LOCK_WAIT_TIMEOUT_MS;
 		let lock: NativeAdvisoryLock | null = null;
 		while (lock === null) {
 			signal?.throwIfAborted();
@@ -1247,7 +1272,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					retryable: false,
 				});
 			}
-			const waitMs = Math.max(0, Math.min(LOCK_WAIT_SLICE_MS, deadline - Date.now()));
+			const waitMs = Math.max(0, Math.min(LOCK_WAIT_SLICE_MS, deadline - performance.now()));
 			try {
 				lock = await native.tryAdvisoryLockAsync(toNamespacedPath(lockPath), waitMs);
 			} catch (error) {
@@ -1263,7 +1288,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					cause: error,
 				});
 			}
-			if (lock === null && Date.now() >= deadline) {
+			if (lock === null && performance.now() >= deadline) {
 				throw new SnapshotStoreError({
 					code: "unreachable",
 					storageUrl: this.url,
@@ -1336,12 +1361,15 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		}
 		if (errno === "ENOSPC" || errno === "EDQUOT") {
 			return new SnapshotStoreError({
-				code: "unreachable",
+				code: "no-space",
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `Atomic can't write to ${folder}: the disk is full`,
-				hint: "Free some space, or choose a folder on another disk.",
+				summary: `The disk that holds snapshot storage ${this.url} is full (${errno}), so nothing was saved`,
+				hint:
+					"Free space on that disk, then save again. A save that stopped partway leaves the chunks it already stored; " +
+					"`atomic snapshots collect` deletes them once they are older than its grace period (1 hour by default), or right " +
+					"away with `atomic snapshots collect --grace 0 --no-active-writers` while nothing else saves to this storage.",
 				retryable: false,
 				cause: error,
 			});

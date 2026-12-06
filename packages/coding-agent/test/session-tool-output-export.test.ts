@@ -373,16 +373,16 @@ async function sessionWithOutputs(directory: string, count: number) {
 
 test("an export carries the outputs of the session it was started for, even when the manager moves on while it waits (#4379)", async () => {
 	const directory = temporaryDirectory("atomic-tool-output-export-moved-");
-	const { manager, harness } = await sessionWithOutputs(directory, 1);
+	const { store, manager, harness } = await sessionWithOutputs(directory, 1);
 	let moved = false;
 	const sessionId = manager.getSessionId();
 	vi.spyOn(manager, "getSessionId").mockImplementation(() => (moved ? "another-session" : sessionId));
-	const getEntries = manager.getEntries.bind(manager);
-	// The export collects the session's entries just before it waits on the snapshot content.
-	vi.spyOn(manager, "getEntries").mockImplementation(() => {
+	const getBlob = store.getBlob.bind(store);
+	// The manager moves on while the export waits for the first output it carries.
+	store.getBlob = async (...args) => {
 		moved = true;
-		return getEntries();
-	});
+		return await getBlob(...args);
+	};
 
 	const path = await harness.session.exportToJsonl(join(directory, "export.jsonl"));
 

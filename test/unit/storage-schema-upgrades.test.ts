@@ -13,15 +13,14 @@ import {
 	SESSION_BLOB_CHUNK_BYTES,
 	SqlSessionStore,
 } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.ts";
-import {
-	SNAPSHOT_BLOB_CHUNK_BYTES,
-	SNAPSHOT_COLLECTION_BATCH,
-	SNAPSHOT_LEGACY_STAMP_BYTES,
-	SqlSnapshotBlobStore,
-} from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.ts";
-import { collectSnapshotGarbage } from "../../packages/coding-agent/src/core/worktree-snapshot/garbage.ts";
+import { SESSION_FORMAT_VERSION } from "../../packages/coding-agent/src/core/storage/session/types.js";
 
-import { createSession, snapshotEntry, syntheticSnapshot, textBlob } from "../helpers/snapshot-reference-index.js";
+async function createSession(store: SqlSessionStore, id: string, entries: readonly [] = []): Promise<void> {
+	await store.create(
+		{ id, version: SESSION_FORMAT_VERSION, createdAt: "2026-11-01T00:00:00.000Z", cwd: "/project" },
+		entries,
+	);
+}
 
 let directory: string;
 /** How many times faster than converting the 256 MiB legacy blob its schema-only open must at least be: it measured 5 to 7. */
@@ -82,43 +81,14 @@ setInterval(() => {
 	};
 }
 
-/** `database`, calling `afterCommit` after each of its transactions ends. */
-function afterEachTransaction(database: SqliteDatabase, afterCommit: () => Promise<void>): SqliteDatabase {
-	return {
-		descriptor: database.descriptor,
-		exec: database.exec.bind(database),
-		run: database.run.bind(database),
-		get: database.get.bind(database),
-		all: database.all.bind(database),
-		close: database.close.bind(database),
-		async transaction(callback, options) {
-			const result = await database.transaction(callback, options);
-			await afterCommit();
-			return result;
-		},
-	};
-}
-
-/**
- * The blob bytes a collection has written to the snapshot tables of `database`, without prefix: stamping a blob in its
- * row rewrites the row, so a stamped row counts its bytes, and a chunk counts its own. Deleting rows lowers it.
- */
-async function writtenSnapshotBytes(database: SqliteDatabase): Promise<number> {
-	const row = await database.get(`SELECT
-		(SELECT coalesce(sum(length(data)), 0) FROM snapshot_blobs WHERE created_at > 0) +
-		(SELECT coalesce(sum(length(data)), 0) FROM snapshot_blob_chunks) AS bytes`);
-	return Number(row?.bytes);
+function textBlob(text: string): { readonly hash: string; readonly data: Uint8Array } {
+	const data = new TextEncoder().encode(text);
+	return { hash: createHash("sha256").update(data).digest("hex"), data };
 }
 
 async function writtenSessionBytes(database: SqliteDatabase): Promise<number> {
 	const row = await database.get("SELECT coalesce(sum(length(data)), 0) AS bytes FROM session_blob_chunks");
 	return Number(row?.bytes);
-}
-
-/** A legacy blob of `bytes`, in a pattern no chunk boundary lines up with, and its hash. */
-function legacyBlob(bytes: number): { readonly data: Buffer; readonly hash: string } {
-	const data = Buffer.alloc(bytes).fill(Buffer.from(Array.from({ length: 251 }, (_, index) => index)));
-	return { data, hash: createHash("sha256").update(data).digest("hex") };
 }
 
 const closers: Array<() => Promise<void>> = [];
@@ -178,381 +148,6 @@ for (const adapter of ["node-sqlite"] as const) {
 			closers.push(() => database.close());
 			return database;
 		}
-
-		test.each(["", "custom_"])(
-			"opens an old blob store with prefix '%s' and gives existing and new blobs a full grace window (#4532)",
-			async (prefix) => {
-				const database = await openDatabase();
-				const table = `${prefix}snapshot_blobs`;
-				await database.exec(
-					`CREATE TABLE ${table} (hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data BLOB NOT NULL) STRICT`,
-				);
-				const old = textBlob("blob from before creation timestamps");
-				await database.run(`INSERT INTO ${table} VALUES (?, ?, ?)`, old.hash, old.data.byteLength, old.data);
-
-				const blobs = await SqlSnapshotBlobStore.open(database, prefix);
-				assert.equal(
-					Number((await database.get(`SELECT created_at FROM ${table} WHERE hash = ?`, old.hash))?.created_at),
-					0,
-				);
-				assert.equal(
-					await database.get("SELECT name FROM sqlite_schema WHERE name = ?", `${table}_age`),
-					undefined,
-				);
-				assert.deepEqual((await collectSnapshotGarbage(blobs)).deleted, []);
-				assert.ok(
-					Number((await database.get(`SELECT created_at FROM ${table} WHERE hash = ?`, old.hash))?.created_at) > 0,
-				);
-				assert.ok(await database.get("SELECT name FROM sqlite_schema WHERE name = ?", `${table}_age`));
-				assert.deepEqual(await blobs.getBlob(old.hash), old.data);
-				const fresh = textBlob("new blob on a migrated table");
-				await blobs.putBlobs([fresh]);
-				assert.deepEqual((await collectSnapshotGarbage(blobs)).deleted, []);
-				assert.deepEqual(await blobs.getBlob(fresh.hash), fresh.data);
-
-				await database.run(`UPDATE ${table} SET created_at = 1`);
-				await SqlSnapshotBlobStore.open(database, prefix);
-				assert.deepEqual(
-					[...(await collectSnapshotGarbage(blobs)).deleted].sort(),
-					[old.hash, fresh.hash].sort(),
-					"reopening an already migrated journal must not restart blob ages",
-				);
-			},
-		);
-
-		test("collection adds the inline-size index when an older store has only its age index (#5327)", async () => {
-			const database = await openDatabase();
-			await database.exec(`CREATE TABLE snapshot_blobs (
-				hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data BLOB NOT NULL,
-				created_at INTEGER NOT NULL DEFAULT 0, chunks INTEGER NOT NULL DEFAULT 0) STRICT;
-				CREATE INDEX snapshot_blobs_age ON snapshot_blobs (created_at, hash)`);
-			const blob = textBlob("legacy-age-index-only");
-			await database.run(
-				"INSERT INTO snapshot_blobs (hash, bytes, data) VALUES (?, ?, ?)",
-				blob.hash,
-				blob.data.length,
-				blob.data,
-			);
-			const store = await SqlSnapshotBlobStore.open(database);
-			assert.equal(
-				await database.get("SELECT name FROM sqlite_schema WHERE name = 'snapshot_blobs_inline_size'"),
-				undefined,
-			);
-			assert.deepEqual((await collectSnapshotGarbage(store)).deleted, []);
-			assert.ok(await database.get("SELECT name FROM sqlite_schema WHERE name = 'snapshot_blobs_inline_size'"));
-			assert.deepEqual(await store.getBlob(blob.hash), blob.data);
-		});
-
-		test("upgrades an old blob table even when every reference-index table already exists (#4532)", async () => {
-			const database = await openDatabase();
-			await SqlSnapshotBlobStore.open(database);
-			// The blob table as builds before blob ages and chunks (#4954) created it.
-			await database.exec(
-				"DROP INDEX snapshot_blobs_age; DROP INDEX snapshot_blobs_inline_size; DROP TRIGGER IF EXISTS snapshot_blobs_chunks_delete; DROP TRIGGER IF EXISTS snapshot_blobs_chunks_delete_all; ALTER TABLE snapshot_blobs DROP COLUMN created_at; ALTER TABLE snapshot_blobs DROP COLUMN chunks",
-			);
-			const old = textBlob("old blob with all index tables present");
-			await database.run("INSERT INTO snapshot_blobs VALUES (?, ?, ?)", old.hash, old.data.byteLength, old.data);
-
-			const upgraded = await SqlSnapshotBlobStore.open(database);
-			assert.deepEqual((await collectSnapshotGarbage(upgraded)).deleted, []);
-			assert.deepEqual(await upgraded.getBlob(old.hash), old.data);
-		});
-
-		test("resumes bounded legacy age stamping after interruption and preserves the new grace window", async () => {
-			const database = await openDatabase();
-			await database.exec(
-				"CREATE TABLE snapshot_blobs (hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data BLOB NOT NULL) STRICT",
-			);
-			const total = SNAPSHOT_COLLECTION_BATCH * 2 + 1;
-			await database.transaction(async (tx) => {
-				for (let index = 0; index < total; index++) {
-					const blob = textBlob(`legacy-${index}`);
-					await tx.run("INSERT INTO snapshot_blobs VALUES (?, ?, ?)", blob.hash, blob.data.length, blob.data);
-				}
-			});
-			const controller = new AbortController();
-			const interrupted = new Error("stop after one committed stamp batch");
-			const observed: SqliteDatabase = {
-				descriptor: database.descriptor,
-				exec: database.exec.bind(database),
-				run: database.run.bind(database),
-				get: database.get.bind(database),
-				all: database.all.bind(database),
-				close: database.close.bind(database),
-				async transaction(callback, options) {
-					const result = await database.transaction(callback, options);
-					const stamped = Number(
-						(await database.get("SELECT count(*) AS rows FROM snapshot_blobs WHERE created_at > 0"))?.rows,
-					);
-					if (stamped > 0 && stamped < total) controller.abort(interrupted);
-					return result;
-				},
-			};
-			const store = await SqlSnapshotBlobStore.open(observed);
-			await assert.rejects(
-				collectSnapshotGarbage(store, { graceSeconds: 0, signal: controller.signal }),
-				(error) => error === interrupted,
-			);
-			assert.equal(
-				Number((await database.get("SELECT count(*) AS rows FROM snapshot_blobs WHERE created_at > 0"))?.rows),
-				SNAPSHOT_COLLECTION_BATCH,
-			);
-			assert.equal(Number((await database.get("SELECT count(*) AS rows FROM snapshot_blobs"))?.rows), total);
-			const resumed = await SqlSnapshotBlobStore.open(database);
-			assert.deepEqual((await collectSnapshotGarbage(resumed)).deleted, []);
-			assert.equal(
-				Number((await database.get("SELECT count(*) AS rows FROM snapshot_blobs WHERE created_at = 0"))?.rows),
-				0,
-			);
-			assert.equal((await collectSnapshotGarbage(resumed, { graceSeconds: 0 })).deleted.length, total);
-		});
-
-		test("stamps legacy blob ages in write transactions of at most SNAPSHOT_LEGACY_STAMP_BYTES of blobs (#5327)", async () => {
-			const database = await openDatabase();
-			await database.exec(
-				"CREATE TABLE snapshot_blobs (hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data BLOB NOT NULL) STRICT",
-			);
-			const inlineBlobs = Array.from({ length: 18 }, (_, index) => legacyBlob(SNAPSHOT_BLOB_CHUNK_BYTES - index));
-			const chunkedBlobs = [
-				legacyBlob(SNAPSHOT_BLOB_CHUNK_BYTES + 1),
-				legacyBlob(3 * SNAPSHOT_BLOB_CHUNK_BYTES + 7),
-			];
-			const blobs = [...inlineBlobs, ...chunkedBlobs];
-			for (const blob of blobs)
-				await database.run("INSERT INTO snapshot_blobs VALUES (?, ?, ?)", blob.hash, blob.data.length, blob.data);
-			let written: number | undefined;
-			let mostWritten = 0;
-			const store = await SqlSnapshotBlobStore.open(
-				afterEachTransaction(database, async () => {
-					if (written === undefined) return;
-					const now = await writtenSnapshotBytes(database);
-					mostWritten = Math.max(mostWritten, now - written);
-					written = now;
-				}),
-			);
-			written = await writtenSnapshotBytes(database);
-			assert.deepEqual((await collectSnapshotGarbage(store, { graceSeconds: 0 })).deleted, []);
-			assert.ok(
-				mostWritten > 0 && mostWritten <= SNAPSHOT_LEGACY_STAMP_BYTES,
-				`one write stamped ${mostWritten} bytes`,
-			);
-			for (const blob of inlineBlobs) {
-				const state = await legacyState(database, blob.hash);
-				assert.ok(state.createdAt > 0);
-				assert.equal(state.chunks, 0, "an inline legacy blob of at most one chunk stays in its row");
-				assert.equal(state.inline, blob.data.length);
-			}
-			for (const blob of chunkedBlobs) {
-				const state = await legacyState(database, blob.hash);
-				assert.ok(state.createdAt > 0);
-				assert.equal(state.chunks, Math.ceil(blob.data.length / SNAPSHOT_BLOB_CHUNK_BYTES));
-				assert.equal(state.inline, 0);
-			}
-			for (const blob of blobs) assert.ok(blob.data.equals((await store.getBlob(blob.hash))!));
-		});
-
-		/** The rows of the snapshot blob tables for `hash`, and every chunk row of any blob. */
-		async function legacyState(database: SqliteDatabase, hash: string) {
-			const row = await database.get(
-				"SELECT created_at, chunks, length(data) AS inline FROM snapshot_blobs WHERE hash = ?",
-				hash,
-			);
-			const chunks = await database.get(
-				"SELECT count(*) AS rows, coalesce(sum(length(data)), 0) AS bytes FROM snapshot_blob_chunks",
-			);
-			return {
-				createdAt: Number(row?.created_at),
-				chunks: Number(row?.chunks),
-				inline: Number(row?.inline),
-				chunkRows: Number(chunks?.rows),
-				chunkBytes: Number(chunks?.bytes),
-			};
-		}
-
-		/**
-		 * A blob table as builds before blob ages wrote it, holding one legacy blob that takes three chunk transactions to
-		 * move, and a store on it whose collection calls `afterChunks` after each transaction that wrote chunks.
-		 */
-		async function oversizedLegacyBlob(afterChunks: (transactions: number) => Promise<void>) {
-			const database = await openDatabase();
-			await database.exec(
-				"CREATE TABLE snapshot_blobs (hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data BLOB NOT NULL) STRICT",
-			);
-			const blob = legacyBlob(2 * SNAPSHOT_LEGACY_STAMP_BYTES + 17);
-			await database.run("INSERT INTO snapshot_blobs VALUES (?, ?, ?)", blob.hash, blob.data.length, blob.data);
-			let chunkRows: number | undefined;
-			let transactions = 0;
-			const store = await SqlSnapshotBlobStore.open(
-				afterEachTransaction(database, async () => {
-					if (chunkRows === undefined) return;
-					const rows = (await legacyState(database, blob.hash)).chunkRows;
-					if (rows > chunkRows) await afterChunks(++transactions);
-					chunkRows = rows;
-				}),
-			);
-			chunkRows = 0;
-			return { database, blob, store, chunks: Math.ceil(blob.data.length / SNAPSHOT_BLOB_CHUNK_BYTES) };
-		}
-
-		test.each([1, 2, 3])(
-			"a legacy blob too large to stamp in one write, stopped after %i of its chunk transactions, stays readable and is moved whole by the next collection (#5327)",
-			async (stopAfter) => {
-				const controller = new AbortController();
-				const stopped = new Error(`stop after ${stopAfter} chunk transactions`);
-				const { database, blob, store, chunks } = await oversizedLegacyBlob(async (transactions) => {
-					if (transactions === stopAfter) controller.abort(stopped);
-				});
-				await assert.rejects(
-					collectSnapshotGarbage(store, { graceSeconds: 0, signal: controller.signal }),
-					(error) => error === stopped,
-				);
-				const interrupted = await legacyState(database, blob.hash);
-				assert.deepEqual(
-					{ createdAt: interrupted.createdAt, chunks: interrupted.chunks, inline: interrupted.inline },
-					{ createdAt: 0, chunks: 0, inline: blob.data.length },
-					"the blob keeps its bytes and its unknown age in its row until its chunks are complete",
-				);
-				assert.ok(interrupted.chunkRows > 0 && interrupted.chunkRows <= chunks);
-				assert.ok(blob.data.equals((await store.getBlob(blob.hash))!));
-
-				assert.deepEqual((await collectSnapshotGarbage(store, { graceSeconds: 0 })).deleted, []);
-				const moved = await legacyState(database, blob.hash);
-				assert.ok(moved.createdAt > 0);
-				assert.deepEqual(
-					{ chunks: moved.chunks, inline: moved.inline, chunkRows: moved.chunkRows, chunkBytes: moved.chunkBytes },
-					{ chunks, inline: 0, chunkRows: chunks, chunkBytes: blob.data.length },
-					"the chunks written before the stop are reused, none twice",
-				);
-				assert.ok(blob.data.equals((await store.getBlob(blob.hash))!));
-				assert.deepEqual(await database.get("PRAGMA integrity_check"), { integrity_check: "ok" });
-			},
-		);
-
-		test("a legacy blob stored again after its move to chunks stopped finishes moving on the next collection and leaves no chunk behind once collected (#5327)", async () => {
-			const controller = new AbortController();
-			const { database, blob, store, chunks } = await oversizedLegacyBlob(async () => controller.abort());
-			await assert.rejects(collectSnapshotGarbage(store, { graceSeconds: 0, signal: controller.signal }));
-			assert.ok((await legacyState(database, blob.hash)).chunkRows > 0);
-			assert.equal(await (await SqlSnapshotBlobStore.open(database)).refreshBlobs([blob.hash]), true);
-			assert.equal((await legacyState(database, blob.hash)).createdAt, 0);
-			assert.deepEqual((await collectSnapshotGarbage(store, { graceSeconds: 0 })).deleted, []);
-			const moved = await legacyState(database, blob.hash);
-			assert.ok(moved.createdAt > 0);
-			assert.deepEqual(
-				{ chunks: moved.chunks, inline: moved.inline, chunkRows: moved.chunkRows, chunkBytes: moved.chunkBytes },
-				{ chunks, inline: 0, chunkRows: chunks, chunkBytes: blob.data.length },
-			);
-			assert.ok(blob.data.equals((await store.getBlob(blob.hash))!));
-			await database.run("UPDATE snapshot_blobs SET created_at = 1");
-			assert.deepEqual((await collectSnapshotGarbage(store, { graceSeconds: 0 })).deleted, [blob.hash]);
-			assert.equal((await legacyState(database, blob.hash)).chunkRows, 0);
-		});
-
-		test.each([1, 3])(
-			"a legacy blob stored again after %i of the 3 chunk transactions of its move still finishes moving to chunks (#5327)",
-			async (storedAfter) => {
-				let other: SqlSnapshotBlobStore | undefined;
-				let refreshed = false;
-				const { database, blob, store, chunks } = await oversizedLegacyBlob(async (transactions) => {
-					if (transactions !== storedAfter) return;
-					assert.equal(await other!.refreshBlobs([blob.hash]), true);
-					refreshed = true;
-				});
-				other = await SqlSnapshotBlobStore.open(database);
-				assert.deepEqual((await collectSnapshotGarbage(store, { graceSeconds: 0 })).deleted, []);
-				assert.ok(refreshed, "the blob is stored again after its first chunks were written");
-				const kept = await legacyState(database, blob.hash);
-				assert.ok(kept.createdAt > 0);
-				assert.deepEqual(
-					{ chunks: kept.chunks, inline: kept.inline, chunkRows: kept.chunkRows, chunkBytes: kept.chunkBytes },
-					{ chunks, inline: 0, chunkRows: chunks, chunkBytes: blob.data.length },
-				);
-				assert.ok(blob.data.equals((await store.getBlob(blob.hash))!));
-			},
-		);
-
-		test.each([1, 3])(
-			"a legacy blob moved by an overlapping collector after %i chunk transactions keeps its completed chunks (#5327)",
-			async (completedAfter) => {
-				let other: SqlSnapshotBlobStore | undefined;
-				let completed = false;
-				const { database, blob, store, chunks } = await oversizedLegacyBlob(async (transactions) => {
-					if (transactions !== completedAfter || completed) return;
-					assert.deepEqual(await other!.collectGarbage({ graceSeconds: 0 }), []);
-					completed = true;
-				});
-				other = await SqlSnapshotBlobStore.open(database);
-				assert.deepEqual((await collectSnapshotGarbage(store, { graceSeconds: 0 })).deleted, []);
-				assert.ok(completed, "the overlapping collector finished the conversion");
-				const kept = await legacyState(database, blob.hash);
-				assert.ok(kept.createdAt > 0);
-				assert.deepEqual(
-					{ chunks: kept.chunks, inline: kept.inline, chunkRows: kept.chunkRows, chunkBytes: kept.chunkBytes },
-					{ chunks, inline: 0, chunkRows: chunks, chunkBytes: blob.data.length },
-				);
-				assert.ok(blob.data.equals((await store.getBlob(blob.hash))!));
-			},
-		);
-
-		test.each(["", "custom_"])(
-			"upgrades old session snapshot references with prefix '%s' and rebuilds retention links (#4532)",
-			async (prefix) => {
-				const database = await openDatabase();
-				const sessions = await SqlSessionStore.open(database, { prefix });
-				closers.push(() => sessions.close());
-				const old = textBlob("superseded session snapshot");
-				const current = textBlob("current session snapshot");
-				await sessions.snapshotBlobs.putBlobs([old, current]);
-				const entries = [old, current].map((blob, index) => {
-					const snapshot = syntheticSnapshot(`snapshot-${index}`, [blob.hash]);
-					return snapshotEntry("/repo", snapshot.id, snapshot);
-				});
-				await createSession(sessions, "session", entries);
-				await database.exec(`DROP TRIGGER ${prefix}session_entries_snapshot_refs;
-					DROP TRIGGER ${prefix}session_entries_snapshot_refs_delete;
-					DROP TABLE ${prefix}snapshot_session_refs`);
-				await database.exec(`CREATE TABLE ${prefix}snapshot_session_refs (
-					session_id TEXT NOT NULL, seq INTEGER NOT NULL, root TEXT NOT NULL, snapshot_id TEXT NOT NULL,
-					PRIMARY KEY (session_id, seq)) STRICT, WITHOUT ROWID`);
-				await database.run(
-					`INSERT INTO ${prefix}snapshot_session_refs VALUES ('session', 1, '/repo', 'snapshot-0')`,
-				);
-				await database.exec(`CREATE TRIGGER ${prefix}session_entries_snapshot_refs
-					AFTER INSERT ON ${prefix}session_entries WHEN json_extract(NEW.entry_json, '$.type') = 'worktree_snapshot'
-					BEGIN INSERT OR REPLACE INTO ${prefix}snapshot_session_refs (session_id, seq, root, snapshot_id)
-					VALUES (NEW.session_id, NEW.seq, json_extract(NEW.entry_json, '$.root'), json_extract(NEW.entry_json, '$.snapshotId')); END`);
-
-				const upgraded = await SqlSessionStore.open(database, { prefix });
-				closers.push(() => upgraded.close());
-				assert.equal(
-					Number((await database.get(`SELECT count(*) AS rows FROM ${prefix}snapshot_session_refs`))?.rows),
-					1,
-					"open must leave legacy reference rows untouched until collection",
-				);
-				const reopened = await SqlSessionStore.open(database, { prefix });
-				closers.push(() => reopened.close());
-				assert.equal(
-					Number((await database.get(`SELECT count(*) AS rows FROM ${prefix}snapshot_session_refs`))?.rows),
-					1,
-				);
-				// Appends before deferred trigger installation must also be covered by the collector's watermark.
-				const unseenSnapshot = syntheticSnapshot("before-collection", [current.hash]);
-				const unseen = snapshotEntry("/repo", unseenSnapshot.id, unseenSnapshot, entries[1]!.id);
-				await upgraded.append("session", [unseen], { expectSeq: 2 });
-				assert.deepEqual((await collectSnapshotGarbage(upgraded.snapshotBlobs, { graceSeconds: 0 })).deleted, [
-					old.hash,
-				]);
-				assert.deepEqual(await upgraded.snapshotBlobs.getBlob(current.hash), current.data);
-				const nextBlob = textBlob("snapshot appended after migration");
-				await upgraded.snapshotBlobs.putBlobs([nextBlob]);
-				const next = syntheticSnapshot("next", [nextBlob.hash]);
-				await upgraded.append("session", [snapshotEntry("/repo", next.id, next, unseen.id)], { expectSeq: 3 });
-				assert.deepEqual((await collectSnapshotGarbage(upgraded.snapshotBlobs, { graceSeconds: 0 })).deleted, [
-					current.hash,
-				]);
-				assert.deepEqual(await upgraded.snapshotBlobs.getBlob(nextBlob.hash), nextBlob.data);
-			},
-		);
 
 		test.each(["", "custom_"])(
 			"upgrades one-row session blobs with prefix '%s' without losing bytes or blocking new inserts (#4532)",
@@ -680,9 +275,6 @@ for (const adapter of ["node-sqlite"] as const) {
 				const original = Buffer.alloc(bytes).fill(pattern);
 				const hash = createHash("sha256").update(original).digest("hex");
 				await database.run("INSERT INTO session_blobs VALUES ('session', ?, ?, ?)", hash, bytes, original);
-				await database.exec(`DROP INDEX snapshot_blobs_age; DROP TABLE snapshot_blobs;
-				CREATE TABLE snapshot_blobs (hash TEXT PRIMARY KEY, bytes INTEGER NOT NULL, data BLOB NOT NULL) STRICT`);
-				await database.run("INSERT INTO snapshot_blobs VALUES (?, ?, ?)", hash, bytes, original);
 				const hostStalls = hostStallClock();
 				closers.push(() => hostStalls.stop());
 				const durations: number[] = [];
@@ -745,14 +337,6 @@ for (const adapter of ["node-sqlite"] as const) {
 				assert.equal(Number(pending?.chunks), -1);
 				assert.equal(Number(pending?.bytes), bytes);
 				assert.equal(Number((await database.get("SELECT count(*) AS chunks FROM session_blob_chunks"))?.chunks), 0);
-				assert.equal(
-					Number((await database.get("SELECT created_at FROM snapshot_blobs WHERE hash = ?", hash))?.created_at),
-					0,
-				);
-				assert.equal(
-					await database.get("SELECT name FROM sqlite_schema WHERE name = 'snapshot_blobs_age'"),
-					undefined,
-				);
 				durations.length = 0;
 				outsideStatements.length = 0;
 				written = await writtenSessionBytes(database);
@@ -787,54 +371,6 @@ for (const adapter of ["node-sqlite"] as const) {
 				const restored = await upgraded.getBlob("session", hash);
 				assert.equal(restored?.byteLength, bytes);
 				assert.equal(createHash("sha256").update(restored!).digest("hex"), hash);
-				durations.length = 0;
-				outsideStatements.length = 0;
-				written = await writtenSnapshotBytes(database);
-				measuring = () => writtenSnapshotBytes(database);
-				const collectionStarted = performance.now();
-				assert.deepEqual((await collectSnapshotGarbage(upgraded.snapshotBlobs, { graceSeconds: 0 })).deleted, []);
-				const maintenanceMs = performance.now() - collectionStarted;
-				measuring = undefined;
-				const maintenanceWriteMs = Math.max(...durations);
-				const maintenanceOutside = Math.max(...outsideStatements);
-				process.stdout.write(
-					`${adapter}: 256 MiB deferred age index + stamp ${maintenanceMs.toFixed(0)} ms; longest write ${maintenanceWriteMs.toFixed(0)} ms, ${maintenanceOutside.toFixed(0)} ms of it outside statements; most blob bytes in one write ${mostWritten}\n`,
-				);
-				assert.ok(
-					mostWritten <= SNAPSHOT_LEGACY_STAMP_BYTES,
-					`one snapshot maintenance transaction wrote ${mostWritten} bytes of blobs`,
-				);
-				assert.ok(
-					maintenanceWriteMs < LONGEST_WRITE_MS,
-					`snapshot maintenance held the writer for ${maintenanceWriteMs.toFixed(0)} ms`,
-				);
-				assert.ok(
-					maintenanceOutside < LONGEST_HOLD_OUTSIDE_STATEMENTS_MS,
-					`snapshot maintenance held the writer for ${maintenanceOutside.toFixed(0)} ms outside its statements`,
-				);
-				assert.ok(await database.get("SELECT name FROM sqlite_schema WHERE name = 'snapshot_blobs_age'"));
-				const stamped = await database.get(
-					"SELECT created_at, chunks, length(data) AS inline FROM snapshot_blobs WHERE hash = ?",
-					hash,
-				);
-				assert.ok(Number(stamped?.created_at) > 0);
-				assert.equal(
-					Number(stamped?.chunks),
-					bytes / SNAPSHOT_BLOB_CHUNK_BYTES,
-					"a legacy blob too large to stamp in one write moves to chunks",
-				);
-				assert.equal(Number(stamped?.inline), 0);
-				assert.equal(
-					createHash("sha256")
-						.update((await upgraded.snapshotBlobs.getBlob(hash))!)
-						.digest("hex"),
-					hash,
-				);
-				assert.deepEqual(
-					(await collectSnapshotGarbage(upgraded.snapshotBlobs)).deleted,
-					[],
-					"stamped legacy blobs get the full grace window",
-				);
 			},
 			LEGACY_UPGRADE_TEST_TIMEOUT_MS,
 		);

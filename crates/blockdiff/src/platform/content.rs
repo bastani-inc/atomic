@@ -1,7 +1,7 @@
 // Portable content-based diff creation, block hashing, and crash-atomic `.bdiff` apply.
 // Produces and consumes the exact same `BDIFFv1\0` wire format as upstream CognitionAI/blockdiff.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
@@ -16,12 +16,52 @@ use crate::format::{
 use crate::platform::{CaptureEngine, TargetOs};
 use crate::{ApplyOptions, ApplyResult, BlockHashesResult, CreateResult};
 
-const COPY_BUF_LEN: usize = 256 * 1024;
+const COPY_BUF_LEN: usize = 1024 * 1024;
+const SCAN_CHUNK_LEN: usize = 4 * 1024 * 1024;
+const PARALLEL_READ_THRESHOLD: usize = 64 * 1024;
 const BLOCK_LEN_USIZE: usize = BLOCK_SIZE as usize;
+
+/// Opens a file read-only with OS sequential-read hints (`FILE_FLAG_SEQUENTIAL_SCAN` on Windows,
+/// `POSIX_FADV_SEQUENTIAL` on Linux, `F_RDAHEAD` on macOS) so cold-cache scans run at sequential
+/// disk throughput instead of 4 KiB synchronous queue-depth-1 latency.
+fn open_for_sequential_scan(path: &Path) -> io::Result<File> {
+	#[cfg(windows)]
+	{
+		use std::os::windows::fs::OpenOptionsExt;
+		const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+		OpenOptions::new().read(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN).open(path)
+	}
+	#[cfg(not(windows))]
+	{
+		let file = OpenOptions::new().read(true).open(path)?;
+		advise_sequential(&file);
+		Ok(file)
+	}
+}
+
+/// Applies best-effort sequential read-ahead hints to an already-open file descriptor.
+fn advise_sequential(file: &File) {
+	#[cfg(target_os = "linux")]
+	{
+		use std::os::fd::AsRawFd;
+		// SAFETY: `posix_fadvise` is advisory and safe on any valid regular-file descriptor.
+		let _ = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+	}
+	#[cfg(target_os = "macos")]
+	{
+		use std::os::fd::AsRawFd;
+		// SAFETY: `F_RDAHEAD` is advisory and safe on any valid open descriptor.
+		let _ = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 1) };
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+	{
+		let _ = file;
+	}
+}
 
 /// Computes the file SHA-256 and concatenated 32-byte SHA-256 digests of every 4 KiB block.
 pub fn compute_block_hashes(path: &Path) -> Result<BlockHashesResult, BlockdiffError> {
-	let mut file = File::open(path).map_err(|err| {
+	let mut file = open_for_sequential_scan(path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open '{}' for block hashing", path.display()), err)
 	})?;
 	let file_size = file
@@ -37,15 +77,20 @@ pub fn compute_block_hashes(path: &Path) -> Result<BlockHashesResult, BlockdiffE
 		.map_err(|_| BlockdiffError::invalid_input("block hash buffer exceeds memory capacity"))?;
 	let mut block_hashes = Vec::with_capacity(cap);
 	let mut file_hasher = Sha256::new();
-	let mut buf = vec![0u8; BLOCK_LEN_USIZE];
+	let buf_len = usize::try_from(file_size.min(SCAN_CHUNK_LEN as u64))
+		.unwrap_or(SCAN_CHUNK_LEN)
+		.max(BLOCK_LEN_USIZE);
+	let mut buf = vec![0u8; buf_len];
 	let mut remaining = file_size;
 
 	while remaining > 0 {
-		let want = usize::try_from(remaining.min(BLOCK_SIZE)).expect("BLOCK_SIZE fits in usize");
+		let want = usize::try_from(remaining.min(buf.len() as u64)).expect("chunk fits in usize");
 		read_exact_checked(&mut file, &mut buf[..want], path)?;
 		file_hasher.update(&buf[..want]);
-		let digest = Sha256::digest(&buf[..want]);
-		block_hashes.extend_from_slice(&digest);
+		for chunk in buf[..want].chunks(BLOCK_LEN_USIZE) {
+			let digest = Sha256::digest(chunk);
+			block_hashes.extend_from_slice(&digest);
+		}
 		remaining -= want as u64;
 	}
 
@@ -61,27 +106,60 @@ pub fn compute_block_hashes(path: &Path) -> Result<BlockHashesResult, BlockdiffE
 
 /// Computes the lowercase hex SHA-256 digest of a file.
 pub fn sha256_file(path: &Path) -> Result<String, BlockdiffError> {
-	let mut file = File::open(path).map_err(|err| {
+	let mut file = open_for_sequential_scan(path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open '{}' for checksum", path.display()), err)
 	})?;
 	sha256_open_file(&mut file, path)
 }
 
+static ZERO_HASH_BUF: [u8; 65_536] = [0u8; 65_536];
+
 /// Computes the lowercase hex SHA-256 digest of an already-open file from offset 0 to EOF.
+///
+/// Uses `SparseRunCursor` when supported by the host filesystem so large sparse images hash
+/// unallocated zero holes directly from an L1-hot static zero buffer without kernel `read()`
+/// copies or page faults, producing a byte-identical digest to a sequential scan.
 pub fn sha256_open_file(file: &mut File, path: &Path) -> Result<String, BlockdiffError> {
-	file
-		.seek(SeekFrom::Start(0))
-		.map_err(|err| BlockdiffError::io(format!("Failed to seek '{}'", path.display()), err))?;
+	let file_size = file
+		.metadata()
+		.map_err(|err| {
+			BlockdiffError::io(format!("Failed to stat '{}' for checksum", path.display()), err)
+		})?
+		.len();
+	let mut cursor = SparseRunCursor::new(file, file_size);
 	let mut hasher = Sha256::new();
 	let mut buf = vec![0u8; COPY_BUF_LEN];
-	loop {
-		let n = file.read(&mut buf).map_err(|err| {
-			BlockdiffError::io(format!("Failed to read '{}' for checksum", path.display()), err)
-		})?;
-		if n == 0 {
-			break;
+	let mut pos: u64 = 0;
+	while pos < file_size {
+		let (is_hole, seg_end) = cursor.classify(file, pos);
+		let mut rem = seg_end - pos;
+		if is_hole {
+			while rem > 0 {
+				let take = rem.min(ZERO_HASH_BUF.len() as u64) as usize;
+				hasher.update(&ZERO_HASH_BUF[..take]);
+				rem -= take as u64;
+			}
+			pos = seg_end;
+		} else {
+			file.seek(SeekFrom::Start(pos)).map_err(|err| {
+				BlockdiffError::io(format!("Failed to seek '{}'", path.display()), err)
+			})?;
+			while rem > 0 {
+				let want = rem.min(buf.len() as u64) as usize;
+				let n = file.read(&mut buf[..want]).map_err(|err| {
+					BlockdiffError::io(format!("Failed to read '{}' for checksum", path.display()), err)
+				})?;
+				if n == 0 {
+					return Err(BlockdiffError::io(
+						format!("Unexpected EOF while checksumming '{}'", path.display()),
+						io::Error::new(io::ErrorKind::UnexpectedEof, "truncated file"),
+					));
+				}
+				hasher.update(&buf[..n]);
+				rem -= n as u64;
+				pos += n as u64;
+			}
 		}
-		hasher.update(&buf[..n]);
 	}
 	Ok(hex_lower(&hasher.finalize()))
 }
@@ -309,18 +387,52 @@ pub fn create_diff_content(
 	reported_engine: CaptureEngine,
 	verify: bool,
 ) -> Result<CreateResult, BlockdiffError> {
-	let mut target = File::open(target_path).map_err(|err| {
+	let mut target = open_for_sequential_scan(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
 	})?;
-	let target_size = target
-		.metadata()
-		.map_err(|err| {
-			BlockdiffError::io(format!("Failed to stat '{}'", target_path.display()), err)
-		})?
-		.len();
+	create_diff_content_from_file(
+		bdiff_output,
+		&mut target,
+		target_path,
+		base_path,
+		base_block_hashes,
+		explicit_base_size,
+		reported_engine,
+		verify,
+	)
+}
+
+/// Same as [`create_diff_content`], operating on an already-open `target` file handle (for example
+/// a read-only descriptor received from a privileged mount helper over `SCM_RIGHTS`) without
+/// reopening any path.
+#[allow(clippy::too_many_arguments)]
+pub fn create_diff_content_from_file(
+	bdiff_output: &Path,
+	target: &mut File,
+	target_path: &Path,
+	base_path: Option<&Path>,
+	base_block_hashes: Option<&[u8]>,
+	explicit_base_size: Option<u64>,
+	reported_engine: CaptureEngine,
+	verify: bool,
+) -> Result<CreateResult, BlockdiffError> {
+	let target_meta = target.metadata().map_err(|err| {
+		BlockdiffError::io(format!("Failed to stat '{}'", target_path.display()), err)
+	})?;
+	if !target_meta.is_file() {
+		return Err(BlockdiffError::invalid_input(format!(
+			"target '{}' is not a regular file",
+			target_path.display()
+		)));
+	}
+	let target_size = target_meta.len();
 	if target_size > i64::MAX as u64 {
 		return Err(BlockdiffError::invalid_input("target file size exceeds i64::MAX"));
 	}
+	target.seek(SeekFrom::Start(0)).map_err(|err| {
+		BlockdiffError::io(format!("Failed to seek '{}'", target_path.display()), err)
+	})?;
+	advise_sequential(target);
 
 	let (base_size, diff_ranges) = if let Some(hashes) = base_block_hashes {
 		let b_size = match (explicit_base_size, base_path) {
@@ -351,11 +463,10 @@ pub fn create_diff_content(
 				expected_hash_bytes
 			)));
 		}
-		let ranges =
-			diff_target_against_hashes(&mut target, target_path, target_size, hashes, b_size)?;
+		let ranges = diff_target_against_hashes(target, target_path, target_size, hashes, b_size)?;
 		(b_size, ranges)
 	} else if let Some(bp) = base_path {
-		let mut base = File::open(bp).map_err(|err| {
+		let mut base = open_for_sequential_scan(bp).map_err(|err| {
 			BlockdiffError::io(format!("Failed to open base file '{}'", bp.display()), err)
 		})?;
 		let b_size = base
@@ -368,16 +479,16 @@ pub fn create_diff_content(
 			return Err(BlockdiffError::invalid_input("base file size exceeds i64::MAX"));
 		}
 		let ranges =
-			diff_target_against_base(&mut target, target_path, target_size, &mut base, bp, b_size)?;
+			diff_target_against_base(target, target_path, target_size, &mut base, bp, b_size)?;
 		(b_size, ranges)
 	} else {
-		let ranges = diff_target_against_zeros(&mut target, target_path, target_size)?;
+		let ranges = diff_target_against_zeros(target, target_path, target_size)?;
 		(0, ranges)
 	};
 
 	write_bdiff_from_ranges(
 		bdiff_output,
-		&mut target,
+		target,
 		target_path,
 		target_size,
 		base_size,
@@ -403,12 +514,13 @@ pub(crate) const LINUX_XFS_SUPER_MAGIC: i64 = 0x5846_5342;
 pub(crate) const LINUX_BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 pub(crate) const LINUX_TMPFS_MAGIC: i64 = 0x0102_1994;
 
-/// Returns whether sparse-hole skipping is permitted for `(os, linux_fs_magic)`.
+/// Returns whether sparse-hole skipping is permitted for `(os, linux_fs_magic)` without a probe.
 ///
 /// - Disabled unconditionally on macOS (GNU coreutils bug #61386: APFS `SEEK_DATA` can report
 ///   freshly written data as a hole).
-/// - Enabled on Linux only on allowlisted filesystems (`ext4`, `xfs`, `btrfs`, `tmpfs`) and only
-///   after flushing the descriptor with `fdatasync`/`fsync`.
+/// - Enabled on Linux without a probe on `ext4`, `xfs`, `btrfs` and `tmpfs`, after flushing the
+///   descriptor with `fdatasync`/`fsync`. Other Linux file systems are probed once per device by
+///   `prepare_linux_seek_data` unless `linux_seek_data_denied` rules them out.
 /// - Enabled on Windows via `FSCTL_QUERY_ALLOCATED_RANGES`.
 pub(crate) fn sparse_query_allowed(os: TargetOs, linux_fs_magic: Option<i64>) -> bool {
 	match os {
@@ -426,8 +538,150 @@ pub(crate) fn sparse_query_allowed(os: TargetOs, linux_fs_magic: Option<i64>) ->
 	}
 }
 
-/// Checks that `file` resides on an allowlisted Linux filesystem (`ext4`, `xfs`, `btrfs`, `tmpfs`)
-/// and flushes dirty page-cache data on the read-only descriptor before trusting `SEEK_DATA`.
+/// Linux file systems whose `SEEK_DATA`/`SEEK_HOLE` answers can change between a probe and a
+/// later read (ZFS's dirty-data hole reports, FUSE servers, NFS and SMB servers), so they are
+/// always read in full.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn linux_seek_data_denied(linux_fs_magic: i64) -> bool {
+	matches!(
+		linux_fs_magic,
+		0x2FC1_2FC1 // ZFS
+			| 0x6573_5546 // FUSE
+			| 0x6969 // NFS
+			| 0xFF53_4D42 // CIFS
+			| 0xFE53_4D42 // SMB2
+			| 0x517B // SMB
+	)
+}
+
+/// Layout of the probe file: data, a hole, data, then a trailing hole.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const SEEK_PROBE_DATA_LEN: i64 = 64 * 1024;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const SEEK_PROBE_SECOND_DATA: i64 = 1024 * 1024;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const SEEK_PROBE_FILE_LEN: i64 = 2 * 1024 * 1024;
+
+/// The two `lseek` questions the probe asks.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SeekTo {
+	Data,
+	Hole,
+}
+
+/// Whether `SEEK_DATA`/`SEEK_HOLE` answers (given by `seek(offset, to)`, `None` for ENXIO or
+/// another error) describe the probe layout exactly enough to skip holes safely: no data may be
+/// reported as a hole, and the first hole must be found (a file system that reports one data run
+/// up to EOF gives no benefit, so it is read in full).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn seek_probe_layout_exact(seek: &mut dyn FnMut(i64, SeekTo) -> Option<i64>) -> bool {
+	let first_data = seek(0, SeekTo::Data);
+	let Some(first_hole) = seek(0, SeekTo::Hole) else { return false };
+	if first_data != Some(0) || !(SEEK_PROBE_DATA_LEN..=SEEK_PROBE_SECOND_DATA).contains(&first_hole)
+	{
+		return false;
+	}
+	let Some(second_data) = seek(first_hole, SeekTo::Data) else { return false };
+	if !(first_hole..=SEEK_PROBE_SECOND_DATA).contains(&second_data) {
+		return false;
+	}
+	let Some(second_hole) = seek(second_data, SeekTo::Hole) else { return false };
+	second_hole >= SEEK_PROBE_SECOND_DATA + SEEK_PROBE_DATA_LEN
+}
+
+/// Writes the probe layout into an unnamed file in `dir` (named and unlinked at once where
+/// `O_TMPFILE` is unsupported), flushes it, and checks the `SEEK_DATA`/`SEEK_HOLE` answers.
+/// `None` when the probe file could not be made (for example a read-only folder).
+#[cfg(target_os = "linux")]
+fn probe_linux_seek_data(dir: &Path) -> Option<bool> {
+	use std::ffi::CString;
+	use std::os::unix::ffi::OsStrExt;
+	use std::os::unix::fs::{FileExt, OpenOptionsExt};
+
+	let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
+	// SAFETY: `c_dir` is a valid NUL-terminated path; the returned descriptor is owned below.
+	let fd = unsafe {
+		libc::open(c_dir.as_ptr(), libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC, 0o600)
+	};
+	let file = if fd >= 0 {
+		use std::os::fd::FromRawFd;
+		// SAFETY: `fd` was just returned by `open` and is not owned elsewhere.
+		unsafe { File::from_raw_fd(fd) }
+	} else {
+		let name =
+			dir.join(format!(".blockdiff-seek-probe-{}-{:x}", std::process::id(), probe_nonce()));
+		let file =
+			OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&name).ok()?;
+		let _ = std::fs::remove_file(&name);
+		file
+	};
+	let data = vec![0xA5_u8; SEEK_PROBE_DATA_LEN as usize];
+	file.write_all_at(&data, 0).ok()?;
+	file.write_all_at(&data, SEEK_PROBE_SECOND_DATA as u64).ok()?;
+	file.set_len(SEEK_PROBE_FILE_LEN as u64).ok()?;
+	file.sync_data().ok()?;
+	use std::os::fd::AsRawFd;
+	let raw = file.as_raw_fd();
+	let mut seek = |offset: i64, to: SeekTo| -> Option<i64> {
+		let whence = match to {
+			SeekTo::Data => libc::SEEK_DATA,
+			SeekTo::Hole => libc::SEEK_HOLE,
+		};
+		// SAFETY: `raw` is an open descriptor owned by `file` for the whole closure lifetime.
+		let at = unsafe { libc::lseek64(raw, offset, whence) };
+		(at >= 0).then_some(at)
+	};
+	Some(seek_probe_layout_exact(&mut seek))
+}
+
+#[cfg(target_os = "linux")]
+fn probe_nonce() -> u64 {
+	use std::time::{SystemTime, UNIX_EPOCH};
+	SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
+/// Probe verdicts per device (`st_dev`), so each file system is probed once per process.
+#[cfg(target_os = "linux")]
+fn seek_probe_cache() -> &'static std::sync::Mutex<std::collections::HashMap<u64, bool>> {
+	static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
+		std::sync::OnceLock::new();
+	CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Decides whether `SEEK_DATA` may be trusted on the file system holding `fd`: the allowlist
+/// answers at once, the denylist refuses, and any other file system is probed once per device in
+/// the folder that holds the file.
+#[cfg(target_os = "linux")]
+fn linux_seek_data_trusted(file: &File, fs_magic: i64) -> bool {
+	use std::os::fd::AsRawFd;
+	use std::os::unix::fs::MetadataExt;
+	if sparse_query_allowed(TargetOs::Linux, Some(fs_magic)) {
+		return true;
+	}
+	if linux_seek_data_denied(fs_magic) {
+		return false;
+	}
+	let Ok(meta) = file.metadata() else { return false };
+	let dev = meta.dev();
+	let fd = file.as_raw_fd();
+	if let Ok(cache) = seek_probe_cache().lock()
+		&& let Some(&verdict) = cache.get(&dev)
+	{
+		return verdict;
+	}
+	let Ok(path) = std::fs::read_link(format!("/proc/self/fd/{fd}")) else { return false };
+	let Some(dir) = path.parent() else { return false };
+	let Some(verdict) = probe_linux_seek_data(dir) else { return false };
+	if let Ok(mut cache) = seek_probe_cache().lock() {
+		cache.insert(dev, verdict);
+	}
+	verdict
+}
+
+/// Checks that `SEEK_DATA` can be trusted on the file system holding `file` (see
+/// `linux_seek_data_trusted`) and flushes dirty page-cache data on the read-only descriptor
+/// before it is used.
 #[cfg(target_os = "linux")]
 pub(crate) fn prepare_linux_seek_data(file: &File) -> bool {
 	use std::os::fd::AsRawFd;
@@ -437,7 +691,7 @@ pub(crate) fn prepare_linux_seek_data(file: &File) -> bool {
 	if unsafe { libc::fstatfs(fd, &mut buf) } != 0 {
 		return false;
 	}
-	if !sparse_query_allowed(TargetOs::Linux, Some(buf.f_type as i64)) {
+	if !linux_seek_data_trusted(file, buf.f_type as i64) {
 		return false;
 	}
 	loop {
@@ -466,12 +720,13 @@ pub(crate) fn prepare_linux_seek_data(file: &File) -> bool {
 
 /// Tracks allocated data runs on sparse files so the portable content engine skips unallocated
 /// holes without reading or hashing gigabytes of zero bytes:
-/// - Linux (`ext4`/`xfs`/`btrfs`/`tmpfs`, after `fdatasync`/`fsync`): `lseek(SEEK_DATA / SEEK_HOLE)`
+/// - Linux (`ext4`/`xfs`/`btrfs`/`tmpfs`, or another file system whose probe passed; after
+///   `fdatasync`/`fsync`): `lseek(SEEK_DATA / SEEK_HOLE)`
 /// - macOS: disabled (always treats the full file as data; avoids macOS `SEEK_DATA` data-loss bug)
 /// - Windows: `DeviceIoControl(FSCTL_QUERY_ALLOCATED_RANGES)`
 ///
 /// Falls back transparently to treating the whole file as a single data run when the filesystem
-/// is not allowlisted or does not support sparse extent queries.
+/// cannot be trusted with sparse extent queries.
 struct SparseRunCursor {
 	file_size: u64,
 	supported: bool,
@@ -531,7 +786,7 @@ fn query_next_data_run(file: &File, pos: u64, file_size: u64) -> Option<(u64, u6
 	use std::os::fd::AsRawFd;
 	let fd = file.as_raw_fd();
 	let pos_i64 = i64::try_from(pos).ok()?;
-	// SAFETY: `fd` is an open file descriptor on an allowlisted Linux FS synced by `prepare_linux_seek_data`.
+	// SAFETY: `fd` is an open file descriptor on a trusted Linux FS synced by `prepare_linux_seek_data`.
 	let data_start = unsafe { libc::lseek64(fd, pos_i64, libc::SEEK_DATA) };
 	if data_start < 0 {
 		if io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) {
@@ -630,13 +885,25 @@ fn read_at_checked(
 	read_exact_checked(file, buf, path)
 }
 
+fn compute_aligned_window_end(offset: u64, limit_end: u64, target_size: u64) -> u64 {
+	let capped = limit_end.min(target_size).min(offset.saturating_add(SCAN_CHUNK_LEN as u64));
+	if capped >= target_size {
+		return target_size;
+	}
+	let aligned = (capped / BLOCK_SIZE) * BLOCK_SIZE;
+	if aligned > offset { aligned } else { (offset + BLOCK_SIZE).min(target_size) }
+}
+
 fn diff_target_against_zeros(
 	target: &mut File,
 	target_path: &Path,
 	target_size: u64,
 ) -> Result<Vec<DiffRange>, BlockdiffError> {
 	let mut ranges = Vec::new();
-	let mut buf = vec![0u8; BLOCK_LEN_USIZE];
+	let buf_len = usize::try_from(target_size.min(SCAN_CHUNK_LEN as u64))
+		.unwrap_or(SCAN_CHUNK_LEN)
+		.max(BLOCK_LEN_USIZE);
+	let mut buf = vec![0u8; buf_len];
 	let mut t_cursor = SparseRunCursor::new(target, target_size);
 	let mut offset = 0u64;
 
@@ -651,17 +918,22 @@ fn diff_target_against_zeros(
 			}
 		}
 
-		let len = usize::try_from((target_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
-		// If the whole block lies inside the hole, it is all zeros and needs no read.
-		if is_hole && offset + (len as u64) <= seg_end {
-			offset += len as u64;
+		let win_end = compute_aligned_window_end(offset, seg_end, target_size);
+		let win_len = usize::try_from(win_end - offset).expect("window fits in usize");
+		if is_hole && win_end <= seg_end {
+			offset = win_end;
 			continue;
 		}
-		read_at_checked(target, offset, &mut buf[..len], target_path)?;
-		if buf[..len].iter().any(|&b| b != 0) {
-			push_block_range(&mut ranges, offset, len as u64);
+		read_at_checked(target, offset, &mut buf[..win_len], target_path)?;
+		let mut rel = 0usize;
+		while rel < win_len {
+			let blk_len = (win_len - rel).min(BLOCK_LEN_USIZE);
+			if buf[rel..rel + blk_len].iter().any(|&b| b != 0) {
+				push_block_range(&mut ranges, offset + rel as u64, blk_len as u64);
+			}
+			rel += blk_len;
 		}
-		offset += len as u64;
+		offset = win_end;
 	}
 	Ok(ranges)
 }
@@ -675,8 +947,11 @@ fn diff_target_against_base(
 	base_size: u64,
 ) -> Result<Vec<DiffRange>, BlockdiffError> {
 	let mut ranges = Vec::new();
-	let mut t_buf = vec![0u8; BLOCK_LEN_USIZE];
-	let mut b_buf = vec![0u8; BLOCK_LEN_USIZE];
+	let buf_len = usize::try_from(target_size.min(SCAN_CHUNK_LEN as u64))
+		.unwrap_or(SCAN_CHUNK_LEN)
+		.max(BLOCK_LEN_USIZE);
+	let mut t_buf = vec![0u8; buf_len];
+	let mut b_buf = vec![0u8; buf_len];
 	let mut t_cursor = SparseRunCursor::new(target, target_size);
 	let mut b_cursor = SparseRunCursor::new(base, base_size);
 	let mut offset = 0u64;
@@ -700,43 +975,64 @@ fn diff_target_against_base(
 			}
 		}
 
-		let len = usize::try_from((target_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
-		let block_end = offset + (len as u64);
-		let t_block_is_hole = t_hole && block_end <= t_seg_end;
-		let b_block_is_hole = b_hole && block_end <= b_seg_end;
+		let win_end = compute_aligned_window_end(offset, t_seg_end.min(b_seg_end), target_size);
+		let win_len = usize::try_from(win_end - offset).expect("window fits in usize");
+		let t_win_is_hole = t_hole && win_end <= t_seg_end;
+		let b_win_is_hole = b_hole && win_end <= b_seg_end;
 
-		if t_block_is_hole && b_block_is_hole {
-			offset = block_end;
+		if t_win_is_hole && b_win_is_hole {
+			offset = win_end;
 			continue;
 		}
 
-		if t_block_is_hole {
-			t_buf[..len].fill(0);
+		let base_avail = if b_win_is_hole || offset >= base_size {
+			0
 		} else {
-			read_at_checked(target, offset, &mut t_buf[..len], target_path)?;
-		}
+			usize::try_from((base_size - offset).min(win_len as u64)).expect("window fits in usize")
+		};
 
-		if b_block_is_hole {
-			if t_buf[..len].iter().any(|&b| b != 0) {
-				push_block_range(&mut ranges, offset, len as u64);
-			}
+		// Read target and base in large sequential chunks, overlapping I/O across two threads when
+		// both sides need substantial reads so cold-cache comparisons run near disk bandwidth.
+		if !t_win_is_hole && base_avail > 0 && win_len >= PARALLEL_READ_THRESHOLD {
+			let t_slice = &mut t_buf[..win_len];
+			let b_slice = &mut b_buf[..base_avail];
+			let (t_res, b_res) = std::thread::scope(|scope| {
+				let b_handle = scope.spawn(|| read_at_checked(base, offset, b_slice, base_path));
+				let t_res = read_at_checked(target, offset, t_slice, target_path);
+				let b_res = b_handle.join().expect("base reader thread panicked");
+				(t_res, b_res)
+			});
+			t_res?;
+			b_res?;
 		} else {
-			let base_avail = if offset < base_size {
-				usize::try_from((base_size - offset).min(len as u64)).expect("len fits")
-			} else {
-				0
-			};
+			if !t_win_is_hole {
+				read_at_checked(target, offset, &mut t_buf[..win_len], target_path)?;
+			}
 			if base_avail > 0 {
 				read_at_checked(base, offset, &mut b_buf[..base_avail], base_path)?;
 			}
-			if base_avail < len {
-				b_buf[base_avail..len].fill(0);
-			}
-			if t_buf[..len] != b_buf[..len] {
-				push_block_range(&mut ranges, offset, len as u64);
-			}
 		}
-		offset = block_end;
+
+		let mut rel = 0usize;
+		while rel < win_len {
+			let blk_len = (win_len - rel).min(BLOCK_LEN_USIZE);
+			let blk_off = offset + rel as u64;
+			let differs = if t_win_is_hole {
+				let b_end = base_avail.min(rel + blk_len);
+				b_end > rel && b_buf[rel..b_end].iter().any(|&b| b != 0)
+			} else if b_win_is_hole || rel >= base_avail {
+				t_buf[rel..rel + blk_len].iter().any(|&b| b != 0)
+			} else {
+				let b_avail_in_blk = (base_avail - rel).min(blk_len);
+				t_buf[rel..rel + b_avail_in_blk] != b_buf[rel..rel + b_avail_in_blk]
+					|| t_buf[rel + b_avail_in_blk..rel + blk_len].iter().any(|&b| b != 0)
+			};
+			if differs {
+				push_block_range(&mut ranges, blk_off, blk_len as u64);
+			}
+			rel += blk_len;
+		}
+		offset = win_end;
 	}
 	Ok(ranges)
 }
@@ -748,16 +1044,20 @@ fn diff_target_against_hashes(
 	base_hashes: &[u8],
 	base_size: u64,
 ) -> Result<Vec<DiffRange>, BlockdiffError> {
-	let zero_block_hash: [u8; 32] = Sha256::digest([0u8; BLOCK_LEN_USIZE]).into();
+	let zero_block = [0u8; BLOCK_LEN_USIZE];
+	let zero_block_hash: [u8; 32] = Sha256::digest(zero_block).into();
 	let mut ranges = Vec::new();
-	let mut buf = vec![0u8; BLOCK_LEN_USIZE];
+	let buf_len = usize::try_from(target_size.min(SCAN_CHUNK_LEN as u64))
+		.unwrap_or(SCAN_CHUNK_LEN)
+		.max(BLOCK_LEN_USIZE);
+	let mut buf = vec![0u8; buf_len];
 	let mut t_cursor = SparseRunCursor::new(target, target_size);
 	let mut offset = 0u64;
 
 	while offset < target_size {
 		let (t_hole, t_seg_end) = t_cursor.classify(target, offset);
 
-		// Past base EOF and inside a target hole: both sides are zero -> jump past whole hole!
+		// Past base EOF and inside a target hole: both sides are zero -> jump past whole hole.
 		if t_hole && offset >= base_size {
 			let skip_to = if t_seg_end >= target_size {
 				target_size
@@ -770,41 +1070,42 @@ fn diff_target_against_hashes(
 			}
 		}
 
-		let len = usize::try_from((target_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
-		let block_end = offset + (len as u64);
-		let block_idx = usize::try_from(offset / BLOCK_SIZE).expect("block index fits");
-		let t_block_is_hole = t_hole && block_end <= t_seg_end;
-
-		let same = if offset >= base_size {
-			if t_block_is_hole {
-				true
-			} else {
-				read_at_checked(target, offset, &mut buf[..len], target_path)?;
-				buf[..len].iter().all(|&b| b == 0)
-			}
-		} else {
-			let base_block_len =
-				usize::try_from((base_size - offset).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
-			if len == base_block_len {
-				let expected = &base_hashes[block_idx * 32..(block_idx + 1) * 32];
-				if t_block_is_hole && len == BLOCK_LEN_USIZE {
-					zero_block_hash.as_slice() == expected
-				} else if t_block_is_hole {
-					buf[..len].fill(0);
-					Sha256::digest(&buf[..len]).as_slice() == expected
-				} else {
-					read_at_checked(target, offset, &mut buf[..len], target_path)?;
-					Sha256::digest(&buf[..len]).as_slice() == expected
-				}
-			} else {
-				false
-			}
-		};
-
-		if !same {
-			push_block_range(&mut ranges, offset, len as u64);
+		let win_end = compute_aligned_window_end(offset, t_seg_end, target_size);
+		let win_len = usize::try_from(win_end - offset).expect("window fits in usize");
+		let t_win_is_hole = t_hole && win_end <= t_seg_end;
+		if !t_win_is_hole {
+			read_at_checked(target, offset, &mut buf[..win_len], target_path)?;
 		}
-		offset = block_end;
+
+		let mut rel = 0usize;
+		while rel < win_len {
+			let blk_len = (win_len - rel).min(BLOCK_LEN_USIZE);
+			let blk_off = offset + rel as u64;
+			let block_idx = usize::try_from(blk_off / BLOCK_SIZE).expect("block index fits");
+			let same = if blk_off >= base_size {
+				if t_win_is_hole { true } else { buf[rel..rel + blk_len].iter().all(|&b| b == 0) }
+			} else {
+				let base_block_len =
+					usize::try_from((base_size - blk_off).min(BLOCK_SIZE)).expect("BLOCK_SIZE fits");
+				if blk_len == base_block_len {
+					let expected = &base_hashes[block_idx * 32..(block_idx + 1) * 32];
+					if t_win_is_hole && blk_len == BLOCK_LEN_USIZE {
+						zero_block_hash.as_slice() == expected
+					} else if t_win_is_hole {
+						Sha256::digest(&zero_block[..blk_len]).as_slice() == expected
+					} else {
+						Sha256::digest(&buf[rel..rel + blk_len]).as_slice() == expected
+					}
+				} else {
+					false
+				}
+			};
+			if !same {
+				push_block_range(&mut ranges, blk_off, blk_len as u64);
+			}
+			rel += blk_len;
+		}
+		offset = win_end;
 	}
 	Ok(ranges)
 }
@@ -829,7 +1130,7 @@ pub fn write_bdiff_from_ranges(
 		.checked_add(diff_data_bytes)
 		.ok_or_else(|| BlockdiffError::corrupt("bdiff file size overflows u64"))?;
 
-	let target_mode = file_permission_mode(target);
+	let target_mode = file_permission_mode(target).filter(|m| (m & 0o400) != 0);
 	let mut temp = TempOutput::create_next_to(bdiff_output, "create")?;
 	let temp_path = temp.path().to_path_buf();
 	temp.file_mut().write_all(&header_bytes).map_err(|err| {
@@ -1015,4 +1316,174 @@ pub fn read_exact_checked(
 			BlockdiffError::io(format!("Failed to read '{}'", path.display()), err)
 		}
 	})
+}
+
+#[cfg(test)]
+mod seek_probe_tests {
+	use super::{
+		SEEK_PROBE_DATA_LEN, SEEK_PROBE_FILE_LEN, SEEK_PROBE_SECOND_DATA, SeekTo,
+		linux_seek_data_denied, seek_probe_layout_exact, sparse_query_allowed,
+	};
+	use crate::platform::TargetOs;
+
+	/// A lie overrides the honest answer when it returns `Some(answer)`.
+	type Lie = fn(i64, SeekTo) -> Option<Option<i64>>;
+
+	/// Answers `lseek` for the probe layout the way a file system with the given block size and
+	/// optional lie would.
+	fn answers(block: i64, lie: Option<Lie>) -> impl FnMut(i64, SeekTo) -> Option<i64> {
+		let round_down = move |v: i64| (v / block) * block;
+		let round_up = move |v: i64| ((v + block - 1) / block) * block;
+		let runs = [
+			(0, round_up(SEEK_PROBE_DATA_LEN)),
+			(
+				round_down(SEEK_PROBE_SECOND_DATA),
+				round_up(SEEK_PROBE_SECOND_DATA + SEEK_PROBE_DATA_LEN),
+			),
+		];
+		move |offset, to| {
+			if let Some(lie) = lie
+				&& let Some(answer) = lie(offset, to)
+			{
+				return answer;
+			}
+			match to {
+				SeekTo::Data => {
+					runs.iter().find(|(_, end)| offset < *end).map(|(start, _)| (*start).max(offset))
+				},
+				SeekTo::Hole => Some(
+					runs
+						.iter()
+						.find(|(start, end)| offset >= *start && offset < *end)
+						.map_or(offset, |(_, end)| *end)
+						.min(SEEK_PROBE_FILE_LEN),
+				),
+			}
+		}
+	}
+
+	#[test]
+	fn a_file_system_that_reports_holes_exactly_is_trusted() {
+		for block in [4096, 16 * 1024, 64 * 1024] {
+			assert!(seek_probe_layout_exact(&mut answers(block, None)), "block size {block}");
+		}
+	}
+
+	#[test]
+	fn a_file_system_that_lies_about_holes_is_read_in_full() {
+		// Skips the second data run: reading by its answers would lose data.
+		assert!(!seek_probe_layout_exact(&mut answers(
+			4096,
+			Some(|offset, to| (to == SeekTo::Data && offset >= SEEK_PROBE_DATA_LEN).then_some(None))
+		)));
+		// Places the second data run past the end of the file.
+		assert!(!seek_probe_layout_exact(&mut answers(
+			4096,
+			Some(|offset, to| (to == SeekTo::Data && offset >= SEEK_PROBE_DATA_LEN)
+				.then_some(Some(SEEK_PROBE_FILE_LEN)))
+		)));
+		// Reports the first data as a hole.
+		assert!(!seek_probe_layout_exact(&mut answers(
+			4096,
+			Some(|offset, to| (to == SeekTo::Data && offset == 0).then_some(Some(SEEK_PROBE_DATA_LEN)))
+		)));
+		// Ends the first data run early.
+		assert!(!seek_probe_layout_exact(&mut answers(
+			4096,
+			Some(|offset, to| (to == SeekTo::Hole && offset == 0).then_some(Some(4096)))
+		)));
+		// Ends the second data run early.
+		assert!(!seek_probe_layout_exact(&mut answers(
+			4096,
+			Some(|offset, to| {
+				(to == SeekTo::Hole && offset >= SEEK_PROBE_SECOND_DATA)
+					.then_some(Some(SEEK_PROBE_SECOND_DATA + 4096))
+			})
+		)));
+		// Rejects SEEK_DATA/SEEK_HOLE entirely.
+		assert!(!seek_probe_layout_exact(&mut |_, _| None));
+	}
+
+	#[test]
+	fn a_file_system_without_hole_reports_is_read_in_full() {
+		// The generic kernel fallback: the whole file is one data run up to EOF.
+		let mut whole_file = |offset: i64, to: SeekTo| match to {
+			SeekTo::Data => Some(offset),
+			SeekTo::Hole => Some(SEEK_PROBE_FILE_LEN),
+		};
+		assert!(!seek_probe_layout_exact(&mut whole_file));
+	}
+
+	#[test]
+	fn known_hazardous_file_systems_are_never_probed() {
+		for denied in [0x2FC1_2FC1_i64, 0x6573_5546, 0x6969, 0xFF53_4D42, 0xFE53_4D42, 0x517B] {
+			assert!(linux_seek_data_denied(denied));
+			assert!(!sparse_query_allowed(TargetOs::Linux, Some(denied)));
+		}
+		// overlayfs and f2fs are neither allowed outright nor denied: they get probed.
+		for probed in [0x794C_7630_i64, 0xF2F5_2010] {
+			assert!(!linux_seek_data_denied(probed));
+			assert!(!sparse_query_allowed(TargetOs::Linux, Some(probed)));
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn the_probe_trusts_the_test_machines_temp_folder_like_the_allowlist_does() {
+		let dir = std::env::temp_dir();
+		let verdict =
+			super::probe_linux_seek_data(&dir).expect("temp folder must accept a probe file");
+		let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+		let c_dir = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+		// SAFETY: valid path and out-pointer.
+		assert_eq!(unsafe { libc::statfs(c_dir.as_ptr(), &mut buf) }, 0);
+		if sparse_query_allowed(TargetOs::Linux, Some(buf.f_type as i64)) {
+			assert!(verdict, "an allowlisted file system must also pass the probe");
+		}
+		assert!(
+			std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).all(|e| !e
+				.file_name()
+				.to_string_lossy()
+				.starts_with(&format!(".blockdiff-seek-probe-{}-", std::process::id()))),
+			"the probe leaves no file behind"
+		);
+	}
+
+	#[test]
+	fn sparse_sha256_matches_sequential_scan_across_leading_middle_and_trailing_holes() {
+		use super::{Sha256, hex_lower, sha256_file};
+		use sha2::Digest;
+		use std::io::{Seek, SeekFrom, Write};
+		let dir = std::env::temp_dir().join(format!("blockdiff-sparse-sha-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("sparse.img");
+		let mut f = std::fs::OpenOptions::new()
+			.create(true)
+			.truncate(true)
+			.read(true)
+			.write(true)
+			.open(&path)
+			.unwrap();
+		let total_len: u64 = 4 * 1024 * 1024 + 123;
+		f.set_len(total_len).unwrap();
+		// Leading hole [0, 512 KiB), data at 512 KiB, interior hole, data at 2 MiB + 7, trailing hole to unaligned EOF.
+		f.seek(SeekFrom::Start(512 * 1024)).unwrap();
+		f.write_all(&vec![0xABu8; 8192]).unwrap();
+		f.seek(SeekFrom::Start(2 * 1024 * 1024 + 7)).unwrap();
+		f.write_all(&vec![0xCDu8; 5000]).unwrap();
+		f.sync_all().unwrap();
+		drop(f);
+
+		let actual = sha256_file(&path).unwrap();
+
+		let mut expected_bytes = vec![0u8; total_len as usize];
+		expected_bytes[512 * 1024..512 * 1024 + 8192].fill(0xAB);
+		expected_bytes[2 * 1024 * 1024 + 7..2 * 1024 * 1024 + 7 + 5000].fill(0xCD);
+		let mut expected_hasher = Sha256::new();
+		expected_hasher.update(&expected_bytes);
+		let expected = hex_lower(&expected_hasher.finalize());
+
+		std::fs::remove_dir_all(&dir).ok();
+		assert_eq!(actual, expected);
+	}
 }

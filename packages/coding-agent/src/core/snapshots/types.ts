@@ -1,0 +1,1104 @@
+/**
+ * Public TypeScript types, error class, mount controller hook, and Manifest v3 schema for
+ * Devin-model disk-image worktree snapshots on Cognition's `blockdiff`.
+ */
+
+import type { BlockdiffActiveEngine, BlockdiffEngine } from "@bastani/atomic-natives";
+import {
+	type AzureSnapshotStorageOptions,
+	type GcsSnapshotStorageOptions,
+	isSnapshotConfigError,
+	isSnapshotStoreError,
+	type S3SnapshotStorageOptions,
+	type SnapshotCredential,
+	type SnapshotCredentialProvider,
+	type SnapshotEncryptionOptions,
+	type SnapshotRemovedSettingNotice,
+	type SnapshotSettingLayer,
+	type SnapshotStorageKind,
+	type SnapshotStorageTuning,
+} from "../snapshot-storage/index.js";
+
+export type {
+	BlockdiffActiveEngine,
+	BlockdiffEngine,
+	SnapshotCredential,
+	SnapshotCredentialProvider,
+	SnapshotStorageKind,
+};
+
+export type SnapshotSaveReason = "turn-end" | "release" | "manual";
+export type WorktreeImageFormat = "xfs-raw" | "vhdx-ntfs" | "apfs-sparseimage";
+export type SnapshotCompressionMode = "zstd" | "none";
+export type SnapshotBlobEncoding = "bdiff" | "bdiff+zstd";
+
+export type SnapshotErrorCode =
+	| "snapshots-off"
+	| "no-storage"
+	| "bad-storage-url"
+	| "credential-in-config"
+	| "invalid-setting"
+	| "credentials-missing"
+	| "credentials-invalid"
+	| "credentials-expired"
+	| "access-denied"
+	| "unreachable"
+	| "throttled"
+	| "no-chain"
+	| "chain-conflict"
+	| "base-unavailable"
+	| "generation-pruned"
+	| "generation-not-found"
+	| "generation-not-head"
+	| "state-folder-not-private"
+	| "wrong-base"
+	| "os-mismatch"
+	| "privileges"
+	| "image-too-large"
+	| "not-mounted"
+	| "corrupt"
+	| "busy"
+	| "restore-incomplete"
+	| "changed-during-save"
+	| "path-collision"
+	| "mount-mismatch"
+	| "no-quick-copy"
+	| "target-not-empty"
+	| "storage-not-found"
+	| "request-rejected"
+	| "no-space"
+	| "missing-tool"
+	| "io";
+
+/** Storage problems that mean nothing can be saved until the storage settings change. */
+export const UNUSABLE_STORAGE_ERROR_CODES: ReadonlySet<string> = new Set<SnapshotErrorCode>([
+	"no-storage",
+	"bad-storage-url",
+	"credentials-missing",
+	"credentials-invalid",
+	"credentials-expired",
+	"access-denied",
+	"storage-not-found",
+	"request-rejected",
+]);
+
+export type SnapshotChainConflictDetail = "head-missing" | "head-advanced";
+
+export interface SnapshotErrorInit {
+	readonly code: SnapshotErrorCode;
+	readonly message: string;
+	readonly retryable?: boolean;
+	readonly conflict?: SnapshotChainConflictDetail;
+	/** Remote chain head generation observed on `chain-conflict` (`head-advanced`). */
+	readonly headGeneration?: number;
+	/** Local expected generation that collided on `chain-conflict` (`head-advanced`). */
+	readonly expectedGeneration?: number;
+	/** Remote chain head timestamp observed on `chain-conflict`. */
+	readonly headUpdatedAt?: string;
+	readonly cause?: unknown;
+}
+
+export class SnapshotError extends Error {
+	readonly code: SnapshotErrorCode;
+	readonly retryable: boolean;
+	readonly conflict?: SnapshotChainConflictDetail;
+	readonly headGeneration?: number;
+	readonly expectedGeneration?: number;
+	readonly headUpdatedAt?: string;
+
+	constructor(init: SnapshotErrorInit) {
+		super(init.message, init.cause !== undefined ? { cause: init.cause } : undefined);
+		this.name = "SnapshotError";
+		this.code = init.code;
+		this.retryable = init.retryable ?? false;
+		if (init.conflict !== undefined) {
+			this.conflict = init.conflict;
+		}
+		if (init.headGeneration !== undefined) {
+			this.headGeneration = init.headGeneration;
+		}
+		if (init.expectedGeneration !== undefined) {
+			this.expectedGeneration = init.expectedGeneration;
+		}
+		if (init.headUpdatedAt !== undefined) {
+			this.headUpdatedAt = init.headUpdatedAt;
+		}
+	}
+
+	toJSON(): {
+		readonly name: string;
+		readonly code: SnapshotErrorCode;
+		readonly message: string;
+		readonly retryable: boolean;
+		readonly conflict?: SnapshotChainConflictDetail;
+		readonly headGeneration?: number;
+		readonly expectedGeneration?: number;
+		readonly headUpdatedAt?: string;
+	} {
+		return {
+			name: this.name,
+			code: this.code,
+			message: this.message,
+			retryable: this.retryable,
+			...(this.conflict !== undefined ? { conflict: this.conflict } : {}),
+			...(this.headGeneration !== undefined ? { headGeneration: this.headGeneration } : {}),
+			...(this.expectedGeneration !== undefined ? { expectedGeneration: this.expectedGeneration } : {}),
+			...(this.headUpdatedAt !== undefined ? { headUpdatedAt: this.headUpdatedAt } : {}),
+		};
+	}
+}
+
+export function isSnapshotError(error: unknown): error is SnapshotError {
+	return error instanceof SnapshotError;
+}
+
+/** What to say when Atomic can't write a snapshot folder: which folder, why, and the two ways to fix it. */
+export function cannotWriteMessage(path: unknown, reason: string): string {
+	const where = typeof path === "string" && path !== "" ? path : "a snapshot folder";
+	return (
+		`Atomic can't write to ${where}: ${reason}. Make that folder writable, or choose a folder you own: ` +
+		"for snapshot storage set snapshots.storage (for example `atomic snapshots on --storage file://$HOME/atomic-snapshots`), " +
+		"and for worktree images set snapshots.imageDir."
+	);
+}
+
+/**
+ * Storage operations that only read. A precondition that fails during one means the object changed while it was read
+ * (a save elsewhere re-stamped it, for example), not that another machine moved a chain's head.
+ */
+const STORE_READ_OPERATIONS: ReadonlySet<string> = new Set(["head", "get", "getToFile", "list"]);
+
+/** Converts storage, config, native blockdiff, or OS errors into the unified `SnapshotError` contract. */
+export function toSnapshotError(error: unknown): SnapshotError {
+	if (error instanceof SnapshotError) return error;
+	if (isSnapshotConfigError(error)) {
+		return new SnapshotError({
+			code: error.code,
+			message: error.message,
+			retryable: false,
+			cause: error,
+		});
+	}
+	if (isSnapshotStoreError(error)) {
+		if (error.code === "precondition-failed" && STORE_READ_OPERATIONS.has(error.operation ?? "")) {
+			return new SnapshotError({
+				code: "io",
+				message:
+					`${error.key === undefined ? "An object" : `"${error.key}"`} in snapshot storage changed while Atomic was ` +
+					"reading it, so the read stopped. Run the command again.",
+				retryable: true,
+				cause: error,
+			});
+		}
+		const codeMap: Record<string, SnapshotErrorCode> = {
+			"credentials-missing": "credentials-missing",
+			"credentials-invalid": "credentials-invalid",
+			"credentials-expired": "credentials-expired",
+			"access-denied": "access-denied",
+			unreachable: "unreachable",
+			throttled: "throttled",
+			"chain-conflict": "chain-conflict",
+			corrupt: "corrupt",
+			"invalid-setting": "invalid-setting",
+			"size-limit-exceeded": "image-too-large",
+			"encryption-key-missing": "invalid-setting",
+			"encryption-key-invalid": "invalid-setting",
+			"invalid-key": "corrupt",
+			"not-found": "corrupt",
+			"precondition-failed": "chain-conflict",
+			"storage-not-found": "storage-not-found",
+			"no-space": "no-space",
+			"request-rejected": "request-rejected",
+			unsupported: "io",
+		};
+		const mappedCode = codeMap[error.code] ?? "io";
+		return new SnapshotError({
+			code: mappedCode,
+			message: error.message,
+			retryable: error.retryable,
+			...(mappedCode === "chain-conflict" ? { conflict: "head-advanced" as const } : {}),
+			cause: error,
+		});
+	}
+	if (error instanceof Error) {
+		const nativeCode =
+			"code" in error && typeof (error as Error & { code?: unknown }).code === "string"
+				? (error as Error & { code: string }).code
+				: undefined;
+		if (nativeCode === "BASE_SIZE_MISMATCH" || nativeCode === "BASE_HASH_MISMATCH") {
+			return new SnapshotError({ code: "wrong-base", message: error.message, retryable: false, cause: error });
+		}
+		if (nativeCode === "CORRUPT") {
+			return new SnapshotError({ code: "corrupt", message: error.message, retryable: false, cause: error });
+		}
+		if (nativeCode === "ENOSPC" || nativeCode === "EDQUOT") {
+			const path = (error as Error & { path?: unknown }).path;
+			return new SnapshotError({
+				code: "no-space",
+				message:
+					`There's no space left on the disk that holds ${typeof path === "string" ? `"${path}"` : "a file Atomic was writing"} ` +
+					`(${nativeCode}), so nothing was saved. Free space on that disk and try again.`,
+				retryable: false,
+				cause: error,
+			});
+		}
+		if (nativeCode === "EACCES" || nativeCode === "EPERM" || nativeCode === "EROFS") {
+			return new SnapshotError({
+				code: "access-denied",
+				message: cannotWriteMessage(
+					(error as Error & { path?: unknown }).path,
+					nativeCode === "EROFS" ? "the file system is read-only" : "permission denied",
+				),
+				retryable: false,
+				cause: error,
+			});
+		}
+		return new SnapshotError({ code: "io", message: error.message, retryable: false, cause: error });
+	}
+	return new SnapshotError({ code: "io", message: String(error), retryable: false, cause: error });
+}
+
+export interface SnapshotOmission {
+	readonly reason: string;
+	readonly path?: string;
+	readonly bytes?: number;
+	readonly message?: string;
+}
+
+/**
+ * What a save found written into the worktree's folder while it had the image detached (macOS, Windows, and Linux
+ * without a quick copy): mounting the image again would have hidden it. None of it is put into the worktree, so saves
+ * don't include it until it is moved there.
+ */
+export interface SnapshotWrittenWhileDetached {
+	/**
+	 * The new folder next to the worktree, only this user's, that keeps what was taken out, and those entries' paths in
+	 * it. When the save looked more than once, each look has its own numbered subfolder (`1/notes.md`, `2/notes.md`).
+	 */
+	readonly keptIn?: { readonly folder: string; readonly entries: readonly string[] };
+	/**
+	 * Entries that couldn't be taken out of the folder under the mount (`folder`, the worktree's folder): the mount
+	 * hides them until the worktree is unmounted. A copy of each one Atomic could read is in `keptIn`.
+	 */
+	readonly leftUnderMount?: { readonly folder: string; readonly entries: readonly string[] };
+	/**
+	 * Set on Linux when the save couldn't check the folder under the mount (`folder`, the worktree's folder) for what
+	 * was written just before the image was mounted again, and why: what landed there then may be hidden by the mount.
+	 */
+	readonly unchecked?: { readonly folder: string; readonly reason: string };
+}
+
+export interface SnapshotNotPreserved {
+	readonly kind: string;
+	readonly path?: string;
+	readonly target?: string;
+}
+
+/**
+ * Privileged mount / quiesce hook supplied by a host (either in-process via SDK `mountController`
+ * or out-of-process via `snapshots.mountHelper` Unix socket / Windows named pipe) or implemented
+ * by Atomic's default OS controller.
+ *
+ * When `checkpoint` is provided, Atomic prefers it over `freeze`/`thaw` for continuing-session
+ * saves so the privileged helper freezes, clones `imagePath` to a root-only/immutable copy, thaws
+ * in one bounded operation, and hands back a read-only file descriptor (`fd`) plus an optional
+ * opaque `attestation` — never holding a filesystem freeze across diffing or network I/O.
+ */
+export interface SnapshotMountContext {
+	readonly imagePath: string;
+	readonly mountPoint: string;
+	readonly format: WorktreeImageFormat;
+	/**
+	 * The snapshot chain the image belongs to, when the caller knows it. Before attaching a detached image, the built-in
+	 * Windows controller gives it this chain's disk identity if it carries another one (a worktree forked into a new
+	 * chain).
+	 */
+	readonly chain?: string;
+	/** Optional opaque host expectation payload (e.g. signed expected digest) passed straight through to attach/mount. */
+	readonly expect?: unknown;
+	/**
+	 * Detach even when programs are using the worktree (macOS and Windows). Those programs lose their open files and
+	 * fail their writes; without it, a detach refuses with `busy` and names them.
+	 */
+	readonly force?: boolean;
+	/**
+	 * Processes that may keep the worktree busy without stopping a detach (macOS and Windows): when every program the
+	 * system names as using the worktree is one of these, the built-in controllers detach it as with `force`. The save
+	 * that ends a session passes Atomic's own process and the shells that started it, which only have their current
+	 * folder there. Any other program still makes the detach refuse with `busy`.
+	 */
+	readonly forceWhenOnlyHeldBy?: readonly number[];
+	readonly signal?: AbortSignal;
+}
+
+/** What a detach reports besides success. */
+export interface SnapshotDetachOutcome {
+	/** Programs that were using the worktree when `force` detached it anyway; they lost their open files. */
+	readonly forcedWhileInUse?: readonly string[];
+}
+
+export interface SnapshotCheckpointContext extends SnapshotMountContext {
+	readonly chain: string;
+	readonly generation: number;
+	readonly baseId: string;
+	/**
+	 * The chain the worktree holds, when the save writes another (`fork --new-chain`): a restore of it into the folder
+	 * mounts the image again, while the new chain has no generation until the save succeeds.
+	 */
+	readonly restoreChain?: string;
+}
+
+export interface SnapshotCheckpointResult {
+	/** Read-only OS file descriptor received via Unix `SCM_RIGHTS` (Linux/macOS). */
+	readonly fd?: number;
+	/** Read-only clone file path (Windows mount helper places the clone in a SYSTEM-owned read-only folder). */
+	readonly clonePath?: string;
+	/** Opaque handle passed back to `release` so the helper can clean up its clone. */
+	readonly handle?: unknown;
+	/** Optional opaque host attestation stored verbatim in Manifest v3 and returned in save reports. */
+	readonly attestation?: unknown;
+}
+
+export interface SnapshotMountController {
+	mount(context: SnapshotMountContext): Promise<void>;
+	// biome-ignore lint/suspicious/noConfusingVoidType: a host controller's unmount may return nothing
+	unmount(context: SnapshotMountContext): Promise<void | SnapshotDetachOutcome>;
+	checkpoint?(context: SnapshotCheckpointContext): Promise<SnapshotCheckpointResult>;
+	release?(options: { readonly fd?: number; readonly handle?: unknown; readonly signal?: AbortSignal }): Promise<void>;
+	freeze?(context: SnapshotMountContext): Promise<void>;
+	thaw?(context: SnapshotMountContext): Promise<void>;
+	createImage?(options: {
+		readonly imagePath: string;
+		readonly sizeBytes: number;
+		readonly format: WorktreeImageFormat;
+		readonly signal?: AbortSignal;
+	}): Promise<void>;
+	isMounted?(mountPoint: string, expectedImagePath?: string): Promise<boolean>;
+	/** Returns the actual backing image path (or device) currently mounted at `mountPoint`, or `undefined` if not mounted. */
+	mountedImagePath?(mountPoint: string): Promise<string | undefined>;
+	/**
+	 * The devices `imagePath` is attached as, whether or not a folder shows its volume: loop devices on Linux
+	 * (`/dev/loop5`), whole-disk devices on macOS (`/dev/disk5`), and the image itself on Windows. Empty when it isn't
+	 * attached; throws when that can't be read. The mount check asks it before removing its test image, so an image a
+	 * failed mount left attached isn't deleted from under it.
+	 */
+	attachedDevices?(imagePath: string): Promise<readonly string[]>;
+	/**
+	 * Checks the file system in an image copy that nothing writes (`path`, or the read-only `fd` from `checkpoint`)
+	 * before a save publishes it, and throws to refuse the save. `imagePath` is the live image the copy was taken from.
+	 */
+	checkImage?(options: {
+		readonly path?: string;
+		readonly fd?: number;
+		readonly imagePath: string;
+		readonly format: WorktreeImageFormat;
+		readonly signal?: AbortSignal;
+	}): Promise<void>;
+	/**
+	 * Makes `mountPoint` ready to mount at: creates the folder, and removes what an earlier attach left there after a
+	 * crash or power cut (a mount point whose volume is gone). Without it, Atomic creates the folder itself.
+	 */
+	prepareMountPoint?(mountPoint: string): Promise<void>;
+	/**
+	 * Checks that the folder shows the volume of `imagePath`, or no volume. Throws `mount-mismatch` when it shows
+	 * another disk image's volume, so a save never stores the wrong image.
+	 */
+	verifyMountIdentity?(context: SnapshotMountContext): Promise<void>;
+}
+
+/** Content-addressed prepared repository base metadata stored at `bases/<baseId>.json`. */
+export interface BlockdiffImageBaseRef {
+	readonly version: 1;
+	readonly baseId: string;
+	readonly os: NodeJS.Platform;
+	readonly arch: string;
+	readonly imageFormat: WorktreeImageFormat;
+	readonly imageBytes: number;
+	readonly rawSha256: string;
+	/**
+	 * SHA-256's running state after every whole GiB of the image before its end (19 states for a 20 GiB image), as 64
+	 * lowercase hex characters each. They let a machine check `rawSha256` on several threads at once; a wrong state
+	 * makes that check fail, so they are never trusted. Bases prepared without them are checked in one pass.
+	 */
+	readonly rawSha256SegmentStates?: readonly string[];
+	readonly compactKey: string;
+	readonly compactSha256: string;
+	readonly compactBytes: number;
+	readonly compactEncoding: SnapshotBlobEncoding;
+	readonly compactRawSha256: string;
+	readonly compactRawBytes: number;
+	readonly envHash: string;
+	readonly repoUrl?: string;
+	readonly head?: string;
+	readonly blueprintHash?: string;
+	readonly createdAt: string;
+}
+
+export interface BlockdiffChunkRange {
+	readonly offset: number;
+	readonly length: number;
+}
+
+export interface BlockdiffManifestChunk {
+	/** Logical alignment bucket index (`Math.floor(ranges[0].offset / chunkSizeBytes)`). */
+	readonly bucket: number;
+	/** Sorted, non-overlapping ranges contained in this chunk. */
+	readonly ranges: readonly BlockdiffChunkRange[];
+	/** Content-addressed storage key `data/sha256/<2>/<dataSha256>`. */
+	readonly dataKey: string;
+	/** SHA-256 of the stored chunk bytes (compressed if `encoding === "zstd"`). */
+	readonly dataSha256: string;
+	/** Byte length of the stored chunk object. */
+	readonly dataBytes: number;
+	/** Per-chunk compression (`"zstd"` or `"none"`). */
+	readonly encoding: SnapshotCompressionMode;
+	/** SHA-256 of the uncompressed concatenated range bytes for this chunk. */
+	readonly rawSha256: string;
+	/** Exact uncompressed byte length (`sum(r.length for r in ranges)`). */
+	readonly rawBytes: number;
+}
+
+export interface SnapshotGenerationRecord {
+	readonly generation: number;
+	readonly snapshotId: string;
+	readonly manifestKey: string;
+	readonly manifestSha256: string;
+	readonly baseId: string;
+	readonly dataBytes: number;
+	readonly diffDataBytes: number;
+	readonly createdAt: string;
+	readonly attestation?: unknown;
+	readonly rolledBackFromGeneration?: number;
+	readonly forkedFrom?: {
+		readonly chain: string;
+		readonly generation: number;
+		readonly snapshotId: string;
+	};
+}
+
+/** Read-only summary of a chain's current store head, including its opaque manifest attestation. */
+export interface SnapshotHeadSummary {
+	readonly generation: number;
+	readonly snapshotId: string;
+	readonly manifestSha256: string;
+	readonly baseId: string;
+	readonly updatedAt: string;
+	readonly attestation?: unknown;
+}
+
+/**
+ * Manifest v3 stored at `manifests/<snapshotId>.json` for a chunked disk-image `.bdiff` snapshot.
+ *
+ * Stable read-only top-level host fields: `version`, `chain`, `snapshotId`, `generation`, `baseId`,
+ * `createdAt`, `os`, `arch`, `imageFormat`, and opaque `attestation`.
+ */
+export interface BlockdiffImageManifestV3 {
+	readonly version: 3;
+	readonly chain?: string;
+	readonly snapshotId: string;
+	readonly generation: number;
+	readonly baseId: string;
+	readonly createdAt: string;
+	readonly os: NodeJS.Platform;
+	readonly arch: string;
+	readonly imageFormat: WorktreeImageFormat;
+	readonly imageBytes: number;
+	/** Optional opaque host attestation returned by `mountController.checkpoint`; Atomic never interprets it. */
+	readonly attestation?: unknown;
+	readonly base: {
+		readonly baseId: string;
+		readonly rawSha256: string;
+		/** The base's recorded SHA-256 segment states, copied from its record when it has them. */
+		readonly rawSha256SegmentStates?: readonly string[];
+		readonly imageBytes: number;
+		readonly compactKey: string;
+		readonly compactSha256: string;
+		readonly compactBytes: number;
+		readonly compactEncoding: SnapshotBlobEncoding;
+		readonly compactRawSha256: string;
+		readonly compactRawBytes: number;
+		readonly envHash: string;
+		readonly repoUrl?: string;
+		readonly head?: string;
+		readonly blueprintHash?: string;
+	};
+	readonly diff: {
+		readonly chunkSizeBytes: number;
+		readonly chunks: readonly BlockdiffManifestChunk[];
+		readonly rangeCount: number;
+		readonly diffDataBytes: number;
+		readonly storedBytes: number;
+		readonly rawBdiffSha256: string;
+		/** Optional full SHA-256 of the quiesced target image (populated when `verifyTarget: true`). */
+		readonly targetRawSha256?: string;
+	};
+	readonly engine: BlockdiffActiveEngine;
+	readonly rolledBackFromGeneration?: number;
+	readonly forkedFrom?: {
+		readonly chain: string;
+		readonly generation: number;
+		readonly snapshotId: string;
+	};
+	/** Chronological history of prior generations on this chain (all retained unless `snapshots.keepGenerations` is set). */
+	readonly history?: readonly SnapshotGenerationRecord[];
+	/** Every referenced `data/sha256/...` object key (`[base.compactKey, ...chunks.map(c => c.dataKey)]`) for GC mark. */
+	readonly blobs: readonly string[];
+}
+
+/** Free space on the disk that holds a worktree image, and the space the image may still take there. */
+export interface SnapshotImageDiskSpace {
+	/** The folder measured: the nearest existing folder at or above the image's folder. */
+	readonly dir: string;
+	readonly freeBytes: number;
+	/** What the image can still take as it fills (its full size less what it already holds), plus 1 GiB spare. */
+	readonly neededBytes: number;
+	/**
+	 * When the image folder's file system is itself a file on another disk (a loop device, as for an XFS `reflink=1`
+	 * folder kept in a file) and that disk is the shorter of room: that file. `dir` is then the folder holding it.
+	 */
+	readonly loopFile?: string;
+}
+
+export type SnapshotSaveReport =
+	| {
+			readonly saved: true;
+			readonly partial: false;
+			readonly snapshotId: string;
+			readonly chain: string;
+			readonly generation: number;
+			readonly baseId: string;
+			readonly engine: BlockdiffActiveEngine;
+			/** Present when capture fell back from a faster engine (for example `metadata-only` -> `content`). */
+			readonly fallbackReason?: string;
+			readonly compression: SnapshotCompressionMode;
+			readonly diffDataBytes: number;
+			readonly uploadedBytes: number;
+			readonly totalBytes: number;
+			readonly unchanged: boolean;
+			/** Opaque host attestation recorded with this generation when supplied by the mount helper. */
+			readonly attestation?: unknown;
+			readonly omitted: readonly SnapshotOmission[];
+			readonly notPreserved: readonly SnapshotNotPreserved[];
+			/**
+			 * Programs that were using the worktree when `force` detached it to save (macOS and Windows); they lost
+			 * their open files. Absent when nothing was using it.
+			 */
+			readonly forcedWhileInUse?: readonly string[];
+			/**
+			 * Present when the disk holding the worktree image has less free space than the image may still take:
+			 * when that disk fills, the worktree's writes fail and Atomic stops saving it.
+			 */
+			readonly lowDiskSpace?: SnapshotImageDiskSpace;
+			/**
+			 * Present when something was written into the worktree's folder while this save had the image detached.
+			 * Mounting the image again would have hidden it, so it was kept in a new folder next to the worktree (or,
+			 * when it couldn't be taken out, is named as hidden under the mount); saves don't include it.
+			 */
+			readonly writtenWhileDetached?: SnapshotWrittenWhileDetached;
+			readonly ms: number;
+	  }
+	| {
+			readonly saved: false;
+			readonly omitted: readonly SnapshotOmission[];
+			readonly notPreserved?: readonly SnapshotNotPreserved[];
+			readonly error: SnapshotError;
+			readonly ms: number;
+	  };
+
+export type SnapshotHeadReport =
+	| {
+			readonly saved: true;
+			readonly snapshotId: string | null;
+			readonly chain: string;
+			readonly generation: number;
+			readonly baseId?: string;
+			readonly head?: SnapshotHeadSummary;
+	  }
+	| {
+			readonly saved: false;
+			readonly snapshotId: string | null;
+			readonly chain: string;
+			readonly baseId?: string;
+			readonly head?: SnapshotHeadSummary;
+			readonly omitted: readonly SnapshotOmission[];
+			readonly changedPaths: readonly string[];
+			readonly changedCount: number;
+			readonly error?: SnapshotError;
+	  };
+
+export type SnapshotRestorePhase = "base-download" | "diff-download" | "apply" | "mount";
+
+export interface SnapshotRestoreProgress {
+	readonly phase: SnapshotRestorePhase;
+	readonly bytesDone: number;
+	readonly bytesTotal: number;
+	readonly filesDone: number;
+	readonly filesTotal: number;
+}
+
+export type SnapshotRestoreReport =
+	| {
+			readonly status: "restored";
+			readonly snapshotId: string;
+			readonly chain: string;
+			readonly generation: number;
+			readonly baseId: string;
+			readonly imagePath: string;
+			readonly bytes: number;
+			readonly usedReflink: boolean;
+			readonly baseCacheHit: boolean;
+			readonly files: number;
+			readonly ms: number;
+			/** Set when restoring an explicit older generation skipped a newer store head (contains the skipped head generation). */
+			readonly skippedUnacknowledged?: number;
+			readonly omitted: readonly SnapshotOmission[];
+			readonly notPreserved: readonly SnapshotNotPreserved[];
+	  }
+	| {
+			readonly status: "current";
+			readonly snapshotId: string;
+			readonly chain: string;
+			readonly generation: number;
+			readonly baseId: string;
+			/**
+			 * Set when the worktree's own image wasn't mounted at its folder and the restore mounted it again, keeping the
+			 * changes made since that generation (`unsavedChanges`).
+			 */
+			readonly mountedAgain?: { readonly unsavedChanges: boolean };
+	  }
+	| {
+			readonly status: "none";
+			readonly chain?: string;
+			/** The snapshot storage that has no snapshots of `chain`. */
+			readonly storage?: string;
+	  }
+	| {
+			readonly status: "conversation-only";
+			readonly why: "snapshots-off" | "older-format" | "no-storage" | "os-mismatch" | "kept" | "error";
+			readonly message: string;
+			readonly error?: SnapshotError;
+	  };
+
+export interface SnapshotStatusReport {
+	/**
+	 * Whether snapshots are turned on, as the highest layer that says so asks: RPC or SDK `on`, `--snapshots`,
+	 * `ATOMIC_SNAPSHOTS`, or `snapshots.on` in settings.json.
+	 */
+	readonly on: boolean;
+	/**
+	 * True only when snapshots are turned on AND snapshot storage is valid: snapshots are being saved. When `on` is true
+	 * and `active` is false, nothing is saved and `configError` says why.
+	 */
+	readonly active: boolean;
+	/** The layer `on` came from. */
+	readonly source: SnapshotSettingLayer;
+	readonly storage?: string;
+	readonly storageType?: SnapshotStorageKind;
+	readonly storageSource?: SnapshotSettingLayer;
+	readonly baseStorage?: string;
+	readonly baseStorageType?: SnapshotStorageKind;
+	readonly baseStorageSource?: SnapshotSettingLayer;
+	readonly chain?: string;
+	readonly chainSource?: SnapshotSettingLayer;
+	readonly engine: BlockdiffEngine;
+	readonly engineSource?: SnapshotSettingLayer;
+	readonly availableEngine?: BlockdiffActiveEngine;
+	readonly fsType?: string;
+	readonly imageFormat: WorktreeImageFormat;
+	readonly imageSizeBytes?: number;
+	readonly imageSizeBytesSource?: SnapshotSettingLayer;
+	readonly maxDiffBytes?: number;
+	readonly maxDiffBytesSource?: SnapshotSettingLayer;
+	readonly chunkSizeBytes?: number;
+	readonly chunkSizeBytesSource?: SnapshotSettingLayer;
+	readonly compression?: SnapshotCompressionMode;
+	readonly compressionSource?: SnapshotSettingLayer;
+	readonly keepGenerations?: number;
+	readonly keepGenerationsSource?: SnapshotSettingLayer;
+	readonly baseCacheDir?: string;
+	readonly imageDir?: string;
+	readonly mountHelper?: string;
+	readonly turnEndSupported: boolean;
+	readonly turnEndNote?: string;
+	/**
+	 * Whether the folder that holds worktree images can make quick (reflink) copies. Absent when it doesn't matter:
+	 * on macOS and Windows, or with a mount helper or a mount controller that copies the image itself.
+	 */
+	readonly quickCopy?: boolean;
+	/** When `quickCopy` is false: what that costs and how to fix it, in one line. */
+	readonly quickCopyNote?: string;
+	/** Present when this worktree's local marker is behind the remote store head. */
+	readonly behind?: {
+		readonly localGeneration: number;
+		readonly headGeneration: number;
+		readonly headSnapshotId: string;
+		readonly headUpdatedAt: string;
+	};
+	/** Plain notices for any removed pre-0.11 snapshot or resume settings present in settings files. */
+	readonly removedSettings?: readonly SnapshotRemovedSettingNotice[];
+	readonly credential?: {
+		readonly type: string;
+		readonly expiresAt?: string;
+		readonly source: "file" | "sdk" | "rpc";
+	};
+	readonly last?: {
+		readonly snapshotId: string;
+		readonly savedAt: string;
+		readonly generation: number;
+		readonly baseId?: string;
+		readonly engine?: BlockdiffActiveEngine;
+	};
+	/** Why snapshots are not active although turned on, why the storage URL is invalid, or which setting does not resolve. */
+	readonly configError?: {
+		readonly code: SnapshotErrorCode;
+		readonly message: string;
+	};
+	/**
+	 * Set when the folder holds a worktree image from another image folder than `imageDir`, as after
+	 * `snapshots.imageDir` changed: Atomic doesn't save that worktree until it is set up under `imageDir` again.
+	 */
+	readonly imageInOtherFolder?: {
+		readonly imagePath: string;
+		/** The image folder that holds it. */
+		readonly imageDir: string;
+		/** The chain its marker there names, when the marker can be read. */
+		readonly chain?: string;
+		/** What to do about it, as the CLI prints it. */
+		readonly message: string;
+	};
+	/**
+	 * Set when the folder is a worktree set up here whose image isn't mounted there, as after a save that released it or
+	 * was stopped while the image was detached: its files, unsaved changes included, are in the image, and a restore into
+	 * the folder mounts it again.
+	 */
+	readonly notMounted?: {
+		readonly imagePath: string;
+		readonly chain: string;
+		/** What happened and the command that mounts it again, as the CLI prints it. */
+		readonly message: string;
+	};
+}
+
+export interface SnapshotSdkOptions {
+	/** Turn worktree snapshots on (or off) for this session or call. */
+	readonly on?: boolean;
+	readonly storage?: string;
+	readonly baseStorage?: string;
+	readonly engine?: BlockdiffEngine;
+	readonly chain?: string;
+	readonly imageSizeBytes?: number;
+	readonly maxDiffBytes?: number;
+	readonly chunkSizeBytes?: number;
+	readonly compression?: SnapshotCompressionMode;
+	readonly keepGenerations?: number;
+	readonly baseCacheDir?: string;
+	readonly imageDir?: string;
+	readonly mountHelper?: string;
+	readonly cacheDir?: string;
+	readonly cacheMaxBytes?: number;
+	readonly credentialFile?: string;
+	readonly credential?: SnapshotCredential | SnapshotCredentialProvider;
+	readonly baseCredentialFile?: string;
+	readonly baseCredential?: SnapshotCredential | SnapshotCredentialProvider;
+	/** Client-side encryption of stored snapshot data, with the key given as bytes, a key file or the environment. */
+	readonly encryption?: SnapshotEncryptionOptions;
+	readonly azure?: AzureSnapshotStorageOptions;
+	readonly s3?: S3SnapshotStorageOptions;
+	readonly gcs?: GcsSnapshotStorageOptions;
+	readonly tuning?: Partial<SnapshotStorageTuning>;
+	readonly mountController?: SnapshotMountController;
+}
+
+export interface SaveSnapshotOptions {
+	readonly cwd: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
+	readonly chain?: string;
+	readonly newChain?: boolean;
+	readonly reason?: SnapshotSaveReason;
+	/** Pre-mounted / host-managed mode: explicit backing image path. */
+	readonly imagePath?: string;
+	/** Pre-mounted / host-managed mode: explicit local base image path. */
+	readonly baseImagePath?: string;
+	/** Explicit prepared base id when moving a worktree onto a rebuilt base or on first save. */
+	readonly baseId?: string;
+	/**
+	 * Keep the worktree mounted after `save` (defaults to true for turn-end/manual, false for release). A release save
+	 * that keeps it mounted may detach it to save it where no quick copy is possible, and mounts it again before it
+	 * uploads.
+	 */
+	readonly keepMounted?: boolean;
+	/** Optional: hash the entire quiesced target image and store `diff.targetRawSha256` in the manifest. */
+	readonly verifyTarget?: boolean;
+	/**
+	 * Save even when programs are using the worktree (macOS and Windows, where a save detaches the image). Those
+	 * programs lose their open files and fail their writes; without it, the save refuses with `busy` and names them.
+	 */
+	readonly force?: boolean;
+	readonly snapshots?: SnapshotSdkOptions;
+	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
+	readonly mountController?: SnapshotMountController;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
+}
+
+export interface RestoreSnapshotOptions {
+	readonly cwd: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
+	readonly chain?: string;
+	/** Optional earlier generation number (or snapshotId) to roll back to — publishes a new head at `head + 1`. */
+	readonly generation?: number;
+	readonly snapshotId?: string;
+	readonly into?: string;
+	/** Pre-mounted / host-managed mode: explicit target image path to materialize into. */
+	readonly imagePath?: string;
+	/** Opaque host expectation payload passed straight through to `mount` / helper `attach`. */
+	readonly expect?: unknown;
+	/** Re-hash the cached base image before applying instead of trusting its read-only stat stamp. */
+	readonly verifyBase?: boolean;
+	/** Allow replacing an existing local image that has unsaved edits or belongs to an unowned target. */
+	readonly force?: boolean;
+	readonly snapshots?: SnapshotSdkOptions;
+	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
+	readonly mountController?: SnapshotMountController;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
+	readonly signal?: AbortSignal;
+}
+
+export interface ListSnapshotGenerationsOptions {
+	readonly cwd?: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
+	readonly chain?: string;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
+}
+
+export interface RollbackSnapshotOptions {
+	readonly cwd: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
+	readonly chain?: string;
+	/** Target generation number or snapshotId on this chain to roll back (or forward) to. */
+	readonly to: number | string;
+	readonly into?: string;
+	readonly imagePath?: string;
+	readonly expect?: unknown;
+	readonly verifyBase?: boolean;
+	/** Allow replacing an existing local image that has unsaved edits. */
+	readonly force?: boolean;
+	readonly snapshots?: SnapshotSdkOptions;
+	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
+	readonly mountController?: SnapshotMountController;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
+	readonly signal?: AbortSignal;
+}
+
+export interface ForkSnapshotOptions {
+	/** Source chain to fork from (omit together with `newChain: true` to fork this worktree's current local state). */
+	readonly fromChain?: string;
+	readonly generation?: number;
+	readonly snapshotId?: string;
+	/** Save this worktree's current local image state as generation 1 of a brand-new chain (`atomic snapshots fork --new-chain`). */
+	readonly newChain?: boolean;
+	/** Optional source storage/credentials when forking across storage prefixes (e.g., two prefix-scoped SAS tokens). */
+	readonly fromSnapshots?: SnapshotSdkOptions;
+	/** Target chain id (optional: mints a random `chain-<16-hex>` chain id when omitted). */
+	readonly chain?: string;
+	/** Optional local worktree directory to materialize and mount the forked chain into (or read from when `newChain: true`). */
+	readonly cwd?: string;
+	readonly into?: string;
+	readonly imagePath?: string;
+	readonly baseImagePath?: string;
+	readonly expect?: unknown;
+	readonly verifyBase?: boolean;
+	readonly snapshots?: SnapshotSdkOptions;
+	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
+	readonly mountController?: SnapshotMountController;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
+	readonly signal?: AbortSignal;
+}
+
+export interface ForkSnapshotReport {
+	readonly chain: string;
+	readonly generation: 1;
+	readonly snapshotId: string;
+	readonly baseId: string;
+	readonly forkedFrom: {
+		readonly chain: string;
+		readonly generation: number;
+		readonly snapshotId: string;
+	};
+	readonly restored?: SnapshotRestoreReport;
+	readonly ms: number;
+}
+
+export interface SnapshotHeadOptions {
+	readonly cwd: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
+	readonly chain?: string;
+	readonly imagePath?: string;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly signal?: AbortSignal;
+}
+
+export interface SnapshotStatusOptions {
+	readonly cwd?: string;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly snapshots?: SnapshotSdkOptions;
+}
+
+/** A step of `prepareSnapshotBase`, in the order they run. */
+export type SnapshotBasePhase =
+	| "copying-image"
+	| "creating-image"
+	| "checking-out"
+	| "running-setup"
+	| "reusing"
+	| "hashing"
+	| "packing"
+	| "uploading"
+	| "caching";
+
+/** Reported to `PrepareSnapshotBaseOptions.onProgress` as each step of preparing a base starts. */
+export interface SnapshotBaseProgress {
+	readonly phase: SnapshotBasePhase;
+	/** The image size for `creating-image`, and the size of the packed base for `uploading`. */
+	readonly bytes?: number;
+	/** The base being reused, for `reusing`. */
+	readonly baseId?: string;
+}
+
+/** What `prepareSnapshotBase` prepared. */
+export interface PrepareSnapshotBaseResult {
+	readonly base: BlockdiffImageBaseRef;
+	/** The base image in this machine's base cache. */
+	readonly localBasePath: string;
+	/**
+	 * True when the base already existed in storage and was returned unchanged: it was prepared before from the same
+	 * repository commit and branch, image size, environment, OS and architecture, or from an identical image.
+	 */
+	readonly reused: boolean;
+}
+
+export interface PrepareSnapshotBaseOptions {
+	/** Repository URL or local Git directory to clone into the fresh base image (optional if `setup` populates the image). */
+	readonly repoUrl?: string;
+	/** Optional Git ref/commit to check out inside the prepared base image. */
+	readonly ref?: string;
+	/** Optional callback invoked while the fresh base image is mounted at `mountPoint` (e.g. run blueprint/install). */
+	readonly setup?: (mountPoint: string) => Promise<void> | void;
+	/** Optional pre-existing local image file to package and upload as a base without creating/mounting a new one. */
+	readonly sourceImagePath?: string;
+	/** Optional explicit environment/toolchain hash recorded in the base manifest. */
+	readonly envHash?: string;
+	/** Optional blueprint digest recorded in the base manifest. */
+	readonly blueprintHash?: string;
+	readonly imageSizeBytes?: number;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly mountController?: SnapshotMountController;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	/** Called as each step starts, so a caller can show progress; preparing a base can take minutes. */
+	readonly onProgress?: (progress: SnapshotBaseProgress) => void;
+	readonly signal?: AbortSignal;
+}
+
+export interface EnsureSnapshotBaseOptions {
+	readonly baseId: string;
+	readonly verifyBase?: boolean;
+	readonly snapshots?: SnapshotSdkOptions;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
+	readonly signal?: AbortSignal;
+}
+
+export interface InitSnapshotWorktreeOptions {
+	readonly cwd: string;
+	readonly baseId: string;
+	/** The chain to use; takes precedence over `snapshots.chain`. */
+	readonly chain?: string;
+	readonly imagePath?: string;
+	readonly force?: boolean;
+	readonly snapshots?: SnapshotSdkOptions;
+	/** The mount hook to use; takes precedence over `snapshots.mountController`. */
+	readonly mountController?: SnapshotMountController;
+	readonly agentDir?: string;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
+	readonly signal?: AbortSignal;
+}
+
+export interface AgentSessionSnapshotsHandle {
+	save(options?: {
+		readonly reason?: SnapshotSaveReason;
+		readonly stopBackgroundWork?: boolean;
+		readonly newChain?: boolean;
+		readonly signal?: AbortSignal;
+	}): Promise<SnapshotSaveReport>;
+	status(): Promise<SnapshotStatusReport>;
+	head(options?: { readonly signal?: AbortSignal }): Promise<SnapshotHeadReport>;
+}
+
+export interface AgentSessionCloseOptions {
+	readonly snapshots?: "save" | "skip";
+	readonly signal?: AbortSignal;
+}
+
+export const SNAPSHOT_POINTER_CUSTOM_TYPE = "atomic.snapshot";
+
+/**
+ * The small record a session keeps for each saved generation (custom entry `atomic.snapshot`). It names where the
+ * snapshot lives; the snapshot data itself stays in snapshot storage.
+ */
+export interface SessionSnapshotPointer {
+	readonly version: 3;
+	readonly snapshotId: string;
+	readonly chain: string;
+	readonly generation: number;
+	readonly storageUrl: string;
+	readonly manifestKey: string;
+	readonly manifestSha256: string;
+	readonly baseId: string;
+	readonly baseRawSha256: string;
+	readonly savedAt: string;
+}
+export { LEGACY_SNAPSHOT_TOMBSTONE_TYPE } from "./legacy-cleanup.js";
+export const DEFAULT_WORKTREE_IMAGE_BYTES = 20 * 1024 * 1024 * 1024;
+export const DEFAULT_MAX_DIFF_BYTES = 4 * 1024 * 1024 * 1024;
+export const MAX_WIRE_OMISSIONS = 32;
+export const MAX_WIRE_CHANGED_PATHS = 32;
+
+const SAFE_BASE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
+
+export function assertValidBaseId(baseId: string): string {
+	if (
+		typeof baseId !== "string" ||
+		baseId.length === 0 ||
+		baseId === "." ||
+		baseId === ".." ||
+		baseId.includes("..") ||
+		!SAFE_BASE_ID_PATTERN.test(baseId)
+	) {
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Invalid snapshot base identifier "${String(baseId)}".`,
+			retryable: false,
+		});
+	}
+	return baseId;
+}
+
+export function baseMetadataObjectKey(baseId: string): string {
+	return `bases/${assertValidBaseId(baseId)}.json`;
+}

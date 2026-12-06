@@ -492,10 +492,8 @@ async function forkAndRead(each) {
 	const outcome = {};
 	await withStore(each, async (store, database) => {
 		if (each.earlier) outcome.earlier = await ids(store, "earlier");
-		// The parent's history starts with a snapshot, which the fork inherits, and takes another after the fork.
-		await store.snapshotBlobs.putBlobs([inherited, later]);
 		await store.create(header("parent"), [
-			snapshotEntry("parent-1", null, inherited.hash),
+			message("parent-1", null),
 			message("parent-2", "parent-1"),
 			message("parent-3", "parent-2"),
 		]);
@@ -510,7 +508,7 @@ async function forkAndRead(each) {
 		);
 		await store.append(
 			"parent",
-			[snapshotEntry("parent-after-1", "parent-3", later.hash), message("parent-after-2", "parent-after-1")],
+			[message("parent-after-1", "parent-3"), message("parent-after-2", "parent-after-1")],
 			{ expectSeq: 3 },
 		);
 		await store.append("fork", entries("fork", 2, "parent-3"), { expectSeq: fork.lastSeq });
@@ -522,14 +520,10 @@ async function forkAndRead(each) {
 	await withStore(each, async (store) => {
 		outcome.reopened = { parent: await ids(store, "parent"), fork: await ids(store, "fork") };
 	});
-	// The parent goes, and the process collects snapshot blobs as its automatic collection does, with no grace: the
-	// snapshot the fork inherits from it must stay, with its blob.
 	await withStore(each, async (store) => {
 		await store.delete("parent");
-		await store.snapshotBlobs.collectGarbage({ graceSeconds: 0 });
-		outcome.collected = {
+		outcome.afterDelete = {
 			fork: await ids(store, "fork"),
-			inheritedBlob: (await store.snapshotBlobs.getBlob(inherited.hash)) !== undefined,
 		};
 	});
 	return outcome;
@@ -645,15 +639,7 @@ export async function forkAfterUpdate(version, tarballs, work, databases) {
 			expect("the fork", outcome.fork, FORKED.fork);
 			expect("the parent, opened again,", outcome.reopened?.parent, FORKED.parent);
 			expect("the fork, opened again,", outcome.reopened?.fork, FORKED.fork);
-			expect(
-				"the fork, after its parent was deleted and snapshots collected,",
-				outcome.collected?.fork,
-				FORKED.fork,
-			);
-			if (outcome.collected?.inheritedBlob !== true)
-				problems.push(
-					`${where}: collection deleted the blob of the snapshot the fork inherits from its deleted parent`,
-				);
+			expect("the fork, after its parent was deleted,", outcome.afterDelete?.fork, FORKED.fork);
 			if (!(outcome.segments > 0))
 				problems.push(`${where}: the fork copied its parent's history instead of sharing it`);
 		}

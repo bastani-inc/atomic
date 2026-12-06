@@ -23,6 +23,9 @@ const CONCURRENT_COMMANDS: ReadonlySet<string> = new Set([
 	"start_pending_recovery",
 	"start_pending_recovery_restore",
 	"stop_all_background",
+	// The terminal UI's last save waits on these; no queued prompt may hold them.
+	"leave_worktree_folder",
+	"return_to_worktree_folder",
 	// A subagent shown on the host's screen: each command is about that subagent alone, and one waiting on it (a
 	// message it has not taken yet, a pause until its turn ends) must not hold the host's panel or /tasks.
 	"agent_view_open",

@@ -176,6 +176,40 @@ export function _installAgentRequestProjection(this: AgentSession): void {
 	};
 }
 
+const FILE_WRITING_TOOLS: ReadonlySet<string> = new Set(["bash", "edit", "write", "powershell"]);
+
+function callsFileWritingTool(message: AssistantMessage, declaresWrites: (name: string) => boolean): boolean {
+	for (const block of message.content) {
+		if (block.type !== "toolCall") continue;
+		if (FILE_WRITING_TOOLS.has(block.name) || declaresWrites(block.name)) return true;
+	}
+	return false;
+}
+
+/**
+ * Whether a turn ends with a worktree snapshot: a turn that called a file-writing tool, or a reply that called no
+ * tool at all when no earlier turn since the person's last message wrote files. The reply catches files the person
+ * changed from their own shell since the last save; after a turn that saved, it would find nothing new. A model call
+ * that failed or was stopped is no reply, so it saves nothing and the run goes on to its queued input at once.
+ */
+function turnEndSaves(
+	message: AssistantMessage,
+	transcript: readonly unknown[],
+	declaresWrites: (name: string) => boolean,
+): boolean {
+	if (callsFileWritingTool(message, declaresWrites)) return true;
+	// A model call that failed or was stopped is no reply: nothing the person did since needs saving after it.
+	if (message.stopReason === "error" || message.stopReason === "aborted") return false;
+	if (message.content.some((block) => block.type === "toolCall")) return false;
+	for (let index = transcript.lastIndexOf(message) - 1; index >= 0; index -= 1) {
+		const earlier = transcript[index] as { readonly role?: string };
+		if (earlier.role === "user") return true;
+		if (earlier.role === "assistant" && callsFileWritingTool(earlier as AssistantMessage, declaresWrites))
+			return false;
+	}
+	return true;
+}
+
 /** Dispatch the actionable `turn_end` boundary from `finishTurn`, before agent-core's own `turn_end`. */
 export function _installAgentBoundaryHooks(this: AgentSession): void {
 	const previousFinishTurn = this.agent.finishTurn;
@@ -183,9 +217,14 @@ export function _installAgentBoundaryHooks(this: AgentSession): void {
 		this._boundaryDispatchedMessages.add(turn.message);
 		const toolResults = turn.toolResults.filter((result) => !isDetachedToolCall(this, result.toolCallId));
 		const extensionContinue = await this._dispatchTurnEndBoundary(turn.message, toolResults, true);
-		if (this._worktreeSnapshots.callsFileWritingTool(turn.message)) {
-			await this._agentEventQueue.catch(() => {});
-			if (this._persistenceFailure === undefined) await this._worktreeSnapshots.recordTurn(turn.message);
+		if (
+			turnEndSaves(
+				turn.message,
+				this.agent.state.messages,
+				(name) => this._toolDefinitions.get(name)?.definition.writesFiles === true,
+			)
+		) {
+			await this._saveTurnEndSnapshot(turn.message);
 		}
 		const previousDecision = await previousFinishTurn?.(turn, signal);
 		// #4226: end before steering is polled once a message of this run is known to be unsaved.

@@ -1659,7 +1659,7 @@ export async function restoreSubagentChild(
 		// The child follows the restores of the session that owns it, after those it was launched in: a wake comes from
 		// outside any work, so neither is in scope here.
 		return withWorktreeRootMappings(
-			ctx.sessionManager.getWorktreeRootMappings(),
+			[],
 			() => relaunchChild(deps, ctx, record, hold, release, onReopened, resume, refuseRelaunch, onAdmitted),
 			recordedWorktreeRootMappings(record),
 		);

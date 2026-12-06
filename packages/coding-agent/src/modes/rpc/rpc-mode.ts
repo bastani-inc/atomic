@@ -265,6 +265,7 @@ export async function runRpcMode(runtimeHost: AgentSessionRuntime, options: RpcM
 		shouldRetryResources: deferInteractiveEngineResources ? () => resourceReadiness.needsRetry() : undefined,
 		detachCompaction: interactiveEngineChild,
 		beginCommand,
+		gitWatching: sessionBinding.gitWatching,
 	});
 
 	/**

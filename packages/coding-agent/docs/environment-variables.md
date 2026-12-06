@@ -77,7 +77,7 @@ The OpenAI Codex WebSocket uses the same proxy as other requests. In the standal
 
 ## Storage and team variables
 
-Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_CODING_AGENT_DIR`, they default to `<agentDir>/workflows/journal.sqlite` unless an eligible custom directory adopted an existing parent store (see [Storage home](/storage#storage-home)).
+Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_CODING_AGENT_DIR`, they default to `<agentDir>/workflows/journal.sqlite` unless an eligible custom directory adopted an existing parent store (see [Storage home](/storage#storage-home)). The following table lists storage, Intercom, and worktree snapshot variables:
 
 | Atomic variable | Legacy alias | Accepted values and behavior |
 | --- | --- | --- |
@@ -86,13 +86,27 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 | `ATOMIC_SESSIONS_STORAGE` | None | Session-only storage selection JSON in the same form as [`sessions.storage`](/settings#sessions) (accepts `{ "dir": "..." }`). Relative paths resolve from [storage home](/storage#storage-home) |
 | `ATOMIC_INTERCOM_GROUP` | `PI_INTERCOM_GROUP` | Static home Intercom group for this session. See [Intercom reference](/intercom/reference#configuration) |
 | `ATOMIC_INTERCOM_JOIN_AT_STARTUP` | `PI_INTERCOM_JOIN_AT_STARTUP` | `1`/`true` or `0`/`false` (case-insensitive, trimmed) overrides whether interactive sessions join Intercom at startup regardless of Intercom config |
+| `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` | None | Comma-separated allowlist of configuration layers to read for worktree snapshots (`env`, `flags` or `cli`, `sdk`, `rpc`, `project`, `user` or `global`). Set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` on hosts to ignore project and global `settings.json` files completely |
+| `ATOMIC_SNAPSHOTS` | None | `1`/`true`/`on`/`yes` or `0`/`false`/`off`/`no` requests worktree snapshots on or off (default off; overridden by `--snapshots` / `--no-snapshots` and SDK/RPC). Snapshots are effectively on only when valid snapshot storage is also configured |
+| `ATOMIC_SNAPSHOTS_STORAGE` | None | Worktree snapshot storage URL (`az://`, `abfss://`, `https://ACCOUNT.blob.core.windows.net/...`, `https://ACCOUNT.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Never put credentials in this URL. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage) |
+| `ATOMIC_SNAPSHOTS_BASE_STORAGE` | None | Optional separate credential-free snapshot storage URL for shared read-only prepared repository bases |
+| `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` | None | Path to a host-rotated JSON file holding prefix-scoped snapshot credentials (`azure-sas`, `aws-session`, or `gcs-token`). Disables the ambient cloud credential chain when set |
+| `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE` | None | Path to a host-rotated JSON credential file for `snapshots.baseStorage` when base storage uses a separate credential from `snapshots.storage` |
+| `ATOMIC_SNAPSHOTS_CHAIN` | None | Snapshot chain identifier for worktrees shared across multiple sessions (overrides session-ID and local-marker defaults) |
+| `ATOMIC_SNAPSHOTS_ENGINE` | None | Diff engine override (`auto`, `metadata-only`, or `content`) |
+| `ATOMIC_SNAPSHOTS_COMPRESSION` | None | Per-chunk compression override (`zstd` default or `none`) |
+| `ATOMIC_SNAPSHOTS_BASE_CACHE_DIR` | None | Local directory for verified read-only prepared base images (default `~/.atomic/agent/snapshot-bases`) |
+| `ATOMIC_SNAPSHOTS_IMAGE_DIR` | None | Local directory for active sparse worktree disk images and local chain and restore markers (default `~/.atomic/agent/snapshot-images`) |
+| `ATOMIC_SNAPSHOTS_MOUNT_HELPER` | None | Unix domain socket path (Linux and macOS) or Windows named pipe path for an out-of-process privileged host mount helper |
+| `ATOMIC_SNAPSHOTS_EXPECT` | None | Optional opaque host expectation payload (JSON or string) forwarded to `mount` / helper `attach` on restore or rollback |
+| `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` | None | Base64 or hex 32-byte key for optional client-side AES-256-GCM snapshot encryption. Setting this variable on its own turns client-side encryption on (`aes-256-gcm`), even without a `snapshots.encryption` setting |
 
 - **Conflicts:** Combining a non-empty `ATOMIC_CODING_AGENT_SESSION_DIR` with `--storage`, `--storage-file`, or `ATOMIC_SESSIONS_STORAGE` fails startup with `StorageConfigError` (`conflicting-overrides`).
 - **In-memory storage:** Pass `{ "memory": true }` in `ATOMIC_STORAGE` or `ATOMIC_SESSIONS_STORAGE` for process-local memory storage. Atomic never falls back to memory automatically after a storage failure.
 - See [Selecting storage per process](/storage#selecting-storage-per-process), [CLI session options](/reference/cli#session-options), and [SDK storage](/sdk/storage).
 
 <Warning>
-**Removed libSQL team variables (startup fails if set):** `ATOMIC_PROFILE`, `ATOMIC_TEAM_URL`, `ATOMIC_TEAM_TOKEN`, `ATOMIC_TEAM_TOKEN_FILE`, and `ATOMIC_TEAM_PREFIX` were removed along with libSQL support. Setting any of them to a non-empty value aborts startup with `TeamProfileConfigError` (`libsql-removed`) before any store opens so CI jobs do not silently fall back to local storage. Unset them and switch to PostgreSQL via `atomic storage join <postgres-url>` or `ATOMIC_STORAGE`. See [Moving off libSQL](/storage#moving-off-libsql).
+**Removed libSQL team variables (startup fails if set):** `ATOMIC_PROFILE`, `ATOMIC_TEAM_URL`, `ATOMIC_TEAM_TOKEN`, `ATOMIC_TEAM_TOKEN_FILE`, and `ATOMIC_TEAM_PREFIX` were removed along with libSQL support. Setting any of them to a non-empty value aborts startup with `TeamProfileConfigError` (`libsql-removed`) before any store opens so CI jobs don't silently fall back to local storage. Unset them and switch to PostgreSQL with `atomic storage join POSTGRES_URL` or `ATOMIC_STORAGE`. See [Moving off libSQL](/storage#moving-off-libsql).
 </Warning>
 
 ## Terminal and display variables
@@ -104,7 +118,7 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 | `ATOMIC_REDUCED_MOTION` | None | Exact `1` skips startup animations and keeps the working `∀` static while elapsed time still updates |
 | `ATOMIC_HARDWARE_CURSOR` | `PI_HARDWARE_CURSOR` | Exact `1` enables the hardware terminal cursor when `showHardwareCursor` is unset in settings |
 | `ATOMIC_CLEAR_ON_SHRINK` | `PI_CLEAR_ON_SHRINK` | Exact `1` clears empty rows when rendered content shrinks; `terminal.clearOnShrink` in [Settings](/settings#terminal-and-images) takes precedence |
-| `ATOMIC_CLIPBOARD_OSC52` | `PI_CLIPBOARD_OSC52` | Exact `1` also forwards copied text via OSC 52 after local clipboard writes (useful for remote multiplexers or IDE daemons without SSH env vars) |
+| `ATOMIC_CLIPBOARD_OSC52` | `PI_CLIPBOARD_OSC52` | Exact `1` also forwards copied text through OSC 52 after local clipboard writes (useful for remote multiplexers or IDE daemons without SSH env vars) |
 | `ATOMIC_TUI_ESC_TIMEOUT` | `PI_TUI_ESC_TIMEOUT` | Positive finite milliseconds the terminal waits after a lone `ESC` before treating it as Escape (default `100` over SSH, `10` otherwise; invalid values fall back to default). Increase if Alt keys register as Escape |
 | `ATOMIC_HYPERLINKS` | `PI_HYPERLINKS` | `1`, `0`, or `auto` overrides OSC 8 hyperlink detection; explicit `terminal.hyperlinks` in settings takes precedence |
 | `ATOMIC_TRUE_COLOR` | `PI_TRUE_COLOR` | `1`, `0`, or `auto` overrides 24-bit color detection; explicit `terminal.trueColor` in settings takes precedence |
@@ -118,7 +132,7 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 | Variable | Legacy alias | Accepted values and behavior |
 | --- | --- | --- |
 | `ATOMIC_DEBUG` | `PI_DEBUG` | Exact `1` turns on [debug mode](/development#debugging) for this run (same as `--debug`; footer shows a `debug` badge). `ATOMIC_DEBUG=0` does not override `debug: true` in settings |
-| `ATOMIC_TIMING` | `PI_TIMING` | Exact `1` prints startup timings to stderr and resume timings for `atomic --session` ([Inspecting snapshots](/worktree-snapshots#inspecting-snapshots)) |
+| `ATOMIC_TIMING` | `PI_TIMING` | Exact `1` prints startup timings to stderr and resume timings for `atomic --session` ([Save and inspect snapshots](/worktree-snapshots#inspecting-snapshots)) |
 | `ATOMIC_STARTUP_BENCHMARK` | `PI_STARTUP_BENCHMARK` | `1`, `true`, or `yes` (case-insensitive) launches interactive mode, measures startup until the editor is ready for input, exits cleanly, and prints the timings. Fails with `StartupBenchmarkConfigError` (`unsupported-mode`) in print (`-p`), JSON (`--mode json`), or standalone RPC (`--mode rpc`) modes |
 | `ATOMIC_STARTUP_TRACE` | `PI_STARTUP_TRACE` | File path to append JSONL startup milestones (process start, first paint, session ready, first provider request) with timestamps, and how long each step that `ATOMIC_TIMING` prints took, across the terminal UI and background session process |
 | `ATOMIC_EVENT_LOOP_BLOCK_MS` | None | Positive integer milliseconds: log terminal UI or background session event-loop stalls at least this long to `event-loop-blocks.jsonl` in the agent directory (`0` or invalid disables). See [Finding what freezes the UI](/development#finding-what-freezes-the-ui) |
@@ -132,7 +146,7 @@ Sessions default to `~/.atomic/workflows/journal.sqlite`. With a custom `ATOMIC_
 | `ATOMIC_STDIN_TIMEOUT_MS` | `PI_STDIN_TIMEOUT_MS` | Milliseconds a print-mode run (`-p`, `--mode json`) waits for the first piped byte or EOF before starting with a prompt argument (default `2000`, `0` waits until EOF; invalid values fall back to `2000`). See [Modes](/reference/cli#modes) |
 | `ATOMIC_TOOL_ABORT_GRACE_MS` | None | Milliseconds (digits only) an interrupted tool call may keep running before the turn moves on with `Operation aborted` (default `10000`, `0` stops waiting immediately; invalid values fall back to `10000`). See [Message queue](/usage#message-queue) |
 | `ATOMIC_CODEMODE_MAX_WORKERS` | `PI_CODEMODE_MAX_WORKERS` | Positive integer maximum live codemode workers per Atomic process (default `2`, each capped at 256 MiB; invalid values fall back to `2`). Extra scripts queue until a slot opens. See [Codemode](/codemode) |
-| `ATOMIC_HOST_SPAWN` | None | Set to `child-process` to launch helper processes (Git snapshots, `rg`, `fd`, worktree setup, and standalone shell commands) through standard Node child spawning instead of Atomic's native spawner. Useful for troubleshooting process-spawning issues on Linux or Windows |
+| `ATOMIC_HOST_SPAWN` | None | Set to `child-process` to launch helper processes (`rg`, `fd`, worktree setup, and standalone shell commands) through standard Node child spawning instead of Atomic's native spawner. Useful for troubleshooting process-spawning issues on Linux or Windows |
 | `ATOMIC_TASK_CGROUP` | None | Exact `0` disables Linux cgroup v2 process-tree containment for background shell tasks. See [Lifetime, retention, and process cleanup](/background-tasks/reference#lifetime-retention-and-cleanup) |
 | `NODE_COMPILE_CACHE` | None | Override the directory for Node's persistent compile cache, enabled automatically on Node.js to speed up startup. On Windows, a cold default cache warms in a background helper during interactive runs; setting `NODE_COMPILE_CACHE` lets Node write it on exit instead |
 | `NODE_DISABLE_COMPILE_CACHE` | None | Any defined value (including empty string `""`) prevents Node from enabling the compile cache |
@@ -164,7 +178,7 @@ In [SDK](/sdk) requests, explicit `cacheRetention` takes precedence over `ATOMIC
 
 `NODE_EXTRA_CA_CERTS` points to a PEM file of extra CA certificates trusted by both npm-installed `atomic` and standalone binaries for model providers, `https://` proxies, and PostgreSQL stores. Restart Atomic after changing it.
 
-Requests refused for an untrusted certificate fail immediately without retrying and report the failing host and error code. When an `https://` proxy's own certificate fails, the error names the proxy's host (in standalone binaries, only Amazon Bedrock distinguishes proxy vs. endpoint certificate errors; other requests name the endpoint).
+Requests refused for an untrusted certificate fail immediately without retrying and report the failing host and error code. When an `https://` proxy's own certificate fails, the error names the proxy's host (in standalone binaries, only Amazon Bedrock distinguishes proxy versus endpoint certificate errors; other requests name the endpoint).
 
 ## Provider credentials
 
@@ -186,7 +200,7 @@ Every `bash` and `powershell` tool call (including in subagents, RPC, and SDK se
 | `ATOMIC_MODEL` | `PI_MODEL` | Active model ID; omitted when no model is selected |
 | `ATOMIC_REASONING_LEVEL` | `PI_REASONING_LEVEL` | Active reasoning level |
 
-Before overlaying those eight current snapshot values, Atomic clears all ten reserved names: the eight names in the table above plus the two retired session-file names `ATOMIC_SESSION_FILE` and `PI_SESSION_FILE`. Clearing all ten guarantees stale metadata from another session never leaks into a shell command. Unrelated inherited and caller-supplied variables remain intact.
+Before overlaying those eight current snapshot values, Atomic clears all ten reserved names: the eight names in the preceding table plus the two retired session-file names `ATOMIC_SESSION_FILE` and `PI_SESSION_FILE`. Clearing all ten guarantees stale metadata from another session never leaks into a shell command. Unrelated inherited and caller-supplied variables remain intact.
 
 `ATOMIC_SESSION_FILE` and `PI_SESSION_FILE` are no longer populated because session IDs identify records inside the active store rather than assuming a file path. The snapshot is captured when each command runs, so resumed sessions and model changes are always reflected. SDK [`createBashTool()` and `createPowerShellTool()`](/sdk/reference#tools) expose these variables by default; pass `exposeSessionEnvironment: false` to omit them.
 

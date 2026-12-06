@@ -35,6 +35,7 @@ import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotStoreError,
 	snapshotEndpointOrigin,
+	storageFullError,
 } from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
@@ -476,13 +477,15 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				cause: error,
 			});
 		}
+		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
+		const doing = `${describeSnapshotStorageOperation(operation)} ${targetDesc}`;
 		if (timedOut) {
 			return new SnapshotStoreError({
 				code: "unreachable",
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `GCS snapshot storage ${operation} timed out after ${this.tuning.requestTimeoutMs} ms`,
+				summary: `${snapshotEndpointOrigin(this.apiBaseUrl)} took longer than ${this.tuning.requestTimeoutMs} ms ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -494,7 +497,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `GCS snapshot storage ${operation} stalled: no data sent or received for ${this.tuning.idleTimeoutMs} ms`,
+				summary: `${snapshotEndpointOrigin(this.apiBaseUrl)} sent and received nothing for ${this.tuning.idleTimeoutMs} ms while ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -503,7 +506,6 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 		const httpErr = error as GcsHttpError | undefined;
 		const status = httpErr?.statusCode;
 		const rawMsg = error instanceof Error ? error.message : String(error);
-		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
 
 		if (
 			rawMsg.includes("Could not load the default credentials") ||
@@ -529,13 +531,23 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status,
-				summary: `GCS authentication failed during ${operation} on ${targetDesc}`,
+				summary: `GCS authentication failed while ${doing}`,
 				hint:
 					this.hostCredentials !== undefined
 						? "The host-supplied downscoped token expired or was rejected; refresh the credential file and retry."
 						: `Check Google Application Default Credentials or run \`gcloud auth application-default login\`. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 				retryable: this.hostCredentials !== undefined,
 				cause: error,
+			});
+		}
+		if (status === 507) {
+			return storageFullError({
+				service: "GCS",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				errorCode: undefined,
 			});
 		}
 		if (status === 403) {
@@ -547,8 +559,8 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				operation,
 				statusCode: 403,
 				summary: unexpiredHostRefusal
-					? `The snapshot credential was refused during ${operation} on ${targetDesc}`
-					: `GCS access denied during ${operation} on ${targetDesc}`,
+					? `The snapshot credential was refused while ${doing}`
+					: `GCS access denied while ${doing}`,
 				hint: unexpiredHostRefusal
 					? "The credential is not expired, so check that its prefix boundary and permissions match snapshots.storage."
 					: this.hostCredentials !== undefined
@@ -578,7 +590,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: 404,
-				summary: `GCS snapshot object or bucket not found during ${operation} on ${targetDesc}`,
+				summary: `GCS snapshot object or bucket not found while ${doing}`,
 				hint: `Ensure bucket "${this.parsed.bucket}" exists.`,
 				retryable: false,
 				cause: error,
@@ -591,7 +603,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status,
-				summary: `Precondition failed during ${operation} on ${targetDesc}`,
+				summary: `Precondition failed while ${doing}`,
 				hint: "The object already exists or its generation/metageneration changed concurrently.",
 				retryable: false,
 				cause: error,
@@ -606,7 +618,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					operation,
 					statusCode: status,
-					summary: `GCS throttled ${operation} on ${targetDesc} (HTTP ${status})`,
+					summary: `GCS throttled requests while ${doing} (HTTP ${status})`,
 					hint: "Atomic retries throttled requests automatically with jittered backoff.",
 					retryable: true,
 					cause: error,
@@ -652,7 +664,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					operation,
 					statusCode: status,
-					summary: `GCS returned HTTP ${status} during ${operation} on ${targetDesc}`,
+					summary: `${snapshotEndpointOrigin(this.apiBaseUrl)} answered HTTP ${status} while ${doing}`,
 					hint: "Transient GCS error; Atomic retries automatically.",
 					retryable: true,
 					cause: error,
@@ -1691,6 +1703,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 			if (expectedSha256 !== undefined) {
 				await this.verifiedMemo.record(key, expectedSha256, bytes.byteLength, generation);
 			}
+			if (options?.range === undefined) options?.onVersion?.({ generation });
 			return bytes;
 		} catch (error) {
 			if (error instanceof SnapshotStoreError && error.code === "not-found") return undefined;

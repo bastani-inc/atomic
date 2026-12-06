@@ -181,6 +181,10 @@ export type RpcCommand =
 	| { id?: string; type: "open_task_inspector"; taskId?: string; waitedShellOf?: string }
 	| { id?: string; type: "stop_all_background" }
 	| { id?: string; type: "set_stop_all_notice"; text?: string }
+	/** Internal: the terminal UI's engine steps out of its session's worktree for the session's last save, and back. */
+	| { id?: string; type: "leave_worktree_folder" }
+	/** `detached`: whether the save detached the worktree, so the engine checks it is mounted again before going back. */
+	| { id?: string; type: "return_to_worktree_folder"; detached?: boolean }
 	| { id?: string; type: "open_agent_panel" }
 	// A subagent shown on the interactive host's main screen
 	| AgentViewRpcCommand
@@ -244,6 +248,45 @@ export type RpcCommand =
 	| { id?: string; type: "clear_queue" }
 	| { id?: string; type: "pause_queued_messages" }
 	| { id?: string; type: "resume_queued_messages" }
+
+	// Snapshots
+	| {
+			id?: string;
+			type: "set_snapshots";
+			on?: boolean;
+			storage?: string | null;
+			chain?: string | null;
+			credential?: import("../../core/snapshot-storage/types.js").SnapshotCredential;
+			scope?: "global" | "project";
+			persist?: boolean;
+	  }
+	| {
+			id?: string;
+			type: "save_snapshot";
+			reason?: import("../../core/snapshots/types.js").SnapshotSaveReason;
+			stopBackgroundWork?: boolean;
+			newChain?: boolean;
+	  }
+	| {
+			id?: string;
+			type: "list_snapshots";
+			chain?: string;
+	  }
+	| {
+			id?: string;
+			type: "rollback_snapshot";
+			to: number | string;
+			chain?: string;
+	  }
+	| {
+			id?: string;
+			type: "fork_snapshot";
+			fromChain?: string;
+			newChain?: boolean;
+			generation?: number;
+			snapshotId?: string;
+			chain?: string;
+	  }
 
 	// Bash
 	| { id?: string; type: "bash"; command: string; excludeFromContext?: boolean }
@@ -364,6 +407,62 @@ export interface RpcResourceExtension {
 	hidden: boolean;
 }
 
+export interface RpcSnapshotsState {
+	/**
+	 * Whether snapshots are turned on, as the highest layer that says so asks: RPC or SDK `on`, `--snapshots`,
+	 * `ATOMIC_SNAPSHOTS`, or `snapshots.on` in settings.json.
+	 */
+	readonly on: boolean;
+	/** True only when snapshots are turned on AND snapshot storage is valid: snapshots are being saved. */
+	readonly active: boolean;
+	/** The layer `on` came from. */
+	readonly source: import("../../core/snapshot-storage/config.js").SnapshotSettingLayer;
+	readonly storage?: string;
+	readonly storageType?: import("../../core/snapshot-storage/types.js").SnapshotStorageKind;
+	readonly storageSource: import("../../core/snapshot-storage/config.js").SnapshotSettingLayer;
+	readonly chain?: string;
+	readonly chainSource?: import("../../core/snapshot-storage/config.js").SnapshotSettingLayer;
+	readonly engine: string;
+	readonly credential?: {
+		readonly type: string;
+		readonly expiresAt?: string;
+		readonly source: "file" | "sdk" | "rpc";
+	};
+	readonly last?: {
+		readonly snapshotId: string;
+		readonly savedAt: string;
+		readonly generation: number;
+		readonly baseId?: string;
+		readonly engine?: import("../../core/snapshots/types.js").BlockdiffActiveEngine;
+	};
+	/** Why snapshots are not active although turned on, or why the snapshot settings do not resolve. */
+	readonly configError?: {
+		readonly code: import("../../core/snapshots/types.js").SnapshotErrorCode;
+		readonly message: string;
+	};
+	/**
+	 * The outcome of the session's last storage check (`set_snapshots`) or save, absent until there is one. A failed
+	 * one doesn't change `active`; a later successful save or check replaces it with `ok: true`.
+	 */
+	readonly lastCheck?: import("../../core/agent-session-snapshots.js").SessionSnapshotLastCheck;
+}
+
+/**
+ * What `set_snapshots` returns: the session's snapshot state, the same as `get_state.snapshots`, and, when snapshots are
+ * active, the result of writing and reading back one test object in the storage, as `atomic snapshots status --check`
+ * does. A failed check doesn't change `active`: the next save tries the storage again and reports what it finds.
+ */
+export interface RpcSetSnapshotsResult extends RpcSnapshotsState {
+	readonly check?: {
+		/** True when the test object was written and read back. */
+		readonly ok: boolean;
+		/** Why the check failed, such as `credentials-missing`, `access-denied`, `storage-not-found` or `unreachable`. */
+		readonly code?: string;
+		readonly message: string;
+		readonly latencyMs?: number;
+	};
+}
+
 export interface RpcSessionState {
 	model?: Model<Api>;
 	modelFallbackMessage?: string;
@@ -404,6 +503,8 @@ export interface RpcSessionState {
 	resourceWarnings?: Array<{ path: string; warning: string }>;
 	/** Context and system prompt files the last (re)load could not read; absent on older RPC peers. */
 	resourceContextWarnings?: string[];
+	/** Effective workspace snapshot configuration (credentials are never included). */
+	snapshots?: RpcSnapshotsState;
 }
 
 export interface RpcLogoutProviderResult {
@@ -455,6 +556,8 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "open_agent_panel"; success: true }
 	| AgentViewRpcResponse
 	| { id?: string; type: "response"; command: "set_stop_all_notice"; success: true }
+	| { id?: string; type: "response"; command: "leave_worktree_folder"; success: true; data: { left: boolean } }
+	| { id?: string; type: "response"; command: "return_to_worktree_folder"; success: true; data: { returned: boolean } }
 	| {
 			id?: string;
 			type: "response";
@@ -573,6 +676,39 @@ export type RpcResponse =
 	// Retry
 	| { id?: string; type: "response"; command: "set_auto_retry"; success: true }
 	| { id?: string; type: "response"; command: "abort_retry"; success: true }
+	| { id?: string; type: "response"; command: "set_snapshots"; success: true; data: RpcSetSnapshotsResult }
+	| {
+			id?: string;
+			type: "response";
+			command: "save_snapshot";
+			success: true;
+			data: import("../../core/snapshots/types.js").SnapshotSaveReport;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "list_snapshots";
+			success: true;
+			data: {
+				readonly chain: string;
+				readonly head?: import("../../core/snapshots/types.js").SnapshotHeadSummary;
+				readonly generations: readonly import("../../core/snapshots/types.js").SnapshotGenerationRecord[];
+			};
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "rollback_snapshot";
+			success: true;
+			data: import("../../core/snapshots/types.js").SnapshotRestoreReport;
+	  }
+	| {
+			id?: string;
+			type: "response";
+			command: "fork_snapshot";
+			success: true;
+			data: import("../../core/snapshots/types.js").ForkSnapshotReport;
+	  }
 	| {
 			id?: string;
 			type: "response";
@@ -734,7 +870,18 @@ export type RpcErrorDetails =
 	  }
 	// A resume or import whose session's working directory is gone keeps its typed error, so the host can offer
 	// to continue or fork instead of reporting a failure
-	| { errorCode: "missing_session_cwd"; errorDetails: SerializedMissingSessionCwdError };
+	| { errorCode: "missing_session_cwd"; errorDetails: SerializedMissingSessionCwdError }
+	| {
+			errorCode: "snapshot_error";
+			errorDetails: {
+				code: import("../../core/snapshots/types.js").SnapshotErrorCode;
+				retryable: boolean;
+				conflict?: import("../../core/snapshots/types.js").SnapshotChainConflictDetail;
+				headGeneration?: number;
+				expectedGeneration?: number;
+				headUpdatedAt?: string;
+			};
+	  };
 
 // ============================================================================
 // RPC Events (stdout)

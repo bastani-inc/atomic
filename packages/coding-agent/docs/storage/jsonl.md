@@ -18,7 +18,7 @@ Choose JSONL when you want sessions as ordinary plain-text files on a single mac
 - Copy or back up the folder like any regular directory.
 - Delete individual sessions by deleting their files.
 
-For most single-machine workflows, keep the default [local SQLite](/storage/sqlite) store (which adds worktree snapshots and zero-copy forks). To share sessions across machines, use [PostgreSQL](/storage/postgres).
+For most single-machine workflows, keep the default [local SQLite](/storage/sqlite) session store (which adds zero-copy forks and full-text search). To share sessions across machines, use [PostgreSQL](/storage/postgres). To store worktree snapshots, configure [snapshot storage](/worktree-snapshots/cloud-storage) (`snapshots.storage`).
 
 ## Select a JSONL store
 
@@ -41,13 +41,13 @@ You can also select a JSONL directory from the environment or CLI:
 | Environment | `ATOMIC_CODING_AGENT_SESSION_DIR=<directory>` | Current working directory |
 | Command line | `atomic --session-dir <directory>` | Current working directory |
 
-Use an absolute path to avoid path-resolution surprises. Atomic creates the directory automatically if it does not exist. From the SDK, pass `sessionStore: { kind: "jsonl", dir }` (see [SDK session storage](/sdk/storage)).
+Use an absolute path to avoid path-resolution surprises. Atomic creates the directory automatically if it doesn't exist. From the SDK, pass `sessionStore: { kind: "jsonl", dir }` (see [SDK session storage](/sdk/storage)).
 
 Validation rules:
 
 - `{ "dir": "..." }` is valid only in `sessions.storage` and `ATOMIC_SESSIONS_STORAGE`. Using it in top-level `storage`, `--storage`, `--storage-file`, or `ATOMIC_STORAGE` fails with `StorageConfigError`.
-- `--session-dir` cannot be combined with `--session-store` or `--no-session`.
-- A non-empty `ATOMIC_CODING_AGENT_SESSION_DIR` cannot be combined with `ATOMIC_SESSIONS_STORAGE`, `--storage`, or `--storage-file` (`StorageConfigError` with reason `conflicting-overrides`).
+- `--session-dir` can't be combined with `--session-store` or `--no-session`.
+- A non-empty `ATOMIC_CODING_AGENT_SESSION_DIR` can't be combined with `ATOMIC_SESSIONS_STORAGE`, `--storage`, or `--storage-file` (`StorageConfigError` with reason `conflicting-overrides`).
 
 When multiple options are set, see [Which selection wins](/storage#which-selection-wins). Run `atomic storage status` in your project directory to inspect the active store.
 
@@ -67,11 +67,11 @@ Alongside `.jsonl` files, Atomic maintains these sidecars and folders:
 
 | Entry | Purpose |
 | --- | --- |
-| `<session>.jsonl.idx` | Index sidecar that accelerates reopening and history reads (verified against the `.jsonl` file on cold load). Deleting via `/resume` (`Ctrl+D`) removes it automatically; if you delete a `.jsonl` file manually, remove its `.idx` file too (orphaned `.idx` files are otherwise ignored). |
+| `<session>.jsonl.idx` | Index sidecar that accelerates reopening and history reads (verified against the `.jsonl` file on cold load). Deleting through `/resume` (`Ctrl+D`) removes it automatically; if you delete a `.jsonl` file manually, remove its `.idx` file too (orphaned `.idx` files are otherwise ignored). |
 | `.atomic-chat-<sha256>` | Sidecar files storing reader-only chat metadata (such as subagent child records) outside the main conversation file. |
 | `.session.lock` and `.session.lock.*` | Lock directory and striped OS advisory lock files coordinating concurrent writers. |
 | `<session>.<timestamp>.<label>.bak` | Pre-[compaction](/compaction) backup saved before writing a compaction boundary. Never auto-deleted—prune old backups yourself. |
-| `tool-results/` | Overflow files for long tool output. Deleted automatically once the newest file in `tool-results/` is over 30 days old. |
+| `tool-results/` | Overflow files for long tool output. Deleted automatically after the newest file in `tool-results/` is over 30 days old. |
 
 To delete a session, select it in `/resume` and press `Ctrl+D` (moves to trash when a `trash` command is installed), or delete its `.jsonl` and `.jsonl.idx` files directly.
 
@@ -81,20 +81,20 @@ Multiple Atomic processes on one machine can safely share the same JSONL directo
 
 - **Parallel across sessions, serialized per session.** Writers coordinate through operating-system advisory locks striped across 32 lock files (while also maintaining `.session.lock` for compatibility with older Atomic releases). Writes to different session files proceed concurrently, while writes to the same session file wait in order. If a writer process crashes or is killed, the OS releases its lock immediately so the next writer proceeds without waiting out a 10-second stale timeout.
 - **Crash-safe grouped saves.** Saves queued behind an active write are batched together under one lock, and every save waits until its bytes are synced to disk before being acknowledged. New, forked, or replaced session files are synced before being renamed into place.
-- **File handles during writes.** On Unix/macOS, Atomic keeps an active session file open between rapid saves and closes it once writes pause. On Windows, Atomic closes each file immediately after writing so other operations can delete or replace it.
+- **File handles during writes.** On Unix/macOS, Atomic keeps an active session file open between rapid saves and closes it after writes pause. On Windows, Atomic closes each file immediately after writing so other operations can delete or replace it.
 
 <Warning>
-Keep a JSONL directory on a local disk of a single machine. Do **not** share it across machines over a network drive (NFS/SMB) or cloud-synced folder.
+Keep a JSONL directory on a local disk of a single machine. Don't share it across machines over a network drive (NFS/SMB) or cloud-synced folder.
 </Warning>
 
 ## What JSONL doesn't do
 
 Compared with local SQLite or PostgreSQL, a JSONL directory store:
 
-- **Cannot be shared across machines.** Use [PostgreSQL](/storage/postgres) for multi-machine access.
+- **Can't be shared across machines.** Use [PostgreSQL](/storage/postgres) for multi-machine access.
 - **Writes full copies on fork.** Unlike SQLite and PostgreSQL [shared-history forks](/storage#shared-history-forks), JSONL forks duplicate the full parent file on disk.
-- **Does not record worktree snapshots.** [Worktree snapshots](/worktree-snapshots) require a SQL database store.
-- **Cannot resume subagents on another machine.** Subagents launched from a JSONL store stay tied to the local machine (see [Resume on any machine](/guides/resume-on-any-machine)).
+- **Snapshot storage is configured separately.** Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) (`snapshots.storage`) keeps worktree snapshots, and snapshot data never goes into session storage.
+- **Can't resume subagents on another machine.** Subagents launched from a JSONL store stay tied to the local machine (see [Resume on any machine](/guides/resume-on-any-machine)).
 
 ## Move to SQLite or PostgreSQL
 
@@ -127,6 +127,6 @@ Compared with local SQLite or PostgreSQL, a JSONL directory store:
     ```
   </Step>
   <Step title="Verify and clean up">
-    Confirm your sessions appear in `/resume` and `atomic storage status` shows the new store. Import leaves the original JSONL files untouched—delete the directory once you verify everything migrated. See [Exporting and importing sessions](/storage#exporting-and-importing-sessions) for details.
+    Confirm your sessions appear in `/resume` and `atomic storage status` shows the new store. Import leaves the original JSONL files untouched—delete the directory after you verify everything migrated. See [Exporting and importing sessions](/storage#exporting-and-importing-sessions) for details.
   </Step>
 </Steps>

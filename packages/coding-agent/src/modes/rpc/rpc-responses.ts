@@ -4,6 +4,8 @@ import { DecisionError, serializeDecisionError } from "../../core/decision/error
 import { CredentialSynchronizationError } from "../../core/model-runtime.js";
 import { isMissingSessionCwdError, serializeMissingSessionCwdError } from "../../core/session-cwd.ts";
 import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
+import { isSnapshotConfigError, isSnapshotStoreError } from "../../core/snapshot-storage/errors.js";
+import { isSnapshotError, toSnapshotError } from "../../core/snapshots/types.js";
 import { SessionDuplicateEntryError, SessionInvalidParentError } from "../../core/storage/session/parent-links.js";
 import type { RpcCommand, RpcExtensionUIRequest, RpcResponse, RpcShutdownErrorEvent } from "./rpc-types.ts";
 
@@ -115,6 +117,25 @@ export function createRpcErrorResponse(
 			error: message,
 			errorCode: "missing_session_cwd",
 			errorDetails: serializeMissingSessionCwdError(cause),
+		};
+	}
+	if (isSnapshotError(cause) || isSnapshotConfigError(cause) || isSnapshotStoreError(cause)) {
+		const snapErr = toSnapshotError(cause);
+		return {
+			id,
+			type: "response",
+			command,
+			success: false,
+			error: message,
+			errorCode: "snapshot_error",
+			errorDetails: {
+				code: snapErr.code,
+				retryable: snapErr.retryable,
+				...(snapErr.conflict !== undefined ? { conflict: snapErr.conflict } : {}),
+				...(snapErr.headGeneration !== undefined ? { headGeneration: snapErr.headGeneration } : {}),
+				...(snapErr.expectedGeneration !== undefined ? { expectedGeneration: snapErr.expectedGeneration } : {}),
+				...(snapErr.headUpdatedAt !== undefined ? { headUpdatedAt: snapErr.headUpdatedAt } : {}),
+			},
 		};
 	}
 	return { id, type: "response", command, success: false, error: message };

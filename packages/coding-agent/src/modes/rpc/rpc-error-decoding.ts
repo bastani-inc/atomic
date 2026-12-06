@@ -4,6 +4,7 @@ import { parseSerializedDecisionError, rehydrateDecisionError } from "../../core
 import { CredentialSynchronizationError } from "../../core/model-runtime.js";
 import { isSerializedMissingSessionCwdError, rehydrateMissingSessionCwdError } from "../../core/session-cwd.ts";
 import { SessionAlreadyOpenError } from "../../core/session-manager-errors.js";
+import { SnapshotError } from "../../core/snapshots/types.js";
 import { SessionDuplicateEntryError, SessionInvalidParentError } from "../../core/storage/session/parent-links.js";
 import type { RpcResponse } from "./rpc-types.ts";
 
@@ -53,6 +54,23 @@ export function assertRpcSuccess(response: RpcResponse): void {
 	}
 	if (response.errorCode === "missing_session_cwd" && isSerializedMissingSessionCwdError(response.errorDetails)) {
 		throw rehydrateMissingSessionCwdError(response.errorDetails);
+	}
+	if (response.errorCode === "snapshot_error" && response.errorDetails) {
+		throw new SnapshotError({
+			code: response.errorDetails.code,
+			message: response.error,
+			retryable: response.errorDetails.retryable,
+			...(response.errorDetails.conflict !== undefined ? { conflict: response.errorDetails.conflict } : {}),
+			...(response.errorDetails.headGeneration !== undefined
+				? { headGeneration: response.errorDetails.headGeneration }
+				: {}),
+			...(response.errorDetails.expectedGeneration !== undefined
+				? { expectedGeneration: response.errorDetails.expectedGeneration }
+				: {}),
+			...(response.errorDetails.headUpdatedAt !== undefined
+				? { headUpdatedAt: response.errorDetails.headUpdatedAt }
+				: {}),
+		});
 	}
 	throw new Error(response.error);
 }

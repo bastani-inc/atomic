@@ -16,7 +16,9 @@
  */
 
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { open, realpath } from "node:fs/promises";
+import { userInfo } from "node:os";
 import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotConfigError,
@@ -80,6 +82,53 @@ function parseKeyBytes(raw: Uint8Array | string, source: SnapshotConfigSource, f
 	});
 }
 
+/**
+ * Checks a key given as SDK bytes or as `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` text without reading any file, so a key that
+ * can't be used is refused before a store is opened.
+ */
+export function assertSnapshotEncryptionKey(
+	raw: Uint8Array | string,
+	source: SnapshotConfigSource,
+	field: string,
+): void {
+	parseKeyBytes(raw, source, field);
+}
+
+/**
+ * Refuses encryption options that would open a store without the encryption they ask for: a missing or unknown mode,
+ * or a key next to server-side mode. Client-side mode's key is checked when it is loaded.
+ */
+export function assertSnapshotEncryptionOptions(encryption: SnapshotEncryptionOptions | undefined): void {
+	if (encryption === undefined) return;
+	const refuse = (field: string, summary: string, hint: string): never => {
+		throw new SnapshotConfigError({ code: "invalid-setting", source: "sdk", field, summary, hint });
+	};
+	if (typeof encryption !== "object" || encryption === null) {
+		refuse(
+			"snapshots.encryption",
+			"snapshots.encryption must be an object",
+			'Pass { mode: "aes-256-gcm", key } or { mode: "sse" }, or leave snapshots.encryption out.',
+		);
+	}
+	const mode: unknown = encryption.mode;
+	if (mode !== "aes-256-gcm" && mode !== "sse") {
+		refuse(
+			"snapshots.encryption.mode",
+			mode === undefined
+				? "snapshots.encryption is set without a mode"
+				: `Invalid snapshots.encryption.mode "${String(mode)}"`,
+			'Set snapshots.encryption.mode to "aes-256-gcm" for client-side encryption, or "sse" for the store\'s own.',
+		);
+	}
+	if (mode === "sse" && (encryption.key !== undefined || encryption.keyFile !== undefined)) {
+		refuse(
+			"snapshots.encryption.mode",
+			'An encryption key is set, but snapshots.encryption.mode is "sse", so it would not be used',
+			'Set snapshots.encryption.mode to "aes-256-gcm" to encrypt with that key, or remove the key.',
+		);
+	}
+}
+
 /** Loads a 32-byte client-side encryption key from SDK bytes, env var, or keyFile (never settings.json). */
 export async function loadSnapshotEncryptionKey(
 	options: SnapshotEncryptionOptions,
@@ -94,19 +143,7 @@ export async function loadSnapshotEncryptionKey(
 		return parseKeyBytes(envKey, "env", SNAPSHOT_ENCRYPTION_KEY_ENV);
 	}
 	if (options.keyFile !== undefined && options.keyFile.trim() !== "") {
-		let fileBytes: Buffer;
-		try {
-			fileBytes = await readFile(options.keyFile);
-		} catch (error) {
-			throw new SnapshotConfigError({
-				code: "invalid-setting",
-				source,
-				field: "snapshots.encryption.keyFile",
-				summary: `Could not read snapshot encryption key file "${options.keyFile}"`,
-				hint: "Verify the key file exists and is readable by this user (recommended mode 0600).",
-				cause: error,
-			});
-		}
+		const fileBytes = await readKeyFile(options.keyFile, source);
 		return parseKeyBytes(
 			new Uint8Array(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength),
 			source,
@@ -124,8 +161,76 @@ export async function loadSnapshotEncryptionKey(
 	});
 }
 
+/** `path` as one word of a POSIX shell command. */
+function shellWord(path: string): string {
+	return /^[\w@%+=:,./-]+$/u.test(path) ? path : `'${path.replaceAll("'", "'\\''")}'`;
+}
+
+/**
+ * Reads a key file as a host's secrets file is read: only a regular file, and on Linux and macOS never through a link,
+ * never waiting on a named pipe, and only one with mode 0600 that this user owns. Windows has neither open flag, so
+ * there a link to a regular file is followed. A refusal names the file and the command that fixes it. Only the mode
+ * and owner are checked: an ACL that grants others access, as macOS allows next to mode 0600, is not read.
+ */
+async function readKeyFile(path: string, source: SnapshotConfigSource): Promise<Buffer> {
+	const refuse = (summary: string, hint: string, cause?: unknown): SnapshotConfigError =>
+		new SnapshotConfigError({
+			code: "invalid-setting",
+			source,
+			field: "snapshots.encryption.keyFile",
+			summary: `Snapshot encryption key file "${path}" ${summary}`,
+			hint,
+			...(cause !== undefined ? { cause } : {}),
+		});
+	const unreadable = (error: unknown): SnapshotConfigError =>
+		refuse("could not be read", "Verify the key file exists and is readable by this user, with mode 0600.", error);
+	let handle: Awaited<ReturnType<typeof open>>;
+	try {
+		handle = await open(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ELOOP") {
+			const target = await realpath(path).catch(() => undefined);
+			throw refuse(
+				"is a symbolic link",
+				target !== undefined
+					? `Set snapshots.encryption.keyFile to the file itself: ${target}`
+					: "Set snapshots.encryption.keyFile to the key file itself, not a link to it.",
+				error,
+			);
+		}
+		throw unreadable(error);
+	}
+	try {
+		const stat = await handle.stat().catch((error: unknown) => {
+			throw unreadable(error);
+		});
+		if (!stat.isFile()) throw refuse("is not a regular file", "Point snapshots.encryption.keyFile at the key file.");
+		if (process.platform !== "win32") {
+			const mode = stat.mode & 0o777;
+			if (mode !== 0o600) {
+				throw refuse(`has mode ${mode.toString(8)}; it must be 600`, `Run \`chmod 600 ${shellWord(path)}\`.`);
+			}
+			if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+				throw refuse(
+					"is owned by another user",
+					`Run \`sudo chown ${userInfo().username} ${shellWord(path)}\` so that it is yours.`,
+				);
+			}
+		}
+		return await handle.readFile().catch((error: unknown) => {
+			throw unreadable(error);
+		});
+	} finally {
+		await handle.close().catch(() => {});
+	}
+}
+
 function shouldEncryptKey(key: string): boolean {
-	return key.startsWith("data/sha256/") || key.startsWith("manifests/");
+	return (
+		key.startsWith("data/sha256/") ||
+		key.startsWith("manifests/") ||
+		(key.startsWith("bases/") && key.endsWith(".json"))
+	);
 }
 
 function buildAad(key: string, plaintextSha256: string): Uint8Array {
@@ -234,6 +339,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly url: string;
 	readonly cacheNamespace: string;
 	readonly usesHostCredential?: boolean;
+	/** Present only when the wrapped store has one, so probes fall back to put/get/delete otherwise. */
 	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
 	private readonly inner: SnapshotObjectStore;
 	private readonly encryptionKey: Uint8Array;
@@ -371,9 +477,22 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		}
 
 		try {
-			const existingPlaintext = await this.get(key, { expectedSha256: plaintextSha256, signal });
+			// The memo vouches only for the version whose bytes this read checked, never for the one the head saw:
+			// the object can change in between and, with an ETag that is a digest of its bytes, even change back.
+			let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
+			const existingPlaintext = await this.get(key, {
+				expectedSha256: plaintextSha256,
+				signal,
+				onVersion: (version) => {
+					delivered = version;
+				},
+			});
 			if (existingPlaintext !== undefined && existingPlaintext.byteLength === plaintext.byteLength) {
-				await this.verifiedMemo.record(key, plaintextSha256, plaintext.byteLength, existingToken);
+				const deliveredToken =
+					delivered !== undefined ? this.encryptedToken({ ...delivered, size: expectedCipherSize }) : undefined;
+				if (deliveredToken !== undefined) {
+					await this.verifiedMemo.record(key, plaintextSha256, plaintext.byteLength, deliveredToken);
+				}
 				return {
 					created: false,
 					bytes: plaintext.byteLength,
@@ -409,7 +528,14 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 					ifGenerationMatch: existingMeta.generation,
 					signal,
 				});
-				const checkPlain = await this.get(key, { expectedSha256: plaintextSha256, signal });
+				let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
+				const checkPlain = await this.get(key, {
+					expectedSha256: plaintextSha256,
+					signal,
+					onVersion: (version) => {
+						delivered = version;
+					},
+				});
 				if (checkPlain === undefined || checkPlain.byteLength !== plaintext.byteLength) {
 					throw new SnapshotStoreError({
 						code: "corrupt",
@@ -421,12 +547,11 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 						retryable: false,
 					});
 				}
-				await this.verifiedMemo.record(
-					key,
-					plaintextSha256,
-					plaintext.byteLength,
-					this.encryptedToken({ generation: repaired.generation, etag: repaired.etag, size: envelope.byteLength }),
-				);
+				const deliveredToken =
+					delivered !== undefined ? this.encryptedToken({ ...delivered, size: envelope.byteLength }) : undefined;
+				if (deliveredToken !== undefined) {
+					await this.verifiedMemo.record(key, plaintextSha256, plaintext.byteLength, deliveredToken);
+				}
 				return { ...repaired, created: true, bytes: plaintext.byteLength };
 			} catch (repairError) {
 				if (repairError instanceof SnapshotStoreError && repairError.code === "precondition-failed") {
@@ -476,7 +601,20 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 		if (!shouldEncryptKey(key)) {
 			return this.inner.get(key, options);
 		}
-		const envelope = await this.inner.get(key, { expectedSha256: null, signal: options?.signal });
+		// The version is announced only for a whole plaintext that decrypted and checked; a failed read or a range
+		// announces none, so a caller never vouches for bytes it didn't get whole.
+		let delivered: { readonly etag?: string; readonly generation?: string } | undefined;
+		const envelope = await this.inner.get(key, {
+			expectedSha256: null,
+			signal: options?.signal,
+			...(options?.onVersion !== undefined
+				? {
+						onVersion: (version: { readonly etag?: string; readonly generation?: string }) => {
+							delivered = version;
+						},
+					}
+				: {}),
+		});
 		if (envelope === undefined) return undefined;
 		const expectedPlaintextSha =
 			options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
@@ -486,6 +624,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 			if (start >= plaintext.byteLength) return new Uint8Array(0);
 			return plaintext.subarray(start, Math.min(endInclusive + 1, plaintext.byteLength));
 		}
+		if (delivered !== undefined) options?.onVersion?.(delivered);
 		return plaintext;
 	}
 

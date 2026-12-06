@@ -56,81 +56,229 @@ function positiveSafeInteger(options: { default: number; description: string }) 
 }
 
 const SnapshotSettingsSchema = Type.Object({
-	enabled: Type.Optional(
-		Type.Boolean({
-			description: "Record worktree snapshots so sessions can resume with their repository state.",
-			default: SETTINGS_DEFAULTS.snapshots.enabled,
-		}),
-	),
-	includeUntracked: Type.Optional(
-		Type.Boolean({
-			description: "Capture untracked files that no ignore rule or deny pattern excludes.",
-			default: SETTINGS_DEFAULTS.snapshots.includeUntracked,
-		}),
-	),
-	maxFileBytes: Type.Optional(
-		positiveSafeInteger({
-			description: "Largest file a snapshot captures, in bytes; larger files are listed as omitted.",
-			default: SETTINGS_DEFAULTS.snapshots.maxFileBytes,
-		}),
-	),
-	maxSnapshotBytes: Type.Optional(
-		positiveSafeInteger({
-			description: "Largest total of captured file content, and largest unpushed-commit bundle, in bytes.",
-			default: SETTINGS_DEFAULTS.snapshots.maxSnapshotBytes,
-		}),
-	),
-	fullEvery: Type.Optional(
-		positiveSafeInteger({
-			description: "Record a full delta against HEAD after this many incremental snapshots.",
-			default: SETTINGS_DEFAULTS.snapshots.fullEvery,
-		}),
-	),
-	autoCollect: Type.Optional(
+	on: Type.Optional(
 		Type.Boolean({
 			description:
-				"Delete snapshot blobs that no retained snapshot references, in the background of an interactive session and after a session closes.",
-			default: SETTINGS_DEFAULTS.snapshots.autoCollect,
+				"Turn worktree snapshots on. They are saved only when snapshots.storage is also set. `atomic snapshots on` and `off` write this key.",
+			default: SETTINGS_DEFAULTS.snapshots.on,
 		}),
 	),
-	collectIntervalSeconds: Type.Optional(
-		positiveSafeInteger({
-			description: "Shortest time between two automatic snapshot blob collections of one database, in seconds.",
-			default: SETTINGS_DEFAULTS.snapshots.collectIntervalSeconds,
+	enabled: Type.Optional(
+		Type.Boolean({
+			description:
+				"The switch of Atomic 0.10's older snapshots. Ignored since 0.11: it no longer turns snapshots on. Use snapshots.on.",
+			deprecated: true,
 		}),
 	),
-	graceSeconds: Type.Optional(
+	storage: Type.Optional(
+		Type.String({
+			description:
+				"Snapshot storage URL (az://<account>/<container>[/<prefix>], abfss://<container>@<account>.dfs.core.windows.net[/<prefix>], https://<account>.blob.core.windows.net/<container>[/<prefix>], s3://<bucket>[/<prefix>], gs://<bucket>[/<prefix>], or file:///abs/path). Credentials are never permitted in this URL.",
+		}),
+	),
+	chain: Type.Optional(
+		Type.String({
+			description:
+				"Optional snapshot chain identifier for worktrees shared across multiple sessions. Sessions default to the session ID; standalone CLI saves mint and record a per-worktree chain.",
+		}),
+	),
+	engine: Type.Optional(
+		Type.Union([Type.Literal("auto"), Type.Literal("metadata-only"), Type.Literal("content")], {
+			description:
+				"Blockdiff capture engine selection (auto chooses the fastest engine supported by the filesystem).",
+			default: "auto",
+		}),
+	),
+	cacheDir: Type.Optional(
+		Type.String({
+			description:
+				"Local read-through cache directory for verified snapshot objects (defaults to ~/.atomic/agent/snapshot-cache for cloud snapshot storage).",
+		}),
+	),
+	cacheMaxBytes: Type.Optional(
 		Type.Integer({
 			minimum: 0,
 			maximum: Number.MAX_SAFE_INTEGER,
 			description:
-				"Snapshot blobs stored less than this many seconds ago are never collected, which protects captures still being recorded.",
-			default: SETTINGS_DEFAULTS.snapshots.graceSeconds,
+				"Maximum size of the local read-through snapshot cache in bytes (0 disables caching; default 512 MiB).",
+			default: 512 * 1024 * 1024,
 		}),
 	),
-	pool: Type.Optional(
+	azure: Type.Optional(
 		Type.Object({
-			maxIdlePerRepository: Type.Optional(
-				Type.Integer({
-					minimum: 0,
-					maximum: Number.MAX_SAFE_INTEGER,
-					description:
-						"Idle restored worktrees kept per repository in the worktree pool; the oldest unchanged ones beyond it are removed when a resume restores another.",
-					default: SETTINGS_DEFAULTS.snapshots.pool.maxIdlePerRepository,
+			endpoint: Type.Optional(
+				Type.String({
+					description: "Optional custom Azure Blob endpoint URL (for sovereign clouds, proxies, or Azurite).",
 				}),
 			),
+			encryptionScope: Type.Optional(
+				Type.String({
+					description: "Optional Azure Storage encryption scope for server-side encryption.",
+				}),
+			),
+		}),
+	),
+	s3: Type.Optional(
+		Type.Object({
+			endpoint: Type.Optional(
+				Type.String({
+					description: "Custom S3-compatible endpoint URL (MinIO, Cloudflare R2, Backblaze B2).",
+				}),
+			),
+			region: Type.Optional(
+				Type.String({
+					description: 'S3 region name (for example "us-east-1" or "auto" for Cloudflare R2).',
+				}),
+			),
+			forcePathStyle: Type.Optional(
+				Type.Boolean({
+					description: "Use path-style bucket URLs (required for MinIO and many S3-compatible endpoints).",
+				}),
+			),
+			kmsKeyId: Type.Optional(
+				Type.String({
+					description: "Optional AWS KMS key ID or ARN for SSE-KMS (defaults to SSE-S3 AES-256).",
+				}),
+			),
+		}),
+	),
+	gcs: Type.Optional(
+		Type.Object({
+			endpoint: Type.Optional(
+				Type.String({
+					description: "Optional custom Google Cloud Storage endpoint URL (for proxies or fake-gcs-server).",
+				}),
+			),
+			kmsKeyName: Type.Optional(
+				Type.String({
+					description: "Optional Cloud KMS key resource name for CMEK (defaults to Google-managed AES-256).",
+				}),
+			),
+		}),
+	),
+	encryption: Type.Optional(
+		Type.Object({
+			mode: Type.Union([Type.Literal("sse"), Type.Literal("aes-256-gcm")], {
+				description:
+					'Snapshot encryption mode: "sse" (cloud server-side encryption, default) or "aes-256-gcm" (optional client-side encryption).',
+				default: "sse",
+			}),
+			keyFile: Type.Optional(
+				Type.String({
+					description:
+						"Path to a mode-0600 32-byte key file for client-side AES-256-GCM encryption (or set ATOMIC_SNAPSHOTS_ENCRYPTION_KEY). Never store key material inline in settings.json.",
+				}),
+			),
+		}),
+	),
+	tuning: Type.Optional(
+		Type.Object({
+			multipartThresholdBytes: Type.Optional(
+				nonNegativeSafeInteger({
+					description: "Uploads larger than this many bytes use multipart (block) upload. Default 8 MiB.",
+				}),
+			),
+			multipartPartBytes: Type.Optional(
+				nonNegativeSafeInteger({
+					description: "Part size in bytes for multipart uploads. Default 8 MiB; Amazon S3 needs at least 5 MiB.",
+				}),
+			),
+			maxRetries: Type.Optional(
+				nonNegativeSafeInteger({
+					description:
+						"Most retries of a request after throttling, a server error or a dropped connection. Default 5.",
+				}),
+			),
+			retryBaseDelayMs: Type.Optional(
+				nonNegativeSafeInteger({
+					description: "First retry delay in milliseconds; it grows with each retry. Default 200.",
+				}),
+			),
+			retryMaxDelayMs: Type.Optional(
+				nonNegativeSafeInteger({ description: "Longest retry delay in milliseconds. Default 30000." }),
+			),
+			requestTimeoutMs: Type.Optional(
+				nonNegativeSafeInteger({
+					description: "Longest time one storage request may take, in milliseconds. Default 60000.",
+				}),
+			),
+			idleTimeoutMs: Type.Optional(
+				nonNegativeSafeInteger({
+					description:
+						"Longest time a request may stall, sending and receiving nothing, before it is retried, in milliseconds. Default 30000.",
+				}),
+			),
+			multipartConcurrency: Type.Optional(
+				nonNegativeSafeInteger({ description: "Parts uploaded or downloaded at once for one object. Default 16." }),
+			),
+			objectConcurrency: Type.Optional(
+				nonNegativeSafeInteger({ description: "Objects uploaded at once while a snapshot is saved. Default 32." }),
+			),
+		}),
+	),
+	imageSizeBytes: Type.Optional(
+		positiveSafeInteger({
+			description:
+				"Sparse disk-image virtual size in bytes for newly created worktree and base images (default 20 GiB).",
+			default: SETTINGS_DEFAULTS.snapshots.imageSizeBytes,
+		}),
+	),
+	maxDiffBytes: Type.Optional(
+		positiveSafeInteger({
+			description:
+				"Maximum stored snapshot diff size in bytes before save fails with image-too-large (default 4 GiB).",
+			default: SETTINGS_DEFAULTS.snapshots.maxDiffBytes,
+		}),
+	),
+	chunkSizeBytes: Type.Optional(
+		positiveSafeInteger({
+			description:
+				"Fixed 4 KiB-aligned logical bucket size in bytes for chunking .bdiff range data across generations (default 8 MiB).",
+			default: SETTINGS_DEFAULTS.snapshots.chunkSizeBytes,
+		}),
+	),
+	compression: Type.Optional(
+		Type.Union([Type.Literal("zstd"), Type.Literal("none")], {
+			description:
+				'Per-chunk compression mode for snapshot diff and base objects: "zstd" (fast level 1, default) or "none".',
+			default: SETTINGS_DEFAULTS.snapshots.compression,
+		}),
+	),
+	keepGenerations: Type.Optional(
+		Type.Integer({
+			minimum: 1,
+			maximum: Number.MAX_SAFE_INTEGER,
+			description:
+				"Optional maximum number of generations retained per chain; unset keeps every generation of a live chain.",
+		}),
+	),
+	baseCacheDir: Type.Optional(
+		Type.String({
+			description:
+				"Directory storing verified read-only prepared base images (defaults to ~/.atomic/agent/snapshot-bases). Place on the same reflink filesystem as imageDir.",
+		}),
+	),
+	baseStorage: Type.Optional(
+		Type.String({
+			description:
+				"Optional separate snapshot storage URL for shared read-only prepared bases (az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, or file://). Credentials are never permitted in this URL.",
+		}),
+	),
+	imageDir: Type.Optional(
+		Type.String({
+			description:
+				"Directory storing active sparse worktree disk images and local chain markers (defaults to ~/.atomic/agent/snapshot-images).",
+		}),
+	),
+	mountHelper: Type.Optional(
+		Type.String({
+			description:
+				"Optional Unix domain socket path (Linux/macOS) or Windows named pipe path for a privileged host mount helper speaking Atomic's JSON-line mount protocol.",
 		}),
 	),
 });
 
 const ResumeSettingsSchema = Type.Object({
-	setupCommand: Type.Optional(
-		Type.String({
-			description:
-				"Deprecated: move the command into the maintenance section of a blueprint (.atomic/blueprint.yaml in the repository, or ~/.atomic/agent/blueprint.yaml). Until it is removed, runs as one global maintenance step in each worktree restored on resume, in a trusted project.",
-			deprecated: true,
-		}),
-	),
 	waitForBlueprint: Type.Optional(
 		Type.Union([Type.Literal("prompt"), Type.Literal("tools")], {
 			description:
@@ -141,13 +289,11 @@ const ResumeSettingsSchema = Type.Object({
 		Type.Array(
 			Type.Object({
 				paths: Type.Array(Type.String(), {
-					description:
-						'Directories to cache. "store" paths are absolute or under ~ and outside the repository; "build" paths are relative to the repository root.',
+					description: "Package store directories to cache (absolute or under ~ and outside the repository).",
 				}),
 				kind: Type.Optional(
-					Type.Union([Type.Literal("store"), Type.Literal("build")], {
-						description:
-							'"store" (default): a package store outside the worktree. "build": build output inside the worktree that a trusted prebuild parks for a cache save.',
+					Type.Literal("store", {
+						description: '"store" (default): a package store outside the worktree.',
 					}),
 				),
 				keyFiles: Type.Optional(

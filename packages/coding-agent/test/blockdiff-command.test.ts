@@ -31,6 +31,7 @@ describe("atomic blockdiff CLI", () => {
 			baseFile: "base.img",
 			engine: "auto",
 			verify: true,
+			verbose: false,
 			json: false,
 		});
 		assert.deepEqual(
@@ -144,6 +145,14 @@ describe("atomic blockdiff CLI", () => {
 				.update(readFileSync(join(dir, "snap.bdiff")))
 				.digest("hex"),
 		);
+
+		if (process.platform === "linux") {
+			assert.equal(await run(["create", "auto.bdiff", "target.img", "--base", "base.img", "--json"]), 0);
+			const fallback = JSON.parse(out) as { engine: string; fallbackReason?: string };
+			assert.equal(fallback.engine, "content");
+			assert.ok(fallback.fallbackReason);
+			assert.equal(Object.hasOwn(fallback, "engineReason"), false);
+		}
 
 		// View (text + JSON)
 		assert.equal(await run(["view", "snap.bdiff", "0x1000"]), 0);

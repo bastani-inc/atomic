@@ -233,10 +233,12 @@ describe.skipIf(postgres.skipReason !== undefined)(
 						await sessions.close();
 					}
 					const ours = [...made].filter((name) => name.startsWith(prefix));
-					assert.ok(
-						ours.some((name) => name.length > 63),
-						"names past 63 bytes were created",
-					);
+					if (prefix === OVERLONG_PREFIX) {
+						assert.ok(
+							ours.some((name) => name.length > 63),
+							"names past 63 bytes were created",
+						);
+					}
 					const probe = postgresDialect.schemaObjects(ours);
 					const reader = await scope.connect();
 					const found = new Set(

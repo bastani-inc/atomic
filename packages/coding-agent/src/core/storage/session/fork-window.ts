@@ -215,7 +215,6 @@ export async function locateFork(
 				if (
 					m.type === "thinking_level_change" ||
 					m.type === "model_change" ||
-					m.type === "worktree_snapshot" ||
 					m.system ||
 					(m.type === "custom" && isBranchCustomState(m.customType))
 				)
@@ -526,11 +525,7 @@ export async function indexedForkWindow(
 			for (let i = 0; i < candidates.length; i += 256)
 				for (const m of await metadata(candidates.slice(i, i + 256))) {
 					if (m.seq === transition && m.assistantModel) rows.push({ seq: m.seq, entry: m.assistantModel });
-					else if (
-						m.type === "model_change"
-							? m.seq === transition
-							: m.type === "worktree_snapshot" || m.type === "custom" || m.system
-					)
+					else if (m.type === "model_change" ? m.seq === transition : m.type === "custom" || m.system)
 						keep.add(m.seq);
 					else if (m.type === "thinking_level_change") thinking = m.seq;
 				}

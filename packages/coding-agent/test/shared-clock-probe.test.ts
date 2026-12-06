@@ -15,7 +15,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, test, vi } from "vitest";
-import { lockShared, sharedClockNow, sharedClockOffset } from "../src/core/worktree-snapshot/shared-clock.js";
+import { lockShared, sharedClockNow, sharedClockOffset } from "../src/core/storage/shared-clock.js";
 
 const names = vi.hoisted(() => [] as Buffer[]);
 vi.mock("node:crypto", async (original) => {

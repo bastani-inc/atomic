@@ -170,6 +170,14 @@ async function hasResumeIndex(database: SqliteDatabase): Promise<boolean> {
  */
 const LOADED_HOST_CPU_FACTOR = 3;
 /**
+ * glibc's allocator for the measuring process, with a fixed threshold above which a block is mapped on its own and
+ * returned when freed. By default the threshold moves with what the process freed before, so the same work can show
+ * peaks some megabytes apart depending on what ran earlier, more than the bound's slack. Other C libraries ignore it.
+ */
+const FIXED_MMAP_THRESHOLD = [process.env.GLIBC_TUNABLES, "glibc.malloc.mmap_threshold=65536"]
+	.filter((tunable) => tunable !== undefined && tunable !== "")
+	.join(":");
+/**
  * Odd total brackets collected when the first single-sample CPU check hits a transient host-load spike.
  * Requiring a majority (at least 3 of 5) matches the exact median without division, tolerating up to two
  * spiked brackets while still rejecting persistent regressions at the same 3x factor.
@@ -610,7 +618,7 @@ describe("SqlSessionStore tail reads (#5249)", () => {
 							path,
 							mode,
 						],
-						{ encoding: "utf8" },
+						{ encoding: "utf8", env: { ...process.env, GLIBC_TUNABLES: FIXED_MMAP_THRESHOLD } },
 					),
 				) as RebuildSample;
 			const expectedToolCalls = errors ? 0 : chunkedEntries;

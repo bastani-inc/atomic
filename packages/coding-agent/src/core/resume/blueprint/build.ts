@@ -27,13 +27,10 @@ import {
 } from "./ledger.ts";
 import { hostPlatform, parseBlueprint, selectDocument } from "./schema.ts";
 import { BLUEPRINT_STEP_TIMEOUT_MS, runSection, type StepContext, type StepFailure } from "./steps.ts";
-import type { BlueprintDocument, BlueprintPlatform, BlueprintWarning, ParsedBlueprint, RunStep } from "./types.ts";
+import type { BlueprintDocument, BlueprintPlatform, BlueprintWarning, ParsedBlueprint } from "./types.ts";
 
 /** A full build runs instead of a differential one when the last full build is older than this: 7 days. */
 export const BLUEPRINT_FULL_BUILD_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
-
-/** The name the deprecated `resume.setupCommand` alias goes by in steps, logs and failures. */
-export const SETUP_COMMAND_ALIAS = "resume.setupCommand";
 
 /** A repository a build sets up: the worktree restored for it and a stable identity for the ledger. */
 export interface BlueprintRepository {
@@ -56,8 +53,6 @@ export interface BlueprintBuildConfig {
 	readonly storeDir: string;
 	/** Whether the project at a worktree is trusted: only trusted projects run build steps. */
 	readonly trusted: (worktree: string) => boolean | Promise<boolean>;
-	/** The deprecated `resume.setupCommand`, run as one global maintenance step in each restored repository root. */
-	readonly setupCommand?: string;
 	readonly platform?: BlueprintPlatform;
 	readonly homeDir?: string;
 	readonly now?: () => number;
@@ -74,7 +69,6 @@ export type BlueprintLedgerWait = (root: string, message: string) => void;
 /** A blueprint that did not complete: which one, which step, and where its log is. */
 export interface BlueprintFailure {
 	readonly scope: BlueprintScope;
-	/** The blueprint file, or {@link SETUP_COMMAND_ALIAS}. */
 	readonly blueprint: string;
 	/** The repository root the blueprint belongs to; null for the global blueprint. */
 	readonly root: string | null;
@@ -183,25 +177,6 @@ async function loadBlueprint(
 	}
 }
 
-function aliasStep(command: string): RunStep {
-	return { kind: "run", name: SETUP_COMMAND_ALIAS, run: command, env: {} };
-}
-
-/** The document of the global blueprint as the agent sees it: the alias is one more global maintenance step. */
-function withAlias(document: BlueprintDocument | undefined, alias: string | undefined, platform: BlueprintPlatform) {
-	if (alias === undefined) return document;
-	const base: BlueprintDocument = document ?? {
-		platforms: [platform],
-		shell: "default",
-		initialize: [],
-		maintenance: [],
-		knowledge: [],
-		postBuild: [],
-		includes: [],
-	};
-	return { ...base, maintenance: [...base.maintenance, aliasStep(alias)] };
-}
-
 function layerOf(
 	loaded: LoadedBlueprint,
 	root: string | null,
@@ -240,9 +215,8 @@ export async function describeBlueprints(
 	const state: BlueprintLayerState = { kind: "not-run", reason };
 	const layers: BlueprintLayer[] = [];
 	const global = includeGlobal ? await loadGlobal(config, platform) : undefined;
-	const globalDocument = withAlias(global?.document, config.setupCommand?.trim() || undefined, platform);
-	if (global !== undefined && (globalDocument !== undefined || global.invalid !== undefined)) {
-		layers.push(layerOf(global, null, null, state, globalDocument));
+	if (global !== undefined && (global.document !== undefined || global.invalid !== undefined)) {
+		layers.push(layerOf(global, null, null, state, global.document));
 	}
 	for (const repository of repositories) {
 		layers.push(...(await describeRepository(repository, platform, state)));
@@ -429,49 +403,30 @@ function removedWorkspaces(run: BuildRun, repositories: readonly BlueprintReposi
 	}
 }
 
-async function runGlobalLayers(
-	run: BuildRun,
-	global: LoadedBlueprint,
-	repositories: readonly BlueprintRepository[],
-): Promise<BlueprintLayer | undefined> {
-	const alias = run.config.setupCommand?.trim() || undefined;
+async function runGlobalLayers(run: BuildRun, global: LoadedBlueprint): Promise<BlueprintLayer | undefined> {
 	const document = global.document;
-	const display = withAlias(document, alias, run.platform);
 	if (global.invalid !== undefined) {
 		const failure = failureOf(global, null, null, { error: global.invalid, logPath: null, outputTail: "" });
 		run.failures.push(failure);
 		return layerOf(global, null, null, { kind: "failed", failure, section: null });
 	}
-	if (display === undefined) return undefined;
+	if (document === undefined) return undefined;
 	run.warnings.push(...(global.parsed?.warnings ?? []));
 	const home = run.config.homeDir ?? getHomeDir();
 	const context = (cwd: string, blueprint: string) =>
-		stepContext(run, { blueprint, scope: "global", cwd, document: display, tag: "global" });
+		stepContext(run, { blueprint, scope: "global", cwd, document, tag: "global" });
 	let failed: StepFailure | undefined;
-	if (document !== undefined && run.full) {
+	if (run.full) {
 		failed = (await runSection("initialize", document.initialize, context(home, global.path))).failure;
 	}
-	if (failed === undefined && document !== undefined) {
+	if (failed === undefined) {
 		failed = (await runSection("maintenance", document.maintenance, context(home, global.path))).failure;
 	}
-	if (failed === undefined && alias !== undefined) {
-		for (const repository of repositories) {
-			await repository.ready;
-			const result = await runSection("maintenance", [aliasStep(alias)], {
-				...context(repository.root, SETUP_COMMAND_ALIAS),
-				logPrefix: `${run.buildId}-${tagOf(repository.root, "alias")}`,
-			});
-			if (result.failure !== undefined) {
-				failed = result.failure;
-				break;
-			}
-		}
-	}
 	if (failed === undefined)
-		return layerOf(global, null, null, { kind: "built", action: run.full ? "rebuild" : "inherit" }, display);
+		return layerOf(global, null, null, { kind: "built", action: run.full ? "rebuild" : "inherit" }, document);
 	const failure = failureOf({ path: failedBlueprint(failed, global.path), scope: "global" }, null, null, failed);
 	run.failures.push(failure);
-	return layerOf(global, null, null, { kind: "failed", failure, section: failureSection(failed.error) }, display);
+	return layerOf(global, null, null, { kind: "failed", failure, section: failureSection(failed.error) }, document);
 }
 
 function failedBlueprint(failure: StepFailure, globalPath: string): string {
@@ -553,12 +508,10 @@ async function executeBuild(
 	const trusted = await trustedOf(repositories, config);
 	const untrusted = repositories.filter((repository) => !trusted.includes(repository));
 	const global = await loadGlobal(config, platform);
-	const alias = config.setupCommand?.trim() || undefined;
 	const layers: BlueprintLayer[] = [];
 	const untrustedLayers = await describeBlueprints(untrusted, config, "untrusted", false);
 	const hasTrustedBlueprint =
 		global.source !== undefined ||
-		alias !== undefined ||
 		(await Promise.all(trusted.map((repository) => fileExists(getProjectBlueprintPath(repository.root))))).some(
 			Boolean,
 		);
@@ -575,7 +528,7 @@ async function executeBuild(
 		};
 	}
 	const ledger = await inPhase("ledger", "the build ledger could not be read", () => readLedger(config.storeDir));
-	const globalDigest = blueprintDigest(".", global.source ?? "", alias ?? "");
+	const globalDigest = blueprintDigest(".", global.source ?? "", "");
 	const last = ledger.global;
 	const full =
 		last === undefined ||
@@ -623,7 +576,7 @@ async function executeBuild(
 		})),
 	);
 	try {
-		let globalLayer = await runGlobalLayers(run, global, trusted);
+		let globalLayer = await runGlobalLayers(run, global);
 		const globalFailed = globalLayer?.state.kind === "failed";
 		const seen = new Set<string>();
 		if (globalFailed) {

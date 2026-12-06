@@ -54,6 +54,7 @@ import {
 	moduleOfPath,
 	RELEASE_MODULE_STUB,
 	releaseVersionModules,
+	retiredGateSource,
 } from "./in-place-update-gate.mjs";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
@@ -452,6 +453,20 @@ const unguardedTargets = new Set();
  * @type {Map<string, { module: string, unguarded: boolean }>}
  */
 const releasedAliases = new Map();
+/**
+ * Modules explicitly retired across breaking releases (`in-place-update/retired.json`). Pre-`GUARDED_SINCE`
+ * unguarded releases receive restart-only gates at their retired lazy paths; guarded releases (>= `GUARDED_SINCE`)
+ * self-guard at call sites and receive no files.
+ */
+const retiredFile = join(RELEASE_RECORDS, "retired.json");
+const retiredAtomicModules = new Set(
+	Object.keys(
+		(existsSync(retiredFile) ? JSON.parse(readFileSync(retiredFile, "utf8")).modules?.["@bastani/atomic"] : undefined) ??
+			{},
+	).map((path) => path.replace(/^dist\//, "")),
+);
+/** Pre-`GUARDED_SINCE` unguarded paths an earlier release imported on demand whose source module was retired. */
+const retiredLazyTargets = new Map();
 for (const record of releaseRecords) {
 	const atomic = record.packages["@bastani/atomic"];
 	const unguarded = semver.lt(record.version, GUARDED_SINCE);
@@ -464,12 +479,20 @@ for (const record of releaseRecords) {
 			continue;
 		}
 		const path = compiledFromSource(recorded) ? recorded : moduleOfPath(recorded);
+		if (!keptModule(path)) {
+			if (!retiredAtomicModules.has(path) && !retiredAtomicModules.has(recorded))
+				throw new Error(
+					`split-dist: ${record.version} imports dist/${recorded} on demand, and no module of this package compiles to ${path === recorded ? "it" : `dist/${path}`}; keep a module at that path or declare dist/${path} in in-place-update/retired.json`,
+				);
+			if (unguarded) {
+				const names = retiredLazyTargets.get(recorded) ?? new Set();
+				for (const exported of atomic.files?.[`dist/${recorded}`] ?? []) names.add(exported);
+				retiredLazyTargets.set(recorded, names);
+			}
+			continue;
+		}
 		if (path !== recorded)
 			releasedAliases.set(recorded, { module: path, unguarded: unguarded || releasedAliases.get(recorded)?.unguarded === true });
-		if (!keptModule(path))
-			throw new Error(
-				`split-dist: ${record.version} imports dist/${recorded} on demand, and no module of this package compiles to ${path === recorded ? "it" : `dist/${path}`}; keep a module at that path`,
-			);
 		releasedLazyTargets.add(path);
 		if (unguarded) unguardedTargets.add(path);
 		visitBundled(path);
@@ -1229,6 +1252,13 @@ for (const [alias, { module, unguarded }] of releasedAliases) {
 		: aliasSource({ code, exports: exportsOf(module) });
 	writeGateFile(alias, `${contents}//# sourceMappingURL=${base}.map\n`);
 	writeGateFile(`${alias}.map`, emptyMap(base));
+}
+for (const [path, names] of retiredLazyTargets) {
+	mkdirSync(dirname(join(dist, path)), { recursive: true });
+	const base = baseOf(path);
+	const contents = retiredGateSource({ path, exports: [...names].sort(), probes, version: buildVersion });
+	writeGateFile(path, `${contents}//# sourceMappingURL=${base}.map\n`);
+	writeGateFile(`${path}.map`, emptyMap(base));
 }
 writeFileSync(
 	join(dist, "THIRD_PARTY_NOTICES.md"),

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { parseBlueprintCommand, runBlueprintCommand } from "../src/cli/blueprint-command.js";
 import { getExtensionTranspileCacheDir } from "../src/config.js";
@@ -13,7 +13,6 @@ import {
 	formatBlueprintCacheKeys,
 } from "../src/core/resume/blueprint/cache.js";
 import { parseBlueprint } from "../src/core/resume/blueprint/schema.js";
-import { objectStorePath } from "../src/core/worktree-snapshot/restore.js";
 import { forThisHost } from "./helpers/blueprint-fixtures.js";
 
 const REMOTE = "https://example.com/acme/widgets.git";
@@ -150,7 +149,7 @@ describe("blueprint.yaml stays in Devin's format (#4748)", () => {
 		const plain = fixture("maintenance: npm ci\n", { "package-lock.json": "{}\n" });
 		const withCache = await keysOf(declared);
 		const without = await keysOf(plain);
-		assert.deepEqual(names(withCache), ["stores", "git", "atomic"]);
+		assert.deepEqual(names(withCache), ["stores", "atomic"]);
 		assert.deepEqual(names(withCache), names(without));
 		assert.deepEqual(entry(withCache, "stores")?.paths, [join(declared.home, ".npm")]);
 		assert.deepEqual(without.warnings, []);
@@ -158,7 +157,7 @@ describe("blueprint.yaml stays in Devin's format (#4748)", () => {
 		assert.match(withCache.warnings[0] ?? "", /'cache' is ignored.*resume\.cache/);
 		write(declared.root, ".atomic/blueprint.yaml", "maintenance:\n  - uses: not-a-reference\ncache: [~/.npm]\n");
 		const invalid = await keysOf(declared);
-		assert.deepEqual(names(invalid), ["stores", "git", "atomic"]);
+		assert.deepEqual(names(invalid), ["stores", "atomic"]);
 		assert.deepEqual(invalid.warnings, []);
 	});
 });
@@ -374,19 +373,10 @@ describe("store detection (#4748)", () => {
 });
 
 describe("resume.cache settings overrides (#4748)", () => {
-	test("a checkout without lockfiles or resume.cache gives only the git and atomic entries (#4748)", async () => {
+	test("a checkout without lockfiles or resume.cache gives only the atomic entry (#4748)", async () => {
 		const at = fixture("maintenance: npm ci\n");
 		const keys = await keysOf(at);
-		assert.deepEqual(names(keys), ["git", "atomic"]);
-		const head = git(at.root, "rev-parse", "HEAD");
-		const store = objectStorePath(at.storeDir, [REMOTE]);
-		const repositoryId = basename(store, ".git");
-		assert.deepEqual(entry(keys, "git"), {
-			name: "git",
-			key: `atomic-git-v1-linux-${repositoryId}-${head}`,
-			restorePrefix: `atomic-git-v1-linux-${repositoryId}-`,
-			paths: [store],
-		});
+		assert.deepEqual(names(keys), ["atomic"]);
 		const atomic = entry(keys, "atomic");
 		assert.deepEqual(atomic?.paths, [getExtensionTranspileCacheDir(at.agentDir)]);
 		assert.match(atomic?.key ?? "", /^atomic-atomic-v1-linux-x64-[0-9a-f]{16}$/);
@@ -403,7 +393,6 @@ describe("resume.cache settings overrides (#4748)", () => {
 		const mac = await keysOf(at, { platform: "darwin" });
 		assert.deepEqual(entry(mac, "stores")?.paths, stores?.paths);
 		assert.match(entry(mac, "stores")?.key ?? "", /^atomic-stores-v1-macos-x64-/);
-		assert.match(entry(mac, "git")?.key ?? "", /^atomic-git-v1-macos-/);
 		setCache(at.root, [{ paths: ["~/.npm", "~/.cache/custom", "~/.cache/other"] }]);
 		assert.notEqual(entry(await keysOf(at), "stores")?.key, stores?.key);
 	});
@@ -426,38 +415,21 @@ describe("resume.cache settings overrides (#4748)", () => {
 		assert.deepEqual(entry(await keysOf(at), "stores")?.paths, [resolve("/opt/project")]);
 	});
 
-	test("keyFiles replace the environment hash, and a build entry keys and places its seeds apart (#4748)", async () => {
+	test("keyFiles replace the environment hash for store entries (#4748)", async () => {
 		const at = fixture(undefined, { "Cargo.lock": "v1\n", "package-lock.json": "{}\n" }, [
 			{ paths: ["/opt/registry"], keyFiles: ["Cargo.lock"] },
-			{ paths: ["target"], kind: "build", keyFiles: ["Cargo.lock"] },
 		]);
-		const unkeyed = fixture(undefined, { "Cargo.lock": "v1\n" }, [{ paths: ["target"], kind: "build" }]);
 		const first = await keysOf(at);
-		const firstUnkeyed = await keysOf(unkeyed);
-		write(at.root, "package-lock.json", '{"changed":true}\n');
-		const unrelated = await keysOf(at);
-		assert.equal(entry(unrelated, "build")?.key, entry(first, "build")?.key);
 		write(at.root, "Cargo.lock", "v2\n");
-		write(unkeyed.root, "Cargo.lock", "v2\n");
 		const declared = await keysOf(at);
-		assert.notEqual(entry(declared, "build")?.key, entry(first, "build")?.key);
-		assert.notEqual(entry(await keysOf(unkeyed), "build")?.key, entry(firstUnkeyed, "build")?.key);
-
-		const build = entry(first, "build");
-		const repositoryId = basename(objectStorePath(at.storeDir, [REMOTE]), ".git");
-		assert.match(build?.key ?? "", /^atomic-build-v1-linux-x64-[0-9a-f]{16}$/);
-		assert.notEqual(build?.key.slice(-16), entry(first, "stores")?.key.slice(-16));
-		assert.deepEqual(build?.paths, [
-			join(at.storeDir, "seeds", repositoryId, "target"),
-			join(at.storeDir, "seeds", `${repositoryId}.json`),
-		]);
+		assert.notEqual(entry(declared, "stores")?.key, entry(first, "stores")?.key);
 	});
 
 	test("a wrong-typed resume setting is ignored with its own warning, not as an unreadable file (#4902)", async () => {
 		const at = fixture(undefined);
 		write(at.agentDir, "settings.json", JSON.stringify({ resume: "cache everything", extensions: "./x.ts" }));
 		const keys = await keysOf(at);
-		assert.deepEqual(names(keys), ["git", "atomic"]);
+		assert.deepEqual(names(keys), ["atomic"]);
 		assert.deepEqual(keys.warnings, [
 			`${join(at.agentDir, "settings.json")}: "resume" must be object, not string; ignoring it.`,
 		]);
@@ -475,29 +447,27 @@ describe("resume.cache settings overrides (#4748)", () => {
 	test("paths that could carry secrets are omitted with a warning (#4748)", async () => {
 		const at = fixture(undefined, {}, [
 			{ paths: ["~/.cargo", "~/.config/gh", "~/.ssh/known", "~/.npmrc", "~", "~/.cargo/registry"] },
-			{ paths: [".env.local", "target"], kind: "build" },
 		]);
 		const keys = await keysOf(at);
 		assert.deepEqual(entry(keys, "stores")?.paths, [join(at.home, ".cargo", "registry")]);
-		assert.equal(entry(keys, "build")?.paths.length, 2, "target and the seed manifest");
-		assert.equal(keys.warnings.length, 6);
+		assert.equal(keys.warnings.length, 5);
 		for (const warning of keys.warnings) assert.match(warning, /credentials/, keys.warnings.join("\n"));
 	});
 
 	test("refusing every store path drops the stores entry (#4748)", async () => {
 		const at = fixture(undefined, {}, [{ paths: ["~/.ssh"] }]);
 		const keys = await keysOf(at);
-		assert.deepEqual(names(keys), ["git", "atomic"]);
+		assert.deepEqual(names(keys), ["atomic"]);
 		assert.match(keys.warnings[0] ?? "", /credentials/);
 	});
 
-	test("a directory without a Git remote omits the git and build entries with a warning (#4748)", async () => {
-		const root = temporaryDirectory();
-		const home = temporaryDirectory();
-		setCache(root, [{ paths: ["~/.npm"] }, { paths: ["target"], kind: "build" }]);
-		const keys = await blueprintCacheKeys(root, { platform: "linux", arch: "x64", home, agentDir: home, env: {} });
-		assert.deepEqual(names(keys), ["stores", "atomic"]);
-		assert.match(keys.warnings.join("\n"), /remote/);
+	test("a resume.cache entry with the removed build kind is ignored with a notice that says what replaces it", async () => {
+		const at = fixture(undefined, {}, [{ paths: ["dist"], kind: "build" }, { paths: ["/opt/keep"] }]);
+		const keys = await keysOf(at);
+		assert.deepEqual(entry(keys, "stores")?.paths, [resolve("/opt/keep")]);
+		assert.equal(keys.warnings.length, 1, keys.warnings.join("\n"));
+		assert.match(keys.warnings[0] ?? "", /^resume\.cache\[0\]: 'kind: "build"' was removed in 0\.11\.0/);
+		assert.match(keys.warnings[0] ?? "", /worktree snapshots keep build output/);
 	});
 
 	test("resume.cache entries are trimmed and normalized, and each malformed field is named (#4748)", async () => {
@@ -505,7 +475,6 @@ describe("resume.cache settings overrides (#4748)", () => {
 			{ paths: ["  /opt/a  ", "a\nb", 5, "", "   "] },
 			{ paths: ["/opt/uv"], kind: null, keyFiles: null },
 			{ paths: ["/opt/x"], kind: "artifact" },
-			{ kind: "build" },
 			{ paths: "/opt/x" },
 			{ paths: ["/opt/x"], keyFiles: [] },
 			{ paths: ["/opt/x"], keyFiles: "x.lock" },
@@ -518,12 +487,11 @@ describe("resume.cache settings overrides (#4748)", () => {
 		]);
 		const keys = await keysOf(at);
 		assert.deepEqual(entry(keys, "stores")?.paths, [resolve("/opt/a"), resolve("/opt/uv")]);
-		assert.equal(keys.warnings.length, 15, keys.warnings.join("\n"));
+		assert.equal(keys.warnings.length, 14, keys.warnings.join("\n"));
 		for (const warning of keys.warnings.slice(0, 4)) assert.match(warning, /^resume\.cache\[0\]\.paths\[\d\]:.*path/);
-		assert.match(keys.warnings[4] ?? "", /^resume\.cache\[2\]: 'kind' must be 'store' or 'build'/);
+		assert.match(keys.warnings[4] ?? "", /^resume\.cache\[2\]: 'kind' must be 'store'/);
 		assert.match(keys.warnings[5] ?? "", /^resume\.cache\[3\]: 'paths' must be a list/);
-		assert.match(keys.warnings[6] ?? "", /^resume\.cache\[4\]: 'paths' must be a list/);
-		for (const warning of keys.warnings.slice(7)) assert.match(warning, /'keyFiles' must be a list/);
+		for (const warning of keys.warnings.slice(6)) assert.match(warning, /'keyFiles' must be a list/);
 
 		for (const [setting, pattern] of [
 			['{"resume":{"cache":5}}', /^resume\.cache must be a list/],
@@ -533,7 +501,7 @@ describe("resume.cache settings overrides (#4748)", () => {
 		] as const) {
 			setCache(at.root, setting);
 			const invalid = await keysOf(at);
-			assert.deepEqual(names(invalid), ["git", "atomic"]);
+			assert.deepEqual(names(invalid), ["atomic"]);
 			assert.match(invalid.warnings[0] ?? "", pattern);
 		}
 		for (const setting of ['{"resume":{"cache":null}}', '{"compaction":{"background":"yes"}}']) {
@@ -552,29 +520,11 @@ describe("resume.cache settings overrides (#4748)", () => {
 	test("a cache path with glob characters or a leading ! is ignored, so it cannot match credentials (#4748)", async () => {
 		const at = fixture(undefined, {}, [
 			{ paths: ["~/.ss[h]/*", "~/.npm/**", "!~/.npm", " !~/.npm", "~/{a,b}", "~/x?", "~/.npm", "~/a!b"] },
-			{ paths: ["targe[t]"], kind: "build" },
 		]);
 		const keys = await keysOf(at);
 		assert.deepEqual(entry(keys, "stores")?.paths, [join(at.home, ".npm"), join(at.home, "a!b")]);
-		assert.equal(entry(keys, "build"), undefined);
-		assert.equal(keys.warnings.length, 7);
+		assert.equal(keys.warnings.length, 6);
 		for (const warning of keys.warnings) assert.match(warning, /glob characters/);
-	});
-
-	test("build paths must stay inside the worktree, outside .git, and off credential files (#4748)", async () => {
-		const at = fixture(undefined, {}, [
-			{
-				paths: ["/abs/out", "~/out", "C:/out", "../out", ".git/hooks", ".", ".npmrc", "./dist/"],
-				kind: "build",
-			},
-		]);
-		const keys = await keysOf(at);
-		const seeds = join(at.storeDir, "seeds", basename(objectStorePath(at.storeDir, [REMOTE]), ".git"));
-		assert.deepEqual(entry(keys, "build")?.paths, [join(seeds, "dist"), `${seeds}.json`]);
-		assert.equal(keys.warnings.length, 7);
-		for (const warning of keys.warnings.slice(0, 3)) assert.match(warning, /relative to the repository root/);
-		for (const warning of keys.warnings.slice(3, 6)) assert.match(warning, /inside the worktree, outside \.git/);
-		assert.match(keys.warnings[6] ?? "", /'\.npmrc'.*credentials/);
 	});
 
 	test("store paths expand ~ either way and refuse the worktree's ancestors and Atomic's credentials (#4748)", async () => {
@@ -631,11 +581,10 @@ describe("resume.cache settings overrides (#4748)", () => {
 		symlinkSync(at.home, join(at.home, "tools", "home"), link);
 		setCache(at.root, [
 			{ paths: ["~/.SSH", "~/.Config/GH/hosts", "~/.NPMRC", "~/keys", "~/tools/home", "~/", "~/tools"] },
-			{ paths: [".ENV.local", ".NPMRC"], kind: "build" },
 		]);
 		const keys = await keysOf(at);
 		assert.deepEqual(entry(keys, "stores")?.paths, [join(at.home, "tools")]);
-		assert.equal(keys.warnings.length, 8, keys.warnings.join("\n"));
+		assert.equal(keys.warnings.length, 6, keys.warnings.join("\n"));
 		for (const warning of keys.warnings) assert.match(warning, /credentials/);
 	});
 
@@ -702,20 +651,12 @@ describe("cache-key formats and CLI (#4748)", () => {
 		assert.equal(parseBlueprintCommand(["cache-key", "--format", "yaml"]).kind, "error");
 		assert.equal(parseBlueprintCommand(["cache-key", "a", "b"]).kind, "error");
 		assert.equal(parseBlueprintCommand(["prebuilt"]).kind, "error");
+		const removed = parseBlueprintCommand(["prebuild"]);
+		assert.ok(removed.kind === "error");
+		assert.match(removed.message, /"atomic blueprint prebuild" \(and its --park option\) was removed in 0\.11\.0/);
+		assert.match(removed.message, /atomic snapshots base create/);
+		assert.match(removed.message, /atomic snapshots init --base <baseId>/);
 		assert.equal(parseBlueprintCommand(["cache-key", "--park"]).kind, "error");
-		assert.equal(parseBlueprintCommand(["prebuild", "--format=json"]).kind, "error");
-		assert.deepEqual(parseBlueprintCommand(["prebuild", "dir", "--park", "-a"]), {
-			kind: "prebuild",
-			dir: "dir",
-			park: true,
-			approve: true,
-		});
-		assert.deepEqual(parseBlueprintCommand(["prebuild", "--approve"]), {
-			kind: "prebuild",
-			dir: undefined,
-			park: false,
-			approve: true,
-		});
 	});
 
 	test("atomic blueprint cache-key prints github-output for a subdirectory of a checkout (#4748)", async () => {
@@ -734,17 +675,9 @@ describe("cache-key formats and CLI (#4748)", () => {
 		assert.equal(code, 0);
 		const printed = out.join("");
 		assert.match(printed, /^stores-key=atomic-stores-v1-/m);
-		// The CLI keys this host's platform: npm keeps its store in %LOCALAPPDATA%\npm-cache on Windows, ~/.npm elsewhere.
 		const npmStore =
 			process.platform === "win32" ? join(at.home, "AppData", "Local", "npm-cache") : join(at.home, ".npm");
 		assert.ok(printed.split("\n").includes(`stores-paths=${npmStore}`), printed);
-		assert.match(
-			printed,
-			new RegExp(
-				`^git-paths=${objectStorePath(join(at.agentDir, "worktree-snapshots"), [REMOTE]).replaceAll("\\", "\\\\")}$`,
-				"m",
-			),
-		);
 		assert.deepEqual(err, []);
 		assert.equal(
 			await runBlueprintCommand(["cache-key", "--format", "yaml"], {
@@ -758,15 +691,9 @@ describe("cache-key formats and CLI (#4748)", () => {
 		assert.match(err.join(""), /--format/);
 	});
 
-	test("an unborn HEAD and a missing directory still give keys (#4748)", async () => {
+	test("a missing directory still gives the atomic cache key (#4748)", async () => {
 		const base = temporaryDirectory();
-		const root = join(base, "empty");
-		mkdirSync(root);
-		git(root, "init", "-q");
-		git(root, "remote", "add", "origin", REMOTE);
 		const options = { platform: "linux" as const, arch: "x64", home: base, agentDir: join(base, "agent"), env: {} };
-		const unborn = await blueprintCacheKeys(root, options);
-		assert.match(entry(unborn, "git")?.key ?? "", /-unborn$/);
 		const missing = await blueprintCacheKeys(join(base, "missing"), options);
 		assert.deepEqual(names(missing), ["atomic"]);
 	});
@@ -805,10 +732,7 @@ describe("cache-key formats and CLI (#4748)", () => {
 		}
 		const unknown = await run(["prebuilt"], directory);
 		assert.deepEqual([unknown.code, unknown.out], [2, ""]);
-		assert.match(
-			unknown.err,
-			/^Error: Unknown command "prebuilt"\. Use cache-key or prebuild\. Use "\S+ blueprint --help"/,
-		);
+		assert.match(unknown.err, /^Error: Unknown command "prebuilt"\. Use cache-key\. Use "\S+ blueprint --help"/);
 		assert.match((await run(["cache-key", "--json=1"], directory)).err, /Unknown option --json\./);
 		assert.match((await run(["cache-key", "--format"], directory)).err, /--format must be/);
 		assert.match((await run(["cache-key", "a", "b"], directory)).err, /at most one directory/);
@@ -818,7 +742,6 @@ describe("cache-key formats and CLI (#4748)", () => {
 		assert.equal(plain.code, 0);
 		const printed = JSON.parse(plain.out) as BlueprintCacheKeys;
 		assert.deepEqual(entry(printed, "stores")?.paths, [resolve(directory, "..", "home", ".npm")]);
-		assert.equal(entry(printed, "git"), undefined);
 		assert.match(plain.err, /^Warning: cache path '~\/\.ssh' is omitted/m);
 		const defaultHome = await run(["cache-key", "--format", "json"], directory);
 		assert.deepEqual(entry(JSON.parse(defaultHome.out) as BlueprintCacheKeys, "stores")?.paths, [

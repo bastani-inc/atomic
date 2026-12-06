@@ -5,7 +5,7 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, open, readFile, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readdir, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import {
 	createServer,
 	request as httpRequest,
@@ -1729,6 +1729,141 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		assert.deepEqual(await store.get(key, { expectedSha256: hash }), payload);
 		await store.close();
 	});
+
+	for (const provider of ["azure", "s3"] as const) {
+		it(`${provider === "azure" ? "Azure" : "S3"}: a ranged read of a content-addressed object completes while a save re-stamps it, and a read without a digest keeps its ETag pin`, async () => {
+			const payload = Buffer.alloc(3 * S3_MIN_MULTIPART_PART_BYTES + 12_345);
+			for (let i = 0; i < payload.length; i += 4093) payload[i] = (i * 7) & 0xff;
+			const hash = sha256Bytes(payload);
+			const key = dataObjectKey(hash);
+			let etag = '"before-touch"';
+			let rangedGets = 0;
+			let refusedRanges = 0;
+			let touchOnFirstRange = true;
+
+			const srv = await startHttpServer(async (req, res) => {
+				await readBody(req);
+				if (!new URL(req.url ?? "/", "http://127.0.0.1").pathname.endsWith(key)) {
+					res.writeHead(404);
+					res.end();
+					return;
+				}
+				const headers = { etag, "last-modified": new Date().toUTCString(), date: new Date().toUTCString() };
+				if (req.method === "HEAD") {
+					res.writeHead(200, { ...headers, "content-length": String(payload.byteLength) });
+					res.end();
+					return;
+				}
+				const ifMatch = req.headers["if-match"];
+				if (ifMatch !== undefined && ifMatch !== etag) {
+					refusedRanges += 1;
+					res.writeHead(412, {
+						...(provider === "azure" ? { "x-ms-error-code": "ConditionNotMet" } : {}),
+						"content-type": "application/xml",
+					});
+					res.end(provider === "azure" ? "" : "<Error><Code>PreconditionFailed</Code></Error>");
+					return;
+				}
+				const range = String(req.headers["x-ms-range"] ?? req.headers.range ?? "");
+				const match = /^bytes=(\d+)-(\d+)$/u.exec(range);
+				if (!match) {
+					res.writeHead(200, { ...headers, "content-length": String(payload.byteLength) });
+					res.end(payload);
+					return;
+				}
+				const start = Number(match[1]);
+				const end = Math.min(Number(match[2]), payload.byteLength - 1);
+				rangedGets += 1;
+				// A save on another machine re-stamps the object right after the first range is served.
+				if (rangedGets === 1 && touchOnFirstRange) etag = '"after-touch"';
+				res.writeHead(206, {
+					...headers,
+					"content-length": String(end - start + 1),
+					"content-range": `bytes ${start}-${end}/${payload.byteLength}`,
+				});
+				res.end(payload.subarray(start, end + 1));
+			});
+			serversToClose.push(srv.close);
+
+			const tuning = {
+				multipartThresholdBytes: S3_MIN_MULTIPART_PART_BYTES,
+				multipartPartBytes: S3_MIN_MULTIPART_PART_BYTES,
+				multipartConcurrency: 2,
+				maxRetries: 1,
+				retryBaseDelayMs: 5,
+				retryMaxDelayMs: 10,
+			};
+			// The verified-object memo lives in the cache folder: it may vouch only for a version every range came from.
+			const memoEntries = async (cacheDir: string) =>
+				(
+					await readdir(join(cacheDir, "verified-memo"), { recursive: true, withFileTypes: true }).catch(() => [])
+				).filter((entry) => entry.isFile()).length;
+			const openStore = (cacheDir: string) =>
+				provider === "azure"
+					? openSnapshotObjectStore({
+							url: "az://devstoreaccount1/snapshots/wake",
+							azure: { endpoint: srv.url },
+							credential: {
+								type: "azure-sas",
+								sas: "sv=2025-01-05&sr=c&sp=r&sig=READ",
+								expiresAt: "2099-01-01T00:00:00Z",
+							},
+							tuning,
+							cacheDir,
+							cacheWriteThrough: false,
+						})
+					: openSnapshotObjectStore({
+							url: "s3://test-bucket/wake",
+							s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+							credential: {
+								type: "aws-session",
+								accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+								secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+								expiresAt: "2099-01-01T00:00:00Z",
+							},
+							tuning,
+							cacheDir,
+							cacheWriteThrough: false,
+						});
+			const cacheDir = join(tempDir, `${provider}-memo`);
+			const store = await openStore(cacheDir);
+			try {
+				const dest = join(tempDir, `${provider}-base.bin`);
+				assert.equal(await store.getToFile(key, dest, { expectedSha256: hash }), true);
+				assert.ok(rangedGets >= 4, `expected a ranged read, saw ${rangedGets} ranged GETs`);
+				assert.equal(refusedRanges, 0);
+				assert.deepEqual(await readFile(dest), payload);
+				assert.equal(await memoEntries(cacheDir), 0, "the memo vouched for the version the ranges didn't read");
+
+				// When every range comes from the version the HEAD saw, that version is remembered as verified.
+				touchOnFirstRange = false;
+				rangedGets = 0;
+				const controlDir = join(tempDir, `${provider}-memo-control`);
+				const control = await openStore(controlDir);
+				try {
+					assert.equal(
+						await control.getToFile(key, join(tempDir, `${provider}-again.bin`), { expectedSha256: hash }),
+						true,
+					);
+				} finally {
+					await control.close();
+				}
+				assert.ok(rangedGets >= 4);
+				assert.equal(await memoEntries(controlDir), 1);
+
+				touchOnFirstRange = true;
+				etag = '"before-touch"';
+				rangedGets = 0;
+				await assert.rejects(
+					store.getToFile(key, join(tempDir, `${provider}-unverified.bin`), { expectedSha256: null }),
+					(error: unknown) => error instanceof SnapshotStoreError && error.code === "precondition-failed",
+				);
+				assert.ok(refusedRanges > 0);
+			} finally {
+				await store.close();
+			}
+		});
+	}
 
 	it("Local (file://): conditionally repairs corrupt CAS object atomically while still refusing conflicting manifests", async () => {
 		const root = join(tempDir, "local-repair");

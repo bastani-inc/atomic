@@ -1,16 +1,17 @@
 // Adapted from CognitionAI/blockdiff (https://github.com/CognitionAI/blockdiff)
 // Pinned commit: 8d10a60bfb31a9dd773843395e9ab3d7bb6dff9c
-// Public library entry point exposing Cognition's `.bdiff` format, pure
-// core (`parse_header`, `serialize_header`, `validate_header`, `diff_ranges`), filesystem
-// capability probing, three-tier create/apply engines, and `view`.
+// Public library entry point exposing Cognition's `.bdiff` format, filesystem capability
+// probing, diff creation and application, and inspection.
 
 mod atomic_file;
 pub mod diff;
 pub mod error;
 pub mod format;
 pub mod platform;
+pub mod segment_hash;
 pub mod view;
 
+use std::fs::File;
 use std::path::Path;
 
 pub use diff::{Extent, diff_ranges};
@@ -53,7 +54,7 @@ pub struct CreateResult {
 	pub range_count: usize,
 	pub diff_data_bytes: u64,
 	pub bdiff_file_bytes: u64,
-	/// True when the block-map engine observed at least one shared extent between target and base.
+	/// True when the block-map engine found shared data at the same offset in target and base.
 	pub shared_extents_found: bool,
 	/// Present when `--engine auto` fell back from a faster engine, explaining why.
 	pub fallback_reason: Option<String>,
@@ -99,22 +100,141 @@ pub struct BlockHashesResult {
 	pub block_hashes: Vec<u8>,
 }
 
+/// Duplicates an open OS file descriptor (Unix) or `HANDLE` (Windows) into an owned [`File`]
+/// with close-on-exec set so callers keep ownership of the original descriptor and paths are never
+/// reopened (avoiding Linux `/proc/self/fd` DAC re-checks on `SCM_RIGHTS` descriptors).
+pub fn dup_target_fd(fd: i64) -> Result<File, BlockdiffError> {
+	#[cfg(unix)]
+	{
+		use std::os::fd::{FromRawFd, RawFd};
+		let raw = RawFd::try_from(fd)
+			.ok()
+			.filter(|&v| v >= 0)
+			.ok_or_else(|| BlockdiffError::invalid_input(format!("invalid file descriptor {fd}")))?;
+		// SAFETY: `F_DUPFD_CLOEXEC` atomically duplicates `raw` with `FD_CLOEXEC` set or fails with EBADF.
+		let dup_fd = unsafe { libc::fcntl(raw, libc::F_DUPFD_CLOEXEC, 0) };
+		if dup_fd < 0 {
+			return Err(BlockdiffError::io(
+				format!("Failed to duplicate target file descriptor {fd}"),
+				std::io::Error::last_os_error(),
+			));
+		}
+		// SAFETY: `dup_fd` is a freshly duplicated owned descriptor.
+		Ok(unsafe { File::from_raw_fd(dup_fd) })
+	}
+	#[cfg(windows)]
+	{
+		use std::os::windows::io::FromRawHandle;
+		use windows_sys::Win32::Foundation::{
+			DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+		};
+		use windows_sys::Win32::System::Threading::GetCurrentProcess;
+		if fd == 0 || fd == INVALID_HANDLE_VALUE as isize as i64 {
+			return Err(BlockdiffError::invalid_input(format!("invalid file handle {fd}")));
+		}
+		let src = fd as isize as HANDLE;
+		let mut dup: HANDLE = std::ptr::null_mut();
+		// SAFETY: duplicates an open handle inside the current process with `bInheritHandle = 0`.
+		let ok = unsafe {
+			let proc = GetCurrentProcess();
+			DuplicateHandle(proc, src, proc, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS)
+		};
+		if ok == 0 {
+			return Err(BlockdiffError::io(
+				format!("Failed to duplicate target file handle {fd}"),
+				std::io::Error::last_os_error(),
+			));
+		}
+		// SAFETY: `dup` is a freshly duplicated owned Windows file handle.
+		Ok(unsafe { File::from_raw_handle(dup as _) })
+	}
+}
+
+/// Creates a `.bdiff` file atomically from an already-open `target` handle without reopening it.
+/// Used when diffing a read-only clone descriptor received from a privileged mount helper.
+pub fn create_diff_from_file(
+	target: &mut File,
+	target_label: &Path,
+	options: &CreateOptions<'_>,
+) -> Result<CreateResult, BlockdiffError> {
+	create_diff_for_target(DiffTarget::File(target, target_label), options)
+}
+
 /// Creates a `.bdiff` file atomically using the requested (or auto-probed) capture engine.
 ///
 /// When `options.verify` is true, the temporary output file is read back and SHA-256 hashed
 /// BEFORE being published at `options.bdiff_output`, so read errors never leave an unreadable
 /// file at the final path.
 pub fn create_diff(options: &CreateOptions<'_>) -> Result<CreateResult, BlockdiffError> {
+	create_diff_for_target(DiffTarget::Path(options.target_file), options)
+}
+
+enum DiffTarget<'a> {
+	Path(&'a Path),
+	File(&'a mut File, &'a Path),
+}
+
+impl DiffTarget<'_> {
+	fn create_content(
+		&mut self,
+		options: &CreateOptions<'_>,
+	) -> Result<CreateResult, BlockdiffError> {
+		match self {
+			Self::Path(path) => platform::content::create_diff_content(
+				options.bdiff_output,
+				path,
+				options.base_file,
+				options.base_block_hashes,
+				options.base_size,
+				CaptureEngine::Content,
+				options.verify,
+			),
+			Self::File(file, label) => platform::content::create_diff_content_from_file(
+				options.bdiff_output,
+				file,
+				label,
+				options.base_file,
+				options.base_block_hashes,
+				options.base_size,
+				CaptureEngine::Content,
+				options.verify,
+			),
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	fn create_metadata(
+		&mut self,
+		options: &CreateOptions<'_>,
+		require_shared_with_base: bool,
+	) -> Result<CreateResult, BlockdiffError> {
+		match self {
+			Self::Path(path) => platform::linux::create_diff_metadata(
+				options.bdiff_output,
+				path,
+				options.base_file,
+				require_shared_with_base,
+				options.verify,
+			),
+			Self::File(file, label) => platform::linux::create_diff_metadata_from_file(
+				options.bdiff_output,
+				file,
+				label,
+				true,
+				options.base_file,
+				require_shared_with_base,
+				options.verify,
+			),
+		}
+	}
+}
+
+fn create_diff_for_target(
+	mut target: DiffTarget<'_>,
+	options: &CreateOptions<'_>,
+) -> Result<CreateResult, BlockdiffError> {
 	match options.engine {
-		EngineRequest::Content => platform::content::create_diff_content(
-			options.bdiff_output,
-			options.target_file,
-			options.base_file,
-			options.base_block_hashes,
-			options.base_size,
-			CaptureEngine::Content,
-			options.verify,
-		),
+		EngineRequest::Content => target.create_content(options),
 		EngineRequest::MetadataOnly => {
 			if options.base_block_hashes.is_some() {
 				return Err(BlockdiffError::invalid_input(
@@ -123,89 +243,39 @@ pub fn create_diff(options: &CreateOptions<'_>) -> Result<CreateResult, Blockdif
 			}
 			#[cfg(target_os = "linux")]
 			{
-				platform::linux::create_diff_metadata(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					false,
-					options.verify,
-				)
+				target.create_metadata(options, false)
 			}
 			#[cfg(not(target_os = "linux"))]
 			{
-				let _ = select_engine(
-					TargetOs::current(),
-					"unknown",
-					&ProbeFacts::default(),
-					EngineRequest::MetadataOnly,
-				)?;
-				unreachable!("non-Linux MetadataOnly is always refused by select_engine")
+				select_engine(TargetOs::current(), "unknown", &ProbeFacts::default(), options.engine)?;
+				Err(BlockdiffError::unsupported(
+					"metadata-only requires Linux XFS (reflink=1) or btrfs; use --engine auto",
+				))
 			}
 		},
 		EngineRequest::CloneBase => {
-			let _ = select_engine(
-				TargetOs::current(),
-				"unknown",
-				&ProbeFacts::default(),
-				EngineRequest::CloneBase,
-			)?;
-			unreachable!("CloneBase is always refused by select_engine in 0.11.0")
+			select_engine(TargetOs::current(), "unknown", &ProbeFacts::default(), options.engine)?;
+			Err(BlockdiffError::unsupported(
+				"clone-base is not available; use --engine auto or --engine content",
+			))
 		},
 		EngineRequest::Auto => {
-			if options.base_block_hashes.is_some() {
-				return platform::content::create_diff_content(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					options.base_block_hashes,
-					options.base_size,
-					CaptureEngine::Content,
-					options.verify,
-				);
-			}
-
 			#[cfg(target_os = "linux")]
-			{
-				match platform::linux::create_diff_metadata(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					true,
-					options.verify,
-				) {
-					Ok(result) => Ok(result),
+			if options.base_block_hashes.is_none() {
+				match target.create_metadata(options, true) {
+					Ok(result) => return Ok(result),
 					Err(
 						err @ (BlockdiffError::Unsupported { .. }
 						| BlockdiffError::UnsafeFileState { .. }),
 					) => {
-						let reason = err.to_string();
-						let mut result = platform::content::create_diff_content(
-							options.bdiff_output,
-							options.target_file,
-							options.base_file,
-							None,
-							None,
-							CaptureEngine::Content,
-							options.verify,
-						)?;
-						result.fallback_reason = Some(reason);
-						Ok(result)
+						let mut result = target.create_content(options)?;
+						result.fallback_reason = Some(err.to_string());
+						return Ok(result);
 					},
-					Err(err) => Err(err),
+					Err(err) => return Err(err),
 				}
 			}
-			#[cfg(not(target_os = "linux"))]
-			{
-				platform::content::create_diff_content(
-					options.bdiff_output,
-					options.target_file,
-					options.base_file,
-					None,
-					None,
-					CaptureEngine::Content,
-					options.verify,
-				)
-			}
+			target.create_content(options)
 		},
 	}
 }
@@ -464,7 +534,26 @@ mod tests {
 
 	#[test]
 	fn content_engine_round_trip_unaligned_and_block_hashes() {
+		#[cfg(target_os = "linux")]
+		const READ_ONLY_TARGET_DIR: &str = "readonly_target_dir";
+
+		struct Cleanup<'a>(&'a Path);
+		impl Drop for Cleanup<'_> {
+			fn drop(&mut self) {
+				#[cfg(target_os = "linux")]
+				{
+					use std::os::unix::fs::PermissionsExt;
+					let _ = fs::set_permissions(
+						self.0.join(READ_ONLY_TARGET_DIR),
+						fs::Permissions::from_mode(0o755),
+					);
+				}
+				let _ = fs::remove_dir_all(self.0);
+			}
+		}
+
 		let dir = temp_test_dir("content");
+		let _cleanup = Cleanup(&dir);
 		let base = dir.join("base.bin");
 		let target = dir.join("target.bin");
 		let bdiff = dir.join("diff.bdiff");
@@ -796,7 +885,7 @@ mod tests {
 		#[cfg(target_os = "linux")]
 		{
 			use std::os::unix::fs::PermissionsExt;
-			let ro_dir = dir.join("readonly_target_dir");
+			let ro_dir = dir.join(READ_ONLY_TARGET_DIR);
 			let writable_out = dir.join("ro_out.bdiff");
 			let writable_restored = dir.join("ro_restored.bin");
 			fs::create_dir_all(&ro_dir).unwrap();
@@ -815,9 +904,6 @@ mod tests {
 				base_size: None,
 				verify: true,
 			});
-
-			// Restore permissions before asserting so cleanup always succeeds.
-			let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
 
 			// When running non-root, uncached probe on a 0555 directory cannot write probe files
 			// and returns None (treated as unverified ProbeFacts::default()), never failing with EACCES.
@@ -842,8 +928,6 @@ mod tests {
 			.unwrap();
 			assert_eq!(fs::read(&writable_restored).unwrap(), vec![0x5Au8; 8192]);
 		}
-
-		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]
@@ -1453,6 +1537,66 @@ mod tests {
 
 	#[cfg(target_os = "linux")]
 	#[test]
+	fn auto_prefers_content_when_target_and_base_share_extents_only_with_other_files() {
+		for var in ["ATOMIC_BLOCKDIFF_XFS_DIR", "ATOMIC_BLOCKDIFF_BTRFS_DIR"] {
+			let Ok(root) = std::env::var(var) else { continue };
+			let dir = Path::new(&root).join(format!("blockdiff-unrelated-{}", std::process::id()));
+			fs::create_dir_all(&dir).unwrap();
+			let base = dir.join("base");
+			let target = dir.join("target");
+			let mut data = vec![0x31u8; 65_536];
+			fs::write(&base, &data).unwrap();
+			data[20_480..24_576].fill(0xee);
+			fs::write(&target, &data).unwrap();
+			for (src, sibling) in [(&base, "base-sibling"), (&target, "target-sibling")] {
+				File::open(src).unwrap().sync_all().unwrap();
+				assert!(
+					std::process::Command::new("cp")
+						.arg("--reflink=always")
+						.arg(src)
+						.arg(dir.join(sibling))
+						.status()
+						.unwrap()
+						.success()
+				);
+			}
+			let diff = dir.join("out.bdiff");
+			let output = dir.join("out");
+			let mut options = CreateOptions {
+				bdiff_output: &diff,
+				target_file: &target,
+				base_file: Some(&base),
+				engine: EngineRequest::Auto,
+				base_block_hashes: None,
+				base_size: None,
+				verify: false,
+			};
+			let auto = create_diff(&options).unwrap();
+			apply_diff(&ApplyOptions {
+				bdiff_input: &diff,
+				target_file: &output,
+				base_file: Some(&base),
+				expected_base_sha256: None,
+				allow_no_base: false,
+				verify: false,
+			})
+			.unwrap();
+			let restored = fs::read(&output).unwrap();
+			options.engine = EngineRequest::MetadataOnly;
+			let explicit = create_diff(&options).unwrap();
+			fs::remove_dir_all(&dir).unwrap();
+
+			assert_eq!(auto.engine, CaptureEngine::Content, "{var}: {auto:?}");
+			assert_eq!(auto.diff_data_bytes, 4096);
+			assert_eq!(restored, data);
+			assert_eq!(explicit.engine, CaptureEngine::MetadataOnly);
+			assert!(!explicit.shared_extents_found);
+			assert_eq!(explicit.diff_data_bytes, 65_536);
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
 	fn xfs_readonly_probe_reports_not_writable_reason() {
 		let Ok(xfs_root) = std::env::var("ATOMIC_BLOCKDIFF_XFS_DIR") else {
 			return;
@@ -1560,6 +1704,8 @@ mod tests {
 			let disk_byte =
 				|phys: u64| -> u8 { ((phys.wrapping_mul(31) ^ (phys >> 7)) % 251 + 1) as u8 };
 
+			// Build base extents: written extents, holes, and simulated UNWRITTEN extents (which read as
+			// zeros and are omitted from `diff_ranges` input just like holes in `raw_to_extents`).
 			let mut base_extents = Vec::new();
 			let mut next_phys = 65536u64;
 			if has_base && base_size > 0 {
@@ -1567,7 +1713,9 @@ mod tests {
 				while off < base_size {
 					let span_units = rng.range(3) + 1;
 					let len = span_units * unit;
-					if rng.range(3) != 0 {
+					let kind = rng.range(4);
+					// kind == 0: hole; kind == 1: unwritten (zero bytes, filtered out like hole); kind >= 2: written
+					if kind >= 2 {
 						base_extents.push(Extent {
 							logical_offset: off,
 							physical_offset: next_phys,
@@ -1580,16 +1728,16 @@ mod tests {
 				}
 			}
 
-			// Build target extents: some shared with base, some new physical, some holes.
+			// Build target extents: shared with base, new physical data, holes, and simulated UNWRITTEN.
 			let mut target_extents = Vec::new();
 			if target_size > 0 {
 				let mut off = 0u64;
 				while off < target_size {
 					let span_units = rng.range(3) + 1;
 					let len = span_units * unit;
-					let mode = rng.range(4);
-					if mode == 0 {
-						// Hole in target
+					let mode = rng.range(5);
+					if mode == 0 || mode == 4 {
+						// Hole (mode 0) or UNWRITTEN extent (mode 4): both read as zeros -> omitted from extents
 					} else if mode == 1 && has_base {
 						// Try to share physical mapping with base if base has a covering extent here
 						if let Some(b) = base_extents
@@ -1668,5 +1816,326 @@ mod tests {
 				"differential mismatch on case {case_idx} (unit={unit}, base_size={base_size}, target_size={target_size}, has_base={has_base})"
 			);
 		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn create_diff_from_fd_never_reopens_path_and_matches_path_diff() {
+		use std::os::fd::AsRawFd;
+
+		let dir = temp_test_dir("from-fd");
+		let base = dir.join("base.bin");
+		let target = dir.join("target.bin");
+		let bdiff_path = dir.join("by-path.bdiff");
+		let bdiff_fd = dir.join("by-fd.bdiff");
+
+		let base_data = vec![0x11u8; 4096 * 4];
+		let mut target_data = base_data.clone();
+		target_data[4096..8192].fill(0x22);
+		target_data[12288..16384].fill(0x33);
+		fs::write(&base, &base_data).unwrap();
+		fs::write(&target, &target_data).unwrap();
+
+		let path_res = create_diff(&CreateOptions {
+			bdiff_output: &bdiff_path,
+			target_file: &target,
+			base_file: Some(&base),
+			engine: EngineRequest::Auto,
+			base_block_hashes: None,
+			base_size: None,
+			verify: true,
+		})
+		.unwrap();
+
+		let opened = File::open(&target).unwrap();
+		fs::remove_file(&target).unwrap();
+
+		let mut duped = dup_target_fd(i64::from(opened.as_raw_fd())).unwrap();
+		let fd_res = create_diff_from_file(
+			&mut duped,
+			&target,
+			&CreateOptions {
+				bdiff_output: &bdiff_fd,
+				target_file: &target,
+				base_file: Some(&base),
+				engine: EngineRequest::Auto,
+				base_block_hashes: None,
+				base_size: None,
+				verify: true,
+			},
+		)
+		.unwrap();
+
+		assert_eq!(fd_res.target_size, path_res.target_size);
+		assert_eq!(fd_res.base_size, path_res.base_size);
+		assert_eq!(fd_res.range_count, path_res.range_count);
+		assert_eq!(fd_res.diff_data_bytes, path_res.diff_data_bytes);
+		assert_eq!(fs::read(&bdiff_fd).unwrap(), fs::read(&bdiff_path).unwrap());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn unwritten_extents_on_base_and_target_round_trip_byte_identically() {
+		use std::io::{Seek, SeekFrom, Write};
+		use std::os::fd::AsRawFd;
+
+		// Run on XFS (if ATOMIC_BLOCKDIFF_XFS_DIR is set) AND on temp dir (typically ext4/tmpfs)
+		// plus optional ATOMIC_BLOCKDIFF_BTRFS_DIR.
+		let mut dirs: Vec<(PathBuf, bool)> = Vec::new();
+		if let Ok(xfs_root) = std::env::var("ATOMIC_BLOCKDIFF_XFS_DIR") {
+			dirs.push((PathBuf::from(xfs_root), true));
+		}
+		if let Ok(btrfs_root) = std::env::var("ATOMIC_BLOCKDIFF_BTRFS_DIR") {
+			dirs.push((PathBuf::from(btrfs_root), true));
+		}
+		dirs.push((std::env::temp_dir(), false));
+
+		const FALLOC_FL_ZERO_RANGE: i32 = 0x10;
+		const FICLONE_IOCTL: u64 = 0x4004_9409;
+
+		for (idx, (root, expect_metadata_only)) in dirs.into_iter().enumerate() {
+			let dir = root.join(format!("blockdiff-unwritten-{}-{idx}", std::process::id()));
+			let _ = fs::remove_dir_all(&dir);
+			fs::create_dir_all(&dir).unwrap();
+
+			// Case 1: Base has written non-zero data [0..64 KiB); target clones base and converts
+			// [16 KiB..48 KiB) to an UNWRITTEN extent via FALLOC_FL_ZERO_RANGE, then writes 4 KiB
+			// back at [24 KiB..28 KiB) (partly written unwritten extent!).
+			let base1 = dir.join("base1.img");
+			let target1 = dir.join("target1.img");
+			let bdiff1 = dir.join("diff1.bdiff");
+			let applied1 = dir.join("applied1.img");
+			fs::write(&base1, vec![0xABu8; 64 * 1024]).unwrap();
+			{
+				let b_fd = File::open(&base1).unwrap();
+				let mut t_fd = File::create(&target1).unwrap();
+				let rc = unsafe { libc::ioctl(t_fd.as_raw_fd(), FICLONE_IOCTL as _, b_fd.as_raw_fd()) };
+				if rc != 0 {
+					t_fd.write_all(&vec![0xABu8; 64 * 1024]).unwrap();
+				}
+				t_fd.sync_all().unwrap();
+				let zrc = unsafe {
+					libc::fallocate(t_fd.as_raw_fd(), FALLOC_FL_ZERO_RANGE, 16 * 1024, 32 * 1024)
+				};
+				if zrc != 0 {
+					// Fallback on filesystems without FALLOC_FL_ZERO_RANGE (e.g. older tmpfs)
+					t_fd.seek(SeekFrom::Start(16 * 1024)).unwrap();
+					t_fd.write_all(&vec![0u8; 32 * 1024]).unwrap();
+				}
+				t_fd.seek(SeekFrom::Start(24 * 1024)).unwrap();
+				t_fd.write_all(&vec![0xCDu8; 4096]).unwrap();
+				t_fd.sync_all().unwrap();
+			}
+
+			let res1 = create_diff(&CreateOptions {
+				bdiff_output: &bdiff1,
+				target_file: &target1,
+				base_file: Some(&base1),
+				engine: EngineRequest::Auto,
+				base_block_hashes: None,
+				base_size: None,
+				verify: true,
+			})
+			.unwrap();
+			if expect_metadata_only {
+				assert_eq!(res1.engine, CaptureEngine::MetadataOnly, "dir={}", dir.display());
+				assert_eq!(res1.fallback_reason, None);
+			} else if res1.engine != CaptureEngine::MetadataOnly {
+				assert!(
+					res1.fallback_reason.is_some(),
+					"fallback to content engine must never be silent (dir={})",
+					dir.display()
+				);
+			}
+			apply_diff(&ApplyOptions {
+				bdiff_input: &bdiff1,
+				target_file: &applied1,
+				base_file: Some(&base1),
+				expected_base_sha256: None,
+				allow_no_base: false,
+				verify: true,
+			})
+			.unwrap();
+			let expected1 = fs::read(&target1).unwrap();
+			assert_eq!(&expected1[16 * 1024..24 * 1024], &vec![0u8; 8 * 1024][..]);
+			assert_eq!(&expected1[24 * 1024..28 * 1024], &vec![0xCDu8; 4096][..]);
+			assert_eq!(&expected1[28 * 1024..48 * 1024], &vec![0u8; 20 * 1024][..]);
+			assert_eq!(fs::read(&applied1).unwrap(), expected1);
+
+			// Case 2: Base has preallocated UNWRITTEN extent [0..64 KiB) + written block [64..68 KiB)
+			// (mirroring mkfs.xfs log zeroing!); target clones base and writes data at [16..24 KiB).
+			let base2 = dir.join("base2.img");
+			let target2 = dir.join("target2.img");
+			let bdiff2 = dir.join("diff2.bdiff");
+			let applied2 = dir.join("applied2.img");
+			{
+				let mut b_fd = File::create(&base2).unwrap();
+				let _ = unsafe { libc::fallocate(b_fd.as_raw_fd(), 0, 0, 64 * 1024) };
+				b_fd.seek(SeekFrom::Start(64 * 1024)).unwrap();
+				b_fd.write_all(&vec![0x55u8; 4096]).unwrap();
+				b_fd.sync_all().unwrap();
+			}
+			{
+				let b_fd = File::open(&base2).unwrap();
+				let mut t_fd = File::create(&target2).unwrap();
+				let rc = unsafe { libc::ioctl(t_fd.as_raw_fd(), FICLONE_IOCTL as _, b_fd.as_raw_fd()) };
+				if rc != 0 {
+					let bytes = fs::read(&base2).unwrap();
+					t_fd.write_all(&bytes).unwrap();
+				}
+				t_fd.seek(SeekFrom::Start(16 * 1024)).unwrap();
+				t_fd.write_all(&vec![0xEFu8; 8 * 1024]).unwrap();
+				t_fd.sync_all().unwrap();
+			}
+			let res2 = create_diff(&CreateOptions {
+				bdiff_output: &bdiff2,
+				target_file: &target2,
+				base_file: Some(&base2),
+				engine: EngineRequest::Auto,
+				base_block_hashes: None,
+				base_size: None,
+				verify: true,
+			})
+			.unwrap();
+			if expect_metadata_only {
+				assert_eq!(res2.engine, CaptureEngine::MetadataOnly, "case2 dir={}", dir.display());
+				// Only the 8 KiB written range [16..24 KiB) should be emitted, NOT the 64 KiB unwritten prefix!
+				assert_eq!(res2.diff_data_bytes, 8 * 1024);
+			}
+			apply_diff(&ApplyOptions {
+				bdiff_input: &bdiff2,
+				target_file: &applied2,
+				base_file: Some(&base2),
+				expected_base_sha256: None,
+				allow_no_base: false,
+				verify: true,
+			})
+			.unwrap();
+			assert_eq!(fs::read(&applied2).unwrap(), fs::read(&target2).unwrap());
+
+			// Case 3: Both base and target have identical UNWRITTEN extents -> 0 diff bytes emitted!
+			let base3 = dir.join("base3.img");
+			let target3 = dir.join("target3.img");
+			let bdiff3 = dir.join("diff3.bdiff");
+			let applied3 = dir.join("applied3.img");
+			{
+				let b_fd = File::create(&base3).unwrap();
+				let _ = unsafe { libc::fallocate(b_fd.as_raw_fd(), 0, 0, 32 * 1024) };
+				b_fd.set_len(32 * 1024).unwrap();
+				b_fd.sync_all().unwrap();
+				let t_fd = File::create(&target3).unwrap();
+				let _ = unsafe { libc::fallocate(t_fd.as_raw_fd(), 0, 0, 32 * 1024) };
+				t_fd.set_len(32 * 1024).unwrap();
+				t_fd.sync_all().unwrap();
+			}
+			let res3 = create_diff(&CreateOptions {
+				bdiff_output: &bdiff3,
+				target_file: &target3,
+				base_file: Some(&base3),
+				engine: EngineRequest::Auto,
+				base_block_hashes: None,
+				base_size: None,
+				verify: true,
+			})
+			.unwrap();
+			assert_eq!(res3.diff_data_bytes, 0);
+			if expect_metadata_only {
+				assert_eq!(res3.engine, CaptureEngine::MetadataOnly);
+			}
+			apply_diff(&ApplyOptions {
+				bdiff_input: &bdiff3,
+				target_file: &applied3,
+				base_file: Some(&base3),
+				expected_base_sha256: None,
+				allow_no_base: false,
+				verify: true,
+			})
+			.unwrap();
+			assert_eq!(fs::read(&applied3).unwrap(), vec![0u8; 32 * 1024]);
+
+			let _ = fs::remove_dir_all(&dir);
+		}
+	}
+
+	#[test]
+	fn content_engine_multi_window_parallel_buffered_diff_round_trips_exact() {
+		let dir = temp_test_dir("content-multi-win");
+		let base = dir.join("base.img");
+		let target = dir.join("target.img");
+		let bdiff = dir.join("out.bdiff");
+		let applied = dir.join("applied.img");
+		let bdiff_hashes = dir.join("out-hashes.bdiff");
+		let applied_hashes = dir.join("applied-hashes.img");
+
+		// > 8 MiB (spans 3 x 4 MiB scan windows) with unaligned EOF, base shorter than target,
+		// edits spanning window boundaries, and zero runs.
+		let base_len = 8 * 1024 * 1024 + 5000;
+		let target_len = 9 * 1024 * 1024 + 1234;
+		let mut base_bytes = vec![0u8; base_len];
+		for (i, b) in base_bytes.iter_mut().enumerate() {
+			if (i / 4096) % 5 != 0 {
+				*b = ((i.wrapping_mul(17) ^ (i >> 9)) % 251 + 1) as u8;
+			}
+		}
+		let mut target_bytes = vec![0u8; target_len];
+		target_bytes[..base_len].copy_from_slice(&base_bytes);
+		// Edit across first 4 MiB window boundary (4 MiB - 4 KiB .. 4 MiB + 8 KiB)
+		target_bytes[4 * 1024 * 1024 - 4096..4 * 1024 * 1024 + 8192].fill(0xA5);
+		// Zero a block where base had non-zero data
+		target_bytes[4096..8192].fill(0);
+		// Write non-zero data past base EOF (including unaligned tail)
+		target_bytes[8 * 1024 * 1024 + 8192..8 * 1024 * 1024 + 16384].fill(0x5A);
+		target_bytes[target_len - 100..target_len].fill(0xCC);
+
+		fs::write(&base, &base_bytes).unwrap();
+		fs::write(&target, &target_bytes).unwrap();
+
+		let created = create_diff(&CreateOptions {
+			bdiff_output: &bdiff,
+			target_file: &target,
+			base_file: Some(&base),
+			engine: EngineRequest::Content,
+			base_block_hashes: None,
+			base_size: None,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(created.engine, CaptureEngine::Content);
+		apply_diff(&ApplyOptions {
+			bdiff_input: &bdiff,
+			target_file: &applied,
+			base_file: Some(&base),
+			expected_base_sha256: None,
+			allow_no_base: false,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&applied).unwrap(), target_bytes);
+
+		// Also verify block-hashes path across multi-window files.
+		let bh = compute_block_hashes(&base).unwrap();
+		create_diff(&CreateOptions {
+			bdiff_output: &bdiff_hashes,
+			target_file: &target,
+			base_file: None,
+			engine: EngineRequest::Content,
+			base_block_hashes: Some(&bh.block_hashes),
+			base_size: Some(bh.file_size),
+			verify: true,
+		})
+		.unwrap();
+		apply_diff(&ApplyOptions {
+			bdiff_input: &bdiff_hashes,
+			target_file: &applied_hashes,
+			base_file: Some(&base),
+			expected_base_sha256: Some(&bh.file_sha256),
+			allow_no_base: false,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&applied_hashes).unwrap(), target_bytes);
+
+		let _ = fs::remove_dir_all(&dir);
 	}
 }

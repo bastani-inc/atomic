@@ -1,16 +1,12 @@
 import type { SessionEntry } from "../../session-manager-types.ts";
-import * as blobStore from "../../worktree-snapshot/blob-store.ts";
-import { SqlSnapshotBlobStore, snapshotIndexTables } from "../../worktree-snapshot/blob-store.ts";
 import {
-	ensureForkInheritedBlobGuard,
-	installForkInheritedBlobGuard,
-} from "../../worktree-snapshot/fork-blob-guard.ts";
-import {
-	type ForkLinkWrites,
-	forkLinkWrites,
-	legacyForkLinksTriggerName,
-} from "../../worktree-snapshot/fork-snapshot-index.ts";
-import { snapshotEpochFunctionPrelude, snapshotReferenceTransaction } from "../../worktree-snapshot/snapshot-epoch.ts";
+	type LegacyBackgroundSweepOptions,
+	type LegacySqlSweepResult,
+	sweepLegacySessionInSql,
+	sweepLegacySnapshotsBackgroundInSql,
+} from "../../snapshots/legacy-cleanup.js";
+import { createLegacySqlSweepAdapter } from "../../snapshots/legacy-sql-adapter.js";
+import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-stores.js";
 import { ensureTableFillfactor, storageSchemaCurrent, transactionFinisher } from "../added-exports.js";
 import {
 	MAX_SEQUENCE_REQUEST_STATEMENTS,
@@ -37,6 +33,15 @@ import { applyStorageMigrationsTogether, statementBatch } from "../statement-bat
 import { sequenceRunner } from "../statement-sequence.js";
 import { sha256Hex } from "./blob-hash.js";
 import { bindChatEpoch } from "./chat-records.js";
+import {
+	ensureSessionEntryLinksSchema,
+	type ForkLinkWrites,
+	forkLinkWrites,
+	legacyForkLinksTriggerName,
+	type SessionEntryLinks,
+	sessionEntryLinks,
+	sessionLinkTables,
+} from "./entry-links.js";
 import {
 	SessionConflictError,
 	SessionExistsError,
@@ -75,7 +80,7 @@ import {
 	sessionForkTables,
 	sharedHistoryTablesScript,
 } from "./fork-schema.js";
-import { assertForkSegments, type ForkSegment, locateForkSeq, prefixForkSegments } from "./fork-segments.js";
+import { assertForkSegments, type ForkSegment, prefixForkSegments } from "./fork-segments.js";
 import { tryCleanupForkStaging } from "./fork-staging-maintenance.js";
 import { forkStoreRelation, nativeForkReader, registerForkScope } from "./fork-store-scope.js";
 import {
@@ -137,7 +142,6 @@ import {
 	sessionResumePlan,
 	sessionResumeUpgrade,
 	sessionTailFrom,
-	snapshotCutOf,
 	stateSeqsBefore,
 	transcriptBranchSpan,
 } from "./session-resume.js";
@@ -152,7 +156,7 @@ import {
 } from "./session-summary.js";
 import { sessionWriteTransaction } from "./session-transactions.js";
 import { sharedHistorySwitchHost } from "./shared-history-switch.js";
-import * as captureHeadingsIndex from "./snapshot-capture-index.js";
+import { snapshotEpochFunctionPrelude, snapshotReferenceTransaction } from "./snapshot-epoch.js";
 import { noteSnapshotGeneration, registerArchiveLoad } from "./snapshot-generation.ts";
 import { type SqlSessionChatRecords, sqlChatRecords } from "./sql-chat-records.js";
 import { dropStoredNotes, storedEntryNotes, storedRows } from "./stored-entries.js";
@@ -162,7 +166,6 @@ import type {
 	OversizedSessionEntry,
 	SessionBlob,
 	SessionBranchPageCut,
-	SessionBranchSnapshotMetadata,
 	SessionCompactionPoint,
 	SessionCwdMatcher,
 	SessionEntriesPage,
@@ -189,7 +192,6 @@ import type {
 	SessionScanPage,
 	SessionSelectedPage,
 	SessionSnapshot,
-	SessionSnapshotCut,
 	SessionStore,
 	SessionStoredEntry,
 	SessionSummary,
@@ -214,13 +216,10 @@ import { setUsageObservationStore, UsageObservationStore, usageObservationStore 
 import { validateSessionEntries, validateSessionHeader, validateSessionText } from "./validation.js";
 
 /**
- * `sessionEntryLinks` of `blob-store.ts`, which the copy a process of an earlier release loaded lacks. Such a process
- * keeps that copy after an in-place update, and can load this module from the update: a named import would fail to link
- * there. Without it, a materialization leaves the links the index's triggers wrote until the index is rebuilt (#6560).
+/**
+ * `ensureStorageSchemaOnce` of `migrations.ts`, which the copy a process of an earlier release loaded may lack. Such a process
+ * keeps that copy after an in-place update, and can load this module from the update: a named import would fail to link there.
  */
-const entryLinkers: Partial<Pick<typeof blobStore, "sessionEntryLinks">> = blobStore;
-
-/** `ensureStorageSchemaOnce` of `migrations.ts`, which copies earlier releases loaded may lack (see `entryLinkers`). */
 const setupOnce: Partial<Pick<typeof migrations, "ensureStorageSchemaOnce">> = migrations;
 
 /** How long after a failed setup of the indexes `listPage` reads a page tries it again. */
@@ -259,7 +258,7 @@ const SESSION_ROW_FILLFACTOR = 80;
  * newer body in place.
  */
 export const SESSION_APPEND_FUNCTION_DOMAIN = "session-append-function";
-const SESSION_APPEND_FUNCTION_REVISION = 2;
+const SESSION_APPEND_FUNCTION_REVISION = 3;
 /**
  * The session append function's name under the store's prefix. The version in the name is the function's contract:
  * its arguments and what it answers. A build that needs another contract creates a function of a new name beside
@@ -512,7 +511,7 @@ function pagesOf<Row extends { readonly size: number | bigint | null }>(rows: re
 /** An entry's JSON as its entries row stores it, and the UTF-8 chunks of a long one. */
 function storedEntry(entry: SessionEntry, json: string): { readonly json: string; readonly chunks: Uint8Array[] } {
 	// Every UTF-16 code unit is at most three bytes of UTF-8, so a short entry needs no encoding to be measured.
-	if (json.length * 3 <= SESSION_ENTRY_CHUNK_BYTES || entry.type === "worktree_snapshot") return { json, chunks: [] };
+	if (json.length * 3 <= SESSION_ENTRY_CHUNK_BYTES) return { json, chunks: [] };
 	const bytes = Buffer.from(json, "utf8");
 	if (bytes.byteLength <= SESSION_ENTRY_CHUNK_BYTES) return { json, chunks: [] };
 	const chunks: Uint8Array[] = [];
@@ -842,9 +841,7 @@ export class SqlSessionStore implements SessionStore {
 	private readonly legacyBlobData: boolean;
 	private closed = false;
 	private readonly cwdMatcher?: SessionCwdMatcher;
-	readonly snapshotBlobs: SqlSnapshotBlobStore;
-	/** The blob table of this store's database, which appends check snapshot records against (#5077). */
-	private readonly blobTable: SqlSnapshotBlobStore;
+	private readonly snapshotEpochTable: string;
 	/** Set by `open`, once the store exists (#4971). */
 	openMarkers!: SqlSessionOpenMarkers;
 	readonly searchIndex?: SqlSessionSearchIndex;
@@ -860,8 +857,7 @@ export class SqlSessionStore implements SessionStore {
 	/** See {@link forkLinks}. */
 	private forkLinkStatements?: ForkLinkWrites;
 	/** See {@link entryLinks}. */
-	private entryLinkStatements?: Partial<Pick<blobStore.SessionEntryLinks, "materialized">> &
-		Pick<blobStore.SessionEntryLinks, "settle">;
+	private entryLinkStatements?: SessionEntryLinks;
 	/**
 	 * Whether a read of this store found its sessions schema at {@link SESSION_SCHEMA_VERSION_SHARED_HISTORY}: one way,
 	 * as the switch is. A read outside a transaction reads sessions through their views once it is set, and before that
@@ -893,8 +889,6 @@ export class SqlSessionStore implements SessionStore {
 	}
 	private readonly entryByteLength: (expression: string) => string;
 	private chunkRowids?: boolean;
-	private captureHeadings = false;
-	private captureHeadingsTable?: string;
 	/** Session ids of each recently listed scope, valid while the store's change token is unchanged. */
 	private readonly scopes = new Map<string, { readonly token: string | undefined; readonly ids: readonly string[] }>();
 	/** Listed summaries of sessions that still exist at the cached version; never more than the store holds. */
@@ -934,7 +928,6 @@ export class SqlSessionStore implements SessionStore {
 		tables: Tables,
 		prefix: string | undefined,
 		cwdMatcher: SessionCwdMatcher | undefined,
-		snapshotBlobs: SqlSnapshotBlobStore,
 		legacyBlobData: boolean,
 		searchIndex: SqlSessionSearchIndex | undefined,
 		entryByteLength: (expression: string) => string,
@@ -946,6 +939,7 @@ export class SqlSessionStore implements SessionStore {
 		this.entryByteLength = entryByteLength;
 		this.tables = tables;
 		this.prefix = prefix ?? "";
+		this.snapshotEpochTable = `${this.prefix}snapshot_blobs`;
 		setUsageObservationStore(this, new UsageObservationStore(database, prefix));
 		registerForkScope(this, () => {
 			const identity = this.database.databaseIdentity?.();
@@ -957,8 +951,6 @@ export class SqlSessionStore implements SessionStore {
 			};
 		});
 		this.cwdMatcher = cwdMatcher;
-		this.snapshotBlobs = snapshotBlobs;
-		this.blobTable = snapshotBlobs;
 		this.legacyBlobData = legacyBlobData;
 		if (searchIndex !== undefined) {
 			this.searchIndex = searchIndex;
@@ -987,7 +979,6 @@ export class SqlSessionStore implements SessionStore {
 			tables,
 			undefined,
 			undefined,
-			SqlSnapshotBlobStore.forTranscriptReader(database),
 			false,
 			undefined,
 			await entryByteLengthOf(database),
@@ -1001,18 +992,8 @@ export class SqlSessionStore implements SessionStore {
 		options: { readonly prefix?: string; readonly cwdMatcher?: SessionCwdMatcher } = {},
 	): Promise<SqlSessionStore> {
 		validateStoragePrefix(options.prefix, dialectOf(database).name);
-		// One read of the schema for every table set the open checks: where it is current, the open runs no schema
-		// transaction and takes no lock, so processes starting together do not queue behind one another (#6560).
 		return withStorageSchemaCatalog(database, storageMigrationTable(options.prefix), () =>
 			SqlSessionStore.openWithCatalog(database, options),
-		);
-	}
-
-	static buildCaptureHeadingIndex(database: SqliteDatabase, prefix?: string): Promise<boolean> {
-		return captureHeadingsIndex.migrateCaptureHeadings(
-			database,
-			renderStorageIdentifiers("sessions", SESSION_TABLES, prefix).entries,
-			prefix,
 		);
 	}
 
@@ -1149,8 +1130,6 @@ export class SqlSessionStore implements SessionStore {
 				],
 				[],
 			);
-			if (createdShared && dialect.name === "postgres")
-				await captureHeadingsIndex.createPostgresCaptureHeadings(tx, dialect, tables.entries, options.prefix);
 		};
 		const presence = renderStorageIdentifiers("sessions", SESSION_PRESENCE_TABLES, options.prefix);
 		const ledger = storageMigrationTable(options.prefix);
@@ -1346,16 +1325,10 @@ export class SqlSessionStore implements SessionStore {
 		const staging = renderStorageIdentifiers("sessions", SESSION_FORK_STAGING_TABLES, options.prefix).forkStaging;
 		const stagingProbe = dialect.tableExists(staging);
 		let shared = sharedHistory === true;
-		let blobs: SqlSnapshotBlobStore;
 		let searchIndex: SqlSessionSearchIndex | undefined;
 		let catalog: Awaited<ReturnType<typeof schemaCatalogOf>>;
 		let staged: Promise<boolean>;
-		const sqliteCaptureHeadings =
-			dialect.name === "sqlite" &&
-			(await captureHeadingsIndex.ensureCaptureHeadings(database, tables.entries, options.prefix));
 		if (batchedSqliteSetup) {
-			// Queue snapshot tables, snapshot index triggers and search tables into the same SQLite write transaction as
-			// sessions, then commit them all together before inspecting outcomes or returning the store (#6709).
 			catalog = await schemaCatalogOf(database);
 			staged =
 				database.readOnly === true || !database.tryMaintenance
@@ -1367,12 +1340,11 @@ export class SqlSessionStore implements SessionStore {
 								() => false,
 							);
 			let searchUnavailable = false;
-			blobs = await SqlSnapshotBlobStore.open(database, options.prefix);
+			await ensureSessionEntryLinksSchema(database, options.prefix, tables.entries);
 			const openedSearch = await SqlSessionSearchIndex.open(database, tables, options.prefix, () => {
 				searchUnavailable = true;
 			});
 			await Promise.allSettled([entryByteLengthPromise]);
-			// Session, snapshot and search setup never changes the broker's schema or seed data (#6886).
 			await flushStorageSchemaSetups(database, ledger, "intercom-");
 			searchIndex = searchUnavailable ? undefined : openedSearch;
 			shared = createdShared;
@@ -1381,18 +1353,9 @@ export class SqlSessionStore implements SessionStore {
 				if (switched) {
 					refreshStorageSchemaCatalog(database);
 					shared = true;
-					blobs = await SqlSnapshotBlobStore.open(database, options.prefix);
-					await ensureForkInheritedBlobGuard(
-						database,
-						snapshotIndexTables(options.prefix),
-						forkTables.forkSegments,
-						ledger,
-					);
 				}
 			}
 		} else {
-			// Shared-history forks turn on by themselves (#6560). An open that found them on reads nothing more for it; one
-			// that switched the database refreshes the catalog it read, so the stores it opens next see the fork tables.
 			if (sharedHistory !== true && database.readOnly !== true) {
 				const switched = await SqlSessionStore.switchAtOpen(
 					database,
@@ -1414,68 +1377,42 @@ export class SqlSessionStore implements SessionStore {
 								(row) => row !== undefined,
 								() => false,
 							);
-			// Neither the snapshot tables nor the search index depend on the other. Where the sessions schema was current,
-			// theirs most likely is too and opening them only reads, so those reads go together. Otherwise the snapshot
-			// tables are set up first, in a transaction of their own as before: set up together, the two transactions would
-			// share one group commit and pay a savepoint each.
-			const opening = current === undefined ? await SqlSnapshotBlobStore.open(database, options.prefix) : undefined;
+			const opening =
+				current === undefined
+					? await ensureSessionEntryLinksSchema(database, options.prefix, tables.entries)
+					: undefined;
 			let searchUnavailable = false;
-			const [openedBlobs, openedSearch] = await Promise.all([
-				opening ?? SqlSnapshotBlobStore.open(database, options.prefix),
+			const [, openedSearch] = await Promise.all([
+				current === undefined
+					? Promise.resolve(opening)
+					: ensureSessionEntryLinksSchema(database, options.prefix, tables.entries),
 				SqlSessionSearchIndex.open(database, tables, options.prefix, () => {
 					searchUnavailable = true;
 				}),
 			]);
 			await Promise.allSettled([entryByteLengthPromise]);
 			await flushStorageSchemaSetups(database, ledger, "intercom-");
-			blobs = openedBlobs;
 			searchIndex = searchUnavailable ? undefined : openedSearch;
-			// Where forks share history, the database keeps every snapshot blob a fork inherits from a collection that does
-			// not know forks, as a process of an earlier release that an in-place update caught runs (#6560). Where the
-			// database has the guard, the catalog the open read says so, and nothing more is read.
-			if (shared)
-				await ensureForkInheritedBlobGuard(
-					database,
-					snapshotIndexTables(options.prefix),
-					forkTables.forkSegments,
-					ledger,
-				);
 		}
 		const entryByteLength = await entryByteLengthPromise;
-		// The append function `atomic storage migrate` creates, found by the catalog read the open made anyway (#6599). A
-		// facade or blob store loaded from an earlier release, as a process updated in place can hold, lacks what an
-		// append through it needs, and appends as before.
 		const appendFunction = renderStorageIdentifiers(
 			"sessions",
 			{ append: SESSION_APPEND_FUNCTION },
 			options.prefix,
 		).append;
 		const appendsThroughFunction =
-			catalog?.hasFunction?.(appendFunction) === true &&
-			database.autocommit !== undefined &&
-			typeof blobs.storedBlobsQuery === "function";
+			catalog?.hasFunction?.(appendFunction) === true && database.autocommit !== undefined;
 		const store = new SqlSessionStore(
 			database,
 			tables,
 			options.prefix,
 			options.cwdMatcher,
-			blobs,
 			legacyBlobData,
 			searchIndex,
 			entryByteLength,
 			appendsThroughFunction ? appendFunction : undefined,
 		);
 		store.openMarkers = markers;
-		store.captureHeadingsTable = captureHeadingsIndex.captureHeadingTable?.(options.prefix);
-		store.captureHeadings =
-			store.captureHeadingsTable !== undefined &&
-			captureHeadingsIndex.captureHeadingProjection !== undefined &&
-			captureHeadingsIndex.couldBeCaptureHeading !== undefined &&
-			(dialect.name === "postgres"
-				? createdShared ||
-					(await captureHeadingsIndex.ensureCaptureHeadings(database, tables.entries, options.prefix))
-				: sqliteCaptureHeadings);
-		// The switch is one way: what the open found or made holds for every later transaction.
 		if (shared) store.noteSchemaVersion(SESSION_SCHEMA_VERSION_SHARED_HISTORY);
 		if (await staged) await store.cleanupForkStaging();
 		return store;
@@ -1580,7 +1517,7 @@ export class SqlSessionStore implements SessionStore {
 	private transaction<T>(body: (tx: SqliteExecutor) => Promise<T>, options: SqliteTransactionOptions): Promise<T> {
 		return snapshotReferenceTransaction(
 			this.database,
-			this.blobTable.table,
+			this.snapshotEpochTable,
 			async (tx) => {
 				await this.assertReadableSchema(tx);
 				return body(tx);
@@ -1711,7 +1648,7 @@ export class SqlSessionStore implements SessionStore {
 	): Promise<T> {
 		return snapshotReferenceTransaction(
 			this.database,
-			this.blobTable.table,
+			this.snapshotEpochTable,
 			async (tx) => {
 				if (sequenceRunner(tx) === undefined) {
 					await this.assertReadableSchema(tx);
@@ -1934,13 +1871,6 @@ export class SqlSessionStore implements SessionStore {
 				const holders = await liveMarkers(older, live);
 				if (holders.length > 0) return { status: "deferred", holders };
 				await createSharedHistoryTables(tx, dialect, sessionForkTables(prefix));
-				// With the fork tables, so that no fork shares a history before the database keeps what it inherits.
-				await installForkInheritedBlobGuard(
-					tx,
-					dialect,
-					snapshotIndexTables(prefix),
-					sessionForkTables(prefix).forkSegments,
-				);
 				await statementBatch(
 					tx,
 					[
@@ -2551,9 +2481,8 @@ export class SqlSessionStore implements SessionStore {
 		});
 	}
 
-	/** The statements that link the entries a session with fork segments stores, as a copy links them (#6560). */
 	private forkLinks(): ForkLinkWrites {
-		const index = snapshotIndexTables(this.prefix);
+		const index = sessionLinkTables(this.prefix);
 		this.forkLinkStatements ??= forkLinkWrites(
 			{
 				entries: this.tables.entries,
@@ -2566,17 +2495,8 @@ export class SqlSessionStore implements SessionStore {
 		return this.forkLinkStatements;
 	}
 
-	/** How the snapshot index links a materialization's copies and a fork moved onto another copy (#6560). */
-	private entryLinks(): NonNullable<typeof this.entryLinkStatements> {
-		this.entryLinkStatements ??= entryLinkers.sessionEntryLinks?.(
-			this.prefix,
-			this.dialect,
-			this.forkTables.forkSegments,
-		) ?? {
-			async settle(tx, _sessionId, _fromSeq, before) {
-				for (const { sql, params } of before) await tx.run(sql, ...params);
-			},
-		};
+	private entryLinks(): SessionEntryLinks {
+		this.entryLinkStatements ??= sessionEntryLinks(this.prefix, this.dialect, this.forkTables.forkSegments);
 		return this.entryLinkStatements;
 	}
 
@@ -2890,7 +2810,6 @@ export class SqlSessionStore implements SessionStore {
 			this.tables,
 			this.prefix,
 			this.cwdMatcher,
-			this.blobTable,
 			this.legacyBlobData,
 			undefined,
 			this.entryByteLength,
@@ -2924,73 +2843,23 @@ export class SqlSessionStore implements SessionStore {
 			seq = 0;
 		const repairer = new SessionParentRepairer(header.id);
 		const hashes = new Set<string>();
-		const inlineSnapshot = async (ref: OversizedSessionEntry) => {
-			// v4 snapshot-GC triggers inspect inline JSON. Only this one original row may
-			// cross the usual page bound. Previously chunked snapshots remain streamed.
-			const text = (key: string) => this.dialect.jsonText("entry_json", key);
-			const ty = (key: string) => this.dialect.jsonType("entry_json", key);
-			const view = this.entriesView(await this.viewTables(tx), ref.sessionId, ref.seq - 1, ref.seq);
-			const s = await tx.get<
-				SqliteRow & {
-					id: string;
-					parent: string | null;
-					stamp: string;
-					root: string;
-					snapshot: string;
-					capture: number | null;
-					record: string | null;
-					restore: string | null;
-					unrestored: string | null;
-					degraded: string | null;
-				}
-			>(
-				withForkViews(
-					[view],
-					`SELECT entry_id AS id,${text("parentId")} AS parent,${text("timestamp")} AS stamp,${text("root")} AS root,${text("snapshotId")} AS snapshot,${text("captureMs")} AS capture,${ty("snapshot")} AS record,${ty("restore")} AS restore,${ty("unrestored")} AS unrestored,${text("degradedFrom")} AS degraded FROM ${view.name} WHERE chunks=0 AND ${text("type")}='worktree_snapshot'`,
-				),
-				...view.params,
-			);
-			if (!s) return undefined;
-			// These flags are consumed only by the resume index. The writer copies the original v4 row.
-			return {
-				type: "worktree_snapshot",
-				id: s.id,
-				parentId: s.parent,
-				timestamp: s.stamp,
-				root: s.root,
-				snapshotId: s.snapshot,
-				...(s.capture !== null ? { captureMs: Number(s.capture) } : {}),
-				...(s.record === "object" ? { snapshot: {} } : {}),
-				...(s.restore === "object" ? { restore: {} } : {}),
-				...(s.unrestored === "object" ? { unrestored: {} } : {}),
-				...(s.degraded ? { degradedFrom: s.degraded } : {}),
-			} as SessionEntry;
-		};
 		const writes = new SentWrites(tx);
 		const blobs: { copy?: ForkBlobCopy | undefined } = {};
-		// Whether a row was copied from the source's stored bytes, which `finishForkCopy` checks are complete.
 		let copiedRows = false;
-		// The seqs of the rows the child stores where its segments name the rest, which it links once they are in.
 		const ownSeqs: number[] = [];
 		const remainingBlobs = await writes.around(async () => {
-			for await (const original of stream.read(
-				reader,
-				async (id) => (await lookup(id)) !== undefined,
-				inlineSnapshot,
-			)) {
+			for await (const original of stream.read(reader, async (id) => (await lookup(id)) !== undefined)) {
 				const entry = repairer.repair(original.entry, seq + 1, original.parentRecordedLater);
 				const row = pairedForkEntry(original, entry);
 				index = await foldForkRow(index, row, lookup);
 				const listed = applySessionSummaryEntries(summary, [entry]);
 				summary = listed.state;
 				const unchanged = row.stored?.sessionId === source.sessionId && row.edits === undefined;
-				// A shared row's blob is read where its source stores it; only the child's own rows copy theirs.
 				if (entry.type === "custom" && entry.customType === "atomic.tool-output" && !(unchanged && runs)) {
 					const hash = (entry.data as { hash?: string })?.hash;
 					if (typeof hash === "string") hashes.add(hash);
 				}
 				if (unchanged && runs !== undefined) {
-					// Its search texts too are the source's, read through the child's view.
 					runs.add(row.stored!.seq, seq + 1, entry.id);
 					if (runs.full) await writes.send(runs.drain());
 					seq++;
@@ -3004,13 +2873,10 @@ export class SqlSessionStore implements SessionStore {
 					seq++;
 					continue;
 				}
-				// What the child holds is in seq order, for the snapshot index's triggers: the runs before this row first.
 				await writes.send(runs?.drain() ?? copies.drain());
 				if (runs !== undefined) ownSeqs.push(seq + 1);
 				if (!row.reference) {
 					await writes.send(this.entryWrites(header.id, [entry], seq, listed.texts, false));
-				} else if (row.inlineSnapshot) {
-					await this.writeInlineForkSnapshot(tx, reader, row.reference, header.id, seq, listed.texts, row.edits);
 				} else {
 					copiedRows = true;
 					const encoded = await encodedForkRow(reader, row);
@@ -3309,22 +3175,6 @@ export class SqlSessionStore implements SessionStore {
 		};
 	}
 
-	/** Keep the legacy inline payload outside the iterator's yielded value and the caller's async frame:
-	 * neither may retain this row while the next SQLite result is being delivered. */
-	private async writeInlineForkSnapshot(
-		tx: SqliteExecutor,
-		reader: SessionStore,
-		ref: OversizedSessionEntry,
-		child: string,
-		seq: number,
-		texts: readonly SessionSummaryText[],
-		edits: Readonly<Record<string, string | null>> | undefined,
-	) {
-		const original = (await reader.readRange!(ref.sessionId, ref.seq, ref.seq, ref.epoch)).entries[0];
-		if (original?.type !== "worktree_snapshot") throw new SessionConflictError(ref.sessionId, ref.seq, seq);
-		await this.insertEntries(tx, child, [edits ? { ...original, ...edits } : original], seq, texts, false);
-	}
-
 	async append(sessionId: string, entries: readonly SessionEntry[], options: SessionWriteOptions) {
 		return this.writing(sessionId, this.writeAppend(sessionId, entries, options));
 	}
@@ -3372,13 +3222,6 @@ export class SqlSessionStore implements SessionStore {
 				}
 				const prepared = await this.repairAppendParents(tx, sessionId, input, previous.last_seq, facts);
 				const entries = prepared.entries;
-				// A new snapshot record is written only while every blob it references is still stored (#5077).
-				await this.blobTable.assertStored(
-					tx,
-					entries.flatMap((entry) =>
-						entry.type === "worktree_snapshot" && entry.snapshot !== undefined ? [entry.snapshot] : [],
-					),
-				);
 				const lastSeq = previous.last_seq + entries.length;
 				const summary = this.summaryWrite(
 					sessionId,
@@ -3490,14 +3333,7 @@ export class SqlSessionStore implements SessionStore {
 			previous.last_seq + index + 1,
 			this.encode(text),
 		]);
-		const blobs = this.blobTable.storedHashes(
-			entries.flatMap((entry) =>
-				entry.type === "worktree_snapshot" && entry.snapshot !== undefined ? [entry.snapshot] : [],
-			),
-		);
 		const { concurrency = { kind: "serial" } } = sessionWriteTransaction(this.tables.sessions, sessionId);
-		// The append function checks the exact revision and digest we planned from under the session lock. Only
-		// invoke it if this statement's snapshot also finds no previously used or reserved ID in the batch.
 		const facts =
 			parents === undefined
 				? this.parentFacts(
@@ -3522,7 +3358,7 @@ export class SqlSessionStore implements SessionStore {
 					previous.last_seq,
 					previous.revision,
 					await sha256Hex(new TextEncoder().encode(`${previous.header_json}\n${previous.summary_state}`)),
-					blobs.length === 0 ? null : JSON.stringify(blobs),
+					null,
 					...summary.statement.params.slice(1),
 					JSON.stringify(rows),
 					JSON.stringify(texts),
@@ -3532,7 +3368,6 @@ export class SqlSessionStore implements SessionStore {
 		)) as AppendOutcomeRow[];
 		switch (answer?.outcome) {
 			case "appended":
-				// As an append's transaction does, for a fork of the session to share these rows (#6560).
 				this.noteWritten(sessionId, summary.epoch, written);
 				if (parents !== undefined && lastSeq <= WRITTEN_PARENT_POSITIONS) {
 					for (const { entry, seq } of written) parents.note(entry, seq);
@@ -3551,8 +3386,6 @@ export class SqlSessionStore implements SessionStore {
 				throw new SessionNotFoundError(sessionId);
 			case "conflict":
 				throw new SessionConflictError(sessionId, options.expectSeq, Number(answer.detail));
-			case "blob":
-				return this.blobTable.refuseCollected(String(answer.detail));
 		}
 		// The stored row is not the one planned from: another writer, or a refresh of its resume index, wrote it since.
 		this.writtenRows.delete(sessionId);
@@ -3580,12 +3413,9 @@ export class SqlSessionStore implements SessionStore {
 DECLARE
 	stored_version bigint;
 	head record;
-	stored_blobs text[];
-	missing_blob text;
 BEGIN
-	-- The locks of a session write transaction, waited for as long as one waits: its lock wait is the statement timeout.
 	PERFORM set_config('lock_timeout', current_setting('statement_timeout'), true);
-	${snapshotEpochFunctionPrelude(this.blobTable.table, "p_domain")}
+	${snapshotEpochFunctionPrelude(this.snapshotEpochTable, "p_domain")}
 	SELECT schema_version INTO stored_version FROM ${t.meta};
 	IF stored_version IS NULL OR stored_version < p_oldest OR stored_version > p_newest THEN
 		RETURN QUERY SELECT 'version'::text, stored_version::text;
@@ -3605,15 +3435,6 @@ BEGIN
 	IF head.revision <> p_revision OR head.digest <> p_digest THEN
 		RETURN QUERY SELECT 'stale'::text, NULL::text;
 		RETURN;
-	END IF;
-	IF p_blobs IS NOT NULL THEN
-		SELECT array_agg(locked.hash) INTO stored_blobs FROM (${this.blobTable.storedBlobsQuery("p_blobs")}) AS locked;
-		SELECT h.value INTO missing_blob FROM json_array_elements_text(p_blobs::json) WITH ORDINALITY AS h(value, ord)
-			WHERE h.value <> ALL (coalesce(stored_blobs, '{}'::text[])) ORDER BY h.ord LIMIT 1;
-		IF missing_blob IS NOT NULL THEN
-			RETURN QUERY SELECT 'blob'::text, missing_blob;
-			RETURN;
-		END IF;
 	END IF;
 	INSERT INTO ${t.sessions}
 		(id, cwd, created_at, header_json, internal, last_seq, modified_at, message_count,
@@ -4590,6 +4411,7 @@ $grant$`);
 	async close(): Promise<void> {
 		this.assertOpen();
 		this.closed = true;
+		cancelStoreBackgroundLegacySweep(this);
 		// What indexes this store's writes finishes its index writes in progress before the store goes; it reads no more.
 		await this.searchIndex?.noteClosing();
 		this.scopes.clear();
@@ -6246,273 +6068,43 @@ $grant$`);
 		};
 	}
 
-	/** Compare finished subagents' captures without opening or reading their conversations. */
-	async readBranchSnapshotMetadata(sessionIds: readonly string[]) {
-		this.assertOpen();
-		const result = new Map<string, SessionBranchSnapshotMetadata | null>();
-		const ids = [...new Set(sessionIds)];
-		for (const id of ids) validateSessionText("sessionId", id);
-		const { dialect } = this;
-		const json = (column: string, key: string) => dialect.jsonText(column, key);
-		// Keep the candidate group in one server request at typical sizes; on SQLite leave more room for other reads.
-		// Each result is metadata, never a conversation entry or the body of a snapshot.
-		const sessionsPerBatch = 256;
-		const entriesPerBatch = dialect.name === "postgres" ? 65_536 : 4096;
-		for (let start = 0; start < ids.length; start += sessionsPerBatch) {
-			const batch = ids.slice(start, start + sessionsPerBatch);
-			for (const id of batch) {
-				const unfinished = this.unfinishedWrites.get(id);
-				if (unfinished !== undefined) await Promise.all(unfinished);
-			}
-			const indexes = {
-				sql: `SELECT id,last_seq,summary_state,revision FROM ${this.tables.sessions} WHERE ${inJsonList(dialect, "id")}`,
-				params: [JSON.stringify(batch)],
-			};
-			const missedKeys: { owner: string; seq: number }[] = [];
-			await this.readTransaction(
-				batch[0]!,
-				async (tx) => {
-					missedKeys.length = 0;
-					for (const id of batch) result.set(id, null);
-					const cuts = new Map<string, SessionSnapshotCut>();
-					type Projected = SessionBranchSnapshotMetadata["entries"][number];
-					type Requested = { child: string; child_seq: number; owner: string; seq: number };
-					const projected = new Map<string, Projected[]>();
-					const groups: Requested[][] = [[]];
-					const rows = await tx.all<{ id: string; last_seq: number; summary_state: string; revision: string }>(
-						indexes.sql,
-						...indexes.params,
-					);
-					for (const { id, last_seq, summary_state, revision } of rows) {
-						const lastSeq = Number(last_seq);
-						const remembered = this.resumeIndexes.get(id);
-						const index =
-							windowIndex(JSON.parse(summary_state) as StoredSummaryState, lastSeq) ??
-							(remembered?.revision === revision && isSessionResumeIndex(remembered.index, lastSeq)
-								? remembered.index
-								: undefined);
-						if (!index) {
-							result.delete(id);
-							continue;
-						}
-						const cut = snapshotCutOf(index, index.leafSeq);
-						// Keep a child's candidates together so the query can choose its winners.
-						if (cut.seqs.length > entriesPerBatch) result.delete(id);
-						else cuts.set(id, cut);
-					}
-					const { segments } = await this.viewTables(tx);
-					const segmentsById = new Map<string, ForkSegment[]>();
-					if (segments !== undefined && cuts.size !== 0) {
-						for (const row of await tx.all<{
-							session_id: string;
-							source_id: string;
-							from_seq: number;
-							to_seq: number;
-							base_seq: number;
-						}>(
-							`SELECT session_id,source_id,from_seq,to_seq,base_seq FROM ${segments} WHERE ${inJsonList(dialect, "session_id")} ORDER BY session_id,idx`,
-							JSON.stringify([...cuts.keys()]),
-						)) {
-							const held = segmentsById.get(row.session_id) ?? [];
-							if (held.length === 0) segmentsById.set(row.session_id, held);
-							held.push({
-								sourceId: row.source_id,
-								fromSeq: Number(row.from_seq),
-								toSeq: Number(row.to_seq),
-								baseSeq: Number(row.base_seq),
-							});
-						}
-					}
-					for (const [id, cut] of cuts) {
-						const segments = segmentsById.get(id) ?? [];
-						let group = groups.at(-1)!;
-						if (group.length + cut.seqs.length > entriesPerBatch) {
-							group = [];
-							groups.push(group);
-						}
-						projected.set(id, []);
-						for (const seq of cut.seqs) {
-							const stored = locateForkSeq(id, segments, seq);
-							group.push({ child: id, child_seq: seq, owner: stored.sessionId, seq: stored.seq });
-						}
-					}
-					const pg = dialect.name === "postgres";
-					const captureTable = this.captureHeadings ? this.captureHeadingsTable : undefined;
-					const request = pg
-						? `SELECT * FROM jsonb_to_recordset((?)::jsonb) AS r(child TEXT,child_seq BIGINT,owner TEXT,seq BIGINT)`
-						: `SELECT ${json("value", "child")} AS child,${json("value", "child_seq")} AS child_seq,
-							${json("value", "owner")} AS owner,${json("value", "seq")} AS seq FROM ${dialect.jsonValues("?")}`;
-					// Canonical UTC stamps from Atomic sort like Date.parse, even when the clock went backwards.
-					// Keep all captures for a child with an unusual stamp (including leap day), so the JS comparison is unchanged.
-					const iso = "####-##-##T##:##:##.###Z".replaceAll("#", "[0-9]");
-					const shape = pg ? `stamp ~ '^${iso.replace(".", "[.]")}$'` : `stamp GLOB '${iso}'`;
-					const month = "substr(stamp,6,2)";
-					const canonical = `${shape} AND ${month} BETWEEN '01' AND '12'
-						AND substr(stamp,9,2) BETWEEN '01' AND CASE WHEN ${month}='02' THEN '28'
-							WHEN ${month} IN ('04','06','09','11') THEN '30' ELSE '31' END
-						AND substr(stamp,12,2) <= '23' AND substr(stamp,15,2) <= '59' AND substr(stamp,18,2) <= '59'`;
-					let statement: string;
-					if (captureTable !== undefined) {
-						const candidate = captureHeadingsIndex.couldBeCaptureHeading!("e.entry_json");
-						const project = captureHeadingsIndex.captureHeadingProjection!(dialect, "e.entry_json", "e.chunks");
-						const { int, text } = dialect.types;
-						statement = `WITH requested AS MATERIALIZED (${request}),
-					wanted AS MATERIALIZED (SELECT DISTINCT owner,seq FROM requested),
-					cached AS MATERIALIZED (
-						SELECT w.owner,w.seq,${captureTable}.chunks,${captureTable}.heading
-						FROM wanted w
-						JOIN ${captureTable} ON ${captureTable}.session_id=w.owner AND ${captureTable}.seq=w.seq
-					),
-					missing_keys AS MATERIALIZED (
-						SELECT w.owner,w.seq FROM wanted w
-						WHERE NOT EXISTS (SELECT 1 FROM ${captureTable} WHERE ${captureTable}.session_id=w.owner AND ${captureTable}.seq=w.seq)
-					),
-					missed AS MATERIALIZED (
-						SELECT m.owner,m.seq,
-							${
-								pg
-									? `e.chunks, CASE WHEN e.chunks IS NULL THEN NULL WHEN ${candidate} THEN ${project} END AS heading, CASE WHEN e.chunks IS NULL THEN 1 ELSE 0 END AS bad_entry`
-									: `CASE WHEN e.chunks IS NULL OR NOT json_valid(e.entry_json) THEN NULL ELSE e.chunks END AS chunks, CASE WHEN e.chunks IS NULL OR NOT json_valid(e.entry_json) THEN NULL WHEN ${candidate} THEN ${project} END AS heading, CASE WHEN e.chunks IS NULL OR NOT json_valid(e.entry_json) THEN 1 ELSE 0 END AS bad_entry`
-							}
-						FROM missing_keys m
-						LEFT JOIN ${this.tables.entries} e ON e.session_id=m.owner AND e.seq=m.seq
-					),
-					combined AS MATERIALIZED (
-						SELECT owner,seq,chunks,heading FROM cached WHERE heading IS NOT NULL
-						UNION ALL
-						SELECT owner,seq,chunks,heading FROM missed WHERE bad_entry=1 OR heading IS NOT NULL
-					),
-					metadata AS MATERIALIZED (
-						SELECT c.owner,c.seq,c.chunks,
-							${pg ? "parsed.value->>'root'" : json("c.heading", "root")} AS root,
-							${pg ? "parsed.value->>'snapshotId'" : json("c.heading", "snapshotId")} AS snapshot_id,
-							${pg ? "parsed.value->>'timestamp'" : json("c.heading", "timestamp")} AS stamp,
-							${pg ? "parsed.value->>'restore'" : json("c.heading", "restore")} AS restore,
-							COALESCE(CAST(${pg ? "parsed.value->>'capture'" : json("c.heading", "capture")} AS ${int}), 0) AS capture
-						FROM combined c${pg ? " LEFT JOIN LATERAL (SELECT CASE WHEN c.heading IS NULL THEN NULL ELSE (c.heading)::jsonb END AS value OFFSET 0) parsed ON true" : ""}
-					), ranked AS (
-						SELECT r.child,r.child_seq,m.*,
-							min(CASE WHEN capture=0 OR (${canonical}) THEN 1 ELSE 0 END) OVER (PARTITION BY r.child${dialect.byteOrderCollation}) AS canonical_stamps,
-							row_number() OVER (PARTITION BY r.child${dialect.byteOrderCollation},root${dialect.byteOrderCollation}
-								ORDER BY capture DESC,stamp${dialect.byteOrderCollation} DESC,r.child_seq DESC) AS rank
-						FROM requested r JOIN metadata m ON m.owner=r.owner AND m.seq=r.seq
-					)
-					SELECT 0 AS kind,child,child_seq,CAST(NULL AS ${text}) AS owner,CAST(NULL AS ${int}) AS seq,chunks,root,snapshot_id,stamp,restore,capture
-					FROM ranked
-					WHERE chunks IS NULL OR chunks<>0 OR restore IS NOT NULL OR (capture=1 AND (rank=1 OR canonical_stamps=0))
-					UNION ALL
-					SELECT 1 AS kind,CAST(NULL AS ${text}) AS child,CAST(NULL AS ${int}) AS child_seq,owner,seq,CAST(NULL AS ${int}) AS chunks,CAST(NULL AS ${text}) AS root,CAST(NULL AS ${text}) AS snapshot_id,CAST(NULL AS ${text}) AS stamp,CAST(NULL AS ${text}) AS restore,CAST(NULL AS ${int}) AS capture
-					FROM missed
-					WHERE bad_entry=0
-					ORDER BY kind,child,child_seq,owner,seq`;
-					} else {
-						const entry = (key: string) => (pg ? `parsed.value->>'${key}'` : json("e.entry_json", key));
-						const type = (key: string) =>
-							pg ? `jsonb_typeof(parsed.value->'${key}')` : dialect.jsonType("e.entry_json", key);
-						const source = pg
-							? `LEFT JOIN LATERAL (SELECT chunks,entry_json FROM ${this.tables.entries}
-								WHERE session_id=w.owner AND seq=w.seq OFFSET 0) e ON true
-								CROSS JOIN LATERAL (SELECT ${postgresJsonb("e.entry_json")} AS value OFFSET 0) parsed`
-							: `LEFT JOIN ${this.tables.entries} e ON e.session_id=w.owner AND e.seq=w.seq`;
-						const captured = `CASE WHEN ${type("captureMs")} IS NOT NULL AND ${type("restore")} IS NULL AND ${type("unrestored")} IS NULL THEN 1 ELSE 0 END`;
-						statement = `WITH requested AS MATERIALIZED (${request}),
-					wanted AS MATERIALIZED (SELECT DISTINCT owner,seq FROM requested),
-					metadata AS MATERIALIZED (
-						SELECT w.owner,w.seq,e.chunks,${entry("root")} AS root,${entry("snapshotId")} AS snapshot_id,
-							${entry("timestamp")} AS stamp,${entry("restore")} AS restore,
-							${captured} AS capture
-						FROM wanted w ${source} WHERE e.chunks IS NULL OR ${entry("type")}='worktree_snapshot'
-					), ranked AS (
-						SELECT r.child,r.child_seq,m.*,
-							min(CASE WHEN capture=0 OR (${canonical}) THEN 1 ELSE 0 END) OVER (PARTITION BY r.child${dialect.byteOrderCollation}) AS canonical_stamps,
-							row_number() OVER (PARTITION BY r.child${dialect.byteOrderCollation},root${dialect.byteOrderCollation}
-								ORDER BY capture DESC,stamp${dialect.byteOrderCollation} DESC,r.child_seq DESC) AS rank
-						FROM requested r JOIN metadata m ON m.owner=r.owner AND m.seq=r.seq
-					) SELECT 0 AS kind,child,chunks,root,snapshot_id,stamp,restore,capture FROM ranked
-					WHERE chunks IS NULL OR chunks<>0 OR restore IS NOT NULL OR (capture=1 AND (rank=1 OR canonical_stamps=0))
-					ORDER BY child,child_seq`;
-					}
-					for (const group of groups) {
-						if (group.length === 0) continue;
-						const page = await tx.all<
-							SqliteRow & {
-								kind: number;
-								child: string | null;
-								owner?: string | null;
-								seq?: number | bigint | null;
-								root: string;
-								snapshot_id: string;
-								stamp: string;
-								restore: string | null;
-							}
-						>(statement, JSON.stringify(group));
-						for (const row of page) {
-							if (Number(row.kind) === 1) {
-								if (row.owner != null && row.seq != null)
-									missedKeys.push({ owner: String(row.owner), seq: Number(row.seq) });
-								continue;
-							}
-							const child = row.child!;
-							// A missing row or a chunked snapshot needs the original reader, which also checks the full entry.
-							if (row.chunks === null || Number(row.chunks) !== 0) projected.delete(child);
-							else
-								projected.get(child)?.push({
-									root: row.root,
-									snapshotId: row.snapshot_id,
-									timestamp: row.stamp,
-									capture: Number(row.capture) === 1,
-									...(row.restore === null
-										? {}
-										: { restore: JSON.parse(row.restore) as Projected["restore"] }),
-								});
-						}
-					}
-					for (const [id, cut] of cuts) {
-						const entries = projected.get(id);
-						if (entries === undefined) result.delete(id);
-						else result.set(id, { epoch: cut.epoch, lastSeq: cut.lastSeq, records: cut.records, entries });
-					}
-				},
-				[indexes],
-			);
-			if (
-				missedKeys.length > 0 &&
-				this.captureHeadings &&
-				this.captureHeadingsTable !== undefined &&
-				this.database.readOnly !== true
-			) {
-				await captureHeadingsIndex
-					.backfillCaptureHeadingKeys?.(this.database, this.tables.entries, this.captureHeadingsTable, missedKeys)
-					.catch(() => {});
-			}
+	private invalidateSweptSessionCaches(sessionIds: readonly string[]): void {
+		for (const id of sessionIds) {
+			this.writtenRows.delete(id);
+			this.generations.delete(id);
+			this.resumeIndexes.delete(id);
+			if (this.lastForkCut?.sessionId === id) this.lastForkCut = undefined;
 		}
-		return result;
 	}
 
-	/**
-	 * The snapshot entries of the session's resume index, read with the index and nothing else: no entry is read, and an
-	 * index that does not cover the session as it stands is not rebuilt here (#5554).
-	 */
-	async readSnapshotCut(
-		sessionId: string,
-		options: { readonly leafSeq?: number } = {},
-	): Promise<SessionSnapshotCut | undefined> {
-		this.assertOpen();
+	async sweepLegacySession(sessionId: string): Promise<LegacySqlSweepResult> {
+		if (this.closed || this.database.readOnly === true) {
+			return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
+		}
 		validateSessionText("sessionId", sessionId);
-		const row = await this.database.get<ResumeRow>(
-			`SELECT last_seq,summary_state,revision FROM ${this.tables.sessions} WHERE id = ?`,
+		return this.writing(
 			sessionId,
+			(async () => {
+				const adapter = createLegacySqlSweepAdapter(this.database, { prefix: this.prefix });
+				const result = await sweepLegacySessionInSql(adapter, sessionId);
+				if (result.touchedSessionIds && result.touchedSessionIds.length > 0) {
+					this.invalidateSweptSessionCaches(result.touchedSessionIds);
+				}
+				return result;
+			})(),
 		);
-		if (!row) throw new SessionNotFoundError(sessionId);
-		const lastSeq = Number(row.last_seq);
-		const remembered = this.resumeIndexes.get(sessionId);
-		const index =
-			windowIndex(JSON.parse(row.summary_state) as StoredSummaryState, lastSeq) ??
-			(remembered?.revision === row.revision && isSessionResumeIndex(remembered.index, lastSeq)
-				? remembered.index
-				: undefined);
-		if (index === undefined || (options.leafSeq !== undefined && options.leafSeq > lastSeq)) return undefined;
-		return snapshotCutOf(index, options.leafSeq);
+	}
+
+	async sweepLegacyBackground(options: LegacyBackgroundSweepOptions = {}): Promise<LegacySqlSweepResult> {
+		if (this.closed || this.database.readOnly === true) {
+			return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
+		}
+		const adapter = createLegacySqlSweepAdapter(this.database, { prefix: this.prefix });
+		const result = await sweepLegacySnapshotsBackgroundInSql(adapter, options);
+		if (result.touchedSessionIds && result.touchedSessionIds.length > 0) {
+			this.invalidateSweptSessionCaches(result.touchedSessionIds);
+		}
+		return result;
 	}
 
 	async readEntrySizes(
@@ -6952,7 +6544,7 @@ $grant$`);
 			if (head.epoch !== query.epoch || head.lastSeq < query.throughSeq)
 				throw new SessionConflictError(sessionId, query.throughSeq, head.lastSeq);
 			if (candidates.length === 0) return { seqs: [] };
-			const t = snapshotIndexTables(this.prefix);
+			const t = sessionLinkTables(this.prefix);
 			const view = !head.forked
 				? undefined
 				: forkView(tables, {
@@ -7027,7 +6619,7 @@ $grant$`);
 		this.assertOpen();
 		validateSessionText("sessionId", sessionId);
 		const { indexedForkWindow, forkMetadata, byteMetadata, locateFork } = await import("./fork-window.js");
-		const snapshots = snapshotIndexTables(this.prefix);
+		const snapshots = sessionLinkTables(this.prefix);
 		const headStatement = (sharedSegments: string | undefined, leafTables: ForkViewTables): SqliteStatement => {
 			const leafViews = [snapshots.sessionLinks, this.tables.entries].map((table, index) =>
 				forkView(leafTables, {
@@ -7676,7 +7268,7 @@ $grant$`);
 		logical?: ForkViewTables,
 	): SqliteStatement | undefined {
 		if (candidates.length === 0) return undefined;
-		const index = snapshotIndexTables(this.prefix);
+		const index = sessionLinkTables(this.prefix);
 		const { dialect } = this;
 		const json = `CAST(${dialect.jsonGroupArray(dialect.jsonArray(["entry_id", "seq", "parent_id"]))} AS ${dialect.types.text})`;
 		const parentId = `CASE WHEN ${dialect.jsonHasType("text", "entry_json", "parentId")} THEN ${dialect.jsonText("entry_json", "parentId")} END`;
@@ -7794,7 +7386,7 @@ $grant$`);
 		entryId: string,
 		options: { readonly requireSession?: boolean; readonly forked?: string; readonly through?: number } = {},
 	): SqliteStatement {
-		const index = snapshotIndexTables(this.prefix);
+		const index = sessionLinkTables(this.prefix);
 		const linked = forkView(viewTables, {
 			name: "linked",
 			table: index.sessionLinks,
@@ -7925,21 +7517,6 @@ $grant$`);
 			row.revision,
 		];
 		return { statement: { sql, params }, texts, epoch, row };
-	}
-
-	private async insertEntries(
-		tx: SqliteExecutor,
-		sessionId: string,
-		entries: readonly SessionEntry[],
-		lastSeq: number,
-		texts: readonly SessionSummaryText[],
-		versionStep = true,
-		written?: WrittenEntry[],
-	): Promise<void> {
-		const writes = new SentWrites(tx);
-		await writes.around(() =>
-			writes.send(this.entryWrites(sessionId, entries, lastSeq, texts, versionStep, written)),
-		);
 	}
 
 	/**

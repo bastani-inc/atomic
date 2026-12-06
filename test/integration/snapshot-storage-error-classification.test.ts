@@ -778,6 +778,202 @@ describe("snapshot storage error classification", () => {
 		});
 	});
 
+	describe("an endpoint that fails or doesn't answer is named, with what Atomic was doing", () => {
+		const fail500 = async (req: IncomingMessage, res: ServerResponse) => {
+			await drain(req);
+			res.writeHead(500, { "content-type": "application/xml" });
+			res.end("<Error><Code>InternalError</Code></Error>");
+		};
+		const stores = {
+			S3: (endpoint: string, tuning: object = fastRetries) =>
+				openSnapshotObjectStore({
+					url: "s3://classified-bucket/prefix",
+					s3: { endpoint, region: "us-east-1", forcePathStyle: true },
+					env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" },
+					tuning,
+				}),
+			Azure: (endpoint: string, tuning: object = fastRetries) =>
+				openSnapshotObjectStore({
+					url: "az://devstoreaccount1/snapshots/prefix",
+					azure: { endpoint },
+					credential: {
+						type: "azure-sas",
+						sas: "sv=2025-01-05&se=2099-01-01T00%3A00%3A00Z&sp=rcw&sig=OK",
+						expiresAt: "2099-01-01T00:00:00Z",
+					},
+					tuning,
+				}),
+			GCS: (endpoint: string, tuning: object = fastRetries) =>
+				openSnapshotObjectStore({
+					url: "gs://classified-bucket/prefix",
+					gcs: { endpoint },
+					credential: { type: "gcs-token", accessToken: "tok", expiresAt: "2099-01-01T00:00:00Z" },
+					tuning,
+				}),
+		};
+		const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+		for (const [cloud, open] of Object.entries(stores)) {
+			it(`${cloud}: a server error, a request that runs too long and a stalled request`, async () => {
+				const srv = await startHttpServer(fail500);
+				closers.push(srv.close);
+				const failing = await open(srv.url);
+				const target = `reading "manifests/a.json" under ${failing.url}`;
+				const origin = `${escapeRegExp(srv.url)}(?: \\(from [^)]+\\))?`;
+				await assert.rejects(
+					() => failing.get("manifests/a.json"),
+					(err: unknown) =>
+						err instanceof SnapshotStoreError &&
+						err.code === "unreachable" &&
+						new RegExp(`^${origin} answered HTTP 500 while ${escapeRegExp(target)}$`, "u").test(err.summary),
+				);
+				await failing.close();
+
+				const silent = await startHttpServer(() => undefined);
+				closers.push(silent.close);
+				const slow = await open(silent.url, { maxRetries: 0, requestTimeoutMs: 100, idleTimeoutMs: 10_000 });
+				await assert.rejects(
+					() => slow.get("manifests/a.json"),
+					(err: unknown) =>
+						err instanceof SnapshotStoreError &&
+						err.code === "unreachable" &&
+						new RegExp(
+							`^${escapeRegExp(silent.url)}(?: \\(from [^)]+\\))? took longer than 100 ms ${escapeRegExp(target.replace(failing.url, slow.url))}$`,
+							"u",
+						).test(err.summary),
+				);
+				await slow.close();
+				const stalled = await open(silent.url, { maxRetries: 0, requestTimeoutMs: 10_000, idleTimeoutMs: 100 });
+				await assert.rejects(
+					() => stalled.get("manifests/a.json"),
+					(err: unknown) =>
+						err instanceof SnapshotStoreError &&
+						err.code === "unreachable" &&
+						new RegExp(
+							`^${escapeRegExp(silent.url)}(?: \\(from [^)]+\\))? sent and received nothing for 100 ms while ${escapeRegExp(target.replace(failing.url, stalled.url))}$`,
+							"u",
+						).test(err.summary),
+				);
+				await stalled.close();
+			});
+		}
+	});
+
+	describe("storage that is full or over its quota", () => {
+		const canary = "CANARYserviceText";
+		const stores = {
+			S3: {
+				open: (endpoint: string) =>
+					openSnapshotObjectStore({
+						url: "s3://classified-bucket/prefix",
+						s3: { endpoint, region: "us-east-1", forcePathStyle: true },
+						env: { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" },
+						tuning: fastRetries,
+					}),
+				full: (res: ServerResponse, status: number, code: string) => {
+					res.writeHead(status, { "content-type": "application/xml" });
+					res.end(`<Error><Code>${code}</Code><Message>${canary}</Message></Error>`);
+				},
+			},
+			Azure: {
+				open: (endpoint: string) =>
+					openSnapshotObjectStore({
+						url: "az://devstoreaccount1/snapshots/prefix",
+						azure: { endpoint },
+						credential: {
+							type: "azure-sas",
+							sas: "sv=2025-01-05&se=2099-01-01T00%3A00%3A00Z&sp=rcw&sig=OK",
+							expiresAt: "2099-01-01T00:00:00Z",
+						},
+						tuning: fastRetries,
+					}),
+				full: (res: ServerResponse, status: number, code: string) => {
+					res.writeHead(status, { "content-type": "application/xml", "x-ms-error-code": code });
+					res.end(
+						`<?xml version="1.0" encoding="utf-8"?><Error><Code>${code}</Code><Message>${canary}</Message></Error>`,
+					);
+				},
+			},
+			GCS: {
+				open: (endpoint: string) =>
+					openSnapshotObjectStore({
+						url: "gs://classified-bucket/prefix",
+						gcs: { endpoint },
+						credential: { type: "gcs-token", accessToken: "tok", expiresAt: "2099-01-01T00:00:00Z" },
+						tuning: fastRetries,
+					}),
+				full: (res: ServerResponse, status: number, _code: string) => {
+					res.writeHead(status, { "content-type": "application/json" });
+					res.end(JSON.stringify({ error: { code: status, message: canary, errors: [{ message: canary }] } }));
+				},
+			},
+		};
+
+		/**
+		 * A store with no copy of the object yet, whose every write is answered `status` with `code`. Resolves to the
+		 * error the upload rejected with and how many writes the store sent.
+		 */
+		async function failedUpload(
+			cloud: keyof typeof stores,
+			status: number,
+			code: string,
+		): Promise<{ readonly error: unknown; readonly writes: number; readonly url: string }> {
+			const { open, full } = stores[cloud];
+			let writes = 0;
+			const srv = await startHttpServer(async (req, res) => {
+				await drain(req);
+				if (req.method === "HEAD" || req.method === "GET") {
+					res.writeHead(404, { "x-ms-error-code": "BlobNotFound", "content-type": "application/json" });
+					res.end(
+						req.method === "HEAD"
+							? undefined
+							: JSON.stringify({ error: { code: 404, message: "No such object" } }),
+					);
+					return;
+				}
+				writes++;
+				full(res, status, code);
+			});
+			closers.push(srv.close);
+			const store = await open(srv.url);
+			const payload = new Uint8Array(4096).fill(3);
+			const sha = sha256Bytes(payload);
+			const error = await rejection(() =>
+				store.putIfAbsent(dataObjectKey(sha), payload, { sha256: sha, size: payload.byteLength }),
+			);
+			await store.close();
+			return { error, writes, url: store.url };
+		}
+
+		for (const cloud of Object.keys(stores) as (keyof typeof stores)[]) {
+			it(`${cloud}: an HTTP 507 answer is no-space, sent once, naming the storage and what to do`, async () => {
+				const { error, writes, url } = await failedUpload(cloud, 507, "InsufficientStorage");
+				assert.ok(isStoreError("no-space", false)(error), shown(error));
+				assert.equal(writes, 1, "storage that is full isn't asked again");
+				const { summary, hint } = error as SnapshotStoreError;
+				assert.ok(summary.includes(url), summary);
+				assert.match(summary, /HTTP 507/u);
+				assert.match(hint, /free space in that storage or raise its quota/iu);
+				assert.doesNotMatch(hint, /retries automatically/iu);
+				assert.ok(!shown(error).includes(canary), "the service's own text stays out");
+			});
+		}
+
+		it("S3: MinIO's and Ceph's storage-full and quota answers are no-space, sent once, with the service's code", async () => {
+			for (const [status, code] of [
+				[507, "XMinioStorageFull"],
+				[400, "XMinioAdminBucketQuotaExceeded"],
+				[507, "InsufficientCapacity"],
+				[403, "QuotaExceeded"],
+			] as const) {
+				const { error, writes } = await failedUpload("S3", status, code);
+				assert.ok(isStoreError("no-space", false)(error), `${code}: ${shown(error)}`);
+				assert.equal(writes, 1, code);
+				assert.match((error as SnapshotStoreError).summary, new RegExp(`HTTP ${status} ${code}`, "u"));
+			}
+		});
+	});
+
 	describe("Azure Blob Storage", () => {
 		const openAzure = (endpoint: string, sas = "sv=2025-01-05&se=2099-01-01T00%3A00%3A00Z&sp=rcw&sig=OK") =>
 			openSnapshotObjectStore({
@@ -833,6 +1029,24 @@ describe("snapshot storage error classification", () => {
 					isStoreError("access-denied", false)(err) &&
 					/firewall/u.test((err as SnapshotStoreError).hint) &&
 					!/Storage Blob Data Contributor/u.test((err as SnapshotStoreError).hint),
+			);
+			await store.close();
+		});
+
+		it("says what it was doing when access is denied, not the name of an internal operation", async () => {
+			const srv = await startHttpServer(answer(403, "AuthorizationPermissionMismatch", "Not permitted."));
+			closers.push(srv.close);
+			const store = await openAzure(srv.url);
+			assert.ok(store.writeProbe);
+			await assert.rejects(
+				() => store.writeProbe!(new TextEncoder().encode("probe")),
+				(err: unknown) =>
+					err instanceof SnapshotStoreError &&
+					err.code === "access-denied" &&
+					/ while writing the test object ".atomic-probe" under az:\/\/devstoreaccount1\/snapshots\/prefix \(access-denied\)/u.test(
+						err.message,
+					) &&
+					!/writeProbe/u.test(err.message),
 			);
 			await store.close();
 		});

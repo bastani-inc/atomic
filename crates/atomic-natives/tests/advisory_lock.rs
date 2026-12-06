@@ -11,7 +11,7 @@ use std::{
 };
 
 use atomic_natives::advisory_lock::{
-	rename_no_replace, rename_no_replace_napi, try_advisory_lock, try_lock_file,
+	rename_no_replace, rename_no_replace_napi, rename_replacing, try_advisory_lock, try_lock_file,
 	try_lock_file_shared, try_shared_advisory_lock,
 };
 
@@ -427,4 +427,56 @@ fn lock_reopens_current_path_when_previous_file_was_unlinked_5317() {
 	);
 	drop(shared);
 	fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn replaces_a_file_another_handle_holds_open_and_that_handle_keeps_reading_it() {
+	use std::io::Read;
+	let dir = scratch();
+	let (from, to) = (dir.join("next.json"), dir.join("head.json"));
+	fs::write(&from, b"next").unwrap();
+	fs::write(&to, b"held").unwrap();
+	// Opened as Node and most readers open a file: others may read, write and delete it meanwhile.
+	let mut reader = fs::File::open(&to).unwrap();
+
+	assert!(rename_replacing(&from, &to).unwrap());
+	assert_eq!(fs::read(&to).unwrap(), b"next");
+	assert!(!from.exists());
+	let mut kept = String::new();
+	reader.read_to_string(&mut kept).unwrap();
+	assert_eq!(kept, "held", "the open handle still reads the file it opened");
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_without_moving_anything_while_a_holder_keeps_others_from_deleting_the_file() {
+	use std::os::windows::fs::OpenOptionsExt;
+	// FILE_SHARE_READ alone: the holder lets others read the file, not delete or replace it.
+	const FILE_SHARE_READ: u32 = 1;
+	let dir = scratch();
+	let (from, to) = (dir.join("next.json"), dir.join("head.json"));
+	fs::write(&from, b"next").unwrap();
+	fs::write(&to, b"held").unwrap();
+	let _holder = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&to).unwrap();
+
+	assert!(!rename_replacing(&from, &to).unwrap());
+	assert_eq!(fs::read(&from).unwrap(), b"next");
+	assert_eq!(fs::read(&to).unwrap(), b"held");
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_a_destination_whose_folder_is_a_junction_and_moves_nothing() {
+	let dir = scratch();
+	let (real, link) = (dir.join("real"), dir.join("link"));
+	fs::create_dir(&real).unwrap();
+	let made =
+		Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap();
+	assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+	let from = dir.join("next.json");
+	fs::write(&from, b"next").unwrap();
+
+	assert!(rename_replacing(&from, &link.join("head.json")).is_err());
+	assert_eq!(fs::read(&from).unwrap(), b"next");
+	assert!(!real.join("head.json").exists());
 }

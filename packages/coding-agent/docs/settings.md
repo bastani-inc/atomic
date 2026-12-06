@@ -30,7 +30,7 @@ A few settings fail strictly instead of falling back:
 
 - **Startup or `/reload`:** invalid `httpIdleTimeoutMs`, or an invalid active `storage` or `sessions.storage` selection.
 - **First model request:** invalid `websocketConnectTimeoutMs` or `streamDeadlineMs`.
-- **When the feature runs:** an invalid `snapshots` block (except `snapshots.pool.maxIdlePerRepository`, which falls back to `2`); a negative or non-integer `compaction.reserveTokens`; an unset or invalid `decisionModel` (wrong type, whitespace-padded string, unregistered ID, bare ID without `provider/`, or a non-classifier model—`/settings` shows unavailable IDs without failing); or a non-string `compactionModel`.
+- **When the feature runs:** an invalid `snapshots` block; a negative or non-integer `compaction.reserveTokens`; an unset or invalid `decisionModel` (wrong type, whitespace-padded string, unregistered ID, bare ID without `provider/`, or a non-classifier model—`/settings` shows unavailable IDs without failing); or a non-string `compactionModel`.
 
 For programmatic error classes, see [SDK reference](/sdk/reference).
 </Note>
@@ -111,14 +111,14 @@ Atomic resolves `enabledModels` and `--models` patterns against **authenticated,
 
 Additional matching rules:
 
-- **Provider-qualified vs. bare IDs.** Use `provider/id` to pin a single provider. A bare ID or pattern matching multiple authenticated providers adds **every** matching provider to the scope.
+- **Provider-qualified versus bare IDs.** Use `provider/id` to pin a single provider. A bare ID or pattern matching multiple authenticated providers adds **every** matching provider to the scope.
 - **Fast and Ultrafast IDs.** Fast and Ultrafast versions have distinct IDs ending in `-fast` or `-ultrafast`, and a `*` in the provider part does not match into the model ID. `"openai-*/gpt-6.2-sol"` matches standard models only; use `"openai-*/gpt-6.2-sol*"` or list each ID explicitly to include faster tiers. Patterns never add a version the provider does not offer.
 - **Order, deduplication, and project overrides.** Results keep pattern order and deduplicate `(provider, id)` while preserving the first `:thinking` suffix. Setting `"enabledModels": []` in `.atomic/settings.json` clears a global scope for that project.
 
 #### What `enabledModels` controls
 
 - **New-session startup model.** Without `--model`, `--continue`, or `--resume`, Atomic starts on `defaultProvider`/`defaultModel` if it is in scope (applying the scope entry's `:thinking` suffix unless `--thinking` overrides it), or on the **first matched model** in `enabledModels` otherwise.
-- **`Ctrl+P` cycling and `/model`.** `Ctrl+P` cycles only through scoped models in order. `/model` opens filtered to scoped models (`Tab` toggles scoped vs. all models; `←`/`→` adjusts thinking effort before selecting). Direct `/model <name>` searches only scoped models.
+- **`Ctrl+P` cycling and `/model`.** `Ctrl+P` cycles only through scoped models in order. `/model` opens filtered to scoped models (`Tab` switches between scoped and all models; `←`/`→` adjusts thinking effort before selecting). Direct `/model <name>` searches only scoped models.
 - **Subagent allowlist.** Child subagents inherit the active `enabledModels` / `--models` scope. Any subagent start model (`model: "auto"`, agent frontmatter, or per-call override) or child fallback outside scope is rejected. When a requested Fast or Ultrafast ID is out of scope while its base model is in scope, the error names the exact ID to add to `enabledModels`. If patterns match zero available models, subagent launches fail instead of widening to all models. Nonexistent catalog IDs report `no such model in the catalog.` instead of a scope error.
 - **Main-chat fallbacks stay independent.** Main-chat `fallbackModels` is independent of `enabledModels`, so you can keep an out-of-scope emergency fallback for main chat while child subagent fallback chains remain bound by `enabledModels`.
 - **Extensions and SDK.** Extensions read the resolved scope via [`ctx.scopedModels`](/extensions/api-reference#ctx-modelregistry-ctx-model-ctx-scopedmodels), and SDK hosts can resolve patterns with `resolveModelScopeFromModels()` ([Resolving scoped models](/sdk/reference#resolving-scoped-models)).
@@ -162,7 +162,7 @@ Ordered fallback chain for main-chat turns when the active model fails:
 - **Entry format and matching.** Use `provider/model` (preferred; bare IDs and fuzzy substrings also match, and exact unmodified IDs containing `/` or `:` such as `qwen/qwen3-coder:exacto` match first) with an optional case-insensitive `:off`, `:minimal`, `:low`, `:medium`, `:high`, `:xhigh`, or `:max` suffix (clamped to model support). Run `atomic --list-models` for IDs. Invalid `:thinking` suffixes or unmatched entries warn once after extensions load and are skipped. Ambiguous bare IDs prefer the current or default provider and skip if neither matches.
 - **Thinking level without a suffix.** Uses `defaultThinkingLevel`, else the current session's thinking level, else `"medium"`, clamped to model support (`modelThinkingLevels` is not consulted during fallback).
 - **CLI precedence.** `--model` runs strictly as named and falls back only to `--fallback-models`, ignoring settings `fallbackModels`. `--no-fallback` disables fallback for one run, and `--fallback-models` replaces this list for one run. Press `Esc` during a retry wait or model switch to cancel. See [CLI model options](/reference/cli#model-options).
-- **What retries vs. falls back.** Atomic tries the next eligible entry in `fallbackModels` when:
+- **What retries versus falls back.** Atomic tries the next eligible entry in `fallbackModels` when:
   - **The account has run out of quota, credits, or spending allowance.** Retries do not refill a balance. This includes OpenAI Chat or compatible gateways reporting exhausted quota, Anthropic reporting too little credit (with an API key or in signed-in Fast mode), and OpenCode Zen, OpenCode Go, or Z.ai reporting that a plan limit is exhausted. Atomic skips models on that account for the rest of the turn, even under another provider name. Top up, wait for the quota to renew, or add a fallback that uses a different account.
   - **The provider asks for a wait above your limit.** A rate limit (HTTP 429) or server error (HTTP 5xx) with a retry hint above `retry.provider.maxRetryDelayMs` skips same-model retries. Hints at or below the cap and transient errors without a hint keep the normal retry budget. See [Retry](#retry) to change the limit.
   - **A content filter declines the request.** This includes an OpenAI content refusal, an Anthropic refusal or sensitive-content stop, and a Gemini or Vertex AI safety block on the prompt or response. Atomic tries the next model by default; set `retry.fallbackOnContentFilter` to `false` to keep the retry on the same model instead. This does not disable the provider's filters.
@@ -502,27 +502,62 @@ Storage adapter modules execute code with Atomic's permissions. Review any adapt
 
 ## Snapshots
 
+Session storage (SQLite or PostgreSQL) keeps conversations and small snapshot pointers. Snapshot storage (`snapshots.storage`) keeps prepared repository bases, chunked disk-image diffs, manifests, and chain heads. Snapshot data never goes into SQLite or PostgreSQL.
+
+Snapshots are off by default on fresh installs and after upgrading from Atomic 0.10.x. In `settings.json`, worktree snapshots use `snapshots.on` (default `false`); a leftover 0.10.x `snapshots.enabled` key is ignored and never counts as requested, even after you set `snapshots.storage`. Snapshots are effectively on (`active: true`) only when requested on (with `snapshots.on: true`, CLI flags, `ATOMIC_SNAPSHOTS`, SDK, or RPC) and backed by valid `snapshots.storage` with resolvable credentials. If you request snapshots on without valid storage, Atomic writes no snapshot data anywhere, shows one plain notice naming the enabling surface and its fix, and continues the session normally.
+
+The following table lists every supported `snapshots.*` setting in `settings.json`:
+
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `snapshots.enabled` | boolean | `true` | Record worktree snapshots so sessions resume with repository state |
-| `snapshots.includeUntracked` | boolean | `true` | Capture non-ignored, non-denied untracked files |
-| `snapshots.maxFileBytes` | number | `5242880` | Max single file size captured (bytes) |
-| `snapshots.maxSnapshotBytes` | number | `52428800` | Max total captured snapshot or unpushed-commit bundle size (bytes) |
-| `snapshots.fullEvery` | number | `10` | Restart patch chain from `HEAD` after this many snapshots |
-| `snapshots.autoCollect` | boolean | `true` | Garbage-collect unreferenced snapshot content in background and on session close |
-| `snapshots.collectIntervalSeconds` | number | `3600` | Minimum interval between automatic GC passes per database (seconds) |
-| `snapshots.graceSeconds` | number | `3600` | Protect snapshot data stored or reused within this window (`0` disables) |
-| `snapshots.pool.maxIdlePerRepository` | number | `2` | Idle restored worktrees kept per repository ([Restored worktrees](/worktree-snapshots#restored-worktrees)) |
+| `snapshots.on` | boolean | `false` | Request worktree snapshots on (`true`) or off (`false`) in `settings.json`. Snapshots run only when valid `snapshots.storage` is also configured. Managed by `atomic snapshots on` and `atomic snapshots off` (which also remove any leftover 0.10.x `snapshots.enabled` key). |
+| `snapshots.storage` | string | None | Credential-free snapshot storage URL (`az://`, `abfss://`, `https://ACCOUNT.blob.core.windows.net/...`, `https://ACCOUNT.dfs.core.windows.net/...`, `s3://`, `gs://`, or `file://`). Database URLs and URLs carrying credentials are rejected. |
+| `snapshots.baseStorage` | string | None | Optional separate credential-free storage URL for shared read-only prepared repository bases. |
+| `snapshots.chain` | string | None | Optional snapshot chain identifier for worktrees shared across sessions. Inside an `AgentSession`, defaults to the session ID; standalone saves reuse `IMAGE_DIR/WORKTREE_ID/chain.json` or mint a per-worktree `chain-HEX` ID. Avoid setting `snapshots.chain` globally so unrelated repositories don't share one chain. |
+| `snapshots.engine` | `"auto" \| "metadata-only" \| "content"` | `"auto"` | Diff engine selection. `"auto"` chooses `metadata-only` on probe-verified Linux XFS (`reflink=1`) and btrfs, and `content` on macOS, Windows, and other Linux filesystems. |
+| `snapshots.imageSizeBytes` | integer | `21474836480` (20 GiB) | Virtual size in bytes for newly created sparse worktree and base disk images (minimum `16777216`, 16 MiB; prepared bases can be at most `1099511627776`, 1 TiB). Restore and fork don't check it, so a saved snapshot wakes on any machine. |
+| `snapshots.maxDiffBytes` | integer | `4294967296` (4 GiB) | Maximum stored snapshot diff size in bytes before `save` fails with `image-too-large` (minimum `1`). |
+| `snapshots.chunkSizeBytes` | integer | `8388608` (8 MiB) | Fixed 4 KiB-aligned logical bucket size in bytes for chunking `.bdiff` range data across generations (positive multiple of `4096`). |
+| `snapshots.compression` | `"zstd" \| "none"` | `"zstd"` | Per-chunk compression for diff chunks and compact base images (`"zstd"` level 1 or `"none"`). |
+| `snapshots.keepGenerations` | integer | None (unlimited) | Optional maximum number of generations retained per chain (minimum `1`). When unset, every generation of a live chain is retained. |
+| `snapshots.baseCacheDir` | string | `~/.atomic/agent/snapshot-bases` | Local directory for verified read-only (`0444`) prepared base images and stat stamps. Place on the same reflink-capable filesystem as `snapshots.imageDir`. |
+| `snapshots.imageDir` | string | `~/.atomic/agent/snapshot-images` | Local directory for active sparse worktree disk images, `mounts.json`, and local chain and restore markers. It and every folder above it must be on a local disk; a network share is refused (`state-folder-not-private`). |
+| `snapshots.mountHelper` | string | None | Optional Unix domain socket path (Linux and macOS) or Windows named pipe path for a privileged host mount helper speaking Atomic's JSON-line protocol. |
+| `snapshots.cacheDir` | string | `~/.atomic/agent/snapshot-cache` (cloud) | Local read-through cache directory for verified cloud snapshot objects (isolated per storage location, endpoint, and encryption key). |
+| `snapshots.cacheMaxBytes` | integer | `536870912` (512 MiB) | Maximum size of the local read-through object cache in bytes (`0` disables disk caching). |
+| `snapshots.azure` | object | None | Optional Azure settings: `endpoint` (custom Blob endpoint or Azurite) and `encryptionScope`. |
+| `snapshots.s3` | object | None | Optional S3 settings: `endpoint` (MinIO, Cloudflare R2, Backblaze B2), `region`, `forcePathStyle`, and `kmsKeyId`. |
+| `snapshots.gcs` | object | None | Optional Google Cloud Storage settings: `endpoint` (or `fake-gcs-server`) and `kmsKeyName`. |
+| `snapshots.encryption` | object | `{ "mode": "sse" }` | Encryption settings: `mode` (`"sse"` default cloud server-side encryption, or `"aes-256-gcm"` opt-in client-side encryption for data chunks, manifests, and prepared base descriptors, refusing plaintext bases and failing with `invalid-setting` without saving if encryption can't be applied) and `keyFile` (a 32-byte key file; on Linux and macOS it must be a regular file you own with mode `0600`, not a link, or the save refuses with `invalid-setting`; Atomic checks the mode and owner, not ACLs; or set `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`). Inline `encryption.key` is forbidden in `settings.json`. |
+| `snapshots.tuning` | object | Defaults | Optional storage transport tuning: `multipartThresholdBytes` (`8 MiB`), `multipartPartBytes` (`8 MiB`; S3 minimum `5 MiB`), `maxRetries` (`5`), `retryBaseDelayMs` (`200`), `retryMaxDelayMs` (`30000`), `requestTimeoutMs` (`60000`: how long one storage request may take in all before Atomic abandons it and retries), `idleTimeoutMs` (`30000`: how long a request may stall, with no bytes sent or received, before Atomic abandons it and retries it as `unreachable`), `multipartConcurrency` (`16`), and `objectConcurrency` (`32`). |
 
-See [Worktree snapshots](/worktree-snapshots) and [Worktree snapshots reference](/worktree-snapshots/reference).
+Settings resolve from highest to lowest precedence across surfaces: **RPC** → **SDK** → **CLI flags** → **environment variables** → **trusted project `.atomic/settings.json`** → **global `~/.atomic/agent/settings.json`** → **default (`off`)**. On hosts running inside untrusted workspaces, set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` so Atomic ignores both project and global `settings.json` files completely.
+
+Atomic rejects secrets and host credential paths placed inside `settings.json` (`credential`, `credentials`, `credentialFile`, `baseCredential`, `baseCredentialFile`, `sas`, `sasToken`, `sasUrl`, `accessKey`, `accessKeyId`, `secretAccessKey`, `sessionToken`, `token`, `accessToken`, `password`, `connectionString`, `accountKey`, `encryptionKey`, and `encryption.key`) with `credential-in-config`. Supply short-lived host credentials through `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` (and `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`), CLI flags, SDK options, or RPC `set_snapshots`.
+
+If your `settings.json` contains snapshot or resume settings removed in 0.11.0, Atomic doesn't crash; `atomic snapshots status` prints one plain notice per key naming what replaces it:
+
+- **`snapshots.enabled`:** Atomic 0.10's switch is ignored and no longer turns snapshots on, even if `snapshots.storage` is set. Run `atomic snapshots on --storage URL` (which writes `snapshots.on` and removes `snapshots.enabled`), or delete the key.
+- **`snapshots.includeUntracked`, `snapshots.includeIgnored`:** Disk-image snapshots capture every file inside the mounted image, including untracked files and build artifacts.
+- **`snapshots.maxFileBytes`, `snapshots.maxSnapshotBytes`:** Set `snapshots.imageSizeBytes` and `snapshots.maxDiffBytes`.
+- **`snapshots.exclude`:** Disk-image snapshots capture the entire image. Keep credentials outside the mounted image and optionally enable `snapshots.encryption`.
+- **`snapshots.baseFrom`:** Use `atomic snapshots base create`, `ensure`, or `seed` and `snapshots.baseCacheDir`.
+- **`snapshots.fullEvery`:** Every disk-image snapshot diffs directly against its prepared base.
+- **`snapshots.pool` (`maxIdlePerRepository`):** Worktree images live under `snapshots.imageDir`.
+- **`snapshots.autoCollect`, `snapshots.collectIntervalSeconds`:** Run `atomic snapshots collect` on an external schedule.
+- **`snapshots.graceSeconds`:** Pass `--grace SECONDS` to `atomic snapshots collect`.
+- **`resume.setupCommand`:** Move setup commands into `.atomic/blueprint.yaml` under `maintenance`.
+
+See [Save and restore worktree snapshots](/worktree-snapshots), [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), and [Worktree snapshots reference](/worktree-snapshots/reference).
 
 ## Resume
+
+The following table lists the supported `resume.*` settings in `settings.json`:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `resume.waitForBlueprint` | `"prompt" \| "tools"` | `"prompt"` (interactive) / `"tools"` (non-interactive) | Wait for restored worktree builds before opening (`"prompt"`), or open immediately while holding tool calls until the build finishes (`"tools"`). Falls back to `"tools"` whenever a `project_trust` hook can still decline trust. See [Start the first turn while the build runs](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs) |
-| `resume.cache` | array | unset | Extra entries for [`atomic blueprint cache-key`](/guides/resume-on-any-machine#caches-for-runners): `{ "paths": [...], "kind"?: "store" \| "build", "keyFiles"?: [...] }`. `"store"` paths are absolute or `~` outside the repo; `"build"` paths are repo-relative. Globs, `!` exclusions, and credential paths are refused with a warning. Project list replaces global |
-| `resume.setupCommand` | string | unset | Deprecated (global only; prints warning). Move commands into `.atomic/blueprint.yaml` `maintenance` ([Set the environment up with a blueprint](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint)) |
+| `resume.cache` | array | unset | Extra package-store entries for [`atomic blueprint cache-key`](/guides/resume-on-any-machine#caches-for-runners): `{ "paths": [...], "kind"?: "store", "keyFiles"?: [...] }`. Paths must be absolute or `~` outside the repo. Globs, `!` exclusions, and credential paths are refused with a warning. Project list replaces global |
 
 ## HTTP
 

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -13,7 +12,6 @@ import {
 	SessionNotFoundError,
 } from "../../packages/coding-agent/src/core/storage/session/errors.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
-import { WorkspaceSnapshotError } from "../../packages/coding-agent/src/core/workspace/errors.js";
 import {
 	type PostgresScope,
 	postgresSkipReason,
@@ -22,7 +20,6 @@ import {
 } from "../helpers/postgres-database.js";
 import { countRoundTrips as countingRoundTrips } from "../helpers/postgres-round-trips.js";
 import { makeTempDirectory, moduleDir, removeTempDirectory } from "../helpers/runtime.js";
-import { syntheticSnapshot } from "../helpers/snapshot-reference-index.js";
 
 /** Counts the round trips to the server until the test ends. */
 function countRoundTrips() {
@@ -251,39 +248,11 @@ describe.skipIf(postgresSkipReason !== undefined)(
 					assert.equal(trips.take(), 1);
 					await database.run("UPDATE session_meta SET schema_version = 1");
 
-					// A snapshot record whose blob is not stored.
-					const bundle = createHash("sha256").update("never stored").digest("hex");
-					const snapshot = {
-						type: "worktree_snapshot",
-						id: "w1",
-						parentId: null,
-						timestamp: "2026-11-25T00:00:01.000Z",
-						root: "/w",
-						snapshotId: "S1",
-						snapshot: syntheticSnapshot("S1", [], { bundle, root: "/w" }),
-					} as SessionEntry;
-					trips.take();
-					const collected = await store.append("s2", [snapshot], { expectSeq: 0, epoch: fresh.epoch }).then(
-						() => undefined,
-						(error: unknown) => error,
-					);
-					assert.ok(collected instanceof WorkspaceSnapshotError, String(collected));
-					assert.equal(collected.code, "blobs-collected");
-					assert.equal(collected.subject, bundle);
-					assert.equal(trips.take(), 1);
-					// With the blob stored, the same append records it.
-					await store.snapshotBlobs.putBlobs([{ hash: bundle, data: new TextEncoder().encode("never stored") }]);
-					await store.append("s2", [snapshot], { expectSeq: 0, epoch: fresh.epoch });
-					assert.deepEqual(
-						(await storedEntries(database, "s2")).map((row) => row.entry_id),
-						["w1"],
-					);
-
 					// The session was deleted meanwhile.
 					await other.delete("s2");
 					trips.take();
 					const missing = await store
-						.append("s2", [message("m2", "second", "w1")], { expectSeq: 1, epoch: fresh.epoch })
+						.append("s2", [message("m2", "second", null)], { expectSeq: 0, epoch: fresh.epoch })
 						.then(
 							() => undefined,
 							(error: unknown) => error,

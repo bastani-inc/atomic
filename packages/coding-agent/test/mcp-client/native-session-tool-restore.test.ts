@@ -20,7 +20,11 @@ import { type CreateAgentSessionResult, createAgentSession, createUnstartedAgent
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
 import { builtInExtensions } from "../../src/extensions/index.ts";
-import { type JsonRpcRequest, LATEST_PROTOCOL_VERSION } from "../../src/extensions/mcp/client/index.ts";
+import {
+	type JsonRpcRequest,
+	LATEST_PROTOCOL_VERSION,
+	McpConnectionClosedError,
+} from "../../src/extensions/mcp/client/index.ts";
 import { createInMemoryTransportPair } from "../../src/extensions/mcp/client/testing/index.ts";
 import type { McpServerEntry } from "../../src/extensions/mcp/config.ts";
 import { createMcpExtension } from "../../src/extensions/mcp/index.ts";
@@ -70,7 +74,11 @@ function createFakeServer(initializeDelay: number | Promise<unknown>) {
 	pair.server.onMessage((message) => {
 		if (!("id" in message) || !("method" in message)) return;
 		const request = message as JsonRpcRequest;
-		const send = () => void pair.server.send({ jsonrpc: "2.0", id: request.id, result: respond(request) });
+		// A test can end, and close the session's connection, before a delayed answer is sent; nothing waits for it then.
+		const send = () =>
+			void pair.server.send({ jsonrpc: "2.0", id: request.id, result: respond(request) }).catch((error: unknown) => {
+				if (!(error instanceof McpConnectionClosedError)) throw error;
+			});
 		if (request.method !== "initialize" || initializeDelay === 0) queueMicrotask(send);
 		else if (typeof initializeDelay === "number") setTimeout(send, initializeDelay);
 		else void initializeDelay.then(send);

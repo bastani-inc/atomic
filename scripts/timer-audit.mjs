@@ -73,7 +73,7 @@ function delayPosition(checker, symbol, seen = new Set()) {
 function literalNumbers(type) {
 	if (type?.isNumberLiteralType()) return [type.value];
 	if (type?.isUnionType()) {
-		const parts = type.types.map(literalNumbers);
+		const parts = type.getTypes().map(literalNumbers);
 		if (parts.every((part) => part.length > 0)) return parts.flat();
 	}
 	return [];

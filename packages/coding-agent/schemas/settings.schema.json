@@ -191,78 +191,247 @@
     "snapshots": {
       "type": "object",
       "properties": {
+        "on": {
+          "type": "boolean",
+          "description": "Turn worktree snapshots on. They are saved only when snapshots.storage is also set. `atomic snapshots on` and `off` write this key.",
+          "default": false
+        },
         "enabled": {
           "type": "boolean",
-          "description": "Record worktree snapshots so sessions can resume with their repository state.",
-          "default": true
+          "description": "The switch of Atomic 0.10's older snapshots. Ignored since 0.11: it no longer turns snapshots on. Use snapshots.on.",
+          "deprecated": true
         },
-        "includeUntracked": {
-          "type": "boolean",
-          "description": "Capture untracked files that no ignore rule or deny pattern excludes.",
-          "default": true
+        "storage": {
+          "type": "string",
+          "description": "Snapshot storage URL (az://<account>/<container>[/<prefix>], abfss://<container>@<account>.dfs.core.windows.net[/<prefix>], https://<account>.blob.core.windows.net/<container>[/<prefix>], s3://<bucket>[/<prefix>], gs://<bucket>[/<prefix>], or file:///abs/path). Credentials are never permitted in this URL."
         },
-        "maxFileBytes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9007199254740991,
-          "description": "Largest file a snapshot captures, in bytes; larger files are listed as omitted.",
-          "default": 5242880
+        "chain": {
+          "type": "string",
+          "description": "Optional snapshot chain identifier for worktrees shared across multiple sessions. Sessions default to the session ID; standalone CLI saves mint and record a per-worktree chain."
         },
-        "maxSnapshotBytes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9007199254740991,
-          "description": "Largest total of captured file content, and largest unpushed-commit bundle, in bytes.",
-          "default": 52428800
+        "engine": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "auto"
+            },
+            {
+              "type": "string",
+              "const": "metadata-only"
+            },
+            {
+              "type": "string",
+              "const": "content"
+            }
+          ],
+          "description": "Blockdiff capture engine selection (auto chooses the fastest engine supported by the filesystem).",
+          "default": "auto"
         },
-        "fullEvery": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9007199254740991,
-          "description": "Record a full delta against HEAD after this many incremental snapshots.",
-          "default": 10
+        "cacheDir": {
+          "type": "string",
+          "description": "Local read-through cache directory for verified snapshot objects (defaults to ~/.atomic/agent/snapshot-cache for cloud snapshot storage)."
         },
-        "autoCollect": {
-          "type": "boolean",
-          "description": "Delete snapshot blobs that no retained snapshot references, in the background of an interactive session and after a session closes.",
-          "default": true
-        },
-        "collectIntervalSeconds": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 9007199254740991,
-          "description": "Shortest time between two automatic snapshot blob collections of one database, in seconds.",
-          "default": 3600
-        },
-        "graceSeconds": {
+        "cacheMaxBytes": {
           "type": "integer",
           "minimum": 0,
           "maximum": 9007199254740991,
-          "description": "Snapshot blobs stored less than this many seconds ago are never collected, which protects captures still being recorded.",
-          "default": 3600
+          "description": "Maximum size of the local read-through snapshot cache in bytes (0 disables caching; default 512 MiB).",
+          "default": 536870912
         },
-        "pool": {
+        "azure": {
           "type": "object",
           "properties": {
-            "maxIdlePerRepository": {
+            "endpoint": {
+              "type": "string",
+              "description": "Optional custom Azure Blob endpoint URL (for sovereign clouds, proxies, or Azurite)."
+            },
+            "encryptionScope": {
+              "type": "string",
+              "description": "Optional Azure Storage encryption scope for server-side encryption."
+            }
+          }
+        },
+        "s3": {
+          "type": "object",
+          "properties": {
+            "endpoint": {
+              "type": "string",
+              "description": "Custom S3-compatible endpoint URL (MinIO, Cloudflare R2, Backblaze B2)."
+            },
+            "region": {
+              "type": "string",
+              "description": "S3 region name (for example \"us-east-1\" or \"auto\" for Cloudflare R2)."
+            },
+            "forcePathStyle": {
+              "type": "boolean",
+              "description": "Use path-style bucket URLs (required for MinIO and many S3-compatible endpoints)."
+            },
+            "kmsKeyId": {
+              "type": "string",
+              "description": "Optional AWS KMS key ID or ARN for SSE-KMS (defaults to SSE-S3 AES-256)."
+            }
+          }
+        },
+        "gcs": {
+          "type": "object",
+          "properties": {
+            "endpoint": {
+              "type": "string",
+              "description": "Optional custom Google Cloud Storage endpoint URL (for proxies or fake-gcs-server)."
+            },
+            "kmsKeyName": {
+              "type": "string",
+              "description": "Optional Cloud KMS key resource name for CMEK (defaults to Google-managed AES-256)."
+            }
+          }
+        },
+        "encryption": {
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "const": "sse"
+                },
+                {
+                  "type": "string",
+                  "const": "aes-256-gcm"
+                }
+              ],
+              "description": "Snapshot encryption mode: \"sse\" (cloud server-side encryption, default) or \"aes-256-gcm\" (optional client-side encryption).",
+              "default": "sse"
+            },
+            "keyFile": {
+              "type": "string",
+              "description": "Path to a mode-0600 32-byte key file for client-side AES-256-GCM encryption (or set ATOMIC_SNAPSHOTS_ENCRYPTION_KEY). Never store key material inline in settings.json."
+            }
+          }
+        },
+        "tuning": {
+          "type": "object",
+          "properties": {
+            "multipartThresholdBytes": {
               "type": "integer",
               "minimum": 0,
               "maximum": 9007199254740991,
-              "description": "Idle restored worktrees kept per repository in the worktree pool; the oldest unchanged ones beyond it are removed when a resume restores another.",
-              "default": 2
+              "description": "Uploads larger than this many bytes use multipart (block) upload. Default 8 MiB."
+            },
+            "multipartPartBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Part size in bytes for multipart uploads. Default 8 MiB; Amazon S3 needs at least 5 MiB."
+            },
+            "maxRetries": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Most retries of a request after throttling, a server error or a dropped connection. Default 5."
+            },
+            "retryBaseDelayMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "First retry delay in milliseconds; it grows with each retry. Default 200."
+            },
+            "retryMaxDelayMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Longest retry delay in milliseconds. Default 30000."
+            },
+            "requestTimeoutMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Longest time one storage request may take, in milliseconds. Default 60000."
+            },
+            "idleTimeoutMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Longest time a request may stall, sending and receiving nothing, before it is retried, in milliseconds. Default 30000."
+            },
+            "multipartConcurrency": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Parts uploaded or downloaded at once for one object. Default 16."
+            },
+            "objectConcurrency": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991,
+              "description": "Objects uploaded at once while a snapshot is saved. Default 32."
             }
           }
+        },
+        "imageSizeBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Sparse disk-image virtual size in bytes for newly created worktree and base images (default 20 GiB).",
+          "default": 21474836480
+        },
+        "maxDiffBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Maximum stored snapshot diff size in bytes before save fails with image-too-large (default 4 GiB).",
+          "default": 4294967296
+        },
+        "chunkSizeBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Fixed 4 KiB-aligned logical bucket size in bytes for chunking .bdiff range data across generations (default 8 MiB).",
+          "default": 8388608
+        },
+        "compression": {
+          "anyOf": [
+            {
+              "type": "string",
+              "const": "zstd"
+            },
+            {
+              "type": "string",
+              "const": "none"
+            }
+          ],
+          "description": "Per-chunk compression mode for snapshot diff and base objects: \"zstd\" (fast level 1, default) or \"none\".",
+          "default": "zstd"
+        },
+        "keepGenerations": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "description": "Optional maximum number of generations retained per chain; unset keeps every generation of a live chain."
+        },
+        "baseCacheDir": {
+          "type": "string",
+          "description": "Directory storing verified read-only prepared base images (defaults to ~/.atomic/agent/snapshot-bases). Place on the same reflink filesystem as imageDir."
+        },
+        "baseStorage": {
+          "type": "string",
+          "description": "Optional separate snapshot storage URL for shared read-only prepared bases (az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, or file://). Credentials are never permitted in this URL."
+        },
+        "imageDir": {
+          "type": "string",
+          "description": "Directory storing active sparse worktree disk images and local chain markers (defaults to ~/.atomic/agent/snapshot-images)."
+        },
+        "mountHelper": {
+          "type": "string",
+          "description": "Optional Unix domain socket path (Linux/macOS) or Windows named pipe path for a privileged host mount helper speaking Atomic's JSON-line mount protocol."
         }
       }
     },
     "resume": {
       "type": "object",
       "properties": {
-        "setupCommand": {
-          "type": "string",
-          "description": "Deprecated: move the command into the maintenance section of a blueprint (.atomic/blueprint.yaml in the repository, or ~/.atomic/agent/blueprint.yaml). Until it is removed, runs as one global maintenance step in each worktree restored on resume, in a trusted project.",
-          "deprecated": true
-        },
         "waitForBlueprint": {
           "anyOf": [
             {
@@ -289,20 +458,12 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "Directories to cache. \"store\" paths are absolute or under ~ and outside the repository; \"build\" paths are relative to the repository root."
+                "description": "Package store directories to cache (absolute or under ~ and outside the repository)."
               },
               "kind": {
-                "anyOf": [
-                  {
-                    "type": "string",
-                    "const": "store"
-                  },
-                  {
-                    "type": "string",
-                    "const": "build"
-                  }
-                ],
-                "description": "\"store\" (default): a package store outside the worktree. \"build\": build output inside the worktree that a trusted prebuild parks for a cache save."
+                "type": "string",
+                "const": "store",
+                "description": "\"store\" (default): a package store outside the worktree."
               },
               "keyFiles": {
                 "type": "array",

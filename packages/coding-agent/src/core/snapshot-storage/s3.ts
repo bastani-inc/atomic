@@ -30,11 +30,13 @@ import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } f
 import { HostCredentialManager } from "./credentials.js";
 import {
 	describeSnapshotStorageOperation,
+	isS3StorageFullAnswer,
 	knownRejectionCode,
 	refusalCause,
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotStoreError,
 	snapshotEndpointOrigin,
+	storageFullError,
 } from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
@@ -1044,6 +1046,13 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		return this.sendPresignedRequestWithBody(operation, key, requestSpec, async (res) => res, options);
 	}
 
+	/** The endpoint requests go to, as an error names it: a custom endpoint and where it was set, or S3's region. */
+	private s3EndpointDesc(): string {
+		return this.endpoint === undefined
+			? `S3 in region ${this.region}`
+			: `${snapshotEndpointOrigin(this.endpoint)} (from ${this.endpointSource})`;
+	}
+
 	private mapError(
 		operation: string,
 		key: string | undefined,
@@ -1064,13 +1073,15 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				cause: error,
 			});
 		}
+		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
+		const doing = `${describeSnapshotStorageOperation(operation)} ${targetDesc}`;
 		if (timedOut) {
 			return new SnapshotStoreError({
 				code: "unreachable",
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `S3 snapshot storage ${operation} timed out after ${this.tuning.requestTimeoutMs} ms`,
+				summary: `${this.s3EndpointDesc()} took longer than ${this.tuning.requestTimeoutMs} ms ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -1082,7 +1093,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `S3 snapshot storage ${operation} stalled: no data sent or received for ${this.tuning.idleTimeoutMs} ms`,
+				summary: `${this.s3EndpointDesc()} sent and received nothing for ${this.tuning.idleTimeoutMs} ms while ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -1092,7 +1103,6 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		const status = httpErr?.statusCode;
 		const code = httpErr?.errorCode ?? "";
 		const rawMsg = error instanceof Error ? error.message : String(error);
-		const targetDesc = key ? `"${key}" under ${this.url}` : this.url;
 
 		if (
 			(error as Error | undefined)?.name === "CredentialsProviderError" ||
@@ -1118,7 +1128,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status,
-				summary: `S3 host credentials expired during ${operation} on ${targetDesc} (${code || "Unauthorized"})`,
+				summary: `S3 host credentials expired while ${doing} (${code || "Unauthorized"})`,
 				hint: "Refresh the host credential file or presigner and retry.",
 				retryable: true,
 				cause: error,
@@ -1131,10 +1141,20 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status,
-				summary: `S3 rejected the credentials during ${operation} on ${targetDesc} (${code || "InvalidCredentials"})`,
+				summary: `S3 rejected the credentials while ${doing} (${code || "InvalidCredentials"})`,
 				hint: `Verify your AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, or AWS_PROFILE credentials. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 				retryable: false,
 				cause: error,
+			});
+		}
+		if (isS3StorageFullAnswer(status, code)) {
+			return storageFullError({
+				service: "S3",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				errorCode: code,
 			});
 		}
 		if (status === 403 || code === "AccessDenied") {
@@ -1148,7 +1168,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: 403,
-				summary: `S3 access denied during ${operation} on ${targetDesc} (${code || "AccessDenied"})`,
+				summary: `S3 access denied while ${doing} (${code || "AccessDenied"})`,
 				hint:
 					this.hostCredentials !== undefined
 						? `The snapshot credential is not expired, so check that its session policy allows ${neededAction} on ${scopeTarget}.`
@@ -1177,7 +1197,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: 404,
-				summary: `S3 snapshot object not found during ${operation} on ${targetDesc}`,
+				summary: `S3 snapshot object not found while ${doing}`,
 				hint: `Ensure bucket "${this.parsed.bucket}" exists and is reachable in the configured region.`,
 				retryable: false,
 				cause: error,
@@ -1190,7 +1210,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: status ?? 412,
-				summary: `Precondition failed during ${operation} on ${targetDesc}`,
+				summary: `Precondition failed while ${doing}`,
 				hint: "The object already exists or its ETag/LastModified changed concurrently.",
 				retryable: false,
 				cause: error,
@@ -1206,7 +1226,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				key,
 				operation,
 				statusCode: 400,
-				summary: `S3 rejected ${operation} on ${targetDesc} due to checksum mismatch (${code})`,
+				summary: `S3 rejected a request while ${doing} due to checksum mismatch (${code})`,
 				hint: "Payload corrupted in transit; retry the upload.",
 				retryable: true,
 				cause: error,
@@ -1228,7 +1248,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					operation,
 					statusCode: status ?? 503,
-					summary: `S3 throttled ${operation} on ${targetDesc} (${code || status})`,
+					summary: `S3 throttled requests while ${doing} (${code || status})`,
 					hint: "Atomic retries throttled requests automatically with jittered backoff.",
 					retryable: true,
 					cause: error,
@@ -1275,7 +1295,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 					key,
 					operation,
 					statusCode: status,
-					summary: `S3 returned HTTP ${status} during ${operation} on ${targetDesc}`,
+					summary: `${this.s3EndpointDesc()} answered HTTP ${status} while ${doing}`,
 					hint: "Transient S3 server error; Atomic retries automatically.",
 					retryable: true,
 					cause: error,
@@ -1284,17 +1304,13 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			);
 		}
 		const networkTransient = isTransientNetworkError(error);
-		const endpointDesc =
-			this.endpoint === undefined
-				? `S3 in region ${this.region}`
-				: `${snapshotEndpointOrigin(this.endpoint)} (from ${this.endpointSource})`;
 		return new SnapshotStoreError({
 			code: "unreachable",
 			storageUrl: this.url,
 			key,
 			operation,
 			statusCode: status,
-			summary: `Couldn't reach ${endpointDesc} while ${describeSnapshotStorageOperation(operation)} ${targetDesc}: ${rawMsg}`,
+			summary: `Couldn't reach ${this.s3EndpointDesc()} while ${doing}: ${rawMsg}`,
 			hint: "Check that the endpoint and region are right and reachable from this machine, including proxy settings and network rules.",
 			retryable: networkTransient,
 			cause: error,
@@ -2993,6 +3009,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 			if (expectedSha256 !== undefined) {
 				await this.verifiedMemo.record(key, expectedSha256, bytes.byteLength, etag);
 			}
+			if (options?.range === undefined) options?.onVersion?.({ etag });
 			return bytes;
 		} catch (error) {
 			if (error instanceof SnapshotStoreError && error.code === "not-found") return undefined;
@@ -3020,6 +3037,10 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		if (raw.size > this.tuning.multipartThresholdBytes && concurrency > 1) {
 			const rangeBytes = this.effectivePartBytes(raw.size);
 			if (raw.size > rangeBytes) {
+				// Unpinned ranges can come from a newer version than the HEAD saw (a re-stamp, or a repair of a bad copy):
+				// the downloaded file is verified either way, but the HEAD's ETag is remembered as verified only when every
+				// range came from that same version.
+				let rangesFromHeadVersion = raw.etag !== undefined;
 				try {
 					const { bytes } = await downloadRangesToFileAtomic({
 						destPath,
@@ -3033,18 +3054,23 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 						signal: options?.signal,
 						fetchRange: (start, endInclusive, reqSignal) => {
 							const rangeHeader = `bytes=${start}-${endInclusive}`;
+							// With an expected SHA-256 the finished file is checked byte for byte, so the ranges need not
+							// pin the ETag: a save re-stamping this object (a self-copy) can change it while the bytes stay.
 							const headers: Record<string, string> = {
 								range: rangeHeader,
-								...(raw.etag !== undefined ? { "if-match": raw.etag } : {}),
+								...(raw.etag !== undefined && expectedSha256 === undefined ? { "if-match": raw.etag } : {}),
 							};
-							const consume = async (res: Response, bodySignal: AbortSignal) => ({
-								status: res.status,
-								bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
-									storageUrl: this.url,
-									key,
-									signal: bodySignal,
-								}),
-							});
+							const consume = async (res: Response, bodySignal: AbortSignal) => {
+								if (res.headers.get("etag") !== raw.etag) rangesFromHeadVersion = false;
+								return {
+									status: res.status,
+									bytes: await collectStreamVerified(webStreamToAsyncIterable(res.body), {
+										storageUrl: this.url,
+										key,
+										signal: bodySignal,
+									}),
+								};
+							};
 							return presign !== undefined
 								? this.sendPresignedRequestWithBody(
 										"getToFile",
@@ -3059,7 +3085,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 									});
 						},
 					});
-					if (expectedSha256 !== undefined) {
+					if (expectedSha256 !== undefined && rangesFromHeadVersion) {
 						await this.verifiedMemo.record(key, expectedSha256, bytes, raw.etag);
 					}
 					return true;

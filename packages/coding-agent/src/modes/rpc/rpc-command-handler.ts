@@ -4,13 +4,20 @@ import type { Api, Model } from "@bastani/atomic-ai/compat";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import type { KeyId } from "@bastani/atomic-tui";
 import type { AgentSession } from "../../core/agent-session.js";
+import type { AgentSessionInternalSurface } from "../../core/agent-session-methods.ts";
 import { type AgentSessionRuntime, HOST_STARTED_SESSION } from "../../core/agent-session-runtime.ts";
+import {
+	recordSessionSnapshotCheck,
+	sessionSnapshotWorktree,
+	withholdAddedQuitHooks,
+} from "../../core/agent-session-snapshots.js";
 import { THINKING_LEVELS } from "../../core/agent-session-types.js";
 import { asyncScope } from "../../core/async-scope.ts";
 import { runCallback } from "../../core/callback-activity.ts";
 import { CompactionConfigError } from "../../core/compaction/errors.js";
 import { setDebugSetting } from "../../core/debug-setting.ts";
 import { DecisionConfigError, DecisionError } from "../../core/decision/errors.js";
+import { releaseQuitShutdownHooks } from "../../core/extensions/runner.ts";
 import { KeybindingsManager } from "../../core/keybindings.ts";
 import { refreshRetryingSuperseded } from "../../core/model-refresh-retry.ts";
 import type { SessionTrustDecisions } from "../../core/project-trust-state.ts";
@@ -23,6 +30,28 @@ import { type SessionLoadPhase, startSessionLoad, withSessionLoadPhase } from ".
 import { SessionManager } from "../../core/session-manager.ts";
 import { settingsWriteOwner } from "../../core/settings-write-ownership.ts";
 import { getSkillCatalog } from "../../core/skill-catalog.ts";
+import {
+	isSnapshotConfigError,
+	isSnapshotStoreError,
+	openSnapshotObjectStore,
+	probeSnapshotStorage,
+	SnapshotConfigError,
+	type SnapshotCredential,
+	toOpenSnapshotObjectStoreOptions,
+	validateHostCredential,
+} from "../../core/snapshot-storage/index.js";
+import {
+	forkSnapshot,
+	isSnapshotError,
+	listSnapshotGenerations,
+	readChainMarker,
+	resolveEffectiveSnapshotConfig,
+	resolveEffectiveSnapshotsOnRequest,
+	resolveWorktreeStateDir,
+	rollbackSnapshot,
+	type SnapshotSdkOptions,
+	toSnapshotError,
+} from "../../core/snapshots/index.js";
 import { firstHistoryCursor } from "../../core/storage/session/history-pages.js";
 import { SESSION_HISTORY_SCAN_ENTRIES } from "../../core/storage/session/types.js";
 import { splitProviderModelId, validateDecisionModelFormat } from "../../core/structured-output/resolver.js";
@@ -32,6 +61,7 @@ import { sliceTail } from "../../core/tools/truncate.ts";
 import { isInteractiveEngineChild } from "../../utils/interactive-engine-env.ts";
 import { loadOnDemand } from "../../utils/updated-install.ts";
 import { STOP_ALL_STATUS_KEY } from "../interactive/interactive-stop-all.ts";
+import { leaveWorktreeFolder, returnToWorktreeFolder } from "../interactive-engine/engine-folder.ts";
 import { showAgentPanel } from "./agent-panel-bridge.ts";
 import { handleAgentViewCommand } from "./agent-view-rpc.ts";
 import { RpcBashRequestOwners } from "./rpc-bash-request-owners.ts";
@@ -52,7 +82,9 @@ import type {
 	RpcPersistedModelDefaults,
 	RpcResponse,
 	RpcSessionState,
+	RpcSetSnapshotsResult,
 	RpcSlashCommand,
+	RpcSnapshotsState,
 } from "./rpc-types.ts";
 import { type EngineTaskInspectorMount, engineTaskInspectorUi, showEngineTaskInspector } from "./task-ui-bridge.js";
 
@@ -87,6 +119,11 @@ interface RpcCommandHandlerOptions {
 	 */
 	detachCompaction?: boolean;
 	beginCommand?: () => () => void;
+	/**
+	 * The session's git watching in its folder. The terminal UI's engine pauses it while it is out of the worktree for the
+	 * save at the end of the session: on Windows a watch on a folder keeps its volume in use, so the save couldn't detach it.
+	 */
+	gitWatching?: { pause(): void; resume(): void };
 }
 
 function persistedModelDefaults(session: AgentSession, persist?: boolean): RpcPersistedModelDefaults | undefined {
@@ -105,6 +142,21 @@ function persistedModelDefaults(session: AgentSession, persist?: boolean): RpcPe
 const REMOVED_NO_OP_COMMANDS: ReadonlySet<string> = new Set([
 	"set_background_compaction",
 	"set_background_compaction_threshold",
+]);
+
+/** The fields set_snapshots applies; any other field is refused rather than ignored. */
+/** How long `set_snapshots` waits for its storage check before it reports the storage as not answering. */
+const SET_SNAPSHOTS_CHECK_MS = 15_000;
+
+const SET_SNAPSHOTS_FIELDS: ReadonlySet<string> = new Set([
+	"id",
+	"type",
+	"on",
+	"storage",
+	"chain",
+	"credential",
+	"scope",
+	"persist",
 ]);
 
 function compactOptions(instructions: string | undefined): { query?: string } {
@@ -153,6 +205,7 @@ function canRunBeforeOptionalResources(command: RpcCommand): boolean {
 		case "set_debug":
 		case "set_extension_ui_capabilities":
 		case "set_follow_up_mode":
+		case "set_snapshots":
 		case "set_steering_mode":
 			return true;
 		case "get_available_models":
@@ -178,6 +231,7 @@ export function createRpcCommandHandler({
 	shouldRetryResources,
 	detachCompaction,
 	beginCommand,
+	gitWatching,
 }: RpcCommandHandlerOptions): ManagedRpcCommandHandler {
 	let fallbackShortcutKeybindings: KeybindingsManager | undefined;
 	/** The session whose queue hold an `abort` established; the next `prompt` releases it, as a TUI submission does. */
@@ -188,6 +242,118 @@ export function createRpcCommandHandler({
 	});
 	const bashOwners = new RpcBashRequestOwners(output);
 	let agentPanelShowing = false;
+	let rpcSnapshotsOverride: {
+		on?: boolean;
+		storage?: string;
+		chain?: string;
+		credential?: SnapshotCredential;
+	} = {};
+	/** The snapshot layers of `session` as its saves resolve them, with `rpc` standing in for the RPC layer. */
+	const sessionSnapshotLayers = (session: AgentSession, rpc: SnapshotSdkOptions | undefined) => {
+		const internal = session as unknown as AgentSessionInternalSurface;
+		return {
+			cwd: runtimeHost.services.cwd,
+			agentDir: runtimeHost.services.agentDir,
+			...(internal._snapshotsOptions !== undefined ? { sdk: internal._snapshotsOptions } : {}),
+			...(rpc !== undefined && Object.keys(rpc).length > 0 ? { rpc } : {}),
+		};
+	};
+	/**
+	 * Writes and reads back one test object in the session's snapshot storage, as `atomic snapshots status --check`
+	 * does, giving up after {@link SET_SNAPSHOTS_CHECK_MS}. The result is reported in `check` only: `active` and
+	 * `configError` keep describing the settings, as `get_state.snapshots` does, because storage that refuses now (an
+	 * access grant that hasn't reached the storage service yet, say) can accept the next save without new settings.
+	 */
+	const checkRpcSnapshotStorage = async (
+		session: AgentSession,
+		state: RpcSnapshotsState,
+	): Promise<RpcSetSnapshotsResult> => {
+		if (!state.active) return state;
+		let check: NonNullable<RpcSetSnapshotsResult["check"]>;
+		try {
+			const cfg = await resolveEffectiveSnapshotConfig({
+				...sessionSnapshotLayers(session, rpcSnapshotsOverride),
+				requireStorageWhenEnabled: false,
+			});
+			const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(cfg));
+			try {
+				const probe = await probeSnapshotStorage(store, { signal: AbortSignal.timeout(SET_SNAPSHOTS_CHECK_MS) });
+				check = {
+					ok: probe.ok,
+					...(probe.errorCode !== undefined ? { code: probe.errorCode } : {}),
+					message: probe.message,
+					latencyMs: probe.latencyMs,
+				};
+			} finally {
+				await store.close();
+			}
+		} catch (error) {
+			const failure = toSnapshotError(error);
+			check = { ok: false, code: failure.code, message: failure.message };
+		}
+		const internal = session as unknown as AgentSessionInternalSurface;
+		recordSessionSnapshotCheck(internal, check);
+		const lastCheck = internal._snapshotNotices?.lastCheck;
+		return { ...state, ...(lastCheck !== undefined ? { lastCheck } : {}), check };
+	};
+	const currentRpcSnapshotsState = async (session: AgentSession): Promise<RpcSnapshotsState> => {
+		const layers = sessionSnapshotLayers(session, rpcSnapshotsOverride);
+		const lastCheck = (session as unknown as AgentSessionInternalSurface)._snapshotNotices?.lastCheck;
+		try {
+			const cfg = await resolveEffectiveSnapshotConfig({ ...layers, requireStorageWhenEnabled: false });
+			const storageError = cfg.storageError ? toSnapshotError(cfg.storageError) : undefined;
+			const effectiveChain = cfg.chain ?? (session.sessionId || undefined);
+			const effectiveChainSource = cfg.chain !== undefined ? cfg.chainSource : ("default" as const);
+			const credential =
+				cfg.credentialSummary ??
+				(cfg.credentialFile !== undefined ? { type: "file", source: "file" as const } : undefined);
+			let last: RpcSnapshotsState["last"];
+			try {
+				const { stateDir } = await resolveWorktreeStateDir(cfg.imageDir, layers.cwd);
+				const marker = await readChainMarker(stateDir);
+				if (marker?.snapshotId) {
+					last = {
+						snapshotId: marker.snapshotId,
+						savedAt: marker.updatedAt,
+						generation: marker.generation,
+						baseId: marker.baseId,
+						...(marker.engine ? { engine: marker.engine } : {}),
+					};
+				}
+			} catch {
+				// No disk-image chain marker yet: leave `last` unset.
+			}
+			return {
+				on: cfg.on,
+				active: cfg.active,
+				source: cfg.onSource,
+				...(cfg.storage !== undefined ? { storage: cfg.storage } : {}),
+				...(cfg.storageType !== undefined ? { storageType: cfg.storageType } : {}),
+				storageSource: cfg.storageSource,
+				...(effectiveChain !== undefined ? { chain: effectiveChain } : {}),
+				chainSource: effectiveChainSource,
+				engine: cfg.engine,
+				...(credential !== undefined ? { credential } : {}),
+				...(last !== undefined ? { last } : {}),
+				...(storageError !== undefined
+					? { configError: { code: storageError.code, message: storageError.message } }
+					: {}),
+				...(lastCheck !== undefined ? { lastCheck } : {}),
+			};
+		} catch (error) {
+			const snapErr = toSnapshotError(error);
+			const request = await resolveEffectiveSnapshotsOnRequest(layers);
+			return {
+				on: request.on,
+				active: false,
+				source: request.source,
+				storageSource: "default",
+				engine: "auto",
+				configError: { code: snapErr.code, message: snapErr.message },
+				...(lastCheck !== undefined ? { lastCheck } : {}),
+			};
+		}
+	};
 	const getShortcutBindings = async () => {
 		if (keybindings) return keybindings.getEffectiveConfig();
 		fallbackShortcutKeybindings ??= new KeybindingsManager(
@@ -248,6 +414,47 @@ export function createRpcCommandHandler({
 			}
 			case "stop_all_background": {
 				return createRpcSuccessResponse(id, command.type, await stopAllBackgroundWork(session));
+			}
+			case "leave_worktree_folder": {
+				if (!isInteractiveEngineChild()) {
+					return createRpcErrorResponse(
+						id,
+						command.type,
+						"Leaving the worktree folder requires an interactive host",
+					);
+				}
+				const worktree = await sessionSnapshotWorktree(session);
+				// Its git watching is in the worktree whatever its own folder is: it stops until the engine is back.
+				if (worktree !== undefined) gitWatching?.pause();
+				const left = leaveWorktreeFolder(worktree);
+				// From now until it is back in the mounted worktree, a quit (the host gone, a signal) runs the shutdown hooks
+				// of extensions the person added only if the engine then gets back into the worktree it sees mounted: they'd
+				// run from the folder that holds it.
+				if (left && worktree !== undefined) {
+					withholdAddedQuitHooks(
+						session,
+						worktree,
+						async () => (await returnToWorktreeFolder({ checkMount: true })) === "back",
+					);
+				}
+				return createRpcSuccessResponse(id, command.type, { left });
+			}
+			case "return_to_worktree_folder": {
+				if (!isInteractiveEngineChild()) {
+					return createRpcErrorResponse(
+						id,
+						command.type,
+						"Returning to the worktree folder requires an interactive host",
+					);
+				}
+				// A save that didn't detach the worktree left it as it was: the engine only has to get back in.
+				const where = await returnToWorktreeFolder({ checkMount: command.detached !== false });
+				// Only back in the mounted worktree do all shutdown hooks run again, and does git watching start again.
+				if (where === "back") {
+					releaseQuitShutdownHooks(session.extensionRunner);
+					gitWatching?.resume();
+				}
+				return createRpcSuccessResponse(id, command.type, { returned: where === "back" });
 			}
 			case "prompt": {
 				const finishCommand = beginCommand?.();
@@ -410,6 +617,7 @@ export function createRpcCommandHandler({
 						sourceInfo: extension.sourceInfo,
 						hidden: extension.hidden === true,
 					})),
+					snapshots: await currentRpcSnapshotsState(session),
 				};
 				return createRpcSuccessResponse(id, "get_state", state);
 			}
@@ -725,6 +933,189 @@ export function createRpcCommandHandler({
 			case "set_auto_retry":
 				session.setAutoRetryEnabled(command.enabled);
 				return createRpcSuccessResponse(id, "set_auto_retry");
+
+			case "set_snapshots": {
+				if (command.scope !== undefined && command.scope !== "global" && command.scope !== "project") {
+					return createRpcErrorResponse(id, "set_snapshots", 'Invalid scope: expected "global" or "project".');
+				}
+				if (command.persist !== undefined && typeof command.persist !== "boolean") {
+					return createRpcErrorResponse(id, "set_snapshots", "Invalid persist option: expected boolean.");
+				}
+				if ("enabled" in command) {
+					const renamed = new SnapshotConfigError({
+						code: "invalid-setting",
+						source: "rpc",
+						field: "set_snapshots.enabled",
+						summary: "The set_snapshots option `enabled` is named `on`",
+						hint: "Send `on: true` to turn worktree snapshots on, or `on: false` to turn them off.",
+					});
+					return createRpcErrorResponse(id, "set_snapshots", renamed.message, renamed);
+				}
+				const unsupported = Object.keys(command).find((field) => !SET_SNAPSHOTS_FIELDS.has(field));
+				if (unsupported !== undefined) {
+					const refused = new SnapshotConfigError({
+						code: "invalid-setting",
+						source: "rpc",
+						field: `set_snapshots.${unsupported}`,
+						summary: `set_snapshots doesn't take \`${unsupported}\`, so it was not applied`,
+						hint:
+							unsupported === "encryption"
+								? "Turn on client-side encryption with ATOMIC_SNAPSHOTS_ENCRYPTION_KEY, snapshots.encryption in settings.json, or the SDK's snapshots.encryption before the session starts."
+								: "Send only on, storage, chain, credential, scope and persist.",
+					});
+					return createRpcErrorResponse(id, "set_snapshots", refused.message, refused);
+				}
+				if (command.on !== undefined && typeof command.on !== "boolean") {
+					return createRpcErrorResponse(id, "set_snapshots", "Invalid on option: expected boolean.");
+				}
+				if (command.storage !== undefined && command.storage !== null && typeof command.storage !== "string") {
+					return createRpcErrorResponse(
+						id,
+						"set_snapshots",
+						"Invalid storage option: expected URL string or null.",
+					);
+				}
+				if (command.chain !== undefined && command.chain !== null && typeof command.chain !== "string") {
+					return createRpcErrorResponse(id, "set_snapshots", "Invalid chain option: expected string or null.");
+				}
+				try {
+					const nextRpcOverride: typeof rpcSnapshotsOverride = { ...rpcSnapshotsOverride };
+					if (command.on !== undefined) nextRpcOverride.on = command.on;
+					if (command.storage === null) delete nextRpcOverride.storage;
+					else if (command.storage !== undefined) nextRpcOverride.storage = command.storage;
+					if (command.chain === null) delete nextRpcOverride.chain;
+					else if (command.chain !== undefined) nextRpcOverride.chain = command.chain;
+					if (command.credential !== undefined) nextRpcOverride.credential = command.credential;
+
+					const preview = await resolveEffectiveSnapshotConfig({
+						...sessionSnapshotLayers(session, nextRpcOverride),
+						requireStorageWhenEnabled: true,
+					});
+					if (command.credential !== undefined) {
+						if (!preview.storageType || !preview.storage) {
+							return createRpcErrorResponse(
+								id,
+								"set_snapshots",
+								"Configure snapshots.storage before pushing a snapshot credential.",
+							);
+						}
+						const validated = validateHostCredential(
+							command.credential,
+							preview.storageType,
+							preview.storage,
+							"RPC snapshot credential",
+						);
+						nextRpcOverride.credential = validated.credential;
+					}
+					if (command.persist === true) {
+						if (command.on !== undefined || command.storage !== undefined || command.chain !== undefined) {
+							session.settingsManager.setSnapshotStorageSettings(
+								{
+									...(command.on !== undefined ? { on: command.on } : {}),
+									...(command.storage !== undefined ? { storage: command.storage } : {}),
+									...(command.chain !== undefined ? { chain: command.chain } : {}),
+								},
+								command.scope ?? "global",
+								{ persist: true },
+							);
+						}
+						rpcSnapshotsOverride =
+							nextRpcOverride.credential !== undefined ? { credential: nextRpcOverride.credential } : {};
+					} else {
+						// Default is session-scoped (matches set_model / set_thinking_level): never writes settings.json.
+						rpcSnapshotsOverride = nextRpcOverride;
+					}
+					// Sync runtime override into the live AgentSession so turn-end & save_snapshot use rotated credentials.
+					session._setRuntimeSnapshotsOverride?.(
+						Object.keys(rpcSnapshotsOverride).length > 0 ? { ...rpcSnapshotsOverride } : undefined,
+					);
+					const nextState = await checkRpcSnapshotStorage(session, await currentRpcSnapshotsState(session));
+					return createRpcSuccessResponse(id, "set_snapshots", nextState);
+				} catch (error) {
+					if (isSnapshotError(error) || isSnapshotConfigError(error) || isSnapshotStoreError(error)) {
+						return createRpcErrorResponse(id, "set_snapshots", error.message, error);
+					}
+					throw error;
+				}
+			}
+
+			case "save_snapshot": {
+				const reason = command.reason ?? "manual";
+				if (reason !== "manual" && reason !== "release" && reason !== "turn-end") {
+					return createRpcErrorResponse(
+						id,
+						"save_snapshot",
+						'Invalid reason: expected "manual", "release", or "turn-end".',
+					);
+				}
+				if (command.stopBackgroundWork !== undefined && typeof command.stopBackgroundWork !== "boolean") {
+					return createRpcErrorResponse(
+						id,
+						"save_snapshot",
+						"Invalid stopBackgroundWork option: expected boolean.",
+					);
+				}
+				if (command.newChain !== undefined && typeof command.newChain !== "boolean") {
+					return createRpcErrorResponse(id, "save_snapshot", "Invalid newChain option: expected boolean.");
+				}
+				const report = await session.snapshots.save({
+					reason,
+					stopBackgroundWork: command.stopBackgroundWork,
+					newChain: command.newChain,
+				});
+				if (!report.saved && report.error) {
+					return createRpcErrorResponse(id, "save_snapshot", report.error.message, report.error);
+				}
+				return createRpcSuccessResponse(id, "save_snapshot", report);
+			}
+			case "list_snapshots": {
+				try {
+					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
+					const listed = await listSnapshotGenerations({
+						cwd: runtimeHost.services.cwd,
+						chain: command.chain ?? rpcSnapshotsOverride.chain ?? sdkOptions?.chain ?? session.sessionId,
+						agentDir: runtimeHost.services.agentDir,
+						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
+					});
+					return createRpcSuccessResponse(id, "list_snapshots", listed);
+				} catch (error) {
+					return createRpcErrorResponse(id, "list_snapshots", formatRpcErrorMessage(error), error);
+				}
+			}
+			case "rollback_snapshot": {
+				try {
+					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
+					const report = await rollbackSnapshot({
+						cwd: runtimeHost.services.cwd,
+						chain: command.chain ?? rpcSnapshotsOverride.chain ?? sdkOptions?.chain ?? session.sessionId,
+						to: command.to,
+						agentDir: runtimeHost.services.agentDir,
+						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
+					});
+					return createRpcSuccessResponse(id, "rollback_snapshot", report);
+				} catch (error) {
+					return createRpcErrorResponse(id, "rollback_snapshot", formatRpcErrorMessage(error), error);
+				}
+			}
+			case "fork_snapshot": {
+				try {
+					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
+					const report = await forkSnapshot({
+						...(command.fromChain !== undefined ? { fromChain: command.fromChain } : {}),
+						...(command.newChain !== undefined
+							? { newChain: command.newChain, cwd: runtimeHost.services.cwd }
+							: {}),
+						generation: command.generation,
+						snapshotId: command.snapshotId,
+						chain: command.chain,
+						agentDir: runtimeHost.services.agentDir,
+						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
+					});
+					return createRpcSuccessResponse(id, "fork_snapshot", report);
+				} catch (error) {
+					return createRpcErrorResponse(id, "fork_snapshot", formatRpcErrorMessage(error), error);
+				}
+			}
 			case "abort_retry":
 				session.abortRetry();
 				return createRpcSuccessResponse(id, "abort_retry");

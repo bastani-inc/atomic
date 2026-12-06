@@ -44,7 +44,6 @@ import {
 	sessionResumeFrom,
 	sessionResumePlan,
 	sessionTailFrom,
-	snapshotCutOf,
 	stateSeqsBefore,
 	transcriptBranchSpan,
 } from "./session-resume.js";
@@ -76,7 +75,6 @@ import type {
 	SessionResume,
 	SessionSelectedPage,
 	SessionSnapshot,
-	SessionSnapshotCut,
 	SessionStore,
 	SessionStoredEntry,
 	SessionSummary,
@@ -1178,18 +1176,6 @@ export class MemorySessionStore implements SessionStore {
 			const record = await this.settledRecord(sessionId);
 			const index = await this.resumeIndex(sessionId, record);
 			if (index) return childCatalogCut(index);
-		}
-	}
-	async readSnapshotCut(
-		sessionId: string,
-		options: { readonly leafSeq?: number } = {},
-	): Promise<SessionSnapshotCut | undefined> {
-		for (;;) {
-			const record = await this.settledRecord(sessionId);
-			const index = await this.resumeIndex(sessionId, record);
-			if (!index) continue;
-			if (options.leafSeq !== undefined && options.leafSeq > index.seq) return undefined;
-			return snapshotCutOf(index, options.leafSeq);
 		}
 	}
 	async readSelectedPage(

@@ -4,9 +4,8 @@ import type {
 	LabelEntry,
 	SessionEntry,
 	SessionWorkflowMetadata,
-	WorktreeSnapshotEntry,
 } from "../../session-manager-types.ts";
-import type { SnapshotBlobStore } from "../../worktree-snapshot/types.ts";
+import type { LegacyBackgroundSweepOptions, LegacySqlSweepResult } from "../../snapshots/legacy-cleanup.js";
 
 export const SESSION_FORMAT_VERSION = 4;
 
@@ -350,28 +349,6 @@ export interface SessionChildReadCut {
 	readonly lastSeq: number;
 	readonly seqs: readonly number[];
 	readonly aliases: Readonly<Record<string, SessionChildAliases>>;
-}
-
-export interface SessionBranchSnapshotMetadata {
-	readonly epoch: string;
-	readonly lastSeq: number;
-	readonly records: SessionSnapshotCut["records"];
-	readonly entries: readonly (Pick<WorktreeSnapshotEntry, "root" | "snapshotId" | "timestamp" | "restore"> & {
-		readonly capture: boolean;
-	})[];
-}
-
-/** Where a session's `worktree_snapshot` entries are, as the store's index of its history locates them (#5554). */
-export interface SessionSnapshotCut {
-	readonly epoch: string;
-	readonly lastSeq: number;
-	/** The latest entry carrying each snapshot record, by snapshot id, on any branch. */
-	readonly records: Readonly<Record<string, number>>;
-	/**
-	 * In ascending order, every entry that can be a `worktree_snapshot` entry, on the requested branch when one was: a
-	 * superset, so a reader keeps the entries whose type is.
-	 */
-	readonly seqs: readonly number[];
 }
 /**
  * Per-axis provenance of the active branch's latest setting entry (`model_change` or `thinking_level_change`) in a
@@ -860,11 +837,6 @@ export interface SessionStore {
 	 */
 	readonly openMarkers?: SessionOpenMarkerStore;
 	/**
-	 * Content-addressed blobs for `worktree_snapshot` entries, in the store's own storage. Absent when the store cannot
-	 * hold them; snapshots are then not recorded.
-	 */
-	readonly snapshotBlobs?: SnapshotBlobStore;
-	/**
 	 * Stores `data` for the session under the SHA-256 of its bytes, apart from its entries, and resolves with that hash
 	 * and the size; storing the same bytes again keeps one copy. The blob is deleted with its session. Rejects with
 	 * `SessionNotFoundError` when the session does not exist. Absent when the store cannot hold blobs.
@@ -945,23 +917,15 @@ export interface SessionStore {
 	readResume?(sessionId: string, leafId?: string, options?: { deferChildRecords: true }): Promise<SessionResume>;
 	readChildCatalogCut?(sessionId: string): Promise<SessionChildReadCut>;
 	/**
-	 * Active-branch restore mappings and capture candidates from one history cut per session, in branch order.
-	 * A store can retain only the newest capture per recorded root (ties go to the later entry). A null value means
-	 * the session does not exist; an omitted id requires the ordinary history reader.
+	 * Lazily replaces any legacy 0.10.31 snapshot entries in `sessionId` with tombstones and clears per-session
+	 * derived rows. Never deletes shared legacy blobs directly.
 	 */
-	readBranchSnapshotMetadata?(
-		sessionIds: readonly string[],
-	): Promise<ReadonlyMap<string, SessionBranchSnapshotMetadata | null>>;
+	sweepLegacySession?(sessionId: string): Promise<LegacySqlSweepResult>;
 	/**
-	 * Where the session's snapshot entries are, from the index the store keeps of its history, without reading an entry:
-	 * with `leafSeq`, only those on the branch from that sequence to the root. Undefined when that index does not cover
-	 * the session's history as it stands; a reader then reads the history itself. A store with it reads
-	 * `readSelectedPage` with its `limit` and `backward` options.
+	 * Background lazy sweep across unopened sessions older than the quiet window plus reachability-only deletion
+	 * of unreferenced legacy blobs past grace.
 	 */
-	readSnapshotCut?(
-		sessionId: string,
-		options?: { readonly leafSeq?: number },
-	): Promise<SessionSnapshotCut | undefined>;
+	sweepLegacyBackground?(options?: LegacyBackgroundSweepOptions): Promise<LegacySqlSweepResult>;
 	/**
 	 * The entries at `seqs`, ascending, of generation `epoch`, in ascending order: the longest prefix of them (with
 	 * `backward`, suffix) of at most `SESSION_HISTORY_PAGE_ENTRIES` entries (or `limit`, up to

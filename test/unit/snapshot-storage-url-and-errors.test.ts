@@ -43,6 +43,7 @@ import {
 	type ParsedSnapshotStorageUrl,
 	parseSnapshotStorageUrl,
 } from "../../packages/coding-agent/src/core/snapshot-storage/url.js";
+import { toSnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 describe("snapshot storage URL parsing, key validation, and error redaction", () => {
 	it("parses file://, az://, abfss://, Azure HTTPS blob/dfs, s3://, and gs:// URLs", () => {
@@ -112,7 +113,9 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 				assert.match(err.message, /snapshots\.storage/);
 				assert.match(err.message, /--snapshots-storage/);
 				assert.match(err.message, /ATOMIC_SNAPSHOTS_STORAGE/);
-				assert.match(err.message, /snapshots\.enabled to false/);
+				assert.match(err.message, /atomic snapshots on --storage <url>/);
+				assert.match(err.message, /the SDK option snapshots\.storage/);
+				assert.match(err.message, /the RPC command set_snapshots/);
 				assert.ok(err.message.includes(SNAPSHOT_CLOUD_STORAGE_DOCS_URL));
 				assert.doesNotMatch(err.message, /\bbackend\b/i);
 				return true;
@@ -121,7 +124,15 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 
 		const err = storageNotConfiguredError("settings");
 		assert.equal(err.code, "no-storage");
-		assert.match(err.message, /Snapshots are enabled, but no snapshot storage is set/);
+		assert.match(
+			err.message,
+			/Snapshots are turned on in settings\.json, but no snapshot storage is set, so no snapshots are being saved/,
+		);
+		assert.match(err.message, /To turn snapshots off instead: `atomic snapshots off`/);
+
+		const offErr = storageNotConfiguredError("cli", false);
+		assert.match(offErr.message, /^No snapshot storage is set \(no-storage\)\./);
+		assert.doesNotMatch(offErr.message, /turned on|atomic snapshots off/);
 	});
 
 	it("rejects database URLs and unknown schemes with bad-storage-url", () => {
@@ -304,20 +315,20 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 
 	it("resolves snapshot storage config cleanly across precedence layers with zero legacy notices", () => {
 		const res = resolveSnapshotStorageConfig({
-			globalSettings: { enabled: true, storage: "az://acct/cont/global" },
-			projectSettings: { enabled: false, storage: "s3://proj-bucket/p" },
+			globalSettings: { on: true, storage: "az://acct/cont/global" },
+			projectSettings: { on: false, storage: "s3://proj-bucket/p" },
 			projectTrusted: true,
 			env: { ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: "gs://env-bucket/e" },
-			cli: { enabled: false },
+			cli: { on: false },
 		});
-		assert.equal(res.enabled, false);
-		assert.equal(res.enabledSource, "cli");
+		assert.equal(res.on, false);
+		assert.equal(res.onSource, "cli");
 		assert.equal(res.storage, "gs://env-bucket/e");
 		assert.equal(res.storageSource, "env");
 		assert.equal("removedNotices" in res, false);
 
 		assert.throws(
-			() => resolveSnapshotStorageConfig({ globalSettings: { enabled: true } }),
+			() => resolveSnapshotStorageConfig({ globalSettings: { on: true } }),
 			(err: unknown) =>
 				err instanceof SnapshotConfigError &&
 				err.code === "no-storage" &&
@@ -409,6 +420,28 @@ describe("snapshot storage URL parsing, key validation, and error redaction", ()
 			await rm(emptyDir, { recursive: true, force: true });
 		}
 	});
+
+	it("a folder Atomic can't write to becomes access-denied with the folder and the fix, never the raw system error", () => {
+		const denied = toSnapshotError(
+			Object.assign(new Error("EACCES: permission denied, mkdir '/srv/snapshots/data'"), {
+				code: "EACCES",
+				path: "/srv/snapshots/data",
+			}),
+		);
+		assert.equal(denied.code, "access-denied");
+		assert.equal(
+			denied.message,
+			"Atomic can't write to /srv/snapshots/data: permission denied. Make that folder writable, or choose a folder you own: for snapshot storage set snapshots.storage (for example `atomic snapshots on --storage file://$HOME/atomic-snapshots`), and for worktree images set snapshots.imageDir.",
+		);
+		const readOnly = toSnapshotError(
+			Object.assign(new Error("EROFS: read-only file system, open '/mnt/ro/x'"), {
+				code: "EROFS",
+				path: "/mnt/ro/x",
+			}),
+		);
+		assert.equal(readOnly.code, "access-denied");
+		assert.match(readOnly.message, /^Atomic can't write to \/mnt\/ro\/x: the file system is read-only\./);
+	});
 });
 
 describe("snapshot storage URL canonical form and error text", () => {
@@ -477,7 +510,7 @@ describe("snapshot storage URL canonical form and error text", () => {
 		try {
 			const storage = `${pathToFileURL(dir).href}/team%2541`;
 			const config = resolveSnapshotStorageConfig({
-				cli: { enabled: true, storage },
+				cli: { on: true, storage },
 				env: {},
 				agentDir: join(dir, "agent"),
 				cwd: dir,
@@ -536,7 +569,7 @@ describe("snapshot storage URL canonical form and error text", () => {
 					},
 				] as const) {
 					const cloudConfig = resolveSnapshotStorageConfig({
-						cli: { enabled: true, storage: input },
+						cli: { on: true, storage: input },
 						env: {},
 						agentDir: join(dir, "agent"),
 						cwd: dir,
@@ -574,7 +607,7 @@ describe("snapshot storage URL canonical form and error text", () => {
 		try {
 			const direct = "abfs://cont@acct1.dfs.core.windows.net/p";
 			await assert.rejects(() => openSnapshotObjectStore({ url: direct }), reached);
-			const config = resolveSnapshotStorageConfig({ cli: { enabled: true, storage: direct }, env: {} });
+			const config = resolveSnapshotStorageConfig({ cli: { on: true, storage: direct }, env: {} });
 			await assert.rejects(
 				() => openSnapshotObjectStore({ ...toOpenSnapshotObjectStoreOptions(config, {}), cacheDir: undefined }),
 				reached,
@@ -600,7 +633,13 @@ describe("snapshot storage URL canonical form and error text", () => {
 		assert.equal(spaced.prefix, "p ");
 		for (const inside of ["s3://bucket-1/p\tq", "s3://bucket-1/p\nq"]) {
 			assertRefused(inside);
-			assert.throws(() => resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS_STORAGE: inside } }));
+			const config = resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS_STORAGE: inside } });
+			assert.equal(config.storage, undefined);
+			assert.equal(config.storageError?.code, "bad-storage-url");
+			assert.equal(config.storageError?.source, "env");
+			assert.throws(() =>
+				resolveSnapshotStorageConfig({ env: { ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: inside } }),
+			);
 		}
 	});
 

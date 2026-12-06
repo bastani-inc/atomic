@@ -373,3 +373,40 @@ test("canonical native watch paths retain alias-cwd leases until the last releas
 		rmSync(directory, { recursive: true, force: true });
 	}
 });
+
+// On Windows a watch on the worktree's `.git` keeps the volume in use, so a save at the end of the session can't detach it.
+test("pausing git watching closes the watch on the worktree's .git, and resuming opens it again", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "footer-pause-"));
+	const cwd = join(directory, "wt");
+	await writeFileEnsuringDir(join(cwd, ".git/HEAD"), "ref: refs/heads/main\n");
+	const provider = new FooterDataProvider(cwd);
+	provider.startGitWatcher();
+	try {
+		await eventually(() => assert.equal(live(cwd).length, 1));
+
+		provider.pauseGitWatching();
+		assert.equal(live(cwd).length, 0, "nothing watches inside the worktree while paused");
+
+		provider.resumeGitWatching();
+		await eventually(() => assert.equal(live(cwd).length, 1));
+	} finally {
+		provider.dispose();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});
+
+test("a provider that never started watching doesn't start when resumed", async () => {
+	const directory = mkdtempSync(join(tmpdir(), "footer-pause-idle-"));
+	const cwd = join(directory, "wt");
+	await writeFileEnsuringDir(join(cwd, ".git/HEAD"), "ref: refs/heads/main\n");
+	const provider = new FooterDataProvider(cwd);
+	try {
+		provider.pauseGitWatching();
+		provider.resumeGitWatching();
+		await new Promise((resolve) => setTimeout(resolve, 50));
+		assert.equal(live(cwd).length, 0);
+	} finally {
+		provider.dispose();
+		rmSync(directory, { recursive: true, force: true });
+	}
+});

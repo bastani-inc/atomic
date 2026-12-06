@@ -2,6 +2,19 @@ import type { AgentSessionEvent } from "./agent-session-types.js";
 
 export const HOST_NOTICE_TYPE = "atomic.turn-outcome.v1";
 
+/** Events whose line the transcript already holds as its last line where the conversation is: shown, not stored. */
+const shownWithoutStoring = new WeakSet<object>();
+
+/** Marks `event` as one whose line is shown but not stored again: the transcript already ends with it here. */
+export function showNoticeWithoutStoring(event: object): void {
+	shownWithoutStoring.add(event);
+}
+
+/** Whether `event`'s line is only shown (see {@link showNoticeWithoutStoring}). */
+export function isNoticeShownWithoutStoring(event: object): boolean {
+	return shownWithoutStoring.has(event);
+}
+
 /** The terminal's turn-ending line, with its original prefix (automatic compaction errors have none). */
 export function hostNoticeForEvent(
 	event: AgentSessionEvent,
@@ -32,10 +45,10 @@ export function hostNoticeForEvent(
 					}
 				: undefined;
 		}
-		case "worktree_snapshot_unavailable":
-			return ["not-installed", "not-a-repository", "unborn-head"].includes(event.reason.code ?? "")
-				? undefined
-				: { level: "warning", text: `Warning: ${event.reason.message}` };
+		case "snapshot_saved":
+		case "snapshot_restored":
+		case "snapshot_save_failed":
+			return event.notice === undefined ? undefined : { level: "warning", text: `Warning: ${event.notice}` };
 		default:
 			return undefined;
 	}

@@ -137,7 +137,9 @@ The following table lists the session and agent events emitted on stdout:
 | `task_cleanup_quarantined` | Background task cleanup failed and was quarantined | `taskId`, `resources` |
 | `delivery_overdue` | A background task's completion notice has waited 60 s without reaching its session (once per notice) | `kind` (`"notice"`), `taskId`, `completionId`, `subagentSessionId?`, `agentName?`, `waitedMs` |
 | `delivery_recovered` | A notice reported by `delivery_overdue` reached its session | Same fields as `delivery_overdue`; `waitedMs` is the total wait |
-| `worktree_snapshot_unavailable` | A worktree snapshot couldn't be captured | `reason` |
+| `snapshot_saved` | A worktree snapshot was saved | `reason`, `report`, `notice?` |
+| `snapshot_save_failed` | A worktree snapshot was not saved, conflicted or was skipped; the turn is unaffected. A turn-end failure is reported once per error code until a save succeeds | `reason`, `report`, `notice?` |
+| `snapshot_restored` | The worktree snapshot restore that ran while the session opened, once per session | `report`, `notice?` |
 
 Final assistant messages and tool results include optional `durationMs` timing. On `tool_execution_end`, `durationMs` measures how long `execute()` ran with a monotonic clock; Atomic omits it when the tool didn't run.
 
@@ -305,7 +307,9 @@ type AgentSessionEvent =
       taskId: TaskId;
       resources: readonly ResourceFailure[];
     }
-  | { type: "worktree_snapshot_unavailable"; reason: SerializedWorkspaceError };
+  | { type: "snapshot_saved"; reason: SnapshotSaveReason; report: SnapshotSaveReport; notice?: string }
+  | { type: "snapshot_save_failed"; reason: SnapshotSaveReason; report: SnapshotSaveReport; notice?: string }
+  | { type: "snapshot_restored"; report: SnapshotRestoreReport; notice?: string };
 
 interface DeliveryReportItem {
   kind: "notice"; // a background task's completion notice

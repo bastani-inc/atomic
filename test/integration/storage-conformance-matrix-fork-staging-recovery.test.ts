@@ -125,7 +125,7 @@ for (const backend of storageBackends) {
 		);
 
 		test(
-			"a snapshot entry a compatible older writer stored in chunks stays in chunks; one stored whole stays whole",
+			"an oversized legacy snapshot entry stored in chunks stays in chunks, and one stored whole is chunked cleanly on fork",
 			() =>
 				withScope(async (scope) => {
 					const sourcePrefix = `${scope.prefix}s_`;
@@ -133,15 +133,16 @@ for (const backend of storageBackends) {
 					const source = await SqlSessionStore.open(sourceDb, { prefix: sourcePrefix });
 					await seedSource(source, "src", "older");
 					await seedSource(source, "kept", "whole");
-					// e11, the oversized snapshot entry, in the chunked layout an older writer could leave.
+					// e11, the oversized legacy snapshot entry, in both layouts an older writer could leave:
+					// `src` stored in chunks, and `kept` stored whole (`chunks = 0`).
 					const t = renderStorageIdentifiers("sessions", SESSION_TABLES, sourcePrefix);
-					const json = String(
-						(await sourceDb.get(`SELECT entry_json FROM ${t.entries} WHERE session_id = 'src' AND seq = 11`))!
-							.entry_json,
-					);
-					const bytes = Buffer.from(json, "utf8");
+					const fullSrcJson = JSON.stringify((await source.load("src")).entries[10]);
+					const bytes = Buffer.from(fullSrcJson, "utf8");
 					const parts = Math.ceil(bytes.byteLength / SESSION_ENTRY_CHUNK_BYTES);
+					const fullKeptJson = JSON.stringify((await source.load("kept")).entries[10]);
+					const keptParts = Math.ceil(Buffer.byteLength(fullKeptJson, "utf8") / SESSION_ENTRY_CHUNK_BYTES);
 					await sourceDb.transaction(async (tx) => {
+						await tx.run(`DELETE FROM ${t.entryChunks} WHERE session_id = 'src' AND seq = 11`);
 						await tx.run(
 							`UPDATE ${t.entries} SET entry_json = ?, chunks = ? WHERE session_id = 'src' AND seq = 11`,
 							JSON.stringify({ type: "worktree_snapshot", id: "e11", parentId: "e10" }),
@@ -153,6 +154,11 @@ for (const backend of storageBackends) {
 								idx,
 								bytes.subarray(idx * SESSION_ENTRY_CHUNK_BYTES, (idx + 1) * SESSION_ENTRY_CHUNK_BYTES),
 							);
+						await tx.run(`DELETE FROM ${t.entryChunks} WHERE session_id = 'kept' AND seq = 11`);
+						await tx.run(
+							`UPDATE ${t.entries} SET entry_json = ?, chunks = 0 WHERE session_id = 'kept' AND seq = 11`,
+							fullKeptJson,
+						);
 					});
 					const destPrefix = `${scope.prefix}d_`;
 					const destDb = await scope.connect();
@@ -170,12 +176,13 @@ for (const backend of storageBackends) {
 						streamed.entryChunks.filter((row) => row.seq === 11),
 						original.entryChunks.filter((row) => row.seq === 11),
 					);
-					assert.equal(whole.entries[10]!.chunks, 0, "the snapshot stored whole stays whole");
-					const keptSnapshot = await sourceDb.get(
-						`SELECT entry_json FROM ${t.entries} WHERE session_id = 'kept' AND seq = 11`,
+					assert.equal(
+						whole.entries[10]!.chunks,
+						keptParts,
+						"oversized legacy snapshot entries chunk like other entries",
 					);
-					assert.equal(whole.entries[10]!.entry_json, keptSnapshot!.entry_json);
 					assert.deepEqual((await dest.load("child")).entries[10], (await source.load("src")).entries[10]);
+					assert.deepEqual((await dest.load("whole")).entries[10], (await source.load("kept")).entries[10]);
 				}),
 			SERVER_TIMEOUT_MS,
 		);
@@ -198,13 +205,12 @@ for (const backend of storageBackends) {
 					const staged = await stagedRows(destDb, destPrefix);
 					assert.ok(staged > 5, `the clone staged rows before it stopped (${staged})`);
 
-					// While it is stopped: listings, searches and snapshot collection do not see the child.
+					// While it is stopped: listings and searches do not see the child.
 					assert.deepEqual(await listedIds(dest), ["bystander"]);
 					const listed = [];
 					for await (const summary of dest.list({ includeInternal: true })) listed.push(summary.searchText);
 					assert.ok(listed.every((text) => !text.includes("crash")));
 					assert.equal(await dest.readHeader("child"), undefined);
-					assert.deepEqual(await dest.snapshotBlobs.collectGarbage({ graceSeconds: 0 }), []);
 
 					// Its process stopped. Explicit migration reclaims the lapsed transfer on all backends.
 					await destDb.run(`UPDATE ${stagingTable(destPrefix)} SET size = 0 WHERE kind = 0`);

@@ -34,7 +34,6 @@ import {
 	createSessionInfoEntry,
 	createSessionSummaryEntry,
 	createThinkingLevelChangeEntry,
-	createWorktreeSnapshotEntry,
 	getEntriesWithoutHeader,
 } from "./session-manager-entries.ts";
 import { SessionDeletedError, SessionEntryError } from "./session-manager-errors.js";
@@ -73,7 +72,6 @@ import type {
 	SessionTreeNode,
 	ThinkingLevelChangeEntry,
 	UsageEntry,
-	WorktreeRestoreHostWarning,
 } from "./session-manager-types.ts";
 import {
 	assertValidSessionId,
@@ -95,7 +93,7 @@ import {
 	takeInlineToolOutputEntry,
 } from "./session-tool-output.ts";
 import { applySessionImport, planSessionImport } from "./session-transfer.ts";
-import { adoptInlineSnapshotBlobs, deleteSessionWithSnapshotRefs } from "./session-worktree-snapshots.ts";
+import { isLegacySnapshotEntry, type LegacySqlSweepResult, tombstoneLegacyEntry } from "./snapshots/legacy-cleanup.js";
 import {
 	isStorageTransientError,
 	SessionBlobError,
@@ -151,12 +149,6 @@ import {
 	witnessedIn,
 } from "./storage/session/session-resume.js";
 import { findMostRecentResumable, isBetterMostRecentCandidate } from "./storage/session/session-summary.js";
-import {
-	findWorktreeSnapshotRecords,
-	type StoredWorktreeSnapshotEntry,
-	storeSnapshotIndex,
-	worktreeSnapshotPages,
-} from "./storage/session/snapshot-records.js";
 import type {
 	OversizedSessionEntry,
 	SessionBlob,
@@ -184,13 +176,6 @@ import {
 import { isStorageTransferError, writeChunksAtomically } from "./storage/transfer-files.js";
 import { carryCompletionEvidence, shareCompletionEvidence } from "./tasks/reopened-completion.js";
 import { carriedTransformedPrompt, type SystemMessageWithTransformedPrompt } from "./transformed-system-prompt.ts";
-import { WorkspaceConfigError } from "./worktree-snapshot/errors.ts";
-import type {
-	PathContinuation,
-	WorktreeRootMapping,
-	WorktreeSnapshot,
-	WorktreeUnrestored,
-} from "./worktree-snapshot/types.ts";
 
 /** How many times one append reads the store's new tail and tries again before its failure stands (#4970). */
 const MAX_APPEND_RECONCILES = 3;
@@ -1479,7 +1464,7 @@ export class SessionManager {
 		}
 		await assertSessionNotOpenElsewhere(sessionId, { store: this.store });
 		try {
-			await deleteSessionWithSnapshotRefs(this.store, sessionId);
+			await this.store.delete(sessionId);
 		} catch (error) {
 			if (!(error instanceof SessionNotFoundError)) throw error;
 		}
@@ -1618,7 +1603,7 @@ export class SessionManager {
 			}
 			const snapshot = {
 				...loaded,
-				entries: await adoptInlineSnapshotBlobs(entries, this.store.snapshotBlobs),
+				entries,
 			};
 			const manager = new SessionManager(this.store, cwdOverride ?? snapshot.header.cwd, this.sessionDir);
 			manager.restore(snapshot);
@@ -2455,149 +2440,37 @@ export class SessionManager {
 		});
 	}
 
-	/**
-	 * Record a checkout's snapshot at the current leaf. Pass the snapshot when it is new; omit it to refer to an earlier
-	 * entry's snapshot with the same id (an unchanged capture). `restore` records that the snapshot was restored on
-	 * this host into `root`, and `restoreWarnings` what that restore reported beyond its snapshot record. `unrestored`
-	 * records that a resume continued without restoring the checkout at `root` (#4733). `captureMs` is how long the
-	 * turn's capture took (#4748). `degradedFrom` names the snapshot a resume restored only partly into `root`, which
-	 * stays the checkout's restore target while this entry records the worktree as it is (#4922).
-	 */
-	appendWorktreeSnapshot(
-		root: string,
-		snapshotId: string,
-		snapshot?: WorktreeSnapshot,
-		restore?: WorktreeRootMapping,
-		restoreWarnings: readonly WorktreeRestoreHostWarning[] = [],
-		unrestored?: WorktreeUnrestored,
-		captureMs?: number,
-		degradedFrom?: string,
-		capturedAt?: string,
-		precondition?: () => void,
-	): Promise<string> {
-		return this.runAppend(async () => {
-			precondition?.();
-			if (snapshot !== undefined && snapshot.id !== snapshotId) {
-				throw new WorkspaceConfigError("sdk", "snapshot", "a snapshot whose id is snapshotId");
+	sweepLegacySnapshots(): Promise<LegacySqlSweepResult | undefined> {
+		if (!this.isPersisted() || typeof this.store.sweepLegacySession !== "function") {
+			return Promise.resolve(undefined);
+		}
+		return this.runMutation(async () => {
+			if (!this.isPersisted() || this.deletedFromStore || typeof this.store.sweepLegacySession !== "function") {
+				return undefined;
 			}
-			if (snapshot === undefined && !(await this.hasWorktreeSnapshotRecord(snapshotId))) {
-				throw new WorkspaceConfigError("sdk", "snapshotId", "the id of a snapshot recorded in this session");
+			const result = await this.store.sweepLegacySession(this.sessionId);
+			if (result.epoch !== undefined) {
+				this.historyEpoch = result.epoch;
 			}
-			if (restore !== undefined && (restore.to !== root || restore.snapshotId !== snapshotId)) {
-				throw new WorkspaceConfigError("sdk", "restore", "a mapping to root for snapshotId");
+			if (result.tombstonedEntries > 0) {
+				let changed = false;
+				for (let i = 0; i < this.fileEntries.length; i += 1) {
+					const entry = this.fileEntries[i]!;
+					if (entry.type !== "session" && isLegacySnapshotEntry(entry)) {
+						const tomb = tombstoneLegacyEntry(entry);
+						this.fileEntries[i] = tomb;
+						if (this.byId.get(entry.id) === entry) {
+							this.byId.set(entry.id, tomb);
+						}
+						changed = true;
+					}
+				}
+				if (changed) {
+					this.historyIndex = this.newHistoryIndex();
+				}
 			}
-			if (unrestored !== undefined && (restore !== undefined || unrestored.snapshotId !== snapshotId)) {
-				throw new WorkspaceConfigError("sdk", "unrestored", "an unrestored record of snapshotId without a restore");
-			}
-			if (restore === undefined && restoreWarnings.length > 0) {
-				throw new WorkspaceConfigError("sdk", "restoreWarnings", "warnings recorded together with their restore");
-			}
-			if (
-				degradedFrom !== undefined &&
-				(degradedFrom === snapshotId || !(await this.hasWorktreeSnapshotRecord(degradedFrom)))
-			) {
-				throw new WorkspaceConfigError(
-					"sdk",
-					"degradedFrom",
-					"the id of another snapshot recorded in this session",
-				);
-			}
-			const entry = createWorktreeSnapshotEntry(
-				root,
-				snapshotId,
-				snapshot,
-				restore,
-				restoreWarnings,
-				this.byId,
-				this.leafId,
-				unrestored,
-				captureMs,
-				degradedFrom,
-				capturedAt,
-			);
-			return (await this._appendEntry(entry)).id;
+			return result;
 		});
-	}
-
-	/** Restores recorded on the active branch, oldest first: work recorded under `from` continues under `to`. */
-	getWorktreeRootMappings(): WorktreeRootMapping[] {
-		return this.historyIndex.worktreeRootMappings(this.leafId, this.byId, this.branchLinks);
-	}
-
-	/** Where the session continued instead of checkouts it worked in, on the active branch (#5379). */
-	getWorktreePathContinuations(): PathContinuation[] {
-		return this.historyIndex.worktreePathContinuations(this.leafId, this.byId, this.branchLinks);
-	}
-
-	/**
-	 * The snapshot records this manager holds, by id: every one in the session while it holds the whole history, else
-	 * those its current resume depends on (the latest snapshot of each checkout root on the active branch and the ones
-	 * its restores name) and those its window's entries carry. Use {@link loadWorktreeSnapshotRecords} or
-	 * {@link readWorktreeSnapshotPages} for any other record of the session.
-	 */
-	getWorktreeSnapshotRecords(): Map<string, WorktreeSnapshot> {
-		return this.historyIndex.worktreeSnapshotRecords(this.fileEntries);
-	}
-
-	/**
-	 * The record of each of `ids` the session holds, from the latest entry carrying it on any branch, read from the store
-	 * when this manager does not hold it. An id the session never recorded is left out. Rejects with the store's error
-	 * (`StorageUnavailableError` names its adapter and location) when the store cannot be read.
-	 */
-	async loadWorktreeSnapshotRecords(
-		ids: Iterable<string>,
-		options: { readonly signal?: AbortSignal } = {},
-	): Promise<Map<string, WorktreeSnapshot>> {
-		const held = this.getWorktreeSnapshotRecords();
-		const records = new Map<string, WorktreeSnapshot>();
-		const missing: string[] = [];
-		for (const id of new Set(ids)) {
-			const record = held.get(id);
-			if (record === undefined) missing.push(id);
-			else records.set(id, record);
-		}
-		if (missing.length === 0 || this.hasFullHistory()) return records;
-		for (const [id, record] of await findWorktreeSnapshotRecords(this.captureArchive(), missing, options))
-			records.set(id, record);
-		return records;
-	}
-
-	/**
-	 * The session's `worktree_snapshot` entries, held or stored, a page at a time, as the session stands when the read
-	 * starts: every one in append order, or with `branch` those on the active branch. Pages are not kept by the manager.
-	 * Rejects with the store's error when the store cannot be read.
-	 */
-	readWorktreeSnapshotPages(
-		options: {
-			readonly branch?: boolean;
-			readonly direction?: "forward" | "backward";
-			readonly signal?: AbortSignal;
-		} = {},
-	): AsyncGenerator<readonly StoredWorktreeSnapshotEntry[], void> {
-		const { branch, ...read } = options;
-		if (!branch) return worktreeSnapshotPages(this.captureArchive(), read);
-		const leafSeq = this.leafId === null ? undefined : this.entrySeqs.get(this.leafId);
-		if (leafSeq === undefined) return (async function* () {})();
-		return worktreeSnapshotPages(this.captureArchive(), { ...read, branchLeafSeq: leafSeq });
-	}
-
-	private async hasWorktreeSnapshotRecord(id: string): Promise<boolean> {
-		return (await this.loadWorktreeSnapshotRecords([id])).has(id);
-	}
-
-	/** The latest snapshot of each checkout root on the active branch, keyed by the root it was last recorded under. */
-	getLatestWorktreeSnapshots(): Map<string, WorktreeSnapshot> {
-		const records = this.getWorktreeSnapshotRecords();
-		const latest = new Map<string, WorktreeSnapshot>();
-		for (const { root, snapshotId } of this.historyIndex.worktreeSnapshots(
-			this.leafId,
-			this.byId,
-			this.branchLinks,
-		)) {
-			const snapshot = records.get(snapshotId);
-			if (snapshot) latest.set(root, snapshot);
-		}
-		return latest;
 	}
 
 	/**
@@ -3041,8 +2914,6 @@ export class SessionManager {
 				historyPages(store, sessionId, historyEpoch, lastSeq, options),
 			chunks: (ref: OversizedSessionEntry, signal?: AbortSignal) =>
 				historyChunks(store, sessionId, historyEpoch, ref, { signal }),
-			// Where the store's index places the snapshot entries of this cut, read without the rest of the history (#5554).
-			snapshotIndex: storeSnapshotIndex(store, sessionId, historyEpoch, lastSeq),
 			async *bytes(seq: number, signal?: AbortSignal): AsyncGenerator<Uint8Array, void> {
 				if (seq < 1 || seq > lastSeq) throw new RangeError("Entry is outside the captured session");
 				if (store.readEntrySizes && store.readEntryChunk) {

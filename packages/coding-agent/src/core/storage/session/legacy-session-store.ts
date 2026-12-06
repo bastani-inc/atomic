@@ -2,7 +2,7 @@ import { access, stat } from "node:fs/promises";
 import { isProxy } from "node:util/types";
 import { createSessionCwdMatcherAsync } from "../../../utils/canonical-path.ts";
 import type { SessionEntry } from "../../session-manager-types.ts";
-import type { SnapshotBlobStore } from "../../worktree-snapshot/types.ts";
+import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-stores.js";
 import type { SqliteDatabase } from "../database.js";
 import { openNodeSqliteDatabase } from "../node-sqlite.js";
 import { SessionConflictError, SessionExistsError, SessionNotFoundError } from "./errors.js";
@@ -77,8 +77,8 @@ export class LegacySessionStore implements SessionStore {
 	readonly readChildCatalogCut?: SessionStore["readChildCatalogCut"];
 	readonly readSelectedPage?: SessionStore["readSelectedPage"];
 	readonly readScanPage?: SessionStore["readScanPage"];
-	readonly readSnapshotCut?: SessionStore["readSnapshotCut"];
-	readonly readBranchSnapshotMetadata?: SessionStore["readBranchSnapshotMetadata"];
+	readonly sweepLegacySession?: SessionStore["sweepLegacySession"];
+	readonly sweepLegacyBackground?: SessionStore["sweepLegacyBackground"];
 	readonly listPage?: SessionStore["listPage"];
 	readonly matchSessions?: SessionStore["matchSessions"];
 	/** Legacy sessions found in the database or deleted: neither is ever undone (a deletion is recorded for good). */
@@ -117,15 +117,14 @@ export class LegacySessionStore implements SessionStore {
 					? store.readScanPage!(id, startSeq, endSeq, epoch, limit)
 					: store.readScanPage!(id, startSeq, endSeq, epoch, limit, options);
 			};
-		if (inner.readSnapshotCut)
-			this.readSnapshotCut = async (id, options) => (await this.readStore(id)).readSnapshotCut!(id, options);
-		if (inner.readBranchSnapshotMetadata)
-			this.readBranchSnapshotMetadata = async (ids) => {
-				const candidates = new Map(await inner.readBranchSnapshotMetadata!(ids));
-				// A session absent from the SQL store may still be available in legacy JSONL files.
-				for (const [id, candidate] of candidates) if (candidate === null) candidates.delete(id);
-				return candidates;
+		if (inner.sweepLegacySession)
+			this.sweepLegacySession = async (id) => {
+				if ((await inner.readHeader(id)) === undefined) {
+					return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
+				}
+				return inner.sweepLegacySession!(id);
 			};
+		if (inner.sweepLegacyBackground) this.sweepLegacyBackground = (options) => inner.sweepLegacyBackground!(options);
 		if (inner.readTreeOutline)
 			this.readTreeOutline = async (id, from, to, epoch) =>
 				(await this.readStore(id)).readTreeOutline!(id, from, to, epoch);
@@ -177,11 +176,6 @@ export class LegacySessionStore implements SessionStore {
 
 	get chatRecords(): SessionStore["chatRecords"] {
 		return this.inner.chatRecords;
-	}
-
-	/** The blob table of the wrapped store, so sessions on the default database record snapshots and collect them. */
-	get snapshotBlobs(): SnapshotBlobStore | undefined {
-		return this.inner.snapshotBlobs;
 	}
 
 	create(header: SessionRecordHeader, entries: readonly SessionEntry[]): Promise<SessionWriteResult> {
@@ -390,6 +384,7 @@ export class LegacySessionStore implements SessionStore {
 	}
 
 	async close(): Promise<void> {
+		cancelStoreBackgroundLegacySweep(this);
 		const legacy = this.legacy;
 		const deletions = this.deletions;
 		this.legacy = undefined;

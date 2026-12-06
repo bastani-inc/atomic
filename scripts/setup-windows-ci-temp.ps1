@@ -26,6 +26,17 @@ foreach ($sid in @($user.Value, 'S-1-5-18', 'S-1-5-32-544') | Select-Object -Uni
 }
 Set-Acl -LiteralPath $tempDir -AclObject $acl
 
+# Format-Volume leaves a new NTFS volume's root owned by NETWORK SERVICE, which could give itself the right to rename
+# the folders on it, so Atomic refuses snapshot state folders anywhere on such a volume, for tests as for users. Hand
+# the root of this job's temp volume to Administrators, the fix Atomic's refusal suggests.
+$root = [System.IO.Path]::GetPathRoot($tempDir)
+$rootOwner = (Get-Acl -LiteralPath $root).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+$trustedOwners = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+if ($rootOwner -notin $trustedOwners) {
+    & (Join-Path $env:SystemRoot 'System32\icacls.exe') $root /setowner '*S-1-5-32-544' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not make Administrators the owner of $root (owned by $rootOwner)" }
+}
+
 # Publish only after securing the directory. Descendant fixtures inherit this ACL.
 foreach ($name in @('TEMP', 'TMP', 'TMPDIR')) {
     [Environment]::SetEnvironmentVariable($name, $tempDir, 'Process')

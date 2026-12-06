@@ -14,10 +14,8 @@ import {
 	BlueprintStepFailedError,
 	blueprintNotices,
 	blueprintRepository,
-	describeBlueprints,
 	renderBlueprintContext,
 	runBlueprintBuild,
-	SETUP_COMMAND_ALIAS,
 	setUpResumedBlueprints,
 } from "../src/core/resume/index.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
@@ -149,17 +147,6 @@ describe("blueprint context for the agent (#4588)", () => {
 		assert.match(resumed.context ?? "", /NOT RUN: the global blueprint failed before this one was built/);
 	});
 
-	test("the deprecated alias is listed among the global maintenance steps (#4588)", async () => {
-		mkdirSync(path("repo"), { recursive: true });
-		const layers = await describeBlueprints(
-			[blueprintRepository(repo())],
-			config({ setupCommand: "npm ci" }),
-			"skipped",
-		);
-		const context = renderBlueprintContext(layers) ?? "";
-		assert.match(context, new RegExp(`${SETUP_COMMAND_ALIAS}\\n {5}npm ci`));
-	});
-
 	test("a blueprint with no document for this platform surfaces nothing (#4588)", async () => {
 		write(path("repo", ".atomic", "blueprint.yaml"), `runs-on: macos\nmaintenance: brew install x\n${KNOWLEDGE}`);
 		const resumed = await setUpResumedBlueprints({ restored: [repo()], config: config() });
@@ -185,18 +172,18 @@ describe("blueprint notices for the user (#4588)", () => {
 	test("success, no blueprint and a skipped build say nothing (#4588)", async () => {
 		mkdirSync(path("repo"), { recursive: true });
 		const none = await runBlueprintBuild([blueprintRepository(repo())], config());
-		assert.deepEqual(blueprintNotices(none, false), []);
+		assert.deepEqual(blueprintNotices(none), []);
 		write(path("repo", ".atomic", "blueprint.yaml"), "maintenance: echo ok\n");
 		const skipped = await runBlueprintBuild([blueprintRepository(repo())], config({ trusted: () => false }));
-		assert.deepEqual(blueprintNotices(skipped, false), []);
+		assert.deepEqual(blueprintNotices(skipped), []);
 		const success = await runBlueprintBuild([blueprintRepository(repo())], config());
-		assert.deepEqual(blueprintNotices(success, false), []);
+		assert.deepEqual(blueprintNotices(success), []);
 	});
 
 	test("a repository failure is a Partial warning naming the blueprint and the failing step (#4588)", async () => {
 		write(path("repo", ".atomic", "blueprint.yaml"), "initialize:\n  - name: Install toolchain\n    run: exit 7\n");
 		const outcome = await runBlueprintBuild([blueprintRepository(repo())], config());
-		const notices = blueprintNotices(outcome, false);
+		const notices = blueprintNotices(outcome);
 		assert.equal(notices.length, 1);
 		assert.equal(notices[0]?.type, "warning");
 		assert.match(notices[0]?.message ?? "", /^Partial build: /);
@@ -209,31 +196,16 @@ describe("blueprint notices for the user (#4588)", () => {
 		write(path("agent", "blueprint.yaml"), "initialize:\n  - name: Install tools\n    run: exit 1\n");
 		write(path("repo", ".atomic", "blueprint.yaml"), "maintenance: echo ok\n");
 		const outcome = await runBlueprintBuild([blueprintRepository(repo())], config());
-		const [notice] = blueprintNotices(outcome, false);
+		const [notice] = blueprintNotices(outcome);
 		assert.equal(notice?.type, "warning");
 		assert.match(notice?.message ?? "", /^Blueprint build FAILED: /);
 		assert.match(notice?.message ?? "", /Install tools/);
 		assert.match(notice?.message ?? "", /resumed anyway/);
 	});
 
-	test("the deprecated alias earns one deprecation warning when a build ran (#4588)", async () => {
-		mkdirSync(path("repo"), { recursive: true });
-		const ran = await runBlueprintBuild([blueprintRepository(repo())], config({ setupCommand: "true" }));
-		const notices = blueprintNotices(ran, true);
-		assert.deepEqual(
-			notices.map((notice) => notice.message.startsWith("Deprecation warning: resume.setupCommand is deprecated")),
-			[true],
-		);
-		const skipped = await runBlueprintBuild(
-			[blueprintRepository(repo())],
-			config({ setupCommand: "true", trusted: () => false }),
-		);
-		assert.deepEqual(blueprintNotices(skipped, true), []);
-	});
-
 	test("a clone section earns a warning once it was built (#4588)", async () => {
 		write(path("repo", ".atomic", "blueprint.yaml"), "clone:\n  depth: 1\nmaintenance: echo ok\n");
-		const notices = blueprintNotices(await runBlueprintBuild([blueprintRepository(repo())], config()), false);
+		const notices = blueprintNotices(await runBlueprintBuild([blueprintRepository(repo())], config()));
 		assert.equal(notices.length, 1);
 		assert.match(notices[0]?.message ?? "", /'clone' is ignored/);
 	});

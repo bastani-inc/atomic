@@ -214,7 +214,7 @@ const {
 	untrackDetachedChildPid,
 } = await import("../src/utils/shell.js");
 const { renameWithRetry } = await import("../src/core/rename-retry.ts");
-const { runGit, setWorktreeSnapshotGit } = await import("../src/core/worktree-snapshot/git.ts");
+const { runGit, setWorktreeSnapshotGit } = await import("../src/core/resume/git.ts");
 
 const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
 const tempDirs: string[] = [];

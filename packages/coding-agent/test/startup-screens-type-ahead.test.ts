@@ -57,7 +57,7 @@ const { consumeStartupInput, startEarlyInputCapture } = await import("../src/mai
 const { runFirstTimeSetup } = await import("../src/main-first-time-setup.ts");
 const { showStartupInput } = await import("../src/cli/startup-ui.ts");
 const { showDeprecationWarnings } = await import("../src/migrations.ts");
-const { confirmStartupQuestion, promptForDirtyCheckout } = await import("../src/main-session.ts");
+const { confirmStartupQuestion, promptForMissingSessionCwd } = await import("../src/main-session.ts");
 const { selectSession } = await import("../src/cli/session-picker.ts");
 const { initTheme } = await import("../src/modes/interactive/theme/theme.js");
 
@@ -183,10 +183,7 @@ test.each(["setup", "selector"])("keeps keys typed while a startup %s closes (#5
 	const answer =
 		kind === "setup"
 			? runFirstTimeSetup("interactive", settingsManager, capture)
-			: promptForDirtyCheckout(
-					{ checkout: "/a", recordedRoot: "/b", snapshotId: "0123456789abcdef" },
-					settingsManager,
-				);
+			: promptForMissingSessionCwd({ sessionCwd: "/a", fallbackCwd: "/b" }, settingsManager);
 	if (kind === "setup") await press(ENTER);
 	await press(ENTER, "XYZ");
 	await answer;
@@ -215,10 +212,7 @@ test.each(["timeout", "abort", "escape"])(
 			timeout: ending === "timeout" ? 100 : undefined,
 			signal: controller.signal,
 		});
-		const choice = promptForDirtyCheckout(
-			{ checkout: "/a", recordedRoot: "/b", snapshotId: "0123456789abcdef" },
-			settingsManager,
-		);
+		const choice = promptForMissingSessionCwd({ sessionCwd: "/a", fallbackCwd: "/b" }, settingsManager);
 		await press("hello");
 		if (ending === "abort") controller.abort();
 		if (ending === "escape") await press("\x1b[27u");
@@ -236,12 +230,9 @@ test.each(["timeout", "abort", "escape"])(
 test("keeps line breaks typed into a startup choice (#5241)", async () => {
 	const stdin = new FakeStdin();
 	const capture = startCapture(stdin);
-	const choice = promptForDirtyCheckout(
-		{ checkout: "/a", recordedRoot: "/b", snapshotId: "0123456789abcdef" },
-		settingsManager,
-	);
+	const choice = promptForMissingSessionCwd({ sessionCwd: "/a", fallbackCwd: "/b" }, settingsManager);
 	await press("fix bug", ENTER, "add tests", DOWN, ENTER);
-	assert.equal(await choice, "use");
+	assert.equal(await choice, "fork");
 	assert.equal(consumeStartupInput(capture).text, "fix bug\nadd tests");
 });
 
@@ -326,16 +317,13 @@ test("the dirty-checkout question keeps type-ahead, explains how to answer, and 
 	const capture = startCapture(stdin);
 	stdin.emit("reply with PONG\r");
 
-	const choice = promptForDirtyCheckout(
-		{ checkout: "/a", recordedRoot: "/b", snapshotId: "0123456789abcdef" },
-		settingsManager,
-	);
+	const choice = promptForMissingSessionCwd({ sessionCwd: "/a", fallbackCwd: "/b" }, settingsManager);
 	await press("typed", ENTER);
 	assert.equal(await settled(choice), false, "Enter after typed text does not answer the question");
 	const notice = (await focused()).render(160).join("\n");
 
 	await press(DOWN, UP, ENTER);
-	assert.equal(await choice, "restore");
+	assert.equal(await choice, "continue");
 	assert.ok(notice.includes("Answer with ↑↓ and Enter;"));
 	assert.deepEqual(consumeStartupInput(capture), {
 		text: "reply with PONG\ntyped",

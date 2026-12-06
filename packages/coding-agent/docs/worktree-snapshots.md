@@ -1,122 +1,548 @@
 ---
 title: "Save and restore worktree snapshots"
 sidebarTitle: "Worktree snapshots"
-description: "How Atomic automatically saves and restores Git checkout state, excludes secrets, handles partial restores, and cleans up old worktrees."
+description: "Turn on disk-image worktree snapshots, save and restore workspaces across machines on the same OS, roll back or fork chains, and speed up saves on Linux."
 ---
 
-Atomic automatically records the state of every Git checkout a session modifies. When you resume on another machine—or after a local checkout is deleted, reset, or moved—Atomic restores the exact repository files without touching your existing checkouts.
+Turn worktree snapshots on with one setting (`snapshots.on`, or `atomic snapshots on --storage URL`): Atomic saves your worktree automatically—including uncommitted edits, untracked files, and build outputs—and waking a session on another machine of the same operating system restores those files so you can keep working, roll back, or fork without losing changes. Use this guide to turn snapshots on, run daily save, restore, rollback, and fork workflows, and speed up saves on Linux.
+
+This page is a task guide for day-to-day workflows. For cloud storage setup, roles, and encryption, see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage). For SDK functions, RPC commands, platform internals, error codes, and 0.10.x migration details, see [Worktree snapshots reference](/worktree-snapshots/reference).
 
 <Columns cols={2}>
-  <Card title="Resume on any machine" href="/guides/resume-on-any-machine">
-    Share a PostgreSQL store across machines and rebuild dependencies with environment blueprints.
+  <Card title="Configure snapshot storage" href="/worktree-snapshots/cloud-storage">
+    Set up Azure Blob or ADLS Gen2, Amazon S3, Google Cloud Storage, or local `file://` storage, credentials, and encryption.
   </Card>
   <Card title="Worktree snapshots reference" href="/worktree-snapshots/reference">
-    SDK capture and restore APIs, WorkspaceError classes, 25-file environment hash list, leases, and garbage collection.
+    CLI/SDK/RPC mapping, SDK functions, mount-helper protocol, platform details, `SnapshotError` codes, and storage layout.
   </Card>
 </Columns>
 
-## What snapshots save and when they run
+## How disk-image snapshots work
 
-Snapshots require a Git checkout with at least one commit and a SQL database store (local SQLite by default, or shared PostgreSQL; see [Storage](/storage)). Directories outside Git repositories, JSONL directories, and in-memory sessions do not capture snapshots.
+Disk-image snapshots use the block-level diff format from Cognition's open-source [blockdiff](https://github.com/CognitionAI/blockdiff) ([design post](https://cognition.com/blog/blockdiff)), and follow the design that post describes:
 
-At the end of any turn that runs `bash`, `edit`, `write`, `powershell`, or an extension tool that writes files, Atomic captures the session's working directory and any checkout modified by `edit` or `write`:
+1. **One prepared base image per repository and OS:** Atomic builds one shared sparse disk image holding a checkout and installed dependencies, stores it once as a compact `.bdiff`, and caches a verified read-only copy on each machine running that OS.
+2. **Copy-on-write worktrees:** Initializing or restoring a worktree makes a copy-on-write copy of the cached base image so each worktree gets its own writable disk image without duplicating unchanged blocks.
+3. **Block-level diffs (`BDIFFv1`):** Each save compares the worktree image against its base using Cognition's open `BDIFFv1` format, groups changed 4 KiB blocks into 8 MiB zstd-compressed chunks, and uploads only new chunks.
+4. **Stacked generations and compare-and-swap heads:** Every save adds a new generation without erasing earlier ones (so rollbacks and forks never alter prior history) and advances the chain head atomically by compare-and-swap (CAS), preventing two machines from silently overwriting each other.
 
-- **Working tree and branch state.** Your branch, `HEAD` commit, and full working tree are captured through a private Git index so your own staging area, branch, and files are never altered.
-- **Unpushed commits.** Commits reachable from `HEAD` that have not been pushed to any remote travel with the session as a compact Git bundle.
-- **Incremental deltas.** Changes are stored as deduplicated binary patches in the session database (split into 1 MiB chunks automatically), restarting from `HEAD` every `snapshots.fullEvery` snapshots.
-- **Dependency fingerprint.** A hash of root-level lockfiles and toolchain files lets Atomic match restored worktrees that already have the right dependencies installed. See [Environment fingerprint](/worktree-snapshots/reference#environment-fingerprint).
+Atomic differs from whole-VM snapshot systems in three intentional ways:
 
-If `HEAD`, the working tree, and the list of excluded files have not changed since the last turn, Atomic links to the previous snapshot instead of writing a duplicate. Subagents share their parent's store and capture snapshots too. If a path cannot be read (for example due to permissions or a symlink loop), capture skips that checkout with a warning instead of failing your turn.
+- **Per-worktree images, not whole machines or processes:** Atomic snapshots only the mounted worktree disk image, leaving the host OS and your home directory separate; after a wake, dev servers, watchers, and background shells must be restarted (you can automate startup through `.atomic/blueprint.yaml` or extension `session_start` hooks).
+- **Opt-in by default:** Snapshots stay off on fresh installs and after upgrading from Atomic 0.10.x until you turn them on with an explicit `snapshots.storage` location, so Atomic never creates disk images or uploads workspace files unasked.
+- **Same-OS restore only:** Because each disk image carries a native filesystem (`xfs-raw` on Linux, `vhdx-ntfs` on Windows, `apfs-sparseimage` on macOS) for byte-for-byte fidelity, a snapshot restores only on the same operating system (`os-mismatch` continues conversation-only).
 
-A restore reproduces exact Git file content rather than host-specific worktree encodings. For example, a Windows checkout using CRLF with `core.autocrlf=true` restores on Linux with identical Git file content and LF endings, accompanied by a filter notice.
+Snapshots save a worktree that `atomic snapshots init` created inside a disk image; they don't save an ordinary `git clone` checkout. To move work in progress into a snapshot-backed worktree, commit and push it first, then create a prepared base from that branch (`--ref BRANCH`).
 
-## What is left out {#what-is-left-out}
+**Session storage** (SQLite or PostgreSQL) keeps conversations and a small pointer to each snapshot. **Snapshot storage** (`snapshots.storage`) keeps prepared bases, chunked diffs, manifests, and chain heads. Snapshot data never goes into SQLite or PostgreSQL.
 
-<Warning>
-**Built-in secret deny list (cannot be overridden).** Atomic never captures `.env*` (including `.env.example` and `.env.template`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `credentials`, `credentials.json`, `.netrc`, `_netrc`, `.git-credentials`, `.pgpass`, or private SSH key files (any extensionless `id_*` file, plus `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `id_mldsa*`, and `id_xmss*` regardless of suffix, excluding `.pub` public keys).
-
-These rules match **case-insensitively at any directory depth** and run before `.atomic/snapshot-ignore` and `git add -f`. You cannot re-include a denied file with `!` negation rules. If an unpushed commit modifies a denied path, the unpushed-commit bundle is omitted too.
-</Warning>
-
-Atomic also excludes:
-
-- **Git-ignored files.** Files matched by `.gitignore`, `.git/info/exclude`, or global excludes are omitted unless staged with `git add -f` (staging overrides `.gitignore`, never the secret deny list).
-- **Project snapshot excludes.** Add `.atomic/snapshot-ignore` at the repository root using `.gitignore` syntax (respects the repository's `core.ignorecase` setting).
-- **Untracked and oversized files.** Untracked files when `snapshots.includeUntracked` is `false`, files larger than `snapshots.maxFileBytes` (default 5 MiB), and files or unpushed bundles exceeding `snapshots.maxSnapshotBytes` (default 50 MiB).
-- **Nested repositories and submodules.** Untracked nested Git repositories are omitted. For submodules, snapshots record only the checked-out submodule commit and do not check submodules out on restore; commit and push submodule changes so they travel cleanly.
-
-Tracked files that are ignored or denied keep their `HEAD` content in the snapshot, and any local edits to them are reported as omitted.
-
-## Resuming and automatic restore {#resuming}
-
-When you resume a session, Atomic checks every checkout the session recorded a snapshot for—not only its working directory—and adopts any newer capture made by a finished subagent in the same store:
-
-| Local state on resume | What Atomic does |
-| --- | --- |
-| Matching local checkout (or same local checkout with your edits) | Resumes in place without touching your files |
-| Original checkout is available again and no new work was saved in a restored worktree | Returns to the original checkout |
-| Missing checkout, different clone, or drifted secondary checkout | Restores into `~/.atomic/agent/worktree-snapshots/worktrees/` with a one-line notice |
-
-Secondary checkouts restore concurrently (up to 4 at a time) and never block a resume. If a secondary checkout cannot be restored, Atomic skips it with a warning and continues opening the session.
-
-Comparing a checkout with its snapshot reads the whole working tree. When the comparison finds the checkout exactly as the snapshot recorded it, Atomic keeps the result in the checkout's Git directory (`atomic-verified-checkout.json` and `atomic-verified-checkout.index`). Later resumes on the same machine, including their background session process, subagents that fork the session, and `/resume`, use that result instead of comparing again. Atomic uses it only while `git status` shows no changed file and no new untracked file, and the ignore, attribute, and Git configuration files, the files staged although ignored, Git's version and `GIT_` environment variables, and the snapshot settings are as they were. It does not keep a result on Windows, with Git older than 2.42, while `GIT_ATTR_SOURCE` or `attr.tree` is set, or for a checkout with submodules, files marked `assume-unchanged` or `skip-worktree`, or a filter other than Git LFS's. To make the next resume compare again, delete `atomic-verified-checkout.json`.
-
-### Recovering from a partial restore {#snapshots-restored-only-partly}
-
-A resume always opens your conversation even when a snapshot cannot be rebuilt identically (for example, because an unpushed commit touched a denied file, a remote is unreachable, or a patch conflicts). Atomic restores the closest reachable state in order:
-
-1. The recorded `HEAD` with every patch that applies cleanly.
-2. Otherwise, the closest fetchable commit (the pushed base commit, an earlier snapshot of the checkout, or the branch tip).
-3. Otherwise, Atomic continues in the session's recorded directory (or the launch directory) without modifying any files.
-
-Atomic prints a notice explaining what is missing and how to fix it (such as pushing missing commits from the original machine and resuming again). It keeps retrying the original snapshot for up to 30 days, and any edits you make in the partial worktree carry over automatically once a full restore succeeds (or are saved under `refs/atomic/degraded-work/<snapshot>` with a merge command if they conflict). See [Partial restore recovery](/worktree-snapshots/reference#partial-restore-recovery) for SDK controls.
-
-### Restored worktrees {#restored-worktrees}
-
-Restored worktrees live under `~/.atomic/agent/worktree-snapshots/worktrees/<repository>-<n>` and share one Git object store per repository. Checkouts that share the same repository remotes share a pool; repositories with no remotes are never pooled so ignored files cannot cross between unrelated projects.
-
-If another Atomic is restoring the same repository, the resume shows a waiting notice. After a crash, it can continue right away if Atomic can tell the process that held the repository lock is gone. A lock from an older Atomic version or a different machine still has to go 30 seconds without a refresh before it can be reclaimed.
-
-If Atomic was killed while Git was moving a restored checkout into place, a retry only uses that path after it verifies the old move has stopped. If the move already put files there, Atomic leaves them alone and can repair the checkout's Git registration during cleanup. If it cannot verify the old move, choose a fresh destination. Older versions sharing the same snapshot store do not honor this protection; upgrade them before retrying into the same destination.
-
-- **Warm reuse.** When restoring, Atomic reuses a clean idle worktree of the same repository—preferring one with the same dependency fingerprint—so ignored folders like `node_modules`, `target`, or `.venv` stay intact. Excess clean idle worktrees above `snapshots.pool.maxIdlePerRepository` are removed automatically, while any worktree with unrecorded edits or excluded files (such as `.env`) is preserved.
-- **Non-interactive fetches and Git LFS.** Restore fetches never hang waiting for terminal input (SSH runs in batch mode with a 15-second connect timeout; run `git ls-remote <remote>` once interactively if a host key or passphrase is needed). Missing Git LFS objects download automatically—up to **2 in parallel per session resume**—leaving unavailable files as pointers with a warning.
-- **Cleanup and refs.** Atomic tracks snapshot commits under `refs/atomic/snapshots/` so `git gc` preserves them without affecting `git push`, and cleans up unused snapshot blobs automatically in the background. See [Worktree snapshots reference](/worktree-snapshots/reference) for lease rules, ref cleanup commands, and garbage collection internals.
-
-## Inspecting snapshots {#inspecting-snapshots}
-
-Run `/session snapshot` inside a session to inspect the latest snapshot for each checkout (branch, `HEAD`, omissions, and a `git diff --stat` when available locally), the last capture time, and the **Last resume** timing breakdown:
+Worktree snapshots are **off by default** on fresh installs and after upgrading from Atomic 0.10.x (a leftover 0.10.x `snapshots.enabled` key is ignored and never turns snapshots on). Across every surface (`settings.json`, CLI, environment variables, SDK, and RPC), snapshots are effectively on only when you request them on **and** configure valid `snapshots.storage` with resolvable credentials. If snapshots are requested on without valid storage, Atomic writes no snapshot data anywhere, shows one plain notice naming the enabling surface and its fix, and continues the session normally:
 
 ```text
-Last resume
-
-  restored /work/app in 18.5 s (fetch 9.9 full, materialize 1.4, LFS 6.0, verify 0.2)
-  blueprint 41.9 s (npm install 8.6, Build 33.3)
-  ready after 62.8 s
+Requested: on (global settings: ~/.atomic/agent/settings.json) · Storage: not configured · Snapshots: off, nothing is being saved
 ```
 
-Set `ATOMIC_TIMING=1` to print the same summary to stderr when running `atomic --session <id>`.
+Running `atomic snapshots status` in a folder that isn't a snapshot worktree yet tells you plainly that nothing in that folder is saved and prints the `base create` and `init` commands to set one up, whether snapshots are on or off.
 
-To move a session with its snapshots as a single file, run [`/export <file>.jsonl`](/sessions#session-commands) and import it elsewhere with `--import` or `/import`. `/share` omits snapshot blobs from uploaded gists. For multi-session backups, see [Exporting and importing sessions](/storage#exporting-and-importing-sessions).
+## Before you begin
 
-## Settings
+Before turning worktree snapshots on, confirm you have:
 
-Configure `snapshots.*` in `~/.atomic/agent/settings.json` or a trusted project's `.atomic/settings.json`:
+- Atomic 0.11.0 or later installed on every machine that saves or restores snapshots.
+- An explicit snapshot storage location (Azure Blob Storage or Azure Data Lake Storage Gen2 (ADLS Gen2), Amazon S3 or an S3-compatible store, Google Cloud Storage, or a local `file://` directory).
+- Mount permissions for your operating system: root (`sudo -n`) or `snapshots.mountHelper` on Linux, an Administrator shell or `snapshots.mountHelper` on Windows, or standard unprivileged `hdiutil` on macOS.
+- On Linux, `git` and the `xfsprogs` package (`mkfs.xfs`), which minimal images such as containers often leave out. Install them with `sudo apt-get update && sudo apt-get install -y git xfsprogs` on Debian and Ubuntu, `sudo dnf install -y git xfsprogs` on Fedora and RHEL, or `apk add git xfsprogs` on Alpine. A container also needs access to loop devices; see [Run snapshots in a container](#containers).
 
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `snapshots.enabled` | `true` | Capture worktree snapshots after file-writing turns |
-| `snapshots.includeUntracked` | `true` | Include non-ignored untracked files |
-| `snapshots.maxFileBytes` | `5242880` (5 MiB) | Largest single file captured (positive integer) |
-| `snapshots.maxSnapshotBytes` | `52428800` (50 MiB) | Largest total snapshot or unpushed bundle size (positive integer) |
-| `snapshots.fullEvery` | `10` | Restart patch chain from `HEAD` after this many incremental snapshots |
-| `snapshots.autoCollect` | `true` | Run background snapshot garbage collection |
-| `snapshots.collectIntervalSeconds` | `3600` (1 hour) | Minimum interval between automatic garbage collection runs |
-| `snapshots.graceSeconds` | `3600` (1 hour) | Protect newly written blobs for this many seconds (`0` disables grace window) |
-| `snapshots.pool.maxIdlePerRepository` | `2` | Maximum clean idle restored worktrees kept per repository (`0` keeps none) |
+## Turn snapshots on
+
+Snapshots require an explicit storage URL. Never put credentials or Shared Access Signature (SAS) tokens in `settings.json` or storage URLs; see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+
+A running session decides whether to save at the end of a turn with the snapshot settings it opened with: turning snapshots on from another shell (or by editing `settings.json`) starts turn-end saves in sessions opened afterwards, or after `/reload`. Saves at session end, and turning snapshots off, use the current settings.
+
+Settings resolve from highest to lowest precedence across surfaces: **RPC** (`set_snapshots`) → **SDK** (`createAgentSession({ snapshots })`) → **CLI flags** (`--snapshots*`) → **environment variables** (`ATOMIC_SNAPSHOTS*`) → **trusted project `.atomic/settings.json`** → **global `~/.atomic/agent/settings.json`** → **default (off)**.
+
+In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure storage account name, `BUCKET_NAME` with your S3 bucket name, or `USERNAME` with your Windows user name (or choose any absolute local path for `file://`).
+
+<Tabs>
+  <Tab title="CLI">
+    1. Turn snapshots on in global settings (add `--project` to save in `.atomic/settings.json`):
+
+       ```bash
+       # Local directory on one machine (Linux/macOS;
+       # on Windows use file:///C:/Users/USERNAME/atomic-snapshots):
+       atomic snapshots on --storage "file://$HOME/atomic-snapshots"
+
+       # Or cloud object storage (Azure Blob, Amazon S3, or Google Cloud Storage):
+       atomic snapshots on \
+         --storage az://ACCOUNT_NAME/atomic-snapshots/team-a
+       ```
+
+    2. Check the storage, and check that this machine can mount worktree images:
+
+       ```bash
+       atomic snapshots status --check
+       ```
+
+       `--check` writes and reads back one object in the storage, then makes, mounts, detaches, and deletes a small test disk image in `snapshots.imageDir`. Confirm that it prints `Check: ok` and exits `0`. If it prints `Mount check: failed`, that line names what's missing and how to fix it; in a container, see [Run snapshots in a container](#containers). `atomic snapshots on` runs the same checks and prints a warning for each one that fails.
+
+    3. Optional: Override settings for one run without editing `settings.json`, or turn snapshots off later:
+
+       ```bash
+       atomic --snapshots \
+         --snapshots-storage s3://BUCKET_NAME/atomic-snapshots
+       atomic --no-snapshots
+       atomic snapshots off
+       ```
+  </Tab>
+  <Tab title="settings.json">
+    Add `snapshots.on` and `snapshots.storage` to `~/.atomic/agent/settings.json` (or `.atomic/settings.json` in a trusted project), then run `atomic snapshots status --check`:
+
+    ```json
+    {
+      "snapshots": {
+        "on": true,
+        "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a"
+      }
+    }
+    ```
+  </Tab>
+  <Tab title="Environment">
+    Export the snapshot environment variables before starting Atomic, then run `atomic snapshots status --check`:
+
+    ```bash
+    export ATOMIC_SNAPSHOTS=1
+    export ATOMIC_SNAPSHOTS_STORAGE="az://ACCOUNT_NAME/atomic-snapshots/team-a"
+    ```
+
+    On hosted machines running inside untrusted workspaces, set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` so Atomic ignores project and global `settings.json` files completely.
+  </Tab>
+  <Tab title="TypeScript SDK">
+    Pass `snapshots` when creating a session:
+
+    ```typescript
+    import { createAgentSession } from "@bastani/atomic";
+
+    const { session, snapshotRestore } = await createAgentSession({
+      snapshots: {
+        on: true,
+        storage: "az://ACCOUNT_NAME/atomic-snapshots/team-a",
+      },
+    });
+    ```
+  </Tab>
+  <Tab title="RPC">
+    Configure snapshots for the active RPC session (pass `"persist": true` to write `settings.json`):
+
+    ```json
+    {
+      "id": "1",
+      "type": "set_snapshots",
+      "on": true,
+      "storage": "az://ACCOUNT_NAME/atomic-snapshots/team-a"
+    }
+    { "id": "2", "type": "get_state" }
+    ```
+  </Tab>
+</Tabs>
+
+To share read-only prepared bases across many workspaces or tenants, point `snapshots.baseStorage` (`ATOMIC_SNAPSHOTS_BASE_STORAGE` or `--snapshots-base-storage`) at a shared read-only base store so each per-session prefix stores only diffs.
+
+## Save, restore, roll back, and fork
+
+Follow these procedures for prepared bases, daily saves, restores, rollbacks, and forks.
+
+### Prepare a base and initialize a worktree
+
+1. Build and upload a prepared repository base image once for your repository and operating system:
+
+   ```bash
+   atomic snapshots base create \
+     --repo https://github.com/ORG_NAME/REPO_NAME.git \
+     --ref BRANCH
+   ```
+
+   Replace `ORG_NAME` and `REPO_NAME` with your repository owner and name, and `BRANCH` with a branch, tag, or commit SHA (such as `main`). Each step prints on stderr, and stdout prints `created base BASE_ID (...)`, where `BASE_ID` looks like `base-9f2a...`.
+
+   Running the same command again while `BRANCH` points at the same commit prints `reused base BASE_ID, prepared before from commit COMMIT (...)` without hashing or uploading another image (for the same storage, OS, architecture, `--size`, and `--env-hash`, when client-side encryption is off).
+
+2. Optional: Pre-warm the local base cache on another machine before opening a session, or verify cached bases on disk:
+
+   ```bash
+   atomic snapshots base ensure BASE_ID
+   atomic snapshots base verify
+   ```
+
+3. From outside the target folder, initialize the worktree and then change into it after the mount finishes:
+
+   ```bash
+   atomic snapshots init --base BASE_ID --worktree "$HOME/work/REPO_NAME"
+   cd "$HOME/work/REPO_NAME"
+   ```
+
+   Replace `REPO_NAME` with an empty or non-existent directory name. On Linux and macOS, always run `cd` **after** `init`, `restore --into`, or `fork --into` finishes so your shell isn't pinned to the covered folder underneath.
+
+   Confirm that `atomic snapshots init` prints `initialized worktree on chain ...` and `atomic snapshots status` reports the active chain and image format.
+
+### Save and inspect snapshots {#inspecting-snapshots}
+
+Save the worktree at any quiet point (when no agent turn is running):
+
+1. Run `atomic snapshots save` according to your operating system:
+
+   - **Linux (reflink image folder: XFS `reflink=1` or btrfs):** Run inside the worktree:
+
+     ```bash
+     atomic snapshots save
+     ```
+
+   - **Linux (non-reflink image folder: ext4, XFS `reflink=0`, tmpfs):** Run `atomic snapshots save` from outside (`--worktree DIR`) or inside the worktree. When nothing uses the worktree, Atomic detaches the image, saves, and mounts it again. When your shell or another program is inside, Atomic pauses the worktree for at most 10 seconds to copy its image and saves from the copy; if the copy can't finish in time or lacks room, `save` fails with `busy` naming blocking programs as `name (pid N)` and printing `cd PARENT_DIR && atomic snapshots save ... --worktree WORKTREE_DIR`.
+   - **Windows:** Run `atomic snapshots save` from a PowerShell prompt inside the worktree (succeeds when no other program holds a file or folder handle inside it), or from outside with `--worktree WORKTREE_DIR` (for example `C:\Users\USERNAME\work\REPO_NAME`). If another program (`cmd.exe`, Git Bash, an editor, a dev server, or a watcher) holds the worktree open, `save` refuses with `busy` without detaching: programs holding open files or running from inside the worktree are named as `name (pid N)`, while a shell, editor, or watcher holding only a folder handle can't be enumerated by Windows Restart Manager, so the error prints a hint naming those common causes instead. Close them and run from outside, or pass `--force` to detach anyway.
+   - **macOS:** Close any shells, editors, or dev servers inside the worktree (a shell inside the folder holds an open working-directory handle that blocks `hdiutil detach` with `busy`, naming processes as `name (pid N)`), and run `save` from outside:
+
+     ```bash
+     atomic snapshots save --worktree "$HOME/work/REPO_NAME"
+     ```
+
+   Replace `REPO_NAME` with your worktree folder name. On Windows and macOS, passing `--force` detaches the image even while programs are using the folder—those programs then keep dead handles and fail writes until restarted, and `save --force` prints any identified cut-off programs (`name (pid N)`) on stderr (`--force` has no effect on Linux).
+
+   While a save has the image detached, a program that writes into the worktree folder gets a permission error on Linux and macOS: Atomic keeps the folder under the image read-only, so nothing lands where mounting the image again would hide it. If something writes there anyway (a program running as root, or any program on Windows), the save takes it out before it mounts the image again and keeps it next to the worktree, in a new folder only you can open named `.REPO_NAME.written-while-detached-XXXXXX` (with a numbered subfolder for each look the save took, so a file written twice keeps both copies). It isn't put into the worktree, so saves don't include it. The save prints a warning that names that folder, the entries in it, and the command to look at them (`ls -la FOLDER`, or `Get-ChildItem -Force -LiteralPath FOLDER` on Windows); move what you want to keep into the worktree. An entry the save can't take out stays hidden under the worktree, and the warning names it with how to reach it (on Linux, so does a save that couldn't check that folder right after mounting the worktree again): leave the worktree, unmount it (`sudo umount WORKTREE_DIR` on Linux, `hdiutil detach WORKTREE_DIR` on macOS), move the entry out, then mount the worktree again with `cd PARENT_DIR && atomic snapshots restore --into WORKTREE_DIR`. If something keeps writing into the folder for the whole save, or (on Windows, which mounts a volume only at an empty folder) writes there just before the save mounts the worktree again, the save leaves the worktree detached and fails with `not-mounted`. The error names what is in the folder and where the save kept the rest; stop the program writing there, move everything in the folder aside, then run the `atomic snapshots restore --chain CHAIN_ID --into WORKTREE_DIR` command it prints. The worktree image still holds every change, and no file is lost.
+
+   Confirm that `save` prints a `saved` line (on the first standalone save without a configured chain, Atomic mints a `chain-HEX` ID):
+
+   ```text
+   saved snap-01j... on chain chain-7c3f... generation 1 (metadata-only), 4.2 KiB uploaded; restore elsewhere with: atomic snapshots restore --chain chain-7c3f... --into <empty-folder>
+   ```
+
+   If no file changed since the last save, `save` returns `unchanged: true` with zero bytes uploaded and the same generation, without pausing or detaching the worktree.
+
+2. Inspect status, storage connectivity, or session snapshot timings:
+
+   ```bash
+   atomic snapshots status
+   atomic snapshots status --check
+   atomic snapshots status --json
+   ```
+
+   Inside an interactive session, run `/session snapshot`. Confirm that `atomic snapshots status` reports `Snapshots: on` and your latest generation.
+
+**Session-end saves:** When you quit Atomic (`/quit`) or an `atomic -p` run ends inside a snapshot worktree, Atomic saves the worktree and keeps it mounted:
+
+- **Extension shutdown hooks:** If that save detaches the worktree and Atomic can't confirm that it's mounted again afterward, Atomic skips the shutdown hooks of extensions you added, so the files they write don't land in the folder under the worktree. Atomic's own extensions still run their hooks. Atomic prints what failed and the command that mounts the worktree again (`cd PARENT_DIR && atomic snapshots restore --chain CHAIN --into WORKTREE_DIR`), and keeps a line in the session that names the skipped extensions. If the worktree is mounted again before those hooks run, they run as usual. If Atomic can't tell whether the worktree is mounted (a custom mount controller that doesn't report it), it skips those hooks too, even when the session ends before anything was detached.
+- **Linux:** Trims free space (`fstrim`) before detaching or copying (and before any save when deleted files take 256 MiB or more, so deleting a large file after `image-too-large` lets the next save succeed). When `snapshots.imageDir` can't make a quick copy, Atomic detaches the worktree for the save and mounts it again; if your shell or another program is inside, it pauses the worktree for at most 10 seconds to copy the image, resumes it, and saves from the copy.
+- **macOS and Windows:** Detaches even while Atomic, the processes that started it (your shell and any launcher in between), and processes it started are inside the worktree, then prints the command to re-enter the folder (`cd 'WORKTREE_DIR'`, or PowerShell `Set-Location -LiteralPath 'WORKTREE_DIR'` on Windows). Any other program holding the worktree still stops the save with `busy`. On Windows, a program that only has a folder in the worktree open, as its current folder or to watch it, isn't named when the save can't detach the worktree; Atomic then says that an extension running in Atomic, with its process ID, may be watching a folder there. Every command Atomic prints on Windows is a PowerShell command that works in Windows PowerShell 5.1 and PowerShell 7.
 
 <Note>
-Invalid values for the capture and collection settings (`enabled` through `graceSeconds`) fail immediately before running Git. `snapshots.pool.maxIdlePerRepository` accepts `0` or any positive integer and silently falls back to `2` if invalid.
+Avoid setting `snapshots.chain` in global `~/.atomic/agent/settings.json`, because one global chain makes unrelated repositories share a single chain head. Let standalone saves mint a per-worktree chain, set `snapshots.chain` in a trusted project's `.atomic/settings.json`, or pass `--chain` / `ATOMIC_SNAPSHOTS_CHAIN` from a host.
 </Note>
 
-See [Snapshots settings](/settings#snapshots) for schema details, and [Worktree snapshots reference](/worktree-snapshots/reference) for SDK APIs, error classes, and storage internals.
+### Restore safely and roll back
+
+Snapshots restore only onto a machine running the **same operating system** (`os-mismatch` continues conversation-only). Restoring never discards unsaved local edits silently: automatic session open keeps local files untouched (`kept`), and explicit `restore` or `rollback` requires `--force` to discard unsaved edits (or `atomic snapshots fork --new-chain` to keep them on a separate chain).
+
+To restore a chain into a folder on another machine (or after releasing the original worktree):
+
+1. Run `restore` from outside the target folder:
+
+   ```bash
+   atomic snapshots restore --chain CHAIN_ID --into "$HOME/work/REPO_NAME"
+   ```
+
+   Replace `CHAIN_ID` with the chain ID printed by `save` or `status`, and `REPO_NAME` with your target folder name. On Windows, restore into a folder on another machine rather than a second folder on the same host while the original worktree is still attached: two copies of the same chain share one disk identity, so Windows refuses the second attach with `mount-mismatch` (close the session using the other worktree so its save detaches it, or run `atomic snapshots fork` to use both on one machine at once).
+
+2. Change into the restored folder after the mount finishes:
+
+   ```bash
+   cd "$HOME/work/REPO_NAME"
+   ```
+
+   Confirm that `atomic snapshots restore` prints `Restored snap-... (chain ...)` and `atomic snapshots head` exits `0`.
+
+`restore` brings back the chain's head. To look at an earlier generation, fork it into a new folder; the chain stays as it is (see [Fork a chain or work across two machines](#fork-a-chain-or-work-across-two-machines)). `atomic snapshots restore --generation N` with a generation older than the head is refused with `generation-not-head`, prints both commands, and changes nothing.
+
+To roll an existing worktree back to an earlier generation:
+
+1. List the retained generations for the worktree:
+
+   ```bash
+   atomic snapshots list --worktree "$HOME/work/REPO_NAME"
+   ```
+
+2. Roll back to the target generation (add `--force` to discard unsaved local edits):
+
+   ```bash
+   atomic snapshots rollback --generation 1 --worktree "$HOME/work/REPO_NAME"
+   ```
+
+   - **Linux and macOS:** Run `restore` and `rollback` over a mounted worktree from outside it; if your shell is inside, Atomic refuses up front with `busy` and prints `cd PARENT_DIR && atomic snapshots ...`.
+   - **Windows:** Running `restore` or `rollback` from a PowerShell prompt inside the worktree succeeds when no other program holds a file or folder handle inside it (as `save` does); any other program holding a handle inside the worktree still blocks detach with `busy`.
+
+   Confirm that `atomic snapshots rollback` prints `rolled back chain ... -> generation ...` (earlier generations stay intact; the rollback mounts generation `1` first, then publishes it as `head + 1`).
+
+### Fork a chain or work across two machines
+
+To branch an experiment from any saved generation without modifying the source chain:
+
+1. Create the forked chain from a source chain and generation:
+
+   ```bash
+   atomic snapshots fork \
+     --from-chain CHAIN_ID \
+     --generation 1 \
+     --chain EXPERIMENT_CHAIN
+   ```
+
+   Replace `CHAIN_ID` with your source chain ID and `EXPERIMENT_CHAIN` with a new chain ID (ASCII letters, digits, `.`, `_`, and `-`; can't be `.` or `..`).
+
+2. Confirm that `atomic snapshots fork` prints `forked CHAIN_ID gen 1 -> new chain EXPERIMENT_CHAIN`.
+
+When two machines share one chain without a coordinator (such as two laptops):
+
+1. Waking on machine B reads the chain head without modifying it (claim-free wake), so machine A isn't disrupted until machine B saves.
+2. After machine B saves generation `G + 1`, running `atomic snapshots status` on machine A warns that machine A is behind the store head.
+3. If machine A tries to save, Atomic refuses with `head-advanced` and keeps machine A's local files intact.
+4. On machine A, either pull machine B's work from outside the worktree with `atomic snapshots restore --into "$HOME/work/REPO_NAME"` (add `--force` to discard unsaved edits), or keep machine A's local edits on a new chain:
+
+   ```bash
+   atomic snapshots fork --new-chain --worktree "$HOME/work/REPO_NAME"
+   ```
+
+   If machine A's worktree isn't mounted (for example, a save there was stopped while it had the image detached), run `atomic snapshots restore --chain CHAIN_ID --into "$HOME/work/REPO_NAME"` first. It mounts the worktree again with its unsaved changes, restores nothing, and exits `1` with `head-advanced`, naming the generation machine B saved; then run either command above.
+
+## Operating system and filesystem summary
+
+The following table summarizes snapshot support across operating systems. For full platform details (Windows VHDX ACLs, `NETWORK SERVICE` volume roots, antivirus rename retries, `path-collision`, macOS Case-sensitive APFS, and Linux containers/overlayfs), see [Platform details and state-folder security](/worktree-snapshots/reference#platform-details):
+
+| OS and image folder filesystem | Image format | Default engine | Privileges or helper | Automatic turn-end saves | Save behavior |
+| --- | --- | --- | --- | --- | --- |
+| **Linux with reflink** (XFS `reflink=1`, btrfs, or overlayfs on XFS `reflink=1`) | `xfs-raw` (`.img`) | `metadata-only` | Root (`sudo -n`) or `snapshots.mountHelper` | **On** | Brief freeze and reflink copy (guard process guarantees unfreeze on crash); never pauses across diff or upload. |
+| **Linux without reflink** (ext4, XFS `reflink=0`, tmpfs) | `xfs-raw` (`.img`) | `content` | Root (`sudo -n`) or `snapshots.mountHelper` | **Off** | Saves on `/quit`, end of `atomic -p`, close, or `save`. Detaches and remounts, or pauses up to 10 s to copy if busy. |
+| **Windows** (local NTFS, ReFS, Dev Drive) | `vhdx-ntfs` (`.vhdx`) | `content` | Administrator shell or `snapshots.mountHelper` | **Off** | Saves on `/quit`, end of `atomic -p`, close, or `save`. PowerShell inside worktree succeeds when no other program holds handles; other holders refuse with `busy`. |
+| **macOS** (local APFS or HFS+ startup disk) | `apfs-sparseimage` (`.sparseimage`) | `content` | Unprivileged (`hdiutil`) | **Off** | Saves on `/quit`, end of `atomic -p`, close, or `save`. Run `save` from outside the worktree (shells inside refuse with `busy`). |
+
+Automatic turn-end saves don't run on macOS, Windows, or Linux without reflink: on those systems, snapshots save automatically at session end (`/quit` or the end of `atomic -p`), on session release or close, or whenever you run `atomic snapshots save --worktree DIR`.
+
+Where automatic turn-end saves are on (Linux with reflink or a host `checkpoint` helper), Atomic saves after each turn that calls a file-writing tool (`bash`, `edit`, `write`, `powershell`, or an extension tool marked `writesFiles`) and after each reply that calls no tool, so files you change from your own shell between prompts are saved at the end of the next reply. A save decides from the worktree's files whether anything changed since the last save; if nothing did, it uploads nothing and makes no new generation. A reply that calls no tool isn't saved again when an earlier turn of the same reply already saved, so a program that turn started in the background (a dev server or a long build) can still be writing after that save: its writes are saved by the next save, or run `atomic snapshots save` to save them right away.
+
+To check which engine, image format, and turn-end mode Atomic selects for your directory, run the following command:
+
+```bash
+atomic snapshots status
+```
+
+### Run snapshots in a container {#containers}
+
+Follow these steps to use worktree snapshots inside a Docker or Podman container, a dev container, or a CI job that runs in a container. On Linux, Atomic mounts each worktree from a disk image through a loop device, so the container needs access to loop devices and the `CAP_SYS_ADMIN` capability, and its image needs `git` and `xfsprogs`. GitHub Actions `ubuntu-latest` runners already have all of this, so snapshots work there with no extra setup.
+
+1. Add `git` and `xfsprogs` to the image, for example in a Dockerfile based on Debian or Ubuntu:
+
+   ```dockerfile
+   RUN apt-get update && apt-get install -y git xfsprogs
+   ```
+
+2. Start the container with access to loop devices. The simplest way is `--privileged` (replace `IMAGE` with your image's name):
+
+   ```bash
+   docker run --privileged -it IMAGE
+   ```
+
+   To grant only what mounting needs, pass the `SYS_ADMIN` capability, the loop control device, the host's first eight loop devices, and `--security-opt apparmor=unconfined`, because Docker's default AppArmor profile blocks mounts even with `SYS_ADMIN`:
+
+   ```bash
+   docker run --cap-add SYS_ADMIN --device /dev/loop-control \
+     --device /dev/loop0 --device /dev/loop1 --device /dev/loop2 --device /dev/loop3 \
+     --device /dev/loop4 --device /dev/loop5 --device /dev/loop6 --device /dev/loop7 \
+     --security-opt apparmor=unconfined -it IMAGE
+   ```
+
+   A mount uses the first free loop device on the host. If the host already uses all eight (`losetup -a` lists the ones in use), pass the next ones too, such as `--device /dev/loop8`.
+
+   If the container can't have either, set `snapshots.mountHelper` to a helper on the host that mounts the images (see [Mount controller and mount-helper protocol](/worktree-snapshots/reference#mount-controller-and-mount-helper-protocol)).
+
+3. For a VS Code dev container, put the same in `.devcontainer/devcontainer.json`:
+
+   ```json
+   {
+     "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+     "runArgs": ["--privileged"],
+     "postCreateCommand": "sudo apt-get update && sudo apt-get install -y xfsprogs"
+   }
+   ```
+
+4. Inside the container, run `atomic snapshots status --check`. Confirm that it prints `Mount check: ok` and `Check: ok`.
+
+Without access to loop devices, the check fails and says why, for example `Mount check: failed (12 ms) - Linux disk-image snapshots mount the worktree from a disk image, which needs a loop device (/dev/loop-control) and the CAP_SYS_ADMIN capability; …`, followed by the exact flags from the preceding steps. It says so too when the container has `/dev/loop-control` but not the loop devices, or when its AppArmor profile blocks mounts; `init`, `restore`, and the other commands that mount refuse with `privileges` and the same flags. Without `xfsprogs`, the check names the missing programs and the command that installs them on the container's distribution.
+
+### Who can change the snapshot state folders {#state-folder-security}
+
+Atomic uses the folders in `snapshots.imageDir` only while no other account can change them, because their markers choose which disk image a save reads and a restore replaces. Like OpenSSH (`StrictModes`), PostgreSQL and GnuPG, it checks owner and permissions:
+
+- The image folder, each worktree's folder inside it, and every folder above them belong to you or root. On Windows they belong to you, `SYSTEM`, Administrators or TrustedInstaller. Accounts with the backup, restore or take-ownership privileges, such as Backup Operators, can change any folder whatever its permissions.
+- No other account can write, rename or replace any of them.
+- They're on a local disk. On a network share or a userspace file system (NFS, SMB, FUSE and the like), a server decides who can change a folder, whatever its permissions say, so Atomic refuses one there.
+
+When a check fails, Atomic refuses with `state-folder-not-private`. The message names the folder and gives the command that fixes it.
+
+Keep `snapshots.imageDir` out of folders a sync client mirrors (OneDrive, Dropbox, iCloud Drive, Google Drive). The client changes them as you whenever the synced copy changes elsewhere, so anyone who can write that copy can change your state folders.
+
+Overlayfs, the root file system of most containers, is accepted on the same owner and permission checks. Those checks see the permissions the overlay shows, not the folders it's built from (its layers). Whoever can write a layer folder can add, remove or rename entries in a state folder, or replace a folder above it, whatever the overlay's permissions say. The kernel's [overlayfs documentation](https://docs.kernel.org/filesystems/overlayfs.html) calls changes to the layers of a mounted overlay unsupported, with undefined results, but the kernel doesn't stop them. Who can write the layers depends on what set up the overlay:
+
+- Docker, containerd and Kubernetes: the host's root account, and anyone the host lets control the container engine, such as members of the `docker` group (Docker documents this as root-level access) or users who may run privileged or `hostPath` pods on that node.
+- Rootless Podman or Docker: the host account that runs it, whose home folder holds the layers, and the host's root account.
+- An overlay mounted on the host itself (a live system, `systemd-sysext`, or one mounted in a user namespace): whoever can write the `lowerdir` and `upperdir` folders that `/proc/self/mountinfo` lists for it. Atomic checks those folders when it can see them, as on a plain host. It applies the same checks to the state folder's counterpart in each layer and to every folder above it, and refuses, naming the layer folder, if another account could change one or add a name to it. Inside a container the layer folders are paths on the host that Atomic can't see, so there it checks only the overlay's own permissions. A read-only image under it (SquashFS, EROFS or ISO 9660, as on a live system) can't be changed through the mount, but the mount doesn't vouch for it: whoever can write the image file or device it's read from can change what it shows.
+- A layer on a network file system, such as a Podman additional image store on NFS: anyone who can write that share. Atomic can't detect this, because a folder on the overlay reports overlayfs, not the network file system. Don't keep `snapshots.imageDir` in a container whose image comes from a network share.
+
+If you don't trust whoever can write the layers, set `snapshots.imageDir` to a folder on a local volume. Then whoever can write the volume's folder on the host can change the state folders: for a named Docker volume, the host's root account; for a bind mount, whoever that host folder's permissions let in (in a container without a user namespace, that includes the host account with your user ID).
+
+### Use a reflink file system for your snapshot folders {#reflink-folders}
+
+Use **XFS (`reflink=1`)** or **btrfs** for `snapshots.imageDir` and `snapshots.baseCacheDir` on Linux—the same copy-on-write filesystems that Docker, containerd, and Incus recommend for their storage.
+
+On a filesystem without reflink copies (such as stock ext4 or XFS formatted with `reflink=0`), Atomic falls back with two real costs:
+
+- **No automatic turn-end saves:** Saves happen only at session end (`/quit` or the end of `atomic -p`), on release or close, or when you run `atomic snapshots save`.
+- **Slower saves and restores:** Every save detaches and copies the worktree image (or pauses up to 10 seconds to copy when busy), and every restore copies the whole base image rather than cloning it in milliseconds—taking about **51.5 seconds instead of 2.5 seconds** for a 1 GB worktree with its base cached.
+
+When `snapshots.imageDir` can't make quick copies on Linux, `atomic snapshots status` prints this fallback cost and links directly here:
+
+```text
+Image folder: /home/me/.atomic/agent/snapshot-images (ext4) can't make quick copies, so there are no turn-end saves and a restore copies the whole image: about 51.5 s instead of 2.5 s for a 1 GB worktree with its base cached. Use XFS (reflink=1) or btrfs for snapshots.imageDir: see https://docs.bastani.ai/worktree-snapshots#reflink-folders
+```
+
+To move your snapshot folders onto XFS (`reflink=1`) or btrfs:
+
+1. If you already have snapshot worktrees under the current `snapshots.imageDir`, save each one and record its chain ID before moving `snapshots.imageDir` (moving `snapshots.imageDir` leaves earlier worktrees mounted from the old folder, and Atomic doesn't save them until you restore them under the new one; `status`, `save`, and a session opened there say whose image folder they belong to and give the restore command):
+
+   ```bash
+   atomic snapshots save --worktree "$HOME/work/REPO_NAME"
+   atomic snapshots status --worktree "$HOME/work/REPO_NAME"
+   sudo umount "$HOME/work/REPO_NAME"
+   ```
+
+2. Mount an XFS (`reflink=1`) or btrfs filesystem at `/mnt/atomic-snapshots`. Use a spare disk or partition for everyday use, or try a root-owned loop file to test on an existing ext4 machine:
+
+   <Tabs>
+     <Tab title="Option A: Spare disk or partition (recommended)">
+       Format an unmounted spare disk or partition (replace `/dev/nvme1n1` with your device) with XFS (`reflink=1`) and mount it (or mount an existing btrfs partition):
+
+       ```bash
+       sudo mkfs.xfs -m reflink=1 /dev/nvme1n1
+       sudo mkdir -p /mnt/atomic-snapshots
+       sudo mount /dev/nvme1n1 /mnt/atomic-snapshots
+       ```
+     </Tab>
+     <Tab title="Option B: Loop file (for a quick trial)">
+       To try reflink saves on an existing ext4 disk without repartitioning, create a 50 GiB sparse XFS loop file in a root-owned folder (never in `$HOME`). The kernel reads the filesystem from this file, so keeping it owned by `root` (`0600`) inside a `0700` root-owned folder stops other processes from handing the kernel a damaged filesystem:
+
+       ```bash
+       sudo install -d -m 0700 -o root -g root /var/lib/atomic
+       sudo truncate -s 50G /var/lib/atomic/images.xfs
+       sudo chmod 0600 /var/lib/atomic/images.xfs
+       sudo mkfs.xfs -m reflink=1 /var/lib/atomic/images.xfs
+       sudo mkdir -p /mnt/atomic-snapshots
+       sudo mount -o loop,nosuid,nodev,noatime \
+         /var/lib/atomic/images.xfs /mnt/atomic-snapshots
+       ```
+
+       Confirm that `sudo stat -c '%U %a' /var/lib/atomic/images.xfs` prints `root 600` and `findmnt -n -o SOURCE,FSTYPE /mnt/atomic-snapshots` prints a `/dev/loop` device and `xfs`.
+
+       Optional: To keep the trial mount across reboots without risking a boot failure if the file is removed, add a line with `nofail` to `/etc/fstab`:
+
+       ```text
+       /var/lib/atomic/images.xfs /mnt/atomic-snapshots xfs loop,nosuid,nodev,noatime,nofail 0 0
+       ```
+
+       The disk that holds `/var/lib/atomic` fills as your worktrees fill, and when it is full the worktrees' writes are lost without an error. Atomic checks that disk's free space too (see "Free disk space for the image" in [What snapshots cost](#what-snapshots-cost)), so keep room on it for the images' full size.
+     </Tab>
+   </Tabs>
+
+3. Set ownership to your user and create the `images` and `bases` subdirectories (keeping both on the same XFS or btrfs filesystem lets `init` and `restore` reflink-clone bases directly):
+
+   ```bash
+   sudo chown -R "$USER:$USER" /mnt/atomic-snapshots
+   mkdir -p /mnt/atomic-snapshots/images /mnt/atomic-snapshots/bases
+   ```
+
+4. Point `~/.atomic/agent/settings.json` at the new folders:
+
+   ```json
+   {
+     "snapshots": {
+       "imageDir": "/mnt/atomic-snapshots/images",
+       "baseCacheDir": "/mnt/atomic-snapshots/bases"
+     }
+   }
+   ```
+
+5. Restore any worktrees you saved in step 1, then check one of them:
+
+   ```bash
+   atomic snapshots restore --chain CHAIN_ID --into "$HOME/work/REPO_NAME"
+   atomic snapshots status --worktree "$HOME/work/REPO_NAME"
+   ```
+
+   Confirm that `atomic snapshots status` prints `on xfs: metadata-only` (or `on btrfs: metadata-only`) and `Turn-end snapshots: on`. The turn-end line appears only for a snapshot worktree, so pass `--worktree` (or run it inside the worktree); for a worktree you set up after the move with `atomic snapshots init`, check that one the same way.
+
+## What is saved and what is left out {#what-is-left-out}
+
+Because snapshots operate on the mounted worktree disk image, everything inside the image is saved and restored byte-for-byte on the same OS. The following table summarizes what is included and excluded:
+
+| Category | Included in snapshots | Details |
+| --- | --- | --- |
+| **Files inside the worktree image** | Yes | Tracked files, untracked files, gitignored build outputs, installed dependencies inside the image, local Git commits, file permissions, executable bits, symlinks, and submodules inside the image. |
+| **Windows local-account file ACLs** | No (per-machine SIDs don't resolve elsewhere) | Inherited permissions (default) work everywhere. Custom per-file ACLs restricted to a local account of the saving machine don't resolve on another machine; reset with `icacls PATH /reset /T` after wake. |
+| **Running processes and memory** | No | Snapshots cover the worktree disk image, not the whole machine or running processes; dev servers, watchers, and shell processes must be restarted after a wake (for example through `.atomic/blueprint.yaml` or extension `session_start` hooks). |
+| **Files outside the worktree image** | No | Global Atomic state (`~/.atomic/agent/`), home directory files outside the mounted image, and host-injected credentials kept outside the image aren't captured. |
+
+<Warning>
+Because a disk-image snapshot captures every file inside the mounted worktree image, keep secrets and cloud credentials outside the worktree directory (and never inside `settings.json` or `snapshots.storage`). For optional client-side AES-256-GCM encryption, see [Configure encryption](/worktree-snapshots/cloud-storage#configure-encryption) and [What stays visible with client-side encryption](/worktree-snapshots/cloud-storage#what-stays-visible-with-client-side-encryption).
+</Warning>
+
+### Keep package caches inside the worktree (optional)
+
+Package managers normally store download caches in your home directory, which sits outside the worktree disk image. If you want warm download caches to travel inside your worktree snapshots across fresh machines, opt in by pointing cache-only environment variables into a gitignored folder inside the worktree through `.atomic/blueprint.yaml` (appending `KEY=VALUE` lines to `"$ENVRC"` exports them to later blueprint steps and to the session's shell tools; see [Set the environment up with a blueprint](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint)):
+
+```yaml
+runs-on: [linux, macos, windows]
+initialize:
+  - name: Keep package download caches inside the worktree
+    run: |
+      CACHE_DIR="$PWD/.atomic-cache"
+      mkdir -p "$CACHE_DIR"/{npm,pip,uv,nuget,go/mod,go/build}
+      cat <<EOF >> "$ENVRC"
+      npm_config_cache=$CACHE_DIR/npm
+      PIP_CACHE_DIR=$CACHE_DIR/pip
+      UV_CACHE_DIR=$CACHE_DIR/uv
+      NUGET_PACKAGES=$CACHE_DIR/nuget
+      GOMODCACHE=$CACHE_DIR/go/mod
+      GOCACHE=$CACHE_DIR/go/build
+      EOF
+```
+
+Add `.atomic-cache/` to `.gitignore` (or `.git/info/exclude`) so cached packages don't show as untracked files in `git status`.
+
+To keep Cargo's downloaded crate cache (`registry/` and `git/`) inside the worktree too, create `$CACHE_DIR/cargo` and add `CARGO_HOME=$CACHE_DIR/cargo` only if you authenticate registries through environment variables (`CARGO_REGISTRY_TOKEN`) rather than `cargo login`, so no credentials file is ever written inside `$CACHE_DIR/cargo`.
+
+Never point credential-bearing tool homes or config files into the worktree—keep `~/.npmrc`, `~/.cargo/credentials` / `~/.cargo/credentials.toml`, `~/.docker`, `~/.ssh`, and cloud CLI directories (`~/.aws`, `~/.azure`, `~/.config/gcloud`) in your home directory outside the worktree.
+
+## What snapshots cost
+
+Worktree snapshots use both local disk space and external object storage:
+
+- **Local disk space:** New sparse worktree images default to a virtual size of `20 GiB` (`snapshots.imageSizeBytes`), while actual disk usage stays proportional to written data. Atomic caches prepared bases in `snapshots.baseCacheDir` (default `~/.atomic/agent/snapshot-bases`) and cloud objects in `snapshots.cacheDir` (default cap `512 MiB`).
+- **Free disk space for the image:** `init`, `restore`, `fork --into`, and `base create` refuse with `image-too-large` unless the disk holding `snapshots.imageDir` has room for the image at its full size plus `1 GiB` spare. A save reports `lowDiskSpace` (and a session warns once) if free space drops below what the image can still take. On macOS and Windows, a save also refuses with `no-space` before it detaches the worktree when that disk can't take what the save may write (up to the image's used size, at most `snapshots.maxDiffBytes`) plus `1 GiB` spare, and says how much it needs and how much is free; nothing is saved or detached. When `snapshots.imageDir` is stored in a file on another disk (a trial loop file, as in [Option B of Use a reflink file system for your snapshot folders](#reflink-folders)), that disk fills as the worktrees fill, and when it is full the worktrees' writes are lost without an error. Atomic checks that disk too: the refusals and the warning name it and the file. On Linux a save also refuses with `no-space` when that disk can't take what the save may write plus `1 GiB` spare.
+- **When the disk fills anyway:** On Linux, XFS stops on the first out-of-space metadata write and Atomic publishes nothing while a write error is on record. Free space, close programs using the worktree, unmount (`sudo umount DIR`), and from the parent folder run `atomic snapshots restore --into DIR` (then `cd DIR`) to save what the disk holds, or `atomic snapshots restore --force --into DIR` to discard edits since the last save. On Windows, a full image disk causes Windows to detach the image so the folder looks empty; `save` reports the full disk—free space on that drive, then run `atomic snapshots restore --chain CHAIN_ID --into DIR` from outside the folder.
+- **When snapshot storage is full:** A full disk under `file://` snapshot storage, or cloud storage that answers it's full or over its quota (HTTP `507`, or a MinIO or Ceph storage-full or quota code), fails `save` with `no-space` without changing earlier saves; Atomic doesn't retry it. Free space (or raise the storage's quota), then save again; run `atomic snapshots collect` (or `atomic snapshots collect --grace 0 --no-active-writers` while nothing saves) to delete chunks left by a stopped save.
+- **Cloud storage and transfer:** Only changed 4 KiB blocks grouped into 8 MiB zstd-compressed chunks upload, capped at `4 GiB` per diff (`snapshots.maxDiffBytes`) and deduplicated by SHA-256. Keep storage in the same cloud region as your machines to avoid egress charges.
+- **Typical speed (Linux XFS `reflink=1` + Azure Blob):** On a medium TypeScript repository (such as `nestjs/nest`), `init` from a cached base takes ~1–2 s, `save` takes ~1–5 s (~3.5 MB for small edits), and `restore` on a fresh VM takes ~3 s warm (or 40–60 s cold).
+- **Retention and cleanup:** Every generation of a live chain is kept unless you set `snapshots.keepGenerations`. Run `atomic snapshots collect` periodically (default `--grace 3600` s; `--grace` under `1800` s or stores that can't refuse a stale delete—which exit `3` without deleting—require `--no-active-writers`). See [Manage the local cache and run garbage collection](/worktree-snapshots/cloud-storage#manage-the-local-cache-and-run-garbage-collection).
+
+## Upgrading from Atomic 0.10.x
+
+Atomic 0.11.0 doesn't migrate pre-0.11 Git-patch snapshots and leaves snapshots **off by default** after upgrading (a leftover `snapshots.enabled: true` is ignored until you run `atomic snapshots on --storage URL`). Existing sessions keep all conversations, branches, and forks intact while legacy snapshot entries are cleaned up lazily in the background after your first prompt. For tombstone details, mixed-version safety, and removed settings mappings, see [Upgrading from Atomic 0.10.x](/worktree-snapshots/reference#upgrading-from-atomic-010x) and [Settings](/settings#snapshots).
+
+## What's next
+
+- [Store snapshots in the cloud](/worktree-snapshots/cloud-storage) — configure Azure Blob, Amazon S3, Google Cloud Storage, local `file://`, host credential rotation, and encryption.
+- [Worktree snapshots reference](/worktree-snapshots/reference) — inspect the CLI/SDK/RPC mapping, SDK functions, platform details, mount-helper protocol, and error codes.
+- [Settings](/settings#snapshots) — review every `snapshots.*` key, type, and default.
+- [Resume sessions on any machine](/guides/resume-on-any-machine) — combine shared PostgreSQL session storage, worktree snapshots, and `.atomic/blueprint.yaml` environment blueprints.

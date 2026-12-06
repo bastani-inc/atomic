@@ -34,13 +34,18 @@ test("an empty user prefix is left out of the session's shell prefix (#4588)", a
 	mkdirSync(dirname(file), { recursive: true });
 	writeFileSync(file, "FOO=bar\n");
 
-	const session = sessionWith([root], agentDir);
-	assert.ok((await shellCommandPrefixFor(session, ""))?.startsWith("set -a; . "));
-	assert.ok((await shellCommandPrefixFor(session, undefined))?.startsWith("set -a; . "));
-	assert.ok(
-		(await shellCommandPrefixFor(session, "shopt -s expand_aliases"))?.startsWith(
-			"shopt -s expand_aliases\nset -a; . ",
-		),
+	const session = sessionWith([], agentDir);
+	await withWorktreeRootMappings(
+		[{ from: `${root}-recorded`, to: root, snapshotId: "s", tree: "t", restoredAt: "2026-01-01T00:00:00.000Z" }],
+		async () => {
+			assert.ok((await shellCommandPrefixFor(session, ""))?.startsWith("set -a; . "));
+			assert.ok((await shellCommandPrefixFor(session, undefined))?.startsWith("set -a; . "));
+			assert.ok(
+				(await shellCommandPrefixFor(session, "shopt -s expand_aliases"))?.startsWith(
+					"shopt -s expand_aliases\nset -a; . ",
+				),
+			);
+		},
 	);
 });
 

@@ -40,6 +40,18 @@ const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = {
 };
 
 /**
+ * The codes S3-compatible servers send when their storage is full or over its quota: MinIO's `XMinioStorageFull`
+ * (HTTP 507) and `XMinioAdminBucketQuotaExceeded` (HTTP 400), and Ceph's `InsufficientCapacity` (HTTP 507) and
+ * `QuotaExceeded` (HTTP 403).
+ */
+const S3_STORAGE_FULL_CODES: ReadonlySet<string> = new Set([
+	"XMinioStorageFull",
+	"XMinioAdminBucketQuotaExceeded",
+	"InsufficientCapacity",
+	"QuotaExceeded",
+]);
+
+/**
  * Service error codes that name why a request was refused. Only these appear in a `request-rejected` message; any
  * other code a service sends stays out of it.
  */
@@ -77,7 +89,13 @@ const KNOWN_REJECTION_CODES: ReadonlySet<string> = new Set([
 	"UnsupportedHeader",
 	"UnsupportedHttpVerb",
 	"UnsupportedQueryParameter",
+	...S3_STORAGE_FULL_CODES,
 ]);
+
+/** Whether an S3 answer says the storage is full or over its quota: HTTP 507 or a code that says so. */
+export function isS3StorageFullAnswer(statusCode: number | undefined, errorCode: string | undefined): boolean {
+	return statusCode === 507 || (errorCode !== undefined && S3_STORAGE_FULL_CODES.has(errorCode));
+}
 
 /** The service error code to show in a refusal message, or undefined when it isn't a known one. */
 export function knownRejectionCode(code: string | undefined): string | undefined {
@@ -130,6 +148,8 @@ export function snapshotEndpointOrigin(endpoint: string): string {
  * - `invalid-key`: object key, prefix, hash, or identifier is malformed or escapes the configured prefix.
  * - `request-rejected`: the service refused the request as sent (an unclassified HTTP 4xx, or 501); sending it again won't help.
  * - `storage-not-found`: the bucket or container named by the storage URL does not exist or isn't visible.
+ * - `no-space`: the disk that holds `file://` snapshot storage is full, or a cloud store answered that it is full or
+ *   over its quota (HTTP 507, or an S3-compatible server's code for it).
  * - `invalid-setting`: invalid runtime option or tuning argument (such as non-positive `publishSnapshot` `concurrency` or negative `graceSeconds`).
  * - `size-limit-exceeded`: payload exceeds a backend or credential-mode size limit (such as S3 `aws-presigned` 5 GiB single-PUT limit).
  * - `gc-active`: another collector currently holds a non-expired garbage collection lock.
@@ -153,6 +173,7 @@ export type SnapshotStoreErrorCode =
 	| "size-limit-exceeded"
 	| "request-rejected"
 	| "storage-not-found"
+	| "no-space"
 	| "gc-active"
 	| "conditional-delete-unsupported"
 	| "writer-expired"
@@ -211,19 +232,88 @@ export function isSnapshotConfigError(error: unknown): error is SnapshotConfigEr
 	return error instanceof SnapshotConfigError;
 }
 
+interface StorageSurface {
+	/** Who turned snapshots on, as the person would recognize it. */
+	readonly turnedOnBy: string;
+	/** How to set storage on that same surface. */
+	readonly setStorage: string;
+	/** Where that surface keeps the URL, when it keeps it. */
+	readonly savesIt?: string;
+	/** How to turn snapshots off on that same surface. */
+	readonly turnOff: string;
+}
+
+const SETTINGS_SURFACE: StorageSurface = {
+	turnedOnBy: "in settings.json",
+	setStorage: "`atomic snapshots on --storage <url>`",
+	savesIt: "as snapshots.storage in settings.json",
+	turnOff: "`atomic snapshots off`",
+};
+
+const STORAGE_SURFACES: Readonly<Record<SnapshotConfigSource, StorageSurface>> = {
+	settings: SETTINGS_SURFACE,
+	global: SETTINGS_SURFACE,
+	project: {
+		turnedOnBy: "in the project's .atomic/settings.json",
+		setStorage: "`atomic snapshots on --project --storage <url>`",
+		savesIt: "as snapshots.storage in the project's .atomic/settings.json",
+		turnOff: "`atomic snapshots off --project`",
+	},
+	env: {
+		turnedOnBy: "by ATOMIC_SNAPSHOTS",
+		setStorage: "ATOMIC_SNAPSHOTS_STORAGE=<url>",
+		turnOff: "unset ATOMIC_SNAPSHOTS",
+	},
+	cli: {
+		turnedOnBy: "by --snapshots",
+		setStorage: "--snapshots-storage <url>",
+		turnOff: "leave out --snapshots",
+	},
+	sdk: {
+		turnedOnBy: "by the SDK option snapshots.on",
+		setStorage: "the SDK option snapshots.storage",
+		turnOff: "pass snapshots.on: false",
+	},
+	rpc: {
+		turnedOnBy: "by the RPC command set_snapshots",
+		setStorage: "the RPC command set_snapshots",
+		turnOff: "send set_snapshots with on: false",
+	},
+};
+
+/** Every way to set storage, as the list after the lead fix names it. */
+const EVERY_STORAGE_SURFACE: readonly { readonly setStorage: string; readonly listed: string }[] = [
+	{
+		setStorage: SETTINGS_SURFACE.setStorage,
+		listed: `${SETTINGS_SURFACE.setStorage} (snapshots.storage in settings.json)`,
+	},
+	{ setStorage: "--snapshots-storage <url>", listed: "--snapshots-storage <url>" },
+	{ setStorage: "ATOMIC_SNAPSHOTS_STORAGE=<url>", listed: "ATOMIC_SNAPSHOTS_STORAGE=<url>" },
+	{ setStorage: "the SDK option snapshots.storage", listed: "the SDK option snapshots.storage" },
+	{ setStorage: "the RPC command set_snapshots", listed: "the RPC command set_snapshots" },
+];
+
 /**
- * Standard actionable error when snapshots are enabled without an explicit `snapshots.storage` URL.
+ * The one error for missing snapshot storage. Every surface reports this text. It says who turned snapshots on, leads
+ * with the fix on that same surface, still names every other way to set storage, and links the storage guide. When
+ * snapshots are off (`requested` false) it only says that no storage is set.
  */
-export function storageNotConfiguredError(source: SnapshotConfigSource): SnapshotConfigError {
+export function storageNotConfiguredError(source: SnapshotConfigSource, requested = true): SnapshotConfigError {
+	const surface = STORAGE_SURFACES[source];
+	const others = EVERY_STORAGE_SURFACE.filter((way) => way.setStorage !== surface.setStorage).map((way) => way.listed);
 	return new SnapshotConfigError({
 		code: "no-storage",
 		source,
 		field: "snapshots.storage",
-		summary: "Snapshots are enabled, but no snapshot storage is set",
+		summary: requested
+			? `Snapshots are turned on ${surface.turnedOnBy}, but no snapshot storage is set, so no snapshots are being saved`
+			: "No snapshot storage is set",
 		hint:
-			'Set snapshots.storage to an az://, s3://, gs://, or file:// URL (in settings.json under "snapshots.storage", ' +
-			"with --snapshots-storage <url>, with ATOMIC_SNAPSHOTS_STORAGE, via SDK snapshots.storage, or via RPC set_snapshots), " +
-			`or set snapshots.enabled to false. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+			`Set an az://, s3://, gs://, or file:// URL with ${surface.setStorage}` +
+			`${surface.savesIt !== undefined ? `, which saves it ${surface.savesIt}` : ""}. ` +
+			`Other ways to set it: ${others.slice(0, -1).join("; ")}; or ${others.at(-1)}.` +
+			(requested ? ` To turn snapshots off instead: ${surface.turnOff}.` : "") +
+			` See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 	});
 }
 
@@ -266,6 +356,40 @@ export class SnapshotStoreError extends Error {
 		this.key = init.key;
 		this.operation = init.operation;
 	}
+}
+
+/**
+ * The error for a cloud store that answered that it is full or over its quota. Sending the request again won't help
+ * until space is freed or the quota raised, so it is never retried. Like a refusal, it names the HTTP status and a
+ * known code, and never repeats the service's own message.
+ */
+export function storageFullError(init: {
+	readonly service: string;
+	readonly storageUrl: string;
+	readonly key: string | undefined;
+	readonly operation: string;
+	readonly statusCode: number | undefined;
+	readonly errorCode: string | undefined;
+}): SnapshotStoreError {
+	const shownCode = knownRejectionCode(init.errorCode);
+	return new SnapshotStoreError({
+		code: "no-space",
+		storageUrl: init.storageUrl,
+		key: init.key,
+		operation: init.operation,
+		statusCode: init.statusCode,
+		summary:
+			`The ${init.service} storage ${init.storageUrl} is full or over its quota: it answered HTTP ${init.statusCode ?? "error"}` +
+			`${shownCode === undefined ? "" : ` ${shownCode}`} while ${describeSnapshotStorageOperation(init.operation)}` +
+			`${init.key === undefined ? "" : ` "${init.key}"`}`,
+		hint:
+			"Free space in that storage or raise its quota, then save again; until then, trying again fails the same way. " +
+			"A save that stopped partway leaves the chunks it already stored; `atomic snapshots collect` deletes them once they " +
+			"are older than its grace period (1 hour by default), or right away with " +
+			"`atomic snapshots collect --grace 0 --no-active-writers` while nothing else saves to this storage.",
+		retryable: false,
+		cause: refusalCause(init.service, init.statusCode, init.errorCode),
+	});
 }
 
 export function isSnapshotStoreError(error: unknown): error is SnapshotStoreError {

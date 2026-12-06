@@ -1,4 +1,5 @@
-import type { SessionEntry, SessionMessageEntry, WorktreeRestoreHostWarning } from "../../session-manager-types.ts";
+import type { SessionEntry, SessionMessageEntry } from "../../session-manager-types.ts";
+import { isLegacySnapshotEntry } from "../../snapshots/legacy-cleanup.js";
 import { SessionFormatVersionError } from "./errors.js";
 import { SESSION_FORMAT_VERSION } from "./types.js";
 
@@ -103,59 +104,10 @@ function validPayload(entry: SessionEntry): boolean {
 			return entry.name === undefined || typeof entry.name === "string";
 		case "session_summary":
 			return typeof entry.summary === "string" && typeof entry.summarizedThroughId === "string";
-		case "worktree_snapshot":
-			return (
-				typeof entry.root === "string" &&
-				typeof entry.snapshotId === "string" &&
-				(entry.snapshot === undefined ||
-					(entry.snapshot !== null &&
-						typeof entry.snapshot === "object" &&
-						entry.snapshot.id === entry.snapshotId &&
-						typeof entry.snapshot.tree === "string" &&
-						Array.isArray(entry.snapshot.chain))) &&
-				(entry.restore === undefined ||
-					(entry.restore !== null &&
-						typeof entry.restore === "object" &&
-						typeof entry.restore.from === "string" &&
-						entry.restore.to === entry.root &&
-						entry.restore.snapshotId === entry.snapshotId &&
-						(entry.restore.degraded === undefined || validDegradedRestore(entry.restore.degraded)))) &&
-				(entry.unrestored === undefined ||
-					(entry.restore === undefined &&
-						entry.unrestored !== null &&
-						typeof entry.unrestored === "object" &&
-						entry.unrestored.snapshotId === entry.snapshotId &&
-						typeof entry.unrestored.continuedIn === "string" &&
-						(entry.unrestored.place === "recorded" || entry.unrestored.place === "launch") &&
-						(entry.unrestored.from === undefined || typeof entry.unrestored.from === "string") &&
-						typeof entry.unrestored.cause === "string" &&
-						typeof entry.unrestored.detail === "string" &&
-						typeof entry.unrestored.hint === "string" &&
-						typeof entry.unrestored.at === "string")) &&
-				(entry.restoreWarnings === undefined ||
-					(entry.restore !== undefined &&
-						Array.isArray(entry.restoreWarnings) &&
-						entry.restoreWarnings.every(validRestoreHostWarning))) &&
-				(entry.blobs === undefined ||
-					(entry.blobs !== null &&
-						typeof entry.blobs === "object" &&
-						!Array.isArray(entry.blobs) &&
-						Object.values(entry.blobs).every((value) => typeof value === "string")))
-			);
 		default:
-			return false;
+			// Opaque acceptance of legacy 0.10.31 snapshot entries before lazy deletion tombstones them.
+			return isLegacySnapshotEntry(entry);
 	}
-}
-
-const LEFTOVER_KINDS = new Set<string>(["worktree", "record", "records-directory"]);
-
-export function validRestoreHostWarning(warning: WorktreeRestoreHostWarning | null): boolean {
-	if (warning?.code === "lfs-objects-unavailable") {
-		return Array.isArray(warning.paths) && warning.paths.every((path) => typeof path === "string");
-	}
-	return (
-		warning?.code === "stale-restore-retained" && typeof warning.path === "string" && LEFTOVER_KINDS.has(warning.kind)
-	);
 }
 
 function validMessage(message: SessionMessageEntry["message"]): boolean {
@@ -179,25 +131,4 @@ function validMessage(message: SessionMessageEntry["message"]): boolean {
 		default:
 			return false;
 	}
-}
-
-function isStringList(value: unknown): boolean {
-	return Array.isArray(value) && value.every((item) => typeof item === "string");
-}
-
-/** A restore's record of what it restored in place of its snapshot (#4733), as Atomic writes it. */
-function validDegradedRestore(value: unknown): boolean {
-	if (value === null || typeof value !== "object") return false;
-	const degraded = value as Record<string, unknown>;
-	return (
-		(degraded.stage === "partial-changes" || degraded.stage === "closest-commit") &&
-		typeof degraded.head === "string" &&
-		typeof degraded.tree === "string" &&
-		Array.isArray(degraded.missingLinks) &&
-		degraded.missingLinks.every((index) => Number.isInteger(index)) &&
-		isStringList(degraded.missingPaths) &&
-		isStringList(degraded.missingCommits) &&
-		typeof degraded.cause === "string" &&
-		typeof degraded.hint === "string"
-	);
 }

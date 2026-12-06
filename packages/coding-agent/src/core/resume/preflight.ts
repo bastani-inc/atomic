@@ -7,8 +7,8 @@ import { STORAGE_JOIN_COMMAND } from "../agent-rehydrate-errors.ts";
 import { StorageAdapterLoadError } from "../storage/errors.js";
 import { loadStorageAdapter, type SecretRef, type StorageSelection, secretFilePath } from "../storage/provider.js";
 import { gitInstallCommand } from "../workspace/errors.ts";
-import { gitText } from "../worktree-snapshot/git.ts";
 import { type ResumeEntryPoint, ResumePreconditionError, type ResumePreconditionProblem } from "./errors.ts";
+import { gitText } from "./git.ts";
 
 /** The I/O a resume precondition check performs. Injectable so tests can count it. */
 export interface ResumePreflightIo {

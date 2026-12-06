@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { join, relative, sep } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import { collectResourceFiles } from "../../packages/coding-agent/src/core/package-manager-resource-files.ts";
+import { runGit } from "../../packages/coding-agent/src/core/resume/git.ts";
 import { loadSkillsFromDir } from "../../packages/coding-agent/src/core/skills.ts";
 import { loadSkillsAsync } from "../../packages/coding-agent/src/core/skills-async.ts";
-import { runGit } from "../../packages/coding-agent/src/core/worktree-snapshot/git.ts";
-import { GitSandbox } from "../helpers/worktree-snapshot.js";
+import { GitSandbox } from "../helpers/git-sandbox.js";
 
 let sandbox: GitSandbox;
 beforeEach(() => {

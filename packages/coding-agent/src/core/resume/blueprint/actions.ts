@@ -8,7 +8,7 @@ import { matchesOnSameLineCI } from "../../../utils/linear-text.js";
 import { getPowerShellConfigAsync, getShellConfigAsync, type ShellConfig } from "../../../utils/shell.ts";
 import { renameWithRetry } from "../../rename-retry.ts";
 import { isWorkspaceGitError } from "../../workspace/errors.ts";
-import { redactUrlCredentials, runGit } from "../../worktree-snapshot/git.ts";
+import { redactUrlCredentials, runGit } from "../git.ts";
 import {
 	closedObject,
 	type ExpressionContext,

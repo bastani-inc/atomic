@@ -42,12 +42,6 @@ const taskViewSourceUrl = pathToFileURL(
 	join(repoRoot, "packages/coding-agent/src/core/tasks/task-view-source.ts"),
 ).href;
 const taskResumerUrl = pathToFileURL(join(repoRoot, "packages/coding-agent/src/core/tasks/task-resumer.ts")).href;
-const worktreeSnapshotsUrl = pathToFileURL(
-	join(repoRoot, "packages/coding-agent/src/core/session-worktree-snapshots.ts"),
-).href;
-const worktreeSnapshotSettingsUrl = pathToFileURL(
-	join(repoRoot, "packages/coding-agent/src/core/worktree-snapshot/settings.ts"),
-).href;
 const remoteComponentUrl = pathToFileURL(
 	join(repoRoot, "packages/coding-agent/src/modes/interactive-engine/remote-component.ts"),
 ).href;
@@ -865,88 +859,6 @@ console.log("EXIT_AT:" + Date.now());
 			);
 			assert.equal(run.exitCode, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
 			assertExitNotPinned(run, SETTLE_WAIT_PIN_MS, "agentTaskSettles after store.dispose()");
-		},
-		CHILD_PROCESS_TIMEOUT_MS,
-	);
-
-	test(
-		"abandoned queued worktree snapshot capture does not pin process exit for 10 s",
-		async () => {
-			const run = await runScript(
-				"node",
-				`
-import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-const { SessionWorktreeSnapshotRecorder } = await import(${JSON.stringify(worktreeSnapshotsUrl)});
-const { resolveWorktreeSnapshotSettings } = await import(${JSON.stringify(worktreeSnapshotSettingsUrl)});
-execFileSync("git", ["init", "-q"]);
-execFileSync("git", ["config", "user.email", "t@e.com"]);
-execFileSync("git", ["config", "user.name", "T"]);
-writeFileSync(join(process.cwd(), "a.txt"), "one\\n");
-execFileSync("git", ["add", "a.txt"]);
-execFileSync("git", ["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]);
-const firstEntered = Promise.withResolvers();
-let firstCall = true;
-const stall = async () => {
-	if (firstCall) {
-		firstCall = false;
-		firstEntered.resolve();
-		return await new Promise(() => {});
-	}
-};
-const fakeBlobs = {
-	identity: "fake-blobs",
-	getBlob: async () => undefined,
-	hasBlob: async () => { await stall(); return false; },
-	hasBlobs: async () => { await stall(); return new Set(); },
-	putBlob: async () => { await stall(); },
-	putBlobs: async () => { await stall(); },
-	recordCapture: async () => {},
-	deleteBlobs: async () => 0,
-	listBlobs: async () => [],
-};
-const fakeSessionManager = {
-	isPersisted: () => true,
-	getSessionId: () => "sess-1",
-	getSessionStore: () => ({ snapshotBlobs: fakeBlobs, descriptor: { adapter: "memory", location: ":memory:" } }),
-	getLatestWorktreeSnapshots: () => new Map(),
-	getWorktreeSnapshotRecords: () => new Map(),
-	getWorktreeRootMappings: () => [],
-	getWorktreePathContinuations: () => [],
-	appendWorktreeSnapshot: async () => {},
-	getBranch: () => [],
-	getEntries: () => [],
-};
-const settings = resolveWorktreeSnapshotSettings({ enabled: true });
-const recorder = new SessionWorktreeSnapshotRecorder({
-	cwd: () => process.cwd(),
-	settings: () => settings,
-	sessionManager: fakeSessionManager,
-	declaresWrites: () => false,
-	onUnavailable: () => {},
-});
-const toolMsg = {
-	role: "assistant",
-	content: [{ type: "toolCall", id: "1", name: "write", arguments: { path: "a.txt" } }],
-	api: "openai-completions",
-	provider: "p",
-	model: "m",
-	usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-	stopReason: "toolUse",
-	timestamp: Date.now(),
-};
-void recorder.recordTurn(toolMsg).catch(() => {});
-await firstEntered.promise;
-void recorder.recordTurn(toolMsg).catch(() => {});
-await new Promise((resolve) => setTimeout(resolve, 150));
-console.log("EXIT_AT:" + Date.now());
-`,
-				{},
-				{ sourceTs: true },
-			);
-			assert.equal(run.exitCode, 0, `stderr:\n${run.stderr}\nstdout:\n${run.stdout}`);
-			assertExitNotPinned(run, SETTLE_WAIT_PIN_MS, "enqueueBehindActiveCapture");
 		},
 		CHILD_PROCESS_TIMEOUT_MS,
 	);

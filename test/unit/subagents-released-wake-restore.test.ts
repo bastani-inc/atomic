@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual, stripVTControlCharacters } from "node:util";
 import {
@@ -13,15 +13,10 @@ import {
 	withWorktreeRootMappings,
 } from "@bastani/atomic";
 import { afterEach, test, vi } from "vitest";
-import { renameWithRetry } from "../../packages/coding-agent/src/core/rename-retry.ts";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { SessionSpillError } from "../../packages/coding-agent/src/core/storage/errors.js";
-import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
-import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
-import { captureWorktreeSnapshot } from "../../packages/coding-agent/src/core/worktree-snapshot/capture.js";
-import { DEFAULT_WORKTREE_SNAPSHOT_SETTINGS } from "../../packages/coding-agent/src/core/worktree-snapshot/settings.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
 import { SUBAGENT_SUPERVISOR_AUTHORIZATION_EVENT } from "../../packages/subagents/src/intercom/supervisor-authorization.js";
 import { runSync } from "../../packages/subagents/src/runs/foreground/execution.js";
@@ -80,7 +75,6 @@ import { heldAsArrived } from "../helpers/held-tool-results.js";
 import { makeTempDirectory, removeTempDirectory, sleep } from "../helpers/runtime.js";
 import { subagentLaunchCard } from "../helpers/subagent-launch-card.js";
 import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
-import { GitSandbox } from "../helpers/worktree-snapshot.js";
 
 useTemporaryAgentDir();
 
@@ -1217,152 +1211,6 @@ test("a released child woken outside the work it was launched in still follows t
 	await restored(h, record.childId, MESSAGE_WAKE);
 	assert.deepEqual(h.runs.at(-1)?.scope, [launchRestore]);
 	assert.deepEqual(h.latest(record.childId)?.worktreeRootMappings, [launchRestore], "a later wake keeps them too");
-});
-
-/** An owner session in a database store, which keeps the snapshot blobs a restore reads, as shared storage does. */
-async function sqlOwner(): Promise<SessionManager> {
-	const directory = makeTempDirectory("subagent-wake-owner-");
-	const database = await openNodeSqliteDatabase(join(directory, "sessions.sqlite"));
-	const store = await SqlSessionStore.open(database);
-	cleanups.push(async () => {
-		await store.close();
-		await database.close();
-		removeTempDirectory(directory);
-	});
-	return SessionManager.create(store, directory);
-}
-
-/** The owner records that its checkout `from` was restored into `to`, as a resume on another machine does. */
-async function ownerRestores(h: Harness, sandbox: GitSandbox, from: string, to: string): Promise<WorktreeRootMapping> {
-	const { clone } = await sandbox.remoteWithClone("owner-repo", { "README.md": "owner\n" });
-	const capture = await captureWorktreeSnapshot(clone, {
-		settings: DEFAULT_WORKTREE_SNAPSHOT_SETTINGS,
-		blobs: h.sessionManager.getSessionStore().snapshotBlobs,
-	});
-	if (capture.status !== "captured") throw new Error(capture.status);
-	await h.sessionManager.appendWorktreeSnapshot(clone, capture.snapshot.id, capture.snapshot);
-	const mapping = { ...restoreOf(from, to), snapshotId: capture.snapshot.id, tree: capture.snapshot.tree };
-	await h.sessionManager.appendWorktreeSnapshot(to, mapping.snapshotId, undefined, mapping);
-	return mapping;
-}
-
-test("a woken child follows the restores its owner recorded since, over those of its launch, for the same checkout (#4329)", async () => {
-	const sandbox = new GitSandbox();
-	cleanups.push(() => sandbox.dispose());
-	const h = harness({ sessionManager: await sqlOwner() });
-	const launched = restoreOf("/node-a/repo", "/node-a/old-worktree");
-	const record = await withWorktreeRootMappings([launched], () => releasedChild(h, "wake-owner-scope"));
-	const ownerRestore = await ownerRestores(h, sandbox, "/node-a/repo", join(h.cwd, "restored-for-the-owner"));
-
-	await restored(h, record.childId, MESSAGE_WAKE);
-
-	assert.deepEqual(h.runs.at(-1)?.scope, [ownerRestore]);
-});
-
-test("a child whose directory is gone here continues in the worktree its owner restored for it (#4329)", async () => {
-	const sandbox = new GitSandbox();
-	cleanups.push(() => sandbox.dispose());
-	const h = harness({ sessionManager: await sqlOwner() });
-	const recorded = makeTempDirectory("subagent-wake-node-a-");
-	const worktree = makeTempDirectory("subagent-wake-node-b-");
-	cleanups.push(() => removeTempDirectory(worktree));
-	h.original = "released";
-	await settled(h, await h.admit("wake-moved", { cwd: recorded }));
-	const record = await h.waitForLatest(
-		"wake-moved:0",
-		(candidate) => candidate.terminalStatus === SUBAGENT_CHILD_RELEASED_STATUS,
-	);
-	assert.equal(record.cwd, recorded);
-	removeTempDirectory(recorded);
-
-	const gone = await restoreSubagentChild(h.deps, h.ctx, record.childId, { prompt: "carry on" });
-	assert.equal(gone.kind, "unrestorable", "without a restore of its directory it cannot continue");
-	assert.match(gone.kind === "unrestorable" ? gone.reason : "", /working directory no longer exists/);
-
-	await ownerRestores(h, sandbox, recorded, worktree);
-	const run = await restored(h, record.childId, { prompt: "carry on" });
-
-	assert.equal(run.cwd, worktree);
-	assert.equal(run.sessionManager?.getCwd(), worktree);
-});
-
-/** A released child that worked in a checkout of its own, in the owner's database, whose snapshot it recorded. */
-async function childWorkedInCheckout(
-	h: Harness,
-	sandbox: GitSandbox,
-	runId: string,
-	edit: string,
-): Promise<{ record: SubagentChildRecord; clone: string }> {
-	const { clone } = await sandbox.remoteWithClone("repo", { "README.md": "hello\n" });
-	const store = h.sessionManager.getSessionStore();
-	const child = await SessionManager.create(store, clone);
-	await child.appendMessage({ role: "user", content: "edit", timestamp: 1 });
-	sandbox.write(join(clone, "README.md"), edit);
-	const capture = await captureWorktreeSnapshot(clone, {
-		settings: DEFAULT_WORKTREE_SNAPSHOT_SETTINGS,
-		blobs: store.snapshotBlobs,
-	});
-	if (capture.status !== "captured") throw new Error(capture.status);
-	await child.appendWorktreeSnapshot(clone, capture.snapshot.id, capture.snapshot);
-	const released = await releasedChild(h, runId);
-	const record = { ...released, cwd: clone, childSessionId: child.getSessionId(), childSessionFile: undefined };
-	await appendRecord(h, record);
-	return { record, clone };
-}
-
-test("a child whose own checkout is gone here is restored from its own snapshot before it continues (#4329)", async () => {
-	const sandbox = new GitSandbox();
-	cleanups.push(() => sandbox.dispose());
-	const h = harness({ sessionManager: await sqlOwner() });
-	const { record, clone } = await childWorkedInCheckout(
-		h,
-		sandbox,
-		"wake-own-checkout",
-		"edited by the child on node A\n",
-	);
-	await renameWithRetry(clone, sandbox.path("node-a-offline"));
-
-	const run = await restored(h, record.childId, { prompt: "carry on" });
-
-	const worktree = run.cwd;
-	assert.ok(worktree !== undefined && worktree !== clone && existsSync(worktree), String(worktree));
-	assert.equal(readFileSync(join(worktree, "README.md"), "utf8"), "edited by the child on node A\n");
-	assert.equal(run.sessionManager?.getCwd(), worktree);
-	assert.deepEqual(
-		run.sessionManager?.getWorktreeRootMappings().map((mapping) => [mapping.from, mapping.to]),
-		[[clone, worktree]],
-	);
-});
-
-test("a child woken again continues in the worktree it was restored into, which is not restored again (#4329)", async () => {
-	const sandbox = new GitSandbox();
-	cleanups.push(() => sandbox.dispose());
-	const h = harness({ sessionManager: await sqlOwner() });
-	const { record, clone } = await childWorkedInCheckout(h, sandbox, "wake-twice", "edited by the child on node A\n");
-	await renameWithRetry(clone, sandbox.path("node-a-offline"));
-	const first = await restored(h, record.childId, { prompt: "carry on" });
-	// Its record still names the directory it was recorded in, as when the restore was not recorded with it.
-	await appendRecord(h, { ...h.latest(record.childId)!, cwd: clone });
-
-	const second = await restored(h, record.childId, { prompt: "carry on again" });
-
-	assert.equal(second.cwd, first.cwd);
-	assert.equal(second.sessionManager?.getCwd(), first.cwd);
-	assert.equal(second.sessionManager?.getWorktreeRootMappings().length, 1, "restored once");
-});
-
-test("a child whose own checkout is still here as it worked in it keeps it, with no Git involved in moving it (#4329)", async () => {
-	const sandbox = new GitSandbox();
-	cleanups.push(() => sandbox.dispose());
-	const h = harness({ sessionManager: await sqlOwner() });
-	const { record, clone } = await childWorkedInCheckout(h, sandbox, "wake-own-here", "edited by the child\n");
-	sandbox.write(join(clone, "later.txt"), "written after the release\n");
-
-	const run = await restored(h, record.childId, { prompt: "carry on" });
-
-	assert.equal(run.cwd, clone);
-	assert.deepEqual(run.sessionManager?.getWorktreeRootMappings(), []);
-	assert.equal(readFileSync(join(clone, "later.txt"), "utf8"), "written after the release\n");
 });
 
 test("a woken child follows only the well-formed restores its record holds (#4329)", async () => {

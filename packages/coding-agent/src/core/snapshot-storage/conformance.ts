@@ -293,6 +293,8 @@ export function registerSnapshotObjectStoreConformance(
 						}),
 					(err: unknown) => err instanceof SnapshotStoreError && err.code === "chain-conflict",
 				);
+				// This head names manifests that were never written; collect refuses to sweep past such a head.
+				await subject.store.deleteMany([`heads/${chainId}.json`]);
 			},
 			CONFORMANCE_TEST_TIMEOUT_MS,
 		);
@@ -346,15 +348,16 @@ export function registerSnapshotObjectStoreConformance(
 					size: orphanBytes.byteLength,
 				});
 
-				// Verify touch() rotates precondition token and conditional delete with stale token fails when supported.
+				// Verify touch() rotates the precondition a collector sends, and a delete with the stale precondition fails when
+				// supported. Collectors send the time and version conditions only, never If-Match beside them.
 				if (subject.supportsConditionalDeleteOnTouch ?? true) {
 					const before = await subject.store.head(orphanKey);
 					assert.ok(before);
+					await new Promise((resolve) => setTimeout(resolve, 1100));
 					assert.equal(await subject.store.touch(orphanKey, { expectedSha256: orphanHash }), true);
 					const staleDelete = await subject.store.deleteMany([
 						{
 							key: orphanKey,
-							...(before.etag !== undefined ? { ifMatchEtag: before.etag } : {}),
 							...(before.generation !== undefined ? { ifGenerationMatch: before.generation } : {}),
 							...(before.metageneration !== undefined ? { ifMetagenerationMatch: before.metageneration } : {}),
 							ifUnmodifiedSince: before.lastModified,

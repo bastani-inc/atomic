@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, it } from "vitest";
@@ -7,8 +6,6 @@ import { runStorageCommand } from "../../packages/coding-agent/src/cli/storage-c
 import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
 import { POSTGRES_MOVED_SCHEMA_VERSION } from "../../packages/coding-agent/src/core/storage/postgres-schema.js";
 import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
-import { SqlSnapshotBlobStore } from "../../packages/coding-agent/src/core/worktree-snapshot/blob-store.js";
-import { collectSnapshotGarbage } from "../../packages/coding-agent/src/core/worktree-snapshot/garbage.js";
 import { dumpLegacyWorkflowTables, LEGACY_STORE, seedLegacyStore } from "../helpers/legacy-store-0990.js";
 import { postgresSkipReason, postgresTestPassword, withPostgresDatabase } from "../helpers/postgres-database.js";
 import { makeTempDirectory, moduleDir, removeTempDirectory } from "../helpers/runtime.js";
@@ -47,13 +44,6 @@ async function useStore(database: SqliteDatabase, prefix: string): Promise<void>
 	} finally {
 		await sessions.close();
 	}
-	const blobs = await SqlSnapshotBlobStore.open(database, prefix);
-	const unreferenced = new TextEncoder().encode("referenced by nothing\n");
-	const hash = createHash("sha256").update(unreferenced).digest("hex");
-	await blobs.putBlobs([{ hash, data: unreferenced }]);
-	assert.deepEqual((await collectSnapshotGarbage(blobs, { graceSeconds: 0 })).deleted, [hash]);
-	for (const kept of [...LEGACY_STORE.runBlobs, LEGACY_STORE.sessionBlob])
-		assert.ok(await blobs.getBlob(kept), `blob ${kept} was collected`);
 }
 
 /** `atomic storage migrate --db <url> --password-file <file> [--prefix <prefix>]`, as the database's owner. */

@@ -26,7 +26,6 @@ import type {
 	SessionRecoveryState,
 	SessionResume,
 	SessionResumeRetainedSetting,
-	SessionSnapshotCut,
 	SessionStateEntry,
 	SessionStore,
 	SessionStoredEntry,
@@ -220,7 +219,7 @@ export function completionIdOf(entry: SessionEntry): string | undefined {
 	return typeof completionId === "string" ? completionId : undefined;
 }
 
-const SESSION_STATE_TYPES = new Set(["model_change", "thinking_level_change", "worktree_snapshot"]);
+const SESSION_STATE_TYPES = new Set(["model_change", "thinking_level_change"]);
 const BRANCH_CUSTOM_STATE_TYPES = new Set([
 	"atomic.tool-deactivation",
 	"codemode-store",
@@ -245,6 +244,8 @@ const ATOMIC_CUSTOM_TYPES = new Set([
 	DELIVERY_OP_TYPE,
 	"atomic.fork-anchor",
 	"atomic.share",
+	"atomic.snapshot",
+	"atomic.snapshot.removed",
 	"atomic.tool-output",
 	"intercom_ask",
 	"intercom_ask_closed",
@@ -423,30 +424,6 @@ class ResumeProtocols {
 	}
 	keepLatest(key: string, seq: number): void {
 		this.latest[key] = [seq];
-	}
-	/** A snapshot entry on the active branch. Restore history is kept whole; of the plain entries only the heads. */
-	snapshot(entry: Extract<SessionEntry, { type: "worktree_snapshot" }>, seq: number): void {
-		if (entry.restore || entry.unrestored || entry.degradedFrom) {
-			this.snapshotPins.add(entry.snapshotId);
-			// Chunked projections carry only whether an entry names one.
-			if (typeof entry.degradedFrom === "string") this.snapshotPins.add(entry.degradedFrom);
-			return;
-		}
-		const head: SnapshotHead = [seq, entry.snapshotId];
-		const heads = this.snapshotHeads[entry.root];
-		this.snapshotHeads[entry.root] =
-			heads === undefined
-				? { first: head, latest: head }
-				: {
-						first: heads.first,
-						latest: head,
-						...(heads.latest[1] !== entry.snapshotId
-							? { other: heads.latest }
-							: heads.other
-								? { other: heads.other }
-								: {}),
-					};
-		if (entry.captureMs != null) this.keepLatest(`snapshot-capture:${entry.root}`, seq);
 	}
 	private keepPending(key: string, seq: number): void {
 		if (this.settled.has(key)) return;
@@ -654,7 +631,6 @@ function applyBranchState(
 		if (active) assistants.splice(0, assistants.length, seq);
 	}
 	protocols.apply(entry, seq, active);
-	if (entry.type === "worktree_snapshot" && active) protocols.snapshot(entry, seq);
 }
 
 /** Select another leaf without changing the saved index. Topology and billing do not depend on the selected
@@ -701,10 +677,6 @@ function statePositions(previous?: Pick<SessionResumeIndex, keyof StatePositions
 }
 
 function addStatePosition(positions: StatePositions, entry: SessionEntry, seq: number): void {
-	const plainSnapshot =
-		entry.type === "worktree_snapshot" && !entry.restore && !entry.unrestored && !entry.degradedFrom;
-	if (entry.type === "worktree_snapshot" && entry.snapshot !== undefined)
-		positions.snapshotRecords[entry.snapshotId] = seq;
 	if (isSessionHistoryEntry(entry)) return;
 	if (entry.type === "custom" && entry.customType.startsWith("event_subscription")) positions.universal.push(seq);
 	// Model/effort history can be compacted to its effective settings. Every system loadout change
@@ -720,10 +692,6 @@ function addStatePosition(positions: StatePositions, entry: SessionEntry, seq: n
 		const delta = (seq - positions.lastSettingSeq).toString(36);
 		positions.settingsHistory = positions.settingsHistory === "" ? delta : `${positions.settingsHistory}.${delta}`;
 		positions.lastSettingSeq = seq;
-	} else if (plainSnapshot) {
-		const delta = (seq - positions.lastSnapshotRef).toString(36);
-		positions.snapshotRefs = positions.snapshotRefs === "" ? delta : `${positions.snapshotRefs}.${delta}`;
-		positions.lastSnapshotRef = seq;
 	} else {
 		const delta = (seq - positions.lastStateSeq).toString(36);
 		positions.state = positions.state === "" ? delta : `${positions.state}.${delta}`;
@@ -1377,32 +1345,6 @@ export function childCatalogCut(index: SessionResumeIndex) {
 			]),
 		].sort((a, b) => a - b),
 	};
-}
-
-/**
- * Where the index locates the session's snapshot entries (#5554): its plain snapshot entries and its state entries, among
- * them every restore, unrestored or degraded snapshot entry, on the branch from `leafSeq` when one is given.
- */
-export function snapshotCutOf(index: SessionResumeIndex, leafSeq?: number): SessionSnapshotCut {
-	const ranges = leafSeq === undefined ? undefined : branchRanges(index, leafSeq);
-	const positions = (deltas: string): number[] => {
-		const seqs: number[] = [];
-		let at = 0;
-		if (deltas !== "")
-			for (const delta of deltas.split(".")) {
-				at += Number.parseInt(delta, 36);
-				if (ranges === undefined || onBranch(ranges, at)) seqs.push(at);
-			}
-		return seqs;
-	};
-	const plain = positions(index.snapshotRefs);
-	const state = positions(index.state);
-	const seqs: number[] = [];
-	for (let p = 0, s = 0; p < plain.length || s < state.length; ) {
-		if (s === state.length || (p < plain.length && plain[p]! < state[s]!)) seqs.push(plain[p++]!);
-		else seqs.push(state[s++]!);
-	}
-	return { epoch: index.epoch, lastSeq: index.seq, records: index.snapshotRecords, seqs };
 }
 
 /**

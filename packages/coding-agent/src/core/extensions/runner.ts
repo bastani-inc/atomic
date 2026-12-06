@@ -159,6 +159,57 @@ export type {
 } from "./runner-handlers.ts";
 export { emitProjectTrustEvent } from "./runner-project-trust.ts";
 
+/** What a quit with withheld shutdown hooks checks right before they would run, and how it says what it skipped. */
+export interface QuitHooksWithhold {
+	/** Whether the session's worktree is seen mounted now: `true` only when that is seen, never when it can't be told. */
+	worktreeSeenMounted(): Promise<boolean>;
+	/** Says which extensions' hooks were skipped (their paths). */
+	reportSkipped(extensionPaths: readonly string[]): void | Promise<void>;
+}
+
+const quitHooksWithheld = new WeakMap<ExtensionRunner, QuitHooksWithhold>();
+
+/** Whether `extension` is one of Atomic's own: its loader marks it, and its handlers write nothing in a worktree. */
+function isAtomicOwn(extension: Extension): boolean {
+	return extension.sourceInfo.configurationOrigin === "bundled";
+}
+
+/**
+ * Keeps the `session_shutdown` handlers of `extensionRunner`'s extensions other than Atomic's own from running when its
+ * session quits while its snapshot worktree isn't seen mounted (or this process has stepped out of it): the folder is
+ * then the bare folder underneath, where the next mount would hide what they write, and this process's current folder
+ * may be the one that holds it. Right before they would run, `withhold` checks the worktree again: when it is seen
+ * mounted they all run; otherwise Atomic's own still run and `withhold` says which were skipped.
+ */
+export function withholdQuitShutdownHooks(extensionRunner: ExtensionRunner, withhold: QuitHooksWithhold): void {
+	quitHooksWithheld.set(extensionRunner, withhold);
+}
+
+/** Lets every extension's `session_shutdown` handlers run again when the session quits. */
+export function releaseQuitShutdownHooks(extensionRunner: ExtensionRunner): void {
+	quitHooksWithheld.delete(extensionRunner);
+}
+
+/** Right before a quit's hooks run: a withheld quit whose worktree is seen mounted again runs them all after all. */
+async function settleWithheldQuitHooks(extensionRunner: ExtensionRunner): Promise<void> {
+	const withhold = quitHooksWithheld.get(extensionRunner);
+	if (withhold === undefined) return;
+	if (await withhold.worktreeSeenMounted().catch(() => false)) {
+		quitHooksWithheld.delete(extensionRunner);
+		return;
+	}
+	const skipped = extensionRunner.extensionsHandling("session_shutdown", (extension) => !isAtomicOwn(extension));
+	if (skipped.length > 0) await Promise.resolve(withhold.reportSkipped(skipped)).catch(() => {});
+}
+
+/** The extensions whose handlers `event` reaches: at a withheld quit, only Atomic's own. */
+function shutdownAudience(extensionRunner: ExtensionRunner, extensions: Extension[], event: RunnerEmitEvent) {
+	if (event.type !== "session_shutdown" || event.reason !== "quit" || !quitHooksWithheld.has(extensionRunner)) {
+		return extensions;
+	}
+	return extensions.filter(isAtomicOwn);
+}
+
 /**
  * Helper function to emit session_shutdown event to extensions.
  * Returns true if the event was emitted, false if there were no handlers.
@@ -167,6 +218,7 @@ export async function emitSessionShutdownEvent(
 	extensionRunner: ExtensionRunner,
 	event: SessionShutdownEvent,
 ): Promise<boolean> {
+	if (event.reason === "quit") await settleWithheldQuitHooks(extensionRunner);
 	if (extensionRunner.hasHandlers("session_shutdown")) {
 		const failures: Error[] = [];
 		const unsubscribe = extensionRunner.onError((failure) => {
@@ -759,6 +811,13 @@ export class ExtensionRunner {
 		return this.extensions.map((extension) => extension.path);
 	}
 
+	/** The paths of the extensions `which` selects that handle `eventType`. */
+	extensionsHandling(eventType: string, which: (extension: Extension) => boolean): string[] {
+		return this.extensions
+			.filter((extension) => which(extension) && (extension.handlers.get(eventType)?.length ?? 0) > 0)
+			.map((extension) => extension.path);
+	}
+
 	/** Get all registered tools from all extensions (first registration per name wins). */
 	getAllRegisteredTools(): RegisteredTool[] {
 		return collectRegisteredTools(this.extensions);
@@ -1116,7 +1175,7 @@ export class ExtensionRunner {
 		const observerFailures: Error[] = [];
 		const dispatch = () =>
 			runGenericHandlers(
-				this.extensions,
+				shutdownAudience(this, this.extensions, event),
 				this.createContext(),
 				event,
 				(error) => {
