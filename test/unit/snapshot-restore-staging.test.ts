@@ -34,6 +34,7 @@ import {
 	createSnapshotSandbox,
 	prepareTestBase,
 	readImageSlice,
+	recordImageDigestOf,
 	removeSnapshotSandboxes,
 	type SnapshotSandbox,
 	snapshotSettings,
@@ -180,6 +181,8 @@ describe("restore stages and verifies before replacing the worktree image", () =
 			...env.common,
 		});
 		env.mock.mounted.delete(mountB);
+		// Detached, as a save that leaves it detached records the host's content digest of it.
+		recordImageDigestOf(await stateDirOf(env.sandbox, mountB));
 		env.failNext.add(mountB);
 		const callsBefore = env.mock.calls.length;
 
@@ -299,9 +302,11 @@ describe("restore protects local work", () => {
 		writeImageBlock(env.imageA, BLOCK * 7, 0xcc);
 		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
 
+		// The host's content digest of the image, as a save that left it detached records it; an edit made since changes it.
+		recordImageDigestOf(await stateDirOf(env.sandbox, mountB));
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		writeImageBlock(woke.imagePath, BLOCK * 8, 0xdd);
-		// Detached: nothing records its files, so its image file decides. The refusal mounts it again.
+		// Detached: its digest no longer matches the recorded one, so the restore refuses, and mounts it again.
 		env.mock.mounted.delete(mountB);
 		const advice =
 			`Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(mountB)}\` to save local edits on a new chain, ` +
@@ -350,6 +355,8 @@ describe("restore protects local work", () => {
 		// save stopped while it had the image detached.
 		writeImageBlock(env.imageA, BLOCK * 7, 0xcc);
 		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
+		// The host's content digest of the image, as a save that left it detached records it; the edit since changes it.
+		recordImageDigestOf(await stateDirOf(env.sandbox, mountB));
 		await new Promise((resolve) => setTimeout(resolve, 20));
 		writeImageBlock(woke.imagePath, BLOCK * 8, 0xdd);
 		env.mock.mounted.delete(mountB);
@@ -388,8 +395,9 @@ describe("restore protects local work", () => {
 		writeImageBlock(env.imageA, BLOCK * 7, 0xcc);
 		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
 
-		// Detached: nothing records its files, so its image file decides.
+		// Detached, as a save that leaves it detached records the host's content digest of it, which then decides.
 		env.mock.mounted.delete(mountB);
+		recordImageDigestOf(await stateDirOf(env.sandbox, mountB));
 		const caughtUp = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		assert.equal(caughtUp.status, "restored");
 		if (caughtUp.status !== "restored") throw new Error("unreachable");

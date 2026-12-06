@@ -65,6 +65,7 @@ import {
 	detachStaleListingAttach,
 	fdatasyncFile,
 	formatBytesHuman,
+	hostImageDigest,
 	imageExtensionForFormat,
 	measureImageHostSpace,
 	noQuickCopyStatusNote,
@@ -1848,6 +1849,25 @@ async function lowDiskSpaceOf(imagePath: string): Promise<{ readonly lowDiskSpac
 	}
 }
 
+/**
+ * Records in the chain marker the content digest the host gives for the image a save just left detached (see
+ * SnapshotMountController.imageDigest), so a later restore or rollback can tell it is untouched before replacing it.
+ * Without one, the marker records none, and such a restore refuses unless forced.
+ */
+async function recordDetachedHostImageDigest(
+	stateDir: string,
+	controller: SnapshotMountController,
+	context: { readonly imagePath: string; readonly mountPoint: string },
+): Promise<void> {
+	const digest = await hostImageDigest(controller, context);
+	const marker = await readChainMarker(stateDir).catch(() => undefined);
+	if (marker === undefined || resolve(marker.imagePath) !== resolve(context.imagePath)) return;
+	const { imageDigest: _previous, ...rest } = marker;
+	await writeChainMarker(stateDir, { ...rest, ...(digest !== undefined ? { imageDigest: digest } : {}) }).catch(
+		() => {},
+	);
+}
+
 export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions): Promise<SnapshotSaveReport> {
 	const started = performance.now();
 	const mountPoint = resolve(options.cwd);
@@ -2415,6 +2435,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// pending save below.
 		const cleanImageStamp = quiescedOutcome.cleanImageStamp;
 		const liveStillMounted = quiescedOutcome.liveStillMounted;
+		// Whether this save ends with the image detached: a release save detaches it after publishing, or diffed it
+		// detached and leaves it so.
+		const leftDetached = (): boolean =>
+			releaseMount &&
+			(liveStillMounted || ("detachedForDiff" in quiescedOutcome && quiescedOutcome.detachedForDiff === true));
+		const hostOwnsImage =
+			(options.mountController ?? options.snapshots?.mountController) !== undefined || Boolean(config.mountHelper);
 		// The listing of the content the snapshot was taken from, read from an image nothing writes (see
 		// withQuiescedImage), recorded with the generation. A read of a private copy goes on in the background: the save
 		// doesn't wait for it, and the next save stops it when it is still running then (see recordedListingOf). A release
@@ -2519,6 +2546,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						worktreeListingDigest: _previousDigest,
 						worktreeListingFixedAt: _previousFixedAt,
 						backgroundListing: _previousBackground,
+						imageDigest: _previousImageDigest,
 						...markerFields
 					} = localMarker;
 					await writeChainMarker(stateDir, {
@@ -2536,6 +2564,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								...(options.force ? { force: true } : {}),
 							})
 						: undefined;
+				if (hostOwnsImage && leftDetached()) {
+					await recordDetachedHostImageDigest(stateDir, controller, { imagePath, mountPoint });
+				}
 				const forcedWhileInUse = [
 					...(("forcedWhileInUse" in quiescedOutcome ? quiescedOutcome.forcedWhileInUse : undefined) ?? []),
 					...(detached?.forcedWhileInUse ?? []),
@@ -2952,6 +2983,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			releaseMount && liveStillMounted
 				? await controller.unmount({ imagePath, mountPoint, format, ...(options.force ? { force: true } : {}) })
 				: undefined;
+		if (hostOwnsImage && leftDetached()) {
+			await recordDetachedHostImageDigest(stateDir, controller, { imagePath, mountPoint });
+		}
 		const forcedWhileInUse = [
 			...(("forcedWhileInUse" in quiescedOutcome ? quiescedOutcome.forcedWhileInUse : undefined) ?? []),
 			...(detached?.forcedWhileInUse ?? []),

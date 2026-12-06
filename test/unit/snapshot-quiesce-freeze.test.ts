@@ -1217,11 +1217,12 @@ describe("a save of a real XFS worktree mounts no copy of it for a check", () =>
 				.map((line) => line.split(" "))
 				.filter((words) => words.includes("mount"))
 				.map((words) => [words.at(-2), words.at(-1)]);
-			// A listing staging folder (`.atomic-listing-*`) inside the image folder, mounting the copy it holds.
+			// A listing staging folder (`.atomic-listing-*`) inside the image folder, mounting the copy it holds, or the
+			// worktree's own image, detached by the release save, to read its listing.
 			const listingCopy = (source: string | undefined, target: string | undefined) =>
 				target?.startsWith(`${snapshots.imageDir}/`) === true &&
 				/\/\.atomic-listing-[^/]+\/mnt$/u.test(target) &&
-				source === join(dirname(target), "copy.img");
+				(source === join(dirname(target), "copy.img") || source === join(dirname(dirname(target)), "worktree.img"));
 			assert.ok(
 				mounts.every(([source, target]) => target === mountA || listingCopy(source, target)),
 				`a save mounted something other than the worktree and its listing copy: ${JSON.stringify(commands)}`,

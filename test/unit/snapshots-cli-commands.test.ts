@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
 	closeSync,
 	copyFileSync,
@@ -25,6 +26,7 @@ import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	sha256Bytes,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import { createSocketMountController } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	initSnapshotWorktree,
 	platformImageFormat,
@@ -209,6 +211,7 @@ async function startMountHelper(
 			: join(root, `${name}.sock`);
 	const ops: string[] = [];
 	const requests: Record<string, unknown>[] = [];
+	const attached = new Set<string>();
 	let clones = 0;
 	const server = createServer((socket) => {
 		let raw = "";
@@ -223,6 +226,14 @@ async function startMountHelper(
 			let response: Record<string, unknown> = { ok: true };
 			if (request.op === "attach") {
 				mkdirSync(request.mountPoint!, { recursive: true });
+				attached.add(request.imagePath!);
+			} else if (request.op === "detach") {
+				attached.delete(request.imagePath!);
+			} else if (request.op === "digest") {
+				// The digest of the image's bytes, while nothing has it attached.
+				response = attached.has(request.imagePath!)
+					? { ok: false, code: "attached", message: "the image is attached" }
+					: { ok: true, digest: createHash("sha256").update(readFileSync(request.imagePath!)).digest("hex") };
 			} else if (request.op === "checkpoint") {
 				clones += 1;
 				const clonePath = `${request.imagePath}.helper-${clones}`;
@@ -230,7 +241,7 @@ async function startMountHelper(
 				response = { ok: true, clonePath, handle: clonePath };
 			} else if (request.op === "release") {
 				if (typeof request.handle === "string") rmSync(request.handle, { force: true });
-			} else if (request.op !== "detach") {
+			} else {
 				response = { ok: false, code: "invalid", message: `unknown op ${request.op}` };
 			}
 			socket.end(`${JSON.stringify(response)}\n`);
@@ -991,6 +1002,25 @@ describe("atomic snapshots status", () => {
 	});
 });
 
+describe("a mount helper's content digest of an image", () => {
+	test("is the digest it answers while the image is detached, and none while it is attached", async () => {
+		const ws = newWorkspace("atomic-helper-digest-");
+		const helper = await startMountHelper(ws.root);
+		const controller = createSocketMountController(helper.path);
+		const imagePath = join(ws.root, "worktree.img");
+		writeSparseImage(imagePath);
+		const mountPoint = join(ws.root, "wt");
+		const bytes = createHash("sha256").update(readFileSync(imagePath)).digest("hex");
+
+		assert.equal(await controller.imageDigest?.({ imagePath, mountPoint }), bytes);
+		assert.deepEqual(helper.requests.at(-1), { op: "digest", imagePath, mountPoint });
+		await controller.mount({ imagePath, mountPoint, format: platformImageFormat() });
+		await assert.rejects(controller.imageDigest!({ imagePath, mountPoint }), /attached/u);
+		await controller.unmount({ imagePath, mountPoint, format: platformImageFormat() });
+		assert.equal(await controller.imageDigest?.({ imagePath, mountPoint }), bytes);
+	});
+});
+
 describe("atomic snapshots save, state, list, restore, rollback and fork", () => {
 	test("save, state and list report a worktree's chain as it grows", async () => {
 		const ws = newWorkspace("atomic-cli-save-");
@@ -1112,7 +1142,12 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		assert.equal(currentJson.code, 0);
 		assert.equal(json(currentJson).status, "current");
 
-		const rolled = await cli(ws, ["rollback", "--chain", "c1", "--generation", "1"], { cwd: cwdB, env });
+		// The helper keeps the worktree's image attached, so nothing shows that it holds no unsaved changes: a rollback
+		// over it refuses, naming --force, and changes nothing.
+		const refused = await cli(ws, ["rollback", "--chain", "c1", "--generation", "1"], { cwd: cwdB, env });
+		assert.equal(refused.code, 1, refused.out.join("\n"));
+		assert.match(refused.err.join("\n"), /can't tell whether it has unsaved changes/u);
+		const rolled = await cli(ws, ["rollback", "--chain", "c1", "--generation", "1", "--force"], { cwd: cwdB, env });
 		assert.equal(rolled.code, 0, rolled.err.join("\n"));
 		const rolledLine = exactly(`rolled back chain c1 -> generation 3 \\((\\S+) in ${MS}\\)`);
 		assert.match(rolled.out[0]!, rolledLine);
@@ -1137,16 +1172,24 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		);
 		assert.equal(rolledLine.exec(rolled.out[0]!)![1], third.snapshotId);
 
-		const rolledBySnapshot = await cli(ws, ["rollback", "--json", "--chain", "c1", "--snapshot", g2.snapshotId], {
-			cwd: cwdB,
-			env,
-		});
+		const rolledBySnapshot = await cli(
+			ws,
+			["rollback", "--json", "--chain", "c1", "--snapshot", g2.snapshotId, "--force"],
+			{
+				cwd: cwdB,
+				env,
+			},
+		);
 		assert.equal(rolledBySnapshot.code, 0, rolledBySnapshot.out.join("\n"));
 		assert.equal(json(rolledBySnapshot).generation, 4);
-		const rolledByTo = await cli(ws, ["rollback", "--json", "--chain", "c1", "--snapshot", g1.snapshotId], {
-			cwd: cwdB,
-			env,
-		});
+		const rolledByTo = await cli(
+			ws,
+			["rollback", "--json", "--chain", "c1", "--snapshot", g1.snapshotId, "--force"],
+			{
+				cwd: cwdB,
+				env,
+			},
+		);
 		assert.equal(rolledByTo.code, 0, rolledByTo.out.join("\n"));
 		assert.equal(json(rolledByTo).generation, 5);
 
@@ -1246,7 +1289,13 @@ describe("atomic snapshots save, state, list, restore, rollback and fork", () =>
 		const rollback = `atomic snapshots rollback --generation 1 --worktree ${quoteShellWord(ws.cwd)}`;
 		assert.ok(inPlace.err[0]!.endsWith(`run \`${rollback}\`.`), inPlace.err.join("\n"));
 		assert.deepEqual(await generations(), [1, 2]);
-		const rolled = await cli(ws, ["rollback", "--generation", "1", "--worktree", ws.cwd], { env });
+		// Run as written, the rollback refuses: the helper keeps the image attached, so nothing shows it holds no unsaved
+		// changes. With --force it moves the chain back.
+		const asWritten = await cli(ws, ["rollback", "--generation", "1", "--worktree", ws.cwd], { env });
+		assert.equal(asWritten.code, 1, asWritten.out.join("\n"));
+		assert.match(asWritten.err.join("\n"), /--force/u);
+		assert.deepEqual(await generations(), [1, 2]);
+		const rolled = await cli(ws, ["rollback", "--generation", "1", "--worktree", ws.cwd, "--force"], { env });
 		assert.equal(rolled.code, 0, rolled.err.join("\n"));
 		assert.deepEqual(await generations(), [1, 2, 3]);
 	});

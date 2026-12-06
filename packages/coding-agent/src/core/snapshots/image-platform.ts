@@ -617,6 +617,7 @@ interface HelperWireResponse {
 	readonly attestation?: unknown;
 	readonly clonePath?: string;
 	readonly mounted?: boolean;
+	readonly digest?: unknown;
 }
 
 function mapHelperError(op: string, code: string | undefined, message: string | undefined): SnapshotError {
@@ -756,7 +757,32 @@ export function createSocketMountController(socketPath: string): SnapshotMountCo
 			}
 			await callHelper({ op: "release", ...(handle !== undefined ? { handle } : {}) }, signal);
 		},
+
+		async imageDigest({ imagePath, mountPoint, signal }) {
+			// A helper that can't tell (the image is attached, or it doesn't know the request) answers with an error.
+			const { data, fd } = await callHelper({ op: "digest", imagePath, mountPoint }, signal);
+			if (fd !== undefined) loadNativeBlockdiff().closeNativeFd(fd);
+			return typeof data.digest === "string" ? data.digest : undefined;
+		},
 	};
+}
+
+/**
+ * The content digest the host's controller gives for the image it owns at `imagePath`, now (see
+ * SnapshotMountController.imageDigest): `undefined` when it gives none, can't tell, or fails.
+ */
+export async function hostImageDigest(
+	controller: SnapshotMountController,
+	context: { readonly imagePath: string; readonly mountPoint: string; readonly signal?: AbortSignal },
+): Promise<string | undefined> {
+	if (typeof controller.imageDigest !== "function") return undefined;
+	const digest = await controller.imageDigest(context).catch(() => undefined);
+	return typeof digest === "string" && digest.length > 0 && digest.length <= 1024 ? digest : undefined;
+}
+
+/** Whether a host's digest recorded earlier and one it gives now both exist and are equal. */
+export function sameHostDigest(recorded: string | undefined, now: string | undefined): boolean {
+	return recorded !== undefined && now !== undefined && recorded === now;
 }
 
 let cachedLinuxSudoAvailable: boolean | undefined;

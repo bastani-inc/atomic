@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
-import { recordFilesOf } from "../helpers/snapshot-image-fixtures.js";
+import { recordFilesOf, sha256OfFile } from "../helpers/snapshot-image-fixtures.js";
 
 /** Runs right before restore's next `link` or `rename` from the worktree image, like another program racing it. */
 const race: {
@@ -82,6 +82,10 @@ function mountController(hooks: { failMount?: (imagePath: string) => boolean } =
 		},
 		async mountedImagePath(mountPoint) {
 			return mounted.get(resolve(mountPoint));
+		},
+		// The digest of an image's bytes, while nothing has it mounted.
+		async imageDigest({ imagePath }) {
+			return [...mounted.values()].includes(resolve(imagePath)) ? undefined : sha256OfFile(imagePath);
 		},
 	};
 	return { controller, mounted };

@@ -37,7 +37,7 @@ import {
 	restoreSlotLockPath,
 	restoreWorktreeLockPath,
 } from "../../packages/coding-agent/src/core/snapshots/restore-slot.js";
-import { mountFolderOlderThanRestore, recordFilesOf } from "../helpers/snapshot-image-fixtures.js";
+import { mountFolderOlderThanRestore, recordFilesOf, sha256OfFile } from "../helpers/snapshot-image-fixtures.js";
 
 const IMAGE_BYTES = 16 * 1024 * 1024;
 const BLOCK = 4096;
@@ -104,6 +104,10 @@ function mountController(hooks: MountHooks = {}) {
 		},
 		async mountedImagePath(mountPoint) {
 			return mounted.get(resolve(mountPoint));
+		},
+		// The digest of an image's bytes, while nothing has it mounted.
+		async imageDigest({ imagePath }) {
+			return [...mounted.values()].includes(resolve(imagePath)) ? undefined : sha256OfFile(imagePath);
 		},
 	};
 	return { controller, mounted };
@@ -186,6 +190,8 @@ async function crashAfterInstall(env: Awaited<ReturnType<typeof behindHeadWorktr
 		originalStamp,
 		originalClean: true,
 		installedStamp: await markImageClean(env.imageB),
+		// What the stand-in host's content digest said about the placed image before anything mounted it.
+		installedDigest: sha256OfFile(env.imageB),
 		startedAt: new Date().toISOString(),
 	});
 	return backup;
@@ -283,6 +289,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			phase: "swapping",
 			originalStamp,
 			originalClean: true,
+			originalDigest: sha256OfFile(backup),
 			startedAt: new Date().toISOString(),
 		});
 
@@ -695,9 +702,9 @@ describe("a matching file listing never vouches for another file at the image's 
 	const recorded = { dev: "64", ino: "1001", size: "16777216", mtimeNs: "100", ctimeNs: "200", mode: 0o100600 };
 
 	test("with the files unchanged, mount bookkeeping that moved the times still counts as untouched", () => {
-		for (const timesDecide of [true, false]) {
+		for (const hostDigestUnchanged of [true, false]) {
 			assert.equal(
-				localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, true, timesDecide),
+				localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, true, hostDigestUnchanged),
 				true,
 			);
 		}
@@ -709,9 +716,11 @@ describe("a matching file listing never vouches for another file at the image's 
 		assert.equal(localImageUntouched(recorded, { ...recorded, size: "4096" }, true, true), false);
 	});
 
-	test("without a file listing, an image a host owns counts as untouched only while its times show no write", () => {
-		assert.equal(localImageUntouched(recorded, { ...recorded }, false, true), true);
-		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, false, true), false);
+	test("without a file listing, an image a host owns counts as untouched only when its host's digest says so", () => {
+		assert.equal(localImageUntouched(recorded, { ...recorded, mtimeNs: "900", ctimeNs: "950" }, false, true), true);
+		// Times exactly as recorded prove nothing: a write made while the clock was set back can leave them so.
+		assert.equal(localImageUntouched(recorded, { ...recorded }, false, false), false);
+		assert.equal(localImageUntouched(recorded, undefined, false, true), false);
 	});
 
 	test("without a file listing, Atomic's own image never counts as untouched, whatever its times say", () => {

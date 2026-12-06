@@ -86,6 +86,11 @@ export interface WorktreeChainMarker {
 	readonly lastRawBdiffSha256?: string;
 	readonly imageStamp?: BackingFileStatStamp;
 	/**
+	 * The content digest the host's mount controller or mount helper gave for the image right after a save left it
+	 * detached (see SnapshotMountController.imageDigest). Only for an image a host owns.
+	 */
+	readonly imageDigest?: string;
+	/**
 	 * Digest of the mounted worktree's listing while it held exactly this generation's content (see
 	 * worktree-changes.ts), with the moment that content was fixed in `worktreeListingFixedAt`. Absent when Atomic
 	 * could not be sure of that.
@@ -121,8 +126,12 @@ export interface WorktreeRestoreMarker {
 	readonly originalStamp?: BackingFileStatStamp;
 	/** Whether that image matched the worktree's last clean save when it was moved aside. */
 	readonly originalClean?: boolean;
+	/** For an image a host owns: the content digest its host gave for that image right before it was moved aside. */
+	readonly originalDigest?: string;
 	/** The restored image right after it was put in place, marked clean before anything mounted it. */
 	readonly installedStamp?: BackingFileStatStamp;
+	/** For an image a host owns: the content digest its host gave for the restored image before anything mounted it. */
+	readonly installedDigest?: string;
 	readonly startedAt: string;
 }
 
