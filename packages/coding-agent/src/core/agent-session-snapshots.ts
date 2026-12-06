@@ -207,9 +207,14 @@ export async function openSessionSnapshots(options: {
 	return notice === "" ? { report } : { report, notice };
 }
 
-/** How a person goes back to the files a restore replaced, inside a session. */
-export function restoreFilesUndoText(previousGeneration: number): string {
-	return `Your files from before are saved as version ${previousGeneration}; to go back to them, open /tree, select where you were, and choose Restore files.`;
+/**
+ * How a person goes back to the files a restore replaced. After a `/fork`, those files were saved in the session it
+ * forked from, so the way back starts there.
+ */
+export function restoreFilesUndoText(previousGeneration: number, after: "move" | "fork" = "move"): string {
+	return after === "fork"
+		? `Your files from before are saved as version ${previousGeneration} in the session you forked from; to go back to them, switch to it with /resume, open /tree, select where you were, and choose Restore files.`
+		: `Your files from before are saved as version ${previousGeneration}; to go back to them, open /tree, select where you were, and choose Restore files.`;
 }
 
 /** The paths a restore left different from the restored version, for a notice. */
@@ -220,11 +225,11 @@ function differencesText(differences: readonly string[]): string {
 }
 
 /** The line a session shows after restoring an earlier version's files. */
-export function restoreFilesResultText(report: RestoreFilesReport): string {
+export function restoreFilesResultText(report: RestoreFilesReport, after: "move" | "fork" = "move"): string {
 	if (report.status === "already-current") {
 		return `The files already match version ${report.generation}, so nothing changed.`;
 	}
-	const undo = restoreFilesUndoText(report.previousGeneration);
+	const undo = restoreFilesUndoText(report.previousGeneration, after);
 	if (report.status === "restored-with-differences") {
 		return `Restored the files saved as version ${report.generation}, but a program still running in the worktree changed some of them again: ${differencesText(report.differences)}. Stop it, then restore again. ${undo}`;
 	}
