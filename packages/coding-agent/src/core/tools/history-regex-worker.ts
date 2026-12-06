@@ -636,21 +636,26 @@ interface PendingTask {
 	readonly deadline: number;
 	readonly settle: (outcome: TaskOutcome) => void;
 	dispatched: boolean;
-	/** Hands a task with no time limit the shared worker as its own once it has run {@link OWN_WORKER_AFTER_MS}. */
+	/** Hands a long task the shared worker as its own once it has run {@link OWN_WORKER_AFTER_MS}. */
 	handOff?: ReturnType<typeof setTimeout>;
 }
 
 /**
- * How long a task with no time limit (a background history task's) runs on the shared worker before it gets that
- * worker to itself and the tasks after it get a new one. Its pattern may backtrack for minutes, and nothing but its
- * own stop would end it, so every other history call would otherwise wait behind it.
+ * How long a long task runs on the shared worker before it gets that worker to itself and the tasks after it get a new
+ * one. Its pattern may backtrack until its deadline, minutes away, so every other history call would otherwise wait
+ * behind it.
  */
 const OWN_WORKER_AFTER_MS = 200;
+/**
+ * A task whose deadline is further away than this is long: a background history task's, whose calls run for minutes.
+ * A foreground call's (3 seconds) never is.
+ */
+const LONG_TASK_MS = 30_000;
 
 let activeWorker: Worker | undefined;
 let activeTask: PendingTask | undefined;
 const waitingQueue: PendingTask[] = [];
-/** Workers handed to one long task with no time limit; each runs only that task and ends with it. */
+/** Workers handed to one long task; each runs only that task and ends with it. */
 const ownWorkers = new Map<Worker, PendingTask>();
 let nextRequestId = 1;
 
@@ -722,7 +727,7 @@ function pumpQueue(): void {
 			worker.postMessage({ ...next.payload, id: next.id }, next.transfer ? [...next.transfer] : []);
 			next.dispatched = true;
 			activeTask = next;
-			if (!Number.isFinite(next.deadline)) {
+			if (next.deadline - performance.now() > LONG_TASK_MS) {
 				next.handOff = setTimeout(() => handOffActiveWorker(next), OWN_WORKER_AFTER_MS);
 				next.handOff.unref?.();
 			}
@@ -790,7 +795,7 @@ function runWorkerTask<Op extends WorkerOp>(
 		const onAbort = () => {
 			removeOrCancel({ error: signal?.reason ?? new Error("Operation aborted") });
 		};
-		// A call with no time limit (a background history task's) has no timer: only its signal stops it.
+		// A call with no time limit has no timer: only its signal stops it.
 		const timer = Number.isFinite(effectiveMs)
 			? setLongTimeoutAt(() => {
 					removeOrCancel({ timedOut: true });

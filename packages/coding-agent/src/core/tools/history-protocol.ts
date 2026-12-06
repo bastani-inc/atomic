@@ -35,7 +35,7 @@ import {
 	formatSearchCursor,
 	type HistoryBudget,
 	HistoryCallBudget,
-	historyTaskTimeBudget,
+	historyTaskDeadline,
 	isHistoryDeadlineError,
 	lineBytes,
 	MULTILINE_WINDOW_NOTE,
@@ -299,6 +299,21 @@ function skippedClauses(seq: number | undefined, where = ""): readonly string[] 
 			];
 }
 
+/**
+ * What a search of one session searched from entry `from` until it stopped at `resume`: every entry before
+ * `resume.seq`, and part of `resume.seq` when it stopped inside that entry, among its matches or its lines.
+ */
+function searchedEntriesText(from: number, resume: SearchResume, lastSeq: number): string {
+	const known = Number.isFinite(lastSeq) && lastSeq > 0;
+	const total = known ? ` of ${lastSeq}` : "";
+	const done = known ? Math.min(lastSeq, resume.seq - 1) : resume.seq - 1;
+	const partial = resume.matchIndex > 0 || (resume.lineOffset ?? 0) > 0;
+	if (done >= from)
+		return `searched entries ${from}-${done}${total}${partial ? ` and part of entry ${resume.seq}` : ""}`;
+	if (partial) return `searched part of entry ${resume.seq}${total}`;
+	return `searched no entries from entry ${from}${total}`;
+}
+
 function linesBytes(lines: readonly string[]): number {
 	return lines.reduce((sum, line) => sum + lineBytes(line), 0);
 }
@@ -527,8 +542,13 @@ function normalizeInlineSearchRequest(
 export function createHistoryRouter(sources: HistorySources): InternalResourceRouter {
 	const limits: HistoryBudget = { ...DEFAULT_HISTORY_BUDGET, ...sources.budget };
 	const newBudget = (signal: AbortSignal | undefined, noteBytes?: number) => {
-		const timeMs = historyTaskTimeBudget.getStore();
-		return new HistoryCallBudget(timeMs === undefined ? limits : { ...limits, timeMs }, signal, noteBytes);
+		const deadline = historyTaskDeadline.getStore();
+		const timeMs = deadline === undefined ? undefined : Math.max(0, deadline - performance.now());
+		return new HistoryCallBudget(
+			timeMs === undefined ? limits : { ...limits, timeMs, timeLimitMs: timeMs },
+			signal,
+			noteBytes,
+		);
 	};
 	const noteBytes = (
 		url: string,
@@ -894,12 +914,6 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				return () => lines;
 			}
 			const resume = result.stopped.resume;
-			const coveredEnd = Math.max(
-				result.coveredFromSeq,
-				resume.matchIndex > 0 || (resume.lineOffset ?? 0) > 0
-					? resume.seq
-					: Math.min(result.lastSeq || resume.seq, resume.seq - 1),
-			);
 			const remainingRanges =
 				request.ranges === undefined
 					? undefined
@@ -914,12 +928,12 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 							}))
 							.filter((range) => range.start <= range.end);
 			const cursor = formatSearchCursor(resume);
-			const totalText = Number.isFinite(result.lastSeq) && result.lastSeq > 0 ? ` of ${result.lastSeq}` : "";
+			const searched = searchedEntriesText(result.coveredFromSeq, resume, result.lastSeq);
 			const reason = stopText(result.stopped.reason);
 			return (room) => [
 				fittingLine(
 					(clause) =>
-						`${label}:0: [searched entries ${result.coveredFromSeq}-${coveredEnd}${totalText}; ${reason}${clause}; continue with ${sessionUrl(id, target, cursor, remainingRanges)}]`,
+						`${label}:0: [${searched}; ${reason}${clause}; continue with ${sessionUrl(id, target, cursor, remainingRanges)}]`,
 					skippedClauses(result.skipped),
 					room - linesBytes([...windowNote, ...result.lines]),
 				),
@@ -1233,7 +1247,15 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				request.signal,
 				noteBytes(url, target, request.ranges, target.id === undefined ? 2 : 1, multiline),
 			);
+			const stopNote = (why: string): string => {
+				const ranges =
+					request.ranges !== undefined && request.ranges.length > 0 ? `:${rangeText(request.ranges)}` : "";
+				const note = `${url}:0: [${why}; continue with ${url}${ranges}]`;
+				if (target.domain && target.order) positions?.offer(note, () => target.order);
+				return render([note]);
+			};
 			try {
+				if (budget.expired()) return stopNote("the time budget ran out before this search started");
 				if (!target.domain && limits.rows === 0) {
 					request.signal?.throwIfAborted();
 					const cursor = target.cursor === undefined ? undefined : cursorText(target.cursor);
@@ -1245,13 +1267,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				request.signal?.throwIfAborted();
 				return render(page(limits.bytes));
 			} catch (error) {
-				if (isHistoryDeadlineError(error)) {
-					const ranges =
-						request.ranges !== undefined && request.ranges.length > 0 ? `:${rangeText(request.ranges)}` : "";
-					const note = `${url}:0: [the time budget ran out waiting for the store; continue with ${url}${ranges}]`;
-					if (target.domain && target.order) positions?.offer(note, () => target.order);
-					return render([note]);
-				}
+				if (isHistoryDeadlineError(error)) return stopNote("the time budget ran out waiting for the store");
 				throw error;
 			} finally {
 				budget.dispose();

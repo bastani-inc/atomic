@@ -108,6 +108,41 @@ describe("history regex worker (#5250)", () => {
 		assert.equal(next.terminated, false);
 	});
 
+	it("a background task's step, with minutes to go, also gets its own worker while the next task gets a new one (#7111)", async () => {
+		const { matchLinesInWorker } = await import("../src/core/tools/history-regex-worker.js");
+		const shared = workers.at(-1)!;
+		const long = matchLinesInWorker(["a"], "a", "", false, false, 120_000);
+		const queued = matchLinesInWorker(["b"], "b", "", false, false, 10_000);
+		const longId = shared.posted.at(-1)!.message.id;
+		const before = workers.length;
+
+		await new Promise((resolve) => setTimeout(resolve, HAND_OFF_WAIT_MS));
+		assert.equal(workers.length, before + 1, "the queued task started on a new worker");
+		const next = workers.at(-1)!;
+		next.emit("message", { id: next.posted[0]!.message.id, matchedIndices: [0] });
+		assert.deepEqual((await queued).matchedIndices, [0]);
+
+		shared.emit("message", { id: longId, matchedIndices: [0] });
+		assert.deepEqual((await long).matchedIndices, [0]);
+		assert.equal(shared.terminated, true, "its worker ends with it");
+	});
+
+	it("a foreground task's step keeps the shared worker, and the next task waits for it", async () => {
+		const { matchLinesInWorker } = await import("../src/core/tools/history-regex-worker.js");
+		const shared = workers.at(-1)!;
+		const first = matchLinesInWorker(["a"], "a", "", false, false, 3_000);
+		const queued = matchLinesInWorker(["b"], "b", "", false, false, 3_000);
+		const before = workers.length;
+
+		await new Promise((resolve) => setTimeout(resolve, HAND_OFF_WAIT_MS));
+		assert.equal(workers.length, before, "no new worker started");
+		shared.emit("message", { id: shared.posted.at(-1)!.message.id, matchedIndices: [0] });
+		assert.deepEqual((await first).matchedIndices, [0]);
+		shared.emit("message", { id: shared.posted.at(-1)!.message.id, matchedIndices: [1] });
+		assert.deepEqual((await queued).matchedIndices, [1]);
+		assert.equal(shared.terminated, false);
+	});
+
 	it("stopping a long task with no time limit ends the worker it was handed", async () => {
 		const { matchLinesInWorker } = await import("../src/core/tools/history-regex-worker.js");
 		const controller = new AbortController();

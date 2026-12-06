@@ -4,7 +4,7 @@ sidebarTitle: "Manage sessions"
 description: "Resume, search, name, branch, fork, export, share, and recall conversation sessions in Atomic."
 ---
 
-This guide shows how to resume saved conversations, search past sessions, explore alternative directions with `/tree`, `/fork`, and `/clone`, recall earlier project history with `history://`, and choose where sessions are stored.
+This guide is for anyone who works in Atomic sessions. It shows how to resume saved conversations, search past sessions, explore alternative directions with `/tree`, `/fork`, and `/clone`, recall earlier project history with `history://`, and choose where Atomic stores sessions.
 
 Atomic saves every conversation as an append-only tree in a local SQLite database (`~/.atomic/workflows/journal.sqlite` by default), so you can jump back to any earlier turn without losing prior work.
 
@@ -80,7 +80,7 @@ Every session stays bound to its original working directory so tools, `@path` re
 
 Key resume rules:
 
-- **IDs and 8-hex prefixes:** `--session` and `--fork` check for an exact, case-sensitive ID match first. Otherwise, a case-insensitive 8-character hex prefix (for example `019f6a2e`) matches UUID-backed sessions (current project first, then all projects), listing collisions if more than one matches. Other hex-and-hyphen fragments (such as 6 or 12 characters) are rejected as malformed.
+- **IDs and 8-hex prefixes:** `--session` and `--fork` check for an exact, case-sensitive ID match first. Otherwise, a case-insensitive 8-character hex prefix (for example `019f6a2e`) matches UUID-backed sessions (current project first, then all projects), listing collisions if more than one matches. Atomic rejects other hex-and-hyphen fragments (such as 6 or 12 characters) as malformed.
 - **Custom IDs and flag rules:** `--session-id <id>` opens an existing project session with that exact ID or creates a new one (printing a notice on stderr). IDs use ASCII letters, digits, `.`, `_`, and `-`, starting and ending with a letter or digit. Combining `--fork` with `--session-id` names the forked session and fails if that ID already exists. Conflicting session flags exit `1`. Combining `--import` with `--no-session` inspects the export without saving it.
 - **Snapshots on resume:** When a session has [worktree snapshots](/worktree-snapshots), `atomic --session <id>` from another directory reopens it directly—reusing a matching local checkout or restoring files into `~/.atomic/agent/worktree-snapshots/` with a one-line notice. Inspect snapshots with `/session snapshot` ([Inspecting snapshots](/worktree-snapshots#inspecting-snapshots)).
 - **Missing working directory:** If the recorded directory no longer exists and Atomic can't restore it from a snapshot, open the session from the directory you want to use. In interactive mode, choose **Continue** (use the current folder without changing the saved path), **Fork** (start a separate session here), or **Cancel**. Non-interactive runs (`-p`, RPC) and SDK calls report a missing-directory error instead of prompting.
@@ -157,7 +157,7 @@ The following keys control the session picker:
 | `Tab` | Toggle current folder or all folders |
 | `Ctrl+P` / `Ctrl+S` / `Ctrl+N` | Toggle paths, sort mode, or named-only filter |
 | `Ctrl+R` | Rename session (submit empty to clear the display name) |
-| `Ctrl+D`, then `Enter` | Delete session with confirmation (`trash` CLI for JSONL when available, record delete for database stores; the active session can't be deleted) |
+| `Ctrl+D`, then `Enter` | Delete session with confirmation (`trash` CLI for JSONL when available, record delete for database stores; you can't delete the active session) |
 | `Ctrl+Backspace` | Delete selected session when the search box is empty |
 | `Ctrl+C` | Close picker from any state |
 
@@ -252,17 +252,18 @@ From any session or subagent, Atomic can read and search past project sessions t
 
 Key `history://` rules:
 
-- **Project isolation:** Reading or searching a session from another project fails with a project-isolation error unless `?project=<dir>` or `?project=all` is passed explicitly.
-- **What is searched:** History search scans the newest 25 sessions per page, skips the current session unless you target `history://sessions/<id>` directly, and caps output at 10 matches per session. It omits non-conversation metadata (thinking blocks, model changes, usage records, labels, context edits, internal extension state, and worktree snapshots). After compaction, the boundary message prints the exact session URL and range to recover earlier details ([Use memory compaction](/compaction/memory-compaction)).
+- **Project isolation:** Reading or searching a session from another project fails with a project-isolation error unless you pass `?project=<dir>` or `?project=all`.
+- **What history search covers:** History search scans the newest 25 sessions per page, skips the current session unless you target `history://sessions/<id>` directly, and caps output at 10 matches per session. It omits non-conversation metadata (thinking blocks, model changes, usage records, labels, context edits, internal extension state, and worktree snapshots). After compaction, the boundary message prints the exact session URL and range to recover earlier details ([Use memory compaction](/compaction/memory-compaction)).
 - **Clean terminal text:** Reads and searches strip terminal color and escape codes from tool output automatically without modifying saved sessions, while leaving user and assistant text unchanged.
-- **Output caps and continuations:** Every `history://` call caps output at **40,000 bytes** and scans at most **250,000 entries**, stopping with a `continue with` URL when either limit is reached (multi-session list continuations expire after 60 seconds). Multi-line regex patterns match across up to 16,384 characters or 256 entries.
-- **Offline SQLite search:** Run a read-only regex search against a local SQLite session file from your shell without taking writer locks: `atomic storage search-session <sqlite-file> <session-id> <pattern> [cursor]`. See [CLI reference](/reference/cli#storage-and-intercom-commands).
+- **Output caps and continuations:** Every `history://` call caps output at **40,000 bytes** and scans at most **250,000 entries**, and a search stops once it has matched **32 MiB** of entry text in one call, after it finishes the page or index match it is on (entries the search index rules out cost nothing). A call that reaches any of these limits stops with a `continue with` URL (multi-session list continuations expire after 60 seconds). A single-session search's stop line names the entries it searched, such as `searched entries 1-480 of 9000`, `searched entries 1-479 of 9000 and part of entry 480` when it stopped among one entry's matches, or `searched no entries from entry 1 of 9000` when the store didn't answer in time. Multi-line regex patterns match across up to 16,384 characters or 256 entries.
+- **Shared engine thread:** History reads and searches run on the engine's main thread in slices of about 2 ms. A call that has used its slice, or whose store read has returned, waits in one first-come line with every other history call in the process, and one waiting call goes on per event-loop turn. The terminal and other sessions get a turn between any two of those slices, however many history calls run. Three kinds of work run outside the line: a store decoding the page it answers, the step a call takes when a pattern worker answers it, and the first slice of a call that has just started.
+- **Offline SQLite search:** Run a read-only regex search against a local SQLite session file from your shell without taking writer locks: `atomic storage search-session <sqlite-file> <session-id> <pattern> [cursor]`, where `[cursor]` is the `?cursor=` value of a stop line's `continue with` URL. See [CLI reference](/reference/cli#storage-and-intercom-commands).
 
 ### Slow history searches {#slow-history-searches}
 
 When a `history://` read or search runs longer than 10 seconds (for example against a large or remote PostgreSQL database), Atomic moves it to the background automatically, shows a live status line such as `Search(history-3) · continues in background`, and delivers a completion notice when finished:
 
-- **No time limit:** Background history tasks run until they finish, hit the 40,000-byte output cap or 250,000-entry scan cap (returning a `continue with` URL), are stopped with `kill`, or the session closes or reloads.
+- **Two-minute limit:** A background history task runs for at most **2 minutes** from the start of its tool call, shared by every `history://` URL that call names. It then returns what it found, with a `continue with` URL for each URL it didn't finish. Atomic doesn't read a URL that the call reaches after the limit: its line says `the time budget ran out before this search started` and gives its `continue with` URL. It ends sooner when it finishes, when it reaches one of the caps above (also returning a `continue with` URL), when you stop it with `kill`, or when the session closes or reloads.
 - **Separate concurrency pool:** A session runs up to **4** active history tasks at once (separate from the 64 background shell commands) and retains the 16 most recently finished history results for late waits.
 
 For tool `wait` options and `kill({ id })`, see [Background history searches](/background-tasks#background-history-searches) and [Background tasks reference](/background-tasks/reference).
@@ -276,7 +277,7 @@ Keep these session storage behaviors in mind:
 - **Sessions from older releases:** With the default SQLite store, legacy JSONL sessions in `~/.atomic/agent/sessions` still appear in `/resume` and `--continue`. Opening one imports a copy into SQLite and leaves the original file untouched.
 - **Project settings:** Project session storage settings apply after you [trust the project](/security). New sessions use the project store, while resumed sessions remain in their original store.
 - **Importing exports:** `--import <file>` or `/import <path.jsonl>` imports a JSONL export, upgrades older formats automatically, and refuses duplicate session IDs.
-- **Temporary runs (`--no-session`):** Nothing is written to a resumable store. If Atomic releases an idle subagent from memory during a `--no-session` run, its history stays in a temporary file deleted on exit.
+- **Temporary runs (`--no-session`):** Atomic writes nothing to a resumable store. If Atomic releases an idle subagent from memory during a `--no-session` run, its history stays in a temporary file deleted on exit.
 
 ### Choose a store {#choosing-a-store}
 
@@ -304,7 +305,7 @@ A higher-precedence selection replaces any lower one as a whole object without m
 
 Session storage flags follow these rules:
 
-- `--session-store` can't be combined with `--session-dir` or `--no-session`, and `ATOMIC_CODING_AGENT_SESSION_DIR` can't be combined with `ATOMIC_SESSIONS_STORAGE`, `--storage`, or `--storage-file`.
+- You can't combine `--session-store` with `--session-dir` or `--no-session`, or `ATOMIC_CODING_AGENT_SESSION_DIR` with `ATOMIC_SESSIONS_STORAGE`, `--storage`, or `--storage-file`.
 - `--session-prefix` applies only with `--session-store` on a local SQLite file (matching `[A-Za-z_][A-Za-z0-9_]*`, never starting with `sqlite_`). For PostgreSQL, use a lowercase prefix up to 24 characters in `storage.prefix` or `atomic storage join --prefix`.
 - Invalid storage configuration or unreachable stores always fail with an error rather than falling back to memory.
 
@@ -314,8 +315,11 @@ Check these fixes if opening, resuming, or reading a session fails:
 
 - **Session is already open (`exit 75`):** Another live Atomic process holds that session. Close the other window, wait for it to exit, or branch from it with `atomic --fork <id|prefix>`.
 - **Ambiguous 8-hex prefix:** Pass the full session ID shown in the collision list.
-- **Project-isolation error when reading `history://`:** The target session belongs to another folder. Pass `?project=<dir>` or `?project=all` explicitly if you want to read across projects.
-- **Missing directory when resuming:** Change into the directory where you want to work and run `atomic --session <id|prefix>`, then pick **Continue** or **Fork** at the prompt.
+- **Project-isolation error when reading `history://`:** The target session belongs to another folder. To read across projects, pass `?project=<dir>` or `?project=all`.
+- **Missing directory when resuming:**
+  1. Change into the directory where you want to work.
+  2. Run `atomic --session <id|prefix>`.
+  3. At the prompt, pick **Continue** or **Fork**.
 
 ## Next steps
 
