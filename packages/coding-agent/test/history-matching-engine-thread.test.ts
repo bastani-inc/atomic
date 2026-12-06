@@ -7,7 +7,11 @@ import { describe, it, vi } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
-import { SESSION_FORMAT_VERSION, type SessionStore } from "../src/core/storage/session/types.js";
+import {
+	SESSION_FORMAT_VERSION,
+	type SessionEntriesQuery,
+	type SessionStore,
+} from "../src/core/storage/session/types.js";
 import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
 import { loadNativeSearchBinding } from "../src/core/tools/search-native.js";
 
@@ -28,11 +32,18 @@ function message(seq: number, text: string): SessionEntry {
 	} as SessionEntry;
 }
 
-/** A store whose sessions have no search index, so every search matches every entry it reaches. */
-function withoutSearchIndex(store: SessionStore): SessionStore {
+/**
+ * A store whose sessions have no search index, so every search matches every entry it reaches, and that answers raw
+ * reads parsed, as a store that ignores them does: a search then turns entries into lines and routes their batches
+ * itself, between this thread and a pattern worker, instead of handing whole pages to a worker.
+ */
+function routedByThisThread(store: SessionStore): SessionStore {
 	return new Proxy(store, {
 		get(target, key) {
 			if (key === "searchIndex") return undefined;
+			if (key === "readEntryRange")
+				return (sessionId: string, { raw: _raw, ...query }: SessionEntriesQuery) =>
+					target.readEntryRange!(sessionId, query);
 			const value = Reflect.get(target, key, target);
 			return typeof value === "function" ? value.bind(target) : value;
 		},
@@ -85,7 +96,7 @@ async function withSession(
 		);
 		const router = createHistoryRouter({
 			cwd: PROJECT,
-			sessionStore: () => withoutSearchIndex(store),
+			sessionStore: () => routedByThisThread(store),
 			budget: { timeMs: 120_000 },
 		});
 		const search = async (pattern: string) =>
