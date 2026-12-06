@@ -535,6 +535,66 @@ describe("snapshots turned on without usable storage save nothing", () => {
 		},
 	);
 
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"get_state.snapshots.lastCheck keeps the last refused check until a save succeeds, without changing active",
+		async () => {
+			const ws = newWorkspace("atomic-r2-rpc-last-check-");
+			const snapshots = {
+				on: true,
+				storage: ws.storageUrl,
+				imageDir: join(ws.root, "images"),
+				baseCacheDir: join(ws.root, "bases"),
+				imageSizeBytes: IMAGE_BYTES,
+				mountController: inProcessMountController(),
+			} as unknown as SnapshotSdkOptions;
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes: IMAGE_BYTES,
+				snapshots,
+				agentDir: ws.agentDir,
+				env: {},
+			});
+			const init = await initSnapshotWorktree({
+				cwd: ws.cwd,
+				baseId: prepared.base.baseId,
+				snapshots,
+				agentDir: ws.agentDir,
+				env: {},
+			});
+			const { session } = await openSession(ws, snapshots);
+			const handler = rpcHandlerFor(ws, session);
+			const snapshotsState = async () => {
+				const state = await handler({ id: "s", type: "get_state" } as never);
+				assert.ok(state?.success && state.command === "get_state", JSON.stringify(state));
+				return state.data.snapshots as SwitchReport & {
+					lastCheck?: { ok: boolean; code?: string; message: string; at: string };
+				};
+			};
+			assert.equal((await snapshotsState()).lastCheck, undefined);
+
+			chmodSync(ws.storeDir, 0o555);
+			try {
+				const refused = await handler({ id: "a", type: "set_snapshots", on: true } as never);
+				assert.ok(refused?.success, JSON.stringify(refused));
+				const afterRefusal = await snapshotsState();
+				assert.equal(afterRefusal.active, true);
+				assert.equal(afterRefusal.lastCheck?.ok, false);
+				assert.equal(afterRefusal.lastCheck?.code, "access-denied");
+				assert.ok(!Number.isNaN(Date.parse(afterRefusal.lastCheck?.at ?? "")), afterRefusal.lastCheck?.at);
+			} finally {
+				chmodSync(ws.storeDir, 0o755);
+			}
+
+			writeImageBlock(init.imagePath, 4096 * 2, 0x42);
+			const saved = await handler({ id: "b", type: "save_snapshot" } as never);
+			assert.ok(saved?.success, JSON.stringify(saved));
+			const afterSave = await snapshotsState();
+			assert.equal(afterSave.active, true);
+			assert.equal(afterSave.lastCheck?.ok, true);
+			assert.equal(afterSave.lastCheck?.code, undefined);
+			assert.match(afterSave.lastCheck?.message ?? "", /^Saved generation 1 on chain /u);
+		},
+	);
+
 	test("RPC get_state reports on and active separately, and set_snapshots on uses storage the host already gave the session", async () => {
 		const ws = newWorkspace("atomic-r2-rpc-");
 		const { session } = await openSession(ws, { on: false, storage: ws.storageUrl } as unknown as SnapshotSdkOptions);

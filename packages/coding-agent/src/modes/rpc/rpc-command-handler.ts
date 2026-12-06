@@ -6,6 +6,7 @@ import type { KeyId } from "@bastani/atomic-tui";
 import type { AgentSession } from "../../core/agent-session.js";
 import type { AgentSessionInternalSurface } from "../../core/agent-session-methods.ts";
 import { type AgentSessionRuntime, HOST_STARTED_SESSION } from "../../core/agent-session-runtime.ts";
+import { recordSessionSnapshotCheck } from "../../core/agent-session-snapshots.js";
 import { THINKING_LEVELS } from "../../core/agent-session-types.js";
 import { asyncScope } from "../../core/async-scope.ts";
 import { runCallback } from "../../core/callback-activity.ts";
@@ -277,10 +278,14 @@ export function createRpcCommandHandler({
 			const failure = toSnapshotError(error);
 			check = { ok: false, code: failure.code, message: failure.message };
 		}
-		return { ...state, check };
+		const internal = session as unknown as AgentSessionInternalSurface;
+		recordSessionSnapshotCheck(internal, check);
+		const lastCheck = internal._snapshotNotices?.lastCheck;
+		return { ...state, ...(lastCheck !== undefined ? { lastCheck } : {}), check };
 	};
 	const currentRpcSnapshotsState = async (session: AgentSession): Promise<RpcSnapshotsState> => {
 		const layers = sessionSnapshotLayers(session, rpcSnapshotsOverride);
+		const lastCheck = (session as unknown as AgentSessionInternalSurface)._snapshotNotices?.lastCheck;
 		try {
 			const cfg = await resolveEffectiveSnapshotConfig({ ...layers, requireStorageWhenEnabled: false });
 			const storageError = cfg.storageError ? toSnapshotError(cfg.storageError) : undefined;
@@ -320,6 +325,7 @@ export function createRpcCommandHandler({
 				...(storageError !== undefined
 					? { configError: { code: storageError.code, message: storageError.message } }
 					: {}),
+				...(lastCheck !== undefined ? { lastCheck } : {}),
 			};
 		} catch (error) {
 			const snapErr = toSnapshotError(error);
@@ -331,6 +337,7 @@ export function createRpcCommandHandler({
 				storageSource: "default",
 				engine: "auto",
 				configError: { code: snapErr.code, message: snapErr.message },
+				...(lastCheck !== undefined ? { lastCheck } : {}),
 			};
 		}
 	};

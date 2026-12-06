@@ -56,6 +56,19 @@ export interface SessionSnapshotsOpening {
 	readonly notice?: string;
 }
 
+/**
+ * The last thing a session learned about whether it can save: a storage check (`set_snapshots`) or a save. It never
+ * changes whether snapshots are active.
+ */
+export interface SessionSnapshotLastCheck {
+	readonly ok: boolean;
+	/** Why it failed, such as `access-denied`, `credentials-missing` or `unreachable`. */
+	readonly code?: string;
+	readonly message: string;
+	/** When it happened, as an ISO 8601 time. */
+	readonly at: string;
+}
+
 /** What a session remembers so that each snapshot problem reaches its user once. */
 export interface SessionSnapshotNotices {
 	/** The outcome of the automatic restore that ran while the session opened. */
@@ -66,6 +79,17 @@ export interface SessionSnapshotNotices {
 	readonly reportedCodes: Set<SnapshotErrorCode>;
 	/** Whether this session already warned that the disk holding its worktree image is running out of room. */
 	lowDiskSpaceAnnounced?: boolean;
+	/** The outcome of the session's last storage check or save. */
+	lastCheck?: SessionSnapshotLastCheck;
+}
+
+/** Records the outcome of a storage check or a save as the session's last check. */
+export function recordSessionSnapshotCheck(
+	session: Pick<AgentSessionInternalSurface, "_snapshotNotices">,
+	check: Omit<SessionSnapshotLastCheck, "at">,
+): void {
+	if (session._snapshotNotices === undefined) return;
+	session._snapshotNotices.lastCheck = { ...check, at: new Date().toISOString() };
 }
 
 export function createSessionSnapshotNotices(open: SessionSnapshotsOpening | undefined): SessionSnapshotNotices {
@@ -353,6 +377,17 @@ export async function runSessionSnapshotSave(
 	}
 
 	const notices = session._snapshotNotices;
+	recordSessionSnapshotCheck(
+		session,
+		report.saved
+			? {
+					ok: true,
+					message: report.unchanged
+						? `Nothing changed since generation ${report.generation} on chain ${report.chain}.`
+						: `Saved generation ${report.generation} on chain ${report.chain}.`,
+				}
+			: { ok: false, code: report.error.code, message: report.error.message },
+	);
 	if (report.saved) {
 		notices.reportedCodes.clear();
 		// The chain head in snapshot storage is the authority; the session pointer is a convenience for history.

@@ -436,6 +436,11 @@ export interface RpcSnapshotsState {
 		readonly code: import("../../core/snapshots/types.js").SnapshotErrorCode;
 		readonly message: string;
 	};
+	/**
+	 * The outcome of the session's last storage check (`set_snapshots`) or save, absent until there is one. A failed
+	 * one doesn't change `active`; a later successful save or check replaces it with `ok: true`.
+	 */
+	readonly lastCheck?: import("../../core/agent-session-snapshots.js").SessionSnapshotLastCheck;
 }
 
 /**
