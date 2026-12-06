@@ -317,18 +317,22 @@ function hrtimeEpochOffsetUs(): number | undefined {
 	return undefined;
 }
 
-/** How far the two clocks may disagree, in µs, and still be taken for the same clock. */
+/**
+ * How far, in µs, a profile's start mapped through the monotonic clock may land outside the span from the epoch read
+ * before `Profiler.start` to the one after it returned, for the monotonic mapping still to be chosen.
+ */
 const CLOCK_AGREEMENT_US = 1_000;
 
 /**
  * How far a Node CPU profile's timestamps are behind the epoch clock. V8 stamps a profile with a monotonic clock that on
- * Linux and Windows is the one process.hrtime reads: mapped through `hrtimeOffsetUs`, the profile's start then falls
- * between the epoch read just before `Profiler.start` and the one once it returned, and that mapping is exact, however
- * late in that span V8 read its clock. A main thread delayed there on a busy machine would otherwise move every sample
- * later by the delay, and a stall's report would take in samples of what ran after it. On macOS the two clocks drift
- * apart by the time the machine slept (#6583), so the start falls outside that span, and the profile is aligned to the
- * epoch read just before `Profiler.start`, as it is when `hrtimeOffsetUs` could not be read with the two clocks close
- * together.
+ * Linux and Windows is normally the one process.hrtime reads. When the profile's start, mapped through
+ * `hrtimeOffsetUs`, falls in the span from the epoch read just before `Profiler.start` to the one once it returned
+ * (give or take `CLOCK_AGREEMENT_US`), the profile is mapped through that clock: exactly, when the two really are one
+ * clock, however late in that span V8 read its clock. A different or coarser clock that lands in that span by chance is
+ * off by at most the span. Otherwise the profile is aligned to the epoch read just before `Profiler.start`: on macOS,
+ * where the two clocks drift apart by the time the machine slept (#6583), and wherever `hrtimeOffsetUs` could not be
+ * read with the two clocks close together. That alignment moves every sample later by however late V8 read its clock,
+ * which on a busy machine can make a stall's report take in samples of what ran after it.
  */
 export function profileEpochOffsetUs(
 	startTimeUs: number,
