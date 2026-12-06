@@ -4,6 +4,7 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
 	rmSync,
 	statSync,
 	symlinkSync,
@@ -42,10 +43,21 @@ import {
 
 const tempDirs: string[] = [];
 
+/** A new temporary folder, by its real path: Atomic records worktrees by real path, and macOS links /var to /private/var. */
 function makeTempDir(): string {
-	const dir = mkdtempSync(join(tmpdir(), "atomic-markers-"));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-markers-")));
 	tempDirs.push(dir);
 	return dir;
+}
+
+/**
+ * A worktree state folder inside a new private temporary folder. Markers are trusted only in private folders, and the
+ * system temporary folder itself is shared (owned by root on Linux runners), so a state folder is never placed in it.
+ */
+function makeStateDir(): string {
+	const stateDir = join(makeTempDir(), "state");
+	mkdirSync(stateDir, { mode: 0o700 });
+	return stateDir;
 }
 
 afterEach(() => {
@@ -209,11 +221,11 @@ describe("worktree chain marker", () => {
 	});
 
 	test("reports no marker when the file is absent", async () => {
-		assert.equal(await readChainMarker(makeTempDir()), undefined);
+		assert.equal(await readChainMarker(makeStateDir()), undefined);
 	});
 
 	test("ignores a marker with any required field missing or out of range", async () => {
-		const stateDir = makeTempDir();
+		const stateDir = makeStateDir();
 		const valid = chainMarker() as unknown as Record<string, unknown>;
 		const variants: Record<string, unknown>[] = [
 			{ ...valid, version: 1 },
@@ -245,7 +257,7 @@ describe("worktree chain marker", () => {
 	});
 
 	test("reports a marker file that cannot be parsed instead of treating it as missing", async () => {
-		const stateDir = makeTempDir();
+		const stateDir = makeStateDir();
 		writeRawFile(chainMarkerPath(stateDir), '{"version": 2,');
 		await assert.rejects(readChainMarker(stateDir), SyntaxError);
 
@@ -285,7 +297,7 @@ describe("interrupted restore marker", () => {
 	});
 
 	test("still reports an unfinished restore when the marker has an unexpected shape", async () => {
-		const stateDir = makeTempDir();
+		const stateDir = makeStateDir();
 		const valid = restoreMarker as unknown as Record<string, unknown>;
 		for (const variant of [
 			{ ...valid, version: 1 },
@@ -300,13 +312,13 @@ describe("interrupted restore marker", () => {
 	});
 
 	test("reports a restore marker that cannot be read instead of treating it as finished", async () => {
-		const stateDir = makeTempDir();
+		const stateDir = makeStateDir();
 		writeRawFile(restoreMarkerPath(stateDir), "{");
 		await assert.rejects(readRestoreMarker(stateDir), SyntaxError);
 	});
 
 	test("refuses to clear a restore marker path that is not a file", async () => {
-		const stateDir = makeTempDir();
+		const stateDir = makeStateDir();
 		mkdirSync(restoreMarkerPath(stateDir), { recursive: true });
 		await assert.rejects(clearRestoreMarker(stateDir), (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
 		assert.ok(statSync(restoreMarkerPath(stateDir)).isDirectory());
@@ -420,7 +432,7 @@ describe("save in progress marker", () => {
 	});
 
 	test("ignores a marker that does not describe a committed generation", async () => {
-		const stateDir = makeTempDir();
+		const stateDir = makeStateDir();
 		const valid = pending() as unknown as Record<string, unknown>;
 		for (const variant of [
 			{ ...valid, version: 1 },
@@ -446,7 +458,7 @@ describe("save in progress marker", () => {
 	});
 
 	test("refuses to clear a marker path that is not a file", async () => {
-		const stateDir = makeTempDir();
+		const stateDir = makeStateDir();
 		mkdirSync(pendingSaveMarkerPath(stateDir), { recursive: true });
 		await assert.rejects(clearPendingSaveMarker(stateDir), (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
 	});
