@@ -151,7 +151,7 @@ const head = await snapshotHead({
 
 Replace `ACCOUNT_NAME` with your storage account name and `SIGNED_DIGEST` with your host's expected digest payload (when using a mount helper).
 
-A pool host that runs worktrees through its own mount helper uses the `atomic snapshots host` commands, which alone cache, fetch, and publish bases, and the host options of the functions below; see [Host integration](/worktree-snapshots/host-integration) for a complete example and for what a host keeps between sleep and wake.
+A pool host that runs worktrees through its own mount helper uses the `atomic snapshots host` commands and the host options of the functions below. Only the CLI runs the dedicated host base steps: `host checkpoint`, `host publish` from a helper's handle, `host release`, `host fetch` to an explicit path, and the cache commands `host ensure`, `host seed`, and `host verify`. In the SDK, `prepareSnapshotBase` builds, publishes, and caches a repository base, and `initSnapshotWorktree` and `restoreSnapshot` download and check the base they need; see [Host integration](/worktree-snapshots/host-integration) for a complete example and for what a host keeps between sleep and wake.
 
 The following table documents every standalone snapshot function exported from `@bastani/atomic` with its options, types, defaults, return value, and error behavior (every async function also accepts optional `snapshots?: SnapshotSdkOptions`, `agentDir?: string`, `env?: NodeJS.ProcessEnv`, and `signal?: AbortSignal`):
 

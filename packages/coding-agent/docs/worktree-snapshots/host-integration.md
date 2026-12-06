@@ -212,7 +212,7 @@ Set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` so host commands ignore projec
 
 ## Host commands and SDK functions
 
-The following table maps each host command to the TypeScript SDK function that does the same; the SDK options are in the [Worktree snapshots reference](/worktree-snapshots/reference#standalone-sdk-functions):
+The following table maps each host command to the TypeScript SDK function that does the same, where there is one; rows marked None (CLI) run only from the CLI. The SDK options are in the [Worktree snapshots reference](/worktree-snapshots/reference#standalone-sdk-functions):
 
 | Operation | CLI (`atomic snapshots ...`) | TypeScript SDK (`@bastani/atomic`) | RPC command |
 | --- | --- | --- | --- |
@@ -224,7 +224,7 @@ The following table maps each host command to the TypeScript SDK function that d
 
 ## Run the host steps from the SDK
 
-A pool host that runs worktree images through its own root mount helper builds bases on one machine, wakes and saves worktrees on others, and expects each step to touch only what it names. Bases are built, published, and fetched with the [host commands](#host-commands) only (`atomic snapshots host checkpoint`, `publish`, `release`, and `fetch`); the SDK has no functions for those steps. The following example starts after `host fetch` wrote the base the host expects, and runs the worktree steps with the same settings a host passes to the CLI as flags or environment variables:
+A pool host that runs worktree images through its own root mount helper builds bases on one machine, wakes and saves worktrees on others, and expects each step to touch only what it names. The SDK has no functions for the host base steps that go through the helper: keeping, publishing, and releasing the helper's copy of a base, and fetching an expected base to a path you name. Run those with the [host commands](#host-commands) (`atomic snapshots host checkpoint`, `publish`, `release`, and `fetch`). `prepareSnapshotBase` still builds, publishes, and caches a repository base from the SDK when no helper's copy is involved. The following example starts after `host fetch` wrote the base the host expects, and runs the worktree steps with the same settings a host passes to the CLI as flags or environment variables:
 
 ```typescript
 import {
