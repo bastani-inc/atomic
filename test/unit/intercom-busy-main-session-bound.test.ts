@@ -25,6 +25,11 @@ function update(id: string, timestamp: number): Message {
 
 afterEach(() => vi.useRealTimers());
 
+/** Fake timers, with the monotonic clock the queue measures waits by. */
+function useClock(): void {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+}
+
 /** A main session with a UI that stays busy until a test says otherwise, recording each batch it is sent. */
 async function busyMainSession() {
 	let idle = false;
@@ -80,7 +85,7 @@ async function busyMainSession() {
 }
 
 test("a main session kept busy gets each queued message within the bound plus one retry, in order, once (D3)", async () => {
-	vi.useFakeTimers();
+	useClock();
 	const session = await busyMainSession();
 	try {
 		const start = Date.now();
@@ -128,7 +133,7 @@ test("a main session kept busy gets each queued message within the bound plus on
 });
 
 test("a main session busy for less than the bound still gets its queued messages when it goes idle (D3)", async () => {
-	vi.useFakeTimers();
+	useClock();
 	const session = await busyMainSession();
 	try {
 		session.receive(subagent(1), update("short", Date.now()));
@@ -142,6 +147,47 @@ test("a main session busy for less than the bound still gets its queued messages
 			[["short"]],
 		);
 		assert.notEqual(session.batches[0]!.options?.deliverAs, "followUp", "an idle session starts its turn as before");
+	} finally {
+		await session.close();
+	}
+});
+
+test("steady arrivals never put off a busy main session's waiting messages past the bound (D3)", async () => {
+	useClock();
+	const session = await busyMainSession();
+	try {
+		const start = Date.now();
+		session.receive(subagent(1), update("first", start));
+		// Another subagent sends a message every 100 ms for the next minute.
+		for (let index = 0; index < 600; index++) {
+			await vi.advanceTimersByTimeAsync(100);
+			session.receive(subagent(2), update(`steady-${index}`, Date.now()));
+		}
+		const first = session.batches.find(({ ids }) => ids.includes("first"));
+		assert.ok(first, "the first message is shown while the others keep arriving");
+		assert.ok(first.at - start <= BUSY_SESSION_WAIT_BOUND_MS + 1_000);
+	} finally {
+		await session.close();
+	}
+});
+
+test("a sender's waiting messages reach a busy main session in the order they arrived, whatever the wall clock does (D3)", async () => {
+	useClock();
+	const session = await busyMainSession();
+	try {
+		const start = Date.now();
+		session.receive(subagent(1), update("earlier", start));
+		await vi.advanceTimersByTimeAsync(1_000);
+		// The wall clock steps back an hour before the sender's next message arrives.
+		vi.setSystemTime(start - 3_600_000);
+		session.receive(subagent(1), update("later", start + 1_000));
+		await vi.advanceTimersByTimeAsync(BUSY_SESSION_WAIT_BOUND_MS * 3);
+		const shown = session.batches.flatMap(({ ids }) => ids);
+		assert.ok(shown.includes("earlier"), "the earlier message is shown");
+		assert.ok(
+			!shown.includes("later") || shown.indexOf("earlier") < shown.indexOf("later"),
+			"never the later one first",
+		);
 	} finally {
 		await session.close();
 	}
