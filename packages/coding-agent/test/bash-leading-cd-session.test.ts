@@ -79,7 +79,7 @@ function bashSays(command: string): string {
 describe.runIf(process.platform !== "win32")("a session's bash tool and a leading cd to a missing folder", () => {
 	test("bash reports the missing folder itself, and the command exits 1", async () => {
 		bashrc("alias ll='ls -l'\n");
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 
 		const output = text(await sessionTool(harness.session, "bash").execute("cd", { command: "cd missing && ls" }));
 
@@ -91,7 +91,7 @@ describe.runIf(process.platform !== "win32")("a session's bash tool and a leadin
 
 	test("with a cd function, the user's cd runs and reports the missing folder", async () => {
 		bashrc('cd() { echo "user cd $1"; builtin cd "$@"; }\n');
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 
 		const output = text(await sessionTool(harness.session, "bash").execute("cd", { command: "cd missing && ls" }));
 
@@ -102,7 +102,7 @@ describe.runIf(process.platform !== "win32")("a session's bash tool and a leadin
 
 	test("a folder that exists still starts the command there", async () => {
 		bashrc("alias ll='ls -l'\n");
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 
 		const output = text(await sessionTool(harness.session, "bash").execute("cd", { command: "cd sub && pwd" }));
 
@@ -112,7 +112,7 @@ describe.runIf(process.platform !== "win32")("a session's bash tool and a leadin
 
 describe.runIf(process.platform === "win32")("a session's powershell tool and a leading cd to a missing folder", () => {
 	test("PowerShell reports the missing folder itself", async () => {
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 		const { shell } = await getPowerShellConfigAsync();
 		// Windows PowerShell 5.1 has no `&&`.
 		const pwsh = basename(shell).toLowerCase() === "pwsh.exe";

@@ -77,6 +77,8 @@ describe("createAgentSession session manager defaults", () => {
 		agentDir = join(tempDir, "agent");
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
+		// Commands' output here never depends on the runner's shell startup files or on how long its shell takes to start.
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ loadShellStartupFiles: false }));
 	});
 
 	afterEach(() => {

@@ -175,7 +175,7 @@ describe.runIf(process.platform !== "win32")("loading the startup files before t
 describe.runIf(process.platform !== "win32")("a session's first turn", () => {
 	test("starts loading the startup files while the model answers, before any command runs", async () => {
 		bashrc("alias hi='echo hi'\n");
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 		let readWhileAnswering = false;
 		harness.setResponses([
 			// A model that takes a while to answer, as real ones do.
@@ -192,7 +192,7 @@ describe.runIf(process.platform !== "win32")("a session's first turn", () => {
 
 	test("a model that answers at once starts no shell", async () => {
 		bashrc("alias hi='echo hi'\n");
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 		harness.setResponses([fauxAssistantMessage("no commands")]);
 
 		await harness.session.prompt("hello");
@@ -203,7 +203,7 @@ describe.runIf(process.platform !== "win32")("a session's first turn", () => {
 
 	test("a first command the model sends after the load has finished doesn't wait for the startup files", async () => {
 		bashrc(`sleep 1\necho done >> "$HOME/finished"\nalias hi='echo hi from the alias'\n`);
-		harness = await createHarness({ cwd: sandbox });
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
 		harness.setResponses([
 			// The model answers after the startup files finished loading, as a slower model would.
 			async () => {
