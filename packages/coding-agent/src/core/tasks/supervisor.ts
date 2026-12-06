@@ -343,6 +343,14 @@ type SlotClaim = {
 	deferred: boolean;
 	/** A deferred command's start was asked for once its slot and its task were both there. */
 	released: boolean;
+	/**
+	 * Its command was let go to run: the native start of a launch that got a slot at once was asked for, or a deferred
+	 * command was released to its worker. Its process can appear a moment later, with no further decision; a reload
+	 * after this lets it run.
+	 */
+	started: boolean;
+	/** The owner's session reloaded before this command started: it never starts (see `retireUnstartedCommands`). */
+	retired: boolean;
 	task?: TaskLease;
 	/** Starts a deferred command, through the supervisor that launched it. */
 	readonly start: () => void;
@@ -407,6 +415,12 @@ const environment = {
 	ownerIds: new Map<C.OwnerId, OwnerLease>(),
 	/** Every open owner, whose host's settings set the shell-command slot limits. */
 	openOwners: new Set<OwnerState>(),
+	/** What each owner capability made by `deriveOwnerLease` checks before every use. */
+	ownerChecks: new WeakMap<OwnerLease, () => void>(),
+	/** How to end each observation of its owner opened through an owner capability made by `deriveOwnerLease`. */
+	derivedObservations: new WeakMap<OwnerLease, Set<() => void>>(),
+	/** The derived owner capability each capability `deriveOwnerLease` made from one was derived from. */
+	derivedParents: new WeakMap<OwnerLease, OwnerLease>(),
 	/** One set of shell-command slots for the whole process: every owner's and every subagent's shells. */
 	commandSlots: new CommandSlotQueue<SlotClaim>(commandSlotLimits),
 };
@@ -455,6 +469,9 @@ function endCommandClaim(claim: SlotClaim): void {
 export function dispatchCommandSlots(): void {
 	grantCommandSlots(environment.commandSlots.dispatch());
 }
+
+/** Why a launch that the owning session's reload overtook started nothing. */
+const RELOADED_BEFORE_START = "the session reloaded before this command started; run it again once the reload is done";
 
 /** How often a started command is looked at for its process group, which a permit binds. */
 const PROCESS_GROUP_POLL_MS = 10;
@@ -712,6 +729,7 @@ function taskResult(value: native.TaskResult, taskId: string, launches: LaunchMe
 			const executionTimeoutMs =
 				value.cause === "execution-timeout" ? launches.executionTimeouts.get(taskId) : undefined;
 			const released = value.cause === "pause" ? launches.releases.get(taskId) : undefined;
+			const reload = (value.cause === "owner-close" || value.cause === "quit") && launches.reloadStops.has(taskId);
 			return {
 				kind: value.kind,
 				cause: value.cause,
@@ -719,6 +737,7 @@ function taskResult(value: native.TaskResult, taskId: string, launches: LaunchMe
 				...(ownerClose === undefined ? {} : { ownerClose }),
 				...(executionTimeoutMs === undefined ? {} : { executionTimeoutMs }),
 				...(released === undefined ? {} : { released }),
+				...(reload ? { reload: true as const } : {}),
 			};
 		}
 	}
@@ -762,6 +781,8 @@ export type LaunchMetadata = {
 	readonly executionTimeouts: Map<string, number>;
 	/** What each agent released while it waited waits on, by task id: it is released, not paused (#5031). */
 	readonly releases: Map<string, C.TaskReleased>;
+	/** The tasks a reload of the owner's session stopped, by task id: their notices say so. */
+	readonly reloadStops: Set<string>;
 	/**
 	 * The session that launched each command in a shared owner, by launch operation: a command can settle, and be
 	 * reported, before its native start resolves, and it must already name that session.
@@ -1302,6 +1323,10 @@ export class TaskSubscription {
 	get failure(): Error | undefined {
 		return this.#failure;
 	}
+	/** It was disposed: its events have ended, and its snapshot no longer changes. */
+	get disposed(): boolean {
+		return this.#disposed;
+	}
 	/** Callback payloads are authentic hints, or none when the journal already dropped the event; only the journal/snapshot is authoritative. */
 	wake(_hint: native.NativeEvent | null): void {
 		if (this.#disposed || this.#wakeScheduled) return;
@@ -1439,6 +1464,7 @@ export function taskHostStateSizesForTesting(owner: OwnerLease) {
 		launchHeartbeats: state.launches.launchHeartbeats.size,
 		executionTimeouts: state.launches.executionTimeouts.size,
 		releases: state.launches.releases.size,
+		reloadStops: state.launches.reloadStops.size,
 		launchers: state.launches.launchers.size,
 		launchedAt: state.launches.launchedAt.size,
 	};
@@ -1486,6 +1512,51 @@ export class TaskSupervisor {
 		this.#hosts.set(host, { native: this.#native.bindHostSession(binding.scope), binding });
 		return host;
 	}
+	/**
+	 * Another capability for the same owner that runs `check` before every use and throws what it throws, for a holder
+	 * whose authority can end before the owner does. One derived from a derived capability is no stronger than it: its
+	 * parent's check runs first, and what it opens ends with what its parent opened.
+	 */
+	deriveOwnerLease(owner: OwnerLease, check: () => void): OwnerLease {
+		const state = this.#owner(owner);
+		const derived = new OwnerCapability();
+		Object.freeze(derived);
+		this.#owners.set(derived, state);
+		const parentCheck = environment.ownerChecks.get(owner);
+		environment.ownerChecks.set(
+			derived,
+			parentCheck
+				? () => {
+						parentCheck();
+						check();
+					}
+				: check,
+		);
+		if (environment.derivedObservations.has(owner)) environment.derivedParents.set(derived, owner);
+		environment.derivedObservations.set(derived, new Set());
+		return derived;
+	}
+	/**
+	 * Ends the observations of its owner opened through `derived`, a capability `deriveOwnerLease` made, or through one
+	 * derived from it: their task watches and directory-handoff listeners. The owner and what its other capabilities
+	 * opened go on.
+	 */
+	endObservations(derived: OwnerLease): void {
+		for (const end of [...(environment.derivedObservations.get(derived) ?? [])]) end();
+	}
+	/** Keeps `end` to run should the observation `owner` opens be ended through it or its ancestors; returns what forgets it. */
+	#observedThrough(owner: OwnerLease, end: () => void): () => void {
+		const held: Set<() => void>[] = [];
+		for (let lease: OwnerLease | undefined = owner; lease; lease = environment.derivedParents.get(lease)) {
+			const observations = environment.derivedObservations.get(lease);
+			if (!observations) break;
+			observations.add(end);
+			held.push(observations);
+		}
+		return () => {
+			for (const observations of held) observations.delete(end);
+		};
+	}
 	openTaskOwner(host: HostSession, scope: C.OwnerScope): C.Result<OwnerLease, C.OwnerError> {
 		const state = this.#host(host);
 		return mapped(
@@ -1522,6 +1593,7 @@ export class TaskSupervisor {
 						launchHeartbeats: new Map(),
 						executionTimeouts: new Map(),
 						releases: new Map(),
+						reloadStops: new Set(),
 						launchers: new Map(),
 						launchedAt: new Map(),
 						agentSpans: new Map(),
@@ -1646,6 +1718,7 @@ export class TaskSupervisor {
 			state.launches.launchHeartbeats.delete(operation);
 		state.launches.executionTimeouts.delete(taskId);
 		state.launches.releases.delete(taskId);
+		state.launches.reloadStops.delete(taskId);
 		state.launches.launchers.delete(operation);
 		state.launches.launchedAt.delete(operation);
 		state.launches.agentSpans.delete(taskId);
@@ -1774,7 +1847,7 @@ export class TaskSupervisor {
 		const snapshot = structuredClone(intent);
 		const claim = this.#claimCommandSlot(state, snapshot, operation, signal);
 		if (!claim) return { ok: false, error: { code: "CapacityExhausted", message: COMMAND_QUEUE_FULL_MESSAGE } };
-		const result = this.#launchCommandTask(state, snapshot, operation, signal, claim.deferred);
+		const result = this.#launchCommandTask(state, snapshot, operation, signal, claim);
 		const start: CommandStart = { intent: snapshot, result };
 		state.commandStarts.set(operation, start);
 		const forget = () => {
@@ -1789,7 +1862,9 @@ export class TaskSupervisor {
 				}
 				start.task = started.value;
 				if (claim.phase !== "ended") claim.task = started.value;
-				if (claim.phase === "slotted" && claim.deferred && !claim.released) claim.start();
+				if (claim.retired && claim.phase !== "ended" && !claim.released)
+					void this.#cancelRetired(claim, started.value);
+				else if (claim.phase === "slotted" && claim.deferred && !claim.released) claim.start();
 			},
 			() => {
 				endCommandClaim(claim);
@@ -1816,6 +1891,8 @@ export class TaskSupervisor {
 			phase: "waiting",
 			deferred: true,
 			released: false,
+			started: false,
+			retired: false,
 			start: () => {
 				this.#startQueuedCommand(claim).catch(() => endCommandClaim(claim));
 			},
@@ -1842,8 +1919,10 @@ export class TaskSupervisor {
 		claim.launch = undefined;
 		try {
 			held = await this.#acquireProcessPermit(state, launch?.admission, launch?.signal);
-			if (claim.phase !== "slotted" || !this.#native.releaseCommandTask(taskState.native).ok) return;
+			if (claim.phase !== "slotted" || claim.retired || !this.#native.releaseCommandTask(taskState.native).ok)
+				return;
 			started = true;
+			claim.started = true;
 			// Its run, not its wait in the queue, is what its notice times.
 			if (state.launches.launchedAt.has(claim.operation)) state.launches.launchedAt.set(claim.operation, Date.now());
 			if (!held) return;
@@ -1857,7 +1936,11 @@ export class TaskSupervisor {
 			if (!started) {
 				// It never ran: its permit goes back, and it settles cancelled, so its waiters and notice say so.
 				await held?.release().catch(() => undefined);
-				await this.cancelTask(task, state.closing.signal.aborted ? "owner-close" : "user").catch(() => undefined);
+				if (claim.retired) await this.#cancelRetired(claim, task);
+				else
+					await this.cancelTask(task, state.closing.signal.aborted ? "owner-close" : "user").catch(
+						() => undefined,
+					);
 				endCommandClaim(claim);
 			}
 		}
@@ -1894,6 +1977,33 @@ export class TaskSupervisor {
 		const place = claim && environment.commandSlots.place(claim);
 		return place && claim ? { ...place, sessionRunning: environment.commandSlots.heldBy(claim.session) } : undefined;
 	}
+	/**
+	 * The owner's session reloads: commands whose start was requested before this call continue; every other command its
+	 * launches admitted never starts. A queued one whose task is admitted is cancelled now, one whose task is still being
+	 * admitted is cancelled when it is, and one that waits for its process permit is cancelled before it runs. A launch
+	 * that got a slot at once and still waits for its permit fails with `SessionReloading`. Their slots and places in the
+	 * queue go to the next launches. Resolves once those cancelled now have settled.
+	 */
+	async retireUnstartedCommands(owner: OwnerLease): Promise<void> {
+		const state = this.#owner(owner);
+		const cancelling: Promise<void>[] = [];
+		for (const claim of state.slotClaims.values()) {
+			if (claim.started || claim.phase === "ended") continue;
+			claim.retired = true;
+			if (claim.deferred && claim.task && !claim.released) cancelling.push(this.#cancelRetired(claim, claim.task));
+		}
+		await Promise.all(cancelling);
+	}
+	/** Cancels a retired command that never ran; its notice says the reload stopped it. */
+	async #cancelRetired(claim: SlotClaim, task: TaskLease): Promise<void> {
+		claim.state.launches.reloadStops.add(this.#task(task).ref.taskId);
+		await this.cancelTask(task, "owner-close").catch(() => undefined);
+	}
+	/** Marks the owner's task as stopped by a reload of its session, so its notice says so if it ends cancelled. */
+	noteReloadStop(task: TaskLease): void {
+		const state = this.#task(task);
+		state.owner.launches.reloadStops.add(state.ref.taskId);
+	}
 	/** The shell-command slot limits in force now, and how many slots are held and waited for. */
 	commandSlotUsage(): { readonly limits: CommandSlotLimits; readonly running: number; readonly waiting: number } {
 		dispatchCommandSlots();
@@ -1908,8 +2018,9 @@ export class TaskSupervisor {
 		intent: C.CommandIntent,
 		operation: C.OperationId,
 		signal: AbortSignal | undefined,
-		deferred: boolean,
+		claim: SlotClaim,
 	): Promise<C.Result<TaskLease, C.StartFailure>> {
+		const { deferred } = claim;
 		// Native command setup can be admitted before its task lease is visible in JS.
 		let finishAdmission!: () => void;
 		const admission = new Promise<void>((resolve) => {
@@ -1939,6 +2050,9 @@ export class TaskSupervisor {
 				state.launches.launchedAt.set(operation, Date.now());
 			}
 			provisional = rememberLaunchHeartbeat(state.launches, operation, cadence);
+			// A reload while it waited for its permit: it never starts. Otherwise its start is asked for in this same step.
+			if (claim.retired) return { ok: false, error: { code: "SessionReloading", message: RELOADED_BEFORE_START } };
+			if (!deferred) claim.started = true;
 			let started: Awaited<ReturnType<native.TaskSupervisor["startCommandTask"]>>;
 			try {
 				started = await this.#native.startCommandTask(
@@ -2324,9 +2438,12 @@ export class TaskSupervisor {
 		const state = this.#owner(owner);
 		state.directoryHandoffs ??= new Set();
 		state.directoryHandoffs.add(notify);
-		return () => {
+		const off = () => {
 			state.directoryHandoffs?.delete(notify);
+			forget();
 		};
+		const forget = this.#observedThrough(owner, off);
+		return off;
 	}
 	isBatchOwnedDirectory(owner: OwnerLease, taskId: C.TaskId): boolean {
 		const task = this.#owner(owner).tasks.get(taskId);
@@ -2518,6 +2635,7 @@ export class TaskSupervisor {
 				state.launches.launchHeartbeats.clear();
 				state.launches.executionTimeouts.clear();
 				state.launches.releases.clear();
+				state.launches.reloadStops.clear();
 				state.launches.launchers.clear();
 				state.launches.launchedAt.clear();
 				state.launches.agentSpans.clear();
@@ -2617,12 +2735,14 @@ export class TaskSupervisor {
 				? changes.call(this.#native, state.native, wake, from)
 				: this.#native.watchOwnerTasks(state.native, wake, from),
 			(initial) => {
+				const forget = this.#observedThrough(owner, () => subscription?.dispose());
 				subscription = new TaskSubscription(
 					this.#native,
 					initial,
 					state.launches,
 					() => {
 						if (subscription) state.watches.delete(subscription);
+						forget();
 					},
 					wakesOnEveryChange,
 				);
@@ -2658,6 +2778,7 @@ export class TaskSupervisor {
 	#owner(owner: OwnerLease): OwnerState {
 		const state = this.#owners.get(owner);
 		if (!state) throw new TypeError("Foreign owner capability");
+		environment.ownerChecks.get(owner)?.();
 		return state;
 	}
 	#task(task: TaskLease): TaskState {

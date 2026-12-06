@@ -33,6 +33,7 @@ export function formatTimeoutSeconds(timeoutMs: number): string {
  * `timed out after 300 seconds`.
  */
 export function cancelReasonText(result: CancelledTaskResult): string {
+	if (result.cause === "owner-close" && result.reload === true) return "session reloaded";
 	if (result.cause === "owner-close" && result.ownerClose !== undefined) return OWNER_CLOSE_TEXT[result.ownerClose];
 	if (result.cause === "execution-timeout" && result.executionTimeoutMs !== undefined)
 		return `timed out after ${formatTimeoutSeconds(result.executionTimeoutMs)}`;

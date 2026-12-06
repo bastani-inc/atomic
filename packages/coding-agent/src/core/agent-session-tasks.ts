@@ -44,6 +44,7 @@ import { TASK_HEARTBEAT_MESSAGE_TYPE, type TaskHeartbeatDelivery } from "./tasks
 import { bindOwnerTaskStore, OwnerTaskStore } from "./tasks/owner-store.js";
 import { type SettledShell, SettledShells, SHELL_OUTPUT_NOT_KEPT } from "./tasks/settled-shells.js";
 import { loadTaskOwnTranscriptEntries, taskTranscriptSource } from "./tasks/supervisor.js";
+import { taskResumer } from "./tasks/task-resumer.ts";
 import type { SupervisedCommandOwner } from "./tools/bash-pty-native.js";
 import { HistoryTaskRegistry } from "./tools/history-tasks.ts";
 
@@ -53,15 +54,6 @@ const replacementOwnerScopes = new WeakMap<object, string>();
 /** An admitted in-process subagent child; top-level sessions may carry a policy without `depth`. */
 export function isSubagentChildSession(session: Pick<AgentSession, "_subagentPolicy">): boolean {
 	return (session._subagentPolicy?.depth ?? 0) >= 1;
-}
-
-export function replaceSessionTaskOwner(session: AgentSession): void {
-	replacementOwnerScopes.set(session, randomUUID());
-	session._agentTaskHost = undefined;
-	session._taskAdmission = undefined;
-	session._taskCompletionOutbox?.close();
-	session._taskCompletionOutbox = undefined;
-	session._settledShells = undefined;
 }
 
 export function childCommandTaskHost(session: AgentSession): AgentTaskHost {
@@ -87,8 +79,10 @@ export function openChildCommandTaskHost(session: AgentSession): AgentTaskHost |
 }
 
 export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
-	if (this._disposed || sessionGenerationClosing.has(this)) throw new Error("Task owner is closed");
+	if (this._disposed) throw new Error("Task owner is closed");
+	// A reload keeps the owner: its tasks stay reachable while the session reloads, though nothing launches meanwhile.
 	if (this._agentTaskHost) return this._agentTaskHost;
+	if (sessionGenerationClosing.has(this)) throw new Error("Task owner is closed");
 	const admission = MessageAdmissionBoundary.restore(
 		this.sessionManager.getEntries(),
 		undefined,
@@ -265,7 +259,8 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			host.forgetSettlementReturned(envelope.completionId);
 			host.releaseTaskRecord(envelope.taskId);
 		},
-		() => !waitsOnDetachedResults(this),
+		// While the session reloads, its own notices wait: the reloaded session's extensions order them before it takes them.
+		() => !waitsOnDetachedResults(this) && !sessionGenerationClosing.has(this),
 		(envelope) => {
 			settledShells.forget(envelope.completionId);
 			forgetChildDelivery(host, envelope.completionId);
@@ -317,12 +312,13 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 		heartbeat,
 		commandSlots: () => this.settingsManager?.getTaskCommandSlotSettings(),
 		authorizeLaunch: () => {
-			if (this._disposed || sessionGenerationClosing.has(this) || !admission.isOpen())
-				throw new Error("Task owner is closed");
+			authorizeTaskLaunch(this, admission);
 			if (isSubagentChildSession(this)) throw new Error("Subagent delegation is not available inside a subagent");
 		},
 		onCommandBackground: (ref: C.NativeTaskRef, command: CommandInBackground) =>
 			outbox.saveInterruptedFallback(ref.ownerId, ref.taskId, command),
+		// The owner outlives a reload: nothing it runs is launched while the session reloads, by it or its subagents.
+		authorizeCommandLaunch: () => authorizeTaskLaunch(this, admission),
 		onTaskFinishing: (
 			...[ref, receipt, until]: Parameters<
 				NonNullable<import("./tasks/supervisor.js").TrustedTaskHost["onTaskFinishing"]>
@@ -364,6 +360,19 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 	if (!connected.ok) throw new Error(connected.error.message);
 	bindOwnerTaskStore(this, store);
 	return this._agentTaskHost;
+}
+
+/**
+ * Refuses a launch in a session that closed, or that reloads: the reload refusal has the code `SessionReloading`, since
+ * the same launch works once the reload is done.
+ */
+function authorizeTaskLaunch(session: AgentSession, admission: MessageAdmissionBoundary): void {
+	if (session._disposed || !admission.isOpen()) throw new Error("Task owner is closed");
+	if (sessionGenerationClosing.has(session))
+		throw Object.assign(
+			new Error("SessionReloading: the session is reloading; launch this again once the reload is done"),
+			{ code: "SessionReloading" },
+		);
 }
 
 /**
@@ -559,6 +568,57 @@ export async function closeSessionTasks(this: AgentSession): Promise<void> {
 	// outlives the close.
 	this._taskCompletionOutbox?.close();
 	if (closed && !closed.ok) throw host!.closeError("session-close", closed.error);
+}
+
+/**
+ * A reload keeps this session's task owner: its shells run on and stay waitable and killable by their ids, though nothing
+ * launches until the reloaded session opens. `retiring` is its commands that wait for a slot, which the reload stops in
+ * its first synchronous step. The session's subagents stop too: quit so they stay resumable, or cancelled when they cannot
+ * be. Background history reads end, as they do at close. The notices of the tasks this stops reach the reloaded session.
+ */
+export async function stopSessionTasksForReload(
+	session: AgentSession,
+	retiring: Promise<void> | undefined,
+): Promise<void> {
+	const host = session._agentTaskHost;
+	const history = session._historyTasks;
+	session._historyTasks = undefined;
+	session._parentCommandTaskOwner?.unbind(session.sessionManager.getSessionId());
+	// A subagent quits through the extension that launched it, whose input the reload sealed: as its cleanup.
+	const runner = session._extensionRunner;
+	await Promise.all([retiring, history?.close(), host && runner.runCleanup(() => stopAgentTasksForReload(host))]);
+}
+
+async function stopAgentTasksForReload(host: AgentTaskHost): Promise<void> {
+	const agents = host
+		.taskRecords()
+		.filter(
+			(task) => task.kind === "agent" && (task.execution.kind === "queued" || task.execution.kind === "running"),
+		);
+	// Queued ones first, so that stopping one that runs cannot free the place that would start them.
+	const queued = agents.filter((task) => task.execution.kind === "queued");
+	const running = agents.filter((task) => task.execution.kind !== "queued");
+	for (const group of [queued, running])
+		await Promise.all(group.map((task) => stopAgentTaskForReload(host, task.ref.taskId)));
+}
+
+/**
+ * Quits a subagent through the extension that launched it, as Ctrl+X Ctrl+K does, so it stays resumable and its
+ * notice names its resume call. One that extension does not quit is cancelled. Resolves once it has settled.
+ */
+async function stopAgentTaskForReload(host: AgentTaskHost, taskId: C.TaskId): Promise<void> {
+	host.noteReloadStop(taskId);
+	let quit = false;
+	try {
+		quit = (await taskResumer(host.ownerBinding.supervisor)?.stop?.(taskId))?.ok === true;
+	} catch {
+		// It is cancelled below.
+	}
+	if (!quit) await host.cancelTask(taskId, "owner-close");
+	for (;;) {
+		const observed = await host.waitForTask(taskId);
+		if (!observed.ok || observed.value.kind === "settled") return;
+	}
 }
 
 /** Main-chat message pause does not stop owned tasks. */

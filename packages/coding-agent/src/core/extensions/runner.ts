@@ -604,6 +604,14 @@ export class ExtensionRunner {
 		return drainExtensionWork(this.runtime);
 	}
 
+	/**
+	 * @internal Runs `operation` as this generation's cleanup, as its `session_shutdown` handlers run: its extensions may
+	 * still act through their contexts while their input is sealed.
+	 */
+	runCleanup<T>(operation: () => Promise<T>): Promise<T> {
+		return runExtensionCleanup(this.runtime, operation);
+	}
+
 	/** @internal Seal input admission without invalidating shutdown handlers. */
 	sealHostInput(): void {
 		this.inputBridge.close();
