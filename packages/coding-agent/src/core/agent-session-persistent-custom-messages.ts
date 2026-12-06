@@ -27,14 +27,18 @@ export interface ProtectedStreamingCustomMessage {
 }
 
 /**
- * The admission each hidden reconciliation came in with, when it brought several: the agent takes them together, so
- * cards admitted together while a run streams cost one turn, not one each (#7111).
+ * The batch every hidden reconciliation belongs to: the agent takes the reconciliations queued back to back together,
+ * so the cards that arrive while a run streams cost one turn, not one each, whether they were admitted together or one
+ * by one, and so do the cards a restart left unread (#7111).
  */
-const reconciliationBatches = new WeakMap<object, object>();
+const RECONCILIATION_BATCH = {};
 
-/** The batch the agent takes `message` with; see {@link reconciliationBatches}. */
+/** The batch the agent takes `message` with; see {@link RECONCILIATION_BATCH}. */
 export function protectedReconciliationBatch(message: object): object | undefined {
-	return reconciliationBatches.get(message);
+	return (message as Partial<CustomMessage>).role === "custom" &&
+		(message as Partial<CustomMessage>).customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE
+		? RECONCILIATION_BATCH
+		: undefined;
 }
 
 function protectedMessages(session: AgentSession): ProtectedStreamingCustomMessage[] {
@@ -271,10 +275,6 @@ export function recoverProtectedStreamingCustomMessages(
 	session: AgentSession,
 	pending: readonly PendingRecoveryDelivery[],
 ): number {
-	// The cards a restart left unread reach the model together, in one turn per lane, as they would have before it.
-	const batches = new Map<ProtectedDelivery, object>();
-	for (const delivery of ["steer", "followUp"] as const)
-		if (pending.filter((entry) => entry.delivery === delivery).length > 1) batches.set(delivery, {});
 	for (const entry of pending) {
 		const parsedTimestamp = Date.parse(entry.timestamp);
 		const reconciliation: CustomMessage = {
@@ -285,8 +285,6 @@ export function recoverProtectedStreamingCustomMessages(
 			details: { protectedReconciliationOf: entry.entryId } satisfies ProtectedReconciliationDetails,
 			timestamp: Number.isFinite(parsedTimestamp) ? parsedTimestamp : Date.now(),
 		};
-		const batch = batches.get(entry.delivery);
-		if (batch !== undefined) reconciliationBatches.set(reconciliation, batch);
 		protectedMessages(session).push({ message: reconciliation, delivery: entry.delivery, phase: "queued" });
 		session._queueAgentMessage(reconciliation, entry.delivery);
 	}
@@ -378,10 +376,6 @@ function registerProtectedAdmission(
 	const cards = unread.map((entry) => entry.card);
 	if (owner._disposed) return { owner, cards, reconciliations: [] };
 	const reconciliations = unread.map((entry) => entry.reconciliation);
-	if (reconciliations.length > 1) {
-		const batch = {};
-		for (const reconciliation of reconciliations) reconciliationBatches.set(reconciliation, batch);
-	}
 	protectedMessages(owner).push(
 		...reconciliations.map((message) => ({ message, delivery, phase: "queued" as const })),
 	);

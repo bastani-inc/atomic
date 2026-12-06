@@ -1,6 +1,6 @@
 /**
- * Cards admitted together while a run streams reach the model in one hidden turn, not one each (#7111): every model
- * request costs a full context.
+ * Cards admitted while a run streams, together or one by one, reach the model in one hidden turn, not one each (#7111):
+ * every model request costs a full context.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -30,52 +30,58 @@ function cardsIn(messages: readonly { role: string; content?: unknown }[]): stri
 	return CONTENTS.filter((content) => text.includes(content)).sort((a, b) => text.indexOf(a) - text.indexOf(b));
 }
 
-for (const deliverAs of ["steer", "followUp"] as const)
-	test(`cards admitted together as ${deliverAs} while the model answers cost one more model request, which reads them in order (#7111)`, async () => {
-		const harness = await createHarness({ settings: ONE_AT_A_TIME });
-		harnesses.push(harness);
-		const answering = Promise.withResolvers<void>();
-		const answer = Promise.withResolvers<void>();
-		const later: string[][] = [];
-		harness.setResponses([
-			async () => {
-				answering.resolve();
-				await answer.promise;
-				return fauxAssistantMessage("Here is my answer.");
-			},
-			...Array.from({ length: CONTENTS.length }, () => (context: { messages: readonly { role: string }[] }) => {
-				later.push(cardsIn(context.messages));
-				return fauxAssistantMessage("Noted the finished tasks.");
-			}),
-		]);
+for (const admitted of ["together", "one by one"] as const)
+	for (const deliverAs of ["steer", "followUp"] as const)
+		test(`cards admitted ${admitted} as ${deliverAs} while the model answers cost one more model request, which reads them in order (#7111)`, async () => {
+			const harness = await createHarness({ settings: ONE_AT_A_TIME });
+			harnesses.push(harness);
+			const answering = Promise.withResolvers<void>();
+			const answer = Promise.withResolvers<void>();
+			const later: string[][] = [];
+			harness.setResponses([
+				async () => {
+					answering.resolve();
+					await answer.promise;
+					return fauxAssistantMessage("Here is my answer.");
+				},
+				...Array.from({ length: CONTENTS.length }, () => (context: { messages: readonly { role: string }[] }) => {
+					later.push(cardsIn(context.messages));
+					return fauxAssistantMessage("Noted the finished tasks.");
+				}),
+			]);
 
-		const turn = harness.session.prompt("answer in text");
-		await answering.promise;
-		await harness.session.sendCustomMessages(
-			CONTENTS.map((content) => ({ customType: CARD_TYPE, content, display: true })),
-			{ triggerTurn: true, persistWhenStreaming: true, deliverAs },
-		);
-		answer.resolve();
-		await turn;
-		await harness.session.agent.waitForIdle();
+			const turn = harness.session.prompt("answer in text");
+			await answering.promise;
+			const options = { triggerTurn: true, persistWhenStreaming: true, deliverAs } as const;
+			if (admitted === "together")
+				await harness.session.sendCustomMessages(
+					CONTENTS.map((content) => ({ customType: CARD_TYPE, content, display: true })),
+					options,
+				);
+			else
+				for (const content of CONTENTS)
+					await harness.session.sendCustomMessage({ customType: CARD_TYPE, content, display: true }, options);
+			answer.resolve();
+			await turn;
+			await harness.session.agent.waitForIdle();
 
-		assert.equal(harness.faux.state.callCount, 2, "the answer, then one request for all three cards");
-		assert.deepEqual(later, [CONTENTS], "that request carries every card, in the order admitted");
-		const entries = harness.sessionManager.getEntries();
-		assert.deepEqual(
-			entries.flatMap((entry) =>
-				entry.type === "custom_message" && entry.customType === CARD_TYPE ? [entry.content] : [],
-			),
-			CONTENTS,
-		);
-		assert.equal(
-			entries.filter(
-				(entry) => entry.type === "custom_message" && entry.customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE,
-			).length,
-			CONTENTS.length,
-			"each card keeps its own saved hidden turn, which a resume reads",
-		);
-	});
+			assert.equal(harness.faux.state.callCount, 2, "the answer, then one request for all three cards");
+			assert.deepEqual(later, [CONTENTS], "that request carries every card, in the order admitted");
+			const entries = harness.sessionManager.getEntries();
+			assert.deepEqual(
+				entries.flatMap((entry) =>
+					entry.type === "custom_message" && entry.customType === CARD_TYPE ? [entry.content] : [],
+				),
+				CONTENTS,
+			);
+			assert.equal(
+				entries.filter(
+					(entry) => entry.type === "custom_message" && entry.customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE,
+				).length,
+				CONTENTS.length,
+				"each card keeps its own saved hidden turn, which a resume reads",
+			);
+		});
 
 test("cards a restart left unread reach the model in one request when the session reopens, in order (#7111)", async () => {
 	const root = mkdtempSync(join(tmpdir(), "streamed-batch-restart-"));
