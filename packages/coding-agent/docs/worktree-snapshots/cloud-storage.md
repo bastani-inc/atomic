@@ -55,7 +55,8 @@ Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, inc
    # For your signed-in user:
    ASSIGNEE_OBJECT_ID="$(az ad signed-in-user show --query id -o tsv)"
    # Or, for a VM's system-assigned managed identity:
-   # ASSIGNEE_OBJECT_ID="$(az vm show -g RESOURCE_GROUP -n VM_NAME --query identity.principalId -o tsv)"
+   # ASSIGNEE_OBJECT_ID="$(az vm show -g RESOURCE_GROUP -n VM_NAME \
+   #   --query identity.principalId -o tsv)"
 
    az storage account create \
      --name ACCOUNT_NAME \
@@ -69,7 +70,10 @@ Atomic works with flat-namespace Azure Blob accounts and ADLS Gen2 accounts, inc
      --resource-group RESOURCE_GROUP \
      --name atomic-snapshots
 
-   CONTAINER_SCOPE="/subscriptions/${SUBSCRIPTION_ID}/resourceGroups/RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/ACCOUNT_NAME/blobServices/default/containers/atomic-snapshots"
+   STORAGE_ACCOUNT_SCOPE="/subscriptions/${SUBSCRIPTION_ID}"
+   STORAGE_ACCOUNT_SCOPE+="/resourceGroups/RESOURCE_GROUP"
+   STORAGE_ACCOUNT_SCOPE+="/providers/Microsoft.Storage/storageAccounts/ACCOUNT_NAME"
+   CONTAINER_SCOPE="${STORAGE_ACCOUNT_SCOPE}/blobServices/default/containers/atomic-snapshots"
 
    az role assignment create \
      --assignee "$ASSIGNEE_OBJECT_ID" \
@@ -289,10 +293,12 @@ Google Cloud Storage turns on Google-managed AES-256 server-side encryption on e
      --location=US \
      --uniform-bucket-level-access
 
+   PREFIX_EXPR="resource.name.startsWith("
+   PREFIX_EXPR+="'projects/_/buckets/BUCKET_NAME/objects/atomic-snapshots/')"
    gcloud storage buckets add-iam-policy-binding gs://BUCKET_NAME \
      --member="serviceAccount:SERVICE_ACCOUNT_EMAIL" \
      --role="roles/storage.objectUser" \
-     --condition="expression=resource.name.startsWith('projects/_/buckets/BUCKET_NAME/objects/atomic-snapshots/'),title=atomic-snapshots-prefix"
+     --condition="expression=${PREFIX_EXPR},title=atomic-snapshots-prefix"
    ```
 
    Replace `BUCKET_NAME` with your Google Cloud Storage bucket name and `SERVICE_ACCOUNT_EMAIL` with the service account email address.
@@ -461,7 +467,9 @@ A separate base store (`snapshots.baseStorage`) is read with the same client-sid
 
 ### Rotate prefix-scoped credential files
 
-Pass the credential file path with `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` or `--snapshots-credential-file PATH` (never in `settings.json`). The host writes one JSON object atomically (`write`, `fsync`, `rename`) using one of the following exact shapes with an ISO-8601 UTC `expiresAt`:
+Pass the credential file path with `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` or `--snapshots-credential-file PATH` (never in `settings.json`). The host writes one JSON object atomically (`write`, `fsync`, `rename`) with an ISO-8601 UTC `expiresAt`.
+
+Azure SAS credential file:
 
 ```json
 {
@@ -470,6 +478,8 @@ Pass the credential file path with `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` or `--snap
   "expiresAt": "2026-12-05T13:00:00Z"
 }
 ```
+
+AWS session credential file:
 
 ```json
 {
@@ -480,6 +490,8 @@ Pass the credential file path with `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` or `--snap
   "expiresAt": "2026-12-05T13:00:00Z"
 }
 ```
+
+Google Cloud downscoped OAuth token file:
 
 ```json
 {
@@ -553,7 +565,12 @@ const { session } = await createAgentSession({
 });
 ```
 
-Replace `KEY_BYTES` with a `Uint8Array` holding the 32-byte key read from your secret manager.
+Replace the following:
+
+- `USERNAME`: your local username.
+- `REPO_NAME`: your worktree folder name.
+- `BUCKET_NAME`: your S3 bucket name.
+- `KEY_BYTES`: a `Uint8Array` holding the 32-byte key read from your secret manager.
 
 RPC clients can't send an encryption key: `set_snapshots` refuses an `encryption` field instead of ignoring it. Configure encryption with `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `snapshots.encryption` in `settings.json`, or the SDK before the session starts.
 
@@ -577,7 +594,7 @@ If you lose the client-side encryption key, existing encrypted snapshots can't b
 For cloud snapshot storage, Atomic maintains two local caches:
 
 - **Prepared base cache (`snapshots.baseCacheDir`, default `~/.atomic/agent/snapshot-bases`):** Stores verified read-only (`0444`) sparse base images and stat stamps so wakes skip redownloading base images. Place `baseCacheDir` on the same reflink-capable filesystem as `snapshots.imageDir`.
-- **Object read-through cache (`snapshots.cacheDir`, default `~/.atomic/agent/snapshot-cache`, cap `snapshots.cacheMaxBytes`, default `512 MiB`):** Caches downloaded chunk and manifest objects after verifying their SHA-256 checksums. Set `snapshots.cacheMaxBytes` to `0` to disable disk caching.
+- **Object read-through cache (`snapshots.cacheDir`, default `~/.atomic/agent/snapshot-cache`, cap `snapshots.cacheMaxBytes`, default `512 MiB`):** Caches downloaded chunk objects per storage location (isolated by storage type, canonical URL, endpoint, and encryption key) after verifying their SHA-256 checksums. Objects larger than `snapshots.cacheMaxBytes` download through a temporary staging file without evicting cached entries. Set `snapshots.cacheMaxBytes` to `0` to disable disk caching.
 
 To remove unreferenced data objects and superseded manifests from your bucket or container, run garbage collection from an operator identity with list and delete permissions on the prefix:
 
@@ -706,7 +723,9 @@ Every snapshot storage failure returns a stable error code, describes what happe
 | `chain-conflict` | No | Another machine already advanced this snapshot chain's generation, or the expected head is missing from storage. | Run `atomic snapshots status` to compare generations, pull with `atomic snapshots restore`, or branch local work with `atomic snapshots fork --new-chain`. |
 | `corrupt` | No | A downloaded object, uploaded payload, manifest, base record, or client-side decryption check failed SHA-256 or AES-GCM verification. | Check storage integrity and (if using client-side encryption) verify that every machine uses the same 32-byte key. |
 | `invalid-key` | No | An object key or identifier contained `..`, a leading `/`, a backslash, a NUL byte, or a symlink escaping local storage. | Keep keys and chain or base IDs strictly within allowed identifier characters and the configured prefix. |
-| `not-found` | No | The bucket, container, or object doesn't exist. | Create the bucket or container named in `snapshots.storage` before turning snapshots on. |
+| `storage-not-found` | No | The configured bucket or container doesn't exist in the storage service. | Create the bucket or container named in `snapshots.storage` before turning snapshots on. |
+| `request-rejected` | No | The storage service rejected the request as malformed or disallowed by bucket or container configuration (HTTP `501` or another `4xx` not covered by a more specific code). | Check bucket configuration, custom endpoint settings, and request parameters, then run `atomic snapshots status --check`. |
+| `not-found` | No | The requested snapshot object doesn't exist in storage. | Verify the chain ID, base ID, and storage prefix; if a base was retired or deleted, recreate it with `atomic snapshots base create`. |
 | `precondition-failed` | No | A conditional write or delete encountered a concurrent modification (`HTTP 412`). | Handled internally by deduplication and garbage collection; retry if invoked directly through the SDK. |
 | `conditional-delete-unsupported` | No | The storage backend can't refuse a stale-precondition delete (such as Amazon S3 general-purpose buckets, MinIO, or `fake-gcs-server`), so `collect` deleted nothing. | Stop all active writers saving to this storage, then run `atomic snapshots collect --no-active-writers` (SDK `noActiveWriters: true`); see [Stores that can't refuse a stale delete](#stores-that-cant-refuse-a-stale-delete). |
 | `gc-active` | Yes | Another collector holds a non-expired garbage collection lock on this prefix. | Wait for the active `atomic snapshots collect` run to finish before starting another. |
