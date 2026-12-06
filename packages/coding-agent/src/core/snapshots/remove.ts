@@ -71,7 +71,10 @@ export interface RemoveSnapshotChainOptions {
 	 * and snapshot, or when a head appeared that wasn't shown. Default: not checked.
 	 */
 	readonly expectHead?: Pick<SnapshotHeadSummary, "generation" | "snapshotId"> | null;
-	/** Cancels the call. A removal that has already deleted the head still reports `removed: true` or its error. */
+	/**
+	 * Cancels the call up to the moment it starts deleting, rejecting with the signal's reason and removing nothing. Once
+	 * it has started deleting the head, it finishes and reports `removed: true` or its error.
+	 */
 	readonly signal?: AbortSignal;
 }
 
@@ -335,15 +338,21 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 				retryable: false,
 			});
 		}
+		const versioned = headState !== undefined && (headState.etag !== undefined || headState.generation !== undefined);
+		if (
+			headState &&
+			options.noActiveWriters !== true &&
+			(!versioned || !(await refusesStaleDelete(store, options.signal)))
+		) {
+			throw new SnapshotError({
+				code: "request-rejected",
+				message: `${store.url} can't refuse deleting a chain head that a save changed after Atomic read it, so nothing was removed while saves might be running. When no machine saves to chain "${chain}", run the same command with --no-active-writers.`,
+				retryable: false,
+			});
+		}
+		// The last point a stop is taken: from here the removal deletes, and it finishes rather than stop half way.
+		options.signal?.throwIfAborted();
 		if (headState) {
-			const versioned = headState.etag !== undefined || headState.generation !== undefined;
-			if (options.noActiveWriters !== true && (!versioned || !(await refusesStaleDelete(store, options.signal)))) {
-				throw new SnapshotError({
-					code: "request-rejected",
-					message: `${store.url} can't refuse deleting a chain head that a save changed after Atomic read it, so nothing was removed while saves might be running. When no machine saves to chain "${chain}", run the same command with --no-active-writers.`,
-					retryable: false,
-				});
-			}
 			const target = versioned
 				? {
 						key: headKey,
@@ -351,7 +360,7 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 						...(headState.generation !== undefined ? { ifGenerationMatch: headState.generation } : {}),
 					}
 				: headKey;
-			const res = await store.deleteMany([target], { signal: options.signal });
+			const res = await store.deleteMany([target]);
 			if (res.skippedPrecondition.includes(headKey)) {
 				throw changed(`changed after Atomic read it at generation ${headState.head.generation}`);
 			}
@@ -378,7 +387,7 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 		}
 		// The collector keeps every manifest whose chain has no head, so the removal deletes them. A failure here leaves
 		// the head removed; running the same command again deletes what is left.
-		const dropped = await store.deleteMany(manifestKeys, { signal: options.signal });
+		const dropped = await store.deleteMany(manifestKeys);
 		if (dropped.failed.length > 0) {
 			throw new SnapshotError({
 				code: "io",

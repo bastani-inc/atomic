@@ -273,6 +273,11 @@ const STOP_EXIT_CODE: Readonly<Record<StopSignal, number>> = { SIGINT: 130, SIGT
 
 type SubcommandContext = SnapshotsCommandContext & {
 	readonly signal: AbortSignal;
+	/**
+	 * Called by a command whose result stands although a stop arrived while it ran, because the step the stop came in
+	 * can't be left half done: the command exits with its own code instead of the stop's.
+	 */
+	readonly finishedDespiteStop: () => void;
 	/** The verb after `snapshots host`, when the command is a host command. */
 	readonly hostVerb?: string;
 };
@@ -839,6 +844,7 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 	const signals: SnapshotsCommandSignals = context.signals ?? process;
 	const stop = new AbortController();
 	let stoppedBy: StopSignal | undefined;
+	let finishedDespiteStop = false;
 	const onStopSignal = (signal: StopSignal): void => {
 		if (stoppedBy !== undefined) {
 			// A second signal while the first one's cleanup runs: stop now, still with the one report a run prints.
@@ -880,11 +886,19 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 		}
 		const code = await runSnapshotsSubcommand(
 			commandArgs,
-			{ ...context, cwd, signal: stop.signal, ...(hostVerb !== undefined ? { hostVerb } : {}) },
+			{
+				...context,
+				cwd,
+				signal: stop.signal,
+				finishedDespiteStop: () => {
+					finishedDespiteStop = true;
+				},
+				...(hostVerb !== undefined ? { hostVerb } : {}),
+			},
 			args,
 			context.cwd,
 		);
-		return stoppedBy !== undefined ? STOP_EXIT_CODE[stoppedBy] : code;
+		return stoppedBy !== undefined && !finishedDespiteStop ? STOP_EXIT_CODE[stoppedBy] : code;
 	} catch (error) {
 		if (error instanceof SnapshotsUsageError) {
 			const message = error.complete
@@ -2916,21 +2930,49 @@ async function runSnapshotsSubcommand(
 				...(storageOverride !== undefined ? { storage: storageOverride } : {}),
 				...(credFileOverride !== undefined ? { credentialFile: credFileOverride } : {}),
 			},
+			signal: context.signal,
 		};
 		try {
 			if (!dryRun && !yes && confirm !== undefined) {
 				const preview = await removeSnapshotChain({ ...request, dryRun: true });
+				const stoppedBeforeAsking = reportIfStopped(asJson);
+				if (stoppedBeforeAsking !== undefined) return stoppedBeforeAsking;
 				for (const line of describeChainRemoval(preview)) out(line);
-				if (!(await confirm(`Remove chain ${chain}?`))) {
+				// A stop while the question waits is not an answer: nothing is removed, and the command reports the stop.
+				const answered = await new Promise<boolean>((resolveAnswer) => {
+					const onStop = () => resolveAnswer(false);
+					context.signal.addEventListener("abort", onStop, { once: true });
+					confirm(`Remove chain ${chain}?`).then(
+						(yes) => {
+							context.signal.removeEventListener("abort", onStop);
+							resolveAnswer(yes);
+						},
+						() => {
+							context.signal.removeEventListener("abort", onStop);
+							resolveAnswer(false);
+						},
+					);
+				});
+				const stoppedWhileAsking = reportIfStopped(asJson);
+				if (stoppedWhileAsking !== undefined) return stoppedWhileAsking;
+				if (!answered) {
 					out("Nothing was removed.");
 					return 1;
 				}
 				// Remove exactly what was shown: a save that moved the head meanwhile makes the removal refuse.
 				const report = await removeSnapshotChain({ ...request, expectHead: preview.head ?? null });
+				// A stop that came once deleting had started didn't interrupt it: the chain is removed.
+				context.finishedDespiteStop();
 				printChainRemoval(report);
 				return 0;
 			}
 			const report = await removeSnapshotChain({ ...request, dryRun });
+			if (report.dryRun) {
+				const stopped = reportIfStopped(asJson);
+				if (stopped !== undefined) return stopped;
+			} else {
+				context.finishedDespiteStop();
+			}
 			if (asJson) {
 				out(cliJson(report));
 			} else if (report.dryRun) {

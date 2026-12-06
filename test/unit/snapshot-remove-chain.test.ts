@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -439,6 +440,34 @@ describe("removing a chain", () => {
 		assert.equal(next.generation, 1);
 	});
 
+	test("a stop before the removal deletes anything rejects with its reason and leaves the chain as it was", async () => {
+		const env = await twoChains();
+		const before = await removeSnapshotChain({ chain: SOURCE, cwd: env.outside, dryRun: true, ...env.common });
+		const controller = new AbortController();
+		const reason = new Error("stopped");
+		const original = LocalSnapshotObjectStore.prototype.list;
+		// The stop comes while the removal lists the chain's manifests, after it read the head.
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "list").mockImplementation(function (
+			this: LocalSnapshotObjectStore,
+			prefix,
+			options,
+		) {
+			if (prefix === "manifests/") controller.abort(reason);
+			return original.call(this, prefix, options);
+		});
+		await assert.rejects(
+			removeSnapshotChain({ chain: SOURCE, cwd: env.outside, signal: controller.signal, ...env.common }),
+			(error) => error === reason,
+		);
+		vi.restoreAllMocks();
+		assert.equal(
+			(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation,
+			2,
+		);
+		for (const key of before.manifestKeys)
+			assert.equal(existsSync(join(env.sandbox.storeDir, ...key.split("/"))), true);
+	});
+
 	test("a head that appears after a no-head preview makes the removal refuse", async () => {
 		const env = await twoChains();
 		const headPath = join(env.sandbox.storeDir, "heads", `${SOURCE}.json`);
@@ -501,6 +530,7 @@ describe("atomic snapshots remove", () => {
 		env: Awaited<ReturnType<typeof twoChains>>,
 		args: string[],
 		confirm?: (q: string) => Promise<boolean>,
+		signals: EventEmitter = new EventEmitter(),
 	) => {
 		const stdout: string[] = [];
 		const stderr: string[] = [];
@@ -510,10 +540,70 @@ describe("atomic snapshots remove", () => {
 			env: {},
 			stdout: (line) => stdout.push(line),
 			stderr: (line) => stderr.push(line),
+			signals,
 			...(confirm ? { confirm } : {}),
 		});
 		return { code, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
 	};
+
+	const headOf = async (env: Awaited<ReturnType<typeof twoChains>>) =>
+		(await listSnapshotGenerations({ cwd: env.outside, chain: SOURCE, ...env.common })).head?.generation;
+
+	test("a stop at the question removes nothing and exits with the stop's code, even when the answer was yes", async () => {
+		const env = await twoChains();
+		const signals = new EventEmitter();
+		const yesAfterStop = await cli(
+			env,
+			["--chain", SOURCE],
+			async () => {
+				signals.emit("SIGTERM", "SIGTERM");
+				return true;
+			},
+			signals,
+		);
+		assert.equal(yesAfterStop.code, 143);
+		assert.doesNotMatch(yesAfterStop.stdout, /Removed chain/u);
+		assert.match(yesAfterStop.stderr, /aborted/u);
+		assert.equal(await headOf(env), 2);
+
+		// A question still waiting when the stop comes is left unanswered.
+		const waiting = await cli(
+			env,
+			["--chain", SOURCE],
+			() => {
+				signals.emit("SIGINT", "SIGINT");
+				return new Promise<boolean>(() => {});
+			},
+			signals,
+		);
+		assert.equal(waiting.code, 130);
+		assert.doesNotMatch(waiting.stdout, /Removed chain/u);
+		assert.equal(await headOf(env), 2);
+	});
+
+	test("a stop that comes once the removal is deleting lets it finish, and the command reports the removal", async () => {
+		const signals = new EventEmitter();
+		const original = LocalSnapshotObjectStore.prototype.deleteMany;
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "deleteMany").mockImplementation(async function (
+			this: LocalSnapshotObjectStore,
+			targets,
+			options,
+		) {
+			const result = await original.call(this, targets, options);
+			if (targets.some((t) => typeof t !== "string" && t.key === `heads/${SOURCE}.json`)) {
+				signals.emit("SIGTERM", "SIGTERM");
+			}
+			return result;
+		});
+		for (const confirm of [undefined, async () => true]) {
+			const env = await twoChains();
+			const removed = await cli(env, ["--chain", SOURCE, ...(confirm ? [] : ["--yes"])], confirm, signals);
+			assert.equal(removed.code, 0, removed.stderr);
+			assert.match(removed.stdout, /^Removed chain source-chain/mu);
+			assert.equal(await headOf(env), undefined);
+		}
+		vi.restoreAllMocks();
+	});
 
 	test("needs --chain, and --yes where there is no terminal to confirm on", async () => {
 		const env = await twoChains();
