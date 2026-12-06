@@ -26,7 +26,7 @@ A subcommand does one job and exits without starting a session. The following ta
 | [`atomic auth <command>`](#credential-commands) | Sign in or out, check a provider, or print a credential |
 | [`atomic usage [--json]`](#subscription-usage) | Show usage for signed-in accounts |
 | [`atomic mcp <command>`](#mcp-commands) | Configure MCP servers, check connections, and sign in |
-| [`atomic storage <command>`](#storage-commands) | Check and set up session storage; export and import sessions |
+| [`atomic storage <command>`](#storage-commands) | Check and set up session storage; export and import sessions; free disk space |
 | [`atomic team status [--json]`](#team-status) | Show the storage layout in effect (individual, team, ci, or custom) |
 | [`atomic intercom <command>`](#intercom-commands) | Show, restart, or upgrade this machine's Intercom broker |
 | [`atomic blueprint cache-key`](#blueprint-commands) | Print cache keys and paths for a runner's cache action (actions/cache) |
