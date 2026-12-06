@@ -161,18 +161,61 @@ describe("SessionManager.holdStartWrites (#7133)", () => {
 		assert.deepEqual(reopened.getEntries(), []);
 	});
 
-	it("writes held entries to their own session when the manager moves to another session before the release", async () => {
+	it("writes held entries to their own session before the manager moves to another session", async () => {
 		const { store, manager } = await session();
 		const first = manager.getSessionId();
 		const release = manager.holdStartWrites();
 		await manager.appendSessionInfo("first");
 		await manager.newSession();
+
+		assert.deepEqual(store.appends, [["session_info"]], "written before the move");
 		await manager.appendSessionInfo("second");
 		await release();
 
 		assert.deepEqual(store.appends, [["session_info"], ["session_info"]]);
-		assert.equal((await SessionManager.open(store, first, "/project")).getSessionName(), "first");
-		assert.equal((await SessionManager.open(store, manager.getSessionId(), "/project")).getSessionName(), "second");
+		const firstSession = await SessionManager.open(store, first, "/project");
+		assert.deepEqual(
+			firstSession.getEntries().map((entry) => entry.type === "session_info" && entry.name),
+			["first"],
+		);
+		const secondSession = await SessionManager.open(store, manager.getSessionId(), "/project");
+		assert.deepEqual(
+			secondSession.getEntries().map((entry) => entry.type === "session_info" && entry.name),
+			["second"],
+		);
+	});
+
+	it("writes held entries before the manager reads its own session again, so its next appends follow them", async () => {
+		const { store, manager } = await session();
+		const earlier = await manager.appendMessage({ role: "user", content: "earlier", timestamp: 1 });
+		await manager.appendMessage({ role: "user", content: "later", timestamp: 2 });
+		const release = manager.holdStartWrites();
+		await manager.appendSessionInfo("worker");
+		await manager.branch(earlier);
+
+		assert.deepEqual(store.appends.at(-1), ["session_info"], "written before the branch");
+		await manager.appendSessionInfo("again");
+		await manager.appendMessage({ role: "user", content: "branched", timestamp: 3 });
+		await release();
+		const reopened = await SessionManager.open(store, manager.getSessionId(), "/project");
+		await reopened.loadFullHistory();
+		assert.deepEqual(saved(reopened.getEntries()), saved(manager.getEntries()));
+		assert.deepEqual(saved(reopened.getBranch()), saved(manager.getBranch()));
+	});
+
+	it("writes held entries before the manager moves its session to another store", async () => {
+		const { store, manager } = await session();
+		const release = manager.holdStartWrites();
+		await writeStart(manager);
+		const next = new CountingStore();
+		await manager.rebindStore(next, true);
+
+		assert.deepEqual(store.appends, [["model_change", "thinking_level_change", "session_info", "session_info"]]);
+		const id = await manager.appendMessage({ role: "user", content: "task", timestamp: 1 });
+		await release();
+		const reopened = await SessionManager.open(next, manager.getSessionId(), "/project");
+		assert.deepEqual(saved(reopened.getEntries()), saved(manager.getEntries()));
+		assert.equal(reopened.getEntrySeq(id), 5);
 	});
 
 	it("writes nothing more and keeps no hold after the release", async () => {
