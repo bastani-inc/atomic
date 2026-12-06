@@ -789,13 +789,13 @@ async function savedFilesAtEntry(
 	if (marker === undefined) return undefined;
 	const pointer = await filesPointerAt(session, await landingEntryId(session, entryId), marker.chain);
 	if (pointer === undefined) return undefined;
-	const current = await filesPointerAt(session, session.sessionManager.getLeafId(), marker.chain);
 	return {
 		generation: pointer.generation,
 		snapshotId: pointer.snapshotId,
 		savedAt: pointer.savedAt,
-		// After a restore stopped part way, no saved version is known to hold the files.
-		isCurrent: stopped?.chain !== marker.chain && current?.generation === pointer.generation,
+		// The worktree's files were last saved as this version. After a restore stopped part way, no saved version is
+		// known to hold them.
+		isCurrent: stopped?.chain !== marker.chain && marker.generation === pointer.generation,
 	};
 }
 

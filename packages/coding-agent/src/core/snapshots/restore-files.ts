@@ -177,7 +177,7 @@ async function assertWorktreeToItself(cwd: string, chain: string, generation: nu
 	);
 	throw new SnapshotError({
 		code: "busy",
-		message: `Restoring files needs the worktree to itself, and these programs use it: ${programs.join(", ")}. No file changed. Stop them (or leave the worktree in other shells), then restore again; or put version ${generation}'s files in a new folder instead with \`${fork}\`.`,
+		message: `Restoring files needs the worktree to itself, and these programs use it: ${programs.join(", ")}. Stop them (or leave the worktree in other shells), then restore again; or put version ${generation}'s files in a new folder instead with \`${fork}\`.`,
 		retryable: true,
 	});
 }
