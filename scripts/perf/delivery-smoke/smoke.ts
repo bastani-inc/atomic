@@ -615,6 +615,29 @@ const steer = server.steerReport();
 			!traffic.progressSeenByParent.has(message.id),
 	);
 	const seenEarlier = missing.filter((message) => probe.everSeen.has(message.id));
+	const kinds = new Map<string, number>();
+	const kindSamples = new Map<string, string>();
+	for (const message of missing) {
+		const answer = server.progressAnswerText.get(message.id);
+		const kind =
+			answer === undefined
+				? "no tool answer seen"
+				: /has not confirmed saving it yet/.test(answer)
+					? "sent, save unconfirmed"
+					: /outcome unknown/.test(answer)
+						? "outcome unknown"
+						: /queued/.test(answer)
+							? "queued"
+							: /sent/.test(answer)
+								? "sent, confirmed"
+								: "other";
+		const late = server.progressLateFailure.has(message.id) ? " + late not-arrived message" : "";
+		kinds.set(kind + late, (kinds.get(kind + late) ?? 0) + 1);
+		if (answer !== undefined && !kindSamples.has(kind))
+			kindSamples.set(kind, `${message.id}: ${answer.slice(0, 240)}`);
+	}
+	log(`D3 probe answers of the missing: ${JSON.stringify(Object.fromEntries(kinds))}`);
+	for (const [kind, sample] of kindSamples) log(`D3 probe sample (${kind}): ${sample}`);
 	log(
 		`D3 probe: missing ${missing.length}, of them seen in an earlier parent request ${seenEarlier.length}, never seen ` +
 			`${missing.length - seenEarlier.length} (samples ${missing

@@ -258,6 +258,8 @@ export class SmokeModelServer {
 		};
 	}
 	private readonly everSeenByParent = new Set<string>();
+	readonly progressAnswerText = new Map<string, string>();
+	readonly progressLateFailure = new Set<string>();
 	private parentLastBodyBytes = 0;
 	private parentLastMessages = 0;
 	private parentLastHasSummary = false;
@@ -378,6 +380,7 @@ export class SmokeModelServer {
 		if (child.progressCall !== undefined) {
 			const answer = toolAnswer(tail, child.progressCall.id);
 			if (answer !== undefined) {
+				this.progressAnswerText.set(child.progressCall.messageId, answer.text.slice(0, 400));
 				this.window.progressAnswers++;
 				if (answer.isError || !/\bsent\b|delivered/i.test(answer.text)) {
 					const sent = this.progressSent.get(child.progressCall.messageId);
@@ -390,6 +393,10 @@ export class SmokeModelServer {
 			}
 		}
 		this.scanBroadcastOrder(child, body.slice(0, end));
+		// D3 probe: a later message telling the child its update did not arrive as sent quotes the update.
+		if (/did not arrive as sent/.test(tail))
+			for (const match of tail.matchAll(new RegExp(`> ${PROGRESS} (s\\d+g\\d+) (\\d+)`, "g")))
+				this.progressLateFailure.add(`${match[1]}:${match[2]}`);
 		this.countErrors(tail, "child");
 		if (child.searchSentAt !== undefined) {
 			const running = /\(task (history-\d+)\)/.exec(tail);
