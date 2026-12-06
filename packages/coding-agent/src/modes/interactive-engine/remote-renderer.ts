@@ -247,6 +247,22 @@ abstract class RemoteRenderer implements Component {
 		return this.frameClamp.clamp(this.lines, width);
 	}
 
+	/**
+	 * The row's last frame, to lay it out while it is out of view, without asking the engine for a new one. A row the
+	 * engine reported changed asks for its frame when it is drawn in view, so the engine renders each change of a row
+	 * no one sees once, however often it changes. Undefined until the row has a frame at this width.
+	 */
+	renderOffscreen(width: number): string[] | undefined {
+		if (
+			this.disposed ||
+			this.lines === NOT_RENDERED_YET ||
+			width !== this.width ||
+			runtimeFrameScope(this.runtime) !== this.lastScope
+		)
+			return undefined;
+		return this.frameClamp.clamp(this.lines, width);
+	}
+
 	invalidate(): void {
 		this.markDirty();
 	}
@@ -433,6 +449,12 @@ export class RemoteToolExecutionComponent extends RemoteRenderer {
 		}
 		if (!this.expanded && this.groupRole.kind === "hidden" && !apart) return [];
 		return super.render(width);
+	}
+	override renderOffscreen(width: number): string[] | undefined {
+		const apart = this.drawsApart();
+		if (apart !== this.requestedApart) return undefined;
+		if (!this.expanded && this.groupRole.kind === "hidden" && !apart) return [];
+		return super.renderOffscreen(width);
 	}
 	updateResult(result: RenderableToolResult, isPartial = false): void {
 		this.result = result;

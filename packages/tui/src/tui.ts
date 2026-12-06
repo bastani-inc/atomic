@@ -146,6 +146,15 @@ export interface Component {
 	 */
 	renderSized?(width: number, height: number): string[];
 
+	/**
+	 * Rows to lay the component out with while it is out of view, without asking anything for new content, such as a
+	 * row drawn by another process that would otherwise be asked for a fresh frame. A windowed container measures
+	 * children out of view with this when they have it; a child in view is always drawn with `render`, and text copied
+	 * or selected from it comes from `render` too. Return undefined when only `render` can tell, such as before the
+	 * first render at this width.
+	 */
+	renderOffscreen?(width: number): string[] | undefined;
+
 	/** Optional handler for keyboard input when component has focus. */
 	handleInput?(data: string): void;
 

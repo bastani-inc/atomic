@@ -276,6 +276,7 @@ Every component implements the `Component` interface:
 interface Component {
   render(width: number): string[];
   renderSized?(width: number, height: number): string[];
+  renderOffscreen?(width: number): string[] | undefined;
   handleInput?(data: string): void;
   handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
   paintedRowKey?(row: number): string | undefined;
@@ -293,6 +294,7 @@ The following table describes each `Component` member:
 | --- | --- |
 | `render(width)` | Returns one string per rendered line. Every line must fit within `width` display columns or the TUI throws an error; use `truncateToWidth()` or `wrapTextWithAnsi()`. |
 | `renderSized?(width, height)` | Optional sized renderer called instead of `render()` when a layout slot allocates a fixed row height. |
+| `renderOffscreen?(width)` | Optional. Returns the rows a `WindowedContainer` uses to measure the component while it is out of view, without asking for new content, for example the last frame of a row drawn by another process. Return `undefined` when only `render()` can say, such as before the first render at this width. A component in view is always drawn with `render()`, and text copied or selected from the component comes from `render()` too. |
 | `handleInput?(data)` | Receives raw keyboard input (including ANSI and Kitty escape sequences) while focused. |
 | `handleMouse?(event)` | Receives normalized pointer input targeted at the component in `TuiAltScreen`. |
 | `paintedRowKey?(row)` | Returns a stable identity for what the last render drew on `row`, so press and release count as a click only when both hit the same item across repaints. |
