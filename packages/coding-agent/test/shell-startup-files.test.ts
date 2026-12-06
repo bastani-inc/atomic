@@ -420,11 +420,59 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 
 		const result = runWith(setup, 'run a; echo "status $?"; run a; echo "status $?"');
 
-		// The stub that calls the gone loader is in the replay file, which bash's message names.
-		const replay = setup?.prefix?.match(/^\. '([^']+)'/)?.[1];
-		assert.ok(replay !== undefined, setup?.prefix);
-		assert.match(result.output, /^status 1\nstatus 127\n.+: line \d+: __atomic_load_functions: command not found\n$/);
-		assert.ok(result.output.includes(`\n${replay}: line `), result.output);
+		assert.match(
+			result.output,
+			/^status 1\nstatus 127\n\/bin\/bash: line \d+: __atomic_load_functions: command not found\n$/,
+		);
+		await files.dispose();
+	});
+
+	// root reads a file whatever its mode.
+	test.skipIf(process.getuid?.() === 0)(
+		"a deferred helper whose definitions can't be read fails once, without calling itself again",
+		async () => {
+			bashrc(["unset -f command_not_found_handle", "_a() { echo a; }", 'run() { "_$1"; }', ""].join("\n"));
+			const files = startupFiles();
+			const setup = await files.prepare("bash", undefined);
+			for (const name of readdirSync(sessionTemp))
+				if (name.startsWith("shell-startup-functions.sh")) chmodSync(join(sessionTemp, name), 0o000);
+
+			const result = runWith(setup, 'run a; echo "status $?"; run a; echo "status $?"');
+
+			assert.match(
+				result.output,
+				/^status 1\nstatus 127\n\/bin\/bash: line \d+: __atomic_load_functions: command not found\n$/,
+			);
+			await files.dispose();
+		},
+	);
+
+	test("an error inside a function of the startup files begins as the command's own errors do, naming no private file", async () => {
+		// nvm's README recipe for `cd`: every failing `cd` in a command runs the user's function.
+		bashrc(
+			[
+				'cdnvm() { builtin cd "$@" || return $?; }',
+				"alias cd=cdnvm",
+				"_open_helper() { builtin cd /nonexistent-from-helper; }",
+				`open() { "_$\{1}_helper"; }`,
+				"",
+			].join("\n"),
+		);
+		const files = startupFiles();
+		const setup = await files.prepare("bash", undefined);
+
+		const result = runWith(setup, "cd /nonexistent-dir; open open; builtin cd /nonexistent-plain");
+
+		assert.equal(
+			result.output.replace(/ line \d+:/g, " line N:"),
+			[
+				"/bin/bash: line N: cd: /nonexistent-dir: No such file or directory",
+				"/bin/bash: line N: cd: /nonexistent-from-helper: No such file or directory",
+				"/bin/bash: line N: cd: /nonexistent-plain: No such file or directory",
+				"",
+			].join("\n"),
+		);
+		assert.ok(!result.output.includes(sessionTemp), result.output);
 		await files.dispose();
 	});
 

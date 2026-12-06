@@ -1,5 +1,5 @@
 /**
- * Turn captured shell definitions into the file sourced before each command, and merge the captured PATH.
+ * Turn captured shell definitions into the file read before each command, and merge the captured PATH.
  *
  * The rendered file only defines things: options, disabled builtins, functions and aliases (and zsh's `fpath`). It
  * assigns no environment variable, so a command's own variables, Atomic's included, are never changed by it. PATH is
@@ -69,13 +69,24 @@ const POWERSHELL_FUNCTION_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 export interface BashReplayOptions {
 	/**
 	 * Define each function in its own `eval` and silence each line, so one definition the running shell cannot parse
-	 * leaves the rest in place. Slower to source; used when the plain file does not source cleanly.
+	 * leaves the rest in place. Slower to read; used when the plain file does not read back cleanly.
 	 */
 	readonly isolate: boolean;
 	/** For definitions captured from zsh: the zsh that runs a zsh function, and its replay file. */
 	readonly zsh?: { readonly shell: string; readonly replayFile: string };
-	/** The file of the deferred functions (see {@link deferredBashFunctions}), sourced on the first call of one. */
+	/** The file of the deferred functions (see {@link deferredBashFunctions}), read on the first call of one. */
 	readonly deferredFunctionsFile?: string;
+}
+
+/**
+ * The bash command that runs what `file` holds: `eval` of its text, where `.` would source it. bash names the file a
+ * function came from at the start of every error that function raises in a non-interactive shell, so functions read with
+ * `.` would name Atomic's private copy (`/tmp/atomic-1000/…/shell-startup.sh-…: line 6998: cd: …`). Read at a
+ * command's top level they name none, and their errors begin as the command's own do (`bash: line 7: cd: …`). The
+ * deferred loader reads its file with `eval` too.
+ */
+export function bashEvalFile(file: string): string {
+	return `builtin eval "$(< ${posixQuote(file)})"`;
 }
 
 function definitionLine(definition: string, isolate: boolean): string {
@@ -466,7 +477,7 @@ function deferredLoaderName(definitions: ShellDefinitions): string {
 }
 
 /**
- * The file a command sources when it first calls a deferred function: their definitions, read with extglob on as the
+ * The file a command reads when it first calls a deferred function: their definitions, read with extglob on as the
  * other functions are, which replace the stubs.
  */
 export function renderDeferredBashFunctions(definitions: ShellDefinitions, options: { isolate: boolean }): string {
@@ -478,7 +489,7 @@ export function renderDeferredBashFunctions(definitions: ShellDefinitions, optio
 	].join("\n");
 }
 
-/** The file bash sources before each command. */
+/** The file bash reads before each command, with {@link bashEvalFile}. */
 export function renderBashReplay(definitions: ShellDefinitions, options: BashReplayOptions): string {
 	const lines = ["unalias -a", "shopt -s expand_aliases"];
 	if (definitions.family === "bash") {
@@ -495,9 +506,13 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 						definitionLine(`${fn.name}() { ${loader} && ${fn.name} \${1+"$@"}; }`, options.isolate)
 					: definitionLine(fn.definition, options.isolate),
 			);
-		// The loader removes itself first: a stub its file does not replace then fails, instead of calling itself.
+		// The loader removes itself first: a stub its file does not replace then fails, instead of calling itself. It fails
+		// when its file can't be read, as `.` would (`eval` of nothing succeeds), and reads the file once, so a file removed
+		// in between can't turn into an empty success.
 		if (file !== undefined && deferred.size > 0)
-			lines.push(`${loader}() { unset -f ${loader}; . ${posixQuote(file)} 2>/dev/null; }`);
+			lines.push(
+				`${loader}() { unset -f ${loader}; local __atomic_functions; { __atomic_functions=$(< ${posixQuote(file)}) && builtin eval "$__atomic_functions"; } 2>/dev/null; }`,
+			);
 		const on = definitions.options.filter((option) => option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		const off = definitions.options.filter((option) => !option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		if (on.length > 0) lines.push(`shopt -s ${on.map((option) => option.name).join(" ")} 2>/dev/null`);
