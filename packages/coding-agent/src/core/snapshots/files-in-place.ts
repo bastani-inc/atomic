@@ -394,10 +394,10 @@ export async function makeTreeMatch(
 		 * The files as last saved (that version attached read-only). An entry is replaced or removed only while it still
 		 * holds the bytes or link target saved there.
 		 */
-		readonly saved?: string;
+		readonly saved: string;
 		/** Returns whether no other program uses the worktree now; see `TreeSyncReport.keptIn`. */
 		readonly check?: (privateFolder: string) => Promise<boolean>;
-	} = {},
+	},
 ): Promise<TreeSyncReport> {
 	const keep: KeepCheck = options.keep ?? (() => false);
 	const kept = new Set<string>();
@@ -423,13 +423,13 @@ export async function makeTreeMatch(
 
 	return await withFolder(source, (sourceRoot) =>
 		withFolder(dest, async (destRoot) => {
-			const savedRoot = options.saved === undefined ? undefined : await Folder.open(options.saved);
+			const savedRoot = await Folder.open(options.saved);
 			let privateFolder: Folder;
 			try {
 				await destRoot.makeFolder(privateName, 0o700);
 				privateFolder = await destRoot.child(privateName);
 			} catch (error) {
-				savedRoot?.close();
+				savedRoot.close();
 				throw error;
 			}
 			let keptPrivateFolder = false;
@@ -444,7 +444,6 @@ export async function makeTreeMatch(
 			const unchanged = async (name: string, rel: string, seen: EntryStat): Promise<boolean> => {
 				const now = await privateFolder.stat(name);
 				if (now === undefined || !sameEntry(now, seen)) return false;
-				if (savedRoot === undefined) return true;
 				return await savedRoot
 					.descend(parentRel(rel), async (folder) => {
 						const saved = await folder.stat(baseName(rel));
@@ -708,7 +707,7 @@ export async function makeTreeMatch(
 					await privateFolder.removeFile(temp).catch(() => {});
 				}
 				privateFolder.close();
-				savedRoot?.close();
+				savedRoot.close();
 				if (!keptPrivateFolder) await destRoot.removeFolder(privateName);
 			};
 
