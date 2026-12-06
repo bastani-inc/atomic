@@ -379,6 +379,13 @@ async function spawnedScript(fileName: string, command: string): Promise<string>
 
 const posixOnly = process.platform === "win32";
 
+/** The texts a script carries base64-encoded, as Atomic writes them to keep its own code on the script's first line. */
+function carriedTexts(script: string): string[] {
+	return [...script.matchAll(/FromBase64String\('([^']*)'\)/g)].map((match) =>
+		Buffer.from(match[1] ?? "", "base64").toString("utf8"),
+	);
+}
+
 const FAKE_CLIXML_WAIT_MS = 20_000;
 
 test.skipIf(posixOnly)("decodes CLIXML errors and warnings in owned PowerShell results and waits (#7007)", async () => {
@@ -426,7 +433,7 @@ test.skipIf(posixOnly)("only powershell.exe scripts undo a native command's stde
 	];
 
 	expect(scripts.map((script) => NATIVE_STDERR_EXIT.test(script))).toEqual([true, true, false]);
-	expect(scripts[0]).toContain("$__atomicText = 'git push 2>&1'; ");
+	expect(carriedTexts(scripts[0])).toEqual(["git push 2>&1"]);
 });
 
 test.skipIf(posixOnly)("a command's own text starts where Atomic's added lines end", async () => {
@@ -440,8 +447,8 @@ test.skipIf(posixOnly)("a command's own text starts where Atomic's added lines e
 	});
 	const script = (JSON.parse(output) as string[]).at(-1) ?? "";
 
-	expect(script).toContain("\n$set = 1\n$__atomicOk = $true; ");
-	expect(script).toContain("$__atomicText = 'Write-Output ''it''''s'''; ");
+	expect(script).not.toContain("\n");
+	expect(carriedTexts(script)).toEqual(["$set = 1\n", "Write-Output 'it''s'"]);
 });
 
 test("encoded PowerShell commands carry the native stderr exit for powershell.exe only (#4610)", async () => {
@@ -459,7 +466,7 @@ test("encoded PowerShell commands carry the native stderr exit for powershell.ex
 		expect(call.args?.at(-1)).toBe("-EncodedCommand");
 		const script = Buffer.from(call.command, "base64").toString("utf16le");
 		expect(NATIVE_STDERR_EXIT.test(script)).toBe(carriesIt);
-		expect(script).toContain("$__atomicText = 'git push 2>&1'; ");
+		expect(carriedTexts(script)).toEqual(["git push 2>&1"]);
 		expect(call.description).toBe("git push 2>&1");
 	}
 });
@@ -476,7 +483,7 @@ test("silences progress records before anything else runs, for powershell.exe an
 			pty: true,
 		});
 		const script = Buffer.from(ptyCalls[0].command, "base64").toString("utf16le");
-		expect(script.indexOf("Invoke-WebRequest")).toBeGreaterThan(script.indexOf("\n"));
+		expect(carriedTexts(script)).toEqual(["Invoke-WebRequest https://example.com"]);
 		scripts.push([fileName, script.split("; ")[0]]);
 	}
 	expect(scripts).toEqual([

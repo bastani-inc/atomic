@@ -106,6 +106,26 @@ describe.runIf(shells.length > 0).each(shells.length > 0 ? shells : ["pwsh"])("P
 		else expect(output).not.toMatch(/Line \|/);
 	}, 60_000);
 
+	// Windows PowerShell's error view shows where a named-block command was started, which is Atomic's own line.
+	test.runIf(!windowsPowerShell)(
+		"an error a named-block command writes names no line of Atomic's own",
+		async () => {
+			chosen.path = shell;
+			const setup = "$fromSetup = 'set'\nfunction Get-FromSetup { 'from setup' }\n";
+
+			const { output, exitCode } = await run(
+				`${setup}begin { Get-FromSetup } end { Write-Error 'late' }`,
+				setup.length,
+			);
+
+			expect(exitCode).toBe(1);
+			expect(output).toMatch(/^from setup\n/);
+			expect(output).toContain("Write-Error: late");
+			expect(output).not.toMatch(/Line \||ProgressPreference|__atomic|ScriptBlock|Invoke-Command/);
+		},
+		60_000,
+	);
+
 	test("a parse error points into the command, and nothing in it runs", async () => {
 		chosen.path = shell;
 

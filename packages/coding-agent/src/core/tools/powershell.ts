@@ -44,12 +44,19 @@ const WINDOWS_POWERSHELL_EXIT =
 	'if ($__atomicOk) { exit 0 }; if (($LASTEXITCODE -eq 0) -and ("$($Error[0].FullyQualifiedErrorId)" -like "NativeCommandError*")) { exit 0 }; exit 1';
 const POWERSHELL_EXIT = "if (-not $__atomicOk) { exit 1 }";
 
+/** `text` as a PowerShell expression on one line, whatever lines `text` has. */
+function oneLineText(text: string): string {
+	return `[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${Buffer.from(text, "utf8").toString("base64")}'))`;
+}
+
 /**
  * The script PowerShell runs for `command`, whose own text starts at `commandStart` after the lines Atomic added.
  *
- * The command runs as a script block of its own text, so an error's line numbers count from the command's first line
- * and the lines around it never appear in an error. Its last statement's success decides the exit code, as when
- * PowerShell runs the command by itself. A parse error stops it before anything in it runs.
+ * The command runs as a script block of its own text, so an error's line numbers count from the command's first line.
+ * Everything Atomic runs is on the script's first line, which PowerShell 7 never shows in an error: an error it places
+ * there, such as one a command of named blocks writes, names no line of Atomic's own. The command's last statement's
+ * success decides the exit code, as when PowerShell runs the command by itself. A parse error stops it before anything
+ * in it runs.
  */
 function powerShellScript(
 	shell: string,
@@ -65,21 +72,22 @@ function powerShellScript(
 		? "$Host.UI.WriteErrorLine([System.Management.Automation.ParseException]::new($__atomicErrors).Message); exit 1"
 		: "throw [System.Management.Automation.ParseException]::new($__atomicErrors)";
 	return [
-		`${SCRIPT_PREFIX}${termRestore === undefined ? "" : `; ${termRestore}`}\n`,
-		setup,
-		`$__atomicOk = $true; $__atomicErrors = $null; $__atomicText = ${powerShellQuote(own)}; `,
+		SCRIPT_PREFIX,
+		...(termRestore === undefined ? [] : [termRestore]),
+		...(setup === "" ? [] : [`. ([ScriptBlock]::Create(${oneLineText(setup)}))`]),
+		`$__atomicOk = $true; $__atomicErrors = $null; $__atomicText = ${oneLineText(own)}`,
 		// The command by itself first: a line that records the last statement's success would complete an unfinished one.
-		"$__atomicAst = [System.Management.Automation.Language.Parser]::ParseInput($__atomicText, [ref]$null, [ref]$__atomicErrors); ",
-		`if ($__atomicErrors.Count) { ${parseFailure} }; `,
-		"if ($__atomicAst.EndBlock.Unnamed -and -not ($__atomicAst.BeginBlock -or $__atomicAst.ProcessBlock -or $__atomicAst.DynamicParamBlock)) { ",
-		'Invoke-Command -NoNewScope -ScriptBlock ([ScriptBlock]::Create($__atomicText + "`n`$__atomicOk = `$?")) } ',
-		// No statement can follow named blocks (`begin`, `process`, `end`), and Invoke-Command runs only a script block
-		// without them: the success is recorded at the end of the last of them that runs, and the command is dot-sourced.
-		"elseif ($__atomicLast = ($__atomicAst.EndBlock, $__atomicAst.ProcessBlock, $__atomicAst.BeginBlock -ne $null)[0]) { ",
-		'. ([ScriptBlock]::Create($__atomicText.Insert($__atomicLast.Extent.EndOffset - 1, "`n`$__atomicOk = `$?`n"))) } ',
-		"else { . $__atomicAst.GetScriptBlock() }; ",
+		"$__atomicAst = [System.Management.Automation.Language.Parser]::ParseInput($__atomicText, [ref]$null, [ref]$__atomicErrors)",
+		`if ($__atomicErrors.Count) { ${parseFailure} }`,
+		"if ($__atomicAst.EndBlock.Unnamed -and -not ($__atomicAst.BeginBlock -or $__atomicAst.ProcessBlock -or $__atomicAst.DynamicParamBlock)) { " +
+			'Invoke-Command -NoNewScope -ScriptBlock ([ScriptBlock]::Create($__atomicText + "`n`$__atomicOk = `$?")) } ' +
+			// No statement can follow named blocks (`begin`, `process`, `end`), and Invoke-Command runs only a script block
+			// without them: the success is recorded at the end of the last of them that runs, and the command is dot-sourced.
+			"elseif ($__atomicLast = ($__atomicAst.EndBlock, $__atomicAst.ProcessBlock, $__atomicAst.BeginBlock -ne $null)[0]) { " +
+			'. ([ScriptBlock]::Create($__atomicText.Insert($__atomicLast.Extent.EndOffset - 1, "`n`$__atomicOk = `$?`n"))) } ' +
+			"else { . $__atomicAst.GetScriptBlock() }",
 		windowsPowerShell ? WINDOWS_POWERSHELL_EXIT : POWERSHELL_EXIT,
-	].join("");
+	].join("; ");
 }
 
 /**
