@@ -73,10 +73,7 @@ function delayPosition(checker, symbol, seen = new Set()) {
 function literalNumbers(type) {
 	if (type?.isNumberLiteralType()) return [type.value];
 	if (type?.isUnionType()) {
-		// The checker can hand back a union without its members (a lookup narrowed by a check); such a delay isn't
-		// shown to be constant, so its call is reported rather than the audit failing.
-		if (!Array.isArray(type.types)) return [];
-		const parts = type.types.map(literalNumbers);
+		const parts = type.getTypes().map(literalNumbers);
 		if (parts.every((part) => part.length > 0)) return parts.flat();
 	}
 	return [];
