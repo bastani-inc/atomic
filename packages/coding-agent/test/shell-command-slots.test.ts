@@ -21,11 +21,15 @@ async function until(check: () => boolean, ms = 15_000): Promise<boolean> {
 
 function harness(slots: CommandSlotSettings, resourceAdmission?: ResourceAdmission) {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-command-slots-"));
+	const settledAfterMs = new Map<string, number>();
 	const host = new AgentTaskHost({
 		scope: { kind: "session", sessionId: crypto.randomUUID() },
 		tasks: { wait: { kind: "automatic", commandBudgetMs: 0 } },
 		authorizeLaunch() {},
 		commandSlots: () => slots,
+		onTaskSettled(ref, _receipt, timing) {
+			if (timing) settledAfterMs.set(ref.taskId, timing.elapsedMs);
+		},
 		...(resourceAdmission ? { resourceAdmission } : {}),
 	});
 	const { supervisor, owner } = host.ownerBinding;
@@ -49,6 +53,7 @@ function harness(slots: CommandSlotSettings, resourceAdmission?: ResourceAdmissi
 	return {
 		host,
 		supervisor,
+		settledAfterMs,
 		launch,
 		ran,
 		stop,
@@ -299,3 +304,26 @@ test.runIf(posix)(
 		}
 	},
 );
+
+test.runIf(posix)("a queued command's notice times its run, not its wait in the queue (#7111)", async () => {
+	const run = harness({ maxShellCommands: 1 });
+	try {
+		const first = await run.launch("first");
+		const started = await run.supervisor.startCommandTask(
+			run.host.ownerBinding.owner,
+			{ kind: "command", command: "true", terminal: { kind: "pipe" } },
+			crypto.randomUUID() as OperationId,
+		);
+		assert.ok(started.ok);
+		const queuedId = run.supervisor.taskReference(started.value).taskId;
+		await new Promise((resolve) => setTimeout(resolve, 1_500));
+		await run.stop(first);
+		assert.ok(await until(() => run.settledAfterMs.has(queuedId)));
+		assert.ok(
+			(run.settledAfterMs.get(queuedId) ?? Number.POSITIVE_INFINITY) < 1_000,
+			`timed from its start: ${run.settledAfterMs.get(queuedId)} ms`,
+		);
+	} finally {
+		await run.close();
+	}
+});

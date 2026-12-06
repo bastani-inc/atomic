@@ -1048,6 +1048,36 @@ test("background shell hints point to /tasks, where shells are managed, and requ
 	assert.doesNotMatch(plain(renderFamily({ ...input, canManageTask: () => false })).join("\n"), /to manage/);
 });
 
+test("a launch that waits for a command slot says so instead of running in background (#7111)", () => {
+	const receipt =
+		"Command is queued (task task-2): 2 shell commands are running, the most Atomic runs at once (set by tasks.maxShellCommands). It starts by itself when one ends; kill stops it before it starts.";
+	const text = plain(
+		renderFamily({
+			toolName: "bash",
+			args: { command: "sleep 40" },
+			result: {
+				content: [{ type: "text", text: `(no output)\n\n${receipt}` }],
+				details: {
+					observation: { kind: "yielded", taskId: "task-2" },
+					queued: {
+						ahead: 0,
+						running: 2,
+						sessionRunning: 2,
+						limits: { total: 2, perSession: 2, totalSource: "setting", perSessionSource: "setting" },
+					},
+				},
+				isError: false,
+			},
+			isPartial: false,
+			expanded: false,
+			canManageTask: () => true,
+		}),
+	).join("\n");
+	assert.match(text, /Waiting for a command slot · \/tasks to manage/);
+	assert.doesNotMatch(text, /Running in background/);
+	assert.doesNotMatch(text, /Command is queued/, "the receipt is the model's; the row says it in its own words");
+});
+
 test("large expanded read gutters keep every retained source line (#5350)", () => {
 	const count = 150_000;
 	const content = `[Lines 1-${count} of ${count}]\n${Array<string>(count).fill("kept source").join("\n")}`;

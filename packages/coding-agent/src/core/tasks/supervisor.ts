@@ -1825,6 +1825,8 @@ export class TaskSupervisor {
 			held = await this.#acquireProcessPermit(state, claim.admission, claim.signal);
 			if (claim.phase !== "slotted" || !this.#native.releaseCommandTask(taskState.native).ok) return;
 			started = true;
+			// Its run, not its wait in the queue, is what its notice times.
+			if (state.launches.launchedAt.has(claim.operation)) state.launches.launchedAt.set(claim.operation, Date.now());
 			if (!held) return;
 			// From here the owner releases the permit at the command's cleanup.
 			const permit = held;
