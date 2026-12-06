@@ -1,6 +1,7 @@
 import { OFFLINE_SESSION_TARGET } from "./held-reply-targets.js";
 import { createHash, randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { isStorageTransientError, isStorageWriteLockTimeoutError } from "@bastani/atomic/storage";
 import { normalizeGroup } from "../group.js";
 import { isAgentRecipient, NON_AGENT_RECIPIENT_REFUSAL, TERMINAL_CHILD_ASK_REFUSAL } from "../recipient-purpose.js";
 import {
@@ -993,6 +994,15 @@ function outboxFullReason(full: { readonly limit: number; readonly byteLimit: nu
  */
 function offlineHost(hostBrokerId: string | undefined): Pick<OutboxEnqueueRequest, "wakeHostWithinMs"> {
 	return hostBrokerId === undefined ? { wakeHostWithinMs: BROKER_LEASE_STALE_AFTER_MS } : {};
+}
+
+/**
+ * Whether a failed outbox enqueue shows that it wrote no row: the database refused it before it applied anything, or it
+ * never got the write lock. Any other failure, such as a connection lost while the commit was on its way, may have
+ * written the row.
+ */
+function enqueueWroteNothing(error: unknown): boolean {
+	return (isStorageTransientError(error) && error.outcome === "not-applied") || isStorageWriteLockTimeoutError(error);
 }
 
 function queuedFrame(messageId: string, attemptId: string | undefined, position: number): BrokerOutboundFrame {
@@ -5034,7 +5044,12 @@ export class MultiNodeRouter {
 				frame,
 				...offlineHost(owner.hostBrokerId),
 			})
-			.catch((error: Error) => this.reopenAfter(decision, error));
+			.catch((error: Error) => {
+				// Giving the question back does not take back a row the failed enqueue may have written: that row can still
+				// claim the question and deliver the reply, unless the failure shows that nothing was written.
+				if (!enqueueWroteNothing(error)) this.mayHaveSaved.add(request.clientMessage);
+				return this.reopenAfter(decision, error);
+			});
 		this.markRoutingProgress(request);
 		if (enqueued.status === "conflict") {
 			await this.reopenQuestion(decision);
@@ -5051,8 +5066,6 @@ export class MultiNodeRouter {
 			this.fail(request, outboxFullReason(enqueued));
 			return;
 		}
-		// #4386: an enqueue that failed gave the question back, as a reply that left no row; one that wrote its row may
-		// deliver it from here on.
 		this.mayHaveSaved.add(request.clientMessage);
 		await this.answerExistingRow(request, { ...owner, groups: new Set(), gates: {} }, digest, enqueued.row);
 	}
