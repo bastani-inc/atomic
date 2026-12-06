@@ -2873,6 +2873,55 @@ export async function readWindowsAttachment(
 	};
 }
 
+/**
+ * PowerShell that makes the worktree folder `mountPoint` refuse new files and folders for everyone (see the Windows
+ * controller), then reads its rules back. Prints `DENIED` once a rule denying everyone (S-1-1-0) both is there (by
+ * its SID, whatever the system's language),
+ * `NOT_DENIED<tab>reason` otherwise, or `MOUNTED` when a volume is mounted there now (its own rules show at the path then;
+ * the refusal is set on the folder all the same).
+ */
+export function windowsRefuseNewEntriesScript(mountPoint: string): string {
+	// Errors don't stop it (Windows PowerShell 5.1 turns a native program's standard error into errors): what the
+	// folder's rules show afterwards decides.
+	return [
+		"$ErrorActionPreference = 'Continue'",
+		`$mp = ${psEscapeSingle(mountPoint)}`,
+		"$out = & icacls.exe $mp /deny '*S-1-1-0:(OI)(CI)(WD,AD)' 2>&1 | Out-String",
+		"$code = $LASTEXITCODE",
+		"if ((Get-Item -LiteralPath $mp -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { 'MOUNTED'; exit 0 }",
+		"$denied = @((Get-Acl -LiteralPath $mp).Access | Where-Object { $_.AccessControlType -eq 'Deny' -and (([int]$_.FileSystemRights -band 6) -eq 6) -and $(try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-1-0' } catch { $false }) }).Count -gt 0",
+		"if ($denied) { 'DENIED' } else { 'NOT_DENIED' + [char]9 + ('icacls exited ' + $code + ': ' + (($out -split \"`r?`n\" | Where-Object { $_.Trim() }) -join ' ')) }",
+	].join("; ");
+}
+
+/** What a person reads when Windows wouldn't make the worktree folder refuse new files (see `unprotectedWorktreeFolder`). */
+export function unprotectedFolderNotice(folder: string, reason: string): string {
+	return `Windows wouldn't make "${folder}" refuse new files while the worktree is detached (${reason}), so a program can still write there while a save has it detached; the save then keeps what it finds beside the worktree and says so.`;
+}
+
+/** Worktree folders Windows wouldn't make refuse new files, with why, and the ones already reported. */
+const unprotectedFolders = new Map<string, string>();
+const reportedUnprotectedFolders = new Set<string>();
+
+function noteUnprotectedFolder(mountPoint: string, reason: string): void {
+	const key = resolve(mountPoint).toUpperCase();
+	if (!reportedUnprotectedFolders.has(key)) unprotectedFolders.set(key, reason);
+}
+
+/**
+ * Why Windows wouldn't make the worktree folder `mountPoint` refuse new files and folders while its image is detached,
+ * the first time this is asked after it happened; `undefined` when it did, or once that was reported. Saves keep
+ * beside the worktree what is written there meanwhile all the same.
+ */
+export function unprotectedWorktreeFolder(mountPoint: string): string | undefined {
+	const key = resolve(mountPoint).toUpperCase();
+	const reason = unprotectedFolders.get(key);
+	if (reason === undefined) return undefined;
+	unprotectedFolders.delete(key);
+	reportedUnprotectedFolders.add(key);
+	return reason;
+}
+
 function createWindowsMountController(): SnapshotMountController {
 	const cwdToRestoreByMount = new Map<string, string>();
 	const runPsRaw = (script: string, signal?: AbortSignal): Promise<CommandResult> =>
@@ -2894,8 +2943,21 @@ function createWindowsMountController(): SnapshotMountController {
 	// would hide it. The volume mounts at the folder all the same, and inside the mounted worktree its own permissions
 	// apply. An elevated Administrator whose backup and restore privileges are turned on can still write there; a save
 	// keeps what it finds beside the worktree.
-	const refuseNewEntries = (mountPoint: string): Promise<unknown> =>
-		runCommandAsync("icacls.exe", [mountPoint, "/deny", "*S-1-1-0:(OI)(CI)(WD,AD)"]).catch(() => undefined);
+	// Whether that took is read back from the folder's own rules; when it didn't, the mount or save goes on (a save
+	// still keeps beside the worktree what it finds there) and the reason is reported once (`unprotectedWorktreeFolder`).
+	const refuseNewEntries = async (mountPoint: string): Promise<void> => {
+		const res = await runPsRaw(windowsRefuseNewEntriesScript(mountPoint)).catch((error: unknown) => ({
+			exitCode: 1,
+			stdout: "",
+			stderr: error instanceof Error ? error.message : String(error),
+		}));
+		const answer = res.stdout.trim().split(/\r?\n/u).at(-1) ?? "";
+		if (res.exitCode === 0 && (answer === "DENIED" || answer === "MOUNTED")) return;
+		const reason = answer.startsWith("NOT_DENIED\t")
+			? answer.slice("NOT_DENIED\t".length).trim()
+			: res.stderr.trim().split(/\r?\n/u)[0] || `PowerShell exited ${res.exitCode}`;
+		noteUnprotectedFolder(mountPoint, reason);
+	};
 
 	const prepareMountPoint = async (mountPoint: string): Promise<void> => {
 		await prepareFolder(mountPoint);

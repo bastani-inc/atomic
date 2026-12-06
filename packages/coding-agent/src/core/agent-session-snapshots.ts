@@ -55,6 +55,7 @@ import {
 	snapshotStatusInternal,
 	toSnapshotError,
 	turnEndSnapshotSupport,
+	unprotectedFolderNotice,
 	worktreeIdForMountPoint,
 	worktreeImageInOtherFolder,
 	worktreeInOtherImageFolderMessage,
@@ -869,6 +870,9 @@ export async function saveSnapshotAtSessionEnd(
 					]
 				: []),
 			...(report.writtenWhileDetached ? [writtenWhileDetachedNotice(report.writtenWhileDetached)] : []),
+			...(report.unprotectedFolder
+				? [unprotectedFolderNotice(report.unprotectedFolder.folder, report.unprotectedFolder.reason)]
+				: []),
 		];
 		return notices.length > 0 ? { report, notice: notices.join(" ") } : { report };
 	}

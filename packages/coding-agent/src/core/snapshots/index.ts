@@ -93,6 +93,8 @@ export {
 	runCommandAsync,
 	sessionProcessIds,
 	supportsTurnEndSnapshots,
+	unprotectedFolderNotice,
+	unprotectedWorktreeFolder,
 	withQuiescedImage,
 	writtenWhileDetachedNotice,
 } from "./image-platform.js";
