@@ -6,7 +6,7 @@ description: "Drive a long-lived Atomic process over stdin and stdout using newl
 
 This guide is for developers integrating Atomic into editors, integrated development environments (IDEs), custom UIs, or non-Node.js services. By the end of this page, you can start Atomic in headless Remote Procedure Call (RPC) mode, send correlated JSON Lines (JSONL) commands, manage worktree snapshots and rotating credentials over RPC, wait reliably for turns to settle, follow strict framing rules, and shut down the process cleanly.
 
-If you are building a Node.js or TypeScript app, you can embed `AgentSession` in-process with the [TypeScript SDK](/sdk) or use the typed `RpcClient` in [Connect with RPC clients](/rpc/examples). To compare all four programmatic modes, see [Choose an integration mode](/programmatic).
+If you're building a Node.js or TypeScript app, you can embed `AgentSession` in-process with the [TypeScript SDK](/sdk) or use the typed `RpcClient` in [Connect with RPC clients](/rpc/examples). To compare all four programmatic modes, see [Choose an integration mode](/programmatic).
 
 <Columns cols={2}>
   <Card title="RPC protocol reference" href="/rpc/protocol">
@@ -117,14 +117,14 @@ The following RPC commands manage worktree snapshots for the active session:
 
 | Command | Purpose |
 | --- | --- |
-| `set_snapshots` | Updates session-scoped snapshot configuration (`on`, `storage`, `chain`, `credential`) without writing `settings.json` unless `"persist": true` is passed (refuses `enabled` and unsupported fields such as `encryption` instead of ignoring them; configure encryption via `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `settings.json`, or the SDK before session start). Secrets in `credential` stay in memory and are never written to disk or echoed back. |
+| `set_snapshots` | Updates session-scoped snapshot configuration (`on`, `storage`, `chain`, `credential`) without writing `settings.json` unless `"persist": true` is passed (refuses `enabled` and unsupported fields such as `encryption` instead of ignoring them; configure encryption through `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `settings.json`, or the SDK before session start). Secrets in `credential` stay in memory and are never written to disk or echoed back. |
 | `get_state` | Returns `data.snapshots` showing both `on` (requested) and `active` (effective) state, provenance (`source`, `storageSource`, `chainSource`), storage URL and type, active engine, non-secret `credential` metadata (`type`, `expiresAt`, `source`), `last` snapshot summary, and `configError` if misconfigured. |
 | `save_snapshot` | Saves a quiesced disk-image snapshot (`reason`: `"manual"` or `"release"`, optional `stopBackgroundWork` and `newChain`) and responds only after objects, manifest, and chain head are durable. |
 | `list_snapshots` | Lists retained generations and the store head summary (including opaque `attestation`) for the active or named `chain`. |
 | `rollback_snapshot` | Restores an earlier generation (`to`: generation number or snapshot ID) and publishes a new head at `head + 1` after mount succeeds. |
 | `fork_snapshot` | Starts generation 1 of a new chain from a stored generation (`fromChain`) or the current local worktree (`newChain: true`). |
 
-Atomic streams three snapshot events over stdout: `snapshot_saved`, `snapshot_save_failed` (emitted once per error code with optional `notice` and `report.error` including `code`, `message`, `retryable`, and optional `conflict`), and `snapshot_restored` (emitted once per session after subscribing with the open restore report and optional `notice`). See [Worktree snapshots reference](/worktree-snapshots/reference) for exact request and response schemas.
+Atomic streams three snapshot events over stdout: `snapshot_saved` (with optional `notice` once per session if free disk space drops below `lowDiskSpace`), `snapshot_save_failed` (emitted once per error code with optional `notice` and `report.error` including `code`, `message`, `retryable`, and optional `conflict`), and `snapshot_restored` (emitted once per session after subscribing with the open restore report and optional `notice`). See [Worktree snapshots reference](/worktree-snapshots/reference) for exact request and response schemas.
 
 ## Shutdown and signals
 

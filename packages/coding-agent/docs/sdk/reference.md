@@ -905,16 +905,15 @@ await sm.createBranchedSession(leafId);       // Extract path to new file
 
 #### Resuming on another machine
 
-`runtime.switchSession()` prepares a session recorded on another machine before opening it: a matching checkout stays as is, while a missing or drifted checkout is restored into a fresh worktree (see [Resume on any machine](/guides/resume-on-any-machine)).
+`runtime.switchSession()` prepares a session recorded on another machine before opening it—describing `.atomic/blueprint.yaml` context in place while disk-image worktree snapshots restore through `createAgentSession({ sessionManager, snapshots })` (see [Resume on any machine](/guides/resume-on-any-machine)).
 
-- **`runtime.rehydrate(sessionId)`:** Applies the same preparation, keeping checkouts already used on this machine (a worktree restored here or a local repository holding the latest snapshot commit) and restoring only other checkouts.
+- **`runtime.rehydrate(sessionId)`:** Applies the same preparation when bringing a released session back from storage and bounds shared-storage lookup by `RESUME_CATALOG_TIMEOUT_MS` (15 seconds).
 - **`createAgentSession({ sessionManager, snapshots })`:** Worktree snapshots are off by default on fresh installs and after upgrading from 0.10.x. When requested on with a valid `snapshots.storage` URL, `createAgentSession()` restores the session's disk-image snapshot on the same OS and returns `snapshotRestore` alongside `session`. When snapshots are off, storage isn't configured or is unreachable, or the snapshot came from another OS (`os-mismatch`), `createAgentSession()` still opens the session conversation-only with one plain notice and writes no snapshot data anywhere. See [Worktree snapshots reference](/worktree-snapshots/reference).
-- **Path mapping:** Session tools map recorded checkout paths to restored worktrees. To map paths the same way in host code, run inside `withWorktreeRootMappings(sessionManager.getWorktreeRootMappings(), work, outer)` and call `mapPathForCwd(path, cwd)` (`outer` defaults to `currentWorktreeRootMappings()`).
-- **`prepareSessionResume(sessionManager, options)`:** Runs preparation for a `SessionManager` you opened yourself and returns the opened session plus `notices`.
-- **Non-blocking secondary checkouts:** Only the session's primary checkout needs to be restorable; other missing or changed checkouts emit a warning notice rather than refusing resume (`switchSession()`, `rehydrate()`, and `createAgentSession()` do not print those notices; retrieve them once via `runtime.takeResumeNotices()`).
+- **Path mapping:** Host code that remaps checkout roots can run inside `withWorktreeRootMappings(mappings, work, outer)` and call `mapPathForCwd(path, cwd)` (`outer` defaults to `currentWorktreeRootMappings()`).
+- **`prepareSessionResume(sessionManager, options)`:** Prepares a `SessionManager` you opened yourself, describing repository blueprints in place and returning `{ status: "ready", sessionManager, notices, blueprintNotices, blueprintContext }`. Retrieve runtime resume notices once through `runtime.takeResumeNotices()`.
 - **Shared-storage timeout:** `switchSession()` and `rehydrate()` bound catalog lookup by `RESUME_CATALOG_TIMEOUT_MS` (15 seconds).
 
-Resume errors extend `ResumeError` (`isResumeError`, `findResumeError`, `isResumeFailure`), carry `code`, `hint`, and JSON-safe `fields`, and cross processes via `serializeResumeError` and `rehydrateResumeError`.
+Resume errors extend `ResumeError` (`isResumeError`, `findResumeError`, `isResumeFailure`), carry `code`, `hint`, and JSON-safe `fields`, and cross processes with `serializeResumeError` and `rehydrateResumeError`. The following table lists every `ResumeError` subclass:
 
 | Class | Code | When | Fields | Guard |
 |---|---|---|---|---|

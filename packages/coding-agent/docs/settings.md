@@ -517,7 +517,7 @@ The following table lists every supported `snapshots.*` setting in `settings.jso
 | `snapshots.baseCacheDir` | string | `~/.atomic/agent/snapshot-bases` | Local directory for verified read-only (`0444`) prepared base images and stat stamps. Place on the same reflink-capable filesystem as `snapshots.imageDir`. |
 | `snapshots.imageDir` | string | `~/.atomic/agent/snapshot-images` | Local directory for active sparse worktree disk images, `mounts.json`, and local chain and restore markers. |
 | `snapshots.mountHelper` | string | None | Optional Unix domain socket path (Linux and macOS) or Windows named pipe path for a privileged host mount helper speaking Atomic's JSON-line protocol. |
-| `snapshots.cacheDir` | string | `~/.atomic/agent/snapshot-cache` (cloud) | Local read-through cache directory for verified cloud snapshot objects. |
+| `snapshots.cacheDir` | string | `~/.atomic/agent/snapshot-cache` (cloud) | Local read-through cache directory for verified cloud snapshot objects (isolated per storage location, endpoint, and encryption key). |
 | `snapshots.cacheMaxBytes` | integer | `536870912` (512 MiB) | Maximum size of the local read-through object cache in bytes (`0` disables disk caching). |
 | `snapshots.azure` | object | None | Optional Azure settings: `endpoint` (custom Blob endpoint or Azurite) and `encryptionScope`. |
 | `snapshots.s3` | object | None | Optional S3 settings: `endpoint` (MinIO, Cloudflare R2, Backblaze B2), `region`, `forcePathStyle`, and `kmsKeyId`. |
@@ -545,6 +545,8 @@ If your `settings.json` contains snapshot or resume settings removed in 0.11.0, 
 See [Save and restore worktree snapshots](/worktree-snapshots), [Store snapshots in the cloud](/worktree-snapshots/cloud-storage), and [Worktree snapshots reference](/worktree-snapshots/reference).
 
 ## Resume
+
+The following table lists the supported `resume.*` settings in `settings.json`:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |

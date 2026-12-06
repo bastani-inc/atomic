@@ -252,7 +252,7 @@ Key fields on `data`:
 - `projectTrusted`: current project trust state (`true` or `false`; omitted while undecided). `pendingProjectResourcesTrusted` appears only during deferred interactive-engine startup while trust is pending.
 - `resourceErrors` / `resourceWarnings`: extension load failures and warnings from the last startup or reload.
 - `snapshots`: requested and effective worktree snapshot configuration (`{ on, active, source, storage?, storageType?, storageSource, chain?, chainSource?, engine, credential?: { type, expiresAt?, source }, last?: { snapshotId, savedAt, generation, baseId?, engine? }, configError?: { code, message } }`). `on` is the requested setting; `active` is `true` only when `on` is `true` and valid storage is configured. Secrets are never included.
-- `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but could not read, one message each.
+- `resourceContextWarnings`: context and system prompt files (`AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`) the last startup or reload found but couldn't read, one message each.
 - `resourceOverlaps`: array of `{ resourceType: "tool" | "command" | "prompt" | "flag" | "shortcut", name: string, bundled: SourceInfo, inherited: SourceInfo }` diagnostics when a bundled resource overlaps an inherited one.
 - `resourceExtensions`: loaded extension descriptors (`{ path: string, sourceInfo?: SourceInfo, hidden: boolean }`).
 
@@ -263,6 +263,8 @@ Key fields on `data`:
 #### set_snapshots
 
 Configure worktree snapshots for the current session (default, `persist: false`), or persist to `settings.json` when `persist: true` (using `scope`: `"global"` or `"project"`).
+
+Example request:
 
 ```json
 {
@@ -280,6 +282,8 @@ Configure worktree snapshots for the current session (default, `persist: false`)
 }
 ```
 
+Replace `ACCOUNT_NAME` with your Azure storage account name and `SIGNATURE` with your short-lived prefix-scoped Shared Access Signature (SAS).
+
 Supported options:
 
 - `on` (optional boolean): request worktree snapshots on or off (passing `enabled` is refused with a typed `snapshot_error` telling you to use `on`). Snapshots are effectively on (`active: true` in `get_state.snapshots`) only when valid storage is also configured.
@@ -289,11 +293,13 @@ Supported options:
 - `persist` (optional boolean, default `false`): when `true`, saves `snapshots.on` (removing any leftover 0.10.x `snapshots.enabled` key), `storage`, and `chain` to `settings.json` in `scope` (`"global"` or `"project"`).
 - `scope` (optional `"global" | "project"`): target settings file when `persist` is `true`.
 
-Returns `data` matching `get_state.snapshots`. Invalid URLs, inline secrets, unsupported fields (such as `encryption`, which must be configured via `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `settings.json`, or the SDK before the session starts), or enabling snapshots without a configured `storage` URL fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
+Returns `data` matching `get_state.snapshots`. Invalid URLs, inline secrets, unsupported fields (such as `encryption`, which must be configured through `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`, `settings.json`, or the SDK before the session starts), or enabling snapshots without a configured `storage` URL fail with structured `errorCode: "snapshot_error"` and `errorDetails: { code, retryable }`. See [Store snapshots in the cloud](/worktree-snapshots/cloud-storage).
 
 #### save_snapshot
 
 Quiesce and durably upload a chunked disk-image `.bdiff` snapshot of the active session's worktree, answering only after every chunk, manifest, and fenced chain head are durable.
+
+Example request:
 
 ```json
 {
@@ -315,6 +321,8 @@ Refuses with `errorCode: "snapshot_error"` (`errorDetails: { code, retryable, co
 
 List every retained generation and the current store head summary (including opaque `attestation`) for the active or named chain.
 
+Example request:
+
 ```json
 {
   "type": "list_snapshots",
@@ -322,12 +330,16 @@ List every retained generation and the current store head summary (including opa
 }
 ```
 
+Supported options and response:
+
 - `chain` (optional string): chain identifier to inspect (defaults to the active session chain).
 - Returns `data: { chain, head?, generations }`.
 
 #### rollback_snapshot
 
 Restore an earlier (or specified) generation on the active or named chain, mounting first and then publishing a new head at `head + 1` without deleting prior generations.
+
+Example request:
 
 ```json
 {
@@ -337,6 +349,8 @@ Restore an earlier (or specified) generation on the active or named chain, mount
 }
 ```
 
+Supported options and response:
+
 - `to` (required number or string): target generation number or snapshot ID.
 - `chain` (optional string): chain identifier (defaults to the active session chain).
 - Returns `data` matching `SnapshotRestoreReport`.
@@ -344,6 +358,8 @@ Restore an earlier (or specified) generation on the active or named chain, mount
 #### fork_snapshot
 
 Create generation 1 of a new chain from a stored generation (`fromChain`) or from the active worktree's current local state (`newChain: true`). Refuses with `chain-conflict` if the target chain already has a live head.
+
+Example request:
 
 ```json
 {
@@ -353,6 +369,8 @@ Create generation 1 of a new chain from a stored generation (`fromChain`) or fro
   "chain": "workspace-1-experiment"
 }
 ```
+
+Supported options and response:
 
 - `fromChain` (optional string): source chain to fork from.
 - `newChain` (optional boolean): when `true` without `fromChain`, saves the current local worktree image as generation 1 of a new chain.
@@ -1982,7 +2000,7 @@ Events stream to stdout as JSON lines. Most events carry no `id`. Shell updates 
 | `summarization_retry_attempt_start` | Retried branch-summary request starts |
 | `summarization_retry_finished` | Branch-summary retry loop completed |
 | `task_cleanup_quarantined` | Background task cleanup failed and was quarantined (`taskId`, `resources`) |
-| `snapshot_saved` | Worktree snapshot saved durably (`reason`, `report`) |
+| `snapshot_saved` | Worktree snapshot saved durably (`reason`, `report`, optional `notice`) |
 | `snapshot_save_failed` | Worktree snapshot save failed, conflicted, or was skipped; emitted once per error code (`reason`, `report`, optional `notice`) |
 | `snapshot_restored` | Worktree snapshot open report emitted once per session after a mode subscribes (`report`, optional `notice`) |
 | `extension_error` | Extension threw an error or failed to load |
@@ -2077,16 +2095,46 @@ Emitted when a PostgreSQL-backed session's ordered write queue waits on a droppe
 {
   "type": "snapshot_saved",
   "reason": "turn-end",
-  "report": {"saved": true, "partial": false, "snapshotId": "snap-...", "chain": "workspace-1", "generation": 2, "baseId": "base-...", "engine": "metadata-only", "compression": "zstd", "diffDataBytes": 8192, "uploadedBytes": 4210, "totalBytes": 21474836480, "unchanged": false, "omitted": [], "notPreserved": [], "ms": 48}
+  "report": {
+    "saved": true,
+    "partial": false,
+    "snapshotId": "snap-...",
+    "chain": "workspace-1",
+    "generation": 2,
+    "baseId": "base-...",
+    "engine": "metadata-only",
+    "compression": "zstd",
+    "diffDataBytes": 8192,
+    "uploadedBytes": 4210,
+    "totalBytes": 21474836480,
+    "unchanged": false,
+    "omitted": [],
+    "notPreserved": [],
+    "ms": 48
+  }
 }
 {
   "type": "snapshot_save_failed",
   "reason": "manual",
-  "report": {"saved": false, "omitted": [], "error": {"name": "SnapshotError", "code": "no-storage", "message": "...", "retryable": false}, "ms": 2}
+  "report": {
+    "saved": false,
+    "omitted": [],
+    "error": {
+      "name": "SnapshotError",
+      "code": "no-storage",
+      "message": "...",
+      "retryable": false
+    },
+    "ms": 2
+  }
 }
 {
   "type": "snapshot_restored",
-  "report": {"status": "conversation-only", "why": "no-storage", "message": "..."}
+  "report": {
+    "status": "conversation-only",
+    "why": "no-storage",
+    "message": "..."
+  }
 }
 ```
 
@@ -2095,12 +2143,21 @@ Emitted when a PostgreSQL-backed session's ordered write queue waits on a droppe
 Emitted when resuming a worktree whose environment blueprint build runs asynchronously behind the first turn (`blueprint_build_waiting` may arrive before the first command response if waiting on another process's build of the same worktree):
 
 ```json
-{"type": "blueprint_build_waiting", "root": "/home/u/.atomic/agent/worktree-snapshots/worktrees/...", "message": "Waiting for blueprint build..."}
+{
+  "type": "blueprint_build_waiting",
+  "root": "/home/dev/work/my-repo",
+  "message": "Waiting for blueprint build..."
+}
 {
   "type": "blueprint_build_finished",
   "sessionId": "abc123",
-  "roots": ["/home/u/.atomic/agent/worktree-snapshots/worktrees/..."],
-  "notices": [{"type": "warning", "message": "Partial build: step 2 exited with status 1"}]
+  "roots": ["/home/dev/work/my-repo"],
+  "notices": [
+    {
+      "type": "warning",
+      "message": "Partial build: step 2 exited with status 1"
+    }
+  ]
 }
 ```
 
