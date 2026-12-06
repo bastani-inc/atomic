@@ -630,6 +630,31 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		},
 	);
 
+	it.skipIf(process.platform === "win32")(
+		"the run-from-outside hint gives relative paths in full, so they still name the same files from the parent folder",
+		async () => {
+			const inside = process.cwd();
+			const refused = (code: "no-quick-copy" | "busy") => ({
+				saved: false,
+				omitted: [],
+				error: new SnapshotError({
+					code,
+					message: code === "busy" ? "Programs are using the worktree." : "No quick copy.",
+				}),
+				ms: 1,
+			});
+			restore.saveOutcomes = [refused("no-quick-copy"), refused("busy")];
+			const result = await run(["save", "--credential-file", "creds/host.json", "--image", "./wt.img"], inside);
+			assert.equal(result.code, 1);
+			assert.ok(
+				result.stderr.endsWith(
+					`run \`cd ${dirname(inside)} && atomic snapshots save --credential-file ${join(inside, "creds/host.json")} --image ${join(inside, "wt.img")} --worktree ${inside}\`.`,
+				),
+				result.stderr,
+			);
+		},
+	);
+
 	it("a save with nothing changed says so instead of reporting a new snapshot", async () => {
 		restore.saveOutcomes = [
 			{

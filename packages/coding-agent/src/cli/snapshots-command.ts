@@ -262,18 +262,48 @@ function withoutFlag(args: readonly string[], flag: string): readonly string[] {
  * The refusal for a command that must detach the worktree image while the shell that ran it is inside the worktree,
  * which keeps the image busy. It gives the command to run from the parent folder instead.
  */
-function shellInsideWorktreeError(subcommand: string, args: readonly string[], dirFlag: string, worktree: string) {
+function shellInsideWorktreeError(
+	subcommand: string,
+	args: readonly string[],
+	dirFlag: string,
+	worktree: string,
+	ranIn: string,
+) {
 	return new SnapshotError({
 		code: "busy",
-		message: `Your shell is inside the worktree ${worktree}, so its image can't be detached for this. Run it from outside instead: \`${commandFromOutside(subcommand, args, dirFlag, worktree)}\`.`,
+		message: `Your shell is inside the worktree ${worktree}, so its image can't be detached for this. Run it from outside instead: \`${commandFromOutside(subcommand, args, dirFlag, worktree, ranIn)}\`.`,
 		retryable: false,
 	});
 }
 
-/** The command that runs `subcommand` with `args` on `worktree` from the folder that holds it. */
-function commandFromOutside(subcommand: string, args: readonly string[], dirFlag: string, worktree: string): string {
+/** Options whose value is a file or folder path, which a command run from another folder must give in full. */
+const PATH_VALUED_OPTIONS: ReadonlySet<string> = new Set([
+	"--image",
+	"--base-image",
+	"--into",
+	"--credential-file",
+	"--snapshots-credential-file",
+	"--base-credential-file",
+	"--snapshots-base-credential-file",
+	"--from-credential-file",
+	"--mount-helper",
+	"--snapshots-mount-helper",
+]);
+
+/**
+ * The command that runs `subcommand` with `args` on `worktree` from the folder that holds it. Path values the person
+ * typed relative to `ranIn`, the folder the command ran in, are given in full, because they'd mean another file there.
+ */
+function commandFromOutside(
+	subcommand: string,
+	args: readonly string[],
+	dirFlag: string,
+	worktree: string,
+	ranIn: string,
+): string {
 	const rest = args
 		.slice(1)
+		.map((arg, i, all) => (i > 0 && PATH_VALUED_OPTIONS.has(all[i - 1]!) ? resolve(ranIn, arg) : arg))
 		.map((arg) => quoteShellWord(arg))
 		.join(" ");
 	const command = `${APP_NAME} snapshots ${subcommand}${rest ? ` ${rest}` : ""} ${dirFlag} ${quoteShellWord(worktree)}`;
@@ -285,7 +315,7 @@ function commandFromOutside(subcommand: string, args: readonly string[], dirFlag
  * and `save --force`, which fork doesn't take. When the shell running fork is inside the worktree, it gives the fork
  * command to run from outside instead.
  */
-function forkBusyError(error: SnapshotError, args: readonly string[], worktree: string): SnapshotError {
+function forkBusyError(error: SnapshotError, args: readonly string[], worktree: string, ranIn: string): SnapshotError {
 	const message = error.message
 		.replace(/ ?To detach anyway, run `atomic snapshots save --force`: [^.]*\./u, "")
 		.replace(/; to detach anyway, run `atomic snapshots save --force` \([^)]*\)/u, "")
@@ -300,7 +330,7 @@ function forkBusyError(error: SnapshotError, args: readonly string[], worktree: 
 		message:
 			shellInside === undefined
 				? message
-				: `${message} Your shell is inside the worktree; to fork it from outside instead, run \`${commandFromOutside("fork", args, "--worktree", shellInside)}\`.`,
+				: `${message} Your shell is inside the worktree; to fork it from outside instead, run \`${commandFromOutside("fork", args, "--worktree", shellInside, ranIn)}\`.`,
 		retryable: error.retryable,
 		cause: error,
 	});
@@ -396,7 +426,7 @@ export async function runSnapshotsCommand(args: readonly string[], context: Snap
 			cwd = resolve(context.cwd, parseFlagValue(args, worktreeAt, "--worktree"));
 			commandArgs = [...args.slice(0, worktreeAt), ...args.slice(worktreeAt + 2)];
 		}
-		return await runSnapshotsSubcommand(commandArgs, { ...context, cwd }, args);
+		return await runSnapshotsSubcommand(commandArgs, { ...context, cwd }, args, context.cwd);
 	} catch (error) {
 		if (error instanceof SnapshotsUsageError) {
 			const message = `${error.message}. Run "${APP_NAME} snapshots --help" for usage.`;
@@ -416,6 +446,8 @@ async function runSnapshotsSubcommand(
 	args: readonly string[],
 	context: SnapshotsCommandContext,
 	typedArgs: readonly string[],
+	/** The folder the command ran in, which relative paths the person typed are relative to. */
+	ranIn: string,
 ): Promise<number> {
 	const out = context.stdout ?? ((line: string) => console.log(line));
 	const errOut = context.stderr ?? ((line: string) => console.error(line));
@@ -1214,7 +1246,7 @@ async function runSnapshotsSubcommand(
 					...report,
 					error: new SnapshotError({
 						code: "busy",
-						message: `${report.error.message} Your shell is inside the worktree; to save it from outside instead, run \`${commandFromOutside("save", args, "--worktree", shellInside)}\`.`,
+						message: `${report.error.message} Your shell is inside the worktree; to save it from outside instead, run \`${commandFromOutside("save", args, "--worktree", shellInside, ranIn)}\`.`,
 						retryable: report.error.retryable,
 						cause: report.error,
 					}),
@@ -1467,6 +1499,7 @@ async function runSnapshotsSubcommand(
 					intoDir === undefined ? args : withoutFlag(args, "--into"),
 					intoDir === undefined ? "--worktree" : "--into",
 					rollbackTarget,
+					ranIn,
 				),
 				asJson,
 			);
@@ -1646,7 +1679,7 @@ async function runSnapshotsSubcommand(
 			return 0;
 		} catch (error) {
 			if (newChainFlag && isSnapshotError(error) && error.code === "busy") {
-				return reportFailure(forkBusyError(error, args, intoDir ?? context.cwd), asJson);
+				return reportFailure(forkBusyError(error, args, intoDir ?? context.cwd, ranIn), asJson);
 			}
 			return reportFailure(error, asJson);
 		}
@@ -1760,7 +1793,7 @@ async function runSnapshotsSubcommand(
 		const restoreTarget = resolve(intoDir ?? context.cwd);
 		if (mountCoversShell(restoreTarget) !== undefined && (await isMountPoint(restoreTarget))) {
 			return reportFailure(
-				shellInsideWorktreeError("restore", withoutFlag(args, "--into"), "--into", restoreTarget),
+				shellInsideWorktreeError("restore", withoutFlag(args, "--into"), "--into", restoreTarget, ranIn),
 				asJson,
 			);
 		}
