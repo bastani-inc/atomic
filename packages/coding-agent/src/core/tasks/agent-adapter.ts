@@ -91,7 +91,10 @@ function checkedSupervisor(supervisor: TaskSupervisor, check: () => void): TaskS
 /** An extension generation's view of its session's task owner: see {@link AgentTaskHost.generationView}. */
 export interface GenerationTaskHostView {
 	readonly host: AgentTaskHost;
-	/** The generation retired: the observations of the owner it opened end, the task watches among them. */
+	/**
+	 * The generation retired: the observations of the owner it opened end, the task watches among them, and what it set
+	 * in the owner's binding is put back.
+	 */
 	retire(): void;
 }
 
@@ -371,11 +374,14 @@ export class AgentTaskHost {
 	 * it stops working. Every use runs `check` first: a call that returns a promise rejects with what it throws, any other
 	 * use throws it. That covers the view's `ownerBinding`: its owner capability and its view of the supervisor check
 	 * before every use too, so a task capability handed out is no use once the check fails. No reference to the host, its
-	 * owner or its supervisor is reachable from the view. `retire` ends the observations of the owner opened through it.
+	 * owner or its supervisor is reachable from the view. `retire` ends the observations of the owner opened through it,
+	 * and puts back what it set in the owner's binding.
 	 */
 	static generationView(host: AgentTaskHost, check: () => void): GenerationTaskHostView {
 		const supervisor = checkedSupervisor(host.supervisor, check);
 		const owner = host.supervisor.deriveOwnerLease(host.owner, check);
+		// Each part of the owner's binding the view set, with what it replaced, to put back when the view retires.
+		const rebound: [key: keyof AgentTaskHostBinding, value: unknown, replaced: unknown][] = [];
 		const checked =
 			<A extends unknown[], R>(operation: (...args: A) => R) =>
 			(...args: A): R => {
@@ -389,7 +395,11 @@ export class AgentTaskHost {
 				return operation(...args);
 			};
 		const view: { [K in keyof AgentTaskHost]: AgentTaskHost[K] } = {
-			updateBinding: checked((binding) => host.updateBinding(binding)),
+			updateBinding: checked((binding) => {
+				for (const [key, value] of Object.entries(binding) as [keyof AgentTaskHostBinding, unknown][])
+					rebound.push([key, value, host.binding[key]]);
+				host.updateBinding(binding);
+			}),
 			get ownerBinding() {
 				check();
 				return {
@@ -440,7 +450,16 @@ export class AgentTaskHost {
 			pauseTasks: checkedAsync(() => host.pauseTasks()),
 			resumeTasks: checked(() => host.resumeTasks()),
 		};
-		return { host: view as unknown as AgentTaskHost, retire: () => host.supervisor.endObservations(owner) };
+		return {
+			host: view as unknown as AgentTaskHost,
+			retire: () => {
+				host.supervisor.endObservations(owner);
+				// What the view set in the binding and nothing has set since is put back, latest first.
+				for (const [key, value, replaced] of rebound.splice(0).reverse())
+					if (host.binding[key] === value)
+						host.updateBinding({ [key]: replaced } as Omit<AgentTaskHostBinding, "scope">);
+			},
+		};
 	}
 
 	/** Marks `taskId` as stopped by a reload of the owning session, so its notice says so if it ends cancelled. */

@@ -26,11 +26,17 @@ export interface TaskResumer {
 // misses the extension's resumable quit and falls back to permanent cancellation.
 type Registration = { count: number; readonly live: () => boolean };
 type OwnerResumers = { current?: TaskResumer; readonly handlers: Map<TaskResumer, Registration> };
+/**
+ * Who answers whether a released row's child awaits a resume: its supervisor's resumers, as the host bound the row, or as
+ * the view of the supervisor it was bound through reads them. Neither is the supervisor itself.
+ */
+type ReleasedReader = { stoppedForResume(taskId: TaskId): boolean };
+type ReleasedOwner = { readonly reader: WeakRef<ReleasedReader>; readonly trusted: boolean };
 const TASK_RESUMERS = Symbol.for("atomic-coding-agent/task-resumers@3");
 const registry = globalThis as {
 	[TASK_RESUMERS]?: {
 		owners: WeakMap<object, OwnerResumers>;
-		releasedOwners: WeakMap<NativeTaskRef, WeakRef<object>>;
+		releasedOwners: WeakMap<NativeTaskRef, ReleasedOwner>;
 	};
 };
 registry[TASK_RESUMERS] ??= { owners: new WeakMap(), releasedOwners: new WeakMap() };
@@ -49,7 +55,10 @@ export interface TaskResumerAccess {
 	resumer(): TaskResumer | undefined;
 	/** Whether a live resumer of the supervisor stopped `taskId` for a resume; `false` once the generation is stale. */
 	stoppedForResume(taskId: TaskId): boolean;
-	/** Remembers that the supervisor owns the released row `ref`. */
+	/**
+	 * Remembers that the supervisor owns the released row `ref`, read back through this access while the generation is
+	 * current. A row the host bound to the supervisor itself keeps that binding.
+	 */
 	bindReleased(ref: NativeTaskRef): void;
 }
 
@@ -72,6 +81,7 @@ function passes(check: () => void): boolean {
  * holder whose authority `check` decides. It never hands out the supervisor, nor a resumer that skips the check.
  */
 export function checkedTaskResumerAccess(supervisor: object, check: () => void): TaskResumerAccess {
+	const reader: ReleasedReader = { stoppedForResume: (taskId) => passes(check) && resumerStopped(supervisor, taskId) };
 	return {
 		register: (resumer) => {
 			check();
@@ -81,8 +91,12 @@ export function checkedTaskResumerAccess(supervisor: object, check: () => void):
 			const resumer = passes(check) ? liveResumer(supervisor) : undefined;
 			return resumer && checkedResumer(resumer, check);
 		},
-		stoppedForResume: (taskId) => passes(check) && resumerStopped(supervisor, taskId),
-		bindReleased: (ref) => releasedOwners.set(ref, new WeakRef(supervisor)),
+		stoppedForResume: (taskId) => reader.stoppedForResume(taskId),
+		bindReleased: (ref) => {
+			check();
+			if (releasedOwners.get(ref)?.trusted !== true)
+				releasedOwners.set(ref, { reader: new WeakRef(reader), trusted: false });
+		},
 	};
 }
 
@@ -140,17 +154,33 @@ function registerTaskResumer(owner: object, resumer: TaskResumer, live: () => bo
 	};
 }
 
-/** Remember the supervisor of a released row without making the row keep its owner alive. */
+/** The reader of each supervisor's resumers for the rows the host binds to it, as long as the supervisor lives. */
+const trustedReaders = new WeakMap<object, ReleasedReader>();
+
+/**
+ * Remember who answers for a released row of `owner`'s tasks, without making the row keep its owner alive. A row bound
+ * through a view is read as the view reads it. A view's bind never replaces the host's.
+ */
 export function bindReleasedTaskOwner(ref: NativeTaskRef, owner: object): void {
 	const access = accessOf(owner);
-	if (access) access.bindReleased(ref);
-	else releasedOwners.set(ref, new WeakRef(owner));
+	if (access) {
+		access.bindReleased(ref);
+		return;
+	}
+	let reader = trustedReaders.get(owner);
+	if (reader === undefined) {
+		reader = { stoppedForResume: (taskId) => resumerStopped(owner, taskId) };
+		trustedReaders.set(owner, reader);
+	}
+	releasedOwners.set(ref, { reader: new WeakRef(reader), trusted: true });
 }
 
-/** Only the row's owner can say whether its released child was stopped and awaits a resume. */
+/**
+ * Only the row's owner can say whether its released child was stopped and awaits a resume: its supervisor, or the view
+ * the row was bound through, while that view's generation is current.
+ */
 export function taskStoppedForResume(ref: NativeTaskRef): boolean {
-	const owner = releasedOwners.get(ref)?.deref();
-	return owner !== undefined && resumerStopped(owner, ref.taskId);
+	return releasedOwners.get(ref)?.reader.deref()?.stoppedForResume(ref.taskId) ?? false;
 }
 
 function resumerStopped(supervisor: object, taskId: TaskId): boolean {

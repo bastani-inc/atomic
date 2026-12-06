@@ -13,7 +13,13 @@ import {
 } from "../src/core/tasks/completion.js";
 import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
 import { OwnerTaskStore } from "../src/core/tasks/owner-store.js";
-import { bindTaskResumer, TASK_RESUMER_ACCESS, type TaskResumer, taskResumer } from "../src/core/tasks/task-resumer.js";
+import {
+	bindTaskResumer,
+	TASK_RESUMER_ACCESS,
+	type TaskResumer,
+	type TaskResumerAccess,
+	taskResumer,
+} from "../src/core/tasks/task-resumer.js";
 import { ownerTaskViewSource } from "../src/core/tasks/task-view-source.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
 import { createHarness, type Harness } from "./suite/harness.js";
@@ -119,6 +125,32 @@ async function startAgent(session: AgentSession): Promise<TaskId> {
 	await dispatched.promise;
 	assert.ok((await host.observeAgentLaunch(started.value.taskId, { kind: "background" })).ok);
 	return started.value.taskId;
+}
+
+/**
+ * Nothing reachable from `roots` without calling it (prototypes and properties) is the session's task host, its
+ * supervisor or its owner capability.
+ */
+function assertLeadsNowhere(session: AgentSession, roots: unknown[]): void {
+	const reached = new Set<unknown>();
+	const pending = [...roots];
+	while (pending.length > 0) {
+		const value = pending.pop();
+		if ((typeof value !== "object" && typeof value !== "function") || value === null || reached.has(value)) continue;
+		reached.add(value);
+		pending.push(Object.getPrototypeOf(value));
+		for (const key of Reflect.ownKeys(value)) {
+			const property = Reflect.getOwnPropertyDescriptor(value, key);
+			pending.push(property?.value, property?.get, property?.set);
+		}
+	}
+	const host = session.getAgentTaskHost();
+	for (const [name, authority] of [
+		["host", host],
+		["supervisor", host.ownerBinding.supervisor],
+		["owner", host.ownerBinding.owner],
+	] as const)
+		assert.equal(reached.has(authority), false, `the task owner's ${name} is reachable`);
 }
 
 /** A subagent task released while it waits on a tool, as a subagent that outlives its turn is. */
@@ -325,7 +357,7 @@ async function generations(setup?: ExtensionFactory) {
 	harnesses.push(harness);
 	harness.session.pauseQueuedMessages();
 	await harness.session.bindExtensions({});
-	return { session: harness.session, held };
+	return { session: harness.session, held, harness };
 }
 
 const stale = /stale/;
@@ -387,35 +419,13 @@ test("nothing an extension kept from before /reload leads to the task owner itse
 	const kept = taskResumer(binding.supervisor);
 	assert.ok(kept, "the generation's view resolves the resumer");
 	assert.equal(kept.readOnlyReason("task" as TaskId), undefined);
-	// Everything reachable from what the generation kept, without calling it: prototypes, properties, and what the
-	// supervisor offers the resumer registry under its global key.
-	const reached = new Set<unknown>();
-	const pending: unknown[] = [
+	// What the generation kept, and what the supervisor view offers the resumer registry under its global key.
+	assertLeadsNowhere(session, [
 		retired,
 		binding,
 		...Object.values(binding),
 		Reflect.get(binding.supervisor, TASK_RESUMER_ACCESS),
-	];
-	while (pending.length > 0) {
-		const value = pending.pop();
-		if ((typeof value !== "object" && typeof value !== "function") || value === null || reached.has(value)) continue;
-		reached.add(value);
-		pending.push(Object.getPrototypeOf(value));
-		for (const key of Reflect.ownKeys(value)) {
-			const property = Reflect.getOwnPropertyDescriptor(value, key);
-			pending.push(property?.value, property?.get, property?.set);
-		}
-	}
-	for (const [name, authority] of [
-		["host", session.getAgentTaskHost()],
-		["supervisor", real.supervisor],
-		["owner", real.owner],
-	] as const)
-		assert.equal(
-			reached.has(authority),
-			false,
-			`the task owner's ${name} is reachable from what the generation kept`,
-		);
+	]);
 	await session.reload();
 	assert.equal(taskResumer(real.supervisor), undefined, "a resumer the retired generation bound serves no more");
 	assert.equal(taskResumer(binding.supervisor), undefined, "the retired view resolves no resumer");
@@ -531,6 +541,84 @@ test("a subagent stops resumably and resumes through a task view built on the ex
 		assert.equal(waitingReleasedTools(row), undefined, `${name} shows the released subagent awaiting a resume`);
 		store.dispose();
 	}
+});
+
+test("a released row an extension's task list bound before /reload answers nothing after it, and a stale bind changes no row", async () => {
+	const { session, held } = await generations();
+	const [retired] = held;
+	assert.ok(retired);
+	const binding = retired.ownerBinding;
+	const access = Reflect.get(binding.supervisor, TASK_RESUMER_ACCESS) as TaskResumerAccess;
+	const kept = new OwnerTaskStore(binding.supervisor, binding.owner);
+	assert.ok(kept.connect().ok);
+	const released = await startReleased(session);
+	kept.drain();
+	const keptRow = kept.getTask(released);
+	assert.ok(keptRow);
+	await session.reload();
+	// The reloaded generation's resumer says every subagent awaits a resume.
+	bindTaskResumer(held[1]!.ownerBinding.supervisor, {
+		readOnlyReason: () => undefined,
+		resume: async () => ({ ok: true }),
+		isStopped: () => true,
+	});
+	const real = session.getAgentTaskHost().ownerBinding;
+	const trusted = new OwnerTaskStore(real.supervisor, real.owner);
+	assert.ok(trusted.connect().ok);
+	const trustedRow = trusted.getTask(released);
+	assert.ok(trustedRow);
+	assert.equal(waitingReleasedTools(trustedRow), undefined, "the owner's own row reaches the current resumer");
+	assert.match(waitingReleasedTools(keptRow) ?? "", /bash/, "a row the retired generation bound reaches no resumer");
+	// The resumer registry is shared by every copy of the SDK under a global key: its entries for both rows lead nowhere.
+	const registry = (globalThis as Record<symbol, { releasedOwners: WeakMap<object, { reader: WeakRef<object> }> }>)[
+		Symbol.for("atomic-coding-agent/task-resumers@3")
+	]!;
+	const entries = [registry.releasedOwners.get(trustedRow.ref), registry.releasedOwners.get(keptRow.ref)];
+	assertLeadsNowhere(session, [...entries, ...entries.map((entry) => entry?.reader.deref())]);
+	assert.throws(() => access.bindReleased(trustedRow.ref), stale);
+	assert.throws(() => access.bindReleased(keptRow.ref), stale);
+	assert.equal(waitingReleasedTools(trustedRow), undefined, "a stale bind left the owner's row as it was");
+	// Nor does a live generation's bind take the owner's row over: it still answers once that generation retires.
+	(Reflect.get(held[1]!.ownerBinding.supervisor, TASK_RESUMER_ACCESS) as TaskResumerAccess).bindReleased(
+		trustedRow.ref,
+	);
+	await session.reload();
+	bindTaskResumer(held[2]!.ownerBinding.supervisor, {
+		readOnlyReason: () => undefined,
+		resume: async () => ({ ok: true }),
+		isStopped: () => true,
+	});
+	assert.equal(waitingReleasedTools(trustedRow), undefined, "the owner's row still reaches the current resumer");
+	trusted.dispose();
+});
+
+test("what an extension set in its task owner's binding lasts until /reload retires the extension", async () => {
+	const settledSeen: TaskId[] = [];
+	let installed = false;
+	const rebinding: ExtensionFactory = (atomic) => {
+		atomic.on("session_start", (_event, ctx) => {
+			if (installed) return;
+			installed = true;
+			ctx.getAgentTaskHost!().updateBinding({
+				authorizeLaunch: () => {},
+				onTaskSettled: (ref) => settledSeen.push(ref.taskId),
+			});
+		});
+	};
+	const { session, harness } = await generations(rebinding);
+	const before = await startBackground(session);
+	await finish(session, before);
+	await settled(session, before);
+	await vi.waitFor(() => assert.deepEqual(settledSeen, [before]), { timeout: 10_000 });
+	await session.reload();
+	const after = await startBackground(session);
+	await finish(session, after);
+	await settled(session, after);
+	// The session's own callback is back: the shell's notice arrives.
+	await vi.waitFor(() => assert.ok(notices(harness).some((notice) => notice.includes(`Task: ${after}`))), {
+		timeout: 10_000,
+	});
+	assert.deepEqual(settledSeen, [before], "a callback the retired generation set sees nothing after the reload");
 });
 
 test("an owner capability derived from a derived one is no stronger than it", async () => {
