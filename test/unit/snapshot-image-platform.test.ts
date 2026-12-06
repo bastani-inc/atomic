@@ -1145,7 +1145,7 @@ describe("quiescing an image for a save", () => {
 		assert.equal(outcome.liveStillMounted, true);
 	});
 
-	test("a worktree that still isn't shown as mounted after the diff says the diff finished, and what to do", async () => {
+	test("a worktree that still isn't shown as mounted after the save compared it says what to do, in plain words", async () => {
 		const { context } = setup();
 		let mounted = true;
 		const neverShown: SnapshotMountController = {
@@ -1162,12 +1162,23 @@ describe("quiescing an image for a save", () => {
 				{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
 				async () => "diffed",
 			),
-			(error) =>
-				isSnapshotError(error) &&
-				error.code === "not-mounted" &&
-				error.message.startsWith(
-					`Nothing was saved: the diff finished, but the worktree image "${context.imagePath}" isn't mounted at "${context.mountPoint}" again (it still didn't show as mounted after 2 seconds). The image still holds every change. `,
-				),
+			(error) => {
+				assert.ok(isSnapshotError(error) && error.code === "not-mounted", String(error));
+				const folder = context.mountPoint;
+				const parent = dirname(folder);
+				const mountAgain =
+					process.platform === "win32"
+						? `Set-Location -LiteralPath ${quoteShellWord(parent)} -ErrorAction Stop; atomic snapshots restore --chain chain-a --into ${quoteShellWord(folder)}`
+						: `cd ${parent} && atomic snapshots restore --chain chain-a --into ${folder}`;
+				assert.equal(
+					error.message,
+					`Nothing was saved: Atomic compared the worktree with its last save, but its image "${context.imagePath}" didn't come back at "${folder}" (it still didn't show as mounted after 2 seconds). ` +
+						"Every change is still in the image. " +
+						`Until it's mounted again, "${folder}" isn't your worktree: files written there aren't saved, and mounting the image hides them, so move aside anything written there since. ` +
+						`Mount it again with \`${mountAgain}\`, which keeps every unsaved change, then run \`atomic snapshots save --worktree ${quoteShellWord(folder)}\`.`,
+				);
+				return true;
+			},
 		);
 	});
 
@@ -1228,8 +1239,10 @@ describe("quiescing an image for a save", () => {
 			(error) =>
 				isSnapshotError(error) &&
 				error.message.startsWith(
-					`Nothing was saved: the diff finished, but the worktree image "${context.imagePath}" isn't mounted at "${context.mountPoint}" again (the mount check couldn't run: Get-Partition: the RPC server is unavailable). `,
-				),
+					`Nothing was saved: Atomic compared the worktree with its last save, but its image "${context.imagePath}" didn't come back at "${context.mountPoint}" (the mount check couldn't run: Get-Partition: the RPC server is unavailable). `,
+				) &&
+				error.cause instanceof Error &&
+				error.cause.message === "Get-Partition: the RPC server is unavailable",
 		);
 		assert.ok((checksSinceMount ?? 0) > 1, "it checked again before deciding");
 	});

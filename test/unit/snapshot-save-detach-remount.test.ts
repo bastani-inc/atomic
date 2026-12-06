@@ -13,7 +13,11 @@ import {
 	saveSnapshot,
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
-import { probeQuickImageCopy, quoteShellWord } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import {
+	commandInFolder,
+	probeQuickImageCopy,
+	quoteShellWord,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 
 /**
  * While `fullUnder` is set, the file system under that folder reports 5 MiB free, as a full disk does. While
@@ -198,12 +202,20 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		if (report.saved) throw new Error("a save that could not mount the worktree again reported success");
 		assert.equal(report.error.code, "not-mounted");
 		assert.ok(
-			report.error.message.includes(`the diff finished, but mounting the worktree image `),
+			report.error.message.includes(`Atomic compared the worktree with its last save, but its image `),
 			report.error.message,
 		);
-		assert.ok(report.error.message.includes(` at "${cwd}" again failed`), report.error.message);
-		assert.ok(report.error.message.includes("that folder is not your worktree"), report.error.message);
-		assert.ok(report.error.message.includes(restoreCommand(cwd)), report.error.message);
+		assert.ok(
+			report.error.message.includes(` didn't come back at "${cwd}" (mounting it failed`),
+			report.error.message,
+		);
+		assert.ok(report.error.message.includes(`"${cwd}" isn't your worktree`), report.error.message);
+		assert.ok(
+			report.error.message.includes(
+				`${commandInFolder(dirname(cwd), `atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}`)}\`, which keeps every unsaved change, then run \`atomic snapshots save --worktree ${quoteShellWord(cwd)}\`.`,
+			),
+			report.error.message,
+		);
 		assert.deepEqual(await generations(), [], "nothing is stored while the worktree is left unmounted");
 	});
 
