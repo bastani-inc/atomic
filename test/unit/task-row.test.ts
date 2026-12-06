@@ -185,6 +185,9 @@ test("groups retain all tasks, one expansion hint and separate inspector type or
 			["Agents", "Shells"],
 		);
 		assert.deepEqual(taskListSections(mixed)[0].tasks, [mixed[2], mixed[0]]);
+		// Queued tasks start in launch order, so they are listed in it (#7111).
+		const queued = tasks.slice(0, 3).map((task) => ({ ...task, execution: { kind: "queued" as const } }));
+		assert.deepEqual(taskListSections(queued)[0].tasks, queued);
 		// Active tasks render as agent-panel rows: four, then the rest folded (#5224).
 		assert.equal(renderTaskFooter(tasks, 80).length, 5);
 		assert.equal(plain(renderTaskFooter(tasks, 80)).split("\n").at(-1), "  +2 more");

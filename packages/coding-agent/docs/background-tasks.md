@@ -114,7 +114,7 @@ A queued command works like any other shell task:
 - It has its task ID at once, and the tool result says why it waits, for example `Command is queued (task task-1-0-7): 320 shell commands are running, the most Atomic runs at once (sized for this machine; tasks.maxShellCommands changes it).`
 - `bash({ action: "wait", id })` waits for it to start and finish, and `kill({ id })` removes it from the queue without running it.
 - Its `timeout` counts from when it starts, not from when you launched it.
-- `/tasks` lists it as **Waiting for a command slot**.
+- `/tasks` marks it **queued**, and its detail says **Waiting for a command slot**.
 
 Slots are shared fairly:
 
@@ -244,7 +244,7 @@ The following table lists common background task errors and how to fix them:
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `kill stops only bash and PowerShell commands and history:// reads or searches; <id> is a subagent. Stop it with subagent({ action: "quit", id: "<id>" }), which keeps it resumable.` | You passed a subagent task ID to `kill`. | Use `subagent({ action: "quit", id: "<id>" })` or `subagent({ action: "pause", id: "<id>" })` instead. |
-| A shell command says `Command is queued (task ...)` and doesn't start | Atomic already runs as many shell commands as `tasks.maxShellCommands` allows, or this session or subagent already runs its share (`tasks.maxShellCommandsPerSession`). | Wait: it starts by itself when one ends. To make room now, stop unused shells with `kill` or `/tasks`, or raise the setting and run `/reload`. |
+| A shell command says `Command is queued (task ...)` and doesn't start | Atomic already runs as many shell commands as `tasks.maxShellCommands` allows, or this session or subagent already runs its share (`tasks.maxShellCommandsPerSession`). | Wait: it starts by itself when one ends. To start it sooner, stop a shell you no longer need with `kill` or `/tasks`. A raised setting applies after Atomic restarts. `/reload` reads it too, but it also stops this session's background shells, queued ones included. |
 | `1024 commands from this session are already waiting for a free command slot` | This session queued 1,024 shell commands, the most one session queues. | Stop commands you no longer need with `kill` or `/tasks`, then run the command again. |
 | Atomic refuses a new `history://` scan | Your session already has 4 live `history://` reads or searches running. | Wait for one to finish, or stop one with `kill({ id: "history-N" })`. |
 | The footer says a notice has waited over 60 s | The session or subagent the notice is for is not taking messages yet. For example, it is waiting on a tool call's result, it is paused, or the session store is slow to save. | Let the session or subagent finish its current call, or continue a paused subagent. The notice arrives once, in order, and the line clears. |
