@@ -2875,21 +2875,32 @@ export async function readWindowsAttachment(
 
 /**
  * PowerShell that makes the worktree folder `mountPoint` refuse new files and folders for everyone (see the Windows
- * controller), then reads its rules back. Prints `DENIED` once a rule denying everyone (S-1-1-0) both is there (by
- * its SID, whatever the system's language),
- * `NOT_DENIED<tab>reason` otherwise, or `MOUNTED` when a volume is mounted there now (its own rules show at the path then;
- * the refusal is set on the folder all the same).
+ * controller), then reads the folder's own rules back. It works on the folder itself (`icacls /L`), also while a volume
+ * is mounted at it, but only on a plain folder or, when `imagePath` is given, a folder with that image's own volume
+ * mounted at it: a link, or another disk mounted there, is left alone. Prints `DENIED` once the folder's own rules
+ * (as icacls saves them, in SDDL, so by SID whatever the system's language) deny everyone both new files and new
+ * folders on the folder itself (not only on what it holds), else `NOT_DENIED<tab>reason`.
  */
-export function windowsRefuseNewEntriesScript(mountPoint: string): string {
+export function windowsRefuseNewEntriesScript(mountPoint: string, imagePath?: string): string {
 	// Errors don't stop it (Windows PowerShell 5.1 turns a native program's standard error into errors): what the
-	// folder's rules show afterwards decides.
+	// folder's own rules show afterwards decides.
 	return [
 		"$ErrorActionPreference = 'Continue'",
 		`$mp = ${psEscapeSingle(mountPoint)}`,
-		"$out = & icacls.exe $mp /deny '*S-1-1-0:(OI)(CI)(WD,AD)' 2>&1 | Out-String",
+		`$img = ${psEscapeSingle(imagePath ?? "")}`,
+		"function Kind { $item = Get-Item -LiteralPath $mp -Force -ErrorAction SilentlyContinue; if (-not $item) { return 'missing' }; if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { return 'folder' }; $part = @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $mp.TrimEnd('\\') } })[0]; if (-not $part) { return 'link' }; if (-not $img) { return 'other-volume' }; $location = (Get-Disk -Number $part.DiskNumber -ErrorAction SilentlyContinue).Location; if ($location -and [System.IO.Path]::GetFullPath($location) -ieq [System.IO.Path]::GetFullPath($img)) { return 'mounted' }; return 'other-volume' }",
+		"$before = Kind",
+		"if ($before -eq 'missing') { 'NOT_DENIED' + [char]9 + 'the folder isn''t there'; exit 0 }",
+		"if ($before -eq 'link') { 'NOT_DENIED' + [char]9 + 'it is a link, so Atomic left it alone'; exit 0 }",
+		"if ($before -eq 'other-volume') { 'NOT_DENIED' + [char]9 + 'a volume Atomic didn''t mount there is mounted at it, so Atomic left it alone'; exit 0 }",
+		"$out = & icacls.exe $mp /deny '*S-1-1-0:(OI)(CI)(WD,AD)' /L 2>&1 | Out-String",
 		"$code = $LASTEXITCODE",
-		"if ((Get-Item -LiteralPath $mp -Force).Attributes -band [System.IO.FileAttributes]::ReparsePoint) { 'MOUNTED'; exit 0 }",
-		"$denied = @((Get-Acl -LiteralPath $mp).Access | Where-Object { $_.AccessControlType -eq 'Deny' -and (([int]$_.FileSystemRights -band 6) -eq 6) -and $(try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-1-0' } catch { $false }) }).Count -gt 0",
+		"if ((Kind) -ne $before) { 'NOT_DENIED' + [char]9 + 'it turned into a link, or something else, while Atomic set its rules'; exit 0 }",
+		"$saved = Join-Path ([System.IO.Path]::GetTempPath()) ('atomic-rules-' + [guid]::NewGuid().ToString('N') + '.txt')",
+		"& icacls.exe $mp /save $saved /L 2>&1 | Out-Null",
+		"$sddl = ''; if (Test-Path -LiteralPath $saved) { $sddl = Get-Content -LiteralPath $saved -Raw -Encoding Unicode; Remove-Item -LiteralPath $saved -Force -ErrorAction SilentlyContinue }",
+		"$denied = $false",
+		"foreach ($ace in [regex]::Matches($sddl, '\\(D;([A-Z]*);([^;]*);[^;]*;[^;]*;([^;)]*)\\)')) { $flags = $ace.Groups[1].Value; $rights = $ace.Groups[2].Value; $sid = $ace.Groups[3].Value; if (@('WD', 'S-1-1-0') -notcontains $sid -or $flags -match 'IO') { continue }; $mask = 0; if ($rights -match '^0x') { $mask = [Convert]::ToInt32($rights.Substring(2), 16) } else { foreach ($r in [regex]::Matches($rights, '..')) { switch ($r.Value) { 'DC' { $mask = $mask -bor 2 } 'LC' { $mask = $mask -bor 4 } 'FA' { $mask = $mask -bor 6 } 'FW' { $mask = $mask -bor 6 } 'GA' { $mask = $mask -bor 6 } 'GW' { $mask = $mask -bor 6 } } } }; if (($mask -band 6) -eq 6) { $denied = $true } }",
 		"if ($denied) { 'DENIED' } else { 'NOT_DENIED' + [char]9 + ('icacls exited ' + $code + ': ' + (($out -split \"`r?`n\" | Where-Object { $_.Trim() }) -join ' ')) }",
 	].join("; ");
 }
@@ -2941,27 +2952,28 @@ function createWindowsMountController(): SnapshotMountController {
 	// on macOS and Linux. A program writing into the worktree by path while it is detached (during a save, after one
 	// that ended a session, or after a crash) gets "Access is denied" instead of writing where mounting the image again
 	// would hide it. The volume mounts at the folder all the same, and inside the mounted worktree its own permissions
-	// apply. An elevated Administrator whose backup and restore privileges are turned on can still write there; a save
-	// keeps what it finds beside the worktree.
+	// apply. A program with its backup or restore privilege turned on can still make a folder there (new files stay
+	// refused); a save keeps what it finds beside the worktree.
 	// Whether that took is read back from the folder's own rules; when it didn't, the mount or save goes on (a save
 	// still keeps beside the worktree what it finds there) and the reason is reported once (`unprotectedWorktreeFolder`).
-	const refuseNewEntries = async (mountPoint: string): Promise<void> => {
-		const res = await runPsRaw(windowsRefuseNewEntriesScript(mountPoint)).catch((error: unknown) => ({
+	/** Sets the refusal on `mountPoint` (also while `imagePath`'s own volume is mounted there); why not, when it didn't. */
+	const refuseNewEntries = async (mountPoint: string, imagePath?: string): Promise<string | undefined> => {
+		const res = await runPsRaw(windowsRefuseNewEntriesScript(mountPoint, imagePath)).catch((error: unknown) => ({
 			exitCode: 1,
 			stdout: "",
 			stderr: error instanceof Error ? error.message : String(error),
 		}));
 		const answer = res.stdout.trim().split(/\r?\n/u).at(-1) ?? "";
-		if (res.exitCode === 0 && (answer === "DENIED" || answer === "MOUNTED")) return;
-		const reason = answer.startsWith("NOT_DENIED\t")
+		if (res.exitCode === 0 && answer === "DENIED") return undefined;
+		return answer.startsWith("NOT_DENIED\t")
 			? answer.slice("NOT_DENIED\t".length).trim()
 			: res.stderr.trim().split(/\r?\n/u)[0] || `PowerShell exited ${res.exitCode}`;
-		noteUnprotectedFolder(mountPoint, reason);
 	};
 
 	const prepareMountPoint = async (mountPoint: string): Promise<void> => {
 		await prepareFolder(mountPoint);
-		await refuseNewEntries(mountPoint);
+		const unprotected = await refuseNewEntries(mountPoint);
+		if (unprotected !== undefined) noteUnprotectedFolder(mountPoint, unprotected);
 	};
 	const prepareFolder = async (mountPoint: string): Promise<void> => {
 		try {
@@ -3046,6 +3058,9 @@ function createWindowsMountController(): SnapshotMountController {
 		},
 
 		async unmount({ imagePath, mountPoint, force, forceWhenOnlyHeldBy, signal }) {
+			// The folder refuses new files from before the image leaves it, also a worktree an earlier version mounted
+			// without that: set on the folder itself while the worktree's own volume is still mounted there.
+			const unprotectedBefore = await refuseNewEntries(mountPoint, imagePath);
 			// This process's own current folder inside the worktree would keep the volume in use.
 			const previousCwd = process.cwd();
 			const movedOff = isSameOrInsidePath(mountPoint, previousCwd);
@@ -3097,7 +3112,10 @@ function createWindowsMountController(): SnapshotMountController {
 				throw windowsCommandFailure(`dismount VHDX "${imagePath}"`, res);
 			}
 			if (movedOff) cwdToRestoreByMount.set(resolve(mountPoint).toUpperCase(), previousCwd);
-			await refuseNewEntries(mountPoint);
+			if (unprotectedBefore !== undefined) {
+				const unprotected = await refuseNewEntries(mountPoint);
+				if (unprotected !== undefined) noteUnprotectedFolder(mountPoint, unprotected);
+			}
 			return holders.length > 0 ? { forcedWhileInUse: holders } : undefined;
 		},
 
