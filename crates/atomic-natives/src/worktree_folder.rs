@@ -22,6 +22,9 @@ mod platform;
 #[cfg(windows)]
 #[path = "worktree_folder/windows.rs"]
 mod platform;
+#[cfg(all(test, unix))]
+#[path = "worktree_folder/unix_tests.rs"]
+mod unix_tests;
 
 /// What went wrong, with the POSIX name of it.
 #[derive(Debug)]
