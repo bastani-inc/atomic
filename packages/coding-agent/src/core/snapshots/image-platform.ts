@@ -4209,7 +4209,8 @@ export async function remountAfterFailedRelease(
 		if (mountError instanceof SnapshotError && folderInUseRefusals.has(mountError)) {
 			return withMoreMessage(error, mountError.message, mountError);
 		}
-		const detail = mountError instanceof Error ? mountError.message : String(mountError);
+		// The reason ends a sentence here: a period of its own (Windows ends its messages with one) isn't doubled.
+		const detail = (mountError instanceof Error ? mountError.message : String(mountError)).replace(/\.+$/u, "");
 		const written = mountError instanceof Error ? writtenBeforeFailedMount.get(mountError) : undefined;
 		return withMoreMessage(
 			error,

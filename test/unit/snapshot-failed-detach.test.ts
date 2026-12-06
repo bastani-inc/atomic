@@ -57,7 +57,7 @@ function worktree(options: {
 	const controller: SnapshotMountController = {
 		async mount() {
 			steps.push("mount");
-			if (options.mountFails) throw new Error("Mount-DiskImage: The process cannot access the file");
+			if (options.mountFails) throw new Error("Mount-DiskImage: The process cannot access the file.");
 			renameSync(mountPoint, covered);
 			renameSync(top, mountPoint);
 			mounted = true;
@@ -125,8 +125,9 @@ describe("a save whose detach fails", () => {
 			assert.equal(error.code, "busy");
 			assert.match(
 				error.message,
-				/mounting it again at ".+" failed: Mount-DiskImage: The process cannot access the file/u,
+				/mounting it again at ".+" failed: Mount-DiskImage: The process cannot access the file\. /u,
 			);
+			assert.doesNotMatch(error.message, /\.\./u, "a reason that ends with a period gets no second one");
 			assert.match(error.message, /atomic snapshots restore --chain c --into /u);
 			return true;
 		});
