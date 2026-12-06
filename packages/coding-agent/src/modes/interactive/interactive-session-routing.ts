@@ -61,9 +61,10 @@ export async function askToRestoreFiles(mode: InteractiveModeBase, entryId: stri
 export function showFilesRestoreOutcome(
 	mode: InteractiveModeBase,
 	result: { readonly filesRestored?: RestoreFilesReport; readonly filesRestoreError?: FilesRestoreError },
+	after: "move" | "fork" = "move",
 ): void {
 	if (result.filesRestored !== undefined) {
-		const text = restoreFilesResultText(result.filesRestored);
+		const text = restoreFilesResultText(result.filesRestored, after);
 		if (result.filesRestored.status === "restored-with-differences") mode.showWarning(text);
 		else mode.showStatus(text);
 	} else if (result.filesRestoreError !== undefined) {
@@ -71,7 +72,7 @@ export function showFilesRestoreOutcome(
 		mode.showError(
 			previousGeneration === undefined
 				? `The files weren't restored, and nothing in the worktree changed: ${message}`
-				: `Restoring the files stopped part way: ${message.replace(/\.?$/u, ".")} The next session that opens in this worktree finishes the restore. ${restoreFilesUndoText(previousGeneration)}`,
+				: `Restoring the files stopped part way: ${message.replace(/\.?$/u, ".")} The next session that opens in this worktree finishes the restore. ${restoreFilesUndoText(previousGeneration, after)}`,
 		);
 	}
 }

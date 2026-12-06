@@ -451,7 +451,7 @@ InteractiveModeBase.prototype.showUserMessageSelector = async function (this: In
 						prompt.setText(mergeRestoredDraft(result.selectedText ?? "", prompt.getExpandedText()));
 					} else this.editor.setText(result.selectedText ?? "");
 					this.showStatus("Forked to new session");
-					showFilesRestoreOutcome(this, result);
+					showFilesRestoreOutcome(this, result, "fork");
 				} catch (error: unknown) {
 					this.showError(error instanceof Error ? error.message : String(error));
 				}
