@@ -1267,11 +1267,21 @@ export const CONTAINER_MOUNT_FIX =
 
 /** How to give a container a loop device when every one it was given is in use on the host. */
 const MORE_LOOP_DEVICES_FIX =
-	"Give the container the host's next free loop device as well: on the host, `sudo losetup -f` prints it and creates it if it doesn't exist yet (for example /dev/loop8); add it to the container's flags with --device /dev/loop8. Or free one on the host with `sudo losetup -d /dev/loopN`.";
+	"Give the container the host's next free loop device as well: on the host, `sudo losetup -f` prints it and creates it if it doesn't exist yet (for example /dev/loop8); add it to the container's flags with --device /dev/loop8.";
+
+/** The major and minor numbers of a device number (`st_dev` or `st_rdev`), as Linux encodes them. */
+function deviceNumbers(dev: bigint): { readonly major: bigint; readonly minor: bigint } {
+	return {
+		major: ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn),
+		minor: (dev & 0xffn) | ((dev >> 12n) & ~0xffn),
+	};
+}
 
 /**
- * The loop devices (`/dev/loopN`) this container was given, each with whether the host uses it: `/sys/block` shows the
- * host's loop devices, and one in use has a backing file. `busy` is `undefined` when that can't be read.
+ * The loop devices this container was given, each with whether the host uses it. A `/dev/loopN` name proves nothing
+ * (a container's device mappings can rename a device, and a plain file can have that name), so each must be a block
+ * device, and its device number is looked up in the host's `/sys/dev/block`. There, a loop device in use has a backing
+ * file and one not in use has none. `busy` is `undefined` when sysfs doesn't show it as a loop device, or can't be read.
  */
 async function containerLoopDevices(): Promise<readonly { readonly index: number; readonly busy?: boolean }[]> {
 	const names = await readdir("/dev").catch(() => [] as string[]);
@@ -1279,9 +1289,20 @@ async function containerLoopDevices(): Promise<readonly { readonly index: number
 	for (const name of names) {
 		const index = /^loop(\d+)$/u.exec(name)?.[1];
 		if (index === undefined) continue;
-		const busy = await readFile(`/sys/block/${name}/loop/backing_file`, "utf8").then(
-			(backing) => backing.trim() !== "",
-			(error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? false : undefined),
+		const device = await stat(`/dev/${name}`, { bigint: true }).catch(() => undefined);
+		if (device === undefined || !device.isBlockDevice()) continue;
+		const { major, minor } = deviceNumbers(device.rdev);
+		const loopDir = `/sys/dev/block/${major}:${minor}/loop`;
+		const busy = await readFile(`${loopDir}/backing_file`, "utf8").then(
+			(backing) => (backing.trim() !== "" ? true : undefined),
+			async (error: NodeJS.ErrnoException) =>
+				error.code === "ENOENT" &&
+				(await stat(loopDir).then(
+					(folder) => folder.isDirectory(),
+					() => false,
+				))
+					? false
+					: undefined,
 		);
 		loops.push({ index: Number(index), ...(busy !== undefined ? { busy } : {}) });
 	}
@@ -1668,8 +1689,7 @@ async function isLinuxMountPointMounted(mountPoint: string): Promise<boolean> {
 
 /** The backing file of the loop device whose device number is `dev` (an `st_dev`), or `undefined` for any other device. */
 async function loopBackingFileOfDevice(dev: bigint): Promise<string | undefined> {
-	const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn);
-	const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
+	const { major, minor } = deviceNumbers(dev);
 	const backing = await readFile(`/sys/dev/block/${major}:${minor}/loop/backing_file`, "utf8").catch(() => "");
 	return backing.trim() === "" ? undefined : backing.trim();
 }

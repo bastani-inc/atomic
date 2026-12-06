@@ -468,7 +468,8 @@ export function resolveSnapshotStorageConfig(
 
 	const requireStorage = options.requireStorageWhenEnabled ?? true;
 	if (on && storageError !== undefined && requireStorage) {
-		throw storageError;
+		// The same words as `snapshotStorageError`: who turned snapshots on, and where an unusable URL came from.
+		throw storageError.code === "no-storage" ? storageError : storageUnusableError(storageError, onSource);
 	}
 
 	const baseStoragePicked = pick("baseStorage");

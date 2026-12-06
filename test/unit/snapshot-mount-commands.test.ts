@@ -39,8 +39,15 @@ const sysBlock = vi.hoisted(() => ({
 	loops: undefined as Record<string, { path: string } | { code: string }> | undefined,
 }));
 
-/** The loop devices /dev seems to hold while a test sets them, as in a container given some of the host's. */
-const devFolder = vi.hoisted(() => ({ loops: undefined as string[] | undefined }));
+/**
+ * While a test sets them: the `/dev/loopN` entries a container seems to have (a block device with its major and minor
+ * numbers, or a plain file of that name), and what the host's `/sys/dev/block/MAJOR:MINOR/loop` shows for each device
+ * number (a backing file when in use, `unbound` when not, or an error code). A number not listed has no sysfs entry.
+ */
+const devFolder = vi.hoisted(() => ({
+	loops: undefined as Record<string, { block: [number, number] } | { file: true }> | undefined,
+	sysfs: {} as Record<string, { backing: string } | "unbound" | { code: string }>,
+}));
 
 // The commands run through fake tools, so the Linux controller's host check must see a host that can loop-mount images
 // (a loop device and CAP_SYS_ADMIN), whatever this machine or CI container has.
@@ -50,6 +57,30 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		path === "/dev/loop-control"
 			? actual.lstat("/dev/null")
 			: (actual.lstat as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.lstat;
+	const notFound = (path: string) => Promise.reject(Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" }));
+	/** What the stand-in /dev and /sys/dev/block give for `path`, or `undefined` to ask the real file system. */
+	const containerDevice = (path: string): Promise<unknown> | undefined => {
+		if (devFolder.loops === undefined) return undefined;
+		const loop = /^\/dev\/(loop\d+)$/u.exec(path)?.[1];
+		if (loop !== undefined) {
+			const entry = devFolder.loops[loop];
+			if (entry === undefined) return notFound(path);
+			const rdev = "block" in entry ? BigInt((entry.block[0] << 8) | entry.block[1]) : 0n;
+			return Promise.resolve({ isBlockDevice: () => "block" in entry, isDirectory: () => false, rdev });
+		}
+		const sys = /^\/sys\/dev\/block\/(\d+:\d+)\/loop(\/backing_file)?$/u.exec(path);
+		if (sys === null) return undefined;
+		const entry = devFolder.sysfs[sys[1]!];
+		if (entry === undefined) return notFound(path);
+		if (typeof entry === "object" && "code" in entry) {
+			return Promise.reject(Object.assign(new Error(`${entry.code}: ${path}`), { code: entry.code }));
+		}
+		if (sys[2] === undefined) return Promise.resolve({ isDirectory: () => true, isBlockDevice: () => false });
+		return entry === "unbound" ? notFound(path) : Promise.resolve(`${entry.backing}\n`);
+	};
+	const stat = ((path: Parameters<typeof actual.stat>[0], ...rest: unknown[]) =>
+		containerDevice(String(path)) ??
+		(actual.stat as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.stat;
 	const backingFile = (path: string): Promise<string> | undefined => {
 		const loop = /^\/sys\/block\/(loop\d+)\/loop\/backing_file$/u.exec(path)?.[1];
 		const entry = loop === undefined ? undefined : sysBlock.loops?.[loop];
@@ -63,14 +94,15 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			: path === "/proc/self/attr/apparmor/current" && appArmor.label !== undefined
 				? Promise.resolve(`${appArmor.label}\n`)
 				: (backingFile(String(path)) ??
+					containerDevice(String(path)) ??
 					(actual.readFile as (...args: unknown[]) => unknown)(path, ...rest))) as typeof actual.readFile;
 	const readdir = ((path: Parameters<typeof actual.readdir>[0], ...rest: unknown[]) =>
 		path === "/sys/block" && sysBlock.loops !== undefined
 			? Promise.resolve(["sda", ...Object.keys(sysBlock.loops)])
 			: path === "/dev" && devFolder.loops !== undefined
-				? Promise.resolve(["null", "loop-control", ...devFolder.loops])
+				? Promise.resolve(["null", "loop-control", ...Object.keys(devFolder.loops)])
 				: (actual.readdir as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.readdir;
-	return { ...actual, lstat, readFile, readdir };
+	return { ...actual, lstat, readFile, readdir, stat };
 });
 
 const tempDirs: string[] = [];
@@ -276,7 +308,7 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		const busy = `mount: ${mountPoint}: /dev/loop5 already mounted or mount point busy.\n       dmesg(1) may have more information after failed mount system call.`;
 		const saved = process.env.container;
 		process.env.container = "docker";
-		devFolder.loops = [];
+		devFolder.loops = {};
 		try {
 			respond("mount", { code: 32, stderr: `${noLoopNodes}\n` });
 			await assert.rejects(
@@ -337,14 +369,18 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		const mountPoint = join(dir, "mnt");
 		const setupFailed = `mount: ${mountPoint}: failed to setup loop device for ${imagePath}.`;
 		const fix =
-			"Give the container the host's next free loop device as well: on the host, `sudo losetup -f` prints it and creates it if it doesn't exist yet (for example /dev/loop8); add it to the container's flags with --device /dev/loop8. Or free one on the host with `sudo losetup -d /dev/loopN`.";
-		const eight = Array.from({ length: 8 }, (_, i) => `loop${i}`);
+			"Give the container the host's next free loop device as well: on the host, `sudo losetup -f` prints it and creates it if it doesn't exist yet (for example /dev/loop8); add it to the container's flags with --device /dev/loop8.";
+		const someHave = (devices: string) =>
+			`This container has loop devices (${devices}), but mount couldn't set one up for the worktree image (${setupFailed}), as when the host already uses each of them. ${fix}`;
 		const saved = process.env.container;
 		process.env.container = "docker";
 		try {
-			devFolder.loops = eight;
-			sysBlock.loops = Object.fromEntries(eight.map((name) => [name, { path: `/var/lib/images/${name}.img` }]));
 			respond("mount", { code: 32, stderr: `${setupFailed}\n` });
+			// Eight block devices, and the host's sysfs shows each of their device numbers as a loop device in use.
+			devFolder.loops = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`loop${i}`, { block: [7, i] }]));
+			devFolder.sysfs = Object.fromEntries(
+				Array.from({ length: 8 }, (_, i) => [`7:${i}`, { backing: `/var/lib/images/${i}.img` }]),
+			);
 			await assert.rejects(
 				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
 				snapshotErrorWith(
@@ -352,19 +388,34 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 					`Every loop device this container has (/dev/loop0 to /dev/loop7) is in use, so mount couldn't set one up for the worktree image (${setupFailed}). ${fix}`,
 				),
 			);
-			// One that can't be told in use, among devices that aren't in a row: it says what the container has.
-			devFolder.loops = ["loop0", "loop2"];
-			sysBlock.loops = { loop0: { path: "/var/lib/images/a.img" }, loop2: { code: "EACCES" } };
+			// A name doesn't make a device: /dev/loop1 maps the host's 7:12, which sysfs doesn't show, so it can't be
+			// told in use.
+			devFolder.loops = { loop0: { block: [7, 9] }, loop1: { block: [7, 12] } };
+			devFolder.sysfs = { "7:9": { backing: "/var/lib/images/a.img" } };
+			await assert.rejects(
+				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+				snapshotErrorWith("privileges", someHave("/dev/loop0 to /dev/loop1")),
+			);
+			// One the host shows not in use, among devices that aren't in a row.
+			devFolder.loops = { loop0: { block: [7, 0] }, loop2: { block: [7, 2] } };
+			devFolder.sysfs = { "7:0": { backing: "/var/lib/images/a.img" }, "7:2": "unbound" };
+			await assert.rejects(
+				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
+				snapshotErrorWith("privileges", someHave("/dev/loop0, /dev/loop2")),
+			);
+			// A plain file named like a loop device isn't one: the container has none.
+			devFolder.loops = { loop3: { file: true } };
+			devFolder.sysfs = {};
 			await assert.rejects(
 				controller.mount({ imagePath, mountPoint, format: "xfs-raw" }),
 				snapshotErrorWith(
 					"privileges",
-					`This container has loop devices (/dev/loop0, /dev/loop2), but mount couldn't set one up for the worktree image (${setupFailed}), as when the host already uses each of them. ${fix}`,
+					/^This container has \/dev\/loop-control but not the loop devices themselves \(\/dev\/loop0 and so on\)/u,
 				),
 			);
 		} finally {
 			devFolder.loops = undefined;
-			sysBlock.loops = undefined;
+			devFolder.sysfs = {};
 			if (saved === undefined) delete process.env.container;
 			else process.env.container = saved;
 		}

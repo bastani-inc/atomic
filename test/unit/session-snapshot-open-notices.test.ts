@@ -15,6 +15,7 @@ import {
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotMountController,
 	type SnapshotSdkOptions,
+	saveSnapshot,
 } from "@bastani/atomic";
 import { registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test } from "vitest";
@@ -260,10 +261,20 @@ describe("the one notice a session shows about its worktree snapshot when it ope
 		);
 		assert.equal(event.report.status, "conversation-only");
 		if (event.report.status === "conversation-only") assert.equal(event.report.error?.code, "bad-storage-url");
-		assert.match(
-			event.notice ?? "",
-			/^Snapshots are turned on by the SDK option snapshots\.on, but the snapshot storage from the SDK option snapshots\.storage can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme \(bad-storage-url\)\. .+ To turn snapshots off instead: pass snapshots\.on: false\.$/u,
-		);
+		const unusable =
+			/^Snapshots are turned on by the SDK option snapshots\.on, but the snapshot storage from the SDK option snapshots\.storage can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme \(bad-storage-url\)\. .+ To turn snapshots off instead: pass snapshots\.on: false\.$/u;
+		assert.match(event.notice ?? "", unusable);
+
+		// A save, which needs storage, refuses with the same words and the same code.
+		const saved = await saveSnapshot({
+			cwd: ws.cwd,
+			agentDir: ws.agentDir,
+			env: {},
+			snapshots: { ...ws.snapshots, storage: "foo://x" },
+		});
+		assert.equal(saved.saved, false);
+		assert.equal(saved.error?.code, "bad-storage-url");
+		assert.match(saved.error?.message ?? "", unusable);
 	});
 
 	test("snapshots on in a folder that is not a snapshot worktree say how to make one, and a worktree with nothing saved says nothing", async () => {
