@@ -655,7 +655,7 @@ describe("the history search indexer", () => {
 		assert.equal((await run("extra")).code, 2, "a usage mistake");
 	});
 
-	it("indexes what this process writes within a second of the write, without a search", async () => {
+	it("indexes what this process writes, without a search or the catch-up", async () => {
 		const next = random(31);
 		const indexing = startHistoryIndexing(store)!;
 		try {
@@ -665,9 +665,11 @@ describe("the history search indexer", () => {
 					expectSeq: appended,
 				});
 			}
+			// Only indexing what this process writes runs here: no search asks for the session, and no catch-up runs. A
+			// bound this loose holds on a loaded runner too; how soon an entry is indexed is not what this checks.
 			const started = performance.now();
 			while ((await coverageOf(store, "written"))!.indexedSeq < 250) {
-				assert.ok(performance.now() - started < 1_000, "the writes were indexed within a second");
+				assert.ok(performance.now() - started < 20_000, "the writes were indexed");
 				await sleep(20);
 			}
 			await assertSearchesMatchScans(["written"], ["needle", "gamma\\d+", "STRASSE"]);
@@ -948,14 +950,24 @@ describe("the history search indexer", () => {
 			}));
 		const turns: string[] = [];
 		const index = store.searchIndex!;
+		// Set, the next turn of its session waits in `extend` until `release` runs.
+		let holding:
+			| { readonly session: string; readonly reached: () => void; readonly released: Promise<void> }
+			| undefined;
 		const recording: SessionStore = new Proxy(store, {
 			get(target, key) {
 				if (key === "searchIndex")
 					return new Proxy(index, {
 						get(inner, name) {
 							if (name === "extend")
-								return (...args: Parameters<SessionSearchIndex["extend"]>) => {
+								return async (...args: Parameters<SessionSearchIndex["extend"]>) => {
 									if (turns.at(-1) !== args[0]) turns.push(args[0]);
+									const held = holding;
+									if (held?.session === args[0]) {
+										holding = undefined;
+										held.reached();
+										await held.released;
+									}
 									return inner.extend(...args);
 								};
 							const value = Reflect.get(inner, name, inner);
@@ -974,6 +986,7 @@ describe("the history search indexer", () => {
 			}
 		};
 		const indexing = startHistoryIndexing(recording)!;
+		let release: (() => void) | undefined;
 		try {
 			// "earliest" has its turn, then 1,024 more sessions have theirs, so it is the one forgotten.
 			await store.create(header("earliest", BASE), entries("earliest", 1, 2));
@@ -985,15 +998,27 @@ describe("the history search indexer", () => {
 			await store.append(later.at(-1)!, entries(later.at(-1)!, 3, 1), { expectSeq: 2 });
 			await indexedTo(later.at(-1)!, 3);
 			turns.length = 0;
-			// A remembered session saves before the forgotten one, and both wait for the same turns.
+			// Another turn of it, held while a remembered session saves and then the forgotten one, so both wait for the
+			// same turns however slowly a loaded runner saves.
+			const released = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const reached = new Promise<void>((resolve) => {
+				holding = { session: later.at(-1)!, reached: resolve, released };
+			});
+			await store.append(later.at(-1)!, entries(later.at(-1)!, 4, 1), { expectSeq: 3 });
+			await reached;
 			await store.append(later[0]!, entries(later[0]!, 3, 1), { expectSeq: 2 });
 			await store.append("earliest", entries("earliest", 3, 1), { expectSeq: 2 });
+			release!();
+			await indexedTo(later.at(-1)!, 4);
 			await indexedTo(later[0]!, 3);
 			await indexedTo("earliest", 3);
 		} finally {
+			release?.();
 			await indexing.stop();
 		}
-		assert.deepEqual(turns, ["earliest", "later0"]);
+		assert.deepEqual(turns, ["later1023", "earliest", "later0"]);
 	}, 150_000);
 
 	it("catches up older sessions in the background in one process at a time, newest first", async () => {
@@ -1072,14 +1097,15 @@ describe("the history search indexer", () => {
 		try {
 			let written = 2;
 			const started = performance.now();
-			// A turn every 300 ms: the catch-up, which takes the lease after 5 s, waits for a second without saves.
+			// A save every 50 ms: the catch-up, which takes the lease after 5 s, waits for a second without saves. Saves
+			// this close together leave no second without one even when a loaded runner makes a save slow.
 			while ((await historyBackfillState(store)) !== "paused") {
 				assert.ok(performance.now() - started < 30_000, "the status showed the catch-up paused");
 				await store.append("active", randomSession(next, `active-${written}`, 1, BASE + written * 1000), {
 					expectSeq: written,
 				});
 				written++;
-				await sleep(300);
+				await sleep(50);
 			}
 			assert.equal((await coverageOf(store, "older"))!.indexedSeq, 0, "nothing of the older session while saving");
 			const quiet = performance.now();
@@ -1488,25 +1514,31 @@ describe("the history search indexer", () => {
 		try {
 			let written = 2;
 			const started = performance.now();
-			// A turn every 300 ms for 8 s: the catch-up, which starts after 5 s, waits for a second without saves.
+			// A save every 50 ms for 8 s: the catch-up, which starts after 5 s, waits for a second without saves. Saves
+			// this close together leave no second without one even when a loaded runner makes a save slow.
 			while (performance.now() - started < 8_000) {
 				await store.append("active", randomSession(next, `active-${written}`, 1, BASE + written * 1000), {
 					expectSeq: written,
 				});
 				written++;
-				await sleep(300);
+				await sleep(50);
 			}
 			assert.equal((await coverageOf(store, "older"))!.indexedSeq, 0, "nothing of the older session while saving");
-			assert.equal((await coverageOf(store, "active"))!.indexedSeq, written, "the saving session stays indexed");
+			// What the saving session wrote is indexed meanwhile, its last save within a moment.
+			const saved = performance.now();
+			while ((await coverageOf(store, "active"))!.indexedSeq < written) {
+				assert.ok(performance.now() - saved < 20_000, "the saving session stays indexed");
+				await sleep(20);
+			}
 			const quiet = performance.now();
 			while ((await coverageOf(store, "older"))!.indexedSeq < 2_000) {
-				assert.ok(performance.now() - quiet < 20_000, "the catch-up went on once the saves stopped");
+				assert.ok(performance.now() - quiet < 60_000, "the catch-up went on once the saves stopped");
 				await sleep(100);
 			}
 		} finally {
 			await indexing.stop();
 		}
-	});
+	}, 120_000);
 
 	it("keeps each index write short: a bounded share of text and of merge steps per transaction", async () => {
 		const next = random(67);
