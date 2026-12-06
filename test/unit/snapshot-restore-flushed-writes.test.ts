@@ -19,6 +19,7 @@ import {
 	createMockMount,
 	createSnapshotSandbox,
 	type MockMountOptions,
+	mountFolderOlderThanRestore,
 	prepareTestBase,
 	readImageSlice,
 	removeSnapshotSandboxes,
@@ -59,6 +60,7 @@ describe("restore re-checks the worktree right before replacing it", () => {
 	test("keeps writes that reached the image while it was being unmounted", async () => {
 		const env = await savedChain();
 		const mountB = env.sandbox.mount("b");
+		await mountFolderOlderThanRestore(mountB);
 		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 		writeImageBlock(env.imageA, BLOCK * 7, 0xc7);
@@ -89,6 +91,7 @@ describe("restore re-checks the worktree right before replacing it", () => {
 	test("reports writes flushed during unmount without throwing when the open is automatic", async () => {
 		const env = await savedChain();
 		const mountB = env.sandbox.mount("b");
+		await mountFolderOlderThanRestore(mountB);
 		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 		writeImageBlock(env.imageA, BLOCK * 7, 0xc7);

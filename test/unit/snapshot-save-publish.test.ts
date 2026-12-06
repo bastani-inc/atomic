@@ -36,6 +36,7 @@ import {
 	createMockMount,
 	createSnapshotSandbox,
 	type MockMountOptions,
+	mountFolderOlderThanRestore,
 	prepareTestBase,
 	readImageSlice,
 	removeSnapshotSandboxes,
@@ -291,6 +292,7 @@ describe("a worktree behind a head that moved on this machine", () => {
 		assert.equal(gen2.saved, true, gen2.saved ? "" : gen2.error.message);
 		// Restoring generation 1 into another folder of this machine publishes it as generation 3.
 		const r1 = env.sandbox.mount("r1");
+		await mountFolderOlderThanRestore(r1);
 		const rolled = await restoreSnapshot({ cwd: r1, chain: CHAIN, generation: 1, ...env.common });
 		assert.equal(rolled.status, "restored");
 		const headUpdatedAt = (await listSnapshotGenerations({ cwd: r1, chain: CHAIN, ...env.common })).head?.updatedAt;
