@@ -67,26 +67,32 @@ function powerShellScript(
 	const windowsPowerShell = win32.basename(shell).toLowerCase() === "powershell.exe";
 	const setup = commandStart === undefined ? "" : command.slice(0, commandStart);
 	const own = commandStart === undefined ? command : command.slice(commandStart);
-	// Windows PowerShell shows a thrown parse error at the throw; its message already says where in the command.
+	// Windows PowerShell shows a thrown parse error at the throw; its message already says where in the command, and the
+	// script then exits 1 without running anything.
 	const parseFailure = windowsPowerShell
-		? "$Host.UI.WriteErrorLine([System.Management.Automation.ParseException]::new($__atomicErrors).Message); exit 1"
+		? "$Host.UI.WriteErrorLine([System.Management.Automation.ParseException]::new($__atomicErrors).Message); return"
 		: "throw [System.Management.Automation.ParseException]::new($__atomicErrors)";
 	return [
 		SCRIPT_PREFIX,
 		...(termRestore === undefined ? [] : [termRestore]),
 		...(setup === "" ? [] : [`. ([ScriptBlock]::Create(${oneLineText(setup)}))`]),
-		`$__atomicOk = $true; $__atomicErrors = $null; $__atomicText = ${oneLineText(own)}`,
-		// The command by itself first: a line that records the last statement's success would complete an unfinished one.
-		"$__atomicAst = [System.Management.Automation.Language.Parser]::ParseInput($__atomicText, [ref]$null, [ref]$__atomicErrors)",
-		`if ($__atomicErrors.Count) { ${parseFailure} }`,
-		"if ($__atomicAst.EndBlock.Unnamed -and -not ($__atomicAst.BeginBlock -or $__atomicAst.ProcessBlock -or $__atomicAst.DynamicParamBlock)) { " +
-			'Invoke-Command -NoNewScope -ScriptBlock ([ScriptBlock]::Create($__atomicText + "`n`$__atomicOk = `$?")) } ' +
+		`$__atomicOk = $true; $__atomicText = ${oneLineText(own)}`,
+		// Which script block runs, and how, decided in a scope of its own without strict mode, which a setup line may turn
+		// on: a block the command lacks reads as nothing there, as CleanBlock does before PowerShell 7.3.
+		"$__atomicRun = & { Set-StrictMode -Off; $__atomicErrors = $null; " +
+			// The command by itself first: a line that records the last statement's success would complete an unfinished one.
+			"$ast = [System.Management.Automation.Language.Parser]::ParseInput($__atomicText, [ref]$null, [ref]$__atomicErrors); " +
+			`if ($__atomicErrors.Count) { ${parseFailure} }; ` +
+			"if ($ast.EndBlock.Unnamed -and -not ($ast.BeginBlock -or $ast.ProcessBlock -or $ast.DynamicParamBlock)) { " +
+			'[ScriptBlock]::Create($__atomicText + "`n`$__atomicOk = `$?"); $true } ' +
 			// No statement can follow named blocks (`begin`, `process`, `end`), and Invoke-Command runs only a script block
 			// without them: the success is recorded at the end of the last of them that runs (`clean`, since PowerShell 7.3,
 			// runs after `end`), and the command is dot-sourced.
-			"elseif ($__atomicLast = ($__atomicAst.CleanBlock, $__atomicAst.EndBlock, $__atomicAst.ProcessBlock, $__atomicAst.BeginBlock -ne $null)[0]) { " +
-			'. ([ScriptBlock]::Create($__atomicText.Insert($__atomicLast.Extent.EndOffset - 1, "`n`$__atomicOk = `$?`n"))) } ' +
-			"else { . $__atomicAst.GetScriptBlock() }",
+			"elseif ($last = ($ast.CleanBlock, $ast.EndBlock, $ast.ProcessBlock, $ast.BeginBlock -ne $null)[0]) { " +
+			'[ScriptBlock]::Create($__atomicText.Insert($last.Extent.EndOffset - 1, "`n`$__atomicOk = `$?`n")); $false } ' +
+			"else { $ast.GetScriptBlock(); $false } }",
+		"if ($null -eq $__atomicRun) { exit 1 }",
+		"if ($__atomicRun[1]) { Invoke-Command -NoNewScope -ScriptBlock $__atomicRun[0] } else { . $__atomicRun[0] }",
 		windowsPowerShell ? WINDOWS_POWERSHELL_EXIT : POWERSHELL_EXIT,
 	].join("; ");
 }

@@ -126,6 +126,17 @@ describe.runIf(shells.length > 0).each(shells.length > 0 ? shells : ["pwsh"])("P
 		60_000,
 	);
 
+	test("a setup that turns on strict mode still runs the command, named blocks too", async () => {
+		chosen.path = shell;
+		const setup = "Set-StrictMode -Version Latest\n";
+
+		const plain = await run(`${setup}Write-Output plain`, setup.length);
+		const named = await run(`${setup}begin { 'start' }`, setup.length);
+
+		expect([plain.exitCode, plain.output]).toEqual([0, "plain\n"]);
+		expect([named.exitCode, named.output]).toEqual([0, "start\n"]);
+	}, 60_000);
+
 	test("a parse error points into the command, and nothing in it runs", async () => {
 		chosen.path = shell;
 
