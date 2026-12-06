@@ -545,6 +545,39 @@ describe("background removal of snapshot data from older versions", () => {
 		}
 	});
 
+	test("without a progress table, the last clean walk is kept in memory, so blob removal goes on over later passes", async () => {
+		const db = await openLegacyStore();
+		try {
+			await db.exec("DROP TABLE snapshot_index_sources");
+			const quietIso = new Date(Date.now() - 2 * LEGACY_SWEEP_QUIET_WINDOW_MS).toISOString();
+			for (const id of ["a", "b"]) {
+				await insertLegacySession(db, id, quietIso);
+				await insertMessageEntry(db, id, 1);
+				await insertMessageEntry(db, id, 2);
+			}
+			const anHourAgo = Math.floor(Date.now() / 1000) - 3_600;
+			for (let blob = 1; blob <= 3; blob += 1) await insertLegacyBlob(db, blobHash(blob), anHourAgo);
+			const pass = (maxScanPages: number) =>
+				sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {
+					graceSeconds: 1,
+					scanPageSize: 2,
+					maxScanPages,
+					maxBlobsPerPass: 1,
+				});
+
+			const whole = await pass(3);
+			assert.equal(whole.scannedRows, 4, "a whole walk, ended clean");
+			assert.equal(whole.deletedBlobs, 1);
+			// A walk that reads only new rows, then the first page of the whole walk after it.
+			assert.deepEqual([(await pass(1)).deletedBlobs, await countRows(db, "snapshot_blobs")], [1, 1]);
+			const firstPage = await pass(1);
+			assert.equal(firstPage.scannedRows, 2);
+			assert.deepEqual([firstPage.deletedBlobs, await countRows(db, "snapshot_blobs")], [1, 0]);
+		} finally {
+			await db.close();
+		}
+	});
+
 	test("an old entry written into the row order of deleted rows keeps its blob, on SQLite where row orders are reused", async () => {
 		const db = await openLegacyStore();
 		try {
