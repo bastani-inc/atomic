@@ -40,6 +40,8 @@ export type TaskDetailContent = {
 	activityOmitted?: boolean;
 	/** The tasks the detail's task is listed with: only a subagent's latest attempt among them names its resume id. */
 	tasks?: readonly TaskRecord[];
+	/** Why a shell command still waits for a free command slot. */
+	queued?: string;
 };
 
 export function taskDetailSummary(task: TaskRecord): string {
@@ -127,6 +129,7 @@ export class TaskDetail implements Component {
 				...wrapTextWithAnsi(theme.fg("error", displayMultiline(task.execution.result.message)), Math.max(1, width)),
 			);
 		}
+		if (task.execution.kind === "queued" && this.content.queued) section("Why it waits", this.content.queued, 5);
 		if (task.execution.kind !== "settled" && task.attention.kind === "input-needed")
 			section("Input needed", task.attention.prompt, 5);
 		if (task.execution.kind !== "settled" && task.attention.kind === "no-recent-activity")
