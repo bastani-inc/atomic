@@ -416,6 +416,7 @@ const pty = startPty({
 	env: {
 		...atomicEnv,
 		SMOKE_PROBE_FILE: join(out, "probe.jsonl"),
+		ATOMIC_D3_PROBE: join(out, "d3-queue.jsonl"),
 		// Each Atomic process writes a "start" record here: the engine check counts the engine's.
 		ATOMIC_EVENT_LOOP_BLOCK_MS: "50",
 		ATOMIC_EVENT_LOOP_BLOCK_STACKS: "0",

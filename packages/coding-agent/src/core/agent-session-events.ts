@@ -1,4 +1,5 @@
 import type { AgentEvent, AgentMessage } from "@bastani/atomic-agent-core";
+import { d3Probe } from "./d3-probe.ts";
 import type { AssistantMessage, Message, TextContent, ToolResultMessage } from "@bastani/atomic-ai/compat";
 import { cleanupSessionResources } from "@bastani/atomic-ai/compat";
 import { isPostToolPreflightFailure } from "./agent-session-auto-compaction.ts";
@@ -290,6 +291,7 @@ export function _handleAgentEvent(this: AgentSession, received: AgentEvent): Pro
 	}
 	// What the run took from the queue and never started is queued again before anything settles on the queue.
 	if (event.type === "agent_end") requeueQueuedMessagesNotStarted(this, event);
+	if (event.type === "message_end" || event.type === "agent_end") d3Probe(`event.${event.type}`, event.type === "message_end" ? [event.message] : event.messages);
 	const awaitProtectedPersistence =
 		event.type === "message_end" && event.message.role === "custom"
 			? markProtectedStreamingCustomMessageConsumed(this, event.message)

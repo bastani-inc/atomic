@@ -1,4 +1,5 @@
 import {
+import { appendFileSync } from "node:fs";
 	type AssistantMessage,
 	type ClientIdentity,
 	createInitialSystemMessage,
@@ -164,6 +165,24 @@ export interface AgentOptions {
 	 * credentials a provider echoed. Called once per text a message gets; without it, the text is kept as written.
 	 */
 	redactErrorText?: RedactErrorText;
+}
+
+
+// D3 probe (not for merge): what happens to each queued message that carries a smoke progress update.
+const D3_PROBE_FILE = typeof process === "undefined" ? undefined : process.env.ATOMIC_D3_PROBE;
+export function d3Probe(event: string, messages: readonly unknown[], extra: Record<string, unknown> = {}): void {
+	if (!D3_PROBE_FILE) return;
+	for (const message of messages) {
+		const record = message as { role?: string; customType?: string; content?: unknown };
+		const match = /SMOKE-PROGRESS (s\d+g\d+) (\d+)/.exec(JSON.stringify(record?.content ?? ""));
+		if (!match) continue;
+		try {
+			appendFileSync(
+				D3_PROBE_FILE,
+				`${JSON.stringify({ at: Date.now(), event, id: `${match[1]}:${match[2]}`, role: record.role, customType: record.customType, ...extra })}\n`,
+			);
+		} catch {}
+	}
 }
 
 class PendingMessageQueue {
@@ -409,21 +428,25 @@ export class Agent {
 
 	/** Queue a message to be injected after the current assistant turn finishes. */
 	steer(message: AgentMessage): void {
+		d3Probe("agent.steer", [message]);
 		this.steeringQueue.enqueue(message);
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void {
+		d3Probe("agent.followUp", [message]);
 		this.followUpQueue.enqueue(message);
 	}
 
 	/** Remove all queued steering messages. */
 	clearSteeringQueue(): void {
+		d3Probe("agent.clearSteering", this.steeringQueue.peek());
 		this.steeringQueue.clear();
 	}
 
 	/** Remove all queued follow-up messages. */
 	clearFollowUpQueue(): void {
+		d3Probe("agent.clearFollowUp", this.followUpQueue.peek());
 		this.followUpQueue.clear();
 	}
 
@@ -656,6 +679,7 @@ export class Agent {
 	/** Take the messages a run delivers next out of the selected queue, and say so. */
 	private takeQueued(selection: QueuedSelection): AgentMessage[] {
 		const taken = selection.priorityOnly ? selection.queue.drainPriority() : selection.queue.drain();
+		d3Probe("agent.take", taken, { lane: selection.lane });
 		if (taken.length > 0) this.onQueuedMessagesTaken?.(taken);
 		return taken;
 	}
