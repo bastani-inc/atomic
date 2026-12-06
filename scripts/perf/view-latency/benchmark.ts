@@ -190,6 +190,10 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		return parsed;
 	};
 	const scroll = flags.has("scroll");
+	const out = values.get("out");
+	const memoryFile = values.get("memory-file");
+	if (out !== undefined && memoryFile !== undefined && resolve(out) === resolve(memoryFile))
+		throw new UsageError("--out and --memory-file need different files");
 	const views = (values.get("views") ?? (scroll ? "main,panel-list,tasks,subagent" : "main,subagent,panel,tasks"))
 		.split(",")
 		.map((view) => {
@@ -211,9 +215,9 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		rows: number("rows", 48),
 		warmupMs: number("warmup-ms", 8_000),
 		views,
-		out: values.get("out"),
+		out,
 		profileDir: values.get("profile-dir"),
-		memoryFile: values.get("memory-file"),
+		memoryFile,
 		keep: flags.has("keep"),
 		scroll,
 	};
@@ -659,8 +663,9 @@ async function main(): Promise<void> {
 		NODE_OPTIONS: `--import=${pathToFileURL(join(scriptDir, "loop-monitor.mjs")).href}`,
 		VIEWLAT_WINDOW_FILE: windowFile,
 		VIEWLAT_LOOP_FILE: loopFile,
-		...(options.profileDir ? { VIEWLAT_PROFILE_DIR: resolve(options.profileDir) } : {}),
-		...(options.memoryFile ? { VIEWLAT_MEMORY_FILE: resolve(options.memoryFile) } : {}),
+		// Empty when off, so a value inherited from the benchmark's own environment can't turn either on.
+		VIEWLAT_PROFILE_DIR: options.profileDir ? resolve(options.profileDir) : "",
+		VIEWLAT_MEMORY_FILE: options.memoryFile ? resolve(options.memoryFile) : "",
 	});
 	const screen = new BenchScreen(options.cols, options.rows);
 	const pty = startPty({
