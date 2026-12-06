@@ -2,7 +2,7 @@
  * The secret scan a host asks for with `atomic snapshots host save --scan-secrets-file <file>`: before any upload, every byte
  * range the save would upload is read back from the same point-in-time copy the diff was made from, widened on both
  * sides so a value that crosses a range edge is still found, and the save refuses when a listed value appears in UTF-8,
- * UTF-16LE, UTF-16BE, base64 or base64url.
+ * UTF-16LE or UTF-16BE, as hex, or as base64 or base64url of any of those three.
  */
 
 import { constants as fsConstants, open, read } from "node:fs";
@@ -35,16 +35,30 @@ function base64Cores(utf8: Buffer, alphabet: "base64" | "base64url"): Buffer[] {
 	});
 }
 
+const utf16le = (utf8: Buffer): Buffer => Buffer.from(utf8.toString("utf8"), "utf16le");
+const utf16be = (utf8: Buffer): Buffer => utf16le(utf8).swap16();
+
 /**
- * The forms of a value the scan looks for: Windows stores most text, credentials included, as UTF-16, and configuration
- * files and HTTP headers carry credentials in base64 (Basic authentication, Docker and Kubernetes secrets, JWT parts).
+ * The forms of a value the scan looks for: Windows stores most text, credentials included, as UTF-16; configuration
+ * files and HTTP headers carry credentials in base64 (Basic authentication, Docker and Kubernetes secrets, JWT parts),
+ * on Windows often of UTF-16 text; and dumps and logs show bytes as hex.
  */
 const SCANNED_ENCODINGS: readonly { readonly name: string; readonly encode: (utf8: Buffer) => Buffer[] }[] = [
 	{ name: "UTF-8", encode: (utf8) => [utf8] },
-	{ name: "UTF-16LE", encode: (utf8) => [Buffer.from(utf8.toString("utf8"), "utf16le")] },
-	{ name: "UTF-16BE", encode: (utf8) => [Buffer.from(utf8.toString("utf8"), "utf16le").swap16()] },
-	{ name: "base64", encode: (utf8) => base64Cores(utf8, "base64") },
-	{ name: "base64url", encode: (utf8) => base64Cores(utf8, "base64url") },
+	{ name: "UTF-16LE", encode: (utf8) => [utf16le(utf8)] },
+	{ name: "UTF-16BE", encode: (utf8) => [utf16be(utf8)] },
+	{
+		name: "hex",
+		encode: (utf8) => {
+			const hex = utf8.toString("hex");
+			return [Buffer.from(hex, "latin1"), Buffer.from(hex.toUpperCase(), "latin1")];
+		},
+	},
+	...(["base64", "base64url"] as const).flatMap((alphabet) => [
+		{ name: alphabet, encode: (utf8: Buffer) => base64Cores(utf8, alphabet) },
+		{ name: `${alphabet} of UTF-16LE`, encode: (utf8: Buffer) => base64Cores(utf16le(utf8), alphabet) },
+		{ name: `${alphabet} of UTF-16BE`, encode: (utf8: Buffer) => base64Cores(utf16be(utf8), alphabet) },
+	]),
 ];
 
 function invalidSecretsFile(path: string, reason: string): SnapshotError {
@@ -158,7 +172,7 @@ export interface SecretScanOptions {
 	readonly ranges: readonly BlockdiffChunkRange[];
 	/** The image's size; reads never go past it. */
 	readonly size: number;
-	/** Each value's UTF-8 bytes; the scan also looks for its UTF-16LE, UTF-16BE, base64 and base64url forms. */
+	/** Each value's UTF-8 bytes; the scan also looks for the other forms in `SCANNED_ENCODINGS`. */
 	readonly values: readonly Buffer[];
 	readonly signal?: AbortSignal;
 }
@@ -197,8 +211,8 @@ function overlapsChangedRange(sortedRanges: readonly BlockdiffChunkRange[], star
 }
 
 /**
- * Refuses with `secret-in-diff` when a listed value, in UTF-8, UTF-16LE, UTF-16BE, base64 or base64url, overlaps a
- * byte the save would upload. Each changed range is read widened by the longest encoded value's length minus one, so a value that only
+ * Refuses with `secret-in-diff` when a listed value, in any form `SCANNED_ENCODINGS` lists, overlaps a byte the save
+ * would upload. Each changed range is read widened by the longest encoded value's length minus one, so a value that only
  * partly falls inside a changed range is found too. A read that fails refuses rather than passing.
  */
 export async function assertNoSecretsInChangedRanges(options: SecretScanOptions): Promise<void> {

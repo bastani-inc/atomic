@@ -216,8 +216,8 @@ Host options (only these commands take them; the same commands without \`host\` 
                         each value at least 8 bytes. On Linux and macOS it must be a regular file with mode 0600,
                         owned by you, and not a link; on Windows only that it is a regular file is checked. Before
                         uploading, save reads every changed part of the image and refuses with secret-in-diff if a
-                        listed value appears in UTF-8, UTF-16LE, UTF-16BE, base64 or base64url; it never prints a
-                        value.
+                        listed value appears in UTF-8, UTF-16LE or UTF-16BE, as hex, or as base64 or base64url of any
+                        of those three; it never prints a value.
   --json-events         (save) Print JSON lines: one {"type":"event","event":"checkpoint-captured",...} as soon as the
                         copy being saved exists, then one {"type":"result",...} with the report.
 

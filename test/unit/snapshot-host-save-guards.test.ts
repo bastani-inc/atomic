@@ -279,31 +279,60 @@ describe("scanning the changed ranges of an image", () => {
 		});
 	}
 
-	// The tildes put "+" in every standard base64 group of the value and "-" in every base64url one, so a copy in one
-	// alphabet is found only by that alphabet's form.
-	const ENCODED = "tok~~~~~~~~~~~~~~~en";
+	// The tildes put "+" into the standard base64 of the value's UTF-8 and UTF-16 bytes and "-" into the base64url, so a
+	// copy in one alphabet is found only by that alphabet's forms; its hex has letters, so case matters too. Its
+	// characters outside ASCII differ in their high bytes, so one byte order's UTF-16 never shows inside the other's.
+	const ENCODED = "tok~~~€~~~Ж~~~漢~~~ʒ~~~en";
+	// No zero byte after the value: one would complete the other byte order's UTF-16 form of an ASCII value too.
+	const AFTER = Buffer.from([0xcd, 0xcd, 0xcd, 0xcd]);
+
+	/** What the scan says about an image whose one changed block holds `planted`. */
+	async function scanOf(planted: Buffer) {
+		const sandbox = createSnapshotSandbox();
+		const image = join(sandbox.root, "encoded.img");
+		const size = 4 * BLOCK;
+		writeFileSync(image, Buffer.alloc(size, 0x20));
+		writeBytes(image, BLOCK + 100, planted);
+		return assertNoSecretsInChangedRanges({
+			source: { path: image },
+			ranges: [{ offset: BLOCK, length: BLOCK }],
+			size,
+			values: [Buffer.from("unrelated-value"), Buffer.from(ENCODED)],
+		}).then(
+			() => undefined,
+			(e: unknown) => toSnapshotError(e),
+		);
+	}
+
 	for (const alphabet of ["base64", "base64url"] as const) {
-		for (const before of ["", "u", "us"]) {
-			test(`finds a value inside ${alphabet} text when ${before.length} encoded bytes come before it in its group of three`, async () => {
-				const sandbox = createSnapshotSandbox();
-				const image = join(sandbox.root, "encoded.img");
-				const size = 4 * BLOCK;
-				writeFileSync(image, Buffer.alloc(size, 0x20));
-				const text = Buffer.from(`${before}${ENCODED}:rest`).toString(alphabet);
-				writeBytes(image, BLOCK + 100, Buffer.from(text, "latin1"));
-				const error = await assertNoSecretsInChangedRanges({
-					source: { path: image },
-					ranges: [{ offset: BLOCK, length: BLOCK }],
-					size,
-					values: [Buffer.from("unrelated-value"), Buffer.from(ENCODED)],
-				}).then(
-					() => undefined,
-					(e: unknown) => toSnapshotError(e),
-				);
-				assert.equal(error?.code, "secret-in-diff");
-				assert.match(error?.message ?? "", new RegExp(`value #2 \\(${alphabet}\\) in changed data`, "u"));
-			});
+		for (const [textName, encode] of [
+			["", ENCODINGS["UTF-8"]],
+			[" of UTF-16LE", ENCODINGS["UTF-16LE"]],
+			[" of UTF-16BE", ENCODINGS["UTF-16BE"]],
+		] as const) {
+			for (const before of ["", "u", "us"]) {
+				test(`finds a value as ${alphabet}${textName} when ${before.length} encoded bytes come before it in its group of three`, async () => {
+					const text = Buffer.concat([Buffer.from(before), encode(ENCODED), AFTER]).toString(alphabet);
+					const error = await scanOf(Buffer.from(text, "latin1"));
+					assert.equal(error?.code, "secret-in-diff");
+					assert.match(
+						error?.message ?? "",
+						new RegExp(`value #2 \\(${alphabet}${textName}\\) in changed data`, "u"),
+					);
+				});
+			}
 		}
+	}
+
+	for (const [caseName, toCase] of [
+		["lower", (hex: string) => hex],
+		["upper", (hex: string) => hex.toUpperCase()],
+	] as const) {
+		test(`finds a value as ${caseName}-case hex`, async () => {
+			const error = await scanOf(Buffer.from(toCase(Buffer.from(ENCODED).toString("hex")), "latin1"));
+			assert.equal(error?.code, "secret-in-diff");
+			assert.match(error?.message ?? "", /value #2 \(hex\) in changed data/u);
+		});
 	}
 
 	test("ignores a value that lies wholly in unchanged bytes next to a changed range", async () => {
