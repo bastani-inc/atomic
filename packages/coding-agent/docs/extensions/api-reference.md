@@ -515,7 +515,7 @@ While the session is compacting, the message waits in the queue and sends after 
 
 Persists durable extension state without adding it to model context. `customType` must be a string (otherwise rejects with `TypeError`). Await the returned promise before reading the entry; appending emits `entry_appended`.
 
-During `session_start` on `/reload`, `appendEntry()`, `setSessionName()`, and `setLabel()` stage writes until reload succeeds (a failed reload discards them), so don't read staged writes back inside that `session_start` handler:
+During `session_start` on `/reload`, `appendEntry()`, `appendEntries()`, `setSessionName()`, and `setLabel()` stage writes until reload succeeds (a failed reload discards them), so don't read staged writes back inside that `session_start` handler:
 
 ```typescript
 await atomic.appendEntry("my-state", { count: 42 });
