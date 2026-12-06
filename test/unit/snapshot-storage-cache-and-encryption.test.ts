@@ -235,4 +235,56 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		const tightStats = await tight.cacheStats();
 		assert.ok(tightStats.bytes <= 1200, `expected tight cache <= 1200 bytes, got ${tightStats.bytes}`);
 	});
+	it("downloads an object larger than the cache can keep straight to its destination when the caller names its size", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const destinations: string[] = [];
+		const counted: SnapshotObjectStore = Object.assign(Object.create(raw) as SnapshotObjectStore, {
+			getToFile: (k: string, dest: string, o?: Parameters<SnapshotObjectStore["getToFile"]>[2]) => {
+				destinations.push(dest);
+				return raw.getToFile(k, dest, o);
+			},
+		});
+		const payload = randomBytes(4096);
+		const hash = sha256Bytes(payload);
+		const key = dataObjectKey(hash);
+		await raw.putIfAbsent(key, payload, { sha256: hash, size: payload.byteLength });
+		const cached = new CachedSnapshotObjectStore(counted, { cacheDir: join(tempDir, "cache"), cacheMaxBytes: 1024 });
+
+		const big = join(tempDir, "out", "big.bin");
+		assert.equal(await cached.getToFile(key, big, { expectedSha256: hash, sizeBytes: payload.byteLength }), true);
+		assert.deepEqual(destinations, [big]);
+		assert.deepEqual(await readFile(big), payload);
+
+		const viaCache = join(tempDir, "out", "via-cache.bin");
+		assert.equal(await cached.getToFile(key, viaCache, { expectedSha256: hash }), true);
+		assert.equal(destinations.length, 2);
+		assert.notEqual(destinations[1], viaCache, "without a size, the read goes through a staging file in the cache");
+		assert.deepEqual(await readFile(viaCache), payload);
+	});
+
+	it("keeps an object exactly as large as the cache's limit in the cache, and reads one without any options", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const destinations: string[] = [];
+		const counted: SnapshotObjectStore = Object.assign(Object.create(raw) as SnapshotObjectStore, {
+			getToFile: (k: string, dest: string, o?: Parameters<SnapshotObjectStore["getToFile"]>[2]) => {
+				destinations.push(dest);
+				return raw.getToFile(k, dest, o);
+			},
+		});
+		const payload = randomBytes(1024);
+		const hash = sha256Bytes(payload);
+		const key = dataObjectKey(hash);
+		await raw.putIfAbsent(key, payload, { sha256: hash, size: payload.byteLength });
+		const cached = new CachedSnapshotObjectStore(counted, { cacheDir: join(tempDir, "cache"), cacheMaxBytes: 1024 });
+
+		const atLimit = join(tempDir, "out", "at-limit.bin");
+		assert.equal(await cached.getToFile(key, atLimit, { expectedSha256: hash, sizeBytes: 1024 }), true);
+		assert.equal(destinations.length, 1);
+		assert.notEqual(destinations[0], atLimit, "an object the cache can keep goes through it");
+		assert.deepEqual(await readFile(atLimit), payload);
+
+		const noOptions = join(tempDir, "out", "no-options.bin");
+		assert.equal(await cached.getToFile(key, noOptions), true);
+		assert.deepEqual(await readFile(noOptions), payload);
+	});
 });
