@@ -4,7 +4,7 @@ sidebarTitle: "Worktree snapshots"
 description: "Turn on disk-image worktree snapshots, save and restore workspaces across machines on the same OS, roll back or fork chains, and speed up saves on Linux."
 ---
 
-Use this guide if you want Atomic to save your repository working directory—including uncommitted edits, untracked files, and build outputs—so you can wake a session on another machine, roll back to an earlier point, or fork an experiment without losing work. By the end of this page, you can turn worktree snapshots on, run daily save, restore, rollback, and fork workflows, and configure faster saves on Linux.
+Turn worktree snapshots on with one setting (`snapshots.on`, or `atomic snapshots on --storage URL`): Atomic saves your worktree automatically—including uncommitted edits, untracked files, and build outputs—and waking a session on another machine of the same operating system restores those files so you can keep working, roll back, or fork without losing changes. Use this guide to turn snapshots on, run daily save, restore, rollback, and fork workflows, and speed up saves on Linux.
 
 This page is a task guide for day-to-day workflows. For cloud storage setup, roles, and encryption, see [Store snapshots in the cloud](/worktree-snapshots/cloud-storage). For SDK functions, RPC commands, platform internals, error codes, and 0.10.x migration details, see [Worktree snapshots reference](/worktree-snapshots/reference).
 
@@ -22,7 +22,7 @@ This page is a task guide for day-to-day workflows. For cloud storage setup, rol
 
 ## How disk-image snapshots work
 
-A worktree snapshot saves the state of a workspace's disk image so Atomic can recreate that exact directory later on the same machine or on a fresh machine running the same operating system. Snapshots save a worktree that `atomic snapshots init` created inside a disk image; they don't save an ordinary `git clone` checkout. To move work in progress into a snapshot-backed worktree, commit and push it first, then create a prepared base from that branch (`--ref BRANCH`).
+A worktree snapshot saves the state of a workspace's disk image so Atomic can recreate that exact directory later on the same machine or on a fresh machine running the same operating system. Atomic snapshots the mounted worktree disk image rather than the whole machine or running processes; after a wake, dev servers, watchers, and background shells must be restarted (you can automate startup through `.atomic/blueprint.yaml` or extension `session_start` hooks). Snapshots save a worktree that `atomic snapshots init` created inside a disk image; they don't save an ordinary `git clone` checkout. To move work in progress into a snapshot-backed worktree, commit and push it first, then create a prepared base from that branch (`--ref BRANCH`).
 
 Three layers keep snapshot transfers small:
 
@@ -38,7 +38,7 @@ Worktree snapshots are **off by default** on fresh installs and after upgrading 
 Requested: on (global settings: ~/.atomic/agent/settings.json) · Storage: not configured · Snapshots: off, nothing is being saved
 ```
 
-When snapshots are on, running `atomic snapshots status` in a folder that isn't a snapshot worktree yet tells you plainly that nothing in that folder is saved and prints the `base create` and `init` commands to set one up.
+Running `atomic snapshots status` in a folder that isn't a snapshot worktree yet tells you plainly that nothing in that folder is saved and prints the `base create` and `init` commands to set one up, whether snapshots are on or off.
 
 ## Before you begin
 
@@ -306,7 +306,9 @@ The following table summarizes snapshot support across operating systems. For fu
 | **Windows** (local NTFS, ReFS, Dev Drive) | `vhdx-ntfs` (`.vhdx`) | `content` | Administrator shell or `snapshots.mountHelper` | **Off** | Saves on `/quit`, end of `atomic -p`, close, or `save`. PowerShell inside worktree succeeds when no other program holds handles; other holders refuse with `busy`. |
 | **macOS** (local APFS or HFS+ startup disk) | `apfs-sparseimage` (`.sparseimage`) | `content` | Unprivileged (`hdiutil`) | **Off** | Saves on `/quit`, end of `atomic -p`, close, or `save`. Run `save` from outside the worktree (shells inside refuse with `busy`). |
 
-Where automatic turn-end saves are on, Atomic saves after each turn that calls a file-writing tool (`bash`, `edit`, `write`, `powershell`, or an extension tool marked `writesFiles`) and after each reply that calls no tool, so files you change from your own shell between prompts are saved at the end of the next reply. A save decides from the worktree's files whether anything changed since the last save; if nothing did, it uploads nothing and makes no new generation. A reply that calls no tool isn't saved again when an earlier turn of the same reply already saved, so a program that turn started in the background (a dev server or a long build) can still be writing after that save: its writes are saved by the next save, or run `atomic snapshots save` to save them now.
+Automatic turn-end saves don't run on macOS, Windows, or Linux without reflink: on those systems, snapshots save automatically at session end (`/quit` or the end of `atomic -p`), on session release or close, or whenever you run `atomic snapshots save --worktree DIR`.
+
+Where automatic turn-end saves are on (Linux with reflink or a host `checkpoint` helper), Atomic saves after each turn that calls a file-writing tool (`bash`, `edit`, `write`, `powershell`, or an extension tool marked `writesFiles`) and after each reply that calls no tool, so files you change from your own shell between prompts are saved at the end of the next reply. A save decides from the worktree's files whether anything changed since the last save; if nothing did, it uploads nothing and makes no new generation. A reply that calls no tool isn't saved again when an earlier turn of the same reply already saved, so a program that turn started in the background (a dev server or a long build) can still be writing after that save: its writes are saved by the next save, or run `atomic snapshots save` to save them right away.
 
 Run the following commands to check which engine, image format, and turn-end mode Atomic selects for your directory:
 
@@ -340,7 +342,7 @@ If you don't trust whoever can write the layers, set `snapshots.imageDir` to a f
 
 Moving `snapshots.imageDir` and `snapshots.baseCacheDir` onto an XFS (`reflink=1`) volume unlocks **automatic turn-end saves during the session** and `metadata-only` diffs because Atomic can reflink-clone the frozen image in milliseconds instead of detaching or reading every block.
 
-1. If you already have snapshot worktrees under the current `snapshots.imageDir`, save each one and record its chain ID before moving `snapshots.imageDir` (moving `snapshots.imageDir` leaves earlier worktrees mounted from the old folder, and Atomic doesn't save them until you restore them under the new one; `status`, `save` and a session opened there say whose image folder they belong to and give the restore command):
+1. If you already have snapshot worktrees under the current `snapshots.imageDir`, save each one and record its chain ID before moving `snapshots.imageDir` (moving `snapshots.imageDir` leaves earlier worktrees mounted from the old folder, and Atomic doesn't save them until you restore them under the new one; `status`, `save`, and a session opened there say whose image folder they belong to and give the restore command):
 
    ```bash
    atomic snapshots save --worktree "$HOME/work/REPO_NAME"
@@ -407,7 +409,7 @@ Because snapshots operate on the mounted worktree disk image, everything inside 
 | --- | --- | --- |
 | **Files inside the worktree image** | Yes | Tracked files, untracked files, gitignored build outputs, installed dependencies inside the image, local Git commits, file permissions, executable bits, symlinks, and submodules inside the image. |
 | **Windows local-account file ACLs** | No (per-machine SIDs don't resolve elsewhere) | Inherited permissions (default) work everywhere. Custom per-file ACLs restricted to a local account of the saving machine don't resolve on another machine; reset with `icacls PATH /reset /T` after wake. |
-| **Running processes and memory** | No | Snapshots are disk-only; running dev servers, watchers, and shell processes restart after a wake. |
+| **Running processes and memory** | No | Snapshots cover the worktree disk image, not the whole machine or running processes; dev servers, watchers, and shell processes must be restarted after a wake (for example through `.atomic/blueprint.yaml` or extension `session_start` hooks). |
 | **Files outside the worktree image** | No | Global Atomic state (`~/.atomic/agent/`), home directory files outside the mounted image, and host-injected credentials kept outside the image aren't captured. |
 
 <Warning>
