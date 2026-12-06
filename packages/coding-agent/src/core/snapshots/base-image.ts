@@ -7,10 +7,12 @@
  *   all sparse zero holes, zstd-compressed by default) at `data/sha256/<2>/<64>`, with metadata
  *   published LAST at `bases/<baseId>.json`.
  * - Local base cache (`<baseCacheDir>/<store scope>/<rawSha256>.<ext>`, one folder per store URL so a
- *   base cached from one store is never served to another) admits a base only after `compactSha256`,
- *   `compactRawSha256` and the target size check, sets `0444` read-only permissions, and records a full
- *   stat stamp `(dev, ino, size, mtimeNs, ctimeNs, mode)` to detect local modifications. Any stat
- *   mismatch or explicit `verifyBase: true` re-hashes against `rawSha256` and re-fetches cleanly.
+ *   base cached from one store is never served to another) admits a downloaded base only after the stored
+ *   compact object's SHA-256 and size match `compactSha256` and `compactBytes`, its `.bdiff` header and
+ *   range table fit the image, and SHA-256 of every byte of the built image equals `rawSha256`. It sets
+ *   `0444` read-only permissions and records a full stat stamp `(dev, ino, size, mtimeNs, ctimeNs, mode)`
+ *   to detect local modifications. Any stat mismatch or explicit `verifyBase: true` re-hashes against
+ *   `rawSha256` and re-fetches cleanly.
  * - Every id, hash, key, format and size read from a base record or manifest is checked before it
  *   becomes a storage key or a cache path.
  */
