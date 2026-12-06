@@ -163,6 +163,51 @@ describe("WindowedContainer in a scroll view", () => {
 		}
 	});
 
+	it("copies the rows a child draws, never the rows it was measured with out of view", async () => {
+		const source = Symbol("transcript");
+		class MeasuredEntry implements Component {
+			drawn = false;
+			renders = 0;
+			readonly name: string;
+			constructor(name: string) {
+				this.name = name;
+			}
+			render(): string[] {
+				this.drawn = true;
+				this.renders++;
+				return [`${this.name} drawn`];
+			}
+			renderOffscreen(): string[] | undefined {
+				return this.drawn ? [`${this.name} measured`] : undefined;
+			}
+			invalidate(): void {}
+		}
+		const children = Array.from({ length: 60 }, (_, index) => new MeasuredEntry(`entry ${index}`));
+		const content = new WindowedContainer();
+		children.forEach((child, index) => {
+			WindowedContainer.markHistoryComponent(child, source, index, 0, 0);
+			content.addChild(child);
+		});
+		const request = { width: COLUMNS, height: ROWS, top: 0, followEnd: true, requestRender() {} };
+		content.layoutWindow(request);
+		await settle();
+		const deadline = Date.now() + SWEEP_WAIT_MS;
+		let measured = false;
+		while (!measured && Date.now() < deadline) {
+			await new Promise((resolve) => setTimeout(resolve, 50));
+			const layout = content.layoutWindow(request);
+			const rows: string[] = [];
+			for (let row = 0; row < 10; row++) rows.push(layout.at(row) ?? "");
+			measured = rows.includes("entry 0 measured");
+		}
+		assert.ok(measured, "the background sweep measured the first child out of view");
+		const layout = content.layoutWindow(request);
+		const copied: string[] = [];
+		layout.visitHistoryRun?.(0, undefined, undefined, (line) => copied.push(line));
+		assert.equal(copied[0], "entry 0 drawn");
+		assert.ok(!copied.some((line) => line.endsWith("measured")), "no measured row is copied");
+	});
+
 	it("keeps the content at the top in place while children above it change height", async () => {
 		const children = entries(200);
 		const session = open(new WindowedContainer(), children);
