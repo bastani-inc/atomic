@@ -4,7 +4,7 @@ sidebarTitle: "Background tasks"
 description: "Tool observation and wait semantics, slash-command routing in subagent views, heartbeat sampling limits, process cleanup, and task SDK errors."
 ---
 
-This reference specifies the tool observation contracts, subagent slash-command routing, agent panel layout rules, heartbeat sampling bounds, process-tree cleanup behavior, and `@bastani/atomic` SDK error classes for background tasks. For everyday interactive usage, see [Manage background tasks](/background-tasks).
+For agent, extension, and SDK authors who need exact behavior, this reference specifies the tool observation contracts, subagent slash-command routing, agent panel layout rules, heartbeat sampling bounds, process-tree cleanup behavior, and `@bastani/atomic` SDK error classes for background tasks. For everyday interactive usage, see [Manage background tasks](/background-tasks).
 
 ## Observation and wait matrix {#choose-how-long-to-wait}
 

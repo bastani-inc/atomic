@@ -192,6 +192,58 @@ describe("history:// searches stay bounded however many run at once (#7111)", ()
 		},
 		LARGE_SESSION_TIMEOUT_MS,
 	);
+	it(
+		"keeps event-loop turns short when the store answers many searches on the same turn",
+		async () => {
+			// 12 entries of 2,000 short lines each: every page is one entry the search renders and matches.
+			await store.create(
+				header("answered"),
+				Array.from({ length: 12 }, (_, index) =>
+					message(index + 1, `${index + 1}\n${"lorem ipsum dolor sit amet\n".repeat(2_000)}`),
+				),
+			);
+			let held = 0;
+			let answer!: () => void;
+			const answered = new Promise<void>((resolve) => {
+				answer = resolve;
+			});
+			// Each search's first page is read, then held, so the store answers them all on one turn.
+			const holding = new Proxy(store, {
+				get(target, key) {
+					if (key === "searchIndex") return undefined;
+					if (key === "readEntryRange")
+						return async (...args: Parameters<SqlSessionStore["readEntryRange"]>) => {
+							const page = await target.readEntryRange(...args);
+							if (args[1].toSeq >= args[1].fromSeq && args[1].fromSeq === 1) {
+								held++;
+								await answered;
+							}
+							return page;
+						};
+					const value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			const router = routerOver({ timeMs: 60_000, rows: 10_000_000 }, holding);
+			const calls = Array.from({ length: CONCURRENT_SEARCHES }, () =>
+				router.search!("history://sessions/answered", request("\\d{7}q")),
+			);
+			for (let turns = 0; turns < 10_000 && held < CONCURRENT_SEARCHES; turns++)
+				await new Promise((resolve) => setImmediate(resolve));
+			assert.equal(held, CONCURRENT_SEARCHES, "every search waits for its first page");
+			const stopWatching = watchEventLoopTurns(TURN_LIMIT_MS);
+			let turns: WatchedTurns;
+			try {
+				answer();
+				await Promise.all(calls);
+			} finally {
+				turns = await stopWatching();
+			}
+			assertFewStalls(turns, TURN_LIMIT_MS, `${CONCURRENT_SEARCHES} searches answered on one turn`);
+		},
+		LARGE_SESSION_TIMEOUT_MS,
+	);
+
 	it("stops a search at its scan budget with the entries it searched and a URL that goes on exactly there", async () => {
 		const entries: SessionEntry[] = [];
 		for (let seed = 1; seed <= 3; seed++) {

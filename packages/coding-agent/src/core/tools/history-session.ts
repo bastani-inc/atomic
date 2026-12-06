@@ -33,10 +33,16 @@ export interface HistoryBudget {
 	readonly rows: number;
 	readonly timeMs: number;
 	/**
-	 * Characters of entry text one search call may match, across every session it searches; absent, it has no limit.
-	 * Entries the search index rules out are never matched, so they cost nothing.
+	 * Characters of entry text after which one search call stops, across every session it searches: it stops once the
+	 * page or index match it is on brings what it matched to this or more. Absent, it has no limit. Entries the search
+	 * index rules out are never matched, so they cost nothing.
 	 */
 	readonly scanChars?: number;
+	/**
+	 * A limit from the call's start that no wait goes past: not even a store wait the call makes before it has made
+	 * progress, which may otherwise take up to `timeMs` more. Absent, there is none.
+	 */
+	readonly timeLimitMs?: number;
 }
 
 export const DEFAULT_HISTORY_BUDGET: HistoryBudget = {
@@ -45,7 +51,10 @@ export const DEFAULT_HISTORY_BUDGET: HistoryBudget = {
 	timeMs: 3_000,
 	scanChars: 32 * 1024 * 1024,
 };
-/** The time budget of the history calls a background history task makes, in place of the router's own. */
+/**
+ * The time limit of the history calls a background history task makes, from each call's start, in place of the
+ * router's time budget: no wait goes past it.
+ */
 export const historyTaskTimeBudget = asyncScope<number>();
 export const HISTORY_TEXT_FORMAT = 3;
 export const MAX_MATCHES_PER_SESSION = 10;
@@ -98,6 +107,8 @@ export class HistoryCallBudget {
 	private readonly clearCallTimer: () => void;
 	private readonly timeMs: number;
 	private readonly deadline: number;
+	/** The `performance.now()` that no wait goes past; see {@link HistoryBudget.timeLimitMs}. */
+	private readonly limit: number;
 	private floor: { readonly until: number; readonly signal: AbortSignal; clear(): void } | undefined;
 	private bytesLeft: number;
 	private rowsLeft: number;
@@ -109,6 +120,7 @@ export class HistoryCallBudget {
 		this.signal = signal;
 		this.timeMs = Math.max(STORE_WAIT_MIN_MS, budget.timeMs);
 		this.deadline = performance.now() + budget.timeMs;
+		this.limit = performance.now() + (budget.timeLimitMs ?? Number.POSITIVE_INFINITY);
 		const timeout = createTimeoutSignal(this.timeMs);
 		this.callSignal = this.withCaller(timeout.signal);
 		this.clearCallTimer = timeout.clear;
@@ -127,7 +139,7 @@ export class HistoryCallBudget {
 	}
 
 	holdProgressFloor(): void {
-		const floorMs = Math.max(PROGRESS_FLOOR_MS, this.timeMs);
+		const floorMs = Math.min(Math.max(PROGRESS_FLOOR_MS, this.timeMs), Math.max(0, this.limit - performance.now()));
 		const until = performance.now() + floorMs;
 		this.floor?.clear();
 		const timeout = createTimeoutSignal(floorMs);
@@ -152,9 +164,16 @@ export class HistoryCallBudget {
 		return this.floor === undefined ? this.deadline : Math.max(this.deadline, this.floor.until);
 	}
 
+	/** Waits for the call's next turn once its slice of work has run {@link SLICE_MS}. */
 	async pace(): Promise<void> {
 		this.signal?.throwIfAborted();
 		if (performance.now() - this.sliceStart < SLICE_MS) return;
+		await this.takeTurn();
+	}
+
+	/** Waits for the call's next turn in the line of every history call in the process, and starts a new slice. */
+	async takeTurn(): Promise<void> {
+		this.signal?.throwIfAborted();
 		await nextHistoryTurn(this.signal);
 		this.signal?.throwIfAborted();
 		this.sliceStart = performance.now();
@@ -288,7 +307,8 @@ export function entryPager(store: SessionStore, sessionId: string): EntryPager {
 				signal: budget.storeSignal,
 			}),
 		);
-		await budget.pace();
+		// The store answered on a turn of its own: render and match the page on the call's turn.
+		await budget.takeTurn();
 		return page;
 	};
 	return {

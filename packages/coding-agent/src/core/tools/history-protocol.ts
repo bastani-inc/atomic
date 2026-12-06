@@ -543,7 +543,11 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 	const limits: HistoryBudget = { ...DEFAULT_HISTORY_BUDGET, ...sources.budget };
 	const newBudget = (signal: AbortSignal | undefined, noteBytes?: number) => {
 		const timeMs = historyTaskTimeBudget.getStore();
-		return new HistoryCallBudget(timeMs === undefined ? limits : { ...limits, timeMs }, signal, noteBytes);
+		return new HistoryCallBudget(
+			timeMs === undefined ? limits : { ...limits, timeMs, timeLimitMs: timeMs },
+			signal,
+			noteBytes,
+		);
 	};
 	const noteBytes = (
 		url: string,
