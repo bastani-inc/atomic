@@ -963,7 +963,11 @@ async function restoreSnapshotAttempt(
 		// Cached bases are stored read-only (0444); ensure the staged worktree image is writable.
 		await chmod(stagedImagePath, process.platform === "win32" ? 0o666 : 0o600);
 		// Only after the checksum check: this changes the image's disk identity fields to the chain's own.
-		await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format: localFormat, chain });
+		// Only images Atomic's own controller attaches get the chain's disk identity: a host's controller or mount helper
+		// owns its image bytes.
+		if ((options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper) {
+			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format: localFormat, chain });
+		}
 		emitProgress({
 			phase: "apply",
 			bytesDone: manifestToApply.diff.diffDataBytes,

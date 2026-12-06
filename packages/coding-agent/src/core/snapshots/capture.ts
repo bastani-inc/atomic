@@ -1200,7 +1200,11 @@ export async function initSnapshotWorktree(options: InitSnapshotWorktreeOptions)
 		const stagedImagePath = join(dirname(imagePath), `.atomic-clone-${process.pid}-${randomUUID()}.tmp`);
 		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, stagedImagePath, { mode: 0o600 });
 		try {
-			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain });
+			// Only images Atomic's own controller attaches get the chain's disk identity: a host's controller or mount
+			// helper owns its image bytes.
+			const builtInController =
+				(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper;
+			if (builtInController) await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain });
 			await rename(stagedImagePath, imagePath);
 		} catch (error) {
 			await unlink(stagedImagePath).catch(() => {});
