@@ -673,13 +673,14 @@ describe("synced upstream skill trees", () => {
 		// cursor/plugins #1236 collapsed why and how into one file each. Body SHA-256 of pstack/skills/<name>/SKILL.md at
 		// bf0c7cd80abdbf7fe47b634978a7d1b4071f71a7, after the frontmatter. Upstream marks both disable-model-invocation;
 		// Atomic doesn't, so both stay in the skills list the model chooses from. how runs its one read-only explainer with
-		// Atomic's subagent tool instead of Cursor's Task tool, checks that the codebase-analyzer it would run can't write
-		// (a project agent of that name replaces the bundled one), and explains directly when it can't delegate.
+		// Atomic's subagent tool instead of Cursor's Task tool, runs codebase-analyzer only when its tools are all on a read-only
+		// list (a project agent of that name replaces the bundled one), and explains directly otherwise.
 		const atomicExplainer = [
 			"Run one read-only explainer in fresh context that explores and explains in one pass.",
-			'First check with `subagent({ action: "get", agent: "codebase-analyzer" })` that its tools can\'t change anything (no `edit`, `write`, or `bash`): a project agent of the same name replaces the bundled one.',
-			'If so, run `subagent({ agent: "codebase-analyzer", task, context: "fresh" })`.',
-			"If it can write, or no `subagent` tool is available, as inside a subagent, explore and explain yourself without changing anything.",
+			'First check with `subagent({ action: "get", agent: "codebase-analyzer" })` that its tools are all on this read-only list: `read`, `search`, `find`, `ls`, `todo`, `intercom`.',
+			"A project agent of the same name replaces the bundled one.",
+			'If every listed tool is on the list, run `subagent({ agent: "codebase-analyzer", task, context: "fresh" })`.',
+			"If it lists another tool or no tools, or no `subagent` tool is available, as inside a subagent, explore and explain yourself without changing anything.",
 			"Give the explainer, or follow yourself, the user's question and this brief:",
 		].join(" ");
 		const cursorExplainer =
