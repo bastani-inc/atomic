@@ -80,6 +80,8 @@ interface MountHooks {
 	failUnmount?: () => boolean;
 	/** Runs as the mount returns, like a program that writes to the worktree as soon as it appears. */
 	afterMount?: (imagePath: string, mountPoint: string) => void;
+	/** A host that reports no content digest for its images. */
+	withoutImageDigest?: boolean;
 }
 
 function mountController(hooks: MountHooks = {}) {
@@ -106,9 +108,13 @@ function mountController(hooks: MountHooks = {}) {
 			return mounted.get(resolve(mountPoint));
 		},
 		// The digest of an image's bytes, while nothing has it mounted.
-		async imageDigest({ imagePath }) {
-			return [...mounted.values()].includes(resolve(imagePath)) ? undefined : sha256OfFile(imagePath);
-		},
+		...(hooks.withoutImageDigest
+			? {}
+			: {
+					async imageDigest({ imagePath }: { readonly imagePath: string }) {
+						return [...mounted.values()].includes(resolve(imagePath)) ? undefined : sha256OfFile(imagePath);
+					},
+				}),
 	};
 	return { controller, mounted };
 }
@@ -233,6 +239,25 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.deepEqual(backupsBeside(env.imageB), []);
 		assert.equal(await readRestoreMarker(env.stateDir), undefined);
 		assert.equal((await readChainMarker(env.stateDir))?.generation, 2);
+	});
+
+	test("a crash after the replacement was placed keeps both images when its host reports no content digest", async () => {
+		const env = await behindHeadWorktree({ withoutImageDigest: true });
+		const backup = await crashAfterInstall(env);
+		const placed = readFileSync(env.imageB);
+		const backupBytes = readFileSync(backup);
+
+		// Its times are exactly as the restore recorded them, and still prove nothing.
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message.includes(`your previous image is kept at "${backup}"`),
+		);
+		assert.deepEqual(readFileSync(env.imageB), placed);
+		assert.deepEqual(readFileSync(backup), backupBytes);
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
 	});
 
 	test("a crash after the replacement was placed, then a write to it, keeps both images and names both", async () => {

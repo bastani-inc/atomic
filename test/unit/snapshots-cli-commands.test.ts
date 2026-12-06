@@ -229,7 +229,7 @@ async function startMountHelper(
 				attached.add(request.imagePath!);
 			} else if (request.op === "detach") {
 				attached.delete(request.imagePath!);
-			} else if (request.op === "digest") {
+			} else if (request.op === "imageDigest") {
 				// The digest of the image's bytes, while nothing has it attached.
 				response = attached.has(request.imagePath!)
 					? { ok: false, code: "attached", message: "the image is attached" }
@@ -1013,7 +1013,7 @@ describe("a mount helper's content digest of an image", () => {
 		const bytes = createHash("sha256").update(readFileSync(imagePath)).digest("hex");
 
 		assert.equal(await controller.imageDigest?.({ imagePath, mountPoint }), bytes);
-		assert.deepEqual(helper.requests.at(-1), { op: "digest", imagePath, mountPoint });
+		assert.deepEqual(helper.requests.at(-1), { op: "imageDigest", imagePath, mountPoint });
 		await controller.mount({ imagePath, mountPoint, format: platformImageFormat() });
 		await assert.rejects(controller.imageDigest!({ imagePath, mountPoint }), /attached/u);
 		await controller.unmount({ imagePath, mountPoint, format: platformImageFormat() });

@@ -760,7 +760,7 @@ export function createSocketMountController(socketPath: string): SnapshotMountCo
 
 		async imageDigest({ imagePath, mountPoint, signal }) {
 			// A helper that can't tell (the image is attached, or it doesn't know the request) answers with an error.
-			const { data, fd } = await callHelper({ op: "digest", imagePath, mountPoint }, signal);
+			const { data, fd } = await callHelper({ op: "imageDigest", imagePath, mountPoint }, signal);
 			if (fd !== undefined) loadNativeBlockdiff().closeNativeFd(fd);
 			return typeof data.digest === "string" ? data.digest : undefined;
 		},

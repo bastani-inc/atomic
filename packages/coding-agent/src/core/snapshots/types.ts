@@ -405,10 +405,11 @@ export interface SnapshotMountController {
 	 */
 	verifyMountIdentity?(context: SnapshotMountContext): Promise<void>;
 	/**
-	 * A digest of the content of the image this controller owns at `imagePath`, as it is now: equal bytes give an equal
-	 * digest. Atomic never parses it; it only compares two values this controller returned for the same image. Return
-	 * `undefined` when you can't tell, for example while the image is attached read-write. Atomic records one right
-	 * after it detached or placed the image, and compares it with a new one before it replaces or deletes that image.
+	 * Experimental. A digest of the content of the image this controller owns at `imagePath`, as it is now: equal bytes
+	 * give an equal digest. Atomic never parses it; it only compares two values this controller returned for the same
+	 * image. Return `undefined` when you can't tell, for example while the image is attached read-write. Atomic records
+	 * one right after it detached or placed the image, and compares it with a new one before it replaces or deletes
+	 * that image.
 	 * Without one, an existing image counts as possibly changed, and a restore or rollback over it refuses unless forced.
 	 */
 	imageDigest?(context: {
