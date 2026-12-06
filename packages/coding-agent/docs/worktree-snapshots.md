@@ -255,16 +255,18 @@ Replace `CHAIN_ID` with the chain ID printed by `save` or `status`, and `REPO_NA
 Atomic verifies the cached base's size and SHA-256 and checks every downloaded chunk before applying onto a writable image. Restoring never discards unsaved local edits silently (any write to the image since the last save or restore—even one made in the same second or touching only file metadata—counts as unsaved):
 
 - If your local image already has unsaved edits (or belongs to an unowned target), automatic session open keeps your local files untouched (`kept`), and explicit `atomic snapshots restore` refuses and suggests `atomic snapshots fork --new-chain` or `--force`.
-- To discard unsaved local edits intentionally, pass `--force` (`atomic snapshots restore --force` or `atomic snapshots rollback --generation N --force`).
+- To discard unsaved local edits intentionally, pass `--force`: `atomic snapshots restore --force --into "$HOME/work/REPO_NAME"`, or `atomic snapshots rollback --generation N --force --worktree "$HOME/work/REPO_NAME"`.
 
-To list all retained generations and roll back to an earlier generation:
+Restoring over a worktree or rolling it back replaces its mounted image, so run these commands from outside the worktree. On Linux and macOS, if your shell is inside it, Atomic refuses with `busy` before changing anything and prints the exact `cd PARENT_DIR && atomic snapshots ...` command to run instead.
+
+To list all retained generations and roll a worktree back to an earlier generation, run the following commands from outside the worktree:
 
 ```bash
-atomic snapshots list --chain CHAIN_ID
-atomic snapshots rollback --chain CHAIN_ID --generation 1
+atomic snapshots list --worktree "$HOME/work/REPO_NAME"
+atomic snapshots rollback --generation 1 --worktree "$HOME/work/REPO_NAME"
 ```
 
-Rolling back verifies and mounts generation `1` first, then publishes its content as a new latest head (`head + 1`). Earlier generations stay intact and aren't deleted.
+Replace `REPO_NAME` with your worktree folder name. Rolling back verifies and mounts generation `1` first, then publishes its content as a new latest head (`head + 1`). Earlier generations stay intact and aren't deleted.
 
 ### Fork a chain or work across two machines
 
@@ -284,7 +286,7 @@ When two machines share one chain without a coordinator (such as two laptops):
 1. Waking on machine B reads the chain head without modifying it (claim-free wake), so machine A isn't disrupted until machine B saves.
 2. After machine B saves generation `G + 1`, running `atomic snapshots status` on machine A warns that machine A is behind the store head.
 3. If machine A tries to save, Atomic refuses with `head-advanced` and keeps machine A's local files intact. Nothing is silently overwritten or merged.
-4. On machine A, either pull machine B's work with `atomic snapshots restore` (add `--force` if machine A has unsaved edits you want to discard), or keep machine A's local edits on a separate chain:
+4. On machine A, either pull machine B's work from outside the worktree with `atomic snapshots restore --into "$HOME/work/REPO_NAME"` (add `--force` if machine A has unsaved edits you want to discard), or keep machine A's local edits on a separate chain:
 
    ```bash
    atomic snapshots fork --new-chain
