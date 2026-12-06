@@ -9,7 +9,7 @@
 
 import { execFile } from "node:child_process";
 import type { Stats } from "node:fs";
-import { lstat, mkdir, readFile, realpath, statfs } from "node:fs/promises";
+import { lstat, mkdir, readFile, readlink, realpath, statfs } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
@@ -186,6 +186,18 @@ async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotErro
  */
 async function assertFoldersAboveKeepPath(path: string, creating: boolean): Promise<void> {
 	const folders = new Map<string, Stats>();
+	const addWithFoldersAbove = async (start: string): Promise<void> => {
+		for (let folder = start; ; folder = dirname(folder)) {
+			if (!folders.has(folder)) {
+				try {
+					folders.set(folder, await lstat(folder));
+				} catch (error) {
+					throw cannotCheck(path, folder, error);
+				}
+			}
+			if (dirname(folder) === folder) break;
+		}
+	};
 	let nearest: string | undefined;
 	for (let folder = dirname(path); ; folder = dirname(folder)) {
 		try {
@@ -203,15 +215,32 @@ async function assertFoldersAboveKeepPath(path: string, creating: boolean): Prom
 	} catch (error) {
 		throw cannotCheck(path, nearest!, error);
 	}
-	for (let folder = resolved; ; folder = dirname(folder)) {
-		if (!folders.has(folder)) {
+	await addWithFoldersAbove(resolved);
+	if (process.platform !== "win32") {
+		// A link's target, as written, can pass through other folders and links that are on neither the path nor its
+		// real path (a -> x/b, x/b -> ../y puts x on the way): whoever can write one of them can send the path
+		// elsewhere. Check those too, following links as the kernel does, at most 40 of them.
+		const followed = new Set<string>();
+		for (let pending = [...folders.keys()]; pending.length > 0; ) {
+			const link = pending.pop()!;
+			if (!folders.get(link)!.isSymbolicLink() || followed.has(link)) continue;
+			followed.add(link);
+			if (followed.size > 40) throw cannotCheck(path, link, "ELOOP");
+			let target: string;
 			try {
-				folders.set(folder, await lstat(folder));
+				// The kernel reads a relative target from the folder the link is really in, not the one it was named through.
+				target = resolve(await realpath(dirname(link)), await readlink(link));
+				// A target that leaves a link with ".." resolves differently from its spelling; don't guess which one counts.
+				if ((await realpath(target)) !== (await realpath(link))) {
+					throw new Error("a link whose target resolves differently from how it is written");
+				}
 			} catch (error) {
-				throw cannotCheck(path, folder, error);
+				throw cannotCheck(path, link, error instanceof Error && !("code" in error) ? error.message : error);
 			}
+			const before = new Set(folders.keys());
+			await addWithFoldersAbove(target);
+			for (const folder of folders.keys()) if (!before.has(folder)) pending.push(folder);
 		}
-		if (dirname(folder) === folder) break;
 	}
 	const refusals = await Promise.all(
 		[...folders].map(([folder, st]) =>
@@ -359,10 +388,9 @@ const ZFS = 0x2fc12fc1;
  * in full, checked by this machine's kernel: ext2/3/4, XFS, btrfs, tmpfs, ramfs, F2FS, bcachefs, overlayfs and ZFS
  * (which on Linux keeps no NFSv4 access control lists of its own; a build that does is refused below). Overlayfs, a
  * container's root file system, is judged by owner and mode like the rest, as OpenSSH, PostgreSQL and GnuPG judge their
- * private folders: whoever can write one of its lower layers (normally the host's root account) could add entries the
- * overlay's permissions don't show, which the kernel's overlayfs documentation forbids while the overlay is mounted
- * ("Changes to the underlying filesystems while part of a mounted overlay filesystem are not allowed"), and its upper
- * layer, where Atomic's own writes land, can't be a network file system.
+ * private folders. Those are the merged view's permissions: whoever can write the overlay's layer folders (the
+ * container engine's owner, or anyone who can write a share a layer is on) can still change a folder, and the kernel
+ * doesn't stop changes to the layers of a mounted overlay. The guide names who that is.
  */
 const LOCAL_LINUX_FILE_SYSTEMS = new Set([
 	0xef53,
@@ -387,7 +415,7 @@ const LINUX_FILE_SYSTEM_NAMES: ReadonlyMap<number, string> = new Map([
 	[0x00c36400, "a Ceph"],
 	[0x5346414f, "an AFS"],
 	[0x6b414653, "an AFS"],
-	[0xf15e, "an eCryptfs"],
+	[0xf15f, "an eCryptfs"],
 	[0x4d44, "a FAT"],
 	[0x2011bab0, "an exFAT"],
 	[0x7366746e, "an NTFS"],

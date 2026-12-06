@@ -198,10 +198,13 @@ export function restoreMarkerPath(stateDir: string): string {
 	return join(stateDir, RESTORE_MARKER_FILENAME);
 }
 
-/** Checks the image folder and a worktree's state folder before a marker in them is trusted. */
-async function assertPrivateMarkerFolders(stateDir: string): Promise<void> {
-	await assertPrivateStateFolder(dirname(resolve(stateDir)));
-	await assertPrivateStateFolder(stateDir);
+/**
+ * Checks the image folder and a worktree's state folder before a marker in them is trusted. False when either is
+ * missing: a reader then reads nothing, since a folder created after this check (by anyone who can write a folder
+ * above it, even a sticky one such as /tmp) would not have been checked.
+ */
+async function assertPrivateMarkerFolders(stateDir: string): Promise<boolean> {
+	return (await assertPrivateStateFolder(dirname(resolve(stateDir)))) && (await assertPrivateStateFolder(stateDir));
 }
 
 /** Creates the image folder and a worktree's state folder private when missing, and checks both before a marker is written. */
@@ -211,7 +214,7 @@ async function ensurePrivateMarkerFolders(stateDir: string): Promise<void> {
 }
 
 export async function readMountsIndex(imageDir: string): Promise<Record<string, string>> {
-	await assertPrivateStateFolder(imageDir);
+	if (!(await assertPrivateStateFolder(imageDir))) return {};
 	try {
 		const raw = await readFile(join(imageDir, MOUNTS_INDEX_FILENAME), "utf8");
 		const parsed = JSON.parse(raw) as Partial<MountsIndexFile>;
@@ -259,7 +262,7 @@ export async function resolveWorktreeStateDir(
 }
 
 export async function readChainMarker(stateDir: string): Promise<WorktreeChainMarker | undefined> {
-	await assertPrivateMarkerFolders(stateDir);
+	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
 	try {
 		const raw = await readFile(chainMarkerPath(stateDir), "utf8");
 		const parsed = JSON.parse(raw) as Partial<WorktreeChainMarker>;
@@ -292,7 +295,7 @@ export async function writeChainMarker(stateDir: string, marker: WorktreeChainMa
 }
 
 export async function readPendingSaveMarker(stateDir: string): Promise<WorktreeChainMarker | undefined> {
-	await assertPrivateMarkerFolders(stateDir);
+	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
 	try {
 		const raw = await readFile(pendingSaveMarkerPath(stateDir), "utf8");
 		const parsed = JSON.parse(raw) as Partial<WorktreeChainMarker>;
@@ -453,7 +456,7 @@ export async function sweepStaleWorktreeFolders(imageDir: string): Promise<void>
 }
 
 export async function readRestoreMarker(stateDir: string): Promise<WorktreeRestoreMarker | undefined> {
-	await assertPrivateMarkerFolders(stateDir);
+	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
 	try {
 		const raw = await readFile(restoreMarkerPath(stateDir), "utf8");
 		const parsed = JSON.parse(raw) as Partial<WorktreeRestoreMarker>;
