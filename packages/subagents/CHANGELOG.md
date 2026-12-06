@@ -17,6 +17,10 @@
 - The bundled `subagent` skill matches how subagents work. While the Intercom bridge is on (the default), every subagent can reach you with `contact_supervisor`, not only `debugger` and `worker`. A child can also call the `models` action. The `parallel.*` limits live in `~/.atomic/agent/extensions/subagent/config.json`, and when project agents share a name, `.atomic/agents` wins over `.pi/agents`, which wins over `.agents`. Its troubleshooting table lists the `no_leaf` error that a fork launch reports before the parent's first completed turn, in place of an error Atomic no longer reports ([#7084](https://github.com/bastani-inc/atomic/pull/7084))
 - The bundled `research-codebase` and `create-spec` skills read the query or research path from the text after `/skill:<name>`, instead of a `$ARGUMENTS` placeholder that Atomic never fills in. The `how` skill no longer sends critiques to an `interrogate` skill that Atomic doesn't ship, and the `teach` skill draws pictures with codemode's `models.generateImages()`, or a Mermaid diagram when no image model is available, instead of naming an image-generation tool that Atomic doesn't have ([#7084](https://github.com/bastani-inc/atomic/pull/7084))
 
+### Changed
+
+- The bundled `why` and `how` skills follow their one-file upstream versions. `why` answers from the record: it reads the commits and pull request discussions that introduced the code and each later change, cites what the authors wrote, marks its own inferences, and says what the record doesn't answer. `how` runs one read-only `codebase-analyzer` that explores and explains in a single pass, and presents its answer; it no longer has a separate critique mode. Both still load when a question matches, and `no-comments` still loads `skill://why`. On five rationale and walkthrough questions about this repository, the new versions gave equally well-cited answers with about 40% fewer tokens for `why` and 58% fewer for `how`. The `teach` skill no longer asks `why` to narrow its sweep, since `why` has no sweep to narrow.
+
 ## [0.10.30] - 2026-12-04
 
 ### Changed

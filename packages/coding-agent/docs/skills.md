@@ -267,7 +267,7 @@ The following table lists every bundled skill:
 | `teach` | Auto or `/skill:teach` | Combine `how` and `why` analysis to explain a change or subsystem plainly. |
 | `technical-documentation` | Auto or `/skill:technical-documentation` | Write, review, or audit developer docs (READMEs, guides, tutorials, API references, CLI help, and release notes) with Google's developer documentation style guide. |
 | `tmux` | Auto or `/skill:tmux` | Control `tmux` (or `psmux` on Windows) sessions, windows, and panes for interactive CLIs. |
-| `why` | Auto or `/skill:why` | Investigate design rationale, regressions, and tradeoffs across Git, issues, docs, and MCPs. |
+| `why` | Auto or `/skill:why` | Explain design rationale, regressions, and tradeoffs from commits, pull request discussions, and other records, with citations. |
 | `workflow` | Auto or `/skill:workflow` | Explain or organize multi-step work, and convert earlier workflows into reusable skills. |
 
 ### Setup notes for specific bundled skills
