@@ -80,7 +80,11 @@ type TaskStatus = { readonly label: string | ((task: TaskRecord) => string); rea
 
 const TASK_STATUS: ReadonlyMap<string, TaskStatus> = new Map<string, TaskStatus>([
 	["input-needed", { label: "Input needed", state: "input" }],
-	["queued", { label: "Queued", state: "queued" }],
+	// A shell command is queued only while it waits for a free command slot.
+	[
+		"queued",
+		{ label: (task) => (task.kind === "command" ? "Waiting for a command slot" : "Queued"), state: "queued" },
+	],
 	["cancelling", { label: "Stopping", state: "stopping" }],
 	["completed", { label: "Completed", state: "done" }],
 	["failed", { label: "Failed", state: "failed" }],

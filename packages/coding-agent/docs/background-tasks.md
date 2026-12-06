@@ -114,7 +114,7 @@ A queued command works like any other shell task:
 - It has its task ID at once, and the tool result says why it waits, for example `Command is queued (task task-1-0-7): 320 shell commands are running, the most Atomic runs at once (sized for this machine; tasks.maxShellCommands changes it).`
 - `bash({ action: "wait", id })` waits for it to start and finish, and `kill({ id })` removes it from the queue without running it.
 - Its `timeout` counts from when it starts, not from when you launched it.
-- `/tasks` lists it as **Queued**.
+- `/tasks` lists it as **Waiting for a command slot**.
 
 Slots are shared fairly:
 
