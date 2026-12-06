@@ -20,7 +20,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, fstat as fstatCallback } from "node:fs";
+import { constants as fsConstants, fstat as fstatCallback, type Stats } from "node:fs";
 import {
 	appendFile,
 	chmod,
@@ -2108,6 +2108,9 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number): 
 const WINDOWS_VOLUME_HELPER_SOURCE =
 	'using System; using System.Collections.Generic; using System.ComponentModel; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles; public static class AtomicWorktreeVolume { [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); [DllImport("kernel32.dll", SetLastError = true)] static extern bool DeviceIoControl(SafeFileHandle handle, uint code, IntPtr inBuffer, uint inSize, IntPtr outBuffer, uint outSize, out uint returned, IntPtr overlapped); public static SafeFileHandle LockAndDismount(string volume) { SafeFileHandle handle = CreateFileW(volume, 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero); if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error()); uint returned; if (!DeviceIoControl(handle, 0x00090018, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { handle.Dispose(); return null; } if (!DeviceIoControl(handle, 0x00090020, IntPtr.Zero, 0, IntPtr.Zero, 0, out returned, IntPtr.Zero)) { int error = Marshal.GetLastWin32Error(); handle.Dispose(); throw new Win32Exception(error); } return handle; } [StructLayout(LayoutKind.Sequential)] struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; } [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct RM_PROCESS_INFO { public RM_UNIQUE_PROCESS Process; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName; public int ApplicationType; public uint AppStatus; public uint TSSessionId; [MarshalAs(UnmanagedType.Bool)] public bool bRestartable; } [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmStartSession(out uint session, int flags, string key); [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint session); [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)] static extern int RmRegisterResources(uint session, uint fileCount, string[] files, uint appCount, RM_UNIQUE_PROCESS[] apps, uint serviceCount, string[] services); [DllImport("rstrtmgr.dll")] static extern int RmGetList(uint session, out uint needed, ref uint count, [In, Out] RM_PROCESS_INFO[] info, ref uint reasons); public static string[] RecentFiles(string root, int limit) { var files = new List<FileInfo>(); var folders = new Queue<DirectoryInfo>(); folders.Enqueue(new DirectoryInfo(root)); int visited = 0; while (folders.Count > 0 && visited < 50000) { DirectoryInfo folder = folders.Dequeue(); FileSystemInfo[] entries; try { entries = folder.GetFileSystemInfos(); } catch (Exception) { continue; } foreach (FileSystemInfo entry in entries) { visited++; if ((entry.Attributes & FileAttributes.ReparsePoint) != 0) continue; DirectoryInfo sub = entry as DirectoryInfo; if (sub != null) { if (sub.Name != ".git" && sub.Name != "node_modules" && sub.Name != "System Volume Information" && sub.Name != "$RECYCLE.BIN") folders.Enqueue(sub); } else files.Add((FileInfo)entry); } } files.Sort((a, b) => b.LastWriteTimeUtc.CompareTo(a.LastWriteTimeUtc)); var names = new List<string>(); for (int i = 0; i < files.Count && i < limit; i++) names.Add(files[i].FullName); return names.ToArray(); } public static string[] Holders(string[] files) { var found = new List<string>(); uint session; if (files.Length == 0 || RmStartSession(out session, 0, Guid.NewGuid().ToString()) != 0) return found.ToArray(); try { if (RmRegisterResources(session, (uint)files.Length, files, 0, null, 0, null) != 0) return found.ToArray(); uint needed = 0, count = 0, reasons = 0; if (RmGetList(session, out needed, ref count, null, ref reasons) == 234 && needed > 0) { var info = new RM_PROCESS_INFO[needed]; count = needed; if (RmGetList(session, out needed, ref count, info, ref reasons) == 0) for (int i = 0; i < count; i++) found.Add(info[i].Process.dwProcessId + "\\t" + info[i].strAppName); } } finally { RmEndSession(session); } return found.ToArray(); } }';
 
+/** Exit code of the Windows unmount script when another program opened the image file while it was being detached. */
+const WINDOWS_UNMOUNT_IMAGE_IN_USE = 9;
+
 /**
  * PowerShell that detaches a VHDX and removes its mount folder. An image that doesn't exist yet or isn't attached
  * is already detached. The volume is first locked exclusively (the check Windows' own safe removal uses); when a
@@ -2124,6 +2127,9 @@ export function windowsUnmountImageScript(
 		"$ErrorActionPreference = 'Stop'",
 		`$img = ${psEscapeSingle(imagePath)}`,
 		`$mp = ${psEscapeSingle(mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`)}`,
+		// Another program opening the image file while Windows detaches it makes Get-DiskImage or Dismount-DiskImage
+		// fail with a sharing violation (HRESULT 0x80070020, whatever the display language): say so, with who holds it.
+		`trap { if ([string]$_.FullyQualifiedErrorId -like 'HRESULT 0x80070020,*') { 'IMAGE_IN_USE'; try { [AtomicWorktreeVolume]::Holders(@($img)) | ForEach-Object { 'HOLDER' + [char]9 + $_ } } catch { }; exit ${WINDOWS_UNMOUNT_IMAGE_IN_USE} }; break }`,
 		"if (-not (Test-Path -LiteralPath $img)) { exit 0 }",
 		"$di = Get-DiskImage -ImagePath $img",
 		"if (-not $di.Attached) { exit 0 }",
@@ -2800,6 +2806,21 @@ function windowsBusyError(mountPoint: string, holders: readonly string[]): Snaps
 	return error;
 }
 
+/**
+ * The refusal for a detach that Windows couldn't finish because another program opened the worktree's image file
+ * meanwhile, such as a backup, sync or antivirus tool: nothing is saved, and the program is named when Windows says.
+ */
+function windowsImageInUseError(mountPoint: string, imagePath: string, holders: readonly string[]): SnapshotError {
+	const who = holders.length > 0 ? ` (${holders.join(", ")})` : "";
+	return new SnapshotError({
+		code: "busy",
+		message:
+			`Nothing was saved: Windows couldn't finish detaching the worktree at "${mountPoint}", because another program${who} opened its image "${imagePath}" meanwhile. ` +
+			"Close that program, such as a backup or sync tool, then save again.",
+		retryable: true,
+	});
+}
+
 /** PowerShell that sets `$part` to the partition whose access paths include the folder `$target`, or to nothing. */
 const WINDOWS_PARTITION_AT_TARGET =
 	"$part = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $target }) } | Select-Object -First 1";
@@ -2986,6 +3007,10 @@ function createWindowsMountController(): SnapshotMountController {
 			if (res.exitCode === 3) {
 				restoreCwd();
 				throw windowsBusyError(mountPoint, holders.slice(0, 8));
+			}
+			if (res.exitCode === WINDOWS_UNMOUNT_IMAGE_IN_USE) {
+				restoreCwd();
+				throw windowsImageInUseError(mountPoint, imagePath, holders.slice(0, 8));
 			}
 			if (res.exitCode !== 0) {
 				restoreCwd();
@@ -4070,7 +4095,12 @@ async function detachForDiff(
 	const wasMounted =
 		typeof controller.isMounted === "function" ? await controller.isMounted(context.mountPoint) : true;
 	const mountedFolder = await stat(context.mountPoint).catch(() => undefined);
-	const detached = await controller.unmount(context);
+	let detached: Awaited<ReturnType<SnapshotMountController["unmount"]>>;
+	try {
+		detached = await controller.unmount(context);
+	} catch (error) {
+		throw await failedDetachError(controller, context, toQuiesceError(error), mountedFolder, onDetached);
+	}
 	onDetached?.();
 	let bareFolder = false;
 	if (typeof controller.isMounted === "function") {
@@ -4105,6 +4135,30 @@ async function detachForDiff(
 		detached: wasMounted,
 		bareFolder,
 	};
+}
+
+/**
+ * The error for a detach that failed: an unmount can fail after the worktree's folder already stopped showing its
+ * image (Windows detached it, then another program opened the image file). Unless the controller says the folder is
+ * still mounted, the worktree is mounted again; when that fails too, the error names the command that mounts it.
+ */
+async function failedDetachError(
+	controller: SnapshotMountController,
+	context: SnapshotCheckpointContext,
+	error: SnapshotError,
+	mountedFolder: Stats | undefined,
+	onDetached?: () => void,
+): Promise<SnapshotError> {
+	if (typeof controller.isMounted !== "function") return error;
+	const stillMounted = await controller.isMounted(context.mountPoint).catch(() => undefined);
+	if (stillMounted === true) return error;
+	onDetached?.();
+	const shown = await stat(context.mountPoint).catch(() => undefined);
+	const bareFolder =
+		mountedFolder !== undefined &&
+		shown !== undefined &&
+		(shown.dev !== mountedFolder.dev || shown.ino !== mountedFolder.ino);
+	return await remountAfterFailedRelease(controller, context, error, { bareFolder });
 }
 
 /**
