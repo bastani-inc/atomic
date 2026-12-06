@@ -6,11 +6,7 @@ import { join } from "node:path";
 import { test } from "vitest";
 import type { ResourceAdmission, ResourcePermit, ResourceProcessIdentity } from "../src/core/sdk-types.js";
 import { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
-import {
-	COMMAND_QUEUE_FULL_MESSAGE,
-	type CommandSlotSettings,
-	MAX_QUEUED_COMMANDS_PER_SESSION,
-} from "../src/core/tasks/command-slots.js";
+import { type CommandSlotSettings, MAX_QUEUED_COMMANDS_PER_SESSION } from "../src/core/tasks/command-slots.js";
 import type { CommandIntent, OperationId, TaskId } from "../src/core/tasks/contracts.js";
 import { dispatchCommandSlots, type TaskLease, taskHostStateSizesForTesting } from "../src/core/tasks/supervisor.js";
 import { type BashToolDetails, createBashToolDefinition, queuedReceipt } from "../src/core/tools/bash.js";
@@ -313,7 +309,12 @@ test.runIf(posix)(
 			);
 			assert.deepEqual(refused, {
 				ok: false,
-				error: { code: "CapacityExhausted", message: COMMAND_QUEUE_FULL_MESSAGE },
+				error: {
+					code: "CapacityExhausted",
+					// The words the model and the user read, as the troubleshooting table in background-tasks.md quotes them.
+					message:
+						"1024 commands from this session are already waiting for a free command slot, the most one session queues. Stop commands you no longer need with kill or /tasks, then run this command again.",
+				},
 			});
 			assert.equal(run.supervisor.commandSlotUsage().waiting, MAX_QUEUED_COMMANDS_PER_SESSION);
 			await run.stop(first);
