@@ -158,7 +158,7 @@ for the step and without releasing a checkpoint, which the mount helper then kee
 /** `atomic snapshots host --help`: the commands and options a host program (such as a pool runner) uses. */
 const HOST_HELP = `Usage:
   ${APP_NAME} snapshots host checkpoint --image <helper image dir>/<imageId>.img [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
-  ${APP_NAME} snapshots host publish --handle <handle> [--mount-helper <socket>] [--env-hash <hash>] [--repo-url <url>] [--head <commit>] [--blueprint-hash <hash>] [--compression <zstd|none>] [--storage <url>] [--credential-file <path>] [--base-storage <url>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots host publish --handle <handle> [--mount-helper <socket>] [--env-hash <hash>] [--repo-url <url>] [--head <commit>] [--blueprint-hash <hash>] [--compression <zstd|none>] [--storage <url>] [--credential-file <path>] [--base-storage <url>] [--base-credential-file <path>] [--scan-secrets-file <path>] [--json]
   ${APP_NAME} snapshots host release --handle <handle> [--mount-helper <socket>] [--json]
   ${APP_NAME} snapshots host fetch <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>] --output <path> [--storage <url>] [--credential-file <path>] [--base-storage <url>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots host ensure <baseId> [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
@@ -174,7 +174,8 @@ Commands for a program that runs worktrees for others (a pool host), usually wit
   checkpoint  Have the mount helper copy an image it created and keep the copy; prints the helper's handle and
               attestation.
   publish     Publish the helper's kept copy (--handle) as a prepared base, reading it only through the descriptor
-              the helper sends; prints the base ID and its SHA-256s.
+              the helper sends; prints the base ID and its SHA-256s. With --scan-secrets-file, it first reads the
+              whole image and refuses if a listed value appears.
   release     Have the helper delete its kept copy (--handle). Running it again is safe.
   fetch       Write a prepared base read-only at --output, only when its ID and SHA-256s are the expected ones and
               only in a folder no one but you or root can change (Linux only).
@@ -210,10 +211,11 @@ Host options (only these commands take them; the same commands without \`host\` 
                         is exactly this one.
   --skip-unacknowledged  (restore, with --head-must-be) Restore an older --generation over that newer head: its
                         files become the next generation. Without it, restore refuses rather than replace the head.
-  --scan-secrets-file <path>  (save) A file listing values that must never be uploaded: JSON {"values": ["..."]},
-                        mode 0600, owned by you; each value at least 8 bytes. Before uploading, save reads every
-                        changed part of the image and refuses with secret-in-diff if a listed value appears in UTF-8,
-                        UTF-16LE or UTF-16BE; it never prints a value.
+  --scan-secrets-file <path>  (save, publish) A file listing values that must never be uploaded: JSON
+                        {"values": ["..."]}, mode 0600, owned by you; each value at least 8 bytes. Before uploading,
+                        save reads every changed part of the image, and publish reads the whole base image; either
+                        refuses with secret-in-diff if a listed value appears in UTF-8, UTF-16LE or UTF-16BE. It
+                        never prints a value.
   --json-events         (save) Print JSON lines: one {"type":"event","event":"checkpoint-captured",...} as soon as the
                         copy being saved exists, then one {"type":"result",...} with the report.
 
@@ -1576,6 +1578,7 @@ async function runSnapshotsSubcommand(
 			let output: string | undefined;
 			let expectRawSha256: string | undefined;
 			let expectCompactSha256: string | undefined;
+			let scanSecretsFile: string | undefined;
 			const metadata: { envHash?: string; repoUrl?: string; head?: string; blueprintHash?: string } = {};
 			const layer: { -readonly [K in keyof SnapshotSdkOptions]?: SnapshotSdkOptions[K] } = {};
 			const fetchBaseId = action === "fetch" ? args[2] : undefined;
@@ -1606,6 +1609,7 @@ async function runSnapshotsSubcommand(
 				else if (arg === "--repo-url" && action === "publish") metadata.repoUrl = value();
 				else if (arg === "--head" && action === "publish") metadata.head = value();
 				else if (arg === "--blueprint-hash" && action === "publish") metadata.blueprintHash = value();
+				else if (arg === "--scan-secrets-file" && action === "publish") scanSecretsFile = resolve(ranIn, value());
 				else if (arg === "--compression" && action === "publish")
 					layer.compression = value() as SnapshotSdkOptions["compression"];
 				else if ((arg === "--mount-helper" || arg === "--snapshots-mount-helper") && talksToHelper)
@@ -1653,7 +1657,12 @@ async function runSnapshotsSubcommand(
 						else out(released.alreadyReleased ? "the mount helper had already released it" : "released");
 						return 0;
 					}
-					const published = await publishSnapshotBaseFromHandle({ ...hostOptions, handle, ...metadata });
+					const published = await publishSnapshotBaseFromHandle({
+						...hostOptions,
+						handle,
+						...metadata,
+						...(scanSecretsFile !== undefined ? { scanSecretsFile } : {}),
+					});
 					if (asJson) out(JSON.stringify(published, null, 2));
 					else
 						out(

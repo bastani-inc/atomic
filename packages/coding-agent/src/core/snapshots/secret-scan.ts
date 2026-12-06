@@ -1,8 +1,9 @@
 /**
- * The secret scan a host asks for with `atomic snapshots host save --scan-secrets-file <file>`: before any upload, every byte
- * range the save would upload is read back from the same point-in-time copy the diff was made from, widened on both
- * sides so a value that crosses a range edge is still found, and the save refuses when a listed value appears in UTF-8,
- * UTF-16LE or UTF-16BE.
+ * The secret scan a host asks for with `atomic snapshots host save --scan-secrets-file <file>`, or the same option on
+ * `host publish`: before any upload, every byte range the command would upload is read back from the same copy it
+ * uploads from (a save's point-in-time copy, or the whole base image a publish reads through the helper's descriptor),
+ * widened on both sides so a value that crosses a range edge is still found, and the command refuses when a listed
+ * value appears in UTF-8, UTF-16LE or UTF-16BE.
  */
 
 import { constants as fsConstants, open, read } from "node:fs";
@@ -29,10 +30,13 @@ const SCANNED_ENCODINGS = [
 	{ name: "UTF-16BE", encode: (utf8: Buffer) => Buffer.from(utf8.toString("utf8"), "utf16le").swap16() },
 ] as const;
 
-function invalidSecretsFile(path: string, reason: string): SnapshotError {
+/** The command a scan runs for, which its refusal names: a save of changed ranges, or a publish of a whole base. */
+export type SecretScanPurpose = "save" | "publish";
+
+function invalidSecretsFile(path: string, reason: string, purpose: SecretScanPurpose): SnapshotError {
 	return new SnapshotError({
 		code: "invalid-setting",
-		message: `The secrets file "${path}" can't be used: ${reason}. Nothing was saved.`,
+		message: `The secrets file "${path}" can't be used: ${reason}. Nothing was ${purpose === "save" ? "saved" : "published"}.`,
 		retryable: false,
 	});
 }
@@ -42,7 +46,11 @@ function invalidSecretsFile(path: string, reason: string): SnapshotError {
  * file with mode 0600 owned by this user. Any problem refuses with `invalid-setting`, and no message ever contains a
  * value.
  */
-export async function readSecretScanValues(path: string): Promise<readonly Buffer[]> {
+export async function readSecretScanValues(
+	path: string,
+	purpose: SecretScanPurpose = "save",
+): Promise<readonly Buffer[]> {
+	const refuse = (reason: string) => invalidSecretsFile(path, reason, purpose);
 	const openAsync = promisify(open);
 	let fd: number;
 	try {
@@ -50,8 +58,7 @@ export async function readSecretScanValues(path: string): Promise<readonly Buffe
 		fd = await openAsync(path, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0));
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException)?.code;
-		throw invalidSecretsFile(
-			path,
+		throw refuse(
 			code === "ENOENT"
 				? "it doesn't exist"
 				: code === "ELOOP"
@@ -64,17 +71,17 @@ export async function readSecretScanValues(path: string): Promise<readonly Buffe
 	const { fstat, close } = await import("node:fs");
 	try {
 		const stat = await promisify(fstat)(fd);
-		if (!stat.isFile()) throw invalidSecretsFile(path, "it is not a regular file");
+		if (!stat.isFile()) throw refuse("it is not a regular file");
 		if (process.platform !== "win32") {
 			if ((stat.mode & 0o777) !== 0o600) {
-				throw invalidSecretsFile(path, `its mode is ${(stat.mode & 0o777).toString(8)}; it must be 600`);
+				throw refuse(`its mode is ${(stat.mode & 0o777).toString(8)}; it must be 600`);
 			}
 			if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
-				throw invalidSecretsFile(path, "it is owned by another user");
+				throw refuse("it is owned by another user");
 			}
 		}
 		if (stat.size > MAX_SECRETS_FILE_BYTES) {
-			throw invalidSecretsFile(path, `it is larger than ${MAX_SECRETS_FILE_BYTES} bytes`);
+			throw refuse(`it is larger than ${MAX_SECRETS_FILE_BYTES} bytes`);
 		}
 		const buffer = Buffer.alloc(stat.size);
 		let filled = 0;
@@ -83,49 +90,45 @@ export async function readSecretScanValues(path: string): Promise<readonly Buffe
 			if (bytesRead === 0) break;
 			filled += bytesRead;
 		}
-		return parseSecretScanValues(path, buffer.subarray(0, filled));
+		return parseSecretScanValues(buffer.subarray(0, filled), refuse);
 	} finally {
 		await promisify(close)(fd).catch(() => {});
 	}
 }
 
-function parseSecretScanValues(path: string, bytes: Buffer): readonly Buffer[] {
+function parseSecretScanValues(bytes: Buffer, refuse: (reason: string) => SnapshotError): readonly Buffer[] {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(bytes.toString("utf8"));
 	} catch {
-		throw invalidSecretsFile(path, 'it is not JSON of the form {"values": ["..."]}');
+		throw refuse('it is not JSON of the form {"values": ["..."]}');
 	}
 	const values =
 		typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
 			? (parsed as { values?: unknown }).values
 			: undefined;
-	if (!Array.isArray(values)) throw invalidSecretsFile(path, 'it has no "values" list');
-	if (values.length === 0) throw invalidSecretsFile(path, 'its "values" list is empty');
+	if (!Array.isArray(values)) throw refuse('it has no "values" list');
+	if (values.length === 0) throw refuse('its "values" list is empty');
 	if (values.length > MAX_SECRET_VALUES) {
-		throw invalidSecretsFile(path, `it lists more than ${MAX_SECRET_VALUES} values`);
+		throw refuse(`it lists more than ${MAX_SECRET_VALUES} values`);
 	}
 	// Every entry is kept, duplicates too, so a refusal's value number is the entry's position in the file.
 	return values.map((value, index) => {
 		if (typeof value !== "string" || value.length === 0) {
-			throw invalidSecretsFile(path, `value #${index + 1} is not a non-empty string`);
+			throw refuse(`value #${index + 1} is not a non-empty string`);
 		}
 		// Half of a surrogate pair has no UTF-8 form, and its UTF-16 forms would be derived from a replacement character.
 		if (!value.isWellFormed()) {
-			throw invalidSecretsFile(
-				path,
-				`value #${index + 1} is not valid Unicode text: it has half of a surrogate pair`,
-			);
+			throw refuse(`value #${index + 1} is not valid Unicode text: it has half of a surrogate pair`);
 		}
 		const bytesOfValue = Buffer.from(value, "utf8");
 		if (bytesOfValue.length < MIN_SECRET_VALUE_BYTES) {
-			throw invalidSecretsFile(
-				path,
+			throw refuse(
 				`value #${index + 1} is shorter than ${MIN_SECRET_VALUE_BYTES} bytes, so ordinary data in any image could match it; list only whole credentials`,
 			);
 		}
 		if (bytesOfValue.length > MAX_SECRET_VALUE_BYTES) {
-			throw invalidSecretsFile(path, `value #${index + 1} is longer than ${MAX_SECRET_VALUE_BYTES} bytes`);
+			throw refuse(`value #${index + 1} is longer than ${MAX_SECRET_VALUE_BYTES} bytes`);
 		}
 		return bytesOfValue;
 	});
@@ -136,6 +139,8 @@ export type SecretScanSource = { readonly fd: number } | { readonly path: string
 
 export interface SecretScanOptions {
 	readonly source: SecretScanSource;
+	/** The command the scan runs for (default `save`); its refusal says what was left unchanged. */
+	readonly purpose?: SecretScanPurpose;
 	/** The byte ranges the save would upload, in image offsets. */
 	readonly ranges: readonly BlockdiffChunkRange[];
 	/** The image's size; reads never go past it. */
@@ -193,11 +198,12 @@ export async function assertNoSecretsInChangedRanges(options: SecretScanOptions)
 	const sortedRanges = [...options.ranges].filter((r) => r.length > 0).sort((a, b) => a.offset - b.offset);
 	const intervals = widenedIntervals(sortedRanges, margin, options.size);
 	const ownsFd = !("fd" in options.source);
+	const purpose = options.purpose ?? "save";
 	const fd =
 		"fd" in options.source
 			? options.source.fd
 			: await promisify(open)(options.source.path, fsConstants.O_RDONLY).catch((error: unknown) => {
-					throw scanReadError(error);
+					throw scanReadError(error, purpose);
 				});
 	const window = Buffer.allocUnsafe(Math.min(SCAN_WINDOW_BYTES + margin, Math.max(1, options.size)));
 	try {
@@ -212,10 +218,10 @@ export async function assertNoSecretsInChangedRanges(options: SecretScanOptions)
 					try {
 						({ bytesRead } = await readAsync(fd, window, filled, length - filled, position + filled));
 					} catch (error) {
-						throw scanReadError(error);
+						throw scanReadError(error, purpose);
 					}
 					if (bytesRead === 0) {
-						throw scanReadError(new Error(`the image ended at byte ${position + filled}`));
+						throw scanReadError(new Error(`the image ended at byte ${position + filled}`), purpose);
 					}
 					filled += bytesRead;
 				}
@@ -225,16 +231,7 @@ export async function assertNoSecretsInChangedRanges(options: SecretScanOptions)
 					while (at !== -1) {
 						const absolute = position + at;
 						if (overlapsChangedRange(sortedRanges, absolute, absolute + bytes.length)) {
-							throw new SnapshotError({
-								code: "secret-in-diff",
-								message:
-									`The save found listed secret value #${index + 1} (${encoding}) in changed data at byte ${absolute} of the image, so ` +
-									"nothing was uploaded and the chain head is unchanged. Overwrite the value where it is, in the file that " +
-									"holds it: deleting the file leaves its bytes in the image's free space, where the next save finds them " +
-									"again. Or have the host trim the worktree's free space (for example `fstrim` on its mount). Then save " +
-									"again with the same scan.",
-								retryable: false,
-							});
+							throw secretFound(index, encoding, absolute, purpose);
 						}
 						at = view.indexOf(bytes, at + 1);
 					}
@@ -248,12 +245,31 @@ export async function assertNoSecretsInChangedRanges(options: SecretScanOptions)
 	}
 }
 
-function scanReadError(error: unknown): SnapshotError {
+function secretFound(index: number, encoding: string, offset: number, purpose: SecretScanPurpose): SnapshotError {
+	const message =
+		purpose === "save"
+			? `The save found listed secret value #${index + 1} (${encoding}) in changed data at byte ${offset} of the image, so ` +
+				"nothing was uploaded and the chain head is unchanged. Overwrite the value where it is, in the file that " +
+				"holds it: deleting the file leaves its bytes in the image's free space, where the next save finds them " +
+				"again. Or have the host trim the worktree's free space (for example `fstrim` on its mount). Then save " +
+				"again with the same scan."
+			: `The publish found listed secret value #${index + 1} (${encoding}) at byte ${offset} of the base image, so ` +
+				"nothing was published or recorded. Overwrite the value where it is, in the file that holds it, in the " +
+				"machine that built the base: deleting the file leaves its bytes in the image's free space, where the next " +
+				"scan finds them again. Or trim the image's free space there (for example `fstrim -a`). Then take a new " +
+				"checkpoint and publish it with the same scan.";
+	return new SnapshotError({ code: "secret-in-diff", message, retryable: false });
+}
+
+function scanReadError(error: unknown, purpose: SecretScanPurpose): SnapshotError {
 	if (error instanceof SnapshotError) return error;
 	const detail = error instanceof Error ? error.message : String(error);
 	return new SnapshotError({
 		code: "io",
-		message: `The secret scan couldn't read the image (${detail}), so nothing was uploaded and the chain head is unchanged.`,
+		message:
+			purpose === "save"
+				? `The secret scan couldn't read the image (${detail}), so nothing was uploaded and the chain head is unchanged.`
+				: `The secret scan couldn't read the base image (${detail}), so nothing was published or recorded.`,
 		retryable: false,
 		cause: error,
 	});

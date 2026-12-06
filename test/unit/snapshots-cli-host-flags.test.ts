@@ -126,6 +126,8 @@ describe("atomic snapshots host: the flags a host passes", () => {
 			[["checkpoint", "--image", "/srv/images/b.img", ...handle], "--handle"],
 			[["fetch", "base-1", ...handle], "--handle"],
 			[["release", ...handle, "--repo-url", "https://example.com/r.git"], "--repo-url"],
+			[["checkpoint", "--image", "/srv/images/b.img", "--scan-secrets-file", "scan.json"], "--scan-secrets-file"],
+			[["release", ...handle, "--scan-secrets-file", "scan.json"], "--scan-secrets-file"],
 		];
 		for (const [args, option] of cases) {
 			const result = await run(args);

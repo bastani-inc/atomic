@@ -31,7 +31,7 @@ The following steps build a base on one machine, then start, save, and wake a wo
 2. Publish the copy as a base:
 
    ```bash
-   atomic snapshots host publish --handle HANDLE --repo-url REPOSITORY_URL --json
+   atomic snapshots host publish --handle HANDLE --repo-url REPOSITORY_URL --scan-secrets-file SCAN_FILE --json
    ```
 
    Confirm that the output has `base.baseId`, `base.rawSha256`, and `base.compactSha256`. Keep all three: every later step checks them.
@@ -98,7 +98,7 @@ Replace the following:
 
 ```bash
 atomic snapshots host checkpoint --image HELPER_IMAGE_DIR/IMAGE_ID.img [--mount-helper PATH] [--mount-helper-image-dir DIR] [--json]
-atomic snapshots host publish --handle HANDLE [--mount-helper PATH] [--env-hash HASH] [--repo-url URL] [--head COMMIT] [--blueprint-hash HASH] [--compression COMPRESSION] [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--json]
+atomic snapshots host publish --handle HANDLE [--mount-helper PATH] [--env-hash HASH] [--repo-url URL] [--head COMMIT] [--blueprint-hash HASH] [--compression COMPRESSION] [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--scan-secrets-file PATH] [--json]
 atomic snapshots host release --handle HANDLE [--mount-helper PATH] [--json]
 atomic snapshots host fetch BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX] --output PATH [--storage URL] [--credential-file PATH] [--base-storage URL] [--base-credential-file PATH] [--json]
 atomic snapshots host ensure BASE_ID [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--json]
@@ -128,7 +128,7 @@ A relative `--expect` file, `--scan-secrets-file`, `--mount-helper-image-dir`, o
 
 `host checkpoint --image HELPER_IMAGE_DIR/IMAGE_ID.img` has the helper copy an image it created and keep the copy. It prints the helper's `handle`, `attestation`, and `position`, and the next commands to run.
 
-`host publish --handle HANDLE` publishes that copy as a prepared base. Atomic reads the copy only through the read-only descriptor the helper sends, never by a path. Once the base is stored, it prints `{"base": {...}, "reused": BOOLEAN}` with the base ID, `rawSha256`, and `compactSha256`. Publishing the same bytes again reports `"reused": true`. Publishing a handle the helper no longer keeps (it was released) refuses with `not-mounted` and says to keep a new copy with `host checkpoint`.
+`host publish --handle HANDLE` publishes that copy as a prepared base. Atomic reads the copy only through the read-only descriptor the helper sends, never by a path. Once the base is stored, it prints `{"base": {...}, "reused": BOOLEAN}` with the base ID, `rawSha256`, and `compactSha256`. Publishing the same bytes again reports `"reused": true`. Publishing a handle the helper no longer keeps (it was released) refuses with `not-mounted` and says to keep a new copy with `host checkpoint`. With `--scan-secrets-file`, it first reads the whole image for the listed values; see [Scan a base for secrets](#scan-a-base-for-secrets).
 
 `host release --handle HANDLE` has the helper delete the copy. A handle the helper no longer knows counts as released (`"alreadyReleased": true`).
 
@@ -188,6 +188,14 @@ Deleting the file that holds the value doesn't clear it: the file's bytes stay i
 
 A save with `--scan-secrets-file` that would also upload a new base refuses with `invalid-setting`, because the scan reads only what changed against the base.
 
+### Scan a base for secrets
+
+`host publish --scan-secrets-file PATH` takes the same file as a save, with the same rules. Atomic reads the file first, so a file it can't use refuses with `invalid-setting` before the store or the helper is asked anything. A relative path is read from the folder you run the command in.
+
+Before anything is stored, Atomic reads every byte of the image through the helper's descriptor, holes included, and looks for each value in the same three encodings as a save: UTF-8, UTF-16LE and UTF-16BE. When a listed value appears anywhere in the image, the publish refuses with `secret-in-diff`: nothing is uploaded, and no base record is written or answered, even for bytes published before without a scan. The message names the value's position in the list, the encoding it was found in, and its byte offset, never the value.
+
+List every credential the machine that built the image handled, for example the token it cloned with. To fix a refusal, overwrite the value in the machine that built the image, or trim its free space (for example `fstrim -a`), then take a new checkpoint and publish it with the same scan.
+
 ### Mount helper slots
 
 `--mount-helper-image-dir DIR` and `--mount-helper-slot-dir DIR` (or `snapshots.mountHelperImageDir` and `snapshots.mountHelperSlotDir`) name the helper's folders. With a mount helper:
@@ -213,7 +221,7 @@ The following table maps each host command to the TypeScript SDK function that d
 | --- | --- | --- | --- |
 | Cache or verify a base image | `host ensure\|seed\|verify [--all]` | `ensureSnapshotBase`, `verifyLocalBaseCache` | None (CLI) |
 | Detach one image through the mount helper | `host detach --image PATH --mount-helper PATH` | None (CLI) | None (CLI) |
-| Keep, publish, or release a mount helper's copy of a base | `host checkpoint\|publish\|release` | `checkpointSnapshotBase`, `publishSnapshotBaseFromHandle`, `releaseSnapshotBaseCheckpoint` | None (CLI) |
+| Keep, publish, or release a mount helper's copy of a base | `host checkpoint\|publish\|release` | `checkpointSnapshotBase`, `publishSnapshotBaseFromHandle` (with `scanSecretsFile`), `releaseSnapshotBaseCheckpoint` | None (CLI) |
 | Fetch the base a host expects | `host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` | `fetchSnapshotBase` | None (CLI) |
 | Start, save, restore, or roll back with host checks | `host init\|save\|restore\|rollback` | `initSnapshotWorktree`, `restoreSnapshot`, and `rollbackSnapshot` with `expect`, `expectGeneration`, `headMustBe`, and `expectBase`; `saveSnapshot` with `headMustBe`, `scanSecretsFile`, and `onEvent` | None (CLI) |
 
@@ -247,7 +255,12 @@ const snapshots = {
 
 // 1. Build machine: keep the helper's copy of a built image, publish it as a base, then let the helper delete it.
 const { handle } = await checkpointSnapshotBase({ imagePath: "/srv/pool/images/base-job-1.img", snapshots });
-const { base } = await publishSnapshotBaseFromHandle({ handle, repoUrl: "https://github.com/OWNER/REPO.git", snapshots });
+const { base } = await publishSnapshotBaseFromHandle({
+  handle,
+  repoUrl: "https://github.com/OWNER/REPO.git",
+  scanSecretsFile: "/run/pool/scan.json",
+  snapshots,
+});
 await releaseSnapshotBaseCheckpoint({ handle, snapshots });
 const expectBase = { baseId: base.baseId, rawSha256: base.rawSha256, compactSha256: base.compactSha256 };
 

@@ -44,6 +44,7 @@ import {
 import { sweepStalePidTempEntries, tempOwnerName } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { checkoutBaseRepository } from "./repo-checkout.js";
+import { assertNoSecretsInChangedRanges } from "./secret-scan.js";
 import {
 	type BlockdiffImageBaseRef,
 	baseMetadataObjectKey,
@@ -1412,6 +1413,11 @@ export async function publishSnapshotBaseFromDescriptor(
 		readonly repoUrl?: string;
 		readonly head?: string;
 		readonly blueprintHash?: string;
+		/**
+		 * Values that must never be published (from `readSecretScanValues`). The whole image is read through `fd`
+		 * before anything is stored, and a value found refuses with `secret-in-diff`.
+		 */
+		readonly secretValues?: readonly Buffer[];
 		readonly signal?: AbortSignal;
 	},
 ): Promise<PublishedSnapshotBase> {
@@ -1429,6 +1435,17 @@ export async function publishSnapshotBaseFromDescriptor(
 				code: "image-too-large",
 				message: `The base image is ${rawHash.size} bytes; prepared bases can be at most 1 TiB (${MAX_BASE_IMAGE_BYTES} bytes).`,
 				retryable: false,
+			});
+		}
+		if (options.secretValues !== undefined && options.secretValues.length > 0) {
+			// Every byte, so a published base or a base record answered for an earlier copy never holds a listed value.
+			await assertNoSecretsInChangedRanges({
+				source: { fd: options.fd },
+				purpose: "publish",
+				ranges: [{ offset: 0, length: rawHash.size }],
+				size: rawHash.size,
+				values: options.secretValues,
+				...(options.signal !== undefined ? { signal: options.signal } : {}),
 			});
 		}
 		const baseId = computeBaseId(format, rawHash.sha256);
