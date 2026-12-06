@@ -287,6 +287,19 @@ async function dispatchCapturedBusEvent(
 	}
 }
 
+/**
+ * Run a subscription's release once, and drop it from what the load disposes at its end: a load that subscribes and
+ * releases for each piece of work would otherwise keep every release it ever made (#7111). A release that is no longer
+ * listed already ran, here or when the load ended.
+ */
+function releaseDisposable(captured: CapturedLazyBuiltin, dispose: (() => void) | undefined): void {
+	if (dispose === undefined) return;
+	const at = captured.disposables.lastIndexOf(dispose);
+	if (at === -1) return;
+	captured.disposables.splice(at, 1);
+	dispose();
+}
+
 function disposeCapturedResources(captured: CapturedLazyBuiltin): void {
 	for (const dispose of captured.disposables.splice(0).reverse()) {
 		try {
@@ -426,14 +439,18 @@ function createCaptureProxy(
 				hostUnsub = atomic.events.on(channel, handler);
 				captured.disposables.push(hostUnsub);
 			}
+			let released = false;
 			return () => {
+				// A second call must not remove another subscription of the same handler.
+				if (released) return;
+				released = true;
 				const current = captured.eventHandlers.get(channel);
 				if (current) {
 					const idx = current.indexOf(handler);
 					if (idx !== -1) current.splice(idx, 1);
 					if (current.length === 0) captured.eventHandlers.delete(channel);
 				}
-				hostUnsub?.();
+				releaseDisposable(captured, hostUnsub);
 			};
 		},
 	};
@@ -518,14 +535,17 @@ function createCaptureProxy(
 					assertLease();
 					if (interceptsMcpContributions) {
 						captured.mcpContributionListeners.push(listener);
+						let released = false;
 						return () => {
+							if (released) return;
+							released = true;
 							const idx = captured.mcpContributionListeners.indexOf(listener);
 							if (idx !== -1) captured.mcpContributionListeners.splice(idx, 1);
 						};
 					}
 					const unsub = target.onMcpServerContributionsChanged!(listener);
 					captured.disposables.push(unsub);
-					return unsub;
+					return () => releaseDisposable(captured, unsub);
 				};
 			}
 			if (prop === "on") {
@@ -539,14 +559,18 @@ function createCaptureProxy(
 						hostUnsub = (target.on as (event: string, handler: HandlerFn) => () => void)(event, handler);
 						captured.disposables.push(hostUnsub);
 					}
+					let released = false;
 					return () => {
+						// A second call must not remove another subscription of the same handler.
+						if (released) return;
+						released = true;
 						const current = captured.handlers.get(event);
 						if (current) {
 							const idx = current.indexOf(handler);
 							if (idx !== -1) current.splice(idx, 1);
 							if (current.length === 0) captured.handlers.delete(event);
 						}
-						hostUnsub?.();
+						releaseDisposable(captured, hostUnsub);
 					};
 				};
 			}

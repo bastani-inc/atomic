@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import v8 from "node:v8";
 import { Type } from "@bastani/atomic-ai";
 import { afterEach, describe, test } from "vitest";
+import { collectGarbage } from "../../../test/helpers/collect-garbage.js";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { getBuiltinPackageLocations } from "../src/core/builtin-packages.ts";
 import { canonicalEventBusFor, createEventBus } from "../src/core/event-bus.js";
@@ -11,6 +13,7 @@ import { sessionScopedExtensionState } from "../src/core/extension-session-state
 import {
 	createLazyBuiltinFactory,
 	getLazyBuiltinSpec,
+	type LazyBuiltinController,
 	type LazyBuiltinSpec,
 	registerLazyBuiltin,
 	unregisterLazyBuiltinForTest,
@@ -372,6 +375,162 @@ describe("lazy builtin extension mechanism", () => {
 		const resB = await callB;
 		assert.deepEqual(resB.content, [{ type: "text", text: "ran:B" }]);
 		assert.equal(loadCalls, 1);
+	});
+
+	test("an extension that subscribes and releases for each piece of work keeps nothing of the released ones (#7111)", async () => {
+		const heapUsed = () =>
+			v8
+				.getHeapSpaceStatistics()
+				.filter((space) => !/code|trusted/.test(space.space_name))
+				.reduce((sum, space) => sum + space.space_used_size, 0);
+		const spec: LazyBuiltinSpec = {
+			label: "churning",
+			register(atomic, controller) {
+				atomic.registerTool({
+					name: "churn",
+					label: "Churn",
+					description: "Subscribes and releases",
+					parameters: Type.Object({}),
+					execute: (...args) => controller.executeTool("churn", args),
+				});
+			},
+		};
+		const { extension, runner } = await mountExtension(
+			createLazyBuiltinFactory(spec, async () => (atomic) => {
+				atomic.registerTool({
+					name: "churn",
+					label: "Churn",
+					description: "Subscribes and releases",
+					parameters: Type.Object({ times: Type.Number() }),
+					execute: async (_id, params) => {
+						// A subscription per piece of work, as a launch or a turn takes one, released when it ends.
+						for (let index = 0; index < (params as { times: number }).times; index++) {
+							atomic.events.on(`custom:work-${index % 64}`, () => undefined)();
+							atomic.on("turn_start", () => undefined)();
+							atomic.onMcpServerContributionsChanged?.(() => undefined)();
+						}
+						return { content: [{ type: "text", text: "churned" }], details: {} };
+					},
+				});
+			}),
+		);
+		await runner.emit({ type: "session_start", reason: "startup" });
+		const churn = (times: number) =>
+			extension.tools.get("churn")!.definition.execute("c", { times }, undefined, undefined, runner.createContext());
+		await churn(1_000);
+		await collectGarbage();
+		const before = heapUsed();
+		await churn(20_000);
+		await collectGarbage();
+		const perCycle = (heapUsed() - before) / 20_000;
+		assert.ok(perCycle < 20, `${perCycle.toFixed(1)} bytes kept per released subscription cycle`);
+	});
+
+	test("releasing a subscription twice releases it from the host once (#7111)", async () => {
+		const spec: LazyBuiltinSpec = {
+			label: "releasing",
+			register(atomic, controller) {
+				atomic.registerTool({
+					name: "release",
+					label: "Release",
+					description: "Subscribes and releases twice",
+					parameters: Type.Object({}),
+					execute: (...args) => controller.executeTool("release", args),
+				});
+			},
+		};
+		const { extension, runner, runtime } = await mountExtension(
+			createLazyBuiltinFactory(spec, async () => (atomic) => {
+				atomic.registerTool({
+					name: "release",
+					label: "Release",
+					description: "Subscribes and releases twice",
+					parameters: Type.Object({}),
+					execute: async () => {
+						const releases = [
+							atomic.events.on("custom:released", () => undefined),
+							atomic.on("turn_start", () => undefined),
+							atomic.onMcpServerContributionsChanged?.(() => undefined),
+						];
+						for (const release of releases) {
+							release?.();
+							release?.();
+						}
+						return { content: [{ type: "text", text: "released" }], details: {} };
+					},
+				});
+			}),
+		);
+		// Counts the subscriptions the host hands out, and the calls of their releases.
+		let hostSubscriptions = 0;
+		let hostReleases = 0;
+		const track = runtime.trackEventBusSubscription;
+		runtime.trackEventBusSubscription = (cleanup) => {
+			hostSubscriptions++;
+			const release = track(cleanup);
+			return () => {
+				hostReleases++;
+				release();
+			};
+		};
+		await runner.emit({ type: "session_start", reason: "startup" });
+		await extension.tools.get("release")!.definition.execute("r", {}, undefined, undefined, runner.createContext());
+		assert.ok(hostSubscriptions >= 2, `${hostSubscriptions} subscriptions reached the host`);
+		assert.equal(hostReleases, hostSubscriptions);
+	});
+
+	test("releasing a subscription twice leaves another subscription of the same handler in place (#7111)", async () => {
+		let controller!: LazyBuiltinController;
+		const spec: LazyBuiltinSpec = {
+			label: "twice",
+			interceptedBusEvents: ["custom:twice"],
+			register(atomic, registered) {
+				controller = registered;
+				atomic.registerTool({
+					name: "twice",
+					label: "Twice",
+					description: "Subscribes one handler twice and releases the first subscription twice",
+					parameters: Type.Object({}),
+					execute: (...args) => registered.executeTool("twice", args),
+				});
+			},
+		};
+		const delivered: string[] = [];
+		const { extension, runner } = await mountExtension(
+			createLazyBuiltinFactory(spec, async () => (atomic) => {
+				const onTurn = () => {
+					delivered.push("turn_start");
+				};
+				const onBus = () => {
+					delivered.push("custom:twice");
+				};
+				atomic.registerTool({
+					name: "twice",
+					label: "Twice",
+					description: "Subscribes one handler twice and releases the first subscription twice",
+					parameters: Type.Object({}),
+					execute: async () => {
+						const first = [atomic.on("turn_start", onTurn), atomic.events.on("custom:twice", onBus)];
+						atomic.on("turn_start", onTurn);
+						atomic.events.on("custom:twice", onBus);
+						for (const release of first) {
+							release();
+							release();
+						}
+						return { content: [{ type: "text", text: "subscribed" }], details: {} };
+					},
+				});
+			}),
+		);
+		await runner.emit({ type: "session_start", reason: "startup" });
+		await extension.tools.get("twice")!.definition.execute("t", {}, undefined, undefined, runner.createContext());
+		await controller.dispatchHandlers(
+			"turn_start",
+			{ type: "turn_start", turnIndex: 1, timestamp: 2 },
+			runner.createContext(),
+		);
+		await controller.dispatchBusEvent("custom:twice", {});
+		assert.deepEqual(delivered, ["turn_start", "custom:twice"]);
 	});
 
 	test("cleans up partial subscriptions on activation failure and retries cleanly on next trigger", async () => {
