@@ -604,6 +604,20 @@ describe("the terminal UI stepping out of the worktree while files are restored"
 		assert.match(warnings[0]!, /atomic snapshots restore --chain c --into /u);
 	});
 
+	test("a move that restored nothing and left the worktree unmounted still gets the mount command once", async () => {
+		const { folder, inside } = worktree();
+		process.chdir(inside);
+		const { mode, warnings } = await terminalUi(folder, "engine");
+
+		await outsideWorktreeWhileRestoring(mode, async () => {
+			state.mountedImage = undefined;
+			return { cancelled: false };
+		});
+
+		assert.equal(warnings.length, 1);
+		assert.match(warnings[0]!, /atomic snapshots restore --chain c --into /u);
+	});
+
 	test("a restore that failed because the worktree isn't mounted gets no second line about it", async () => {
 		const { parent, folder, inside } = worktree();
 		process.chdir(inside);

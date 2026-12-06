@@ -282,6 +282,18 @@ describe("read-only copies a killed restore left attached", () => {
 			symlinkSync(join(root, "plain"), join(root, "link"));
 			await assert.rejects(assertUnmountedFolder(join(root, "link")), /isn't a plain folder/u);
 		}
+		// A folder that can't be looked at is never taken for a missing one.
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			mkdirSync(join(root, "closed/inner"), { recursive: true });
+			chmodSync(join(root, "closed"), 0o000);
+			try {
+				await assert.rejects(assertUnmountedFolder(join(root, "closed/inner")), (error: NodeJS.ErrnoException) => {
+					return error.code === "EACCES";
+				});
+			} finally {
+				chmodSync(join(root, "closed"), 0o755);
+			}
+		}
 	});
 
 	test.skipIf(process.platform !== "darwin")(

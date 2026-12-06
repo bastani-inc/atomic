@@ -34,6 +34,11 @@ import {
 	type SnapshotMountController,
 	snapshotStatus,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	resolveWorktreeStateDir,
+	tempOwnerTag,
+	writeChainMarker,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { type StandInMountHelper, startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
 /**
@@ -562,6 +567,53 @@ describe("atomic snapshots on, off and storage", () => {
 });
 
 describe("atomic snapshots status", () => {
+	test("in a worktree, a read-only copy a killed restore left that can't be detached is named with how to detach it", async () => {
+		const ws = newWorkspace("atomic-cli-status-leftover-");
+		const env = { ...ws.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl };
+		const { stateDir } = await resolveWorktreeStateDir(ws.imageDir, ws.cwd);
+		await writeChainMarker(stateDir, {
+			version: 2,
+			chain: "c1",
+			generation: 1,
+			snapshotId: "s1",
+			baseId: "b",
+			baseRawSha256: "a".repeat(64),
+			manifestSha256: "",
+			imagePath: join(ws.imageDir, "worktree.img"),
+		} as Parameters<typeof writeChainMarker>[1]);
+		// A dead restore's copy whose record says macOS made it: hdiutil can't check it here, so it stays.
+		const copyDir = join(stateDir, `.atomic-restore-files-2147483640-${await tempOwnerTag()}-AbCdEf`, "target");
+		mkdirSync(join(copyDir, "files"), { recursive: true });
+		writeFileSync(
+			join(copyDir, "copy.json"),
+			JSON.stringify({
+				version: 1,
+				format: "apfs-sparseimage",
+				imagePath: join(copyDir, "generation.sparseimage"),
+				folder: join(copyDir, "files"),
+			}),
+		);
+		writeFileSync(join(copyDir, "generation.sparseimage"), "image");
+
+		const status = await cli(ws, ["status"], { env });
+		const statusJson = json<{ leftoverCopies: { folder: string; detached: boolean; problem?: string }[] }>(
+			await cli(ws, ["status", "--json"], { env }),
+		);
+
+		const line = status.out.find((text) => text.startsWith("A stopped restore of files left a read-only copy"));
+		assert.ok(line, status.out.join("\n"));
+		assert.ok(
+			line.startsWith(`A stopped restore of files left a read-only copy attached at "${join(copyDir, "files")}": `),
+		);
+		assert.match(line, /To detach it, run `/u);
+		assert.deepEqual(
+			statusJson.leftoverCopies.map((copy) => ({ folder: copy.folder, detached: copy.detached })),
+			[{ folder: join(copyDir, "files"), detached: false }],
+		);
+		assert.match(statusJson.leftoverCopies[0]?.problem ?? "", /To detach it, run `/u);
+		assert.equal(existsSync(copyDir), true, "the copy's folder stays");
+	});
+
 	test("with nothing configured reports snapshots off with every default and exits 0", async () => {
 		const ws = newWorkspace("atomic-cli-status-default-");
 		const env = {};

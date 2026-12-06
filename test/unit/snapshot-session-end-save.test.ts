@@ -250,6 +250,11 @@ describe("the save a session makes when its person ends it", () => {
 		await beginSessionRestoreFiles(s as unknown as Parameters<typeof beginSessionRestoreFiles>[0], { generation: 2 });
 
 		assert.equal(store.saves.length, 2);
+		assert.deepEqual(
+			store.saves.map((save) => save.reason),
+			["manual", "manual"],
+			"saves the person asked for, not the end of the session",
+		);
 		for (const save of store.saves) {
 			const letGo = save.forceWhenOnlyHeldBy as readonly number[] | undefined;
 			if (process.platform === "darwin" || process.platform === "win32") {
