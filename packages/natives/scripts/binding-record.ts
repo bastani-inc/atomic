@@ -156,6 +156,7 @@ function readRecord(recordFile: string): BindingRecord | undefined {
 export function bindingProblems(file: string, root = repoRoot): string[] {
 	const name = basename(file);
 	const recordFile = `${file}.build.json`;
+	if (!existsSync(file)) return [`${name} is missing`];
 	if (!existsSync(recordFile))
 		return [`${name} has no build record (${name}.build.json beside it), so nothing shows how it was built`];
 	const record = readRecord(recordFile);
