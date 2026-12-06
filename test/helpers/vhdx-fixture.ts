@@ -41,12 +41,24 @@ export const FIXTURE_OFFSETS = {
 	payload: 4 * MiB,
 } as const;
 
+/**
+ * Payload blocks sit 2 MiB apart in the file, with an unallocated megabyte between them, so that reading past the end of
+ * one block never finds the next block's bytes.
+ */
+const PAYLOAD_STRIDE = 2 * MiB;
+
+/** A Windows recovery partition, the fixture's entry in the last slot of the entry array when asked for. */
+export const RECOVERY_TYPE = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
+export const LAST_ENTRY_GUID = "7f7f7f7f-1111-4222-8333-444444444444";
+
 /** The shape of the virtual disk a fixture holds. */
 export interface VhdxFixtureShape {
 	/** Bytes of the virtual disk: 64 MiB unless given. */
 	readonly virtualSize?: number;
 	/** 512 unless given. */
 	readonly logicalSectorSize?: 512 | 4096;
+	/** Whether the last slot of the GPT entry array holds a partition too (a recovery partition). */
+	readonly lastEntryUsed?: boolean;
 }
 
 /**
@@ -68,7 +80,7 @@ function fixtureGeometry(shape: VhdxFixtureShape = {}) {
 	const fileOffsetOfLba = (lba: number): number => {
 		const virtualOffset = lba * sector;
 		const index = allocated.indexOf(Math.floor(virtualOffset / BLOCK_SIZE));
-		return FIXTURE_OFFSETS.payload + index * BLOCK_SIZE + (virtualOffset % BLOCK_SIZE);
+		return FIXTURE_OFFSETS.payload + index * PAYLOAD_STRIDE + (virtualOffset % BLOCK_SIZE);
 	};
 	const batIndex = (block: number) => block + Math.floor(block / chunkRatio);
 	return {
@@ -81,6 +93,7 @@ function fixtureGeometry(shape: VhdxFixtureShape = {}) {
 		allocated,
 		fileOffsetOfLba,
 		batIndex,
+		lastEntryUsed: shape.lastEntryUsed ?? false,
 	};
 }
 
@@ -98,6 +111,11 @@ export function vhdxFixtureLayout(shape: VhdxFixtureShape = {}): Layout {
 }
 
 export const LAYOUT: Layout = vhdxFixtureLayout();
+
+/** The file offset of virtual sector `lba` of a fixture of this shape, read from where the fixture put it. */
+export function vhdxFixtureSectorOffset(shape: VhdxFixtureShape, lba: number): number {
+	return fixtureGeometry(shape).fileOffsetOfLba(lba);
+}
 
 function gptHeader(
 	g: ReturnType<typeof fixtureGeometry>,
@@ -137,6 +155,14 @@ function gptEntries(g: ReturnType<typeof fixtureGeometry>): Buffer {
 	e.writeBigUInt64LE(first + msrSectors, ENTRY_SIZE + 32);
 	e.writeBigUInt64LE(BigInt(g.lastLba - 1 - g.entrySectors), ENTRY_SIZE + 40);
 	e.write("Basic data partition", ENTRY_SIZE + 56, "utf16le");
+	if (g.lastEntryUsed) {
+		const at = (ENTRIES - 1) * ENTRY_SIZE;
+		writeGuid(e, at, RECOVERY_TYPE);
+		writeGuid(e, at + 16, LAST_ENTRY_GUID);
+		e.writeBigUInt64LE(BigInt(g.lastLba - 1 - g.entrySectors), at + 32);
+		e.writeBigUInt64LE(BigInt(g.lastLba - 1 - g.entrySectors), at + 40);
+		e.write("Recovery", at + 56, "utf16le");
+	}
 	return e;
 }
 
@@ -218,7 +244,7 @@ export function writeVhdxFixture(
 ): string {
 	const g = fixtureGeometry(options);
 	const layout = vhdxFixtureLayout(options);
-	const file = Buffer.alloc(FIXTURE_OFFSETS.payload + g.allocated.length * BLOCK_SIZE);
+	const file = Buffer.alloc(FIXTURE_OFFSETS.payload + g.allocated.length * PAYLOAD_STRIDE);
 	file.write("vhdxfile", 0, "latin1");
 	file.write("atomic test", 8, "utf16le");
 	vhdxHeader(2n, options.logGuid).copy(file, FIXTURE_OFFSETS.headers[0]);
@@ -229,7 +255,7 @@ export function writeVhdxFixture(
 	const backupOnly = g.backupBlocks.filter((block) => !g.primaryBlocks.includes(block));
 	g.allocated.forEach((block, i) => {
 		if (options.backupAllocated === false && backupOnly.includes(block)) return;
-		const payloadMiB = BigInt((FIXTURE_OFFSETS.payload + i * BLOCK_SIZE) / MiB);
+		const payloadMiB = BigInt((FIXTURE_OFFSETS.payload + i * PAYLOAD_STRIDE) / MiB);
 		file.writeBigUInt64LE(6n | (payloadMiB << 20n), FIXTURE_OFFSETS.bat + g.batIndex(block) * 8);
 	});
 	const mbr = Buffer.alloc(g.sector);

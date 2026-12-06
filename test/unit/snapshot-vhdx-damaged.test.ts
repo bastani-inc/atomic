@@ -24,8 +24,10 @@ import {
 	LAYOUT,
 	type Layout,
 	MiB,
+	RECOVERY_TYPE,
 	type VhdxFixtureShape,
 	vhdxFixtureLayout,
+	vhdxFixtureSectorOffset,
 	writeVhdxFixture,
 } from "../helpers/vhdx-fixture.ts";
 
@@ -37,6 +39,7 @@ const CHAIN_A = {
 	virtualDiskId: "9f036735-0ddb-4a49-b276-b0b1fa04c467",
 	partition0: "8eb9949c-0a76-4157-80f1-9a6336d1a508",
 	partition1: "e3f49fd1-13fb-4eda-9927-d4f763046e8f",
+	partition127: "6d27ffea-a73e-4aae-8034-cb7662ea6334",
 };
 const TARGET = chainVhdxIdentity("chain-a");
 
@@ -162,26 +165,30 @@ async function refusedAsDamaged(path: string, detail: string, fix = RECREATE): P
 	assert.equal(sha256(path), before);
 }
 
-/** The identity chain "chain-a" gives an image. */
-function chainA(): VhdxIdentity {
+/** The identity chain "chain-a" gives an image, with its partition in the last entry slot when it has one. */
+function chainA(lastEntryUsed = false): VhdxIdentity {
 	return {
 		diskGuid: CHAIN_A.disk,
 		virtualDiskId: CHAIN_A.virtualDiskId,
 		partitions: [
 			{ index: 0, typeGuid: "e3c9e316-0b5c-4db8-817d-f92df00215ae", uniqueGuid: CHAIN_A.partition0 },
 			{ index: 1, typeGuid: "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", uniqueGuid: CHAIN_A.partition1 },
+			...(lastEntryUsed ? [{ index: 127, typeGuid: RECOVERY_TYPE, uniqueGuid: CHAIN_A.partition127 }] : []),
 		],
 	};
 }
 
 /** Gives the image chain "chain-a"'s identity, and checks that each GPT copy alone now holds it. */
-async function givesChainAToEachCopy(path: string, layout: Layout = LAYOUT): Promise<void> {
+async function givesChainAToEachCopy(path: string, shape: VhdxFixtureShape = {}): Promise<void> {
+	const layout = vhdxFixtureLayout(shape);
+	const sector = shape.logicalSectorSize ?? 512;
+	const want = chainA(shape.lastEntryUsed);
 	assert.deepEqual(await setVhdxIdentity(path, TARGET), { changed: true });
-	assert.deepEqual(await readVhdxIdentity(path), chainA());
+	assert.deepEqual(await readVhdxIdentity(path), want);
 	for (const lost of ["primaryHeader", "backupHeader"] as const) {
-		const kept = readBytes(path, layout[lost], 512);
-		writeBytes(path, layout[lost], Buffer.alloc(512));
-		assert.deepEqual(await readVhdxIdentity(path), chainA(), `with only the other copy than ${lost}`);
+		const kept = readBytes(path, layout[lost], sector);
+		writeBytes(path, layout[lost], Buffer.alloc(sector));
+		assert.deepEqual(await readVhdxIdentity(path), want, `with only the other copy than ${lost}`);
 		writeBytes(path, layout[lost], kept);
 	}
 }
@@ -347,6 +354,14 @@ describe("a VHDX whose disk identity can't be set is refused, and left as it was
 	test("two GPT copies whose entry arrays are both damaged", async () => {
 		const path = fixture();
 		for (const at of [LAYOUT.primaryEntries, LAYOUT.backupEntries]) writeBytes(path, at + 60, Buffer.from("x"));
+
+		await refusedAsDamaged(path, "both GPT copies are damaged.");
+	});
+
+	test("a GPT copy whose entry array is damaged, beside a backup copy that is gone", async () => {
+		const path = fixture();
+		writeBytes(path, LAYOUT.primaryEntries + 60, Buffer.from("x"));
+		writeBytes(path, LAYOUT.backupHeader, Buffer.alloc(512));
 
 		await refusedAsDamaged(path, "both GPT copies are damaged.");
 	});
@@ -543,13 +558,29 @@ describe("disks of every shape Windows makes get the identity in both GPT copies
 	for (const [what, shape] of [
 		["4096-byte sectors", { logicalSectorSize: 4096 }],
 		["over 4 GiB, whose backup copy lies past the first chunk of the block table", { virtualSize: 8 * 1024 * MiB }],
-		["a size that splits the backup entry array across two blocks", { virtualSize: 64 * MiB + 8 * KiB }],
+		[
+			"a size that splits the backup entry array across two blocks, and a partition in its last slot",
+			{ virtualSize: 64 * MiB + 8 * KiB, lastEntryUsed: true },
+		],
 	] as const satisfies readonly (readonly [string, VhdxFixtureShape])[]) {
 		test(`a disk with ${what}`, async () => {
 			const path = fixture(shape);
 
 			assert.equal((await readVhdxIdentity(path)).diskGuid, BASE.disk);
-			await givesChainAToEachCopy(path, vhdxFixtureLayout(shape));
+			await givesChainAToEachCopy(path, shape);
+
+			// The backup entry array, read sector by sector from where the disk keeps each one.
+			const sector = shape.logicalSectorSize ?? 512;
+			const lastLba = (shape.virtualSize ?? 64 * MiB) / sector - 1;
+			const sectors = (128 * 128) / sector;
+			const entries = Buffer.concat(
+				Array.from({ length: sectors }, (_, i) =>
+					readBytes(path, vhdxFixtureSectorOffset(shape, lastLba - sectors + i), sector),
+				),
+			);
+			const header = readBytes(path, vhdxFixtureLayout(shape).backupHeader, sector);
+			assert.equal(gptCrc32(entries), header.readUInt32LE(88), "the backup entry array is whole where it lies");
+			assert.equal(readGuid(entries, 1 * 128 + 16), CHAIN_A.partition1);
 		});
 	}
 });
