@@ -323,6 +323,11 @@ export interface SessionRecoveryState {
 	readonly intercomTakenIds?: readonly string[];
 	/** Ids of the window's Intercom asks to this session that the active branch already answered or closed. */
 	readonly answeredInboundIds?: readonly string[];
+	/**
+	 * Entry ids of the window's task completion intents whose completion is not pending: the session acknowledged it,
+	 * or saved its intent again, in entries the window leaves out, on any branch.
+	 */
+	readonly acknowledgedIntentIds?: readonly string[];
 }
 
 export interface SessionForkWindow {

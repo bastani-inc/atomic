@@ -803,12 +803,20 @@ export class TaskCompletionOutbox {
 	}
 }
 
-/** Completion intents recorded in this session history without an acknowledgement. */
-export function pendingTaskCompletionIntents(session: Pick<SessionManager, "getEntries">): TaskCompletionEnvelope[] {
+/**
+ * Completion intents recorded in this session history without an acknowledgement. A resumed window can hold an intent
+ * whose acknowledgement it leaves out; its recovery state names those intents, which are not pending (#7133).
+ */
+export function pendingTaskCompletionIntents(
+	session: Pick<SessionManager, "getEntries"> & Partial<Pick<SessionManager, "getSessionRecoveryState">>,
+): TaskCompletionEnvelope[] {
+	const acknowledged = session.getSessionRecoveryState?.().acknowledgedIntentIds;
+	const settled = acknowledged?.length ? new Set(acknowledged) : undefined;
 	const pending = new Map<string, TaskCompletionEnvelope>();
 	for (const entry of session.getEntries()) {
 		if (entry.type !== "custom") continue;
 		if (entry.customType === "task-completion-intent") {
+			if (settled?.has(entry.id)) continue;
 			const envelope = entry.data as TaskCompletionEnvelope;
 			pending.set(envelope.completionId, envelope);
 		} else if (entry.customType === "task-completion-ack") {
