@@ -24,6 +24,13 @@ vi.mock("../../packages/subagents/src/runs/foreground/execution.js", async (orig
 });
 
 async function run(h: Harness, code: string, fails = false) {
+	// A child's completion notice starts a turn of its own once its parent is idle: the script runs after that turn ends.
+	await vi.waitFor(
+		() => assert.equal(h.session.isStreaming, false, "a turn the session started on its own is running"),
+		{
+			timeout: 10_000,
+		},
+	);
 	h.setResponses([
 		fauxAssistantMessage(fauxToolCall("codemode", { code }), { stopReason: "toolUse" }),
 		...Array.from({ length: 5 }, () => fauxAssistantMessage("Done")),
@@ -317,6 +324,13 @@ test("a child finishes and notifies its parent after its launching script throws
 		assert.ok(id, failure);
 		const observed = await run(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(id)},budgetMs:0})`);
 		assert.deepEqual(JSON.parse(observed.split("\n").at(-1)!), { action: "wait", taskId: id, outcome: "running" });
+		// The turn the completion notice starts answers slowly, as on a loaded runner: the next script waits for it.
+		h.setResponses([
+			async () => {
+				await new Promise((resolveReply) => setTimeout(resolveReply, 300));
+				return fauxAssistantMessage("Done");
+			},
+		]);
 		release.resolve();
 		await vi.waitFor(
 			() =>
