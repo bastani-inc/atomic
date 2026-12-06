@@ -332,8 +332,8 @@ Confirm that the status line says `Restored the files saved as version N.` It al
 Atomic restores the files in place, so the worktree stays mounted. It keeps every change it can't account for:
 
 - A file or folder that changed after Atomic saved your current files stays as it is. Atomic compares a file's contents with the saved ones before it replaces or removes it; an equal size and time never count as unchanged.
-- Atomic moves each file it replaces into a private folder at the top of the worktree first (`.atomic-restore-files-…`), checks it there, and removes it only at the end. A file a program wrote meanwhile, even through a file it already had open, goes back where it was.
-- If a program starts using the worktree during the restore, Atomic names it and doesn't call the restore a success.
+- Atomic moves each file it replaces into a private folder at the top of the worktree first (`.atomic-restore-files-…`), checks it there, and removes it only at the end. A file a program wrote meanwhile, even through a file it already had open, goes back where it was. If something else is at that path by then, Atomic keeps both: the file stays in the private folder under `kept/` and its own path.
+- If a program starts using the worktree during the restore, Atomic names it, doesn't call the restore a success, and keeps every file it replaced or removed in the private folder instead of deleting it, since the program may still write to one. Delete the folder once that program is done.
 - Atomic never follows a link out of the worktree. If a program swaps a folder for a link during the restore, Atomic stops or keeps writing inside the worktree, and the swapped path shows up as a difference.
 
 When any of this happens, the warning lists the paths and programs. Stop those programs, then restore again.

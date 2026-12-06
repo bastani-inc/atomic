@@ -296,7 +296,11 @@ export function restoreFilesResultText(report: RestoreFilesReport, after: Restor
 					]
 				: []),
 		].join("; and ");
-		return `Restored the files saved as version ${report.generation}, but ${why}. Stop those programs, then restore again. ${undo}`;
+		const keptIn =
+			report.keptIn === undefined
+				? ""
+				: ` Atomic kept files it replaced in \`${report.keptIn}\` at the top of the worktree instead of deleting them; delete that folder once nothing needs them.`;
+		return `Restored the files saved as version ${report.generation}, but ${why || "a program may have written files while they were restored"}. Stop those programs, then restore again.${keptIn} ${undo}`;
 	}
 	return `Restored the files saved as version ${report.generation}. ${undo}`;
 }

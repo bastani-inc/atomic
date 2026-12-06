@@ -279,28 +279,100 @@ describe.skipIf(process.platform !== "linux")("making a live worktree hold an ea
 		assert.deepEqual(readdirSync(live), ["app.js"], "nothing is left of the private folder either");
 	});
 
-	test("a write through a handle a program opened before the file was replaced comes back and is reported", async () => {
+	test("a write through a handle a program opened before a file was removed puts the file back", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		const saved = folder("atomic-files-saved-");
+		write(join(saved, "server.log"), "started\n");
+		write(join(live, "server.log"), "started\n");
+		const program = openSync(join(live, "server.log"), "r+");
+
+		const report = await makeTreeMatch(earlier, live, {
+			saved,
+			keep: () => false,
+			check: async () => {
+				// The removed file is out of the way now; the program writes to it through the handle it still has.
+				writeSync(program, "started\nstill logging\n", 0);
+				closeSync(program);
+				return true;
+			},
+		});
+
+		assert.deepEqual(report.kept, ["server.log"]);
+		assert.equal(report.keptIn, undefined);
+		assert.equal(readFileSync(join(live, "server.log"), "utf8"), "started\nstill logging\n");
+		assert.deepEqual(readdirSync(live), ["server.log"], "the private folder is gone");
+	});
+
+	test("a write through a handle to a replaced file is kept beside the new one, never over it", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		const saved = folder("atomic-files-saved-");
+		write(join(earlier, "src/app.js"), "v1\n");
+		write(join(saved, "src/app.js"), "v2\n");
+		write(join(live, "src/app.js"), "v2\n");
+		const program = openSync(join(live, "src/app.js"), "r+");
+
+		const report = await makeTreeMatch(earlier, live, {
+			saved,
+			keep: () => false,
+			check: async () => {
+				writeSync(program, "v2 and a line the program wrote\n", 0);
+				closeSync(program);
+				return true;
+			},
+		});
+
+		assert.deepEqual(report.kept, ["src/app.js"]);
+		assert.ok(report.keptIn?.startsWith(".atomic-restore-files-"));
+		assert.equal(readFileSync(join(live, "src/app.js"), "utf8"), "v1\n");
+		assert.equal(
+			readFileSync(join(live, report.keptIn!, "kept/src/app.js"), "utf8"),
+			"v2 and a line the program wrote\n",
+		);
+	});
+
+	test("while another program uses the worktree, every file replaced or removed is kept rather than deleted", async () => {
+		const earlier = folder("atomic-files-earlier-");
+		const live = folder("atomic-files-live-");
+		const saved = folder("atomic-files-saved-");
+		write(join(earlier, "app.js"), "v1\n");
+		for (const tree of [saved, live]) {
+			write(join(tree, "app.js"), "v2\n");
+			write(join(tree, "extra.txt"), "only in v2\n");
+		}
+
+		const report = await makeTreeMatch(earlier, live, { saved, keep: () => false, check: async () => false });
+
+		assert.deepEqual(report.kept, []);
+		assert.equal(readFileSync(join(live, "app.js"), "utf8"), "v1\n");
+		assert.equal(existsSync(join(live, "extra.txt")), false);
+		assert.ok(report.keptIn !== undefined);
+		assert.equal(readFileSync(join(live, report.keptIn, "kept/app.js"), "utf8"), "v2\n");
+		assert.equal(readFileSync(join(live, report.keptIn, "kept/extra.txt"), "utf8"), "only in v2\n");
+	});
+
+	test("when the final check fails, the files moved out of the way are kept, and the failure stands", async () => {
 		const earlier = folder("atomic-files-earlier-");
 		const live = folder("atomic-files-live-");
 		const saved = folder("atomic-files-saved-");
 		write(join(earlier, "app.js"), "v1\n");
 		write(join(saved, "app.js"), "v2\n");
 		write(join(live, "app.js"), "v2\n");
-		const program = openSync(join(live, "app.js"), "r+");
 
-		const report = await makeTreeMatch(earlier, live, {
-			saved,
-			keep: () => false,
-			check: async () => {
-				// The replaced file is out of the way now; the program writes to it through the handle it still has.
-				writeSync(program, "v2 and a line the program wrote\n", 0);
-				closeSync(program);
-			},
-		});
-
-		assert.deepEqual(report.kept, ["app.js"]);
-		assert.equal(readFileSync(join(live, "app.js"), "utf8"), "v2 and a line the program wrote\n");
-		assert.equal(readdirSync(live).length, 1, "the private folder is gone");
+		await assert.rejects(
+			makeTreeMatch(earlier, live, {
+				saved,
+				keep: () => false,
+				check: async () => {
+					throw new Error("couldn't list the programs using the worktree");
+				},
+			}),
+			/couldn't list the programs/,
+		);
+		const privateFolder = readdirSync(live).find((name) => name.startsWith(".atomic-restore-files-"));
+		assert.ok(privateFolder !== undefined);
+		assert.equal(readFileSync(join(live, privateFolder, "kept/app.js"), "utf8"), "v2\n");
 	});
 
 	test("a folder that gets a new file while it is emptied stays, with that file", async () => {

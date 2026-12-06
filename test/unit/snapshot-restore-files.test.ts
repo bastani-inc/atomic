@@ -10,11 +10,12 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	symlinkSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
@@ -24,6 +25,7 @@ import {
 	saveSnapshot,
 } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
+import { attachImageReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	readRestoreFilesMarker,
 	resolveWorktreeStateDir,
@@ -190,6 +192,32 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v2\n");
 	});
 
+	test("a program that starts using the worktree during the restore is named, and the replaced files are kept", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		let started: ChildProcess | undefined;
+
+		const report = await restoreFilesInPlace({
+			cwd: wt.cwd,
+			generation: 1,
+			snapshots: wt.snapshots,
+			agentDir: wt.agentDir,
+			env: {},
+			saveCurrent: wt.save,
+			saveResult: wt.save,
+			onProgress: (progress) => {
+				if (progress.phase === "restoring-files" && started === undefined) started = shellInside(wt.cwd);
+			},
+		});
+
+		assert.equal(report.status, "restored-with-differences");
+		assert.deepEqual(report.programs, [`sleep (pid ${started?.pid})`]);
+		assert.ok(report.keptIn !== undefined);
+		assert.equal(readFileSync(join(wt.cwd, "app.js"), "utf8"), "v1\n");
+		assert.equal(readFileSync(join(wt.cwd, report.keptIn, "kept/app.js"), "utf8"), "v2\n");
+	});
+
 	test("the private copies a killed restore left are removed by the next one, and a running one's are not", async (context) => {
 		const xfsRoot = linuxXfsRoot();
 		if (xfsRoot === undefined) return context.skip();
@@ -200,6 +228,18 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		const running = join(stateDir, `.atomic-restore-files-${process.ppid}-${tag}-AbCdEf`);
 		mkdirSync(join(killed, "target", "files"), { recursive: true });
 		mkdirSync(join(running, "target", "files"), { recursive: true });
+		// The killed restore's read-only copy is still attached.
+		copyFileSync(join(stateDir, "worktree.img"), join(killed, "target", "generation.img"));
+		await attachImageReadOnly(join(killed, "target", "generation.img"), "xfs-raw", join(killed, "target", "files"));
+		cleanups.push(() => unmount(join(killed, "target", "files")));
+		assert.equal(existsSync(join(killed, "target", "files", "app.js")), true);
+		// A killed restore's folder whose copy is a link to somewhere else is left alone, and so is where it points.
+		const outside = join(dirname(wt.cwd), "outside");
+		mkdirSync(outside);
+		writeFileSync(join(outside, "keep.txt"), "outside\n");
+		const linked = join(stateDir, `.atomic-restore-files-2147483645-${tag}-AbCdEf`);
+		mkdirSync(join(linked, "target"), { recursive: true });
+		symlinkSync(outside, join(linked, "target", "files"));
 
 		const report = await restoreFilesInPlace({
 			cwd: wt.cwd,
@@ -214,6 +254,8 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		assert.equal(report.status, "restored", report.differences.join(", "));
 		assert.equal(existsSync(killed), false);
 		assert.equal(existsSync(running), true);
+		assert.equal(existsSync(linked), true);
+		assert.equal(readFileSync(join(outside, "keep.txt"), "utf8"), "outside\n");
 	});
 
 	test("a file a running program writes after the first save is kept and reported, never overwritten", async (context) => {

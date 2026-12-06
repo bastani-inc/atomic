@@ -2358,17 +2358,40 @@ export async function attachImageReadOnly(
 	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
 }
 
+/** Undoes the octal escapes `/proc/self/mountinfo` writes for spaces, tabs, newlines and backslashes in paths. */
+function unescapeMountInfoPath(path: string): string {
+	return path.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+}
+
 /**
- * Detaches whatever is still attached at `folder` (a read-only copy `attachImageReadOnly` attached there, left behind
- * by a process that ended before it could detach it). Linux only; nothing happens when nothing is attached there.
+ * Detaches the read-only copy of `imagePath` still attached at `folder` (`attachImageReadOnly` attached it there, and
+ * the process that did ended before it could detach it). Linux only. Nothing happens when nothing is attached there;
+ * anything else attached there, or a `folder` that is a link, is refused rather than detached.
  */
-export async function detachLeftoverReadOnlyCopy(folder: string): Promise<void> {
-	const [here, parent] = await Promise.all([
-		stat(folder).catch(() => undefined),
-		stat(dirname(folder)).catch(() => undefined),
-	]);
-	if (here === undefined || parent === undefined || here.dev === parent.dev) return;
-	await runLinuxPrivileged("umount", [folder], `detach the read-only copy left at "${folder}"`);
+export async function detachLeftoverReadOnlyCopy(folder: string, imagePath: string): Promise<void> {
+	const here = await lstat(folder).catch(() => undefined);
+	if (here === undefined) return;
+	if (!here.isDirectory()) throw new Error(`"${folder}" isn't a folder, so Atomic leaves it as it is.`);
+	const mountPoint = join(await realpath(dirname(folder)), basename(folder));
+	const mountInfo = await readFile("/proc/self/mountinfo", "utf8");
+	const mount = mountInfo
+		.split("\n")
+		.map((line) => line.split(" "))
+		.find((fields) => fields.length > 4 && unescapeMountInfoPath(fields[4]!) === mountPoint);
+	if (mount === undefined) return;
+	const source = mount[mount.indexOf("-") + 2] ?? "";
+	const loop = /^\/dev\/(loop\d+)$/u.exec(source)?.[1];
+	const backing =
+		loop === undefined
+			? undefined
+			: (await readFile(`/sys/block/${loop}/loop/backing_file`, "utf8").catch(() => "")).trim();
+	const expected = [imagePath, await realpath(imagePath).catch(() => imagePath)];
+	if (backing === undefined || !expected.some((path) => backing === path || backing === `${path} (deleted)`)) {
+		throw new Error(
+			`"${folder}" holds ${backing ? `"${backing}"` : `"${source}"`}, not the copy "${imagePath}" a restore attached there, so Atomic leaves it attached.`,
+		);
+	}
+	await runLinuxPrivileged("umount", [mountPoint], `detach the read-only copy left at "${folder}"`);
 }
 
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
