@@ -503,7 +503,8 @@ describe("stored manifest validation", () => {
 			],
 			[
 				"base id for other format",
-				patch(manifest, "imageFormat", "vhdx-ntfs"),
+				// Another platform's format than the one this manifest was saved with.
+				patch(manifest, "imageFormat", manifest.imageFormat === "vhdx-ntfs" ? "apfs-sparseimage" : "vhdx-ntfs"),
 				"base.baseId does not match imageFormat and base.rawSha256",
 			],
 			[

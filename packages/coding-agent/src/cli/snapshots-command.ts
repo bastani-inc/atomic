@@ -34,6 +34,7 @@ import {
 	listSnapshotGenerations,
 	lowDiskSpaceNotice,
 	prepareSnapshotBase,
+	quoteShellWord,
 	readChainMarker,
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
@@ -246,10 +247,6 @@ function withoutFlag(args: readonly string[], flag: string): readonly string[] {
 	return at < 0 ? args : [...args.slice(0, at), ...args.slice(at + 2)];
 }
 
-function shellQuote(value: string): string {
-	return /^[\w./:@=+-]+$/u.test(value) ? value : `"${value.replace(/(["\\$`])/gu, "\\$1")}"`;
-}
-
 /**
  * The refusal for a command that must detach the worktree image while the shell that ran it is inside the worktree,
  * which keeps the image busy. It gives the command to run from the parent folder instead.
@@ -264,9 +261,12 @@ function shellInsideWorktreeError(subcommand: string, args: readonly string[], d
 
 /** The command that runs `subcommand` with `args` on `worktree` from the folder that holds it. */
 function commandFromOutside(subcommand: string, args: readonly string[], dirFlag: string, worktree: string): string {
-	const rest = args.slice(1).map(shellQuote).join(" ");
-	const command = `${APP_NAME} snapshots ${subcommand}${rest ? ` ${rest}` : ""} ${dirFlag} ${shellQuote(worktree)}`;
-	return `cd ${shellQuote(dirname(worktree))} && ${command}`;
+	const rest = args
+		.slice(1)
+		.map((arg) => quoteShellWord(arg))
+		.join(" ");
+	const command = `${APP_NAME} snapshots ${subcommand}${rest ? ` ${rest}` : ""} ${dirFlag} ${quoteShellWord(worktree)}`;
+	return `cd ${quoteShellWord(dirname(worktree))} && ${command}`;
 }
 
 function untrustedProjectMessage(): string {
@@ -1762,7 +1762,7 @@ async function runSnapshotsSubcommand(args: readonly string[], context: Snapshot
 			if (!noActiveWriters && isSnapshotStoreError(error) && error.operation === "collectGarbage") {
 				const command = [
 					`${APP_NAME} snapshots collect`,
-					...args.slice(1).map(shellQuote),
+					...args.slice(1).map((arg) => quoteShellWord(arg)),
 					"--no-active-writers",
 				].join(" ");
 				if (error.code === "conditional-delete-unsupported") {

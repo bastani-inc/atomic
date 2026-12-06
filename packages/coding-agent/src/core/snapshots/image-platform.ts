@@ -720,8 +720,13 @@ function linuxCommandFailure(action: string, detail: string, cause?: unknown): S
 	});
 }
 
-/** `value` as one word for a POSIX shell: bare when that is safe, double-quoted otherwise. */
-export function quoteShellWord(value: string): string {
+/**
+ * `value` as one word for the shell a person pastes a command into on `platform`: bare when that is safe, double-quoted
+ * otherwise. On Windows a backslash stays as it is (cmd.exe and PowerShell take it literally, and cmd.exe would keep
+ * single quotes as part of the word); elsewhere `"`, `\\`, `$` and backticks are escaped for a POSIX shell.
+ */
+export function quoteShellWord(value: string, platform: NodeJS.Platform = process.platform): string {
+	if (platform === "win32") return /^[\w./\\:@=+~-]+$/u.test(value) ? value : `"${value.replace(/"/gu, '""')}"`;
 	return /^[\w./:@=+-]+$/u.test(value) ? value : `"${value.replace(/(["\\$`])/gu, "\\$1")}"`;
 }
 
