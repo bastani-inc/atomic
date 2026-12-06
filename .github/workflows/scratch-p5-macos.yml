@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [namespace-profile-atomic-release-macos-arm64-6x14, macos-15-intel]
-        cell: [t7218]
+        cell: [macflush]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:

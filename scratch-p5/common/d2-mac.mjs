@@ -171,7 +171,7 @@ function manifest(root) {
 		const rel = path.relative(root, path.join(dir, name));
 		if (out[rel] && m[1] !== "-") out[rel].flags = m[1];
 	}
-	const xa = run("xattr", ["-r", "-l", "-x", root]).stdout ?? "";
+	const xa = run("xattr", ["-r", "-s", "-l", "-x", root]).stdout ?? "";
 	const byPath = new Map();
 	let cur;
 	for (const line of xa.split("\n")) {

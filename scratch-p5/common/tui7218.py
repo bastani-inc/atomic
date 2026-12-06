@@ -181,6 +181,10 @@ def interesting(lines):
 
 
 def type_line(t, text, wait=2):
+    # A navigation can leave the prompt it went to in the editor: clear it first (Ctrl+C clears non-empty input).
+    if any(l.strip().startswith("❯ ") and len(l.strip()) > 2 for l in t.screen()):
+        t.keys("\x03")
+        t.pump(1)
     t.keys(text)
     time.sleep(0.6)
     t.keys("\r")
