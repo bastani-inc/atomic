@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, test } from "vitest";
+import { SettingsManager } from "../src/core/settings-manager.js";
 import {
 	type CommandSlotLimits,
 	CommandSlotQueue,
@@ -8,6 +9,7 @@ import {
 	parseProcessLimits,
 	resolveCommandSlotLimits,
 } from "../src/core/tasks/command-slots.js";
+import { type CommandQueuedPlace, queuedReason, waitStatus } from "../src/core/tools/shell-task-status.js";
 
 const limits = (total: number, perSession = total): (() => CommandSlotLimits) => {
 	return () => ({ total, perSession, totalSource: "setting", perSessionSource: "setting" });
@@ -39,6 +41,16 @@ describe("command slot limits", () => {
 			parseProcessLimits("Max processes             unlimited            unlimited            processes"),
 			{},
 		);
+		// A limit that is not a positive whole number limits nothing.
+		assert.deepEqual(
+			parseProcessLimits(
+				[
+					"Max processes             0                    0                    processes ",
+					"Max open files            1.5                  4096                 files     ",
+				].join("\n"),
+			),
+			{},
+		);
 	});
 
 	test("with no setting, the machine's limit applies and a session gets half of it", () => {
@@ -63,6 +75,10 @@ describe("command slot limits", () => {
 		assert.deepEqual(
 			resolveCommandSlotLimits([{ maxShellCommandsPerSession: 5 }], () => 320),
 			{ total: 320, perSession: 5, totalSource: "machine", perSessionSource: "setting" },
+		);
+		assert.deepEqual(
+			resolveCommandSlotLimits([{ maxShellCommandsPerSession: 5 }, { maxShellCommandsPerSession: 3 }], () => 320),
+			{ total: 320, perSession: 3, totalSource: "machine", perSessionSource: "setting" },
 		);
 	});
 
@@ -259,5 +275,67 @@ describe("command slot queue", () => {
 			if (perSession < total)
 				for (const session of ["b", "c"]) assert.deepEqual(waiting.get(session), [], `${session} is never starved`);
 		}
+	});
+});
+
+describe("command slot settings", () => {
+	test("only whole numbers of at least 1 are read from tasks.maxShellCommands and tasks.maxShellCommandsPerSession", () => {
+		const read = (tasks: Record<string, unknown>) =>
+			SettingsManager.inMemory({ tasks } as never).getTaskCommandSlotSettings();
+		assert.deepEqual(read({ maxShellCommands: 8, maxShellCommandsPerSession: 1 }), {
+			maxShellCommands: 8,
+			maxShellCommandsPerSession: 1,
+		});
+		for (const value of [0, -4, 2.5, "8", Number.NaN, Number.POSITIVE_INFINITY, null])
+			assert.deepEqual(
+				read({ maxShellCommands: value, maxShellCommandsPerSession: value }),
+				{},
+				`${String(value)} is ignored`,
+			);
+		assert.deepEqual(read({}), {});
+	});
+});
+
+describe("queued command reasons", () => {
+	const place = (
+		running: number,
+		sessionRunning: number,
+		ahead: number,
+		limits: CommandSlotLimits,
+	): CommandQueuedPlace => ({ running, sessionRunning, ahead, limits });
+	const machine: CommandSlotLimits = {
+		total: 320,
+		perSession: 160,
+		totalSource: "machine",
+		perSessionSource: "default",
+	};
+	const set: CommandSlotLimits = { total: 4, perSession: 2, totalSource: "setting", perSessionSource: "setting" };
+
+	test("a command waiting for the total limit names how many run and the setting that changes it", () => {
+		assert.equal(
+			queuedReason(place(320, 3, 0, machine)),
+			"320 shell commands are running, the most Atomic runs at once (sized for this machine; tasks.maxShellCommands changes it). It starts by itself when one ends; kill stops it before it starts.",
+		);
+		assert.equal(
+			queuedReason(place(1, 1, 2, { ...set, total: 1, perSession: 1 })),
+			"1 shell command is running, the most Atomic runs at once (set by tasks.maxShellCommands). It starts by itself when one ends, after 2 earlier commands of this session; kill stops it before it starts.",
+		);
+	});
+
+	test("a wait on a queued command reads as queued for a command slot, not as still running", () => {
+		const yielded = { kind: "yielded", taskId: "task-1", waitId: "wait-1", reason: "elapsed" } as never;
+		assert.equal(waitStatus(yielded, false, place(4, 2, 0, set)).label, "queued for a command slot");
+		assert.equal(waitStatus(yielded, false).label, "still running");
+	});
+
+	test("a command waiting for its session's share names how many the session runs and the setting that changes it", () => {
+		assert.equal(
+			queuedReason(place(2, 2, 1, set)),
+			"this session already runs 2 shell commands, the most one session runs at once (set by tasks.maxShellCommandsPerSession). It starts by itself when one ends, after 1 earlier command of this session; kill stops it before it starts.",
+		);
+		assert.equal(
+			queuedReason(place(1, 1, 0, { ...machine, total: 2, perSession: 1 })),
+			"this session already runs 1 shell command, the most one session runs at once (half of the 2 Atomic runs; tasks.maxShellCommandsPerSession changes it). It starts by itself when one ends; kill stops it before it starts.",
+		);
 	});
 });

@@ -6,10 +6,14 @@ import { join } from "node:path";
 import { test } from "vitest";
 import type { ResourceAdmission, ResourcePermit, ResourceProcessIdentity } from "../src/core/sdk-types.js";
 import { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
-import type { CommandSlotSettings } from "../src/core/tasks/command-slots.js";
+import {
+	COMMAND_QUEUE_FULL_MESSAGE,
+	type CommandSlotSettings,
+	MAX_QUEUED_COMMANDS_PER_SESSION,
+} from "../src/core/tasks/command-slots.js";
 import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
 import { dispatchCommandSlots, type TaskLease } from "../src/core/tasks/supervisor.js";
-import { createBashToolDefinition } from "../src/core/tools/bash.js";
+import { createBashToolDefinition, queuedReceipt } from "../src/core/tools/bash.js";
 
 const posix = process.platform !== "win32";
 
@@ -53,6 +57,7 @@ function harness(slots: CommandSlotSettings, resourceAdmission?: ResourceAdmissi
 	return {
 		host,
 		supervisor,
+		dir,
 		settledAfterMs,
 		launch,
 		ran,
@@ -149,6 +154,91 @@ test.runIf(posix)("closing the owner ends its queued commands without running th
 	} finally {
 		if (!closed) await run.close();
 	}
+});
+
+test.runIf(posix)("a queued command that started holds its slot until it ends (#7111)", async () => {
+	const run = harness({ maxShellCommands: 1 });
+	try {
+		const first = await run.launch("first");
+		const queued = await run.launch("queued");
+		await run.stop(first);
+		assert.ok(await until(() => run.ran("queued")));
+		const third = await run.launch("third");
+		assert.equal(run.supervisor.commandSlotPlace(third)?.ahead, 0, "the started command keeps the only slot");
+		await new Promise((resolve) => setTimeout(resolve, 300));
+		assert.equal(run.ran("third"), false);
+		await run.stop(queued);
+		assert.ok(await until(() => run.ran("third")), "its slot frees when it ends");
+		await run.stop(third);
+	} finally {
+		await run.close();
+	}
+});
+
+test.runIf(posix)("a raised limit starts queued commands when a wait or /tasks reads the queue (#7111)", async () => {
+	const slots = { maxShellCommands: 1, maxShellCommandsPerSession: 5 };
+	const run = harness(slots);
+	try {
+		await run.launch("server");
+		const queued = await run.launch("queued");
+		slots.maxShellCommands = 2;
+		assert.equal(run.supervisor.commandSlotPlace(queued), undefined, "reading its place starts it");
+		assert.ok(await until(() => run.ran("queued")));
+		await run.launch("after");
+		slots.maxShellCommands = 3;
+		assert.equal(run.supervisor.commandSlotUsage().waiting, 0, "reading the usage starts it");
+		assert.ok(await until(() => run.ran("after")));
+	} finally {
+		await run.close();
+	}
+});
+
+test.runIf(posix)(
+	"a launch past a session's full queue is refused and never runs (#7111)",
+	async () => {
+		const run = harness({ maxShellCommands: 1 });
+		try {
+			const first = await run.launch("first");
+			const owner = run.host.ownerBinding.owner;
+			const queued = [];
+			for (let index = 0; index < MAX_QUEUED_COMMANDS_PER_SESSION; index++)
+				queued.push(
+					run.supervisor.startCommandTask(
+						owner,
+						{ kind: "command", command: "true", terminal: { kind: "pipe" } },
+						crypto.randomUUID() as OperationId,
+					),
+				);
+			for (const started of await Promise.all(queued)) assert.ok(started.ok);
+			const refused = await run.supervisor.startCommandTask(
+				owner,
+				{ kind: "command", command: `touch '${join(run.dir, "refused")}'`, terminal: { kind: "pipe" } },
+				crypto.randomUUID() as OperationId,
+			);
+			assert.deepEqual(refused, {
+				ok: false,
+				error: { code: "CapacityExhausted", message: COMMAND_QUEUE_FULL_MESSAGE },
+			});
+			assert.equal(run.supervisor.commandSlotUsage().waiting, MAX_QUEUED_COMMANDS_PER_SESSION);
+			await run.stop(first);
+			await new Promise((resolve) => setTimeout(resolve, 300));
+			assert.equal(run.ran("refused"), false);
+		} finally {
+			await run.close();
+		}
+	},
+	120_000,
+);
+
+test("a queued launch with a timeout says the timeout counts from its start (#7111)", () => {
+	const place = {
+		ahead: 0,
+		running: 1,
+		sessionRunning: 1,
+		limits: { total: 1, perSession: 1, totalSource: "setting", perSessionSource: "default" },
+	} as const;
+	assert.match(queuedReceipt("task-1", place, 30), / Its timeout counts from its start\.$/);
+	assert.doesNotMatch(queuedReceipt("task-1", place, undefined), /timeout/);
 });
 
 test.runIf(posix)("the bash tool says a launch is queued, and wait and kill work on its task id (#7111)", async () => {
