@@ -91,7 +91,8 @@ const files = releasedHistoryFiles(agentDir);
 const opened: MemorySessionStore[] = [];
 afterEach(async () => {
 	vi.restoreAllMocks();
-	for (const mock of [open, readFile, rm, mkdir, rename]) mock.mockClear();
+	// mockReset, not mockClear: a failure a test queued with a *Once call and did not use must not reach the next test.
+	for (const mock of [open, readFile, rm, mkdir, rename]) mock.mockReset();
 	for (const store of opened.splice(0)) await store.close().catch(() => undefined);
 });
 
@@ -934,6 +935,7 @@ describe("spill failures are typed and never lose history (#4502)", () => {
 		const store = newStore();
 		await created(store, "s", entries("e", 3));
 		await store.releaseSession("s");
+		assert.deepEqual(store.spillDegradation(), [], "the release moved the history to its file");
 		readFile.mockRejectedValueOnce(Object.assign(new Error("EMFILE"), { code: "EMFILE" }));
 		const listed = async () => {
 			const ids: string[] = [];
@@ -954,6 +956,7 @@ describe("spill failures are typed and never lose history (#4502)", () => {
 		const store = newStore();
 		await created(store, "s", entries("e", 3));
 		await store.releaseSession("s");
+		assert.deepEqual(store.spillDegradation(), [], "the release moved the history to its file");
 		const cause = (code: string) => Object.assign(new Error(code), { code });
 		const tooMany = cause("EMFILE");
 		readFile.mockRejectedValueOnce(tooMany).mockRejectedValueOnce(cause("EIO"));
@@ -1508,7 +1511,7 @@ describe("SessionSpillError (#4502)", () => {
 		]);
 		assert.equal(
 			error.message,
-			`Could not read a released session's history: session s in ${directory} (spill-read-failed). Check that the agent directory is readable and that the process has file descriptors to spare, then reopen the session`,
+			`Could not read a released session's history: session s in ${directory}: EMFILE (spill-read-failed). Check that the agent directory is readable and that the process has file descriptors to spare, then reopen the session`,
 		);
 		assert.ok(error.message.endsWith(error.hint));
 	});
@@ -1518,12 +1521,12 @@ describe("SessionSpillError (#4502)", () => {
 			(code) => new SessionSpillError(code, fields).message.split(" (")[0],
 		);
 		assert.deepEqual(subjects, [
-			`Could not use a directory for released sessions' history: ${directory}`,
-			`Could not move a released session's history out of memory: session s in ${directory}`,
-			`Could not read a released session's history: session s in ${directory}`,
-			`A released session's history is missing: session s in ${directory}, 0 of 120 bytes found`,
-			`A released session's history was changed on disk: session s in ${directory}`,
-			`Could not remove released sessions' history from disk: session s in ${directory}`,
+			`Could not use a directory for released sessions' history: ${directory}: EMFILE`,
+			`Could not move a released session's history out of memory: session s in ${directory}: EMFILE`,
+			`Could not read a released session's history: session s in ${directory}: EMFILE`,
+			`A released session's history is missing: session s in ${directory}, 0 of 120 bytes found: EMFILE`,
+			`A released session's history was changed on disk: session s in ${directory}: EMFILE`,
+			`Could not remove released sessions' history from disk: session s in ${directory}: EMFILE`,
 		]);
 		assert.equal(
 			new SessionSpillError("spill-cleanup-failed", { directory: "/d" }).message.split(" (")[0],
