@@ -170,8 +170,12 @@ export async function childFirstRequest(
 		onPayload: session.agent.onPayload,
 		maxRetries: 0,
 		fetch: Object.assign(async (_url: RequestInfo | URL, init?: RequestInit) => {
-			assert.equal(typeof init?.body, "string");
-			payload = JSON.parse(init!.body as string);
+			const body = init?.body;
+			assert.ok(
+				typeof body === "string" || body instanceof Uint8Array,
+				"the request body is JSON text or its bytes",
+			);
+			payload = JSON.parse(typeof body === "string" ? body : new TextDecoder().decode(body));
 			return new Response(null, { status: 400 });
 		}, globalThis.fetch),
 	});
