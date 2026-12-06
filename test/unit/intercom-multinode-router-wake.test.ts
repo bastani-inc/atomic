@@ -1302,6 +1302,42 @@ describe("released child sends queued across faults (#4401)", () => {
 		assert.deepEqual(senderNode.dispatched, [first.id, second.id]);
 	});
 
+	test("a send that arrives once a released child is back waits behind the sends its sender still holds for it (#4326)", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode);
+		const first = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(first.request);
+		await flush();
+		assert.deepEqual(
+			framesOf(sender).flatMap((frame) => (frame.type === "send_held" ? [frame.messageId] : [])),
+			[first.id],
+		);
+
+		// The child registers, but the sender's broker has not handed the held send on yet: its check of the holds waits
+		// for a read of the reservation.
+		const reservations = senderNode.state.reservations;
+		const read = reservations.read.bind(reservations);
+		const checked = Promise.withResolvers<void>();
+		vi.spyOn(reservations, "read").mockImplementation(async (key) => {
+			await checked.promise;
+			return read(key);
+		});
+		const back = await wakeAndRegister(ownerNode, owner, child);
+		assert.deepEqual(senderNode.dispatched, [], "the first send is still held");
+
+		// The sender's next send to the child finds it back.
+		const second = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(second.request);
+		await flush();
+		assert.deepEqual(messageIdsOf(back), [], "nothing reaches the child before the held send");
+
+		checked.resolve();
+		await flush();
+		assert.deepEqual(senderNode.dispatched, [first.id, second.id]);
+		assert.deepEqual(messageIdsOf(back), [], "the second send is handed on after the first, not delivered past it");
+	});
+
 	test("a send held for a released child waits while its wake restores it, and is handed on as soon as the child registers with that wake's capability, not at its broker's next outcome poll (#4488)", async () => {
 		const shared = await cluster();
 		const ownerNode = await startNode(shared);
