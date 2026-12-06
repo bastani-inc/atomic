@@ -435,7 +435,7 @@ The fork stores each entry it adjusts. Leaving out a record changes the link of 
 
 Most of the fork's work grows with the size of the parent's context, not of its whole history. Compacting the parent makes its forks cheaper. A fork can still read older history, for example a saved tool output that its context names.
 
-In one test (Atomic 0.10.32-alpha.1 on Linux), 100 other subagents were running, and the parent's context held 4,200 to 5,800 entries. Each fork stored 790 to 1,250 entries again, less than a third of the context. The forked subagent sent its first model request about 0.9 seconds later than a fresh subagent: 2.4 seconds instead of 1.5 seconds (median of 24 launches each). With no other subagents running, the difference was about 40 milliseconds.
+In one test on Linux (Atomic built from commit `75f5719ff7`), 100 other subagents were running, and the parent's context held 4,200 to 5,800 entries. Each fork stored 790 to 1,250 entries again, less than a third of the context. The forked subagent sent its first model request about 0.9 seconds later than a fresh subagent: 2.4 seconds instead of 1.5 seconds (median of 24 launches each). With no other subagents running, the difference was about 40 milliseconds.
 
 ### Older Atomic versions {#older-atomic-versions}
 
