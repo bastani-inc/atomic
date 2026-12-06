@@ -357,6 +357,52 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		assert.equal(existsSync(join(foreignFolder, "app.js")), true, "the other mount is still there");
 	});
 
+	test("a leftover copy whose lookup fails, or whose folder has another mount, is never removed", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const tag = await tempOwnerTag();
+		const lookup = { cwd: wt.cwd, snapshots: wt.snapshots, agentDir: wt.agentDir, env: {} };
+		// Its record names a macOS copy: the lookup can't run here, which is not "nothing attached".
+		const unchecked = join(stateDir, `.atomic-restore-files-2147483644-${tag}-AbCdEf`, "target");
+		mkdirSync(join(unchecked, "files"), { recursive: true });
+		writeFileSync(join(unchecked, "files", "inside.txt"), "kept\n");
+		writeFileSync(
+			join(unchecked, "copy.json"),
+			JSON.stringify({
+				version: 1,
+				format: "apfs-sparseimage",
+				imagePath: join(unchecked, "generation.sparseimage"),
+				folder: join(unchecked, "files"),
+			}),
+		);
+		// Its record names a copy that isn't attached, but something else is mounted at the folder.
+		const mounted = join(stateDir, `.atomic-restore-files-2147483643-${tag}-AbCdEf`, "target");
+		mkdirSync(join(mounted, "files"), { recursive: true });
+		writeFileSync(
+			join(mounted, "copy.json"),
+			JSON.stringify({
+				version: 1,
+				format: "xfs-raw",
+				imagePath: join(mounted, "generation.img"),
+				folder: join(mounted, "files"),
+			}),
+		);
+		copyFileSync(join(stateDir, "worktree.img"), join(mounted, "elsewhere.img"));
+		await attachImageReadOnly(join(mounted, "elsewhere.img"), "xfs-raw", join(mounted, "files"));
+		cleanups.push(() => unmount(join(mounted, "files")));
+
+		const leftovers = await detachLeftoverRestoreCopies(lookup);
+
+		assert.deepEqual(
+			leftovers.map((copy) => copy.detached),
+			[false, false],
+		);
+		assert.equal(readFileSync(join(unchecked, "files", "inside.txt"), "utf8"), "kept\n");
+		assert.equal(existsSync(join(mounted, "files", "app.js")), true, "the other mount and its folder stay");
+	});
+
 	test("a file a running program writes after the first save is kept and reported, never overwritten", async (context) => {
 		const xfsRoot = linuxXfsRoot();
 		if (xfsRoot === undefined) return context.skip();

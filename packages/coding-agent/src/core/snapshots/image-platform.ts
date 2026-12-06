@@ -2712,11 +2712,15 @@ export async function detachLeftoverReadOnlyCopy(
 				"-Command",
 				script,
 			]);
+		// A lookup that fails is not "not attached": only a definite answer counts.
 		const state = await powershell(
-			`$di = Get-DiskImage -ImagePath ${psEscapeSingle(imagePath)} -ErrorAction SilentlyContinue; if ($di -and $di.Attached) { 'ATTACHED' }`,
+			`$ErrorActionPreference = 'Stop'; $img = ${psEscapeSingle(imagePath)}; if (-not (Test-Path -LiteralPath $img)) { 'MISSING' } elseif ((Get-DiskImage -ImagePath $img).Attached) { 'ATTACHED' } else { 'DETACHED' }`,
 		);
-		if (state.exitCode !== 0) refuse(`can't be checked (${state.stderr.trim() || state.stdout.trim()})`);
-		if (!state.stdout.includes("ATTACHED")) return false;
+		const answer = state.stdout.trim().split(/\r?\n/u).at(-1);
+		if (state.exitCode !== 0 || (answer !== "ATTACHED" && answer !== "DETACHED" && answer !== "MISSING")) {
+			refuse(`can't be checked (${state.stderr.trim() || state.stdout.trim() || `exit ${state.exitCode}`})`);
+		}
+		if (answer !== "ATTACHED") return false;
 		const detached = await powershell(windowsDetachReadOnlyScript(imagePath, folder));
 		if (detached.exitCode !== 0) refuse(`couldn't be detached (${detached.stderr.trim() || detached.stdout.trim()})`);
 		return true;
@@ -2739,6 +2743,25 @@ export async function detachLeftoverReadOnlyCopy(
 	}
 	await runLinuxPrivileged("umount", [mountPoint], `detach the read-only copy left at "${folder}"`);
 	return true;
+}
+
+/**
+ * Throws unless `folder` is missing or an ordinary folder with nothing mounted at it: not a link or other reparse
+ * point, on the same volume as the folder holding it. Checked right before a folder tree is removed, so a removal never
+ * reaches into a mount, whatever a lookup of attached images said.
+ */
+export async function assertUnmountedFolder(folder: string): Promise<void> {
+	const here = await lstat(folder).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return undefined;
+		throw error;
+	});
+	if (here === undefined) return;
+	if (!here.isDirectory())
+		throw new Error(`"${folder}" isn't a plain folder (a link or mount point), so Atomic leaves it.`);
+	const [followed, parent] = await Promise.all([stat(folder), stat(dirname(folder))]);
+	if (followed.dev !== parent.dev || followed.ino !== here.ino) {
+		throw new Error(`"${folder}" has something mounted at it, so Atomic leaves it.`);
+	}
 }
 
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */

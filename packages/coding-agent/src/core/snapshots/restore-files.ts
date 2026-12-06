@@ -25,6 +25,7 @@ import {
 	treeDifferences,
 } from "./files-in-place.js";
 import {
+	assertUnmountedFolder,
 	attachImageReadOnly,
 	commandInFolder,
 	detachCopyCommand,
@@ -234,7 +235,10 @@ async function detachLeftoverStaging(stateDir: string): Promise<LeftoverRestoreC
 			const format = record?.format ?? platformImageFormat();
 			const imagePath = record?.imagePath ?? join(copyDir, `generation${imageExtensionForFormat(format)}`);
 			try {
-				if (await detachLeftoverReadOnlyCopy(folder, imagePath, format)) leftovers.push({ folder, detached: true });
+				const detached = await detachLeftoverReadOnlyCopy(folder, imagePath, format);
+				// Whatever a lookup of attached images said, the tree goes only while nothing is mounted at the folder.
+				await assertUnmountedFolder(folder);
+				if (detached) leftovers.push({ folder, detached: true });
 			} catch (error) {
 				allGone = false;
 				leftovers.push({
