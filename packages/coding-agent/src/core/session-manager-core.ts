@@ -208,8 +208,12 @@ interface SessionOpenHold {
 	marker?: { readonly sessionId: string; readonly store: SessionStore; readonly release: () => Promise<void> };
 }
 
-/** The session manager's own save of a changed display name; see `SessionManager[saveSessionNameIfChanged]`. */
-export const saveSessionNameIfChanged = Symbol("saveSessionNameIfChanged");
+/**
+ * The session manager's own save of a changed display name; see `SessionManager[saveSessionNameIfChanged]`. A global
+ * symbol, which callers look up by its key instead of importing it: a process updated in place keeps the session
+ * manager module it already loaded, which has neither this export nor the method, and its callers then save every name.
+ */
+const saveSessionNameIfChanged = Symbol.for("@bastani/atomic/session-manager/save-session-name-if-changed@1");
 
 async function withPriorAnswer(store: SessionStore, resume: SelectedWindow): Promise<SelectedWindow> {
 	const selected = resume.deferredChildren
