@@ -195,20 +195,20 @@ Implement `SnapshotMountController` to override OS image creation, mounting, and
   const mounted = new Set<string>();
 
   const controller: SnapshotMountController = {
-  	async mount({ imagePath }) {
-  		/* attach and mount the image */
-  		mounted.add(imagePath);
-  	},
-  	async unmount({ imagePath }) {
-  		/* unmount and detach the image */
-  		mounted.delete(imagePath);
-  	},
-  	async imageDigest({ imagePath }) {
-  		if (mounted.has(imagePath)) return undefined;
-  		const hash = createHash("sha256");
-  		for await (const chunk of createReadStream(imagePath)) hash.update(chunk);
-  		return hash.digest("hex");
-  	},
+    async mount({ imagePath }) {
+      /* attach and mount the image */
+      mounted.add(imagePath);
+    },
+    async unmount({ imagePath }) {
+      /* unmount and detach the image */
+      mounted.delete(imagePath);
+    },
+    async imageDigest({ imagePath }) {
+      if (mounted.has(imagePath)) return undefined;
+      const hash = createHash("sha256");
+      for await (const chunk of createReadStream(imagePath)) hash.update(chunk);
+      return hash.digest("hex");
+    },
   };
   ```
 
@@ -224,7 +224,7 @@ The following table lists the JSON-line requests and responses for `snapshots.mo
 | `detach` | `imagePath`, `mountPoint` | `{ "ok": true }` |
 | `checkpoint` | `imagePath`, `mountPoint`, `format`, `chain`, `generation`, `baseId` | `{ "ok": true, "handle"?, "attestation"?, "clonePath"? }` (and an `SCM_RIGHTS` read-only `fd` on Unix) |
 | `release` | `handle?` | `{ "ok": true }` |
-| `imageDigest` | `imagePath`, `mountPoint` | `{ "ok": true, "digest": DIGEST }`, the same as the controller's `imageDigest` above; answer with an error (such as `attached`) when you can't tell |
+| `image-digest` | `imagePath`, `mountPoint` | `{ "ok": true, "digest": DIGEST }`, what the controller's `imageDigest` returns; answer with an error (such as `attached`) when you can't tell |
 
 Error responses return `{ "ok": false, "code": ERROR_CODE, "message": MESSAGE }`. Atomic maps helper error codes `privileges`, `permission-denied`, and `access-denied` to `privileges`; `digest-mismatch`, `corrupt`, and `dirty-log` to `corrupt`; `not-mounted` and `not-attached` to `not-mounted`; `image-too-large` and `enospc` to `image-too-large`; and `checkpoint-timeout`, `busy`, and `attached` to `busy` (retryable). A `detach` answered with `not-mounted` or `not-attached` counts as done, since nothing is attached: for example, a `restore` into a folder this machine never mounted detaches first and then attaches. When a session ends, Atomic never asks a mount helper anything: a save through a helper copies the image without detaching the worktree, so the worktree stays mounted and every extension's shutdown hooks run as usual.
 
