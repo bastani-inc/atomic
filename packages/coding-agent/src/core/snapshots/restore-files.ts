@@ -72,6 +72,12 @@ export interface RestoreFilesReport {
 	/** Paths (relative, with `/`) that don't match the restored version, at most 50. */
 	readonly differences: readonly string[];
 	/**
+	 * A folder at the top of the worktree (relative, with `/`) where Atomic kept files it replaced instead of deleting
+	 * them, under `kept/` and their own paths: all of them when programs started using the worktree meanwhile, and any
+	 * a program wrote to while it was being replaced. Delete it once nothing needs them.
+	 */
+	readonly keptIn?: string;
+	/**
 	 * Programs that started using the worktree while its files were restored, as `name (pid N)`. What they write may not
 	 * match the restored version, so the status is `restored-with-differences` when there are any.
 	 */
@@ -194,7 +200,14 @@ async function removeLeftoverStaging(stateDir: string): Promise<void> {
 			: null;
 		if (owner === null || owner[2] !== tag || isProcessAlive(Number(owner[1]))) continue;
 		const staging = join(stateDir, name);
-		for (const copy of STAGED_COPIES) await detachLeftoverReadOnlyCopy(join(staging, copy, "files"));
+		try {
+			for (const copy of STAGED_COPIES) {
+				await detachLeftoverReadOnlyCopy(join(staging, copy, "files"), join(staging, copy, "generation.img"));
+			}
+		} catch {
+			// Something other than its own copy is there: leave the folder as it is.
+			continue;
+		}
 		await rm(staging, { recursive: true, force: true });
 	}
 }
@@ -202,6 +215,7 @@ async function removeLeftoverStaging(stateDir: string): Promise<void> {
 interface SyncResult {
 	readonly differences: string[];
 	readonly programs: string[];
+	readonly keptIn: string | undefined;
 	readonly savedGeneration: number | undefined;
 }
 
@@ -252,7 +266,7 @@ async function syncFromGeneration(options: {
 		const detach = async (): Promise<void> => {
 			for (const detachOne of detachers.splice(0)) await detachOne();
 		};
-		let result: SyncResult = { differences: [], programs: [], savedGeneration: undefined };
+		let result: SyncResult = { differences: [], programs: [], keptIn: undefined, savedGeneration: undefined };
 		let failure: unknown;
 		try {
 			await options.beforeFirstChange?.();
@@ -277,6 +291,7 @@ async function syncFromGeneration(options: {
 						skipTop: privateFolder,
 					});
 					programs = await programsUsingWorktree(options.cwd);
+					return programs.length === 0;
 				},
 			});
 			options.onProgress?.({ phase: "saving-result" });
@@ -288,9 +303,15 @@ async function syncFromGeneration(options: {
 				stampsAtCheck,
 				await readTreeStamps(options.cwd, { signal: options.signal }),
 			);
+			// The folder of kept files isn't a difference of its own: `keptIn` names it.
+			const ownFolder = (path: string) =>
+				synced.keptIn !== undefined && (path === synced.keptIn || path.startsWith(`${synced.keptIn}/`));
 			result = {
-				differences: [...new Set([...synced.kept, ...unequal, ...afterSave, ...movedSince])].sort(),
+				differences: [...new Set([...synced.kept, ...unequal, ...afterSave, ...movedSince])]
+					.filter((path) => !ownFolder(path))
+					.sort(),
 				programs,
+				keptIn: synced.keptIn,
 				savedGeneration,
 			};
 		} catch (error) {
@@ -389,6 +410,8 @@ export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<P
 				signal,
 				onProgress,
 				beforeFirstChange: async () => {
+					// Again right before the first change: the download may have taken a while.
+					await assertWorktreeToItself(cwd, chain, options.generation);
 					await writeRestoreFilesMarker(stateDir, marker);
 					changedFiles = true;
 				},
@@ -396,14 +419,16 @@ export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<P
 				saveResult: finishOptions.saveResult ?? options.saveResult,
 			});
 			const { differences, savedGeneration } = synced;
+			const clean = differences.length === 0 && synced.programs.length === 0 && synced.keptIn === undefined;
 			await clearRestoreFilesMarker(stateDir);
 			return {
-				status: differences.length === 0 && synced.programs.length === 0 ? "restored" : "restored-with-differences",
+				status: clean ? "restored" : "restored-with-differences",
 				generation: options.generation,
 				previousGeneration,
 				...(savedGeneration !== undefined ? { savedGeneration } : {}),
 				differences: differences.slice(0, MAX_REPORTED_DIFFERENCES),
 				programs: synced.programs,
+				...(synced.keptIn !== undefined ? { keptIn: synced.keptIn } : {}),
 				ms: Math.round(performance.now() - started),
 			};
 		},
