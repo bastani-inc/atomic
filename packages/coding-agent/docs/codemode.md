@@ -129,7 +129,7 @@ Tools without script access (such as `ask_user_question` and `tool_search`) are 
 
 Two tools expose a script-safe subset:
 
-- **`tools.subagent`:** Launches subagents (`{ agent, task }` or `{ tasks }`) and returns task IDs at admission; also supports `status`, bounded `wait`, `pause`, `quit`, `resume`, and agent and model inspection. A script timeout cancels `wait`, not the subagent; admitted subagents keep running after a script returns or throws. See [Subagents from codemode scripts](/subagents#from-codemode-scripts).
+- **`tools.subagent`:** Launches subagents (`{ agent, task }` or `{ tasks }`) and returns each subagent's `childId`, `taskId`, `intercomTarget`, and `intercomGroup` at admission; also supports `status`, bounded `wait`, `pause`, `quit`, `resume`, and agent and model inspection. A script timeout cancels `wait`, not the subagent; admitted subagents keep running after a script returns or throws. See [Subagents from codemode scripts](/subagents#from-codemode-scripts).
 - **`tools.intercom`:** Supports `list`, `status`, `pending`, and `send` to an exact target (returning structured results). Call other actions and glob or `subagents:` targets directly. See [Intercom from codemode scripts](/intercom/reference#from-codemode-scripts).
 
 ## Store values

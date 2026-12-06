@@ -31,7 +31,7 @@ import {
 	registerNamedRunWorktrees,
 	worktreeWaitDeadline,
 } from "./run-worktrees.js";
-import { subagentChildCardRecord, subagentChildIntercomTargetOfTask } from "./subagent-child-card-state.js";
+import { subagentChildCardRecord, subagentChildIntercomOfTask } from "./subagent-child-card-state.js";
 import { subagentChildOwner } from "./subagent-child-records.js";
 import { createExecutionBurstDispatcher } from "./subagent-executor-burst.js";
 import { prepareExecutionContext, refuseSubagentChildDelegation } from "./subagent-executor-context.js";
@@ -243,6 +243,8 @@ async function handleManagementRequest(input: {
 	const targetTaskId = paramsWithResolvedCwd.id ?? paramsWithResolvedCwd.runId;
 	// A paused or quit child awaits resume; its records outlive its task and a restart.
 	const awaitingResume = action === "status" ? subagentChildrenAwaitingResume(ctx, targetTaskId) : [];
+	// The ids of the child `id` names as they stand now, from the same records a script's `status` reads.
+	const identity = action === "status" && targetTaskId ? await childIdentityText(ctx, targetTaskId) : undefined;
 	if (action === "status" && ctx.getAgentTaskHost && targetTaskId) {
 		const host = ctx.getAgentTaskHost();
 		const taskId = targetTaskId as import("@bastani/atomic").TaskId;
@@ -254,7 +256,7 @@ async function handleManagementRequest(input: {
 				const settledOutput = await settledTaskOutputText(host, settledOutputsFromRecords(records), signal);
 				const ownerSessionId = subagentChildOwner(ctx).sessionId;
 				const shown = records.map((record) =>
-					subagentTaskStatusRecord(record, subagentChildIntercomTargetOfTask(ownerSessionId, record.ref.taskId)),
+					subagentTaskStatusRecord(record, subagentChildIntercomOfTask(ownerSessionId, record.ref.taskId)),
 				);
 				const child = subagentChildCardRecord(undefined, taskId);
 				const cleanup =
@@ -272,7 +274,7 @@ async function handleManagementRequest(input: {
 					content: [
 						{
 							type: "text",
-							text: `${cleanup}${awaitingResume.length > 0 ? `${awaitingResume.join("\n")}\n` : ""}${starting.length > 0 ? `${starting.join("\n")}\n` : ""}${records.some((task) => task.execution.kind === "settled" && subagentTaskResultLabel(task.execution.result) === "killed (non-resumable)") ? "Killed. This child cannot be resumed. Underlying host records:\n" : ""}${JSON.stringify(shown)}${settledOutput}`,
+							text: `${cleanup}${awaitingResume.length > 0 ? `${awaitingResume.join("\n")}\n` : ""}${starting.length > 0 ? `${starting.join("\n")}\n` : ""}${identity ? `${identity}\n` : ""}${records.some((task) => task.execution.kind === "settled" && subagentTaskResultLabel(task.execution.result) === "killed (non-resumable)") ? "Killed. This child cannot be resumed. Underlying host records:\n" : ""}${JSON.stringify(shown)}${settledOutput}`,
 						},
 					],
 					details: { mode: "management", results: [], taskRecords: records },
@@ -287,7 +289,7 @@ async function handleManagementRequest(input: {
 	}
 	if (targetTaskId && awaitingResume.length > 0)
 		return {
-			content: [{ type: "text", text: awaitingResume.join("\n") }],
+			content: [{ type: "text", text: [awaitingResume.join("\n"), identity].filter(Boolean).join("\n\n") }],
 			details: { mode: "management", results: [] },
 		};
 	if (action === "status") {
@@ -298,9 +300,15 @@ async function handleManagementRequest(input: {
 		const live =
 			inspectInProcessChildStatus(targetRunId, (runId) => launched.has(runId)) ??
 			(foreground ? foregroundStatusResult(foreground) : undefined);
-		if (awaitingResume.length > 0) {
+		if (awaitingResume.length > 0 || identity) {
 			const liveText = live?.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
-			const text = [liveText, `Awaiting resume:\n${awaitingResume.join("\n")}`].filter(Boolean).join("\n\n");
+			const text = [
+				liveText,
+				awaitingResume.length > 0 && `Awaiting resume:\n${awaitingResume.join("\n")}`,
+				identity,
+			]
+				.filter(Boolean)
+				.join("\n\n");
 			return { details: live?.details ?? { mode: "management", results: [] }, content: [{ type: "text", text }] };
 		}
 		if (live) return live;
@@ -316,6 +324,31 @@ async function handleManagementRequest(input: {
 		};
 	}
 	return handleManagementAction(action, paramsWithResolvedCwd, { ...ctx, cwd: requestCwd }, isScriptSubagentCall(ctx));
+}
+
+/**
+ * One line per child of this session that `id` names, with the ids a caller keeps: the durable child id, the task it
+ * runs or last ran as, and its Intercom target and group. Undefined when `id` names none of this session's children.
+ */
+async function childIdentityText(ctx: ExtensionContext, id: string): Promise<string | undefined> {
+	let children: Awaited<ReturnType<typeof subagentScriptChildren>>;
+	try {
+		children = await subagentScriptChildren(ctx, id);
+	} catch {
+		return undefined;
+	}
+	if (children.length === 0) return undefined;
+	const lines = children.map((child) =>
+		[
+			`- childId ${child.childId} (${child.agent}, ${child.state})`,
+			child.taskId && `taskId ${child.taskId}`,
+			child.intercomTarget && `intercomTarget ${child.intercomTarget}`,
+			child.intercomGroup && `intercomGroup ${child.intercomGroup}`,
+		]
+			.filter(Boolean)
+			.join(" · "),
+	);
+	return `Children:\n${lines.join("\n")}`;
 }
 
 function inferExecutionMode(params: SubagentParamsLike): "single" | "parallel" {

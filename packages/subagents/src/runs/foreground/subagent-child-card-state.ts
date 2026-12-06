@@ -921,11 +921,24 @@ export function subagentChildStandingsOf(ownerSessionId: string): (SubagentChild
 	return found;
 }
 
-/** The Intercom name of the child of `ownerSessionId` that runs or ran as task `taskId`, read from the index alone. */
-export function subagentChildIntercomTargetOfTask(ownerSessionId: string, taskId: string): string | undefined {
+/**
+ * The Intercom name and group of the child of `ownerSessionId` that runs or ran as task `taskId`. The name is read from
+ * the index alone; the group from the child's latest record, or its catalog entry when that record left its window.
+ */
+export function subagentChildIntercomOfTask(
+	ownerSessionId: string,
+	taskId: string,
+): { readonly intercomTarget?: string; readonly intercomGroup?: string } | undefined {
 	for (const entry of entries.values()) {
 		if (entry.ownerSessionId !== ownerSessionId || entry.taskId !== taskId) continue;
-		if (readableRecordOf(entry) !== undefined || archiveReadersOf(entry).length > 0) return entry.intercomTarget;
+		const record = readableRecordOf(entry);
+		const archived = record === undefined ? archiveReadersOf(entry)[0]?.child : undefined;
+		if (record === undefined && archived === undefined) continue;
+		const intercomGroup = record?.intercomGroup ?? archived?.intercomGroup;
+		return {
+			...(entry.intercomTarget === undefined ? {} : { intercomTarget: entry.intercomTarget }),
+			...(intercomGroup === undefined ? {} : { intercomGroup }),
+		};
 	}
 	return undefined;
 }

@@ -82,17 +82,18 @@ subagent({
 
 ### Background launches, waits, and control
 
-Every subagent runs in the background and returns a launch receipt (`taskId`, `childId`, `intercomTarget`) once admitted. Continue independent parent work while children run, and wait only when the next step depends on a child's result:
+Every subagent runs in the background and returns a launch receipt (`childId`, `taskId`, `intercomTarget`, `intercomGroup`) once admitted. Continue independent parent work while children run, and wait only when the next step depends on a child's result:
 
 ```typescript
 subagent({ action: "wait", id: taskId })
-subagent({ action: "status", id: taskId })
-subagent({ action: "pause", id: taskId })          // stop now, hold queued messages until resume
-subagent({ action: "quit", id: taskId })           // stop gracefully; stays resumable
-subagent({ action: "resume", id: taskId, message: "Focus on the failing test first." })
+subagent({ action: "status", id: childId })         // current taskId, intercomTarget, intercomGroup
+subagent({ action: "pause", id: childId })          // stop now, hold queued messages until resume
+subagent({ action: "quit", id: childId })           // stop gracefully; stays resumable
+subagent({ action: "resume", id: childId, message: "Focus on the failing test first." })
 ```
 
-- A launch receipt or an ended wait (timeout or `Esc`) never means the child stopped — do not relaunch duplicates; wait on the same `taskId` or continue from its completion notice.
+- Keep `childId`: it names the child for good. `taskId` names one run: a resume, a wake, or a restart runs the child under a new `taskId`, and `wait` reports only the run it names. After a settled result, wake, resume, or restart, read the current `taskId` from `status` before waiting again.
+- A launch receipt, an ended wait (timeout or `Esc`), or a settled earlier run never means the child stopped — do not resume or relaunch on that alone; check `status` with the `childId`, then wait on the `taskId` it returns or continue from its completion notice.
 - `pause` and `quit` (and `all: true`) leave children resumable under the same ID, Intercom name, and group. Completed, failed, and interrupted children are also resumable; children cancelled for good or gone after restart cannot be resumed (launch a fresh child with handoff context instead). `kill` and `interrupt` were removed; use `quit`.
 - Intervene only on real `needs_attention` control signals or user direction — silence during long tests or reasoning is normal. Override thresholds with `control: { needsAttentionAfterMs, notifyOn }` for legitimately quiet runs.
 
@@ -102,7 +103,7 @@ All builtin specialists declare `intercom`; `debugger` and `worker` also declare
 
 - **Default to peer-to-peer (swarm) coordination:** children in the same parallel batch or named `group` share an Intercom group. Siblings discover each other with `intercom({ action: "list" })` and `send`/`ask` directly to exchange file paths, reproductions, ownership claims, and evidence-backed challenges rather than routing through the supervisor.
 - **Escalate decisions upward:** reserve `contact_supervisor` (`need_decision`, `interview_request`, `progress_update`) for supervisor decisions; answer inbound asks with `intercom({ action: "reply", message })`.
-- **Group isolation & scale:** use `group: true` for a private batch group or a named `group` across launches. Only the parent launches children; to scale past 1000 concurrent children, raise `parallel.maxTasks`, `parallel.concurrency`, and `parallel.runningCapacity` in `~/.atomic/agent/extensions/subagent/config.json`.
+- **Group isolation & scale:** use `group: true` for a private batch group or a named `group` across launches. The parent isn't added to that group: answer the children's questions with `intercom` `reply`, and `join` their `intercomGroup` before sending them anything else. Message a child at its `intercomTarget`, never a `taskId`. Only the parent launches children; to scale past 1000 concurrent children, raise `parallel.maxTasks`, `parallel.concurrency`, and `parallel.runningCapacity` in `~/.atomic/agent/extensions/subagent/config.json`.
 - **Noninteractive children:** `intercom` `ask` cannot revive a terminated child; use `subagent({ action: "resume", id, message })` or a fresh launch.
 
 ## Manage custom agents

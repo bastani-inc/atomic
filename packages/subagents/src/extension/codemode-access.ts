@@ -33,7 +33,13 @@ export const SUBAGENT_SCRIPT_ACTIONS: readonly string[] = [
 const string = Type.String();
 const optionalString = Type.Optional(string);
 const resumeCall = Type.Optional(Type.Object({ action: Type.Literal("resume"), id: string }));
-const identity = { childId: string, agent: string, taskId: optionalString, intercomTarget: optionalString };
+const identity = {
+	childId: string,
+	agent: string,
+	taskId: optionalString,
+	intercomTarget: optionalString,
+	intercomGroup: optionalString,
+};
 const summary = {
 	name: string,
 	description: string,
@@ -51,7 +57,7 @@ export const subagentScriptAccess: ToolScriptAccess<{
 	runId?: string;
 	budgetMs?: number;
 }> = {
-	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Keep childId for resume after restart, taskId for wait, and intercomTarget for peer messages. A child keeps running after the script ends and notifies the owning session.
+	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Store childId: it names the child for status, pause, quit and resume, also after a restart. taskId names one attempt and wait observes only it; after a settled result, wake, resume or restart, read the current taskId from status with id: childId. Message a child at intercomTarget, never a taskId; intercomGroup is its Intercom group, which you join with a direct intercom call before messaging a group: true child. A child keeps running after the script ends and notifies the owning session.
 Inspect definitions with list/get and the configured model catalog with models. status lists owned children; pass id for one. wait takes a task id and optional budgetMs (owner budget, default 30000); ending the wait never stops the child. pause/quit take id or all:true for this session; resume takes id and optional message. create/update/delete are model-only.`,
 	outputSchema: Type.Union([
 		Type.Object({
@@ -241,12 +247,13 @@ export function scriptControlResult(result: SubagentToolResult): SubagentToolRes
 		return scriptResult({
 			action: control.action,
 			...(control.worktreeNotes?.length ? { worktreeNotes: [...control.worktreeNotes] } : {}),
-			children: control.children.map(({ childId, agent, taskId, intercomTarget, state }) => ({
+			children: control.children.map(({ childId, agent, taskId, intercomTarget, intercomGroup, state }) => ({
 				childId,
 				agent,
 				state,
 				...(taskId ? { taskId } : {}),
 				...(intercomTarget ? { intercomTarget } : {}),
+				...(intercomGroup ? { intercomGroup } : {}),
 			})),
 		});
 	return result;
@@ -278,6 +285,9 @@ export function scriptLaunchReceipt(
 			state: records.get(taskId)?.execution.kind === "queued" ? "queued" : "admitted",
 			...("intercomTarget" in outcome && typeof outcome.intercomTarget === "string"
 				? { intercomTarget: outcome.intercomTarget }
+				: {}),
+			...("intercomGroup" in outcome && typeof outcome.intercomGroup === "string"
+				? { intercomGroup: outcome.intercomGroup }
 				: {}),
 		};
 	});

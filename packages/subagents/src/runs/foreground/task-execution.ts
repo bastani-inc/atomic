@@ -665,6 +665,13 @@ export function queuedResumeStart(
 			};
 }
 
+/** What a launch reports of the child it admitted besides its task: its durable id, and its Intercom target and group. */
+export interface SubagentAdmissionIdentity {
+	readonly childId: string;
+	readonly intercomTarget?: string;
+	readonly intercomGroup?: string;
+}
+
 export async function runAgentTask(input: {
 	host: AgentTaskHost;
 	cwd: string;
@@ -1296,28 +1303,35 @@ export async function runAgentTask(input: {
 	if (ticket) await ticket.admitted;
 	const observed = await observation;
 	if (!observed.ok) throw new Error(`${observed.error.code}: ${observed.error.message}`);
-	// The one Intercom target this task's child registers under, so a send never has to guess it.
-	const admitted: ModelSingleResponse & { readonly intercomTarget?: string } = {
+	// The child's durable id, and the one Intercom target and group it registers under, so neither has to be guessed.
+	const admitted: ModelSingleResponse & SubagentAdmissionIdentity = {
 		kind: "admitted",
 		observation: observed.value,
-		...(input.options.intercomSessionName ? { intercomTarget: input.options.intercomSessionName } : {}),
+		childId: subagentChildId(runId, index),
+		...(input.options.intercomSessionName
+			? {
+					intercomTarget: input.options.intercomSessionName,
+					...(input.options.intercomGroup ? { intercomGroup: input.options.intercomGroup } : {}),
+				}
+			: {}),
 	};
 	return admitted;
 }
 
 /**
- * A task record as `subagent status` reports it: with its child's Intercom target, and, while the child has not
- * started its first turn, where its start is. A child that is still starting is never shown as merely running.
+ * A task record as `subagent status` reports it: with its child's Intercom target and group, and, while the child has
+ * not started its first turn, where its start is. A child that is still starting is never shown as merely running.
  */
 export function subagentTaskStatusRecord(
 	record: TaskRecord,
-	intercomTarget: string | undefined,
+	intercom: Omit<SubagentAdmissionIdentity, "childId"> | undefined,
 	now = Date.now(),
-): TaskRecord & { readonly intercomTarget?: string; readonly start?: SubagentStartStatus } {
+): TaskRecord & Omit<SubagentAdmissionIdentity, "childId"> & { readonly start?: SubagentStartStatus } {
 	const start = record.execution.kind === "settled" ? undefined : subagentStartStatus(record.ref.taskId, now);
 	return {
 		...record,
-		...(intercomTarget === undefined ? {} : { intercomTarget }),
+		...(intercom?.intercomTarget === undefined ? {} : { intercomTarget: intercom.intercomTarget }),
+		...(intercom?.intercomGroup === undefined ? {} : { intercomGroup: intercom.intercomGroup }),
 		...(start === undefined ? {} : { start }),
 	};
 }

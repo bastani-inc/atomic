@@ -126,7 +126,7 @@ When orchestrating named agents that declare a model or fallback policy, omit th
 
 When a task needs a specific model, inspect the available catalog with `subagent({ action: "models" })` and pass only a returned `fullId` and a supported thinking level. If no catalog entry fits, leave the child unpinned instead of inventing a model ID.
 
-Children inherit the launching session's Intercom group unless `group` is specified on the call or task. `contact_supervisor` crosses group boundaries for the authorized parent-child pair.
+Children inherit the launching session's current Intercom group unless `group` is specified on the call or task. With `group: true` or a `group` name, the launching session isn't added to the children's group: launch and `status` results report it as `intercomGroup`, and the parent calls `intercom({ action: "join", group })` before sending the children more than replies. `contact_supervisor` crosses group boundaries for the authorized parent-child pair.
 
 ## View and control running subagents
 
@@ -136,20 +136,22 @@ To stop a task, select it in `/tasks` and press `x` twice within 3 seconds. A st
 
 ### Launch, then wait when needed
 
-Every subagent runs in the background. Keep immediately blocking work local unless specialist focus or context isolation adds value. Continue independent work after launching, and call `action: "wait"` only when the next step depends on the child's result:
+Every subagent runs in the background. Keep immediately blocking work local unless specialist focus or context isolation adds value. Continue independent work after launching, and call `action: "wait"` only when the next step depends on the child's result. The launch returns the child's `childId`, `taskId`, `intercomTarget`, and `intercomGroup`:
 
 ```typescript
 subagent({ agent: "codebase-analyzer", task: "Trace authentication." })
 subagent({ action: "wait", id: taskId, budgetMs: 120000 })
-subagent({ action: "status", id: taskId })
-subagent({ action: "pause", id: taskId })
+subagent({ action: "status", id: childId })
+subagent({ action: "pause", id: childId })
 subagent({
 	action: "resume",
-	id: taskId,
+	id: childId,
 	message: "Focus on the failing test.",
 })
-subagent({ action: "quit", id: taskId })
+subagent({ action: "quit", id: childId })
 ```
+
+`childId` names the child for good. `taskId` names one run: a resume, a wake, or a restart runs the same child under a new `taskId`, and a `wait` reports only the run it names. Read the current `taskId` from `status` before you wait again, and message the child at its `intercomTarget`, never a `taskId`.
 
 `action: "wait"` uses the session's agent wait budget (default 30 seconds) unless `budgetMs` overrides it, and pressing **Escape** ends the wait immediately without stopping the child. Legacy calls that pass `wait` on a launch still run in the background. Custom SDK sessions without background task support wait for the child directly.
 

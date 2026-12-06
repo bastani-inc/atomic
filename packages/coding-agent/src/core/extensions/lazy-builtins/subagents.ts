@@ -83,13 +83,13 @@ const MANAGED_EVENTS: readonly string[] = ["session_recovery_restore"];
 
 const SUBAGENT_TOOL_DESCRIPTION = `Delegate bounded specialist work to subagents or manage agent definitions while the parent remains in control.
 EXECUTION (use exactly ONE mode):
-• Execution calls always start non-interactively, and every child runs in the background: the call returns once each child is admitted, with its task id, and the child reports by a completion notice when it ends.
+• Execution calls always start non-interactively, and every child runs in the background: the call returns once each child is admitted, with its childId, taskId, intercomTarget and intercomGroup, and the child reports by a completion notice when it ends.
 • Before executing, use { action: "list" } to inspect configured agents. Only execute agents listed as executable/non-disabled.
 • SINGLE: { agent, task?, progress? } - one focused task; progress:true maintains a run-scoped progress.md under isolated artifact storage without writing it into the child cwd (separate from includeProgress, which only returns runtime telemetry); omit task for self-contained agents
 • PARALLEL: { tasks: [{agent,task,count?,output?,reads?,progress?,worktree?}, ...], concurrency?: number, worktree?: true } - independent concurrent tasks (worktree: true isolates each task in a temporary git worktree, removed afterwards)
 • Named worktree: worktree: { branch, base?, path? } on a SINGLE call, a PARALLEL call, or a task runs the child in that branch's worktree (default path .atomic/worktrees/<branch>; a new branch starts at base, else the upstream, else HEAD). It is created before the child starts, reused when the branch is already checked out at that path, refused when the branch is checked out elsewhere or the path holds something else, and never removed. Prefer it to creating a worktree with git in the same turn: tool calls in one message run at the same time, so the launch's cwd may not exist yet.
 • Optional context: { context: "fresh" | "fork" } (default: if any requested agent has defaultContext: "fork", the whole invocation uses fork; otherwise "fresh"; inspect agent defaults via { action: "list" }). Use "fork" when the child needs this conversation: it continues it as sent, so on the same model and thinking level its first request is read from this session's prompt cache, and only its role and task are new. Use "fresh" for independent work: a smaller context with only the task. A fork carries the whole conversation, including the project context and skills this session was sent; its own tool policy still applies to the tools it calls.
-• group (string | true) sets the intercom group for spawned children so same-group subagents can intercom each other but stay isolated from other groups. Boolean true or the trimmed, case-insensitive string sentinel "true"/"auto" auto-generates one shared UUID group per parallel set; those names are reserved and cannot be literal group names. Defaults to the launching session's group. Only applied when the child has intercom access; contact_supervisor still reaches the supervisor across groups.
+• group (string | true) sets the intercom group for spawned children so same-group subagents can intercom each other but stay isolated from other groups. Boolean true or the trimmed, case-insensitive string sentinel "true"/"auto" auto-generates one shared UUID group per parallel set; those names are reserved and cannot be literal group names. Defaults to the launching session's current group. With true or a name the launching session is not added: launch and status report the group as intercomGroup, and the session joins it with intercom join to message those children freely. Only applied when the child has intercom access; contact_supervisor still reaches the supervisor across groups.
 MANAGEMENT (use action field, omit agent/task/tasks):
 • { action: "models" } - inspect configured models, their fullId and availableThinkingLevels
 • { action: "list" } - discover executable agents
@@ -98,25 +98,26 @@ MANAGEMENT (use action field, omit agent/task/tasks):
 • { action: "update", agent: "code-analysis.custom-agent", config: { package: "analysis", ... } } - merge
 • { action: "delete", agent: "code-analysis.custom-agent" }
 CONTROL:
-• { action: "wait", id: "<task id>", budgetMs?: number } - wait for a launched child to finish, up to budgetMs (the owner's budget when omitted); the wait also ends when the user presses Esc, and the child keeps running either way
-• { action: "status", id: "..." } - inspect an in-process run by id or prefix; a paused or quit child shows as paused · awaiting resume with its resume call, and { action: "status" } lists every such child
+• { action: "wait", id: "<task id>", budgetMs?: number } - wait for the attempt that task id names to finish (never a newer one), up to budgetMs (the owner's budget when omitted); the wait also ends when the user presses Esc, and the child keeps running either way
+• { action: "status", id: "<child id>" } - where the child stands and its current task id, Intercom target and group (id also takes a task id, Intercom name, run id or prefix); a paused or quit child shows as paused · awaiting resume with its resume call, and { action: "status" } lists every such child
 • { action: "pause", id: "..." } / { action: "pause", all: true } - stop a running child and hold its queued messages until resume; it stays resumable
 • { action: "quit", id: "..." } / { action: "quit", all: true } - stop a child gracefully (including a paused one): it is paused · awaiting resume, not ended, and stays resumable
 • { action: "resume", id: "...", message?: "..." } - continue a paused, quit, interrupted, completed or failed child from its own session under the same id and Intercom name; message is delivered once as its next prompt, otherwise it continues where it left off. Children cancelled for good (owner or batch cancellation, the removed kill action) or reported gone cannot be resumed
-• id accepts the child id (<runId>:<index>), its task id, its Intercom name, or the run id of a single-child run. kill and interrupt were removed: use quit`;
+• id accepts the child id (<runId>:<index>; durable, prefer it), any task id the child ran as (pause, quit and resume act on its current task; wait observes only the task it names), its Intercom name, or the run id of a single-child run. kill and interrupt were removed: use quit`;
 
 const DEFAULT_PROMPT_GUIDANCE: string[] = [
-	`**Subagent orchestration**: Delegate bounded specialist work to subagents. For multi-step work with verifiable objectives, coordinate children from codemode: record their task ids and outstanding work with store(), and continue from their completion notices. The children persist; the script does not replay.
+	`**Subagent orchestration**: Delegate bounded specialist work to subagents. For multi-step work with verifiable objectives, coordinate children from codemode: record each child's childId and outstanding work with store(), and continue from their completion notices. The children persist; the script does not replay.
   - Honor requests to work inline. Keep appropriate testing, review and evidence inline, without hidden delegation or pressure to reapprove. When switching to inline work, account for children already launched and their results so you don't duplicate their work. Do not claim completed work was undone.
   - Use a single subagent for a focused specialty or parallel tasks for independent work. Keep substantial-overlap tasks together rather than duplicating investigation across agents.
   - Keep immediately blocking work local unless specialist expertise, context isolation, or an explicit user request justifies delegation. Delegate independent work that can usefully overlap your own next steps; do not spawn a child merely to wait immediately. Delegate noisy or context-heavy command investigation when isolation helps, but run concise commands inline when that is simpler.
-  - Subagents always run in the background: a launch returns once each child is admitted, with its task id, while the child continues, and its completion notice arrives when it ends. In codemode, await tools.subagent({ agent, task }) or tools.subagent({ tasks }); save its task IDs and continue independent work. The children outlive the script. A returned launch never means the task stopped. Do not duplicate delegated work; wait for the existing task or its completion notice. The UI lists each running subagent below the prompt and in /tasks, where the user can open its chat and message it.
+  - Subagents always run in the background: a launch returns once each child is admitted, with its childId, taskId and intercomTarget, while the child continues, and its completion notice arrives when it ends. In codemode, await tools.subagent({ agent, task }) or tools.subagent({ tasks }); store each childId and continue independent work. The children outlive the script. A returned launch never means the task stopped. Do not duplicate delegated work; wait for the existing task or its completion notice. The UI lists each running subagent below the prompt and in /tasks, where the user can open its chat and message it.
   - When the next step needs a child's result, wait for it with subagent({ action: "wait", id }) or end your turn and continue when its completion notice arrives. A wait ends when it reaches its budget or the user presses Esc, and the child keeps running either way. Wait for terminal completion before starting dependent work. Running in the background does not bypass tool permissions, delegation boundaries, or owner lifetime.
+  - Keep a child's ids apart. childId (<runId>:<index>) never changes: use it for status, pause, quit and resume, also after a restart. taskId names one attempt: a resume, a wake (a detached result or an Intercom message) or a reopened session runs the same child as a new taskId, and wait observes only the attempt it names, never a newer one. After a settled result, a wake, a resume or a restart, call subagent({ action: "status", id: childId }) and replace the stored taskId before you wait again. Never resume or relaunch a child just because an earlier attempt settled: check status first, because a wake may already run a newer attempt. Send Intercom messages to its intercomTarget, never to a taskId.
   - Continue useful independent work after spawning without duplicating the child's task. Wait when its result becomes a dependency; otherwise rely on completion notices. Avoid repeated short waits or status polls. Omit the wait budget to use owner policy unless a concrete responsiveness need calls for an override.
   - Use the debugger subagent for actual failures that need reproduction, root-cause diagnosis, and a validated fix; additional debugger or research delegates are optional when they add a distinct useful angle.
   - Let each named agent use its declared model and fallback policy: omit the explicit model argument unless the user requests an exact model or a documented task requirement needs one, and record the reason for any override before launch. Do not choose an ad hoc model merely for diversity.
   - \`model: "auto"\`, which the builtin agents declare, runs the user's configured default model at its default thinking level, or the current session's model when no default is configured; an agent that declares no model runs the current session's model. When a task needs a specific model, use subagent({ action: "models" }) to inspect the configured catalog. Pin only a returned fullId and only append a thinking level listed for that entry. If the catalog tool is unavailable, the catalog is empty, or no catalog model fits, leave the child unpinned and state the limitation rather than inventing a model. Do not inspect credentials or infer why a model is absent.
-  - Children inherit the launching session's group across single, parallel, and follow-up work. Set group: true for a new group or use an explicit name to coordinate a team. Keep contact_supervisor available for cross-group escalation.
+  - Children inherit this session's Intercom group across single, parallel, and follow-up work (after an intercom join, the group joined last), so you and they can message each other. group: true gives one launch call's children a new group of their own, which you are not in; an explicit name puts them in that group, which you are in only if you joined it. Launch and status results name the group as intercomGroup. Outside a child's group you can answer its contact_supervisor question with intercom reply and send it up to 3 messages within 30 minutes of its latest message to you; before any other send or ask to it, call intercom({ action: "join", group: intercomGroup }). contact_supervisor always reaches you across groups.
   - Default to peer-to-peer (swarm) coordination; the supervisor is not a message relay. There are no limits on communication between agents; it is encouraged whenever you need to. Same-group children discover each other with intercom list and send/ask each other directly to broadcast findings, debate, claim work, hand off paths and reproductions, and self-organize. contact_supervisor is for supervisor decisions, and each child still returns its own result. Scale the swarm with the task: for very complex work or when the user asks for heavy parallelism, run hundreds or thousands of agents that self-organize into teams (named Intercom groups and parallel sets launched by the parent) and coordinate peer-to-peer like an organization.`,
 ];
 
@@ -168,7 +169,7 @@ function heartbeatSchema(scope: string) {
 
 const GroupSchema = Type.Union([Type.String(), Type.Boolean()], {
 	description:
-		"Intercom group for spawned children. A named string joins that group; boolean `true` or the trimmed, case-insensitive string sentinel `true`/`auto` auto-generates one shared UUID group per parallel set. The names `true` and `auto` are reserved; use a different literal group name. Defaults to the launching session's group. Only applied when the child has intercom access; contact_supervisor still reaches the supervisor across groups.",
+		"Intercom group for spawned children. A named string joins that group; boolean `true` or the trimmed, case-insensitive string sentinel `true`/`auto` auto-generates one shared UUID group per parallel set. The names `true` and `auto` are reserved; use a different literal group name. Defaults to the launching session's current group. With true or a name the launching session is not added: launch and status name the group as intercomGroup. Only applied when the child has intercom access; contact_supervisor still reaches the supervisor across groups.",
 });
 
 const NamedWorktreeSchema = Type.Object(
@@ -287,7 +288,7 @@ const SubagentParams = Type.Object(
 		id: Type.Optional(
 			Type.String({
 				description:
-					"Required for action='wait' (the task id a launch returned, which starts with task-) and 'resume', and for 'pause'/'quit' unless all is true; optional for 'status' (run id or prefix). pause/resume/quit also take the child id <runId>:<index>, its Intercom name, or a single-child run id. Not used by launches.",
+					"Required for action='wait' (a task id, which starts with task-; the wait observes only that attempt) and 'resume', and for 'pause'/'quit' unless all is true; optional for 'status'. status, pause, resume and quit take the child id <runId>:<index> (durable; prefer it); pause/resume/quit also take any task id the child ran as, its Intercom name, or a single-child run id. Not used by launches.",
 			}),
 		),
 		runId: Type.Optional(
@@ -390,7 +391,13 @@ const SubagentParams = Type.Object(
 const str = Type.String();
 const optionalStr = Type.Optional(str);
 const resumeCall = Type.Optional(Type.Object({ action: Type.Literal("resume"), id: str }));
-const identityFields = { childId: str, agent: str, taskId: optionalStr, intercomTarget: optionalStr };
+const identityFields = {
+	childId: str,
+	agent: str,
+	taskId: optionalStr,
+	intercomTarget: optionalStr,
+	intercomGroup: optionalStr,
+};
 const summaryFields = {
 	name: str,
 	description: str,
@@ -408,7 +415,7 @@ const subagentScriptAccess: ToolScriptAccess<{
 	runId?: string;
 	budgetMs?: number;
 }> = {
-	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Keep childId for resume after restart, taskId for wait, and intercomTarget for peer messages. A child keeps running after the script ends and notifies the owning session.
+	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Store childId: it names the child for status, pause, quit and resume, also after a restart. taskId names one attempt and wait observes only it; after a settled result, wake, resume or restart, read the current taskId from status with id: childId. Message a child at intercomTarget, never a taskId; intercomGroup is its Intercom group, which you join with a direct intercom call before messaging a group: true child. A child keeps running after the script ends and notifies the owning session.
 Inspect definitions with list/get and the configured model catalog with models. status lists owned children; pass id for one. wait takes a task id and optional budgetMs (owner budget, default 30000); ending the wait never stops the child. pause/quit take id or all:true for this session; resume takes id and optional message. create/update/delete are model-only.`,
 	outputSchema: Type.Union([
 		Type.Object({

@@ -141,6 +141,7 @@ function childDetails(
 		state,
 		...(taskId ? { taskId } : {}),
 		...(record.intercomTarget ? { intercomTarget: record.intercomTarget } : {}),
+		...(record.intercomTarget && record.intercomGroup ? { intercomGroup: record.intercomGroup } : {}),
 		...(record.childSessionId ? { childSessionId: record.childSessionId } : {}),
 		...(record.childSessionFile ? { childSessionFile: record.childSessionFile } : {}),
 	};
@@ -547,6 +548,7 @@ export async function subagentScriptChildren(ctx: ExtensionContext, id?: string)
 			...(worktreeNote ? { worktreeNote } : {}),
 			...(record.taskId ? { taskId: record.taskId } : {}),
 			...(record.intercomTarget ? { intercomTarget: record.intercomTarget } : {}),
+			...(record.intercomTarget && saved?.intercomGroup ? { intercomGroup: saved.intercomGroup } : {}),
 			...(resumable ? { resumeCall: { action: "resume", id: record.childId } } : {}),
 		};
 	});
