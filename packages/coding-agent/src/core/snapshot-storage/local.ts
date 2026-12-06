@@ -445,10 +445,17 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			) {
 				const badStat = await stat(destPath).catch(() => undefined);
 				const badEtag = badStat ? formatLocalEtag(badStat) : undefined;
-				// Re-check before replacing so we only overwrite the observed corrupt file version.
-				const currentStat = await stat(destPath).catch(() => undefined);
-				if (badEtag !== undefined && currentStat !== undefined && formatLocalEtag(currentStat) === badEtag) {
-					await renameReplacing(tmpPath, destPath, options.signal);
+				// Replace only the corrupt version observed. It is checked again before every attempt: on Windows a rename
+				// held back by an open handle is tried again later, and another writer may have put a copy in place by then.
+				const stillCorrupt = async (): Promise<boolean> => {
+					await this.resolveConfinedPath(key);
+					const current = await stat(destPath).catch(() => undefined);
+					return current !== undefined && formatLocalEtag(current) === badEtag;
+				};
+				if (
+					badEtag !== undefined &&
+					(await renameReplacing(tmpPath, destPath, { signal: options.signal, beforeEachAttempt: stillCorrupt }))
+				) {
 					await syncDirectoryBestEffort(parentDir);
 					const verified = await verifyFileIntegrity(destPath, {
 						expectedSha256,
@@ -1062,11 +1069,18 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			{ expectedSha256, storageUrl: this.url, key, mode: 0o600, signal: options.signal },
 		);
 		try {
-			await this.resolveConfinedPath(key);
-			const recheck = await stat(destPath).catch(() => undefined);
+			// The condition and the path are checked again right before every attempt to rename: on Windows a rename held
+			// back by an open handle is tried again later, and another writer may have replaced the object by then.
+			const stillExpected = async (): Promise<boolean> => {
+				await this.resolveConfinedPath(key);
+				const current = await stat(destPath).catch(() => undefined);
+				return (
+					current !== undefined &&
+					(options.ifMatchEtag === undefined || formatLocalEtag(current) === options.ifMatchEtag)
+				);
+			};
 			if (
-				recheck === undefined ||
-				(options.ifMatchEtag !== undefined && formatLocalEtag(recheck) !== options.ifMatchEtag)
+				!(await renameReplacing(tmpPath, destPath, { signal: options.signal, beforeEachAttempt: stillExpected }))
 			) {
 				throw new SnapshotStoreError({
 					code: "precondition-failed",
@@ -1078,7 +1092,6 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					retryable: false,
 				});
 			}
-			await renameReplacing(tmpPath, destPath, options.signal);
 			await syncDirectoryBestEffort(parentDir);
 			const st = await stat(destPath);
 			return {

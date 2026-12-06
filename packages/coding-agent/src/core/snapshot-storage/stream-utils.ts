@@ -422,16 +422,26 @@ export async function syncDirectoryBestEffort(dirPath: string): Promise<void> {
 const WINDOWS_HELD_RENAME_RETRY_DELAYS_MS = [10, 20, 50, 100, 200, 500, 1_000, 2_000, 3_000] as const;
 
 /**
- * Renames `from` to `to`, replacing `to`. On Windows a rename fails with EPERM, EACCES or EBUSY while another handle has
- * either file open: a reader of the file being replaced (such as a chain head another save or status is reading), or an
- * antivirus scan or the search indexer holding the new file. They hold it briefly, so the rename is tried again for
- * about 7 seconds before its error is returned.
+ * Renames `from` to `to`, replacing `to`, and returns whether it did. On Windows a rename fails with EPERM, EACCES or
+ * EBUSY while another handle has either file open: a reader of the file being replaced (such as a chain head another
+ * save or status is reading), or an antivirus scan or the search indexer holding the new file. They hold it briefly, so
+ * the rename is tried again for about 7 seconds before its error is returned.
+ *
+ * A retry can come seconds after the caller last looked at `to`. A replace that is right only while `to` is still what
+ * the caller saw passes `beforeEachAttempt`, which is asked before every attempt, the first included: when it answers
+ * `false`, nothing is renamed and `renameReplacing` returns `false`.
  */
-export async function renameReplacing(from: string, to: string, signal?: AbortSignal): Promise<void> {
+export async function renameReplacing(
+	from: string,
+	to: string,
+	options: { readonly signal?: AbortSignal; readonly beforeEachAttempt?: () => Promise<boolean> } = {},
+): Promise<boolean> {
+	const { signal, beforeEachAttempt } = options;
 	for (let attempt = 0; ; attempt += 1) {
+		if (beforeEachAttempt !== undefined && !(await beforeEachAttempt())) return false;
 		try {
 			await rename(from, to);
-			return;
+			return true;
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			const held = process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY");
@@ -496,7 +506,9 @@ export async function writeStreamToFileAtomic(
 		}
 		await handle.close();
 		closed = true;
-		await renameReplacing(tmpPath, destPath, options.signal);
+		// A plain replace: its callers write a fresh temporary name, a caller's own download, the store's probe object, or
+		// a chain head under the head lock, which stays held while the rename is retried.
+		await renameReplacing(tmpPath, destPath, { signal: options.signal });
 		if (shouldSync) {
 			await syncDirectoryBestEffort(dir);
 		}

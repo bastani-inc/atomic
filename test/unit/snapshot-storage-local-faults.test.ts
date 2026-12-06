@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rename, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
@@ -333,5 +333,88 @@ describe("local snapshot store under slow writers and failing file calls", () =>
 				error.message.startsWith(`Atomic can't write to ${rootDir}: permission denied (access-denied). `) &&
 				!/writeProbe|putIfAbsent|\.atomic-probe/u.test(error.message),
 		);
+	});
+});
+
+describe("local snapshot store replacing a file Windows holds open", () => {
+	let tempDir: string;
+	let rootDir: string;
+	const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+
+	beforeEach(async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "atomic-snap-held-"));
+		rootDir = join(tempDir, "store");
+		// Windows retries a rename refused while another handle has the file open; the refusal is injected below.
+		Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+	});
+
+	afterEach(async () => {
+		Object.defineProperty(process, "platform", platform);
+		faults.rename = undefined;
+		await rm(tempDir, { recursive: true, force: true });
+	});
+
+	/** Refuses the first rename out of a path matching `from` with EBUSY, after running `meanwhile`. */
+	function holdFirstRename(from: RegExp, meanwhile: () => Promise<void>): void {
+		let held = false;
+		faults.rename = async (source) => {
+			if (held || !from.test(source)) return;
+			held = true;
+			await meanwhile();
+			throw errnoError("EBUSY");
+		};
+	}
+
+	it("a conditional overwrite held back gives way to a writer that replaced the object meanwhile", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		const original = Buffer.from("original manifest");
+		const put = await store.putIfAbsent("manifests/m", original, {
+			sha256: sha256Bytes(original),
+			size: original.byteLength,
+		});
+		const first = Buffer.from("first writer's manifest");
+		const second = Buffer.from("second writer's manifest");
+		let secondPut: Promise<unknown> | undefined;
+		holdFirstRename(/\.put-/u, async () => {
+			secondPut = store.putConditional("manifests/m", second, {
+				sha256: sha256Bytes(second),
+				size: second.byteLength,
+				ifMatchEtag: put.etag,
+			});
+			await secondPut;
+		});
+
+		await assert.rejects(
+			store.putConditional("manifests/m", first, {
+				sha256: sha256Bytes(first),
+				size: first.byteLength,
+				ifMatchEtag: put.etag,
+			}),
+			(error: unknown) => error instanceof SnapshotStoreError && error.code === "precondition-failed",
+		);
+		await secondPut;
+		assert.equal(await readFile(join(rootDir, "manifests", "m"), "utf8"), "second writer's manifest");
+	});
+
+	it("a repair of a corrupt object held back keeps the copy another writer put in place meanwhile", async () => {
+		const store = new LocalSnapshotObjectStore(rootDir);
+		const payload = Buffer.from("chunk bytes");
+		const sha256 = sha256Bytes(payload);
+		const key = dataObjectKey(sha256);
+		const path = join(rootDir, ...key.split("/"));
+		await mkdir(join(path, ".."), { recursive: true });
+		await writeFile(path, "corrupt bytes");
+		let installed: number | undefined;
+		holdFirstRename(/[\\/]\.tmp[\\/]|\.atomic-|\.put-|\.upload-/u, async () => {
+			const other = join(tempDir, "other-writer");
+			await writeFile(other, payload);
+			await rename(other, path);
+			installed = (await stat(path)).ino;
+		});
+
+		const put = await store.putIfAbsent(key, payload, { sha256, size: payload.byteLength });
+		assert.equal(put.created, false);
+		assert.ok(installed !== undefined, "the repair's rename was held back");
+		assert.equal((await stat(path)).ino, installed, "the other writer's copy is the one in place");
 	});
 });
