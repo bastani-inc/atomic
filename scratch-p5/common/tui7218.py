@@ -57,7 +57,7 @@ if WIN:
         return shell(f"Get-CimInstance Win32_Process | Where-Object {{ $_.Name -eq 'powershell.exe' -and $_.CommandLine -and $_.CommandLine.Contains('{tags.get(marker, marker)}') }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}; 'stopped {marker}'")
 
     def start_watcher():
-        return bg("p5watch", "while ($true) { Add-Content watch.log (Get-Date -Format o); Start-Sleep -Milliseconds 300 }", wt)
+        return bg("p5watch", f"while ($true) {{ Add-Content '{wt}\\watch.log' (Get-Date -Format o); Start-Sleep -Milliseconds 300 }}", home)
 
     def stop_watcher():
         return bg_stop("p5watch")
@@ -118,11 +118,11 @@ else:
         return shell(f"ls -A {shlex.quote(os.path.join(wt, rel))} 2>/dev/null | wc -l").strip()
 
     def start_watcher():
-        subprocess.Popen(["bash", "-c", f"cd {shlex.quote(wt)} && while true; do date +%s >> watch.log; sleep 0.3; done # p5watch"], env=ENVV, start_new_session=True)
+        subprocess.Popen(["bash", "-c", f"cd {shlex.quote(home)} && while true; do date +%s >> {shlex.quote(os.path.join(wt, 'watch.log'))}; sleep 0.3; done # p5watch"], env=ENVV, start_new_session=True)
         return "watcher started"
 
     def stop_watcher():
-        return shell("pkill -f 'p5watch'; echo watcher stopped")
+        return shell("pkill -f 'p5watc[h]'; sleep 1; echo watcher stopped, left: $(pgrep -fc 'p5watc[h]')")
 
     def make_files(rel, n, size):
         return shell(f"cd {shlex.quote(wt)} && python3 -c \"import os; os.makedirs('{rel}', exist_ok=True); [open(f'{rel}/f{{i:05d}}.bin','wb').write(os.urandom({size})) for i in range({n})]\" && echo made", timeout=1800)
@@ -297,7 +297,8 @@ if offered:
     step("killed part way", appjs=read_file("app.js"), generated=count("generated"), gen=gen())
 t = Term("--continue")
 t.pump(30)
-step("reopen notice", messages=interesting(t.screen()), screen=t.screen()[-12:])
+step("reopen notice (expect a read-only copy detached if the kill hit after the attach)", messages=interesting(t.screen()), screen=t.screen()[-12:])
+step("snapshots status in the worktree after reopen", out=atomic_cmd("snapshots status")[-1500:])
 shown, scr, offered = tree_select(t, "/tree", "write app.js v4")
 step("/tree to the v4 prompt again", offered=offered, screen=scr[-10:])
 if offered:

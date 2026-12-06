@@ -99,6 +99,7 @@ t7218)
 wprobe) WPROBE_ROOT=$HOME bash "$S/probe-writer-save-mac-p5.sh" 2>&1 | tee "$OUT/wprobe-macos-$(uname -m).txt"
   echo "== same script with its root under TMPDIR=$TMPDIR (first run's layout): base create only" | tee -a "$OUT/wprobe-macos-$(uname -m).txt"
   ( R=${TMPDIR:-/tmp}/wprobe-tmp; mkdir -p $R/home/.atomic/agent; printf '{ "snapshots": { "on": true, "storage": "file://%s/store", "imageDir": "%s/images", "baseCacheDir": "%s/bases" } }' $R $R $R > $R/home/.atomic/agent/settings.json; cat $R/home/.atomic/agent/settings.json; echo; cd $R && HOME=$R/home atomic snapshots base create --repo https://github.com/sindresorhus/slugify.git --ref main --json 2>&1 | tail -n 8 ) 2>&1 | tee -a "$OUT/wprobe-macos-$(uname -m).txt" ;;
+mountcheck) bash "$S/mountcheck-mac.sh" 2>&1 | tee "$OUT/mountcheck-macos-$(uname -m).txt" ;;
 mp0500) bash "$S/mount-0500-mac.sh" 2>&1 | tee "$OUT/mp0500-macos-$(uname -m).txt" ;;
 openover) bash "$S/openover.sh" $B/openover "$OUT/openover-macos-$(uname -m).txt" ;;
 newuser) P5_OUTDIR=$OUT bash "$(dirname "$0")/../linux/newuser.sh" "$HEAD" ;;

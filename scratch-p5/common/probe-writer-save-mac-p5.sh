@@ -28,7 +28,13 @@ for round in 1 2 3; do
   for i in $(cat $R/ok-$round.txt); do [ -f $R/wt/w-$round-$i.txt ] || miss=$((miss+1)); done
   unmounted=$(grep -c '^0$' $R/mounts-$round.txt)
   echo "round $round: save rc=$rc $(grep -o '"code": *"[a-z-]*"' $R/save-$round.json | head -1) writer ok=$n missing=$miss samples-with-W-unmounted=$unmounted"
+  grep -i "written into\|while the save had it detached" $R/save-$round.json | head -n 2 | cut -c1-600 | sed 's/^/    /'
+  python3 -c 'import json,sys; s=open(sys.argv[1]).read(); d=json.loads(s[s.find("{"):]); print("    json writtenWhileDetached:", json.dumps(d.get("writtenWhileDetached")))' $R/save-$round.json 2>/dev/null || echo "    (save output not JSON)"
+  echo "    beside W: $(ls -d $R/.wt.written-while-detached-* 2>/dev/null | xargs -n1 basename 2>/dev/null | tr '\n' ' ')"
   [ $miss = 0 ] || fails=$((fails+1))
 done
 [ $fails = 0 ] && echo "WRITER_PROBE PASS" || echo "WRITER_PROBE FAIL ($fails rounds lost writes)"
-hdiutil detach "$R/wt" -force >/dev/null 2>&1; true
+echo "stat W (dev ino) while mounted: $(node -e "const s=require('fs').statSync(process.argv[1]); console.log(s.dev, s.ino)" $R/wt 2>&1)"
+hdiutil detach "$R/wt" >/dev/null 2>&1 || hdiutil detach "$R/wt" -force >/dev/null 2>&1
+echo "stat W (dev ino) right after the detach: $(node -e "const s=require('fs').statSync(process.argv[1]); console.log(s.dev, s.ino)" $R/wt 2>&1)"
+echo "after detach: bare W mode $(stat -f '%Sp' $R/wt), entries under the mount point: $(ls -A $R/wt | wc -l | tr -d ' ')"; true

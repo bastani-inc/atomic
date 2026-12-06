@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [namespace-profile-atomic-release-macos-arm64-6x14, macos-15-intel]
-        cell: [wprobe, mp0500, h009]
+        cell: [wprobe, mountcheck, r1, "r2 cli,env,settings", "r2 sdk,rpc,env-rpc"]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:

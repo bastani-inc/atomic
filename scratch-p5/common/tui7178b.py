@@ -86,11 +86,11 @@ else:
             return f"ERR {e}"
 
     def start_watcher():
-        subprocess.Popen(["bash", "-c", f"cd {shlex.quote(wt)} && while true; do date +%s.%N >> watch.log; sleep 0.3; done"], env=ENVV, start_new_session=True)
+        subprocess.Popen(["bash", "-c", f"cd {shlex.quote(home)} && while true; do date +%s.%N >> {shlex.quote(os.path.join(wt, 'watch.log'))}; sleep 0.3; done # p5watch"], env=ENVV, start_new_session=True)
         return "watcher started"
 
     def stop_watcher():
-        return shell("pkill -f 'date +%s.%N >> watch.log' ; echo watcher stopped")
+        return shell("pkill -f 'p5watc[h]'; sleep 1; echo watcher stopped, left: $(pgrep -fc 'p5watc[h]')")
 
     class Term:
         n = 0
