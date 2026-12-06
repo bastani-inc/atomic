@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import type { ChildProcess } from "node:child_process";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -209,6 +210,18 @@ for (const order of ["disconnect-first", "reserve-first"] as const) {
 			const replies = recordReplies(released.owner);
 			const first = await replyTo(replierClient, released, "src/config.ts");
 			assert.equal(first.delivered, true, first.reason);
+			// The replier heard `delivered` only once the answered question is on disk.
+			const records = new DatabaseSync(join(brokerFixture.agentDir, "intercom", "delivered-messages.sqlite"), {
+				readOnly: true,
+			});
+			try {
+				const row = records
+					.prepare("SELECT question_answered AS answered FROM delivered_messages WHERE message_id = ?")
+					.get(released.questionId);
+				assert.equal(Number(row?.answered), 1);
+			} finally {
+				records.close();
+			}
 			assert.equal(await outcome(released.wait), "resolved:src/config.ts");
 			assert.equal(replies.length, 1);
 			assert.deepEqual(
