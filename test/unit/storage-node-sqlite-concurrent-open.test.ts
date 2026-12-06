@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import {
+	chmodSync,
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	realpathSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
 import {
@@ -287,6 +296,34 @@ test("a read-only open SQLite refuses fails as SQLite failed it, creating nothin
 		writer.close();
 	}
 });
+
+// Only under Bun on macOS, where Bun loads Apple's SQLite unless Atomic ships its own, does a refused read create the -wal.
+test.skipIf(process.platform !== "darwin")(
+	"under Bun on macOS, a read-only open refused for a WAL-mode store's missing -wal creates it and reads the store",
+	async () => {
+		const path = storeWithOneRow();
+		chmodSync(path, 0o640);
+		const { code, output } = await startChild(["refused-read", path]).finish();
+		assert.equal(code, 0, output);
+		assert.equal(output, "opened 1\n");
+		const wal = lstatSync(`${path}-wal`);
+		assert.equal(wal.isFile(), true);
+		assert.equal(wal.mode & 0o777, 0o640, "the -wal takes the database file's permissions");
+	},
+);
+
+test.skipIf(process.platform !== "darwin")(
+	"under Bun on macOS, a refused read-only open leaves whatever is at the -wal's path to SQLite, never following a link there",
+	async () => {
+		const path = storeWithOneRow();
+		const elsewhere = join(dirname(path), "elsewhere");
+		symlinkSync(elsewhere, `${path}-wal`);
+		const { code, output } = await startChild(["refused-read", path]).finish();
+		assert.equal(code, 0, output);
+		assert.equal(existsSync(elsewhere), false, "nothing was created where the link points");
+		assert.equal(lstatSync(`${path}-wal`).isSymbolicLink(), true, "the link is still there");
+	},
+);
 
 // Creating a symbolic link to a file needs a privilege on Windows that test runners do not have; there the path is
 // resolved by `realpath` itself.

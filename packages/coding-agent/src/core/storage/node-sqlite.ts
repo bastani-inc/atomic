@@ -867,34 +867,31 @@ function sqliteCode(error: unknown): number | undefined {
 
 /**
  * Creates the missing `-wal` of a WAL-mode database file for a read-only connection that SQLite refused for the lack
- * of it (see `configureReadOnly`), as SQLite creates it for a writer; whether it did. Only Apple's SQLite refuses such a
- * read, so this runs only under Bun on macOS, the one runtime that loads it, and only for a refusal with the plain
- * SQLITE_CANTOPEN code at the first read, with no `-wal` beside the file: a file in another journal mode needs no
- * `-wal` and isn't refused for one. The database file itself is never opened, since closing that descriptor would end
- * every SQLite lock this process holds on it. An empty `-wal` is a WAL without frames; it takes the database file's
- * permissions, as SQLite gives it. Nothing is created anywhere else, when the `-wal` exists, or when a file cannot be
- * read: the open then fails as SQLite failed it.
+ * of it (see `configureReadOnly`), as SQLite creates it for a writer; whether to read again. Only Apple's SQLite refuses
+ * such a read, so this runs only under Bun on macOS, the one runtime that loads it, and only for a refusal with the
+ * plain SQLITE_CANTOPEN code at the first read: a file in another journal mode needs no `-wal` and isn't refused for
+ * one. The database file itself is never opened, since closing that descriptor would end every SQLite lock this
+ * process holds on it. The `-wal` is created exclusively, so whatever is at its path already, a link included, is
+ * neither opened nor changed here but left for SQLite to read; only the file this call created takes the database
+ * file's permissions, as SQLite gives them. An empty `-wal` is a WAL without frames. Anywhere else, and when a file
+ * cannot be read or created, the open fails as SQLite failed it.
  */
 async function prepareReadOnlyWal(filePath: string): Promise<boolean> {
 	if (process.platform !== "darwin" || process.versions.bun === undefined) return false;
 	try {
 		// SQLite keeps the WAL beside the file a symbolic link names.
 		const target = await databaseRealPath(filePath);
-		const wal = `${target}-wal`;
-		if (await pathExists(wal)) return false;
 		const mode = (await stat(target)).mode & 0o777;
-		// Appending creates the file without emptying one a writer made meanwhile.
-		const created = await openFileHandle(wal, "a", mode);
+		const created = await openFileHandle(`${target}-wal`, "wx", mode);
 		try {
-			const stats = await created.stat();
-			if (stats.size === 0 && (stats.mode & 0o777) !== mode) await created.chmod(mode);
+			if (((await created.stat()).mode & 0o777) !== mode) await created.chmod(mode);
 		} finally {
 			await created.close();
 		}
 		return true;
-	} catch {
-		// The open reports SQLite's refusal.
-		return false;
+	} catch (error) {
+		// Something is at the `-wal`'s path already: SQLite reads it on the next attempt.
+		return (error as NodeJS.ErrnoException).code === "EEXIST";
 	}
 }
 
