@@ -1364,6 +1364,58 @@ describe("released child sends queued across faults (#4401)", () => {
 		assert.deepEqual(messageIdsOf(back), [], "the second send is handed on after the first, not delivered past it");
 	});
 
+	test("a send that finds a released child back waits behind its sender's send held for the reservation that took over, also when an earlier send's held row is gone (#4326)", async () => {
+		const shared = await cluster();
+		const ownerNode = await startNode(shared);
+		const { senderNode, owner, sender, child } = await ownerSenderAndChild(shared, ownerNode);
+		const first = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(first.request);
+		await flush();
+		// The owner restores the child under a capability of its own, which takes the released reservation over, and the
+		// first send's held row is gone from the shared store while this broker still holds the send.
+		const capability = `${randomUUID()}.capability`;
+		ownerNode.router.restoringReserved(capability, owner.info.id, CHILD, CREW, aliasesOf(child), false);
+		await flush();
+		assert.equal((await senderNode.state.heldSends.drop(first.id)).status, "dropped");
+		const second = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(second.request);
+		await flush();
+		assert.deepEqual(
+			framesOf(sender).flatMap((frame) => (frame.type === "send_held" ? [frame.messageId] : [])),
+			[first.id, second.id],
+		);
+
+		// The child registers with the capability, but the sender's broker has not handed the second send on yet: its
+		// check of the holds waits for a read of the reservation.
+		const reservations = senderNode.state.reservations;
+		const read = reservations.read.bind(reservations);
+		const checked = Promise.withResolvers<void>();
+		vi.spyOn(reservations, "read").mockImplementation(async (key) => {
+			await checked.promise;
+			return read(key);
+		});
+		const back = reconnected(child);
+		ownerNode.sessions.set(back.info.id, back);
+		await ownerNode.router.sessionRegistered(back, {
+			capability,
+			childName: CHILD,
+			groups: new Set([CREW]),
+			authorizedBy: owner.info.id,
+		});
+		await flush();
+
+		// The sender's next send finds the child back. Its earliest earlier hold has no row any more, but the second send
+		// is still held: the third waits behind it.
+		const third = remoteSend(sender, CHILD, true);
+		senderNode.router.routeSend(third.request);
+		await flush();
+		assert.deepEqual(messageIdsOf(back), [], "nothing reaches the child before the held send");
+
+		checked.resolve();
+		await flush();
+		assert.deepEqual(senderNode.dispatched, [second.id, third.id]);
+	});
+
 	test("a send that arrives while its sender's held send is being handed on to the released child that is back waits behind it (#4326)", async () => {
 		const shared = await cluster();
 		const ownerNode = await startNode(shared);
