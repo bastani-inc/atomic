@@ -13,7 +13,7 @@ import { createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
 import { originalHistoryNote } from "./history-search-wire.js";
 import {
 	HISTORY_TASK_GUIDELINE,
-	type HistoryTaskRegistry,
+	HistoryTaskRegistry,
 	type HistoryWaitInput,
 	historyWaitActionProperties,
 	namesHistoryUrl,
@@ -587,7 +587,7 @@ function formatSearchCall(
 		| undefined,
 	theme: typeof import("../../modes/interactive/theme/theme.js").theme,
 ): string {
-	if (showsAsWait(args, "pattern")) {
+	if (showsAsWait(args, "pattern", HistoryTaskRegistry.isTaskId)) {
 		return `${theme.fg("toolTitle", theme.bold("search wait"))} ${theme.fg("accent", str(args?.id) || "...")}`;
 	}
 	const pattern = str(args?.pattern);

@@ -103,15 +103,27 @@ describe('a call with a stray action: "wait" and no task ID runs as the call it 
 		assert.deepEqual(prepare(read, { action: "wait", path: "notes.txt", id: "task-1-0-2" }), { path: "notes.txt" });
 	});
 
-	test("an action other than wait never stops a call that names its work", () => {
-		assert.deepEqual(prepare(search, { action: "search", pattern: "TODO" }), { pattern: "TODO" });
-		assert.deepEqual(prepare(bash, { action: "run", command: "ls" }), { command: "ls" });
+	test("a malformed stray action, id or budget refuses the call and shows the call to send", () => {
+		assert.equal(
+			rejection(bash, { action: "wait", id: 7, command: "echo fixture" }),
+			'Invalid shell command: id must be a task ID string or left out. To run it, leave out action, id and budgetMs: bash({ command: "echo fixture" }).',
+		);
+		assert.equal(
+			rejection(powershell, { action: "stop", command: "Get-ChildItem" }),
+			'Invalid shell command: action must be "wait" or left out. To run it, leave out action, id and budgetMs: powershell({ command: "Get-ChildItem" }).',
+		);
+		assert.match(rejection(search, { pattern: "TODO", budgetMs: -1 }), /^Invalid search call: budgetMs must be /);
+		assert.deepEqual(prepare(search, { action: "", pattern: "TODO" }), { pattern: "TODO" });
 	});
 
 	test("the call shows as the call, not as a wait, in the transcript", () => {
 		for (const args of incidentCalls) assert.equal(showsAsWait(args, "pattern"), false);
 		assert.equal(showsAsWait({ action: "wait", command: "npm test", id: "" }, "command"), false);
 		assert.equal(showsAsWait({ action: "wait", id: "task-1-0-2" }, "command"), true);
+		// A wait that carries a command it doesn't run shows as the wait it is.
+		assert.equal(showsAsWait({ action: "wait", id: "task-1-0-2", command: "npm test" }, "command"), true);
+		const isHistoryTask = (id: string) => /^history-\d+$/.test(id);
+		assert.equal(showsAsWait({ action: "wait", id: "task-1", pattern: "TODO" }, "pattern", isHistoryTask), false);
 		assert.equal(showsAsWait({ action: "wait" }, "path"), true);
 	});
 });

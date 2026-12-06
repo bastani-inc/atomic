@@ -81,6 +81,31 @@ test("a subagent wait leaves out the fields a wait doesn't use, a launch with a 
 	}
 });
 
+test("a subagent call with a task ID and no action waits, or is refused when it also names a task (#7188)", async () => {
+	for (const tool of await subagentTools()) {
+		assert.deepEqual(prepare(tool, { id: "task-1-0-2", budgetMs: 0 }), {
+			action: "wait",
+			id: "task-1-0-2",
+			budgetMs: 0,
+		});
+		assert.deepEqual(prepare(tool, { action: null, id: "task-1-0-2", cwd: "/tmp" }), {
+			action: "wait",
+			id: "task-1-0-2",
+		});
+		assert.equal(
+			rejection(tool, { id: "task-1-0-2", agent: "worker", task: "Review the diff" }),
+			'Invalid subagent wait: it names both new work and a task to wait for (id "task-1-0-2"), so it is unclear which you mean. To run subagent, leave out action, id and budgetMs: subagent({ agent: "worker", task: "Review the diff" }). To wait for task-1-0-2, send only: subagent({ action: "wait", id: "task-1-0-2" }).',
+		);
+		// An explicit management action keeps its own meaning, and a launch with a blank id launches.
+		assert.deepEqual(prepare(tool, { action: "status", id: "task-1-0-2" }), { action: "status", id: "task-1-0-2" });
+		assert.deepEqual(prepare(tool, { agent: "worker", task: "Review the diff", id: "" }), {
+			agent: "worker",
+			task: "Review the diff",
+			id: "",
+		});
+	}
+});
+
 test("a strict-mode subagent wait with null-filled fields still waits, with a normalized budget (#6971)", async () => {
 	const nulls = { agent: null, task: null, tasks: null, wait: null, cwd: null, model: null, context: null };
 	for (const tool of await subagentTools()) {

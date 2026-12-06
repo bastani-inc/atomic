@@ -115,6 +115,10 @@ test(
 				const idText = typeof args.id === "string" && args.id.trim() !== "" ? args.id : undefined;
 				const namesTask = idText !== undefined && spec.taskIdFormat.test(idText.trim());
 				const waitAction = !present("action") || args.action === "wait";
+				// Stray wait fields a model that must fill every field sends: these are left out of a call, any other
+				// value refuses it.
+				const placeholderStrays =
+					waitAction && (!present("id") || typeof args.id === "string") && isValidBudget(args.budgetMs);
 				for (const key of Object.keys(args).filter((name) => args[name] === null)) {
 					const omitted = Object.fromEntries(Object.entries(args).filter(([name]) => name !== key));
 					if (!isDeepStrictEqual(outcome(omitted), result)) fail("NullEquivalence", args, key);
@@ -124,7 +128,7 @@ test(
 					fail("OrderIndependence", args, reversed);
 				}
 				// A call that names its work and no task of this tool runs as that call, keeping its own fields.
-				if (namesCall && !namesTask && args.wait !== BOGUS_WAIT && !present(UNKNOWN_KEY)) {
+				if (namesCall && !namesTask && placeholderStrays && args.wait !== BOGUS_WAIT && !present(UNKNOWN_KEY)) {
 					const expected: Args = { [requiredKey]: requiredValue };
 					if (present("wait")) expected.wait = args.wait;
 					if (spec.callOnly && present(spec.callOnly[0])) expected[spec.callOnly[0]] = spec.callOnly[1];
@@ -153,6 +157,7 @@ test(
 						!("budgetMs" in value);
 					if (!waitShape && !callShape) fail("ModeSoundness", args, value);
 					if (namesCall && namesTask && args.action !== "wait") fail("AmbiguousRefused", args, value);
+					if (namesCall && !namesTask && !placeholderStrays) fail("MalformedStrayRefused", args, value);
 					if (!isDeepStrictEqual(outcome(value), result)) fail("Idempotence", args, outcome(value));
 					continue;
 				}
@@ -190,10 +195,22 @@ test(
 					if (!outcome(wait).ok) fail("AmbiguityWaitRepairs", args, wait);
 					continue;
 				}
-				if (example === undefined) fail("ExampleValidity", args, message);
 				const expected: string[] = [];
 				let repair: Args;
-				if (mode === "wait") {
+				if (namesCall && !namesTask && !placeholderStrays) {
+					// A malformed stray field refuses the call, naming the field and the call to send instead.
+					if (present("action") && args.action !== "wait") expected.push('action must be "wait" or left out');
+					if (present("id") && typeof args.id !== "string") expected.push("id must be a task ID string");
+					if (!isValidBudget(args.budgetMs)) expected.push("budgetMs must be");
+					expected.push(`leave out action, id and budgetMs: ${tool.name}({ ${requiredKey}: `);
+					repair = Object.fromEntries(
+						Object.entries(args).filter(
+							([key, value]) =>
+								!WAIT_KEYS.has(key) && key !== UNKNOWN_KEY && value !== null && value !== BOGUS_WAIT,
+						),
+					);
+				} else if (mode === "wait") {
+					if (example === undefined) fail("ExampleValidity", args, message);
 					if (namesCall && !(namesTask && args.action === "wait")) fail("WaitErrorOnCall", args, message);
 					if (present("action") && args.action !== "wait") expected.push('action must be "wait"');
 					if (idText === undefined && typeof args.id !== "number") expected.push("id is required");
@@ -206,6 +223,7 @@ test(
 						...(present("budgetMs") && isValidBudget(args.budgetMs) ? { budgetMs: args.budgetMs } : {}),
 					};
 				} else {
+					if (example === undefined) fail("ExampleValidity", args, message);
 					if (present(requiredKey) && args[requiredKey] !== "") fail("CallErrorOnCall", args, message);
 					expected.push(`${requiredKey} is required`);
 					repair = Object.fromEntries(

@@ -16,7 +16,10 @@ export const observationWaitSchema = {
 		type: "object",
 		properties: {
 			kind: { type: "string", enum: ["background", "foreground"] },
-			budgetMs: { ...waitBudgetSchema, description: `${waitBudgetSchema.description} Only valid for foreground.` },
+			budgetMs: {
+				...waitBudgetSchema,
+				description: `${waitBudgetSchema.description} Only for foreground; with background, leave it out or use 0.`,
+			},
 		},
 		additionalProperties: false,
 	}),
@@ -66,7 +69,7 @@ export function normalizeWaitPolicy(wait: unknown, errorLabel = "wait"): WaitPol
 	if (wait === undefined || wait === null) return undefined;
 	const invalid = () =>
 		new Error(
-			`Invalid ${errorLabel}: omit it or use { kind: "background" }, { kind: "foreground" }, or { budgetMs: 50 }; budgetMs must be ${BUDGET_FORMS} and is only valid for foreground.`,
+			`Invalid ${errorLabel}: omit it or use { kind: "background" }, { kind: "foreground" }, or { budgetMs: 50 }; budgetMs must be ${BUDGET_FORMS} and is only valid for foreground (or 0 with background).`,
 		);
 	if (!isPlainObject(wait)) throw invalid();
 	const kind = wait.kind ?? (Object.hasOwn(wait, "budgetMs") ? "foreground" : undefined);
@@ -178,9 +181,10 @@ export function waitableCallIntent(
  * Whether a call shows as a wait while it streams and after it runs: it asks to wait or names a task, and doesn't name
  * the tool's own work (`requiredKey`). Matches how {@link prepareWaitableToolInput} reads a complete call.
  */
-export function showsAsWait(args: unknown, requiredKey: string): boolean {
-	if (!isPlainObject(args) || hasValue(args, requiredKey)) return false;
-	return args.action === "wait" || taskIdOf(args) !== undefined;
+export function showsAsWait(args: unknown, requiredKey: string, isTaskId?: (id: string) => boolean): boolean {
+	if (!isPlainObject(args)) return false;
+	const intent = waitableCallIntent(args, [requiredKey], isTaskId);
+	return intent === "wait" || (intent === "incomplete" && args.action === "wait");
 }
 
 function formatKey(key: string): string {
@@ -239,6 +243,28 @@ function callFields(args: Record<string, unknown>, callKeys: ReadonlySet<string>
 	return Object.fromEntries(Object.entries(args).filter(([key]) => callKeys.has(key) && hasValue(args, key)));
 }
 
+/**
+ * Refuses a call whose stray wait fields aren't placeholders: an `action` other than "wait", an `id` that isn't a
+ * string, or an invalid `budgetMs`. Omitted, `null`, blank and "wait" values are what models that must fill every
+ * field send, and are left out without a word.
+ */
+function strayWaitFieldsError(
+	args: Record<string, unknown>,
+	spec: WaitActionSpec,
+	label: string,
+	callKeys: ReadonlySet<string>,
+): Error | undefined {
+	const problems: string[] = [];
+	if (args.action != null && args.action !== "wait" && !isBlank(args.action)) {
+		problems.push('action must be "wait" or left out');
+	}
+	if (args.id != null && typeof args.id !== "string") problems.push("id must be a task ID string or left out");
+	if (!isValidWaitActionBudget(args.budgetMs)) problems.push(`budgetMs must be ${BUDGET_FORMS} or left out`);
+	if (problems.length === 0) return undefined;
+	const call = formatCall(spec.toolName, callFields(args, callKeys));
+	return new Error(`Invalid ${label}: ${problems.join("; ")}. To run it, leave out action, id and budgetMs: ${call}.`);
+}
+
 function ambiguousError(
 	args: Record<string, unknown>,
 	spec: WaitActionSpec,
@@ -281,9 +307,10 @@ export function prepareWaitAction<T extends object>(args: T, spec: WaitActionSpe
 	const callKeys = new Set(spec.callKeys ?? []);
 	const intent = waitableCallIntent(given, [...callKeys]);
 	if (intent === "call") {
-		return Object.fromEntries(
-			Object.entries(given).filter(([key]) => key !== "action" && key !== "id" && key !== "budgetMs"),
-		) as T;
+		const launchKeys = new Set(Object.keys(given).filter((key) => !WAIT_ACTION_KEYS.has(key)));
+		const error = strayWaitFieldsError(given, spec, spec.waitLabel, launchKeys);
+		if (error) throw error;
+		return Object.fromEntries(Object.entries(given).filter(([key]) => !WAIT_ACTION_KEYS.has(key))) as T;
 	}
 	if (intent === "ambiguous") {
 		const launchKeys = new Set(Object.keys(given).filter((key) => !WAIT_ACTION_KEYS.has(key)));
@@ -344,6 +371,10 @@ export function prepareWaitableToolInput<T>(args: unknown, spec: WaitableInputSp
 	if (intent === "incomplete" && [...WAIT_ACTION_KEYS].some((key) => Object.hasOwn(cleaned, key))) {
 		const startCall = `To start a new call instead, leave out action, id and budgetMs and pass ${spec.requiredKey}.`;
 		throw waitModeError(cleaned, spec, startCall) as Error;
+	}
+	if (intent === "call") {
+		const error = strayWaitFieldsError(cleaned, spec, spec.callLabel, callKeys);
+		if (error) throw error;
 	}
 	const call = Object.fromEntries(Object.entries(cleaned).filter(([key]) => !WAIT_ACTION_KEYS.has(key)));
 	if (!Object.hasOwn(call, spec.requiredKey)) {

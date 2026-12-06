@@ -810,6 +810,7 @@ describe("background history tasks", () => {
 			{ action: "wait", id: 123 },
 			{ action: "wait", id: "" },
 			{ action: "bogus", id: "history-1" },
+			{ action: "bogus", path: "history://sessions" },
 			{ path: "history://sessions", id: "history-1" },
 			{ path: "history://sessions", wait: { kind: "background", budgetMs: 100 } },
 			{ path: "history://sessions", wait: { kind: "foreground", budgetMs: -1 } },

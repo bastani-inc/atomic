@@ -315,9 +315,11 @@ export function prepareSubagentArguments(args: unknown): Static<typeof SubagentP
 		throw new Error(removedSubagentActionMessage(action));
 	if (typeof args !== "object" || args === null || Array.isArray(args)) return args as Static<typeof SubagentParams>;
 	const withoutRemovedFields = withoutRemovedLaunchFields(args as { tasks?: unknown });
-	// A launch sent with a stray `action: "wait"` and no task ID comes back without the wait fields, and launches.
-	const prepared =
-		action === "wait" ? prepareWaitAction(withoutRemovedFields, SUBAGENT_WAIT_ACTION) : withoutRemovedFields;
+	// A task ID with no action reads as a wait, as `action: "wait"` does; an explicit management action keeps its own
+	// meaning. A launch sent with a stray `action: "wait"` and no task ID comes back without the wait fields, and launches.
+	const { id } = withoutRemovedFields as { id?: unknown };
+	const waits = action === "wait" || (action == null && typeof id === "string" && id.trim() !== "");
+	const prepared = waits ? prepareWaitAction(withoutRemovedFields, SUBAGENT_WAIT_ACTION) : withoutRemovedFields;
 	if ((prepared as { action?: unknown }).action === "wait") return prepared as Static<typeof SubagentParams>;
 	const params = withoutLegacyWait(prepared);
 	const tasks = Array.isArray(params.tasks)

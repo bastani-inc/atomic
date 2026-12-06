@@ -28,7 +28,7 @@ import {
 import { FileToolAbortedError } from "./file-tool-errors.ts";
 import {
 	HISTORY_TASK_GUIDELINE,
-	type HistoryTaskRegistry,
+	HistoryTaskRegistry,
 	type HistoryWaitInput,
 	historyWaitActionProperties,
 	namesHistoryUrl,
@@ -190,7 +190,7 @@ function formatReadLineRange(_args: ReadRenderArgs | undefined, _theme: Theme): 
 	return "";
 }
 function formatReadCall(args: ReadRenderArgs | undefined, theme: Theme): string {
-	if (showsAsWait(args, "path")) {
+	if (showsAsWait(args, "path", HistoryTaskRegistry.isTaskId)) {
 		return `${theme.fg("toolTitle", theme.bold("read wait"))} ${theme.fg("accent", str(args?.id) || "...")}`;
 	}
 	const rawPath = str(args?.path);
