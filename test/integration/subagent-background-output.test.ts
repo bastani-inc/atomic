@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "vitest";
-import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
+import { AgentTaskHost, returnedSettlementsOf } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import type { ModelSingleResponse, TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
 import { runSync } from "../../packages/subagents/src/runs/foreground/execution.js";
@@ -12,6 +12,7 @@ import {
 	settledOutputsFromRecords,
 	settledOutputsFromResponse,
 	settledTaskOutputText,
+	taskToolResult,
 	taskToolResultWithOutput,
 } from "../../packages/subagents/src/runs/foreground/task-execution.js";
 import type { RunSyncOptions } from "../../packages/subagents/src/shared/types.js";
@@ -102,6 +103,23 @@ test("a background run honours output and a settled wait names a readable full-o
 		assert.match(await readText(fullOutputPath(text)), /background findings/);
 	} finally {
 		gate.resolve();
+		await host.close("session-close");
+		removeTempDirectory(cwd);
+	}
+});
+
+test("a launch result that hands the model a settled subagent's output names that settlement for its notice (#7177)", async () => {
+	const cwd = makeTempDirectory("subagent-returned-settlement-");
+	const host = new AgentTaskHost({ scope: { kind: "session", sessionId: cwd }, authorizeLaunch() {} });
+	try {
+		const response = await launch({ host, cwd, output: "findings", options: {} });
+		assert.equal(response.kind, "admitted");
+		assert.deepEqual(returnedSettlementsOf(taskToolResult(response, host)), [], "a running child hands nothing over");
+		const result = await taskToolResultWithOutput(await settled(host, response), host);
+		assert.deepEqual(returnedSettlementsOf(result), [response.observation.taskId]);
+		assert.deepEqual(returnedSettlementsOf({ ...result }), [response.observation.taskId], "a spread copy keeps it");
+		assert.doesNotMatch(JSON.stringify(result), /returned-settlements/, "the transcript never shows it");
+	} finally {
 		await host.close("session-close");
 		removeTempDirectory(cwd);
 	}

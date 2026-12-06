@@ -56,6 +56,7 @@ import {
 	subagentScriptChildren,
 } from "./subagent-run-control.js";
 import {
+	handingSettlements,
 	settledOutputsFromRecords,
 	settledTaskOutputText,
 	subagentTaskResultLabel,
@@ -179,36 +180,37 @@ async function handleManagementRequest(input: {
 				],
 				details: { mode: "management", results: [] },
 			};
-		const settledOutput =
+		const settled =
 			observed.ok && observed.value.kind === "settled"
-				? await settledTaskOutputText(
-						ctx.getAgentTaskHost?.(),
-						[{ taskId: observed.value.taskId, result: observed.value.result }],
-						signal,
-					)
-				: "";
-		return {
-			content: [
-				{
-					type: "text",
-					text: `${observed.ok && observed.value.kind === "settled" && subagentTaskResultLabel(observed.value.result) === "killed (non-resumable)" ? "Killed. This child cannot be resumed. Underlying host observation:\n" : ""}${JSON.stringify(observed.ok ? observed.value : observed.error)}${settledOutput}`,
+				? [{ taskId: observed.value.taskId, result: observed.value.result }]
+				: [];
+		const settledOutput =
+			settled.length > 0 ? await settledTaskOutputText(ctx.getAgentTaskHost?.(), settled, signal) : "";
+		return handingSettlements(
+			{
+				content: [
+					{
+						type: "text",
+						text: `${observed.ok && observed.value.kind === "settled" && subagentTaskResultLabel(observed.value.result) === "killed (non-resumable)" ? "Killed. This child cannot be resumed. Underlying host observation:\n" : ""}${JSON.stringify(observed.ok ? observed.value : observed.error)}${settledOutput}`,
+					},
+				],
+				details: {
+					mode: "management",
+					results: [],
+					...(observed.ok
+						? {
+								taskResponse: { kind: "admitted", observation: observed.value } as const,
+								taskRecords: taskResponseRecords(
+									{ kind: "admitted", observation: observed.value },
+									ctx.getAgentTaskHost?.(),
+								),
+							}
+						: { taskError: observed.error.message }),
 				},
-			],
-			details: {
-				mode: "management",
-				results: [],
-				...(observed.ok
-					? {
-							taskResponse: { kind: "admitted", observation: observed.value } as const,
-							taskRecords: taskResponseRecords(
-								{ kind: "admitted", observation: observed.value },
-								ctx.getAgentTaskHost?.(),
-							),
-						}
-					: { taskError: observed.error.message }),
+				...(!observed.ok ? { isError: true } : {}),
 			},
-			...(!observed.ok ? { isError: true } : {}),
-		};
+			settled,
+		);
 	}
 	if ((SUBAGENT_RUN_CONTROL_ACTIONS as readonly string[]).includes(action)) {
 		const result = await controlSubagentChildren(
