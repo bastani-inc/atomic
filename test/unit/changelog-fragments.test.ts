@@ -1,0 +1,167 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, test } from "vitest";
+import {
+	addToUnreleased,
+	checkFragments,
+	collectFragments,
+	FragmentError,
+	packagesMissingFragments,
+	parseFragment,
+} from "../../scripts/changelog-fragments.js";
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+
+const changelog = [
+	"# Changelog",
+	"",
+	"## [Unreleased]",
+	"",
+	"### Fixed",
+	"",
+	"- Existing fix ([#1](https://example.test/1))",
+	"",
+	"## [0.10.31] - 2026-12-05",
+	"",
+	"### Fixed",
+	"",
+	"- Released fix",
+	"",
+].join("\n");
+
+describe("changelog fragments", () => {
+	test("reads sections and entries, joining continuation lines to their entry", () => {
+		const fragment = parseFragment(
+			"### Added\n\n- New flag `--x`\n  that does y ([#2](u))\n\n### Fixed\n\n- A fix ([#2](u))\n",
+			"packages/coding-agent/changelog.d/x.md",
+		);
+		assert.deepEqual(
+			[...fragment.sections],
+			[
+				["Added", ["- New flag `--x`\n  that does y ([#2](u))"]],
+				["Fixed", ["- A fix ([#2](u))"]],
+			],
+		);
+	});
+
+	test("refuses a fragment that collect couldn't place, naming the file and line", () => {
+		const path = "packages/coding-agent/changelog.d/x.md";
+		const cases: ReadonlyArray<readonly [string, RegExp]> = [
+			["### Misc\n\n- x\n", /x\.md:1: "### Misc" isn't a changelog section/u],
+			["- x\n", /x\.md:1: text before the first "### <Section>" heading/u],
+			["## [0.11.0]\n\n### Fixed\n\n- x\n", /x\.md:1: a fragment holds only/u],
+			["### Fixed\n\n", /"### Fixed" has no "- " entries/u],
+			["### Fixed\n\n- a\n\n### Fixed\n\n- b\n", /x\.md:5: "### Fixed" appears twice/u],
+			["### Fixed\n\nloose text\n", /x\.md:3: a line that isn't part of a "- " entry/u],
+			["", /no "### <Section>" heading with entries/u],
+		];
+		for (const [text, message] of cases) {
+			assert.throws(
+				() => parseFragment(text, path),
+				(error: unknown) => error instanceof FragmentError && message.test(error.message),
+			);
+		}
+	});
+
+	test("appends to the matching subsection and adds a missing one in AGENTS.md order, leaving released sections as they were", () => {
+		const fixed = parseFragment("### Fixed\n\n- Second fix ([#3](u))\n", "a.md");
+		const breaking = parseFragment(
+			"### Security\n\n- Safer ([#4](u))\n\n### Breaking Changes\n\n- Renamed ([#5](u))\n",
+			"b.md",
+		);
+		const result = addToUnreleased(changelog, [fixed, breaking]);
+		assert.equal(
+			result,
+			[
+				"# Changelog",
+				"",
+				"## [Unreleased]",
+				"",
+				"### Breaking Changes",
+				"",
+				"- Renamed ([#5](u))",
+				"",
+				"### Fixed",
+				"",
+				"- Existing fix ([#1](https://example.test/1))",
+				"- Second fix ([#3](u))",
+				"",
+				"### Security",
+				"",
+				"- Safer ([#4](u))",
+				"",
+				"## [0.10.31] - 2026-12-05",
+				"",
+				"### Fixed",
+				"",
+				"- Released fix",
+				"",
+			].join("\n"),
+		);
+	});
+
+	test("fills an empty Unreleased section", () => {
+		const empty = "# Changelog\n\n## [Unreleased]\n\n## [0.10.31] - 2026-12-05\n\n### Fixed\n\n- Released fix\n";
+		assert.equal(
+			addToUnreleased(empty, [parseFragment("### Added\n\n- A ([#6](u))\n", "a.md")]),
+			"# Changelog\n\n## [Unreleased]\n\n### Added\n\n- A ([#6](u))\n\n## [0.10.31] - 2026-12-05\n\n### Fixed\n\n- Released fix\n",
+		);
+	});
+
+	test("keeps every released section of the real changelogs byte for byte", () => {
+		const fragment = parseFragment("### Fixed\n\n- A fix ([#7](u))\n", "a.md");
+		for (const name of ["coding-agent", "subagents", "natives", "intercom"]) {
+			const text = readFileSync(join(repoRoot, "packages", name, "CHANGELOG.md"), "utf8");
+			const result = addToUnreleased(text, [fragment]);
+			const released = (value: string) => value.slice(value.indexOf("\n## [", value.indexOf("## [Unreleased]") + 1));
+			assert.equal(released(result), released(text), name);
+			assert.ok(result.includes("- A fix ([#7](u))"), name);
+		}
+	});
+
+	test("collect moves each package's fragments into its changelog in file-name order and deletes them", () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-changelog-fragments-"));
+		try {
+			mkdirSync(join(root, "packages", "demo", "changelog.d"), { recursive: true });
+			writeFileSync(join(root, "packages", "demo", "CHANGELOG.md"), changelog);
+			writeFileSync(join(root, "packages", "demo", "changelog.d", "b.md"), "### Fixed\n\n- From b\n");
+			writeFileSync(join(root, "packages", "demo", "changelog.d", "a.md"), "### Fixed\n\n- From a\n");
+			assert.deepEqual(collectFragments(root), ["packages/demo/changelog.d/a.md", "packages/demo/changelog.d/b.md"]);
+			assert.match(
+				readFileSync(join(root, "packages", "demo", "CHANGELOG.md"), "utf8"),
+				/- Existing fix .*\n- From a\n- From b\n/u,
+			);
+			assert.equal(existsSync(join(root, "packages", "demo", "changelog.d", "a.md")), false);
+			assert.deepEqual(collectFragments(root), []);
+
+			mkdirSync(join(root, "packages", "orphan", "changelog.d"), { recursive: true });
+			writeFileSync(join(root, "packages", "orphan", "changelog.d", "x.md"), "### Fixed\n\n- x\n");
+			assert.match(checkFragments(root).problems.join("\n"), /packages\/orphan has no CHANGELOG\.md/u);
+			assert.throws(() => collectFragments(root), FragmentError);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("the repository's own fragments can be collected", () => {
+		assert.deepEqual(checkFragments(repoRoot).problems, []);
+	});
+
+	test("reminds about a package whose src changed without a fragment or changelog edit", () => {
+		assert.deepEqual(
+			packagesMissingFragments([
+				"packages/coding-agent/src/main.ts",
+				"packages/subagents/src/a.ts",
+				"packages/subagents/changelog.d/a.md",
+				"packages/natives/src/b.ts",
+				"packages/natives/CHANGELOG.md",
+				"packages/tui/test/c.test.ts",
+				"scripts/x.ts",
+			]),
+			["coding-agent"],
+		);
+	});
+});
