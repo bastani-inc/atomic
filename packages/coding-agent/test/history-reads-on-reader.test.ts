@@ -26,6 +26,8 @@ const APPEND_LIMIT_MS = 3 * SLOW_READ_MS;
  * searches' reads pass it most of the time: 15 of 20, at 100-310 ms, when page reads shared the writer's connection.
  */
 const SLOW_APPENDS_ALLOWED = 2;
+/** How long the searches may take to start their first slow page reads, one store read at a time, on a slow machine. */
+const READS_WAIT_MS = 60_000;
 
 function header(id: string) {
 	return { id, version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT };
@@ -61,17 +63,23 @@ async function countingRowsFor(database: SqliteDatabase, ms: number): Promise<nu
 	return Math.ceil((sample * ms) / Math.max(fastest, 0.1));
 }
 
-/** `database`, whose history page reads first keep its connection busy for `rows` counted rows; its readers too. */
-function withSlowPageReads(database: SqliteDatabase, rows: number): SqliteDatabase {
+/**
+ * `database`, whose history page reads first keep its connection busy for `rows` counted rows; its readers too. Each
+ * slow page read counts in `reads.started` as it starts.
+ */
+function withSlowPageReads(database: SqliteDatabase, rows: number, reads: { started: number }): SqliteDatabase {
 	return new Proxy(database, {
 		get(target, key) {
 			if (key === "all")
 				return async <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => {
-					if (sql.includes("sized AS (")) await target.get(countingRows(rows));
+					if (sql.includes("sized AS (")) {
+						reads.started++;
+						await target.get(countingRows(rows));
+					}
 					return target.all<T>(sql, ...params);
 				};
 			if (key === "openReader" && target.openReader !== undefined)
-				return async () => withSlowPageReads(await target.openReader!(), rows);
+				return async () => withSlowPageReads(await target.openReader!(), rows, reads);
 			const value = Reflect.get(target, key, target);
 			return typeof value === "function" ? value.bind(target) : value;
 		},
@@ -101,7 +109,8 @@ describe("history:// reads beside appends (#7111)", () => {
 	it("keeps appends fast while many history searches read slow pages", async () => {
 		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
 		const rows = await countingRowsFor(raw, SLOW_READ_MS);
-		const store = await SqlSessionStore.open(withSlowPageReads(raw, rows));
+		const reads = { started: 0 };
+		const store = await SqlSessionStore.open(withSlowPageReads(raw, rows, reads));
 		try {
 			await store.create(
 				header("searched"),
@@ -117,21 +126,42 @@ describe("history:// reads beside appends (#7111)", () => {
 				budget: { timeMs: 60_000 },
 			});
 			const stop = new AbortController();
-			const searches = Array.from({ length: SEARCHES }, () =>
-				router.search!("history://sessions/searched", { ...request("\\d{7}q"), signal: stop.signal }),
+			const ended: { readonly search: number; readonly outcome: unknown }[] = [];
+			const searches = Array.from({ length: SEARCHES }, (_, search) =>
+				router.search!("history://sessions/searched", { ...request("\\d{7}q"), signal: stop.signal }).then(
+					(output) => ended.push({ search, outcome: output }),
+					(error: unknown) => ended.push({ search, outcome: error }),
+				),
 			);
-			// Let every search queue its first page reads.
-			await new Promise((resolve) => setTimeout(resolve, 2 * SLOW_READ_MS));
+			// Every search has started reading slow pages before the first append.
+			const until = performance.now() + READS_WAIT_MS;
+			while (reads.started < SEARCHES && performance.now() < until)
+				await new Promise((resolve) => setTimeout(resolve, 5));
+			assert.ok(reads.started >= SEARCHES, `${reads.started} slow page reads started before the appends`);
+			const readsAtFirst = reads.started;
+			let readsAtLast = readsAtFirst;
 			const took: number[] = [];
 			for (let seq = 2; seq <= APPENDS + 1; seq++) {
+				if (seq === APPENDS + 1) readsAtLast = reads.started;
 				const started = performance.now();
 				await store.append("live", [message(seq, `appended ${seq}`)], { expectSeq: seq - 1 });
 				took.push(performance.now() - started);
 				// Spread the appends over the searches' reads, as a session's appends come while searches run.
 				await new Promise((resolve) => setTimeout(resolve, SLOW_READ_MS));
 			}
-			stop.abort(new Error("the appends are done"));
-			await Promise.allSettled(searches);
+			assert.deepEqual(ended, [], "no search ended while the appends ran");
+			assert.ok(
+				readsAtLast - readsAtFirst >= SEARCHES,
+				`the searches started ${readsAtLast - readsAtFirst} slow page reads while the appends ran`,
+			);
+			const done = new Error("the appends are done");
+			stop.abort(done);
+			await Promise.all(searches);
+			assert.deepEqual(
+				ended.map(({ outcome }) => outcome),
+				Array.from({ length: SEARCHES }, () => done),
+				"every search stopped only because the appends were done",
+			);
 			const slow = took.filter((ms) => ms >= APPEND_LIMIT_MS);
 			assert.ok(
 				slow.length <= SLOW_APPENDS_ALLOWED,
