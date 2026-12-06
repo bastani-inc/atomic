@@ -880,10 +880,12 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		// even on filesystems with coarse (10ms or 1s) mtime resolution.
 		const prevEtag = formatLocalEtag(st);
 		const candidateOffsets = [Math.max(Date.now(), Math.ceil(st.mtimeMs) + 20), Math.ceil(st.mtimeMs) + 1000];
+		let stamped: import("node:fs").BigIntStats | undefined;
 		try {
 			for (const nextMs of candidateOffsets) {
 				const nextDate = new Date(nextMs);
 				await utimes(target, nextDate, nextDate);
+				stamped = await stat(target, { bigint: true });
 				const updated = await stat(target);
 				if (formatLocalEtag(updated) !== prevEtag && updated.mtimeMs > st.mtimeMs) {
 					break;
@@ -893,12 +895,10 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			if (isErrno(error, "ENOENT", "ENOTDIR")) return false;
 			throw this.wrapFsError("touch", key, error);
 		}
-		if (checked !== undefined) {
-			// This touch changed only the file's times, so the bytes checked above are still its bytes under its new name.
-			const touched = await stat(target, { bigint: true }).catch(() => undefined);
-			if (touched !== undefined && sameFile(touched) === checked.file) {
-				await this.verifiedMemo.record(key, checked.sha256, Number(touched.size), localVersionToken(touched));
-			}
+		// This touch changed only the file's times, so the bytes checked above are still its bytes under the version
+		// read right after the change.
+		if (checked !== undefined && stamped !== undefined && sameFile(stamped) === checked.file) {
+			await this.verifiedMemo.record(key, checked.sha256, Number(stamped.size), localVersionToken(stamped));
 		}
 		return true;
 	}
