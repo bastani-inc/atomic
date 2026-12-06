@@ -199,8 +199,9 @@ describe("atomic snapshots restore and rollback refusals", () => {
 	it("a refusal naming the restore or rollback to force suggests the command that was run, with --force", async () => {
 		const unconfirmed = (forced: string) =>
 			`"/work/wt" holds a worktree of chain "c1" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
-			`Atomic has no record of its files to compare with. Nothing was restored. To keep any changes, save the worktree first; ` +
-			`to discard them and restore generation 1, run \`${forced}\``;
+			"its image is attached, and Atomic has no record of its files to compare with. Once the host reports the image unmounted, a content digest from it (`imageDigest`) can show the image untouched. Nothing was restored. " +
+			"To keep any changes, save them first (`atomic snapshots save`, or `atomic snapshots fork --new-chain` when the chain's head has moved on); " +
+			`then, or right away to discard them, restore generation 1 with \`${forced}\``;
 		const cases: [string[], string][] = [
 			[["restore", "--chain", "c1"], "atomic snapshots restore --into /work/wt --force"],
 			[

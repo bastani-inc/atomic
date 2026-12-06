@@ -315,6 +315,13 @@ export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
  * mounting or rollback CAS fails.
  */
 /**
+ * Why a worktree a host's controller or mount helper keeps mounted, with no record of its files, can't be told apart from
+ * one with unsaved changes.
+ */
+const NO_RECORD_WHILE_ATTACHED =
+	"its image is attached, and Atomic has no record of its files to compare with. Once the host reports the image unmounted, a content digest from it (`imageDigest`) can show the image untouched.";
+
+/**
  * The refusal of an explicit restore over the worktree at `mountPoint` when Atomic can't compare its files with what
  * it recorded (`why`): nothing tells unsaved edits from none, so nothing is restored unless the caller forces it. It
  * names the command that forces what was `asked` on that folder: the head, a generation or snapshot, or a rollback to one.
@@ -345,7 +352,8 @@ export function unconfirmedWorktreeError(
 		code: "chain-conflict",
 		message:
 			`"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored. ` +
-			`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`,
+			"To keep any changes, save them first (`atomic snapshots save`, or `atomic snapshots fork --new-chain` when the chain's head has moved on); " +
+			`then, or right away to discard them, restore generation ${generation} with \`${forced}\` (force: true).`,
 		retryable: false,
 	});
 }
@@ -875,7 +883,7 @@ async function restoreSnapshotAttempt(
 					mountPoint,
 					localMarker.chain,
 					targetGenNumber,
-					"Atomic has no record of its files to compare with.",
+					NO_RECORD_WHILE_ATTACHED,
 					options,
 				);
 			}
@@ -1113,8 +1121,7 @@ async function restoreSnapshotAttempt(
 						hasUnsavedLocalEdits = !(
 							recorded !== undefined && (await worktreeMatchesRecordedListing(mountPoint, recorded, filesCheck))
 						);
-						if (recorded === undefined)
-							hostCantTell = "its image is attached, and Atomic has no record of its files.";
+						if (recorded === undefined) hostCantTell = NO_RECORD_WHILE_ATTACHED;
 					} else {
 						const digestNow = await hostImageDigest(controller, {
 							imagePath: targetImagePath,
@@ -1123,9 +1130,11 @@ async function restoreSnapshotAttempt(
 						});
 						hasUnsavedLocalEdits = !sameHostDigest(localMarker.imageDigest, digestNow);
 						if (digestNow === undefined) {
-							hostCantTell = "the host that owns its image reports no content digest for it.";
+							hostCantTell =
+								"its host gives no content digest for its image (the mount controller's `imageDigest`, or the mount helper's `image-digest`, gave none).";
 						} else if (localMarker.imageDigest === undefined) {
-							hostCantTell = "no save that left its image detached recorded a content digest to compare with.";
+							hostCantTell =
+								"this worktree's saves keep its image attached, so no save recorded a content digest of it to compare with.";
 						}
 					}
 				}

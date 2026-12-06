@@ -473,8 +473,9 @@ describe("an explicit restore or rollback over a worktree a host's controller mo
 		error.code === "chain-conflict" &&
 		error.message ===
 			`"${mountPoint}" holds a worktree of chain "${CHAIN}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
-				"Atomic has no record of its files to compare with. Nothing was restored. " +
-				`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`;
+				"its image is attached, and Atomic has no record of its files to compare with. Once the host reports the image unmounted, a content digest from it (`imageDigest`) can show the image untouched. Nothing was restored. " +
+				"To keep any changes, save them first (`atomic snapshots save`, or `atomic snapshots fork --new-chain` when the chain's head has moved on); " +
+				`then, or right away to discard them, restore generation ${generation} with \`${forced}\` (force: true).`;
 
 	test("refuses at the same head, after another worktree published a new head, and for an older generation, touching nothing", async () => {
 		const { env, common, mountB, copy, calls } = await copyAttachedWorktree();
@@ -620,8 +621,9 @@ describe("restore of a worktree that is already current", () => {
 				error.code === "chain-conflict" &&
 				error.message ===
 					`"${mountB}" holds a worktree of chain "${CHAIN}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
-						"Atomic has no record of its files to compare with. Nothing was restored. " +
-						`To keep any changes, save the worktree first; to discard them and restore generation 1, run \`atomic snapshots restore --into ${quoteShellWord(mountB)} --force\` (force: true).`,
+						"its image is attached, and Atomic has no record of its files to compare with. Once the host reports the image unmounted, a content digest from it (`imageDigest`) can show the image untouched. Nothing was restored. " +
+						"To keep any changes, save them first (`atomic snapshots save`, or `atomic snapshots fork --new-chain` when the chain's head has moved on); " +
+						`then, or right away to discard them, restore generation 1 with \`atomic snapshots restore --into ${quoteShellWord(mountB)} --force\` (force: true).`,
 		);
 		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 6), Buffer.alloc(BLOCK, 0xcc));
