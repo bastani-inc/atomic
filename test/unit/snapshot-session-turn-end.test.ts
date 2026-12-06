@@ -124,7 +124,10 @@ describe("turn-end snapshots of an active session", () => {
 		const failures = snapshotEvents().filter((event) => event.type === "snapshot_save_failed");
 		assert.equal(failures.length, 1);
 		assert.ok(failures[0]?.type === "snapshot_save_failed");
-		assert.match(failures[0].notice ?? "", /^The worktree snapshot was not saved: Programs are using the worktree/);
+		assert.match(
+			failures[0].notice ?? "",
+			/^The worktree snapshot was not saved; Atomic tries again after the next turn that changes files: Programs are using the worktree/,
+		);
 
 		await turn("three");
 		await turn("four");

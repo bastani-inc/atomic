@@ -21,6 +21,18 @@ import {
 	setRuntimeSnapshotsOverride,
 } from "../../packages/coding-agent/src/core/agent-session-snapshots.js";
 import { hostNoticeForEvent } from "../../packages/coding-agent/src/core/host-notices.js";
+import {
+	baseMetadataObjectKey,
+	initSnapshotWorktree,
+	prepareSnapshotBase,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	createMockMount,
+	createSnapshotSandbox,
+	IMAGE_BYTES,
+	removeSnapshotSandboxes,
+	snapshotSettings,
+} from "../helpers/snapshot-image-fixtures.js";
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -170,8 +182,19 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 	});
 
 	test("a turn-end save that keeps failing is reported once per error code until the settings change", async () => {
-		const storageDir = makeTempDir("atomic-snap-open-store-");
-		const { session } = await openSession({ on: true, storage: pathToFileURL(storageDir).href });
+		const sandbox = createSnapshotSandbox("atomic-snap-open-failing-");
+		cleanups.push(removeSnapshotSandboxes);
+		const settings = snapshotSettings(sandbox, createMockMount().controller);
+		const { session, cwd, agentDir } = await openSession(settings);
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots: settings,
+			agentDir,
+			env: {},
+		});
+		await initSnapshotWorktree({ cwd, baseId: prepared.base.baseId, snapshots: settings, agentDir, env: {} });
+		// Every save of this worktree now fails the same way: its base is gone from storage.
+		rmSync(join(sandbox.storeDir, baseMetadataObjectKey(prepared.base.baseId)));
 		const internal = session as unknown as AgentSessionInternalSurface;
 		const events = snapshotEvents(session);
 
@@ -180,7 +203,8 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		assert.equal(first.saved, false);
 		assert.equal(second.saved, false);
 		assert.ok(!first.saved && !second.saved);
-		assert.equal(first.error.code, second.error.code);
+		assert.equal(first.error.code, "base-unavailable");
+		assert.equal(second.error.code, "base-unavailable");
 
 		const failures = events.filter((event) => event.type === "snapshot_save_failed");
 		assert.equal(failures.length, 1);
@@ -194,7 +218,7 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		assert.equal(manual.saved, false);
 		assert.equal(events.filter((event) => event.type === "snapshot_save_failed").length, 2);
 
-		setRuntimeSnapshotsOverride.call(session, { on: true, storage: pathToFileURL(storageDir).href });
+		setRuntimeSnapshotsOverride.call(session, settings);
 		await runSessionSnapshotSave(internal, { reason: "turn-end", allowWhileTurnFinishing: true });
 		assert.equal(events.filter((event) => event.type === "snapshot_save_failed").length, 3);
 	});

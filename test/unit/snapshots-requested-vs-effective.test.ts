@@ -508,6 +508,44 @@ describe("snapshots turned on without usable storage save nothing", () => {
 
 	test("a turn-end save that keeps failing for the same reason is reported once", async () => {
 		const ws = newWorkspace("atomic-r2-once-per-code-");
+		const snapshots = {
+			on: true,
+			storage: ws.storageUrl,
+			imageDir: join(ws.root, "images"),
+			baseCacheDir: join(ws.root, "bases"),
+			imageSizeBytes: IMAGE_BYTES,
+			mountController: inProcessMountController(),
+		} as unknown as SnapshotSdkOptions;
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots,
+			agentDir: ws.agentDir,
+			env: {},
+		});
+		await initSnapshotWorktree({
+			cwd: ws.cwd,
+			baseId: prepared.base.baseId,
+			snapshots,
+			agentDir: ws.agentDir,
+			env: {},
+		});
+		// Every save of this worktree now fails the same way: its base is gone from storage.
+		rmSync(join(ws.storeDir, "bases", `${prepared.base.baseId}.json`));
+		const { session, faux, events } = await openSession(ws, snapshots);
+
+		await promptWithFileWrite(session, faux, "first");
+		await promptWithFileWrite(session, faux, "second");
+		await promptWithFileWrite(session, faux, "third");
+
+		assert.equal(events.length, 1, JSON.stringify(events.map((event) => event.type)));
+		assert.ok(events[0]!.type === "snapshot_save_failed");
+		assert.equal(events[0].report.saved, false);
+		assert.ok(!events[0].report.saved && events[0].report.error.code === "base-unavailable");
+		assert.equal(faux.getPendingResponseCount(), 0);
+	});
+
+	test("turn ends in a folder that isn't a snapshot worktree add nothing to the open notice", async () => {
+		const ws = newWorkspace("atomic-r2-plain-folder-");
 		const { session, faux, events } = await openSession(ws, {
 			on: true,
 			storage: ws.storageUrl,
@@ -518,10 +556,8 @@ describe("snapshots turned on without usable storage save nothing", () => {
 
 		await promptWithFileWrite(session, faux, "first");
 		await promptWithFileWrite(session, faux, "second");
-		await promptWithFileWrite(session, faux, "third");
 
-		assert.equal(events.length, 1, JSON.stringify(events.map((event) => event.type)));
-		assert.equal(events[0]!.type, "snapshot_save_failed");
+		assert.deepEqual(events, []);
 		assert.equal(faux.getPendingResponseCount(), 0);
 	});
 });
@@ -715,7 +751,7 @@ describe("atomic snapshots command line rough edges", () => {
 
 		const forced = await cli(ws, ["restore", "--chain", "c1", "--force"], { cwd: cwdB, env });
 		assert.equal(forced.code, 0, forced.err.join("\n"));
-		assert.match(forced.out[0]!, /^restored \S+ \(base \S+, gen 2,/);
+		assert.match(forced.out[0]!, /^Restored \S+ \(chain c1, generation 2, base \S+\) in /);
 	});
 });
 
