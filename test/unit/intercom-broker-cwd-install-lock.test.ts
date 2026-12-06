@@ -1,18 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
-	cpSync,
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readFileSync,
-	readlinkSync,
-	renameSync,
-	writeFileSync,
-} from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { afterEach, describe, test } from "vitest";
+import { IntercomClient } from "../../packages/intercom/broker/client.js";
 import { stopIdleIntercomBroker } from "../../packages/intercom/broker/control.js";
 import { BROKER_CONTROL_TIMEOUT_MS, controlRequest } from "../../packages/intercom/broker/control-request.js";
 import { BROKER_SOCKET_PATH_ENV, getBrokerPidPath, getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
@@ -25,6 +17,7 @@ import {
 	spawnBrokerIfNeeded,
 } from "../../packages/intercom/broker/spawn.js";
 import { stopDetachedBroker } from "../helpers/detached-broker.js";
+import { renameSyncWithRetry } from "../helpers/rename-retry.js";
 import { moduleDir, removePathSync } from "../helpers/runtime.js";
 import { replaceEnvironmentVariable } from "../helpers/temporary-agent-dir.js";
 
@@ -141,16 +134,33 @@ describe("Intercom broker working directory never pins the installation director
 			assert.equal(liveCwd, "/", `broker live cwd should be / on Linux, got ${liveCwd}`);
 		}
 
-		// Mirror what `npm install -g` does first: rename `@bastani/atomic` -> `@bastani/.atomic-retire`.
-		// On Windows, a broker whose cwd is `dist\builtin\intercom` fails this rename with EBUSY.
-		const retiredPkg = join(scopeDir, ".atomic-retire");
-		renameSync(installPkg, retiredPkg);
-		assert.equal(existsSync(retiredPkg), true);
-
-		// Confirm the broker is still alive and answering control requests after the install directory moved.
+		// A registered session keeps the broker from retiring as idle while the rename is tried.
 		const socketPath = getBrokerSocketPath(process.platform, agentDir);
-		const answer = await controlRequest(socketPath, "broker_status", "broker_status", BROKER_CONTROL_TIMEOUT_MS);
-		assert.equal(answer.connected, true);
+		const session = new IntercomClient(undefined, { brokerSocketPath: socketPath });
+		session.on("error", () => {});
+		const now = Date.now();
+		await session.connect({
+			name: "rename-live",
+			cwd: root,
+			model: "test",
+			pid: process.pid,
+			startedAt: now,
+			lastActivity: now,
+		});
+		try {
+			// Mirror what `npm install -g` does first: rename `@bastani/atomic` -> `@bastani/.atomic-retire`, as npm does,
+			// retrying for a moment a refusal that a scanner reading the just-copied files causes on Windows. A broker whose
+			// cwd is `dist\builtin\intercom` keeps refusing it (EBUSY) however long the rename is retried.
+			const retiredPkg = join(scopeDir, ".atomic-retire");
+			renameSyncWithRetry(installPkg, retiredPkg, { budgetMs: 10_000 });
+			assert.equal(existsSync(retiredPkg), true);
+
+			// Confirm the broker is still alive and answering control requests after the install directory moved.
+			const answer = await controlRequest(socketPath, "broker_status", "broker_status", BROKER_CONTROL_TIMEOUT_MS);
+			assert.equal(answer.connected, true);
+		} finally {
+			await session.disconnect();
+		}
 	});
 
 	test("custom relative brokerCommand resolves against caller cwd rather than broker safe cwd", async () => {
