@@ -28,6 +28,7 @@ import {
 	SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
+	snapshotHead,
 } from "@bastani/atomic";
 import { afterEach, describe, test, vi } from "vitest";
 import {
@@ -329,6 +330,22 @@ describe("turn-end saves on macOS", () => {
 			);
 			writeFileSync(killedSavesClone, "x");
 			writeFileSync(join(worktree, "before.txt"), "written just before the save\n");
+			const turnEnd = () =>
+				saveSnapshot({ cwd: worktree, chain: init.chain, reason: "turn-end", snapshots, agentDir, env: {} });
+			const head = () => snapshotHead({ cwd: worktree, chain: init.chain, snapshots, agentDir, env: {} });
+
+			// A save from a clone records what it saved, so a write after it shows as unsaved.
+			const first = await turnEnd();
+			assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+			assert.deepEqual(
+				readdirSync(imageFolder).filter((name) => name.startsWith(".atomic-checkpoint-")),
+				[],
+			);
+			const clean = await head();
+			assert.equal(clean.saved, true, JSON.stringify(clean));
+			writeFileSync(join(worktree, "edited-after-the-save.txt"), "not saved yet\n");
+			const dirty = await head();
+			assert.equal(dirty.saved, false, JSON.stringify(dirty));
 
 			const progress = join(root, "progress.txt");
 			const writer = spawn(process.execPath, ["-e", SYNCED_FILE_WRITER, join(worktree, "w"), progress], {
@@ -341,14 +358,7 @@ describe("turn-end saves on macOS", () => {
 				}
 				writtenBeforeSave = writtenCount(progress);
 				assert.ok(writtenBeforeSave >= 20, `the writer wrote only ${writtenBeforeSave} files`);
-				const saved = await saveSnapshot({
-					cwd: worktree,
-					chain: init.chain,
-					reason: "turn-end",
-					snapshots,
-					agentDir,
-					env: {},
-				});
+				const saved = await turnEnd();
 				assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
 				if (saved.saved) assert.equal(saved.engine, "metadata-only");
 			} finally {
@@ -359,6 +369,7 @@ describe("turn-end saves on macOS", () => {
 				readdirSync(imageFolder).filter((name) => name.startsWith(".atomic-checkpoint-")),
 				[],
 			);
+			assert.equal(existsSync(killedSavesClone), false);
 			writeFileSync(join(worktree, "after.txt"), "the worktree stayed mounted\n");
 			assert.equal(readFileSync(join(worktree, "after.txt"), "utf8"), "the worktree stayed mounted\n");
 
@@ -367,6 +378,7 @@ describe("turn-end saves on macOS", () => {
 			assert.equal(restored.status, "restored", JSON.stringify(restored));
 			if (restored.status === "restored") unmountLater(restored.imagePath, restoredDir);
 			assert.equal(readFileSync(join(restoredDir, "before.txt"), "utf8"), "written just before the save\n");
+			assert.equal(readFileSync(join(restoredDir, "edited-after-the-save.txt"), "utf8"), "not saved yet\n");
 			assert.equal(existsSync(join(restoredDir, "after.txt")), false);
 			const names = readdirSync(join(restoredDir, "w")).sort();
 			assert.ok(names.length >= writtenBeforeSave, `${names.length} files restored, ${writtenBeforeSave} written`);
