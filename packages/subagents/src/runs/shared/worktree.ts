@@ -282,39 +282,47 @@ export async function runGitChecked(cwd: string, args: string[], env: NodeJS.Pro
 	return result.stdout;
 }
 /**
- * The default branch each repository's `origin` remote reported, by main repository root. Asking contacts the remote,
- * so it is asked at most once per repository while this process runs; an answer that could not be had is not kept.
+ * The default branch each repository's `origin` remote reported, by main repository root, with the URL it was asked at.
+ * Asking contacts the remote, so one origin URL is asked at most once while this process runs. Only a branch it named
+ * is kept: a failed query, or a remote that has no default branch yet, is asked again at the next launch.
  */
-const remoteDefaultBranches = new Map<string, Promise<string | undefined>>();
-function remoteDefaultBranch(mainRoot: string): Promise<string | undefined> {
-	let asked = remoteDefaultBranches.get(mainRoot);
-	if (asked === undefined) {
-		asked = askRemoteDefaultBranch(mainRoot);
-		remoteDefaultBranches.set(mainRoot, asked);
-	}
-	return asked;
+const remoteDefaultBranches = new Map<string, { readonly url: string; readonly branch: Promise<string | undefined> }>();
+function remoteDefaultBranch(mainRoot: string, url: string): Promise<string | undefined> {
+	const kept = remoteDefaultBranches.get(mainRoot);
+	if (kept?.url === url) return kept.branch;
+	const asked = { url, branch: askRemoteDefaultBranch(mainRoot) };
+	remoteDefaultBranches.set(mainRoot, asked);
+	const forget = () => {
+		if (remoteDefaultBranches.get(mainRoot) === asked) remoteDefaultBranches.delete(mainRoot);
+	};
+	asked.branch.then((branch) => {
+		if (branch === undefined) forget();
+	}, forget);
+	return asked.branch;
 }
 async function askRemoteDefaultBranch(mainRoot: string): Promise<string | undefined> {
-	let answered = false;
-	try {
-		// Without an `origin` remote there is nothing to ask: `git remote show origin` would read "origin" as a path.
-		const remotes = await runGit(mainRoot, ["remote"], C_GIT_LOCALE_ENV);
-		if (remotes.status !== 0 || !remotes.stdout.split(/\r?\n/).includes("origin")) return undefined;
-		const remote = await runGit(mainRoot, ["remote", "show", "origin"], C_GIT_LOCALE_ENV);
-		if (remote.status !== 0) return undefined;
-		answered = true;
-		return remote.stdout.match(/^\s*HEAD branch:\s*(\S+)\s*$/m)?.[1];
-	} finally {
-		if (!answered) remoteDefaultBranches.delete(mainRoot);
-	}
+	const remote = await runGit(mainRoot, ["remote", "show", "origin"], C_GIT_LOCALE_ENV);
+	const branch = remote.status === 0 ? remote.stdout.match(/^\s*HEAD branch:\s*(\S+)\s*$/m)?.[1] : undefined;
+	// An empty remote answers `(unknown)`.
+	return branch === "(unknown)" ? undefined : branch;
 }
 async function originDefaultBranch(mainRoot: string): Promise<string | undefined> {
 	const symbolic = await runGit(mainRoot, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], C_GIT_LOCALE_ENV);
-	const branch =
+	let branch =
 		symbolic.status === 0 && symbolic.stdout.trim().startsWith("origin/")
 			? symbolic.stdout.trim().slice("origin/".length)
-			: await remoteDefaultBranch(mainRoot);
-	if (!branch || branch === "(unknown)") return undefined;
+			: undefined;
+	if (!branch) {
+		// Git reads `origin` as a path when no remote has that name, in `git remote show origin` and `git fetch origin`
+		// alike: without an origin there is nothing to ask or fetch, and no answer kept for an earlier origin applies.
+		const origin = await runGit(mainRoot, ["remote", "get-url", "origin"], C_GIT_LOCALE_ENV);
+		if (origin.status !== 0) {
+			remoteDefaultBranches.delete(mainRoot);
+			return undefined;
+		}
+		branch = await remoteDefaultBranch(mainRoot, origin.stdout.trim());
+	}
+	if (!branch) return undefined;
 	const remoteRef = `refs/remotes/origin/${branch}`;
 	if (
 		(await runGit(mainRoot, ["show-ref", "--verify", "--quiet", remoteRef], C_GIT_LOCALE_ENV)).status !== 0 &&

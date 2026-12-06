@@ -513,7 +513,7 @@ Replace the following:
 
 ## Worktree isolation
 
-`worktree: true` gives each parallel task an isolated Git worktree under `<main-root>/.atomic/worktrees/<flattened-name>` on branch `worktree-<flattened-name>` (`/` flattened to `+`), anchored at the canonical main repository root even when launched inside another linked worktree. The base ref is `origin/<default-branch>` when available, else `HEAD`. The default branch comes from `origin/HEAD`; when that isn't set, Atomic queries the `origin` remote once per repository and reuses the answer until it exits. In single-agent mode, pass `worktree: { branch }` instead of `worktree: true`.
+`worktree: true` gives each parallel task an isolated Git worktree under `<main-root>/.atomic/worktrees/<flattened-name>` on branch `worktree-<flattened-name>` (`/` flattened to `+`), anchored at the canonical main repository root even when launched inside another linked worktree. The base ref is `origin/<default-branch>` when available, else `HEAD`. The default branch comes from `origin/HEAD`; when that isn't set, Atomic queries the `origin` remote and reuses its answer until it exits or `origin` points to another URL. In single-agent mode, pass `worktree: { branch }` instead of `worktree: true`.
 
 The following example runs parallel tasks in isolated temporary worktrees:
 
