@@ -1050,18 +1050,20 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 			);
 			return;
 		}
-		// Only while `holder` has the live lease, checked in the same statement, so an old holder's late write never
-		// replaces the record of the holder that has the lease now.
-		const now = this.dialect.nowMs;
-		await this.database.run(
-			`INSERT INTO ${this.tables.lease} (name, holder, expires_at)
-			SELECT 'backfill:paused', ?, ${now} + ? WHERE EXISTS (
-				SELECT 1 FROM ${this.tables.lease} WHERE name = 'backfill' AND holder = ? AND expires_at > ${now}
-			)
-			ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at`,
-			holder,
-			ttlMs,
-			holder,
+		// Only while `holder` has the live lease. The check locks the lease row until the record is written, so a
+		// handoff of the lease waits for the write, and a write that waited for a handoff finds the new holder and
+		// writes nothing: an old holder's late write never replaces the record of the holder that has the lease now.
+		await this.database.transaction(
+			async (tx) => {
+				if (!(await this.holdsLease(tx, holder))) return;
+				await tx.run(
+					`INSERT INTO ${this.tables.lease} (name, holder, expires_at) VALUES ('backfill:paused', ?, ${this.dialect.nowMs} + ?)
+					ON CONFLICT (name) DO UPDATE SET holder = excluded.holder, expires_at = excluded.expires_at`,
+					holder,
+					ttlMs,
+				);
+			},
+			{ retryTransientFailures: true, concurrency: { kind: "serial", domain: this.tables.lease } },
 		);
 	}
 
