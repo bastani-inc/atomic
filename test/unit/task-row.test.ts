@@ -347,3 +347,12 @@ test("taskDuration, taskMetricsText, taskDetailSummary and TaskRow use panel ela
 	assert.match(plain(new TaskRow(hourTask).render(80)), /· 1h 6m\b/);
 	assert.doesNotMatch(plain(new TaskRow(hourTask).render(80)), /66m 40s/);
 });
+
+test("/tasks says a queued shell command waits for a command slot, and a queued subagent is queued (#7111)", () => {
+	const queued = { kind: "queued" } as const;
+	assert.equal(
+		taskStatusAppearance({ ...taskRecord("task-1", "command"), execution: queued }).label,
+		"Waiting for a command slot",
+	);
+	assert.equal(taskStatusAppearance({ ...taskRecord("task-2", "agent"), execution: queued }).label, "Queued");
+});
