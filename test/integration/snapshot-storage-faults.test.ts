@@ -2797,7 +2797,10 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			(err: unknown) =>
 				err instanceof SnapshotStoreError &&
 				err.code === "size-limit-exceeded" &&
+				err.operation === "touch" &&
 				err.retryable === false &&
+				err.summary ===
+					`Touching "${bigKey}" (${5 * 1024 * 1024 * 1024} bytes) needs a multipart copy, which aws-presigned mode can't sign` &&
 				/aws-session/.test(err.hint),
 		);
 		assert.equal(srv.copies.length, 1);
@@ -3042,9 +3045,12 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 
 			await touchFails(
 				"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
-				(err) => err.code === "access-denied",
+				(err) => err.code === "access-denied" && err.summary.includes("(AccessDenied)"),
 			);
-			await touchFails("<Error><Code>SlowDown</Code></Error>", (err) => err.code === "throttled");
+			await touchFails(
+				"<Error><Code>SlowDown</Code></Error>",
+				(err) => err.code === "throttled" && err.summary.includes("(SlowDown)"),
+			);
 			await touchFails(
 				"<Error><Code>NotARealCode</Code></Error>",
 				(err) =>
@@ -3121,8 +3127,38 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				assert.equal(srv.gets(), getsBefore, `${credentialType}, ETag in ${etagIn}: no read-back after a touch`);
 				await store.close();
 			}
+			// With no SHA-256 expected or recorded, the memo follows too: the key names the digest.
+			const store = await openTouchStore(srv.url, credentialType);
+			const bytes = new TextEncoder().encode(`memo follows an unrecorded copy (${credentialType})`);
+			const sha = sha256Bytes(bytes);
+			const key = dataObjectKey(sha);
+			await store.putIfAbsent(key, bytes, { sha256: sha, size: bytes.byteLength });
+			srv.objects.get(`/presign-bucket/touch-tenant/${key}`)!.sha256 = "";
+			const getsBefore = srv.gets();
+			assert.equal(await store.touch(key), true);
+			assert.equal((await store.putIfAbsent(key, bytes, { sha256: sha, size: bytes.byteLength })).created, false);
+			assert.equal(srv.gets(), getsBefore, `${credentialType}: no read-back after a touch without metadata`);
+			await store.close();
 		}
 		srv.copyResult.etagIn = "body";
+	});
+
+	it("S3: touch with an expected SHA-256 reads back an object that records none, then copies it", async () => {
+		const srv = await startCopyS3Server();
+		serversToClose.push(srv.close);
+		for (const credentialType of TOUCH_CREDENTIAL_TYPES) {
+			const store = await openTouchStore(srv.url, credentialType);
+			srv.copies.length = 0;
+			const { key, sha } = seedTouchObject(srv, `no recorded sha, one expected (${credentialType})`, { sha256: "" });
+			const getsBefore = srv.gets();
+			assert.equal(await store.touch(key, { expectedSha256: sha }), true, credentialType);
+			assert.equal(srv.gets(), getsBefore + 1, `${credentialType}: one read-back`);
+			assert.deepEqual(
+				srv.copies.map((c) => [c["x-amz-copy-source-if-match"], c["x-amz-meta-sha256"], c.answer]),
+				[['"seeded"', sha, "copied"]],
+			);
+			await store.close();
+		}
 	});
 
 	it("S3: touch copies an object of 5 GiB minus one byte in one request, also with presigned credentials", async () => {
@@ -3234,6 +3270,8 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		let initBody = "<InitiateMultipartUploadResult><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>";
 		let completeBody = '<CompleteMultipartUploadResult><ETag>"touched"</ETag></CompleteMultipartUploadResult>';
 		const inits: Record<string, string | undefined>[] = [];
+		let initStatus = 200;
+		let partStatus = 200;
 		const ranges: string[] = [];
 		const completes: { contentType: string | undefined; body: string }[] = [];
 		const aborted: string[] = [];
@@ -3253,20 +3291,26 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 			}
 			if (req.method === "POST" && url.searchParams.has("uploads")) {
 				inits.push({
+					query: url.search,
 					"x-amz-meta-sha256": req.headers["x-amz-meta-sha256"] as string | undefined,
 					"x-amz-meta-touched_at": req.headers["x-amz-meta-touched_at"] as string | undefined,
 				});
-				res.writeHead(200, { "content-type": "application/xml" });
-				res.end(initBody);
+				res.writeHead(initStatus, { "content-type": "application/xml" });
+				res.end(initStatus === 200 ? initBody : "<Error><Code>AccessDenied</Code></Error>");
 				return;
 			}
 			if (req.method === "PUT" && url.searchParams.has("partNumber")) {
 				const part = Number(url.searchParams.get("partNumber"));
 				ranges.push(String(req.headers["x-amz-copy-source-range"]));
-				// Part 2 names its ETag only in a header.
+				if (partStatus !== 200) {
+					res.writeHead(partStatus, { "content-type": "application/xml" });
+					res.end("<Error><Code>InternalError</Code></Error>");
+					return;
+				}
+				// Part 2 names its ETag only in a header; part 3 names none.
 				res.writeHead(200, { "content-type": "application/xml", ...(part === 2 ? { etag: '"p2"' } : {}) });
 				res.end(
-					part === 2
+					part === 2 || part === 3
 						? "<CopyPartResult></CopyPartResult>"
 						: `<CopyPartResult><ETag>"p${part}"</ETag></CopyPartResult>`,
 				);
@@ -3291,8 +3335,10 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		const store = await openTouchStore(srv.url, "aws-session");
 		const key = dataObjectKey(sha);
 
-		assert.equal(await store.touch(key, { expectedSha256: sha }), true);
+		// No options: the recorded SHA-256 is stamped and the version from HEAD is copied.
+		assert.equal(await store.touch(key), true);
 		assert.equal(inits.length, 1);
+		assert.equal(inits[0]!.query, "?uploads=");
 		assert.equal(inits[0]!["x-amz-meta-sha256"], sha);
 		assert.match(inits[0]!["x-amz-meta-touched_at"] ?? "", /^\d{4}-\d{2}-\d{2}T/u);
 		assert.equal(ranges.length, 11);
@@ -3304,7 +3350,7 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		assert.equal(completes[0]!.contentType, "application/xml");
 		assert.ok(
 			completes[0]!.body.startsWith(
-				'<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;p1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;p2&quot;</ETag></Part>',
+				'<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;p1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;p2&quot;</ETag></Part><Part><PartNumber>3</PartNumber><ETag></ETag></Part>',
 			),
 			completes[0]!.body,
 		);
@@ -3336,6 +3382,22 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 				err.hint === "Check S3 multipart copy support.",
 		);
 		assert.equal(ranges.length, 0);
+
+		// Refused requests along the way report the touch, not another operation.
+		initStatus = 403;
+		await assert.rejects(
+			() => store.touch(key, { expectedSha256: sha }),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError && err.code === "access-denied" && err.operation === "touch",
+		);
+		initStatus = 200;
+		initBody = "<InitiateMultipartUploadResult><UploadId>upload-2</UploadId></InitiateMultipartUploadResult>";
+		partStatus = 500;
+		await assert.rejects(
+			() => store.touch(key, { expectedSha256: sha }),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "unreachable" && err.operation === "touch",
+		);
+		assert.deepEqual(aborted, ["upload-1", "upload-2"]);
 		await store.close();
 	});
 
@@ -3466,6 +3528,88 @@ describe("Snapshot storage fault injection, resumed multipart, credential rotati
 		});
 		assert.equal(result.created, true);
 		assert.deepEqual(srv.objects.get(path)?.data, good);
+		await store.close();
+	});
+
+	it("S3: a head write signed with SigV4 keys carries its condition and reports its own operation", async () => {
+		const objects = new Map<string, { data: Buffer; etag: string }>();
+		const wire: { method: string; condition: string | undefined; contentType: string | undefined }[] = [];
+		let refuse = false;
+		const srv = await startHttpServer(async (req, res) => {
+			const key = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+			const body = await readBody(req);
+			const existing = objects.get(key);
+			if (req.method === "PUT") {
+				const ifMatch = req.headers["if-match"] as string | undefined;
+				const ifNoneMatch = req.headers["if-none-match"] as string | undefined;
+				wire.push({ method: "PUT", condition: ifMatch ?? ifNoneMatch, contentType: req.headers["content-type"] });
+				if (refuse) {
+					res.writeHead(403, { "content-type": "application/xml" });
+					res.end("<Error><Code>AccessDenied</Code></Error>");
+					return;
+				}
+				if ((ifNoneMatch === "*" && existing) || (ifMatch !== undefined && existing?.etag !== ifMatch)) {
+					res.writeHead(412, { "content-type": "application/xml" });
+					res.end("<Error><Code>PreconditionFailed</Code></Error>");
+					return;
+				}
+				const etag = `"${createHash("md5").update(body).digest("hex")}"`;
+				objects.set(key, { data: body, etag });
+				res.writeHead(200, { etag });
+				res.end();
+				return;
+			}
+			wire.push({ method: req.method ?? "", condition: undefined, contentType: undefined });
+			if (!existing) {
+				res.writeHead(404, { "content-type": "application/xml" });
+				res.end(req.method === "GET" ? "<Error><Code>NoSuchKey</Code></Error>" : undefined);
+				return;
+			}
+			res.writeHead(200, { "content-length": String(existing.data.byteLength), etag: existing.etag });
+			res.end(req.method === "GET" ? existing.data : undefined);
+		});
+		serversToClose.push(srv.close);
+		const store = await openSnapshotObjectStore({
+			url: "s3://sigv4-bucket/heads-tenant",
+			s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+			env: { AWS_ACCESS_KEY_ID: "test", AWS_SECRET_ACCESS_KEY: "test" },
+			tuning: { maxRetries: 0 },
+		});
+		const head = (generation: number, writerId: string) => ({
+			version: 1 as const,
+			generation,
+			writerId,
+			snapshotId: `snap-${writerId}-${generation}`,
+			manifestKey: `manifests/snap-${writerId}-${generation}.json`,
+			manifestSha256: "a".repeat(64),
+			baseFingerprint: "base",
+			updatedAt: "2026-12-06T00:00:00.000Z",
+		});
+		const created = await store.compareAndSwapHead("chain", head(1, "w1"), { expectedHeadGeneration: 0 });
+		await store.compareAndSwapHead("chain", head(2, "w1"), {
+			expectedHeadGeneration: 1,
+			expectedEtag: created.etag,
+		});
+		await assert.rejects(
+			() =>
+				store.compareAndSwapHead("chain", head(2, "w2"), { expectedHeadGeneration: 1, expectedEtag: created.etag }),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "chain-conflict",
+		);
+		assert.equal((await store.getHead("chain"))?.head.writerId, "w1");
+		assert.deepEqual(
+			wire.filter((request) => request.method === "PUT"),
+			[
+				{ method: "PUT", condition: "*", contentType: "application/json" },
+				{ method: "PUT", condition: created.etag, contentType: "application/json" },
+				{ method: "PUT", condition: created.etag, contentType: "application/json" },
+			],
+		);
+		refuse = true;
+		await assert.rejects(
+			() => store.compareAndSwapHead("other", head(1, "w1"), { expectedHeadGeneration: 0 }),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError && err.code === "access-denied" && err.operation === "compareAndSwapHead",
+		);
 		await store.close();
 	});
 
