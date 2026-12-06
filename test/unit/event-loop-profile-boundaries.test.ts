@@ -77,7 +77,9 @@ for (const runtime of RUNTIMES) {
 		});
 	}
 
-	if (runtime.name === "Node")
+	// On macOS the profiler's clock and process.hrtime drift apart while the machine sleeps, and a monitor there that
+	// finds them apart keeps the start alignment, which a late start still moves (#6583).
+	if (runtime.name === "Node" && process.platform !== "darwin")
 		test("the profiler on Node keeps both stalls apart across a phase boundary when the profiler starts late", () => {
 			const records = runChild(runtime, "phase", LATE_START_PRELOAD);
 			const blocks = records.filter((record) => record.type === "block");

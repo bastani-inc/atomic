@@ -300,8 +300,22 @@ function createSampler(nowUs: number): StackSampler {
 
 const epochUs = () => Math.round((performance.timeOrigin + performance.now()) * 1000);
 
-/** The epoch clock less the monotonic clock process.hrtime reads, in µs, read together. */
-const hrtimeEpochOffsetUs = () => epochUs() - Number(process.hrtime.bigint() / 1000n);
+/** How far apart, in ns, the monotonic clock's reads around one epoch read may be for the pair to count as read together. */
+const CLOCK_PAIR_MAX_NS = 100_000n;
+
+/**
+ * The epoch clock less the monotonic clock process.hrtime reads, in µs, from an epoch read between two monotonic
+ * reads at most `CLOCK_PAIR_MAX_NS` apart; `undefined` when no attempt read them that close, as a paused thread can.
+ */
+function hrtimeEpochOffsetUs(): number | undefined {
+	for (let attempt = 0; attempt < 5; attempt++) {
+		const before = process.hrtime.bigint();
+		const epoch = epochUs();
+		const after = process.hrtime.bigint();
+		if (after - before <= CLOCK_PAIR_MAX_NS) return epoch - Number((before + after) / 2_000n);
+	}
+	return undefined;
+}
 
 /** How far the two clocks may disagree, in µs, and still be taken for the same clock. */
 const CLOCK_AGREEMENT_US = 1_000;
@@ -313,14 +327,16 @@ const CLOCK_AGREEMENT_US = 1_000;
  * late in that span V8 read its clock. A main thread delayed there on a busy machine would otherwise move every sample
  * later by the delay, and a stall's report would take in samples of what ran after it. On macOS the two clocks drift
  * apart by the time the machine slept (#6583), so the start falls outside that span, and the profile is aligned to the
- * epoch read just before `Profiler.start`.
+ * epoch read just before `Profiler.start`, as it is when `hrtimeOffsetUs` could not be read with the two clocks close
+ * together.
  */
 export function profileEpochOffsetUs(
 	startTimeUs: number,
 	startRequestedEpochUs: number,
 	startReturnedEpochUs: number,
-	hrtimeOffsetUs: number,
+	hrtimeOffsetUs: number | undefined,
 ): number {
+	if (hrtimeOffsetUs === undefined) return startRequestedEpochUs - startTimeUs;
 	const startedEpochUs = startTimeUs + hrtimeOffsetUs;
 	if (
 		startedEpochUs >= startRequestedEpochUs - CLOCK_AGREEMENT_US &&
