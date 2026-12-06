@@ -12,6 +12,7 @@ import {
 	readdirSync,
 	readFileSync,
 	rmSync,
+	statfsSync,
 	statSync,
 	writeFileSync,
 	writeSync,
@@ -614,19 +615,28 @@ describe("a save that keeps a Linux worktree mounted", () => {
 					{ releaseMount: false, keepMountedAfterSave: true },
 					async (target) => target.path,
 				);
-			const writeAndDelete = (megabytes: number) => {
+			const used = () => {
+				const fileSystem = statfsSync(mountPoint);
+				return (fileSystem.blocks - fileSystem.bfree) * fileSystem.bsize;
+			};
+			const writeAndDelete = async (megabytes: number) => {
+				const before = used();
 				writeFileSync(join(mountPoint, "deleted.bin"), Buffer.alloc(megabytes * 1024 * 1024, 7));
 				spawnSync("sync");
 				rmSync(join(mountPoint, "deleted.bin"));
 				spawnSync("sync");
+				// XFS frees a deleted file's blocks in the background; the save sees them free once it has.
+				for (let waited = 0; used() > before + 8 * 1024 * 1024 && waited < 10_000; waited += 50) {
+					await new Promise((resolve) => setTimeout(resolve, 50));
+				}
 			};
 			try {
-				writeAndDelete(32);
+				await writeAndDelete(32);
 				const littleWaste = statSync(imagePath).blocks;
 				await save();
 				assert.ok(statSync(imagePath).blocks >= littleWaste, "a little waste is left alone");
 
-				writeAndDelete(400);
+				await writeAndDelete(400);
 				const muchWaste = statSync(imagePath).blocks;
 				await save();
 				assert.ok(
