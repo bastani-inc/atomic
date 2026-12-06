@@ -23,7 +23,7 @@ import {
 	isUnansweredCancelMatch,
 	type WidgetPreviewGate,
 } from "../interactive/agent-view/view-preview-protocol.js";
-import { parseWheelReport } from "../interactive/components/chat-transcript.ts";
+import { parseWheelReport } from "../interactive/components/chat-transcript.js";
 import { awaitFirstContent, PROMPT_SLOT_HOLD_MS } from "../interactive/components/prompt-slot.ts";
 import { isSingleLeftClick } from "../interactive/components/single-click.ts";
 import { WheelScrollAccelerator } from "../interactive/components/wheel-scroll-accelerator.ts";
