@@ -894,7 +894,7 @@ describe("reassembling a bdiff from stored chunks", () => {
 			});
 			return peak;
 		};
-		assert.equal(await peakFor(big), 2);
+		assert.equal(await peakFor(big), 1);
 		assert.equal(await peakFor(CHUNK), 12);
 	});
 

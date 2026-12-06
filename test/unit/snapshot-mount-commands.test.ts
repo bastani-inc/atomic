@@ -12,7 +12,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
 	createDefaultMountController,
@@ -48,7 +48,18 @@ fi
 exit $code
 `;
 
-const TOOLS = ["sudo", "mount", "umount", "chown", "fsfreeze", "mkfs.xfs", "powershell.exe", "hdiutil", "lsof"];
+const TOOLS = [
+	"sudo",
+	"mount",
+	"umount",
+	"chown",
+	"fsfreeze",
+	"mkfs.xfs",
+	"powershell.exe",
+	"hdiutil",
+	"lsof",
+	"fuser",
+];
 
 beforeEach(() => {
 	if (process.platform === "win32") return;
@@ -190,10 +201,16 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		assert.deepEqual(calls(), []);
 
 		respond("umount", { code: 32, stderr: "umount: target is busy" });
+		respond("fuser", { stdout: "/proc: 4242c" });
 		await assert.rejects(
 			controller.unmount(context),
-			snapshotErrorWith("io", 'Failed to unmount "/proc": umount: target is busy'),
+			snapshotErrorWith(
+				"busy",
+				'Cannot unmount "/proc" because it is busy. Active processes holding the mount: /proc: 4242c. Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.',
+				true,
+			),
 		);
+		assert.equal(calls().filter((c) => c[0] === "umount").length, 4);
 	});
 
 	test("thaws again after a checkpoint clone fails and leaves no clone behind", async () => {
@@ -217,10 +234,27 @@ describe.skipIf(process.platform !== "linux")("Linux mount controller commands",
 		} catch {
 			result = undefined;
 		}
-		assert.deepEqual(calls(), [
-			["fsfreeze", "--freeze", "/proc"],
-			["fsfreeze", "--unfreeze", "/proc"],
-		]);
+		const [freeze, thaw, ...logClean] = calls();
+		assert.deepEqual(
+			[freeze, thaw],
+			[
+				["fsfreeze", "--freeze", "/proc"],
+				["fsfreeze", "--unfreeze", "/proc"],
+			],
+		);
+		if (result === undefined) {
+			assert.deepEqual(logClean, []);
+		} else {
+			assert.deepEqual(
+				logClean.map((call) =>
+					call.map((arg) => (arg.startsWith("/") ? basename(arg).replace(/-\d+-[^.]+/u, "") : arg)),
+				),
+				[
+					["mount", "-o", "loop,nouuid,nosuid,nodev,noatime", ".atomic-checkpoint.img", ".atomic-logclean"],
+					["umount", ".atomic-logclean"],
+				],
+			);
+		}
 		if (result === undefined) {
 			assert.deepEqual(
 				readdirSync(dir).filter((name) => name.startsWith(".atomic-checkpoint-")),
@@ -409,7 +443,7 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 
 describe.skipIf(process.platform === "win32")("macOS mount controller commands", () => {
 	const advice = (mountPoint: string) =>
-		`Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry.`;
+		`Close shells or editors inside the worktree or run \`atomic snapshots save --worktree "${mountPoint}"\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files).`;
 
 	test("creates case-sensitive sparse images and attaches and detaches them with hdiutil", async () => {
 		assert.equal(await fakesAnswer(), true);

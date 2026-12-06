@@ -367,7 +367,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			stderr: (line) => {
 				assert.equal(
 					line,
-					"Error: graceSeconds (10) is below the minimum safe collection grace (1800s) while snapshot saves may run. Nothing was deleted. While nothing is saving snapshots to this storage, run `atomic snapshots collect --grace 10 --no-active-writers`.",
+					"Error: graceSeconds (10) is below the minimum safe collection grace (1800s) while snapshot saves may run (invalid-setting). Nothing was deleted. While nothing is saving snapshots to this storage, run `atomic snapshots collect --grace 10 --no-active-writers`.",
 				);
 			},
 		});
@@ -393,7 +393,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			error: {
 				code: "conditional-delete-unsupported",
 				message:
-					"Skipped deleting snapshot data: this Amazon S3 bucket does not refuse a stale delete. Nothing was deleted. While nothing is saving snapshots to this storage, run `atomic snapshots collect --json --no-active-writers`.",
+					"Skipped deleting snapshot data: this Amazon S3 bucket does not refuse a stale delete (conditional-delete-unsupported). Nothing was deleted. While nothing is saving snapshots to this storage, run `atomic snapshots collect --json --no-active-writers`.",
 			},
 		});
 	});
