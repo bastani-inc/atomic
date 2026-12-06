@@ -202,6 +202,113 @@ async function appendDisplayCardOccurrence(
 	return { card, intentEntryId };
 }
 
+/**
+ * Persist `messages` as {@link appendDurableDisplayCard} persists each, with the cards not saved yet in one store write
+ * (#7111): each write of a busy session waits its turn in the store, so a card each cost a batch one wait per card.
+ * `onSaved` gets each card in order once it is saved. A write that fails saves none of the cards it carried, and none
+ * after them is handed over.
+ */
+async function appendDurableDisplayCards(
+	session: AgentSession,
+	messages: readonly CustomMessage[],
+	delivery: ProtectedDelivery,
+	onSaved: (saved: DurableDisplayCard, message: CustomMessage) => void,
+): Promise<void> {
+	const manager = session.sessionManager;
+	const keyOf = (message: CustomMessage) => (message as StageAdmittedCustomMessage).stageAdmissionKey;
+	const writing = pendingCardWrites.get(manager);
+	// A card whose write is already under way completes that write, one card at a time as before.
+	if (messages.length === 1 || messages.some((message) => writing?.has(keyOf(message) ?? "") === true)) {
+		for (const message of messages) onSaved(await appendDurableDisplayCard(session, message, delivery), message);
+		return;
+	}
+	const refresh = refreshFailedCustomMessageWrites(session);
+	if (refresh !== undefined) await refresh;
+	// A retry after a failed flush completes the occurrences already appended rather than append a second card for them.
+	const keys = new Set(messages.flatMap((message) => keyOf(message) ?? []));
+	const saved = new Map<string, string>();
+	if (keys.size > 0)
+		for (const entry of manager.getBranch())
+			if (
+				entry.type === "custom_message" &&
+				entry.stageAdmissionKey !== undefined &&
+				keys.has(entry.stageAdmissionKey) &&
+				protectedDelivery(entry.protectedReconciliation) !== undefined &&
+				!saved.has(entry.stageAdmissionKey)
+			)
+				saved.set(entry.stageAdmissionKey, entry.id);
+	const cards = messages.map((message) => ({
+		message,
+		card: { ...message, excludeFromContext: true } satisfies CustomMessage & { excludeFromContext: true },
+		intentEntryId: saved.get(keyOf(message) ?? ""),
+	}));
+	const missing = cards.filter((card) => card.intentEntryId === undefined);
+	const handOver = (card: (typeof cards)[number]) => {
+		confirmCustomMessageWrite(manager, keyOf(card.message));
+		session._entryIdsByMessage.set(card.card, card.intentEntryId!);
+		noteMessageSaved(session, card.card);
+		onSaved({ card: card.card, intentEntryId: card.intentEntryId! }, card.message);
+	};
+	const firstMissing = missing.length === 0 ? cards.length : cards.indexOf(missing[0]!);
+	try {
+		for (const card of cards.slice(0, firstMissing)) handOver(card);
+		if (missing.length > 0) {
+			// Each card and its recovery marker share its entry, so a card survives a process exit with its marker or not at all.
+			const write = manager.appendCustomMessageEntries(
+				missing.map(({ card, message }) => ({
+					customType: card.customType,
+					content: card.content,
+					display: card.display,
+					details: card.details,
+					excludeFromContext: true,
+					protectedReconciliation: { delivery },
+					...(keyOf(message) === undefined ? {} : { stageAdmissionKey: keyOf(message) }),
+				})),
+			);
+			const ids = await awaitCardWrites(
+				manager,
+				write,
+				missing.map(({ card, message }) => ({ card, key: keyOf(message) })),
+			);
+			missing.forEach((card, index) => {
+				card.intentEntryId = ids[index];
+			});
+		}
+		for (const card of cards.slice(firstMissing)) handOver(card);
+	} finally {
+		session._refreshFinalizedContext();
+	}
+}
+
+/**
+ * Await one store write of several cards, which a single write of one of them, as {@link appendDurableDisplayCard}
+ * starts it, joins meanwhile instead of appending a second card. A write that fails is recorded for each card.
+ */
+async function awaitCardWrites(
+	manager: AgentSession["sessionManager"],
+	write: Promise<string[]>,
+	cards: readonly { readonly card: DurableDisplayCard["card"]; readonly key: string | undefined }[],
+): Promise<string[]> {
+	const pending = pendingCardWrites.get(manager) ?? new Map<string, Promise<DurableDisplayCard>>();
+	pendingCardWrites.set(manager, pending);
+	const joined = cards.flatMap(({ card, key }, index) => {
+		if (key === undefined) return [];
+		const one = write.then((ids) => ({ card, intentEntryId: ids[index]! }));
+		void one.catch(() => {});
+		pending.set(key, one);
+		return [{ key, one }];
+	});
+	try {
+		return await write;
+	} catch (error) {
+		for (const { key } of cards) recordFailedCustomMessageWrite(manager, error, key);
+		throw error;
+	} finally {
+		for (const { key, one } of joined) if (pending.get(key) === one) pending.delete(key);
+		if (pending.size === 0) pendingCardWrites.delete(manager);
+	}
+}
+
 function emitDurableDisplayCard(session: AgentSession, card: CustomMessage): void {
 	try {
 		session._emit({ type: "message_start", message: card });
@@ -344,10 +451,9 @@ async function prepareProtectedAdmission(
 		return admission;
 	};
 	try {
-		for (const message of customMessageOccurrences(messages)) {
-			const { card, intentEntryId } = await appendDurableDisplayCard(session, message, delivery);
-			prepared.push({ card, intentEntryId, reconciliation: createProtectedReconciliation(message, intentEntryId) });
-		}
+		await appendDurableDisplayCards(session, customMessageOccurrences(messages), delivery, (saved, message) => {
+			prepared.push({ ...saved, reconciliation: createProtectedReconciliation(message, saved.intentEntryId) });
+		});
 	} catch (error) {
 		// The cards saved before the failed write reach the model now, and a retry finds them registered and skips them.
 		if (commitBatch !== undefined && prepared.length > 0 && queuesSavedPrefix()) commit();
