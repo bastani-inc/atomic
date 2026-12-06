@@ -35,9 +35,9 @@ const MAX_FAILED_SESSIONS = 5;
 const entryEncoder = new TextEncoder();
 
 /**
- * How indexing one session ended: `complete` (the index reaches its last entry), `skipped` (a session of one small
- * entry, which a search reads as fast), `gone` (deleted), `contended` (other writers kept moving the index or the
- * session kept changing), `stopped` (by the signal), `failed` (an error, in `error`).
+ * How indexing one session ended: `complete` (the index reaches its last entry), `skipped` (the store keeps no index),
+ * `gone` (deleted), `contended` (other writers kept moving the index or the session kept changing), `stopped` (by the
+ * signal), `failed` (an error, in `error`).
  */
 export type SessionIndexOutcome = "complete" | "skipped" | "gone" | "contended" | "stopped" | "failed";
 
@@ -75,11 +75,6 @@ function searchTextChars(texts: readonly SessionSearchText[]): number {
 		for (const part of item.parts ?? []) chars += part.length;
 	}
 	return chars;
-}
-
-/** False for a session of one entry that fits in one part: a search reads it as fast as the index would answer. */
-function worthIndexing(lastSeq: number, texts: readonly SessionSearchText[]): boolean {
-	return lastSeq > 1 || texts.some((item) => item.oversized === true || (item.parts?.length ?? 0) > 1);
 }
 
 /** An entry as the worker thread takes it: its stored JSON, or this thread's copy where the store parsed it. */
@@ -155,7 +150,6 @@ export async function indexSessionHistory(
 				...(options.signal === undefined ? {} : { signal: options.signal }),
 			});
 			const texts = await searchTextsInWorker(page.entries.map(rawItem), SKIPPED_TYPES, options.signal);
-			if (!worthIndexing(page.lastSeq, texts)) return result("skipped", indexedSeq, page.lastSeq);
 			const throughSeq = page.throughSeq;
 			const extended = await index.extend(sessionId, HISTORY_TEXT_FORMAT, indexedSeq, throughSeq, texts, {
 				generation: coverage.generation,
@@ -314,8 +308,8 @@ const INDEXING_REQUEST_POLL_MS = 5_000;
 /** The most requests one look reads. */
 const INDEXING_REQUESTS_PAGE = 64;
 /**
- * How indexing a session asked for next ends when the request is served: indexed, gone, or a session of one entry
- * that needs no index. Any other ending leaves the request for a later try.
+ * How indexing a session asked for next ends when the request is served: indexed, gone, or in a store that keeps no
+ * index. Any other ending leaves the request for a later try.
  */
 const SERVED_OUTCOMES: ReadonlySet<SessionIndexOutcome> = new Set(["complete", "gone", "skipped"]);
 /** How often a catch-up that finished, or that another process holds, looks again. */

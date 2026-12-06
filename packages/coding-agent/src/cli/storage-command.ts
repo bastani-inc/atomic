@@ -1112,7 +1112,7 @@ async function indexHistory(
 				log(JSON.stringify({ index: true, ...coverageJson(summary), backgroundIndexing: backfill }));
 				return 0;
 			}
-			log(`${coverageLine(summary)} Sessions of one entry are not counted.`);
+			log(coverageLine(summary));
 			if (backfill === "running") log("Background indexing: an Atomic session is indexing the rest now.");
 			else if (backfill === "paused")
 				log(
