@@ -164,8 +164,8 @@ for (const name of ["bash", "powershell"] as const) {
 			harness.cleanup();
 		}
 	});
-	// #3105: reload cancels session-owned commands rather than reviving their closed native owner.
-	test(`registered ${name} receives a fresh owner after reload cancels its old command`, async () => {
+	// A reload reloads settings and extensions, not processes: the shell runs on in the same task owner.
+	test(`registered ${name} waits by the same id on a shell started before reload`, async () => {
 		const harness = await createHarness({
 			settings: {},
 			initialActiveToolNames: ["bash", "powershell"],
@@ -173,21 +173,25 @@ for (const name of ["bash", "powershell"] as const) {
 		const { session } = harness;
 		session.pauseQueuedMessages();
 		try {
-			const oldId = await start(session);
-			const oldOwner = session.getAgentTaskHost();
+			const id = await start(session);
+			const owner = session.getAgentTaskHost();
 			await session.reload();
-			assert.notEqual(session.getAgentTaskHost(), oldOwner);
-			const closed = await oldOwner.close("session-close");
-			assert.ok(closed.ok);
-			assert.equal(closed.value.state, "closed");
-			const execution = closed.value.tasks[0]!.execution;
-			assert.equal(execution.kind, "settled");
-			if (execution.kind === "settled") assert.equal(execution.result.kind, "cancelled");
-			await assert.rejects(tool(session, name).execute("old", { action: "wait", id: oldId }), /UnknownTask/);
+			assert.equal(session.getAgentTaskHost(), owner, "the reload keeps the task owner");
+			await release(session, id);
+			const result = await tool(session, name).execute("after-reload", { action: "wait", id, budgetMs: 10000 });
+			const details = result.details as BashToolDetails;
+			assert.equal(details.observation?.kind, "settled");
+			assert.equal(details.observation?.taskId, id);
+			assert.equal(details.exitCode, 7);
+			assert.match(
+				result.content.map((part) => (part.type === "text" ? part.text : "")).join(""),
+				/registry completed once/,
+			);
 			const newId = await start(session);
+			assert.notEqual(newId, id);
 			await release(session, newId);
-			const result = await tool(session, name).execute("new", { action: "wait", id: newId, budgetMs: 10000 });
-			assert.equal((result.details as BashToolDetails).exitCode, 7);
+			const next = await tool(session, name).execute("new", { action: "wait", id: newId, budgetMs: 10000 });
+			assert.equal((next.details as BashToolDetails).exitCode, 7);
 		} finally {
 			await session.dispose();
 			harness.cleanup();

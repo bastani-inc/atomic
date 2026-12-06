@@ -340,6 +340,10 @@ type SlotClaim = {
 	deferred: boolean;
 	/** A deferred command's start was asked for once its slot and its task were both there. */
 	released: boolean;
+	/** A deferred command's process was let run. */
+	started: boolean;
+	/** The owner's session reloaded before this deferred command started: it never starts (see `retireUnstartedCommands`). */
+	retired: boolean;
 	task?: TaskLease;
 	/** Starts a deferred command, through the supervisor that launched it. */
 	readonly start: () => void;
@@ -709,6 +713,7 @@ function taskResult(value: native.TaskResult, taskId: string, launches: LaunchMe
 			const executionTimeoutMs =
 				value.cause === "execution-timeout" ? launches.executionTimeouts.get(taskId) : undefined;
 			const released = value.cause === "pause" ? launches.releases.get(taskId) : undefined;
+			const reload = (value.cause === "owner-close" || value.cause === "quit") && launches.reloadStops.has(taskId);
 			return {
 				kind: value.kind,
 				cause: value.cause,
@@ -716,6 +721,7 @@ function taskResult(value: native.TaskResult, taskId: string, launches: LaunchMe
 				...(ownerClose === undefined ? {} : { ownerClose }),
 				...(executionTimeoutMs === undefined ? {} : { executionTimeoutMs }),
 				...(released === undefined ? {} : { released }),
+				...(reload ? { reload: true as const } : {}),
 			};
 		}
 	}
@@ -759,6 +765,8 @@ export type LaunchMetadata = {
 	readonly executionTimeouts: Map<string, number>;
 	/** What each agent released while it waited waits on, by task id: it is released, not paused (#5031). */
 	readonly releases: Map<string, C.TaskReleased>;
+	/** The tasks a reload of the owner's session stopped, by task id: their notices say so. */
+	readonly reloadStops: Set<string>;
 	/**
 	 * The session that launched each command in a shared owner, by launch operation: a command can settle, and be
 	 * reported, before its native start resolves, and it must already name that session.
@@ -1428,6 +1436,7 @@ export function taskHostStateSizesForTesting(owner: OwnerLease) {
 		launchHeartbeats: state.launches.launchHeartbeats.size,
 		executionTimeouts: state.launches.executionTimeouts.size,
 		releases: state.launches.releases.size,
+		reloadStops: state.launches.reloadStops.size,
 		launchers: state.launches.launchers.size,
 		launchedAt: state.launches.launchedAt.size,
 	};
@@ -1511,6 +1520,7 @@ export class TaskSupervisor {
 						launchHeartbeats: new Map(),
 						executionTimeouts: new Map(),
 						releases: new Map(),
+						reloadStops: new Set(),
 						launchers: new Map(),
 						launchedAt: new Map(),
 						agentSpans: new Map(),
@@ -1635,6 +1645,7 @@ export class TaskSupervisor {
 			state.launches.launchHeartbeats.delete(operation);
 		state.launches.executionTimeouts.delete(taskId);
 		state.launches.releases.delete(taskId);
+		state.launches.reloadStops.delete(taskId);
 		state.launches.launchers.delete(operation);
 		state.launches.launchedAt.delete(operation);
 		state.launches.agentSpans.delete(taskId);
@@ -1778,7 +1789,9 @@ export class TaskSupervisor {
 				}
 				start.task = started.value;
 				if (claim.phase !== "ended") claim.task = started.value;
-				if (claim.phase === "slotted" && claim.deferred && !claim.released) claim.start();
+				if (claim.retired && claim.phase !== "ended" && !claim.released)
+					void this.#cancelRetired(claim, started.value);
+				else if (claim.phase === "slotted" && claim.deferred && !claim.released) claim.start();
 			},
 			() => {
 				endCommandClaim(claim);
@@ -1805,6 +1818,8 @@ export class TaskSupervisor {
 			phase: "waiting",
 			deferred: true,
 			released: false,
+			started: false,
+			retired: false,
 			start: () => {
 				this.#startQueuedCommand(claim).catch(() => endCommandClaim(claim));
 			},
@@ -1831,8 +1846,10 @@ export class TaskSupervisor {
 		claim.launch = undefined;
 		try {
 			held = await this.#acquireProcessPermit(state, launch?.admission, launch?.signal);
-			if (claim.phase !== "slotted" || !this.#native.releaseCommandTask(taskState.native).ok) return;
+			if (claim.phase !== "slotted" || claim.retired || !this.#native.releaseCommandTask(taskState.native).ok)
+				return;
 			started = true;
+			claim.started = true;
 			// Its run, not its wait in the queue, is what its notice times.
 			if (state.launches.launchedAt.has(claim.operation)) state.launches.launchedAt.set(claim.operation, Date.now());
 			if (!held) return;
@@ -1846,7 +1863,11 @@ export class TaskSupervisor {
 			if (!started) {
 				// It never ran: its permit goes back, and it settles cancelled, so its waiters and notice say so.
 				await held?.release().catch(() => undefined);
-				await this.cancelTask(task, state.closing.signal.aborted ? "owner-close" : "user").catch(() => undefined);
+				if (claim.retired) await this.#cancelRetired(claim, task);
+				else
+					await this.cancelTask(task, state.closing.signal.aborted ? "owner-close" : "user").catch(
+						() => undefined,
+					);
 				endCommandClaim(claim);
 			}
 		}
@@ -1882,6 +1903,32 @@ export class TaskSupervisor {
 		const claim = state.owner.slotClaims.get(state.operation);
 		const place = claim && environment.commandSlots.place(claim);
 		return place && claim ? { ...place, sessionRunning: environment.commandSlots.heldBy(claim.session) } : undefined;
+	}
+	/**
+	 * The owner's session reloads: commands its launches admitted that have not started never start. One whose task is
+	 * admitted is cancelled now; one whose task is still being admitted is cancelled when it is, and one whose start is
+	 * under way is cancelled before its process runs. Their places in the queue go to the next launches. Commands that
+	 * run go on. Resolves once those cancelled now have settled.
+	 */
+	async retireUnstartedCommands(owner: OwnerLease): Promise<void> {
+		const state = this.#owner(owner);
+		const cancelling: Promise<void>[] = [];
+		for (const claim of state.slotClaims.values()) {
+			if (!claim.deferred || claim.started || claim.phase === "ended") continue;
+			claim.retired = true;
+			if (claim.task && !claim.released) cancelling.push(this.#cancelRetired(claim, claim.task));
+		}
+		await Promise.all(cancelling);
+	}
+	/** Cancels a retired command that never ran; its notice says the reload stopped it. */
+	async #cancelRetired(claim: SlotClaim, task: TaskLease): Promise<void> {
+		claim.state.launches.reloadStops.add(this.#task(task).ref.taskId);
+		await this.cancelTask(task, "owner-close").catch(() => undefined);
+	}
+	/** Marks the owner's task as stopped by a reload of its session, so its notice says so if it ends cancelled. */
+	noteReloadStop(task: TaskLease): void {
+		const state = this.#task(task);
+		state.owner.launches.reloadStops.add(state.ref.taskId);
 	}
 	/** The shell-command slot limits in force now, and how many slots are held and waited for. */
 	commandSlotUsage(): { readonly limits: CommandSlotLimits; readonly running: number; readonly waiting: number } {
@@ -2507,6 +2554,7 @@ export class TaskSupervisor {
 				state.launches.launchHeartbeats.clear();
 				state.launches.executionTimeouts.clear();
 				state.launches.releases.clear();
+				state.launches.reloadStops.clear();
 				state.launches.launchers.clear();
 				state.launches.launchedAt.clear();
 				state.launches.agentSpans.clear();

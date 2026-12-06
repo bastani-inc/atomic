@@ -224,18 +224,8 @@ test(
 				assert.notEqual(session.extensionRunner, retiring);
 				assert.equal(session.extensionRunner.createContext().sessionManager, sessionManager);
 				assert.equal(sessionManager.getSessionId(), sessionId, "reload preserves the public session identity");
-				assert.notEqual(session.getAgentTaskHost(), retiringHost, "reload installs a fresh task owner");
+				assert.ok(session.getAgentTaskHost() === retiringHost, "reload keeps the task owner and its tasks");
 				assert.throws(() => retiringContext.getAgentTaskHost!(), /stale|closed|invalid/i);
-				await assert.rejects(
-					retiringHost.startAgentTask(
-						{ kind: "agent", agent: "retired", task: "must not launch" },
-						"retired-reload-owner",
-						() => {
-							throw new Error("Retired owner dispatched work");
-						},
-					),
-					/Task owner is closed/,
-				);
 				await fake.waitFor(2);
 				assert.deepEqual(
 					(await fake.calls()).filter((call) => call.phase === "start").map((call) => call.args[1]),
