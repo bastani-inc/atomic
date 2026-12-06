@@ -178,7 +178,7 @@ describe("atomic auth login and logout from main", () => {
 
 		assert.equal(exit.code, 2);
 		assert.deepEqual(stderr, [
-			`"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal. Without one, set the provider's API key environment variable instead, such as ANTHROPIC_API_KEY.\n`,
+			`"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal. Without one, set the provider's API key environment variable instead; https://docs.bastani.ai/providers#environment-variables-or-auth-file lists each provider's variable.\n`,
 		]);
 		assert.deepEqual(sigintListeners(), listeners);
 	});

@@ -237,7 +237,7 @@ describe("atomic auth login", () => {
 		const terminal = scriptedTerminal([], false);
 		assert.equal(await run([PROVIDER_ID], modelRuntime, terminal), 2);
 		assert.deepEqual(terminal.errors, [
-			`"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal. Without one, set the provider's API key environment variable instead, such as ANTHROPIC_API_KEY.`,
+			`"atomic auth login <provider> [--api-key] [--no-browser]" requires an interactive terminal. Without one, set the provider's API key environment variable instead; https://docs.bastani.ai/providers#environment-variables-or-auth-file lists each provider's variable.`,
 		]);
 	});
 

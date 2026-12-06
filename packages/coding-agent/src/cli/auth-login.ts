@@ -58,7 +58,7 @@ export async function runAuthLogin(args: string[], options: AuthLoginOptions): P
 	const { provider } = resolution;
 	if (!terminal.interactive) {
 		terminal.error(
-			`"${AUTH_LOGIN_USAGE}" requires an interactive terminal. Without one, set the provider's API key environment variable instead, such as ANTHROPIC_API_KEY.`,
+			`"${AUTH_LOGIN_USAGE}" requires an interactive terminal. Without one, set the provider's API key environment variable instead; https://docs.bastani.ai/providers#environment-variables-or-auth-file lists each provider's variable.`,
 		);
 		return 2;
 	}
