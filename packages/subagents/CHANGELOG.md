@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.10.32-alpha.1] - 2026-12-06
+
 ### Added
 
 - Added the bundled `technical-documentation` skill, from wondelai/skills. Use it to write, review, or audit developer docs such as READMEs, guides, tutorials, API references, CLI help text, and release notes: it checks each page against Google's developer documentation style guide, scores it out of 10, and lists the edits that fix every failed check. The model loads it when a docs task matches, or you can run `/skill:technical-documentation`. If you already keep your own `technical-documentation` skill in a project or user skills folder, yours still wins; run `/skill:technical-documentation@builtin` for the bundled one ([#7070](https://github.com/bastani-inc/atomic/pull/7070))
@@ -9,7 +11,6 @@
 ### Fixed
 
 - A session that launches many subagents now keeps one copy of the commands its finished children's chats offer (their skills, prompt templates and extension commands), shared by every child that had the same ones, instead of a copy for each child. Each finished child the session still lists now takes about 20 KiB less memory, nearly a third less than before ([#7108](https://github.com/bastani-inc/atomic/pull/7108))
-
 - A launch card of many parallel subagents formats again only the rows of children whose status changed, also when the engine builds the card anew for a frame, and a subagent's chat finds its child's record without searching every record and session entry each time it reads its status ([#7120](https://github.com/bastani-inc/atomic/pull/7120))
 - The bundled `skill-creator` skill's trigger evaluation (`scripts/run_eval.py`, also used by the description optimization loop) again counts a query as triggered when the model loads the candidate skill at its `skill://<name>` address, as Atomic tells models to. Since 0.10.11 every should-trigger query scored 0, so the loop picked descriptions by scores that only measured the should-not-trigger queries. If you optimized a skill's description with `skill-creator` since then, run the optimization again ([#7057](https://github.com/bastani-inc/atomic/issues/7057))
 - On macOS, the bundled `skill-creator` skill's trigger evaluation counts a query as triggered when the model reads the candidate skill's `SKILL.md` in another letter case, such as `skill.md`, which macOS opens as the same file. On a case-sensitive file system, `skill.md` is another file and still doesn't count ([#7069](https://github.com/bastani-inc/atomic/issues/7069))
