@@ -56,7 +56,8 @@ export function relaunchWithHeap(heapArgs: readonly string[], args: readonly str
 		stdio: ["inherit", "inherit", "inherit", "pipe"],
 		env: { ...process.env, [HEAP_RELAUNCHED_ENV]: "1", [LIFELINE_ENV]: "3" },
 	});
-	(child.stdio[3] as Socket).on("error", () => {}).unref();
+	// A spawn that fails at once (EMFILE) returns no stdio; the error handler below reports it.
+	(child.stdio?.[3] as Socket | null | undefined)?.on("error", () => {}).unref();
 	for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, () => child.kill(signal));
 	child.on("error", (error) => {
 		process.stderr.write(`Failed to start Atomic with a larger heap: ${error.message}\n`);
