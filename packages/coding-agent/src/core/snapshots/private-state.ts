@@ -233,9 +233,21 @@ async function assertFoldersAboveKeepPath(path: string, creating: boolean): Prom
 			if (followed.size > 40) throw cannotCheck(path, link, "ELOOP");
 			let target: string;
 			try {
+				const written = await readlink(link);
+				// The kernel takes ".." after a folder from wherever that folder leads now, so a folder that is (or becomes) a
+				// link changes where the target goes without being a folder on the way; resolving the spelling would skip it.
+				// Only ".." at the start of a relative target is taken as written: it climbs from the folder the link is
+				// really in, which holds no links.
+				const parts = written.split("/").filter((part) => part !== "" && part !== ".");
+				const firstName = parts.findIndex((part) => part !== "..");
+				if (
+					firstName !== -1 &&
+					(isAbsolute(written) ? parts.includes("..") : parts.slice(firstName).includes(".."))
+				) {
+					throw new Error(`a link whose target goes back up with ".." after a folder: ${written}`);
+				}
 				// The kernel reads a relative target from the folder the link is really in, not the one it was named through.
-				target = resolve(await realpath(dirname(link)), await readlink(link));
-				// A target that leaves a link with ".." resolves differently from its spelling; don't guess which one counts.
+				target = resolve(await realpath(dirname(link)), written);
 				if ((await realpath(target)) !== (await realpath(link))) {
 					throw new Error("a link whose target resolves differently from how it is written");
 				}
@@ -413,7 +425,10 @@ async function hiddenGroupGrants(folder: string): Promise<string | undefined> {
 
 const ZFS = 0x2fc12fc1;
 const OVERLAYFS = 0x794c7630;
-/** SquashFS, EROFS and ISO 9660: read-only, so nobody can change them through the mount. */
+/**
+ * SquashFS, EROFS and ISO 9660: read-only, so nobody can change them through the mount. The mount doesn't vouch for
+ * what it reads, though: whoever can write the image file or device behind it can change what it shows.
+ */
 const READ_ONLY_LINUX_FILE_SYSTEMS = new Set([0x73717368, 0xe0f5e1e2, 0x9660]);
 
 /**
