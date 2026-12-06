@@ -99,6 +99,11 @@ cli(
 	"Transient retries cap the jittered delay within the fixed retry range.",
 );
 cli("core/storage/write-ahead-log.ts", "wait", "Only one poll from retryAfter; capped by RETRY_MAX_DELAY_MS.", 2);
+cli(
+	"core/tasks/supervisor.ts",
+	"wait",
+	"Remaining time within the fixed 50 ms spacing after the last task-journal drain, on the monotonic clock.",
+);
 cli("core/tools/bash.ts", "delay", "Remaining time within one 100 ms output-throttle interval on the monotonic clock.");
 cli("core/tools/fetch-url.ts", "Math.min(timeoutMs, REMOTE_FETCH_TIMEOUT_MS)", "Hard 10-second cap for fetching URLs.");
 cli("extensions/llama/client.ts", "ms", "Llama model polls use only 100, 250, or 500 ms.");
