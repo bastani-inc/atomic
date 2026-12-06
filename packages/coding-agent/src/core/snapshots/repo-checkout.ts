@@ -122,8 +122,39 @@ function pathCollisionError(groups: readonly string[][], rules: PathCollisionRul
  */
 const BASE_CHECKOUT_GIT_SETTINGS = ["-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.fsmonitor=false"];
 
+/** The first `count` lines of `text` that hold anything, trimmed and joined by spaces. */
 function firstLines(text: string, count = 3): string {
-	return text.trim().split(/\r?\n/u).slice(0, count).join(" ");
+	return text
+		.split(/\r?\n/u)
+		.map((line) => line.trim())
+		.filter((line) => line.length > 0)
+		.slice(0, count)
+		.join(" ");
+}
+
+/** A URL in a message: a scheme, `://`, and everything up to a space, a quote or an angle bracket. */
+const URL_IN_TEXT = /[a-z][a-z0-9+.-]*:\/\/[^\s'"<>`]+/giu;
+
+/** Where `url` points, without credentials, query, fragment or a final slash; `undefined` when it isn't a URL. */
+function urlLocation(url: string): string | undefined {
+	try {
+		const parsed = new URL(url);
+		return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/u, "")}`;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * `text` with every mention of the repository URL replaced by `shownUrl`. Git rewrites a URL when it names it: it drops
+ * the credentials, keeps the query and may add a slash, so any URL that points where `repoUrl` points is replaced
+ * whole, query included.
+ */
+function redactRepoUrl(text: string, repoUrl: string, shownUrl: string): string {
+	const exact = text.split(repoUrl).join(shownUrl);
+	const location = urlLocation(repoUrl);
+	if (location === undefined) return exact;
+	return exact.replace(URL_IN_TEXT, (found) => (urlLocation(found) === location ? shownUrl : found));
 }
 
 /**
@@ -138,7 +169,7 @@ export async function checkoutBaseRepository(
 	const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env), GIT_TERMINAL_PROMPT: "0" };
 	const fetchEnv: NodeJS.ProcessEnv = { ...env, GIT_REFLOG_ACTION: "fetch origin" };
 	const shownUrl = options.originUrl ?? "the base repository URL";
-	const redact = (text: string): string => text.split(options.repoUrl).join(shownUrl);
+	const redact = (text: string): string => redactRepoUrl(text, options.repoUrl, shownUrl);
 	const git = (args: readonly string[], gitEnv = env): Promise<CommandResult> =>
 		runCommandAsync("git", [...BASE_CHECKOUT_GIT_SETTINGS, ...args], {
 			cwd: options.dir,

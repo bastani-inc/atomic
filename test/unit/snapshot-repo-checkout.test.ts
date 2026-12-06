@@ -384,6 +384,117 @@ describe("prepared base repository checkout", () => {
 	});
 });
 
+describe("what a base checkout says when it can't fetch", () => {
+	/** The message a checkout of `repoUrl`, shown as `originUrl`, is refused with. */
+	async function fetchRefusal(
+		repoUrl: string,
+		originUrl: string | undefined,
+		env = gitEnv(makeTempDir("atomic-fetch-")),
+	) {
+		try {
+			await checkoutBaseRepository({ dir: emptyMountedVolume(), repoUrl, originUrl, env });
+		} catch (error) {
+			assert.ok(error instanceof SnapshotError, String(error));
+			assert.equal(error.code, "io");
+			return error.message;
+		}
+		assert.fail("expected the fetch to fail");
+	}
+	// Nothing listens on port 9 here, so Git fails at once with the URL in its message.
+	const unreachable = "https://127.0.0.1:9/team/repo.git";
+	const connectFailure = /: Failed to connect to 127\.0\.0\.1 port 9 after \d+ ms: .+$/u;
+
+	test("never shows a token in the repository URL's query, which Git repeats with the URL", async () => {
+		for (const secret of ["sig=s3cret-sig", "sig=s3cret%2Fsig%3D%3D&sv=2025", "token=s3cret&ref=main"]) {
+			const repoUrl = `https://user:s3cret-password@127.0.0.1:9/team/repo.git?${secret}`;
+			const shown = await fetchRefusal(repoUrl, unreachable);
+			assert.ok(
+				shown.startsWith(
+					`Failed to fetch base repository "${unreachable}": fatal: unable to access '${unreachable}'`,
+				),
+				shown,
+			);
+			assert.match(shown, connectFailure);
+			assert.doesNotMatch(shown, /s3cret/u);
+
+			const hidden = await fetchRefusal(repoUrl, undefined);
+			assert.ok(
+				hidden.startsWith(
+					"Failed to fetch base repository (URL not shown): fatal: unable to access 'the base repository URL'",
+				),
+				hidden,
+			);
+			assert.doesNotMatch(hidden, /s3cret|127\.0\.0\.1:9\/team/u);
+		}
+	});
+
+	test("preparing a base from that repository through the SDK reports the same refusal, without the token", async () => {
+		const root = makeTempDir("atomic-fetch-sdk-");
+		const storeDir = join(root, "store");
+		mkdirSync(storeDir);
+		const controller: SnapshotMountController = {
+			async createImage({ imagePath, sizeBytes }) {
+				writeFileSync(imagePath, "");
+				truncateSync(imagePath, sizeBytes);
+			},
+			async mount({ mountPoint }) {
+				mkdirSync(mountPoint, { recursive: true });
+			},
+			async unmount() {},
+		};
+		await assert.rejects(
+			prepareSnapshotBase({
+				repoUrl: `https://user:s3cret-password@127.0.0.1:9/team/repo.git?sig=s3cret-sig`,
+				imageSizeBytes: 4 * 1024 * 1024,
+				snapshots: {
+					on: true,
+					storage: pathToFileURL(storeDir).href,
+					baseCacheDir: join(root, "bases"),
+					imageDir: join(root, "images"),
+					mountController: controller,
+				},
+				env: gitEnv(root),
+			}),
+			(error: unknown) => {
+				assert.ok(error instanceof Error);
+				assert.equal((error as { code?: string }).code, "io");
+				assert.ok(
+					error.message.startsWith(
+						`Failed to fetch base repository "${unreachable}": fatal: unable to access '${unreachable}'`,
+					),
+					error.message,
+				);
+				assert.doesNotMatch(error.message, /s3cret/u);
+				assert.doesNotMatch(JSON.stringify(error), /s3cret/u);
+				return true;
+			},
+		);
+	});
+
+	test("leaves a URL that points elsewhere as Git printed it", async () => {
+		const root = makeTempDir("atomic-fetch-elsewhere-");
+		const elsewhere = "https://127.0.0.1:9/mirror/other.git";
+		const env = {
+			...gitEnv(root),
+			GIT_CONFIG_COUNT: "1",
+			GIT_CONFIG_KEY_0: `url.${elsewhere}.insteadOf`,
+			GIT_CONFIG_VALUE_0: `${unreachable}?sig=s3cret-sig`,
+		};
+		const shown = await fetchRefusal(`${unreachable}?sig=s3cret-sig`, unreachable, env);
+		assert.ok(shown.includes(`fatal: unable to access '${elsewhere}/'`), shown);
+		assert.doesNotMatch(shown, /s3cret/u);
+	});
+
+	test("keeps the first three lines Git printed that hold anything, so its advice is not cut off", async () => {
+		const missing = join(makeTempDir("atomic-fetch-missing-"), "missing.git");
+		const shown = await fetchRefusal(missing, missing);
+		assert.equal(
+			shown,
+			`Failed to fetch base repository "${missing}": fatal: '${missing}' does not appear to be a git repository fatal: Could not read from remote repository. Please make sure you have the correct access rights`,
+		);
+	});
+});
+
 describe("snapshots base create --repo", () => {
 	test("checks the repository out even when the freshly mounted volume already holds files", async () => {
 		const source = makeSourceRepo();
