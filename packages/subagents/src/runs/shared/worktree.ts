@@ -281,16 +281,39 @@ export async function runGitChecked(cwd: string, args: string[], env: NodeJS.Pro
 	}
 	return result.stdout;
 }
+/**
+ * The default branch each repository's `origin` remote reported, by main repository root. Asking contacts the remote,
+ * so it is asked at most once per repository while this process runs; an answer that could not be had is not kept.
+ */
+const remoteDefaultBranches = new Map<string, Promise<string | undefined>>();
+function remoteDefaultBranch(mainRoot: string): Promise<string | undefined> {
+	let asked = remoteDefaultBranches.get(mainRoot);
+	if (asked === undefined) {
+		asked = askRemoteDefaultBranch(mainRoot);
+		remoteDefaultBranches.set(mainRoot, asked);
+	}
+	return asked;
+}
+async function askRemoteDefaultBranch(mainRoot: string): Promise<string | undefined> {
+	let answered = false;
+	try {
+		// Without an `origin` remote there is nothing to ask: `git remote show origin` would read "origin" as a path.
+		const remotes = await runGit(mainRoot, ["remote"], C_GIT_LOCALE_ENV);
+		if (remotes.status !== 0 || !remotes.stdout.split(/\r?\n/).includes("origin")) return undefined;
+		const remote = await runGit(mainRoot, ["remote", "show", "origin"], C_GIT_LOCALE_ENV);
+		if (remote.status !== 0) return undefined;
+		answered = true;
+		return remote.stdout.match(/^\s*HEAD branch:\s*(\S+)\s*$/m)?.[1];
+	} finally {
+		if (!answered) remoteDefaultBranches.delete(mainRoot);
+	}
+}
 async function originDefaultBranch(mainRoot: string): Promise<string | undefined> {
 	const symbolic = await runGit(mainRoot, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], C_GIT_LOCALE_ENV);
-	let branch =
+	const branch =
 		symbolic.status === 0 && symbolic.stdout.trim().startsWith("origin/")
 			? symbolic.stdout.trim().slice("origin/".length)
-			: undefined;
-	if (!branch) {
-		const remote = await runGit(mainRoot, ["remote", "show", "origin"], C_GIT_LOCALE_ENV);
-		branch = remote.status === 0 ? remote.stdout.match(/^\s*HEAD branch:\s*(\S+)\s*$/m)?.[1] : undefined;
-	}
+			: await remoteDefaultBranch(mainRoot);
 	if (!branch || branch === "(unknown)") return undefined;
 	const remoteRef = `refs/remotes/origin/${branch}`;
 	if (
