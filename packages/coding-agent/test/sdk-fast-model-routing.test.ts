@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
@@ -12,6 +12,7 @@ import {
 	type SimpleStreamOptions,
 } from "@bastani/atomic-ai/compat";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { removeTempDirectory } from "../../../test/helpers/runtime.js";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { CODEX_FAST_ROUTE_HEADER } from "../src/core/fast-model-routing-transport.ts";
 import { FAST_MODEL_SERVICE_TIER } from "../src/core/fast-model-variants.ts";
@@ -173,6 +174,13 @@ describe("createAgentSession fast model routing", () => {
 	let cwd: string;
 	let agentDir: string;
 	let registeredProviders: Array<{ registry: ModelRuntime; provider: string }>;
+	/** Every model runtime a test creates: their catalog refreshes read the agent directory until they settle. */
+	let runtimes: ModelRuntime[];
+	const createModelRuntime = async (options: Parameters<typeof ModelRuntime.create>[0]): Promise<ModelRuntime> => {
+		const runtime = await ModelRuntime.create(options);
+		runtimes.push(runtime);
+		return runtime;
+	};
 
 	beforeEach(() => {
 		tempDir = join(tmpdir(), `atomic-sdk-fast-route-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -181,16 +189,17 @@ describe("createAgentSession fast model routing", () => {
 		mkdirSync(cwd, { recursive: true });
 		mkdirSync(agentDir, { recursive: true });
 		registeredProviders = [];
+		runtimes = [];
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
 		vi.unstubAllGlobals();
 		for (const entry of registeredProviders.reverse()) {
 			entry.registry.unregisterProvider(entry.provider);
 		}
-		if (existsSync(tempDir)) {
-			rmSync(tempDir, { recursive: true, force: true });
-		}
+		// Registering or unregistering a provider refreshes the catalog, which reads the agent directory.
+		await Promise.all(runtimes.map((runtime) => runtime.whenRegistrationRefreshesSettled()));
+		if (existsSync(tempDir)) removeTempDirectory(tempDir);
 	});
 
 	it.each(["fast", "ultrafast"] as const)(
@@ -203,7 +212,7 @@ describe("createAgentSession fast model routing", () => {
 				refresh: "fake-refresh",
 				expires: Number.MAX_SAFE_INTEGER,
 			}));
-			const modelRuntime = await ModelRuntime.create({
+			const modelRuntime = await createModelRuntime({
 				credentials: authStorage,
 				modelsPath: null,
 				allowModelNetwork: false,
@@ -257,7 +266,7 @@ describe("createAgentSession fast model routing", () => {
 					.messages.findLast((entry) => entry.role === "assistant");
 				assert.equal(result?.role === "assistant" && result.provider, "openai-1");
 			} finally {
-				session.dispose();
+				await session.dispose();
 			}
 		},
 	);
@@ -292,7 +301,7 @@ describe("createAgentSession fast model routing", () => {
 					}
 				: { type: "api_key", key: "test-api-key" },
 		);
-		const modelRuntime = await ModelRuntime.create({
+		const modelRuntime = await createModelRuntime({
 			credentials: authStorage,
 			modelsPath: join(agentDir, "models.json"),
 			allowModelNetwork: false,
@@ -343,7 +352,7 @@ describe("createAgentSession fast model routing", () => {
 			const payload = await session.agent.onPayload?.(options.payload ?? { model: model.id }, model);
 			return { model: capturedModel, options: capturedOptions, payload };
 		} finally {
-			session.dispose();
+			await session.dispose();
 			builtInStreamSpy?.mockRestore();
 			if (!options.useBuiltInDispatch) {
 				modelRuntime.unregisterProvider(options.provider);
@@ -372,7 +381,7 @@ describe("createAgentSession fast model routing", () => {
 			availableModelIds: [baseModelId],
 			fastModelIds: [`${baseModelId}-fast`],
 		}));
-		const modelRuntime = await ModelRuntime.create({
+		const modelRuntime = await createModelRuntime({
 			credentials: authStorage,
 			modelsPath: join(agentDir, "models.json"),
 			allowModelNetwork: false,
@@ -408,7 +417,7 @@ describe("createAgentSession fast model routing", () => {
 			if (!message) throw new Error("Expected the Copilot turn to persist an assistant message");
 			return { body, headers, message };
 		} finally {
-			session.dispose();
+			await session.dispose();
 		}
 	}
 
@@ -459,7 +468,7 @@ describe("createAgentSession fast model routing", () => {
 			availableModelIds: [],
 			fastModelIds: [fastModelId],
 		}));
-		const modelRuntime = await ModelRuntime.create({
+		const modelRuntime = await createModelRuntime({
 			credentials: authStorage,
 			modelsPath: join(agentDir, "models.json"),
 			allowModelNetwork: false,
@@ -488,8 +497,11 @@ describe("createAgentSession fast model routing", () => {
 			sessionManager,
 			builtins: NO_BUILTINS,
 		});
-		await first.session.prompt("first turn");
-		first.session.dispose();
+		try {
+			await first.session.prompt("first turn");
+		} finally {
+			await first.session.dispose();
+		}
 
 		const persisted = sessionManager.buildSessionContext();
 		assert.deepEqual(persisted.model, { provider: "github-copilot", modelId: fastModelId });
@@ -514,7 +526,7 @@ describe("createAgentSession fast model routing", () => {
 				[fastModelId, fastModelId],
 			);
 		} finally {
-			resumed.session.dispose();
+			await resumed.session.dispose();
 		}
 	});
 
@@ -587,7 +599,7 @@ describe("createAgentSession fast model routing", () => {
 		const model = createModel("openai", "openai-responses");
 		const authStorage = AuthStorage.create(join(agentDir, "auth.json"));
 		await authStorage.modify("openai", async () => ({ type: "api_key", key: "test-api-key" }));
-		const modelRuntime = await ModelRuntime.create({
+		const modelRuntime = await createModelRuntime({
 			credentials: authStorage,
 			modelsPath: join(agentDir, "models.json"),
 			allowModelNetwork: false,
@@ -633,7 +645,7 @@ describe("createAgentSession fast model routing", () => {
 			// A normal model carries no route, so no tier is injected into an extension's options.
 			expect((capturedOptions as SimpleStreamOptions & { serviceTier?: string })?.serviceTier).toBeUndefined();
 		} finally {
-			session.dispose();
+			await session.dispose();
 			modelRuntime.unregisterProvider("openai");
 			registeredProviders = registeredProviders.filter(
 				(entry) => entry.registry !== modelRuntime || entry.provider !== "openai",
@@ -650,7 +662,7 @@ describe("createAgentSession fast model routing", () => {
 		};
 		const authStorage = AuthStorage.create(join(agentDir, "auth.json"));
 		await authStorage.modify("openai", async () => ({ type: "api_key", key: "test-api-key" }));
-		const modelRuntime = await ModelRuntime.create({
+		const modelRuntime = await createModelRuntime({
 			credentials: authStorage,
 			modelsPath: join(agentDir, "models.json"),
 			allowModelNetwork: false,
@@ -704,7 +716,7 @@ describe("createAgentSession fast model routing", () => {
 				service_tier: FAST_MODEL_SERVICE_TIER,
 			});
 		} finally {
-			session.dispose();
+			await session.dispose();
 		}
 	});
 
@@ -716,7 +728,7 @@ describe("createAgentSession fast model routing", () => {
 		async (echoedTier, multiplier) => {
 			const authStorage = AuthStorage.create(join(agentDir, "auth.json"));
 			await authStorage.modify("xai", async () => ({ type: "api_key", key: "test-api-key" }));
-			const modelRuntime = await ModelRuntime.create({
+			const modelRuntime = await createModelRuntime({
 				credentials: authStorage,
 				modelsPath: join(agentDir, "models.json"),
 				allowModelNetwork: false,
@@ -778,7 +790,7 @@ describe("createAgentSession fast model routing", () => {
 				expect(capturedPayload).toMatchObject({ model: "grok-4.7", service_tier: FAST_MODEL_SERVICE_TIER });
 				expect(result.usage.cost.input).toBeCloseTo(base.cost.input * 0.1 * multiplier);
 			} finally {
-				session.dispose();
+				await session.dispose();
 			}
 		},
 	);
@@ -801,7 +813,7 @@ describe("createAgentSession fast model routing", () => {
 			type: "api_key",
 			key: `header.${tokenPayload}.signature`,
 		}));
-		const modelRuntime = await ModelRuntime.create({
+		const modelRuntime = await createModelRuntime({
 			credentials: authStorage,
 			modelsPath: join(agentDir, "models.json"),
 			allowModelNetwork: false,
@@ -871,7 +883,7 @@ describe("createAgentSession fast model routing", () => {
 			expect(capturedHeaders?.get(CODEX_FAST_ROUTE_HEADER)).toBeNull();
 			expect(capturedPayload).toMatchObject({ model: baseModelId, service_tier: FAST_MODEL_SERVICE_TIER });
 		} finally {
-			session.dispose();
+			await session.dispose();
 		}
 	});
 });
