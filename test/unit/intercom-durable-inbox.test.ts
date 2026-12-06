@@ -177,18 +177,53 @@ test("messages that arrive together while each save is slow are all confirmed wi
 	);
 }, 30_000);
 
-test("an arriving message is settled unsaved, not left waiting, when reading the session to save it fails", async () => {
+test("a message whose save failed is saved again before the messages that arrived after it, and shown first", async () => {
+	const entries: SessionEntry[] = [];
+	let failures = 1;
+	const inbox = new DurableInbox({
+		durable: () => true,
+		entries: () => entries,
+		appendHandled: async () => {},
+		append: async (records) => {
+			if (failures > 0) {
+				failures--;
+				throw new Error("database is locked");
+			}
+			entries.push(...records.map(inboxEntry));
+		},
+	});
+	const settled: string[] = [];
+	const connection = {};
+	const first = inbox.receive(peer, message("m1"), undefined, () => {}, connection);
+	// m2 arrives while m1's save is failing.
+	await Promise.resolve();
+	const second = inbox.receive(peer, message("m2"), undefined, () => {}, connection);
+	const noted = (id: string) => (arrival: string) => {
+		settled.push(`${id} ${arrival}`);
+		return arrival;
+	};
+	const outcomes = await Promise.all([first.then(noted("m1")), second.then(noted("m2"))]);
+	assert.deepEqual(outcomes, ["fresh", "fresh"]);
+	assert.deepEqual(settled, ["m1 fresh", "m2 fresh"], "m1 is shown before m2");
+	assert.deepEqual(
+		entries.map((entry) => (entry as { data: IntercomInboxRecord }).data.message.id),
+		["m1", "m2"],
+		"m1 is saved before m2",
+	);
+});
+
+test("an arriving message is settled unsaved, not left waiting, when reading the session to save it keeps failing", async () => {
 	const acks: string[] = [];
 	let stale = true;
 	const inbox = new DurableInbox({
 		durable: () => true,
 		entries: () => {
-			if (!stale) return [];
-			stale = false;
-			throw new Error("This extension ctx is stale after session replacement or reload.");
+			if (stale) throw new Error("This extension ctx is stale after session replacement or reload.");
+			return [];
 		},
 		appendHandled: async () => {},
 		append: async () => {},
+		retryDelaysMs: [10, 10],
 	});
 	const settled = await Promise.race([
 		inbox.receive(peer, message("stale"), undefined, () => acks.push("stale")),
@@ -196,8 +231,45 @@ test("an arriving message is settled unsaved, not left waiting, when reading the
 	]);
 	assert.equal(settled, "unsaved");
 	assert.equal(acks.length, 0, "a message that was not saved is not confirmed");
+	stale = false;
 	assert.equal(await inbox.receive(peer, message("later"), undefined, () => acks.push("later")), "fresh");
 	assert.equal(acks.join(), "later", "the inbox goes on saving what arrives after");
+});
+
+test("a connection whose save keeps failing ends, and nothing else that came on it is saved ahead of what failed", async () => {
+	const entries: SessionEntry[] = [];
+	let failing = true;
+	let appends = 0;
+	const ended: object[] = [];
+	const inbox = new DurableInbox({
+		durable: () => true,
+		entries: () => entries,
+		appendHandled: async () => {},
+		append: async (records) => {
+			appends++;
+			if (failing) throw new Error("disk full");
+			entries.push(...records.map(inboxEntry));
+		},
+		endConnection: (connection) => ended.push(connection),
+		retryDelaysMs: [10, 10],
+	});
+	const lost = {};
+	const next = {};
+	const first = inbox.receive(peer, message("m1"), undefined, () => {}, lost);
+	await Promise.resolve();
+	const second = inbox.receive(peer, message("m2"), undefined, () => {}, lost);
+	assert.deepEqual(await Promise.all([first, second]), ["unsaved", "unsaved"]);
+	assert.deepEqual(ended, [lost], "the connection they came on ends once");
+	failing = false;
+	const attempts = appends;
+	assert.equal(await inbox.receive(peer, message("m3"), undefined, () => {}, lost), "unsaved");
+	assert.equal(appends, attempts, "a later arrival on the ended connection is not saved");
+	assert.equal(await inbox.receive(peer, message("m1"), undefined, () => {}, next), "fresh");
+	assert.deepEqual(
+		entries.map((entry) => (entry as { data: IntercomInboxRecord }).data.message.id),
+		["m1"],
+		"the next connection's arrivals are saved",
+	);
 });
 
 test("a message is shown once by id whichever of the idle flush, foreground detach or terminal barrier takes it (#3761)", () => {
