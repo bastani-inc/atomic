@@ -616,8 +616,18 @@ test("a compaction's drop in the heap doesn't hide growth: D4 fits it between th
 	assert.equal(fitted?.heapGrowth, 5);
 	assert.match(
 		fitted?.detail ?? "",
-		/growth \+5\.0 MB\/min from minute 3, fitted between the main session's 2 compactions/,
+		/growth \+5\.0 MB\/min from minute 3, fitted between the main session's 2 compactions in these minutes/,
 	);
+
+	// Two compactions between the same two samples are two compactions, though they make one step between segments.
+	const twoAtOnce = [6.3, 6.6].map((minute) => minute * 60_000);
+	const twoAtOnceHeap = minutes.map((minute) => ({
+		minute,
+		at: minute * 60_000,
+		heapUsedBytes: (150 - 18 * twoAtOnce.filter((at) => at <= minute * 60_000).length) * MB,
+	}));
+	const both = judge(evidence({ heap: twoAtOnceHeap, compactionTimes: twoAtOnce })).find((r) => r.name === "D4");
+	assert.match(both?.detail ?? "", /fitted between the main session's 2 compactions in these minutes/);
 
 	// The same compactions without growth: each segment is flat, and the drops don't make it negative or failing.
 	const flat = minutes.map((minute) => ({
@@ -647,7 +657,7 @@ test("a compaction's drop in the heap doesn't hide growth: D4 fits it between th
 	assert.match(everyMinute?.detail ?? "", /compacted between every two heap samples/);
 });
 
-test("the nightly fails when its heap growth is more than 50% above the median of the last 7 nights", () => {
+test("the nightly fails when its heap growth is above the larger of 150% of the last 7 nights' median and that median plus 0.5", () => {
 	const growthOf = (perMinute: number) =>
 		[3, 4, 5, 6, 7, 8, 9, 10].map((minute) => ({
 			minute,
@@ -667,9 +677,15 @@ test("the nightly fails when its heap growth is more than 50% above the median o
 	assert.equal(rising?.pass, false);
 	assert.match(
 		rising?.detail ?? "",
-		/\+2\.5 MB\/min is more than 50% above the median of the last 7 nights, \+1\.5 MB\/min \(limit \+2\.3\)/,
+		/\+2\.5 MB\/min is above the limit the last 7 nights set, \+2\.3 MB\/min: the larger of 150% of their median, \+1\.5 MB\/min, and that median plus 0\.5/,
 	);
 	assert.equal(d4(2.2, nights)?.pass, true);
+
+	// With a median of 0.5, the limit is 0.5 + 0.5 = 1 (more than 150% of it), and a night at the limit passes.
+	const halves = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5];
+	assert.deepEqual(heapTrendLimit(halves), { median: 0.5, limit: 1 });
+	assert.equal(d4(1, halves)?.pass, true);
+	assert.equal(d4(1.25, halves)?.pass, false);
 
 	// Only the last 7 nights count, and a median near zero still allows 0.5 MB a minute of noise.
 	assert.deepEqual(heapTrendLimit([0, 0, 0, 0, ...nights]), { median: 1.5, limit: 2.25 });

@@ -75,8 +75,9 @@ Options:
   --context-window N  The scripted model's context window in tokens, 32768-10000000 (default 65536). The model
                     reports about one token per 4 bytes of each request, and Atomic compacts a session's context
                     as it nears the window. With 200000 or fewer, the main session must compact at least once
-  --heap-history FILE  JSON lines of earlier nightly runs' D4 growth. With 7 or more, D4 also fails when this
-                    run grows more than 50% above their median. A run whose D4 passes adds its line
+  --heap-history FILE  JSON lines of earlier nightly runs' D4 growth. Once it holds 7, D4 also fails when this
+                    run grows faster than the larger of 150% of the last 7's median and that median plus
+                    0.5 MB/min; a run at that limit passes. A run whose D4 passes adds its line
   --seed N          Seed for the imported history and the model's choices, 0-2147483647 (default 1)
   --keep            Keep the run's temporary folder (the Atomic home and the imported sessions)
   -h, --help        Show this help

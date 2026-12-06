@@ -501,7 +501,8 @@ function checkHeap(evidence: Evidence, bounds: Bounds): CheckResult {
 			detail: `heap samples after a full collection in only ${minutes} different minutes from minute ${bounds.heapFromMinute} on; 3 are needed`,
 		};
 	const growth = slopeWithinSegments(points);
-	const segments = new Set(points.map((point) => point.segment)).size;
+	const sampledAt = samples.map((sample) => sample.at);
+	const compacted = compactions.filter((at) => at > Math.min(...sampledAt) && at <= Math.max(...sampledAt)).length;
 	if (growth === undefined)
 		return {
 			name: "D4",
@@ -519,7 +520,8 @@ function checkHeap(evidence: Evidence, bounds: Bounds): CheckResult {
 				? `; ${evidence.heapHistory.length} of ${HEAP_TREND_NIGHTS} nights recorded for the trend`
 				: ""
 			: growth > trend.limit
-				? `; ${signed(growth)} MB/min is more than 50% above the median of the last ${HEAP_TREND_NIGHTS} nights, ${signed(trend.median)} MB/min (limit ${signed(trend.limit)})`
+				? `; ${signed(growth)} MB/min is above the limit the last ${HEAP_TREND_NIGHTS} nights set, ${signed(trend.limit)} MB/min: ` +
+					`the larger of 150% of their median, ${signed(trend.median)} MB/min, and that median plus 0.5`
 				: `; median of the last ${HEAP_TREND_NIGHTS} nights ${signed(trend.median)} MB/min (limit ${signed(trend.limit)})`;
 	return {
 		name: "D4",
@@ -529,7 +531,9 @@ function checkHeap(evidence: Evidence, bounds: Bounds): CheckResult {
 		detail:
 			`heap after a full collection ${shown.map((point) => (point === undefined ? "…" : `m${point.x} ${point.y.toFixed(0)} MB`)).join(", ")}; ` +
 			`growth ${signed(growth)} MB/min from minute ${bounds.heapFromMinute}` +
-			(segments > 1 ? `, fitted between the main session's ${segments - 1} compactions` : "") +
+			(compacted > 0
+				? `, fitted between the main session's ${compacted} compaction${compacted === 1 ? "" : "s"} in these minutes`
+				: "") +
 			` (bound ${bound.toFixed(1)}: ${bounds.heapMbPerMinutePer100Subagents} per 100 subagents, and at least that for fewer)` +
 			trendText,
 	};
