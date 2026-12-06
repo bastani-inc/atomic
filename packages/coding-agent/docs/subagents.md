@@ -225,6 +225,8 @@ For the full panel layout, keybindings, and slash-command routing, see [Manage b
 
 Use `pause`, `quit`, and `resume` to control subagent runs. The `id` parameter accepts a child ID (`<runId>:<index>`), task ID, Intercom name, or single-child run ID.
 
+A subagent gets a new task ID each time it's resumed or woken. Any task ID it has run as still targets it, and the action applies to the task it runs as now. Task numbers start again when Atomic restarts, so a task ID from before a restart can also name another subagent. A subagent whose current task has that ID takes precedence. If no current task has it and more than one subagent ran as it earlier, the call fails, lists their child IDs, and changes nothing. Use the child ID when you aren't sure. `wait` works differently: it reports only the task you name, even after the subagent moved on to a newer task.
+
 The following examples show common run-control calls:
 
 ```ts
@@ -245,7 +247,7 @@ subagent({
 
 Replace the following:
 
-- `CHILD_ID`: The subagent's child ID, task ID, or Intercom name.
+- `CHILD_ID`: The subagent's child ID, any task ID it has run as, or its Intercom name.
 
 Run control follows these rules:
 
