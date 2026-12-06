@@ -114,6 +114,7 @@ Every backend turns an answer into one `SnapshotStoreError` code, so a caller ca
 | The bucket or container doesn't exist (`NoSuchBucket`, `ContainerNotFound`, a GCS "bucket does not exist") | `storage-not-found` | No |
 | The object doesn't exist | `not-found` | No |
 | HTTP 429 or 503, or a throttling error code | `throttled` | Yes |
+| HTTP 507 (Insufficient Storage) from any store, or an S3-compatible server's storage-full or quota code (MinIO `XMinioStorageFull` and `XMinioAdminBucketQuotaExceeded`, Ceph `InsufficientCapacity` and `QuotaExceeded`) | `no-space`, naming the storage and saying to free space in it or raise its quota | No |
 | Any other HTTP 5xx except 501, HTTP 408, an S3 `RequestTimeout`, or no answer at all | `unreachable` | Yes, unless the failure isn't transient |
 | HTTP 501, or a 4xx that no other code covers (for example S3 `InvalidPart` or `MalformedXML`) | `request-rejected` | No |
 | An S3 part that rejects the checksum header after its multipart upload accepted it, on a one-pass stream that can't restart | `request-rejected` | Yes: later uploads through the same store send no checksum header |

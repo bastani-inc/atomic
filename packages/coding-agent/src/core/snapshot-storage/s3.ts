@@ -30,11 +30,13 @@ import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } f
 import { HostCredentialManager } from "./credentials.js";
 import {
 	describeSnapshotStorageOperation,
+	isS3StorageFullAnswer,
 	knownRejectionCode,
 	refusalCause,
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotStoreError,
 	snapshotEndpointOrigin,
+	storageFullError,
 } from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
@@ -1143,6 +1145,16 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				hint: `Verify your AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, or AWS_PROFILE credentials. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 				retryable: false,
 				cause: error,
+			});
+		}
+		if (isS3StorageFullAnswer(status, code)) {
+			return storageFullError({
+				service: "S3",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				errorCode: code,
 			});
 		}
 		if (status === 403 || code === "AccessDenied") {

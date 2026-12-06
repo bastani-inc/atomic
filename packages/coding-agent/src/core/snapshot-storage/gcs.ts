@@ -35,6 +35,7 @@ import {
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
 	SnapshotStoreError,
 	snapshotEndpointOrigin,
+	storageFullError,
 } from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
@@ -537,6 +538,16 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 						: `Check Google Application Default Credentials or run \`gcloud auth application-default login\`. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 				retryable: this.hostCredentials !== undefined,
 				cause: error,
+			});
+		}
+		if (status === 507) {
+			return storageFullError({
+				service: "GCS",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				errorCode: undefined,
 			});
 		}
 		if (status === 403) {

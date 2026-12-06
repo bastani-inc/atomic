@@ -41,6 +41,7 @@ import {
 	SnapshotConfigError,
 	SnapshotStoreError,
 	snapshotEndpointOrigin,
+	storageFullError,
 } from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
@@ -830,6 +831,16 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 						: `Sign in with \`az login\`, configure DefaultAzureCredential (managed identity, workload identity, or AZURE_* env vars), or check ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 				retryable: this.hostCredentials !== undefined,
 				cause: error,
+			});
+		}
+		if (status === 507) {
+			return storageFullError({
+				service: "Azure Blob Storage",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				errorCode: code,
 			});
 		}
 		if (status === 403 && code === "AuthorizationFailure") {

@@ -40,6 +40,18 @@ const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = {
 };
 
 /**
+ * The codes S3-compatible servers send when their storage is full or over its quota: MinIO's `XMinioStorageFull`
+ * (HTTP 507) and `XMinioAdminBucketQuotaExceeded` (HTTP 400), and Ceph's `InsufficientCapacity` (HTTP 507) and
+ * `QuotaExceeded` (HTTP 403).
+ */
+const S3_STORAGE_FULL_CODES: ReadonlySet<string> = new Set([
+	"XMinioStorageFull",
+	"XMinioAdminBucketQuotaExceeded",
+	"InsufficientCapacity",
+	"QuotaExceeded",
+]);
+
+/**
  * Service error codes that name why a request was refused. Only these appear in a `request-rejected` message; any
  * other code a service sends stays out of it.
  */
@@ -77,7 +89,13 @@ const KNOWN_REJECTION_CODES: ReadonlySet<string> = new Set([
 	"UnsupportedHeader",
 	"UnsupportedHttpVerb",
 	"UnsupportedQueryParameter",
+	...S3_STORAGE_FULL_CODES,
 ]);
+
+/** Whether an S3 answer says the storage is full or over its quota: HTTP 507 or a code that says so. */
+export function isS3StorageFullAnswer(statusCode: number | undefined, errorCode: string | undefined): boolean {
+	return statusCode === 507 || (errorCode !== undefined && S3_STORAGE_FULL_CODES.has(errorCode));
+}
 
 /** The service error code to show in a refusal message, or undefined when it isn't a known one. */
 export function knownRejectionCode(code: string | undefined): string | undefined {
@@ -130,7 +148,8 @@ export function snapshotEndpointOrigin(endpoint: string): string {
  * - `invalid-key`: object key, prefix, hash, or identifier is malformed or escapes the configured prefix.
  * - `request-rejected`: the service refused the request as sent (an unclassified HTTP 4xx, or 501); sending it again won't help.
  * - `storage-not-found`: the bucket or container named by the storage URL does not exist or isn't visible.
- * - `no-space`: the disk that holds `file://` snapshot storage is full.
+ * - `no-space`: the disk that holds `file://` snapshot storage is full, or a cloud store answered that it is full or
+ *   over its quota (HTTP 507, or an S3-compatible server's code for it).
  * - `invalid-setting`: invalid runtime option or tuning argument (such as non-positive `publishSnapshot` `concurrency` or negative `graceSeconds`).
  * - `size-limit-exceeded`: payload exceeds a backend or credential-mode size limit (such as S3 `aws-presigned` 5 GiB single-PUT limit).
  * - `gc-active`: another collector currently holds a non-expired garbage collection lock.
@@ -337,6 +356,40 @@ export class SnapshotStoreError extends Error {
 		this.key = init.key;
 		this.operation = init.operation;
 	}
+}
+
+/**
+ * The error for a cloud store that answered that it is full or over its quota. Sending the request again won't help
+ * until space is freed or the quota raised, so it is never retried. Like a refusal, it names the HTTP status and a
+ * known code, and never repeats the service's own message.
+ */
+export function storageFullError(init: {
+	readonly service: string;
+	readonly storageUrl: string;
+	readonly key: string | undefined;
+	readonly operation: string;
+	readonly statusCode: number | undefined;
+	readonly errorCode: string | undefined;
+}): SnapshotStoreError {
+	const shownCode = knownRejectionCode(init.errorCode);
+	return new SnapshotStoreError({
+		code: "no-space",
+		storageUrl: init.storageUrl,
+		key: init.key,
+		operation: init.operation,
+		statusCode: init.statusCode,
+		summary:
+			`The ${init.service} storage ${init.storageUrl} is full or over its quota: it answered HTTP ${init.statusCode ?? "error"}` +
+			`${shownCode === undefined ? "" : ` ${shownCode}`} while ${describeSnapshotStorageOperation(init.operation)}` +
+			`${init.key === undefined ? "" : ` "${init.key}"`}`,
+		hint:
+			"Free space in that storage or raise its quota, then save again; until then, trying again fails the same way. " +
+			"A save that stopped partway leaves the chunks it already stored; `atomic snapshots collect` deletes them once they " +
+			"are older than its grace period (1 hour by default), or right away with " +
+			"`atomic snapshots collect --grace 0 --no-active-writers` while nothing else saves to this storage.",
+		retryable: false,
+		cause: refusalCause(init.service, init.statusCode, init.errorCode),
+	});
 }
 
 export function isSnapshotStoreError(error: unknown): error is SnapshotStoreError {
