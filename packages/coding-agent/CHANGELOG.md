@@ -27,6 +27,7 @@
 
 ### Fixed
 
+- The engine checks the subagents its host shows once per change to the task list instead of twice, which halves that work when many background subagents report progress ([#7161](https://github.com/bastani-inc/atomic/pull/7161))
 - An event that no extension listens to, such as each streamed `message_update` of a model reply, no longer goes through the extension dispatch. With 200 subagents streaming, the engine handled about 5% more model output in the same time, and its slowest event-loop delays fell from 45–69 ms to 32–53 ms ([#7184](https://github.com/bastani-inc/atomic/pull/7184))
 - `atomic -p` prints the answer of a run that waits for a subagent, not a reply to that subagent's completion notice. When `subagent wait` had already returned the subagent's result, its notice still started one more turn after the answer ("nothing new to add"), and print mode printed that reply. The notice now joins the chat without starting a turn, and print mode skips notices that arrive after the answer ([#7177](https://github.com/bastani-inc/atomic/issues/7177))
 - A `git` on PATH that is a symbolic link loop counts as no git, as it does in a shell, so Atomic and agent shells use a later git on PATH instead of failing with `ELOOP`. A PATH directory that can't be read, for example with `EIO`, no longer makes every `bash` and `powershell` tool call fail; Atomic still reports it when it picks the git it runs itself
