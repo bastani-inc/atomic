@@ -671,8 +671,8 @@ export class DeliveredMessageCache {
 	 * Answers for what this cache can read: resolves once the open batch's writes are durable, or rejects when its commit
 	 * failed; undefined when no batch is open, since every record a lookup can find is then committed. A message
 	 * forwarded or confirmed on a decision this cache made waits for it first. A writer takes the answer in the same turn
-	 * as its write and may await it later; asked after that write's batch ended it is undefined even when the batch
-	 * failed, because the failed write was rolled back and a lookup no longer finds it.
+	 * as its write and may await it later. Asked after that write's batch ended, it is undefined even when the batch
+	 * failed, and a lookup cannot tell the writer either: another write of the same message may have recorded it again.
 	 */
 	durable(): Promise<void> | undefined {
 		return this.batch?.committed;

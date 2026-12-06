@@ -184,11 +184,7 @@ test("after a failed commit, a writer's answer taken with its write still report
 			/disk I\/O error/,
 			"the answer a writer took with its write reports the failure, however late it is awaited",
 		);
-		assert.equal(
-			cache.lookup("rolled-back", "signature-rolled-back"),
-			"miss",
-			"the failed write is gone, so a writer asking after its batch ended looks its record up",
-		);
+		assert.equal(cache.lookup("rolled-back", "signature-rolled-back"), "miss", "the failed batch was rolled back");
 
 		assert.equal(cache.lookup("kept", "signature-kept"), "match");
 		assert.equal(cache.durable(), undefined, "every record a lookup can find is committed");
