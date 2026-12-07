@@ -17,7 +17,9 @@ import {
 	isSnapshotStoreError,
 	openSnapshotObjectStore,
 	type SnapshotObjectStore,
+	SnapshotStoreError,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import { admitLocalBaseImage } from "../../packages/coding-agent/src/core/snapshots/base-image.js";
 import {
 	formatHeadAdvancedMessage,
@@ -413,6 +415,34 @@ describe("a save whose head swap may have landed though it failed", () => {
 		assert.equal(report.saved, true);
 		assert.ok(report.saved && report.generation === 2);
 	});
+});
+
+describe("a save whose head swap storage refused", () => {
+	for (const code of ["access-denied", "credentials-missing", "credentials-invalid", "credentials-expired"] as const) {
+		test(`drops its save-in-progress record when storage answers ${code}, since the head is as it was`, async () => {
+			const env = await savedChain();
+			const { stateDir } = await resolveWorktreeStateDir(env.sandbox.imageDir, env.mountA);
+			writeImageBlock(env.imageA, BLOCK * 6, 0xbc);
+			const refusal = new SnapshotStoreError({
+				code,
+				storageUrl: env.sandbox.storeUrl,
+				summary: "Storage refused the request",
+				hint: "Check the storage credentials.",
+				retryable: false,
+				operation: "compareAndSwapHead",
+			});
+			const swap = vi.spyOn(LocalSnapshotObjectStore.prototype, "compareAndSwapHead").mockRejectedValue(refusal);
+			try {
+				const saved = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+				assert.ok(!saved.saved && isSnapshotError(saved.error));
+				assert.equal(saved.error.code, code);
+				assert.equal(swap.mock.calls.length > 0, true, "the save got as far as the head swap");
+			} finally {
+				swap.mockRestore();
+			}
+			assert.equal(existsSync(pendingSaveMarkerPath(stateDir)), false);
+		});
+	}
 });
 
 describe("a base cache stamp that can't be written", () => {
