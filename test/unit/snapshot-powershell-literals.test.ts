@@ -23,7 +23,8 @@ const QUOTED_PATH = "C:\\work\\it's \u2018odd\u2019 \u201alow\u201b; Write-Outpu
 
 /**
  * The single-quoted string at `start` of `text`, as PowerShell's tokenizer reads it: any of the five single quotes
- * opens and closes it, and two of them in a row stand for the first one. Returns what it holds and where it ends.
+ * opens and closes it, and two of them in a row stand for the second one (the first is dropped). Returns what it holds
+ * and where it ends.
  */
 function readSingleQuoted(text: string, start: number): { readonly value: string; readonly end: number } {
 	assert.ok(SINGLE_QUOTES.includes(text[start]!), `no quote at ${start}: ${text.slice(start, start + 20)}`);
@@ -34,7 +35,7 @@ function readSingleQuoted(text: string, start: number): { readonly value: string
 		const c = text[i]!;
 		if (SINGLE_QUOTES.includes(c)) {
 			if (i + 1 < text.length && SINGLE_QUOTES.includes(text[i + 1]!)) {
-				value += c;
+				value += text[i + 1]!;
 				i += 2;
 				continue;
 			}
