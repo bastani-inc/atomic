@@ -989,7 +989,7 @@ describe("atomic snapshots status", () => {
 		assert.equal(status.code, 0, status.err.join("\n"));
 		assert.ok(
 			status.out.includes(
-				"Removed setting (snapshots.fullEvery, global): `snapshots.fullEvery` was removed in 0.11.0; every disk-image snapshot diffs against its prepared base directly.",
+				"Removed setting (snapshots.fullEvery, global): `snapshots.fullEvery` was removed in 0.11.0; with Atomic's own mount on Linux and macOS a save usually adds a layer on the last save and starts a new diff against the base automatically (pass `--full` to `atomic snapshots save` to store one diff against the base).",
 			),
 			status.out.join("\n"),
 		);
