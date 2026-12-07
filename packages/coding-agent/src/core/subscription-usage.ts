@@ -598,6 +598,18 @@ async function resolveAccountUsage(
 
 	const cache = cacheForRuntime(runtime);
 	if (!options.observedOnly && !offline && kind !== "openai-direct") {
+		let postPersist:
+			| {
+					readonly observedAt: number;
+					readonly result: UsageFetchResult;
+					readonly cacheKey: string;
+					readonly fetchKind: UsageProvider;
+					readonly writeMatch: UsageAccountKeyMatch | undefined;
+					readonly requestPersistable: boolean;
+					readonly cachedEntry?: { observedAt: number; result: UsageFetchResult; persisted: boolean };
+			  }
+			| undefined;
+		const liveDeadline = Number.isFinite(liveBudgetMs) ? performance.now() + liveBudgetMs : Number.POSITIVE_INFINITY;
 		try {
 			fetched = await withProviderTimeout(
 				options.timeoutMs ?? USAGE_TIMEOUT_MS,
@@ -703,27 +715,18 @@ async function resolveAccountUsage(
 						? `stored:${initialContext.authGeneration}:${storageIdentity ?? "unstamped"}`
 						: `ephemeral:${status.source ?? "unknown"}:${initialContext.authGeneration}`;
 					const cacheKey = subscriptionCredentialKey(fetchKind, `${token}\0${loginScope}`);
-					const persistObservation = async (observedAt: number, result: UsageFetchResult): Promise<boolean> => {
-						if (!store || !requestPersistable || result.status !== "ready" || !hasFigures(result)) return false;
-						const check = await bindingStillValid(fetchKind);
-						if (!check.valid) return false;
-						const { status: _status, ...details } = result;
-						const wrote = await attempt(
-							async (storeSignal) => {
-								const key = await runtime[readUsageAccountKey](provider, fetchKind, storeSignal, writeMatch);
-								if (!key) return false;
-								await store.write(key, { observedAt, details });
-								return true;
-							},
-							persistWaitMs,
-							signal,
-						);
-						return wrote === true;
-					};
 					const cached = cache.get(cacheKey);
 					if (cached && Date.now() - cached.observedAt < Math.min(options.maxAgeMs ?? CACHE_MS, RETAIN_CACHE_MS)) {
 						if (!cached.persisted && store && requestPersistable) {
-							cached.persisted = await persistObservation(cached.observedAt, cached.result);
+							postPersist = {
+								observedAt: cached.observedAt,
+								result: cached.result,
+								cacheKey,
+								fetchKind,
+								writeMatch,
+								requestPersistable,
+								cachedEntry: cached,
+							};
 						}
 						return { observedAt: cached.observedAt, result: cached.result };
 					}
@@ -759,6 +762,17 @@ async function resolveAccountUsage(
 							reportedAccount = id;
 						},
 					);
+					const observedAt = Date.now();
+					// Preserve a completed provider result even if optional post-fetch identity recording or persistence runs
+					// out of the outer budget.
+					postPersist = {
+						observedAt,
+						result,
+						cacheKey,
+						fetchKind,
+						writeMatch,
+						requestPersistable,
+					};
 					if (reportedAccount && requestPersistable && acceptsReportedAccount(fetchKind, currentSnapshot)) {
 						await runtime[recordUsageAccountIdentity](
 							provider,
@@ -775,29 +789,60 @@ async function resolveAccountUsage(
 						const identity = await fetchClaudeAccountIdentity(token, signal, options.fetch);
 						if (identity) await runtime[recordUsageAccountIdentity](provider, token, identity, signal);
 					}
-					const observedAt = Date.now();
-					if (!signal.aborted) {
-						const persisted = await persistObservation(observedAt, result);
-						const postCheck = await bindingStillValid(fetchKind);
-						if (postCheck.valid) {
-							for (const [id, entry] of cache)
-								if (observedAt - entry.observedAt >= RETAIN_CACHE_MS) cache.delete(id);
-							cache.set(cacheKey, { observedAt, result, persisted });
-						}
-					}
 					return { observedAt, result };
 				},
 				"Subscription usage",
 			);
 		} catch (error) {
 			options.signal?.throwIfAborted();
-			fetched = {
-				observedAt: Date.now(),
-				result: {
-					status: "failed",
-					reason: error instanceof Error && error.name === "TimeoutError" ? "timeout" : "request_failed",
-				},
-			};
+			if (postPersist && !postPersist.cachedEntry && error instanceof Error && error.name === "TimeoutError") {
+				fetched = { observedAt: postPersist.observedAt, result: postPersist.result };
+			} else {
+				postPersist = undefined;
+				fetched = {
+					observedAt: Date.now(),
+					result: {
+						status: "failed",
+						reason: error instanceof Error && error.name === "TimeoutError" ? "timeout" : "request_failed",
+					},
+				};
+			}
+		}
+		if (postPersist) {
+			options.signal?.throwIfAborted();
+			const { observedAt, result, cacheKey, fetchKind, writeMatch, requestPersistable, cachedEntry } = postPersist;
+			const remainingMs = Number.isFinite(liveDeadline)
+				? Math.max(0, Math.floor(liveDeadline - performance.now()))
+				: persistWaitMs;
+			const persistBudget = Math.min(persistWaitMs, remainingMs);
+			let persisted = false;
+			if (store && requestPersistable && result.status === "ready" && hasFigures(result) && persistBudget > 0) {
+				const check = await bindingStillValid(fetchKind);
+				if (check.valid) {
+					const { status: _status, ...details } = result;
+					persisted =
+						(await attempt(
+							async (storeSignal) => {
+								const key = await runtime[readUsageAccountKey](provider, fetchKind, storeSignal, writeMatch);
+								if (!key) return false;
+								await store.write(key, { observedAt, details });
+								return true;
+							},
+							persistBudget,
+							options.signal,
+						)) === true;
+					options.signal?.throwIfAborted();
+				}
+			}
+			if (cachedEntry) {
+				if (persisted) cachedEntry.persisted = true;
+			} else {
+				const postCheck = await bindingStillValid(fetchKind);
+				if (postCheck.valid) {
+					for (const [id, entry] of cache) if (observedAt - entry.observedAt >= RETAIN_CACHE_MS) cache.delete(id);
+					cache.set(cacheKey, { observedAt, result, persisted });
+				}
+			}
 		}
 	}
 

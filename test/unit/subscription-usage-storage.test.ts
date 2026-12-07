@@ -1180,3 +1180,61 @@ test("online loadAccountUsage caps hung storage so live fetches still succeed (#
 		await f.close();
 	}
 });
+
+test("best-effort persistence after a slow live fetch never turns completed provider figures into a timeout (#6849)", async () => {
+	const f = await fixture();
+	const { credentials, runtime } = await f.openRuntime();
+	vi.stubEnv("ATOMIC_OFFLINE", "0");
+	await credentials.modify(
+		"anthropic",
+		async (current) => current && { ...current, usageObservationId: randomUUID() },
+	);
+	const readEntered = Promise.withResolvers<void>();
+	const fetchEntered = Promise.withResolvers<void>();
+	const writeEntered = Promise.withResolvers<void>();
+	const hungRead = vi.spyOn(f.store, "read").mockImplementation(() => {
+		readEntered.resolve();
+		return new Promise(() => {});
+	});
+	const hungWrite = vi.spyOn(f.store, "write").mockImplementation(() => {
+		writeEntered.resolve();
+		return new Promise(() => {});
+	});
+	const slowFetch = Object.assign(async (input: unknown, init?: RequestInit) => {
+		if (!String(input).endsWith("/api/oauth/usage")) return new Response(null, { status: 404 });
+		fetchEntered.resolve();
+		await new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(resolve, 2_800);
+			init?.signal?.addEventListener(
+				"abort",
+				() => {
+					clearTimeout(timer);
+					reject(init.signal?.reason);
+				},
+				{ once: true },
+			);
+		});
+		return Response.json({ seven_day: { utilization: 42, resets_at: null } });
+	}, fetch);
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	try {
+		const call = loadAccountUsage(runtime, "anthropic", undefined, { maxAgeMs: 0, fetch: slowFetch });
+		await readEntered.promise;
+		await vi.advanceTimersByTimeAsync(2_000);
+		await fetchEntered.promise;
+		await vi.advanceTimersByTimeAsync(2_800);
+		await writeEntered.promise;
+		// Only 200 ms remain of the default 5 s budget: hung persistence must time out without discarding the live result.
+		await vi.advanceTimersByTimeAsync(200);
+		const usage = await call;
+		assert.equal(usage.status, "ready", JSON.stringify(usage));
+		assert.equal(usage.source, "live");
+		assert.equal(usage.windows[0]?.usedPercent, 42);
+	} finally {
+		vi.useRealTimers();
+		vi.unstubAllEnvs();
+		hungRead.mockRestore();
+		hungWrite.mockRestore();
+		await f.close();
+	}
+});
