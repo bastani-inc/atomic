@@ -232,6 +232,12 @@ describe.runIf(process.platform === "linux")("room checks for an image folder st
 		stub.backing.set("/sys/block/loop5/loop/backing_file", join(outer, "disk.xfs"));
 		stub.freeBytes.set(outer, GiB + 5 * 1024 * 1024);
 		assert.equal(await mergedDiffRoom(folder, measured), 5 * 1024 * 1024, "the outermost disk");
+		// A btrfs file system anywhere along the way can span disks its mount doesn't name.
+		const nested = stub.mountInfo;
+		stub.mountInfo = nested.replace("rw - xfs /dev/loop5", "rw - btrfs /dev/loop5");
+		assert.notEqual(stub.mountInfo, nested);
+		assert.equal(await mergedDiffRoom(folder, measured), undefined, "btrfs behind the loop file");
+		stub.mountInfo = nested;
 		// A loop device known by its device number, whatever its source is called.
 		stub.mountInfo = stub.mountInfo.replace("7:5 / ", "7:9 / ").replace("/dev/loop5", "/dev/mapper/disk");
 		stub.backing.delete("/sys/block/loop5/loop/backing_file");
