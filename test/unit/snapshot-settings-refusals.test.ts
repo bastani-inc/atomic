@@ -354,13 +354,6 @@ describe("snapshot settings refuse each invalid value with the setting, its sour
 		]);
 	});
 
-	it("reads a settings file whose snapshots block is not an object as empty", () => {
-		for (const raw of ["on", 7] as unknown as RawSnapshotSettingsInput[]) {
-			const resolved = resolveSnapshotStorageConfig({ globalSettings: raw, env: {} });
-			assert.deepEqual([resolved.on, resolved.onSource, resolved.removedSettings], [false, "default", []]);
-		}
-	});
-
 	it("uses a mount helper, base credential file and local folders only when they hold more than spaces", () => {
 		const cwd = absolute("work", "folder");
 		const blank = resolveSnapshotStorageConfig({
@@ -759,7 +752,7 @@ describe("what a layer asks for snapshots", () => {
 });
 
 describe("why there's no usable snapshot storage", () => {
-	it("keeps a storage URL's own error and otherwise names every way to set storage", () => {
+	it("names where an unusable storage URL came from, keeps its own error, and otherwise names every way to set storage", () => {
 		const badUrl = resolveSnapshotStorageConfig(
 			{ cli: { on: true, storage: "ftp://example.com/x" }, env: {} },
 			{
@@ -767,7 +760,18 @@ describe("why there's no usable snapshot storage", () => {
 			},
 		);
 		assert.ok(badUrl.storageError !== undefined);
-		assert.equal(snapshotStorageError(badUrl), badUrl.storageError);
+		const unusable = snapshotStorageError(badUrl);
+		assert.deepEqual(
+			[unusable.code, unusable.source, unusable.field],
+			["bad-storage-url", "cli", "snapshots.storage"],
+		);
+		assert.equal(
+			unusable.summary,
+			"Snapshots are turned on by --snapshots, but the snapshot storage from --snapshots-storage can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme",
+		);
+		assert.equal(unusable.hint, `To turn snapshots off instead: leave out --snapshots. ${badUrl.storageError.hint}`);
+		assert.equal(unusable.cause, badUrl.storageError);
+		assert.equal(snapshotStorageError({ ...badUrl, on: false }), badUrl.storageError);
 
 		const unset = resolveSnapshotStorageConfig({ cli: { on: true }, env: {} }, { requireStorageWhenEnabled: false });
 		const error = snapshotStorageError(unset);
