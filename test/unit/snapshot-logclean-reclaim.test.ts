@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
@@ -10,6 +20,7 @@ const overrides = vi.hoisted(() => ({
 	backingContent: undefined as string | undefined,
 	lstatUidPath: undefined as string | undefined,
 	lstatUid: undefined as number | undefined,
+	onLstatRecord: undefined as (() => void) | undefined,
 }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -40,6 +51,14 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 				}),
 			);
 		}
+		if (typeof path === "string" && path.endsWith("/image") && overrides.onLstatRecord !== undefined) {
+			const hook = overrides.onLstatRecord;
+			overrides.onLstatRecord = undefined;
+			return res.then((st) => {
+				hook();
+				return st;
+			});
+		}
 		return res;
 	}) as typeof actual.lstat;
 	return { ...actual, readFile, lstat };
@@ -58,6 +77,7 @@ afterEach(() => {
 	overrides.backingContent = undefined;
 	overrides.lstatUidPath = undefined;
 	overrides.lstatUid = undefined;
+	overrides.onLstatRecord = undefined;
 	vi.restoreAllMocks();
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -126,5 +146,68 @@ describe.skipIf(process.platform !== "linux")("reclaiming a stale log-replay cop
 		);
 		assert.equal(existsSync(marker), false, "a planted umount on PATH was executed");
 		assert.ok(isSnapshotError(error), `expected SnapshotError from system umount, got ${String(error)}`);
+	});
+
+	test("ignores a symlink at the image record without following it or running umount", async () => {
+		const { staging, marker } = setupStaleMount();
+		const record = join(staging, "image");
+		const target = join(makeTempDir("atomic-logclean-target-"), "linked-image");
+		writeFileSync(target, overrides.backingContent!.trim(), { mode: 0o600 });
+		rmSync(record);
+		symlinkSync(target, record);
+
+		const error = await detachStaleLogReplayCopy(staging).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		assert.equal(error, undefined);
+		assert.equal(existsSync(marker), false);
+	});
+
+	test("does not follow a symlink swapped in after an lstat check of the image record", async () => {
+		const { staging, marker } = setupStaleMount();
+		const record = join(staging, "image");
+		const target = join(makeTempDir("atomic-logclean-swap-"), "linked-image");
+		writeFileSync(target, overrides.backingContent!.trim(), { mode: 0o600 });
+		writeFileSync(record, "placeholder", { mode: 0o600 });
+		overrides.onLstatRecord = () => {
+			rmSync(record);
+			symlinkSync(target, record);
+		};
+
+		const error = await detachStaleLogReplayCopy(staging).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		assert.equal(error, undefined);
+		assert.equal(existsSync(marker), false);
+	});
+
+	test("ignores a named pipe at the image record without blocking", { timeout: 5_000 }, async () => {
+		const { staging, marker } = setupStaleMount();
+		const record = join(staging, "image");
+		rmSync(record);
+		const mkfifo = spawnSync("mkfifo", [record]);
+		assert.equal(mkfifo.status, 0, mkfifo.stderr?.toString());
+
+		const error = await detachStaleLogReplayCopy(staging).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		assert.equal(error, undefined);
+		assert.equal(existsSync(marker), false);
+	});
+
+	test("ignores an oversized image record file without reading it or running umount", async () => {
+		const { staging, marker } = setupStaleMount();
+		const record = join(staging, "image");
+		writeFileSync(record, `${overrides.backingContent!.trim()}\n${" ".repeat(70 * 1024)}`, { mode: 0o600 });
+
+		const error = await detachStaleLogReplayCopy(staging).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		assert.equal(error, undefined);
+		assert.equal(existsSync(marker), false);
 	});
 });
