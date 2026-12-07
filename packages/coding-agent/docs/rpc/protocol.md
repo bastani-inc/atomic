@@ -8,7 +8,7 @@ This reference is for developers who drive Atomic from another program over RPC 
 
 ## Commands
 
-Ordinary commands execute sequentially in FIFO order, while interrupts, `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `stop_all_background`) bypass the queue immediately. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
+Ordinary commands execute sequentially in FIFO order, while interrupts, `extension_ui_response`, and concurrent commands (`bash`, `user_bash`, `refresh_models`, `list_usage_accounts`, `get_usage`, `set_compaction_model`, `set_decision_model`, `start_pending_recovery`, `start_pending_recovery_restore`, `stop_all_background`, `find_queued_messages`) bypass the queue immediately. See [Command execution and concurrency](/rpc#command-execution-and-concurrency).
 
 | Category | Commands |
 | --- | --- |
@@ -1833,6 +1833,8 @@ Response:
 ```
 
 An ID omitted from both `saved` and `absent` could not be determined. TypeScript `RpcClient` method: `findQueuedMessages(query)`.
+
+`find_queued_messages` runs in the concurrent lane, so it doesn't wait for earlier ordinary commands. It reads the store as it is when the lookup runs, so a message that an earlier `prompt` hasn't saved yet isn't in `saved`. If the lookup must see what an earlier command did, wait for that command's response before you send the lookup. `absent` is for recovering after the process that wrote the session stopped, such as a crashed engine. An ID there was not saved by that process before it stopped. It doesn't mean that a write still in flight in a running process won't save that message later.
 
 #### get_tree
 
