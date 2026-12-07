@@ -61,10 +61,13 @@ function scheduleStoreBackgroundSweep(
 			if (state.closed || typeof store.sweepLegacyBackground !== "function") return;
 			state.lastRunAt = Date.now();
 			let more = false;
+			const controller = new AbortController();
+			state.controller = controller;
 			const run = store
-				.sweepLegacyBackground({ quietWindowMs: LEGACY_SWEEP_QUIET_WINDOW_MS })
+				.sweepLegacyBackground({ quietWindowMs: LEGACY_SWEEP_QUIET_WINDOW_MS, signal: controller.signal })
 				.then(
 					(res) => {
+						if (state.closed || controller.signal.aborted) return;
 						more = res.done === false;
 						if (res.deletedBlobs > 0) state.deletedBlobs = true;
 						if (
@@ -84,14 +87,18 @@ function scheduleStoreBackgroundSweep(
 						}
 					},
 					(error) => {
+						if (state.closed || controller.signal.aborted) return;
 						void reportDebugAsync("storage", "legacy-snapshot-background-sweep-failed", {
 							message: error instanceof Error ? error.message : String(error),
 						});
 					},
 				)
 				.finally(() => {
-					if (state.inFlight === run) state.inFlight = undefined;
-					if (more) scheduleStoreBackgroundSweep(store, agentDir, backgroundSweepMinIntervalMs);
+					if (state.inFlight === run) {
+						state.inFlight = undefined;
+						state.controller = undefined;
+					}
+					if (more && !state.closed) scheduleStoreBackgroundSweep(store, agentDir, backgroundSweepMinIntervalMs);
 				});
 			state.inFlight = run;
 		},

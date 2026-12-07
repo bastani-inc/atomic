@@ -179,10 +179,16 @@ export interface LegacyBackgroundSweepOptions {
 	 * 1), so a session's own writes get the database at least half the time while the cleanup runs. 0 does not wait.
 	 */
 	readonly pauseFactor?: number;
+	/** Cooperative stop signal aborted when the owning store closes so pauses wake promptly and no more work starts. */
+	readonly signal?: AbortSignal;
 }
 
-function pause(ms: number): Promise<void> {
-	return ms <= 0 ? Promise.resolve() : sleepFor(ms);
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+	if (ms <= 0 || signal?.aborted) return Promise.resolve();
+	return sleepFor(ms, signal ? { signal } : undefined).catch((error) => {
+		if (signal?.aborted) return;
+		throw error;
+	});
 }
 
 /**
@@ -250,10 +256,11 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	const maxScanPages = options.maxScanPages ?? 64;
 	const maxEntries = options.maxEntriesPerTransaction ?? (sql.dialect === "sqlite" ? 8 : 32);
 	const pauseFactor = Math.max(0, options.pauseFactor ?? 1);
+	const signal = options.signal;
 	const timed = async <T>(work: () => Promise<T>): Promise<T> => {
 		const started = performance.now();
 		const value = await work();
-		await pause((performance.now() - started) * pauseFactor);
+		await pause((performance.now() - started) * pauseFactor, signal);
 		return value;
 	};
 
@@ -265,7 +272,16 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	const quietWindowSeconds = Math.max(0, Math.ceil(quietWindowMs / 1000));
 	const nowMs = options.nowMs ?? Date.now();
 	const lookIntervalMs = Math.max(0, options.lookIntervalMs ?? LEGACY_SWEEP_LOOK_INTERVAL_MS);
+	const abortedResult = (deletedBlobs: number): LegacySqlSweepResult => ({
+		tombstonedEntries,
+		sessionsTouched: sessionsWithTombstones.size,
+		deletedBlobs,
+		touchedSessionIds: [...touched],
+		scannedRows,
+		done: false,
+	});
 	for (let page = 0; page < maxScanPages; page += 1) {
+		if (signal?.aborted) return abortedResult(0);
 		const step = await timed(() =>
 			sql.scanCyclePage({ pageSize: scanPageSize, quietWindowSeconds, nowMs, lookIntervalMs, maxEntries }),
 		);
@@ -273,6 +289,7 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 		tombstonedEntries += step.tombstonedEntries;
 		for (const id of step.touchedSessionIds) touched.add(id);
 		for (const id of step.tombstonedSessionIds) sessionsWithTombstones.add(id);
+		if (signal?.aborted) return abortedResult(0);
 		if (step.cycleEnded) {
 			endedClean = step.clean;
 			break;
@@ -280,7 +297,9 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	}
 
 	let deletedBlobs = 0;
+	if (signal?.aborted) return abortedResult(0);
 	const state = await sql.readState();
+	if (signal?.aborted) return abortedResult(0);
 	if (state.clean !== undefined && state.leftovers && maxBlobsPerPass > 0) {
 		const ownerId = `legacy-sweep-${process.pid}-${crypto.randomUUID()}`;
 		const leaseHeld = sql.tryAcquireCollectionLease
@@ -289,13 +308,13 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 		if (leaseHeld) {
 			try {
 				const cutoffSeconds = state.clean.startedAt - collectableAge(graceSeconds);
-				while (deletedBlobs < maxBlobsPerPass) {
+				while (deletedBlobs < maxBlobsPerPass && !signal?.aborted) {
 					const limit = Math.min(BLOB_DELETE_BATCH, maxBlobsPerPass - deletedBlobs);
 					const deleted = await timed(() => sql.deleteUnreferencedBlobs({ cutoffSeconds, limit }));
 					deletedBlobs += deleted;
 					if (deleted < limit) break;
 				}
-				await sql.clearLeftoversWhenNoOldEntries();
+				if (!signal?.aborted) await sql.clearLeftoversWhenNoOldEntries();
 			} finally {
 				if (sql.releaseCollectionLease) {
 					await sql.releaseCollectionLease(ownerId).catch(() => {});
@@ -304,6 +323,7 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 		}
 	}
 
+	if (signal?.aborted) return abortedResult(deletedBlobs);
 	const after = await sql.readState();
 	return {
 		tombstonedEntries,

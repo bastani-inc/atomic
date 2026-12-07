@@ -8,6 +8,7 @@ export interface StoreSweepState {
 	deletedBlobs: boolean;
 	timer?: LongTimeout;
 	inFlight?: Promise<void>;
+	controller?: AbortController;
 	closed: boolean;
 }
 
@@ -28,13 +29,17 @@ export function existingStoreSweepState(store: SessionStore): StoreSweepState | 
 	return storeStates.get(store);
 }
 
-/** Marks `store` closed and drops its pending pass; a closing store calls this so no pass starts on it later. */
-export function cancelStoreBackgroundLegacySweep(store: SessionStore): void {
-	const state = storeStates.get(store);
-	if (!state) return;
+/**
+ * Marks `store` closed, drops any pending pass, aborts a running pass, and waits for it to finish so a closing store
+ * never leaves background cleanup touching its underlying database or files after `close()` resolves.
+ */
+export function cancelStoreBackgroundLegacySweep(store: SessionStore): Promise<void> {
+	const state = storeSweepState(store);
 	state.closed = true;
 	if (state.timer !== undefined) {
 		state.timer.clear();
 		state.timer = undefined;
 	}
+	state.controller?.abort();
+	return state.inFlight ? state.inFlight.catch(() => {}) : Promise.resolve();
 }

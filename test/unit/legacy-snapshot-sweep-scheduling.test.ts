@@ -43,6 +43,8 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 		setLegacyBackgroundSweepTimingForTesting({ delayMs: DELAY_MS, minIntervalMs: intervalMs });
 
 		// The first pass takes a while, as on a loaded machine: the interval counts from when a pass starts.
+		// Skip the real SQLite pass (tested elsewhere) so slow disk I/O + cooperative pauses do not stretch the 2 s window.
+		observed.skipBackgroundSql = true;
 		const firstPass = gate();
 		observed.holdBackgroundPasses = firstPass;
 		runLegacySweepAfterFirstPrompt(surface(a));

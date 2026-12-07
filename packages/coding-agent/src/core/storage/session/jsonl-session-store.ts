@@ -2633,7 +2633,7 @@ export class JsonlSessionStore implements SessionStore {
 		);
 	}
 	async sweepLegacyBackground(options: LegacyBackgroundSweepOptions = {}): Promise<LegacySqlSweepResult> {
-		if (this.closed) return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
+		if (this.closed || options.signal?.aborted) return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
 		if (loadNativeSessionLocks() === null) {
 			return {
 				tombstonedEntries: 0,
@@ -2702,7 +2702,7 @@ export class JsonlSessionStore implements SessionStore {
 			if (folderNow !== undefined && before.ctimeNs < folderNow - 2_000_000_000n) clean.set(key, stamp);
 		};
 		for (const path of allPaths) {
-			if (this.closed) {
+			if (this.closed || options.signal?.aborted) {
 				complete = false;
 				break;
 			}
@@ -2769,6 +2769,7 @@ export class JsonlSessionStore implements SessionStore {
 					return swept;
 				},
 				{ kind: "stripes", stripes: sortedStripesForPaths([path]), create: false },
+				options.signal,
 			).catch(() => undefined);
 			if (res === undefined) {
 				// The rewrite failed, as when the file can't be read: it is left for a later pass.
@@ -2790,9 +2791,10 @@ export class JsonlSessionStore implements SessionStore {
 			for (const key of [...looks.keys()]) if (!visited.has(key)) looks.delete(key);
 			for (const key of [...clean.keys()]) if (!visited.has(key)) clean.delete(key);
 		}
-		const done = complete && !this.closed && tombstonedEntries === 0 && !unverified;
+		const stopped = this.closed || options.signal?.aborted === true;
+		const done = complete && !stopped && tombstonedEntries === 0 && !unverified;
 		const next = { clean: Object.fromEntries(clean), looks: Object.fromEntries(looks) };
-		if (!this.closed && JSON.stringify(next) !== JSON.stringify(marker)) {
+		if (!stopped && JSON.stringify(next) !== JSON.stringify(marker)) {
 			await writeLegacyJsonlSweepMarker(this.directory, next);
 		}
 		return { tombstonedEntries, sessionsTouched, deletedBlobs: 0, scannedRows: scannedFiles, done };
@@ -3771,8 +3773,9 @@ export class JsonlSessionStore implements SessionStore {
 	close(): Promise<void> {
 		if (this.closed) return Promise.reject(new StoreClosedError(this.descriptor));
 		this.closed = true;
-		cancelStoreBackgroundLegacySweep(this);
+		const stopSweep = cancelStoreBackgroundLegacySweep(this);
 		return this.queue.then(async () => {
+			await stopSweep;
 			for (const path of [...this.keptFiles.keys()]) await this.closeKept(path);
 		});
 	}

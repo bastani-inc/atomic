@@ -388,7 +388,7 @@ export class LegacySessionStore implements BuiltInSessionStore {
 	}
 
 	async close(): Promise<void> {
-		cancelStoreBackgroundLegacySweep(this);
+		await cancelStoreBackgroundLegacySweep(this);
 		const legacy = this.legacy;
 		const deletions = this.deletions;
 		this.legacy = undefined;
