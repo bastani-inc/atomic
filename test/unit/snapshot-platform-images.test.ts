@@ -324,7 +324,7 @@ describe("read-only copies a killed restore left attached", () => {
 			const folder = join(root, "copy", "files");
 
 			// As a killed restore leaves it: the copy attached read-only, nobody left to detach it.
-			const detachOurs = await attachImageReadOnly(ours, "apfs-sparseimage", folder);
+			const detachOurs = (await attachImageReadOnly(ours, "apfs-sparseimage", folder)).detach;
 			cleanups.push(() => detachOurs().catch(() => {}));
 			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "apfs-sparseimage"), true);
 			assert.equal(
@@ -335,7 +335,7 @@ describe("read-only copies a killed restore left attached", () => {
 			);
 			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "apfs-sparseimage"), false, "nothing left");
 
-			const detachOther = await attachImageReadOnly(other, "apfs-sparseimage", folder);
+			const detachOther = (await attachImageReadOnly(other, "apfs-sparseimage", folder)).detach;
 			cleanups.push(() => detachOther().catch(() => {}));
 			await assert.rejects(detachLeftoverReadOnlyCopy(folder, ours, "apfs-sparseimage"), /leaves it attached/u);
 			await assert.rejects(assertUnmountedFolder(folder), /has something mounted at it/u);
@@ -360,7 +360,7 @@ describe("read-only copies a killed restore left attached", () => {
 					{ encoding: "utf8", env: windowsPowerShellEnvironment({ ...process.env, ATOMIC_TEST_IMAGE: ours }) },
 				).stdout.trim();
 
-			const detachOurs = await attachImageReadOnly(ours, "vhdx-ntfs", folder);
+			const detachOurs = (await attachImageReadOnly(ours, "vhdx-ntfs", folder)).detach;
 			cleanups.push(() => detachOurs().catch(() => {}));
 			assert.equal(attached(), "True");
 			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "vhdx-ntfs"), true);

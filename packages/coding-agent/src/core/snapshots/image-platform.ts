@@ -4947,6 +4947,21 @@ export function detachCopyCommand(
 }
 
 /**
+ * PowerShell that detaches a read-only copy a restore of files attached at `folder` on Windows: removes the folder's
+ * mount of `imagePath`'s disk, then detaches that image. Only the copy's own disk is touched.
+ */
+function windowsDetachCopyScript(imagePath: string, folder: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${psEscapeSingle(imagePath)}`,
+		`$mp = ${psEscapeSingle(windowsFolder(folder))}`,
+		"$disk = Get-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue",
+		"if ($disk) { foreach ($part in @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)) { if (@($part.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } } }",
+		"Dismount-DiskImage -ImagePath $img | Out-Null",
+	].join("; ");
+}
+
+/**
  * Detaches the read-only copy of `imagePath` that `attachImageReadOnly` attached at `folder` and that is still
  * attached because the process that attached it ended first. Returns whether it detached one; nothing happens when
  * nothing is attached there. Anything else attached there, or a `folder` that is a link, is refused (an error saying
@@ -5018,7 +5033,7 @@ export async function detachLeftoverReadOnlyCopy(
 			refuse(`can't be checked (${state.stderr.trim() || state.stdout.trim() || `exit ${state.exitCode}`})`);
 		}
 		if (answer !== "ATTACHED") return false;
-		const detached = await powershell(windowsDetachReadOnlyScript(imagePath, folder));
+		const detached = await powershell(windowsDetachCopyScript(imagePath, folder));
 		if (detached.exitCode !== 0) refuse(`couldn't be detached (${detached.stderr.trim() || detached.stdout.trim()})`);
 		return true;
 	}
