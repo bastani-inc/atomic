@@ -49,7 +49,6 @@ import {
  */
 const faults = vi.hoisted(() => ({
 	beforeStat: undefined as ((path: string) => void) | undefined,
-	beforeLstat: undefined as ((path: string) => void) | undefined,
 	beforeOpen: undefined as ((path: string) => void) | undefined,
 	mountInfo: undefined as string | undefined,
 	failWriteOf: undefined as ((path: string) => Error | undefined) | undefined,
@@ -76,11 +75,6 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			}
 			return (actual.statfs as (...args: unknown[]) => unknown)(path, ...rest);
 		}) as typeof actual.statfs,
-		// The local store checks an object with `lstat` before it opens it.
-		lstat: (async (path: Parameters<typeof actual.lstat>[0], ...rest: unknown[]) => {
-			faults.beforeLstat?.(String(path));
-			return (actual.lstat as (...args: unknown[]) => unknown)(path, ...rest);
-		}) as typeof actual.lstat,
 		stat: (async (path: Parameters<typeof actual.stat>[0], ...rest: unknown[]) => {
 			faults.beforeStat?.(String(path));
 			return (actual.stat as (...args: unknown[]) => unknown)(path, ...rest);
@@ -114,7 +108,6 @@ const stores: SnapshotObjectStore[] = [];
 
 afterEach(async () => {
 	faults.beforeStat = undefined;
-	faults.beforeLstat = undefined;
 	faults.beforeOpen = undefined;
 	faults.mountInfo = undefined;
 	faults.failWriteOf = undefined;
@@ -174,7 +167,7 @@ describe("a save whose head manifest is gone from storage", () => {
 		const env = await savedChain();
 		const manifest = manifestFile(env.sandbox, env.gen1.snapshotId);
 		rmSync(manifest);
-		faults.beforeLstat = onceBefore(manifest, () => rmSync(headFile(env.sandbox)));
+		faults.beforeStat = onceBefore(manifest, () => rmSync(headFile(env.sandbox)));
 		writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
 		const refused = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.ok(!refused.saved && isSnapshotError(refused.error));
@@ -196,7 +189,7 @@ describe("a save whose head manifest is gone from storage", () => {
 			rmSync(manifest);
 			const head = JSON.parse(readFileSync(headFile(env.sandbox), "utf8")) as Record<string, unknown>;
 			const moved = { ...head, [field]: value };
-			faults.beforeLstat = onceBefore(manifest, () => writeFileSync(headFile(env.sandbox), JSON.stringify(moved)));
+			faults.beforeStat = onceBefore(manifest, () => writeFileSync(headFile(env.sandbox), JSON.stringify(moved)));
 			writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
 			const refused = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 			assert.ok(!refused.saved && isSnapshotError(refused.error));

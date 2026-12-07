@@ -21,7 +21,7 @@ import { systemError } from "../helpers/worktree-snapshot-faults.js";
 
 /** A step taken just before a path is checked, and a path whose next opening fails. */
 const faults = vi.hoisted(() => ({
-	beforeCheck: undefined as ((path: string) => void) | undefined,
+	beforeStat: undefined as ((path: string) => void) | undefined,
 	failNextOpen: undefined as { path: string; code: string } | undefined,
 }));
 
@@ -29,13 +29,8 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	return {
 		...actual,
-		// The local store checks an object with `lstat` before it opens it; `stat` stays hooked for any other check.
-		lstat: (async (path: Parameters<typeof actual.lstat>[0], ...rest: unknown[]) => {
-			faults.beforeCheck?.(String(path));
-			return (actual.lstat as (...args: unknown[]) => unknown)(path, ...rest);
-		}) as typeof actual.lstat,
 		stat: (async (path: Parameters<typeof actual.stat>[0], ...rest: unknown[]) => {
-			faults.beforeCheck?.(String(path));
+			faults.beforeStat?.(String(path));
 			return (actual.stat as (...args: unknown[]) => unknown)(path, ...rest);
 		}) as typeof actual.stat,
 		open: (async (path: Parameters<typeof actual.open>[0], ...rest: unknown[]) => {
@@ -50,7 +45,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 });
 
 afterEach(() => {
-	faults.beforeCheck = undefined;
+	faults.beforeStat = undefined;
 	faults.failNextOpen = undefined;
 	removeSnapshotSandboxes();
 });
@@ -90,7 +85,7 @@ describe("a save that finds its head's manifest missing and reads the head again
 		const env = await savedChain();
 		const manifest = storePath(env.sandbox, "manifests", `${env.gen1.snapshotId}.json`);
 		rmSync(manifest);
-		faults.beforeCheck = onceBefore(manifest, () => {
+		faults.beforeStat = onceBefore(manifest, () => {
 			faults.failNextOpen = { path: storePath(env.sandbox, "heads", `${CHAIN}.json`), code: "EIO" };
 		});
 		writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
@@ -104,7 +99,7 @@ describe("a save that finds its head's manifest missing and reads the head again
 		const manifest = storePath(env.sandbox, "manifests", `${env.gen1.snapshotId}.json`);
 		rmSync(manifest);
 		const controller = new AbortController();
-		faults.beforeCheck = onceBefore(manifest, () => controller.abort());
+		faults.beforeStat = onceBefore(manifest, () => controller.abort());
 		writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
 		const report = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common, signal: controller.signal });
 		assert.ok(!report.saved && isSnapshotError(report.error));
@@ -115,7 +110,7 @@ describe("a save that finds its head's manifest missing and reads the head again
 		const env = await savedChain();
 		const manifest = storePath(env.sandbox, "manifests", `${env.gen1.snapshotId}.json`);
 		rmSync(manifest);
-		faults.beforeCheck = onceBefore(manifest, () => rmSync(storePath(env.sandbox, "heads", `${CHAIN}.json`)));
+		faults.beforeStat = onceBefore(manifest, () => rmSync(storePath(env.sandbox, "heads", `${CHAIN}.json`)));
 		writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
 		const report = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.ok(!report.saved && isSnapshotError(report.error));
