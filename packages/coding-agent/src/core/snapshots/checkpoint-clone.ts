@@ -104,6 +104,16 @@ export async function keptStackParent(
 	return await existingClone(stateDir, (await bindingFor(stateDir, head, imagePath))?.parent);
 }
 
+/** When every chunk of `head`'s layers was last known to be in storage, for the binding of this head and image. */
+export async function keptLowerLayersCheckedAt(
+	stateDir: string,
+	head: CheckpointHead,
+	imagePath: string,
+): Promise<Date | undefined> {
+	const checkedAt = (await bindingFor(stateDir, head, imagePath))?.lowerLayersCheckedAt;
+	return checkedAt === undefined ? undefined : new Date(checkedAt);
+}
+
 /** The clone the live image is compared with to tell whether anything was written since `head`. */
 export async function keptIdleReference(
 	stateDir: string,
@@ -138,6 +148,7 @@ export async function keepCheckpointClone(
 	stagedPath: string,
 	head: CheckpointHead,
 	imagePath: string,
+	lowerLayersCheckedAt: string,
 ): Promise<void> {
 	const image = await imageIdentity(imagePath);
 	if (image === undefined) {
@@ -147,7 +158,14 @@ export async function keepCheckpointClone(
 	}
 	const file = `${CLONE_PREFIX}${randomUUID()}.img`;
 	await rename(stagedPath, join(stateDir, file));
-	await writeCheckpointBinding(stateDir, { version: 1, ...headFields(head), image, parent: file, idle: file });
+	await writeCheckpointBinding(stateDir, {
+		version: 1,
+		...headFields(head),
+		image,
+		parent: file,
+		idle: file,
+		lowerLayersCheckedAt,
+	});
 	await removeClonesExcept(stateDir, [file]);
 }
 
@@ -188,6 +206,8 @@ export async function advanceKeptCopy(options: {
 	readonly basePath: string;
 	/** The base image's SHA-256, which a new copy checks the base against as it reads it. */
 	readonly baseRawSha256: string;
+	/** When every chunk of `head`'s layers was last known to be in storage (see `keptLowerLayersCheckedAt`). */
+	readonly lowerLayersCheckedAt: string;
 	readonly signal?: AbortSignal;
 }): Promise<KeptCopyAdvance> {
 	const { stateDir } = options;
@@ -237,6 +257,7 @@ export async function advanceKeptCopy(options: {
 			image: { dev: String(image.dev), ino: String(image.ino) },
 			parent: file,
 			idle: file,
+			lowerLayersCheckedAt: options.lowerLayersCheckedAt,
 		});
 		await removeClonesExcept(stateDir, [file]);
 		return { kept: true };
@@ -275,7 +296,14 @@ export async function bindStackParentBeforeMount(options: {
 			requireReflink: true,
 			mode: 0o400,
 		});
-		await writeCheckpointBinding(options.stateDir, { version: 1, ...headFields(options.head), image, parent: file });
+		// The restore just downloaded every layer of the head and checked each against its digest.
+		await writeCheckpointBinding(options.stateDir, {
+			version: 1,
+			...headFields(options.head),
+			image,
+			parent: file,
+			lowerLayersCheckedAt: new Date().toISOString(),
+		});
 		await removeClonesExcept(options.stateDir, [file]);
 	} catch {
 		await forgetCheckpointClones(options.stateDir);

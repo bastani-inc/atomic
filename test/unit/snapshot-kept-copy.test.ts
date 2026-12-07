@@ -22,11 +22,15 @@ import { afterEach, describe, test, vi } from "vitest";
 import {
 	advanceKeptCopy,
 	type CheckpointHead,
+	keptLowerLayersCheckedAt,
 	keptStackParent,
 } from "../../packages/coding-agent/src/core/snapshots/checkpoint-clone.js";
 import { spawnSyncCollect } from "../helpers/runtime.js";
 
 const KIB4 = 4096;
+
+/** When a test's saves found the layers under them stored. */
+const CHECKED_AT = "2026-12-07T10:00:00.000Z";
 
 /** Free space the disk under a state folder reports, when a test sets it. */
 const disk = vi.hoisted(() => ({ freeBytes: undefined as number | undefined }));
@@ -172,8 +176,14 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				...(parent !== undefined ? { parent } : {}),
 				basePath,
 				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: CHECKED_AT,
 			});
 			assert.deepEqual(advanced, { kept: true });
+			assert.equal(
+				(await keptLowerLayersCheckedAt(stateDir, head(generation), imagePath))?.toISOString(),
+				CHECKED_AT,
+				`generation ${generation}: the next save knows when the layers under it were last found`,
+			);
 			const kept = await keptStackParent(stateDir, head(generation), imagePath);
 			assert.ok(kept !== undefined);
 			assert.ok(readFileSync(kept).equals(readFileSync(imagePath)), `generation ${generation}: the kept copy`);
@@ -239,6 +249,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				...(parent !== undefined ? { parent } : {}),
 				basePath,
 				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: CHECKED_AT,
 			});
 			assert.deepEqual(advanced, { kept: true });
 			parent = await keptStackParent(stateDir, head(generation), imagePath);
@@ -262,6 +273,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				bdiffPath: first,
 				basePath,
 				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: CHECKED_AT,
 			}),
 			{
 				kept: true,
@@ -284,6 +296,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				parent,
 				basePath,
 				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: CHECKED_AT,
 				signal: stop.signal,
 			}),
 			{ kept: false },
@@ -301,6 +314,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				bdiffPath: first,
 				basePath,
 				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: CHECKED_AT,
 			}),
 			{
 				kept: true,
@@ -321,6 +335,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				parent: kept,
 				basePath,
 				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: CHECKED_AT,
 			}),
 			{ kept: false },
 		);
@@ -342,6 +357,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				bdiffPath: first,
 				basePath,
 				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: CHECKED_AT,
 			}),
 			{
 				kept: true,
@@ -368,6 +384,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				parent,
 				basePath,
 				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: CHECKED_AT,
 			}),
 			{ kept: false },
 		);
@@ -391,6 +408,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				bdiffPath: full,
 				basePath,
 				baseRawSha256: otherDigest,
+				lowerLayersCheckedAt: CHECKED_AT,
 			}),
 			{ kept: false },
 		);
@@ -406,6 +424,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				bdiffPath: full,
 				basePath,
 				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: CHECKED_AT,
 			}),
 			{ kept: true },
 		);
@@ -424,6 +443,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 			parent,
 			basePath,
 			baseRawSha256: sha256File(basePath),
+			lowerLayersCheckedAt: CHECKED_AT,
 		});
 		if (process.getuid?.() === 0) return;
 		assert.deepEqual(advanced, { kept: false });
@@ -445,6 +465,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 			bdiffPath: full,
 			basePath,
 			baseRawSha256: sha256File(basePath),
+			lowerLayersCheckedAt: CHECKED_AT,
 		});
 		assert.equal(advanced.kept, false);
 		assert.ok(!advanced.kept && advanced.noRoom !== undefined);

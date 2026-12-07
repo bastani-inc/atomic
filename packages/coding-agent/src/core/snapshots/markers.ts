@@ -241,6 +241,12 @@ export interface CheckpointCloneBinding {
 	readonly parent?: string;
 	/** The clone to compare the live image with for "nothing written since": the save's own copy. */
 	readonly idle?: string;
+	/**
+	 * When every chunk of the head's layers was last known to be in storage: a wake that restored them, a save that
+	 * stored one diff against the base, or a save's check of the layers under its own (see capture.ts). It only
+	 * schedules that check.
+	 */
+	readonly lowerLayersCheckedAt?: string;
 }
 
 const CHECKPOINT_CLONE_FILE_PATTERN = /^checkpoint-[A-Za-z0-9._-]+\.img$/u;
@@ -265,7 +271,9 @@ export async function readCheckpointBinding(stateDir: string): Promise<Checkpoin
 			typeof image?.dev === "string" &&
 			typeof image.ino === "string" &&
 			cloneName(parsed.parent) &&
-			cloneName(parsed.idle)
+			cloneName(parsed.idle) &&
+			(parsed.lowerLayersCheckedAt === undefined ||
+				(typeof parsed.lowerLayersCheckedAt === "string" && !Number.isNaN(Date.parse(parsed.lowerLayersCheckedAt))))
 		) {
 			return parsed as CheckpointCloneBinding;
 		}

@@ -2331,24 +2331,65 @@ function mountInfoPath(field: string): string {
  * other platforms, or when it can't be told.
  */
 export async function loopBackingFile(dir: string): Promise<string | undefined> {
-	if (process.platform !== "linux") return undefined;
+	return (await readLoopBacking(dir))?.file;
+}
+
+/**
+ * What holds `dir` (see `loopBackingFile`): `{ file }` when its file system is the loop file `file`, `{}` when it isn't
+ * on a loop device (or not on Linux), and undefined when that can't be told: no mount in the mount table holds it, or
+ * the mount table or the loop device's backing file can't be read. A mount is on a loop device, or a partition of one,
+ * when its source names one (`/dev/loopN` or `/dev/loopNpM`, which btrfs shows though its device number is its own),
+ * when its device number is a loop device's (major 7), or when the device behind its number is one. A block device
+ * whose entry under `/sys/dev/block` can't be read is unknown. `fsType` is the mount's file system type.
+ */
+async function readLoopBacking(dir: string): Promise<{ readonly file?: string; readonly fsType?: string } | undefined> {
+	if (process.platform !== "linux") return {};
 	try {
 		const target = await realpath(dir).catch(() => resolve(dir));
-		let holder: { readonly mountPoint: string; readonly source: string } | undefined;
+		let holder:
+			| { readonly mountPoint: string; readonly device: string; readonly fsType: string; readonly source: string }
+			| undefined;
 		for (const line of (await readFile("/proc/self/mountinfo", "utf8")).split("\n")) {
 			const separator = line.indexOf(" - ");
 			if (separator < 0) continue;
-			const mountPoint = mountInfoPath(line.slice(0, separator).split(" ")[4] ?? "");
+			const fields = line.slice(0, separator).split(" ");
+			const mountPoint = mountInfoPath(fields[4] ?? "");
 			if (!mountPoint.startsWith("/") || !(target === mountPoint || isPathConfinedUnder(mountPoint, target)))
 				continue;
 			// The deepest mount holds `dir`; of mounts at one folder, the one listed last is on top.
 			if (holder !== undefined && holder.mountPoint.length > mountPoint.length) continue;
-			holder = { mountPoint, source: line.slice(separator + 3).split(" ")[1] ?? "" };
+			const [fsType = "", source = ""] = line.slice(separator + 3).split(" ");
+			holder = { mountPoint, device: fields[2] ?? "", fsType, source };
 		}
-		const loop = holder?.source.match(/^\/dev\/(loop\d+)$/u);
-		if (!loop) return undefined;
-		const backing = (await readFile(`/sys/block/${loop[1]}/loop/backing_file`, "utf8")).trim();
-		return backing.length > 0 ? backing : undefined;
+		if (holder === undefined) return undefined;
+		const named = holder.source.match(/^\/dev\/(loop\d+)(?:p\d+)?$/u);
+		let backing: string | null;
+		if (named) {
+			backing = await readFile(`/sys/block/${named[1]}/loop/backing_file`, "utf8");
+		} else {
+			const device = holder.device.match(/^(\d+):\d+$/u);
+			if (!device) return undefined;
+			// Device number 0 is no block device (tmpfs, overlay; btrfs, whose loop device its source names).
+			if (device[1] === "0") return { fsType: holder.fsType };
+			const node = `/sys/dev/block/${holder.device}`;
+			const missing = (error: unknown) => {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+				throw error;
+			};
+			// A block device whose entry can't be seen (as in some containers) may be a loop device.
+			if ((await readFile(`${node}/dev`, "utf8").catch(missing)) === null) return undefined;
+			// The device's own loop entry, or for a partition its disk's.
+			backing =
+				(await readFile(`${node}/loop/backing_file`, "utf8").catch(missing)) ??
+				(await readFile(`${node}/../loop/backing_file`, "utf8").catch(missing));
+			if (backing === null) {
+				if (device[1] === LOOP_MAJOR) return undefined;
+				// A partition whose disk is a loop device, though no loop entry says which file holds it.
+				const disk = await readFile(`${node}/../dev`, "utf8").catch(missing);
+				return disk?.trim().startsWith(`${LOOP_MAJOR}:`) ? undefined : { fsType: holder.fsType };
+			}
+		}
+		return backing.trim().length > 0 ? { file: backing.trim(), fsType: holder.fsType } : undefined;
 	} catch {
 		return undefined;
 	}
@@ -2426,22 +2467,23 @@ export async function assertImageHostRoom(dir: string, imageBytes: number): Prom
  * save that runs out of room partway fails with `no-space` after detaching the worktree. Linux checks a save its own
  * way (see `assertNoWorktreeWriteErrorSinceMount`), except where the image folder is stored in a file on another
  * disk: a full disk there loses the worktree's writes without an error, so that disk is checked the same way.
+ * Returns what it measured the save may write, or undefined when it measured nothing (no image, or another platform).
  */
 export async function assertSaveRoom(
 	imagePath: string,
 	maxDiffBytes: number,
 	platform: NodeJS.Platform = process.platform,
-): Promise<void> {
+): Promise<number | undefined> {
 	const detaches = platform === "darwin" || platform === "win32";
-	if (!detaches && platform !== "linux") return;
+	if (!detaches && platform !== "linux") return undefined;
 	const image = await lstat(imagePath).catch(() => undefined);
-	if (image === undefined) return;
+	if (image === undefined) return undefined;
 	const usedBytes = image.blocks > 0 ? image.blocks * 512 : image.size;
 	const writes = Math.min(usedBytes, maxDiffBytes);
 	const space = detaches
 		? await measureImageHostSpace(dirname(imagePath), writes)
 		: await measureLoopBackingSpace(dirname(imagePath), writes + IMAGE_HOST_SPARE_BYTES);
-	if (space === undefined || space.freeBytes >= space.neededBytes) return;
+	if (space === undefined || space.freeBytes >= space.neededBytes) return writes;
 	const [needed, free] = formatNeededAndFree(space);
 	if (space.loopFile !== undefined) {
 		throw new SnapshotError({
@@ -2465,6 +2507,41 @@ export async function assertSaveRoom(
 		retryable: false,
 	});
 }
+
+/**
+ * How large a save's diff may grow when it merges nearby changes, writing the unchanged bytes between them into
+ * `scratchDir`: no more than `measuredWrites`, what `assertSaveRoom` measured the save may write, and no more than
+ * leaves `IMAGE_HOST_SPARE_BYTES` free on the disk holding `scratchDir`, and on every disk holding a loop file that
+ * folder's file system is kept in, however deep. Undefined when a disk can't be measured, when it can't be told
+ * whether a file system is kept in a file, when one of them is btrfs (which can span devices its mount doesn't name),
+ * or when there's no such room: the diff isn't merged then.
+ */
+export async function mergedDiffRoom(scratchDir: string, measuredWrites: number): Promise<number | undefined> {
+	let dir = await nearestExistingDir(scratchDir);
+	let freeBytes = Number.POSITIVE_INFINITY;
+	// The folder's own disk, then the disk holding each loop file behind it in turn, until one isn't kept in a file.
+	const seen = new Set<string>();
+	for (;;) {
+		if (seen.has(dir) || seen.size >= MAX_LOOP_HOPS) return undefined;
+		seen.add(dir);
+		const [st, loop] = await Promise.all([statfs(dir).catch(() => undefined), readLoopBacking(dir)]);
+		if (st === undefined || loop === undefined) return undefined;
+		// The mount table names one device of a btrfs file system, which can span others it doesn't name.
+		if (loop.fsType === "btrfs") return undefined;
+		freeBytes = Math.min(freeBytes, Number(st.bavail) * Number(st.bsize));
+		if (loop.file === undefined) break;
+		// The folder that holds the loop file itself: one that's gone can't be measured, and its parent may be another disk.
+		dir = dirname(loop.file);
+	}
+	const room = Math.min(measuredWrites, freeBytes - IMAGE_HOST_SPARE_BYTES);
+	return room > 0 ? room : undefined;
+}
+
+/** The major device number of Linux loop devices. */
+const LOOP_MAJOR = "7";
+
+/** Most file systems kept in files inside each other that `mergedDiffRoom` follows before it gives up. */
+const MAX_LOOP_HOPS = 8;
 
 /** A write error the worktree's file system reported, recorded so later saves of the same mount see it too. */
 export interface WorktreeWriteErrorRecord {

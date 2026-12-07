@@ -26,7 +26,7 @@ use std::sync::{Mutex, OnceLock};
 use crate::atomic_file::{TempOutput, file_permission_mode, sync_file_all};
 use crate::diff::{Extent, diff_ranges};
 use crate::error::BlockdiffError;
-use crate::format::{BDiffHeader, BLOCK_SIZE, serialize_header};
+use crate::format::{BDiffHeader, BLOCK_SIZE, RangeBudget, coalesce_ranges, serialize_header};
 use crate::platform::content::{
 	check_no_base_allowed, copy_and_verify_base, copy_exact_at, read_and_validate_header,
 	verify_temp_base,
@@ -671,6 +671,7 @@ fn copy_base_sparse_linux(
 /// non-empty base file shares zero CoW extents with the target (such as XFS `reflink=0` or a
 /// separate copy), so `auto` falls back to compact 4 KiB content diffing instead of emitting the
 /// whole target file.
+#[allow(clippy::too_many_arguments)]
 pub fn create_diff_metadata(
 	bdiff_output: &Path,
 	target_path: &Path,
@@ -678,6 +679,7 @@ pub fn create_diff_metadata(
 	require_shared_with_base: bool,
 	verify: bool,
 	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
 ) -> Result<CreateResult, BlockdiffError> {
 	let mut target = File::open(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
@@ -691,6 +693,7 @@ pub fn create_diff_metadata(
 		require_shared_with_base,
 		verify,
 		max_target_bytes,
+		range_budget,
 		global_probe_cache(),
 	)
 }
@@ -707,6 +710,7 @@ pub fn create_diff_metadata_from_file(
 	require_shared_with_base: bool,
 	verify: bool,
 	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
 ) -> Result<CreateResult, BlockdiffError> {
 	create_diff_metadata_from_file_with_cache(
 		bdiff_output,
@@ -717,6 +721,7 @@ pub fn create_diff_metadata_from_file(
 		require_shared_with_base,
 		verify,
 		max_target_bytes,
+		range_budget,
 		global_probe_cache(),
 	)
 }
@@ -768,6 +773,7 @@ pub(crate) fn create_diff_metadata_cold_for_test(
 		base_path,
 		require_shared_with_base,
 		verify,
+		None,
 		None,
 		&Mutex::new(HashMap::new()),
 	)
@@ -929,6 +935,7 @@ fn create_diff_metadata_from_file_with_cache(
 	require_shared_with_base: bool,
 	verify: bool,
 	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
 	cache: &ProbeCache,
 ) -> Result<CreateResult, BlockdiffError> {
 	let MetadataDiffPlan { target_size, base_size, header, shared_extents_found } =
@@ -942,6 +949,13 @@ fn create_diff_metadata_from_file_with_cache(
 			Some(crate::atomic_file::parent_dir_of(bdiff_output)),
 			cache,
 		)?;
+	// Merged gaps are copied from the target with positioned reads, within the size checked above.
+	let header = match &range_budget {
+		Some(budget) => {
+			BDiffHeader::new(target_size, base_size, coalesce_ranges(header.ranges, budget))
+		},
+		None => header,
+	};
 	let header_bytes = serialize_header(&header)?;
 	let diff_data_bytes = header.total_diff_bytes()?;
 	let bdiff_file_bytes = (header_bytes.len() as u64)

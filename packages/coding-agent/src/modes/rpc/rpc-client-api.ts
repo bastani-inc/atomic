@@ -274,6 +274,7 @@ export abstract class RpcClientApi {
 			readonly reason?: import("../../core/snapshots/types.js").SnapshotSaveReason;
 			readonly stopBackgroundWork?: boolean;
 			readonly newChain?: boolean;
+			readonly full?: boolean;
 		} = {},
 	): Promise<import("../../core/snapshots/types.js").SnapshotSaveReport> {
 		return this.data(
@@ -282,6 +283,7 @@ export abstract class RpcClientApi {
 				...(options.reason === undefined ? {} : { reason: options.reason }),
 				...(options.stopBackgroundWork === undefined ? {} : { stopBackgroundWork: options.stopBackgroundWork }),
 				...(options.newChain === undefined ? {} : { newChain: options.newChain }),
+				...(options.full === undefined ? {} : { full: options.full }),
 			}),
 		);
 	}

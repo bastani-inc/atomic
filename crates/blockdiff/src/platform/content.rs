@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 use crate::atomic_file::{TempOutput, file_permission_mode};
 use crate::error::BlockdiffError;
 use crate::format::{
-	BDiffHeader, BLOCK_SIZE, DiffRange, HEADER_FIXED_LEN, MAGIC, parse_header_prefix,
-	serialize_header, validate_next_range,
+	BDiffHeader, BLOCK_SIZE, DiffRange, HEADER_FIXED_LEN, MAGIC, RangeBudget, coalesce_ranges,
+	parse_header_prefix, serialize_header, validate_next_range,
 };
 use crate::platform::{CaptureEngine, TargetOs};
 use crate::{ApplyOptions, ApplyResult, BlockHashesResult, CreateResult};
@@ -387,6 +387,7 @@ pub fn create_diff_content(
 	reported_engine: CaptureEngine,
 	verify: bool,
 	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
 ) -> Result<CreateResult, BlockdiffError> {
 	let mut target = open_for_sequential_scan(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
@@ -401,6 +402,7 @@ pub fn create_diff_content(
 		reported_engine,
 		verify,
 		max_target_bytes,
+		range_budget,
 	)
 }
 
@@ -418,6 +420,7 @@ pub fn create_diff_content_from_file(
 	reported_engine: CaptureEngine,
 	verify: bool,
 	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
 ) -> Result<CreateResult, BlockdiffError> {
 	let target_meta = target.metadata().map_err(|err| {
 		BlockdiffError::io(format!("Failed to stat '{}'", target_path.display()), err)
@@ -487,6 +490,10 @@ pub fn create_diff_content_from_file(
 	} else {
 		let ranges = diff_target_against_zeros(target, target_path, target_size)?;
 		(0, ranges)
+	};
+	let diff_ranges = match &range_budget {
+		Some(budget) => coalesce_ranges(diff_ranges, budget),
+		None => diff_ranges,
 	};
 
 	write_bdiff_from_ranges(

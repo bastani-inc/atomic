@@ -20,7 +20,9 @@ use crate::CreateResult;
 use crate::atomic_file::{TempOutput, file_permission_mode, parent_dir_of, sync_file_all};
 use crate::diff::{BlockMapRun, Extent, diff_ranges, extents_from_runs, unmapped_skipped_regions};
 use crate::error::BlockdiffError;
-use crate::format::{BDiffHeader, BLOCK_SIZE, DiffRange, serialize_header};
+use crate::format::{
+	BDiffHeader, BLOCK_SIZE, DiffRange, RangeBudget, coalesce_ranges, serialize_header,
+};
 use crate::platform::{
 	CapabilityReport, CaptureEngine, EngineRequest, FileExtent, ProbeFacts, TargetOs, select_engine,
 };
@@ -272,6 +274,7 @@ pub fn create_diff_metadata(
 	require_shared_with_base: bool,
 	verify: bool,
 	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
 ) -> Result<CreateResult, BlockdiffError> {
 	let mut target = File::open(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
@@ -285,6 +288,7 @@ pub fn create_diff_metadata(
 		require_shared_with_base,
 		verify,
 		max_target_bytes,
+		range_budget,
 	)
 }
 
@@ -299,6 +303,7 @@ pub fn create_diff_metadata_from_file(
 	require_shared_with_base: bool,
 	verify: bool,
 	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
 ) -> Result<CreateResult, BlockdiffError> {
 	create_diff_metadata_with_cache(
 		bdiff_output,
@@ -309,6 +314,7 @@ pub fn create_diff_metadata_from_file(
 		require_shared_with_base,
 		verify,
 		max_target_bytes,
+		range_budget,
 		global_probe_cache(),
 	)
 }
@@ -323,6 +329,7 @@ fn create_diff_metadata_with_cache(
 	require_shared_with_base: bool,
 	verify: bool,
 	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
 	cache: &ProbeCache,
 ) -> Result<CreateResult, BlockdiffError> {
 	let target_meta = target.metadata().map_err(|err| {
@@ -433,6 +440,11 @@ fn create_diff_metadata_with_cache(
 		base_size,
 	)?;
 
+	// Merged gaps are copied from the target with positioned reads, within the size checked above.
+	let ranges = match &range_budget {
+		Some(budget) => coalesce_ranges(ranges, budget),
+		None => ranges,
+	};
 	let header = BDiffHeader::new(target_size, base_size, ranges);
 	let header_bytes = serialize_header(&header)?;
 	let diff_data_bytes = header.total_diff_bytes()?;
@@ -662,6 +674,7 @@ mod tests {
 			base_size: None,
 			verify: true,
 			max_target_bytes: None,
+			range_budget: None,
 		})
 	}
 

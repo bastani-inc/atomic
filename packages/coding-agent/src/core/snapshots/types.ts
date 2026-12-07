@@ -1027,6 +1027,14 @@ export interface SaveSnapshotOptions {
 	/** The chain to use; takes precedence over `snapshots.chain`. */
 	readonly chain?: string;
 	readonly newChain?: boolean;
+	/**
+	 * Store everything that changed since the base, not only what changed since the last save: one diff against the base,
+	 * which starts the chain's stack of layers over, even when nothing changed since a stacked save, so cleanup can then
+	 * drop the older generations whose layers hold data deleted since. It erases nothing itself. It stores the image as
+	 * it is: a deleted file's blocks are still in it until the file system trims its free space (`fstrim` on Linux), and
+	 * other kept generations and chains keep their own copies.
+	 */
+	readonly full?: boolean;
 	readonly reason?: SnapshotSaveReason;
 	/** Pre-mounted / host-managed mode: explicit backing image path. */
 	readonly imagePath?: string;
@@ -1400,6 +1408,8 @@ export interface AgentSessionSnapshotsHandle {
 		readonly reason?: SnapshotSaveReason;
 		readonly stopBackgroundWork?: boolean;
 		readonly newChain?: boolean;
+		/** Store everything that changed since the base (see `SaveSnapshotOptions.full`). */
+		readonly full?: boolean;
 		readonly signal?: AbortSignal;
 	}): Promise<SnapshotSaveReport>;
 	status(): Promise<SnapshotStatusReport>;

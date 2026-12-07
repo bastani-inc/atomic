@@ -99,6 +99,7 @@ fn block_maps_are_probed_beside_the_base_when_the_target_and_output_directories_
 		base_size: None,
 		verify: false,
 		max_target_bytes: None,
+		range_budget: None,
 	})
 	.unwrap();
 	assert_eq!(made.engine, CaptureEngine::MetadataOnly, "{made:?}");

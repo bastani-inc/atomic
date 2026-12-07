@@ -17,7 +17,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 	return { ...actual, default: { ...actual, statfs }, statfs };
 });
 
-const { assertSaveRoom } = await import("../../packages/coding-agent/src/core/snapshots/image-platform.ts");
+const { assertSaveRoom, mergedDiffRoom } = await import(
+	"../../packages/coding-agent/src/core/snapshots/image-platform.ts"
+);
 
 const MIB = 1024 * 1024;
 
@@ -64,7 +66,7 @@ describe("a save on macOS or Windows checks for room before it detaches the work
 		const imagePath = imageWith(64 * MIB);
 		disk.folder = join(imagePath, "..");
 		disk.freeBytes = 1024 * MIB + 16 * MIB;
-		await assertSaveRoom(imagePath, 8 * MIB, "darwin");
+		assert.equal(await assertSaveRoom(imagePath, 8 * MIB, "darwin"), 8 * MIB, "what it measured the save may write");
 		await assert.rejects(assertSaveRoom(imagePath, 64 * MIB, "darwin"), /no-space|Not enough free disk space/u);
 	});
 
@@ -73,5 +75,33 @@ describe("a save on macOS or Windows checks for room before it detaches the work
 		disk.folder = join(imagePath, "..");
 		disk.freeBytes = 0;
 		await assertSaveRoom(imagePath, 4 * 1024 * MIB, "linux");
+	});
+});
+
+describe("a merged diff stays within the room a save measured and the room on the disk it's written to", () => {
+	const dirs: string[] = [];
+	afterEach(() => {
+		disk.folder = undefined;
+		while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
+	});
+
+	function scratchFolder(freeBytes: number): string {
+		const folder = mkdtempSync(join(tmpdir(), "atomic-merge-room-"));
+		dirs.push(folder);
+		disk.folder = folder;
+		disk.freeBytes = freeBytes;
+		return folder;
+	}
+
+	it("grows no larger than the save's room check measured, however much the disk has", async () => {
+		assert.equal(await mergedDiffRoom(scratchFolder(64 * 1024 * MIB), 8 * MIB), 8 * MIB);
+	});
+
+	it("leaves the 1 GiB spare free on the disk it's written to", async () => {
+		assert.equal(await mergedDiffRoom(scratchFolder(1024 * MIB + 3 * MIB), 8 * MIB), 3 * MIB);
+	});
+
+	it("isn't merged at all when that disk has no more than the spare", async () => {
+		assert.equal(await mergedDiffRoom(scratchFolder(1024 * MIB), 8 * MIB), undefined);
 	});
 });

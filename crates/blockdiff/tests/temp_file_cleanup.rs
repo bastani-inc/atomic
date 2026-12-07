@@ -57,6 +57,7 @@ fn trigger_cleanup(dir: &Path) {
 		base_size: None,
 		verify: false,
 		max_target_bytes: None,
+		range_budget: None,
 	})
 	.unwrap();
 }

@@ -458,6 +458,7 @@ export async function runSessionSnapshotSave(
 		readonly reason?: SnapshotSaveReason;
 		readonly stopBackgroundWork?: boolean;
 		readonly newChain?: boolean;
+		readonly full?: boolean;
 		readonly signal?: AbortSignal;
 		readonly allowWhileTurnFinishing?: boolean;
 		readonly keepMounted?: boolean;
@@ -502,6 +503,7 @@ export async function runSessionSnapshotSave(
 			cwd: session._cwd,
 			defaultChain: sessionDefaultChain(session),
 			newChain: options.newChain,
+			...(options.full === true ? { full: true } : {}),
 			reason,
 			...(options.surface !== undefined ? { surface: options.surface } : {}),
 			...(options.keepMounted !== undefined ? { keepMounted: options.keepMounted } : {}),

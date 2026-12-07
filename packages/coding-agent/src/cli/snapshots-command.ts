@@ -94,7 +94,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots storage <url> [--project]
   ${APP_NAME} snapshots base create [--repo <url|path>] [--ref <ref>] [--source-image <path>] [--size <bytes>] [--env-hash <hash>] [--rebuild] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
-  ${APP_NAME} snapshots save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
+  ${APP_NAME} snapshots save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--full] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--mount-helper <path>] [--from-chain <chain-id> --new-chain] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots head [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots list [--worktree <dir>] [--chain <chain-id>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
@@ -177,6 +177,9 @@ Options:
   --base-credential-file <path>  Credential file for --base-storage.
   --from-storage <url>  (fork) Read the source chain from other storage.
   --from-credential-file <path>  (fork) Credential file for --from-storage; it needs --from-storage.
+  --full                (save) Store everything that changed since the base, not only what changed since the last
+                        save, so cleanup can then drop older saves that hold data you've since deleted. It erases
+                        nothing itself.
   --mount-helper <path> Program that mounts and unmounts worktree images (default: snapshots.mountHelper).
   --snapshots, --no-snapshots  Turn snapshots on or off for this command only, as they do for an \`${APP_NAME}\`
                         session. Only the commands that refuse while snapshots are off take them: status, save,
@@ -2381,6 +2384,7 @@ async function runSnapshotsSubcommand(
 		let jsonEvents = false;
 		let scanSecretsFile: string | undefined;
 		let newChain = false;
+		let full = false;
 		let force = false;
 		let chainOverride: string | undefined;
 		let baseId: string | undefined;
@@ -2421,6 +2425,7 @@ async function runSnapshotsSubcommand(
 				scanSecretsFile = resolve(ranIn, parseFlagValue(args, i, arg));
 				i += 1;
 			} else if (arg === "--new-chain") newChain = true;
+			else if (arg === "--full") full = true;
 			else if (arg === "--force") force = true;
 			else if (arg === "--chain") {
 				chainOverride = parseFlagValue(args, i, arg);
@@ -2485,6 +2490,7 @@ async function runSnapshotsSubcommand(
 		const saveOptions = {
 			cwd: context.cwd,
 			newChain,
+			...(full ? { full: true } : {}),
 			...(force ? { force: true } : {}),
 			baseId,
 			imagePath,

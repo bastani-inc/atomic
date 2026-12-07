@@ -37,6 +37,103 @@ pub struct DiffRange {
 	pub length: u64,
 }
 
+/// What the record of a diff's ranges may take, as a snapshot manifest lists them: each range split into the buckets it
+/// crosses, a piece per bucket, and a record per bucket touched.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RangeBudget {
+	/// The size of the buckets the record splits ranges into.
+	pub bucket_size: u64,
+	/// What each piece of a range within one bucket takes in the record.
+	pub piece_bytes: u64,
+	/// What each bucket the ranges touch takes in the record.
+	pub bucket_record_bytes: u64,
+	/// The most the record may take.
+	pub max_record_bytes: u64,
+	/// The most bytes the `.bdiff` may take, its header included, once the gaps it merges are counted.
+	pub max_diff_bytes: Option<u64>,
+}
+
+/// When the record of `ranges` (sorted, not overlapping) would pass `budget`, merges neighbouring ranges within one
+/// bucket across the smallest gaps first, each merge saving one piece, until it fits; and only while the `.bdiff` stays
+/// within `budget.max_diff_bytes`, so the record may still not fit. Ranges whose record fits are left as they are:
+/// merging across buckets never makes a record smaller. A merged range also covers its gaps, whose bytes are written
+/// from the target like any other: they are the same in target and base, so applying them changes nothing, except that
+/// a hole in such a gap is written as zeros (only its sparseness is lost). The `.bdiff` stays plain `BDIFFv1`.
+pub fn coalesce_ranges(ranges: Vec<DiffRange>, budget: &RangeBudget) -> Vec<DiffRange> {
+	let bucket = budget.bucket_size.max(1);
+	let end_bucket = |range: &DiffRange| (range.logical_offset + range.length.max(1) - 1) / bucket;
+	let mut pieces = 0u64;
+	let mut touched = 0u64;
+	let mut last_touched: Option<u64> = None;
+	for range in &ranges {
+		let (first, last) = (range.logical_offset / bucket, end_bucket(range));
+		pieces += last - first + 1;
+		let first_new = match last_touched {
+			Some(previous) if previous >= first => previous + 1,
+			_ => first,
+		};
+		if last >= first_new {
+			touched += last - first_new + 1;
+		}
+		last_touched = Some(last);
+	}
+	let record = |pieces: u64| {
+		pieces
+			.saturating_mul(budget.piece_bytes)
+			.saturating_add(touched.saturating_mul(budget.bucket_record_bytes))
+	};
+	if record(pieces) <= budget.max_record_bytes {
+		return ranges;
+	}
+	// The gap after range `i` when both sides are in one bucket: closing it saves a piece and touches no new bucket.
+	let mut gaps: Vec<(u64, usize)> = ranges
+		.windows(2)
+		.enumerate()
+		.filter(|(_, pair)| end_bucket(&pair[0]) == pair[1].logical_offset / bucket)
+		.map(|(i, pair)| (pair[1].logical_offset - (pair[0].logical_offset + pair[0].length), i))
+		.collect();
+	gaps.sort_unstable();
+	// What the `.bdiff` takes with `count` ranges holding `data_bytes`: each merge adds its gap and drops a range.
+	let diff_bytes = |count: u64, data_bytes: u64| {
+		HEADER_FIXED_LEN
+			.saturating_add(count.saturating_mul(RANGE_ENCODED_LEN))
+			.div_ceil(BLOCK_SIZE)
+			.saturating_mul(BLOCK_SIZE)
+			.saturating_add(data_bytes)
+	};
+	let mut count = ranges.len() as u64;
+	let mut data_bytes = ranges.iter().map(|range| range.length).fold(0u64, u64::saturating_add);
+	let mut close = vec![false; ranges.len().saturating_sub(1)];
+	for &(gap, i) in &gaps {
+		if record(pieces) <= budget.max_record_bytes {
+			break;
+		}
+		let grown = data_bytes.saturating_add(gap);
+		if budget.max_diff_bytes.is_some_and(|max| diff_bytes(count - 1, grown) > max) {
+			break;
+		}
+		data_bytes = grown;
+		count -= 1;
+		pieces -= 1;
+		close[i] = true;
+	}
+	let mut merged = Vec::with_capacity(ranges.len());
+	let mut ranges = ranges.into_iter();
+	let Some(mut current) = ranges.next() else {
+		return merged;
+	};
+	for (i, next) in ranges.enumerate() {
+		if close[i] {
+			current.length = next.logical_offset + next.length - current.logical_offset;
+		} else {
+			merged.push(current);
+			current = next;
+		}
+	}
+	merged.push(current);
+	merged
+}
+
 /// Represents the header of a bdiff file. The file format is:
 /// - Header:
 ///   - 8 bytes: magic string ("BDIFFv1\0")

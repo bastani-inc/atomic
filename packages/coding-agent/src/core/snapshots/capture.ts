@@ -14,7 +14,7 @@ import { constants as fsConstants } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, unlink } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { BlockdiffActiveEngine, BlockdiffCreateResult } from "@bastani/atomic-natives";
+import type { BlockdiffActiveEngine, BlockdiffCreateResult, BlockdiffRangeBudget } from "@bastani/atomic-natives";
 import { getAgentDir, getProjectConfigPaths } from "../../config.js";
 import { parseJsonFileContent } from "../../utils/json.ts";
 import { SettingsManager } from "../settings-manager.ts";
@@ -69,6 +69,7 @@ import {
 	discardCheckpointClone,
 	forgetCheckpointClones,
 	keepCheckpointClone,
+	keptLowerLayersCheckedAt,
 	keptStackParent,
 	mountedImageUnchangedSinceCheckpoint,
 	stageCheckpointClone,
@@ -100,6 +101,7 @@ import {
 	linuxImageUnchangedSince,
 	type MountHelperMemoryFile,
 	measureImageHostSpace,
+	mergedDiffRoom,
 	mountFolderKindRefusal,
 	mountHelperFoldersOf,
 	noQuickCopyStatusNote,
@@ -1421,6 +1423,30 @@ function stackedManifestGrowthBound(
 	const chunkRecordBytes = 512; // a chunk's keys, two SHA-256s, its object key and sizes, at most about 340
 	const blobKeyBytes = 128; // "data/sha256/xx/<64 hex>", 81 quoted
 	return 2 * (rangeEntries * rangeEntryBytes + chunks * chunkRecordBytes + 1024) + chunks * blobKeyBytes + 4096;
+}
+
+/**
+ * What the record of one diff against the base's ranges may take in its manifest, within MAX_MANIFEST_WRITE_BYTES: what
+ * is left after the fixed fields and the earlier generations the manifest lists (`historyBytes`), at 48 bytes a range
+ * piece (a range is split at every chunk boundary it crosses) and 640 a chunk (its record and blob key). Its `.bdiff`
+ * stays within `maxDiffBytes`. Undefined when that leaves nothing: merging can't help then, and the save refuses as it
+ * would anyway.
+ */
+function rangeBudgetForOneDiff(options: {
+	readonly historyBytes: number;
+	readonly chunkSizeBytes: number;
+	readonly maxDiffBytes: number;
+}): BlockdiffRangeBudget | undefined {
+	const maxRecordBytes = MAX_MANIFEST_WRITE_BYTES - 64 * 1024 - options.historyBytes;
+	return maxRecordBytes > 0
+		? {
+				bucketSize: options.chunkSizeBytes,
+				pieceBytes: 48,
+				bucketRecordBytes: 512 + 128,
+				maxRecordBytes,
+				maxDiffBytes: options.maxDiffBytes,
+			}
+		: undefined;
 }
 
 /**
@@ -2787,8 +2813,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		await assertNoWorktreeWriteErrorSinceMount(imagePath, mountPoint, undefined, chain);
 		// The room check guards the detach of a mounted worktree. One that isn't mounted (a full disk detached it, a save
 		// released it, the machine restarted) has nothing to detach, and the save refuses it below with what happened.
-		await assertSaveRoom(imagePath, config.maxDiffBytes).catch(async (error: unknown) => {
-			if (typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint))) return;
+		const measuredWrites = await assertSaveRoom(imagePath, config.maxDiffBytes).catch(async (error: unknown) => {
+			if (typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint))) return undefined;
 			throw error;
 		});
 
@@ -3165,6 +3191,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			memoryToSave === undefined &&
 			!hasExplicitCheckpointHost &&
 			!releaseMount &&
+			// A full save of a stacked head stores it as one diff even with nothing written since: starting the stack over
+			// is what it is for.
+			!(options.full === true && headManifest.version === 4) &&
 			localMarker !== undefined &&
 			localMarker.chain === chain &&
 			localMarker.generation === headState.head.generation &&
@@ -3251,7 +3280,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// MAX_STACK_LAYERS_WRITTEN, or when the stack's layers would hold more than MAX_STACK_BYTES_PER_FULL_DIFF times a
 		// full diff's bytes or more than snapshots.maxDiffBytes (see the bounds below for where extent maps can't measure).
 		const headLayers = headManifest ? manifestLayers(headManifest) : [];
-		const stackParent =
+		let stackParent =
+			options.full !== true &&
 			keptCheckpoints &&
 			headCheckpoint !== undefined &&
 			headManifest !== undefined &&
@@ -3259,6 +3289,34 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			headLayers.length < MAX_STACK_LAYERS_WRITTEN
 				? await keptStackParent(stateDir, headCheckpoint, imagePath)
 				: undefined;
+		// The layers under the head stay stored while it is kept (a collection marks its manifest whole), but something
+		// outside Atomic can delete one. Once per grace period a stacked save checks that every chunk of them is still
+		// there, and when one isn't, stores one diff against the base instead of a layer on a stack that can't be
+		// restored. A check that can't reach storage fails the save.
+		let lowerLayersCheckedAt: string | undefined;
+		if (stackParent !== undefined && headCheckpoint !== undefined) {
+			const checkedAt = await keptLowerLayersCheckedAt(stateDir, headCheckpoint, imagePath);
+			const age = checkedAt === undefined ? undefined : Date.now() - checkedAt.getTime();
+			if (age !== undefined && age >= 0 && age < DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) {
+				lowerLayersCheckedAt = checkedAt!.toISOString();
+			} else {
+				const checkStartedAt = new Date().toISOString();
+				const keys = [...new Set(headLayers.flatMap((layer) => layer.chunks.map((chunk) => chunk.dataKey)))];
+				const layerStore = store;
+				const found = await runBounded(
+					keys,
+					16,
+					async (key) => (await layerStore.head(key, { signal: options.signal })) !== undefined,
+					options.signal,
+				);
+				if (found.every(Boolean)) {
+					lowerLayersCheckedAt = checkStartedAt;
+				} else {
+					await forgetCheckpointClones(stateDir);
+					stackParent = undefined;
+				}
+			}
+		}
 		const stageCheckpoint = async (targetPath: string): Promise<void> => {
 			if (!keptCheckpoints) return;
 			if (targetPath !== imagePath) {
@@ -3272,6 +3330,29 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				.then(() => staged)
 				.catch(() => undefined);
 			advanceKeptCopyAfterPublish = stagedCheckpoint === undefined;
+		};
+		// The earlier generations the new manifest lists: every one before it, or the last keepGenerations - 1 of them.
+		const priorHistory =
+			headState && headManifest
+				? extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256)
+				: [];
+		const keptHistory =
+			config.keepGenerations !== undefined
+				? priorHistory.slice(Math.max(0, priorHistory.length - Math.max(0, config.keepGenerations - 1)))
+				: priorHistory;
+		// When the record of one diff against the base wouldn't fit in what a save writes beside that list, the diff
+		// merges nearby ranges within a chunk, writing the unchanged bytes between them, as far as the record needs and
+		// while the diff stays within what the room check measured the save may write and the room on the disk it's
+		// written to, measured just before: a worktree changed in more separate places than one record can list still
+		// saves, uploading a little more. Not when the room check measured nothing, nor with a separate base storage: the
+		// bytes between changes are the base's, which that storage keeps under its own access.
+		const historyBytes = Buffer.byteLength(JSON.stringify(keptHistory));
+		const fullDiffRangeBudget = async (): Promise<BlockdiffRangeBudget | undefined> => {
+			if (hasExternalBaseStore || measuredWrites === undefined) return undefined;
+			const room = await mergedDiffRoom(dirname(rawBdiffPath), measuredWrites);
+			return room === undefined
+				? undefined
+				: rangeBudgetForOneDiff({ historyBytes, chunkSizeBytes: config.chunkSizeBytes, maxDiffBytes: room });
 		};
 		/** Diffs the image at `targetPath` against the kept parent when stacking is right, else against the base. */
 		const diffAgainstParentOrBase = async (
@@ -3381,6 +3462,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				baseFile: localBasePath,
 				engine: "auto",
 				verify: true,
+				rangeBudget: await fullDiffRangeBudget(),
 			});
 			return { created, stacked: false };
 		};
@@ -3540,6 +3622,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								baseFile: localBasePath,
 								engine: "auto",
 								verify: true,
+								rangeBudget: await fullDiffRangeBudget(),
 							});
 							await scanChangedRanges({ fd: target.fd }, rawBdiffPath);
 							const post = await readFdStatStamp(target.fd);
@@ -3947,19 +4030,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const manifestBlobs = hasExternalBaseStore
 			? [...new Set(finalChunks.map((c) => c.dataKey))].sort()
 			: [...new Set([effectiveBase.compactKey, ...finalChunks.map((c) => c.dataKey)])].sort();
-		const priorHistory =
-			headState && headManifest
-				? extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256)
-				: [];
-
 		const snapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`${createdAt}\0${rawBdiffSha256}\0${randomUUID()}`)).slice(0, 32)}`;
 		const manifestKey = manifestObjectKey(snapshotId);
-
-		// History stores all prior generations with their verified manifestSha256; current generation is read from head.
-		const keptHistory =
-			config.keepGenerations !== undefined
-				? priorHistory.slice(Math.max(0, priorHistory.length - Math.max(0, config.keepGenerations - 1)))
-				: priorHistory;
 
 		const totalStoredBytes = finalChunks.reduce((sum, c) => sum + c.dataBytes, 0);
 		// What the manifest records is what a wake downloads: the stored bytes after any reused chunk that was missing
@@ -4269,7 +4341,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		});
 		await clearPendingSaveMarker(stateDir);
 		await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
-		// Only now, with the head published, does this save's copy become the one the next save diffs against.
+		// Only now, with the head published, does this save's copy become the one the next save diffs against. One diff
+		// against the base needs no other layer; a layer needs those its parent's check found.
+		const layersCheckedAt = stacked && lowerLayersCheckedAt !== undefined ? lowerLayersCheckedAt : createdAt;
 		if (stagedCheckpoint !== undefined) {
 			const staged = stagedCheckpoint;
 			stagedCheckpoint = undefined;
@@ -4278,6 +4352,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				staged,
 				{ chain, generation: nextGeneration, snapshotId, manifestSha256: published.manifestSha256 },
 				imagePath,
+				layersCheckedAt,
 			).catch(async () => {
 				await discardCheckpointClone(staged);
 				await forgetCheckpointClones(stateDir);
@@ -4292,6 +4367,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					...(stacked && stackParent !== undefined ? { parent: stackParent } : {}),
 					basePath: localBasePath,
 					baseRawSha256: baseRef.rawSha256,
+					lowerLayersCheckedAt: layersCheckedAt,
 					...(options.signal ? { signal: options.signal } : {}),
 				})
 			: undefined;
