@@ -326,9 +326,9 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			"creds/ci host.json",
 		]);
 		assert.equal(refused.code, 1);
-		// The suggested commands name the credential file in full, so they work from any folder; the restore to force is
-		// the one that was run, from the folder it ran in.
-		const storage = `--storage s3://team-bucket/snaps --credential-file ${quoteShellWord(join(tempDir, "creds/ci host.json"))}`;
+		// The suggested commands name the credential file in full, as the restore read it: from the folder it restores
+		// into, whose settings it uses. The restore to force is the one that was run, from the folder it ran in.
+		const storage = `--storage s3://team-bucket/snaps --credential-file ${quoteShellWord(join(worktree, "creds/ci host.json"))}`;
 		assert.equal(
 			refused.stderr,
 			`Error (chain-conflict): "${worktree}" already holds generation 2 of chain "a", and it has unsaved changes; nothing was restored, and its files are as they were. ` +
@@ -336,6 +336,29 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				`\`atomic snapshots fork --new-chain --worktree ${folder} ${storage}\` to keep them on a new chain, ` +
 				`or \`atomic snapshots restore --chain a --into ${folder} --storage s3://team-bucket/snaps --credential-file ${credentials} --force\` ` +
 				"to discard them and restore generation 2.",
+		);
+	});
+
+	it("a save named by --worktree suggests commands with the credential file it read from the folder it ran in", async () => {
+		const worktree = join(tempDir, "wt");
+		const folder = quoteShellWord(worktree);
+		restore.saveOutcomes = [
+			{
+				saved: false,
+				omitted: [],
+				error: new SnapshotError({
+					code: "chain-conflict",
+					message: `The head of chain "c1" moved on. Run \`atomic snapshots fork --new-chain --worktree ${folder}\` to save this worktree as generation 1 of a new chain.`,
+				}),
+				ms: 1,
+			},
+		];
+		const refused = await run(["save", "--worktree", worktree, "--credential-file", "creds/ci host.json"]);
+		assert.equal(refused.code, 1);
+		assert.equal(
+			refused.stderr,
+			`Error (chain-conflict): The head of chain "c1" moved on. Run \`atomic snapshots fork --new-chain --worktree ${folder} ` +
+				`--credential-file ${quoteShellWord(join(tempDir, "creds/ci host.json"))}\` to save this worktree as generation 1 of a new chain.`,
 		);
 	});
 

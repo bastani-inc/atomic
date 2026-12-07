@@ -1149,55 +1149,59 @@ function commandLineText(message: string, typedArgs: readonly string[], ranIn: s
 	return withTypedStorageOptions(text, typedArgs, ranIn);
 }
 
-/** The options that pick the storage, keys and mount helper a command works with. */
+/**
+ * The options that pick the storage and mount helper a command works with, as a command without `host` takes them: the
+ * key file and mount helper folder options are a host's own.
+ */
 const STORAGE_OPTIONS = [
 	"--storage",
 	"--credential-file",
 	"--base-storage",
 	"--base-credential-file",
-	"--encryption-key-file",
-	"--base-encryption-key-file",
 	"--mount-helper",
-	"--mount-helper-image-dir",
-	"--mount-helper-slot-dir",
 ] as const;
 
 /** Of the storage options and `--snapshots`, the ones each command a message suggests takes. */
 const SUGGESTED_COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
 	save: [...STORAGE_OPTIONS, "--snapshots"],
 	restore: [...STORAGE_OPTIONS, "--snapshots"],
-	fork: ["--storage", "--credential-file", "--base-storage", "--base-credential-file", "--mount-helper"],
+	fork: STORAGE_OPTIONS,
 	list: ["--storage", "--credential-file"],
 };
 
 /**
  * `text` with each `atomic snapshots save`, `restore`, `fork` or `list` command it suggests given the storage options
- * the person typed (`typedArgs`) that the command takes, so it works with the same storage from any folder: a path
- * typed relative to `ranIn`, the folder the command ran in, is given in full. An option the suggested command already
- * names keeps its value there.
+ * the person typed (`typedArgs`) that the command takes, so it works with the same storage from any folder. A path is
+ * given in full, as the command that ran used it: with `--worktree`, relative to `ranIn`, the folder the command ran
+ * in; otherwise a credential file from the folder whose settings it read (the `--into` folder when there is one, else
+ * `ranIn`), and the mount helper from this process's folder. An option the suggested command already names keeps its
+ * value there.
  */
 function withTypedStorageOptions(text: string, typedArgs: readonly string[], ranIn: string): string {
-	// A fork reads its settings, and so the credential and key files typed relative, in the folder it forks into.
-	const subcommand = (typedArgs[0] === "host" ? typedArgs[1] : typedArgs[0]) ?? "";
-	const into = typedArgs.indexOf("--into");
-	const filesFrom =
-		subcommand === "fork" && into > 0 && typedArgs[into + 1] !== undefined
-			? resolve(ranIn, typedArgs[into + 1]!)
-			: ranIn;
+	const host = typedArgs[0] === "host";
+	const subcommand = (host ? HOST_VERBS.get(typedArgs[1] ?? "")?.[0] : typedArgs[0]) ?? "";
+	const typedValue = (option: string): string | undefined => {
+		const at = typedArgs.indexOf(option);
+		return at > 0 ? typedArgs[at + 1] : undefined;
+	};
+	const worktreeNamed = WORKTREE_SUBCOMMANDS.has(subcommand) && typedValue("--worktree") !== undefined;
+	const into = typedValue("--into");
+	const settingsFolder = into !== undefined ? resolve(into) : ranIn;
+	const asUsed = (option: string, value: string): string =>
+		worktreeNamed && PATH_VALUED_OPTIONS.has(option)
+			? resolve(ranIn, value)
+			: option === "--mount-helper"
+				? resolve(value)
+				: option.endsWith("-file")
+					? resolveSnapshotLocalPath(value, settingsFolder)
+					: value;
 	const typed: string[][] = [];
 	for (let i = 0; i < typedArgs.length; i++) {
 		const arg = typedArgs[i]!;
 		const value = typedArgs[i + 1];
 		if (arg === "--snapshots") typed.push([arg]);
 		else if ((STORAGE_OPTIONS as readonly string[]).includes(arg) && value !== undefined) {
-			typed.push([
-				arg,
-				arg.startsWith("--mount-helper")
-					? resolve(ranIn, value)
-					: arg.endsWith("-file")
-						? resolveSnapshotLocalPath(value, filesFrom)
-						: value,
-			]);
+			typed.push([arg, asUsed(arg, value)]);
 			i += 1;
 		}
 	}
