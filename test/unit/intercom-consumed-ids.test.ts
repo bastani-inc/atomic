@@ -5,6 +5,9 @@
  */
 
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type SessionEntry, SessionManager } from "@bastani/atomic";
 import { test, vi } from "vitest";
 import { ConsumedIntercomMessages, consumedIntercomMessageIds } from "../../packages/intercom/durable-inbox.js";
@@ -160,6 +163,49 @@ test("a partly loaded history is read again for each question, since it can chan
 	// It was loaded further: an earlier card is on the branch again.
 	branch = [shownCard("m-earlier", "earlier", null), root, leaf];
 	assert.deepEqual(sorted(shown.ids()), ["m-earlier", "m-leaf", "m-root"]);
+});
+
+test("a history replaced by another file of the same session, ending at the same leaf id, is read anew", async () => {
+	const manager = SessionManager.inMemory("/project");
+	const shown = new ConsumedIntercomMessages(() => manager);
+	const directory = await mkdtemp(join(tmpdir(), "intercom-shown-replaced-"));
+	try {
+		// One file of the session: a single card under the same entry id in each.
+		const history = async (name: string, id: string) => {
+			const path = join(directory, name);
+			const header = {
+				type: "session",
+				version: 4,
+				id: manager.getSessionId(),
+				createdAt: "2026-12-06T00:00:00Z",
+				cwd: "/project",
+			};
+			await writeFile(path, `${JSON.stringify(header)}\n${JSON.stringify(shownCard(id, "leaf", null))}\n`);
+			return path;
+		};
+		await manager.setSessionFile(await history("first.jsonl", "m-first"));
+		assert.deepEqual(sorted(shown.ids()), ["m-first"]);
+		await manager.setSessionFile(await history("second.jsonl", "m-second"));
+		assert.equal(manager.getLeafId(), "leaf");
+		assert.deepEqual(sorted(shown.ids()), ["m-second"]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("after the session is deleted from its store, a card kept only in memory and a move back give the branch's messages", async () => {
+	const manager = SessionManager.inMemory("/project");
+	const shown = new ConsumedIntercomMessages(() => manager);
+	const leaf = await card(manager, "m-1");
+	assert.deepEqual(sorted(shown.ids()), ["m-1"]);
+	await manager.getSessionStore().delete(manager.getSessionId());
+	await assert.rejects(card(manager, "m-2"));
+	// Kept only in memory: the saved sequence number stays where it was.
+	await card(manager, "m-3");
+	await manager.branch(leaf);
+	assert.deepEqual(sorted(shown.ids()), ["m-1"]);
+	await card(manager, "m-4");
+	assert.deepEqual(sorted(shown.ids()), ["m-1", "m-4"]);
 });
 
 test("a session without a leaf read is read whole each time, as before", async () => {
