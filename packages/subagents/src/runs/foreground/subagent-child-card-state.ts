@@ -532,12 +532,15 @@ function indexChildTask(childId: string, taskId: string, released: boolean): voi
  * The entry `record` was just appended as, in its owner's session: the leaf, or one an append that followed it moved
  * the leaf past. Undefined when it is not there, as while a reload defers the appends of the extensions it starts.
  */
-export function findAppendedSubagentChildRecord(record: SubagentChildRecord): SubagentChildRecordLocation | undefined {
+export function findAppendedSubagentChildRecord(
+	record: SubagentChildRecord,
+	extraDepth = 0,
+): SubagentChildRecordLocation | undefined {
 	const sessionId = record.owner?.sessionId;
 	const reader = sessionId === undefined ? undefined : readersOf(sessionId)[0];
 	if (sessionId === undefined || reader === undefined) return undefined;
 	let entry = reader.getLeafEntry();
-	for (let depth = 0; entry !== undefined && depth < APPENDED_ENTRY_SEARCH_DEPTH; depth++) {
+	for (let depth = 0; entry !== undefined && depth < APPENDED_ENTRY_SEARCH_DEPTH + extraDepth; depth++) {
 		if (entry.type === "custom" && entry.data === record) return { entryId: entry.id, sessionId };
 		entry = entry.parentId === null ? undefined : reader.getEntry(entry.parentId);
 	}
@@ -547,11 +550,12 @@ export function findAppendedSubagentChildRecord(record: SubagentChildRecord): Su
 /**
  * Point the index at the entry `record` was saved as, once its owner's append of it resolved, unless a newer record of
  * the child was observed since. A record whose entry is not found stays in memory until a later record of its child is
- * found. Only an owner's own records are appended, so the entry is never a copy.
+ * found. Only an owner's own records are appended, so the entry is never a copy. A record written with others in one
+ * write may lie up to `batched` entries further from the leaf.
  */
-export function settleSubagentChildRecord(record: SubagentChildRecord): void {
+export function settleSubagentChildRecord(record: SubagentChildRecord, batched = 0): void {
 	if (!isUnsavedSubagentChildRecord(record)) return;
-	const saved = findAppendedSubagentChildRecord(record);
+	const saved = findAppendedSubagentChildRecord(record, batched);
 	if (saved === undefined) return;
 	unsavedRecords.delete(record.childId);
 	indexEntry(projectionOf(record, false, saved));

@@ -5,11 +5,12 @@ export type ChildOwnerAPI = Pick<
 	ExtensionAPI,
 	"appendEntry" | "events" | "getSessionName" | "getResourceLoaderInheritanceSnapshot"
 > &
-	Partial<Pick<ExtensionAPI, "getSettings">>;
+	Partial<Pick<ExtensionAPI, "getSettings" | "appendEntries">>;
 
 type Manager = ExtensionContext["sessionManager"];
 const ownerSealed = Symbol.for("@bastani/subagents/child-record-owner-sealed@1");
-type Writer = Pick<ExtensionAPI, "appendEntry"> & { readonly [ownerSealed]?: () => boolean };
+type Writer = Pick<ExtensionAPI, "appendEntry"> &
+	Partial<Pick<ExtensionAPI, "appendEntries">> & { readonly [ownerSealed]?: () => boolean };
 interface HostWriter {
 	readonly scope: object;
 	writable(): boolean;
@@ -45,9 +46,21 @@ function createOwnerBinding(sessionId: string): OwnerBinding {
 		// When the extension API is sealed, use the same manager and mutation queue, never a second writer.
 		await binding.fallback(record);
 	};
+	/**
+	 * Several entries in one write of the session's, when the owner's live API can: otherwise one after another, in order,
+	 * as `append` writes each.
+	 */
+	const appendAll = async (
+		entries: ReadonlyArray<{ readonly customType: string; readonly data?: unknown }>,
+	): Promise<void> => {
+		const active = binding.current;
+		if (active && active.hostWriter?.writable() !== false && active.pi.appendEntries !== undefined)
+			return active.pi.appendEntries(entries);
+		for (const entry of entries) await append(entry.customType, entry.data);
+	};
 	const binding: OwnerBinding = {
 		sessionId,
-		writer: { appendEntry: append, [ownerSealed]: () => binding.sealed?.() === true },
+		writer: { appendEntry: append, appendEntries: appendAll, [ownerSealed]: () => binding.sealed?.() === true },
 	};
 	return binding;
 }

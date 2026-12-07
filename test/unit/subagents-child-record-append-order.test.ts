@@ -83,6 +83,71 @@ describe("appending child records of one owner", () => {
 	});
 });
 
+describe("records observed while their owner writes", () => {
+	function batchingOwner() {
+		const sessionManager = SessionManager.inMemory("/repo");
+		const writes: string[][] = [];
+		const first = Promise.withResolvers<void>();
+		let failing = false;
+		const sink = createSubagentChildRecordSink(
+			{
+				appendEntry: async (_type, data) => {
+					writes.push([(data as { childId: string }).childId]);
+					if (writes.length === 1) await first.promise;
+					if (failing) throw new Error("disk full");
+				},
+				appendEntries: async (entries) => {
+					writes.push(entries.map((entry) => (entry.data as { childId: string }).childId));
+					if (failing) throw new Error("disk full");
+				},
+			},
+			{ sessionManager },
+		);
+		return {
+			sink,
+			writes,
+			first,
+			fail: () => {
+				failing = true;
+			},
+			ownerSessionId: sessionManager.getSessionId(),
+		};
+	}
+
+	test("are written together in the next write, in the order observed, not one write each", async () => {
+		const { sink, writes, first, ownerSessionId } = batchingOwner();
+
+		sink.record(input("busy-a", { state: "running" }));
+		await settle();
+		for (const runId of ["busy-b", "busy-c", "busy-d"]) sink.record(input(runId, { state: "running" }));
+		await settle();
+		assert.deepEqual(writes, [["busy-a:0"]], "the later records wait for the write under way");
+		first.resolve();
+		await subagentChildRecordsAppended(ownerSessionId);
+
+		assert.deepEqual(writes, [["busy-a:0"], ["busy-b:0", "busy-c:0", "busy-d:0"]]);
+		assert.equal(await sink.saved?.(), true);
+	});
+
+	test("whose write fails are each reported as their own child's failure", async () => {
+		const { sink, first, fail, ownerSessionId } = batchingOwner();
+		const before = subagentChildRecordFailures.count;
+
+		sink.record(input("lost-a", { state: "running" }));
+		await settle();
+		sink.record(input("lost-b", { state: "running" }));
+		sink.record(input("lost-c", { state: "running" }));
+		fail();
+		first.resolve();
+		await subagentChildRecordsAppended(ownerSessionId);
+		await settle();
+
+		assert.equal(subagentChildRecordFailures.count, before + 3);
+		assert.equal(subagentChildRecordFailures.last?.fields.childId, "lost-c:0");
+		assert.equal(await sink.saved?.(), false);
+	});
+});
+
 describe("a record that could not be appended", () => {
 	function failingSink() {
 		const sessionManager = SessionManager.inMemory("/repo");

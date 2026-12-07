@@ -570,6 +570,8 @@ function recordReadable(ownerSessionId: string, childId: string): Promise<unknow
 
 /** Run `step` after every earlier step of this owner. The result rejects when `step` does; later steps still run. */
 function inOrder(ownerSessionId: string, step: () => Promise<void>): Promise<void> {
+	// A record observed after this step is written after it, never in a batch queued before it.
+	openBatches.delete(ownerSessionId);
 	const run = (appendChains.get(ownerSessionId) ?? Promise.resolve()).then(step);
 	const settled = run.catch(() => undefined);
 	appendChains.set(ownerSessionId, settled);
@@ -609,13 +611,78 @@ async function appendObserved(atomic: Pick<ExtensionAPI, "appendEntry">, record:
 	settleSubagentChildRecord(record);
 }
 
+/** What writes an owner's records: several in one write of its session when it can. */
+type RecordWriter = Pick<ExtensionAPI, "appendEntry"> & Partial<Pick<ExtensionAPI, "appendEntries">>;
+
+/**
+ * Records of one owner waiting for their turn in its order, written together when it comes: every record observed while
+ * the owner's earlier writes run joins the one batch waiting behind them, so a backlog costs one write, not one each,
+ * and a child's record is saved within about a write of being observed however many children its owner runs.
+ */
+interface RecordBatch {
+	readonly atomic: RecordWriter;
+	readonly records: SubagentChildRecord[];
+	/** The records whose write failed, and why. */
+	readonly failed: Map<SubagentChildRecord, Error>;
+	done?: Promise<void>;
+}
+
+/** Per owner, the batch waiting for its turn that records join, until its write starts or another step queues. */
+const openBatches = new Map<string, RecordBatch>();
+
+/** Write `records` of one owner in order, in one write when `atomic` can, and point the index at each entry. */
+async function appendObservedTogether(atomic: RecordWriter, batch: RecordBatch): Promise<void> {
+	const { records } = batch;
+	for (const record of records) pendingSubagentChildWrites.add(record);
+	try {
+		if (records.length > 1 && atomic.appendEntries !== undefined) {
+			try {
+				await atomic.appendEntries(records.map((data) => ({ customType: SUBAGENT_CHILD_RECORD_TYPE, data })));
+			} catch (error) {
+				for (const record of records) batch.failed.set(record, error as Error);
+			}
+		} else
+			for (const record of records)
+				try {
+					await atomic.appendEntry(SUBAGENT_CHILD_RECORD_TYPE, record);
+				} catch (error) {
+					batch.failed.set(record, error as Error);
+				}
+	} finally {
+		for (const record of records) pendingSubagentChildWrites.delete(record);
+	}
+	// Entries a batch wrote may lie that many entries further from the session's leaf.
+	for (const record of records) if (!batch.failed.has(record)) settleSubagentChildRecord(record, records.length);
+}
+
+/** Queue `record` in its owner's order, joining the batch that waits there for its turn, if any. */
+function appendBatched(atomic: RecordWriter, record: SubagentChildRecord): Promise<void> {
+	const owner = record.owner.sessionId;
+	let batch = openBatches.get(owner);
+	if (batch === undefined || batch.atomic !== atomic) {
+		const created: RecordBatch = { atomic, records: [], failed: new Map() };
+		created.done = inOrder(owner, async () => {
+			if (openBatches.get(owner) === created) openBatches.delete(owner);
+			await appendObservedTogether(atomic, created);
+		});
+		openBatches.set(owner, created);
+		batch = created;
+	}
+	batch.records.push(record);
+	const joined = batch;
+	return joined.done!.then(() => {
+		const error = joined.failed.get(record);
+		if (error !== undefined) throw recordAppendFailure(record, error);
+	});
+}
+
 /**
  * Append records of one owner in order, across every sink of that owner. Each is the child's complete record: what
  * it records merged over its latest one, so the index points at one entry (#4395). A failed append is counted, not
  * lost.
  */
 /** Settles once `record` is appended: `true`, or `false` when appending it failed, which is reported as a failure. */
-function appendInOrder(atomic: Pick<ExtensionAPI, "appendEntry">, record: SubagentChildRecord): Promise<boolean> {
+function appendInOrder(atomic: RecordWriter, record: SubagentChildRecord): Promise<boolean> {
 	// Do not project an observation that is already too late to save. Otherwise the next open can merge its
 	// unsaved fields into a newer record and write them back with the reopened owner's authority.
 	if (subagentChildOwnerWriterSealed(atomic)) {
@@ -624,7 +691,7 @@ function appendInOrder(atomic: Pick<ExtensionAPI, "appendEntry">, record: Subage
 	}
 	const full = observeSubagentChildRecord(record);
 	pendingSubagentChildWrites.add(full);
-	return inOrder(full.owner.sessionId, () => appendObserved(atomic, full)).then(
+	return appendBatched(atomic, full).then(
 		() => true,
 		(error: Error) => {
 			observeChildRecordFailure(full.owner.sessionId, asRecordFailure(full, error));
@@ -663,7 +730,7 @@ export function subagentChildRecordsAppended(ownerSessionId: string): Promise<vo
 
 /** Append child records to the owning session in launch order. */
 export function createSubagentChildRecordSink(
-	atomic: Pick<ExtensionAPI, "appendEntry">,
+	atomic: RecordWriter,
 	ctx: Pick<ExtensionContext, "sessionManager">,
 ): SubagentChildRecordSink {
 	const owner = subagentChildOwner(ctx);
