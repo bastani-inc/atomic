@@ -63,15 +63,9 @@ function hostSteering(port: FakeAgentViewPort) {
 	views.ports.set(VIEW, port);
 	const sent: AgentViewRpcCommandBody[] = [];
 	const runtime = {
-		requestAgentView: async <T>(
-			command: AgentViewRpcCommandBody,
-			options?: { readonly onAnswer?: (data: T) => void },
-		): Promise<T> => {
+		requestAgentView: async <T>(command: AgentViewRpcCommandBody): Promise<T> => {
 			sent.push(command);
-			const data = (await engineAnswer(command)) as T;
-			// As the RPC client reports it: where the answer arrives among the engine's messages.
-			options?.onAnswer?.(data);
-			return data;
+			return (await engineAnswer(command)) as T;
 		},
 	} as unknown as AgentViewRuntime;
 	let status: AgentViewStatus = port.status();
@@ -161,31 +155,6 @@ describe("steering a subagent the isolated engine shows on the host's screen", (
 		const { steering, sent } = hostSteering(port);
 		assert.deepEqual(await steering.pause(), { ok: true, value: { steering: ["s1"], followUp: ["f1"] } });
 		assert.deepEqual(sent, [{ type: "agent_view_pause", viewId: VIEW }]);
-	});
-
-	test("Esc's answer takes its messages out of the queue the host lists, until the next status lists it again", async () => {
-		const port = new FakeAgentViewPort({
-			taskId: "task-1" as TaskId,
-			busy: true,
-			queued: { steering: ["s1"], followUp: ["f1"] },
-		});
-		port.pauseAnswer = { ok: true, value: { steering: ["s1"], followUp: ["f1"] } };
-		const { steering } = hostSteering(port);
-		const controller = new SteeringQueueController(steering.steering, {
-			held: () => [],
-			takeHeld: () => ({ messages: [], putBack: () => {} }),
-			changed: () => {},
-			requestRender: () => {},
-		});
-		assert.deepEqual(await steering.pause(), { ok: true, value: { steering: ["s1"], followUp: ["f1"] } });
-
-		// The answer gave them back; the status that drops them has not come. A loss now gives back nothing more.
-		assert.deepEqual(controller.allQueued(), { steering: [], followUp: [] });
-		controller.loseTarget();
-		assert.equal(controller.recoverTarget(), undefined);
-
-		port.setStatus({ queued: { steering: ["typed after"], followUp: [] } });
-		assert.deepEqual(steering.steering.queued(), { steering: ["typed after"], followUp: [] });
 	});
 
 	test("a message its session refuses comes back to the host as refused, with the reason", async () => {

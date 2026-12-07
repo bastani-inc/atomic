@@ -212,6 +212,10 @@ export class LocalAgentViewPort implements AgentViewPort {
 		return this.current;
 	}
 
+	readStatusNow(): AgentViewStatus {
+		return this.readStatus();
+	}
+
 	subscribe(listener: () => void): () => void {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);

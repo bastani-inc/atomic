@@ -145,6 +145,8 @@ export interface AgentViewPort extends AgentSteeringPort {
 	lastAgentMessageText(): Promise<string | undefined>;
 	/** Keep the port alive while it is shown or has messages on their way. The last release disposes it. */
 	retain(): () => void;
+	/** Its status read again now, without telling its listeners: a port in the engine sends it with an answer. */
+	readStatusNow?(): AgentViewStatus;
 }
 
 export interface AgentViewChange {
