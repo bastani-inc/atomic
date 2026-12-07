@@ -1,4 +1,5 @@
-import { lstat, readdir, readFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { type FileHandle, lstat, open, readdir } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getPackageDir } from "../config.js";
 import { canonicalizePathAsync, getPathComparisonKey, isPathWithin, pathsEqual, resolvePath } from "../utils/paths.ts";
@@ -197,6 +198,79 @@ async function isOptionalInputContained(
 	return (await verifyContainedRealPath(targetPath, generation)) !== undefined;
 }
 
+const MAX_BUILTIN_MANIFEST_BYTES = 1024 * 1024;
+const MANIFEST_READ_CHUNK_BYTES = 64 * 1024;
+
+function needsPostOpenSymlinkCheck(): boolean {
+	return process.platform === "win32" || typeof fsConstants.O_NOFOLLOW !== "number" || fsConstants.O_NOFOLLOW === 0;
+}
+
+function manifestOpenFlags(): number {
+	const noFollow =
+		process.platform !== "win32" && typeof fsConstants.O_NOFOLLOW === "number" ? fsConstants.O_NOFOLLOW : 0;
+	const nonBlock =
+		process.platform !== "win32" && typeof fsConstants.O_NONBLOCK === "number" ? fsConstants.O_NONBLOCK : 0;
+	return fsConstants.O_RDONLY | noFollow | nonBlock;
+}
+
+type ContainedManifestResult =
+	| { readonly ok: true; readonly manifest: ReturnType<typeof getManifestFromPackageJson> }
+	| { readonly ok: false };
+
+async function readContainedManifest(manifestPath: string, generation: number): Promise<ContainedManifestResult> {
+	let handle: FileHandle;
+	try {
+		handle = await open(manifestPath, manifestOpenFlags());
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { ok: false };
+		if (needsPostOpenSymlinkCheck()) {
+			try {
+				await lstat(manifestPath);
+				return { ok: false };
+			} catch (lstatError) {
+				if ((lstatError as NodeJS.ErrnoException).code !== "ENOENT") return { ok: false };
+			}
+		}
+		return { ok: true, manifest: null };
+	}
+
+	try {
+		const fdStat = await handle.stat({ bigint: true });
+		if (!fdStat.isFile() || fdStat.size > BigInt(MAX_BUILTIN_MANIFEST_BYTES)) return { ok: false };
+
+		const linkStat = await lstat(manifestPath, { bigint: true });
+		if (
+			linkStat.isSymbolicLink() ||
+			!linkStat.isFile() ||
+			linkStat.dev !== fdStat.dev ||
+			linkStat.ino !== fdStat.ino
+		) {
+			return { ok: false };
+		}
+		if ((await verifyContainedRealPath(manifestPath, generation)) === undefined) return { ok: false };
+
+		const chunks: Buffer[] = [];
+		let total = 0;
+		const chunkSize = Math.min(Math.max(Number(fdStat.size) + 1, 4096), MANIFEST_READ_CHUNK_BYTES);
+		while (total <= MAX_BUILTIN_MANIFEST_BYTES) {
+			const remaining = MAX_BUILTIN_MANIFEST_BYTES + 1 - total;
+			const chunk = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
+			const { bytesRead } = await handle.read(chunk, 0, chunk.length, total);
+			if (bytesRead === 0) break;
+			chunks.push(bytesRead === chunk.length ? chunk : chunk.subarray(0, bytesRead));
+			total += bytesRead;
+		}
+		if (total > MAX_BUILTIN_MANIFEST_BYTES) return { ok: false };
+
+		const raw = Buffer.concat(chunks, total).toString("utf-8");
+		return { ok: true, manifest: getManifestFromPackageJson(JSON.parse(stripBom(raw))) };
+	} catch {
+		return { ok: false };
+	} finally {
+		await handle.close().catch(() => {});
+	}
+}
+
 /** Verifies every manifest, MCP file, convention directory, and manifest target that discovery reads for `dir`. */
 async function areDiscoveryInputsContained(
 	dir: string,
@@ -206,25 +280,9 @@ async function areDiscoveryInputsContained(
 	const canonicalDir = await canonicalizePathAsync(dir);
 	if (!isCanonicalShippedRoot(canonicalRoots, canonicalDir)) return false;
 
-	const manifestPath = join(dir, "package.json");
-	let hasManifestFile = false;
-	try {
-		const stats = await lstat(manifestPath);
-		if (stats.isSymbolicLink()) return false;
-		hasManifestFile = true;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
-	}
-
-	let manifest: ReturnType<typeof getManifestFromPackageJson> = null;
-	if (hasManifestFile) {
-		if ((await verifyContainedRealPath(manifestPath, generation)) === undefined) return false;
-		try {
-			manifest = getManifestFromPackageJson(JSON.parse(stripBom(await readFile(manifestPath, "utf-8"))));
-		} catch {
-			return false;
-		}
-	}
+	const manifestResult = await readContainedManifest(join(dir, "package.json"), generation);
+	if (!manifestResult.ok) return false;
+	const { manifest } = manifestResult;
 
 	if (manifest !== null) {
 		if (typeof manifest.mcpServers === "string") {

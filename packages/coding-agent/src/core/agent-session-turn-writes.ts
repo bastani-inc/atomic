@@ -8,8 +8,12 @@ import type {
 } from "./session-manager-core.ts";
 import type { SessionJsonValue } from "./storage/session/errors.js";
 
+interface FlushingTurnHold {
+	readonly done: Promise<void>;
+}
+
 const activeTurnHolds = new WeakMap<AgentSession, TurnWriteHold>();
-const flushingTurnHolds = new WeakMap<AgentSession, Promise<void>>();
+const flushingTurnHolds = new WeakMap<AgentSession, FlushingTurnHold>();
 const queuedPreRequestMessages = new WeakMap<AgentSession, number>();
 
 export function noteQueuedPreRequestMessage(session: AgentSession): void {
@@ -42,24 +46,28 @@ export function deferTurnPublicNotification(session: AgentSession, callbacks: Tu
 export async function flushTurnWriteHold(session: AgentSession): Promise<void> {
 	const hold = activeTurnHolds.get(session);
 	if (hold === undefined) {
-		await flushingTurnHolds.get(session);
+		const pending = flushingTurnHolds.get(session);
+		if (pending !== undefined) await pending.done;
 		return;
 	}
 	activeTurnHolds.delete(session);
 	const prior = flushingTurnHolds.get(session);
-	const flushing = (async () => {
-		await prior;
+	let finish!: () => void;
+	const done = new Promise<void>((resolve) => {
+		finish = resolve;
+	});
+	const entry: FlushingTurnHold = { done };
+	flushingTurnHolds.set(session, entry);
+	try {
+		if (prior !== undefined) await prior.done;
 		try {
 			await hold.flush();
 		} catch {
 			// Staged entries rolled back and reported their failure through their rollback callbacks (#4226).
 		}
-	})();
-	flushingTurnHolds.set(session, flushing);
-	try {
-		await flushing;
 	} finally {
-		if (flushingTurnHolds.get(session) === flushing) flushingTurnHolds.delete(session);
+		if (flushingTurnHolds.get(session) === entry) flushingTurnHolds.delete(session);
+		finish();
 	}
 }
 
