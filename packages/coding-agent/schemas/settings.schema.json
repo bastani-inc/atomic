@@ -363,7 +363,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 9007199254740991,
-          "description": "Maximum stored snapshot diff size in bytes before save fails with image-too-large (default 4 GiB); also caps a generation's layers together.",
+          "description": "Maximum raw or stored snapshot diff size in bytes before save fails with image-too-large (default 4 GiB); also caps a generation's layers together.",
           "default": 4294967296
         },
         "chunkSizeBytes": {

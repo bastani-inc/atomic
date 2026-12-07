@@ -219,7 +219,7 @@ const SnapshotSettingsSchema = Type.Object({
 	maxDiffBytes: Type.Optional(
 		positiveSafeInteger({
 			description:
-				"Maximum stored snapshot diff size in bytes before save fails with image-too-large (default 4 GiB); also caps a generation's layers together.",
+				"Maximum raw or stored snapshot diff size in bytes before save fails with image-too-large (default 4 GiB); also caps a generation's layers together.",
 			default: SETTINGS_DEFAULTS.snapshots.maxDiffBytes,
 		}),
 	),

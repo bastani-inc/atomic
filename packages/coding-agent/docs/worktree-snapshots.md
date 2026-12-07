@@ -22,11 +22,11 @@ This page is a task guide for day-to-day workflows. For cloud storage setup, rol
 Disk-image snapshots follow the design Cognition describes in [Blockdiff: How we built our own file format for VM disk snapshots](https://cognition.com/blog/blockdiff), and store every save in the open `BDIFFv1` file format of Cognition's [blockdiff](https://github.com/CognitionAI/blockdiff) tool:
 
 1. **One prepared base image per repository and OS:** Atomic builds one shared sparse disk image holding a checkout and installed dependencies, stores it once as a compact `.bdiff`, and caches a verified read-only copy on each machine running that OS.
-2. **Copy-on-write worktrees:** Initializing or restoring a worktree makes a copy-on-write copy of the cached base image so each worktree gets its own writable disk image without duplicating unchanged blocks.
+2. **Copy-on-write worktrees:** Initializing or restoring a worktree makes a writable copy of the cached base image (a copy-on-write reflink clone where the file system supports it) so each worktree gets its own writable disk image without duplicating unchanged blocks.
 3. **One `.bdiff` per save, against the save before it:** Each save writes one `BDIFFv1` file (a `.bdiff`) that holds the 4 KiB blocks of the worktree image written since the last save. Atomic finds them by comparing the image with a copy of it that the worktree kept from that save. On Linux with an XFS (`reflink=1`) or btrfs image folder, the comparison reads only the file system's block maps, never the blocks themselves. That `.bdiff` is a *layer*.
 4. **A generation is a stack of layers on its base:** Each save publishes a new generation made of the layers of the generation before it plus its own. After 4 layers, or when the worktree has no copy of the last save to compare with, a save writes one `.bdiff` against the base instead, which starts a new stack; see [How saves stack](#how-saves-stack). Saved generations never change, so a rollback or fork never alters an earlier one. The chain head moves to the new generation atomically by compare-and-swap (CAS), so two machines can't overwrite each other's saves.
-5. **Wake, restore, rollback, and fork apply the layers in order:** Atomic downloads a generation's layers, makes a copy-on-write (reflink) copy of the cached base, and applies the layers to it, oldest first. A rollback, or a fork in the same snapshot storage, publishes a new generation that names the same layers, so it uploads no data.
-6. **Chunks and compression only store and move a layer:** To upload a layer, Atomic cuts its `.bdiff` into 8 MiB pieces (chunks), compresses each with zstd, and names each by its SHA-256, so a chunk that's already stored isn't uploaded again. Putting a layer's chunks back together gives one standard `BDIFFv1` file, the format upstream `blockdiff` reads.
+5. **Wake, restore, rollback, and fork apply the layers in order:** Atomic downloads a generation's layers, makes a writable copy of the cached base (a reflink clone where the file system supports it), and applies the layers to it, oldest first. A rollback, or a fork in the same snapshot storage, publishes a new generation that names the same layers, so it uploads no data.
+6. **Chunks and compression only store and move a layer:** To upload a layer, Atomic groups its changed blocks into chunks by where they are in the image, one chunk per 8 MiB of the image by default (`snapshots.chunkSizeBytes`), compresses each chunk with zstd by default (`snapshots.compression`), and names it by its SHA-256, so a chunk that's already stored isn't uploaded again. Putting a layer's chunks back together gives one standard `BDIFFv1` file, the format upstream `blockdiff` reads.
 7. **One format on every OS:** Saves on Linux, macOS, and Windows all write `BDIFFv1` layers. A snapshot still restores only on the OS that saved it, because its image holds that OS's own file system (see the next list).
 
 Atomic differs from whole-VM snapshot systems in three intentional ways:
@@ -49,7 +49,7 @@ Running `atomic snapshots status` in a folder that isn't a snapshot worktree yet
 
 ### How saves stack {#how-saves-stack}
 
-The following table shows the generations that six saves make in a new worktree on Linux with an XFS (`reflink=1`) image folder. Before each save, a 300 KB file of random bytes was added, so each layer holds about 300 KB. The **Stored** column is what `atomic snapshots list` prints for each generation: the size of the layer its own save uploaded.
+The following table shows the generations that six saves make in a new worktree on Linux with an XFS (`reflink=1`) image folder. Before each save, a 300 KB file of random bytes was added, so each layer holds about 300 KB. The **Stored** column is what `atomic snapshots list` prints for each generation: the stored size of the layer its own save wrote. A save can upload less, because a chunk that's already stored isn't uploaded again.
 
 | Generation | What its save wrote | Layers the generation is made of | Stored |
 | --- | --- | --- | --- |
@@ -70,7 +70,7 @@ Restoring a generation downloads every layer it's made of: generation 4 needs th
 
 On Linux with a reflink image folder, layers also need `snapshots.baseCacheDir` on the same file system as the image folder, as [Use a reflink file system for your snapshot folders](#reflink-folders) recommends; otherwise every save writes one `.bdiff` against the base.
 
-On Linux with an XFS (`reflink=1`) or btrfs image folder, a wake, a restore, or a fork into a folder keeps a copy of the image taken before it mounts it, so the first save after it adds a layer too. That layer also holds the blocks that mounting the image rewrote in its XFS log, which compress well: after a wake, a save of a one-line edit wrote 2.1 MB of blocks and uploaded 11 KB. Where the image folder can't clone files, no copy is kept until a save, so the first save after a wake writes one `.bdiff` against the base.
+On Linux with an XFS (`reflink=1`) or btrfs image folder, a wake, a restore, or a fork into a folder keeps a copy of the image taken before it mounts it, so the first save after it can add a layer too, unless the generation already has 4 layers or the copy couldn't be made. That layer also holds the blocks that mounting the image rewrote in its XFS log, which compress well: after a wake, a save of a one-line edit wrote 2.1 MB of blocks and uploaded 11 KB. Where the image folder can't clone files, no copy is kept until a save, so the first save after a wake writes one `.bdiff` against the base.
 
 To see which layers a generation is made of when snapshot storage is a `file://` folder without client-side encryption (which encrypts manifests), read the generation's manifest with `jq`. From inside the worktree, run the following commands:
 
@@ -399,6 +399,8 @@ Choose the steps for your case:
 
 Keeping fewer generations doesn't remove the file: the generation you keep is made of layers that earlier saves wrote, and those still hold the file's bytes. Instead, save the trimmed worktree as one `.bdiff` against the base on a new chain, then remove the old chain. The worktree's chain ID changes, so anything that names the old chain, such as `snapshots.chain` in a project's settings or a `--chain` option in your scripts, must name the new one.
 
+The new chain still builds on the worktree's prepared base. If the file was in the repository when that base was prepared, the base holds it too: follow [Start a fresh chain and remove the old one](#start-a-fresh-chain-and-remove-the-old-one) with a new base instead.
+
 1. Delete the file. Then check that the worktree folder is the mounted worktree:
 
    ```bash
@@ -415,16 +417,15 @@ Keeping fewer generations doesn't remove the file: the generation you keep is ma
 
    Confirm that it prints `Saved this worktree's current files, edits since generation N of chain OLD_CHAIN included, as generation 1 of the new chain NEW_CHAIN` and `This worktree now saves to NEW_CHAIN`. Note `OLD_CHAIN`.
 
-3. See what removing the old chain removes, and then remove it:
+3. From the same folder, remove the old chain:
 
    ```bash
-   atomic snapshots remove --chain OLD_CHAIN --dry-run
-   atomic snapshots remove --chain OLD_CHAIN --yes
+   atomic snapshots remove --chain OLD_CHAIN --worktree WORKTREE_DIR
    ```
 
-   Replace `OLD_CHAIN` with the chain you noted. If the removal stops partway, run the same command again with `--no-active-writers` while nothing saves to the old chain: it deletes what the first run left. A worktree elsewhere that still saves to the old chain, such as a copy restored on another machine, then fails to save with `chain-conflict` because the chain's head is gone; restore the new chain there instead.
+   Replace `OLD_CHAIN` with the chain you noted. `--worktree` makes the command use the worktree's snapshot storage and credentials, including a project's `.atomic/settings.json` inside it. On a terminal, the command shows the storage, the chain's head, and its generations, and asks before it removes anything: check that the storage it names is the worktree's. It removes the head only if it is still the head it showed you. In a script, add `--yes`, and stop every save to the old chain first. If the removal stops partway, run the same command again with `--no-active-writers` while nothing saves to the old chain: it deletes what the first run left. A worktree elsewhere that still saves to the old chain, such as a copy restored on another machine, then fails to save with `chain-conflict` because the chain's head is gone; restore the new chain there instead.
 
-4. Delete the objects no chain refers to any more, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave).
+4. Delete the objects no chain refers to any more, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave). Run each command there with the `--storage URL` that `remove` printed after `To delete its stored objects, run:`, and the `--credential-file PATH` the worktree's storage needs, if any, so it cleans up the same storage.
 
 #### Start a fresh chain and remove the old one
 
