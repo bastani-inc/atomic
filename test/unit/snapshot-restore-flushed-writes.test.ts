@@ -80,6 +80,9 @@ describe("restore re-checks the worktree right before replacing it", () => {
 			(error) =>
 				isSnapshotError(error) &&
 				error.code === "chain-conflict" &&
+				error.conflict === "head-advanced" &&
+				error.headGeneration === 2 &&
+				error.expectedGeneration === 1 &&
 				error.retryable === false &&
 				error.message === message,
 		);
@@ -92,6 +95,35 @@ describe("restore re-checks the worktree right before replacing it", () => {
 		assert.equal(kept.status, "conversation-only");
 		if (kept.status !== "conversation-only") throw new Error("unreachable");
 		assert.equal(kept.why, "kept");
+	}, 120_000);
+
+	test("keeps the restore's record when the worktree with flushed writes can't be mounted again", async () => {
+		let refuseMounts = false;
+		const env = await savedChain({ failMount: () => (refuseMounts ? new Error("mount refused") : undefined) });
+		const mountB = env.sandbox.mount("b");
+		await mountFolderOlderThanRestore(mountB);
+		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		writeImageBlock(env.imageA, BLOCK * 7, 0xc7);
+		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
+		env.hooks.onUnmount = (mountPoint, imagePath) => {
+			if (mountPoint !== mountB) return;
+			writeImageBlock(imagePath, BLOCK * 8, 0xd8);
+			refuseMounts = true;
+		};
+		const stateDir = await stateDirOf(env.sandbox, mountB);
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
+			(error) => isSnapshotError(error) && error.code === "chain-conflict",
+		);
+		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 8), Buffer.alloc(BLOCK, 0xd8));
+		assert.equal(env.mock.mounted.has(mountB), false);
+		assert.notEqual(
+			await readRestoreMarker(stateDir),
+			undefined,
+			"a save refuses until a restore settles the worktree",
+		);
 	}, 120_000);
 
 	test("reports writes flushed during unmount without throwing when the open is automatic", async () => {

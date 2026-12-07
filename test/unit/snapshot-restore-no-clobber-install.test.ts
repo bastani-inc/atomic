@@ -353,6 +353,37 @@ describe("a restore installs the new image only where nothing else is at its pat
 		},
 	);
 
+	test("a different file put at the image's path while the restore checked it is kept, and the worktree isn't mounted again", async () => {
+		const env = await behindHead();
+		const before = readFileSync(env.imageB);
+		const controller = env.common.snapshots.mountController;
+		const unmount = controller.unmount.bind(controller);
+		controller.unmount = async (request) => {
+			await unmount(request);
+			// Once detached, the restore looks at the image's path three times: to find it, to check it, and to record
+			// it before moving it aside. Another program replaces it just before the third.
+			let looks = 0;
+			io.lstatOf = {
+				path: env.imageB,
+				run: () => {
+					looks += 1;
+					if (looks === 3) replaceWithCopy(env.imageB, join(env.root, "checked-image.img"));
+				},
+			};
+		};
+		const error = await refusal(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.retryable, false);
+		assert.equal(
+			error.message,
+			`A different file appeared at "${env.imageB}" while the restore checked it; keeping it unchanged. Pass --force ` +
+				`(force: true) to replace it. "${env.workB}" isn't mounted again, because "${env.imageB}" isn't the image ` +
+				"that was mounted there.",
+		);
+		assert.deepEqual(readFileSync(env.imageB), before);
+		assert.equal(mountedByFolder.has(resolve(env.workB)), false);
+	});
+
 	test("forced, it replaces the existing image there", async () => {
 		const env = await behindHead();
 		io.linkInto = { matches: (path) => path === env.imageB, code: "ENOTSUP" };
