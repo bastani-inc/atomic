@@ -212,6 +212,68 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await files.dispose();
 	});
 
+	test("variables that describe the terminal's own shell, Atomic's own and providers' credentials keep the command's values", async () => {
+		const kept = [
+			"PSModulePath",
+			"OLDPWD",
+			"SHLVL",
+			"PS1",
+			"PS2",
+			"PS3",
+			"PS4",
+			"PROMPT",
+			"RPROMPT",
+			"PROMPT_COMMAND",
+			"HISTFILE",
+			"HISTSIZE",
+			"HISTFILESIZE",
+			"HISTCONTROL",
+			"HISTIGNORE",
+			"HISTTIMEFORMAT",
+			"SAVEHIST",
+			"COLUMNS",
+			"LINES",
+			"TERM",
+			"ZDOTDIR",
+			"BASH_ENV",
+			"ENV",
+			"ATOMIC_EXAMPLE",
+			"PI_EXAMPLE",
+			"OPENAI_API_KEY",
+			"openai_api_key",
+			"ANTHROPIC_AUTH_TOKEN",
+			"EXAMPLE_OAUTH_TOKEN",
+			"AWS_WEB_IDENTITY_TOKEN_FILE",
+			"EXAMPLE_AUTHORIZATION_TOKEN",
+			"HF_TOKEN",
+			"COPILOT_GITHUB_TOKEN",
+			"GOOGLE_APPLICATION_CREDENTIALS",
+			"AWS_ACCESS_KEY_ID",
+			"AWS_SECRET_ACCESS_KEY",
+			"AWS_SESSION_TOKEN",
+			"AWS_BEARER_TOKEN_BEDROCK",
+		];
+		const carried = ["EXAMPLE_SETTING", "EXAMPLE_API_KEYS", "HF_TOKEN_CACHE", "MY_HF_TOKEN", "ATOMICITY", "PIPELINE"];
+		bashrc(`${[...kept, ...carried].map((name) => `export ${name}=from-rc`).join("\n")}\n`);
+		const started = () => ({
+			...environment(),
+			...Object.fromEntries([...kept, ...carried].map((name) => [name, "from-atomic"])),
+		});
+		const files = new ShellStartupFiles({
+			enabled: () => true,
+			tempDir: () => sessionTemp,
+			cwd: () => sandbox,
+			env: async () => started(),
+		});
+		const setup = await files.prepare("bash", undefined);
+		const env: NodeJS.ProcessEnv = started();
+		setup?.applyEnvironment(env);
+
+		for (const name of kept) assert.equal(env[name], "from-atomic", name);
+		for (const name of carried) assert.equal(env[name], "from-rc", name);
+		await files.dispose();
+	});
+
 	test("shell options a startup file exports don't turn on tracing in commands", async () => {
 		bashrc("set -x\nshopt -s nullglob\nexport SHELLOPTS BASHOPTS\nalias hi='echo hi'\n");
 		const files = startupFiles();
