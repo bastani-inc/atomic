@@ -10,16 +10,186 @@
 // head commit and its first line names that commit's full SHA. The latest verdict of each kind decides. A pull request
 // is in security review scope when it carries the `security` label, has any security verdict, or changes a file under
 // `.github/` (or GitHub's comparison doesn't list all its changed files).
-import { appendFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, writeSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 
 /** Accounts whose reviews count. Every team reviewer posts as this account; anyone else's review is ignored. */
 export const REVIEWERS = ["lavaman131"];
 export const SECURITY_LABEL = "security";
 
+const GITHUB_API_ORIGIN = "https://api.github.com";
+const HEX_DIGITS = "0123456789abcdef";
+const REPO_SEGMENT = /^[A-Za-z0-9_.-]{1,100}$/u;
+const MAX_EVENT_BYTES = 10 * 1024 * 1024;
+const MAX_SUMMARY_BYTES = 16 * 1024;
+const MAX_REVIEW_PAGES = 100;
+
 const firstLine = (body) => (body ?? "").split("\n", 1)[0];
 const CODE = /^\s*\*\*(?:code review:\s*)?(approve|changes requested)\*\*/iu;
 const SECURITY = /^\s*(?:\*\*security review:\s*|security review:\s*\*\*)(clean|changes requested)\*\*/iu;
+
+function sanitizeInline(text, maxLen = 200) {
+	const raw = String(text ?? "");
+	let out = "";
+	let lastSpace = false;
+	for (let i = 0; i < raw.length; i += 1) {
+		const code = raw.charCodeAt(i);
+		if (code < 0x20 || code === 0x7f) {
+			if (!lastSpace) {
+				out += " ";
+				lastSpace = true;
+			}
+		} else {
+			out += raw[i];
+			lastSpace = false;
+		}
+	}
+	const trimmed = out.trim();
+	return trimmed.length <= maxLen ? trimmed : `${trimmed.slice(0, maxLen - 1)}…`;
+}
+
+function truncateUtf8(text, maxBytes) {
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	const ellipsis = "…";
+	const limit = Math.max(0, maxBytes - Buffer.byteLength(ellipsis, "utf8"));
+	let out = "";
+	let used = 0;
+	for (const ch of text) {
+		const chBytes = Buffer.byteLength(ch, "utf8");
+		if (used + chBytes > limit) break;
+		out += ch;
+		used += chBytes;
+	}
+	return `${out}${ellipsis}`;
+}
+
+export function parseCommitSha(value, label = "commit SHA") {
+	if (typeof value !== "string" || !/^[0-9a-f]{40}$/u.test(value)) {
+		throw new Error(`unexpected ${label}: ${sanitizeInline(String(value), 64)}`);
+	}
+	let canonical = "";
+	for (let i = 0; i < 40; i += 1) {
+		const nibble = Number.parseInt(value[i], 16);
+		if (Number.isNaN(nibble) || nibble < 0 || nibble > 15) {
+			throw new Error(`unexpected ${label}`);
+		}
+		canonical += HEX_DIGITS[nibble];
+	}
+	return canonical;
+}
+
+export function parsePullNumber(value, label = "pull request number") {
+	if (typeof value === "number") {
+		if (!Number.isSafeInteger(value) || value <= 0) {
+			throw new Error(`unexpected ${label}: ${String(value)}`);
+		}
+		return Number.parseInt(String(value), 10);
+	}
+	if (typeof value === "string" && /^[1-9]\d{0,15}$/u.test(value)) {
+		const parsed = Number.parseInt(value, 10);
+		if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+	}
+	throw new Error(`unexpected ${label}: ${sanitizeInline(String(value), 64)}`);
+}
+
+export function parseRepository(value) {
+	if (typeof value !== "string") throw new Error("missing GITHUB_REPOSITORY");
+	const parts = value.split("/");
+	if (parts.length !== 2) throw new Error(`unexpected repository: ${sanitizeInline(value, 100)}`);
+	const [owner, name] = parts;
+	if (
+		!REPO_SEGMENT.test(owner) ||
+		!REPO_SEGMENT.test(name) ||
+		owner === "." ||
+		owner === ".." ||
+		name === "." ||
+		name === ".."
+	) {
+		throw new Error(`unexpected repository: ${sanitizeInline(value, 100)}`);
+	}
+	return `${owner}/${name}`;
+}
+
+export function buildGithubUrl(path) {
+	if (typeof path !== "string" || !path.startsWith("/repos/")) {
+		throw new Error(`unexpected GitHub API path: ${sanitizeInline(String(path), 128)}`);
+	}
+	const rawPathname = path.split(/[?#]/u, 1)[0];
+	for (const segment of rawPathname.split("/")) {
+		let decoded;
+		try {
+			decoded = decodeURIComponent(segment);
+		} catch {
+			throw new Error("malformed GitHub API path segment");
+		}
+		if (decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\")) {
+			throw new Error("traversal in GitHub API path");
+		}
+	}
+	const url = new URL(path, GITHUB_API_ORIGIN);
+	if (url.origin !== GITHUB_API_ORIGIN || url.username !== "" || url.password !== "") {
+		throw new Error(`unexpected GitHub API origin: ${url.origin}`);
+	}
+	if (!url.pathname.startsWith("/repos/") || url.pathname !== rawPathname) {
+		throw new Error(`GitHub API path escaped /repos/: ${url.pathname}`);
+	}
+	return url.toString();
+}
+
+function assertSafeAbsoluteFilePath(filePath, label) {
+	if (typeof filePath !== "string" || filePath.length === 0) {
+		throw new Error(`missing ${label}`);
+	}
+	if (filePath.includes("\0") || !isAbsolute(filePath)) {
+		throw new Error(`${label} must be an absolute path without NUL bytes`);
+	}
+	if (filePath.split(/[\\/]/u).includes("..")) {
+		throw new Error(`${label} must not contain '..' segments`);
+	}
+}
+
+export function readEventFile(eventPath) {
+	assertSafeAbsoluteFilePath(eventPath, "GITHUB_EVENT_PATH");
+	const lstat = lstatSync(eventPath);
+	if (lstat.isSymbolicLink() || !lstat.isFile()) {
+		throw new Error("GITHUB_EVENT_PATH must be a regular file, not a symbolic link");
+	}
+	const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+	const fd = openSync(eventPath, fsConstants.O_RDONLY | noFollow);
+	try {
+		const fstat = fstatSync(fd);
+		if (!fstat.isFile()) {
+			throw new Error("GITHUB_EVENT_PATH must be a regular file");
+		}
+		if (fstat.size > MAX_EVENT_BYTES) {
+			throw new Error(`GITHUB_EVENT_PATH exceeds ${MAX_EVENT_BYTES} bytes`);
+		}
+		return JSON.parse(readFileSync(fd, "utf8"));
+	} finally {
+		closeSync(fd);
+	}
+}
+
+export function appendStepSummary(summaryPath, summary) {
+	assertSafeAbsoluteFilePath(summaryPath, "GITHUB_STEP_SUMMARY");
+	const lstat = lstatSync(summaryPath);
+	if (lstat.isSymbolicLink() || !lstat.isFile()) {
+		throw new Error("GITHUB_STEP_SUMMARY must be an existing regular file, not a symbolic link");
+	}
+	const text = `${truncateUtf8(String(summary), MAX_SUMMARY_BYTES - 1)}\n`;
+	const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+	const fd = openSync(summaryPath, fsConstants.O_WRONLY | fsConstants.O_APPEND | noFollow);
+	try {
+		const fstat = fstatSync(fd);
+		if (!fstat.isFile()) {
+			throw new Error("GITHUB_STEP_SUMMARY must be a regular file");
+		}
+		writeSync(fd, Buffer.from(text, "utf8"));
+	} finally {
+		closeSync(fd);
+	}
+}
 
 /** The verdict word the anchored `pattern` captured at the start of the review's first line, in lower case. */
 const verdict = (review, pattern) => pattern.exec(firstLine(review.body))?.[1].toLowerCase();
@@ -27,8 +197,8 @@ const verdict = (review, pattern) => pattern.exec(firstLine(review.body))?.[1].t
 /** The latest counted review whose first line matches `pattern`, in submission order. */
 function latest(reviews, pattern) {
 	const counted = reviews
-		.filter((review) => REVIEWERS.includes(review.user?.login) && review.state !== "DISMISSED")
-		.filter((review) => pattern.test(firstLine(review.body)))
+		.filter((review) => REVIEWERS.includes(review?.user?.login) && review?.state !== "DISMISSED")
+		.filter((review) => pattern.test(firstLine(review?.body)))
 		.sort((a, b) => String(a.submitted_at).localeCompare(String(b.submitted_at)));
 	return counted.at(-1);
 }
@@ -36,7 +206,7 @@ function latest(reviews, pattern) {
 /** Why `review` does not cover `head`, or undefined when it does. */
 function notAtHead(review, head, kind) {
 	if (review.commit_id !== head)
-		return `the latest ${kind} was posted on ${String(review.commit_id).slice(0, 10)}, not on the head ${head.slice(0, 10)}`;
+		return `the latest ${kind} was posted on ${sanitizeInline(String(review.commit_id), 40).slice(0, 10)}, not on the head ${head.slice(0, 10)}`;
 	const named = /\b[0-9a-f]{40}\b/u.exec(firstLine(review.body))?.[0];
 	if (named !== head) return `the latest ${kind} does not name the head ${head} on its first line`;
 	return undefined;
@@ -49,12 +219,13 @@ function notAtHead(review, head, kind) {
  * @returns {{ ok: boolean, reasons: string[], securityScope: boolean }}
  */
 export function decide({ head, labels, reviews, files = [] }) {
-	if (!/^[0-9a-f]{40}$/u.test(head ?? "")) return { ok: false, reasons: [`not a full commit SHA: ${head}`] };
+	if (!/^[0-9a-f]{40}$/u.test(head ?? ""))
+		return { ok: false, reasons: [`not a full commit SHA: ${sanitizeInline(String(head), 64)}`] };
 	const reasons = [];
 	const code = latest(reviews, CODE);
 	if (!code) reasons.push("no code review verdict");
 	else if (verdict(code, CODE) !== "approve")
-		reasons.push(`the latest code review verdict is not an approval: ${firstLine(code.body)}`);
+		reasons.push(`the latest code review verdict is not an approval: ${sanitizeInline(firstLine(code.body))}`);
 	else {
 		const why = notAtHead(code, head, "approval");
 		if (why) reasons.push(why);
@@ -67,7 +238,7 @@ export function decide({ head, labels, reviews, files = [] }) {
 		files === null
 			? "GitHub's comparison didn't list all its changed files (a change under .github/ can't be ruled out)"
 			: workflowFile
-				? `changes ${workflowFile}`
+				? `changes ${sanitizeInline(workflowFile, 256)}`
 				: labels.includes(SECURITY_LABEL)
 					? `is labelled ${SECURITY_LABEL}`
 					: undefined;
@@ -76,7 +247,7 @@ export function decide({ head, labels, reviews, files = [] }) {
 		const failure = !security
 			? "it has no security verdict"
 			: verdict(security, SECURITY) !== "clean"
-				? `the latest security verdict is not clean: ${firstLine(security.body)}`
+				? `the latest security verdict is not clean: ${sanitizeInline(firstLine(security.body))}`
 				: notAtHead(security, head, "security verdict");
 		if (failure)
 			reasons.push(
@@ -96,15 +267,23 @@ export function decide({ head, labels, reviews, files = [] }) {
  */
 export function subject(eventName, event) {
 	if (eventName === "merge_group") {
-		const match = /^refs\/heads\/gh-readonly-queue\/[^/]+\/pr-(\d+)-[0-9a-f]{40}$/u.exec(
-			event.merge_group?.head_ref ?? "",
-		);
-		if (!match) throw new Error(`unexpected merge queue ref: ${event.merge_group?.head_ref}`);
-		const base = event.merge_group.base_sha;
-		if (!/^[0-9a-f]{40}$/u.test(base ?? "")) throw new Error(`unexpected merge queue base: ${base}`);
-		return { number: Number(match[1]), head: null, base };
+		const ref = event?.merge_group?.head_ref;
+		const match =
+			typeof ref === "string"
+				? /^refs\/heads\/gh-readonly-queue\/[^/]+\/pr-([1-9]\d{0,15})-[0-9a-f]{40}$/u.exec(ref)
+				: null;
+		if (!match) throw new Error(`unexpected merge queue ref: ${sanitizeInline(String(ref), 128)}`);
+		const base = parseCommitSha(event.merge_group?.base_sha, "merge queue base");
+		return { number: parsePullNumber(match[1], "merge queue pull request number"), head: null, base };
 	}
-	return { number: event.pull_request.number, head: event.pull_request.head.sha, base: event.pull_request.base.sha };
+	if (eventName === "pull_request" || eventName === "pull_request_review") {
+		const pr = event?.pull_request;
+		const number = parsePullNumber(pr?.number, "pull request number");
+		const head = parseCommitSha(pr?.head?.sha, "pull request head");
+		const base = parseCommitSha(pr?.base?.sha, "pull request base");
+		return { number, head, base };
+	}
+	throw new Error(`unexpected event: ${sanitizeInline(String(eventName), 64)}`);
 }
 
 /** A comparison of two commits lists at most this many changed files. */
@@ -116,55 +295,76 @@ export const COMPARE_FILE_LIMIT = 300;
  */
 export function changedPaths(files) {
 	if (!Array.isArray(files) || files.length >= COMPARE_FILE_LIMIT) return null;
-	return files.flatMap((file) => (file.previous_filename ? [file.filename, file.previous_filename] : [file.filename]));
+	return files.flatMap((file) => {
+		const out = [];
+		if (typeof file?.filename === "string") out.push(file.filename);
+		if (typeof file?.previous_filename === "string") out.push(file.previous_filename);
+		return out;
+	});
+}
+
+export function formatSummary(number, head, result) {
+	const safeNumber = parsePullNumber(number, "pull request number");
+	const safeHead = parseCommitSha(head, "pull request head");
+	return result.ok
+		? `#${safeNumber} is approved at its exact head ${safeHead}${result.securityScope ? ", with a clean security review there" : ""}.`
+		: `#${safeNumber} at ${safeHead} is not approved at its exact head:\n${result.reasons.map((reason) => `- ${sanitizeInline(reason, 400)}`).join("\n")}`;
 }
 
 async function github(path, token) {
-	const response = await fetch(`https://api.github.com${path}`, {
+	const url = buildGithubUrl(path);
+	const response = await fetch(url, {
 		headers: {
 			Authorization: `Bearer ${token}`,
 			Accept: "application/vnd.github+json",
 			"X-GitHub-Api-Version": "2022-11-28",
 		},
 	});
-	if (!response.ok) throw new Error(`GET ${path}: ${response.status} ${await response.text()}`);
+	if (!response.ok) throw new Error(`GET ${path}: ${response.status} ${sanitizeInline(await response.text(), 300)}`);
 	return response.json();
 }
 
 async function main() {
 	const {
-		GITHUB_REPOSITORY: repo,
+		GITHUB_REPOSITORY: rawRepo,
 		GITHUB_EVENT_NAME: eventName,
 		GITHUB_EVENT_PATH: eventPath,
 		GH_TOKEN: token,
 	} = process.env;
-	const event = JSON.parse(await (await import("node:fs/promises")).readFile(eventPath, "utf8"));
+	const repo = parseRepository(rawRepo);
+	if (!token) throw new Error("missing GH_TOKEN");
+	const event = readEventFile(eventPath);
 	const { number, head: eventHead, base } = subject(eventName, event);
 	const reviews = [];
-	for (let page = 1; ; page += 1) {
+	for (let page = 1; page <= MAX_REVIEW_PAGES; page += 1) {
 		const batch = await github(`/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`, token);
+		if (!Array.isArray(batch)) throw new Error("unexpected GitHub reviews response");
 		reviews.push(...batch);
 		if (batch.length < 100) break;
+		if (page === MAX_REVIEW_PAGES) throw new Error("pull request review list exceeded page limit");
 	}
 	const pull = await github(`/repos/${repo}/pulls/${number}`, token);
-	const head = eventHead ?? pull.head.sha;
+	const head = eventHead ?? parseCommitSha(pull?.head?.sha, "pull request head");
 	// The changed files of exactly this head: a comparison of two commits, not the pull request's current file list,
 	// which a push can change while this runs.
 	const comparison = await github(`/repos/${repo}/compare/${base}...${head}`, token);
-	const labels = (pull.labels ?? []).map((label) => label.name);
-	const result = decide({ head, labels, reviews, files: changedPaths(comparison.files) });
+	const labels = Array.isArray(pull?.labels)
+		? pull.labels.map((label) => label?.name).filter((name) => typeof name === "string")
+		: [];
+	const result = decide({ head, labels, reviews, files: changedPaths(comparison?.files) });
 	if (eventHead === null) {
-		const now = (await github(`/repos/${repo}/pulls/${number}`, token)).head.sha;
+		const now = parseCommitSha(
+			(await github(`/repos/${repo}/pulls/${number}`, token))?.head?.sha,
+			"pull request head",
+		);
 		if (now !== head) {
 			result.ok = false;
 			result.reasons.push(`the head moved from ${head.slice(0, 10)} to ${now.slice(0, 10)} while it was checked`);
 		}
 	}
-	const summary = result.ok
-		? `#${number} is approved at its exact head ${head}${result.securityScope ? ", with a clean security review there" : ""}.`
-		: `#${number} at ${head} is not approved at its exact head:\n${result.reasons.map((reason) => `- ${reason}`).join("\n")}`;
+	const summary = formatSummary(number, head, result);
 	console.log(summary);
-	if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
+	if (process.env.GITHUB_STEP_SUMMARY) appendStepSummary(process.env.GITHUB_STEP_SUMMARY, summary);
 	if (!result.ok) process.exitCode = 1;
 }
 
