@@ -20,6 +20,21 @@ function isSameOrInside(folder: string, path: string): boolean {
 }
 
 /**
+ * Whether `worktree`'s own image is seen mounted at its folder, as its controller says within 10 seconds: `false` after
+ * that, whatever it answers later, so a controller that never answers leaves the engine outside.
+ */
+function showsWorktreeImageSoon(worktree: SessionWorktreeFolder): Promise<boolean> {
+	return new Promise<boolean>((resolve) => {
+		const timer = setTimeout(() => resolve(false), 10_000);
+		timer.unref?.();
+		worktree
+			.showsWorktreeImage()
+			.then(resolve, () => resolve(false))
+			.finally(() => clearTimeout(timer));
+	});
+}
+
+/**
  * Moves this process's current folder to the folder that holds `worktree`, when it is the worktree's folder or inside
  * it, and remembers where it was. Returns whether it moved.
  */
@@ -51,7 +66,7 @@ export async function returnToWorktreeFolder(options: {
 		}
 		const inWorktree =
 			isSameOrInside(left.worktree.folder, process.cwd()) &&
-			(!options.checkMount || (await left.worktree.showsWorktreeImage().catch(() => false)));
+			(!options.checkMount || (await showsWorktreeImageSoon(left.worktree)));
 		if (inWorktree) {
 			away = undefined;
 			return "back";

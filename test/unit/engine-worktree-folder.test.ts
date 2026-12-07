@@ -18,6 +18,8 @@ const state = vi.hoisted(() => ({
 	engine: false,
 	marker: undefined as { readonly imagePath: string; readonly chain: string } | undefined,
 	mountedImage: undefined as string | undefined,
+	/** While set, the next question what is mounted waits for it before it answers. */
+	mountCheckWaits: undefined as Promise<void> | undefined,
 }));
 
 vi.mock("../../packages/coding-agent/src/utils/interactive-engine-env.ts", async (importOriginal) => ({
@@ -56,6 +58,7 @@ afterEach(async () => {
 	state.engine = false;
 	state.marker = undefined;
 	state.mountedImage = undefined;
+	state.mountCheckWaits = undefined;
 });
 
 function tempDir(prefix: string): string {
@@ -220,7 +223,12 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			unmount: async () => assert.fail("not detached here"),
 			...(mounts === "controller"
 				? {
-						mountedImagePath: async (mountPoint: string) => (mountPoint === cwd ? state.mountedImage : undefined),
+						mountedImagePath: async (mountPoint: string) => {
+							const wait = state.mountCheckWaits;
+							state.mountCheckWaits = undefined;
+							if (wait !== undefined) await wait;
+							return mountPoint === cwd ? state.mountedImage : undefined;
+						},
 					}
 				: {}),
 		};
@@ -470,6 +478,61 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		const answer = sent.answer as { readonly success?: boolean; readonly error?: string } | undefined;
 		assert.equal(answer?.success, false, JSON.stringify(answer));
 		assert.match(String(answer?.error), /quitting/u);
+	});
+
+	test("a step back still checking the mount when a quit starts leaves the quit's decision alone", async () => {
+		state.engine = true;
+		const { folder, inside } = worktree();
+		const { handle, hooks, watching, quit, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+		let answer = () => {};
+		state.mountCheckWaits = new Promise<void>((resolve) => {
+			answer = resolve;
+		});
+		const back = handle({ id: "r", type: "return_to_worktree_folder" });
+		await new Promise((resolve) => setTimeout(resolve, 50));
+
+		// The quit finds the step back under way, so the engine stays out and only Atomic's own hooks run.
+		await quit();
+		answer();
+
+		assert.deepEqual(dataOf(await back), { returned: false });
+		assert.deepEqual(hooks, ["own"]);
+		assert.deepEqual(watching, ["pause"]);
+	});
+
+	test("a step back whose mount check never gets an answer gives up, stays out, and lets the next one through", async () => {
+		state.engine = true;
+		const { parent, folder, inside } = worktree();
+		const { handle, watching, imagePath } = await handlerFor(folder);
+		state.marker = { imagePath, chain: "c" };
+		state.mountedImage = imagePath;
+		process.chdir(inside);
+		assert.deepEqual(dataOf(await handle({ id: "l", type: "leave_worktree_folder" })), { left: true });
+		// The 10 seconds Atomic waits for that answer pass at once here.
+		const realSetTimeout = globalThis.setTimeout;
+		const waits = vi
+			.spyOn(globalThis, "setTimeout")
+			.mockImplementation(((callback: () => void, ms?: number) =>
+				realSetTimeout(callback, ms === 10_000 ? 20 : ms)) as typeof setTimeout);
+		try {
+			state.mountCheckWaits = new Promise<void>(() => {});
+			const first = await Promise.race([
+				handle({ id: "r1", type: "return_to_worktree_folder" }),
+				new Promise((resolve) => realSetTimeout(() => resolve("no answer"), 5_000)),
+			]);
+			assert.deepEqual(dataOf(first), { returned: false });
+			assert.equal(process.cwd(), parent);
+
+			assert.deepEqual(dataOf(await handle({ id: "r2", type: "return_to_worktree_folder" })), { returned: true });
+			assert.equal(process.cwd(), inside);
+			assert.deepEqual(watching, ["pause", "resume"]);
+		} finally {
+			waits.mockRestore();
+		}
 	});
 
 	test('an engine whose "come back" request never arrives gets back into the worktree itself before the hooks run', async () => {

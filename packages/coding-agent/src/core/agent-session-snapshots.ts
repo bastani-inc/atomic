@@ -727,9 +727,13 @@ export interface SessionWorktreeFolder {
 
 /**
  * The snapshot worktree this session saves: the session's folder while snapshots are active and the folder is a snapshot
- * worktree, `undefined` otherwise.
+ * worktree, `undefined` otherwise. With `whenOff`, also while automatic snapshots are off, as for an explicit fork,
+ * which runs with them on.
  */
-export async function sessionSnapshotWorktree(session: AgentSession): Promise<SessionWorktreeFolder | undefined> {
+export async function sessionSnapshotWorktree(
+	session: AgentSession,
+	options: { readonly whenOff?: boolean } = {},
+): Promise<SessionWorktreeFolder | undefined> {
 	const internal = session as unknown as AgentSessionInternalSurface;
 	const folder = resolve(internal._cwd);
 	try {
@@ -737,7 +741,7 @@ export async function sessionSnapshotWorktree(session: AgentSession): Promise<Se
 			cwd: folder,
 			agentDir: internal._storageAgentDir,
 			sdk: internal._snapshotsOptions,
-			rpc: internal._rpcSnapshotsOverride,
+			rpc: options.whenOff ? { ...internal._rpcSnapshotsOverride, on: true } : internal._rpcSnapshotsOverride,
 			requireStorageWhenEnabled: false,
 		});
 		if (!config.active) return undefined;

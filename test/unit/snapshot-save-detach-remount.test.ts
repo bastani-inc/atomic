@@ -892,6 +892,61 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		}
 	});
 
+	test("an RPC fork onto a new chain pauses git watching while automatic snapshots are off, as the fork runs with them on", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			edit(8192, 0xfa);
+			assert.ok((await handler({ id: "s", type: "save_snapshot" } as never))?.success);
+			const off = await handler({ id: "o", type: "set_snapshots", on: false } as never);
+			assert.ok(off?.success, JSON.stringify(off));
+			for (const fork of [{ newChain: true }, { newChain: true, fromChain: "doc", chain: "doc-restored" }]) {
+				edit(12288, 0xfb);
+				const before = mock.calls.length;
+
+				await handler({ id: "f", type: "fork_snapshot", ...fork } as never);
+
+				const calls = mock.calls.slice(before);
+				assert.equal(calls[0], "pause git", JSON.stringify({ fork, calls }));
+				assert.equal(calls.at(-1), "resume git", JSON.stringify({ fork, calls }));
+			}
+		} finally {
+			await dispose();
+		}
+	});
+
+	test("an RPC step back sent right after a release save waits for that save, from before it looks up the worktree", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		const { handler, dispose } = await rpcSession({ root, cwd, agentDir, snapshots, calls: mock.calls });
+		try {
+			engine.child = true;
+			process.chdir(cwd);
+			const left = await handler({ id: "l", type: "leave_worktree_folder" } as never);
+			assert.deepEqual((left as { readonly data?: unknown } | undefined)?.data, { left: true });
+			edit(8192, 0xfc);
+			const before = mock.calls.length;
+
+			const [released, back] = await Promise.all([
+				handler({ id: "s", type: "save_snapshot", reason: "release" } as never),
+				handler({ id: "r", type: "return_to_worktree_folder" } as never),
+			]);
+
+			const calls = mock.calls.slice(before);
+			assert.ok(released?.success, JSON.stringify(released));
+			assert.equal(calls[0], "pause git", JSON.stringify(calls));
+			assert.ok(!calls.includes("resume git"), JSON.stringify(calls));
+			// The release left the worktree detached: the engine stays out of the folder.
+			assert.deepEqual((back as { readonly data?: unknown } | undefined)?.data, { returned: false });
+			assert.equal(process.cwd(), dirname(cwd));
+		} finally {
+			await dispose();
+		}
+	});
+
 	test("git watching a failed save left stopped starts again once the worktree is mounted from another image", async (context) => {
 		const mock = fakeMounts({ reportsImage: true });
 		const { cwd, edit, quickCopy, root, snapshots, agentDir } = await worktree(mock.controller);
