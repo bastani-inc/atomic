@@ -110,7 +110,13 @@ interface StackedChain {
  * taken against the image before it. Generation 3 starts over with one diff against the base, as a save past the
  * stack bound does, so generations 1 and 3 are single-diff (version 3) and 2, 4 and 5 are stacks (version 4).
  */
-async function stackedChain(options: { readonly recordImageDigest?: boolean } = {}): Promise<StackedChain> {
+async function stackedChain(
+	options: {
+		readonly recordImageDigest?: boolean;
+		/** Each generation's bucket size, in order; the store's own when left out. */
+		readonly chunkSizes?: readonly number[];
+	} = {},
+): Promise<StackedChain> {
 	const sandbox = createSnapshotSandbox("atomic-stacked-restore-");
 	const mock = createMockMount();
 	const snapshots = snapshotSettings(sandbox, mock.controller);
@@ -159,7 +165,7 @@ async function stackedChain(options: { readonly recordImageDigest?: boolean } = 
 		});
 		const split = await splitBdiffIntoAlignedChunks(bdiffPath, {
 			tempDir: sandbox.root,
-			chunkSizeBytes: diff.chunkSizeBytes as number,
+			chunkSizeBytes: options.chunkSizes?.[index] ?? (diff.chunkSizeBytes as number),
 			compression: "zstd",
 		});
 		for (const piece of split.chunks) {
@@ -175,7 +181,7 @@ async function stackedChain(options: { readonly recordImageDigest?: boolean } = 
 			generation,
 			snapshotId,
 			against: startsOver ? "base" : { generation: previous!.generation, snapshotId: previous!.snapshotId },
-			chunkSizeBytes: diff.chunkSizeBytes,
+			chunkSizeBytes: options.chunkSizes?.[index] ?? diff.chunkSizeBytes,
 			chunks: split.chunks.map((piece) => piece.chunk),
 			rangeCount: split.totalRangeCount,
 			diffDataBytes: split.totalDiffDataBytes,
@@ -370,6 +376,37 @@ describe("restoring a generation stacked from layers", () => {
 			);
 		},
 	);
+
+	test("every generation restores byte for byte when its layers use different bucket sizes", async () => {
+		const MIB = 1024 * 1024;
+		// Small buckets make many small chunks; 64 MiB buckets cover the whole image with one.
+		const chain = await stackedChain({ chunkSizes: [8 * MIB, 64 * 1024, 64 * MIB, MIB, 64 * MIB] });
+		const { sandbox, snapshots } = chain;
+		const head = await restoreSnapshot({
+			cwd: sandbox.mount("mixed-head"),
+			chain: STACK,
+			snapshots,
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.ok(head.status === "restored" && readFileSync(head.imagePath).equals(readFileSync(chain.images[4]!)));
+		for (const generation of [1, 2, 3, 4]) {
+			const forked = await forkSnapshot({
+				fromChain: STACK,
+				generation,
+				chain: `mixed-${generation}`,
+				into: sandbox.mount(`mixed-${generation}`),
+				snapshots,
+				agentDir: sandbox.agentDir,
+				env: {},
+			});
+			assert.ok(forked.restored?.status === "restored", `generation ${generation}`);
+			assert.ok(
+				readFileSync(forked.restored.imagePath).equals(readFileSync(chain.images[generation - 1]!)),
+				`generation ${generation}`,
+			);
+		}
+	});
 
 	test("a rollback to a stacked generation restores it and publishes its layers as the new head", async () => {
 		const chain = await stackedChain();

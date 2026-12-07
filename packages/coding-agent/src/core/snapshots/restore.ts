@@ -38,7 +38,7 @@ import {
 	toOpenSnapshotObjectStoreOptions,
 } from "../snapshot-storage/index.js";
 import { ensureLocalBaseImage } from "./base-image.js";
-import { applyBdiffInPlace, reassembleBdiffFromChunks, runBounded } from "./bdiff-chunks.js";
+import { applyBdiffInPlace, reassembleBdiffsFromChunks, runBounded } from "./bdiff-chunks.js";
 import {
 	assertHeadMatchesManifest,
 	assertHistoryRecordMatchesManifest,
@@ -2302,27 +2302,23 @@ async function restoreSnapshotAttempt(
 		await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 		tempDir = await mkdtemp(join(tmpRoot, `wake-${await tempOwnerName()}-`));
 
-		const layerBdiffPaths: string[] = [];
+		const layerBdiffPaths = layers.map((_layer, index) => join(tempDir!, `layer-${index + 1}.bdiff`));
 		emitProgress({ phase: "diff-download", bytesDone: 0, bytesTotal: layersStoredBytes });
 		try {
-			let downloadedBefore = 0;
-			for (const [index, layer] of layers.entries()) {
-				const outBdiffPath = join(tempDir, `layer-${index + 1}.bdiff`);
-				const doneBefore = downloadedBefore;
-				await reassembleBdiffFromChunks(store, {
+			// One pool fetches every layer's chunks: a stack's cost is its number of requests, not its depth.
+			await reassembleBdiffsFromChunks(store, {
+				bdiffs: layers.map((layer, index) => ({
 					targetSize: layer.imageBytes,
 					baseSize: index === 0 ? manifestToApply.base.imageBytes : layers[index - 1]!.imageBytes,
 					chunkSizeBytes: layer.chunkSizeBytes,
 					chunks: layer.chunks,
-					outBdiffPath,
-					maxDiffBytes: config.maxDiffBytes,
-					onChunkDone: (_chunk, done) =>
-						emitProgress({ phase: "diff-download", bytesDone: doneBefore + done, bytesTotal: layersStoredBytes }),
-					signal: options.signal,
-				});
-				downloadedBefore += layer.storedBytes;
-				layerBdiffPaths.push(outBdiffPath);
-			}
+					outBdiffPath: layerBdiffPaths[index]!,
+				})),
+				maxDiffBytes: config.maxDiffBytes,
+				onChunkDone: (_chunk, done) =>
+					emitProgress({ phase: "diff-download", bytesDone: done, bytesTotal: layersStoredBytes }),
+				signal: options.signal,
+			});
 		} catch (chunkErr) {
 			if (await shouldRetryStalePrunedRead(chunkErr)) {
 				await slotLock.release();

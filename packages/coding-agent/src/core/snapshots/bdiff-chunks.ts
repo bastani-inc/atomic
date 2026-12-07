@@ -567,19 +567,67 @@ export async function materializeSingleChunkFromBdiff(
 	return outPath;
 }
 
-/** Most buckets downloaded at once: from a cloud VM, 16 parallel requests reach about 0.5 GB/s and 64 about 1.4 GB/s. */
-export const REASSEMBLE_CONCURRENCY = 32;
+/**
+ * Most chunk requests in flight at once when the chunks are small. From a cloud VM, 16 parallel requests reach about
+ * 0.5 GB/s and 64 about 1.4 GB/s; a request's time is mostly its round trip, whatever its size, so a stack of layers made
+ * of many small chunks is bound by how many requests are in flight.
+ */
+export const REASSEMBLE_MAX_REQUESTS = 128;
 
 /**
  * Bytes the buckets in flight may hold in memory together. A stored object larger than the store's single-request limit
- * is downloaded in ranges held in memory, so each bucket counts as a whole chunk plus the most zstd adds to one.
+ * is downloaded in ranges held in memory, so each bucket counts as its stored size plus the most zstd adds to one.
  */
 const MAX_REASSEMBLE_IN_FLIGHT_BYTES = 256 * 1024 * 1024;
+const ZSTD_MARGIN_BYTES = 1024 * 1024;
 
-function reassembleConcurrency(chunkSizeBytes: number, requested: number | undefined): number {
-	const perBucketBytes = chunkSizeBytes + 1024 * 1024;
-	const memoryBound = Math.max(1, Math.floor(MAX_REASSEMBLE_IN_FLIGHT_BYTES / perBucketBytes));
-	return Math.max(1, Math.min(requested ?? REASSEMBLE_CONCURRENCY, memoryBound));
+/**
+ * Runs `fn` over `items`, in order, with at most `maxInFlight` running at once and the `cost` of those running at most
+ * `maxCost` together; an item that costs more than `maxCost` on its own runs alone. After the first failure, or once
+ * `signal` aborts, it starts no new item and rejects with that failure only when the items in flight have settled, as
+ * {@link runBounded} does.
+ */
+export async function runWithinBudget<T>(
+	items: readonly T[],
+	limits: { readonly maxInFlight: number; readonly maxCost: number; readonly cost: (item: T) => number },
+	fn: (item: T, index: number) => Promise<void>,
+	signal?: AbortSignal,
+): Promise<void> {
+	let next = 0;
+	let inFlight = 0;
+	let inFlightCost = 0;
+	let failure: { readonly error: unknown } | undefined;
+	await new Promise<void>((settled) => {
+		let done = false;
+		const pump = (): void => {
+			while (failure === undefined && !signal?.aborted && next < items.length) {
+				const cost = Math.min(Math.max(0, limits.cost(items[next]!)), limits.maxCost);
+				if (inFlight > 0 && (inFlight >= limits.maxInFlight || inFlightCost + cost > limits.maxCost)) break;
+				const index = next++;
+				inFlight += 1;
+				inFlightCost += cost;
+				void (async () => {
+					try {
+						await fn(items[index]!, index);
+					} catch (error) {
+						failure ??= { error };
+					} finally {
+						inFlight -= 1;
+						inFlightCost -= cost;
+						pump();
+					}
+				})();
+			}
+			if (!done && inFlight === 0 && (failure !== undefined || signal?.aborted || next >= items.length)) {
+				done = true;
+				settled();
+			}
+		};
+		pump();
+	});
+	if (failure !== undefined) throw failure.error;
+	// An abort no item saw (before an empty batch, or while the last item finished) still stops the caller.
+	signal?.throwIfAborted();
 }
 
 async function writeAllAt(output: FileHandle, bytes: Buffer, position: number): Promise<void> {
@@ -616,46 +664,44 @@ export async function writeBucket(
 	}
 }
 
-/**
- * Downloads all manifest chunks in parallel, verifies every chunk's stored SHA-256 and uncompressed
- * `rawSha256`, and writes one complete standard `BDIFFv1\0` file at `outBdiffPath` (on the target
- * image's filesystem so `blockdiffApply` can use `copy_file_range` reflinks).
- */
-export async function reassembleBdiffFromChunks(
-	store: SnapshotObjectStore,
-	options: {
-		readonly targetSize: number;
-		readonly baseSize: number;
-		readonly chunkSizeBytes: number;
-		readonly chunks: readonly BlockdiffManifestChunk[];
-		readonly outBdiffPath: string;
-		readonly maxDiffBytes?: number;
-		readonly concurrency?: number;
-		readonly onChunkDone?: (chunk: BlockdiffManifestChunk, bytesDone: number, bytesTotal: number) => void;
-		readonly signal?: AbortSignal;
-	},
-): Promise<void> {
+/** One `.bdiff` to rebuild from stored chunks, at `outBdiffPath` (on the target image's filesystem). */
+export interface ReassembledBdiff {
+	readonly targetSize: number;
+	readonly baseSize: number;
+	readonly chunkSizeBytes: number;
+	readonly chunks: readonly BlockdiffManifestChunk[];
+	readonly outBdiffPath: string;
+}
+
+/** Checks a `.bdiff`'s chunks and builds its `BDIFFv1\0` header, with where each chunk's bytes go after it. */
+function planReassembly(
+	bdiff: ReassembledBdiff,
+	maxDiffBytes: number | undefined,
+): {
+	readonly header: Buffer;
+	readonly chunkDestOffsets: readonly number[];
+	readonly totalRawBytes: number;
+	readonly totalStoredBytes: number;
+} {
 	if (
-		!Number.isSafeInteger(options.chunkSizeBytes) ||
-		options.chunkSizeBytes < BLOCK_SIZE ||
-		options.chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES ||
-		options.chunkSizeBytes % BLOCK_SIZE !== 0
+		!Number.isSafeInteger(bdiff.chunkSizeBytes) ||
+		bdiff.chunkSizeBytes < BLOCK_SIZE ||
+		bdiff.chunkSizeBytes > MAX_SNAPSHOT_CHUNK_SIZE_BYTES ||
+		bdiff.chunkSizeBytes % BLOCK_SIZE !== 0
 	) {
 		throw new SnapshotError({
 			code: "corrupt",
-			message: `Manifest declares chunkSizeBytes ${String(options.chunkSizeBytes)} outside allowed range [${BLOCK_SIZE}, ${MAX_SNAPSHOT_CHUNK_SIZE_BYTES}].`,
+			message: `Manifest declares chunkSizeBytes ${String(bdiff.chunkSizeBytes)} outside allowed range [${BLOCK_SIZE}, ${MAX_SNAPSHOT_CHUNK_SIZE_BYTES}].`,
 			retryable: false,
 		});
 	}
-
-	// 1. Validate chunk ordering, per-chunk size bounds, total diff limit, and build `BDIFFv1\0` header.
 	const allRanges: BlockdiffChunkRange[] = [];
 	const chunkDestOffsets: number[] = [];
 	let prevBucket = -1;
 	let totalRawBytes = 0;
 	let totalStoredBytes = 0;
 
-	for (const chunk of options.chunks) {
+	for (const chunk of bdiff.chunks) {
 		if (!Number.isSafeInteger(chunk.bucket) || chunk.bucket <= prevBucket) {
 			throw new SnapshotError({
 				code: "corrupt",
@@ -666,20 +712,20 @@ export async function reassembleBdiffFromChunks(
 		if (
 			!Number.isSafeInteger(chunk.rawBytes) ||
 			chunk.rawBytes < 0 ||
-			chunk.rawBytes > options.chunkSizeBytes ||
+			chunk.rawBytes > bdiff.chunkSizeBytes ||
 			!Number.isSafeInteger(chunk.dataBytes) ||
 			chunk.dataBytes < 0 ||
-			chunk.dataBytes > options.chunkSizeBytes + 1024 * 1024
+			chunk.dataBytes > bdiff.chunkSizeBytes + 1024 * 1024
 		) {
 			throw new SnapshotError({
 				code: "corrupt",
-				message: `Manifest chunk ${chunk.bucket} declares size (${chunk.rawBytes} raw / ${chunk.dataBytes} stored) exceeding chunkSizeBytes (${options.chunkSizeBytes}).`,
+				message: `Manifest chunk ${chunk.bucket} declares size (${chunk.rawBytes} raw / ${chunk.dataBytes} stored) exceeding chunkSizeBytes (${bdiff.chunkSizeBytes}).`,
 				retryable: false,
 			});
 		}
 		prevBucket = chunk.bucket;
-		const bucketStart = chunk.bucket * options.chunkSizeBytes;
-		const bucketEnd = bucketStart + options.chunkSizeBytes;
+		const bucketStart = chunk.bucket * bdiff.chunkSizeBytes;
+		const bucketEnd = bucketStart + bdiff.chunkSizeBytes;
 		let sumLen = 0;
 		let prevEnd = -1;
 		for (const r of chunk.ranges) {
@@ -711,35 +757,80 @@ export async function reassembleBdiffFromChunks(
 		chunkDestOffsets.push(totalRawBytes);
 		totalRawBytes += chunk.rawBytes;
 		totalStoredBytes += chunk.dataBytes;
-		if (options.maxDiffBytes !== undefined && totalRawBytes > options.maxDiffBytes) {
+		if (maxDiffBytes !== undefined && totalRawBytes > maxDiffBytes) {
 			throw new SnapshotError({
 				code: "corrupt",
-				message: `Manifest total diff size (${totalRawBytes} bytes) exceeds snapshots.maxDiffBytes (${options.maxDiffBytes} bytes).`,
+				message: `Manifest total diff size (${totalRawBytes} bytes) exceeds snapshots.maxDiffBytes (${maxDiffBytes} bytes).`,
 				retryable: false,
 			});
 		}
 	}
 
 	const rawHeaderLen = HEADER_FIXED_BYTES + allRanges.length * 16;
-	const paddedHeaderLen = alignUp4096(rawHeaderLen);
-	const headerBuf = Buffer.alloc(paddedHeaderLen, 0);
-	BDIFF_MAGIC.copy(headerBuf, 0);
-	headerBuf.writeBigUInt64LE(BigInt(options.targetSize), 8);
-	headerBuf.writeBigUInt64LE(BigInt(options.baseSize), 16);
-	headerBuf.writeBigUInt64LE(BigInt(allRanges.length), 24);
+	const header = Buffer.alloc(alignUp4096(rawHeaderLen), 0);
+	BDIFF_MAGIC.copy(header, 0);
+	header.writeBigUInt64LE(BigInt(bdiff.targetSize), 8);
+	header.writeBigUInt64LE(BigInt(bdiff.baseSize), 16);
+	header.writeBigUInt64LE(BigInt(allRanges.length), 24);
 	for (let i = 0; i < allRanges.length; i += 1) {
-		headerBuf.writeBigUInt64LE(BigInt(allRanges[i]!.offset), HEADER_FIXED_BYTES + i * 16);
-		headerBuf.writeBigUInt64LE(BigInt(allRanges[i]!.length), HEADER_FIXED_BYTES + i * 16 + 8);
+		header.writeBigUInt64LE(BigInt(allRanges[i]!.offset), HEADER_FIXED_BYTES + i * 16);
+		header.writeBigUInt64LE(BigInt(allRanges[i]!.length), HEADER_FIXED_BYTES + i * 16 + 8);
 	}
+	return { header, chunkDestOffsets, totalRawBytes, totalStoredBytes };
+}
 
-	const stagingDir = dirname(options.outBdiffPath);
-	const handle = await open(options.outBdiffPath, "w", 0o600);
+/**
+ * Downloads all manifest chunks in parallel, verifies every chunk's stored SHA-256 and uncompressed
+ * `rawSha256`, and writes one complete standard `BDIFFv1\0` file at `outBdiffPath` (on the target
+ * image's filesystem so `blockdiffApply` can use `copy_file_range` reflinks).
+ */
+export async function reassembleBdiffFromChunks(
+	store: SnapshotObjectStore,
+	options: ReassembledBdiff & {
+		readonly maxDiffBytes?: number;
+		readonly concurrency?: number;
+		readonly onChunkDone?: (chunk: BlockdiffManifestChunk, bytesDone: number, bytesTotal: number) => void;
+		readonly signal?: AbortSignal;
+	},
+): Promise<void> {
+	await reassembleBdiffsFromChunks(store, { ...options, bdiffs: [options] });
+}
+
+/**
+ * Rebuilds several `.bdiff` files (a stack's layers) from their stored chunks in one pool: every chunk of every file is
+ * downloaded and checked against its stored and uncompressed SHA-256, with as many requests in flight as the chunks'
+ * stored sizes fit in a memory budget (at most {@link REASSEMBLE_MAX_REQUESTS}). The first failure stops the downloads
+ * still running and removes every file it was writing.
+ */
+export async function reassembleBdiffsFromChunks(
+	store: SnapshotObjectStore,
+	options: {
+		readonly bdiffs: readonly ReassembledBdiff[];
+		readonly maxDiffBytes?: number;
+		readonly concurrency?: number;
+		readonly onChunkDone?: (chunk: BlockdiffManifestChunk, bytesDone: number, bytesTotal: number) => void;
+		readonly signal?: AbortSignal;
+	},
+): Promise<void> {
+	const plans = options.bdiffs.map((bdiff) => planReassembly(bdiff, options.maxDiffBytes));
+	const totalStoredBytes = plans.reduce((sum, plan) => sum + plan.totalStoredBytes, 0);
+	const handles: FileHandle[] = [];
 	let downloadedStoredBytes = 0;
 	try {
-		await handle.write(headerBuf, 0, headerBuf.byteLength, 0);
-		if (totalRawBytes > 0) {
-			await handle.truncate(paddedHeaderLen + totalRawBytes);
+		for (const [index, bdiff] of options.bdiffs.entries()) {
+			const handle = await open(bdiff.outBdiffPath, "w", 0o600);
+			handles.push(handle);
+			const plan = plans[index]!;
+			await handle.write(plan.header, 0, plan.header.byteLength, 0);
+			if (plan.totalRawBytes > 0) await handle.truncate(plan.header.byteLength + plan.totalRawBytes);
 		}
+		const jobs = options.bdiffs.flatMap((bdiff, file) =>
+			bdiff.chunks.map((chunk, index) => ({
+				file,
+				chunk,
+				destOffset: plans[file]!.header.byteLength + plans[file]!.chunkDestOffsets[index]!,
+			})),
+		);
 
 		// The first failed bucket stops the downloads still running instead of letting them finish for nothing.
 		const stop = new AbortController();
@@ -747,22 +838,26 @@ export async function reassembleBdiffFromChunks(
 		options.signal?.addEventListener("abort", stopWithCaller, { once: true });
 		if (options.signal?.aborted) stopWithCaller();
 		try {
-			await runBounded(
-				options.chunks,
-				reassembleConcurrency(options.chunkSizeBytes, options.concurrency),
-				async (chunk, idx): Promise<void> => {
+			await runWithinBudget(
+				jobs,
+				{
+					maxInFlight: options.concurrency ?? REASSEMBLE_MAX_REQUESTS,
+					maxCost: MAX_REASSEMBLE_IN_FLIGHT_BYTES,
+					cost: (job) => job.chunk.dataBytes + ZSTD_MARGIN_BYTES,
+				},
+				async (job): Promise<void> => {
 					try {
-						await writeBucket(handle, paddedHeaderLen + chunkDestOffsets[idx]!, chunk, {
+						await writeBucket(handles[job.file]!, job.destOffset, job.chunk, {
 							store,
-							scratchDir: stagingDir,
+							scratchDir: dirname(options.bdiffs[job.file]!.outBdiffPath),
 							signal: stop.signal,
 						});
 					} catch (error) {
 						stop.abort(error);
 						throw error;
 					}
-					downloadedStoredBytes += chunk.dataBytes;
-					options.onChunkDone?.(chunk, downloadedStoredBytes, totalStoredBytes);
+					downloadedStoredBytes += job.chunk.dataBytes;
+					options.onChunkDone?.(job.chunk, downloadedStoredBytes, totalStoredBytes);
 				},
 				stop.signal,
 			);
@@ -770,9 +865,9 @@ export async function reassembleBdiffFromChunks(
 			options.signal?.removeEventListener("abort", stopWithCaller);
 		}
 	} catch (error) {
-		await handle.close().catch(() => {});
-		await unlink(options.outBdiffPath).catch(() => {});
+		for (const handle of handles) await handle.close().catch(() => {});
+		for (const bdiff of options.bdiffs.slice(0, handles.length)) await unlink(bdiff.outBdiffPath).catch(() => {});
 		throw error;
 	}
-	await handle.close();
+	for (const handle of handles) await handle.close();
 }
