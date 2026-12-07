@@ -1113,7 +1113,24 @@ describe("fetching the base a host expects", () => {
 					'"/proc" is on a file system (type 0x9fa0) whose permissions its mode may not show; Atomic keeps a base cache it vouches for only on ext2, ext3 or ext4, XFS, btrfs, tmpfs, so Atomic can\'t vouch for what it writes in the base cache folder "/proc/atomic-base-cache". Use a base cache folder that only you (or root) can change.',
 				),
 			);
-			assert.deepEqual([readdirSync(shared), readdirSync(storeFolder), existsSync(out)], [[], [], false]);
+			// A sticky bit lets a folder above the cache's files be shared, but not the folder holding them: others could add
+			// names to it that the cache then opens.
+			const stickyRoot = join(root, "sticky-cache");
+			mkdirSync(stickyRoot);
+			chmodSync(stickyRoot, 0o1777);
+			const stickyStore = baseCacheDirForStore(stickyRoot, store.url);
+			mkdirSync(stickyStore);
+			chmodSync(stickyStore, 0o1777);
+			await assert.rejects(
+				fetchWith(stickyRoot),
+				refused(
+					`Other users can add files to "${stickyStore}" (its group or others can write to it), so Atomic can't vouch for what it writes in the base cache folder "${stickyRoot}". Run \`chmod go-w -- '${stickyStore}'\` or use a base cache folder that only you (or root) can change.`,
+				),
+			);
+			chmodSync(stickyStore, 0o755);
+			const fetched = await fetchWith(stickyRoot);
+			assert.equal(fetched.alreadyPresent, false);
+			assert.deepEqual([readdirSync(shared), readdirSync(storeFolder)], [[], []]);
 		},
 	);
 

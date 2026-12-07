@@ -388,7 +388,10 @@ async function makeOwnerOnlyBaseCache(
 		folder = join(folder, name);
 		folders.push(folder);
 	}
-	folders.push(storeBaseCacheDir(cacheDir.path, store), join(cacheDir.path, ".tmp"));
+	// These two hold the cache's files themselves, which are then opened by name: no one else may even add a name to
+	// them, sticky bit or not.
+	const holdingFiles = [storeBaseCacheDir(cacheDir.path, store), join(cacheDir.path, ".tmp")];
+	folders.push(...holdingFiles);
 	for (const made of folders) {
 		await mkdir(made, { mode: 0o755 }).catch((error: NodeJS.ErrnoException) => {
 			if (error.code !== "EEXIST") throw error;
@@ -405,6 +408,9 @@ async function makeOwnerOnlyBaseCache(
 			});
 		}
 		assertOnlyOwnerRenamesIn(made, st, uid, refuse);
+		if (holdingFiles.includes(made) && (st.mode & 0o022) !== 0) {
+			throw refuse(`Other users can add files to "${made}" (its group or others can write to it)`, made);
+		}
 		await assertModeOnlyFileSystem(made, refuse);
 	}
 }
