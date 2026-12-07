@@ -13,6 +13,7 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	rmSync,
 	statfsSync,
 	statSync,
 	symlinkSync,
@@ -33,6 +34,7 @@ import {
 	fetchSnapshotBase,
 	isSnapshotError,
 	loadBaseRefFromStore,
+	loadNativeBlockdiff,
 	publishSnapshotBaseFromDescriptor,
 	publishSnapshotBaseFromHandle,
 	releaseSnapshotBaseCheckpoint,
@@ -84,6 +86,23 @@ function writeBuilderImage(sandbox: SnapshotSandbox, name = "clone.img"): { path
 	writeImageBlock(path, 37 * BLOCK, 0x22);
 	writeImageBlock(path, IMAGE_BYTES - BLOCK, 0x33);
 	return { path, sha256: createHash("sha256").update(readFileSync(path)).digest("hex") };
+}
+
+/** Runs `run` while counting the image packs (native `.bdiff` creations) it starts. */
+async function countingPacks(run: () => Promise<unknown>): Promise<number> {
+	const native = loadNativeBlockdiff();
+	const create = native.blockdiffCreate;
+	let packs = 0;
+	native.blockdiffCreate = ((...args: Parameters<typeof create>) => {
+		packs += 1;
+		return create(...args);
+	}) as typeof create;
+	try {
+		await run();
+	} finally {
+		native.blockdiffCreate = create;
+	}
+	return packs;
 }
 
 function openReadOnly(path: string): number {
@@ -195,18 +214,53 @@ describe("publishing a base from a read-only descriptor", () => {
 					};
 				},
 			});
-			await assert.rejects(
-				publishSnapshotBaseFromDescriptor(changing, {
-					fd: openReadOnly(image.path),
-					tempDir: join(sandbox.root, "tmp"),
-					compression: "none",
-					format: "xfs-raw",
-				}),
-				snapshotError("changed-during-save", /changed while it was read, so no base was published/u),
+			const packs = await countingPacks(() =>
+				assert.rejects(
+					publishSnapshotBaseFromDescriptor(changing, {
+						fd: openReadOnly(image.path),
+						tempDir: join(sandbox.root, "tmp"),
+						compression: "none",
+						format: "xfs-raw",
+					}),
+					snapshotError("changed-during-save", /changed while it was read, so no base was published/u),
+				),
 			);
+			assert.equal(packs, 0, "the image was packed before the change was noticed");
 			const basesDir = join(sandbox.storeDir, "bases");
 			assert.deepEqual(existsSync(basesDir) ? readdirSync(basesDir) : [], []);
 			assert.equal(existsSync(join(sandbox.storeDir, "data")), false);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"refuses an image already published whose object is gone, when it changes before it would be packed again",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-base-");
+			const image = writeBuilderImage(sandbox);
+			const store = await openStore(sandbox);
+			const options = {
+				tempDir: join(sandbox.root, "tmp"),
+				compression: "none" as const,
+				format: "xfs-raw" as const,
+			};
+			const first = await publishSnapshotBaseFromDescriptor(store, { ...options, fd: openReadOnly(image.path) });
+			rmSync(join(sandbox.storeDir, first.base.compactKey));
+			const changing = Object.assign(Object.create(store) as SnapshotObjectStore, {
+				async touch(
+					key: string,
+					...rest: Parameters<SnapshotObjectStore["touch"]> extends [string, ...infer R] ? R : never
+				) {
+					appendFileSync(image.path, "x");
+					return store.touch(key, ...rest);
+				},
+			});
+			const packs = await countingPacks(() =>
+				assert.rejects(
+					publishSnapshotBaseFromDescriptor(changing, { ...options, fd: openReadOnly(image.path) }),
+					snapshotError("changed-during-save", /changed while it was read, so no base was published/u),
+				),
+			);
+			assert.equal(packs, 0, "the image was packed again before the change was noticed");
 		},
 	);
 

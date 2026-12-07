@@ -1487,7 +1487,7 @@ export async function publishSnapshotBaseFromDescriptor(
 		// Checked again right before the image is packed, since the lookup above waited on storage.
 		await assertUnchanged();
 		if (existing !== undefined) {
-			const base = await reusePublishedBase(store, existing, image, workDir, options.signal);
+			const base = await reusePublishedBase(store, existing, image, workDir, options.signal, assertUnchanged);
 			await assertUnchanged();
 			return { base, reused: true };
 		}
@@ -1529,7 +1529,10 @@ export async function publishSnapshotBaseFromDescriptor(
 			// Another machine published the same image first; its record differs only in createdAt and host fields.
 			const winner = await readBaseRefFromStore(store, baseId, options.signal);
 			if (winner === undefined) throw error;
-			return { base: await reusePublishedBase(store, winner, image, workDir, options.signal), reused: true };
+			return {
+				base: await reusePublishedBase(store, winner, image, workDir, options.signal, assertUnchanged),
+				reused: true,
+			};
 		}
 		return { base, reused: false };
 	} finally {
@@ -1574,6 +1577,8 @@ async function reusePublishedBase(
 	},
 	workDir: string,
 	signal: AbortSignal | undefined,
+	/** Runs right before the image is packed again, after the waits on storage above. */
+	beforePack?: () => Promise<void>,
 ): Promise<BlockdiffImageBaseRef> {
 	const key = baseMetadataObjectKey(existing.baseId);
 	if (
@@ -1589,6 +1594,7 @@ async function reusePublishedBase(
 	if (await store.touch(existing.compactKey, { expectedSha256: existing.compactSha256, signal })) {
 		return existing;
 	}
+	await beforePack?.();
 	const rebuilt = await buildCompactBaseBlob(
 		image.source,
 		workDir,
