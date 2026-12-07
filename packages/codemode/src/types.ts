@@ -119,6 +119,14 @@ export interface CodemodeSandboxBaseOptions {
 	 */
 	globals?: CodemodeTool[];
 	/**
+	 * Names of the host's model-only tools, the tools it offers only as direct calls and never to scripts. In a script
+	 * `execute()` runs, reading `tools.<name>` for one of them throws `<name> can't be called from a script; call it
+	 * directly as a tool.` instead of saying it does not exist. A name that is also a built-in object property or a
+	 * promise or JSON hook (`toString`, `then`, `toJSON`) reads as usual instead. They are not callable, not `in tools`,
+	 * and not listed in `ALL_TOOLS`. Default: none.
+	 */
+	modelOnlyTools?: readonly string[];
+	/**
 	 * Overall deadline per execution, including time spent in tools. `Infinity` disables the
 	 * deadline; the execution then only ends when the script settles or is aborted.
 	 * Default: 300000.
