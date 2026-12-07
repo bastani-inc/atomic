@@ -842,13 +842,44 @@ function hasHeader(headers: ProviderHeaders | undefined, name: string): boolean 
 	return false;
 }
 
-function hasExplicitHeader(sources: readonly (ProviderHeaders | undefined)[], name: string): boolean {
+function hasExplicitHeader(sources: readonly unknown[], name: string): boolean {
 	const expected = name.toLowerCase();
 	let explicit: string | null | undefined;
-	for (const headers of sources) {
-		if (!headers) continue;
-		for (const [key, value] of Object.entries(headers)) {
-			if (key.toLowerCase() === expected) explicit = value;
+	for (const source of sources) {
+		if (!source) continue;
+		if (source instanceof Headers) {
+			const value = source.get(expected);
+			if (value !== null) explicit = value;
+			continue;
+		}
+		if (Array.isArray(source)) {
+			for (const entry of source) {
+				if (Array.isArray(entry) && typeof entry[0] === "string" && entry[0].toLowerCase() === expected) {
+					const val = entry[1];
+					if (val === null || typeof val === "string") explicit = val;
+				}
+			}
+			continue;
+		}
+		if (typeof source === "object") {
+			const nullable = source as { values?: unknown; nulls?: unknown };
+			if (nullable.values instanceof Headers && nullable.nulls instanceof Set) {
+				if (nullable.nulls.has(expected)) {
+					explicit = null;
+				} else {
+					const value = nullable.values.get(expected);
+					if (value !== null) explicit = value;
+				}
+				continue;
+			}
+			for (const [key, value] of Object.entries(source as Record<string, unknown>)) {
+				if (key.toLowerCase() !== expected) continue;
+				if (value === null || typeof value === "string") explicit = value;
+				else if (Array.isArray(value)) {
+					const last = value.findLast((item) => item === null || typeof item === "string");
+					if (last === null || typeof last === "string") explicit = last;
+				}
+			}
 		}
 	}
 	return explicit === null || (typeof explicit === "string" && explicit.trim().length > 0);
@@ -883,12 +914,26 @@ class AtomicAnthropic extends Anthropic {
 			return next(request);
 		};
 		super({
+			// Keep SDK tracing, trace-header propagation, and ambient OTEL env reading off unless explicitly enabled.
+			openTelemetry: { propagation: false, traces: false },
 			...options,
 			// Only this client's own requests can be refused a certificate (#6114).
 			fetch: transportFetch(admission?.fetch ?? options.fetch, true),
 			middleware: admission ? [tokenAdmission, ...(options.middleware ?? [])] : options.middleware,
 		});
 		this.admission = admission;
+	}
+
+	protected override async apiKeyAuth(
+		opts: Parameters<Anthropic["apiKeyAuth"]>[0],
+	): ReturnType<Anthropic["apiKeyAuth"]> {
+		if (this.apiKey == null) return undefined;
+		const headers = await super.apiKeyAuth(opts);
+		if (!headers) return headers;
+		// Preserve x-api-key for plain API keys so Anthropic-compatible gateways that require x-api-key keep working.
+		headers.values.delete("authorization");
+		headers.values.set("x-api-key", this.apiKey);
+		return headers;
 	}
 
 	protected override authHeaders(...args: Parameters<Anthropic["authHeaders"]>): ReturnType<Anthropic["authHeaders"]> {
@@ -1158,7 +1203,11 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				client = created.client;
 				isOAuth = created.isOAuthToken;
 			}
-			const hasExplicitAnthropicVersion = hasExplicitHeader([model.headers, options?.headers], "anthropic-version");
+			const clientDefaultHeaders = (client as { _options?: { defaultHeaders?: unknown } })._options?.defaultHeaders;
+			const hasExplicitAnthropicVersion = hasExplicitHeader(
+				options?.client ? [clientDefaultHeaders] : [clientDefaultHeaders, model.headers, options?.headers],
+				"anthropic-version",
+			);
 			const requestOptions = {
 				...sdkTimerBackstop(options?.timeoutMs),
 				signal: streamDeadline.signal,

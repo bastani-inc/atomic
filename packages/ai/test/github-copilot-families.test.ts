@@ -1316,4 +1316,29 @@ describe("Copilot failures when provider retries are enabled (#4324)", () => {
 			assert.equal(isContextOverflow(retried.message, target.contextWindow), false);
 		},
 	);
+
+	it("strips Anthropic SDK metadata suffixes linearly without disturbing parenthetical provider text", async () => {
+		const repeated = `quota exceeded (${"path: /v1/messages, ".repeat(300)}not-metadata)`;
+		const plainText = (body: string) => () =>
+			new Response(body, {
+				status: 429,
+				headers: {
+					"content-type": "text/plain; charset=utf-8",
+					"x-ratelimit-exceeded": "quota_exceeded",
+					"x-request-id": "req-fixture-1",
+				},
+			});
+
+		const kept = await runWithRetries(
+			discovered("example-messages-model"),
+			plainText("quota exceeded (resets hourly)"),
+			0,
+		);
+		assert.equal(getGitHubCopilotError(kept.message)?.detail, "quota exceeded (resets hourly)");
+
+		const started = performance.now();
+		const adversarial = await runWithRetries(discovered("example-messages-model"), plainText(repeated), 0);
+		assert.ok(performance.now() - started < 2000, "metadata suffix stripping must stay linear");
+		assert.ok(getGitHubCopilotError(adversarial.message)?.detail?.startsWith("quota exceeded (path: /v1/messages,"));
+	});
 });

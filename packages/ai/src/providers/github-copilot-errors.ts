@@ -760,6 +760,8 @@ type ProviderFailure = Error & {
 	code?: unknown;
 	type?: unknown;
 	error?: unknown;
+	apiMessage?: unknown;
+	request?: unknown;
 	requestID?: unknown;
 	request_id?: unknown;
 	headers?: unknown;
@@ -822,14 +824,31 @@ function providerCodeOf(error: ProviderFailure): string | undefined {
 	);
 }
 
-const ANTHROPIC_SDK_ERROR_METADATA_SUFFIX = / \((?:(?:error_code|request_id|path|type): [^,)]+(?:, )?)+\)$/;
+const ANTHROPIC_SDK_METADATA_LABELS = new Set(["error_code", "request_id", "path", "type"]);
+const MAX_ANTHROPIC_SDK_METADATA_SUFFIX_CHARS = 2048;
+
+/** Strip the trailing ` (label: value, ...)` suffix Anthropic SDK v1 appends to `APIError.message`. */
+function stripAnthropicSdkMetadataSuffix(message: string): string {
+	if (!message.endsWith(")")) return message;
+	const open = message.lastIndexOf(" (");
+	if (open < 0 || message.length - open > MAX_ANTHROPIC_SDK_METADATA_SUFFIX_CHARS) return message;
+	const inner = message.slice(open + 2, -1);
+	if (inner.length === 0) return message;
+	for (const part of inner.split(", ")) {
+		const colon = part.indexOf(": ");
+		if (colon <= 0 || colon + 2 >= part.length) return message;
+		if (!ANTHROPIC_SDK_METADATA_LABELS.has(part.slice(0, colon))) return message;
+	}
+	return message.slice(0, open);
+}
 
 /** The provider's error text: the parsed body's message, else the SDK message without its status prefix. */
 function providerDetailOf(error: ProviderFailure, status: number | undefined): string | undefined {
 	const body = structural(error.error) as { message?: unknown; error?: unknown } | undefined;
 	const bodyMessage =
 		nonEmptyString((structural(body?.error) as { message?: unknown } | undefined)?.message) ??
-		nonEmptyString(body?.message);
+		nonEmptyString(body?.message) ??
+		nonEmptyString(error.apiMessage);
 	if (bodyMessage !== undefined) return truncate(bodyMessage);
 	if (typeof error.error === "string") {
 		const text = nonEmptyString(error.error);
@@ -840,7 +859,7 @@ function providerDetailOf(error: ProviderFailure, status: number | undefined): s
 			? error.message.slice(`${status} `.length)
 			: error.message;
 	if ("apiMessage" in error || "request" in error || "requestID" in error) {
-		message = message.replace(ANTHROPIC_SDK_ERROR_METADATA_SUFFIX, "");
+		message = stripAnthropicSdkMetadataSuffix(message);
 	}
 	const text = nonEmptyString(message);
 	return text === undefined ? undefined : truncate(text);

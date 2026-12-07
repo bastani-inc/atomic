@@ -154,7 +154,8 @@ async function endpoint(
 						request.headers.authorization,
 						`Bearer ${codexToken(codexAccount(isAlias), isAlias ? 2 : 1)}`,
 					);
-				} else assert.equal(request.headers.authorization, "Bearer fixture-key");
+				} else if (accountFailure.anthropicCredit) assert.equal(request.headers["x-api-key"], "fixture-key");
+				else assert.equal(request.headers.authorization, "Bearer fixture-key");
 				response.writeHead(accountFailure.status, { "content-type": "application/json", ...headers });
 				if (accountFailure.anthropicCredit) {
 					response.end(
@@ -178,7 +179,7 @@ async function endpoint(
 				return;
 			}
 			if (account === backup && !exhaust) {
-				if (accountFailure) assert.equal(request.headers.authorization, "Bearer backup-key");
+				if (accountFailure) assert.equal(request.headers["x-api-key"], "backup-key");
 				void backupReady.then(() => success(response));
 				return;
 			}
