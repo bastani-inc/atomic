@@ -295,7 +295,7 @@ The following table lists agent-panel and `/tasks` navigation shortcuts:
 | `app.agents.chord` | `ctrl+x` | Starts a background-work chord in the main chat. |
 | `app.agents.stopAll` | `ctrl+k` | After the chord key, stops all background subagents and shells (press twice to confirm). |
 | `app.tasks.open` | None | Reserved for opening the task list. Unbound and inactive; use `/tasks` instead. |
-| `app.tasks.input` | None | Opens the input box to send standard input to an interactive (`pty: true`) background shell task in `/tasks`. A shell run without `pty: true` takes no input. |
+| `app.tasks.input` | `i` | In `/tasks`, opens the input box to type a line into the selected interactive (`pty: true`) shell. A shell's detail page lists it as `i input`. A shell run without `pty: true` takes no input. |
 | `app.tasks.openWaited` | `alt+w` | Opens the output of the shell a waiting subagent waits on, while viewing that subagent or from its `/tasks` row. |
 
 On macOS, `Alt+W` requires your terminal to send Option as Meta (enable **Use Option as Meta key** in Terminal.app, set Option to **Esc+** in iTerm2, set `macos-option-as-alt` in Ghostty, or set `macos_option_as_alt both` in kitty). Otherwise remap `app.tasks.openWaited`. Because `app.tasks.openWaited` takes priority while you view a waiting subagent or its `/tasks` row, avoid binding `alt+w` to another editor action.

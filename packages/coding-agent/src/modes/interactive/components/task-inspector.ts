@@ -203,11 +203,13 @@ export type TaskBoardSource = {
 
 	dismiss?(id: string): void;
 };
-function detailKeys(): NavKey[] {
+/** A detail page's keys; `input` when its task takes typed input, an interactive (`pty: true`) shell. */
+function detailKeys(input: boolean): NavKey[] {
 	return [
 		{ keys: "↑↓", label: "actions" },
 		{ action: "app.list.open", label: "select" },
 		{ action: "app.list.stop", label: "stop" },
+		...(input ? [{ action: "app.tasks.input" as const, label: "input" }] : []),
 		{ keys: "pgup/pgdn", label: "scroll" },
 		{ keys: escAndBack(), label: "back to list" },
 		{ action: "app.keys.help", label: "keys" },
@@ -2514,7 +2516,7 @@ export class TaskInspector implements Component {
 			const detailOpen = this.navigation.focus.kind === "detail";
 			return renderNavKeyOverlay(
 				detailOpen ? "keys · task" : "keys · tasks",
-				detailOpen ? detailKeys() : listKeys(),
+				detailOpen ? detailKeys(this.stdinAvailable()) : listKeys(),
 				width,
 				style,
 				getKeybindings(),
@@ -2549,7 +2551,7 @@ export class TaskInspector implements Component {
 		if (framed) this.placeDetailRows(rows, view.length, inner, current?.ref.taskId);
 		const stopLabel =
 			current?.execution.kind === "settled" && waitingReleasedTools(current) === undefined ? "dismiss" : "stop";
-		const keys = detailKeys()
+		const keys = detailKeys(this.stdinAvailable())
 			.filter(
 				(key) => current !== undefined || key.keys?.startsWith("esc") === true || key.action === "app.keys.help",
 			)

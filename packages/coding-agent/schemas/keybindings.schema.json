@@ -241,7 +241,7 @@
     },
     "app.tasks.input": {
       "$ref": "#/$defs/KeybindingValue",
-      "description": "Input to selected task"
+      "description": "Type a line into the selected interactive (pty) shell in /tasks"
     },
     "app.tasks.openWaited": {
       "$ref": "#/$defs/KeybindingValue",
