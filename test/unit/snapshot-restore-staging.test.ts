@@ -435,6 +435,28 @@ describe("a worktree with unsaved changes is mounted again before a restore refu
 		);
 		assert.equal(env.mock.mounted.has(env.mountB), false);
 	});
+	test("a rollback over unsaved changes of a worktree at the head refuses and names no move of the chain", async () => {
+		const env = await savedChain();
+		writeImageBlock(env.imageA, BLOCK * 5, 0xbb);
+		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		writeImageBlock(env.imageA, BLOCK * 8, 0xdd);
+		writeFileSync(join(env.mountA, "unsaved.txt"), "not saved yet");
+
+		const error = await rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, to: 1, ...env.common }).then(
+			() => assert.fail("the rollback went ahead"),
+			(caught: unknown) => caught,
+		);
+		assert.ok(isSnapshotError(error) && error.code === "chain-conflict", String(error));
+		assert.ok(
+			error.message.startsWith(
+				`Local worktree image "${env.imageA}" has unsaved changes or belongs to another state; keeping local files ` +
+					`unchanged. Run \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(env.mountA)}\``,
+			),
+			error.message,
+		);
+		assert.equal((await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common })).head?.generation, 2);
+	});
 });
 
 describe("restore protects local work", () => {
