@@ -123,20 +123,19 @@ export async function indexSessionHistory(
 		lastSeq = Math.min(coverage.lastSeq, options.untilSeq ?? Number.POSITIVE_INFINITY);
 		// A session's index starts empty, in a write of its own that, unlike the writes of text, doesn't compare the
 		// session's revision, which every save changes: on a session saved to every few milliseconds that comparison
-		// refuses every first write of text. The generation this write starts fences the writes after it instead, and a
-		// rewrite of the session forgets it, so text read before a rewrite is never written after it.
+		// refuses every first write of text. That write starts the index under a generation of its own, which the writes
+		// after it then name: a rewrite of the session forgets it, so text read before a rewrite is never written after
+		// it. It names no generation itself, since the one the coverage gave may be one a rewrite already forgot, and
+		// the coverage is read again after it, before any entry is read, for the generation it started.
 		if (indexedSeq === 0 && lastSeq > 0) {
-			const begun = await index.extend(sessionId, HISTORY_TEXT_FORMAT, 0, 0, [], {
-				...(coverage.generation === undefined ? {} : { generation: coverage.generation }),
+			await index.extend(sessionId, HISTORY_TEXT_FORMAT, 0, 0, [], {
 				...(options.signal === undefined ? {} : { signal: options.signal }),
 				...(options.lease === undefined ? {} : { lease: options.lease }),
 			});
-			if (!begun) {
-				coverage = await index.coverage(sessionId, HISTORY_TEXT_FORMAT);
-				if (coverage === undefined) return result("gone", 0, 0);
-				indexedSeq = coverage.indexedSeq;
-				lastSeq = Math.min(lastSeq, coverage.lastSeq);
-			}
+			coverage = await index.coverage(sessionId, HISTORY_TEXT_FORMAT);
+			if (coverage === undefined) return result("gone", 0, 0);
+			indexedSeq = coverage.indexedSeq;
+			lastSeq = Math.min(lastSeq, coverage.lastSeq);
 		}
 		let refused = 0;
 		while (indexedSeq < lastSeq) {
