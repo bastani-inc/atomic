@@ -37,8 +37,8 @@ function controller(extra: Partial<SnapshotMountController> = {}): SnapshotMount
 
 const CONTROLLER_CANT_PAUSE =
 	"Turn-end snapshots are off: the host's mount controller can't copy or pause the worktree image while it is mounted, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
-const MAC_AND_WINDOWS =
-	"Turn-end snapshots are off on macOS and Windows: saving needs the worktree image detached, so snapshots are saved when the session ends or when you run `atomic snapshots save`.";
+const MAC_WITH_HELPER =
+	"Turn-end snapshots are off on macOS with a mount helper (snapshots.mountHelper): snapshots are saved when the session ends or when you run `atomic snapshots save`.";
 
 describe("whether a worktree takes snapshots at each turn end", () => {
 	test("a host controller that checkpoints the image is enough on its own, without testing the image folder", async () => {
@@ -119,11 +119,22 @@ describe("whether a worktree takes snapshots at each turn end", () => {
 		});
 	});
 
-	test("on macOS without a controller, turn-end snapshots are off without testing the folder", async () => {
+	test("on macOS without a mount helper or controller, the image folder is tested for clones", async () => {
 		const at = folders();
-		assert.deepEqual(await turnEndSupportForWorktree({ ...at, os: "darwin" }), {
-			supported: false,
-			note: MAC_AND_WINDOWS,
-		});
+		const support = await turnEndSupportForWorktree({ ...at, os: "darwin" });
+		assert.ok(support.quickCopy, "the image folder was tested");
+		assert.equal(support.quickCopy.dir, at.imageDir);
+		assert.equal(support.supported, support.quickCopy.supported);
+	});
+
+	test("on macOS with a mount helper, turn-end snapshots are off without testing the folder", async () => {
+		const at = folders();
+		assert.deepEqual(
+			await turnEndSupportForWorktree({ ...at, os: "darwin", mountHelper: "/run/atomic-helper.sock" }),
+			{
+				supported: false,
+				note: MAC_WITH_HELPER,
+			},
+		);
 	});
 });
