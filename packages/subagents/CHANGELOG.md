@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The feedback skill's `scrub.mjs` reads its input file or standard input as bytes, not through Node's UTF-8 fast path, which Node 24.21 to 24.23 can crash on when a read comes back short, as reads from a pipe do ([#7878](https://github.com/bastani-inc/atomic/pull/7878))
+- Saving a built-in agent override, trimming the run history, and recording the artifacts cleanup marker now write the file under a name of its own and rename it into place. Another process reading `settings.json`, the run history or the marker at that moment finds the old file or the new one, never an empty or half-written file. A `settings.json` that is a symbolic link stays a link, and the file it names is updated. The file keeps its permissions. A write that cannot be staged beside its file fails and leaves the file as it was. The file is still written in place, as before, when the rename cannot replace it, such as a single file mounted into a container, or when on Windows another program keeps it open past the rename's retries.
+
 ## [0.11.0] - 2026-12-07
 
 ### Added
