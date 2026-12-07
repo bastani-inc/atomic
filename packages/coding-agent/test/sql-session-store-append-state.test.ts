@@ -276,3 +276,17 @@ test("a store that keeps the state its appends left saves the same state as one 
 	assert.equal(saved.resume?.seq, seq, "the saved state holds a current resume index");
 	assert.ok(Object.keys(saved.resume.fields).length >= 10, "with the subagents' records");
 }, 60_000);
+
+test("an append that expects the session's generation is refused once another writer changed it in place (#7111)", async () => {
+	const { database, store, sessionId, message, savedState, seq } = await fixture();
+	const { epoch } = JSON.parse(await savedState()) as { epoch: string };
+	const other = crypto.randomUUID();
+	assert.equal(other.length, epoch.length);
+	// Another process starts a new generation of the session in place: the same revision, seq and length.
+	await database.run(`UPDATE session_sessions SET summary_state = json_set(summary_state, '$.epoch', ?)`, other);
+	await assert.rejects(
+		store.append(sessionId, [message("from the old generation")], { expectSeq: seq(), epoch }),
+		(error: Error) => error.name === "SessionConflictError",
+	);
+	assert.equal(JSON.parse(await savedState()).epoch, other, "the new generation stands");
+});

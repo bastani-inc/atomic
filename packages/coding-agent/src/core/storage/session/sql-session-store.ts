@@ -401,6 +401,12 @@ type WrittenState = {
 	readonly lastSeq: number;
 	/** The UTF-8 bytes of the state as stored: an in-place rewrite of the state that keeps the revision changes these. */
 	readonly bytes: number;
+	/**
+	 * The end of the state's text, `,"epoch":"<generation>"}`: its generation is the object's last member. A stored text
+	 * that ends with the same characters holds the same generation: a JSON string cannot contain an unescaped quote, so
+	 * these characters are the top-level object's last member, which `JSON.parse` keeps over an earlier one of that name.
+	 */
+	readonly tail: string;
 	readonly state: StoredSummaryState;
 };
 
@@ -3385,8 +3391,10 @@ export class SqlSessionStore implements SessionStore {
 		if (row === undefined) return;
 		if (state !== undefined) {
 			const bytes = Buffer.byteLength(row.summary_state, "utf8");
-			if (bytes <= WRITTEN_STATE_BYTES) {
-				this.writtenStates.set(sessionId, { revision: row.revision, lastSeq: row.last_seq, bytes, state });
+			const tail = typeof state.epoch === "string" ? `,"epoch":${JSON.stringify(state.epoch)}}` : undefined;
+			// Only a state whose generation ends its text can be told apart from a rewrite that starts another one.
+			if (bytes <= WRITTEN_STATE_BYTES && tail !== undefined && row.summary_state.endsWith(tail)) {
+				this.writtenStates.set(sessionId, { revision: row.revision, lastSeq: row.last_seq, bytes, tail, state });
 				this.writtenStateBytes += bytes;
 				while (this.writtenStateBytes > WRITTEN_STATE_BYTES || this.writtenStates.size > WRITTEN_ROWS)
 					this.forgetWrittenState(this.writtenStates.keys().next().value!);
@@ -7448,16 +7456,26 @@ $grant$`);
 	): SqliteStatement {
 		const withState = includeSummaryState || options.epoch !== undefined;
 		const bytes = this.entryByteLength("summary_state");
+		// The stored state ends as the written one did, with its generation as the object's last member (see
+		// `WrittenState.tail`): an in-place rewrite that starts a new generation can keep the revision, the seq and the length.
+		const tail =
+			written === undefined
+				? ""
+				: this.dialect.name === "sqlite"
+					? ` AND substr(CAST(summary_state AS BLOB), -${written.tail.length}) = CAST(? AS BLOB)`
+					: ` AND right(summary_state, ${written.tail.length}) = ?`;
 		const state = !withState
 			? ""
 			: written === undefined
 				? ", summary_state"
-				: `, revision, ${bytes} AS state_bytes, CASE WHEN revision = ? AND last_seq = ? AND ${bytes} = ? THEN NULL ELSE summary_state END AS summary_state`;
+				: `, revision, ${bytes} AS state_bytes, CASE WHEN revision = ? AND last_seq = ? AND ${bytes} = ?${tail} THEN NULL ELSE summary_state END AS summary_state`;
 		return {
 			sql: `SELECT header_json, last_seq${state}${forked ? this.outsideForkedColumn("id") : ""}${facts === undefined ? "" : `, (${facts.sql}) AS parent_facts`}
 			 FROM ${this.tables.sessions} WHERE id = ?`,
 			params: [
-				...(withState && written !== undefined ? [written.revision, written.lastSeq, written.bytes] : []),
+				...(withState && written !== undefined
+					? [written.revision, written.lastSeq, written.bytes, written.tail]
+					: []),
 				...(facts?.params ?? []),
 				sessionId,
 			],
