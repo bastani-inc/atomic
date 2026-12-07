@@ -1180,9 +1180,9 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		);
 	});
 
-	it("collect refusals say nothing was deleted and give the exact command that confirms nothing is saving", async () => {
+	it("cleanup refusals say nothing was deleted and give the exact command that confirms nothing is saving", async () => {
 		const env = { ATOMIC_SNAPSHOTS_STORAGE: pathToFileURL(join(tempDir, "store")).href };
-		const short = await runSnapshotsCommand(["collect", "--grace", "10"], {
+		const short = await runSnapshotsCommand(["cleanup", "--grace", "10"], {
 			cwd: tempDir,
 			agentDir: join(tempDir, "agent"),
 			env,
@@ -1190,7 +1190,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			stderr: (line) => {
 				assert.equal(
 					line,
-					"Error: --grace 10 is shorter than 1800 seconds, the shortest grace that is safe while saves might run (invalid-setting). Nothing was deleted. Use --grace 1800 or longer, or, when no machine is saving snapshots to this storage, run `atomic snapshots collect --grace 10 --no-active-writers`.",
+					"Error: --grace 10 is shorter than 1800 seconds, the shortest grace that is safe while saves might run (invalid-setting). Nothing was deleted. Use --grace 1800 or longer, or, when no machine is saving snapshots to this storage, run `atomic snapshots cleanup --grace 10 --no-active-writers`.",
 				);
 			},
 		});
@@ -1204,7 +1204,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			hint: "collect again with noActiveWriters: true",
 		});
 		const text: string[] = [];
-		const refusedSafely = await runSnapshotsCommand(["collect"], {
+		const refusedSafely = await runSnapshotsCommand(["cleanup"], {
 			cwd: tempDir,
 			agentDir: join(tempDir, "agent"),
 			env,
@@ -1213,11 +1213,11 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		});
 		assert.equal(refusedSafely, 3, "a scheduled job can tell a safe refusal from a failure");
 		assert.deepEqual(text, [
-			"Nothing was deleted. s3://bucket/prefix can't refuse a delete that happens while a save reuses the same object, so collect won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run `atomic snapshots collect --no-active-writers`.",
+			"Nothing was deleted. s3://bucket/prefix can't refuse a delete that happens while a save reuses the same object, so cleanup won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run `atomic snapshots cleanup --no-active-writers`.",
 		]);
 
 		const json: string[] = [];
-		const unsupported = await runSnapshotsCommand(["collect", "--json"], {
+		const unsupported = await runSnapshotsCommand(["cleanup", "--json"], {
 			cwd: tempDir,
 			agentDir: join(tempDir, "agent"),
 			env,
@@ -1229,21 +1229,21 @@ describe("atomic snapshots restore and rollback refusals", () => {
 			error: {
 				code: "conditional-delete-unsupported",
 				message:
-					"Nothing was deleted. s3://bucket/prefix can't refuse a delete that happens while a save reuses the same object, so collect won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run `atomic snapshots collect --json --no-active-writers`.",
+					"Nothing was deleted. s3://bucket/prefix can't refuse a delete that happens while a save reuses the same object, so cleanup won't delete while saves might run (conditional-delete-unsupported). When no machine is saving snapshots to this storage, run `atomic snapshots cleanup --json --no-active-writers`.",
 			},
 		});
 	});
 
-	it("a collect dry run says that only a real run checks whether the storage needs --no-active-writers", async () => {
+	it("a cleanup dry run says that only a real run checks whether the storage needs --no-active-writers", async () => {
 		const env = { ATOMIC_SNAPSHOTS_STORAGE: pathToFileURL(join(tempDir, "store")).href };
 		const lines: string[] = [];
 		const io = { cwd: tempDir, agentDir: join(tempDir, "agent"), env, stdout: (line: string) => lines.push(line) };
-		assert.equal(await runSnapshotsCommand(["collect", "--dry-run"], io), 0);
+		assert.equal(await runSnapshotsCommand(["cleanup", "--dry-run"], io), 0);
 		assert.match(
 			lines.at(-1) ?? "",
 			/^Dry run on .* A real run checks whether this storage needs --no-active-writers\.$/,
 		);
-		assert.equal(await runSnapshotsCommand(["collect", "--dry-run", "--no-active-writers"], io), 0);
+		assert.equal(await runSnapshotsCommand(["cleanup", "--dry-run", "--no-active-writers"], io), 0);
 		assert.doesNotMatch(lines.at(-1) ?? "", /A real run checks/);
 	});
 

@@ -726,7 +726,7 @@ describe("docs facts check on a small repository", () => {
 		write(
 			"packages/coding-agent/src/cli/snapshots-command.ts",
 			[
-				'if (subcommand === "collect") { if (arg === "--dry-run") {} }',
+				'if (subcommand === "cleanup") { if (arg === "--dry-run") {} }',
 				'if (subcommand === "base") {',
 				'  if (action === "verify") { if (arg === "--all") {} }',
 				"}",
@@ -938,7 +938,7 @@ describe("docs facts check on a small repository", () => {
 		const real = collectCodeFacts(root);
 		assert.ok(real.cliFlags.has("--model") && real.cliFlags.has("--print"), "parser and help flags");
 		assert.ok(!real.cliFlags.has("--git-common-dir"), "a Git argument is not an atomic flag");
-		assert.deepEqual([...real.snapshotFlags.keys()].sort(), ["base verify", "collect"]);
+		assert.deepEqual([...real.snapshotFlags.keys()].sort(), ["base verify", "cleanup"]);
 		assert.deepEqual([...real.envReads.keys()].sort(), [
 			"ATOMIC_FIXTURE_ARM_AFTER",
 			"ATOMIC_FIXTURE_BIN_SHIPPED",
@@ -1031,7 +1031,7 @@ describe("docs facts check on a small repository", () => {
 					"```bash",
 					"atomic install myextension",
 					"atomic --git-common-dir",
-					"atomic snapshots collect \\",
+					"atomic snapshots cleanup \\",
 					"  --dry-run \\",
 					"  --dry-runn",
 					"atomic snapshots base garbage",

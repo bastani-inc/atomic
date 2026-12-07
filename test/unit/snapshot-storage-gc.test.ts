@@ -446,7 +446,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 		await store.putIfAbsent(lockKey, lockBytes, { sha256: sha256Bytes(lockBytes), size: lockBytes.byteLength });
 		const skipped = await collectSnapshotStoreGarbage(store, { graceSeconds: 3600 });
 		assert.equal(skipped.status, "skipped");
-		assert.equal(skipped.skipReason, "active-gc");
+		assert.equal(skipped.skipReason, "another-cleanup-running");
 		assert.ok(await store.head(key));
 		await store.deleteMany([lockKey]);
 
@@ -1605,7 +1605,7 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 					err instanceof SnapshotStoreError &&
 					err.code === "conditional-delete-unsupported" &&
 					/local folder/u.test(err.summary) &&
-					err.hint.includes("atomic snapshots collect --no-active-writers"),
+					err.hint.includes("atomic snapshots cleanup --no-active-writers"),
 			);
 			assert.ok(await store.head(orphanKey), "the refusal deletes nothing");
 			assert.deepEqual(await lockFolderEntries(root), [], "the GC lock and the check object are removed");

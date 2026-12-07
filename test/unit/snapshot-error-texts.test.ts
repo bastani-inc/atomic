@@ -10,7 +10,7 @@ describe("worktree snapshot error texts", () => {
 			"Worktree snapshot not recorded: snapshot collection deleted its blob 3f2a9c before the snapshot was recorded " +
 				"(blobs-collected). A collection with a short grace window ran while the snapshot was being recorded, so " +
 				"nothing was recorded rather than a snapshot that cannot be restored. Pass a longer `--grace` window to " +
-				"`atomic snapshots collect` if this repeats.",
+				"`atomic snapshots cleanup` if this repeats.",
 		);
 	});
 });

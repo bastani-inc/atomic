@@ -148,6 +148,7 @@ Commands:
            --dry-run first to see what it would do. Exits 0 when done, 1 when it could not finish
            (the disk filled up, a reader outside Atomic still holds the old pages, or other sessions
            kept the store busy), 2 on invalid arguments, and 3 when it refused with nothing changed.
+           It frees the session store only; \`${APP_NAME} snapshots cleanup\` frees snapshot storage.
 
 Options:
   --json                status, index: print the result as JSON; cleanup: print the report as one JSON object

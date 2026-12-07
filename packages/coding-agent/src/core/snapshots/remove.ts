@@ -4,7 +4,7 @@
  * A removal deletes the chain's head, only while the head is still the one it read (a conditional delete on the
  * head's ETag or generation), so a save that lands in between makes the removal fail instead of being undone. Then
  * it deletes the manifests of the generations that head listed: the collector keeps every manifest whose chain has
- * no head, since it can't tell it from a first save that hasn't moved its head yet. It never deletes data objects. `atomic snapshots collect` reclaims what no remaining chain,
+ * no head, since it can't tell it from a first save that hasn't moved its head yet. It never deletes data objects. `atomic snapshots cleanup` reclaims what no remaining chain,
  * history or prepared base names, with its grace period and two mark passes, so another chain's data stays readable.
  * Saves keep their compare-and-swap on the head, so a save that read the removed head fails loudly instead of
  * bringing the chain back.
@@ -90,7 +90,7 @@ export interface RemoveSnapshotChainReport {
 	/** The manifests of this chain the removal deletes (or deleted): every one whose `chain` is this chain. */
 	readonly manifestKeys: readonly string[];
 	/**
-	 * Bytes of stored objects that only this chain names: what `atomic snapshots collect` deletes once the head is gone
+	 * Bytes of stored objects that only this chain names: what `atomic snapshots cleanup` deletes once the head is gone
 	 * and its grace period has passed. Objects that another chain, its history or a prepared base names aren't counted.
 	 */
 	readonly reclaimableBytes: number;
@@ -105,7 +105,7 @@ export interface RemoveSnapshotChainReport {
 	 */
 	readonly worktreeChain: WorktreeChainOwnership;
 	/** The command that deletes the chain's objects after the removal, with the storage URL quoted for the shell. */
-	readonly collectCommand: string;
+	readonly cleanupCommand: string;
 }
 
 /** Whether a worktree saves to a chain in some storage: see `RemoveSnapshotChainReport.worktreeChain`. */
@@ -220,7 +220,7 @@ async function refusesStaleDelete(store: SnapshotObjectStore, signal: AbortSigna
 }
 
 /**
- * Removes a chain from snapshot storage so `atomic snapshots collect` can delete what only that chain names: its head,
+ * Removes a chain from snapshot storage so `atomic snapshots cleanup` can delete what only that chain names: its head,
  * then every manifest whose `chain` is this chain. Run again after an interrupted removal, it deletes the manifests the
  * first run left. Throws `SnapshotError`: `no-chain` when the chain has neither a head nor manifests, `busy` when it is
  * the chain the worktree at `cwd` saves to and `force` isn't set, `chain-conflict` when the head isn't the one read or
@@ -307,7 +307,7 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 				retryable: false,
 			});
 		}
-		// What collect would delete with this chain removed, less what it would delete anyway.
+		// What cleanup would delete with this chain removed, less what it would delete anyway.
 		const [withChain, withoutChain] = await Promise.all([
 			collectSnapshotStoreGarbage(store, { dryRun: true, graceSeconds: 0, signal: options.signal }),
 			collectSnapshotStoreGarbage(store, {
@@ -326,7 +326,7 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 			manifestKeys,
 			reclaimableBytes: Math.max(0, withoutChain.bytesReclaimed - withChain.bytesReclaimed),
 			worktreeChain,
-			collectCommand: `atomic snapshots collect --storage ${quoteShellWord(store.url)}`,
+			cleanupCommand: `atomic snapshots cleanup --storage ${quoteShellWord(store.url)}`,
 		};
 		if (options.dryRun === true) return { ...report, removed: false };
 		if (!headState && options.noActiveWriters !== true) {

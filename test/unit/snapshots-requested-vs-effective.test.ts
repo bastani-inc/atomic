@@ -900,7 +900,7 @@ describe("atomic snapshots command line rough edges", () => {
 			["status", "--storage"],
 			["save", "--chain"],
 			["restore", "--chain", "--json"],
-			["collect", "--grace"],
+			["cleanup", "--grace"],
 			["on", "--storage"],
 		]) {
 			const result = await cli(ws, args);

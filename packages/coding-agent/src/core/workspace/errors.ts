@@ -323,7 +323,7 @@ const SNAPSHOT_SUMMARIES: Record<WorkspaceSnapshotErrorCode, (subject: string) =
 	],
 	"blobs-collected": (subject) => [
 		`Worktree snapshot not recorded: snapshot collection deleted its blob ${subject} before the snapshot was recorded`,
-		"A collection with a short grace window ran while the snapshot was being recorded, so nothing was recorded rather than a snapshot that cannot be restored. Pass a longer `--grace` window to `atomic snapshots collect` if this repeats.",
+		"A collection with a short grace window ran while the snapshot was being recorded, so nothing was recorded rather than a snapshot that cannot be restored. Pass a longer `--grace` window to `atomic snapshots cleanup` if this repeats.",
 	],
 };
 
@@ -657,7 +657,7 @@ const COLLECTION_PHASES: Record<SnapshotCollectionPhase, string> = {
 	record: "recording its outcome for",
 };
 
-const COLLECTION_RETRY = "retry snapshot garbage collection later or run `atomic snapshots collect`.";
+const COLLECTION_RETRY = "retry snapshot garbage collection later or run `atomic snapshots cleanup`.";
 
 /** The non-empty messages of `cause` and of the errors it wraps, outermost first: at most eight. */
 function causeMessages(cause: unknown): string[] {

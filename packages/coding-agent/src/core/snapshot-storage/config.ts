@@ -92,11 +92,11 @@ const REMOVED_SNAPSHOT_SETTING_MESSAGES: Readonly<Record<string, string>> = {
 	fullEvery:
 		"`snapshots.fullEvery` was removed in 0.11.0; every disk-image snapshot diffs against its prepared base directly.",
 	autoCollect:
-		"`snapshots.autoCollect` was removed in 0.11.0; run `atomic snapshots collect` (for example on a schedule) to reclaim unreferenced storage.",
+		"`snapshots.autoCollect` was removed in 0.11.0; run `atomic snapshots cleanup` (for example on a schedule) to reclaim unreferenced storage.",
 	collectIntervalSeconds:
-		"`snapshots.collectIntervalSeconds` was removed in 0.11.0; schedule `atomic snapshots collect` externally.",
+		"`snapshots.collectIntervalSeconds` was removed in 0.11.0; schedule `atomic snapshots cleanup` externally.",
 	graceSeconds:
-		"`snapshots.graceSeconds` was removed in 0.11.0; pass `--grace <seconds>` to `atomic snapshots collect`.",
+		"`snapshots.graceSeconds` was removed in 0.11.0; pass `--grace <seconds>` to `atomic snapshots cleanup`.",
 	pool: "`snapshots.pool` (including `maxIdlePerRepository`) was removed in 0.11.0; disk-image snapshots manage worktree images under `snapshots.imageDir`.",
 	includeUntracked:
 		"`snapshots.includeUntracked` was removed in 0.11.0; disk-image snapshots capture every file inside the mounted image.",

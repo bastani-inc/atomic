@@ -71,8 +71,8 @@ describe("a full disk under file:// snapshot storage", () => {
 		assert.equal(
 			failure.hint,
 			"Free space on that disk, then save again. A save that stopped partway leaves the chunks it already stored; " +
-				"`atomic snapshots collect` deletes them once they are older than its grace period (1 hour by default), or right " +
-				"away with `atomic snapshots collect --grace 0 --no-active-writers` while nothing else saves to this storage.",
+				"`atomic snapshots cleanup` deletes them once they are older than its grace period (1 hour by default), or right " +
+				"away with `atomic snapshots cleanup --grace 0 --no-active-writers` while nothing else saves to this storage.",
 		);
 
 		const mapped = toSnapshotError(failure);
@@ -96,8 +96,8 @@ describe("a full disk under file:// snapshot storage", () => {
 			probe.message,
 			`The disk that holds snapshot storage ${pathToFileURL(storeDir).href} is full (ENOSPC), so nothing was saved (no-space). ` +
 				"Free space on that disk, then save again. A save that stopped partway leaves the chunks it already stored; " +
-				"`atomic snapshots collect` deletes them once they are older than its grace period (1 hour by default), or right " +
-				"away with `atomic snapshots collect --grace 0 --no-active-writers` while nothing else saves to this storage.",
+				"`atomic snapshots cleanup` deletes them once they are older than its grace period (1 hour by default), or right " +
+				"away with `atomic snapshots cleanup --grace 0 --no-active-writers` while nothing else saves to this storage.",
 		);
 	});
 
