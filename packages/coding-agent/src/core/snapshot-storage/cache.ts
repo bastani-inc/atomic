@@ -285,6 +285,18 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		return cap !== undefined && cap <= this.cacheMaxBytes && this.shared.pins.size > 0;
 	}
 
+	/**
+	 * The cap a scan now brings the cache under: this cache's own, or, once no entry is in use, a smaller one that the
+	 * last scan ended over because reads held the entries it would have removed. The read that ends last owes that scan
+	 * its second pass, whatever its own cache's cap.
+	 */
+	private capToScanFor(): number {
+		const owed = this.shared.overCapAfterScan;
+		return owed !== undefined && this.shared.pins.size === 0
+			? Math.min(owed, this.cacheMaxBytes)
+			: this.cacheMaxBytes;
+	}
+
 	private pin(path: string): void {
 		this.shared.pins.set(path, (this.shared.pins.get(path) ?? 0) + 1);
 	}
@@ -300,9 +312,10 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		if (staging) {
 			await unlink(path).catch(() => {});
 		} else if (
-			// A scan still running may have skipped this entry; the last read to end waits for it and scans again if
-			// that left the cache over its cap, even before the first scan has measured the cache.
-			(this.shared.pins.size === 0 && this.shared.pendingEviction !== undefined) ||
+			// A scan still running, or the last one, may have skipped this entry: the last read to end waits for it and
+			// scans again for its cap if that left the cache over it, even before the first scan has measured the cache.
+			(this.shared.pins.size === 0 &&
+				(this.shared.pendingEviction !== undefined || this.shared.overCapAfterScan !== undefined)) ||
 			(this.shared.estimatedBytes !== undefined &&
 				this.shared.estimatedBytes > this.cacheMaxBytes &&
 				!this.lastScanStillHolds())
@@ -742,11 +755,13 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 			// now would find the same entries in use, unless its cap was larger or the reads using them have ended.
 			if (
 				shared.estimatedBytes !== undefined &&
-				(shared.estimatedBytes <= this.cacheMaxBytes || this.lastScanStillHolds())
+				(shared.estimatedBytes <= this.capToScanFor() || this.lastScanStillHolds())
 			) {
 				return 0;
 			}
 		}
+		const cap = this.capToScanFor();
+		const owedBefore = shared.overCapAfterScan;
 		const run = (async (): Promise<number> => {
 			let totalRemoved = 0;
 			for (let pass = 0; pass < 3; pass += 1) {
@@ -754,8 +769,8 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				const entries = await this.scanCacheEntries(true);
 				let totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0);
 				const skipped: string[] = [];
-				if (totalBytes > this.cacheMaxBytes) {
-					const targetBytes = Math.floor(this.cacheMaxBytes * 0.85);
+				if (totalBytes > cap) {
+					const targetBytes = Math.floor(cap * 0.85);
 					entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
 					for (const entry of entries) {
 						if (totalBytes <= targetBytes) break;
@@ -779,9 +794,16 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				// An entry skipped because a read held it may have been let go while this pass went on, by a read on a
 				// cache with a larger cap that won't scan for this one: scan again for this cap.
 				const freedSince = skipped.some((path) => !shared.pins.has(path));
-				if ((addedDuringScan === 0 && !freedSince) || shared.estimatedBytes <= this.cacheMaxBytes) break;
+				if ((addedDuringScan === 0 && !freedSince) || shared.estimatedBytes <= cap) break;
 			}
-			shared.overCapAfterScan = (shared.estimatedBytes ?? 0) > this.cacheMaxBytes ? this.cacheMaxBytes : undefined;
+			// A smaller cap an earlier scan still owes stays owed until a scan gets under it.
+			const left = shared.estimatedBytes ?? 0;
+			shared.overCapAfterScan =
+				owedBefore !== undefined && owedBefore < cap && left > owedBefore
+					? owedBefore
+					: left > cap
+						? cap
+						: undefined;
 			return totalRemoved;
 		})().finally(() => {
 			if (shared.pendingEviction === run) {

@@ -181,4 +181,41 @@ describe("a cache its readers keep over the cap", () => {
 			assert.ok((await cached.cacheStats()).bytes <= 100, "no read holds an entry, so the cache is under its cap");
 		});
 	}
+
+	test("reads through a cache with a larger cap that end after a smaller cap's scan let that scan finish its work", async () => {
+		const cacheDir = join(tempDir, "cache");
+		const origin = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const roomy = new CachedSnapshotObjectStore(origin, { cacheDir, cacheMaxBytes: 1000 });
+		const cached = new CachedSnapshotObjectStore(origin, { cacheDir, cacheMaxBytes: 100 });
+		const objects = [1, 2, 3].map((fill) => new Uint8Array(100).fill(fill));
+		const shas = objects.map((bytes) => sha256Bytes(bytes));
+		for (const [i, bytes] of objects.entries()) {
+			await roomy.putIfAbsent(dataObjectKey(shas[i]!), bytes, { sha256: shas[i]!, size: bytes.byteLength });
+		}
+		const stores = join(cacheDir, "stores");
+		const location = join(stores, (await readdir(stores))[0]!);
+		for (const [i, sha] of shas.entries()) {
+			const at = new Date(1_700_000_000_000 + 5_000 * i);
+			await utimes(join(location, sha.slice(0, 2), sha), at, at);
+		}
+
+		// Two reads through the 1,000-byte cache hold the first two entries for the whole of the 100-byte cache's scan.
+		const read = Promise.withResolvers<void>();
+		let reading = 0;
+		const bothReading = Promise.withResolvers<void>();
+		fsHooks.beforeReadFile = async (name) => {
+			if (name !== shas[0] && name !== shas[1]) return;
+			if (++reading === 2) bothReading.resolve();
+			await read.promise;
+		};
+		const reads = Promise.all([roomy.get(dataObjectKey(shas[0]!)), roomy.get(dataObjectKey(shas[1]!))]);
+		await bothReading.promise;
+		await cached.evictIfNeeded();
+		assert.equal((await cached.cacheStats()).bytes, 200, "the scan could remove only the entry no read held");
+
+		// Only then do they end: 200 bytes are well under 1,000, but the last of them still scans for 100.
+		read.resolve();
+		assert.deepEqual(await reads, objects.slice(0, 2));
+		assert.ok((await cached.cacheStats()).bytes <= 100, "no read holds an entry, so the cache is under 100 bytes");
+	});
 });
