@@ -288,7 +288,7 @@ const SubagentParams = Type.Object(
 		id: Type.Optional(
 			Type.String({
 				description:
-					"Required for action='wait' (a task id, which starts with task-; the wait observes only that attempt) and 'resume', and for 'pause'/'quit' unless all is true; optional for 'status'. status, pause, resume and quit take the child id <runId>:<index> (durable; prefer it); pause/resume/quit also take any task id the child ran as, its Intercom name, or a single-child run id. Not used by launches.",
+					"Required for action='wait' and 'resume', and for 'pause'/'quit' unless all is true; optional for 'status'. status, wait, pause, resume and quit take the child id <runId>:<index> (durable; prefer it); wait, pause, resume and quit also take its Intercom name, a single-child run id, or a task id (it starts with task-). wait on a task id observes only that attempt, and on any other id the child's latest attempt; pause/resume/quit take any task id the child ran as. Not used by launches.",
 			}),
 		),
 		runId: Type.Optional(
@@ -415,8 +415,8 @@ const subagentScriptAccess: ToolScriptAccess<{
 	runId?: string;
 	budgetMs?: number;
 }> = {
-	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Store childId: it names the child for status, pause, quit and resume, also after a restart. taskId names one attempt and wait observes only it; after a settled result, wake, resume or restart, read the current taskId from status with id: childId. Message a child at intercomTarget, never a taskId; intercomGroup is its Intercom group, which you join with a direct intercom call before messaging a group: true child, unless a host-set Intercom reach policy already reaches it. A child keeps running after the script ends and notifies the owning session.
-Inspect definitions with list/get and the configured model catalog with models. status lists owned children; pass id for one. wait takes a task id and optional budgetMs (owner budget, default 30000); ending the wait never stops the child. pause/quit take id or all:true for this session; resume takes id and optional message. create/update/delete are model-only.`,
+	description: `Launch specialists with {agent, task?} or {tasks:[{agent,task,count?}, ...], concurrency?}. Launch returns ordered tasks at admission, not completion. Store childId: it names the child for status, wait, pause, quit and resume, also after a restart. taskId names one attempt and a wait by it observes only that attempt; a wait by childId or intercomTarget follows the child's latest attempt. After a settled result, wake, resume or restart, read the current taskId from status with id: childId. Message a child at intercomTarget, never a taskId; intercomGroup is its Intercom group, which you join with a direct intercom call before messaging a group: true child, unless a host-set Intercom reach policy already reaches it. A child keeps running after the script ends and notifies the owning session.
+Inspect definitions with list/get and the configured model catalog with models. status lists owned children; pass id for one. wait takes a task id, child id or intercomTarget and optional budgetMs (owner budget, default 30000); ending the wait never stops the child. pause/quit take id or all:true for this session; resume takes id and optional message. create/update/delete are model-only.`,
 	outputSchema: Type.Union([
 		Type.Object({
 			action: Type.Literal("launch"),

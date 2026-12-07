@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { test, vi } from "vitest";
+import { installBuiltinTaskOwnerIdentity } from "../../packages/coding-agent/src/core/extensions/builtin-subagent-task-owner.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import { createCodemodeExtension } from "../../packages/coding-agent/src/extensions/codemode/index.js";
 import { completionNoticeFromDetails } from "../../packages/coding-agent/src/modes/interactive/components/task-completion-message.js";
 import { createHarness, getMessageText, type Harness } from "../../packages/coding-agent/test/suite/harness.js";
@@ -302,6 +304,85 @@ test("a finished child's notice and its wait results name the call that resumes 
 				`\\nOutput of ${child.taskId} \\(completed, \\d+ bytes\\): Resume it with ${call.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} to continue it with a follow-up\\.\\n`,
 			),
 		);
+	} finally {
+		release.resolve();
+		await h.cleanup();
+	}
+});
+
+test("a script waits for its child by the child id and Intercom name its launch returns, as by its task id", async () => {
+	release = Promise.withResolvers<void>();
+	const h = await createHarness({
+		extensionFactories: [
+			createCodemodeExtension(),
+			// Loaded as Atomic loads the shipped extension, which it gives how to find a task owner's identity.
+			(api) => {
+				installBuiltinTaskOwnerIdentity(api);
+				return registerSubagentExtension(api);
+			},
+		],
+		initialActiveToolNames: ["codemode", "subagent"],
+	});
+	try {
+		const launched = await run(
+			h,
+			`return (await tools.subagent({agent:'worker',task:'wait by name',context:'fresh',progress:false})).tasks[0]`,
+		);
+		const child = JSON.parse(launched.split("\n").at(-1)!);
+		assert.ok(child.childId && child.intercomTarget && child.taskId, launched);
+		for (const id of [child.childId, child.intercomTarget]) {
+			const observed = await run(
+				h,
+				`return await tools.subagent({action:'wait',id:${JSON.stringify(id)},budgetMs:0})`,
+			);
+			assert.deepEqual(JSON.parse(observed.split("\n").at(-1)!), {
+				action: "wait",
+				taskId: child.taskId,
+				outcome: "running",
+			});
+		}
+		release.resolve();
+		const waited = await run(h, `return await tools.subagent({action:'wait',id:${JSON.stringify(child.childId)}})`);
+		const settled = JSON.parse(waited.split("\n").at(-1)!);
+		assert.equal(settled.outcome, "settled");
+		assert.equal(settled.taskId, child.taskId);
+
+		// An id that names nothing of this session is told which ids a wait takes, as a direct call is.
+		const unknown = await run(h, "return await tools.subagent({action:'wait',id:'task-9-9-9',budgetMs:0})", true);
+		assert.ok(
+			unknown.includes(
+				'No task or subagent "task-9-9-9" in this session. A wait takes the task id a launch or resume returned (it starts with task-), a child id <runId>:<index>, a subagent\'s Intercom name, or the run id of a run that launched one subagent;',
+			),
+			unknown,
+		);
+
+		// The child stays known when the task host evicts its latest task: its wait says so, not that it does not exist.
+		const evicted = {
+			ok: false as const,
+			error: { code: "TaskEvicted" as const, message: `Task ${child.taskId} was evicted` },
+		};
+		const resolveTask = AgentTaskHost.prototype.resolveTask;
+		const eviction = vi.spyOn(AgentTaskHost.prototype, "resolveTask").mockImplementation(function (
+			this: AgentTaskHost,
+			id,
+		) {
+			return id === child.taskId ? evicted : resolveTask.call(this, id);
+		});
+		try {
+			const gone = await run(
+				h,
+				`return await tools.subagent({action:'wait',id:${JSON.stringify(child.childId)},budgetMs:0})`,
+				true,
+			);
+			assert.ok(
+				gone.includes(
+					`Subagent "${child.childId}" of this session has nothing to wait for: its latest task ${child.taskId} is no longer in the task host (TaskEvicted: Task ${child.taskId} was evicted).`,
+				),
+				gone,
+			);
+		} finally {
+			eviction.mockRestore();
+		}
 	} finally {
 		release.resolve();
 		await h.cleanup();
