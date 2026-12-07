@@ -1715,6 +1715,9 @@ mod tests {
 				parent.join(format!("blockdiff-coalesce-{}-{engine:?}-{reflink}", std::process::id()));
 			let _ = fs::remove_dir_all(&dir);
 			fs::create_dir_all(&dir).unwrap();
+			// Private, whatever the umask: output folders other members of its group can write are refused.
+			std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+				.unwrap();
 			let (base, target) = base_and_scattered_target(&dir, reflink);
 			let create = |name: &str, range_budget: Option<RangeBudget>| {
 				let bdiff = dir.join(name);
@@ -1783,6 +1786,8 @@ mod tests {
 		};
 		let dir = PathBuf::from(xfs_root).join(format!("blockdiff-measure-{}", std::process::id()));
 		fs::create_dir_all(&dir).unwrap();
+		// Private, whatever the umask: a folder other members of its group can write is no place to probe or write.
+		std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
 		let base = dir.join("base.img");
 		let target = dir.join("target.img");
 		fs::write(&base, vec![b'A'; 64 * 1024]).unwrap();
