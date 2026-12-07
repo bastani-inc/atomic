@@ -75,7 +75,8 @@ function copiesIn(dir: string): number {
 	return disk.copied.filter((source) => source.startsWith(`${dir}/`)).length;
 }
 
-describe.skipIf(process.platform === "win32")("what the quick-copy probe keeps of its answer", () => {
+// Linux's probe copies with copyFile, which these tests stand in for; Windows and macOS clone through the native module.
+describe.skipIf(process.platform !== "linux")("what the quick-copy probe keeps of its answer", () => {
 	test("keeps a no-quick-copy answer when the copy failed because the file system can't make quick copies", async () => {
 		for (const code of ["EOPNOTSUPP", "ENOTSUP", "EXDEV", "EINVAL", "ENOSYS", "ENOTTY"]) {
 			const dir = newFolder();

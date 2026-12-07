@@ -1830,9 +1830,9 @@ describe("quick copy probe", () => {
 			"instead of 2.5 s for a 1 GB worktree with its base cached. Use XFS (reflink=1) or btrfs for snapshots.imageDir: " +
 			"see https://docs.bastani.ai/worktree-snapshots#reflink-folders";
 		assert.equal(
-			noQuickCopyStatusNote({ supported: false, dir: "/img", fsType: "ext4" }),
+			noQuickCopyStatusNote({ supported: false, dir: "/img", fsType: "ext4" }, "linux"),
 			`Image folder: /img (ext4) ${rest}`,
 		);
-		assert.equal(noQuickCopyStatusNote({ supported: false, dir: "/img" }), `Image folder: /img ${rest}`);
+		assert.equal(noQuickCopyStatusNote({ supported: false, dir: "/img" }, "linux"), `Image folder: /img ${rest}`);
 	});
 });
