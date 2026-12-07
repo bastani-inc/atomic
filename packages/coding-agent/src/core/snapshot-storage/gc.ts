@@ -600,6 +600,50 @@ export interface CollectSnapshotStoreGarbageOptions {
 	readonly signal?: AbortSignal;
 }
 
+/** A reference to one generation of a chain, as a chain's head or history names it. */
+export interface SnapshotGenerationRef {
+	readonly chain: string;
+	readonly generation: number;
+	readonly snapshotId: string;
+}
+
+/**
+ * A `.bdiff` layer of a manifest a collection drops (or of a chain it treats as removed) that stays stored because a kept
+ * generation's layers name it. A layer is known by the SHA-256 of its whole `.bdiff`, whichever generation wrote it.
+ */
+export interface SnapshotKeptLayer {
+	readonly rawBdiffSha256: string;
+	/** Bytes its stored chunks take. */
+	readonly storedBytes: number;
+	/** The kept generations whose layers name it. */
+	readonly keptBy: readonly SnapshotGenerationRef[];
+}
+
+/** Per-layer stored chunk sizes, used to sum distinct stored bytes across reported layers without double-counting shared chunks. */
+const keptLayerChunkSizes = new WeakMap<SnapshotKeptLayer, ReadonlyMap<string, number>>();
+
+/**
+ * Total bytes of the distinct stored chunk objects referenced across `layers`, counting a chunk shared by multiple
+ * layers once. Falls back to `layer.storedBytes` for synthetic layer objects not produced by `collectSnapshotStoreGarbage`.
+ */
+export function keptLayersStoredBytes(layers: readonly SnapshotKeptLayer[]): number {
+	const seenChunks = new Map<string, number>();
+	let unattributed = 0;
+	for (const layer of layers) {
+		const chunks = keptLayerChunkSizes.get(layer);
+		if (chunks === undefined) {
+			unattributed += layer.storedBytes;
+			continue;
+		}
+		for (const [key, size] of chunks) {
+			seenChunks.set(key, size);
+		}
+	}
+	let total = unattributed;
+	for (const size of seenChunks.values()) total += size;
+	return total;
+}
+
 export interface CollectSnapshotStoreGarbageResult {
 	readonly status: "collected" | "dry-run" | "skipped";
 	readonly skipReason?: "another-cleanup-running";
@@ -614,6 +658,11 @@ export interface CollectSnapshotStoreGarbageResult {
 	readonly skippedPrecondition: readonly string[];
 	readonly failed: readonly SnapshotDeleteFailure[];
 	readonly bytesReclaimed: number;
+	/**
+	 * The layers of the manifests this run drops (or would drop, in a dry run; with `excludeChains`, also those of the
+	 * chains it treats as removed) that stay stored because a kept generation's layers name them, each once.
+	 */
+	readonly keptLayers?: readonly SnapshotKeptLayer[];
 	/** Store clock this run observed, when the store sent a Date header or listed any object. */
 	readonly storeNow?: Date;
 }
@@ -814,6 +863,73 @@ function latestDate(...dates: readonly (Date | undefined)[]): Date | undefined {
  * `graceSeconds` on the store clock, re-lists manifests, heads and bases in Mark Pass 2, and deletes
  * remaining candidates conditionally using the precondition tokens observed during scan.
  */
+/** A layer a manifest names: its identity and the data keys of its chunks. */
+interface ManifestLayerRef {
+	readonly rawBdiffSha256: string;
+	readonly dataKeys: readonly string[];
+}
+
+/**
+ * The generation a v3 or v4 manifest (`raw`) describes and the layers it names: a v4 manifest's `layers`, or a v3
+ * manifest's `diff`. Only canonical content-addressed chunk keys (`data/sha256/<hex64>`) are accepted, matching what
+ * the collector marks. When `verifiedManifestKey` is given, `generation` is returned only when the manifest's embedded
+ * `snapshotId` names that exact key. `undefined` for anything else; malformed layers are left out.
+ */
+export function manifestLayerRefs(
+	raw: Uint8Array,
+	verifiedManifestKey?: string,
+): { readonly generation?: SnapshotGenerationRef; readonly layers: readonly ManifestLayerRef[] } | undefined {
+	let manifest: {
+		readonly version?: unknown;
+		readonly chain?: unknown;
+		readonly generation?: unknown;
+		readonly snapshotId?: unknown;
+		readonly diff?: unknown;
+		readonly layers?: unknown;
+	};
+	try {
+		manifest = JSON.parse(new TextDecoder().decode(raw)) as typeof manifest;
+	} catch {
+		return undefined;
+	}
+	if (manifest === null || typeof manifest !== "object" || !isChainManifestVersion(manifest.version)) return undefined;
+	const listed: unknown[] =
+		manifest.version === 4 && Array.isArray(manifest.layers) ? manifest.layers : [manifest.diff];
+	const layers: ManifestLayerRef[] = [];
+	for (const layer of listed) {
+		const { rawBdiffSha256, chunks } = (layer ?? {}) as {
+			readonly rawBdiffSha256?: unknown;
+			readonly chunks?: unknown;
+		};
+		if (typeof rawBdiffSha256 !== "string" || !SHA256_HEX.test(rawBdiffSha256) || !Array.isArray(chunks)) continue;
+		const dataKeys: string[] = [];
+		for (const chunk of chunks) {
+			const rawKey = (chunk as { readonly dataKey?: unknown } | null)?.dataKey;
+			if (typeof rawKey !== "string") continue;
+			if (sha256FromDataObjectKey(rawKey) !== undefined) {
+				dataKeys.push(rawKey);
+			} else if (SHA256_HEX.test(rawKey)) {
+				dataKeys.push(dataObjectKey(rawKey));
+			}
+		}
+		layers.push({ rawBdiffSha256, dataKeys });
+	}
+	const { chain, generation, snapshotId } = manifest;
+	const manifestKey = canonicalManifestKey(snapshotId);
+	const validGeneration =
+		typeof chain === "string" &&
+		chain.length > 0 &&
+		typeof generation === "number" &&
+		Number.isSafeInteger(generation) &&
+		generation >= 1 &&
+		manifestKey !== undefined &&
+		(verifiedManifestKey === undefined || manifestKey === verifiedManifestKey);
+	return {
+		...(validGeneration ? { generation: { chain, generation, snapshotId: snapshotId as string } } : {}),
+		layers,
+	};
+}
+
 export async function collectSnapshotStoreGarbage(
 	store: SnapshotObjectStore,
 	options: CollectSnapshotStoreGarbageOptions = {},
@@ -1006,6 +1122,7 @@ export async function collectSnapshotStoreGarbage(
 			}
 		>();
 		const reachableChainManifests = new Set<string>();
+		const excludedManifests = new Set<string>();
 		let headsScanned = 0;
 
 		const corruptMark = (key: string, summary: string, cause?: unknown): SnapshotStoreError =>
@@ -1265,7 +1382,10 @@ export async function collectSnapshotStoreGarbage(
 				const entry = await readManifestCached(meta.key);
 				if (entry === undefined) continue;
 				// A dry run for removing a chain: the removal deletes that chain's manifests with its head.
-				if (entry.chain !== undefined && options.excludeChains?.has(entry.chain)) continue;
+				if (entry.chain !== undefined && options.excludeChains?.has(entry.chain)) {
+					excludedManifests.add(meta.key);
+					continue;
+				}
 				const pastGrace = graceSeconds === 0 || meta.lastModified.getTime() <= manifestGraceCutoffMs;
 				const liveChainHeadGen = entry.chain !== undefined ? liveHeadGenByChain.get(entry.chain) : undefined;
 				const supersededByLiveHead =
@@ -1322,6 +1442,130 @@ export async function collectSnapshotStoreGarbage(
 		const candidateList = [...candidates.values()];
 		const candidateKeys = candidateList.map((c) => c.key);
 		const prunableManifestList = [...prunableManifestCandidates.values()];
+		const allCandidateDropManifests = [...prunableManifestList.map((m) => m.key), ...excludedManifests];
+		const droppedCandidateLayerIds = new Set<string>();
+		for (const key of allCandidateDropManifests) {
+			const raw = manifestPayloadCache.get(key)?.raw;
+			if (raw === undefined) continue;
+			for (const layer of manifestLayerRefs(raw, key)?.layers ?? []) {
+				droppedCandidateLayerIds.add(layer.rawBdiffSha256);
+			}
+		}
+
+		// Index reachable kept layers only for layers named by dropped/excluded manifests (no work when nothing drops).
+		const keptBy = new Map<string, Map<string, SnapshotGenerationRef>>();
+		const keptStoredKeys = new Map<string, Set<string>>();
+		const neededCanonicalByStored = new Map<string, string>();
+		if (droppedCandidateLayerIds.size > 0) {
+			for (const key of reachableChainManifests) {
+				const raw = manifestPayloadCache.get(key)?.raw;
+				const refs = raw === undefined ? undefined : manifestLayerRefs(raw, key);
+				if (refs?.generation === undefined) continue;
+				const gen = refs.generation;
+				const genKey = `${gen.chain}\0${gen.generation}\0${gen.snapshotId}`;
+				for (const layer of refs.layers) {
+					if (!droppedCandidateLayerIds.has(layer.rawBdiffSha256)) continue;
+					let named = keptBy.get(layer.rawBdiffSha256);
+					if (named === undefined) {
+						named = new Map();
+						keptBy.set(layer.rawBdiffSha256, named);
+					}
+					named.set(genKey, gen);
+					let keys = keptStoredKeys.get(layer.rawBdiffSha256);
+					if (keys === undefined) {
+						keys = new Set();
+						keptStoredKeys.set(layer.rawBdiffSha256, keys);
+					}
+					for (const dataKey of layer.dataKeys) {
+						const storedKey = storedName(dataKey);
+						if (!liveKeys.has(storedKey)) continue;
+						keys.add(storedKey);
+						neededCanonicalByStored.set(storedKey, dataKey);
+					}
+				}
+			}
+		}
+
+		const chunkSizeByKey = new Map<string, number>();
+		if (neededCanonicalByStored.size > 0) {
+			for (const obj of dataObjects) {
+				if (neededCanonicalByStored.has(obj.key)) chunkSizeByKey.set(obj.key, obj.size);
+			}
+			// Chunks uploaded after Step 3's data scan and discovered in Mark Pass 2 aren't in dataObjects;
+			// resolve their exact stored sizes via store.head before any destructive delete runs.
+			// Surface lookup errors and missing chunks before deletion rather than silently reporting 0 bytes.
+			const missing = [...neededCanonicalByStored.entries()].filter(([storedKey]) => !chunkSizeByKey.has(storedKey));
+			if (missing.length > 0) {
+				await runBoundedPool(
+					missing,
+					DEFAULT_PUBLISH_CONCURRENCY,
+					options.signal,
+					async ([storedKey, canonicalKey], _, signal) => {
+						const meta = await store.head(canonicalKey, { signal });
+						if (meta === undefined) {
+							throw new SnapshotStoreError({
+								code: "corrupt",
+								storageUrl: store.url,
+								key: canonicalKey,
+								operation: "collectGarbage",
+								summary: `Chunk "${canonicalKey}", referenced by a kept snapshot generation, is missing from storage`,
+								hint: "Nothing was deleted, because a kept generation references a chunk whose stored object could not be found.",
+								retryable: false,
+							});
+						}
+						chunkSizeByKey.set(storedKey, meta.size);
+					},
+				);
+			}
+		}
+
+		const keptLayersOf = (droppedManifestKeys: Iterable<string>): SnapshotKeptLayer[] => {
+			if (keptBy.size === 0) return [];
+			const droppedIds = new Set<string>();
+			for (const key of droppedManifestKeys) {
+				const raw = manifestPayloadCache.get(key)?.raw;
+				if (raw === undefined) continue;
+				for (const layer of manifestLayerRefs(raw, key)?.layers ?? []) {
+					if (keptBy.has(layer.rawBdiffSha256)) droppedIds.add(layer.rawBdiffSha256);
+				}
+			}
+			const kept: SnapshotKeptLayer[] = [];
+			for (const rawBdiffSha256 of droppedIds) {
+				const named = keptBy.get(rawBdiffSha256)!;
+				const storedKeys = keptStoredKeys.get(rawBdiffSha256) ?? new Set<string>();
+				const chunkSizes = new Map<string, number>();
+				let storedBytes = 0;
+				for (const storedKey of storedKeys) {
+					const size = chunkSizeByKey.get(storedKey);
+					if (size === undefined) {
+						throw new SnapshotStoreError({
+							code: "corrupt",
+							storageUrl: store.url,
+							key: storedKey,
+							operation: "collectGarbage",
+							summary: `Stored size for chunk "${storedKey}" could not be determined`,
+							hint: "Nothing was deleted.",
+							retryable: false,
+						});
+					}
+					chunkSizes.set(storedKey, size);
+					storedBytes += size;
+				}
+				const entry: SnapshotKeptLayer = {
+					rawBdiffSha256,
+					storedBytes,
+					keptBy: [...named.values()].sort(
+						(a, b) =>
+							a.chain.localeCompare(b.chain) ||
+							a.generation - b.generation ||
+							a.snapshotId.localeCompare(b.snapshotId),
+					),
+				};
+				keptLayerChunkSizes.set(entry, chunkSizes);
+				kept.push(entry);
+			}
+			return kept.sort((a, b) => a.rawBdiffSha256.localeCompare(b.rawBdiffSha256));
+		};
 
 		if (dryRun) {
 			return {
@@ -1339,6 +1583,7 @@ export async function collectSnapshotStoreGarbage(
 				bytesReclaimed:
 					candidateList.reduce((sum, c) => sum + c.size, 0) +
 					prunableManifestList.reduce((sum, m) => sum + m.size, 0),
+				keptLayers: keptLayersOf([...prunableManifestList.map((m) => m.key), ...excludedManifests]),
 				storeNow: latestDate(pass1.storeNow, tList, pass2.storeNow),
 			};
 		}
@@ -1371,6 +1616,7 @@ export async function collectSnapshotStoreGarbage(
 			skippedPrecondition: [...deleteRes.skippedPrecondition, ...manifestDeleteRes.skippedPrecondition],
 			failed: [...deleteRes.failed, ...manifestDeleteRes.failed],
 			bytesReclaimed,
+			keptLayers: keptLayersOf(manifestDeleteRes.deleted),
 			storeNow: latestDate(pass1.storeNow, tList, pass2.storeNow),
 		};
 	} finally {

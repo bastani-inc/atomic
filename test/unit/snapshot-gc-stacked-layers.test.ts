@@ -6,6 +6,7 @@ import { afterEach, describe, test } from "vitest";
 import {
 	collectSnapshotStoreGarbage,
 	dataObjectKey,
+	keptLayersStoredBytes,
 	LocalSnapshotObjectStore,
 	manifestObjectKey,
 	publishSnapshot,
@@ -289,6 +290,24 @@ describe("collecting stacked generations", () => {
 		);
 		for (const generation of kept) await assertRestorable(store, generation, chain.base);
 		assert.deepEqual(result.deleted, [], "generations 3 and 4 still stack on the layers generations 1 and 2 wrote");
+		const keptBy = kept.map((generation) => ({
+			chain: "c1",
+			generation: generation.generation,
+			snapshotId: generation.snapshotId,
+		}));
+		const byLayer = (a: { readonly rawBdiffSha256: string }, b: { readonly rawBdiffSha256: string }) =>
+			a.rawBdiffSha256.localeCompare(b.rawBdiffSha256);
+		assert.deepEqual(
+			[...(result.keptLayers ?? [])].sort(byLayer),
+			dropped
+				.map((generation) => ({
+					rawBdiffSha256: generation.stack.at(-1)!.rawBdiffSha256,
+					storedBytes: generation.stack.at(-1)!.chunks.reduce((sum, chunk) => sum + chunk.bytes.byteLength, 0),
+					keptBy,
+				}))
+				.sort(byLayer),
+			"each layer the dropped generations' manifests name, once, with the kept generations that stack on it",
+		);
 		// A save that starts a new stack against the base, and one on top of it: no retained generation names the old
 		// stack's layers any more, so they go.
 		const fresh = [await chain.save(next, true), await chain.save(next)];
@@ -324,6 +343,333 @@ describe("collecting stacked generations", () => {
 				.sort(),
 		);
 		await assertRestorable(store, forked, base);
+		// The source's layers the fork names stay, each reported once with the fork's generation that names it.
+		assert.deepEqual(
+			[...(result.keptLayers ?? [])].sort((a, b) => a.rawBdiffSha256.localeCompare(b.rawBdiffSha256)),
+			forkedFrom.stack
+				.map((layer) => ({
+					rawBdiffSha256: layer.rawBdiffSha256,
+					storedBytes: layer.chunks.reduce((sum, chunk) => sum + chunk.bytes.byteLength, 0),
+					keptBy: [{ chain: "fork", generation: 1, snapshotId: "snap-fork-1" }],
+				}))
+				.sort((a, b) => a.rawBdiffSha256.localeCompare(b.rawBdiffSha256)),
+		);
+	});
+
+	test("reports a layer a dropped rollback only copied once, by the kept generations that name it", async () => {
+		const store = newStore();
+		const next = random(8);
+		const chain = new Chain(store, "c1", chunkOf(randomBytes(next, 64)));
+		const first = await chain.save(next);
+		await chain.save(next, true);
+		// A rollback to generation 1 publishes its one layer again, as a single-diff generation of its own.
+		await chain.publish(first.stack, "snap-c1-rollback");
+		chain.keepGenerations = 1;
+		// A save stacked on the rollback: the only generation kept, and it names generation 1's layer.
+		const top = await chain.save(next);
+
+		const result = await collect(store);
+
+		assert.equal(result.prunedManifests?.length, 3, "generations 1 to 3 are dropped");
+		assert.deepEqual(result.keptLayers, [
+			{
+				rawBdiffSha256: first.stack[0]!.rawBdiffSha256,
+				storedBytes: first.stack[0]!.chunks.reduce((sum, chunk) => sum + chunk.bytes.byteLength, 0),
+				keptBy: [{ chain: "c1", generation: 4, snapshotId: top.snapshotId }],
+			},
+		]);
+	});
+
+	test("counts a repeated chunk once in storedBytes, lists a kept generation once in keptBy, and orders keptLayers by digest", async () => {
+		const store = newStore();
+		const next = random(11);
+		const chain = new Chain(store, "c1", chunkOf(randomBytes(next, 64)));
+		const repeatedChunk = chunkOf(randomBytes(next, 48));
+		const dupLayer: Layer = {
+			generation: 1,
+			snapshotId: "snap-dup-1",
+			against: "base",
+			chunks: [repeatedChunk, repeatedChunk],
+			rawBdiffSha256: sha256Bytes(concat([repeatedChunk, repeatedChunk])),
+		};
+		const secondLayer = layerOf(next, 2, "snap-dup-2", { generation: 1, snapshotId: "snap-dup-1" });
+		await chain.publish([dupLayer], "snap-dup-1");
+		await chain.publish([dupLayer, secondLayer], "snap-dup-2");
+		chain.keepGenerations = 1;
+		const keptGen = await chain.publish([dupLayer, dupLayer, secondLayer], "snap-dup-3");
+
+		const result = await collect(store);
+
+		const expected = [
+			{
+				rawBdiffSha256: dupLayer.rawBdiffSha256,
+				storedBytes: repeatedChunk.dataBytes,
+				keptBy: [{ chain: "c1", generation: 3, snapshotId: keptGen.snapshotId }],
+			},
+			{
+				rawBdiffSha256: secondLayer.rawBdiffSha256,
+				storedBytes: [...new Set(secondLayer.chunks.map((c) => c.dataKey))].reduce(
+					(sum, k) => sum + secondLayer.chunks.find((c) => c.dataKey === k)!.dataBytes,
+					0,
+				),
+				keptBy: [{ chain: "c1", generation: 3, snapshotId: keptGen.snapshotId }],
+			},
+		].sort((a, b) => a.rawBdiffSha256.localeCompare(b.rawBdiffSha256));
+		assert.deepEqual(result.keptLayers, expected);
+	});
+
+	test("counts a chunk shared across distinct kept layers once in keptLayersStoredBytes while keeping per-layer storedBytes", async () => {
+		const store = newStore();
+		const next = random(17);
+		const chain = new Chain(store, "c1", chunkOf(randomBytes(next, 64)));
+		const sharedChunk = chunkOf(randomBytes(next, 48));
+		const uniqueA = chunkOf(randomBytes(next, 32));
+		const uniqueB = chunkOf(randomBytes(next, 40));
+		const layerA: Layer = {
+			generation: 1,
+			snapshotId: "snap-shared-1",
+			against: "base",
+			chunks: [sharedChunk, uniqueA],
+			rawBdiffSha256: sha256Bytes(concat([sharedChunk, uniqueA])),
+		};
+		const layerB: Layer = {
+			generation: 2,
+			snapshotId: "snap-shared-2",
+			against: { generation: 1, snapshotId: "snap-shared-1" },
+			chunks: [sharedChunk, uniqueB],
+			rawBdiffSha256: sha256Bytes(concat([sharedChunk, uniqueB])),
+		};
+		await chain.publish([layerA], "snap-shared-1");
+		await chain.publish([layerA, layerB], "snap-shared-2");
+		chain.keepGenerations = 1;
+		await chain.publish([layerA, layerB], "snap-shared-3");
+
+		const result = await collect(store);
+
+		assert.equal(result.keptLayers?.length, 2);
+		assert.deepEqual(
+			result.keptLayers?.map((l) => l.storedBytes).sort((a, b) => a - b),
+			[sharedChunk.dataBytes + uniqueA.dataBytes, sharedChunk.dataBytes + uniqueB.dataBytes],
+		);
+		assert.equal(
+			keptLayersStoredBytes(result.keptLayers ?? []),
+			sharedChunk.dataBytes + uniqueA.dataBytes + uniqueB.dataBytes,
+		);
+	});
+
+	test("ignores non-canonical chunk keys and kept manifests whose embedded snapshotId disagrees with their manifest key", async () => {
+		const store = newStore();
+		const next = random(23);
+		const base = chunkOf(randomBytes(next, 64));
+		const chain = new Chain(store, "c1", base);
+		const gen1 = await chain.save(next);
+		const realChunk = gen1.stack[0]!.chunks[0]!;
+		const rawBdiffSha256 = gen1.stack[0]!.rawBdiffSha256;
+
+		const directKeyed = `data/keyed/${"a".repeat(64)}`;
+		const directKeyedBytes = randomBytes(next, 99);
+		await store.putIfAbsent(directKeyed, directKeyedBytes, {
+			sha256: sha256Bytes(directKeyedBytes),
+			size: directKeyedBytes.byteLength,
+		});
+
+		const m2Obj = {
+			version: 4,
+			chain: "c1",
+			generation: 2,
+			snapshotId: "snap-c1-2",
+			createdAt: "2026-12-07T00:00:00.000Z",
+			os: "linux",
+			arch: "x64",
+			imageFormat: "xfs-raw",
+			base: {
+				baseId: "base-test",
+				baseRawSha256: base.dataSha256,
+				compactKey: base.dataKey,
+				compactSha256: base.dataSha256,
+				compactBytes: base.dataBytes,
+				imageBytes: 1024 * 1024,
+			},
+			layers: [
+				{
+					generation: 1,
+					snapshotId: gen1.snapshotId,
+					against: "base",
+					chunkSizeBytes: 1024,
+					chunks: [
+						{
+							bucket: 0,
+							ranges: [],
+							dataKey: realChunk.dataKey,
+							dataSha256: realChunk.dataSha256,
+							dataBytes: realChunk.dataBytes,
+							encoding: "none",
+						},
+						{
+							bucket: 1,
+							ranges: [],
+							dataKey: directKeyed,
+							dataSha256: sha256Bytes(directKeyedBytes),
+							dataBytes: directKeyedBytes.byteLength,
+							encoding: "none",
+						},
+					],
+					rangeCount: 2,
+					diffDataBytes: realChunk.dataBytes + directKeyedBytes.byteLength,
+					storedBytes: realChunk.dataBytes + directKeyedBytes.byteLength,
+					rawBdiffSha256,
+					imageBytes: 1024 * 1024,
+				},
+			],
+			targetRawSha256: base.dataSha256,
+			blobs: [base.dataKey, realChunk.dataKey],
+			history: [],
+		};
+		const m2Bytes = new TextEncoder().encode(JSON.stringify(m2Obj));
+		await publishSnapshot(store, {
+			snapshotId: "snap-c1-2",
+			blobs: [],
+			manifestBytes: m2Bytes,
+			chain: {
+				chainId: "c1",
+				writerId: "test",
+				baseFingerprint: "b".repeat(64),
+				expectedHeadGeneration: 1,
+			},
+		});
+
+		const forgedObj = { ...m2Obj, chain: "forged", generation: 1, snapshotId: "snap-spoofed" };
+		const forgedBytes = new TextEncoder().encode(JSON.stringify(forgedObj));
+		await publishSnapshot(store, {
+			snapshotId: "snap-forged-real",
+			blobs: [],
+			manifestBytes: forgedBytes,
+			chain: {
+				chainId: "forged",
+				writerId: "test",
+				baseFingerprint: "b".repeat(64),
+				expectedHeadGeneration: 0,
+			},
+		});
+
+		const result = await collect(store);
+
+		assert.deepEqual(result.keptLayers, [
+			{
+				rawBdiffSha256,
+				storedBytes: realChunk.dataBytes,
+				keptBy: [{ chain: "c1", generation: 2, snapshotId: "snap-c1-2" }],
+			},
+		]);
+		assert.equal(keptLayersStoredBytes(result.keptLayers ?? []), realChunk.dataBytes);
+	});
+
+	test("resolves exact storedBytes for chunks published after the data scan and discovered in mark pass 2, and refuses before deleting on head errors or missing chunks", async () => {
+		const rawBytes = new TextEncoder().encode("abcd");
+		const rawBdiffSha256 = sha256Bytes(rawBytes);
+		const wholeChunk = chunkOf(rawBytes);
+		const splitA = chunkOf(rawBytes.subarray(0, 2));
+		const splitB = chunkOf(rawBytes.subarray(2, 4));
+		assert.equal(sha256Bytes(concat([splitA, splitB])), rawBdiffSha256);
+
+		const runScenario = async (headMode: "ok" | "throw" | "missing") => {
+			const next = random(31);
+			const base = chunkOf(randomBytes(next, 64));
+			let onDataList: (() => Promise<void>) | undefined;
+			let headHookActive = false;
+			const lateKeys = new Set([splitA.dataKey, splitB.dataKey]);
+			class LatePublishStore extends LocalSnapshotObjectStore {
+				override async listPage(
+					prefix: string,
+					options?: { readonly cursor?: string; readonly maxKeys?: number; readonly signal?: AbortSignal },
+				) {
+					const page = await super.listPage(prefix, options);
+					if (prefix === "data/sha256/" && onDataList !== undefined) {
+						const hook = onDataList;
+						onDataList = undefined;
+						await hook();
+						headHookActive = true;
+					}
+					return page;
+				}
+
+				override async head(key: string, options?: { readonly signal?: AbortSignal }) {
+					if (headHookActive && lateKeys.has(key)) {
+						if (headMode === "throw") throw new Error(`transient metadata error for ${key}`);
+						if (headMode === "missing") return undefined;
+					}
+					return await super.head(key, options);
+				}
+			}
+
+			const store = newStore(LatePublishStore);
+			const chain = new Chain(store, "c1", base);
+			const gen1Layer: Layer = {
+				generation: 1,
+				snapshotId: "snap-orig-1",
+				against: "base",
+				chunks: [wholeChunk],
+				rawBdiffSha256,
+			};
+			const gen1 = await chain.publish([gen1Layer], "snap-orig-1");
+			// Advance c1 so gen 1 is superseded and prunable.
+			chain.keepGenerations = 1;
+			await chain.save(next, true);
+
+			// A second chain publishes a valid alternate chunk split of the exact same raw layer right after Step 3's data scan.
+			const lateLayer: Layer = {
+				generation: 1,
+				snapshotId: "snap-late-1",
+				against: "base",
+				chunks: [splitA, splitB],
+				rawBdiffSha256,
+			};
+			const lateChain = new Chain(store, "late", base);
+			onDataList = async () => {
+				await lateChain.publish([lateLayer], "snap-late-1");
+			};
+			return { store, gen1 };
+		};
+
+		// 1. Happy path: head resolves both late chunks (2 + 2 = 4 bytes) and deletes superseded gen1.
+		{
+			const { store, gen1 } = await runScenario("ok");
+			const result = await collect(store);
+			assert.deepEqual(result.keptLayers, [
+				{
+					rawBdiffSha256,
+					storedBytes: splitA.dataBytes + splitB.dataBytes,
+					keptBy: [{ chain: "late", generation: 1, snapshotId: "snap-late-1" }],
+				},
+			]);
+			assert.equal(keptLayersStoredBytes(result.keptLayers ?? []), 4);
+			assert.equal(await store.head(gen1.manifestKey), undefined);
+		}
+
+		// 2. Transient head failure: rejects before deleting any object or manifest (never reports 0 bytes).
+		{
+			const { store, gen1 } = await runScenario("throw");
+			await assert.rejects(() => collect(store), /transient metadata error/u);
+			assert.ok(await store.head(gen1.manifestKey), "superseded manifest must stay intact on head failure");
+			assert.ok(await store.head(wholeChunk.dataKey), "unreferenced chunk must stay intact on head failure");
+		}
+
+		// 3. Missing late chunk metadata (head returns undefined): rejects as corrupt before deleting anything.
+		{
+			const { store, gen1 } = await runScenario("missing");
+			await assert.rejects(
+				() => collect(store),
+				(err: unknown) => typeof err === "object" && err !== null && (err as { code?: string }).code === "corrupt",
+			);
+			assert.ok(
+				await store.head(gen1.manifestKey),
+				"superseded manifest must stay intact when chunk metadata is missing",
+			);
+			assert.ok(
+				await store.head(wholeChunk.dataKey),
+				"unreferenced chunk must stay intact when chunk metadata is missing",
+			);
+		}
 	});
 
 	test("keeps an uploading save's layer until its manifest is published, inside the grace period", async () => {

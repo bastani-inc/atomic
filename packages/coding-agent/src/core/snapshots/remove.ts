@@ -16,8 +16,10 @@ import { resolve } from "node:path";
 import {
 	chainHeadObjectKey,
 	collectSnapshotStoreGarbage,
+	manifestLayerRefs,
 	openSnapshotObjectStore,
 	parseSnapshotStorageUrl,
+	type SnapshotKeptLayer,
 	type SnapshotObjectStore,
 	snapshotStorageError,
 	toOpenSnapshotObjectStoreOptions,
@@ -28,6 +30,7 @@ import {
 	buildHeadSummary,
 	extractChainHistory,
 	loadImageManifest,
+	manifestLayers,
 	resolveEffectiveSnapshotConfig,
 } from "./capture.js";
 import { quoteShellWord } from "./image-platform.js";
@@ -94,6 +97,11 @@ export interface RemoveSnapshotChainReport {
 	 * and its grace period has passed. Objects that another chain, its history or a prepared base names aren't counted.
 	 */
 	readonly reclaimableBytes: number;
+	/**
+	 * The chain's `.bdiff` layers that `atomic snapshots cleanup` keeps after the removal because a kept generation of
+	 * another chain (a fork, say) names them, each once with the bytes its chunks take; not counted in `reclaimableBytes`.
+	 */
+	readonly keptLayers: readonly SnapshotKeptLayer[];
 	/**
 	 * Whether the worktree at `cwd` saves to this chain in this storage. `"yes"`: its marker names this chain in this
 	 * storage (the same URL, or the `file://` folder the removal deletes in, also through a link), or, for a marker that
@@ -169,25 +177,31 @@ async function worktreeOwnership(
  * The manifests whose `chain` is `chain` and that were stored no later than `cutoffMs` on the store's clock: a save
  * that starts the chain again after the removal writes newer ones.
  */
-async function chainManifestKeys(
+async function chainManifests(
 	store: SnapshotObjectStore,
 	chain: string,
 	cutoffMs: number,
 	signal: AbortSignal | undefined,
-): Promise<string[]> {
+): Promise<{ readonly keys: string[]; readonly layerIds: Set<string> }> {
 	const keys: string[] = [];
+	const layerIds = new Set<string>();
 	for await (const meta of store.list("manifests/", { signal })) {
 		if (!/^manifests\/[A-Za-z0-9._-]+\.json$/u.test(meta.key) || meta.lastModified.getTime() > cutoffMs) continue;
 		const raw = await store.get(meta.key, { signal });
 		if (raw === undefined) continue;
 		try {
 			const parsed = JSON.parse(new TextDecoder().decode(raw)) as { readonly chain?: unknown };
-			if (parsed.chain === chain) keys.push(meta.key);
+			if (parsed.chain === chain) {
+				keys.push(meta.key);
+				for (const layer of manifestLayerRefs(raw)?.layers ?? []) {
+					layerIds.add(layer.rawBdiffSha256);
+				}
+			}
 		} catch {
 			// A manifest that isn't JSON names no chain; the collector reports it.
 		}
 	}
-	return keys.sort();
+	return { keys: keys.sort(), layerIds };
 }
 
 /**
@@ -276,6 +290,7 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 		}
 		let head: SnapshotHeadSummary | undefined;
 		let generations: readonly SnapshotGenerationRecord[] = [];
+		const headLayerIds = new Set<string>();
 		if (headState) {
 			const headManifest = await loadImageManifest(
 				store,
@@ -287,6 +302,9 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 			assertHeadMatchesManifest(chain, headState.head, headManifest);
 			head = buildHeadSummary(headState, headManifest);
 			generations = extractChainHistory(headManifest, headState.head.generation, headState.head.manifestSha256);
+			for (const layer of manifestLayers(headManifest)) {
+				headLayerIds.add(layer.rawBdiffSha256);
+			}
 		}
 		const worktreeChain = await worktreeOwnership(localMarker, chain, storage, store, generations);
 		if (options.dryRun !== true && worktreeChain !== "no" && options.force !== true) {
@@ -299,7 +317,13 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 				retryable: false,
 			});
 		}
-		const manifestKeys = await chainManifestKeys(store, chain, cutoffMs, options.signal);
+		const { keys: manifestKeys, layerIds: chainLayerIds } = await chainManifests(
+			store,
+			chain,
+			cutoffMs,
+			options.signal,
+		);
+		for (const id of headLayerIds) chainLayerIds.add(id);
 		if (!headState && manifestKeys.length === 0) {
 			throw new SnapshotError({
 				code: "no-chain",
@@ -325,6 +349,7 @@ export async function removeSnapshotChain(options: RemoveSnapshotChainOptions): 
 			generations,
 			manifestKeys,
 			reclaimableBytes: Math.max(0, withoutChain.bytesReclaimed - withChain.bytesReclaimed),
+			keptLayers: (withoutChain.keptLayers ?? []).filter((layer) => chainLayerIds.has(layer.rawBdiffSha256)),
 			worktreeChain,
 			cleanupCommand: `atomic snapshots cleanup --storage ${quoteShellWord(store.url)}`,
 		};

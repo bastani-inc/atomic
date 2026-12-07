@@ -77,13 +77,17 @@ export {
 	extractManifestDataKeys,
 	forgetManifest,
 	getManifest,
+	keptLayersStoredBytes,
 	MIN_SAFE_SNAPSHOT_GRACE_SECONDS,
+	manifestLayerRefs,
 	type PublishSnapshotBlobInput,
 	type PublishSnapshotChainInput,
 	type PublishSnapshotOptions,
 	type PublishSnapshotResult,
 	publishSnapshot,
 	putManifest,
+	type SnapshotGenerationRef,
+	type SnapshotKeptLayer,
 } from "./gc.js";
 export { chainConflictError, isSameChainHeadWrite, LocalSnapshotObjectStore } from "./local.js";
 export {
