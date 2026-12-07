@@ -608,6 +608,46 @@ describe("reassembling a bdiff from stored chunks", () => {
 		assert.deepEqual(readFileSync(out).subarray(header.dataStartOffset), raw);
 	});
 
+	test("refuses a stored chunk longer or shorter than the ranges it is recorded for, though its digest matches its bytes", async () => {
+		const dir = makeTempDir();
+		const store = await openLocalStore(join(dir, "store"));
+		for (const [storedBytes, recordedBytes, got] of [
+			[2 * KIB4, KIB4, "more"],
+			[KIB4, 2 * KIB4, String(KIB4)],
+		] as const) {
+			const stored = filled(storedBytes, 7);
+			const sha = await uploadBytes(store, stored);
+			const chunk: BlockdiffManifestChunk = {
+				bucket: 1,
+				ranges: [{ offset: CHUNK, length: recordedBytes }],
+				dataKey: dataObjectKey(sha),
+				dataSha256: sha,
+				dataBytes: stored.byteLength,
+				encoding: "none",
+				rawSha256: sha,
+				rawBytes: recordedBytes,
+			};
+			const out = join(dir, "wrong-length.bdiff");
+			await assert.rejects(
+				reassembleBdiffFromChunks(store, {
+					targetSize: 4 * CHUNK,
+					baseSize: 4 * CHUNK,
+					chunkSizeBytes: CHUNK,
+					chunks: [chunk],
+					outBdiffPath: out,
+				}),
+				corruptWith(
+					new RegExp(
+						`^Chunk "${dataObjectKey(sha)}" byte length mismatch \\(expected ${recordedBytes}, got ${got}\\)\\.$`,
+						"u",
+					),
+				),
+				`${storedBytes} stored, ${recordedBytes} recorded`,
+			);
+			assert.equal(existsSync(out), false);
+		}
+	});
+
 	test("refuses chunk lists that are out of order or describe impossible ranges", async () => {
 		const dir = makeTempDir();
 		const { store, chunks } = await splitAndUpload(dir, "zstd");
