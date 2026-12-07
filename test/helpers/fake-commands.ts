@@ -45,6 +45,10 @@ export interface FakeCommands {
 	sudoTargets(): string[];
 	/** The folder each run of `tool` ran in, in order. */
 	foldersOf(tool: string): string[];
+	/** The processes runs of `tool` left running (see {@link FakeReply.leftBehindSeconds}), as they started them. */
+	leftBehind(tool: string): number[];
+	/** How many runs of `tool` have answered and are exiting. */
+	ended(tool: string): number;
 	clearCalls(): void;
 	/** Takes the tools off PATH and removes them. */
 	dispose(): void;
@@ -64,7 +68,10 @@ r="$d/$n"
 next=""
 if [ -d "$d/$n.queue" ]; then next=$(ls "$d/$n.queue" | sort -n | head -n 1); fi
 if [ -n "$next" ]; then r="$d/$n.queue/$next/reply"; fi
-if [ -f "$r.leftBehind" ]; then sleep "$(cat "$r.leftBehind")" & fi
+if [ -f "$r.leftBehind" ]; then
+  sleep "$(cat "$r.leftBehind")" &
+  { printf '%s\\037%s\\036' "$n" "$!"; } >> "$d/left-behind.log"
+fi
 if [ -f "$r.sleep" ]; then
   trap 'kill $! 2>/dev/null; exit 143' TERM
   sleep "$(cat "$r.sleep")" & wait $!
@@ -74,6 +81,7 @@ fi
 [ -f "$r.stderr" ] && cat "$r.stderr" >&2
 code=0; [ -f "$r.code" ] && code=$(cat "$r.code")
 [ -n "$next" ] && rm -rf "$d/$n.queue/$next"
+printf '%s\\036' "$n" >> "$d/ended.log"
 exit $code
 `;
 
@@ -137,6 +145,24 @@ export function installFakeCommands(tools: readonly string[]): FakeCommands {
 				.filter(([name]) => name === tool)
 				.map(([, folder]) => folder ?? "");
 		},
+		leftBehind: (tool) => {
+			const path = join(dir, "left-behind.log");
+			if (!existsSync(path)) return [];
+			return readFileSync(path, "utf8")
+				.split("\x1e")
+				.filter(Boolean)
+				.map((record) => record.split("\x1f"))
+				.filter(([name]) => name === tool)
+				.map(([, pid]) => Number(pid));
+		},
+		ended: (tool) => {
+			const path = join(dir, "ended.log");
+			return existsSync(path)
+				? readFileSync(path, "utf8")
+						.split("\x1e")
+						.filter((name) => name === tool).length
+				: 0;
+		},
 		clearCalls: () => {
 			rmSync(join(dir, "calls.log"), { force: true });
 			rmSync(join(dir, "folders.log"), { force: true });
@@ -144,6 +170,14 @@ export function installFakeCommands(tools: readonly string[]): FakeCommands {
 		},
 		dispose: () => {
 			process.env.PATH = savedPath;
+			for (const tool of tools)
+				for (const pid of fakes.leftBehind(tool)) {
+					try {
+						process.kill(pid);
+					} catch {
+						// Already gone.
+					}
+				}
 			rmSync(dir, { recursive: true, force: true });
 		},
 	};
