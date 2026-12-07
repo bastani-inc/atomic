@@ -222,6 +222,31 @@ describe("restore with --expect-generation", () => {
 		});
 		assert.equal(report.status, "restored");
 	});
+
+	test("a rollback's record names the generation it rolls back to, not the one it publishes", async () => {
+		const env = await twoGenerations();
+		const callsBefore = env.mock.calls.length;
+		// Rolling back to generation 1 publishes generation 3 with its files; the record names generation 1.
+		const published = await refusal(() =>
+			rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, generation: 1, expectGeneration: 3, ...env.common }),
+		);
+		assert.equal(published.code, "chain-conflict");
+		assert.match(published.message, /names generation 3 .* would mount generation 1/u);
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+		assert.equal((await head(env)).head?.generation, 2);
+
+		const report = await rollbackSnapshot({
+			cwd: env.mountA,
+			chain: CHAIN,
+			generation: 1,
+			expectGeneration: 1,
+			...env.common,
+		});
+		assert.equal(report.status, "restored", JSON.stringify(report));
+		if (report.status !== "restored") return;
+		assert.equal(report.generation, 3);
+		assert.equal((await head(env)).head?.generation, 3);
+	});
 });
 
 describe("the expected record with a mount helper", () => {

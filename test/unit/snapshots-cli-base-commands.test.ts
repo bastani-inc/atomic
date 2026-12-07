@@ -520,11 +520,11 @@ describe("atomic snapshots base and its host steps", () => {
 	it("publish and release need a handle, read it as JSON or text, and say what happened", async () => {
 		assert.deepEqual(
 			await run(["host", "publish"]),
-			usage('"atomic snapshots base publish" needs --handle <handle>', HOST_USAGE),
+			usage('"atomic snapshots host publish" needs --handle <handle>', HOST_USAGE),
 		);
 		assert.deepEqual(
 			await run(["host", "release"]),
-			usage('"atomic snapshots base release" needs --handle <handle>', HOST_USAGE),
+			usage('"atomic snapshots host release" needs --handle <handle>', HOST_USAGE),
 		);
 
 		const published = await run([

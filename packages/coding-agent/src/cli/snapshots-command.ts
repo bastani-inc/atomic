@@ -265,7 +265,8 @@ Host options (only these commands take them; the same commands without \`host\` 
   --expect <file|json>  (init, fork, restore, rollback) The record the mount helper checks before it attaches: a
                         file holding it, or the value itself. With a mount helper it must be JSON.
   --expect-generation <n>  (init, fork, restore, rollback) The generation that record names; any other generation
-                        refuses before anything is mounted. init and fork accept only 0.
+                        refuses before anything is mounted. init and fork accept only 0. For rollback, it is the
+                        generation it rolls back to (--generation), not the one it publishes.
   --head-must-be <n>    (init, restore, rollback, save) Refuse unless the stored chain head is generation <n> (0 = no
                         head), before anything is mounted, checkpointed or written. init accepts only 0.
   --expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]
@@ -308,8 +309,8 @@ Host options (only these commands take them; the same commands without \`host\` 
                         like the other key files; it can't be the storage's key.
   --memory-snapshot <id>  (with --sleep) The image's ID, mem- and 32 hex digits; a new random one without it. (With
                         --memory-into) The ID the restored generation must name.
-  --encryption-key-file <path>  (publish, fetch, ensure, seed, init, save, restore, rollback) Encrypt and decrypt
-                        snapshot storage with the 32-byte key in this file (client-side "aes-256-gcm").
+  --encryption-key-file <path>  (publish, fetch, ensure, seed, fork, init, save, restore, rollback) Encrypt and
+                        decrypt snapshot storage with the 32-byte key in this file (client-side "aes-256-gcm").
   --base-encryption-key-file <path>  (the same commands, with a base store: --base-storage, another store than
                         --storage) Encrypt and decrypt the base store's prepared bases with the 32-byte key in this
                         file; without it they use the --encryption-key-file key. Each flag takes the file's path,
@@ -2539,7 +2540,7 @@ async function runSnapshotsSubcommand(
 				}
 				if (action === "publish" || action === "release") {
 					if (handleText === undefined) {
-						throw new SnapshotsUsageError(`"${APP_NAME} snapshots base ${action}" needs --handle <handle>`);
+						throw new SnapshotsUsageError(`"${named(`base ${action}`)}" needs --handle <handle>`);
 					}
 					const handle = parseJsonOrText(handleText);
 					if (action === "release") {
