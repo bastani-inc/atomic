@@ -294,30 +294,27 @@ describe("Kimi Code OAuth", () => {
 		assert.equal(attempts, 2, "the refused connection is retried; the one lost after sending is not");
 	});
 
-	it.each([429, 503])(
-		"does not present a refresh token again after a delivered HTTP %i response",
-		async (status) => {
-			vi.useFakeTimers();
-			let attempts = 0;
-			vi.stubGlobal(
-				"fetch",
-				vi.fn(async (): Promise<Response> => {
-					attempts += 1;
-					if (attempts > 1) throw new Error("unexpected extra token request");
-					return jsonResponse({ error: "temporarily_unavailable" }, status);
-				}),
-			);
+	it.each([429, 503])("does not present a refresh token again after a delivered HTTP %i response", async (status) => {
+		vi.useFakeTimers();
+		let attempts = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (): Promise<Response> => {
+				attempts += 1;
+				if (attempts > 1) throw new Error("unexpected extra token request");
+				return jsonResponse({ error: "temporarily_unavailable" }, status);
+			}),
+		);
 
-			const refresh = kimiCodingOAuth.refresh(
-				{ type: "oauth", access: "old", refresh: "old", expires: 0 },
-				new AbortController().signal,
-			);
-			const rejected = assert.rejects(refresh, new RegExp(`status ${status}`));
-			await vi.advanceTimersByTimeAsync(KIMI_REFRESH_BACKOFF_TOTAL_MS);
-			await rejected;
-			assert.equal(attempts, 1);
-		},
-	);
+		const refresh = kimiCodingOAuth.refresh(
+			{ type: "oauth", access: "old", refresh: "old", expires: 0 },
+			new AbortController().signal,
+		);
+		const rejected = assert.rejects(refresh, new RegExp(`status ${status}`));
+		await vi.advanceTimersByTimeAsync(KIMI_REFRESH_BACKOFF_TOTAL_MS);
+		await rejected;
+		assert.equal(attempts, 1);
+	});
 
 	it("fails unauthorized on invalid_grant without retrying", async () => {
 		let attempts = 0;

@@ -15,9 +15,9 @@ describe("ATOMIC_* settings with legacy PI_* names (#5174)", () => {
 
 	it("reads ATOMIC_<name> first and falls back to PI_<name>", () => {
 		expect(getAtomicEnvValue("CACHE_RETENTION", { PI_CACHE_RETENTION: "long" })).toBe("long");
-		expect(
-			getAtomicEnvValue("CACHE_RETENTION", { ATOMIC_CACHE_RETENTION: "none", PI_CACHE_RETENTION: "long" }),
-		).toBe("none");
+		expect(getAtomicEnvValue("CACHE_RETENTION", { ATOMIC_CACHE_RETENTION: "none", PI_CACHE_RETENTION: "long" })).toBe(
+			"none",
+		);
 		delete process.env.ATOMIC_CACHE_RETENTION;
 		delete process.env.PI_CACHE_RETENTION;
 		expect(getAtomicEnvValue("CACHE_RETENTION")).toBeUndefined();

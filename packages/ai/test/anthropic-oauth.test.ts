@@ -411,17 +411,18 @@ describe("Anthropic OAuth", () => {
 		// Model a Windows excluded port range: every bind of the preferred port fails
 		// with EACCES rather than EADDRINUSE.
 		const listen = Server.prototype.listen;
-		const refusePreferredPort = vi
-			.spyOn(Server.prototype, "listen")
-			.mockImplementation(function (this: Server, ...args: Parameters<Server["listen"]>) {
-				if (args[0] !== 53692) return listen.apply(this, args);
-				const refusal = Object.assign(new Error("listen EACCES: permission denied 127.0.0.1:53692"), {
-					code: "EACCES",
-					syscall: "listen",
-				});
-				process.nextTick(() => this.emit("error", refusal));
-				return this;
+		const refusePreferredPort = vi.spyOn(Server.prototype, "listen").mockImplementation(function (
+			this: Server,
+			...args: Parameters<Server["listen"]>
+		) {
+			if (args[0] !== 53692) return listen.apply(this, args);
+			const refusal = Object.assign(new Error("listen EACCES: permission denied 127.0.0.1:53692"), {
+				code: "EACCES",
+				syscall: "listen",
 			});
+			process.nextTick(() => this.emit("error", refusal));
+			return this;
+		});
 		try {
 			await loginThroughFallbackPort();
 			assert.ok(refusePreferredPort.mock.calls.some(([port]) => port === 53692));

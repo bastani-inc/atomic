@@ -31,7 +31,11 @@ import { headersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
 import { resolveHttpProxyUrlForTarget, resolveHttpsFallbackProxyUrl } from "../utils/node-http-proxy.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
-import { boundProviderErrorResponse, remainingRequestTimeoutMs, withResponseTimeout } from "../utils/provider-waits/timeout.ts";
+import {
+	boundProviderErrorResponse,
+	remainingRequestTimeoutMs,
+	withResponseTimeout,
+} from "../utils/provider-waits/timeout.ts";
 import { admitFetch } from "../utils/request-admission.ts";
 import {
 	isProviderQuotaExhaustionText,
@@ -41,8 +45,8 @@ import {
 import { getProviderRetryAfterMs, getRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError, retryDeadlineReached, sleepForRetry } from "../utils/retry-sleep.ts";
 import { ServerSentEventDecoder } from "../utils/sse.ts";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { createStreamDeadline, StreamDeadlineError, type StreamDeadlineHandle } from "../utils/stream-deadline.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { getSystemMessageText } from "../utils/text.ts";
 import { recordThinkingOffFallback } from "../utils/thinking-off.ts";
 import {
@@ -431,13 +435,16 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 						const fetch = transportFetch(await admitFetch(options?.fetch, streamDeadline.signal, retryDeadline));
 						if (retryDeadlineReached(retryDeadline)) throw new RetryDeadlineError("Request was aborted");
 						const startedAt = performance.now();
-						response = await withResponseTimeout(httpTimeoutMs, streamDeadline.signal, (signal) =>
-							fetch(resolveCodexUrl(model.baseUrl), {
-								method: "POST",
-								headers: requestSseHeaders,
-								body: sseBody,
-								signal,
-							}),
+						response = await withResponseTimeout(
+							httpTimeoutMs,
+							streamDeadline.signal,
+							(signal) =>
+								fetch(resolveCodexUrl(model.baseUrl), {
+									method: "POST",
+									headers: requestSseHeaders,
+									body: sseBody,
+									signal,
+								}),
 							"Codex SSE",
 						);
 						await options?.onResponse?.(
@@ -449,7 +456,11 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 							break;
 						}
 
-						response = await boundProviderErrorResponse(response, streamDeadline.signal, remainingRequestTimeoutMs(startedAt, httpTimeoutMs));
+						response = await boundProviderErrorResponse(
+							response,
+							streamDeadline.signal,
+							remainingRequestTimeoutMs(startedAt, httpTimeoutMs),
+						);
 						streamDeadline.signal?.throwIfAborted();
 						const errorText = await response.text();
 						const info = parseErrorResponse(errorText, response);
@@ -562,9 +573,10 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 			stream.end();
 		} catch (error) {
 			output.stopReason = options?.signal?.aborted || error instanceof RetryDeadlineError ? "aborted" : "error";
-			output.errorMessage = options?.signal?.aborted && error instanceof Error && error.name === "AbortError"
-				? "Request was aborted"
-				: formatProviderError(normalizeProviderError(error));
+			output.errorMessage =
+				options?.signal?.aborted && error instanceof Error && error.name === "AbortError"
+					? "Request was aborted"
+					: formatProviderError(normalizeProviderError(error));
 			const errorCode =
 				error instanceof Error &&
 				(error instanceof CodexApiError || "status" in error) &&
@@ -740,18 +752,12 @@ async function processStream(
 		model,
 		options?.onProviderStreamEvent,
 	);
-	await processResponsesStream(
-		streamDeadline.wrap(events),
-		output,
-		stream,
-		model,
-		{
-			serviceTier: requestServiceTier,
-			grammarToolInputProperties,
-			resolveServiceTier: resolveChatGPTBackendServiceTier,
-			applyServiceTierPricing: (usage, serviceTier) => applyServiceTierPricing(usage, serviceTier, model),
-		},
-	);
+	await processResponsesStream(streamDeadline.wrap(events), output, stream, model, {
+		serviceTier: requestServiceTier,
+		grammarToolInputProperties,
+		resolveServiceTier: resolveChatGPTBackendServiceTier,
+		applyServiceTierPricing: (usage, serviceTier) => applyServiceTierPricing(usage, serviceTier, model),
+	});
 }
 
 class CodexApiError extends Error {
@@ -1246,7 +1252,10 @@ async function connectWebSocket(
 
 		if (connectTimeoutMs > 0) {
 			timeout = setLongTimeout(() => {
-				fail(new Error(`WebSocket connect timeout after ${formatDurationText(connectTimeoutMs)}`), "connect_timeout");
+				fail(
+					new Error(`WebSocket connect timeout after ${formatDurationText(connectTimeoutMs)}`),
+					"connect_timeout",
+				);
 			}, connectTimeoutMs);
 		}
 		if (signal?.aborted) {
@@ -1430,10 +1439,7 @@ async function decodeWebSocketData(data: unknown): Promise<string | null> {
 	return null;
 }
 
-async function* parseWebSocket(
-	socket: WebSocketLike,
-	signal?: AbortSignal,
-): AsyncGenerator<Record<string, unknown>> {
+async function* parseWebSocket(socket: WebSocketLike, signal?: AbortSignal): AsyncGenerator<Record<string, unknown>> {
 	const queue: Record<string, unknown>[] = [];
 	let pending: (() => void) | null = null;
 	let done = false;

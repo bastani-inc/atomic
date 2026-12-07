@@ -67,7 +67,10 @@ describe("provider request retries", () => {
 		const error = providerError(504, { "retry-after-ms": "0" });
 		const request = vi.fn<() => Promise<string>>().mockRejectedValue(error);
 
-		await assert.rejects(retryProviderRequest(request, { maxRetries: 2, noRetryStatuses: [504] }), (failure) => failure === error);
+		await assert.rejects(
+			retryProviderRequest(request, { maxRetries: 2, noRetryStatuses: [504] }),
+			(failure) => failure === error,
+		);
 		assert.equal(request.mock.calls.length, 1);
 	});
 

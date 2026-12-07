@@ -383,7 +383,10 @@ const COPILOT_GEMINI_4_CARBON_MODELS_DEV = {
 
 test("keeps Claude Fable 5.2 and Gemini 4 Carbon in the GitHub Copilot catalog when models.dev lags them", () => {
 	const copilot = generate()["github-copilot"];
-	assert.equal(CATALOG["github-copilot"].models["claude-fable-5.2" as keyof (typeof CATALOG)["github-copilot"]["models"]], undefined);
+	assert.equal(
+		CATALOG["github-copilot"].models["claude-fable-5.2" as keyof (typeof CATALOG)["github-copilot"]["models"]],
+		undefined,
+	);
 
 	const fable52 = copilot["claude-fable-5.2"];
 	assert.ok(fable52, "expected github-copilot/claude-fable-5.2 to be generated");
@@ -393,7 +396,13 @@ test("keeps Claude Fable 5.2 and Gemini 4 Carbon in the GitHub Copilot catalog w
 	assert.equal(fable52.maxTokens, 128_000);
 	assert.deepEqual(fable52.input, ["text", "image"]);
 	assert.deepEqual(fable52.cost, FABLE_5_2_EXPECTED_COST);
-	assert.deepEqual(getSupportedThinkingLevels(fable52 as unknown as Model<Api>), ["low", "medium", "high", "xhigh", "max"]);
+	assert.deepEqual(getSupportedThinkingLevels(fable52 as unknown as Model<Api>), [
+		"low",
+		"medium",
+		"high",
+		"xhigh",
+		"max",
+	]);
 
 	const carbon = copilot["gemini-4-carbon"];
 	assert.ok(carbon, "expected github-copilot/gemini-4-carbon to be generated");
@@ -423,7 +432,6 @@ test("generates the same GitHub Copilot Fable 5.2 and Gemini 4 Carbon rows from 
 	assert.deepEqual(fromFallback["claude-fable-5.2"], fromModelsDev["claude-fable-5.2"]);
 	assert.deepEqual(fromFallback["gemini-4-carbon"], fromModelsDev["gemini-4-carbon"]);
 });
-
 
 test("generates Claude Fable 5.2 as a static Anthropic entry while models.dev lacks it", () => {
 	const catalogs = generate();

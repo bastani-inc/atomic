@@ -28,16 +28,16 @@ import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
 import { getAtomicEnvValue } from "../utils/provider-env.ts";
-import { getRetryAfterMs } from "../utils/retry-hints.ts";
-import { ServerSentEventDecoder } from "../utils/sse.ts";
-import { admitFetch } from "../utils/request-admission.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { fetchWithResponseTimeout } from "../utils/provider-waits/timeout.ts";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
+import { admitFetch } from "../utils/request-admission.ts";
+import { getRetryAfterMs } from "../utils/retry-hints.ts";
+import { ServerSentEventDecoder } from "../utils/sse.ts";
 import { createStreamDeadline, type StreamDeadlineHandle } from "../utils/stream-deadline.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
-import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
 import { ownedSlice } from "../utils/text.ts";
+import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
 
 export interface PiMessagesOptions extends StreamOptions {
 	reasoning?: ThinkingLevel;

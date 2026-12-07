@@ -1,7 +1,11 @@
 import { getGitHubCopilotError } from "../providers/github-copilot-errors.ts";
 import type { AssistantMessage, RetryDeadline } from "../types.ts";
 import { DEFAULT_MAX_RETRY_DELAY_MS } from "./provider-retry.ts";
-import { isProviderQuotaCode, isProviderQuotaExhaustionText, responsesDiagnosticCode } from "./responses-errors/codes.ts";
+import {
+	isProviderQuotaCode,
+	isProviderQuotaExhaustionText,
+	responsesDiagnosticCode,
+} from "./responses-errors/codes.ts";
 import { retryDeadlineReached, sleepForRetry } from "./retry-sleep.ts";
 import { isStreamDeadlineFailure } from "./stream-deadline-failure/diagnostic.ts";
 import { getTlsCertificateRefusal } from "./tls-certificate.ts";

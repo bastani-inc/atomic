@@ -11,14 +11,14 @@ import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
+import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { admitOpenAIRequests, getFetchAdmission } from "../utils/request-admission.js";
 import { skipOpenAIProviderRetry } from "../utils/responses-errors/codes.ts";
 import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
-import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { createStreamDeadline } from "../utils/stream-deadline.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { recordThinkingOffFallback } from "../utils/thinking-off.ts";
 import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";
 import { getDeclaredTools, resolveRequestTranscript, resolveTranscriptTools } from "../utils/transcript.ts";
@@ -123,7 +123,11 @@ export const stream: StreamFunction<"azure-openai-responses", AzureOpenAIRespons
 			if (nextParams !== undefined) {
 				params = nextParams as ResponseCreateParamsStreaming;
 			}
-			const requestOptions = { ...sdkTimerBackstop(options?.timeoutMs), signal: streamDeadline.signal, maxRetries: 0 };
+			const requestOptions = {
+				...sdkTimerBackstop(options?.timeoutMs),
+				signal: streamDeadline.signal,
+				maxRetries: 0,
+			};
 			const { data: openaiStream, response } = await retryProviderRequest(
 				() => client.responses.create(params, requestOptions).withResponse(),
 				{
@@ -137,16 +141,10 @@ export const stream: StreamFunction<"azure-openai-responses", AzureOpenAIRespons
 			await options?.onResponse?.({ status: response.status, headers: headersToRecord(response.headers) }, model);
 			stream.push({ type: "start", partial: output });
 
-			await processResponsesStream(
-				streamDeadline.wrap(openaiStream),
-				output,
-				stream,
-				model,
-				{
-					onProviderStreamEvent: options?.onProviderStreamEvent,
-					grammarToolInputProperties,
-				},
-			);
+			await processResponsesStream(streamDeadline.wrap(openaiStream), output, stream, model, {
+				onProviderStreamEvent: options?.onProviderStreamEvent,
+				grammarToolInputProperties,
+			});
 
 			if (options?.signal?.aborted) {
 				throw new Error("Request was aborted");

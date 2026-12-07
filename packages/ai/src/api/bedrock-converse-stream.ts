@@ -56,17 +56,11 @@ import type {
 import { raceWithAbortSignal } from "../utils/abort.ts";
 import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { assertSupportedDocumentMimeType } from "../utils/document-input.ts";
-import { type InlineImageMimeType, inlineImageMimeType, unsupportedImagePlaceholder } from "../utils/inline-images.ts";
 import { normalizeProviderError } from "../utils/error-body.ts";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
-import {
-	recordProxyConnectionFailure,
-	recordTlsCertificateRefusal,
-	transportFailure,
-} from "../utils/tls-certificate.ts";
 import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { providerHeadersToRecord } from "../utils/headers.ts";
 import { type ClientIdentity, getClientVersion } from "../utils/identity.ts";
+import { type InlineImageMimeType, inlineImageMimeType, unsupportedImagePlaceholder } from "../utils/inline-images.ts";
 import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
 import { getAtomicEnvValue, getProviderEnvValue } from "../utils/provider-env.ts";
 import { DEFAULT_MAX_RETRY_DELAY_MS } from "../utils/provider-retry.ts";
@@ -74,11 +68,17 @@ import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { withResponseTimeout } from "../utils/provider-waits/timeout.ts";
 import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
 import { sleepForRetry } from "../utils/retry-sleep.ts";
-import { createStreamDeadline } from "../utils/stream-deadline.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+import { createStreamDeadline } from "../utils/stream-deadline.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText } from "../utils/text.ts";
 import { appendThinkingOffFallbackDiagnostic, getThinkingOffFallbackLevel } from "../utils/thinking-off.ts";
+import {
+	recordProxyConnectionFailure,
+	recordTlsCertificateRefusal,
+	transportFailure,
+} from "../utils/tls-certificate.ts";
 import {
 	appendSystemMessageUpdates,
 	getCurrentTools,
@@ -92,12 +92,7 @@ import {
 	prefersJsonSchemaStrictSampling,
 	resolveJsonSchemaStrictSampling,
 } from "./constrained-sampling.ts";
-import {
-	adjustMaxTokensForThinking,
-	buildBaseOptions,
-	clampReasoning,
-	fitThinkingBudget,
-} from "./simple-options.ts";
+import { adjustMaxTokensForThinking, buildBaseOptions, clampReasoning, fitThinkingBudget } from "./simple-options.ts";
 import {
 	isStrictToolLimitErrorMessage,
 	markStrictToolLimitsExceeded,
@@ -451,8 +446,7 @@ export const stream: StreamFunction<"bedrock-converse-stream", BedrockOptions> =
 			flushOpenBlocks(openBlocks, output);
 			output.stopReason = options.signal?.aborted ? "aborted" : "error";
 			output.errorMessage = formatBedrockError(error, connection);
-			output.retryAfterMs =
-				typeof error === "object" && error !== null ? getProviderRetryAfterMs(error) : undefined;
+			output.retryAfterMs = typeof error === "object" && error !== null ? getProviderRetryAfterMs(error) : undefined;
 			if (output.stopReason === "error") {
 				appendBedrockFailureDiagnostic(output, error, responseRequestId);
 				recordTlsCertificateRefusal(output, error);
@@ -517,9 +511,7 @@ function formatBedrockError(error: unknown, connection: ConnectionFailure): stri
 			? (answered as { statusCode?: unknown }).statusCode
 			: undefined;
 	const core =
-		typeof status === "number" &&
-		!isModeledBedrockException(error) &&
-		!new RegExp(`^${status}(?::|$)`).test(reported)
+		typeof status === "number" && !isModeledBedrockException(error) && !new RegExp(`^${status}(?::|$)`).test(reported)
 			? `${status}: ${reported}`
 			: reported;
 	const dataRetentionHint = /data retention mode/i.test(core)
@@ -695,12 +687,18 @@ function readTunnelAnswer(socket: Socket): Promise<TunnelAnswer> {
 				const end = buffered.indexOf("\r\n\r\n");
 				if (end === -1) continue;
 				const [statusLine = "", ...headerLines] = buffered.subarray(0, end).toString("ascii").split("\r\n");
-				if (statusLine === "") return fail(new Error("No header received from proxy CONNECT response"));
+				if (statusLine === "") {
+					fail(new Error("No header received from proxy CONNECT response"));
+					return;
+				}
 				const headers: Record<string, string | string[]> = {};
 				for (const line of headerLines) {
 					if (line === "") continue;
 					const colon = line.indexOf(":");
-					if (colon === -1) return fail(new Error(`Invalid header from proxy CONNECT response: "${line}"`));
+					if (colon === -1) {
+						fail(new Error(`Invalid header from proxy CONNECT response: "${line}"`));
+						return;
+					}
 					const name = line.slice(0, colon).toLowerCase();
 					const value = line.slice(colon + 1).trimStart();
 					const current = headers[name];
@@ -709,7 +707,8 @@ function readTunnelAnswer(socket: Socket): Promise<TunnelAnswer> {
 				stopReading();
 				socket.removeListener("error", onError);
 				const [, status = "", ...text] = statusLine.split(" ");
-				return resolve({ connect: { statusCode: Number(status), statusText: text.join(" "), headers }, buffered });
+				resolve({ connect: { statusCode: Number(status), statusText: text.join(" "), headers }, buffered });
+				return;
 			}
 		}
 		socket.on("readable", read);
@@ -736,7 +735,8 @@ class ProxyHopHttpsAgent extends HttpsProxyAgent<string> {
 	override async connect(...[request, options]: Parameters<HttpsProxyAgent<string>["connect"]>): Promise<Socket> {
 		const proxy = this.proxy;
 		if (!options.host) throw new TypeError('No "host" provided');
-		const socket = proxy.protocol === "https:" ? connectTls(withServerName(this.connectOpts)) : connectNet(this.connectOpts);
+		const socket =
+			proxy.protocol === "https:" ? connectTls(withServerName(this.connectOpts)) : connectNet(this.connectOpts);
 		const headers = typeof this.proxyHeaders === "function" ? this.proxyHeaders() : { ...this.proxyHeaders };
 		const host = isIPv6(options.host) ? `[${options.host}]` : options.host;
 		if (proxy.username || proxy.password) {
@@ -810,7 +810,11 @@ const MAX_RESPONSE_METADATA_DEPTH = 5;
  */
 function hasResponseMetadata(error: unknown): boolean {
 	let current = error;
-	for (let depth = 0; depth < MAX_RESPONSE_METADATA_DEPTH && typeof current === "object" && current !== null; depth++) {
+	for (
+		let depth = 0;
+		depth < MAX_RESPONSE_METADATA_DEPTH && typeof current === "object" && current !== null;
+		depth++
+	) {
 		const fields = current as {
 			status?: unknown;
 			statusCode?: unknown;

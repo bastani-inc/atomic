@@ -33,13 +33,14 @@ export class ProviderRetryTransport {
 		this.deadline = deadline;
 		this.fetch = wrapFetchPreservingAdmission(
 			fetch,
-			(send) => Object.assign((...args: Parameters<typeof fetch>) => {
-				if (this.retrying && retryDeadlineReached(deadline)) {
-					this.refusal = new RetryDeadlineError();
-					throw this.refusal;
-				}
-				return send(...args);
-			}, send),
+			(send) =>
+				Object.assign((...args: Parameters<typeof fetch>) => {
+					if (this.retrying && retryDeadlineReached(deadline)) {
+						this.refusal = new RetryDeadlineError();
+						throw this.refusal;
+					}
+					return send(...args);
+				}, send),
 			(admit) => async (signal, outerDeadline) => {
 				try {
 					await admit(signal, this.retrying ? deadline : outerDeadline);

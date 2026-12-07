@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "vitest";
-import { openaiCodexProvider } from "../src/providers/openai-codex.js";
 import { openaiProvider } from "../src/providers/openai.js";
+import { openaiCodexProvider } from "../src/providers/openai-codex.js";
 
 const oauth = { type: "oauth" as const, access: "a", refresh: "r", expires: 0 };
 const apiKey = { type: "api_key" as const, key: "sk-test" };
@@ -36,14 +36,24 @@ describe("openai provider GPT-6.1 Sol auth-aware limits", () => {
 	it("keeps Codex subscription limits when refreshed Sol metadata carries API limits and pricing", () => {
 		const provider = openaiCodexProvider();
 		const sol = provider.getModels().find((model) => model.id === "gpt-6.1-sol");
-		const apiSol = openaiProvider().getModels().find((model) => model.id === "gpt-6.1-sol");
+		const apiSol = openaiProvider()
+			.getModels()
+			.find((model) => model.id === "gpt-6.1-sol");
 		assert.ok(sol);
 		assert.ok(apiSol);
-		const stale = { ...sol, contextWindow: apiSol.contextWindow, cost: apiSol.cost, serviceTiers: apiSol.serviceTiers };
+		const stale = {
+			...sol,
+			contextWindow: apiSol.contextWindow,
+			cost: apiSol.cost,
+			serviceTiers: apiSol.serviceTiers,
+		};
 		const [available] = provider.filterModels?.([stale], oauth) ?? [];
 		assert.equal(available?.contextWindow, 500_000);
 		assert.equal(available?.cost.tiers, undefined);
-		assert.deepEqual(available?.serviceTiers?.map((tier) => tier.id), ["priority", "ultrafast"]);
+		assert.deepEqual(
+			available?.serviceTiers?.map((tier) => tier.id),
+			["priority", "ultrafast"],
+		);
 		for (const tier of available?.serviceTiers ?? []) assert.equal(tier.cost.tiers, undefined);
 		assert.equal(stale.contextWindow, 272_000);
 		assert.ok(stale.cost.tiers);
@@ -63,7 +73,9 @@ describe("openai provider GPT-6.1 Sol auth-aware limits", () => {
 		assert.deepEqual(sol?.serviceTiers, apiSol?.serviceTiers);
 		assert.equal(available.find((model) => model.id === "gpt-6.2-astra")?.contextWindow, 272_000);
 
-		const codexSol = openaiCodexProvider().getModels().find((model) => model.id === "gpt-6.2-sol");
+		const codexSol = openaiCodexProvider()
+			.getModels()
+			.find((model) => model.id === "gpt-6.2-sol");
 		assert.ok(codexSol);
 		const [refreshed] = openaiCodexProvider().filterModels?.([{ ...codexSol, contextWindow: 272_000 }], oauth) ?? [];
 		assert.equal(refreshed?.contextWindow, 500_000);

@@ -114,8 +114,7 @@ function estimateSentInputTokens(model: Model<Api>, context: TranscriptContext):
 		if (message.role !== "system") continue;
 		const added = message.toolsAdded ?? [];
 		const changed = added.filter((tool) => declared.get(tool.name) !== JSON.stringify(tool));
-		unsent +=
-			estimateToolsTokens(message.toolsRemoved) + estimateToolsTokens(added) - estimateToolsTokens(changed);
+		unsent += estimateToolsTokens(message.toolsRemoved) + estimateToolsTokens(added) - estimateToolsTokens(changed);
 	}
 	return estimate.tokens - unsent;
 }

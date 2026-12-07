@@ -25,14 +25,14 @@ import { headersToRecord } from "../utils/headers.ts";
 import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
 import { getAtomicEnvValue } from "../utils/provider-env.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
+import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { admitOpenAIRequests, getFetchAdmission } from "../utils/request-admission.js";
 import { skipOpenAIProviderRetry } from "../utils/responses-errors/codes.ts";
 import { getProviderRetryAfterMs, getRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
-import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { createStreamDeadline } from "../utils/stream-deadline.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { recordThinkingOffFallback } from "../utils/thinking-off.ts";
 import { recordTlsCertificateRefusal } from "../utils/tls-certificate.ts";
 import { getDeclaredTools, resolveRequestTranscript, resolveTranscriptTools } from "../utils/transcript.ts";
@@ -52,13 +52,13 @@ import {
 	convertResponsesTools,
 	getResponsesToolSupport,
 	isChatGPTSubscriptionToken,
+	isResponsesStreamFailure,
 	isServiceTierRejection,
 	openAIServiceTierForRequest,
 	processResponsesStream,
 	type ResponsesServiceTier,
 	resolveChatGPTBackendServiceTier,
 	resolveRequestedServiceTier,
-	isResponsesStreamFailure,
 	responsesProviderErrorCode,
 } from "./openai-responses-shared.ts";
 import { openAIIdempotencyConflict, RetryHintOpenAI } from "./openai-retry-hint-client.ts";
@@ -265,7 +265,11 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 				params = nextParams as ResponseCreateParamsStreaming;
 			}
 			assertPayloadPreservesFastRoute(model, params);
-			const requestOptions = { ...sdkTimerBackstop(options?.timeoutMs), signal: streamDeadline.signal, maxRetries: 0 };
+			const requestOptions = {
+				...sdkTimerBackstop(options?.timeoutMs),
+				signal: streamDeadline.signal,
+				maxRetries: 0,
+			};
 			const createRequest = (requestParams: ResponseCreateParamsStreaming) => {
 				streamAttempt.begin();
 				return client.responses.create(requestParams, requestOptions).withResponse();
@@ -356,7 +360,7 @@ export const stream: StreamFunction<"openai-responses", OpenAIResponsesOptions> 
 						? undefined
 						: /(?:^|[^a-z0-9_])subscription_sharing_workplace_individual_usage_limit_exceeded(?:$|[^a-z0-9_])/i.test(
 									errorMessage,
-							  )
+								)
 							? "subscription_sharing_workplace_individual_usage_limit_exceeded"
 							: /(?:^|[^a-z0-9_])subscription_sharing_usage_limit_exceeded(?:$|[^a-z0-9_])/i.test(errorMessage)
 								? "subscription_sharing_usage_limit_exceeded"

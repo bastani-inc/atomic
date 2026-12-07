@@ -38,7 +38,9 @@ export function getImageModel<TProvider extends BuiltinImageProvider, TModelId e
 	provider: TProvider,
 	modelId: TModelId,
 ): BuiltinImageModel<TProvider, TModelId> {
-	return getImageModelsByProvider().get(provider)?.get(modelId as string) as BuiltinImageModel<TProvider, TModelId>;
+	return getImageModelsByProvider()
+		.get(provider)
+		?.get(modelId as string) as BuiltinImageModel<TProvider, TModelId>;
 }
 
 /** @deprecated Static catalog read. Use `Models.getProviders()`. */

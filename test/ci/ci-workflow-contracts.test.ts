@@ -787,3 +787,66 @@ test("CI test workflows disable version-adoption telemetry", async () => {
 		assert.equal(step?.env?.ATOMIC_TELEMETRY, "0", `publish.yml ${stepName} must set ATOMIC_TELEMETRY=0`);
 	}
 });
+
+test("root Biome checks packages/ai through its nested configuration", async () => {
+	const rootBiomeText = await readText(join(root, "biome.json"));
+	const rootBiome = JSON.parse(rootBiomeText) as { plugins?: string[] };
+	const aiBiomeText = await readText(join(root, "packages/ai/biome.json"));
+	const scratch = makeTempDirectory("atomic-biome-ai-contract-");
+	try {
+		writeTextSync(join(scratch, "biome.json"), rootBiomeText);
+		for (const plugin of rootBiome.plugins ?? []) {
+			const dest = join(scratch, plugin);
+			makeDirectorySync(dirname(dest), { recursive: true });
+			writeTextSync(dest, await readText(join(root, plugin)));
+		}
+		makeDirectorySync(join(scratch, "packages/ai/src"), { recursive: true });
+		makeDirectorySync(join(scratch, "packages/ai/test"), { recursive: true });
+		makeDirectorySync(join(scratch, "packages/ai/scripts"), { recursive: true });
+		writeTextSync(join(scratch, "packages/ai/biome.json"), aiBiomeText);
+		writeTextSync(
+			join(scratch, "packages/ai/src/probe.ts"),
+			"export function probe(input: number): number {\n\tlet doubled = input * 2;\n\treturn doubled;\n}\n",
+		);
+		writeTextSync(
+			join(scratch, "packages/ai/test/probe.test.ts"),
+			"export function probeTest(input: number): number {\n\tlet tripled = input * 3;\n\treturn tripled;\n}\n",
+		);
+		writeTextSync(
+			join(scratch, "packages/ai/src/optional-chain.ts"),
+			"export function readName(obj: { user?: { name?: string } } | null): string | undefined {\n\treturn obj && obj.user ? obj!.user.name : undefined;\n}\n",
+		);
+		writeTextSync(join(scratch, "packages/ai/src/provider.models.ts"), "let ignoredModel = 1;\n");
+		writeTextSync(join(scratch, "packages/ai/scripts/gen.ts"), "let ignoredScript = 1;\n");
+
+		const biomeBin = join(root, "node_modules/@biomejs/biome/bin/biome");
+		for (const [label, cwd, expectedFiles] of [
+			["root", scratch, ["packages/ai/src/probe.ts", "packages/ai/test/probe.test.ts"]],
+			["workspace", join(scratch, "packages/ai"), ["src/probe.ts", "test/probe.test.ts"]],
+		] as const) {
+			const result = spawnSyncCollect([process.execPath, biomeBin, "check", "--error-on-warnings", "."], { cwd });
+			const output = `${result.stdout.toString("utf8")}\n${result.stderr.toString("utf8")}`.replaceAll("\\", "/");
+			assert.notEqual(
+				result.exitCode,
+				0,
+				`${label} biome check must exit non-zero on invalid packages/ai fixtures:\n${output}`,
+			);
+			assert.match(
+				output,
+				/lint\/style\/useConst/u,
+				`${label} biome check must report lint/style/useConst:\n${output}`,
+			);
+			for (const file of expectedFiles) {
+				assert.ok(output.includes(file), `${label} biome check must diagnose ${file}:\n${output}`);
+			}
+			for (const excluded of ["optional-chain.ts", "provider.models.ts", "gen.ts", "useOptionalChain"]) {
+				assert.ok(
+					!output.includes(excluded),
+					`${label} biome check must keep nested overrides/exclusions (${excluded}):\n${output}`,
+				);
+			}
+		}
+	} finally {
+		removeTempDirectory(scratch);
+	}
+});

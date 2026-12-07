@@ -55,11 +55,18 @@ describe("lazy stream setup abort (#8409)", () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const finished: string[] = [];
-		const result = lazyStream(testModel(), async () => {
-			entered.resolve();
-			await release.promise;
-			throw new Error("fixture cleanup");
-		}, controller.signal, 25).result().then((message) => finished.push(message.stopReason));
+		const result = lazyStream(
+			testModel(),
+			async () => {
+				entered.resolve();
+				await release.promise;
+				throw new Error("fixture cleanup");
+			},
+			controller.signal,
+			25,
+		)
+			.result()
+			.then((message) => finished.push(message.stopReason));
 		try {
 			await entered.promise;
 			if (endBy === "Esc") controller.abort();
@@ -84,7 +91,9 @@ describe("lazy stream setup abort (#8409)", () => {
 	});
 
 	it("reports cancellation without starting setup if the signal is already aborted", async () => {
-		const setup = vi.fn(async () => { throw new Error("unexpected setup"); });
+		const setup = vi.fn(async () => {
+			throw new Error("unexpected setup");
+		});
 		const stream = lazyStream(testModel(), setup, abortedSignal());
 		const event = await errorEvent(stream);
 		assert.ok(event?.type === "error");
@@ -154,7 +163,10 @@ describe("lazy stream setup abort (#8409)", () => {
 		assert.equal(unserved.stopReason, "error");
 		assert.equal(unserved.errorMessage, 'Provider test-provider has no API implementation for "test-api"');
 		const unservedDeferred = await provider.fetchDeferred!(model, handle).result();
-		assert.equal(unservedDeferred.errorMessage, 'Provider test-provider does not support deferred responses for "test-api"');
+		assert.equal(
+			unservedDeferred.errorMessage,
+			'Provider test-provider does not support deferred responses for "test-api"',
+		);
 	});
 
 	it("reports an auth setup failure in Models as aborted when the request signal is aborted", async () => {

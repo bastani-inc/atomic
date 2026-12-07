@@ -58,16 +58,16 @@ import {
 } from "../utils/openrouter-cost.ts";
 import { getAtomicEnvValue } from "../utils/provider-env.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
-import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
+import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { admitOpenAIRequests, getFetchAdmission, wrapFetchPreservingAdmission } from "../utils/request-admission.js";
 import { skipOpenAIProviderRetry } from "../utils/responses-errors/codes.ts";
 import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
 import { DoneEventWatch } from "../utils/sse.ts";
-import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { createStreamDeadline } from "../utils/stream-deadline.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";
 import { recordLowestThinkingOffFallback, recordThinkingOffFallback } from "../utils/thinking-off.ts";
@@ -460,7 +460,11 @@ export const stream: StreamFunction<"openai-completions", OpenAICompletionsOptio
 			if (nextParams !== undefined) {
 				params = nextParams as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming;
 			}
-			const requestOptions = { ...sdkTimerBackstop(options?.timeoutMs), signal: streamDeadline.signal, maxRetries: 0 };
+			const requestOptions = {
+				...sdkTimerBackstop(options?.timeoutMs),
+				signal: streamDeadline.signal,
+				maxRetries: 0,
+			};
 			const { data: openaiStream, response } = await retryProviderRequest(
 				() => {
 					streamAttempt.begin();
@@ -1790,7 +1794,9 @@ export function convertMessages(
 				}
 			}
 
-			if (transformedMessages.slice(i, j).some((message) => message.role === "toolResult" && message.cacheBreakpoint))
+			if (
+				transformedMessages.slice(i, j).some((message) => message.role === "toolResult" && message.cacheBreakpoint)
+			)
 				markCheckpoint();
 			i = j - 1;
 

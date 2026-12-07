@@ -25,7 +25,7 @@ const ROUND: Record<DurationRounding, (value: number) => number> = {
 export function formatDurationText(ms: number, rounding: DurationRounding = "nearest"): string {
 	if (ms === Number.POSITIVE_INFINITY) return "an unlimited time";
 	const round = ROUND[rounding];
-	let total = ms > 0 ? ms : 0;
+	let total = Number.isNaN(ms) ? 0 : Math.max(ms, 0);
 	if (total < 1_000) {
 		const millis = round(total);
 		if (millis === 0) return "0 seconds";
@@ -34,7 +34,8 @@ export function formatDurationText(ms: number, rounding: DurationRounding = "nea
 	}
 	if (total < 10_000) {
 		const tenths = round(total / 100);
-		if (tenths < 100) return tenths % 10 === 0 ? countOf(tenths / 10, "second") : `${(tenths / 10).toFixed(1)} seconds`;
+		if (tenths < 100)
+			return tenths % 10 === 0 ? countOf(tenths / 10, "second") : `${(tenths / 10).toFixed(1)} seconds`;
 		total = 10_000;
 	}
 	const largest = UNITS.findIndex((unit) => total >= unit.ms);

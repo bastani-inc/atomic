@@ -693,7 +693,12 @@ describe("failures that are not a refused certificate keep their retries (#6114)
 		// than once, and only the last attempt's outcome is the connection's.
 		type Handler = { [callback: string]: ((...args: unknown[]) => unknown) | undefined };
 		const outcomes: ((handler: Handler) => void)[] = [];
-		const answering = { dispatch: (_options: object, handler: Handler) => (outcomes.shift()?.(handler), true) };
+		const answering = {
+			dispatch: (_options: object, handler: Handler) => {
+				outcomes.shift()?.(handler);
+				return true;
+			},
+		};
 		const keys = [Symbol.for("undici.globalDispatcher.1"), Symbol.for("undici.globalDispatcher.2")];
 		const globals = globalThis as { [key: symbol]: object | undefined };
 		// undici defines them writable but not configurable; one not defined yet is defined for the test only.
@@ -736,9 +741,10 @@ describe("failures that are not a refused certificate keep their retries (#6114)
 			);
 			// The earlier callbacks undici 6 and 7 dispatch with.
 			const legacy = observeWebSocketTransport();
+			assert.ok(legacy !== undefined);
 			outcomes.push((handler) => handler.onError?.(refused));
-			(legacy?.dispatcher as typeof answering).dispatch({}, { onConnect() {}, onHeaders() {}, onError() {} });
-			assert.equal(legacy?.failure(), refused);
+			(legacy.dispatcher as typeof answering).dispatch({}, { onConnect() {}, onHeaders() {}, onError() {} });
+			assert.equal(legacy.failure(), refused);
 		} finally {
 			for (const [key, defined, value] of saved) {
 				if (defined) globals[key] = value;

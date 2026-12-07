@@ -33,10 +33,11 @@ describe("GitHub Copilot classifiers", () => {
 			assert.equal(luna.contextWindow, 1000000);
 			assert.equal(luna.cost.input, 0.1);
 			assert.deepEqual(luna.input, ["text", "image"]);
-			assert.deepEqual(
-				(await models.getAvailableOfType("classifier", "github-copilot")).map((m) => m.id).sort(),
-				["gpt-6-luna-decisions", "microsoft-decision-1", "microsoft-decision-1.1"],
-			);
+			assert.deepEqual((await models.getAvailableOfType("classifier", "github-copilot")).map((m) => m.id).sort(), [
+				"gpt-6-luna-decisions",
+				"microsoft-decision-1",
+				"microsoft-decision-1.1",
+			]);
 
 			for (const model of [v1, v11]) {
 				const urls: string[] = [];
@@ -54,14 +55,19 @@ describe("GitHub Copilot classifiers", () => {
 							urls.push(String(input));
 							const headers = new Headers(init?.headers);
 							assert.ok(headers.get("editor-version"));
-							assert.equal(headers.get("copilot-integration-id"), oauth ? "vscode-chat" : "copilot-developer-cli");
+							assert.equal(
+								headers.get("copilot-integration-id"),
+								oauth ? "vscode-chat" : "copilot-developer-cli",
+							);
 							const body = JSON.parse(String(init?.body)) as { model?: string };
 							assert.equal(body.model, model.id);
 							return Response.json({ answers: { approved: { type: "noul", noul: 0.8 } } });
 						},
 					},
 				);
-				assert.deepEqual(urls, [`https://api.${oauth ? "enterprise" : "individual"}.githubcopilot.com/v1/systemone`]);
+				assert.deepEqual(urls, [
+					`https://api.${oauth ? "enterprise" : "individual"}.githubcopilot.com/v1/systemone`,
+				]);
 				assert.deepEqual(result.answers.approved, { type: "bool", probability: 0.8 }, JSON.stringify(result));
 			}
 		});

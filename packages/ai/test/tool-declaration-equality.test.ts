@@ -9,8 +9,16 @@ function tool(parameters: unknown, extra: Partial<Tool> = {}): Tool {
 
 describe("tool declaration equality", () => {
 	test("schemas that differ only in key order or set order are the same declaration", () => {
-		const left = { type: "object", properties: { a: { type: "string" }, b: { type: "number" } }, required: ["a", "b"] };
-		const right = { required: ["b", "a"], properties: { b: { type: "number" }, a: { type: "string" } }, type: "object" };
+		const left = {
+			type: "object",
+			properties: { a: { type: "string" }, b: { type: "number" } },
+			required: ["a", "b"],
+		};
+		const right = {
+			required: ["b", "a"],
+			properties: { b: { type: "number" }, a: { type: "string" } },
+			type: "object",
+		};
 		expect(declarationsEqual(tool(left), tool(right))).toBe(true);
 	});
 
@@ -51,9 +59,15 @@ describe("tool declaration equality", () => {
 
 	test("one comparison never decides another", () => {
 		const recorded = tool({ type: "object", properties: { path: { type: "string" } } });
-		expect(declarationsEqual(recorded, tool({ type: "object", properties: { path: { type: "string" } } }))).toBe(true);
-		expect(declarationsEqual(recorded, tool({ type: "object", properties: { path: { type: "number" } } }))).toBe(false);
-		expect(declarationsEqual(recorded, tool({ type: "object", properties: { path: { type: "string" } } }))).toBe(true);
+		expect(declarationsEqual(recorded, tool({ type: "object", properties: { path: { type: "string" } } }))).toBe(
+			true,
+		);
+		expect(declarationsEqual(recorded, tool({ type: "object", properties: { path: { type: "number" } } }))).toBe(
+			false,
+		);
+		expect(declarationsEqual(recorded, tool({ type: "object", properties: { path: { type: "string" } } }))).toBe(
+			true,
+		);
 	});
 
 	test("added tools are declared as stripped copies, not the executable tool", () => {
@@ -61,7 +75,9 @@ describe("tool declaration equality", () => {
 		const executable = { ...tool(schema), execute: () => undefined } as Tool;
 		const { toolsAdded, toolsRemoved } = getToolStateChanges([], [executable]);
 		expect(toolsRemoved).toEqual([]);
-		expect(toolsAdded).toEqual([{ name: "read", description: "Read a file", parameters: JSON.parse(JSON.stringify(schema)) }]);
+		expect(toolsAdded).toEqual([
+			{ name: "read", description: "Read a file", parameters: JSON.parse(JSON.stringify(schema)) },
+		]);
 		expect(toolsAdded[0]).not.toHaveProperty("execute");
 		expect(toolsAdded[0].parameters).not.toBe(schema);
 	});

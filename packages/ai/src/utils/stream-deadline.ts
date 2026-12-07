@@ -61,7 +61,10 @@ export interface StreamDeadlineHandle {
 	readonly signal: AbortSignal | undefined;
 	readonly abortedByDeadline: boolean;
 	abort(reason?: Error): void;
-	wrap<T, K extends T = never>(source: AsyncIterable<T>, isKeepAlive?: (item: T) => item is K): AsyncGenerator<Exclude<T, K>, void, undefined>;
+	wrap<T, K extends T = never>(
+		source: AsyncIterable<T>,
+		isKeepAlive?: (item: T) => item is K,
+	): AsyncGenerator<Exclude<T, K>, void, undefined>;
 	cleanup(): void;
 }
 
@@ -107,10 +110,11 @@ export function createStreamDeadline(
 			return abortedByDeadline;
 		},
 		abort,
-		wrap: (source, isKeepAlive) => withStreamDeadline(source, deadlineMs, abort, isKeepAlive, {
-			signal: combined.signal,
-			progress: output ? () => output.contentProgress : undefined,
-		}),
+		wrap: (source, isKeepAlive) =>
+			withStreamDeadline(source, deadlineMs, abort, isKeepAlive, {
+				signal: combined.signal,
+				progress: output ? () => output.contentProgress : undefined,
+			}),
 		cleanup: combined.cleanup,
 	};
 }

@@ -21,7 +21,9 @@ const context = normalizeContext({ messages: [{ role: "user", content: "hello", 
 const encoder = new TextEncoder();
 
 function chunk(content: string): Uint8Array {
-	return encoder.encode(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason: null }] })}\n\n`);
+	return encoder.encode(
+		`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content }, finish_reason: null }] })}\n\n`,
+	);
 }
 
 describe("provider stream content progress (#6790)", () => {
@@ -33,14 +35,23 @@ describe("provider stream content progress (#6790)", () => {
 		const final: AssistantMessage[] = [];
 		let feed: ReadableStreamDefaultController<Uint8Array> | undefined;
 		let closed = false;
-		const open = new ReadableStream<Uint8Array>({ start: (controller) => { feed = controller; }, cancel: () => { closed = true; } });
+		const open = new ReadableStream<Uint8Array>({
+			start: (controller) => {
+				feed = controller;
+			},
+			cancel: () => {
+				closed = true;
+			},
+		});
 		const result = stream(model, context, {
 			apiKey: "test-key",
 			maxRetries: 0,
 			streamDeadlineMs: 25,
 			fetch: async () => new Response(open, { headers: { "content-type": "text/event-stream" } }),
 			onResponse: () => resumed.resolve(),
-		}).result().then((message) => final.push(message));
+		})
+			.result()
+			.then((message) => final.push(message));
 		try {
 			await resumed.promise;
 			for (let i = 0; i < 6 && !closed; i++) {
@@ -49,7 +60,9 @@ describe("provider stream content progress (#6790)", () => {
 			}
 			if (content) {
 				assert.equal(final.length, 0, "a progressing stream was cut");
-				feed?.enqueue(encoder.encode('data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'));
+				feed?.enqueue(
+					encoder.encode('data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'),
+				);
 				feed?.close();
 				closed = true;
 				await result;

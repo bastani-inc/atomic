@@ -22,8 +22,8 @@ import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
 import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
-import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
 
 interface OpenRouterGeneratedImage {
 	image_url?: string | { url?: string };
@@ -62,7 +62,13 @@ export const generateImages: ImagesFunction<ImagesOptions> = async (
 			throw new Error(`No API key for provider: ${model.provider}`);
 		}
 		const retryTransport = ProviderRetryTransport.for(options);
-		const client = createClient(model, apiKey, options?.headers, retryTransport?.fetch ?? options?.fetch, options?.identity);
+		const client = createClient(
+			model,
+			apiKey,
+			options?.headers,
+			retryTransport?.fetch ?? options?.fetch,
+			options?.identity,
+		);
 		let params = buildParams(model, context);
 		const nextParams = await options?.onPayload?.(params, model);
 		if (nextParams !== undefined) {

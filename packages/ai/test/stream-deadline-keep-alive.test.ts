@@ -41,7 +41,12 @@ describe("stream deadline keep-alives (#4626)", () => {
 		let failure: unknown;
 		const iteration = collect(
 			withStreamDeadline(
-				arrivingAfter([["ping", 9], ["ping", 9], ["ping", 9], ["event", 9]]),
+				arrivingAfter([
+					["ping", 9],
+					["ping", 9],
+					["ping", 9],
+					["event", 9],
+				]),
 				25,
 				undefined,
 				isPing,

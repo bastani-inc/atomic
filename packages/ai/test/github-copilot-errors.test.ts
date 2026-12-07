@@ -1695,28 +1695,31 @@ describe("stream-ended-early diagnostics (#4626)", () => {
 		"ENETUNREACH",
 		"ENOTFOUND",
 		"EAI_AGAIN",
-	])("classifies bare runtime transport code %s as stream-ended-early after HTTP 200 and undefined before HTTP 200", (code) => {
-		const transportErr = Object.assign(new Error("other side closed"), { code });
+	])(
+		"classifies bare runtime transport code %s as stream-ended-early after HTTP 200 and undefined before HTTP 200",
+		(code) => {
+			const transportErr = Object.assign(new Error("other side closed"), { code });
 
-		const afterStart = classifyGitHubCopilotFailure(transportErr, {
-			modelId: "claude-opus-5.5",
-			api: "anthropic-messages",
-			stream: cutAfterMinutes(2),
-		});
+			const afterStart = classifyGitHubCopilotFailure(transportErr, {
+				modelId: "claude-opus-5.5",
+				api: "anthropic-messages",
+				stream: cutAfterMinutes(2),
+			});
 
-		assert.ok(afterStart instanceof GitHubCopilotStreamEndedEarlyError);
-		assert.equal(afterStart.code, "stream-ended-early");
-		assert.equal(afterStart.providerCode, undefined);
-		assert.equal(afterStart.durationMs, 120_000);
-		assert.equal(afterStart.startedContent, true);
-		assert.equal(afterStart.requestId, "req-snapshot");
-		assert.equal(afterStart.cause, transportErr);
+			assert.ok(afterStart instanceof GitHubCopilotStreamEndedEarlyError);
+			assert.equal(afterStart.code, "stream-ended-early");
+			assert.equal(afterStart.providerCode, undefined);
+			assert.equal(afterStart.durationMs, 120_000);
+			assert.equal(afterStart.startedContent, true);
+			assert.equal(afterStart.requestId, "req-snapshot");
+			assert.equal(afterStart.cause, transportErr);
 
-		const beforeStart = classifyGitHubCopilotFailure(transportErr, {
-			modelId: "claude-opus-5.5",
-			api: "anthropic-messages",
-		});
+			const beforeStart = classifyGitHubCopilotFailure(transportErr, {
+				modelId: "claude-opus-5.5",
+				api: "anthropic-messages",
+			});
 
-		assert.equal(beforeStart, undefined);
-	});
+			assert.equal(beforeStart, undefined);
+		},
+	);
 });

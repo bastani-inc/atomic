@@ -320,7 +320,6 @@ describe("strict model generation", () => {
 		);
 	});
 
-
 	it("still fails strict mode after exhausting transient model-catalog fetch retries", () => {
 		const result = runOpenRouterRetryFixture("transient-failure");
 

@@ -573,6 +573,8 @@ describe("Mistral HTTP transport", () => {
 		const message = await streamMistral(model, context, { apiKey: "test", fetch, timeoutMs: 5 }).result();
 
 		expect(message.stopReason).toBe("error");
-		expect(message.errorMessage).toBe("Mistral API error (503): Mistral error response body timed out after 5 milliseconds");
+		expect(message.errorMessage).toBe(
+			"Mistral API error (503): Mistral error response body timed out after 5 milliseconds",
+		);
 	});
 });

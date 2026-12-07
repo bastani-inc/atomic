@@ -86,15 +86,19 @@ describe("provider_response_failure diagnostic", () => {
 		},
 	);
 
-	it.each(["Anthropic", "OpenAI Completions", "OpenAI Responses", "OpenAI Codex", "Azure OpenAI Responses", "Mistral"])(
-		"%s records the HTTP status of a failed request (#4994)",
-		async (adapter) => {
-			const message = await TURNS[adapter](answering(503, { error: { message: "The model is overloaded." } }));
+	it.each([
+		"Anthropic",
+		"OpenAI Completions",
+		"OpenAI Responses",
+		"OpenAI Codex",
+		"Azure OpenAI Responses",
+		"Mistral",
+	])("%s records the HTTP status of a failed request (#4994)", async (adapter) => {
+		const message = await TURNS[adapter](answering(503, { error: { message: "The model is overloaded." } }));
 
-			assert.equal(message.stopReason, "error");
-			assert.deepEqual(responseFailureDetails(message), [{ status: 503 }]);
-		},
-	);
+		assert.equal(message.stopReason, "error");
+		assert.deepEqual(responseFailureDetails(message), [{ status: 503 }]);
+	});
 
 	it.each(Object.keys(TURNS))("%s records nothing for a failure with no HTTP response (#4994)", async (adapter) => {
 		const message = await TURNS[adapter](failingFetch);

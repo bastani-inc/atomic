@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
+import type { Content } from "@google/genai";
 import { describe, it } from "vitest";
 import { convertMessages } from "../src/api/google-shared.ts";
-import type { Content } from "@google/genai";
 import type { Context, Message, Model } from "../src/types.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 

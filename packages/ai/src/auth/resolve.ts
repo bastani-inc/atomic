@@ -286,7 +286,9 @@ function oauthRefreshFailure(
 function retainUsageObservationId(current: OAuthCredential, rotated: OAuthCredential): OAuthCredential {
 	if (current.usageObservationId === rotated.usageObservationId) return rotated;
 	const { usageObservationId: _staleId, ...tokens } = rotated;
-	return current.usageObservationId === undefined ? tokens : { ...tokens, usageObservationId: current.usageObservationId };
+	return current.usageObservationId === undefined
+		? tokens
+		: { ...tokens, usageObservationId: current.usageObservationId };
 }
 
 /** A token exchange that settles after its timeout already rotated the token server-side, so keep its result. */

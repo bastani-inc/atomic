@@ -14,8 +14,8 @@ import modelDataManifest from "./data/.manifest.json" with { type: "json" };
 import { deepseekProvider } from "./deepseek.ts";
 import { fireworksProvider } from "./fireworks.ts";
 import { githubCopilotProvider } from "./github-copilot.ts";
-import { googleDecisionsProvider } from "./google-decisions.ts";
 import { googleProvider } from "./google.ts";
+import { googleDecisionsProvider } from "./google-decisions.ts";
 import { googleVertexProvider } from "./google-vertex.ts";
 import { groqProvider } from "./groq.ts";
 import { huggingfaceProvider } from "./huggingface.ts";
@@ -49,7 +49,6 @@ import { xiaomiTokenPlanCnProvider } from "./xiaomi-token-plan-cn.ts";
 import { xiaomiTokenPlanSgpProvider } from "./xiaomi-token-plan-sgp.ts";
 import { zaiProvider } from "./zai.ts";
 import { zaiCodingCnProvider } from "./zai-coding-cn.ts";
-
 
 /** Providers present in the generated catalog. `KnownProvider` additionally
  * includes purely dynamic providers that have no static catalog entry. */

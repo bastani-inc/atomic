@@ -25,7 +25,12 @@ export function openaiSubscriptionModels<TApi extends Api>(models: readonly Mode
 			cost: withoutLongContextPricing(model.cost),
 			...(model.serviceTiers === undefined
 				? {}
-				: { serviceTiers: model.serviceTiers.map((tier) => ({ ...tier, cost: withoutLongContextPricing(tier.cost) })) }),
+				: {
+						serviceTiers: model.serviceTiers.map((tier) => ({
+							...tier,
+							cost: withoutLongContextPricing(tier.cost),
+						})),
+					}),
 		};
 	});
 }
