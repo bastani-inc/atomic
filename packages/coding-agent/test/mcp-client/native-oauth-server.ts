@@ -14,6 +14,29 @@ async function readBody(request: IncomingMessage): Promise<string> {
 	return Buffer.concat(chunks).toString("utf8");
 }
 
+/**
+ * The client a `client_secret_basic` endpoint accepts. `rfc6749` form-decodes each field as RFC 6749 §2.3.1 says;
+ * `as-sent` compares the fields as they arrive, as some authorization servers do.
+ */
+export interface BasicClient {
+	clientId: string;
+	clientSecret: string;
+	decoding: "rfc6749" | "as-sent";
+}
+
+function basicClientMatches(header: string | undefined, client: BasicClient): boolean {
+	if (!header?.startsWith("Basic ")) return false;
+	const credentials = Buffer.from(header.slice("Basic ".length), "base64").toString("utf8");
+	const colon = credentials.indexOf(":");
+	if (colon < 0) return false;
+	const decode = (field: string) =>
+		client.decoding === "rfc6749" ? (new URLSearchParams(`field=${field}`).get("field") ?? "") : field;
+	return (
+		decode(credentials.slice(0, colon)) === client.clientId &&
+		decode(credentials.slice(colon + 1)) === client.clientSecret
+	);
+}
+
 function json(response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
 	response.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(body));
 }
@@ -60,6 +83,25 @@ export async function startOAuthMcpServer(
 	let revocationAuthMethods: string[] | undefined;
 	let tokenAuthMethods = ["none"];
 	let acceptOther: ((token: string) => boolean) | undefined;
+	let basicClient: BasicClient | undefined;
+	const tokenAuthorizations: (string | null)[] = [];
+	/** The Basic credentials of refused requests, which `invalid_client` answers quote when `echoRefusedClients` is on. */
+	const refusedCredentials: string[] = [];
+	let echoRefused = false;
+	const rejectsClient = (request: IncomingMessage, response: ServerResponse): boolean => {
+		if (!basicClient || basicClientMatches(request.headers.authorization, basicClient)) return false;
+		refusedCredentials.push((request.headers.authorization ?? "").replace(/^Basic /, ""));
+		json(
+			response,
+			401,
+			{
+				error: "invalid_client",
+				...(echoRefused ? { error_description: `unknown client: ${refusedCredentials.join(", ")}` } : {}),
+			},
+			{ "www-authenticate": 'Basic realm="oauth"' },
+		);
+		return true;
+	};
 
 	const issueTokens = () => {
 		issued++;
@@ -163,6 +205,7 @@ export async function startOAuthMcpServer(
 					clientSecret: params.get("client_secret"),
 					authorization: request.headers.authorization ?? null,
 				});
+				if (rejectsClient(request, response)) return;
 				if (typeof revocation === "object") {
 					response.writeHead(307, { location: revocation.redirect }).end();
 					return;
@@ -188,6 +231,8 @@ export async function startOAuthMcpServer(
 					return;
 				}
 				const params = new URLSearchParams(await readBody(request));
+				tokenAuthorizations.push(request.headers.authorization ?? null);
+				if (rejectsClient(request, response)) return;
 				if (params.get("grant_type") === "authorization_code") {
 					const challenge = challenges.get(params.get("code") ?? "");
 					const verifier = createHash("sha256")
@@ -273,6 +318,19 @@ export async function startOAuthMcpServer(
 		acceptTokenAuth: (methods: string[]) => {
 			tokenAuthMethods = methods;
 		},
+		/**
+		 * The token and revocation endpoints answer `invalid_client` unless a request authenticates as `client` with
+		 * `client_secret_basic`; `undefined` accepts every request.
+		 */
+		requireBasicClient: (client: BasicClient | undefined) => {
+			basicClient = client;
+		},
+		/** `invalid_client` answers quote the Base64 Basic credentials of every request refused so far. */
+		echoRefusedClients: () => {
+			echoRefused = true;
+		},
+		/** The `Authorization` header of each token request, in the order they arrived. */
+		tokenAuthorizations,
 		/** The client authentication methods the metadata advertises for its revocation endpoint. */
 		acceptRevocationAuth: (methods: string[] | undefined) => {
 			revocationAuthMethods = methods;
