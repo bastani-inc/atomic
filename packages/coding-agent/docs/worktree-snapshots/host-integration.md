@@ -196,7 +196,7 @@ A save with `--scan-secrets-file` that would also upload a new base refuses with
 
 ### Attach a virtual machine's disk
 
-A host that runs worktrees in virtual machines restores a generation into the disk image of a virtual machine, which the mount helper attaches to it, instead of into a slot's folder:
+If your host runs worktrees in virtual machines, restore a generation into a virtual machine's disk image, which the mount helper attaches to the machine, instead of into a slot's folder. You need a mount helper that answers `attach-disk`, its images and slots folders, and the signed record it checks for the generation.
 
 1. Restore the generation into the disk image and have the helper attach it:
 
@@ -204,9 +204,16 @@ A host that runs worktrees in virtual machines restores a generation into the di
    atomic snapshots host restore --attach-disk --chain CHAIN_ID --image HELPER_IMAGE_DIR/IMAGE_ID.img --expect RECORD_FILE --expect-generation GENERATION --json
    ```
 
-- The image is built as for a slot: from the generation's base and its changes, with the same `--expect`, `--expect-generation`, `--head-must-be` and `--expect-base` checks and the same refusals and exit codes. Then the helper is asked to attach it as the virtual machine's disk: `attach-disk` with the image ID, the generation and the record, and no slot. Nothing is mounted on the host, and no folder is made.
-- `--attach-disk` needs a mount helper, `--image` in its images folder and `--expect`; `--into` is a usage error.
-- Atomic keeps its record of the disk (its chain and generation) as the helper slot named by the image ID, without making or reading that slot's folder, so it needs `--mount-helper-slot-dir`. Settings are read once, where the command runs, and never from that slot's folder, so the helper checked before anything happens is the one asked to attach the disk. Save the disk with `atomic snapshots host save --worktree HELPER_SLOT_DIR/IMAGE_ID.root --image HELPER_IMAGE_DIR/IMAGE_ID.img`.
+   Confirm that the output has `"status": "restored"` and `attachedDisk.resumesFromMemory`.
+
+Replace `IMAGE_ID` with the name your helper gave the virtual machine's disk image. The other placeholders are as in [Run the host steps from the CLI](#run-the-host-steps-from-the-cli).
+
+What the restore does:
+
+- Atomic builds the image as for a slot: from the generation's base and its changes, with the same `--expect`, `--expect-generation`, `--head-must-be`, and `--expect-base` checks, and the same refusals and exit codes. Then it asks the helper to attach the image as the virtual machine's disk: `attach-disk` with the image ID, the generation, and the record, and no slot. Atomic mounts nothing on the host and makes no folder.
+- `--attach-disk` needs a mount helper, `--image` in its images folder, and `--expect`; `--into` is a usage error.
+- Atomic keeps its record of the disk (its chain and generation) as the helper slot named by the image ID, without making or reading that slot's folder, so it needs `--mount-helper-slot-dir`. Atomic reads the settings once, where the command runs, and never from that slot's folder, so the helper it checks before anything happens is the one it asks to attach the disk.
+- To save the disk later, run `atomic snapshots host save --worktree HELPER_SLOT_DIR/IMAGE_ID.root --image HELPER_IMAGE_DIR/IMAGE_ID.img`.
 - The report (`--json`) carries `attachedDisk: { resumesFromMemory }`: whether the helper also verified a memory snapshot of the virtual machine, so it resumes its running programs rather than booting the disk.
 
 ### Mount helper slots
