@@ -33,7 +33,7 @@ release-check/
 When a directory contains `SKILL.md`, Atomic treats that directory as one skill root and stops recursing inside it. Markdown files under `references/` are never mistaken for separate skills, and subdirectories can't declare nested skills.
 
 <Note>
-You can also save a single-file skill directly inside `~/.atomic/agent/skills/<name>.md` or `.atomic/skills/<name>.md`. Always set `name:` in frontmatter so standalone files don't default to `skills` and collide. In `~/.agents/skills/` and `.agents/skills/`, Atomic ignores root `.md` files—put each skill in its own subdirectory with `SKILL.md`.
+You can also save a single-file skill directly inside `~/.atomic/agent/skills/SKILL_NAME.md` or `.atomic/skills/SKILL_NAME.md`. Always set `name:` in frontmatter so standalone files don't default to `skills` and collide. In `~/.agents/skills/` and `.agents/skills/`, Atomic ignores root `.md` files—put each skill in its own subdirectory with `SKILL.md`.
 </Note>
 
 ## Create your first skill
@@ -99,7 +99,7 @@ Quote any `description` value that contains a colon followed by a space (for exa
 
 Follow these conventions so your skill works from any working directory and stays portable across machines:
 
-- **Reference documents:** Write relative paths from the skill folder in prose, such as `references/error-codes.md`. When Atomic loads a skill, it prepends `Base directory for this skill: skill://<name>/`, so the model opens supporting files at `skill://<name>/references/error-codes.md` without an absolute filesystem path (see [Skill addresses](/skills#skill-addresses)).
+- **Reference documents:** Write relative paths from the skill folder in prose, such as `references/error-codes.md`. When Atomic loads a skill, it prepends `Base directory for this skill: skill://SKILL_NAME/`, so the model opens supporting files at `skill://SKILL_NAME/references/error-codes.md` without an absolute filesystem path (see [Skill addresses](/skills#skill-addresses)).
 - **Helper scripts:** Invoke scripts with unquoted `skill://` paths—such as `bash skill://release-check/scripts/validate.sh` or `node skill://release-check/scripts/check.js`—so they resolve regardless of the working directory. Make scripts executable (`chmod +x`) or run them with an explicit interpreter (`bash`, `node`, or `python3`).
 
 ## Write effective instructions
@@ -168,7 +168,7 @@ Replace the following:
 - `PAGE_URL`: the full `https://` address to extract.
 ````
 
-## Troubleshooting
+## Troubleshoot skill authoring {#troubleshooting}
 
 The following table covers common problems when authoring a skill:
 
