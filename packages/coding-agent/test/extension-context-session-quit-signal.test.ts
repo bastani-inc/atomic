@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
 import { test, vi } from "vitest";
+import { getExtensionContextQuitSignal } from "../src/core/extensions/runner-context.js";
 import { createHarness } from "./suite/harness.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
 
@@ -8,7 +9,7 @@ test("an extension's session quit signal aborts as the session starts to quit, b
 	let atShutdown: boolean | undefined;
 	const watcher = (atomic: ExtensionAPI) => {
 		atomic.on("session_shutdown", (_event, ctx: ExtensionContext) => {
-			atShutdown = ctx.getCurrentSessionQuitSignal?.()?.aborted;
+			atShutdown = getExtensionContextQuitSignal(ctx)?.aborted;
 		});
 	};
 	const loader = createTestResourceLoader({ extensionsResult: await createTestExtensionsResult([watcher]) });
@@ -16,7 +17,7 @@ test("an extension's session quit signal aborts as the session starts to quit, b
 	try {
 		await harness.session.bindExtensions({});
 		const ctx = harness.session.extensionRunner.createContext();
-		const quit = ctx.getCurrentSessionQuitSignal?.();
+		const quit = getExtensionContextQuitSignal(ctx);
 		assert.ok(quit, "the context offers the session's quit signal");
 		assert.equal(quit.aborted, false);
 		let atTaskClose: boolean | undefined;
@@ -46,7 +47,7 @@ test("a reload doesn't abort an extension's session quit signal, and a later qui
 	try {
 		await harness.session.bindExtensions({});
 		const ctx = harness.session.extensionRunner.createContext();
-		const quit = ctx.getCurrentSessionQuitSignal?.();
+		const quit = getExtensionContextQuitSignal(ctx);
 		assert.ok(quit);
 		await assert.rejects(harness.session.reload(), /candidate rejected/);
 		assert.equal(quit.aborted, false);

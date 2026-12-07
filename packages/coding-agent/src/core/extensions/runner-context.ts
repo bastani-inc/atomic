@@ -138,6 +138,20 @@ export function getExtensionContextOwner(context: object): object {
 	return contextOwners.get(context) ?? context;
 }
 
+// Private host/builtin bridge, also read by intercom/context-quit-signal.ts: the owning session's quit signal, which
+// aborts as its quit begins, before it closes its tasks and runs `session_shutdown` handlers, and not on a reload.
+const CONTEXT_QUIT_SIGNALS_KEY = Symbol.for("atomic-coding-agent/extension-context-quit-signals@1");
+const contextQuitSignalBag = globalThis as typeof globalThis & {
+	[CONTEXT_QUIT_SIGNALS_KEY]?: WeakMap<object, () => AbortSignal | undefined>;
+};
+contextQuitSignalBag[CONTEXT_QUIT_SIGNALS_KEY] ??= new WeakMap<object, () => AbortSignal | undefined>();
+const contextQuitSignals = contextQuitSignalBag[CONTEXT_QUIT_SIGNALS_KEY];
+
+/** The quit signal of the session that owns `context`, or undefined when its host offers none. */
+export function getExtensionContextQuitSignal(context: object): AbortSignal | undefined {
+	return contextQuitSignals.get(context)?.();
+}
+
 type ContextEffect = () => void | Promise<void>;
 export type ExtensionContextEffectPhase = "start" | "commit";
 type ContextPublication = (effect: ContextEffect, phase: ExtensionContextEffectPhase) => void;
@@ -246,7 +260,6 @@ export function createExtensionContext(source: ExtensionContextSource, owner: ob
 	const context: ExtensionContext = {
 		sessionSignal: source.getSessionSignal(),
 		getCurrentSessionSignal: () => source.getSessionSignal(),
-		getCurrentSessionQuitSignal: () => source.getSessionQuitSignal?.(),
 		getChildSessionOptions: (options) => {
 			source.assertActive();
 			source.assertAction?.();
@@ -440,6 +453,7 @@ export function createExtensionContext(source: ExtensionContextSource, owner: ob
 			: {}),
 	};
 	contextOwners.set(context, owner);
+	contextQuitSignals.set(context, () => source.getSessionQuitSignal?.());
 	return context;
 }
 
@@ -488,5 +502,6 @@ export function createExtensionCommandContext(
 		return source.reload();
 	};
 	contextOwners.set(context, owner);
+	contextQuitSignals.set(context, () => source.getSessionQuitSignal?.());
 	return context;
 }

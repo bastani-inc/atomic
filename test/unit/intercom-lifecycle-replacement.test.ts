@@ -7,8 +7,15 @@ import { sleep } from "../helpers/runtime.js";
 interface TestContext {
 	sessionManager: { getSessionId(): string };
 	model: { id: string };
-	getCurrentSessionQuitSignal?(): AbortSignal;
 }
+
+// As the host's runner context does: the private bridge a context's quit signal is read through.
+const QUIT_SIGNALS_KEY = Symbol.for("atomic-coding-agent/extension-context-quit-signals@1");
+const quitSignalBag = globalThis as typeof globalThis & {
+	[QUIT_SIGNALS_KEY]?: WeakMap<object, () => AbortSignal | undefined>;
+};
+quitSignalBag[QUIT_SIGNALS_KEY] ??= new WeakMap();
+const quitSignals = quitSignalBag[QUIT_SIGNALS_KEY];
 type Handler = (event: Record<string, never>, ctx: TestContext) => void | Promise<void>;
 
 function fixture(disconnectRejects = false) {
@@ -80,11 +87,11 @@ function fixture(disconnectRejects = false) {
 		},
 	};
 	registerIntercomLifecycle(pi as never, deps as never);
-	const ctx = (id: string, quit?: AbortSignal): TestContext => ({
-		sessionManager: { getSessionId: () => id },
-		model: { id: "model" },
-		...(quit === undefined ? {} : { getCurrentSessionQuitSignal: () => quit }),
-	});
+	const ctx = (id: string, quit?: AbortSignal): TestContext => {
+		const context = { sessionManager: { getSessionId: () => id }, model: { id: "model" } };
+		if (quit !== undefined) quitSignals.set(context, () => quit);
+		return context;
+	};
 	const connect = async () => {
 		const next = {
 			id: sessionId ?? "missing",
@@ -176,6 +183,15 @@ describe("intercom lifecycle replacement", () => {
 		await emit(current, "session_shutdown", current.ctx("A", quit.signal));
 		quit.abort();
 		assert.equal(client.leavings, 0);
+	});
+
+	test("on a host that offers no quit signal, the session leaves at shutdown as before", async () => {
+		const current = fixture();
+		await emit(current, "session_start", current.ctx("A"));
+		const client = await current.connect();
+		await emit(current, "session_shutdown", current.ctx("A"));
+		assert.equal(client.leavings, 0);
+		assert.equal(client.disconnects, 1);
 	});
 
 	test("idle lifecycle keeps the normal flush grace period for terminal barriers", async () => {

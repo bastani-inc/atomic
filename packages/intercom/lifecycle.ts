@@ -2,6 +2,7 @@ import { reportOwnedIntercomDiagnostic } from "./diagnostics.js";
 import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
 import type { IntercomClient } from "./broker/client.js";
 import type { IntercomConfig } from "./config.js";
+import { getExtensionContextQuitSignal } from "./context-quit-signal.js";
 import { buildPresenceIdentity } from "./intercom-utils.js";
 import type { InboundIdleQueue } from "./inbound-idle-queue.js";
 import type { ReplyTracker } from "./reply-tracker.js";
@@ -90,7 +91,7 @@ export function registerIntercomLifecycle(atomic: ExtensionAPI, deps: LifecycleD
     stopWatchingQuit?.();
     stopWatchingQuit = undefined;
     // A host from before this signal doesn't offer it: its senders keep the whole wait, as before.
-    const quit = (ctx as { getCurrentSessionQuitSignal?: () => AbortSignal | undefined }).getCurrentSessionQuitSignal?.();
+    const quit = getExtensionContextQuitSignal(ctx);
     if (quit === undefined) return;
     const leaving = () => {
       stopWatchingQuit = undefined;
