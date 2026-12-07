@@ -1,8 +1,9 @@
 # Package split: mutation-testing changes that can't change behaviour
 
 Mutation testing changes one piece of code at a time and checks that some test fails. This file lists, one line each, the
-changes to the package split scripts that no test can catch because they can't change what the split writes, with the
-reason. Paths are under `packages/coding-agent/scripts/`.
+changes to the package split scripts that no test can catch, with the reason. Most can't change what the split writes;
+where one changes only a `retired.json` the release's checks refuse, or only a gate's text and not what it does, the
+entry says so. Paths are under `packages/coding-agent/scripts/`.
 
 ## Startup file groups (`split-dist-names.mjs`)
 
@@ -67,3 +68,12 @@ One change differs only for a `retired.json` that the release's export check ref
   `dist/` but has `dist/` further on. Every key in this package's `retired.json` starts with `dist/`, and
   `scripts/in-place-update-exports.mjs` matches retired keys against the records' `dist/` paths, so a release whose
   `retired.json` has such a key fails that check whatever the split wrote.
+
+## Gates (`in-place-update-gate.mjs`)
+
+Two changes alter the text of a gate at the top of `dist` but not what it does:
+
+- in-place-update-gate.mjs retiredGateSource: changing the root `"./"` to `""`, or `depth === 0` to `false` (which
+  gives `"../".repeat(0)`, also `""`), makes the gate read the running release's files from `new URL("", import.meta.url)`,
+  the gate's own URL. Paths resolve against it as against its folder, `dist`, so the gate finds the same files and names
+  the same application; only the key under which the process keeps what it found changes, and each key finds the same.

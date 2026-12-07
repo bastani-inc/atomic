@@ -530,10 +530,18 @@ test(
 		const { nodeModules } = installedLayout();
 		const build = join(dirname(nodeModules), "retired-modules");
 		compiledPackage(build);
+		// The gate names the application of the release that is running, which it reads from that release's files.
+		const manifest = JSON.parse(fs.readFileSync(join(build, "package.json"), "utf8")) as {
+			version: string;
+			atomicConfig: { name: string };
+		};
+		manifest.atomicConfig.name = "retiredgates";
+		fs.writeFileSync(join(build, "package.json"), JSON.stringify(manifest));
 		// 0.10.4 imports a module by its own path and another by the path of its code; 0.10.5 guards its own imports.
 		recordOnDemandImports(build, "0.10.4", {
 			"dist/core/retired-probe.js": ["zValue", "retiredValue", "default"],
 			"dist/core/retired-alias.impl.js": ["aliasValue"],
+			"dist/retired-top.js": ["topValue"],
 		});
 		const guarded = JSON.parse(
 			fs.readFileSync(join(build, "in-place-update", "0.10.4.json"), "utf8"),
@@ -554,15 +562,21 @@ test(
 			"dist/core/retired-alias.js",
 			"dist/core/retired-guarded.js",
 			"dist/core/retired-unnamed.js",
+			"dist/retired-top.js",
 		]);
 
 		const split = spawnSync(process.execPath, [join(build, "scripts", "split-dist.mjs")], { encoding: "utf8" });
 		assert.equal(split.status, 0, split.stderr);
 
 		assert.ok(!fs.existsSync(join(build, "dist", "core", "retired-guarded.js")), "a guarded release gets no file");
-		const version = (JSON.parse(fs.readFileSync(join(build, "package.json"), "utf8")) as { version: string }).version;
+		const version = manifest.version;
 		const gates: Record<string, string> = {};
-		for (const path of ["core/retired-probe.js", "core/retired-alias.impl.js", "core/retired-unnamed.js"]) {
+		for (const path of [
+			"core/retired-probe.js",
+			"core/retired-alias.impl.js",
+			"core/retired-unnamed.js",
+			"retired-top.js",
+		]) {
 			gates[path] = fs.readFileSync(join(build, "dist", path), "utf8");
 			// The checks that read dist skip a gate by its first line, which says the build wrote it; the next says why.
 			assert.ok(
@@ -595,6 +609,7 @@ test(
 					["core/retired-probe.js", "import probe, { retiredValue } from"],
 					["core/retired-alias.impl.js", "import { aliasValue } from"],
 					["core/retired-unnamed.js", "import"],
+					["retired-top.js", "import { topValue } from"],
 				]) {
 					const url = ${JSON.stringify(pathToFileURL(join(build, "dist")).href)} + "/" + file;
 					const importer = "data:text/javascript," + encodeURIComponent(imports + " " + JSON.stringify(url) + ";");
@@ -610,11 +625,12 @@ test(
 		);
 		assert.equal(imported.status, 0, imported.stderr);
 		const lines = imported.stdout.trim().split("\n");
-		assert.equal(lines.length, 3, imported.stdout);
+		assert.equal(lines.length, 4, imported.stdout);
+		// A gate in dist or in a folder under it finds the running release's files from dist, so it names its application.
 		for (const line of lines)
 			assert.match(
 				line,
-				/^core\/retired-[a-z.]+\.js: Error: atomic was updated to .+ while this session was running; restart it to keep using /,
+				/^(core\/)?retired-[a-z.]+\.js: Error: retiredgates was updated to .+ while this session was running; restart it to keep using /,
 			);
 	},
 	LAYOUT_TIMEOUT_MS,
