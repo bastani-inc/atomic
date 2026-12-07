@@ -93,7 +93,7 @@ Atomic dispatches stdin frames across two lanes so cancellations and extension U
 
 Because the first sequential frame starts synchronously before the next line is read, a follow-up interrupt sent immediately after a command can't overtake the command's initialization.
 
-A concurrent command doesn't wait for earlier ordinary commands. `find_queued_messages` reads the session store as it is when the lookup runs, so it can run before an earlier `prompt` saves its message or before an earlier `switch_session` loads another session. If the lookup must see what an earlier command did, wait for that command's response before you send the lookup.
+A concurrent command doesn't wait for earlier ordinary commands. `find_queued_messages` reads the session store as it is when the lookup runs, so it can run before an earlier `switch_session` loads another session: wait for that command's response before you look up the new session. A `prompt` response confirms only the prompt's preflight, not that its message was saved, so waiting for it doesn't make a lookup find that message saved.
 
 ### Frame format and line delimiters {#framing-rules}
 
