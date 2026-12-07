@@ -36,6 +36,10 @@ export function createProcessLoginTerminal(onInterrupt: () => void): LoginTermin
 const ESC = "\u001b";
 /** Characters that end or cancel the prompt; no key's escape sequence contains them. */
 const PROMPT_CONTROLS = /[\r\n\u0003\u0004]/;
+/** Ctrl+C and Ctrl+D, which cancel the prompt. */
+const PROMPT_CANCELS = /[\u0003\u0004]/;
+/** How long an ESC that ends a read waits for the rest of its sequence: StdinBuffer's own wait for one. */
+const HELD_ESC_MS = 50;
 
 function readSecret(message: string, signal: AbortSignal, onInterrupt: () => void): Promise<string> {
 	const stdin = process.stdin;
@@ -51,6 +55,7 @@ function readSecret(message: string, signal: AbortSignal, onInterrupt: () => voi
 			if (settled) return;
 			settled = true;
 			stdin.off("data", onData);
+			clearTimeout(heldEscTimer);
 			keys.destroy();
 			keys.removeAllListeners();
 			stdin.off("end", interrupt);
@@ -94,12 +99,26 @@ function readSecret(message: string, signal: AbortSignal, onInterrupt: () => voi
 		});
 		keys.on("paste", type);
 		// A read that ends in ESC can end inside a key's sequence, such as Alt with an arrow key, whose rest comes in the
-		// next read. An ESC on its own is ignored here, so the last one waits for that read with no time limit.
+		// next read: the ESC waits for that read. One that comes later is typed as it is, after the Escape key, which is
+		// ignored.
 		let heldEsc = false;
+		let heldEscTimer: ReturnType<typeof setTimeout> | undefined;
 		const onData = (data: Buffer) => {
+			clearTimeout(heldEscTimer);
 			const read = (heldEsc ? ESC : "") + data.toString("utf8");
-			heldEsc = read.endsWith(ESC);
-			keys.process(heldEsc ? read.slice(0, -1) : read);
+			const endsInEsc = read.endsWith(ESC);
+			keys.process(endsInEsc ? read.slice(0, -1) : read);
+			if (settled) return;
+			// Inside a bracketed paste StdinBuffer finds a split end marker itself, and the ESC must not be dropped.
+			heldEsc = endsInEsc && !keys.pasting;
+			if (endsInEsc && !heldEsc) keys.process(ESC);
+			if (heldEsc) {
+				heldEscTimer = setTimeout(() => {
+					heldEsc = false;
+				}, HELD_ESC_MS);
+			}
+			// StdinBuffer keeps a bracketed paste until its end arrives; Ctrl+C or Ctrl+D while one is unfinished still cancels.
+			if (keys.pasting && PROMPT_CANCELS.test(read)) interrupt();
 		};
 		stdin.setRawMode(true);
 		stdin.on("data", onData);

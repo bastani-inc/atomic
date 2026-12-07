@@ -259,13 +259,42 @@ describe("auth terminal secrets", () => {
 		assert.equal(await secret, "sk-paste");
 	});
 
-	test("the Escape key is ignored and what a later read brings is kept", async () => {
+	test("the Escape key is ignored and a later read is typed as it is, even when it would continue a key's sequence", async () => {
 		const { input, controller, terminal } = setup();
 		const secret = terminal.secret("API key: ", controller.signal);
 		input.write("sk-\u001b");
-		await new Promise((resolve) => setTimeout(resolve, 50));
-		input.write("abc\r");
-		assert.equal(await secret, "sk-abc");
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		input.write("Opass\r");
+		assert.equal(await secret, "sk-Opass");
+	});
+
+	test("a bracketed paste whose end marker is split after its ESC ends however late the rest arrives", async () => {
+		const { input, controller, terminal } = setup();
+		const secret = terminal.secret("API key: ", controller.signal);
+		input.write("\u001b[200~sk-paste\u001b");
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		input.write("[201~\r");
+		const outcome = await Promise.race([
+			secret,
+			new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_000)),
+		]);
+		assert.equal(outcome, "sk-paste");
+	});
+
+	test("Ctrl+C during a bracketed paste whose end has not arrived still interrupts the login", async () => {
+		const { input, controller, interrupt, terminal } = setup();
+		const secret = terminal.secret("API key: ", controller.signal);
+		input.write("\u001b[200~sk-");
+		input.write("\u0003");
+		const outcome = await Promise.race([
+			secret.then(
+				() => "resolved",
+				(error) => (error === controller.signal.reason ? "interrupted" : error),
+			),
+			new Promise((resolve) => setTimeout(() => resolve("still waiting"), 1_000)),
+		]);
+		assert.equal(outcome, "interrupted");
+		assert.equal(interrupt.mock.calls.length, 1);
 	});
 
 	test("Ctrl+C after an unfinished key sequence still interrupts the login", async () => {
