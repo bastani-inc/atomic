@@ -5003,8 +5003,8 @@ export function detachCopyCommand(
 function windowsDetachCopyScript(imagePath: string, folder: string): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
-		`$img = ${psEscapeSingle(imagePath)}`,
-		`$mp = ${psEscapeSingle(windowsFolder(folder))}`,
+		`$img = ${powershellLiteral(imagePath)}`,
+		`$mp = ${powershellLiteral(windowsFolder(folder))}`,
 		// Checked again here, right before anything changes: one image record, attached, on one disk Windows reports
 		// read-only.
 		"$imgs = @(Get-DiskImage -ImagePath $img)",
@@ -5100,7 +5100,7 @@ export async function detachLeftoverReadOnlyCopy(
 			]);
 		// A lookup that fails is not "not attached": only a definite answer counts.
 		const state = await powershell(
-			`$ErrorActionPreference = 'Stop'; $img = ${psEscapeSingle(imagePath)}; if (-not (Test-Path -LiteralPath $img)) { 'MISSING' } else { $a = (Get-DiskImage -ImagePath $img).Attached; if ($a -isnot [bool]) { 'UNKNOWN' } elseif (-not $a) { 'DETACHED' } elseif ((Get-DiskImage -ImagePath $img | Get-Disk).IsReadOnly -eq $true) { 'ATTACHED' } else { 'WRITABLE' } }`,
+			`$ErrorActionPreference = 'Stop'; $img = ${powershellLiteral(imagePath)}; if (-not (Test-Path -LiteralPath $img)) { 'MISSING' } else { $a = (Get-DiskImage -ImagePath $img).Attached; if ($a -isnot [bool]) { 'UNKNOWN' } elseif (-not $a) { 'DETACHED' } elseif ((Get-DiskImage -ImagePath $img | Get-Disk).IsReadOnly -eq $true) { 'ATTACHED' } else { 'WRITABLE' } }`,
 		);
 		const answer = state.stdout.trim().split(/\r?\n/u).at(-1);
 		// A copy a restore attached is read-only; one attached writable is something else, left as it is.
@@ -7312,10 +7312,10 @@ async function windowsProgramsUsingWorktree(mountPoint: string, heldFiles: reado
 	const mp = mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`;
 	const script = [
 		"$ErrorActionPreference = 'Stop'",
-		`$mp = ${psEscapeSingle(mp)}`,
-		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_VOLUME_HELPER_SOURCE)}`,
+		`$mp = ${powershellLiteral(mp)}`,
+		`Add-Type -TypeDefinition ${powershellLiteral(WINDOWS_VOLUME_HELPER_SOURCE)}`,
 		"$found = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($mp, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [string]$_.ProcessId + [char]9 + $_.Name })",
-		`$files = @([AtomicWorktreeVolume]::RecentFiles($mp.TrimEnd('\\'), 1000)) + @(${heldFiles.length === 0 ? "" : heldFiles.map(psEscapeSingle).join(", ")})`,
+		`$files = @([AtomicWorktreeVolume]::RecentFiles($mp.TrimEnd('\\'), 1000)) + @(${heldFiles.length === 0 ? "" : heldFiles.map(powershellLiteral).join(", ")})`,
 		"$found += @([AtomicWorktreeVolume]::Holders([string[]]$files))",
 		"$found | Select-Object -Unique | ForEach-Object { 'HOLDER' + [char]9 + $_ }",
 	].join("; ");
