@@ -252,6 +252,43 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 		);
 	}, 120_000);
 
+	test("while it runs, a restore repeats its latest progress on a timer", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-restore-heartbeat-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const a = machineIn(root, store, "a");
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+		const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+		writeBlock(init.imagePath, 1, 0x11);
+		const saved = await saveSnapshot({ ...a, chain: "c1" });
+		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+
+		vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+		try {
+			const events: SnapshotRestoreProgress[] = [];
+			let waited = false;
+			const restored = await restoreSnapshot({
+				...machineIn(root, store, "b"),
+				chain: "c1",
+				onProgress: (progress) => {
+					events.push(progress);
+					// The apply step takes as long as the heartbeat: the same progress is reported again.
+					if (progress.phase === "apply" && !waited) {
+						waited = true;
+						vi.advanceTimersByTime(4_000);
+					}
+				},
+			});
+			assert.equal(restored.status, "restored");
+			const applying = events.findIndex((progress) => progress.phase === "apply");
+			assert.ok(applying >= 0);
+			assert.deepEqual(events[applying + 1], events[applying]);
+		} finally {
+			vi.useRealTimers();
+		}
+	}, 120_000);
+
 	test("a restore reports no progress once it has returned", async () => {
 		const root = mkdtempSync(join(tmpdir(), "snap-restore-progress-"));
 		roots.push(root);
