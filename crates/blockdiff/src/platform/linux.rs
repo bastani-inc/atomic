@@ -681,6 +681,27 @@ pub fn create_diff_metadata(
 	max_target_bytes: Option<u64>,
 	range_budget: Option<RangeBudget>,
 ) -> Result<CreateResult, BlockdiffError> {
+	create_diff_metadata_with_base(
+		bdiff_output,
+		target_path,
+		base_path.map(crate::DiffBase::Path),
+		require_shared_with_base,
+		verify,
+		max_target_bytes,
+		range_budget,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_diff_metadata_with_base(
+	bdiff_output: &Path,
+	target_path: &Path,
+	base: Option<crate::DiffBase<'_>>,
+	require_shared_with_base: bool,
+	verify: bool,
+	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
+) -> Result<CreateResult, BlockdiffError> {
 	let mut target = File::open(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
 	})?;
@@ -689,7 +710,7 @@ pub fn create_diff_metadata(
 		&mut target,
 		target_path,
 		false,
-		base_path,
+		base,
 		require_shared_with_base,
 		verify,
 		max_target_bytes,
@@ -712,12 +733,37 @@ pub fn create_diff_metadata_from_file(
 	max_target_bytes: Option<u64>,
 	range_budget: Option<RangeBudget>,
 ) -> Result<CreateResult, BlockdiffError> {
+	create_diff_metadata_from_file_with_base(
+		bdiff_output,
+		target,
+		target_label,
+		is_fd_only,
+		base_path.map(crate::DiffBase::Path),
+		require_shared_with_base,
+		verify,
+		max_target_bytes,
+		range_budget,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_diff_metadata_from_file_with_base(
+	bdiff_output: &Path,
+	target: &mut File,
+	target_label: &Path,
+	is_fd_only: bool,
+	base: Option<crate::DiffBase<'_>>,
+	require_shared_with_base: bool,
+	verify: bool,
+	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
+) -> Result<CreateResult, BlockdiffError> {
 	create_diff_metadata_from_file_with_cache(
 		bdiff_output,
 		target,
 		target_label,
 		is_fd_only,
-		base_path,
+		base,
 		require_shared_with_base,
 		verify,
 		max_target_bytes,
@@ -726,20 +772,20 @@ pub fn create_diff_metadata_from_file(
 	)
 }
 
-/// Measures the `.bdiff` [`create_diff_metadata_from_file`] would write for `target` against `base_path`, from the two
+/// Measures the `.bdiff` [`create_diff_metadata_from_file`] would write for `target` against `base`, from the two
 /// files' extent maps alone: nothing is read from either file and nothing is written. Needs Linux XFS (`reflink=1`) or
 /// btrfs, as the metadata-only engine does; holes and a size change count as changed.
-pub fn measure_diff_metadata(
+pub fn measure_diff_metadata_with_base(
 	target: &mut File,
 	target_label: &Path,
 	is_fd_only: bool,
-	base_path: &Path,
+	base: crate::DiffBase<'_>,
 ) -> Result<crate::MeasureResult, BlockdiffError> {
 	let plan = plan_diff_metadata(
 		target,
 		target_label,
 		is_fd_only,
-		Some(base_path),
+		Some(base),
 		false,
 		None,
 		None,
@@ -770,7 +816,7 @@ pub(crate) fn create_diff_metadata_cold_for_test(
 		&mut target,
 		target_path,
 		false,
-		base_path,
+		base_path.map(crate::DiffBase::Path),
 		require_shared_with_base,
 		verify,
 		None,
@@ -796,7 +842,7 @@ fn plan_diff_metadata(
 	target: &mut File,
 	target_path: &Path,
 	is_fd_only: bool,
-	base_path: Option<&Path>,
+	base: Option<crate::DiffBase<'_>>,
 	require_shared_with_base: bool,
 	max_target_bytes: Option<u64>,
 	output_dir: Option<&Path>,
@@ -852,8 +898,13 @@ fn plan_diff_metadata(
 	{
 		outcome = probe_device_cow_divergence(out_dir, target_meta.dev(), target_fs.magic, cache);
 	}
+	let base_probe_path = match &base {
+		Some(crate::DiffBase::Path(bp)) => Some(*bp),
+		Some(crate::DiffBase::File(_, label)) => Some(*label),
+		None => None,
+	};
 	if !matches!(outcome, CowProbeOutcome::Measured(f) if f.rewrite_verified)
-		&& let Some(bp) = base_path
+		&& let Some(bp) = base_probe_path
 	{
 		let base_dir = crate::atomic_file::parent_dir_of(bp);
 		if let Ok(base_dir_meta) = std::fs::metadata(base_dir)
@@ -878,32 +929,45 @@ fn plan_diff_metadata(
 	check_unsafe_fiemap_flags(&target_raw, target_size)?;
 	let target_extents = raw_to_extents(&target_raw);
 
-	let (base_size, base_extents, shared_extents_found) = if let Some(bp) = base_path {
-		let base = File::open(bp).map_err(|err| {
-			BlockdiffError::io(format!("Failed to open base file '{}'", bp.display()), err)
-		})?;
-		let base_meta = base.metadata().map_err(|err| {
+	let (base_size, base_extents, shared_extents_found) = if let Some(base_src) = base {
+		let owned_base: File;
+		let (base_ref, bp): (&File, &Path) = match base_src {
+			crate::DiffBase::Path(p) => {
+				owned_base = File::open(p).map_err(|err| {
+					BlockdiffError::io(format!("Failed to open base file '{}'", p.display()), err)
+				})?;
+				(&owned_base, p)
+			},
+			crate::DiffBase::File(f, label) => (f, label),
+		};
+		let base_meta = base_ref.metadata().map_err(|err| {
 			BlockdiffError::io(format!("Failed to stat base file '{}'", bp.display()), err)
 		})?;
+		if !base_meta.is_file() {
+			return Err(BlockdiffError::invalid_input(format!(
+				"base '{}' is not a regular file",
+				bp.display()
+			)));
+		}
 		// Physical addresses are comparable only on the same device.
 		if base_meta.dev() != target_meta.dev() {
 			return Err(BlockdiffError::unsupported(
 				"target and base files are on different devices; physical extent offsets are not comparable",
 			));
 		}
-		let base_fs = statfs_fd(base.as_raw_fd(), bp)?;
+		let base_fs = statfs_fd(base_ref.as_raw_fd(), bp)?;
 		if !is_safe_cow_fs(base_fs.magic) {
 			return Err(BlockdiffError::unsupported(format!(
 				"base file is on '{}', not native XFS or btrfs",
 				base_fs.fs_type
 			)));
 		}
-		check_not_xfs_realtime(&base, bp, base_fs.magic)?;
+		check_not_xfs_realtime(base_ref, bp, base_fs.magic)?;
 		let b_size = base_meta.len();
 		if b_size > i64::MAX as u64 {
 			return Err(BlockdiffError::invalid_input("base file size exceeds i64::MAX"));
 		}
-		let base_raw = read_raw_fiemap(&base, bp)?;
+		let base_raw = read_raw_fiemap(base_ref, bp)?;
 		check_unsafe_fiemap_flags(&base_raw, b_size)?;
 		let b_exts = raw_to_extents(&base_raw);
 		let any_shared =
@@ -931,7 +995,7 @@ fn create_diff_metadata_from_file_with_cache(
 	target: &mut File,
 	target_path: &Path,
 	is_fd_only: bool,
-	base_path: Option<&Path>,
+	base: Option<crate::DiffBase<'_>>,
 	require_shared_with_base: bool,
 	verify: bool,
 	max_target_bytes: Option<u64>,
@@ -943,7 +1007,7 @@ fn create_diff_metadata_from_file_with_cache(
 			target,
 			target_path,
 			is_fd_only,
-			base_path,
+			base,
 			require_shared_with_base,
 			max_target_bytes,
 			Some(crate::atomic_file::parent_dir_of(bdiff_output)),

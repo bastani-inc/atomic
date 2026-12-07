@@ -222,6 +222,15 @@ async function ensurePrivateMarkerFolders(stateDir: string): Promise<void> {
 /** The file in a worktree's state folder that binds its kept checkpoint clones to the head they belong to. */
 export const CHECKPOINT_BINDING_FILENAME = "checkpoint.json";
 
+/** Exact backing-file stamp of a bound kept copy, stored as decimal strings to preserve 64-bit values across JSON. */
+export interface CheckpointCloneFileStamp {
+	readonly dev: string;
+	readonly ino: string;
+	readonly size: string;
+	readonly mtimeNs: string;
+	readonly ctimeNs: string;
+}
+
 /**
  * The checkpoint clones a worktree keeps, and the head of the chain they belong to, copied from one worktree image file.
  * A save uses them only while all of it still holds. After a save, one clone (the save's own copy) is both.
@@ -239,6 +248,8 @@ export interface CheckpointCloneBinding {
 	 * mounted the image): the only image a new layer may be diffed against.
 	 */
 	readonly parent?: string;
+	/** Recorded backing identity of `parent` at binding time; stacking requires the opened parent file to match it. */
+	readonly parentStamp?: CheckpointCloneFileStamp;
 	/** The clone to compare the live image with for "nothing written since": the save's own copy. */
 	readonly idle?: string;
 	/**
@@ -250,6 +261,24 @@ export interface CheckpointCloneBinding {
 }
 
 const CHECKPOINT_CLONE_FILE_PATTERN = /^checkpoint-[A-Za-z0-9._-]+\.img$/u;
+const DECIMAL_BIGINT_PATTERN = /^-?\d+$/u;
+
+function isValidCloneFileStamp(stamp: unknown): stamp is CheckpointCloneFileStamp {
+	if (typeof stamp !== "object" || stamp === null) return false;
+	const s = stamp as Record<string, unknown>;
+	return (
+		typeof s.dev === "string" &&
+		DECIMAL_BIGINT_PATTERN.test(s.dev) &&
+		typeof s.ino === "string" &&
+		DECIMAL_BIGINT_PATTERN.test(s.ino) &&
+		typeof s.size === "string" &&
+		DECIMAL_BIGINT_PATTERN.test(s.size) &&
+		typeof s.mtimeNs === "string" &&
+		DECIMAL_BIGINT_PATTERN.test(s.mtimeNs) &&
+		typeof s.ctimeNs === "string" &&
+		DECIMAL_BIGINT_PATTERN.test(s.ctimeNs)
+	);
+}
 
 export async function readCheckpointBinding(stateDir: string): Promise<CheckpointCloneBinding | undefined> {
 	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
@@ -271,6 +300,7 @@ export async function readCheckpointBinding(stateDir: string): Promise<Checkpoin
 			typeof image?.dev === "string" &&
 			typeof image.ino === "string" &&
 			cloneName(parsed.parent) &&
+			(parsed.parentStamp === undefined || isValidCloneFileStamp(parsed.parentStamp)) &&
 			cloneName(parsed.idle) &&
 			(parsed.lowerLayersCheckedAt === undefined ||
 				(typeof parsed.lowerLayersCheckedAt === "string" && !Number.isNaN(Date.parse(parsed.lowerLayersCheckedAt))))

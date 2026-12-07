@@ -190,6 +190,23 @@ export interface InPlaceBdiffApply {
 	readonly targetSize: number;
 	readonly rangeCount: number;
 	readonly diffDataBytes: number;
+	/** Full backing identity of the single-link file verified on the opened descriptor after flushing. */
+	readonly identity: {
+		readonly dev: bigint;
+		readonly ino: bigint;
+		readonly size: bigint;
+		readonly mtimeNs: bigint;
+		readonly ctimeNs: bigint;
+	};
+}
+
+/** Expected backing-file identity verified on the opened handle before writing in place. */
+export interface InPlaceBdiffExpectedIdentity {
+	readonly dev: bigint;
+	readonly ino: bigint;
+	readonly size?: bigint;
+	readonly mtimeNs?: bigint;
+	readonly ctimeNs?: bigint;
 }
 
 /** Most bytes of a range {@link applyBdiffInPlace} holds in memory at once. */
@@ -215,10 +232,11 @@ export async function applyBdiffInPlace(
 	options: {
 		readonly signal?: AbortSignal;
 		/**
-		 * The file the caller made at `filePath`: the descriptor this opens must be that very file, with no other name,
-		 * so a write never lands in a file someone else linked or renamed there.
+		 * The file the caller made or inspected at `filePath`: the descriptor this opens must be that very file,
+		 * with no other name (and, when supplied, the exact size and timestamps), so a write never lands in a
+		 * file someone else modified, linked, or renamed there.
 		 */
-		readonly expectFile?: { readonly dev: bigint; readonly ino: bigint };
+		readonly expectFile?: InPlaceBdiffExpectedIdentity;
 	} = {},
 ): Promise<InPlaceBdiffApply> {
 	options.signal?.throwIfAborted();
@@ -233,9 +251,12 @@ export async function applyBdiffInPlace(
 				retryable: false,
 			});
 		const noFollow = process.platform !== "win32" ? (fsConstants.O_NOFOLLOW ?? 0) : 0;
-		const target = await open(filePath, fsConstants.O_RDWR | noFollow).catch((error: unknown) => {
-			throw (error as NodeJS.ErrnoException).code === "ELOOP" ? notRegular() : error;
+		const nonBlock = process.platform !== "win32" ? (fsConstants.O_NONBLOCK ?? 0) : 0;
+		const target = await open(filePath, fsConstants.O_RDWR | noFollow | nonBlock).catch((error: unknown) => {
+			const code = (error as NodeJS.ErrnoException).code;
+			throw code === "ELOOP" || code === "ENXIO" ? notRegular() : error;
 		});
+		let identity: InPlaceBdiffApply["identity"];
 		try {
 			// Where opening follows a link (Windows), a link at the path shows here: the path must name the opened file itself.
 			const [opened, named] = await Promise.all([target.stat({ bigint: true }), lstat(filePath, { bigint: true })]);
@@ -243,13 +264,29 @@ export async function applyBdiffInPlace(
 				throw notRegular();
 			}
 			const expected = options.expectFile;
-			if (
-				expected !== undefined &&
-				(opened.dev !== expected.dev || opened.ino !== expected.ino || opened.nlink !== 1n)
-			) {
+			if (expected !== undefined) {
+				if (opened.dev !== expected.dev || opened.ino !== expected.ino || opened.nlink !== 1n) {
+					throw new SnapshotError({
+						code: "corrupt",
+						message: `"${filePath}" is no longer the file this restore made there, or has another name too; nothing was written.`,
+						retryable: false,
+					});
+				}
+				if (
+					(expected.size !== undefined && opened.size !== expected.size) ||
+					(expected.mtimeNs !== undefined && opened.mtimeNs !== expected.mtimeNs) ||
+					(expected.ctimeNs !== undefined && opened.ctimeNs !== expected.ctimeNs)
+				) {
+					throw new SnapshotError({
+						code: "corrupt",
+						message: `"${filePath}" changed since it was inspected; nothing was written.`,
+						retryable: false,
+					});
+				}
+			} else if (opened.nlink !== 1n) {
 				throw new SnapshotError({
 					code: "corrupt",
-					message: `"${filePath}" is no longer the file this restore made there, or has another name too; nothing was written.`,
+					message: `"${filePath}" has ${opened.nlink} hard links; refusing to write it in place, nothing was written.`,
 					retryable: false,
 				});
 			}
@@ -275,10 +312,42 @@ export async function applyBdiffInPlace(
 				}
 			}
 			await target.datasync();
+			// Verify after flushing that the pathname still names this exact single-link file (not swapped or hard-linked mid-write).
+			const [afterOpened, afterNamed] = await Promise.all([
+				target.stat({ bigint: true }),
+				lstat(filePath, { bigint: true }),
+			]);
+			if (
+				!afterOpened.isFile() ||
+				!afterNamed.isFile() ||
+				afterOpened.dev !== opened.dev ||
+				afterOpened.ino !== opened.ino ||
+				afterNamed.dev !== opened.dev ||
+				afterNamed.ino !== opened.ino ||
+				afterOpened.nlink !== 1n
+			) {
+				throw new SnapshotError({
+					code: "corrupt",
+					message: `"${filePath}" was replaced or hard-linked while applying "${bdiffPath}".`,
+					retryable: false,
+				});
+			}
+			identity = {
+				dev: afterOpened.dev,
+				ino: afterOpened.ino,
+				size: afterOpened.size,
+				mtimeNs: afterOpened.mtimeNs,
+				ctimeNs: afterOpened.ctimeNs,
+			};
 		} finally {
 			await target.close();
 		}
-		return { targetSize: header.targetSize, rangeCount: header.ranges.length, diffDataBytes: header.totalDiffBytes };
+		return {
+			targetSize: header.targetSize,
+			rangeCount: header.ranges.length,
+			diffDataBytes: header.totalDiffBytes,
+			identity,
+		};
 	} finally {
 		await diff.close();
 	}

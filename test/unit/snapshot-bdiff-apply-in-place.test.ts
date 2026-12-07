@@ -1,14 +1,18 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
 	copyFileSync,
 	linkSync,
 	lstatSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
 	symlinkSync,
 	truncateSync,
+	unlinkSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { open } from "node:fs/promises";
@@ -16,6 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { blockdiffApply, blockdiffCreate } from "@bastani/atomic-natives";
 import { afterEach, describe, test, vi } from "vitest";
+import { readBdiffHeader } from "../../packages/coding-agent/src/core/snapshots/bdiff-chunks.js";
 import { applyBdiffInPlace, isSnapshotError } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { spawnSyncCollect } from "../helpers/runtime.js";
 
@@ -282,5 +287,147 @@ describe("applying a .bdiff in place", () => {
 		}
 		await refusedWith(staged);
 		assert.ok(readFileSync(staged).equals(Buffer.alloc(4 * KIB4, 7)));
+	});
+
+	test("refuses a writable hard-linked file even without expectFile, leaving both links intact", async (context) => {
+		const dir = tempDir();
+		const base = join(dir, "base.img");
+		const target = join(dir, "target.img");
+		const alias = join(dir, "alias.img");
+		writeFileSync(base, Buffer.alloc(4 * KIB4, 7));
+		writeFileSync(target, Buffer.alloc(4 * KIB4, 8));
+		const layer = join(dir, "layer.bdiff");
+		await blockdiffCreate({ bdiffOutput: layer, targetFile: target, baseFile: base, engine: "content" });
+		try {
+			linkSync(base, alias);
+		} catch {
+			context.skip("this account can't make hard links here");
+		}
+		const refusal = await applyBdiffInPlace(base, layer).then(
+			() => assert.fail("expected a refusal for a hard-linked file"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(refusal) && refusal.code === "corrupt");
+		assert.ok(readFileSync(base).equals(Buffer.alloc(4 * KIB4, 7)), "original link untouched");
+		assert.ok(readFileSync(alias).equals(Buffer.alloc(4 * KIB4, 7)), "hard-link alias untouched");
+	});
+
+	test("refuses when the file at the path was modified in place or replaced with another file of the same size", async () => {
+		const dir = tempDir();
+		const base = join(dir, "base.img");
+		const target = join(dir, "target.img");
+		writeFileSync(base, Buffer.alloc(4 * KIB4, 7));
+		writeFileSync(target, Buffer.alloc(4 * KIB4, 8));
+		const layer = join(dir, "layer.bdiff");
+		await blockdiffCreate({ bdiffOutput: layer, targetFile: target, baseFile: base, engine: "content" });
+		const before = lstatSync(base, { bigint: true });
+		const expectFile = {
+			dev: before.dev,
+			ino: before.ino,
+			size: before.size,
+			mtimeNs: before.mtimeNs,
+			ctimeNs: before.ctimeNs,
+		};
+
+		// Same inode and same size, modified in place with an updated timestamp before apply.
+		writeFileSync(base, Buffer.alloc(4 * KIB4, 9));
+		utimesSync(base, 1_700_000_000, 1_700_000_000);
+		const modifiedRefusal = await applyBdiffInPlace(base, layer, { expectFile }).then(
+			() => assert.fail("expected a refusal for an in-place modified file"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(modifiedRefusal) && modifiedRefusal.code === "corrupt");
+		assert.ok(readFileSync(base).equals(Buffer.alloc(4 * KIB4, 9)), "modified file untouched");
+
+		// Replaced atomically with a distinct file of the exact same size.
+		const replacement = join(dir, "replacement.img");
+		writeFileSync(replacement, Buffer.alloc(4 * KIB4, 10));
+		renameSync(replacement, base);
+		const replacedRefusal = await applyBdiffInPlace(base, layer, { expectFile }).then(
+			() => assert.fail("expected a refusal for a replaced file"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(replacedRefusal) && replacedRefusal.code === "corrupt");
+		assert.ok(readFileSync(base).equals(Buffer.alloc(4 * KIB4, 10)), "replacement file untouched");
+	});
+
+	test("refuses if the pathname is replaced or hard-linked while apply is writing", async (context) => {
+		const dir = tempDir();
+		const base = join(dir, "base.img");
+		const target = join(dir, "target.img");
+		writeFileSync(base, Buffer.alloc(4 * KIB4, 7));
+		writeFileSync(target, Buffer.alloc(4 * KIB4, 8));
+		const layer = join(dir, "layer.bdiff");
+		await blockdiffCreate({ bdiffOutput: layer, targetFile: target, baseFile: base, engine: "content" });
+
+		// 1. Pathname replaced with another file during apply (after target is opened and range bytes start reading).
+		const { dataStartOffset } = await readBdiffHeader(layer);
+		const midSwap = join(dir, "mid-swap.img");
+		const other = join(dir, "other.img");
+		copyFileSync(base, midSwap);
+		writeFileSync(other, Buffer.alloc(4 * KIB4, 11));
+		let swapped = false;
+		reads.path = layer;
+		reads.onRead = (position) => {
+			if (!swapped && position >= dataStartOffset) {
+				swapped = true;
+				renameSync(other, midSwap);
+			}
+		};
+		const swapErr = await applyBdiffInPlace(midSwap, layer).then(
+			() => assert.fail("expected refusal after mid-apply replacement"),
+			(error: unknown) => error,
+		);
+		assert.equal(swapped, true);
+		assert.ok(isSnapshotError(swapErr) && swapErr.code === "corrupt");
+		assert.ok(readFileSync(midSwap).equals(Buffer.alloc(4 * KIB4, 11)), "replacement at pathname untouched");
+
+		// 2. Hard link added to the opened file during apply.
+		const midLink = join(dir, "mid-link.img");
+		const secondName = join(dir, "mid-link-second.img");
+		copyFileSync(base, midLink);
+		let linked = false;
+		let linkFailed = false;
+		reads.path = layer;
+		reads.onRead = (position) => {
+			if (!linked && position >= dataStartOffset) {
+				linked = true;
+				try {
+					linkSync(midLink, secondName);
+				} catch {
+					linkFailed = true;
+				}
+			}
+		};
+		const linkErr = await applyBdiffInPlace(midLink, layer).then(
+			() => {
+				if (linkFailed) return undefined;
+				assert.fail("expected refusal after mid-apply hard-link");
+			},
+			(error: unknown) => error,
+		);
+		if (linkFailed) context.skip("this account can't make hard links here");
+		assert.equal(linked, true);
+		assert.ok(isSnapshotError(linkErr) && linkErr.code === "corrupt");
+	});
+
+	test("refuses a FIFO target immediately without blocking", async (context) => {
+		if (process.platform === "win32") context.skip("POSIX FIFO test");
+		const dir = tempDir();
+		const base = join(dir, "base.img");
+		const target = join(dir, "target.img");
+		writeFileSync(base, Buffer.alloc(4 * KIB4, 7));
+		writeFileSync(target, Buffer.alloc(4 * KIB4, 8));
+		const layer = join(dir, "layer.bdiff");
+		await blockdiffCreate({ bdiffOutput: layer, targetFile: target, baseFile: base, engine: "content" });
+		const fifo = join(dir, "fifo.img");
+		const mk = spawnSync("mkfifo", [fifo]);
+		if (mk.status !== 0) context.skip("mkfifo unavailable");
+		const err = await applyBdiffInPlace(fifo, layer).then(
+			() => assert.fail("expected refusal for FIFO target"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(err) && err.code === "corrupt");
+		unlinkSync(fifo);
 	});
 });

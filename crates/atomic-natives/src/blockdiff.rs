@@ -13,8 +13,8 @@ use std::sync::{LazyLock, Mutex};
 
 use blockdiff::{
 	ApplyOptions, BlockdiffError, CapabilityReport, CaptureEngine, CreateOptions, EngineRequest,
-	RangeBudget, ViewResult, apply_diff, clone_file, compute_block_hashes, create_diff,
-	create_diff_from_file, dup_target_fd, format_view, measure_diff, parse_hex_offset,
+	RangeBudget, ViewResult, apply_diff, clone_file, compute_block_hashes, create_diff_with_handles,
+	dup_target_fd, format_view, measure_diff, measure_diff_from_files, parse_hex_offset,
 	probe_capabilities,
 	segment_hash::{hash_file_segments, verify_segment_hashes},
 	view_path,
@@ -147,8 +147,12 @@ pub struct BlockdiffCreateOptions {
 	/// mount helper hands over a root-only clone via `SCM_RIGHTS` or `DuplicateHandle`), with positioned
 	/// reads only, so another holder moving the shared file offset doesn't change what is read.
 	pub target_fd: Option<i64>,
-	/// Optional path to the base file to diff against.
+	/// Optional path to the base file to diff against. When `baseFd` is also supplied, this is used
+	/// as the diagnostic label only and is never reopened.
 	pub base_file: Option<String>,
+	/// Already-open read-only OS file descriptor (Unix) or `HANDLE` (Windows) for the base file.
+	/// Diffs directly from a duplicated handle without reopening any path.
+	pub base_fd: Option<i64>,
 	/// Engine selection mode (default: `"auto"`).
 	pub engine: Option<BlockdiffEngine>,
 	/// Optional concatenated 32-byte SHA-256 digests of the base file's 4 KiB blocks.
@@ -188,8 +192,10 @@ pub struct BlockdiffMeasureOptions {
 	pub target_file: Option<String>,
 	/// Already-open read-only OS file descriptor for the target file, read through a duplicate and never reopened.
 	pub target_fd: Option<i64>,
-	/// Path to the base file to measure against, on the target's device.
-	pub base_file: String,
+	/// Path to the base file to measure against, on the target's device. Optional when `baseFd` is supplied.
+	pub base_file: Option<String>,
+	/// Already-open read-only OS file descriptor for the base file, read through a duplicate and never reopened.
+	pub base_fd: Option<i64>,
 }
 
 /// Result returned by [`blockdiff_measure`].
@@ -203,6 +209,8 @@ pub struct BlockdiffMeasureResult {
 	pub diff_data_bytes: i64,
 	/// True when the target shares data with the base at the same offset.
 	pub shared_extents_found: bool,
+	/// True when `baseFd` was duplicated and used directly without opening a base pathname.
+	pub used_base_fd: Option<bool>,
 }
 
 /// Input options for [`mount_helper_request`].
@@ -246,6 +254,8 @@ pub struct BlockdiffCreateResult {
 	pub fallback_reason: Option<String>,
 	/// Lowercase hex SHA-256 of the written `.bdiff` when `verify` was true.
 	pub bdiff_sha256: Option<String>,
+	/// True when `baseFd` was duplicated and used directly without opening a base pathname.
+	pub used_base_fd: Option<bool>,
 }
 
 /// Input options for [`blockdiff_apply`].
@@ -365,6 +375,7 @@ pub fn blockdiff_create<'env>(
 	let target_file_opt = options.target_file.map(PathBuf::from);
 	let target_fd_opt = options.target_fd;
 	let base_file = options.base_file.map(PathBuf::from);
+	let base_fd_opt = options.base_fd;
 	let engine = options.engine.map(EngineRequest::from).unwrap_or(EngineRequest::Auto);
 	let base_block_hashes = options.base_block_hashes.map(|b| b.to_vec());
 	let base_size_raw = options.base_size;
@@ -372,11 +383,17 @@ pub fn blockdiff_create<'env>(
 	let range_budget_raw = options.range_budget;
 	let verify = options.verify.unwrap_or(false);
 
-	// Duplicate `targetFd` synchronously on the calling thread so the Tokio worker owns an
-	// independent descriptor even if the caller releases or closes its handle concurrently.
+	// Duplicate `targetFd` and `baseFd` synchronously on the calling thread so the Tokio worker owns
+	// independent descriptors even if the caller releases or closes its handles concurrently.
 	let duped_target = target_fd_opt.map(|fd| (fd, dup_target_fd(fd)));
+	let duped_base = base_fd_opt.map(|fd| (fd, dup_target_fd(fd)));
 
 	spawn_blockdiff(env, move || {
+		if duped_base.is_some() && base_block_hashes.is_some() {
+			return Err(BlockdiffError::invalid_input(
+				"baseFd cannot be combined with baseBlockHashes",
+			));
+		}
 		let base_size = match base_size_raw {
 			Some(v) => Some(i64_to_u64(v, "baseSize")?),
 			None => None,
@@ -401,43 +418,48 @@ pub fn blockdiff_create<'env>(
 			Some(v) => Some(i64_to_u64(v, "maxTargetBytes")?),
 			None => None,
 		};
-		let res = match duped_target {
+		let mut target_pair = match duped_target {
 			Some((fd, file_res)) => {
-				let mut file = file_res?;
-				let label = target_file_opt.unwrap_or_else(|| PathBuf::from(format!("<fd:{fd}>")));
-				create_diff_from_file(
-					&mut file,
-					&label,
-					&CreateOptions {
-						bdiff_output: &bdiff_output,
-						target_file: &label,
-						base_file: base_file.as_deref(),
-						engine,
-						base_block_hashes: base_block_hashes.as_deref(),
-						base_size,
-						verify,
-						max_target_bytes,
-						range_budget,
-					},
-				)?
+				let file = file_res?;
+				let label =
+					target_file_opt.clone().unwrap_or_else(|| PathBuf::from(format!("<fd:{fd}>")));
+				Some((file, label))
 			},
-			None => {
-				let target_file = target_file_opt.ok_or_else(|| {
-					BlockdiffError::invalid_input("either targetFile or targetFd is required")
-				})?;
-				create_diff(&CreateOptions {
-					bdiff_output: &bdiff_output,
-					target_file: &target_file,
-					base_file: base_file.as_deref(),
-					engine,
-					base_block_hashes: base_block_hashes.as_deref(),
-					base_size,
-					verify,
-					max_target_bytes,
-					range_budget,
-				})?
-			},
+			None => None,
 		};
+		let target_path = if let Some((_, ref label)) = target_pair {
+			label.clone()
+		} else {
+			target_file_opt.ok_or_else(|| {
+				BlockdiffError::invalid_input("either targetFile or targetFd is required")
+			})?
+		};
+		let mut base_pair = match duped_base {
+			Some((fd, file_res)) => {
+				let file = file_res?;
+				let label = base_file.clone().unwrap_or_else(|| PathBuf::from(format!("<fd:{fd}>")));
+				Some((file, label))
+			},
+			None => None,
+		};
+		let has_base_fd = base_pair.is_some();
+		let target_arg = target_pair.as_mut().map(|(f, l)| (f, l.as_path()));
+		let base_arg = base_pair.as_mut().map(|(f, l)| (f, l.as_path()));
+		let res = create_diff_with_handles(
+			target_arg,
+			base_arg,
+			&CreateOptions {
+				bdiff_output: &bdiff_output,
+				target_file: &target_path,
+				base_file: if has_base_fd { None } else { base_file.as_deref() },
+				engine,
+				base_block_hashes: base_block_hashes.as_deref(),
+				base_size,
+				verify,
+				max_target_bytes,
+				range_budget,
+			},
+		)?;
 		Ok(BlockdiffCreateResult {
 			engine: res.engine.into(),
 			target_size: u64_to_i64(res.target_size, "targetSize")?,
@@ -448,6 +470,7 @@ pub fn blockdiff_create<'env>(
 			shared_extents_found: res.shared_extents_found,
 			fallback_reason: res.fallback_reason,
 			bdiff_sha256: res.bdiff_sha256,
+			used_base_fd: if has_base_fd { Some(true) } else { None },
 		})
 	})
 }
@@ -461,27 +484,45 @@ pub fn blockdiff_measure<'env>(
 	options: BlockdiffMeasureOptions,
 ) -> napi::Result<PromiseRaw<'env, BlockdiffMeasureResult>> {
 	let target_file_opt = options.target_file.map(PathBuf::from);
-	let base_file = PathBuf::from(options.base_file);
-	// Duplicate `targetFd` on the calling thread, as `blockdiffCreate` does.
+	let base_file_opt = options.base_file.map(PathBuf::from);
+	// Duplicate `targetFd` and `baseFd` on the calling thread, as `blockdiffCreate` does.
 	let duped_target = options.target_fd.map(|fd| (fd, dup_target_fd(fd)));
+	let duped_base = options.base_fd.map(|fd| (fd, dup_target_fd(fd)));
 	spawn_blockdiff(env, move || {
-		let res = match duped_target {
+		let (mut target_file, target_label, is_fd_only) = match duped_target {
 			Some((fd, file_res)) => {
-				let mut file = file_res?;
+				let file = file_res?;
 				let label = target_file_opt.unwrap_or_else(|| PathBuf::from(format!("<fd:{fd}>")));
-				measure_diff(&mut file, &label, true, &base_file)?
+				(file, label, true)
 			},
 			None => {
-				let target_file = target_file_opt.ok_or_else(|| {
+				let path = target_file_opt.ok_or_else(|| {
 					BlockdiffError::invalid_input("either targetFile or targetFd is required")
 				})?;
-				let mut file = std::fs::File::open(&target_file).map_err(|err| {
-					BlockdiffError::io(
-						format!("Failed to open target file '{}'", target_file.display()),
-						err,
-					)
+				let file = std::fs::File::open(&path).map_err(|err| {
+					BlockdiffError::io(format!("Failed to open target file '{}'", path.display()), err)
 				})?;
-				measure_diff(&mut file, &target_file, false, &base_file)?
+				(file, path, false)
+			},
+		};
+		let has_base_fd = duped_base.is_some();
+		let res = match duped_base {
+			Some((fd, file_res)) => {
+				let mut base_file = file_res?;
+				let base_label = base_file_opt.unwrap_or_else(|| PathBuf::from(format!("<fd:{fd}>")));
+				measure_diff_from_files(
+					&mut target_file,
+					&target_label,
+					is_fd_only,
+					&mut base_file,
+					&base_label,
+				)?
+			},
+			None => {
+				let base_file = base_file_opt.ok_or_else(|| {
+					BlockdiffError::invalid_input("either baseFile or baseFd is required")
+				})?;
+				measure_diff(&mut target_file, &target_label, is_fd_only, &base_file)?
 			},
 		};
 		Ok(BlockdiffMeasureResult {
@@ -490,6 +531,7 @@ pub fn blockdiff_measure<'env>(
 			range_count: crate::clamp_u32(res.range_count as u64),
 			diff_data_bytes: u64_to_i64(res.diff_data_bytes, "diffDataBytes")?,
 			shared_extents_found: res.shared_extents_found,
+			used_base_fd: if has_base_fd { Some(true) } else { None },
 		})
 	})
 }

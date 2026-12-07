@@ -1,5 +1,19 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import {
+	chmodSync,
+	existsSync,
+	linkSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	renameSync,
+	rmSync,
+	statSync,
+	unlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -10,8 +24,11 @@ import {
 	keepCheckpointClone,
 	keptIdleReference,
 	keptStackParent,
+	openVerifiedKeptStackParent,
+	sealStagedCheckpoint,
 	stageCheckpointClone,
 } from "../../packages/coding-agent/src/core/snapshots/checkpoint-clone.js";
+import { readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	CHECKPOINT_BINDING_FILENAME,
 	readCheckpointBinding,
@@ -51,6 +68,8 @@ function clonesIn(stateDir: string): string[] {
 async function keepSavedCopy(stateDir: string, imagePath: string, copyPath: string): Promise<string> {
 	const staged = await stageCheckpointClone(stateDir, copyPath);
 	assert.ok(staged, "the copy got a second name in the state folder");
+	// Matches withQuiescedImage releasing its temporary copy before keepCheckpointClone binds staged.
+	unlinkSync(copyPath);
 	await keepCheckpointClone(stateDir, staged, head, imagePath, new Date().toISOString());
 	const [clone] = clonesIn(stateDir);
 	return join(stateDir, clone!);
@@ -107,6 +126,124 @@ describe("the copy of the head's image a worktree keeps", () => {
 		await forgetCheckpointClones(stateDir);
 		assert.equal(existsSync(join(stateDir, CHECKPOINT_BINDING_FILENAME)), false);
 		assert.deepEqual(clonesIn(stateDir), []);
+	});
+
+	test("rejects a kept copy replaced or hard-linked before lookup or a binding without parentStamp", async () => {
+		const { stateDir, imagePath, copyPath } = stateFolder();
+		const kept = await keepSavedCopy(stateDir, imagePath, copyPath);
+		const binding = (await readCheckpointBinding(stateDir))!;
+		assert.ok(binding.parentStamp !== undefined, "keepCheckpointClone records parentStamp");
+
+		// Before tampering, openVerifiedKeptStackParent succeeds and returns a verified open descriptor.
+		const opened = await openVerifiedKeptStackParent(stateDir, head, imagePath);
+		assert.ok(opened !== undefined, "unmodified bound copy verifies");
+		assert.equal(opened.path, kept);
+		await opened.handle.close();
+
+		// A binding missing parentStamp is never trusted for stacking or idle checks.
+		const { parentStamp: _omitted, ...legacyBinding } = binding;
+		await writeCheckpointBinding(stateDir, legacyBinding);
+		assert.equal(await keptStackParent(stateDir, head, imagePath), undefined);
+		assert.equal(await keptIdleReference(stateDir, head, imagePath), undefined);
+		assert.equal(await openVerifiedKeptStackParent(stateDir, head, imagePath), undefined);
+
+		// Restore full binding, then add an extra hard link: rejected as non-private.
+		await writeCheckpointBinding(stateDir, binding);
+		const extraLink = join(stateDir, "extra-link.img");
+		linkSync(kept, extraLink);
+		assert.equal(await keptStackParent(stateDir, head, imagePath), undefined);
+		assert.equal(await keptIdleReference(stateDir, head, imagePath), undefined);
+		assert.equal(await openVerifiedKeptStackParent(stateDir, head, imagePath), undefined);
+		unlinkSync(extraLink);
+
+		// Atomically replace the kept copy with a same-size regular single-link file: rejected by parentStamp.
+		const swap = join(stateDir, "swap.tmp");
+		writeFileSync(swap, Buffer.alloc(8192, 9));
+		renameSync(swap, kept);
+		assert.equal(await keptStackParent(stateDir, head, imagePath), undefined);
+		assert.equal(await keptIdleReference(stateDir, head, imagePath), undefined);
+		assert.equal(await openVerifiedKeptStackParent(stateDir, head, imagePath), undefined);
+	});
+
+	test("keepCheckpointClone declines staged copy replaced or modified during the upload gap", async () => {
+		// 0. stageCheckpointClone rejects a copy replaced between post-diff stamp and link.
+		{
+			const { stateDir, copyPath } = stateFolder();
+			const verifiedStamp = await readBackingFileStamp(copyPath);
+			const swapped = join(stateDir, "post-diff-swap.tmp");
+			writeFileSync(swapped, Buffer.alloc(8192, 0x99));
+			renameSync(swapped, copyPath);
+			const staged = await stageCheckpointClone(stateDir, copyPath, verifiedStamp);
+			assert.equal(staged, undefined, "copy replaced after post-diff stamp must be rejected at staging");
+			assert.deepEqual(clonesIn(stateDir), []);
+		}
+
+		// 1. Atomic replacement with a same-size regular file during upload gap.
+		{
+			const { stateDir, imagePath, copyPath } = stateFolder();
+			const staged = await stageCheckpointClone(stateDir, copyPath);
+			assert.ok(staged);
+			unlinkSync(copyPath);
+			const sealed = await sealStagedCheckpoint(staged);
+			assert.ok(sealed);
+			const swapped = join(stateDir, "upload-gap-swap.tmp");
+			writeFileSync(swapped, Buffer.alloc(8192, 0xaa));
+			renameSync(swapped, sealed.path);
+			await keepCheckpointClone(stateDir, sealed, head, imagePath, new Date().toISOString());
+			assert.equal(await readCheckpointBinding(stateDir), undefined, "replaced staged file must not be bound");
+			assert.deepEqual(clonesIn(stateDir), []);
+		}
+
+		// 2. Same-inode modification during upload gap, even if mtime/atime are restored (ctime still moves).
+		{
+			const { stateDir, imagePath, copyPath } = stateFolder();
+			chmodSync(copyPath, 0o400);
+			const staged = await stageCheckpointClone(stateDir, copyPath);
+			assert.ok(staged);
+			unlinkSync(copyPath);
+			const sealed = await sealStagedCheckpoint(staged);
+			assert.ok(sealed);
+			const beforeStat = statSync(sealed.path);
+			chmodSync(sealed.path, 0o600);
+			writeFileSync(sealed.path, Buffer.alloc(8192, 0xbb));
+			chmodSync(sealed.path, 0o400);
+			utimesSync(sealed.path, beforeStat.atime, beforeStat.mtime);
+			await keepCheckpointClone(stateDir, sealed, head, imagePath, new Date().toISOString());
+			assert.equal(
+				await readCheckpointBinding(stateDir),
+				undefined,
+				"same-inode write + utimes rollback during upload gap must be caught by sealed ctimeNs",
+			);
+			assert.deepEqual(clonesIn(stateDir), []);
+		}
+
+		// 3. Valid sealed copy binds directly at its staged path with sealed ctimeNs intact (no second rename).
+		{
+			const { stateDir, imagePath, copyPath } = stateFolder();
+			const verifiedStamp = await readBackingFileStamp(copyPath);
+			const staged = await stageCheckpointClone(stateDir, copyPath, verifiedStamp);
+			assert.ok(staged);
+			unlinkSync(copyPath);
+			const sealed = await sealStagedCheckpoint(staged);
+			assert.ok(sealed?.witness.ctimeNs !== undefined);
+			await keepCheckpointClone(stateDir, sealed, head, imagePath, new Date().toISOString());
+			const binding = await readCheckpointBinding(stateDir);
+			assert.ok(binding?.parentStamp !== undefined);
+			assert.equal(join(stateDir, binding.parent!), sealed.path);
+			assert.equal(binding.parentStamp.ctimeNs, String(sealed.witness.ctimeNs));
+		}
+	});
+
+	test("refuses a kept copy replaced with a FIFO without blocking", async (context) => {
+		if (process.platform === "win32") context.skip("POSIX FIFO test");
+		const { stateDir, imagePath, copyPath } = stateFolder();
+		const kept = await keepSavedCopy(stateDir, imagePath, copyPath);
+		unlinkSync(kept);
+		const mk = spawnSync("mkfifo", [kept]);
+		if (mk.status !== 0) context.skip("mkfifo unavailable");
+		assert.equal(await keptStackParent(stateDir, head, imagePath), undefined);
+		assert.equal(await keptIdleReference(stateDir, head, imagePath), undefined);
+		assert.equal(await openVerifiedKeptStackParent(stateDir, head, imagePath), undefined);
 	});
 });
 

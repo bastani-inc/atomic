@@ -66,13 +66,19 @@ import {
 import {
 	advanceKeptCopy,
 	type CheckpointHead,
+	captureStagedCheckpointWitness,
 	discardCheckpointClone,
 	forgetCheckpointClones,
+	type KeptCopyIdentity,
 	keepCheckpointClone,
 	keptLowerLayersCheckedAt,
 	keptStackParent,
 	mountedImageUnchangedSinceCheckpoint,
+	openVerifiedKeptStackParent,
+	type StagedCheckpoint,
+	sealStagedCheckpoint,
 	stageCheckpointClone,
+	verifiedKeptCopyHandleUnchanged,
 } from "./checkpoint-clone.js";
 import { sha256FdStreaming, sha256FileStreaming } from "./compression.js";
 import { checkStillAttached, detachedImageShowsListing } from "./detached-image.js";
@@ -89,6 +95,7 @@ import {
 	assertNoWorktreeWriteErrorSinceMount,
 	assertSaveRoom,
 	assignWorktreeImageIdentity,
+	type BackingFileStatStamp,
 	type BuiltInCheckpointContext,
 	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
@@ -2742,8 +2749,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 	let store: SnapshotObjectStore | undefined;
 	let baseStore: SnapshotObjectStore | undefined;
 	let tempDir: string | undefined;
-	/** This save's copy of the image, kept as the next save's parent once its head is published, else deleted. */
-	let stagedCheckpoint: string | undefined;
+	/** This save's copy of the image and its staging witness, kept as the next save's parent once its head is published, else deleted. */
+	let stagedCheckpoint: StagedCheckpoint | undefined;
 	/** Whether this save diffed the image in place where it couldn't clone it, so the kept copy is advanced instead. */
 	let advanceKeptCopyAfterPublish = false;
 	let releaseDismount: SnapshotCheckpointContext | undefined;
@@ -3276,25 +3283,25 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 
 		// With the built-in Linux or macOS mount, this save diffs against the copy of the head's image this worktree
 		// keeps, so it stores only what was written since: one more layer on the head's stack. It writes a full .bdiff
-		// against the base instead when no copy is bound to exactly this head and image, when the stack would pass
-		// MAX_STACK_LAYERS_WRITTEN, or when the stack's layers would hold more than MAX_STACK_BYTES_PER_FULL_DIFF times a
-		// full diff's bytes or more than snapshots.maxDiffBytes (see the bounds below for where extent maps can't measure).
+		// against the base instead when no verified single-link copy matching the binding's recorded stamp is present,
+		// when the stack would pass MAX_STACK_LAYERS_WRITTEN, or when the stack's layers would hold more than
+		// MAX_STACK_BYTES_PER_FULL_DIFF times a full diff's bytes or more than snapshots.maxDiffBytes (see the bounds
+		// below for where extent maps can't measure).
 		const headLayers = headManifest ? manifestLayers(headManifest) : [];
-		let stackParent =
+		let canStack =
 			options.full !== true &&
 			keptCheckpoints &&
 			headCheckpoint !== undefined &&
 			headManifest !== undefined &&
 			headManifest.base.rawSha256 === baseRef.rawSha256 &&
-			headLayers.length < MAX_STACK_LAYERS_WRITTEN
-				? await keptStackParent(stateDir, headCheckpoint, imagePath)
-				: undefined;
+			headLayers.length < MAX_STACK_LAYERS_WRITTEN &&
+			(await keptStackParent(stateDir, headCheckpoint, imagePath)) !== undefined;
 		// The layers under the head stay stored while it is kept (a collection marks its manifest whole), but something
 		// outside Atomic can delete one. Once per grace period a stacked save checks that every chunk of them is still
 		// there, and when one isn't, stores one diff against the base instead of a layer on a stack that can't be
 		// restored. A check that can't reach storage fails the save.
 		let lowerLayersCheckedAt: string | undefined;
-		if (stackParent !== undefined && headCheckpoint !== undefined) {
+		if (canStack && headCheckpoint !== undefined) {
 			const checkedAt = await keptLowerLayersCheckedAt(stateDir, headCheckpoint, imagePath);
 			const age = checkedAt === undefined ? undefined : Date.now() - checkedAt.getTime();
 			if (age !== undefined && age >= 0 && age < DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) {
@@ -3313,22 +3320,29 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					lowerLayersCheckedAt = checkStartedAt;
 				} else {
 					await forgetCheckpointClones(stateDir);
-					stackParent = undefined;
+					canStack = false;
 				}
 			}
 		}
-		const stageCheckpoint = async (targetPath: string): Promise<void> => {
+		const stageCheckpoint = async (targetPath: string, expectedCopy?: BackingFileStatStamp): Promise<void> => {
 			if (!keptCheckpoints) return;
 			if (targetPath !== imagePath) {
-				stagedCheckpoint = await stageCheckpointClone(stateDir, targetPath);
+				stagedCheckpoint = await stageCheckpointClone(stateDir, targetPath, expectedCopy);
 				return;
 			}
 			// The image itself, detached or never mounted, is diffed in place: keep a reflink (or APFS) clone of it as it is
 			// now. Where the folder can't clone, the kept copy is brought up to this save's image once it is published.
-			const staged = join(stateDir, `checkpoint-staged-${randomUUID()}.img`);
-			stagedCheckpoint = await cloneImageReflinkOrCopy(imagePath, staged, { requireReflink: true, mode: 0o400 })
-				.then(() => staged)
-				.catch(() => undefined);
+			const stagedPath = join(stateDir, `checkpoint-staged-${randomUUID()}.img`);
+			stagedCheckpoint = await cloneImageReflinkOrCopy(imagePath, stagedPath, { requireReflink: true, mode: 0o400 })
+				.then(async () => {
+					const staged = await captureStagedCheckpointWitness(stagedPath, { requireSingleLink: true });
+					if (staged === undefined) await discardCheckpointClone(stagedPath);
+					return staged;
+				})
+				.catch(async () => {
+					await discardCheckpointClone(stagedPath);
+					return undefined;
+				});
 			advanceKeptCopyAfterPublish = stagedCheckpoint === undefined;
 		};
 		// The earlier generations the new manifest lists: every one before it, or the last keepGenerations - 1 of them.
@@ -3354,106 +3368,135 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				? undefined
 				: rangeBudgetForOneDiff({ historyBytes, chunkSizeBytes: config.chunkSizeBytes, maxDiffBytes: room });
 		};
-		/** Diffs the image at `targetPath` against the kept parent when stacking is right, else against the base. */
+		/** Diffs the image at `targetPath` against the verified kept parent descriptor when stacking is right, else against the base. */
 		const diffAgainstParentOrBase = async (
 			targetPath: string,
-		): Promise<{ readonly created: BlockdiffCreateResult; readonly stacked: boolean }> => {
-			if (stackParent !== undefined) {
-				let measurable = true;
-				const delta = await native
-					.blockdiffMeasure({ targetFile: targetPath, baseFile: stackParent })
-					.catch((error: unknown) => {
-						measurable = (error as { code?: unknown } | undefined)?.code !== "UNSUPPORTED";
-						return undefined;
-					});
-				// Where extent maps can't measure the layer (no reflink, macOS, a copy that shares no blocks), it is made
-				// against the parent by whichever engine the files allow. A full diff isn't measured there (that would read
-				// the whole image again), so the stack's first layer, the full diff when the stack began, stands in for it:
-				// the stack's raw bytes stay within MAX_STACK_BYTES_PER_FULL_DIFF times that layer's. The stack must also fit
-				// in snapshots.maxDiffBytes, raw and stored (the new layer counted raw), as restore checks, and its manifest
-				// must stay within what a save writes.
-				if (!measurable) {
-					const created = await native
-						.blockdiffCreate({
-							bdiffOutput: rawBdiffPath,
-							targetFile: targetPath,
-							baseFile: stackParent,
-							engine: "auto",
-							verify: true,
-						})
-						.catch(() => undefined);
-					if (created !== undefined) {
-						const stackBytes =
-							headLayers.reduce((sum, layer) => sum + layer.diffDataBytes, 0) + created.diffDataBytes;
-						const stackStoredBytes =
-							headLayers.reduce((sum, layer) => sum + layer.storedBytes, 0) + created.diffDataBytes;
-						// As below, the head's manifest grown by what this layer can add must stay within what a save writes.
-						const manifestFits =
-							Buffer.byteLength(JSON.stringify(headManifest)) +
-								stackedManifestGrowthBound(
-									created.rangeCount,
-									created.diffDataBytes,
-									created.targetSize,
-									config.chunkSizeBytes,
-								) <=
-							MAX_MANIFEST_WRITE_BYTES;
-						if (
-							stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * (headLayers[0]?.diffDataBytes ?? 0) &&
-							stackBytes <= config.maxDiffBytes &&
-							stackStoredBytes <= config.maxDiffBytes &&
-							manifestFits
-						) {
-							return { created, stacked: true };
+		): Promise<{
+			readonly created: BlockdiffCreateResult;
+			readonly stacked: boolean;
+			readonly parentPath?: string;
+			readonly parentIdentity?: KeptCopyIdentity;
+		}> => {
+			const verifiedParent =
+				canStack && headCheckpoint !== undefined
+					? await openVerifiedKeptStackParent(stateDir, headCheckpoint, imagePath)
+					: undefined;
+			if (verifiedParent !== undefined) {
+				try {
+					const { path: parentPath, handle: parentHandle, identity: parentIdentity } = verifiedParent;
+					let measurable = true;
+					// Omit baseFile so an older native binary that doesn't recognize baseFd fails argument validation
+					// instead of silently reopening parentPath, and require explicit usedBaseFd confirmation on results.
+					const delta = await native
+						.blockdiffMeasure({ targetFile: targetPath, baseFd: parentHandle.fd })
+						.catch((error: unknown) => {
+							measurable = (error as { code?: unknown } | undefined)?.code !== "UNSUPPORTED";
+							return undefined;
+						});
+					// Where extent maps can't measure the layer (no reflink, macOS, a copy that shares no blocks), it is made
+					// against the verified open parent descriptor by whichever engine the files allow. A full diff isn't
+					// measured there (that would read the whole image again), so the stack's first layer, the full diff when
+					// the stack began, stands in for it: the stack's raw bytes stay within MAX_STACK_BYTES_PER_FULL_DIFF times
+					// that layer's. The stack must also fit in snapshots.maxDiffBytes, raw and stored (the new layer counted
+					// raw), as restore checks, and its manifest must stay within what a save writes.
+					if (!measurable) {
+						const created = await native
+							.blockdiffCreate({
+								bdiffOutput: rawBdiffPath,
+								targetFile: targetPath,
+								baseFd: parentHandle.fd,
+								engine: "auto",
+								verify: true,
+							})
+							.catch(() => undefined);
+						if (created !== undefined) {
+							const stillMatches =
+								created.usedBaseFd === true &&
+								(await verifiedKeptCopyHandleUnchanged(parentHandle, parentPath, parentIdentity));
+							const stackBytes =
+								headLayers.reduce((sum, layer) => sum + layer.diffDataBytes, 0) + created.diffDataBytes;
+							const stackStoredBytes =
+								headLayers.reduce((sum, layer) => sum + layer.storedBytes, 0) + created.diffDataBytes;
+							// As below, the head's manifest grown by what this layer can add must stay within what a save writes.
+							const manifestFits =
+								Buffer.byteLength(JSON.stringify(headManifest)) +
+									stackedManifestGrowthBound(
+										created.rangeCount,
+										created.diffDataBytes,
+										created.targetSize,
+										config.chunkSizeBytes,
+									) <=
+								MAX_MANIFEST_WRITE_BYTES;
+							if (
+								stillMatches &&
+								stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * (headLayers[0]?.diffDataBytes ?? 0) &&
+								stackBytes <= config.maxDiffBytes &&
+								stackStoredBytes <= config.maxDiffBytes &&
+								manifestFits
+							) {
+								return { created, stacked: true, parentPath, parentIdentity };
+							}
+							await unlink(rawBdiffPath).catch(() => {});
 						}
-						await unlink(rawBdiffPath).catch(() => {});
 					}
-				}
-				const full =
-					delta === undefined
-						? undefined
-						: await native
-								.blockdiffMeasure({ targetFile: targetPath, baseFile: localBasePath })
-								.catch(() => undefined);
-				// The bounds need both measures: without the one against the base (a base cache on another file system), or
-				// when the image shares no blocks with the base (then a full diff compares contents, and can be smaller than
-				// the extent maps say), the save stores one diff against the base. A wake downloads every layer, so the
-				// stack must also fit in snapshots.maxDiffBytes, as restore checks: raw bytes, and stored bytes counting
-				// the new layer's as raw.
-				const stackBytes =
-					headLayers.reduce((sum, layer) => sum + layer.diffDataBytes, 0) + (delta?.diffDataBytes ?? 0);
-				const stackStoredBytes =
-					headLayers.reduce((sum, layer) => sum + layer.storedBytes, 0) + (delta?.diffDataBytes ?? 0);
-				// A reader refuses a manifest over MAX_MANIFEST_JSON_BYTES, and a stacked manifest holds every layer's chunk
-				// records: the save stacks only while the head's manifest, grown by at most what the new layer can add,
-				// stays within what a save writes.
-				const stackManifestFits =
-					delta !== undefined &&
-					Buffer.byteLength(JSON.stringify(headManifest)) +
-						stackedManifestGrowthBound(
-							delta.rangeCount,
-							delta.diffDataBytes,
-							delta.targetSize,
-							config.chunkSizeBytes,
-						) <=
-						MAX_MANIFEST_WRITE_BYTES;
-				if (
-					delta !== undefined &&
-					full?.sharedExtentsFound === true &&
-					stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * full.diffDataBytes &&
-					stackBytes <= config.maxDiffBytes &&
-					stackStoredBytes <= config.maxDiffBytes &&
-					stackManifestFits
-				) {
-					const created = await native
-						.blockdiffCreate({
-							bdiffOutput: rawBdiffPath,
-							targetFile: targetPath,
-							baseFile: stackParent,
-							engine: "metadata-only",
-							verify: true,
-						})
-						.catch(() => undefined);
-					if (created !== undefined) return { created, stacked: true };
+					const full =
+						delta === undefined || delta.usedBaseFd !== true
+							? undefined
+							: await native
+									.blockdiffMeasure({ targetFile: targetPath, baseFile: localBasePath })
+									.catch(() => undefined);
+					// The bounds need both measures: without the one against the base (a base cache on another file system), or
+					// when the image shares no blocks with the base (then a full diff compares contents, and can be smaller than
+					// the extent maps say), the save stores one diff against the base. A wake downloads every layer, so the
+					// stack must also fit in snapshots.maxDiffBytes, as restore checks: raw bytes, and stored bytes counting
+					// the new layer's as raw.
+					const stackBytes =
+						headLayers.reduce((sum, layer) => sum + layer.diffDataBytes, 0) + (delta?.diffDataBytes ?? 0);
+					const stackStoredBytes =
+						headLayers.reduce((sum, layer) => sum + layer.storedBytes, 0) + (delta?.diffDataBytes ?? 0);
+					// A reader refuses a manifest over MAX_MANIFEST_JSON_BYTES, and a stacked manifest holds every layer's chunk
+					// records: the save stacks only while the head's manifest, grown by at most what the new layer can add,
+					// stays within what a save writes.
+					const stackManifestFits =
+						delta !== undefined &&
+						Buffer.byteLength(JSON.stringify(headManifest)) +
+							stackedManifestGrowthBound(
+								delta.rangeCount,
+								delta.diffDataBytes,
+								delta.targetSize,
+								config.chunkSizeBytes,
+							) <=
+							MAX_MANIFEST_WRITE_BYTES;
+					if (
+						delta !== undefined &&
+						delta.usedBaseFd === true &&
+						full?.sharedExtentsFound === true &&
+						stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * full.diffDataBytes &&
+						stackBytes <= config.maxDiffBytes &&
+						stackStoredBytes <= config.maxDiffBytes &&
+						stackManifestFits
+					) {
+						const created = await native
+							.blockdiffCreate({
+								bdiffOutput: rawBdiffPath,
+								targetFile: targetPath,
+								baseFd: parentHandle.fd,
+								engine: "metadata-only",
+								verify: true,
+							})
+							.catch(() => undefined);
+						if (created !== undefined) {
+							if (
+								created.usedBaseFd === true &&
+								(await verifiedKeptCopyHandleUnchanged(parentHandle, parentPath, parentIdentity))
+							) {
+								return { created, stacked: true, parentPath, parentIdentity };
+							}
+							await unlink(rawBdiffPath).catch(() => {});
+						}
+					}
+				} finally {
+					await verifiedParent.handle.close().catch(() => {});
 				}
 			}
 			const created = await native.blockdiffCreate({
@@ -3526,7 +3569,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					const pre = await readBackingFileStamp(imagePath);
 					reportCheckpoint(nextGenNumber, undefined);
 					await stageCheckpoint(imagePath);
-					const { created, stacked } = await diffAgainstParentOrBase(imagePath);
+					const { created, stacked, parentPath, parentIdentity } = await diffAgainstParentOrBase(imagePath);
 					await scanChangedRanges({ path: imagePath }, rawBdiffPath);
 					const post = await readBackingFileStamp(imagePath);
 					if (!backingFileUnchanged(pre, post)) {
@@ -3544,6 +3587,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							kind: "diffed" as const,
 							created,
 							stacked,
+							parentPath,
+							parentIdentity,
 							targetRawSha256,
 							attestation: undefined as unknown,
 						},
@@ -3640,6 +3685,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								kind: "diffed" as const,
 								created,
 								stacked: false,
+								parentPath: undefined,
+								parentIdentity: undefined,
 								targetRawSha256,
 								attestation: target.attestation,
 							};
@@ -3649,7 +3696,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						// The image itself is copied inside the window the two stamps check; a private copy only once it is
 						// known unchanged, since giving it a second name moves its change time.
 						if (targetPath === imagePath) await stageCheckpoint(targetPath);
-						const { created, stacked } = await diffAgainstParentOrBase(targetPath);
+						const { created, stacked, parentPath, parentIdentity } = await diffAgainstParentOrBase(targetPath);
 						await scanChangedRanges({ path: targetPath }, rawBdiffPath);
 						const post = await readBackingFileStamp(targetPath);
 						if (!backingFileUnchanged(pre, post)) {
@@ -3659,7 +3706,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								retryable: true,
 							});
 						}
-						if (targetPath !== imagePath) await stageCheckpoint(targetPath);
+						if (targetPath !== imagePath) await stageCheckpoint(targetPath, post);
 						const targetRawSha256 = options.verifyTarget
 							? (await sha256FileStreaming(targetPath, options.signal)).sha256
 							: undefined;
@@ -3667,6 +3714,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							kind: "diffed" as const,
 							created,
 							stacked,
+							parentPath,
+							parentIdentity,
 							targetRawSha256,
 							attestation: target.attestation,
 						};
@@ -3718,7 +3767,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				ms: Math.round(performance.now() - started),
 			};
 		}
-		const { created, stacked, targetRawSha256, attestation } = quiescedValue;
+		const { created, stacked, parentPath, parentIdentity, targetRawSha256, attestation } = quiescedValue;
+		// Seal the staged checkpoint now that withQuiescedImage has unlinked its temporary copy and before remote upload
+		// starts, locking nlink === 1 and ctimeNs against upload-gap tampering.
+		if (stagedCheckpoint !== undefined) {
+			stagedCheckpoint = await sealStagedCheckpoint(stagedCheckpoint);
+		}
 		// The clean stamp is the image's stamp when the diffed content was fixed (see withQuiescedImage), so
 		// a write made while the snapshot uploads still counts as unsaved, also when a restart adopts the
 		// pending save below.
@@ -4346,17 +4400,20 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const layersCheckedAt = stacked && lowerLayersCheckedAt !== undefined ? lowerLayersCheckedAt : createdAt;
 		if (stagedCheckpoint !== undefined) {
 			const staged = stagedCheckpoint;
-			stagedCheckpoint = undefined;
-			await keepCheckpointClone(
-				stateDir,
-				staged,
-				{ chain, generation: nextGeneration, snapshotId, manifestSha256: published.manifestSha256 },
-				imagePath,
-				layersCheckedAt,
-			).catch(async () => {
-				await discardCheckpointClone(staged);
+			try {
+				await keepCheckpointClone(
+					stateDir,
+					staged,
+					{ chain, generation: nextGeneration, snapshotId, manifestSha256: published.manifestSha256 },
+					imagePath,
+					layersCheckedAt,
+				);
+				stagedCheckpoint = undefined;
+			} catch {
+				stagedCheckpoint = undefined;
+				await discardCheckpointClone(staged.path);
 				await forgetCheckpointClones(stateDir);
-			});
+			}
 		}
 		const keptCopy = advanceKeptCopyAfterPublish
 			? await advanceKeptCopy({
@@ -4364,7 +4421,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					imagePath,
 					head: { chain, generation: nextGeneration, snapshotId, manifestSha256: published.manifestSha256 },
 					bdiffPath: rawBdiffPath,
-					...(stacked && stackParent !== undefined ? { parent: stackParent } : {}),
+					...(stacked && parentPath !== undefined && parentIdentity !== undefined
+						? { parent: parentPath, parentIdentity }
+						: {}),
 					basePath: localBasePath,
 					baseRawSha256: baseRef.rawSha256,
 					lowerLayersCheckedAt: layersCheckedAt,
@@ -4424,7 +4483,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		};
 	} finally {
 		for (const file of memoryFiles ?? []) closeMountHelperDescriptor(file.fd);
-		if (stagedCheckpoint !== undefined) await discardCheckpointClone(stagedCheckpoint);
+		if (stagedCheckpoint !== undefined) await discardCheckpointClone(stagedCheckpoint.path);
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
 		if (store) await store.close().catch(() => {});

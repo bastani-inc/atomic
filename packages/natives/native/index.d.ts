@@ -412,8 +412,16 @@ export interface BlockdiffCreateOptions {
    * reads only, so another holder moving the shared file offset doesn't change what is read.
    */
   targetFd?: number
-  /** Optional path to the base file to diff against. */
+  /**
+   * Optional path to the base file to diff against. When `baseFd` is also supplied, this is used
+   * as the diagnostic label only and is never reopened.
+   */
   baseFile?: string
+  /**
+   * Already-open read-only OS file descriptor (Unix) or `HANDLE` (Windows) for the base file.
+   * Diffs directly from a duplicated handle without reopening any path.
+   */
+  baseFd?: number
   /** Engine selection mode (default: `"auto"`). */
   engine?: BlockdiffEngine
   /** Optional concatenated 32-byte SHA-256 digests of the base file's 4 KiB blocks. */
@@ -446,6 +454,8 @@ export interface BlockdiffCreateResult {
   fallbackReason?: string
   /** Lowercase hex SHA-256 of the written `.bdiff` when `verify` was true. */
   bdiffSha256?: string
+  /** True when `baseFd` was duplicated and used directly without opening a base pathname. */
+  usedBaseFd?: boolean
 }
 
 /** Requested blockdiff engine selection mode. */
@@ -479,8 +489,10 @@ export interface BlockdiffMeasureOptions {
   targetFile?: string
   /** Already-open read-only OS file descriptor for the target file, read through a duplicate and never reopened. */
   targetFd?: number
-  /** Path to the base file to measure against, on the target's device. */
-  baseFile: string
+  /** Path to the base file to measure against, on the target's device. Optional when `baseFd` is supplied. */
+  baseFile?: string
+  /** Already-open read-only OS file descriptor for the base file, read through a duplicate and never reopened. */
+  baseFd?: number
 }
 
 /** Result returned by [`blockdiff_measure`]. */
@@ -493,6 +505,8 @@ export interface BlockdiffMeasureResult {
   diffDataBytes: number
   /** True when the target shares data with the base at the same offset. */
   sharedExtentsFound: boolean
+  /** True when `baseFd` was duplicated and used directly without opening a base pathname. */
+  usedBaseFd?: boolean
 }
 
 /**
