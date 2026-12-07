@@ -254,7 +254,7 @@ The following table lists every snapshot command and streamed event in RPC mode:
 
 ## `SnapshotError` codes {#errors}
 
-Every snapshot failure throws or returns a `SnapshotError` with a stable `code`, plain `message`, and `retryable` boolean. When a message tells you to pass an option, it names the option where you called from: a flag such as `--force` on the command line, an option such as `force: true` in the SDK, or a field such as `fromChain` in an RPC command. It leaves out an option that your surface doesn't have. The following table lists every `SnapshotError` code:
+Every snapshot failure throws or returns a `SnapshotError` with a stable `code`, plain `message`, and `retryable` boolean. When a message tells you to pass an option, it names the option where you called from: a flag such as `--force` on the command line, an option such as `force: true` in the SDK, or a field such as `fromChain` in an RPC command. It leaves out an option that your surface doesn't have.
 
 When a mount helper refuses a request, the error also has `helperCode`: the code the helper answers with, exactly as it sends it, such as `save-too-large` or `other-document`. Atomic maps the helper codes it knows onto its own codes in the table below, and any other onto `io`. `helperCode` keeps the helper's code either way, so a host can tell its helper's refusals apart. It's absent when the error didn't come from a helper's refusal, or when the helper sent no code or one that isn't lowercase letters, digits, and dashes, at most 64.
 
