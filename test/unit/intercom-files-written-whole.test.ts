@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "vitest";
@@ -95,4 +95,22 @@ describe("files intercom's broker writes for other processes", () => {
 		assert.ok(seen.wholeReads > 0, "the reader saw broker.pid");
 		assert.equal(seen.torn, 0, `the reader found broker.pid empty or half written ${seen.torn} times`);
 	}, 30_000);
+
+	it.skipIf(process.platform === "win32")(
+		"a file that cannot be staged beside its target is not written in place",
+		() => {
+			const dir = mkdtempSync(join(tmpdir(), "atomic-intercom-whole-"));
+			dirs.push(dir);
+			const path = join(dir, "broker.pid");
+			writeFileSync(path, "old");
+			chmodSync(dir, 0o555);
+			try {
+				assert.throws(() => writeFileWholeSync(path, "new"), { code: "EACCES" });
+			} finally {
+				chmodSync(dir, 0o755);
+			}
+			assert.equal(readFileSync(path).toString("utf8"), "old");
+			assert.deepEqual(readdirSync(dir), ["broker.pid"]);
+		},
+	);
 });
