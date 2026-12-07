@@ -46,6 +46,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"blockdiffCloneFile",
 	"blockdiffCreate",
 	"blockdiffHashSegments",
+	"blockdiffMeasure",
 	"blockdiffProbe",
 	"blockdiffVerifySegmentHashes",
 	"blockdiffView",

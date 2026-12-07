@@ -64,6 +64,42 @@ pub struct CreateResult {
 	pub bdiff_sha256: Option<String>,
 }
 
+/// Result returned by [`measure_diff`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MeasureResult {
+	pub target_size: u64,
+	pub base_size: u64,
+	/// How many ranges the `.bdiff` would carry.
+	pub range_count: usize,
+	/// How many bytes of the target those ranges hold.
+	pub diff_data_bytes: u64,
+	/// True when the target shares data with the base at the same offset.
+	pub shared_extents_found: bool,
+}
+
+/// Measures the `.bdiff` the metadata-only engine would write for the open `target` against `base_file`, from the two
+/// files' extent maps alone: neither file's bytes are read and nothing is written, so it costs no more than the extent
+/// maps however much changed. Linux XFS (`reflink=1`) and btrfs only; elsewhere, and where the two files aren't on one
+/// device, it is `Unsupported`. Holes and a size change count as changed, as they do in the `.bdiff` itself.
+pub fn measure_diff(
+	target: &mut File,
+	target_label: &Path,
+	is_fd_only: bool,
+	base_file: &Path,
+) -> Result<MeasureResult, BlockdiffError> {
+	#[cfg(target_os = "linux")]
+	{
+		platform::linux::measure_diff_metadata(target, target_label, is_fd_only, base_file)
+	}
+	#[cfg(not(target_os = "linux"))]
+	{
+		let _ = (target, target_label, is_fd_only, base_file);
+		Err(BlockdiffError::unsupported(
+			"measuring a diff from extent maps requires Linux XFS (reflink=1) or btrfs",
+		))
+	}
+}
+
 /// Options for [`apply_diff`].
 #[derive(Clone, Debug)]
 pub struct ApplyOptions<'a> {
@@ -1525,6 +1561,80 @@ mod tests {
 			}
 		}
 
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn measuring_a_diff_reports_what_create_writes_and_reads_and_writes_nothing() {
+		let Ok(xfs_root) = std::env::var("ATOMIC_BLOCKDIFF_XFS_DIR") else {
+			return;
+		};
+		let dir = PathBuf::from(xfs_root).join(format!("blockdiff-measure-{}", std::process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let base = dir.join("base.img");
+		let target = dir.join("target.img");
+		fs::write(&base, vec![b'A'; 64 * 1024]).unwrap();
+		let status = std::process::Command::new("cp")
+			.args(["--reflink=always"])
+			.arg(&base)
+			.arg(&target)
+			.status()
+			.unwrap();
+		assert!(status.success());
+		use std::io::Seek;
+		let measure =
+			|| measure_diff(&mut File::open(&target).unwrap(), &target, false, &base).unwrap();
+		// A clone of the base differs from it nowhere.
+		let same = measure();
+		assert_eq!((same.range_count, same.diff_data_bytes), (0, 0));
+		assert!(same.shared_extents_found);
+
+		// Two rewritten blocks, one punched hole and a size change each count as changed.
+		let mut file = fs::OpenOptions::new().write(true).open(&target).unwrap();
+		file.seek(std::io::SeekFrom::Start(8192)).unwrap();
+		file.write_all(&[b'B'; 4096]).unwrap();
+		file.seek(std::io::SeekFrom::Start(40960)).unwrap();
+		file.write_all(&[b'C'; 4096]).unwrap();
+		file.set_len(68 * 1024).unwrap();
+		file.sync_all().unwrap();
+		drop(file);
+		let punch = std::process::Command::new("fallocate")
+			.args(["-p", "-o", "20480", "-l", "4096"])
+			.arg(&target)
+			.status()
+			.unwrap();
+		assert!(punch.success());
+		let before = (fs::read(&base).unwrap(), fs::read(&target).unwrap());
+		let measured = measure();
+		let created = create_diff(&CreateOptions {
+			bdiff_output: &dir.join("d.bdiff"),
+			target_file: &target,
+			base_file: Some(&base),
+			engine: EngineRequest::MetadataOnly,
+			base_block_hashes: None,
+			base_size: None,
+			verify: false,
+			max_target_bytes: None,
+		})
+		.unwrap();
+		assert_eq!(measured.range_count, created.range_count);
+		assert_eq!(measured.diff_data_bytes, created.diff_data_bytes);
+		assert_eq!((measured.target_size, measured.base_size), (68 * 1024, 64 * 1024));
+		assert!(measured.diff_data_bytes >= 3 * 4096, "{measured:?}");
+		assert_eq!((fs::read(&base).unwrap(), fs::read(&target).unwrap()), before);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[cfg(not(target_os = "linux"))]
+	#[test]
+	fn measuring_a_diff_is_unsupported_off_linux() {
+		let dir = std::env::temp_dir().join(format!("blockdiff-measure-{}", std::process::id()));
+		fs::create_dir_all(&dir).unwrap();
+		let file = dir.join("f.img");
+		fs::write(&file, vec![0u8; 4096]).unwrap();
+		let err = measure_diff(&mut File::open(&file).unwrap(), &file, false, &file).unwrap_err();
+		assert_eq!(err.code(), "UNSUPPORTED");
 		let _ = fs::remove_dir_all(&dir);
 	}
 
