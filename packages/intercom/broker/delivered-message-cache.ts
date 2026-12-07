@@ -762,14 +762,16 @@ export class DeliveredMessageCache {
 	}
 
 	/**
-	 * Settles once the writes this cache is waiting on have settled, durable or not; undefined when none is outstanding.
-	 * A reply that must not overtake what those writes decide (the startup barrier) waits for it.
+	 * Settles once every write outstanding now has settled, durable or not: the open batch and every committed batch still
+	 * waiting for its sync. Undefined when none is outstanding. A reply that must not overtake what those writes decide
+	 * (the startup barrier) waits for it: `durable` answers for the latest batch alone, and rejects as soon as that one
+	 * fails to commit, while an earlier batch may still be syncing with what it decided not yet sent.
 	 */
 	settled(): Promise<void> | undefined {
-		return this.durable()?.then(
-			() => undefined,
-			() => undefined,
-		);
+		const outstanding = this.unsynced.map((batch) => batch.committed);
+		if (this.batch !== undefined) outstanding.push(this.batch.committed);
+		if (outstanding.length === 0) return undefined;
+		return Promise.allSettled(outstanding).then(() => undefined);
 	}
 
 	close(): void {
