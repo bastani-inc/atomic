@@ -29,11 +29,12 @@ const blob = (text: string) => {
 };
 
 /**
- * A local store whose manifest upload reports no store clock, and whose read of the manifest answers `manifestMeta`.
- * It records the signal each read of the manifest was given.
+ * A local store whose manifest upload reports `uploadClock` as the store clock (none when it is undefined), and whose
+ * read of the manifest answers `manifestMeta`. It records the signal each read of the manifest was given.
  */
 function storeAnsweringManifestReadWith(
 	manifestMeta: (meta: SnapshotObjectMeta | undefined) => SnapshotObjectMeta | undefined,
+	uploadClock?: Date,
 ) {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-gc-publish-clock-"));
 	dirs.push(dir);
@@ -46,7 +47,7 @@ function storeAnsweringManifestReadWith(
 					const result = await target.putIfAbsent(...args);
 					if (!args[0].startsWith("manifests/")) return result;
 					const { storeNow: _storeNow, ...withoutClock } = result;
-					return withoutClock;
+					return uploadClock === undefined ? withoutClock : { ...withoutClock, storeNow: uploadClock };
 				};
 			}
 			if (property === "head") {
@@ -86,6 +87,15 @@ describe("a save's grace", () => {
 });
 
 describe("the manifest time a save re-stamps against", () => {
+	test("is the store clock the manifest's upload reported, before what a read of the manifest reports", async () => {
+		const later = new Date(Date.now() + 2 * 3600_000);
+		const { store } = storeAnsweringManifestReadWith(
+			(meta) => (meta === undefined ? undefined : { key: meta.key, size: meta.size, lastModified: new Date() }),
+			later,
+		);
+		assert.equal((await publish(store)).restampedBlobs, 2);
+	});
+
 	test("is the store clock a read of the manifest reports, before its last-modified time", async () => {
 		const later = new Date(Date.now() + 2 * 3600_000);
 		const { store, manifestReadSignals } = storeAnsweringManifestReadWith((meta) =>
@@ -115,5 +125,32 @@ describe("the manifest time a save re-stamps against", () => {
 			const { store } = storeAnsweringManifestReadWith(answer);
 			assert.equal((await publish(store)).restampedBlobs, 2);
 		}
+	});
+});
+
+describe("the chain head a save writes", () => {
+	const chain = { chainId: "c1", writerId: "w1", baseFingerprint: "f".repeat(64), expectedHeadGeneration: 0 };
+
+	test("is stamped with the manifest's time on the store clock when the save gives no time", async () => {
+		const later = new Date(Date.now() + 2 * 3600_000);
+		const { store } = storeAnsweringManifestReadWith((meta) => meta, later);
+		await publishSnapshot(store, {
+			snapshotId: "s1",
+			blobs: [blob("one")],
+			manifestBytes: new TextEncoder().encode(JSON.stringify({ version: 3, snapshotId: "s1" })),
+			chain,
+		});
+		assert.equal((await store.getHead("c1"))?.head.updatedAt, later.toISOString());
+	});
+
+	test("keeps the time the save gives", async () => {
+		const { store } = storeAnsweringManifestReadWith((meta) => meta, new Date(Date.now() + 2 * 3600_000));
+		await publishSnapshot(store, {
+			snapshotId: "s1",
+			blobs: [blob("one")],
+			manifestBytes: new TextEncoder().encode(JSON.stringify({ version: 3, snapshotId: "s1" })),
+			chain: { ...chain, updatedAt: "2026-12-06T12:00:00.000Z" },
+		});
+		assert.equal((await store.getHead("c1"))?.head.updatedAt, "2026-12-06T12:00:00.000Z");
 	});
 });
