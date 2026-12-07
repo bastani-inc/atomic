@@ -62,6 +62,7 @@ The following table shows the generations that six saves make in a new worktree 
 
 Restoring a generation downloads every layer it's made of: generation 4 needs the layers of generations 1 to 4. A save writes one `.bdiff` against the base, which starts a new stack, when any of the following is true:
 
+- You ran `atomic snapshots save --full` (SDK `saveSnapshot({ full: true })`, RPC `save_snapshot` with `full`), even when no file changed since the last save.
 - The generation it builds on already has 4 layers.
 - The layers would hold more than twice what one `.bdiff` against the base holds, or more than `snapshots.maxDiffBytes` together.
 - The generation's manifest, which lists every layer's chunks, would grow past the most a save writes as one manifest (just under 16 MiB). That takes a stack of saves that each changed the image in very many separate places.
@@ -392,16 +393,17 @@ A file you delete from the worktree can stay in snapshot storage: the generation
 
 Choose the steps for your case:
 
-- **Linux:** Trim the deleted file's blocks, save the worktree as the first generation of a new chain, and remove the old chain; see [On Linux](#on-linux).
+- **Linux:** Keep one generation, trim the deleted file's blocks, and save the whole worktree again on the same chain; see [On Linux](#on-linux).
 - **macOS and Windows:** Atomic can't remove a deleted file's blocks from the image, so move to a fresh chain and remove the old one; see [Start a fresh chain and remove the old one](#start-a-fresh-chain-and-remove-the-old-one).
 
 #### On Linux
 
-Keeping fewer generations doesn't remove the file: the generation you keep is made of layers that earlier saves wrote, and those still hold the file's bytes. Instead, save the trimmed worktree as one `.bdiff` against the base on a new chain, then remove the old chain. The worktree's chain ID changes, so anything that names the old chain, such as `snapshots.chain` in a project's settings or a `--chain` option in your scripts, must name the new one.
+Keeping fewer generations alone doesn't remove the file: once saves stack, the generation you keep is made of layers that earlier saves wrote, and those still hold the file's bytes. A full save (`atomic snapshots save --full`) stores the whole worktree as one `.bdiff` against the base and starts the stack over, so cleanup can then delete those older layers. The full save erases nothing itself and stores the image as it is, so trim the deleted file's blocks first. The chain stays the same.
 
-The new chain still builds on the worktree's prepared base. If the file was in the repository when that base was prepared, the base holds it too: follow [Start a fresh chain and remove the old one](#start-a-fresh-chain-and-remove-the-old-one) with a new base instead.
+The full save still builds on the worktree's prepared base. If the file was in the repository when that base was prepared, the base holds it too: follow [Start a fresh chain and remove the old one](#start-a-fresh-chain-and-remove-the-old-one) with a new base instead.
 
-1. Delete the file. Then check that the worktree folder is the mounted worktree:
+1. In `~/.atomic/agent/settings.json`, add `"keepGenerations": 1` to the `snapshots` object, next to any snapshot settings you already have, so the next save keeps only its own generation. Set it before the save in step 3: a generation's record of the earlier generations it keeps is written when it's saved.
+2. Delete the file. Then check that the worktree folder is the mounted worktree:
 
    ```bash
    findmnt --mountpoint WORKTREE_DIR
@@ -409,23 +411,15 @@ The new chain still builds on the worktree's prepared base. If the file was in t
 
    Replace `WORKTREE_DIR` with the worktree folder's full path. Confirm that the output shows a `/dev/loop` device with file system `xfs`. If it prints nothing or shows another device, stop: the folder isn't the mounted worktree.
 
-2. From the worktree's parent folder, trim the worktree's free space, which frees the deleted file's blocks in the image, and save the worktree as generation 1 of a new chain; the fork runs only if the trim succeeded:
+3. From the worktree's parent folder, trim the worktree's free space, which frees the deleted file's blocks in the image, and save the whole worktree; the save runs only if the trim succeeded:
 
    ```bash
-   sudo fstrim WORKTREE_DIR && atomic snapshots fork --new-chain --worktree WORKTREE_DIR
+   sudo fstrim WORKTREE_DIR && atomic snapshots save --full --worktree WORKTREE_DIR
    ```
 
-   Confirm that it prints `Saved this worktree's current files, edits since generation N of chain OLD_CHAIN included, as generation 1 of the new chain NEW_CHAIN` and `This worktree now saves to NEW_CHAIN`. Note `OLD_CHAIN`.
+   A full save makes a new generation even when no file changed since the last save. Confirm that it prints a `saved` line, and that `atomic snapshots list --worktree WORKTREE_DIR` shows only that generation.
 
-3. From the same folder, remove the old chain:
-
-   ```bash
-   atomic snapshots remove --chain OLD_CHAIN --worktree WORKTREE_DIR
-   ```
-
-   Replace `OLD_CHAIN` with the chain you noted. `--worktree` makes the command use the worktree's snapshot storage and credentials, including a project's `.atomic/settings.json` inside it. On a terminal, the command shows the storage, the chain's head, and its generations, and asks before it removes anything: check that the storage it names is the worktree's. It removes the head only if it is still the head it showed you. In a script, add `--yes`, and stop every save to the old chain first. If the removal stops partway, run the same command again with `--no-active-writers` while nothing saves to the old chain: it deletes what the first run left. A worktree elsewhere that still saves to the old chain, such as a copy restored on another machine, then fails to save with `chain-conflict` because the chain's head is gone; restore the new chain there instead.
-
-4. Change into the worktree (`cd WORKTREE_DIR`) and delete the objects no chain refers to any more, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave). Inside the worktree, those commands use the worktree's snapshot storage, credentials, and client-side encryption key, including those set in a project's `.atomic/settings.json` there. To run them from another folder or machine instead, give them the same storage (the `--storage URL` that `remove` printed after `To delete its stored objects, run:`), the same credentials (`--credential-file PATH`, if the storage needs one), and the same client-side encryption key, if the storage uses one (see [Opt in to client-side encryption](/worktree-snapshots/cloud-storage#opt-in-to-client-side-encryption)).
+4. Change into the worktree (`cd WORKTREE_DIR`) and delete the objects no kept generation refers to any more, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave). Inside the worktree, those commands use the worktree's snapshot storage, credentials, and client-side encryption key, including those set in a project's `.atomic/settings.json` there. To run them from another folder or machine instead, give them the same storage (`--storage URL`), the same credentials (`--credential-file PATH`, if the storage needs one), and the same client-side encryption key, if the storage uses one (see [Opt in to client-side encryption](/worktree-snapshots/cloud-storage#opt-in-to-client-side-encryption)).
 
 #### Start a fresh chain and remove the old one
 
@@ -738,7 +732,7 @@ Worktree snapshots use both local disk space and external object storage:
 - **Cloud storage and transfer:** Only changed 4 KiB blocks grouped into 8 MiB zstd-compressed chunks upload, capped at `4 GiB` per diff (`snapshots.maxDiffBytes`) and deduplicated by SHA-256. On Linux with reflink, a save during a session stores only the blocks written since the last save: for a one-line edit, 32 KB of blocks, of which 2 KB was uploaded after compression. The first save after a wake also stores the blocks that mounting the image rewrote in its XFS log: 2.1 MB of blocks, of which 11 KB was uploaded. Keep storage in the same cloud region as your machines to avoid egress charges.
 - **Typical speed (Linux XFS `reflink=1` + Azure Blob):** On a medium TypeScript repository (such as `nestjs/nest`), `init` from a cached base takes ~1–2 s, `save` takes ~1–5 s (~3.5 MB for small edits when the save writes one `.bdiff` against the base, and far less when it adds a layer), and `restore` on a fresh VM takes ~3 s warm (or 40–60 s cold).
 - **Retention and cleanup:** Every generation of a live chain is kept unless you set `snapshots.keepGenerations`. Run `atomic snapshots cleanup` periodically (default `--grace 3600` s; `--grace` under `1800` s or stores that can't refuse a stale delete—which exit `3` without deleting—require `--no-active-writers`). See [Manage the local cache and run garbage collection](/worktree-snapshots/cloud-storage#manage-the-local-cache-and-run-garbage-collection). A file you delete can stay in snapshot storage; see [Remove a deleted file from your snapshots](#remove-a-deleted-file-from-your-snapshots).
-- **Layers outlive the generation that wrote them:** A generation's layers stay stored while any kept generation is made of them, even after `snapshots.keepGenerations` drops the generation whose save wrote them. With the example in [How saves stack](#how-saves-stack), keeping only generation 4 still keeps the layers of generations 1 to 4. Cleanup deletes them only when no kept generation is made of them any more, such as after generation 5 starts a new stack and `snapshots.keepGenerations: 1` drops generation 4.
+- **Layers outlive the generation that wrote them:** A generation's layers stay stored while any kept generation is made of them, even after `snapshots.keepGenerations` drops the generation whose save wrote them. With the example in [How saves stack](#how-saves-stack), keeping only generation 4 still keeps the layers of generations 1 to 4. Cleanup deletes them only when no kept generation is made of them any more, such as after generation 5 starts a new stack, or after `atomic snapshots save --full` does, and `snapshots.keepGenerations: 1` drops generation 4.
 
 ## Upgrading from Atomic 0.10.x
 

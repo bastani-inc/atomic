@@ -296,6 +296,8 @@ A base key that isn't the one the base store's bases were written with refuses w
 
 If your host runs worktrees in virtual machines, save a machine's memory with its disk as the machine goes to sleep, so the wake resumes its running programs. You need a Linux host, a mount helper that answers a sleep checkpoint, and a file holding the memory image's own key (see [Pass encryption keys in files](#pass-encryption-keys-in-files)). Without memory images, a wake boots the disk.
 
+Only a save gives a generation an attestation or a memory image. A generation that a rollback, a fork, or `host restore --generation OLDER` publishes names the same disk layers as the generation it came from, but carries no attestation and no memory image. Only a save recorded through a `checkpoint` (the mount helper's, or an SDK mount controller's) has an attestation, and only `host save --sleep` saves a memory image.
+
 1. As the machine goes to sleep, save the generation with `--sleep`:
 
    ```bash
