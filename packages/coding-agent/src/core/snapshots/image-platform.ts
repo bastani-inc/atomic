@@ -4236,8 +4236,9 @@ export async function macImageAttached(
 /**
  * Whether the image file at `imagePath` may be attached, whatever a folder shows: an attach that failed part way can
  * leave it attached with nothing mounted where it was to show. Linux: `losetup` lists a loop device whose backing file
- * has its device and inode, whatever path names it now. macOS: `hdiutil info` lists it (`macImageAttached`). Windows:
- * `Get-DiskImage` doesn't say plainly that it is detached. `true` when that can't be read.
+ * has its device and inode, whatever path names it now, or a loop device in use that `losetup` doesn't describe reads
+ * it, or a file that can't be looked up, by the path sysfs gives. macOS: `hdiutil info` lists it (`macImageAttached`).
+ * Windows: `Get-DiskImage` doesn't say plainly that it is detached. `true` when that can't be read.
  */
 export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 	if (process.platform === "darwin") return (await macImageAttached(imagePath)) !== false;
@@ -4261,12 +4262,35 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 	if (image === undefined) return true;
 	const listed = await runLinuxSystemTool(
 		"losetup",
-		["--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO"],
+		["--list", "--noheadings", "--raw", "--output", "NAME,BACK-MAJ:MIN,BACK-INO"],
 		"list the loop devices",
 	).catch(() => undefined);
 	if (listed === undefined) return true;
 	const identity = `${linuxDeviceNumber(image.dev.toString())} ${image.ino}`;
-	return listed.stdout.split("\n").some((line) => line.trim().split(/\s+/u).join(" ") === identity);
+	const described = new Set<string>();
+	for (const line of listed.stdout.split("\n")) {
+		const [name = "", ...backing] = line.trim().split(/\s+/u);
+		if (name === "") continue;
+		if (backing.join(" ") === identity) return true;
+		if (backing.length === 2) described.add(basename(name));
+	}
+	// losetup can leave out a device it can't open (one a container wasn't given): every loop device sysfs shows in
+	// use must be one it described, or one whose backing file is, by its path, another file.
+	const devices = await readdir("/sys/block").catch(() => undefined);
+	if (devices === undefined) return true;
+	for (const device of devices) {
+		if (!/^loop\d+$/u.test(device) || described.has(device)) continue;
+		const backing = await readFile(`/sys/block/${device}/loop/backing_file`, "utf8").catch(
+			(error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? "" : undefined),
+		);
+		if (backing === undefined) return true;
+		const file = backing.trim();
+		// Not in use, or reading a file since deleted, which isn't this one.
+		if (file === "" || file.endsWith(" (deleted)")) continue;
+		const backed = await stat(file, { bigint: true }).catch(() => undefined);
+		if (backed === undefined || (backed.dev === image.dev && backed.ino === image.ino)) return true;
+	}
+	return false;
 }
 
 function isPlistDict(value: unknown): value is Readonly<Record<string, unknown>> {

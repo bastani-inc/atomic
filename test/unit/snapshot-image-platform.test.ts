@@ -22,6 +22,7 @@ import {
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -259,6 +260,50 @@ describe("whether an image file may be attached", () => {
 			for (const device of devices) asRoot(["losetup", "-d", device]);
 			for (const alias of mounted) asRoot(["umount", "-l", alias]);
 		}
+	});
+
+	test("a loop device in use that losetup can't describe counts when the file its path names is the image", async (context) => {
+		const xfsRoot = privilegedXfsRoot();
+		const bun = spawnSync("sh", ["-c", "command -v bun"], { encoding: "utf8" }).stdout.trim();
+		if (xfsRoot === undefined || bun === "" || spawnSync("sh", ["-c", "command -v unshare"]).status !== 0) {
+			return context.skip();
+		}
+		const root = realpathSync(mkdtempSync(join(xfsRoot, "atomic-image-undescribed-")));
+		tempDirs.push(root);
+		const image = join(root, "generation.img");
+		writeFileSync(image, Buffer.alloc(1024 * 1024));
+		const script = join(root, "attached.ts");
+		const module = fileURLToPath(
+			new URL("../../packages/coding-agent/src/core/snapshots/image-platform.ts", import.meta.url),
+		);
+		writeFileSync(
+			script,
+			`import { imageMayBeAttached } from ${JSON.stringify(module)};\nconsole.log(String(await imageMayBeAttached(process.argv[2])));\n`,
+		);
+		const loop = asRoot(["losetup", "-f", "--show", image]);
+		assert.equal(loop.status, 0, String(loop.stderr));
+		const device = String(loop.stdout).trim();
+		try {
+			// In a mount namespace where the device's node is hidden, as a container that wasn't given it sees it: losetup
+			// lists it without a backing file, and sysfs still shows it in use.
+			const hidden = asRoot([
+				"unshare",
+				"-m",
+				"sh",
+				"-c",
+				'mount --bind /dev/null "$1" && cd "$2" && exec "$3" "$4" "$5"',
+				"sh",
+				device,
+				process.cwd(),
+				bun,
+				script,
+				image,
+			]);
+			assert.equal(String(hidden.stdout).trim().split("\n").at(-1), "true", String(hidden.stderr));
+		} finally {
+			asRoot(["losetup", "-d", device]);
+		}
+		assert.equal(await imageMayBeAttached(image), false, "detached");
 	});
 });
 
