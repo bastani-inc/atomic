@@ -68,7 +68,10 @@ describe("LocalSnapshotObjectStore readLocalVersion single-open and consistency"
 	let store: LocalSnapshotObjectStore;
 
 	beforeEach(async () => {
-		const baseTmp = join(tmpdir(), "al-XXXXXX", "s", "heads", "c.json").length <= 95 ? tmpdir() : "/tmp";
+		const baseTmp =
+			process.platform !== "win32" && Buffer.byteLength(join(tmpdir(), "al-XXXXXX", "s", "heads", "c.json")) > 95
+				? "/tmp"
+				: tmpdir();
 		tempDir = await mkdtemp(join(baseTmp, "al-"));
 		onOpenHook = undefined;
 		onFirstReadHook = undefined;
