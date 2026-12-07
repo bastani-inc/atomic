@@ -1250,10 +1250,14 @@ jobs:
         #   run in a directory where a docs.json file exists".
         # Plain bunx preserves this working-directory and the wrapper's `node`
         # child resolves to the Node 24 set up by the step above.
+        # bunx resolves mintlify's dependencies fresh, outside package-lock.json,
+        # so `--minimum-release-age` holds them to .npmrc's `min-release-age` (two
+        # days, in seconds): a brand-new or half-published version can't reach
+        # this step. test/ci/ci-workflow-contracts.test.ts keeps the two equal.
         timeout-minutes: 5
         run: |
-          bunx mintlify@4.2.731 validate
-          bunx mintlify@4.2.731 broken-links
+          bunx --minimum-release-age=172800 mintlify@4.2.731 validate
+          bunx --minimum-release-age=172800 mintlify@4.2.731 broken-links
 
   blockdiff-xfs:
     name: blockdiff-xfs (linux-x64)

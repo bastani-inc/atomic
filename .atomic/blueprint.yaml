@@ -102,7 +102,9 @@ knowledge:
     contents: |
       `npm run docs:check --workspace=@bastani/atomic` checks the hosted docs' routes and internal links.
       Mintlify's checks run from packages/coding-agent/docs, as CI's "Mintlify docs validation" step runs them:
-      `mise exec node@24 -- bunx mintlify@4.2.731 validate && mise exec node@24 -- bunx mintlify@4.2.731 broken-links`.
+      `mise exec node@24 -- bunx --minimum-release-age=172800 mintlify@4.2.731 validate && mise exec node@24 -- bunx --minimum-release-age=172800 mintlify@4.2.731 broken-links`.
+      `--minimum-release-age` (seconds) matches `.npmrc`'s two-day `min-release-age`, so Mintlify's dependencies, which bunx
+      resolves fresh, skip versions published in the last two days.
       Use plain `bunx`: npx and `bunx --bun` change to the package root, where Mintlify finds no docs.json.
       Use Node 24, because Mintlify refuses Node 25 and later. Keep the 4.2.731 pin: 4.2.732 needs a package
       missing from the registry. Integration tests run the storage guides' examples:
