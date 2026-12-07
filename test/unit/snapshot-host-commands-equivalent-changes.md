@@ -1,16 +1,18 @@
 # Changes to the host snapshot commands that no test catches, and why
 
 Each line names a one-expression change that no test fails on, and why. Some changes can't change behaviour. Some only
-delay an abort, cost work, or differ only in a case the line names. Some only macOS or Windows can show. The rest need
-root to reach. The races a fetch or publish can meet (another program acting at the output, the copy changed or
-replaced, an abort while storage is slow) are staged by test/unit/snapshot-host-base-checks.test.ts. The lines are
-about `packages/coding-agent/src/core/snapshots/host.ts` unless they name another file.
+delay an abort, cost work, or differ only in a case the line names. Some only macOS or Windows can show. Some only a
+race or a disk error inside one check can show. The rest need root to reach. The races a fetch or publish can meet
+(another program acting at the output, the copy changed or replaced, an abort while storage is slow) are staged by
+test/unit/snapshot-host-base-checks.test.ts. The lines are about `packages/coding-agent/src/core/snapshots/host.ts`
+unless they name another file.
 
 ## Changes that can't change behaviour
 
 - host.ts publishSnapshotBaseFromHandle: changing `options.envHash !== undefined`, `options.repoUrl !== undefined`, `options.head !== undefined`, `options.blueprintHash !== undefined` or `options.signal !== undefined` to `true` can't change behaviour because `publishSnapshotBaseFromDescriptor` treats each of these options set to `undefined` the way it treats a missing one: `envHash ?? computeDefaultEnvHash(...)`, `sanitizeBaseRepoUrl(undefined)` returns `undefined`, and `head`, `blueprintHash` and `signal` are read only when they are set.
 - host.ts fetchSnapshotBase: changing `options.signal !== undefined` to `true` where it passes the signal to `ensureLocalBaseImage` can't change behaviour, for the same reason: a `signal` of `undefined` is read as no signal.
 - host.ts ownerOnlyOutputPath: changing `dirname(existing) === existing` to `false` can't change behaviour because the walk up stops at the first folder `realpath` resolves, and `realpath("/")` never fails with `ENOENT`.
+- host.ts notAFolderOnTheWay: changing `dirname(above) === above` to `false` can't change behaviour because the walk up reaches `/` only after every folder below it failed `stat`, and `stat("/")` never fails, so the walk returns at `/` before this check.
 - host.ts holdsExactReadOnlyBase: changing `typeof process.getuid === "function"` to `true` can't change behaviour because a fetch reaches this check only on Linux (`ownerOnlyOutputPath` refuses every other system first), and Node on Linux always has `process.getuid`.
 - host.ts writeVerifiedReadOnlyCopy: changing `!st.isFile() || copied.size !== base.imageBytes || copied.sha256 !== base.rawSha256` to `!st.isFile() || false || copied.sha256 !== base.rawSha256` can't change behaviour because a copy of another size can't have the base's SHA-256, so the hash check refuses everything the size check does.
 - host.ts writeVerifiedReadOnlyCopy: changing `force: true` to `false` where the scratch folder is removed can't change behaviour because `force` only quiets an error for a path that isn't there. The scratch folder always exists when the removal runs (`mkdtemp` made it before the `try`), and any error the removal throws is ignored (`.catch(() => {})`).
@@ -29,6 +31,15 @@ about `packages/coding-agent/src/core/snapshots/host.ts` unless they name anothe
 - host.ts ownerOnlyOutputPath: changing `typeof process.getuid === "function"` to `true` changes nothing on Linux and macOS, which have `process.getuid`. On Windows, which doesn't, calling it throws a `TypeError` in place of the refusal above, and the same test fails there.
 - packages/coding-agent/src/core/snapshot-storage/bound-directory.ts bindDirectory: changing the Windows `release: () => Promise.resolve()` to `() => undefined` changes nothing on Linux and macOS, which don't run that branch. On Windows, test/unit/snapshot-bound-directory.test.ts ("release resolves on every platform, and a second release shares the first") fails, because release no longer returns a promise.
 
+## Changes only a race or a disk error can show
+
+The tests stage the races at the output and in storage. These two need a file removed, or a disk error, in the moment
+between two system calls inside one check, which the tests don't stage:
+
+- host.ts notAFolderOnTheWay: emptying the `catch` around `stat` (so every error walks on), changing `error.code === "ENOTDIR" || error.code === "ENOENT"` to `true`, dropping its `ENOENT` part (to `false` or `""`), or changing `=== "ENOENT"` to `!==`. It runs only after `realpath` of the output's folder failed with `ENOTDIR`, so a file stands on the path. Walking up to it, `stat` of each folder fails with `ENOTDIR` until it reaches that file. It fails with `ENOENT`, or another error, only if that file is removed, or the disk fails, in between.
+- host.ts holdsExactReadOnlyBase: replacing the `lstat` error handler with one that takes every error for a folder it may not look inside, or changing `lookError.code === "EACCES" || lookError.code === "EPERM"` to `true`, dropping its `EPERM` part (to `false` or `""`), or changing `=== "EPERM"` to `!==`. It runs right after `open` failed with `EACCES`. `lstat` of the same path then fails with the same `EACCES` when the folder can't be searched, and succeeds when the file can't be read. Any other error needs the file removed, or the disk to fail, in between.
+
 ## Changes that need root to reach
 
 - host.ts writeVerifiedReadOnlyCopy: changing `!st.isFile() || copied.size !== base.imageBytes || copied.sha256 !== base.rawSha256` to `false || copied.sha256 !== base.rawSha256`, or to `!st.isFile() && copied.size !== base.imageBytes || copied.sha256 !== base.rawSha256`. Each differs only when what Atomic opens at the copy's name isn't a regular file and still hashes to the base's SHA-256. The copy's name is in a fresh `mkdtemp` folder that only this user (or root) can write in, and the open doesn't follow a link. The hash reads by position, so a pipe fails with `ESPIPE` and a folder with `EISDIR` before this check. Only a device node could be read there, and only root can make one.
+- host.ts holdsExactReadOnlyBase: changing `code === "EACCES" || code === "EPERM"` to `code === "EACCES" || false`, or `"EPERM"` to `""`. Each differs only when opening the output fails with `EPERM`. Linux refuses this open for lack of permission with `EACCES`. `EPERM` there comes from a security module or a file-access monitor, which only root sets up.

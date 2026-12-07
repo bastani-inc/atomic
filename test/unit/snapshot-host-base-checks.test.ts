@@ -9,6 +9,7 @@ import {
 	chmodSync,
 	closeSync,
 	existsSync,
+	lstatSync,
 	mkdirSync,
 	openSync,
 	readdirSync,
@@ -714,6 +715,38 @@ describe.skipIf(!canPlaceFetchedBase)("where a fetched base may be placed", () =
 		}
 		assert.deepEqual(readdirSync(readOnly), ["out"]);
 		assert.deepEqual(readdirSync(out), ["b.img"]);
+	});
+
+	test("names the file on the way to the output even several folders above it", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const plain = join(realpathSync(sandbox.root), "plain");
+		writeFileSync(plain, "a file");
+		const placedIn = join(plain, "a", "b");
+		const error = await refusal(() => fetchTo(sandbox, base, join(placedIn, "b.img")));
+		assert.deepEqual(parts(error), {
+			code: "invalid-setting",
+			retryable: false,
+			message: `"${plain}" is not a folder, so Atomic can't place a fetched base in "${placedIn}" and vouch for it. Use a folder that only you (or root) can change.`,
+		});
+		assert.equal(readFileSync(plain, "utf8"), "a file");
+	});
+
+	test("reports a socket at the output as the open's own error, and leaves it there", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		const { base } = await published(sandbox);
+		const out = join(realpathSync(sandbox.root), "out");
+		mkdirSync(out, { mode: 0o755 });
+		chmodSync(out, 0o755);
+		const socket = join(out, "b.img");
+		const server = createServer();
+		servers.push(server);
+		await new Promise<void>((resolve) => server.listen(socket, () => resolve()));
+		await assert.rejects(fetchTo(sandbox, base, socket), (error) => {
+			const failed = error as NodeJS.ErrnoException;
+			return !isSnapshotError(error) && failed.code === "ENXIO" && failed.syscall === "open";
+		});
+		assert.equal(lstatSync(socket).isSocket(), true);
 	});
 
 	test("refuses a writable copy of the base, or a read-only file of its size with other bytes", async () => {
