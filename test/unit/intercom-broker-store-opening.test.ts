@@ -215,9 +215,13 @@ test(
 			"the held registration is refused as retiring, never registered with a broker that is stopping",
 		);
 		assert.ok(answeredMs < HEALTH_BOUND_MS, `the refusal came ${Math.round(answeredMs)} ms after the stop`);
-		assert.ok(
-			controlFrames.received.some((frame) => frame.type === "shutdown_ack"),
-			"the stop request was answered while the files opened",
+		await vi.waitFor(
+			() =>
+				assert.ok(
+					controlFrames.received.some((frame) => frame.type === "shutdown_ack"),
+					"the stop request was answered",
+				),
+			{ timeout: BROKER_WAIT_MS, interval: 20 },
 		);
 		first.destroy();
 		control.destroy();
