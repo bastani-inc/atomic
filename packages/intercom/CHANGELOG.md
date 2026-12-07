@@ -4,6 +4,25 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- If Atomic crashed just before you upgraded, messages queued for ended subagents are reported as lost once. Each sender is told once that its message was lost, and none of those messages is delivered later. After an orderly exit, an upgrade keeps them as before.
+
+### Changed
+
+- Behavior change: an Intercom message that reaches a busy session without a UI (`atomic -p`, `atomic --mode json`, or an SDK session) while it isn't waiting on a task is now read at the session's next step, the way task notices reach it, instead of being refused with "Message not accepted: recipient was busy in non-interactive mode". A busy `atomic -p` main session can now read a subagent's question and answer it in the same run. Once a print run has finished its prompts, a message that arrives starts no turn; a saved session records it.
+
+### Fixed
+
+- A broker on a busy disk no longer stops answering its sessions in two places. The first is when it gives up on its store of messages for subagents that ended. The second is just after it starts, when it hands on the lock it took to start. The broker now writes the store's retired marker, and the lock's new generation, off its own thread. It still decides within its usual wait whether the store keeps those messages, and the next broker still drops what the store held, even if the marker was never written. A store that opens after the broker gave it up, or after a newer broker took over its directory, is closed unused.
+- A broker on a busy disk no longer stops answering every session for seconds when its first session registers. It used to write the tables of `away-asks.sqlite` and `delivered-messages.sqlite` on its own thread: about 50 synced disk writes, each waiting for the disk, while no other request was answered. It now writes them on separate threads, one per file, then opens the ready files with no synced write. The first registration waits for the files, and so does anything that reaches the broker after it, in the order the broker receives it. Health checks on a connection with no request waiting are answered meanwhile, and a broker told to stop during the wait turns those registrations away at once, so their clients register with the next broker. If either thread hasn't made its file ready within 30 seconds of its start, the waiting requests go on, and the broker keeps delivery records and away asks in memory until it exits.
+- On Linux and macOS, Intercom starts cleanly when a long agent directory falls back to a short Unix socket path and `XDG_RUNTIME_DIR` or `TMPDIR` is relative, blank, or points to a non-sticky group-writable, missing, or read-only temp directory (such as a scratch folder created under Ubuntu's default `0002` umask): relative and blank values are ignored, and unusable custom temp folders fall back to an owner-only `/tmp/atomic-intercom-<uid>` directory without touching the unusable folder. Relocated socket paths resolve aliases such as `/tmp` to `/private/tmp` on macOS, validate every ancestor directory along the resolved path for ownership and sticky-bit safety on both creation and `broker.sock.path` reuse, and still fail closed with actionable recovery instructions on explicit `XDG_RUNTIME_DIR` failures or tampered socket directories.
+- On Windows, the broker's machine-identity commands still start in a local folder such as `C:\Windows` when the broker runs in a network share folder that stops answering and the broker itself was busy while it checked folders. Before, such a command could start in the share's folder.
+
+### Security
+
+- When a session can't take an arriving `ask`, its sender now reads a fixed reason, `Recipient could not admit intercom ask: the recipient could not take the message` (`Subagent could not admit intercom ask: …` from a subagent), instead of the session's own error text, which could name local files or host state. The failure reply goes out only on the connection the ask arrived on, and only while the session that received it is still running.
+
 ## [0.11.0-alpha.1] - 2026-12-07
 
 ### Changed
