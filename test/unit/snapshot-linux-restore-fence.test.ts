@@ -1,13 +1,14 @@
 /**
  * Restores with Atomic's built-in Linux mount controller, on a loopback XFS folder (`ATOMIC_BLOCKDIFF_XFS_DIR`) with
  * passwordless sudo, as the blockdiff-xfs CI lane runs them. Unmounting an XFS worktree writes to its image, so the
- * image's stamp alone can't say the worktree is untouched there; the files can, read under a read-only remount:
+ * image's stamp alone can't say the worktree is untouched there; the files can, read on a private read-only mount of
+ * the unmounted image:
  * - a restore that fails after mounting puts the previous image back and counts it clean again, because its files
  *   showed it untouched when it was unmounted;
  * - a restore that fails after mounting and can't detach the restored worktree, because a file in it is held open,
  *   leaves that worktree writable, with the restored generation in it and its record kept for a later run;
  * - a restore through a mount controller the caller passes that fails after mounting keeps the restored image, since
- *   only Atomic's own mount is made read-only for its files to decide;
+ *   only an image Atomic's own mount attaches is checked on a read-only mount for its files to decide;
  * - a worktree that already holds the head and recorded no listing to compare its files with is left as it is: an
  *   explicit restore without force answers that it is current;
  * - a restore of a newer generation into a worktree with unsaved changes refuses them as a chain conflict, also when
@@ -142,7 +143,7 @@ describe.runIf(runsHere)("a restore with the built-in Linux mount controller", (
 			assert.equal(await readRestoreMarker(at.stateDir), undefined);
 			const after = await readChainMarker(at.stateDir);
 			assert.equal(after?.generation, 2);
-			// Unmounting rewrote the image, so only its files, read under the read-only remount, showed it clean.
+			// Unmounting rewrote the image, so only its files, read on a read-only mount of it, showed it clean.
 			assert.notDeepEqual(after?.imageStamp, before?.imageStamp, "the image put back is marked clean again");
 		},
 		300_000,
