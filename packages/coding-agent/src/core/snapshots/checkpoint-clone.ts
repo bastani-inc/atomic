@@ -22,17 +22,20 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { link, lstat, readdir, rename, stat, unlink } from "node:fs/promises";
-import { join } from "node:path";
-import { cloneImageReflinkOrCopy, fdatasyncFile, syncLinuxWorktree } from "./image-platform.js";
+import { constants as fsConstants } from "node:fs";
+import { link, lstat, open, readdir, rename, stat, unlink } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { applyBdiffInPlace, readBdiffHeader } from "./bdiff-chunks.js";
+import { cloneImageReflinkOrCopy, fdatasyncFile, measureImageHostSpace, syncLinuxWorktree } from "./image-platform.js";
 import {
+	CHECKPOINT_BINDING_FILENAME,
 	type CheckpointCloneBinding,
 	readCheckpointBinding,
 	removeCheckpointBinding,
 	writeCheckpointBinding,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
-import type { WorktreeImageFormat } from "./types.js";
+import type { SnapshotImageDiskSpace, WorktreeImageFormat } from "./types.js";
 
 /** The head a binding names. */
 export interface CheckpointHead {
@@ -157,6 +160,90 @@ export async function discardCheckpointClone(stagedPath: string): Promise<void> 
 export async function forgetCheckpointClones(stateDir: string): Promise<void> {
 	await removeCheckpointBinding(stateDir);
 	await removeClonesExcept(stateDir, []);
+}
+
+/** What {@link advanceKeptCopy} did. */
+export type KeptCopyAdvance =
+	| { readonly kept: true }
+	| { readonly kept: false; readonly noRoom?: SnapshotImageDiskSpace & { readonly copyBytes: number } };
+
+/**
+ * Where the state folder can't clone files (a Linux file system without reflink, a Mac volume that isn't APFS), makes
+ * the copy this worktree keeps hold the image of `head`, the generation the save just published, by applying the save's
+ * own `.bdiff` (`bdiffPath`) instead of copying the image: onto the kept copy itself when the save stacked on it
+ * (`parent`), writing only the ranges that changed, or else onto the base (`basePath`) into a new copy, which needs room
+ * for the whole image. Call it only after the head is published.
+ *
+ * The binding is removed before anything is written, and written again for `head` only once the copy holds its image and
+ * is flushed, so a stop or failure partway leaves no binding and the next save is full. The copy is never written while
+ * a binding names it: when the binding can't be removed, nothing is changed. It leaves no copy, and says why, when the disk under the state folder doesn't have room for what it
+ * would write on top of what the live image may still take (see {@link measureImageHostSpace}). Never throws.
+ */
+export async function advanceKeptCopy(options: {
+	readonly stateDir: string;
+	readonly imagePath: string;
+	readonly head: CheckpointHead;
+	readonly bdiffPath: string;
+	readonly parent?: string;
+	readonly basePath: string;
+	/** The base image's SHA-256, which a new copy checks the base against as it reads it. */
+	readonly baseRawSha256: string;
+	readonly signal?: AbortSignal;
+}): Promise<KeptCopyAdvance> {
+	const { stateDir } = options;
+	// The binding must be gone before the copy is touched: one that can't be removed still names the copy as it is, so
+	// it is left as it is, and the next save, finding the binding names an older head, is full.
+	try {
+		await unlink(join(stateDir, CHECKPOINT_BINDING_FILENAME));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { kept: false };
+	}
+	try {
+		const image = await stat(options.imagePath, { bigint: true });
+		if (!image.isFile()) throw new Error("the image isn't a regular file");
+		const header = await readBdiffHeader(options.bdiffPath);
+		const copyBytes = options.parent !== undefined ? header.totalDiffBytes : header.targetSize;
+		const space = await measureImageHostSpace(stateDir, Number(image.size), Number(image.blocks) * 512);
+		if (space.freeBytes < space.neededBytes + copyBytes) {
+			await removeClonesExcept(stateDir, []);
+			return { kept: false, noRoom: { ...space, copyBytes } };
+		}
+		let file: string;
+		if (options.parent !== undefined) {
+			// Only a copy this function made is writable (0600); a read-only clone fails here and is dropped instead.
+			file = basename(options.parent);
+			await applyBdiffInPlace(options.parent, options.bdiffPath, options.signal ? { signal: options.signal } : {});
+		} else {
+			file = `${CLONE_PREFIX}${randomUUID()}.img`;
+			await loadNativeBlockdiff().blockdiffApply({
+				bdiffInput: options.bdiffPath,
+				targetFile: join(stateDir, file),
+				baseFile: options.basePath,
+				expectedBaseSha256: options.baseRawSha256,
+			});
+			// Made writable through the file just written (never a link), so a later save can bring it up to date in place.
+			const copy = await open(join(stateDir, file), fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+			try {
+				if (!(await copy.stat()).isFile()) throw new Error("the copy isn't a regular file");
+				await copy.chmod(0o600);
+			} finally {
+				await copy.close();
+			}
+		}
+		options.signal?.throwIfAborted();
+		await writeCheckpointBinding(stateDir, {
+			version: 1,
+			...headFields(options.head),
+			image: { dev: String(image.dev), ino: String(image.ino) },
+			parent: file,
+			idle: file,
+		});
+		await removeClonesExcept(stateDir, [file]);
+		return { kept: true };
+	} catch {
+		await forgetCheckpointClones(stateDir);
+		return { kept: false };
+	}
 }
 
 async function removeClonesExcept(stateDir: string, keep: readonly string[]): Promise<void> {

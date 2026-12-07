@@ -2151,6 +2151,16 @@ export function lowDiskSpaceNotice(space: SnapshotImageDiskSpace): string {
 	);
 }
 
+/** The warning for a save that kept no copy of itself for lack of room (`noRoomForSaveCopy` on its report). */
+export function noRoomForSaveCopyNotice(space: SnapshotImageDiskSpace & { readonly copyBytes: number }): string {
+	const [needed, free] = formatNeededAndFree({ ...space, neededBytes: space.neededBytes + space.copyBytes });
+	return (
+		`Not enough room in ${space.dir} to keep a copy of this save (needs ${needed}, ${free} free), so the next save ` +
+		"stores the whole worktree again instead of only what changed. Free up space there, or set snapshots.imageDir to " +
+		"a folder on a disk with room."
+	);
+}
+
 /** Decodes the octal escapes (`\040` for a space) of a path in /proc/self/mountinfo. */
 function mountInfoPath(field: string): string {
 	return field.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));

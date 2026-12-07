@@ -2289,8 +2289,9 @@ async function restoreSnapshotAttempt(
 			await writeRestoreMarker(stateDir, installedMarker);
 			// The installed image is exactly the head's until the mount writes into it: keep a copy of it as the image the
 			// next save's layer is diffed against (see checkpoint-clone.ts). A rollback has no head for it until it publishes.
-			const linuxCheckpoints = usesBuiltInMount && process.platform === "linux";
-			if (linuxCheckpoints && !isOlderThanHead) {
+			// On macOS an APFS clone of the image is that copy too; where the folder can't clone, none is kept until a save.
+			const keptCheckpoints = usesBuiltInMount && (process.platform === "linux" || process.platform === "darwin");
+			if (keptCheckpoints && !isOlderThanHead) {
 				await bindStackParentBeforeMount({
 					stateDir,
 					imagePath: targetImagePath,
