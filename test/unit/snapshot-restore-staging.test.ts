@@ -652,7 +652,11 @@ describe("restore protects local work", () => {
 
 		await assert.rejects(
 			restoreSnapshot({ cwd: mountB, chain: CHAIN, imagePath: foreign, ...env.common }),
-			(error) => isSnapshotError(error) && error.code === "chain-conflict" && error.expectedGeneration === 0,
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				error.conflict === undefined &&
+				error.expectedGeneration === undefined,
 		);
 		assert.equal(readFileSync(foreign, "utf8"), "someone else's image");
 
