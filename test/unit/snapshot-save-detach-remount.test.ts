@@ -607,7 +607,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
 			mock.mountFails.next = false;
 			before = mock.calls.length;
-			const rolledBack = await handler({ id: "r", type: "rollback_snapshot", to: 1 } as never);
+			const rolledBack = await handler({ id: "r", type: "rollback_snapshot", generation: 1 } as never);
 
 			assert.ok(rolledBack?.success, JSON.stringify(rolledBack));
 			assert.deepEqual(mock.calls.slice(before), ["pause git", "mount", "resume git"]);
@@ -1030,7 +1030,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
 			const before = mock.calls.length;
 
-			const rolledBack = await handler({ id: "r", type: "rollback_snapshot", to: 1 } as never);
+			const rolledBack = await handler({ id: "r", type: "rollback_snapshot", generation: 1 } as never);
 
 			const calls = mock.calls.slice(before);
 			assert.ok(rolledBack?.success, JSON.stringify(rolledBack));
