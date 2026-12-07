@@ -1,3 +1,0 @@
-### Fixed
-
-- When the broker can't save delivery records, messages from one sender still arrive in order for a recipient that doesn't confirm saves. Take a message that a session sends again on a new connection while the broker is still saving its earlier attempt's record. The broker answered it "outcome unknown" right away and kept the connection open. If that save then failed, the broker could forward a message that the session sent after it on the new connection first, and the first message arrived after it when its call sent it again. The broker now answers only once the save ends. If the save failed, the broker tells the first message's call that the outcome is unknown and also closes that connection, so the later message, still unanswered, goes again after it.
