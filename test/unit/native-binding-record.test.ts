@@ -1,7 +1,17 @@
 // Covers the check that release archives run on each native binding they pack: it packs a binding only when the record
 // its build wrote beside it shows this checkout's sources and the repository's own Rust flags built it.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -162,3 +172,50 @@ test("the release's own rewrite of the natives manifest, as napi prepublish make
 	writeFileSync(join(directory, "crates", "atomic-natives", "src", "lib.rs"), "pub fn answer() -> u32 { 43 }\n");
 	assert.notEqual(digest(), rebuiltScript);
 });
+
+test.skipIf(process.platform === "win32")(
+	"writeBindingRecord replaces a symlink atomically without modifying its target, and nativeSourcesDigest rejects a FIFO without blocking",
+	() => {
+		const directory = mkdtempSync(join(tmpdir(), "atomic-binding-record-race-"));
+		directories.push(directory);
+		const binding = join(directory, "atomic_natives.linux-x64-gnu.node");
+		writeFileSync(binding, "binding-fixture");
+		const victim = join(directory, "victim.json");
+		writeFileSync(victim, "untouched");
+		const recordPath = `${binding}.build.json`;
+		symlinkSync(victim, recordPath);
+
+		const write = spawnSyncCollect(
+			[
+				bunExecutable(),
+				"-e",
+				`import { writeBindingRecord } from ${JSON.stringify(recordScript)};\nwriteBindingRecord(${JSON.stringify(binding)}, "x86_64-unknown-linux-gnu", []);`,
+			],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+		assert.equal(write.exitCode, 0, write.stderr.toString());
+		assert.equal(readFileSync(victim, "utf8"), "untouched");
+		const st = lstatSync(recordPath);
+		assert.equal(st.isSymbolicLink(), false);
+		assert.equal(st.isFile(), true);
+		assert.equal(
+			readdirSync(directory).some((entry) => entry.endsWith(".tmp")),
+			false,
+		);
+
+		const fifoRoot = mkdtempSync(join(tmpdir(), "atomic-native-sources-fifo-"));
+		directories.push(fifoRoot);
+		mkdirSync(join(fifoRoot, "crates"), { recursive: true });
+		execFileSync("mkfifo", [join(fifoRoot, "crates", "trap.pipe")]);
+		const fifoRun = spawnSyncCollect(
+			[
+				bunExecutable(),
+				"-e",
+				`import { nativeSourcesDigest } from ${JSON.stringify(recordScript)};\nnativeSourcesDigest(${JSON.stringify(fifoRoot)});`,
+			],
+			{ stdout: "pipe", stderr: "pipe", timeout: 5_000 },
+		);
+		assert.notEqual(fifoRun.exitCode, 0);
+		assert.match(fifoRun.stderr.toString(), /Refusing to hash non-regular file/u);
+	},
+);
