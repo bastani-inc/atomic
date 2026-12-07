@@ -1887,11 +1887,13 @@ describe("the history search indexer", () => {
 				assert.ok(performance.now() - started < 20_000, "the catch-up indexed the session asked for");
 				await sleep(50);
 			}
-			assert.deepEqual(
-				await index.indexingRequests!(10),
-				[],
-				"the request is withdrawn once the session is indexed",
-			);
+			// The catch-up withdraws the request once its indexing of the session has ended, after the last index write
+			// commits: the coverage can show the session indexed before the request is gone.
+			const indexed = performance.now();
+			while ((await index.indexingRequests!(10)).length > 0) {
+				assert.ok(performance.now() - indexed < 5_000, "the request is withdrawn once the session is indexed");
+				await sleep(20);
+			}
 		} finally {
 			await catchingUp.stop();
 		}
