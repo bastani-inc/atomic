@@ -751,98 +751,103 @@ describe("a restore whose read-only check of the placed image may leave it attac
 	}
 });
 
-describe("a Windows save that block-clones the detached image and mounts the worktree again before its diff", () => {
-	/** A Windows worktree on a volume that block-clones (ReFS, Dev Drive), whose controller makes no checkpoint. */
-	async function cloningWorktree() {
-		image.linuxFormat = "vhdx-ntfs";
-		image.blockClones = true;
-		const mounts = detachingMounts();
-		const w = await worktree(mounts.controller);
-		// Only the clones saves make count (on Windows, init block-clones the base image too).
-		image.clonesMade = 0;
-		w.edit(8192, 0xaa);
-		return { ...w, ...mounts };
-	}
+// On a macOS host the worktrees here are the host's own images, not Windows ones: these run on Linux and Windows.
+describe.skipIf(process.platform === "darwin")(
+	"a Windows save that block-clones the detached image and mounts the worktree again before its diff",
+	() => {
+		/** A Windows worktree on a volume that block-clones (ReFS, Dev Drive), whose controller makes no checkpoint. */
+		async function cloningWorktree() {
+			image.linuxFormat = "vhdx-ntfs";
+			image.blockClones = true;
+			const mounts = detachingMounts();
+			const w = await worktree(mounts.controller);
+			// Only the clones saves make count (on Windows, init block-clones the base image too).
+			image.clonesMade = 0;
+			w.edit(8192, 0xaa);
+			return { ...w, ...mounts };
+		}
 
-	test("records the worktree's listing, so the next release of the same files finds nothing changed", async () => {
-		const w = await cloningWorktree();
+		test("records the worktree's listing, so the next release of the same files finds nothing changed", async () => {
+			const w = await cloningWorktree();
 
-		const saved = await w.save({ reason: "release", keepMounted: true });
+			const saved = await w.save({ reason: "release", keepMounted: true });
 
-		assert.equal(saved.saved && saved.generation, 1, saved.saved ? "" : saved.error.message);
-		assert.equal(image.clonesMade, 1, "the save diffed a block clone of the detached image");
-		const marker = JSON.parse(readFileSync(join(w.stateDir(), "chain.json"), "utf8")) as Record<string, unknown>;
-		assert.match(String(marker.worktreeListingDigest), /^[0-9a-f]{64}$/u);
-		image.saved = image.writes;
-		const released = await w.release();
-		assert.equal(released.saved && released.unchanged, true, released.saved ? "" : released.error.message);
-		assert.deepEqual(await w.generations(), [1]);
-	});
+			assert.equal(saved.saved && saved.generation, 1, saved.saved ? "" : saved.error.message);
+			assert.equal(image.clonesMade, 1, "the save diffed a block clone of the detached image");
+			const marker = JSON.parse(readFileSync(join(w.stateDir(), "chain.json"), "utf8")) as Record<string, unknown>;
+			assert.match(String(marker.worktreeListingDigest), /^[0-9a-f]{64}$/u);
+			image.saved = image.writes;
+			const released = await w.release();
+			assert.equal(released.saved && released.unchanged, true, released.saved ? "" : released.error.message);
+			assert.deepEqual(await w.generations(), [1]);
+		});
 
-	test("records no listing when a file is written once the worktree is mounted again, so the next release saves", async () => {
-		const w = await cloningWorktree();
-		// Written once the worktree is back, while the clone is diffed: not in the saved content.
-		w.hooks.afterMount = () => {
-			w.hooks.afterMount = undefined;
-			w.edit(16384, 0xab);
-		};
+		test("records no listing when a file is written once the worktree is mounted again, so the next release saves", async () => {
+			const w = await cloningWorktree();
+			// Written once the worktree is back, while the clone is diffed: not in the saved content.
+			w.hooks.afterMount = () => {
+				w.hooks.afterMount = undefined;
+				w.edit(16384, 0xab);
+			};
 
-		const saved = await w.save({ reason: "release", keepMounted: true });
+			const saved = await w.save({ reason: "release", keepMounted: true });
 
-		assert.equal(saved.saved && saved.generation, 1, saved.saved ? "" : saved.error.message);
-		const marker = JSON.parse(readFileSync(join(w.stateDir(), "chain.json"), "utf8")) as Record<string, unknown>;
-		assert.equal(marker.worktreeListingDigest, undefined, "the listing walked after the write isn't recorded");
-		image.saved = image.writes;
-		const released = await w.release();
-		assert.equal(released.saved && released.unchanged, false, released.saved ? "" : released.error.message);
-		assert.deepEqual(await w.generations(), [1, 2]);
-	});
+			assert.equal(saved.saved && saved.generation, 1, saved.saved ? "" : saved.error.message);
+			const marker = JSON.parse(readFileSync(join(w.stateDir(), "chain.json"), "utf8")) as Record<string, unknown>;
+			assert.equal(marker.worktreeListingDigest, undefined, "the listing walked after the write isn't recorded");
+			image.saved = image.writes;
+			const released = await w.release();
+			assert.equal(released.saved && released.unchanged, false, released.saved ? "" : released.error.message);
+			assert.deepEqual(await w.generations(), [1, 2]);
+		});
 
-	test("records no listing when a top-level file is deleted once the worktree is mounted again, so the next release saves", async () => {
-		const w = await cloningWorktree();
-		// Deleted once the worktree is back, while the clone is diffed: the saved content still holds it.
-		w.hooks.afterMount = () => {
-			w.hooks.afterMount = undefined;
-			unlinkSync(join(w.cwd, "edit-8192"));
-			image.writes += 1;
-		};
+		test("records no listing when a top-level file is deleted once the worktree is mounted again, so the next release saves", async () => {
+			const w = await cloningWorktree();
+			// Deleted once the worktree is back, while the clone is diffed: the saved content still holds it.
+			w.hooks.afterMount = () => {
+				w.hooks.afterMount = undefined;
+				unlinkSync(join(w.cwd, "edit-8192"));
+				image.writes += 1;
+			};
 
-		const saved = await w.save({ reason: "release", keepMounted: true });
+			const saved = await w.save({ reason: "release", keepMounted: true });
 
-		assert.equal(saved.saved && saved.generation, 1, saved.saved ? "" : saved.error.message);
-		const marker = JSON.parse(readFileSync(join(w.stateDir(), "chain.json"), "utf8")) as Record<string, unknown>;
-		assert.equal(marker.worktreeListingDigest, undefined, "the listing walked after the deletion isn't recorded");
-		image.saved = image.writes;
-		const released = await w.release();
-		assert.equal(released.saved && released.unchanged, false, released.saved ? "" : released.error.message);
-		assert.deepEqual(await w.generations(), [1, 2]);
-	});
+			assert.equal(saved.saved && saved.generation, 1, saved.saved ? "" : saved.error.message);
+			const marker = JSON.parse(readFileSync(join(w.stateDir(), "chain.json"), "utf8")) as Record<string, unknown>;
+			assert.equal(marker.worktreeListingDigest, undefined, "the listing walked after the deletion isn't recorded");
+			image.saved = image.writes;
+			const released = await w.release();
+			assert.equal(released.saved && released.unchanged, false, released.saved ? "" : released.error.message);
+			assert.deepEqual(await w.generations(), [1, 2]);
+		});
 
-	test("records no listing when a file is written after the save began and before the detach, so the next release saves", async () => {
-		const w = await cloningWorktree();
-		// Written after the moment the save fixes its content is read, just before the detach.
-		w.hooks.beforeDetach = () => {
-			w.hooks.beforeDetach = undefined;
-			w.edit(16384, 0xac);
-		};
+		test("records no listing when a file is written after the save began and before the detach, so the next release saves", async () => {
+			const w = await cloningWorktree();
+			// Written after the moment the save fixes its content is read, just before the detach.
+			w.hooks.beforeDetach = () => {
+				w.hooks.beforeDetach = undefined;
+				w.edit(16384, 0xac);
+			};
 
-		const saved = await w.save({ reason: "release", keepMounted: true });
+			const saved = await w.save({ reason: "release", keepMounted: true });
 
-		assert.equal(saved.saved && saved.generation, 1, saved.saved ? "" : saved.error.message);
-		const marker = JSON.parse(readFileSync(join(w.stateDir(), "chain.json"), "utf8")) as Record<string, unknown>;
-		assert.equal(
-			marker.worktreeListingDigest,
-			undefined,
-			"a listing holding a file changed after the save began isn't recorded",
-		);
-		image.saved = image.writes;
-		const released = await w.release();
-		assert.equal(released.saved && released.unchanged, false, released.saved ? "" : released.error.message);
-		assert.deepEqual(await w.generations(), [1, 2]);
-	});
-});
+			assert.equal(saved.saved && saved.generation, 1, saved.saved ? "" : saved.error.message);
+			const marker = JSON.parse(readFileSync(join(w.stateDir(), "chain.json"), "utf8")) as Record<string, unknown>;
+			assert.equal(
+				marker.worktreeListingDigest,
+				undefined,
+				"a listing holding a file changed after the save began isn't recorded",
+			);
+			image.saved = image.writes;
+			const released = await w.release();
+			assert.equal(released.saved && released.unchanged, false, released.saved ? "" : released.error.message);
+			assert.deepEqual(await w.generations(), [1, 2]);
+		});
+	},
+);
 
-describe("a Windows restore into a new folder", () => {
+// On a macOS host the worktrees here are the host's own images, not Windows ones: these run on Linux and Windows.
+describe.skipIf(process.platform === "darwin")("a Windows restore into a new folder", () => {
 	test("starts the read-only check's session before it downloads anything, and reads the image through it before the mount", async () => {
 		image.linuxFormat = "vhdx-ntfs";
 		const w = await savedWorktree();
