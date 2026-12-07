@@ -369,6 +369,16 @@ test(
 			first.destroy();
 			skip(`Windows kept the directory: ${code}`);
 		}
+		// Windows can report the removal done while another handle still has the folder open: its name stays until that
+		// handle closes, and making the folder again fails with EEXIST until then.
+		const gone = performance.now() + 1_000;
+		while (existsSync(directory) && performance.now() < gone)
+			await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+		if (existsSync(directory)) {
+			if (process.platform !== "win32") throw new Error("the removed directory is still there");
+			first.destroy();
+			skip("Windows kept the removed directory's name while another handle held it");
+		}
 		mkdirSync(directory);
 
 		await vi.waitFor(() => assert.ok(firstFrames.received.some((frame) => frame.type === "registered")), {
