@@ -3,10 +3,11 @@
  * gate (`history-pacer.ts`), its pattern workers and its store connections. With a hundred subagents searching at once
  * each search got a sliver of them: they all ran long together, the time limit of each ran out, and searches arrived
  * faster than any finished. With at most this many at once, each finishes in a fraction of that time and the ones
- * waiting start as they end. It is twice the most pattern workers a process runs (`history-regex-worker.ts`), so a
- * worker is rarely idle while a search waits.
+ * waiting start as they end. With 100 subagents searching for 20 minutes, 8 at once left too few running for the
+ * searches arriving, and the wait grew all run long; 16 and 32 both kept 87-98% of the searches finishing, and 16 did
+ * best on Windows.
  */
-export const HISTORY_SEARCHES_AT_ONCE = 8;
+export const HISTORY_SEARCHES_AT_ONCE = 16;
 
 interface Waiter {
 	readonly admit: (release: () => void) => void;
