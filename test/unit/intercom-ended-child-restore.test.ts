@@ -714,6 +714,62 @@ test("restored message lacking broker-derived chain evidence stays queued for ow
 	}
 });
 
+test("an already-accepted legacy wake without per-message chain evidence retains its persisted wake depth when the child registers after restart", async () => {
+	const dir = makeTempDirectory("ecq-legacy-accepted-");
+	try {
+		const dbPath = join(dir, "ended-child-queue.sqlite");
+		const store = await openLocalEndedChildQueueStore(dbPath, "legacy-broker");
+		const legacySender = durableSenderSession("sess-a", "subagent-a", OWNER);
+		const msg = durableSend("m-legacy-accepted", legacySender);
+		const wall = 1_700_003_000_000;
+		// Legacy row with no per-message wakeChain in sender_json, but an already-accepted wake carrying trusted depth 3.
+		await store.add({
+			messageId: "m-legacy-accepted",
+			ownerSessionId: OWNER,
+			ownerHost: HOST,
+			childKey: CHILD,
+			child: {
+				childName: CHILD,
+				group: "default",
+				aliases: [],
+				childId: "run:0",
+				outcome: "completed",
+				messages: "wake",
+			},
+			sender: {
+				info: legacySender.info,
+				registrationGroup: "default",
+				registrationName: "subagent-a",
+				supervisorId: OWNER,
+			},
+			request: msg.clientMessage as Record<string, unknown>,
+			bytes: 128,
+			queuedAt: wall - 2_000,
+			wake: { id: "legacy-wake-1", depth: 3, acceptedAt: wall - 1_000 },
+		});
+		await store.close();
+
+		const mono = 1_000;
+		const clock = { mono: () => mono, wall: () => wall };
+		const woken: EndedChildWakeRequest[] = [];
+		const broker = await openBrokerInstance(dbPath, "broker-after", clock, (w) => woken.push(w));
+		assert.equal(woken.length, 0);
+
+		// Child registers while that accepted wake is still in progress: it receives the message AND retains depth 3!
+		const delivered = broker.departed.registered(CHILD, new Set(["default"]), OWNER);
+		assert.deepEqual(
+			delivered.map((h) => h.messageId),
+			["m-legacy-accepted"],
+		);
+		const nextLink = broker.budget.check(`${OWNER}\0other`, departureKey(OWNER, CHILD));
+		assert.equal(nextLink.ok, true);
+		assert.equal(nextLink.ok ? nextLink.depth : undefined, 4, "retained trusted wake_json.depth (3 -> next link 4)");
+		await broker.queue.close();
+	} finally {
+		removeTempDirectory(dir);
+	}
+});
+
 test("wall-clock step back across restart clamps restored chain expiry to at most one wake window", () => {
 	const mono = 10_000;
 	const wall = 1_700_000_000_000;

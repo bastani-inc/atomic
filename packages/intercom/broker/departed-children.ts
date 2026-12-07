@@ -1026,13 +1026,14 @@ export class DepartedChildren {
 			const liveVerdict = live !== undefined && departure.verdict?.kind === "ended" ? departure.verdict : undefined;
 			// A resume its owner had accepted is waited for, within what is left of its start bound, unless every message
 			// was already handed over or the live owner already reported the child ended (meaning that pre-crash attempt
-			// is no longer running).
+			// is no longer running). Use `hasUndispatched` rather than `firstWaker` so an already-accepted legacy wake
+			// without per-message chain evidence still preserves its trusted `wake.depth` when the child registers.
 			if (
 				liveVerdict === undefined &&
 				departure.wake === undefined &&
 				restored.wake !== undefined &&
 				accepted !== undefined &&
-				this.firstWaker(departure) !== undefined
+				this.hasUndispatched(departure)
 			) {
 				departure.wake = { id: restored.wake.id, depth: restored.wake.depth, accepted: true, restored: true };
 				this.armQueueTimer(
@@ -1060,6 +1061,11 @@ export class DepartedChildren {
 		}
 		this.dispatchEvicted(this.trimOrphans());
 		return wakes;
+	}
+
+	/** Whether at least one queued message has not yet been handed over to the subagent. */
+	private hasUndispatched(departure: Departure): boolean {
+		return departure.queued.some((message) => !isMaybeDelivered(message));
 	}
 
 	/**
