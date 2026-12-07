@@ -60,9 +60,27 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js", as
 	};
 });
 
+/**
+ * A folder whose file IDs read as Windows' do: 64-bit IDs past 2^53, so a JavaScript number keeps only their high
+ * bits and two folders made one after another can read the same, while `stat(…, { bigint: true })` keeps every bit.
+ */
+const windowsFileIds = vi.hoisted(() => ({ folder: undefined as string | undefined }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const real = await importOriginal<typeof import("node:fs/promises")>();
+	const stat = (async (path: Parameters<typeof real.stat>[0], options?: Parameters<typeof real.stat>[1]) => {
+		const st = await real.stat(path, options);
+		if (windowsFileIds.folder === undefined || path !== windowsFileIds.folder) return st;
+		const ino = typeof st.ino === "bigint" ? (1n << 57n) + st.ino : 2 ** 57;
+		return Object.assign(Object.create(Object.getPrototypeOf(st) as object) as typeof st, st, { ino });
+	}) as typeof real.stat;
+	return { ...real, stat, default: { ...real, stat } };
+});
+
 const tempDirs: string[] = [];
 
 afterEach(() => {
+	windowsFileIds.folder = undefined;
 	volume.can = "clone";
 	volume.clones.length = 0;
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -249,6 +267,17 @@ describe("a Windows save that detaches the worktree", () => {
 			readFileSync(join(outcome.writtenWhileDetached!.keptIn!.folder, "notes.txt"), "utf8"),
 			"landed under the mount",
 		);
+	});
+
+	test("tells the folder under the mount from the worktree by file IDs past what a JavaScript number holds, as Windows' are", async () => {
+		const w = windowsWorktree({
+			onDetach: (folder) => writeFileSync(join(folder, "notes.txt"), "landed under the mount"),
+		});
+		windowsFileIds.folder = w.context.mountPoint;
+
+		const outcome = await withQuiescedImage(w.controller, w.context, keepMounted, w.diff);
+
+		assert.deepEqual(outcome.writtenWhileDetached?.keptIn?.entries, ["notes.txt"]);
 	});
 
 	test("a clone a killed save left is removed by the next save's sweep of the image folder", async () => {

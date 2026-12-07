@@ -21,7 +21,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, fstat as fstatCallback, type Stats } from "node:fs";
+import { type BigIntStats, constants as fsConstants, fstat as fstatCallback, type Stats } from "node:fs";
 import {
 	appendFile,
 	chmod,
@@ -7200,7 +7200,8 @@ async function detachForDiff(
 	if (typeof controller.verifyMountIdentity === "function") await controller.verifyMountIdentity(context);
 	const wasMounted =
 		typeof controller.isMounted === "function" ? await controller.isMounted(context.mountPoint) : true;
-	const mountedFolder = await stat(context.mountPoint).catch(() => undefined);
+	// Windows' file IDs are 64-bit, past what a JavaScript number holds: read as bigints, two folders never look alike.
+	const mountedFolder = await stat(context.mountPoint, { bigint: true }).catch(() => undefined);
 	let detached: Awaited<ReturnType<SnapshotMountController["unmount"]>>;
 	try {
 		detached = await controller.unmount(context);
@@ -7220,7 +7221,7 @@ async function detachForDiff(
 				retryable: true,
 			});
 		}
-		const shown = await stat(context.mountPoint).catch(() => undefined);
+		const shown = await stat(context.mountPoint, { bigint: true }).catch(() => undefined);
 		bareFolder =
 			mountedFolder !== undefined &&
 			shown !== undefined &&
@@ -7255,14 +7256,14 @@ async function failedDetachError(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 	error: SnapshotError,
-	mountedFolder: Stats | undefined,
+	mountedFolder: BigIntStats | undefined,
 	onDetached?: () => void,
 ): Promise<SnapshotError> {
 	if (typeof controller.isMounted !== "function") return error;
 	const stillMounted = await controller.isMounted(context.mountPoint).catch(() => undefined);
 	if (stillMounted === true) return error;
 	onDetached?.();
-	const shown = await stat(context.mountPoint).catch(() => undefined);
+	const shown = await stat(context.mountPoint, { bigint: true }).catch(() => undefined);
 	const bareFolder =
 		mountedFolder !== undefined &&
 		shown !== undefined &&
