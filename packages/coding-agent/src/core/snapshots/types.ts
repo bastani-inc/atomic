@@ -346,7 +346,7 @@ export interface SnapshotDetachOutcome {
 	readonly forcedWhileInUse?: readonly string[];
 }
 
-/** What a save tells {@link SnapshotMountController.checkpoint} about the copy it asks for. */
+/** What Atomic passes to {@link SnapshotMountController.checkpoint} for the copy a save reads. */
 export interface SnapshotCheckpointContext extends SnapshotMountContext {
 	/** The chain the save writes. */
 	readonly chain: string;
@@ -381,14 +381,14 @@ export interface SnapshotCheckpointResult {
 }
 
 /**
- * Mounts, detaches and copies worktree disk images for Atomic, in place of its built-in OS controller (Linux `mount`
+ * Mounts, detaches, and copies worktree disk images for Atomic, in place of its built-in OS controller (Linux `mount`
  * and `fsfreeze`, Windows `diskpart` and `Mount-DiskImage`, macOS `hdiutil`). A host that runs Atomic without the
  * privileges those need passes one in-process as `snapshots.mountController`, or runs a privileged service as
  * `snapshots.mountHelper`.
  *
  * `mount` and `unmount` are required; every other member is optional. With `checkpoint`, saves take a point-in-time copy
  * without pausing writes across diffing or uploads, and turn-end saves can run. A controller that detaches the worktree
- * to save it should also implement `isMounted`, which Atomic asks before and after the detach.
+ * to save it should also implement `isMounted`, which Atomic calls before and after the detach.
  */
 export interface SnapshotMountController {
 	/**
@@ -408,8 +408,8 @@ export interface SnapshotMountController {
 	 */
 	checkpoint?(context: SnapshotCheckpointContext): Promise<SnapshotCheckpointResult>;
 	/**
-	 * Deletes a copy `checkpoint` returned, once Atomic has read it, and closes its `fd`. Atomic ignores errors it
-	 * throws. Without `release`, Atomic closes `fd` itself and leaves the copy where it is.
+	 * Deletes a copy `checkpoint` returned, once Atomic has read it, and closes its `fd`. Atomic ignores a rejection of the
+	 * promise it returns. Without `release`, Atomic closes `fd` itself and leaves the copy where it is.
 	 */
 	release?(options: { readonly fd?: number; readonly handle?: unknown; readonly signal?: AbortSignal }): Promise<void>;
 	/**
@@ -431,8 +431,9 @@ export interface SnapshotMountController {
 		readonly signal?: AbortSignal;
 	}): Promise<void>;
 	/**
-	 * Whether a file system is mounted at `mountPoint`. A save asks it before and after it detaches the worktree. Answer
-	 * `false` only when you checked and nothing is mounted there; throw when you can't tell.
+	 * Whether a file system is mounted at `mountPoint`. A save calls it before and after it detaches the worktree.
+	 * Answer `false` only when you checked and nothing is mounted there, or the folder doesn't exist (Atomic calls it for
+	 * a worktree folder before `initSnapshotWorktree` creates it); throw when you can't tell.
 	 * `expectedImagePath` is the image Atomic expects there, when it knows; the built-in controllers answer for any image.
 	 */
 	isMounted?(mountPoint: string, expectedImagePath?: string): Promise<boolean>;
@@ -879,7 +880,11 @@ export interface SnapshotSdkOptions {
 	readonly s3?: S3SnapshotStorageOptions;
 	readonly gcs?: GcsSnapshotStorageOptions;
 	readonly tuning?: Partial<SnapshotStorageTuning>;
-	/** Your own mount controller, used instead of `mountHelper` and of the built-in one. */
+	/**
+	 * Your own mount controller: Atomic makes its mount calls through it instead of `mountHelper` or the built-in one.
+	 * Leave `mountHelper` and its folder settings unset when your host mounts in-process: with them set, Atomic still
+	 * names a worktree in the helper's slots folder by its slot.
+	 */
 	readonly mountController?: SnapshotMountController;
 }
 
