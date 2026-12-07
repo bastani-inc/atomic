@@ -672,10 +672,15 @@ export interface ShellProcess {
 export async function spawnShellProcess(
 	shell: string,
 	args: readonly string[],
-	options: { cwd: string; env: NodeJS.ProcessEnv; stdin: "pipe" | "ignore" },
+	options: { cwd: string; env: NodeJS.ProcessEnv; stdin: "pipe" | "ignore"; signal?: AbortSignal },
 ): Promise<ShellProcess> {
 	const stdio = [options.stdin, "pipe", "pipe"] as const;
-	const contained = await spawnContainedProcess(shell, args, { cwd: options.cwd, env: options.env, stdio });
+	const contained = await spawnContainedProcess(shell, args, {
+		cwd: options.cwd,
+		env: options.env,
+		stdio,
+		...(options.signal === undefined ? {} : { signal: options.signal }),
+	});
 	if (contained !== undefined) {
 		const endTree = () => {
 			contained.endTree();
@@ -690,6 +695,8 @@ export async function spawnShellProcess(
 			},
 		};
 	}
+	// Aborted while a contained start was tried: start nothing else.
+	options.signal?.throwIfAborted();
 	const child = spawn(shell, [...args], {
 		cwd: options.cwd,
 		detached: process.platform !== "win32",

@@ -4,7 +4,8 @@
 //! job of its own, which holds it and every process it starts until the host ends them or lets them go (see
 //! `windows`). Elsewhere `startHostProcess` refuses, and the host starts them through Node's `child_process` as before.
 use napi::bindgen_prelude::{
-	Buffer, FromNapiValue, Object, ToNapiValue, TypeName, Unknown, ValidateNapiValue, ValueType,
+	AsyncTask, Buffer, Either, FromNapiValue, Object, ToNapiValue, TypeName, Unknown,
+	ValidateNapiValue, ValueType,
 };
 use napi::sys;
 use napi::threadsafe_function::ThreadsafeFunction;
@@ -299,13 +300,115 @@ pub fn start_host_process(
 	options: HostProcessOptions,
 	#[napi(ts_arg_type = "(event: HostProcessEvent) => void")] on_event: EventCallback,
 ) -> napi::Result<HostProcess, String> {
-	#[cfg(any(target_os = "linux", windows))]
-	return platform::start(options, on_event);
+	start_on(options, on_event, false, &|| false)
+}
+
+/// Starts a host process, from a thread of the pool when `off_thread`: on Windows that start never lets this process hold
+/// an inheritable handle, so a process another thread starts at the same time cannot inherit the new one's streams.
+fn start_on(
+	options: HostProcessOptions,
+	on_event: EventCallback,
+	off_thread: bool,
+	cancelled: &dyn Fn() -> bool,
+) -> napi::Result<HostProcess, String> {
+	if off_thread && options.detached {
+		return Err(napi::Error::new(
+			"ENOTSUP".to_string(),
+			"a detached process starts with startHostProcess".to_string(),
+		));
+	}
+	// Cancelled while it waited on the pool: nothing has started. On Windows the start checks again before the process
+	// runs its first instruction.
+	if cancelled() {
+		return Err(napi::Error::new(
+			"ECANCELED".to_string(),
+			"the start was cancelled before the process ran".to_string(),
+		));
+	}
+	#[cfg(windows)]
+	return platform::start(options, on_event, off_thread, cancelled);
+	#[cfg(target_os = "linux")]
+	{
+		let _ = (off_thread, cancelled);
+		platform::start(options, on_event)
+	}
 	#[cfg(not(any(target_os = "linux", windows)))]
 	{
-		let _ = (options, on_event);
+		let _ = (options, on_event, off_thread, cancelled);
 		Err(napi::Error::new("ENOSYS".to_string(), "host processes start through child_process here"))
 	}
+}
+
+/// Why [`start_host_process_async`] did not start the process: the error code and message [`start_host_process`]
+/// throws with.
+#[napi(object)]
+pub struct HostProcessStartFailure {
+	pub code: String,
+	pub message: String,
+}
+
+/// The work of one [`start_host_process_async`], done on a thread of the pool rather than the JavaScript thread.
+pub struct StartHostProcess {
+	start: Option<(HostProcessOptions, EventCallback)>,
+	cancel: crate::task::CancelToken,
+}
+
+impl napi::Task for StartHostProcess {
+	type Output = Either<HostProcess, HostProcessStartFailure>;
+	type JsValue = Either<HostProcess, HostProcessStartFailure>;
+
+	fn compute(&mut self) -> napi::Result<Self::Output> {
+		let Some((options, on_event)) = self.start.take() else {
+			return Err(napi::Error::from_reason("this start already ran"));
+		};
+		let cancel = self.cancel.clone();
+		let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			start_on(options, on_event, true, &|| cancel.aborted())
+		}));
+		Ok(match started {
+			Ok(Ok(process)) => Either::A(process),
+			Ok(Err(error)) => {
+				Either::B(HostProcessStartFailure { code: error.status, message: error.reason })
+			},
+			Err(_) => Either::B(HostProcessStartFailure {
+				code: "EIO".into(),
+				message: "the native start of a host process panicked".into(),
+			}),
+		})
+	}
+
+	fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+		Ok(output)
+	}
+
+	fn finally(self, env: Env) -> napi::Result<()> {
+		self.cancel.release(&env);
+		Ok(())
+	}
+}
+
+/// [`start_host_process`] on a thread of the pool, so that the JavaScript thread runs on while the system creates the
+/// process: on Windows, creating it can take a second on a machine whose antivirus checks each new process. There the
+/// process inherits its streams from a process that never runs, kept for the purpose, so this process never holds an
+/// inheritable handle a process started at the same time on another thread could take. Resolves with the process, or
+/// with the code and message the synchronous start throws with, or `ENOHOST` when that process cannot be started
+/// (nothing was connected; start it with [`start_host_process`]). A detached start is refused with `ENOTSUP`. Once
+/// `signal` aborts, a start that has not let the process run yet ends it and resolves with `ECANCELED`. The process's
+/// events reach `on_event` as they would from the synchronous start.
+#[napi(
+	js_name = "startHostProcessAsync",
+	ts_return_type = "Promise<HostProcess | HostProcessStartFailure>"
+)]
+pub fn start_host_process_async(
+	mut options: HostProcessOptions,
+	#[napi(ts_arg_type = "(event: HostProcessEvent) => void")] on_event: EventCallback,
+	#[napi(ts_arg_type = "AbortSignal | undefined | null")] signal: Option<Unknown<'_>>,
+) -> AsyncTask<StartHostProcess> {
+	// A `Buffer` from JavaScript is a view of the caller's bytes, which the JavaScript thread can change while the start
+	// runs on the pool: the start gets a copy of its own.
+	options.pipe_prefix = options.pipe_prefix.map(|prefix| Buffer::from(prefix.to_vec()));
+	let cancel = crate::task::CancelToken::new(None, signal);
+	AsyncTask::new(StartHostProcess { start: Some((options, on_event)), cancel })
 }
 
 /// The name Node gives `errno`, for the error codes a start can fail with.

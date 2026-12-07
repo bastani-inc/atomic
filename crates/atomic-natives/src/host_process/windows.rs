@@ -24,8 +24,9 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows_sys::Win32::Foundation::{
-	self, ERROR_ACCESS_DENIED, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
-	INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0,
+	self, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
+	FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+	SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -38,16 +39,19 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
 use windows_sys::Win32::System::JobObjects::{
 	AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
-	JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-	JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+	JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+	JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+	SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
 	CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
 	CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, DETACHED_PROCESS,
-	DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, GetProcessId,
-	GetProcessTimes, INFINITE, InitializeProcThreadAttributeList, OpenProcess,
-	PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+	DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+	GetExitCodeProcess, GetProcessId, GetProcessTimes, INFINITE, InitializeProcThreadAttributeList,
+	OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+	PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
 	PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread, STARTF_USESHOWWINDOW,
 	STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
 	WaitForMultipleObjects, WaitForSingleObject,
@@ -109,6 +113,171 @@ impl Job {
 	fn release(self) {
 		if self.limit(JOB_OBJECT_LIMIT_BREAKAWAY_OK).is_err() {
 			std::mem::forget(self);
+		}
+	}
+}
+
+/// A process that never runs: the parent a process started off the JavaScript thread inherits its streams from.
+/// Handles a process inherits must be inheritable in its parent while it is created, and an ordinary
+/// `child_process.spawn` (libuv) on the JavaScript thread inherits every inheritable handle of this process. So such a
+/// start makes inheritable copies of the streams in this host instead, never in this process, and names the host as the
+/// new process's parent. Its own job ends it when this process exits, and lets processes it is the parent of leave.
+struct HandleHost {
+	process: OwnedHandle,
+	_job: Job,
+}
+
+static HANDLE_HOST: Mutex<Option<Arc<HandleHost>>> = Mutex::new(None);
+
+impl HandleHost {
+	/// Whether the host still exists: something outside this process may have ended it.
+	fn alive(&self) -> bool {
+		unsafe { WaitForSingleObject(raw(&self.process), 0) == WAIT_TIMEOUT }
+	}
+}
+
+/// The handle host, started when first needed or again once the last one ended; none when it cannot be started.
+fn handle_host() -> Option<Arc<HandleHost>> {
+	let mut host = locked(&HANDLE_HOST);
+	if let Some(current) = host.as_ref().filter(|current| current.alive()) {
+		return Some(current.clone());
+	}
+	*host = start_handle_host().ok().map(Arc::new);
+	host.clone()
+}
+
+fn start_handle_host() -> io::Result<HandleHost> {
+	let mut directory = vec![0u16; MAX_PATH + 1];
+	let length =
+		unsafe { GetSystemDirectoryW(directory.as_mut_ptr(), directory.len() as u32) } as usize;
+	if length == 0 || length >= directory.len() {
+		return Err(io::Error::last_os_error());
+	}
+	directory.truncate(length);
+	let mut working = directory.clone();
+	working.push(0);
+	let mut application = directory;
+	application.extend("\\cmd.exe".encode_utf16());
+	application.push(0);
+	// It never runs; if it ever did, it would do nothing.
+	let mut line: Vec<u16> = "cmd.exe /d /c rem".encode_utf16().chain([0]).collect();
+	// No variables at all, so it holds none of this process's credentials.
+	let environment = [0u16, 0u16];
+	let job = unsafe { CreateJobObjectW(null(), null()) };
+	if job.is_null() {
+		return Err(io::Error::last_os_error());
+	}
+	let job = Job(unsafe { OwnedHandle::from_raw_handle(job) });
+	job.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)?;
+	// In its job from its creation: there is no moment this process could exit and leave it behind.
+	let jobs = [raw(&job.0)];
+	let mut attribute_size = 0;
+	unsafe {
+		InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attribute_size);
+	}
+	let mut attributes = vec![0usize; attribute_size.div_ceil(std::mem::size_of::<usize>())];
+	let attribute_list = attributes.as_mut_ptr().cast();
+	if unsafe { InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut attribute_size) } == 0 {
+		return Err(io::Error::last_os_error());
+	}
+	let listed = unsafe {
+		UpdateProcThreadAttribute(
+			attribute_list,
+			0,
+			PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+			jobs.as_ptr().cast(),
+			std::mem::size_of_val(&jobs),
+			null_mut(),
+			null(),
+		)
+	};
+	if listed == 0 {
+		let error = io::Error::last_os_error();
+		unsafe {
+			DeleteProcThreadAttributeList(attribute_list);
+		}
+		return Err(error);
+	}
+	let mut startup = STARTUPINFOEXW::default();
+	startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+	startup.lpAttributeList = attribute_list;
+	let mut info = PROCESS_INFORMATION::default();
+	let created = unsafe {
+		CreateProcessW(
+			application.as_ptr(),
+			line.as_mut_ptr(),
+			null(),
+			null(),
+			0,
+			CREATE_SUSPENDED
+				| CREATE_NO_WINDOW
+				| CREATE_UNICODE_ENVIRONMENT
+				| EXTENDED_STARTUPINFO_PRESENT,
+			environment.as_ptr().cast(),
+			working.as_ptr(),
+			&startup.StartupInfo,
+			&mut info,
+		)
+	};
+	let error = io::Error::last_os_error();
+	unsafe {
+		DeleteProcThreadAttributeList(attribute_list);
+	}
+	if created == 0 {
+		return Err(error);
+	}
+	let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
+	drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
+	Ok(HandleHost { process, _job: job })
+}
+
+/// Inheritable copies of `handles` in the handle host, for a process started with the host as its parent. Making them
+/// fails when the host ended meanwhile: the caller starts the process again, on the JavaScript thread.
+struct HostCopies<'a> {
+	host: &'a HandleHost,
+	handles: Vec<HANDLE>,
+}
+
+impl<'a> HostCopies<'a> {
+	fn make(host: &'a HandleHost, handles: &[HANDLE]) -> io::Result<Self> {
+		let mut copies = Self { host, handles: Vec::with_capacity(handles.len()) };
+		for &handle in handles {
+			let mut copy: HANDLE = null_mut();
+			if unsafe {
+				DuplicateHandle(
+					GetCurrentProcess(),
+					handle,
+					raw(&host.process),
+					&mut copy,
+					0,
+					1,
+					DUPLICATE_SAME_ACCESS,
+				)
+			} == 0
+			{
+				return Err(io::Error::last_os_error());
+			}
+			copies.handles.push(copy);
+		}
+		Ok(copies)
+	}
+}
+
+impl Drop for HostCopies<'_> {
+	/// The new process has its own copies by now, or was not started: close the host's.
+	fn drop(&mut self) {
+		for &copy in &self.handles {
+			unsafe {
+				DuplicateHandle(
+					raw(&self.host.process),
+					copy,
+					null_mut(),
+					null_mut(),
+					0,
+					0,
+					DUPLICATE_CLOSE_SOURCE,
+				);
+			}
 		}
 	}
 }
@@ -679,6 +848,8 @@ fn stream(options: &HostProcessOptions, piped: bool, index: u8) -> napi::Result<
 pub(super) fn start(
 	options: HostProcessOptions,
 	on_event: EventCallback,
+	off_thread: bool,
+	cancelled: &dyn Fn() -> bool,
 ) -> napi::Result<HostProcess, String> {
 	if options.detached {
 		if let Some(pid) = options.watch_pid {
@@ -707,24 +878,74 @@ pub(super) fn start(
 	let Some(application) = program_path(&file) else {
 		return Err(code_error("ENOENT", format!("spawn {} ENOENT", options.file)));
 	};
+	// Off the JavaScript thread, the new process inherits copies made in the handle host, its parent; this process
+	// never holds an inheritable handle that a process started on another thread at the same time could inherit.
+	// Without a host nothing was connected yet, and the caller can start it on the JavaScript thread instead.
+	let host = if off_thread {
+		Some(
+			handle_host()
+				.ok_or_else(|| code_error("ENOHOST", "no handle host to start a process from"))?,
+		)
+	} else {
+		None
+	};
 	let job = Job::create().map_err(unsupported)?;
 	let stdin_child = stream(&options, options.pipe_stdin, 0)?;
 	let stdout_child = stream(&options, options.pipe_stdout, 1)?;
 	let stderr_child = stream(&options, options.pipe_stderr, 2)?;
-	let inherited = [raw(&stdin_child), raw(&stdout_child), raw(&stderr_child)];
-	for handle in inherited {
-		if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
-			return Err(os_error(io::Error::last_os_error()));
-		}
-	}
+	let children = [raw(&stdin_child), raw(&stdout_child), raw(&stderr_child)];
+	let copies =
+		match host.as_deref() {
+			Some(host) => Some(HostCopies::make(host, &children).map_err(|_| {
+				code_error("ENOHOST", "the handle host ended before the process started")
+			})?),
+			None => {
+				for handle in children {
+					if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) }
+						== 0
+					{
+						return Err(os_error(io::Error::last_os_error()));
+					}
+				}
+				None
+			},
+		};
+	let inherited: [HANDLE; 3] = match &copies {
+		Some(copies) => [copies.handles[0], copies.handles[1], copies.handles[2]],
+		None => children,
+	};
+	let parent: HANDLE = host.as_deref().map_or(null_mut(), |host| raw(&host.process));
+	let attribute_count = if host.is_some() { 2 } else { 1 };
 	let mut attribute_size = 0;
 	unsafe {
-		InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attribute_size);
+		InitializeProcThreadAttributeList(null_mut(), attribute_count, 0, &mut attribute_size);
 	}
 	let mut attributes = vec![0usize; attribute_size.div_ceil(std::mem::size_of::<usize>())];
 	let attribute_list = attributes.as_mut_ptr().cast();
-	if unsafe { InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut attribute_size) } == 0 {
+	if unsafe {
+		InitializeProcThreadAttributeList(attribute_list, attribute_count, 0, &mut attribute_size)
+	} == 0
+	{
 		return Err(os_error(io::Error::last_os_error()));
+	}
+	if host.is_some()
+		&& unsafe {
+			UpdateProcThreadAttribute(
+				attribute_list,
+				0,
+				PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
+				(&parent as *const HANDLE).cast(),
+				std::mem::size_of::<HANDLE>(),
+				null_mut(),
+				null(),
+			)
+		} == 0
+	{
+		let error = io::Error::last_os_error();
+		unsafe {
+			DeleteProcThreadAttributeList(attribute_list);
+		}
+		return Err(unsupported(error));
 	}
 	// Only the three standard streams are inherited, whatever else this process holds that is inheritable.
 	let listed = unsafe {
@@ -775,8 +996,12 @@ pub(super) fn start(
 	unsafe {
 		DeleteProcThreadAttributeList(attribute_list);
 	}
+	drop(copies);
 	drop((stdin_child, stdout_child, stderr_child));
 	if created == 0 {
+		if host.as_deref().is_some_and(|host| !host.alive()) {
+			return Err(code_error("ENOHOST", "the handle host ended before the process started"));
+		}
 		return Err(os_error(create_error));
 	}
 	let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
@@ -789,6 +1014,11 @@ pub(super) fn start(
 			WaitForSingleObject(raw(&process), 3000);
 		}
 		return Err(unsupported(error));
+	}
+	// A start cancelled while it waited on the pool: the program has not run a single instruction, and never does.
+	if cancelled() {
+		job.terminate();
+		return Err(code_error("ECANCELED", "the start was cancelled before the process ran"));
 	}
 	if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
 		let error = io::Error::last_os_error();

@@ -292,9 +292,21 @@ export function createLocalBashOperations(options?: {
 					cwd,
 					env: withoutAtomicCredentials(createChildProcessEnvironment(undefined, shellEnv)),
 					stdin: commandFromStdin ? "pipe" : "ignore",
+					...(signal === undefined ? {} : { signal }),
 				},
-			);
+			).catch((error: unknown) => {
+				if (signal?.aborted) throw new Error("aborted");
+				throw error;
+			});
 			const { child } = shellProcess;
+			// Cancelled while the shell started: it never gets the command. A start that failed reports it later as `error`,
+			// which the cancel answers.
+			if (signal?.aborted) {
+				child.on("error", () => {});
+				shellProcess.stop();
+				shellProcess.finish();
+				throw new Error("aborted");
+			}
 			if (commandFromStdin) {
 				child.stdin?.on("error", () => {});
 				child.stdin?.end(command);

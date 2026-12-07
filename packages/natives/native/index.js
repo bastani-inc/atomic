@@ -948,6 +948,7 @@ module.exports.secretScanFind = nativeBinding.secretScanFind
 module.exports.setPanicOutput = nativeBinding.setPanicOutput
 module.exports.signalIgnored = nativeBinding.signalIgnored
 module.exports.startHostProcess = nativeBinding.startHostProcess
+module.exports.startHostProcessAsync = nativeBinding.startHostProcessAsync
 module.exports.syncVolume = nativeBinding.syncVolume
 module.exports.takePanicMessages = nativeBinding.takePanicMessages
 module.exports.terminateProcessCreatedAt = nativeBinding.terminateProcessCreatedAt
