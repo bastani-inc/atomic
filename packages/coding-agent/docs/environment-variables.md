@@ -18,7 +18,7 @@ Variables follow strict parsing rules based on their category:
 
 | Rule | Accepted values | Variables |
 | --- | --- | --- |
-| Exact `"1"` only | Only `"1"` enables (`"true"` and `"yes"` don't) | `ATOMIC_DEBUG`, `ATOMIC_TIMING`, `ATOMIC_REDUCED_MOTION`, `ATOMIC_EXPERIMENTAL`, `ATOMIC_NO_PTY`, `ATOMIC_HARDWARE_CURSOR`, `ATOMIC_CLEAR_ON_SHRINK`, `ATOMIC_CLIPBOARD_OSC52`, `ATOMIC_ALLOW_BROWSER_COOKIES`, `ATOMIC_ALLOW_PRIVATE_URL_READS`, `ATOMIC_TUI_DEBUG`, `ATOMIC_TUI_DEBUG_REDRAW`, `HERDR_ENV` |
+| Exact `"1"` only | Only `"1"` enables (`"true"` and `"yes"` don't) | `ATOMIC_DEBUG`, `ATOMIC_TIMING`, `ATOMIC_EVENT_LOOP_PROFILE_SUMMARY`, `ATOMIC_REDUCED_MOTION`, `ATOMIC_EXPERIMENTAL`, `ATOMIC_NO_PTY`, `ATOMIC_HARDWARE_CURSOR`, `ATOMIC_CLEAR_ON_SHRINK`, `ATOMIC_CLIPBOARD_OSC52`, `ATOMIC_ALLOW_BROWSER_COOKIES`, `ATOMIC_ALLOW_PRIVATE_URL_READS`, `ATOMIC_TUI_DEBUG`, `ATOMIC_TUI_DEBUG_REDRAW`, `HERDR_ENV` |
 | Truthy flag | `"1"`, `"true"`, or `"yes"` (case-insensitive) | `ATOMIC_OFFLINE` (`"0"`/`"false"` keep online), `ATOMIC_SKIP_VERSION_CHECK` (`"0"`/`"false"` keep enabled), `ATOMIC_STARTUP_BENCHMARK`, `ATOMIC_TELEMETRY` (any other defined value including `"0"`, `"false"`, `"no"`, or `""` disables version-adoption pings and provider attribution headers for OpenRouter, NVIDIA, and OpenCode) |
 | Explicit boolean | `"1"`/`"true"` or `"0"`/`"false"` (case-insensitive, trimmed; other values ignored) | `ATOMIC_INTERCOM_JOIN_AT_STARTUP` |
 | Strict boolean | `"1"`/`"true"`/`"on"`/`"yes"` or `"0"`/`"false"`/`"off"`/`"no"` (case-insensitive, trimmed; `""` treated as unset; other values fail with `SnapshotConfigError`) | `ATOMIC_SNAPSHOTS` |
@@ -154,6 +154,7 @@ The following variables control debug logging, startup profiling, memory limits,
 | `ATOMIC_EVENT_LOOP_BLOCK_MS` | None | Positive integer milliseconds: log terminal UI or background session event-loop stalls at least this long to `event-loop-blocks.jsonl` in the agent directory (`0` or invalid disables). See [Finding what freezes the UI](/development#finding-what-freezes-the-ui) |
 | `ATOMIC_EVENT_LOOP_BLOCK_LOG` | None | Alternate output file for `ATOMIC_EVENT_LOOP_BLOCK_MS`; relative paths resolve from the startup directory |
 | `ATOMIC_EVENT_LOOP_BLOCK_STACKS` | None | Exact `0` (trimmed) records stall and delay timings without CPU stack sampling overhead |
+| `ATOMIC_EVENT_LOOP_PROFILE_SUMMARY` | None | Exact `1` (trimmed), with `ATOMIC_EVENT_LOOP_BLOCK_MS` set and stacks on, also logs a `profile` record every 5 seconds with the functions all CPU samples were in, not only those of stalls. See [Finding what freezes the UI](/development#finding-what-freezes-the-ui) |
 | `ATOMIC_TUI_WRITE_LOG` | `PI_TUI_WRITE_LOG` | File path to capture raw terminal output written by the renderer ([Debug logging](/tui/reference#debug-logging)) |
 | `ATOMIC_TUI_DEBUG`, `ATOMIC_TUI_DEBUG_REDRAW` | `PI_TUI_DEBUG`, `PI_TUI_DEBUG_REDRAW` | Exact `1` enables TUI debug and redraw diagnostics ([Debug logging](/tui/reference#debug-logging)) |
 | `ATOMIC_EXPERIMENTAL` | `PI_EXPERIMENTAL` | Exact `1` enables experimental features and stricter JSON-schema tool-argument validation for additional built-in tools (`read`, `edit`, `write`, `bash`, and `powershell` already prefer strict schemas by default). The footer shows an `xp` badge |

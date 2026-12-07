@@ -16,6 +16,11 @@ function holdSessionPhase(ms: number): void {
 	while (performance.now() < until) {}
 }
 
+function spinShortTask(ms: number): void {
+	const until = performance.now() + ms;
+	while (performance.now() < until) {}
+}
+
 class StartupRenderer {
 	render(): void {
 		const until = performance.now() + 380;
@@ -42,6 +47,14 @@ if (process.argv[2] === "rotation") {
 	const deadline = performance.now() + 10_000;
 	while (!rotation.profileRotationObserved && performance.now() < deadline) await sleep(20);
 	if (!rotation.profileRotationObserved) throw new Error("the automatic profile rotation never ran");
+} else if (process.argv[2] === "short-tasks") {
+	markEventLoopStartupComplete();
+	// Work in tasks too short to stall the loop, past one profile window, as a busy engine does.
+	const until = performance.now() + 6_500;
+	while (performance.now() < until) {
+		spinShortTask(3);
+		await sleep(2);
+	}
 } else if (process.argv[2] === "names") {
 	markEventLoopStartupComplete();
 	await sleep(100);
