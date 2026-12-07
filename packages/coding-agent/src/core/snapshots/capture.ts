@@ -1551,6 +1551,36 @@ export function formatHeadAdvancedMessage(options: {
 	);
 }
 
+/**
+ * The words of `failure` for a message that goes on after them: a storage error's summary and hint, without the code
+ * its own message carries, or else the failure's message.
+ */
+export function failureText(failure: SnapshotError): string {
+	const store =
+		isSnapshotStoreError(failure.cause) && failure.cause.message === failure.message ? failure.cause : undefined;
+	if (store === undefined) return failure.message;
+	return store.hint === "" ? `${store.summary}.` : `${store.summary}. ${store.hint}`;
+}
+
+/**
+ * The failure of a save or fork after it sent the update that makes generation `generation` the head of chain `chain`,
+ * when nothing says whether the storage took it: a reply can be lost after the storage took the update, and the tries
+ * after it can then fail. It keeps the failure's code and `retryable`, and says to look at the chain before running
+ * the command again.
+ */
+export function unconfirmedHeadUpdateError(error: unknown, chain: string, generation: number): SnapshotError {
+	const failure = toSnapshotError(error);
+	return new SnapshotError({
+		code: failure.code,
+		message:
+			`${failureText(failure)} Atomic sent the update that makes generation ${generation} the head of chain "${chain}", but can't tell ` +
+			`whether the storage took it. Run \`atomic snapshots list --chain ${quoteShellWord(chain)}\` to see, before you run ` +
+			"the command again.",
+		retryable: failure.retryable,
+		cause: error,
+	});
+}
+
 /** Appends a new generation record and applies optional `keepGenerations` retention cap. */
 export function appendGenerationHistory(
 	prior: readonly SnapshotGenerationRecord[],
@@ -1687,7 +1717,8 @@ export async function listSnapshotsInternal(
  * Builds, uploads, and locally caches a prepared repository disk-image base (`atomic snapshots base create`).
  */
 /** Store errors that mean a request was refused, so it changed nothing. */
-const DEFINITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
+/** Codes of a refusal that says the storage didn't take the request: a head update refused so left the head as it was. */
+export const DEFINITE_REFUSAL_CODES: ReadonlySet<string> = new Set([
 	"access-denied",
 	"credentials-missing",
 	"credentials-invalid",
@@ -4449,7 +4480,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					cause: publishErr,
 				});
 			}
-			throw publishErr;
+			throw headUntouched ? publishErr : unconfirmedHeadUpdateError(publishErr, chain, nextGenNumber);
 		}
 
 		const nextGeneration = published.headGeneration ?? nextGenNumber;

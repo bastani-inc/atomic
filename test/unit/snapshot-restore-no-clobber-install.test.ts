@@ -319,7 +319,7 @@ describe("a restore installs the new image only where nothing else is at its pat
 		assert.equal(
 			error.message,
 			`"${env.workB}" already holds generation 2 of chain "${CHAIN}", and it has unsaved changes; nothing was ` +
-				`restored, and its files are as they were. Run \`atomic snapshots save --worktree ${worktree}\` to keep them ` +
+				`restored, and its files are as they were. Run \`atomic snapshots save --worktree ${worktree} --chain ${CHAIN}\` to keep them ` +
 				`in this chain, \`atomic snapshots fork --new-chain --worktree ${worktree}\` to keep them on a new chain, or ` +
 				`\`atomic snapshots restore --force --into ${worktree}\` (force: true) to discard them and restore generation 2.`,
 		);

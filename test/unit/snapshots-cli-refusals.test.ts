@@ -95,6 +95,7 @@ const { commandInFolder, quoteShellWord, SnapshotError, toSnapshotError } = awai
 	"../../packages/coding-agent/src/core/snapshots/index.js"
 );
 const { SnapshotStoreError } = await import("../../packages/coding-agent/src/core/snapshot-storage/index.js");
+const { unconfirmedHeadUpdateError } = await import("../../packages/coding-agent/src/core/snapshots/capture.js");
 const { assertMountPointEmptyBeforeFreshMount } = await import(
 	"../../packages/coding-agent/src/core/snapshots/capture.js"
 );
@@ -292,7 +293,7 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		const worktree = join(tempDir, "wt");
 		restore.outcome = new SnapshotError({
 			code: "chain-conflict",
-			message: `"${worktree}" already holds generation 3 of chain "c1", and it has unsaved changes; nothing was restored, and its files are as they were. Run \`atomic snapshots save --worktree ${worktree}\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${worktree}\` to keep them on a new chain, or \`atomic snapshots rollback --chain c1 --generation 3 --worktree ${worktree} --force\` (force: true) to discard them and restore generation 3.`,
+			message: `"${worktree}" already holds generation 3 of chain "c1", and it has unsaved changes; nothing was restored, and its files are as they were. Run \`atomic snapshots save --worktree ${worktree} --chain c1\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${worktree}\` to keep them on a new chain, or \`atomic snapshots rollback --chain c1 --generation 3 --worktree ${worktree} --force\` (force: true) to discard them and restore generation 3.`,
 		});
 		const refused = await run(["rollback", "--generation", "3", "--worktree", worktree]);
 		assert.equal(refused.code, 1);
@@ -305,13 +306,65 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		assert.doesNotMatch(refused.stderr, /snapshots restore --force|force: true/u);
 	});
 
+	it("a refused restore over unsaved changes suggests saving them to the chain it restored, with the storage options it was given", async () => {
+		const worktree = join(tempDir, "wt");
+		const folder = quoteShellWord(worktree);
+		restore.outcome = new SnapshotError({
+			code: "chain-conflict",
+			message: `"${worktree}" already holds generation 2 of chain "a", and it has unsaved changes; nothing was restored, and its files are as they were. Run \`atomic snapshots save --worktree ${folder} --chain a\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${folder}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${folder}\` (force: true) to discard them and restore generation 2.`,
+		});
+		const credentials = quoteShellWord("creds/ci host.json");
+		const refused = await run([
+			"restore",
+			"--chain",
+			"a",
+			"--into",
+			worktree,
+			"--storage",
+			"s3://team-bucket/snaps",
+			"--credential-file",
+			"creds/ci host.json",
+		]);
+		assert.equal(refused.code, 1);
+		const storage = `--storage s3://team-bucket/snaps --credential-file ${credentials}`;
+		assert.equal(
+			refused.stderr,
+			`Error (chain-conflict): "${worktree}" already holds generation 2 of chain "a", and it has unsaved changes; nothing was restored, and its files are as they were. ` +
+				`Run \`atomic snapshots save --worktree ${folder} --chain a ${storage}\` to keep them in this chain, ` +
+				`\`atomic snapshots fork --new-chain --worktree ${folder} ${storage}\` to keep them on a new chain, ` +
+				`or \`atomic snapshots restore --chain a --into ${folder} ${storage} --force\` to discard them and restore generation 2.`,
+		);
+	});
+
+	it("a save that can't tell whether the storage took its head update says so, not that nothing was saved", async () => {
+		const throttled = new SnapshotStoreError({
+			code: "throttled",
+			storageUrl: "s3://team-bucket/snaps",
+			summary: 'S3 throttled requests while updating "heads/c1.json" under s3://team-bucket/snaps (SlowDown)',
+			hint: "Atomic gave up after 3 tries, waiting between them; the last one was throttled too.",
+			retryable: true,
+		});
+		restore.saveOutcomes = [
+			{ saved: false, omitted: [], error: unconfirmedHeadUpdateError(throttled, "c1", 4), ms: 1 },
+		];
+		const refused = await run(["save", "--chain", "c1", "--storage", "s3://team-bucket/snaps"]);
+		assert.equal(refused.code, 1);
+		assert.equal(
+			refused.stderr,
+			'Error (throttled): S3 throttled requests while updating "heads/c1.json" under s3://team-bucket/snaps (SlowDown). ' +
+				"Atomic gave up after 3 tries, waiting between them; the last one was throttled too. Atomic sent the update that " +
+				'makes generation 4 the head of chain "c1", but can\'t tell whether the storage took it. Run ' +
+				"`atomic snapshots list --chain c1 --storage s3://team-bucket/snaps` to see, before you run the command again.",
+		);
+	});
+
 	it("a refused restore over a folder whose name has shell characters suggests a command that quotes it, with `$&` kept literal", async () => {
 		const worktree = join(tempDir, 'wt "a" $& `b` $(c)');
 		// The name has no single quote, so PowerShell and a POSIX shell both take it single-quoted as it is.
 		const quotedByEngine = `'${worktree}'`;
 		restore.outcome = new SnapshotError({
 			code: "chain-conflict",
-			message: `"${worktree}" already holds generation 2 of chain "c1", and it has unsaved changes; nothing was restored, and its files are as they were. Run \`atomic snapshots save --worktree ${quotedByEngine}\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${quotedByEngine}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${quotedByEngine}\` (force: true) to discard them and restore generation 2.`,
+			message: `"${worktree}" already holds generation 2 of chain "c1", and it has unsaved changes; nothing was restored, and its files are as they were. Run \`atomic snapshots save --worktree ${quotedByEngine} --chain c1\` to keep them in this chain, \`atomic snapshots fork --new-chain --worktree ${quotedByEngine}\` to keep them on a new chain, or \`atomic snapshots restore --force --into ${quotedByEngine}\` (force: true) to discard them and restore generation 2.`,
 		});
 		const refused = await run(["restore", "--chain", "c1", "--into", worktree]);
 		assert.equal(refused.code, 1);

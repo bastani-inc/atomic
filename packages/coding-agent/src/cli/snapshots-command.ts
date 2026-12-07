@@ -620,14 +620,24 @@ function errorLine(code: string, message: string): string {
  * Any other message is shown as it is.
  */
 function humanMessage(error: unknown, message: string): string {
+	const passed = passedThrough(error, message);
+	if (passed === undefined) return message;
+	return passed.hint === "" ? `${passed.summary}.` : `${passed.summary}. ${passed.hint}`;
+}
+
+/** The storage or settings error behind `error` whose message is `message`: one that reached the command unchanged. */
+function passedThrough(
+	error: unknown,
+	message: string,
+): { readonly summary: string; readonly hint: string } | undefined {
 	let current: unknown = error;
 	for (let depth = 0; current instanceof Error && depth < 8; depth++) {
 		if ((isSnapshotStoreError(current) || isSnapshotConfigError(current)) && current.message === message) {
-			return current.hint === "" ? `${current.summary}.` : `${current.summary}. ${current.hint}`;
+			return current;
 		}
 		current = current.cause;
 	}
-	return message;
+	return undefined;
 }
 
 function errorPayload(error: unknown): Record<string, unknown> & { readonly code: string; readonly message: string } {
@@ -655,6 +665,8 @@ const THROTTLED_OUTCOME: Readonly<Partial<Record<string, string>>> = {
 /**
  * `failure`, when the storage throttled the command `subcommand` until Atomic gave up, with what the command had done
  * and to run it again after a short wait. It keeps the code `throttled` and `retryable`, so a script runs it again too.
+ * Only the storage's own error, as it reached the command, gets them: a command that wrote its own words for the
+ * failure, such as a save that can't tell whether the storage took its head update, already says what happened.
  */
 function withThrottledAdvice<T>(failure: T, subcommand: string | undefined): T | SnapshotError {
 	if (
@@ -664,6 +676,7 @@ function withThrottledAdvice<T>(failure: T, subcommand: string | undefined): T |
 	) {
 		return failure;
 	}
+	if (passedThrough(failure, failure.message) === undefined) return failure;
 	const outcome = THROTTLED_OUTCOME[subcommand ?? ""];
 	return new SnapshotError({
 		code: "throttled",
@@ -1133,7 +1146,57 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 			() => suggested,
 		);
 	}
-	return text;
+	return withTypedStorageOptions(text, typedArgs);
+}
+
+/** The options that pick the storage, keys and mount helper a command works with. */
+const STORAGE_OPTIONS = [
+	"--storage",
+	"--credential-file",
+	"--base-storage",
+	"--base-credential-file",
+	"--encryption-key-file",
+	"--base-encryption-key-file",
+	"--mount-helper",
+	"--mount-helper-image-dir",
+	"--mount-helper-slot-dir",
+] as const;
+
+/** Of the storage options and `--snapshots`, the ones each command a message suggests takes. */
+const SUGGESTED_COMMAND_OPTIONS: Readonly<Record<string, readonly string[]>> = {
+	save: [...STORAGE_OPTIONS, "--snapshots"],
+	restore: [...STORAGE_OPTIONS, "--snapshots"],
+	fork: ["--storage", "--credential-file", "--base-storage", "--base-credential-file", "--mount-helper"],
+	list: ["--storage", "--credential-file"],
+};
+
+/**
+ * `text` with each `atomic snapshots save`, `restore`, `fork` or `list` command it suggests given the storage options
+ * the person typed (`typedArgs`) that the command takes, so it works with the same storage. A suggested command that
+ * already names one of them is left as it is.
+ */
+function withTypedStorageOptions(text: string, typedArgs: readonly string[]): string {
+	const typed: string[][] = [];
+	for (let i = 0; i < typedArgs.length; i++) {
+		const arg = typedArgs[i]!;
+		if (arg === "--snapshots") typed.push([arg]);
+		else if ((STORAGE_OPTIONS as readonly string[]).includes(arg) && typedArgs[i + 1] !== undefined) {
+			typed.push([arg, typedArgs[i + 1]!]);
+			i += 1;
+		}
+	}
+	if (typed.length === 0) return text;
+	return text.replace(
+		/\x60atomic snapshots (save|restore|fork|list)((?: [^\x60]*)?)\x60/gu,
+		(command, verb: string, rest: string) => {
+			const takes = SUGGESTED_COMMAND_OPTIONS[verb]!;
+			const words = rest.split(" ");
+			if (takes.some((option) => words.includes(option))) return command;
+			const added = typed.filter(([option]) => takes.includes(option!)).flat();
+			if (added.length === 0) return command;
+			return `${command.slice(0, -1)} ${added.map((word) => quoteShellWord(word)).join(" ")}\``;
+		},
+	);
 }
 
 /** The file `--expect RAW` names, relative to `ranIn`, the folder the command ran in; `undefined` when there is none. */
@@ -1630,7 +1693,9 @@ async function runSnapshotsSubcommand(
 				const folder = quoteShellWord(context.cwd);
 				const restore = `${APP_NAME} snapshots restore ${shown.chain !== undefined ? `--chain ${quoteShellWord(shown.chain)} ` : ""}--into ${folder}`;
 				out(
-					`Warning: this worktree is behind the store head (local generation ${shown.behind.localGeneration}, store head generation ${shown.behind.headGeneration} updated ${shown.behind.headUpdatedAt}). Run \`${restore}\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain --worktree ${folder}\` to keep local work separately.`,
+					cliText(
+						`Warning: this worktree is behind the store head (local generation ${shown.behind.localGeneration}, store head generation ${shown.behind.headGeneration} updated ${shown.behind.headUpdatedAt}). Run \`${restore}\` to pull the newer head, or \`${APP_NAME} snapshots fork --new-chain --worktree ${folder}\` to keep local work separately.`,
+					),
 				);
 			}
 			for (const removed of shown.removedSettings ?? []) {
