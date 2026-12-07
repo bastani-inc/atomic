@@ -230,7 +230,7 @@ function layerChunkKeys(layers: readonly BlockdiffManifestLayer[]): string[] {
  * through a file someone else could have put at that name. Only staged and temporary files are written, so a stop
  * partway changes nothing that is in use.
  */
-async function applyLayersToStagedImage(options: {
+export async function applyLayersToStagedImage(options: {
 	readonly baseFile: string;
 	readonly layerBdiffPaths: readonly string[];
 	readonly stagedImagePath: string;
@@ -290,7 +290,7 @@ async function applyLayersToStagedImage(options: {
 	return result;
 }
 
-function findGenerationRecord(
+export function findGenerationRecord(
 	history: readonly SnapshotGenerationRecord[],
 	target: { readonly generation?: number; readonly snapshotId?: string },
 	chain: string,
@@ -327,7 +327,7 @@ function findGenerationRecord(
 }
 
 /** A generation or snapshot asked for by name on a chain that has no snapshots in this storage. */
-function notFoundOnEmptyChain(
+export function notFoundOnEmptyChain(
 	target: { readonly generation?: number; readonly snapshotId?: string },
 	chain: string,
 ): SnapshotError {

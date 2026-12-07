@@ -1857,7 +1857,7 @@ export function collectCodeFacts(repoRoot: string): CodeFacts {
 	const worktreeCommands = new Set([...(worktreeList?.[1] ?? "").matchAll(/"([a-z-]+)"/g)].map((m) => m[1]!));
 	const hostVerbs = /const HOST_VERBS\b[\s\S]*?Object\.entries\(\{([\s\S]*?)\}\)/.exec(snapshotsCli)?.[1] ?? "";
 	for (const verb of hostVerbs.matchAll(/([a-z]+): \[([^\]]*)\]/g)) {
-		const command = [...verb[2]!.matchAll(/"([a-z]+)"/g)].map((word) => word[1]).join(" ");
+		const command = [...verb[2]!.matchAll(/"([a-z-]+)"/g)].map((word) => word[1]).join(" ");
 		const flags = snapshotFlags.get(command);
 		if (flags === undefined) continue;
 		snapshotFlags.set(`host ${verb[1]}`, new Set([...flags, ...(worktreeCommands.has(command) ? ["--worktree"] : [])]));

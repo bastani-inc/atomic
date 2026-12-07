@@ -8,8 +8,10 @@
  *   verified image read-only where the host's helper adopts it.
  */
 
+import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import {
+	chmod,
 	copyFile,
 	type FileHandle,
 	link,
@@ -38,31 +40,65 @@ import {
 	publishSnapshotBaseFromDescriptor,
 	storeBaseCacheDir,
 } from "./base-image.js";
-import { resolveEffectiveSnapshotConfig } from "./capture.js";
-import { sha256FdStreaming } from "./compression.js";
-import { assertExpectedSnapshotBase } from "./host-guards.js";
+import { reassembleBdiffFromChunks } from "./bdiff-chunks.js";
 import {
+	assertHeadMatchesManifest,
+	assertHistoryRecordMatchesManifest,
+	assertMountPointEmptyBeforeFreshMount,
+	assertValidChainHead,
+	assertWorktreeImagePathOption,
+	extractChainHistory,
+	loadImageManifest,
+	manifestLayers,
+	resolveChainKey,
+	resolveEffectiveSnapshotConfig,
+} from "./capture.js";
+import { sha256FdStreaming } from "./compression.js";
+import { assertExpectedSnapshotBase, assertGenerationOption, assertMountHelperRecord } from "./host-guards.js";
+import {
+	assertImageHostRoom,
+	assertMountHelperTarget,
+	assignWorktreeImageIdentity,
 	checkpointMountHelperImage,
 	closeMountHelperDescriptor,
+	defaultMountHelperImagePath,
 	detachMountHelperImage,
+	imageExtensionForFormat,
 	type MountHelperCheckpoint,
 	mountHelperFoldersOf,
 	mountHelperImageId,
 	openMountHelperCheckpoint,
 	platformImageFormat,
+	prepareMountFolder,
+	readBackingFileStamp,
 	releaseMountHelperCheckpoint,
+	renameNewFile,
+	resolveMountController,
 } from "./image-platform.js";
-import { diskStateDir, mountHelperSocketAsReached, readDiskAttachment, removeDiskAttachment } from "./markers.js";
-import { shellWord } from "./private-state.js";
-import { lockWorktreeIfSetUp } from "./restore-slot.js";
+import {
+	diskStateDir,
+	mountHelperSocketAsReached,
+	readDiskAttachment,
+	registerMountBinding,
+	removeCheckpointBinding,
+	removeDiskAttachment,
+	resolveWorktreeStateDir,
+	tempOwnerName,
+	writeChainMarker,
+} from "./markers.js";
+import { ensurePrivateStateFolder, shellWord } from "./private-state.js";
+import { applyLayersToStagedImage, findGenerationRecord, notFoundOnEmptyChain } from "./restore.js";
+import { lockWorktree, lockWorktreeIfSetUp, publishNewFile, type RestoreSlotLock } from "./restore-slot.js";
 import { readSecretScanValues } from "./secret-scan.js";
 import {
 	type BlockdiffImageBaseRef,
 	type ExpectedSnapshotBase,
 	SnapshotError,
+	type SnapshotMountController,
 	type SnapshotSdkOptions,
 	toSnapshotError,
 } from "./types.js";
+import { readClock, readListingToRecord } from "./worktree-changes.js";
 
 /** Options every host base operation takes: the snapshot settings layers it resolves its configuration from. */
 export interface SnapshotHostOptions {
@@ -853,5 +889,309 @@ async function writeVerifiedReadOnlyCopy(
 		}
 	} finally {
 		await rm(staging, { recursive: true, force: true }).catch(() => {});
+	}
+}
+
+/** The options of the host fork command: a generation of another chain, as a new worktree at generation 0. */
+export interface HostForkOptions extends InternalSnapshotHostOptions {
+	/** The worktree folder to fork into: a helper slot `<slotDir>/<slot>.root`, or a folder Atomic mounts. */
+	readonly into: string;
+	readonly fromChain: string;
+	readonly generation?: number;
+	readonly snapshotId?: string;
+	/**
+	 * The store the source chain is read from, and nothing else: `--from-storage`, `--from-credential-file` and
+	 * `--from-encryption-key-file`. None of the worktree's own settings reach it.
+	 */
+	readonly from: {
+		readonly storage: string;
+		readonly credentialFile?: string;
+		readonly encryptionKeyFile?: string;
+	};
+	readonly imagePath?: string;
+	readonly force?: boolean;
+	readonly expect?: unknown;
+	readonly expectGeneration?: number;
+	readonly expectBase?: ExpectedSnapshotBase;
+	readonly verifyBase?: boolean;
+	readonly mountController?: SnapshotMountController;
+}
+
+export interface HostForkReport {
+	/** The chain the worktree's next save publishes to, unless it names another. */
+	readonly chain: string;
+	/** Always 0: nothing was published, and the worktree's next save publishes generation 1. */
+	readonly generation: 0;
+	readonly baseId: string;
+	readonly forkedFrom: { readonly chain: string; readonly generation: number; readonly snapshotId: string };
+	readonly imagePath: string;
+	readonly mountPoint: string;
+	readonly ms: number;
+}
+
+/**
+ * Forks generation `generation` (the head without it) of the chain `fromChain` in the store `from` into the worktree
+ * `into`, as a new worktree at generation 0, without publishing or writing to any store. The worktree's image is that
+ * generation's base with its layers applied, in a new file at its image path (an image already there is kept unless
+ * `force`), attached against the host's record of generation 0 (`expect`). Atomic's record of the worktree is the one
+ * `host init` writes on that base: generation 0 of `chain`, nothing to stack on. So the worktree's next save publishes
+ * generation 1 of the chain it names, holding the forked generation's files with any edits since, diffed against the
+ * base.
+ */
+export async function hostForkSnapshot(options: HostForkOptions): Promise<HostForkReport> {
+	const started = performance.now();
+	const mountPoint = resolve(options.into);
+	assertGenerationOption("expectGeneration", options.expectGeneration);
+	if (options.expectGeneration !== undefined && options.expectGeneration !== 0) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message:
+				"expectGeneration on a fork must be 0: the forked worktree starts at generation 0, before its chain has a head.",
+			retryable: false,
+		});
+	}
+	const config = await resolveEffectiveSnapshotConfig({
+		cwd: mountPoint,
+		agentDir: options.agentDir,
+		env: options.env,
+		cli: options.cli,
+		sdk: options.snapshots,
+		requireStorageWhenEnabled: false,
+	});
+	const explicitController = options.mountController ?? options.snapshots?.mountController;
+	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
+	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
+	if (options.imagePath !== undefined && !usesMountHelper) {
+		await assertWorktreeImagePathOption(config.imageDir, options.imagePath, explicitController === undefined);
+	}
+	assertMountHelperRecord(options.expect, config.mountHelper);
+	const baseStoreOpts = toOpenSnapshotBaseStoreOptions(config, options.env);
+	if (!baseStoreOpts && !config.storage) throw toSnapshotError(snapshotStorageError(config));
+	const chain = resolveChainKey({ config, mintIfMissing: true, surface: "cli" });
+	const namedImagePath =
+		options.imagePath ??
+		(usesMountHelper ? defaultMountHelperImagePath(mountHelperFoldersOf(config), mountPoint) : undefined);
+	if (usesMountHelper) {
+		assertMountHelperTarget(mountHelperFoldersOf(config), {
+			imagePath: namedImagePath,
+			mountPoint,
+			...(options.expect !== undefined ? { chain } : {}),
+		});
+	}
+	const format = platformImageFormat();
+	const controller = resolveMountController({
+		mountController: explicitController,
+		mountHelper: config.mountHelper,
+		mountHelperImageDir: config.mountHelperImageDir,
+		mountHelperSlotDir: config.mountHelperSlotDir,
+	});
+
+	// The source store is opened with exactly the options that name it.
+	const sourceStore = await openSnapshotObjectStore({
+		url: options.from.storage,
+		...(options.from.credentialFile !== undefined
+			? { credentialFile: resolve(process.cwd(), options.from.credentialFile) }
+			: {}),
+		...(options.from.encryptionKeyFile !== undefined
+			? { encryption: { mode: "aes-256-gcm", keyFile: resolve(process.cwd(), options.from.encryptionKeyFile) } }
+			: {}),
+		...(options.env !== undefined ? { env: options.env } : {}),
+	});
+	let baseStore: SnapshotObjectStore | undefined;
+	let worktreeLock: RestoreSlotLock | undefined;
+	let tempDir: string | undefined;
+	let stagedImagePath: string | undefined;
+	try {
+		// 1. The generation to fork, read and checked as `snapshots fork` reads it.
+		const sourceHead = await sourceStore.getHead(options.fromChain, { signal: options.signal });
+		if (!sourceHead) {
+			if (options.generation !== undefined || options.snapshotId !== undefined) {
+				throw notFoundOnEmptyChain(
+					{ generation: options.generation, snapshotId: options.snapshotId },
+					options.fromChain,
+				);
+			}
+			throw new SnapshotError({
+				code: "no-chain",
+				message: `Chain "${options.fromChain}" has no snapshots in ${options.from.storage}, so there is nothing to fork. Check --from-chain and --from-storage.`,
+				retryable: false,
+			});
+		}
+		assertValidChainHead(sourceHead.head, options.fromChain);
+		const headManifest = await loadImageManifest(
+			sourceStore,
+			sourceHead.head.snapshotId,
+			sourceHead.head.manifestSha256,
+			options.signal,
+			{ chain: options.fromChain, generation: sourceHead.head.generation, isHead: true },
+		);
+		assertHeadMatchesManifest(options.fromChain, sourceHead.head, headManifest);
+		const history = extractChainHistory(headManifest, sourceHead.head.generation, sourceHead.head.manifestSha256);
+		const record =
+			options.generation !== undefined || options.snapshotId !== undefined
+				? findGenerationRecord(
+						history,
+						{ generation: options.generation, snapshotId: options.snapshotId },
+						options.fromChain,
+					)
+				: history[history.length - 1]!;
+		const manifest =
+			record.snapshotId === headManifest.snapshotId
+				? headManifest
+				: await loadImageManifest(sourceStore, record.snapshotId, record.manifestSha256, options.signal, {
+						chain: options.fromChain,
+						generation: record.generation,
+					});
+		assertHistoryRecordMatchesManifest(options.fromChain, record, manifest);
+		if (manifest.os !== process.platform || manifest.imageFormat !== format) {
+			throw new SnapshotError({
+				code: "os-mismatch",
+				message: `Generation ${record.generation} of chain "${options.fromChain}" was saved on ${manifest.os} (${manifest.imageFormat}) and can't be forked on ${process.platform} (${format}).`,
+				retryable: false,
+			});
+		}
+		if (options.expectBase !== undefined) {
+			assertExpectedSnapshotBase(
+				manifest.base,
+				options.expectBase,
+				`the manifest of generation ${record.generation}`,
+			);
+		}
+
+		// 2. The base, from the worktree's own base store, as its saves will read it.
+		baseStore = await openSnapshotObjectStore(baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env));
+		const ensuredBase = await ensureLocalBaseImage(
+			baseStore,
+			{ ...manifest.base, imageFormat: manifest.imageFormat },
+			{ baseCacheDir: config.baseCacheDir, verifyBase: options.verifyBase, signal: options.signal },
+		);
+
+		// 3. The worktree, under its lock from here to the end, as `host init` takes it.
+		const { worktreeId, stateDir } = await resolveWorktreeStateDir(config.imageDir, mountPoint, config);
+		worktreeLock = await lockWorktree(mountPoint, stateDir, "init");
+		const alreadyMounted =
+			typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false;
+		if (!alreadyMounted && options.force !== true && !usesMountHelper) {
+			await assertMountPointEmptyBeforeFreshMount(mountPoint, { surface: "cli" });
+		}
+		await ensurePrivateStateFolder(stateDir);
+		const imagePath = namedImagePath
+			? resolve(namedImagePath)
+			: join(stateDir, `worktree${imageExtensionForFormat(format)}`);
+		await assertImageHostRoom(dirname(imagePath), manifest.imageBytes);
+
+		// 4. The forked generation's image: its layers, fetched and checked, applied to the base in a staged file.
+		const tmpRoot = join(dirname(imagePath), ".atomic-restore-tmp");
+		await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
+		tempDir = await mkdtemp(join(tmpRoot, `wake-${await tempOwnerName()}-`));
+		const layers = manifestLayers(manifest);
+		const layerBdiffPaths: string[] = [];
+		for (const [index, layer] of layers.entries()) {
+			const outBdiffPath = join(tempDir, `layer-${index + 1}.bdiff`);
+			await reassembleBdiffFromChunks(sourceStore, {
+				targetSize: layer.imageBytes,
+				baseSize: index === 0 ? manifest.base.imageBytes : layers[index - 1]!.imageBytes,
+				chunkSizeBytes: layer.chunkSizeBytes,
+				chunks: layer.chunks,
+				outBdiffPath,
+				maxDiffBytes: config.maxDiffBytes,
+				signal: options.signal,
+			});
+			layerBdiffPaths.push(outBdiffPath);
+		}
+		stagedImagePath = join(
+			dirname(imagePath),
+			`.atomic-restore-stage-${await tempOwnerName()}-${randomUUID()}${imageExtensionForFormat(format)}`,
+		);
+		const applied = await applyLayersToStagedImage({
+			baseFile: ensuredBase.filePath,
+			layerBdiffPaths,
+			stagedImagePath,
+			scratchDir: tempDir,
+			inPlace: !usesMountHelper && resolve(dirname(stagedImagePath)) === resolve(stateDir),
+			verify: Boolean(manifest.diff.targetRawSha256),
+			onLayerApplied: () => {},
+			signal: options.signal,
+		});
+		if (manifest.diff.targetRawSha256 && applied.targetSha256 !== manifest.diff.targetRawSha256) {
+			throw new SnapshotError({
+				code: "corrupt",
+				message: `The image of generation ${record.generation} of chain "${options.fromChain}" didn't come out as saved (expected ${manifest.diff.targetRawSha256}, got ${applied.targetSha256 ?? "none"}); nothing was changed.`,
+				retryable: false,
+			});
+		}
+		// Cached bases are stored read-only (0444): the worktree's image is written.
+		await chmod(stagedImagePath, process.platform === "win32" ? 0o666 : 0o600);
+		// Only images Atomic's own controller attaches get the chain's disk identity: a host's controller or mount helper
+		// owns its image bytes.
+		if (explicitController === undefined && !config.mountHelper) {
+			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain, signal: options.signal });
+		}
+		// The image path never has another image replaced by surprise, as with `host init`.
+		if (options.force === true) {
+			await renameNewFile(stagedImagePath, imagePath, options.signal);
+		} else if (!(await publishNewFile(stagedImagePath, imagePath, options.signal, "--force"))) {
+			throw new SnapshotError({
+				code: "chain-conflict",
+				message:
+					`"${imagePath}" already holds a worktree image, so the fork left it as it is. To replace it with the ` +
+					`fork, losing what it holds that no snapshot saved, run the fork again with --force.`,
+				retryable: false,
+			});
+		}
+		stagedImagePath = undefined;
+
+		// 5. Attached as a new worktree at generation 0, against the record the host names for it.
+		if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
+		const mountedAt = await readClock();
+		await controller.mount({
+			imagePath,
+			mountPoint,
+			format,
+			...(options.expect !== undefined ? { expect: options.expect, generation: 0, chain } : {}),
+			signal: options.signal,
+		});
+		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
+		// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
+		const worktreeListingDigest = usesMountHelper
+			? undefined
+			: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
+		// `host init`'s record on the forked generation's base: generation 0, with no copy of a save to stack on.
+		await removeCheckpointBinding(stateDir);
+		await writeChainMarker(stateDir, {
+			version: 2,
+			worktreeId,
+			chain,
+			...(config.storage ? { storageUrl: config.storage } : {}),
+			generation: 0,
+			snapshotId: "",
+			manifestSha256: "",
+			baseId: manifest.base.baseId,
+			baseRawSha256: manifest.base.rawSha256,
+			imagePath,
+			mountPoint,
+			imageFormat: format,
+			imageBytes: manifest.imageBytes,
+			...(imageStamp ? { imageStamp } : {}),
+			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			imageGeneration: 0,
+			updatedAt: new Date().toISOString(),
+		});
+		await registerMountBinding(config.imageDir, mountPoint, worktreeId, config);
+		return {
+			chain,
+			generation: 0,
+			baseId: manifest.base.baseId,
+			forkedFrom: { chain: options.fromChain, generation: record.generation, snapshotId: record.snapshotId },
+			imagePath,
+			mountPoint,
+			ms: Math.round(performance.now() - started),
+		};
+	} finally {
+		if (stagedImagePath !== undefined) await rm(stagedImagePath, { force: true }).catch(() => {});
+		if (tempDir !== undefined) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+		await worktreeLock?.release();
+		await baseStore?.close();
+		await sourceStore.close();
 	}
 }
