@@ -63,7 +63,7 @@ export class ToolImageHold {
 		this.update(now);
 	}
 
-	setExpanded(expanded: boolean): void {
+	setRowExpanded(expanded: boolean): void {
 		if (this.expanded === expanded) return;
 		this.expanded = expanded;
 		this.foldDeferredUntil = undefined;
@@ -83,7 +83,7 @@ export class ToolImageHold {
 		this.setImages(state.images);
 		this.setProvisional(state.provisional);
 		this.setRole(state.role);
-		this.setExpanded(state.expanded);
+		this.setRowExpanded(state.expanded);
 	}
 
 	/** Lets the host decide whether the images are held; the row then draws the role it is given as it is. */

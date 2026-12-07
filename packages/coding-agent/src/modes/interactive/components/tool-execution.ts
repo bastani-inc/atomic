@@ -364,7 +364,7 @@ export class ToolExecutionComponent extends Container {
 		if (this.disposed) return;
 		if (this.expanded === expanded) return;
 		this.expanded = expanded;
-		this.imageHold.setExpanded(expanded);
+		this.imageHold.setRowExpanded(expanded);
 		this.updateDisplay();
 	}
 

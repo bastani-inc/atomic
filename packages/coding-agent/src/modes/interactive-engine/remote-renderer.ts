@@ -435,7 +435,7 @@ export class RemoteToolExecutionComponent extends RemoteRenderer {
 	}
 	override setExpanded(expanded: boolean): void {
 		super.setExpanded(expanded);
-		this.imageHold.setExpanded(expanded);
+		this.imageHold.setRowExpanded(expanded);
 	}
 	override dispose(): void {
 		this.imageHold.dispose();
