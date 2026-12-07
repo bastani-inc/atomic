@@ -1735,6 +1735,10 @@ export async function initSnapshotWorktreeInternal(
 	}
 }
 
+/** Why `snapshotHead` can't tell whether a folder that `init`, a restore or a save never set up is saved. */
+export const WORKTREE_NOT_SET_UP =
+	"Atomic has no record of this folder's files, because `atomic snapshots init`, `restore` or a save didn't set it up here, so it can't tell whether they're saved.";
+
 /**
  * Checks whether the worktree's chain marker matches the remote chain head without creating a diff.
  * Returns a report rather than throwing on `snapshots-off` or configuration errors.
@@ -1807,6 +1811,8 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			message:
 				"Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed since it was last saved or restored.",
 		};
+		/** A folder `init`, a restore or a save never set up here: there is nothing to compare its files with. */
+		const notSetUp: SnapshotOmission = { reason: "unverified", message: WORKTREE_NOT_SET_UP };
 		/**
 		 * Whether the worktree holds what `marker` recorded: its backing image is untouched since, or (when the image
 		 * file moved, as a pause, a detach and mount, or the file system's own writes move it, or when the marker recorded
@@ -1832,20 +1838,30 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 		try {
 			const headState = await store.getHead(chain, { signal: options.signal });
 			if (!headState) {
-				if (!localMarker || localMarker.generation === 0) {
+				if (localMarker === undefined) {
+					return {
+						saved: false,
+						snapshotId: null,
+						chain,
+						omitted: [usesMountHelper ? unverified : notSetUp],
+						changedPaths: [],
+						changedCount: 0,
+					};
+				}
+				if (localMarker.generation === 0) {
 					// Nothing saved yet: the worktree is "saved" only while it still holds the base it was set up from.
 					if (usesMountHelper) {
 						return {
 							saved: false,
 							snapshotId: null,
 							chain,
-							...(localMarker !== undefined ? { baseId: localMarker.baseId } : {}),
+							baseId: localMarker.baseId,
 							omitted: [unverified],
 							changedPaths: [],
 							changedCount: 0,
 						};
 					}
-					if (localMarker !== undefined && !(await unchangedSince(localMarker))) {
+					if (!(await unchangedSince(localMarker))) {
 						return {
 							saved: false,
 							snapshotId: null,
@@ -1861,7 +1877,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 						snapshotId: null,
 						chain,
 						generation: 0,
-						...(localMarker?.baseId ? { baseId: localMarker.baseId } : {}),
+						...(localMarker.baseId ? { baseId: localMarker.baseId } : {}),
 					};
 				}
 				return {
@@ -1956,7 +1972,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 						: {}),
 				...(headSummary ? { head: headSummary } : {}),
 				// A helper's slot Atomic set nothing up in may still hold a worktree the helper mounted.
-				omitted: usesMountHelper && localMarker === undefined ? [unverified] : [],
+				omitted: localMarker === undefined ? [usesMountHelper ? unverified : notSetUp] : [],
 				changedPaths: [],
 				changedCount: 0,
 				...(headManifestError ? { error: headManifestError } : {}),
