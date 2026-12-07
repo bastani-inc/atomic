@@ -43,23 +43,30 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 const tempDirs: string[] = [];
 const openFds: number[] = [];
+/** Lets every held freeze finish, so a test that failed early leaves no stand-in waiting. */
+const gates: (() => void)[] = [];
 
 afterEach(() => {
 	noShell.on = false;
+	while (gates.length > 0) gates.pop()!();
 	while (openFds.length > 0) closeSync(openFds.pop()!);
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
 /**
  * A stand-in for `fsfreeze` that records each call in a log, naming the folder its path argument really leads to.
- * `slow` makes a freeze take half a second, and `busy` makes it fail as freezing an already frozen file system does.
- * The worktree folder is handed over open, as the save hands over the folder it verified.
+ * `held` makes a freeze, once it has started, wait until the test calls `release` (at most 10 seconds), and `busy`
+ * makes it fail as freezing an already frozen file system does. The worktree folder is handed over open, as the save
+ * hands over the folder it verified.
  */
-function fakeFsfreeze(options: { readonly slow?: boolean; readonly busy?: boolean } = {}) {
+function fakeFsfreeze(options: { readonly held?: boolean; readonly busy?: boolean } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-freeze-guard-"));
 	tempDirs.push(dir);
 	const log = join(dir, "calls.log");
 	const command = join(dir, "fsfreeze");
+	const gate = join(dir, "release");
+	const release = () => writeFileSync(gate, "");
+	if (options.held) gates.push(release);
 	writeFileSync(
 		command,
 		[
@@ -67,7 +74,7 @@ function fakeFsfreeze(options: { readonly slow?: boolean; readonly busy?: boolea
 			'target=$(readlink -f "$2")',
 			`echo "$1 $target" >> "${log}"`,
 			'if [ "$1" = --freeze ]; then',
-			options.slow ? "  sleep 0.5" : "  :",
+			options.held ? `  i=0; while [ ! -e "${gate}" ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i + 1)); done` : "  :",
 			options.busy ? '  echo "fsfreeze: $target: freeze failed: Device or resource busy" >&2; exit 1' : "  :",
 			"fi",
 			`echo "$1 $target done" >> "${log}"`,
@@ -79,7 +86,7 @@ function fakeFsfreeze(options: { readonly slow?: boolean; readonly busy?: boolea
 	mkdirSync(worktree);
 	const rootFd = openSync(worktree, "r");
 	openFds.push(rootFd);
-	return { command, calls, rootFd, mountPoint: realpathSync(worktree) };
+	return { command, calls, release, rootFd, mountPoint: realpathSync(worktree) };
 }
 
 async function until(condition: () => boolean, ms = 5_000): Promise<boolean> {
@@ -129,12 +136,13 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 	});
 
 	test("resumes the worktree once its pause is done when the save stops while the pause is still running", async () => {
-		const fake = fakeFsfreeze({ slow: true });
+		const fake = fakeFsfreeze({ held: true });
 		const stop = new AbortController();
 		const pausing = freezeUnderGuard(fake.rootFd, [fake.command], stop.signal);
 		assert.ok(await until(() => fake.calls().length === 1), "the pause started");
 		stop.abort(new Error("the save stopped"));
 		await assert.rejects(pausing, /the save stopped/u);
+		fake.release();
 
 		assert.ok(await until(() => fake.calls().length === 4), fake.calls().join("\n"));
 		assert.deepEqual(fake.calls(), [
@@ -146,13 +154,14 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 	});
 
 	test('fails with "Aborted" when the save stops without a reason while the pause is still running', async () => {
-		const fake = fakeFsfreeze({ slow: true });
+		const fake = fakeFsfreeze({ held: true });
 		const stop = new AbortController();
 		const pausing = freezeUnderGuard(fake.rootFd, [fake.command], stop.signal);
 		assert.ok(await until(() => fake.calls().length === 1), "the pause started");
 		// A stop given `null` keeps it as its reason, so there is no reason to fail with.
 		stop.abort(null);
 		await assert.rejects(pausing, (error) => error instanceof Error && error.message === "Aborted");
+		fake.release();
 
 		assert.ok(await until(() => fake.calls().length === 4), fake.calls().join("\n"));
 		assert.deepEqual(fake.calls().slice(2), [`--unfreeze ${fake.mountPoint}`, `--unfreeze ${fake.mountPoint} done`]);
