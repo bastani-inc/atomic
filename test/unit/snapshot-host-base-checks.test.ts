@@ -369,6 +369,43 @@ describe.skipIf(process.platform === "win32")("publishing the copy the helper ke
 		assert.deepEqual(parts(error), { code: "busy", retryable: true, message: "The helper is busy." });
 	});
 
+	test("a helper's refusal keeps the helper's own code as helperCode, whichever of Atomic's codes it maps to", async () => {
+		const sandbox = createSnapshotSandbox("atomic-host-checks-");
+		let answer: object = {};
+		const helper = await startHelper(sandbox, () => answer);
+		// [what the helper answers, Atomic's code, helperCode]
+		for (const [refused, code, helperCode] of [
+			[
+				{ ok: false, code: "save-too-large", message: "The save is over the document's limit." },
+				"io",
+				"save-too-large",
+			],
+			[{ ok: false, code: "busy", message: "The helper is busy." }, "busy", "busy"],
+			[{ ok: false, code: "not-found", message: "no clone" }, "not-mounted", "not-found"],
+			[{ ok: false, code: `${"a".repeat(63)}-`, message: "x" }, "io", `${"a".repeat(63)}-`],
+			[{ ok: false, code: "a".repeat(65), message: "x" }, "io", undefined],
+			[{ ok: false, code: "Save-Too-Large", message: "x" }, "io", undefined],
+			[{ ok: false, code: "save too large", message: "x" }, "io", undefined],
+			[{ ok: false, code: 413, message: "x" }, "io", undefined],
+			[{ ok: false, message: "no code" }, "io", undefined],
+		] as const) {
+			answer = refused;
+			const error = await refusal(() =>
+				publishSnapshotBaseFromHandle({
+					handle: "h-1",
+					snapshots: { mountHelper: helper.socketPath, storage: sandbox.storeUrl },
+					agentDir: sandbox.agentDir,
+					env: {},
+				}),
+			);
+			const what = JSON.stringify(refused);
+			assert.equal(error.code, code, what);
+			assert.equal(error.helperCode, helperCode, what);
+			assert.equal(error.toJSON().helperCode, helperCode, what);
+			assert.equal("helperCode" in error.toJSON(), helperCode !== undefined, what);
+		}
+	});
+
 	test("a copy the helper no longer keeps is not worth retrying, and neither is an open with no descriptor", async () => {
 		const sandbox = createSnapshotSandbox("atomic-host-checks-");
 		const forgotten = await startHelper(sandbox, () => ({ ok: false, code: "not-found", message: "no clone" }));

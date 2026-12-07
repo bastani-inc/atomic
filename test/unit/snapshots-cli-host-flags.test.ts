@@ -517,6 +517,34 @@ describe("atomic snapshots host: the flags a host passes", () => {
 		}
 	});
 
+	it("host restore --json gives a mount helper's own refusal code as helperCode, beside Atomic's code", async () => {
+		restoreOutcome.report = {
+			status: "conversation-only",
+			why: "error",
+			message: "The disk belongs to another document.",
+			error: new SnapshotError({
+				code: "io",
+				message: "The disk belongs to another document.",
+				retryable: false,
+				helperCode: "other-document",
+			}),
+		};
+		try {
+			const result = await run(["restore", "--chain", "c1", "--json"]);
+			assert.equal(result.code, 1);
+			assert.deepEqual(JSON.parse(result.stdout), {
+				error: {
+					code: "io",
+					message: "The disk belongs to another document.",
+					retryable: false,
+					helperCode: "other-document",
+				},
+			});
+		} finally {
+			restoreOutcome.report = undefined;
+		}
+	});
+
 	it("host restore reports a restore that couldn't mount as an error, as every refusal is", async () => {
 		restoreOutcome.report = {
 			status: "conversation-only",

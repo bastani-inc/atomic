@@ -249,12 +249,16 @@ The following table lists every snapshot command and streamed event in RPC mode:
 | `fork_snapshot` | `{ "type": "fork_snapshot", "fromChain"?, "newChain"?, "generation"?, "snapshotId"?, "chain"? }` | Forks a stored generation (of `fromChain`, or else of the session's chain, as for `list_snapshots`) or, with `newChain: true`, the current local worktree into generation 1 of a target chain. |
 | `get_state` | `data.snapshots` | Reports `on` (requested), `active` (effective: `true` only when `on` is `true` and valid storage is configured), `source`, `storage`, `storageType`, `storageSource`, `chain`, `chainSource`, non-secret `credential` summary, `last` snapshot info, `lastCheck` (`{ ok: boolean, code?: string, message: string, at: string }`, recording the session's last storage check or save), and `configError` when misconfigured. |
 | `snapshot_saved` | `{ "type": "snapshot_saved", "reason", "report", "notice"? }` | Emitted after every durable save (automatic turn-end, manual, or release); carries an optional `notice` once per session when `report.lowDiskSpace` triggers. |
-| `snapshot_save_failed` | `{ "type": "snapshot_save_failed", "reason", "report", "notice"? }` | Emitted once per error code (until a save succeeds or `set_snapshots` changes settings) when a save fails, conflicts, or is rejected as `busy`; carries optional `notice` and `report.error` (`{ name, code, message, retryable, conflict?, headGeneration?, expectedGeneration?, headUpdatedAt? }`). |
+| `snapshot_save_failed` | `{ "type": "snapshot_save_failed", "reason", "report", "notice"? }` | Emitted once per error code (until a save succeeds or `set_snapshots` changes settings) when a save fails, conflicts, or is rejected as `busy`; carries optional `notice` and `report.error` (`{ name, code, message, retryable, conflict?, headGeneration?, expectedGeneration?, headUpdatedAt?, helperCode? }`). |
 | `snapshot_restored` | `{ "type": "snapshot_restored", "report", "notice"? }` | Emitted once per session after a mode subscribes (interactive mode emits it only when it has a `notice` to show), carrying the session open report (`restored`, `current`, `none`, or `conversation-only` with `why` and `message`) plus optional `notice` (the line shown in interactive mode or written to stderr in print mode). For restore progress updates in the SDK, pass `onProgress` to `restoreSnapshot`. |
 
 ## `SnapshotError` codes {#errors}
 
-Every snapshot failure throws or returns a `SnapshotError` with a stable `code`, plain `message`, and `retryable` boolean. The following table lists every `SnapshotError` code:
+Every snapshot failure throws or returns a `SnapshotError` with a stable `code`, plain `message`, and `retryable` boolean.
+
+When a mount helper refused a request, the error also has `helperCode`: the code the helper answered with, exactly as it sent it, such as `save-too-large` or `other-document`. Atomic maps the helper codes it knows onto its own codes in the table below, and any other onto `io`. `helperCode` keeps the helper's code either way, so a host can tell its helper's refusals apart. It's absent when the error didn't come from a helper's refusal, or when the helper sent no code or one that isn't lowercase letters, digits, and dashes, at most 64.
+
+The following table lists every `SnapshotError` code:
 
 | `code` | `retryable` | Meaning |
 | --- | --- | --- |

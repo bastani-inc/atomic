@@ -13,6 +13,8 @@ export interface StandInMountHelper {
 	readonly ops: string[];
 	/** Forgets the requests received so far. */
 	clear(): void;
+	/** Has every later `op` request refused with `{ ok: false, code, message }`, as a helper refuses it. */
+	refuse(op: string, code: string, message: string): void;
 }
 
 export interface StandInMountHelperOptions {
@@ -89,6 +91,8 @@ const PYTHON_HELPER = String.raw`
 import array, base64, json, os, shutil, socket, sys
 
 sock_path, log_path, images, slots, make_slots, attest, root, copy_attach, disk_memory, sleep_answer, extra_fd, memory_root = sys.argv[1:13]
+# What refuse() asked the helper to refuse: op -> {code, message}, next to the request log.
+refusals_path = log_path[: -len("-requests.jsonl")] + "-refusals.json"
 if os.path.exists(sock_path):
     os.unlink(sock_path)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -141,7 +145,10 @@ while True:
         with open(log_path, "a") as log:
             log.write(json.dumps(req) + "\n")
         op = req.get("op")
-        if op == "attach":
+        refusals = json.load(open(refusals_path)) if os.path.exists(refusals_path) else {}
+        if op in refusals:
+            answer(conn, {"ok": False, "code": refusals[op]["code"], "message": refusals[op]["message"]})
+        elif op == "attach":
             if make_slots == "1":
                 os.makedirs(os.path.join(slots, req["slot"] + ".root"), exist_ok=True)
             attached.add(req["imageId"])
@@ -294,6 +301,11 @@ async function startSocketHelper(options: StandInMountHelperOptions, name: strin
 		clear() {
 			writeFileSync(log, "");
 		},
+		refuse(op, code, message) {
+			const path = join(options.root, `${name}-refusals.json`);
+			const refusals = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>) : {};
+			writeFileSync(path, JSON.stringify({ ...refusals, [op]: { code, message } }));
+		},
 	};
 }
 
@@ -302,6 +314,7 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 	const received: Record<string, unknown>[] = [];
 	const clones = new Map<string, string>();
 	const attached = new Set<string>();
+	const refusals = new Map<string, { readonly code: string; readonly message: string }>();
 	let count = 0;
 	const server = createServer((socket) => {
 		let raw = "";
@@ -313,7 +326,10 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 			const request = JSON.parse(raw.slice(0, newline)) as Record<string, string>;
 			received.push(request);
 			let response: Record<string, unknown> = { ok: true, op: request.op };
-			if (request.op === "attach") {
+			const refused = refusals.get(request.op!);
+			if (refused !== undefined) {
+				response = { ok: false, ...refused };
+			} else if (request.op === "attach") {
 				if (options.makeSlots !== false)
 					mkdirSync(join(options.slots, `${request.slot}.root`), { recursive: true });
 				attached.add(request.imageId!);
@@ -377,6 +393,9 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 		},
 		clear() {
 			received.length = 0;
+		},
+		refuse(op, code, message) {
+			refusals.set(op, { code, message });
 		},
 	};
 }
