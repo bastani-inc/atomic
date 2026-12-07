@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.11.0-alpha.1] - 2026-12-07
+
 ### Added
 
 - Added `renameReplacingAsync(from, to)`, which renames a file over another that other handles have open: on Windows with POSIX semantics (`FileRenameInformationEx` with `FILE_RENAME_POSIX_SEMANTICS | FILE_RENAME_REPLACE_IF_EXISTS`, through a handle opened with `DELETE` access that doesn't follow a reparse point at `from`, and relative to a handle on `to`'s folder, opened once without following a reparse point there), elsewhere with the platform's `rename`. It resolves `false`, with nothing moved, when the system refuses it, and rejects, moving nothing, when `to` isn't absolute or its folder is a junction or other reparse point.

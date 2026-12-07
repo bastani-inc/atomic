@@ -4,6 +4,8 @@ This package is Atomic's fork of `@earendil-works/pi-agent-core`. Its history up
 
 ## [Unreleased]
 
+## [0.11.0-alpha.1] - 2026-12-07
+
 ### Added
 
 - After 25 identical failed calls in a row (same tool, arguments and error, with no other tool result or user message between them), the loop ends the run once that response's tool calls finish, even when its other calls succeed or `finishTurn` asks to continue, and the failed result's line says the agent stopped and what to change. The loop still handles the 25th call normally, so a poll that succeeds on its 25th try isn't stopped

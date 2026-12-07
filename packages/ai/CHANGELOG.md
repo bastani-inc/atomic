@@ -4,6 +4,8 @@ This package is Atomic's fork of `@earendil-works/pi-ai`, published as `@bastani
 
 ## [Unreleased]
 
+## [0.11.0-alpha.1] - 2026-12-07
+
 ### Added
 
 - `getApiKeyEnvVars(providerId)` returns the environment variables a built-in provider reads its API key from, for example `["OPENAI_API_KEY"]` for `openai`, so a tool can name the exact variable to set ([#7168](https://github.com/bastani-inc/atomic/pull/7168)).

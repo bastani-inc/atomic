@@ -4,6 +4,8 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+## [0.11.0-alpha.1] - 2026-12-07
+
 ### Changed
 
 - Intercom no longer reads `ATOMIC_SUBAGENT_ORCHESTRATOR_TARGET` or `ATOMIC_SUBAGENT_INTERCOM_SESSION_NAME` (or their `PI_` names). Nothing in Atomic has set them since subagents receive their Intercom identity directly, so subagents are unaffected; a session someone starts with them set no longer gets the `contact_supervisor` tool or that session name.
