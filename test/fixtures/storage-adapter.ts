@@ -25,7 +25,7 @@ function withCallDelay(database: SqliteDatabase, ms: number): SqliteDatabase {
 		all: async <T extends SqliteRow>(sql: string, ...params: readonly SqliteValue[]) => (
 			await pause(), database.all<T>(sql, ...params)
 		),
-		transaction: async (callback) => (await pause(), database.transaction(callback)),
+		transaction: async (callback, options) => (await pause(), database.transaction(callback, options)),
 		close: () => database.close(),
 	};
 }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,10 +14,14 @@ process.env.ATOMIC_CODING_AGENT_DIR = agentDir;
 delete process.env.PI_CODING_AGENT_DIR;
 
 const { createMessageReader, writeMessage } = await import("../../packages/intercom/broker/framing.js");
-const { getBrokerPidPath, getBrokerSocketPath, getBrokerSpawnLockPath, getIntercomDirPath } = await import(
-	"../../packages/intercom/broker/paths.js"
-);
+const { getBrokerPidPath, getBrokerRetiringPath, getBrokerSocketPath, getBrokerSpawnLockPath, getIntercomDirPath } =
+	await import("../../packages/intercom/broker/paths.js");
 const { IntercomClient } = await import("../../packages/intercom/broker/client.js");
+const { BROKER_RETIRING_MARKER_MAX_AGE_MS, BROKER_RETIRING_MARKER_MAX_FUTURE_SKEW_MS } = await import(
+	"../../packages/intercom/broker/retiring-broker-check.js"
+);
+const { newStartIdentity, pidPublication } = await import("../../packages/intercom/broker/pid-publication.js");
+const { processStart } = await import("../../packages/intercom/broker/stale-lock-file.js");
 const { BROKER_SPAWN_LOCK_MAX_AGE_MS } = await import("../../packages/intercom/broker/spawn.js");
 const {
 	BROKER_ROUTING_CHANGED_CODE,
@@ -39,6 +44,7 @@ afterEach(async () => {
 		if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
 	rmSync(getBrokerPidPath(agentDir), { force: true });
+	rmSync(getBrokerRetiringPath(agentDir), { recursive: true, force: true });
 	rmSync(getBrokerSpawnLockPath(agentDir), { force: true });
 });
 
@@ -215,9 +221,141 @@ describe("registering with the routing a session verified (#4320)", () => {
 		assert.equal(isIntercomRoutingUnavailableError(error), false);
 	});
 
-	test("an explicit brokerSocketPath ignores a live spawn lock in the ambient agent directory (#4538)", async () => {
+	test("a verified registration dropped while the live broker has marked itself retiring is retiring even if its socket still answers", async () => {
+		mkdirSync(getIntercomDirPath(agentDir), { recursive: true, mode: 0o700 });
+		writeFileSync(getBrokerPidPath(agentDir), pidPublication(process.pid, newStartIdentity()));
+		const start = processStart(process.pid);
+		const pidLine = start ? `${process.pid} ${start}` : String(process.pid);
+		await fakeBroker((socket) => socket.destroy());
+
+		// Current timestamp and bounded backward clock step (within max future skew) both classify as retiring.
+		for (const markedAt of [Date.now(), Date.now() + BROKER_RETIRING_MARKER_MAX_FUTURE_SKEW_MS - 1_000]) {
+			writeFileSync(getBrokerRetiringPath(agentDir), `${pidLine}\n${markedAt}\n`);
+			const error = await connectFailure(false);
+			assert.ok(error instanceof IntercomBrokerRetiringError, `${markedAt}: ${String(error)}`);
+			assert.equal(isIntercomBrokerRetiring(error), true);
+			assert.equal(isIntercomRoutingUnavailableError(error), false);
+		}
+	});
+
+	test("a stale, far-future, extra-line, malformed, oversized, symlink, directory, or pid-less retiring marker does not mask an answering unsupported broker", async () => {
+		mkdirSync(getIntercomDirPath(agentDir), { recursive: true, mode: 0o700 });
+		const received = await fakeBroker((socket) => socket.destroy());
+
+		// Missing broker.pid must ignore broker.retiring.
+		writeFileSync(getBrokerRetiringPath(agentDir), `${process.pid}\n${Date.now()}\n`);
+		const withoutPid = await connectFailure(false);
+		assert.ok(isIntercomRoutingUnavailableError(withoutPid), String(withoutPid));
+		assert.deepEqual([withoutPid.reason, withoutPid.phase], ["unsupported", "register"]);
+		assert.deepEqual(
+			received.map((frame) => frame.type),
+			["register_verified"],
+		);
+
+		writeFileSync(getBrokerPidPath(agentDir), String(process.pid));
+		const start = processStart(process.pid);
+		const validPidLine = start ? `${process.pid} ${start}` : String(process.pid);
+		const now = Date.now();
+		const invalidMarkers = [
+			`${process.pid + 1}\n${now}\n`,
+			`0\n${now}\n`,
+			`-1\n${now}\n`,
+			`${process.pid} \n${now}\n`,
+			` ${process.pid}\n${now}\n`,
+			`${validPidLine} extra\n${now}\n`,
+			`${validPidLine}\n${now}\nextra\n`,
+			`${validPidLine}\n${now}\npartial`,
+			`${validPidLine}\n${now}\n\n`,
+			`${validPidLine}\r\n${now}\r\n`,
+			`${validPidLine}\n ${now}\n`,
+			`${validPidLine}\n${now - BROKER_RETIRING_MARKER_MAX_AGE_MS - 1_000}\n`,
+			`${validPidLine}\n${now + BROKER_RETIRING_MARKER_MAX_FUTURE_SKEW_MS + 1_000}\n`,
+			`${validPidLine}\n${Number.MAX_SAFE_INTEGER}\n`,
+			`${process.pid} unrecognized-token\n${now}\n`,
+			`${process.pid}\nnot-a-timestamp\n`,
+			`${process.pid}\n${now}`,
+			"",
+			`${validPidLine}\n${now}\n${"x".repeat(600)}`,
+		];
+		if (process.platform === "linux" || process.platform === "win32" || process.platform === "darwin") {
+			invalidMarkers.push(`${process.pid} 1\n${now}\n`);
+		}
+		for (const marker of invalidMarkers) {
+			writeFileSync(getBrokerRetiringPath(agentDir), marker);
+			const error = await connectFailure(false);
+			assert.ok(
+				isIntercomRoutingUnavailableError(error),
+				`${JSON.stringify(marker.slice(0, 80))}: ${String(error)}`,
+			);
+			assert.deepEqual([error.reason, error.phase], ["unsupported", "register"]);
+		}
+
+		rmSync(getBrokerRetiringPath(agentDir), { force: true });
+		mkdirSync(getBrokerRetiringPath(agentDir));
+		const dirError = await connectFailure(false);
+		assert.ok(isIntercomRoutingUnavailableError(dirError), String(dirError));
+		assert.deepEqual([dirError.reason, dirError.phase], ["unsupported", "register"]);
+
+		rmSync(getBrokerRetiringPath(agentDir), { recursive: true, force: true });
+		const target = join(getIntercomDirPath(agentDir), "retiring-target.txt");
+		writeFileSync(target, `${validPidLine}\n${now}\n`);
+		let symlinkCreated = false;
+		try {
+			symlinkSync(target, getBrokerRetiringPath(agentDir));
+			symlinkCreated = true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (process.platform !== "win32" || (code !== "EPERM" && code !== "EACCES")) throw error;
+		}
+		try {
+			if (symlinkCreated) {
+				const linkError = await connectFailure(false);
+				assert.ok(isIntercomRoutingUnavailableError(linkError), String(linkError));
+				assert.deepEqual([linkError.reason, linkError.phase], ["unsupported", "register"]);
+			}
+		} finally {
+			rmSync(getBrokerRetiringPath(agentDir), { force: true });
+			rmSync(target, { force: true });
+		}
+
+		if (process.platform !== "win32") {
+			if (spawnSync("mkfifo", [getBrokerRetiringPath(agentDir)], { stdio: "ignore" }).status === 0) {
+				try {
+					let fifoTimer: ReturnType<typeof setTimeout> | undefined;
+					const fifoError = await Promise.race([
+						connectFailure(false),
+						new Promise<never>((_, reject) => {
+							fifoTimer = setTimeout(
+								() => reject(new Error("retiring marker FIFO blocked classification")),
+								2_000,
+							);
+						}),
+					]).finally(() => clearTimeout(fifoTimer));
+					assert.ok(isIntercomRoutingUnavailableError(fifoError), String(fifoError));
+					assert.deepEqual([fifoError.reason, fifoError.phase], ["unsupported", "register"]);
+				} finally {
+					rmSync(getBrokerRetiringPath(agentDir), { force: true });
+				}
+			}
+
+			if (process.getuid?.() !== 0) {
+				writeFileSync(getBrokerRetiringPath(agentDir), `${validPidLine}\n${now}\n`, { mode: 0o000 });
+				try {
+					const unreadableError = await connectFailure(false);
+					assert.ok(isIntercomRoutingUnavailableError(unreadableError), String(unreadableError));
+					assert.deepEqual([unreadableError.reason, unreadableError.phase], ["unsupported", "register"]);
+				} finally {
+					chmodSync(getBrokerRetiringPath(agentDir), 0o600);
+				}
+			}
+		}
+	});
+
+	test("an explicit brokerSocketPath ignores a live spawn lock or retiring marker in the ambient agent directory (#4538)", async () => {
 		const otherDir = mkdtempSync(join(tmpdir(), "icv-explicit-"));
 		mkdirSync(getIntercomDirPath(agentDir), { recursive: true, mode: 0o700 });
+		writeFileSync(getBrokerPidPath(agentDir), String(process.pid));
+		writeFileSync(getBrokerRetiringPath(agentDir), `${process.pid}\n${Date.now()}\n`);
 		writeFileSync(getBrokerSpawnLockPath(agentDir), `${process.pid}\n${Date.now()}\n`);
 		const explicitSocket = getBrokerSocketPath(process.platform, otherDir);
 		mkdirSync(getIntercomDirPath(otherDir), { recursive: true, mode: 0o700 });

@@ -33,6 +33,7 @@ import {
 } from "./socket-replacement-lock.js";
 import { type BrokerWatchdog, startBrokerWatchdog } from "./watchdog.js";
 import { retractBrokerStartAnnouncement } from "./start-announcement.js";
+import { processStart } from "./stale-lock-file.js";
 import { type HeldDirectory, holdDirectory, socketPathIdentity } from "./directory-hold.js";
 import { newStartIdentity, pidPublication, readPidPublication } from "./pid-publication.js";
 import { createBrokerHostIdentityReader, systemSources } from "./broker-instance.js";
@@ -43,6 +44,7 @@ import {
 	getBrokerDeliveredMessagesPath,
 	getBrokerEndedChildQueuePath,
 	getBrokerPidPath,
+	getBrokerRetiringPath,
 	getBrokerSocketPath,
 	getBrokerSocketReplacementLockPath,
 	getBrokerWatchdogLogPath,
@@ -231,6 +233,7 @@ let SOCKET_PATH = BROKER_SOCKET_PATH_OVERRIDE ?? getBrokerSocketPath();
 const BROKER_IDLE_TIMEOUT_MS = 5_000;
 const UNCLASSIFIED_CONNECTION_RECHECK_MS = 100;
 const PID_PATH = getBrokerPidPath();
+const RETIRING_PATH = getBrokerRetiringPath();
 
 const SOCKET_REPLACEMENT_LOCK_PATH = getBrokerSocketReplacementLockPath();
 
@@ -626,12 +629,14 @@ class IntercomBroker {
   private supervisorChannel = new SupervisorChannelCache();
   private sessionIdReclaim = new SessionIdReclaim();
   /** Connections whose requested id is being checked against its multi-node binding before they register. */
-  private claimingSessionIds = new WeakSet<net.Socket>();
+  private readonly claimingSessionIds = new Set<net.Socket>();
   /**
    * #5607: connections whose claim of their id went unanswered and whose binding write has not yet decided which id
    * they hold. They are about to register, so the broker does not retire for want of sessions meanwhile.
    */
   private readonly settlingRegistrations = new Set<net.Socket>();
+  /** In-flight retiring-refusal socket flushes awaited before exit, bounded by `SHUTDOWN_CLOSE_BOUND_MS`. */
+  private readonly retiringRefusals = new Set<Promise<void>>();
   private pendingQuestions = new PendingQuestionIndex();
   private receipts = new RecipientReceipts<ConnectedSession>();
   // #4751: an ask has no expiry, so a released asker's route lasts until the child or its owner ends or it is back.
@@ -801,6 +806,11 @@ class IntercomBroker {
       ...(taken === undefined ? {} : { generationBefore: taken - 1 }),
     };
     writeFileWholeSync(PID_PATH, pidPublication(process.pid, this.startIdentity));
+    try {
+      unlinkSync(RETIRING_PATH);
+    } catch {
+      // No leftover retiring marker from a previous broker.
+    }
     this.recordSocketPath();
     this.listen(1);
     if (this.sharedStorageSetting !== undefined) this.startMultiNode(this.sharedStorageSetting);
@@ -1001,12 +1011,16 @@ class IntercomBroker {
     });
 
     socket.on("close", () => {
+      this.claimingSessionIds.delete(socket);
+      this.settlingRegistrations.delete(socket);
       retire();
       this.scheduleShutdownCheck();
     });
 
     socket.on("error", (error) => {
       console.error("Socket error:", error);
+      this.claimingSessionIds.delete(socket);
+      this.settlingRegistrations.delete(socket);
       retire();
       this.scheduleShutdownCheck();
     });
@@ -1032,7 +1046,12 @@ class IntercomBroker {
         const now = performance.now();
         const awaitingFirstFrame = [...this.unclassifiedConnections.values()]
           .some((acceptedAt) => now - acceptedAt < BROKER_IDLE_TIMEOUT_MS);
-        if (awaitingFirstFrame || this.settlingRegistrations.size > 0 || this.heldInput !== undefined) {
+        if (
+          awaitingFirstFrame ||
+          this.claimingSessionIds.size > 0 ||
+          this.settlingRegistrations.size > 0 ||
+          this.heldInput !== undefined
+        ) {
           this.scheduleShutdownCheck(UNCLASSIFIED_CONNECTION_RECHECK_MS);
           return;
         }
@@ -1145,6 +1164,10 @@ class IntercomBroker {
     recovery?: string,
     presenceBoundMs?: number,
   ): void {
+        if (this.shuttingDown) {
+          this.refuseRetiring(socket);
+          return;
+        }
         let id = grantedId;
         const initialGroups = normalizeGroups(clientMessage.session.groups, clientMessage.session.group);
         const legacyGroup = normalizeGroup(clientMessage.session.group ?? initialGroups.values().next().value);
@@ -1344,6 +1367,7 @@ class IntercomBroker {
           settled = true;
           this.claimingSessionIds.delete(socket);
           this.settlingRegistrations.delete(socket);
+          if (this.shuttingDown) return false;
           const kept = keep && unanswered !== undefined && !this.sessions.has(unanswered.sessionId);
           if (kept) {
             id = unanswered.sessionId;
@@ -1395,7 +1419,7 @@ class IntercomBroker {
             settle(false);
             const held = releaseHeldWrites(socket);
             try {
-              if (this.sessions.get(id) === rejoined) completeRegistration(held);
+              if (!this.shuttingDown && this.sessions.get(id) === rejoined) completeRegistration(held);
               else discardHeldWrites(held);
             } finally {
               if (restoring !== undefined) this.pendingQuestions.finishRestoring(id, restoring);
@@ -1449,8 +1473,7 @@ class IntercomBroker {
         if (this.shuttingDown) {
           // A client that connected while this broker was closing (a multi-node broker takes up to two seconds to give
           // its leases up) learns it lost the race and spawns the replacement, instead of finding its socket reset.
-          writeMessageIfOpen(socket, RETIRING_REFUSAL);
-          socket.end();
+          this.refuseRetiring(socket);
           return;
         }
         if (clientMessage.type === "register_verified") {
@@ -1607,8 +1630,7 @@ class IntercomBroker {
               }
               if (this.shuttingDown) {
                 giveBack();
-                writeMessageIfOpen(socket, RETIRING_REFUSAL);
-                socket.end();
+                this.refuseRetiring(socket);
                 return;
               }
               if (claimed.status === "granted" && granted === undefined) giveBack();
@@ -1636,7 +1658,10 @@ class IntercomBroker {
                 presenceBoundMs,
               );
             })
-            .catch((error: unknown) => socket.destroy(error instanceof Error ? error : new Error(String(error))));
+            .catch((error: unknown) => {
+              this.claimingSessionIds.delete(socket);
+              socket.destroy(error instanceof Error ? error : new Error(String(error)));
+            });
           break;
         }
         this.completeSessionRegistration(
@@ -3855,7 +3880,45 @@ class IntercomBroker {
     }
   }
 
-  /** Unlink the pid file only while this process still owns PID_PATH. */
+  /** Record that this broker has entered shutdown so concurrent clients classify drops during drain as retiring. */
+  private markRetiringIfOwned(): void {
+    if (!this.holdsIntercomDirectory() || this.readPidFile() !== process.pid) return;
+    const start = processStart(process.pid);
+    const line = start === undefined || start === "" ? `${process.pid}` : `${process.pid} ${start}`;
+    try {
+      writeFileWholeSync(RETIRING_PATH, `${line}\n${Date.now()}\n`, { mode: 0o600 });
+    } catch {
+      // Refusal frames and pid unlink remain authoritative if the marker cannot be written.
+    }
+  }
+
+  /**
+   * Refuse an unanswered registration with `RETIRING_REFUSAL`, end its socket synchronously so no later callback
+   * writes a second outcome frame, and track its flush so `exitAfterShutdown` does not cut it short.
+   */
+  private refuseRetiring(socket: net.Socket): void {
+    if (isHoldingWrites(socket)) discardHeldWrites(releaseHeldWrites(socket));
+    if (socket.destroyed || socket.writableEnded) return;
+    writeMessageIfOpen(socket, RETIRING_REFUSAL);
+    if (socket.destroyed || socket.writableEnded) return;
+    const flushed = new Promise<void>((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        socket.off("close", finish);
+        socket.off("error", finish);
+        resolve();
+      };
+      socket.once("close", finish);
+      socket.once("error", finish);
+      socket.end(finish);
+    });
+    this.retiringRefusals.add(flushed);
+    void flushed.finally(() => this.retiringRefusals.delete(flushed));
+  }
+
+  /** Unlink the pid file and retiring marker only while this process still owns PID_PATH. */
   private unlinkRuntimeFilesIfOwned(): void {
     if (this.readPidFile() !== process.pid) return;
     try {
@@ -3863,11 +3926,17 @@ class IntercomBroker {
     } catch {
       // The PID file may already be gone if startup never completed.
     }
+    try {
+      unlinkSync(RETIRING_PATH);
+    } catch {
+      // No retiring marker was written or it was already removed.
+    }
   }
 
   private shutdown(): void {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    this.markRetiringIfOwned();
     console.log("Broker shutting down");
     // Registrations held while the first one's files are made ready are refused now, as one arriving now is, so their
     // clients register with the replacement instead of waiting for this broker to exit.
@@ -3879,11 +3948,16 @@ class IntercomBroker {
       // frames go (each confirmed write reports `false`, as for a session that is gone) and the refusal is written
       // before the socket ends, so its client registers with the replacement instead of finding the socket closed.
       if (isHoldingWrites(session.socket)) {
-        discardHeldWrites(releaseHeldWrites(session.socket));
-        writeMessageIfOpen(session.socket, RETIRING_REFUSAL);
+        this.refuseRetiring(session.socket);
+      } else {
+        session.socket.end();
       }
-      session.socket.end();
     }
+    for (const socket of new Set([...this.claimingSessionIds, ...this.settlingRegistrations])) {
+      this.refuseRetiring(socket);
+    }
+    this.claimingSessionIds.clear();
+    this.settlingRegistrations.clear();
     this.sessions.clear();
     this.hostedSessions.clear();
     this.restoringRecipients.clear();
@@ -3902,8 +3976,12 @@ class IntercomBroker {
     const leasesGivenUp = this.multiNode?.close().catch(() => {}) ?? Promise.resolve();
     // #5999 durable wake queue: what is being written is written; the rows stay for the next broker.
     const queueClosed = this.endedQueue.close();
+    const drainRefusals = (): Promise<void[]> => Promise.all([...this.retiringRefusals]);
     const bound = new Promise<void>((resolve) => setTimeout(resolve, SHUTDOWN_CLOSE_BOUND_MS).unref());
-    void Promise.race([Promise.all([watchdogStopped, leasesGivenUp, queueClosed]), bound]).finally(() => this.exitAfterShutdown());
+    void Promise.race([
+      Promise.all([watchdogStopped, leasesGivenUp, queueClosed]).then(drainRefusals),
+      bound,
+    ]).finally(() => this.exitAfterShutdown());
   }
 
   private async exitAfterShutdown(): Promise<never> {
