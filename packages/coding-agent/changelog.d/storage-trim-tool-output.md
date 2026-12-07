@@ -1,3 +1,0 @@
-### Added
-
-- `atomic storage cleanup --trim-tool-output <days>` also shortens tool results older than `<days>` days to their first and last part, with a note of how much was removed. On SQLite it returns the freed space to the disk; on PostgreSQL the `VACUUM (ANALYZE)` that follows makes the space reusable for later writes. It skips sessions in use and anything a live fork reads, and it can't be undone: it asks first on a terminal, and elsewhere it needs `--yes`. `--dry-run` says how many tool results in how many sessions it would trim and about how much it would free. It works on SQLite and PostgreSQL session stores.

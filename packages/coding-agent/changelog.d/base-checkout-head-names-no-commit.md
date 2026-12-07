@@ -1,3 +1,0 @@
-### Fixed
-
-- `atomic snapshots base create --repo` without `--ref` (and `prepareSnapshotBase` without `ref`) no longer builds an empty base when the repository's HEAD names a branch it doesn't have, such as a bare repository whose HEAD is `master` but that holds only `main`. It refuses with `io` and asks for `--ref` (`ref` in the SDK), naming a branch or tag that checks out a commit when it has one. A repository whose HEAD is detached at a commit no branch or tag holds is now checked out at that commit, and a default branch deleted or moved while Atomic fetches it, so that the commit it named can no longer be fetched, refuses with `io`, `retryable: true`, instead of building an empty base.

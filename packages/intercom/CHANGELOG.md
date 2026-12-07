@@ -4,6 +4,19 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+### Changed
+
+- The `contact_supervisor` description says it is a direct tool to call directly, never from a codemode script.
+
+### Fixed
+
+- An Intercom broker that was busy past its 5-second idle window no longer retires with a session's connection already waiting, which made that session register again with a new broker. It now decides whether to retire after it has accepted the connections that are waiting.
+- An `atomic -p` run whose own subagent asks it something as the run ends no longer exits about eight seconds late. A session that starts to quit now tells the broker at once, so a sender on the same broker waiting for it to confirm a message hears the uncertain outcome right away instead of after the full wait, while the quitting session keeps its connection for its shutdown work.
+- Intercom's broker and its tools no longer crash on Node 24.21 to 24.23 when they read a pid, lock, announcement or settings file that another process is rewriting at that moment: they read such files as bytes and decode them.
+- A sender no longer waits the full eight seconds for a recipient on the same broker that exits cleanly before it confirms saving the message: it hears the uncertain outcome as soon as the recipient leaves. The eight-second wait remains for a recipient whose connection drops without exiting, such as a crash, and for a message delivered through another broker with multi-node routing.
+- Restoring-recipient and ended-child requests (`mark_ended_children` and siblings) stay pending during the timeout health check so a delayed broker acknowledgement that arrives before the health check completes still settles the request ([#7830](https://github.com/bastani-inc/atomic/pull/7830)).
+- Subagents starting against a local Intercom broker with no held startup deliveries no longer send a `list` request across all active sessions before their first model turn. The broker reports whether post-registration deliveries are pending on the `registered` frame and provides a lightweight `barrier` frame when synchronization is needed, falling back to `listSessions` on older brokers ([#7133](https://github.com/bastani-inc/atomic/issues/7133))
+
 ## [0.11.0-alpha.2] - 2026-12-07
 
 ### Breaking Changes

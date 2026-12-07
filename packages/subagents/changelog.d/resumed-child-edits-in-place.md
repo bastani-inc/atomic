@@ -1,3 +1,0 @@
-### Fixed
-
-- A subagent resumed or woken after upgrading from 0.10 no longer sends its file edits to a worktree that 0.10 restored its checkout into, while its shell works in the original checkout. That split could make edits seem lost: `edit`, `write` and `read` saw one copy, and `bash` saw another. The subagent now continues where its records say it worked, so its file tools and its shell see the same files. If that earlier worktree is still on disk, Atomic prints one warning naming it, so you can inspect and recover anything written there ([#7640](https://github.com/bastani-inc/atomic/pull/7640)).
