@@ -1,5 +1,5 @@
 import { stat } from "node:fs/promises";
-import { resolvePhysicalPathAsync } from "../../utils/physical-path.js";
+import { resolvePhysicalPathAsync } from "../../utils/physical-path.ts";
 
 /**
  * One connection's hold on its database file, with the identities of the files that carry its locks, read while it
