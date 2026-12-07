@@ -198,6 +198,18 @@ describe("a reply to a message from an extension, with no message from the perso
 		assert.equal(turnEnd.saves, 1);
 	});
 
+	test("saves after a shell command the person ran, which is no turn that wrote files", async () => {
+		const { session, faux } = await activeSession();
+		await session.recordBashResult("ls", { output: "notes.md\n", exitCode: 0, cancelled: false, truncated: false });
+		faux.setResponses([fauxAssistantMessage([fauxText("Noted.")])]);
+		await session.sendCustomMessage(
+			{ customType: "note", content: "A build finished.", display: true },
+			{ triggerTurn: true },
+		);
+		await session.agent.waitForIdle();
+		assert.equal(turnEnd.saves, 1);
+	});
+
 	test("saves nothing when the transcript's first turn wrote files and nothing since", async () => {
 		const { session, faux } = await activeSession({
 			seed: (manager) => {

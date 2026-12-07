@@ -48,8 +48,13 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 			if (stand.markerUnreadable) throw new Error("EACCES: permission denied, open 'chain.json'");
 			return actual.readChainMarker(...args);
 		},
+		// Stands in for the mount table: only a controller that can name the image mounted at a folder sees it.
 		worktreeImageInOtherFolder: async (...args: Parameters<typeof actual.worktreeImageInOtherFolder>) =>
-			stand.elsewhere === undefined ? actual.worktreeImageInOtherFolder(...args) : (stand.elsewhere ?? undefined),
+			stand.elsewhere === undefined
+				? actual.worktreeImageInOtherFolder(...args)
+				: typeof args[2].mountedImagePath === "function"
+					? (stand.elsewhere ?? undefined)
+					: undefined,
 	};
 });
 
@@ -400,6 +405,28 @@ describe("snapshots on in a folder that isn't a snapshot worktree", () => {
 		assert.match(notice ?? "", /^Snapshots are on, but nothing here is saved: /u);
 		assert.ok(notice?.includes(`whose image is in ${otherImages}`), notice);
 		assert.ok(notice?.includes("--chain c7"), notice);
+	});
+
+	test("with a mount helper, which can't say what is mounted where, the folder is just not a worktree", async () => {
+		const ws = workspace("atomic-open-helper-");
+		writeFileSync(
+			join(ws.agentDir, "settings.json"),
+			JSON.stringify({
+				snapshots: {
+					on: true,
+					storage: ws.snapshots.storage,
+					imageDir: ws.snapshots.imageDir,
+					mountHelper: join(ws.root, "mount-helper.sock"),
+				},
+			}),
+		);
+		const otherImages = join(ws.root, "other-images");
+		stand.elsewhere = {
+			imagePath: join(otherImages, "wt-0123456789abcdef01234567", "worktree.img"),
+			imageDir: otherImages,
+		};
+		stand.restore = () => ({ status: "none" });
+		assert.equal(await openNotice(ws, { snapshots: null }), NOT_A_WORKTREE_NOTICE);
 	});
 
 	test("a snapshot worktree with nothing saved yet says nothing", async () => {
