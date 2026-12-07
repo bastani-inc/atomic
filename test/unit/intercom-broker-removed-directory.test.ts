@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -78,6 +78,33 @@ function healthy(socket: net.Socket): Promise<void> {
 	});
 }
 
+/**
+ * Waits until the broker has handed on the lock it took to start. It does that in the background once it listens, after
+ * it may already have answered a request: it writes the released generation under a staging name, renames it into place
+ * and removes what it retired. The directory goes only then, as a person's removal of it comes long after a broker started.
+ */
+async function startLockHandedOn(agentDir: string): Promise<void> {
+	const directory = join(agentDir, "intercom");
+	await vi.waitFor(
+		() => {
+			const names = readdirSync(directory);
+			assert.ok(
+				!names.some((name) => /^broker\.sock\.replace\.lock\.(staging|trash)-/.test(name)),
+				"still handing on",
+			);
+			assert.ok(
+				names.some(
+					(name) =>
+						/^broker\.sock\.replace\.lock\.gen\d+$/.test(name) &&
+						readFileSync(join(directory, name, "owner"), "utf8") === "released\n",
+				),
+				"the start lock is not handed on yet",
+			);
+		},
+		{ timeout: BROKER_WAIT_MS, interval: 20 },
+	);
+}
+
 async function startBrokerThenRemoveItsDirectory(): Promise<{ root: string; agentDir: string; socket: net.Socket }> {
 	// Short root: a Unix socket path must fit in about 104 bytes.
 	const root = mkdtempSync(join(tmpdir(), "icrm-"));
@@ -112,6 +139,7 @@ async function startBrokerThenRemoveItsDirectory(): Promise<{ root: string; agen
 		socket.destroy();
 	});
 	await healthy(socket);
+	await startLockHandedOn(agentDir);
 	// The agent directory goes while the broker runs, before any session registered.
 	rmSync(agentDir, { recursive: true, force: true });
 	assert.equal(existsSync(agentDir), false, "the agent directory was removed");
