@@ -455,34 +455,49 @@ describe("paths the image's filesystem would store as one name", () => {
 		assert.deepEqual(scratchLeftIn(dir), []);
 	});
 
-	test.skipIf(process.platform !== "win32")(
-		"never writes outside its scratch folder, even for names Windows reads as a path",
-		async () => {
-			const upper = "..\\..\\ESCAPED.txt";
-			const lower = "..\\..\\escaped.txt";
-			const repo = makeBareRepoWithFiles([upper, lower]);
+	// The names come from the repository, so on Windows they are refused before the check opens any file with them. The
+	// check runs as on Windows here, by reporting the platform as win32, the way other tests in this repository stand in.
+	test("names Windows changes or reserves are refused before anything is created, as Git for Windows refuses them", async () => {
+		const reason =
+			'a name Windows changes or reserves (a "\\", a control character, one of < > : " | ? *, a trailing "." or space, or a device name such as CON or NUL)';
+		for (const [first, second] of [
+			["..\\..\\ESCAPED.txt", "..\\..\\escaped.txt"],
+			["CON.txt", "con.txt"],
+			["NUL .txt", "nul .txt"],
+			["STREAM:A", "stream:a"],
+			["TRAILING.", "trailing."],
+			["TAB\tX", "tab\tx"],
+		] as const) {
+			const repo = makeBareRepoWithFiles([first, second]);
 			const dir = emptyMountedVolume();
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+			let error: SnapshotError;
+			try {
+				error = await refusal(
+					checkoutBaseRepository({
+						dir,
+						repoUrl: repo.url,
+						originUrl: repo.url,
+						env: withGitSettings(repo.env, { "core.ignorecase": "true" }),
+					}),
+				);
+			} finally {
+				Object.defineProperty(process, "platform", platform);
+			}
 
-			const error = await refusal(
-				checkoutBaseRepository({
-					dir,
-					repoUrl: repo.url,
-					originUrl: repo.url,
-					env: withGitSettings(repo.env, { "core.ignorecase": "true" }),
-				}),
+			assert.equal(error.code, "io", first);
+			assert.equal(
+				error.message,
+				`Atomic couldn't check whether this worktree image's filesystem stores "${first}" and "${second}" as one name: "${first}" is ${reason}. Nothing was checked out.`,
 			);
-
-			assert.equal(error.code, "io");
-			assert.match(error.message, /is not a name this filesystem can hold/u);
 			assert.deepEqual(
-				[dir, join(dir, ".git")].flatMap((folder) =>
-					readdirSync(folder).filter((name) => name.toLowerCase() === "escaped.txt"),
-				),
+				readdirSync(join(dir, ".git")).filter((name) => name.startsWith("atomic-names-")),
 				[],
+				first,
 			);
-			assert.deepEqual(scratchLeftIn(dir), []);
-		},
-	);
+		}
+	});
 
 	test.skipIf(!isElevatedWindows())(
 		"on Atomic's own Windows image, letters NTFS keeps apart are checked out and letter case is refused",

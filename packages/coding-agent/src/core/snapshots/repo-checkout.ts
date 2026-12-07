@@ -8,7 +8,8 @@
  */
 
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { isWindowsChangedOrReservedName } from "../../utils/windows-file-names.js";
 import { type CommandResult, runCommandAsync } from "./image-platform.js";
 import { SnapshotError } from "./types.js";
 
@@ -119,15 +120,40 @@ function pathCollisionError(groups: readonly string[][], rules: PathCollisionRul
 	});
 }
 
+/** The last component of a repository path: the name a file or folder of it has in its own folder. */
+const nameInFolder = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
+
+/**
+ * Why this system would not store `name` as itself in the folder it is created in, or `undefined` when it would. On
+ * Windows that rules out what Git for Windows refuses too: a separator, a control character, a stream (`:`), a
+ * trailing "." or space, and device names such as CON or NUL.
+ */
+function notAnOrdinaryName(name: string): string | undefined {
+	if (name === "." || name === "..") return "a name for a folder itself";
+	if (process.platform !== "win32") return undefined;
+	if (/[\\\p{Cc}]/u.test(name) || isWindowsChangedOrReservedName(name)) {
+		return 'a name Windows changes or reserves (a "\\", a control character, one of < > : " | ? *, a trailing "." or space, or a device name such as CON or NUL)';
+	}
+	return undefined;
+}
+
 /**
  * Of the candidate `groups` (paths of one folder each), the paths the filesystem under `folder` really stores as one
  * name, grouped the same way. Each group's names are created, never overwritten, in a private scratch folder there:
- * names that land on one file are one name. The scratch folder is removed whatever happens.
+ * names that land on one file are one name. A name the system wouldn't store as itself is refused before anything is
+ * created, and the scratch folder is removed whatever happens.
  */
 async function namesStoredAsOne(folder: string, groups: readonly string[][]): Promise<string[][]> {
 	let scratch: string | undefined;
 	let checking = groups[0]!;
 	try {
+		for (const group of groups) {
+			checking = group;
+			for (const path of group) {
+				const why = notAnOrdinaryName(nameInFolder(path));
+				if (why !== undefined) throw new Error(`"${path}" is ${why}`);
+			}
+		}
 		scratch = await mkdtemp(join(folder, "atomic-names-"));
 		const merged: string[][] = [];
 		for (const [index, group] of groups.entries()) {
@@ -136,8 +162,7 @@ async function namesStoredAsOne(folder: string, groups: readonly string[][]): Pr
 			await mkdir(groupFolder);
 			const files: string[][] = [];
 			for (const path of group) {
-				const file = join(groupFolder, path.slice(path.lastIndexOf("/") + 1));
-				if (dirname(file) !== groupFolder) throw new Error(`"${path}" is not a name this filesystem can hold`);
+				const file = join(groupFolder, nameInFolder(path));
 				try {
 					await writeFile(file, String(files.length), { flag: "wx" });
 					files.push([path]);
