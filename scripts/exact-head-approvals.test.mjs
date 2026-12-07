@@ -376,6 +376,15 @@ test("readEventFile and appendStepSummary refuse symlinks, traversal, relative p
 		assert.throws(() => appendStepSummary(`${dir}/../summary.md`, "forged"), /\.\./u);
 		assert.throws(() => appendStepSummary(dir, "forged"), /regular file/u);
 
+		if (process.platform !== "win32") {
+			const fifoPath = join(dir, "named-pipe");
+			const mkfifo = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
+			if (mkfifo.status === 0) {
+				assert.throws(() => readEventFile(fifoPath), /regular file/u);
+				assert.throws(() => appendStepSummary(fifoPath, "forged"), /regular file/u);
+			}
+		}
+
 		const summaryFile = join(dir, "step_summary.md");
 		writeFileSync(summaryFile, "");
 		const text = formatSummary(7, HEAD, { ok: true, reasons: [], securityScope: true });

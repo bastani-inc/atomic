@@ -186,25 +186,26 @@ export function readBoundedUtf8(fd, maxBytes, label) {
 function openRegularFileNoFollow(filePath, flags, label) {
 	assertSafeAbsoluteFilePath(filePath, label);
 	const noFollow = fsConstants.O_NOFOLLOW ?? 0;
+	const nonBlock = fsConstants.O_NONBLOCK ?? 0;
 	let fd;
 	try {
-		fd = openSync(filePath, flags | noFollow);
+		fd = openSync(filePath, flags | noFollow | nonBlock);
 	} catch (error) {
 		if (error?.code === "ELOOP") {
 			throw new Error(`${label} must be a regular file, not a symbolic link`);
 		}
-		if (error?.code === "EISDIR") {
+		if (error?.code === "EISDIR" || error?.code === "ENXIO") {
 			throw new Error(`${label} must be a regular file`);
 		}
 		throw error;
 	}
 	try {
-		const fstat = fstatSync(fd);
+		const fstat = fstatSync(fd, { bigint: true });
 		if (!fstat.isFile()) {
 			throw new Error(`${label} must be a regular file`);
 		}
 		if (noFollow === 0) {
-			const lstat = lstatSync(filePath);
+			const lstat = lstatSync(filePath, { bigint: true });
 			if (lstat.isSymbolicLink() || !lstat.isFile() || lstat.dev !== fstat.dev || lstat.ino !== fstat.ino) {
 				throw new Error(`${label} must be a regular file, not a symbolic link`);
 			}
@@ -217,9 +218,12 @@ function openRegularFileNoFollow(filePath, flags, label) {
 }
 
 export function readEventFile(eventPath, maxBytes = MAX_EVENT_BYTES) {
+	if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+		throw new Error("invalid byte limit for GITHUB_EVENT_PATH");
+	}
 	const { fd, fstat } = openRegularFileNoFollow(eventPath, fsConstants.O_RDONLY, "GITHUB_EVENT_PATH");
 	try {
-		if (fstat.size > maxBytes) {
+		if (fstat.size > BigInt(maxBytes)) {
 			throw new Error(`GITHUB_EVENT_PATH exceeds ${maxBytes} bytes`);
 		}
 		return JSON.parse(readBoundedUtf8(fd, maxBytes, "GITHUB_EVENT_PATH"));
