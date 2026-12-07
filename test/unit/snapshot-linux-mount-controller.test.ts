@@ -682,7 +682,7 @@ describe.skipIf(process.platform !== "linux")("checkpointing a worktree with the
 	);
 
 	test.skipIf(quickCopyRoot === undefined)(
-		"a copy that stays mounted is not published, and the refusal says how to unmount it and what to remove",
+		"a copy that stays mounted is not published, and the refusal says a later save detaches it and how to do it sooner",
 		async () => {
 			const checkpoint = checkpointedWorktree(quickCopyRoot);
 			fakes.respond("umount", { code: 32, stderr: "umount: target is busy.\n" });
@@ -693,10 +693,12 @@ describe.skipIf(process.platform !== "linux")("checkpointing a worktree with the
 			assert.ok(isSnapshotError(error) && error.code === "io" && !error.retryable, String(error));
 			assert.equal(
 				error.message,
-				`A private copy of the worktree image is still mounted at "${logDir}", so this save was not published. Unmount it with \`sudo umount ${quoteShellWord(logDir)}\`, then remove the folder "${dirname(logDir)}" and save again.`,
+				`A private copy of the worktree image is still mounted at "${logDir}", so this save was not published. You can save again now; a save after this process has ended detaches the copy and removes "${dirname(logDir)}". To detach it sooner, run \`sudo umount ${quoteShellWord(logDir)}\`.`,
 			);
-			// The copy is removed; the folder it is mounted in, private to this user, stays until it is unmounted.
+			// The copy is removed; the folder it is mounted in, private to this user, stays until it is unmounted, with the
+			// record naming the copy that is mounted there.
 			assert.deepEqual(leftovers(checkpoint.imagePath), [basename(dirname(logDir))]);
+			assert.deepEqual(readdirSync(dirname(logDir)).sort(), ["image", "mnt"]);
 			assert.equal(statSync(logDir).mode & 0o777, 0o700);
 		},
 	);

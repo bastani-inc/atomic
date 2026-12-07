@@ -75,6 +75,7 @@ import {
 	cloneImageReflinkOrCopy,
 	closeMountHelperDescriptor,
 	defaultMountHelperImagePath,
+	detachStaleLogReplayCopy,
 	fdatasyncFile,
 	formatBytesHuman,
 	imageExtensionForFormat,
@@ -2801,8 +2802,10 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		await mkdir(tmpRoot, { recursive: true, mode: 0o700 });
 		// Reclaim any stale temporary directories, image copies and probe files left by dead crashed save processes.
 		await sweepStalePidTempEntries(tmpRoot, "save-");
-		await sweepStaleImageTempFiles(config.mountHelper ? [stateDir] : [dirname(imagePath), stateDir]);
-		await sweepStaleWorktreeFolders(config.imageDir);
+		await sweepStaleImageTempFiles(config.mountHelper ? [stateDir] : [dirname(imagePath), stateDir], {
+			reclaimStaleMount: detachStaleLogReplayCopy,
+		});
+		await sweepStaleWorktreeFolders(config.imageDir, { reclaimStaleMount: detachStaleLogReplayCopy });
 		tempDir = await mkdtemp(join(tmpRoot, `save-${await tempOwnerName()}-`));
 
 		if (targetBaseId) {
