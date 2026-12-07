@@ -575,10 +575,11 @@ export async function materializeSingleChunkFromBdiff(
 export const REASSEMBLE_MAX_REQUESTS = 128;
 
 /**
- * Bytes the downloads in flight may hold in memory together. A download holds at most twice its chunk's stored bytes
- * (client-side encryption holds the envelope and the plaintext, and a body read into memory is joined from its pieces),
- * plus {@link REQUEST_OVERHEAD_BYTES} for its connection. The largest chunk a manifest may name (64 MiB and the most
- * zstd adds) costs a little more than all of it, and downloads alone: the pool holds at most the larger of the two.
+ * Bytes the downloads in flight may hold in memory together. A download holds at most its chunk's stored bytes (the
+ * parts of one too large for a single request, each written in place as it arrives), or twice them where the store
+ * holds whole objects (client-side encryption holds the envelope and the plaintext), plus
+ * {@link REQUEST_OVERHEAD_BYTES} for its connection. A chunk that costs more than all of it, which only the largest a
+ * manifest may name (64 MiB and the most zstd adds) can, downloads alone: the pool holds at most the larger of the two.
  */
 const MAX_REASSEMBLE_IN_FLIGHT_BYTES = 128 * 1024 * 1024;
 const REQUEST_OVERHEAD_BYTES = 256 * 1024;
@@ -892,7 +893,7 @@ export async function reassembleBdiffsFromChunks(
 				{
 					maxInFlight: options.concurrency ?? REASSEMBLE_MAX_REQUESTS,
 					maxCost: MAX_REASSEMBLE_IN_FLIGHT_BYTES,
-					cost: (job) => 2 * job.chunk.dataBytes + REQUEST_OVERHEAD_BYTES,
+					cost: (job) => (store.materializesReads === true ? 2 : 1) * job.chunk.dataBytes + REQUEST_OVERHEAD_BYTES,
 				},
 				async (job): Promise<void> => {
 					try {

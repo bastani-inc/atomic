@@ -176,6 +176,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly url: string;
 	readonly cacheNamespace?: string;
 	readonly usesHostCredential?: boolean;
+	readonly materializesReads?: boolean;
 	readonly ownKeySetting?: string;
 	readonly dataObjectPrefix?: string;
 	/** Present only when the wrapped store has one, so probes fall back to put/get/delete otherwise. */
@@ -199,6 +200,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		this.url = inner.url;
 		this.cacheNamespace = inner.cacheNamespace;
 		this.usesHostCredential = inner.usesHostCredential;
+		this.materializesReads = inner.materializesReads;
 		this.ownKeySetting = inner.ownKeySetting;
 		this.dataObjectPrefix = inner.dataObjectPrefix;
 		const innerWriteProbe = inner.writeProbe;
@@ -751,12 +753,16 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				const addedBefore = shared.bytesAddedTotal;
 				const entries = await this.scanCacheEntries(true);
 				let totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0);
+				const skipped: string[] = [];
 				if (totalBytes > this.cacheMaxBytes) {
 					const targetBytes = Math.floor(this.cacheMaxBytes * 0.85);
 					entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
 					for (const entry of entries) {
 						if (totalBytes <= targetBytes) break;
-						if (shared.pins.has(entry.path)) continue;
+						if (shared.pins.has(entry.path)) {
+							skipped.push(entry.path);
+							continue;
+						}
 						try {
 							await unlink(entry.path);
 							totalBytes -= entry.size;
@@ -770,7 +776,10 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				// Fills that landed after the scan listed their directory aren't in its total: count them, scan again.
 				shared.estimatedBytes = Math.max(0, totalBytes) + addedDuringScan;
 				shared.bytesAddedSinceScan = 0;
-				if (addedDuringScan === 0 || shared.estimatedBytes <= this.cacheMaxBytes) break;
+				// An entry skipped because a read held it may have been let go while this pass went on, by a read on a
+				// cache with a larger cap that won't scan for this one: scan again for this cap.
+				const freedSince = skipped.some((path) => !shared.pins.has(path));
+				if ((addedDuringScan === 0 && !freedSince) || shared.estimatedBytes <= this.cacheMaxBytes) break;
 			}
 			shared.overCapAfterScan = (shared.estimatedBytes ?? 0) > this.cacheMaxBytes ? this.cacheMaxBytes : undefined;
 			return totalRemoved;

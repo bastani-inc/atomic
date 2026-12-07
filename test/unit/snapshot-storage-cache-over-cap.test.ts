@@ -109,8 +109,17 @@ describe("a cache its readers keep over the cap", () => {
 		assert.ok((await cached.cacheStats()).bytes <= 1000, "the reads are over, so the cache is back under its cap");
 	});
 
-	for (const measured of [true, false]) {
-		test(`the last read to end during a scan that skipped its entry scans again, and the cache ends under its cap${measured ? "" : ", before this process has measured the cache"}`, async () => {
+	for (const [measured, readerCap] of [
+		[true, 100],
+		[false, 100],
+		[true, 1000],
+	] as const) {
+		const variant = !measured
+			? ", before this process has measured the cache"
+			: readerCap > 100
+				? ", when the reads came through a cache with a larger cap"
+				: "";
+		test(`the last read to end during a scan that skipped its entry scans again, and the cache ends under its cap${variant}`, async () => {
 			const filled = join(tempDir, "filled");
 			const cacheDir = measured ? filled : join(tempDir, "cache");
 			const origin = new LocalSnapshotObjectStore(join(tempDir, "origin"));
@@ -141,7 +150,9 @@ describe("a cache its readers keep over the cap", () => {
 				if (++reading === 2) bothReading.resolve();
 				await read.promise;
 			};
-			const reads = Promise.all([cached.get(dataObjectKey(shas[0]!)), cached.get(dataObjectKey(shas[1]!))]);
+			// A reader with a larger cap never scans for this cache's: only this cache's own scan can bring it under.
+			const reader = readerCap > 100 ? roomy : cached;
+			const reads = Promise.all([reader.get(dataObjectKey(shas[0]!)), reader.get(dataObjectKey(shas[1]!))]);
 			await bothReading.promise;
 			const removing = Promise.withResolvers<void>();
 			const remove = Promise.withResolvers<void>();

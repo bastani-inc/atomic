@@ -44,13 +44,21 @@ export function chunkZstdWindowLog(rawBytes: number): number {
 	return Math.min(ZSTD_DECOMPRESS_WINDOW_LOG_MAX, Math.max(OWN_FRAME_WINDOW_LOG, fits));
 }
 
+/** What zstd's decoder holds besides its window: its context and the block it is decoding, rounded up. */
+const ZSTD_DECODER_OVERHEAD_BYTES = 512 * 1024;
+
 /**
- * The most memory decoding `chunk` holds at once: its zstd window; the 1 MiB read being decoded and the next one read
- * ahead; and the 256 KiB of output being written and the next piece decoded. Uncompressed, its one 1 MiB read.
+ * The memory decoding `chunk` is charged against a decoding budget, which schedules decodes by the buffers they hold:
+ * its zstd window and the decoder's own state; the 1 MiB read being decoded and the next one read ahead; and three
+ * 256 KiB pieces of output (the one being written, the next one queued, and the one being decoded into). Uncompressed,
+ * its one 1 MiB read.
  */
 export function chunkDecodeBytes(chunk: Pick<StoredChunkObject, "encoding" | "rawBytes">): number {
 	return chunk.encoding === "zstd"
-		? 2 ** chunkZstdWindowLog(chunk.rawBytes) + 2 * ZSTD_DECOMPRESS_READ_BYTES + 2 * ZSTD_DECOMPRESS_OUTPUT_BYTES
+		? 2 ** chunkZstdWindowLog(chunk.rawBytes) +
+				ZSTD_DECODER_OVERHEAD_BYTES +
+				2 * ZSTD_DECOMPRESS_READ_BYTES +
+				3 * ZSTD_DECOMPRESS_OUTPUT_BYTES
 		: RAW_READ_BYTES;
 }
 

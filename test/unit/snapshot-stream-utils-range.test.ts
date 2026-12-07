@@ -116,10 +116,11 @@ describe("stream-utils single-handle file reads and atomic downloads", () => {
 			key: "data/assembled",
 			rangeBytes: 8,
 			concurrency: 2,
-			fetchRange: async (start, endInclusive) => ({
-				bytes: new Uint8Array(expected.subarray(start, endInclusive + 1)),
-				status: 206,
-			}),
+			// Each range arrives in two pieces, which are written in place one after the other, never joined.
+			fetchRange: async (start, endInclusive) => {
+				const range = new Uint8Array(expected.subarray(start, endInclusive + 1));
+				return { pieces: [range.subarray(0, 3), range.subarray(3)], status: 206 };
+			},
 		});
 		assert.equal(result.bytes, expected.byteLength);
 		const readBack = await readFileByteRange(

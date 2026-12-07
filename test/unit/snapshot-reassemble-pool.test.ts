@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
 import { blockdiffCreate } from "@bastani/atomic-natives";
 import { afterEach, describe, test, vi } from "vitest";
+import { CachedSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/cache.js";
+import { EncryptedSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import {
 	dataObjectKey,
@@ -379,7 +381,7 @@ describe("rebuilding a stack's layers from stored chunks", () => {
 
 	test("decodes only as many chunks at once as their zstd windows fit in the decoding budget, and rebuilds them all", async () => {
 		const dir = tempDir();
-		// 2 MiB and a byte each, so each chunk's frames may ask for a 4 MiB window: 6.5 MiB with the decoder's buffers.
+		// 2 MiB and a byte each, so each chunk's frames may ask for a 4 MiB window: 7.25 MiB with the decoder's buffers.
 		const { store, chunks, layer } = await storedLayer(dir, 16, 2 * MIB + 1, 4 * MIB);
 		decoders.firstInputDelayMs = 20;
 		const bdiff = layer("wide.bdiff");
@@ -393,5 +395,65 @@ describe("rebuilding a stack's layers from stored chunks", () => {
 				.equals(Buffer.concat(chunks.map((_, bucket) => Buffer.alloc(2 * MIB + 1, bucket + 1)))),
 			"every chunk's bytes are in place",
 		);
+	});
+
+	test("charges a download twice its stored bytes only where the store holds whole objects, as encryption does", async () => {
+		const dir = tempDir();
+		const store = new LocalSnapshotObjectStore(join(dir, "store"));
+		// Client-side encryption holds whole objects, through the object cache too; a plain store doesn't.
+		const cacheDir = join(dir, "cache");
+		const encrypted = new EncryptedSnapshotObjectStore(store, new Uint8Array(randomBytes(32)));
+		assert.equal(new CachedSnapshotObjectStore(encrypted, { cacheDir }).materializesReads, true);
+		assert.equal(new CachedSnapshotObjectStore(store, { cacheDir }).materializesReads ?? false, false);
+		// 40 chunks of 4 MiB stored: 4.25 MiB each against 128 MiB is 30 at once, and 8.25 MiB each is 15.
+		const chunkSizeBytes = 4 * MIB;
+		const chunks: BlockdiffManifestChunk[] = Array.from({ length: 40 }, (_, bucket) => {
+			const sha = createHash("sha256").update(`chunk ${bucket}`).digest("hex");
+			return {
+				bucket,
+				ranges: [{ offset: bucket * chunkSizeBytes, length: KIB4 }],
+				dataKey: dataObjectKey(sha),
+				dataSha256: sha,
+				dataBytes: 4 * MIB,
+				encoding: "zstd",
+				rawSha256: sha,
+				rawBytes: KIB4,
+			};
+		});
+		for (const [materializesReads, expected] of [
+			[false, 30],
+			[true, 15],
+		] as const) {
+			let started = 0;
+			const firstStarted = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const held: SnapshotObjectStore = Object.assign(Object.create(store) as SnapshotObjectStore, {
+				materializesReads,
+				getToFile: async () => {
+					started += 1;
+					firstStarted.resolve();
+					await release.promise;
+					throw new Error("stop");
+				},
+			});
+			const rebuilt = reassembleBdiffsFromChunks(held, {
+				bdiffs: [
+					{
+						targetSize: chunks.length * chunkSizeBytes,
+						baseSize: chunks.length * chunkSizeBytes,
+						chunkSizeBytes,
+						chunks,
+						outBdiffPath: join(dir, `layer-${materializesReads}.bdiff`),
+					},
+				],
+			});
+			await firstStarted.promise;
+			// Every download the pool admits starts in the same turn as the first.
+			await new Promise((resolve) => setImmediate(resolve));
+			const admitted = started;
+			release.resolve();
+			await assert.rejects(rebuilt, /stop/u);
+			assert.equal(admitted, expected, `materializesReads ${materializesReads}`);
+		}
 	});
 });

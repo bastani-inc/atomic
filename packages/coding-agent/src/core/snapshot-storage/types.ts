@@ -179,6 +179,11 @@ export interface SnapshotObjectStore {
 	 */
 	readonly ownKeySetting?: string;
 	/**
+	 * True when a read holds a whole object in memory twice, as client-side encryption does with the envelope and the
+	 * plaintext; absent, a read streams to its destination and holds at most one copy of the parts in flight.
+	 */
+	readonly materializesReads?: boolean;
+	/**
 	 * Where this store keeps data objects, for collection to list: `data/keyed/` under client-side encryption, which
 	 * stores each data object under a keyed name. Absent means `data/sha256/`.
 	 */

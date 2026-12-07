@@ -35,7 +35,7 @@ describe("downloadRangesToFileAtomic when the download stops early", () => {
 			fetchRange: async (start, endInclusive) => {
 				served.push(start);
 				if (start === 0) queueMicrotask(() => controller.abort(new Error("caller stopped")));
-				return { bytes: new Uint8Array(endInclusive - start + 1).fill(7), status: 206 };
+				return { pieces: [new Uint8Array(endInclusive - start + 1).fill(7)], status: 206 };
 			},
 		}).then(
 			(value) => ({ value }),
@@ -65,7 +65,7 @@ describe("downloadRangesToFileAtomic when the download stops early", () => {
 			signal: AbortSignal.abort(new Error("caller stopped")),
 			fetchRange: async (start, endInclusive) => {
 				requests += 1;
-				return { bytes: new Uint8Array(endInclusive - start + 1), status: 206 };
+				return { pieces: [new Uint8Array(endInclusive - start + 1)], status: 206 };
 			},
 		}).then(
 			(value) => ({ value }),
@@ -122,7 +122,7 @@ describe("downloadRangesToFileAtomic when the download stops early", () => {
 				// The first range lands last.
 				await new Promise((resolve) => setTimeout(resolve, start === 0 ? 30 : (9 - start / 4096) * 2));
 				order.push(start / 4096);
-				return { bytes: object.subarray(start, endInclusive + 1), status: 206 };
+				return { pieces: [object.subarray(start, endInclusive + 1)], status: 206 };
 			},
 		});
 
@@ -147,7 +147,7 @@ describe("downloadRangesToFileAtomic when the download stops early", () => {
 				const bytes = Buffer.from(object.subarray(start, endInclusive + 1));
 				if (start === 5 * 4096) bytes[17] = bytes[17]! ^ 0x01;
 				else await new Promise((resolve) => setTimeout(resolve, 10));
-				return { bytes, status: 206 };
+				return { pieces: [bytes], status: 206 };
 			},
 		}).then(
 			(value) => ({ value }),

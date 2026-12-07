@@ -565,6 +565,8 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 	readonly url: string;
 	readonly cacheNamespace: string;
 	readonly usesHostCredential?: boolean;
+	/** A read holds the envelope and the plaintext. */
+	readonly materializesReads = true;
 	/** Present only when the wrapped store has one, so probes fall back to put/get/delete otherwise. */
 	readonly writeProbe?: (payload: Uint8Array, signal?: AbortSignal) => Promise<void>;
 	/** Data objects are stored under keyed names that reveal nothing about their content. */

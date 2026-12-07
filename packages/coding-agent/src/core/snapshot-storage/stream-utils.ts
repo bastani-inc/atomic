@@ -1079,11 +1079,12 @@ export async function downloadRangesToFileAtomic(options: {
 	readonly key: string;
 	readonly sync?: boolean;
 	readonly signal?: AbortSignal;
+	/** Fetches one range, as the pieces its body arrived in: each is written at its place, never joined. */
 	readonly fetchRange: (
 		start: number,
 		endInclusive: number,
 		signal: AbortSignal,
-	) => Promise<{ readonly bytes: Uint8Array; readonly status: number }>;
+	) => Promise<{ readonly pieces: readonly Uint8Array[]; readonly status: number }>;
 }): Promise<{ readonly bytes: number }> {
 	assertExpectedSha256(options);
 	const { destPath, totalSize, rangeBytes, expectedSha256, storageUrl, key, signal, fetchRange } = options;
@@ -1137,27 +1138,32 @@ export async function downloadRangesToFileAtomic(options: {
 				const range = rangeAt(idx);
 				const expectedLen = range.endInclusive - range.start + 1;
 				try {
-					const { bytes, status } = await fetchRange(range.start, range.endInclusive, abort.signal);
+					const { pieces, status } = await fetchRange(range.start, range.endInclusive, abort.signal);
 					if (status === 200 && totalSize > expectedLen) {
 						throw new RangeDownloadUnsupportedError();
 					}
-					if (bytes.byteLength !== expectedLen) {
+					const received = pieces.reduce((sum, piece) => sum + piece.byteLength, 0);
+					if (received !== expectedLen) {
 						throw new SnapshotStoreError({
 							code: "corrupt",
 							storageUrl,
 							key,
 							operation: "getToFile",
-							summary: `Range [${range.start}-${range.endInclusive}] of "${key}" returned ${bytes.byteLength} bytes (expected ${expectedLen})`,
+							summary: `Range [${range.start}-${range.endInclusive}] of "${key}" returned ${received} bytes (expected ${expectedLen})`,
 							hint: "Retry the download.",
 							retryable: true,
 						});
 					}
-					let offset = 0;
-					while (offset < bytes.byteLength) {
-						const res = await handle.write(bytes, offset, bytes.byteLength - offset, range.start + offset);
-						offset += res.bytesWritten;
+					let position = range.start;
+					for (const piece of pieces) {
+						let offset = 0;
+						while (offset < piece.byteLength) {
+							const res = await handle.write(piece, offset, piece.byteLength - offset, position + offset);
+							offset += res.bytesWritten;
+						}
+						position += piece.byteLength;
 					}
-					writtenBytes += bytes.byteLength;
+					writtenBytes += received;
 				} catch (error) {
 					if (!hasError) {
 						hasError = true;
@@ -1307,10 +1313,10 @@ export async function readRangePart(
 	storageUrl: string,
 	key: string,
 	signal?: AbortSignal,
-): Promise<{ readonly status: number; readonly bytes: Uint8Array }> {
+): Promise<{ readonly status: number; readonly pieces: readonly Uint8Array[] }> {
 	if (res.status === 200) {
 		void res.body?.cancel().catch(() => {});
-		return { status: 200, bytes: new Uint8Array(0) };
+		return { status: 200, pieces: [] };
 	}
 	const expected = checkRangedResponse(res, range, storageUrl, key, objectSize);
 	const contentLength = res.headers.get("content-length");
@@ -1326,7 +1332,7 @@ export async function readRangePart(
 			retryable: true,
 		});
 	}
-	return { status: res.status, bytes: await readRangedBody(res.body, expected, range, storageUrl, key, signal) };
+	return { status: res.status, pieces: await readRangedPieces(res.body, expected, range, storageUrl, key, signal) };
 }
 
 /**
@@ -1342,6 +1348,25 @@ export async function readRangedBody(
 	key: string,
 	signal?: AbortSignal,
 ): Promise<Uint8Array> {
+	const parts = await readRangedPieces(body, expected, range, storageUrl, key, signal);
+	const out = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
+	let offset = 0;
+	for (const part of parts) {
+		out.set(part, offset);
+		offset += part.byteLength;
+	}
+	return out;
+}
+
+/** {@link readRangedBody}'s checks, handing back the body as the pieces it arrived in. */
+async function readRangedPieces(
+	body: ReadableStream<Uint8Array> | null,
+	expected: number | undefined,
+	range: { readonly start: number; readonly endInclusive: number },
+	storageUrl: string,
+	key: string,
+	signal?: AbortSignal,
+): Promise<Uint8Array[]> {
 	const limit = expected ?? range.endInclusive - range.start + 1;
 	const parts: Uint8Array[] = [];
 	let total = 0;
@@ -1374,13 +1399,7 @@ export async function readRangedBody(
 		}
 	}
 	if (expected !== undefined && total !== expected) throw fail(`${total} bytes`);
-	const out = new Uint8Array(total);
-	let offset = 0;
-	for (const part of parts) {
-		out.set(part, offset);
-		offset += part.byteLength;
-	}
-	return out;
+	return parts;
 }
 
 /**
