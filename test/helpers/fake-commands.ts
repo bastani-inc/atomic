@@ -16,11 +16,14 @@ export interface FakeReply {
 	readonly code?: number;
 	readonly stdout?: string;
 	readonly stderr?: string;
+	/** Seconds the run waits before it answers, as a command that hangs until it is stopped. */
+	readonly sleepSeconds?: number;
 }
 
 /**
- * Fake command-line tools on PATH (POSIX shells only). Each run is logged; it answers with the next reply queued for
- * its name, or else with the reply set for every run.
+ * Fake command-line tools on PATH (POSIX shells only). Each run is logged, with the folder it ran in; it answers with
+ * the next reply queued for its name, or else with the reply set for every run. A fake `sudo` answers `sudo -n true`
+ * itself and otherwise runs as the command it was given, as if that command ran as root.
  */
 export interface FakeCommands {
 	readonly dir: string;
@@ -32,6 +35,8 @@ export interface FakeCommands {
 	calls(): string[][];
 	/** The runs of one tool, as their arguments. */
 	callsTo(tool: string): string[][];
+	/** The folder each run of `tool` ran in, in order. */
+	foldersOf(tool: string): string[];
 	clearCalls(): void;
 	/** Takes the tools off PATH and removes them. */
 	dispose(): void;
@@ -39,11 +44,22 @@ export interface FakeCommands {
 
 const FAKE_TOOL = `#!/bin/sh
 d=$(dirname "$0"); n=$(basename "$0")
+if [ "$n" = sudo ]; then
+  if [ "$1" = "-n" ]; then shift; fi
+  if [ "$1" = "true" ]; then exit 0; fi
+  n=$1; shift
+fi
+{ printf '%s\\037%s\\036' "$n" "$(pwd)"; } >> "$d/folders.log"
 { printf '%s\\037' "$n"; for a in "$@"; do printf '%s\\037' "$a"; done; printf '\\036'; } >> "$d/calls.log"
 r="$d/$n"
 next=""
 if [ -d "$d/$n.queue" ]; then next=$(ls "$d/$n.queue" | sort -n | head -n 1); fi
 if [ -n "$next" ]; then r="$d/$n.queue/$next/reply"; fi
+if [ -f "$r.sleep" ]; then
+  trap 'kill $! 2>/dev/null; exit 143' TERM
+  sleep "$(cat "$r.sleep")" & wait $!
+  trap - TERM
+fi
 [ -f "$r.stdout" ] && cat "$r.stdout"
 [ -f "$r.stderr" ] && cat "$r.stderr" >&2
 code=0; [ -f "$r.code" ] && code=$(cat "$r.code")
@@ -52,10 +68,14 @@ exit $code
 `;
 
 function writeReply(base: string, reply: FakeReply): void {
-	for (const name of ["code", "stdout", "stderr"] as const) {
+	for (const [name, value] of [
+		["code", reply.code],
+		["stdout", reply.stdout],
+		["stderr", reply.stderr],
+		["sleep", reply.sleepSeconds],
+	] as const) {
 		const path = `${base}.${name}`;
 		rmSync(path, { force: true });
-		const value = reply[name];
 		if (value !== undefined) writeFileSync(path, String(value));
 	}
 }
@@ -92,7 +112,20 @@ export function installFakeCommands(tools: readonly string[]): FakeCommands {
 				.calls()
 				.filter(([name]) => name === tool)
 				.map(([, ...args]) => args),
-		clearCalls: () => rmSync(join(dir, "calls.log"), { force: true }),
+		foldersOf: (tool) => {
+			const path = join(dir, "folders.log");
+			if (!existsSync(path)) return [];
+			return readFileSync(path, "utf8")
+				.split("\x1e")
+				.filter(Boolean)
+				.map((record) => record.split("\x1f"))
+				.filter(([name]) => name === tool)
+				.map(([, folder]) => folder ?? "");
+		},
+		clearCalls: () => {
+			rmSync(join(dir, "calls.log"), { force: true });
+			rmSync(join(dir, "folders.log"), { force: true });
+		},
 		dispose: () => {
 			process.env.PATH = savedPath;
 			rmSync(dir, { recursive: true, force: true });
