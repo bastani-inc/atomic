@@ -68,6 +68,9 @@ function accessPaths(standIn: WindowsStorageStandIn, disk: number, partition = 2
 	return found?.partitions.find((p) => p.PartitionNumber === partition)?.AccessPaths ?? [];
 }
 
+/** Five sequential PowerShell 7 starts and state-save loops under load. */
+const STAND_IN_SHIM_STOP_TIMEOUT_MS = 120_000;
+
 pwshTest("the stand-in for Windows' storage commands", () => {
 	test("keeps its model whole for a reader while its PowerShell saves the model again and again", async () => {
 		const standIn = standInWith((model) => {
@@ -122,21 +125,29 @@ pwshTest("the stand-in for Windows' storage commands", () => {
 					}));
 				});
 				const uninstall = installPowerShellShim(standIn);
-				try {
-					const shimPath = join(standIn.dir, "bin", "powershell.exe");
-					const child = spawn(
-						shimPath,
-						[
-							"-NoProfile",
-							"-NonInteractive",
-							"-Command",
-							"Save-FakeState (Read-FakeState); Write-Output ('PID:' + $PID); [Console]::Out.Flush(); while ($true) { Save-FakeState (Read-FakeState) }",
-						],
-						{ stdio: ["ignore", "pipe", "pipe"] },
-					);
-					const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-						child.once("exit", (code, signal) => resolve({ code, signal }));
+				const shimPath = join(standIn.dir, "bin", "powershell.exe");
+				const child = spawn(
+					shimPath,
+					[
+						"-NoProfile",
+						"-NonInteractive",
+						"-Command",
+						"Save-FakeState (Read-FakeState); Write-Output ('PID:' + $PID); [Console]::Out.Flush(); while ($true) { Save-FakeState (Read-FakeState) }",
+					],
+					{ stdio: ["ignore", "pipe", "pipe"] },
+				);
+				let childDone = false;
+				const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+					child.once("exit", (code, signal) => {
+						childDone = true;
+						resolve({ code, signal });
 					});
+					child.once("error", () => {
+						childDone = true;
+						resolve({ code: null, signal: null });
+					});
+				});
+				try {
 					const pwshPid = await new Promise<number>((resolve, reject) => {
 						let out = "";
 						let err = "";
@@ -189,11 +200,15 @@ pwshTest("the stand-in for Windows' storage commands", () => {
 					standIn.dispose();
 					assert.equal(existsSync(standIn.dir), false);
 				} finally {
+					if (!childDone && child.exitCode === null && child.signalCode === null) {
+						child.kill("SIGTERM");
+						await exited;
+					}
 					uninstall();
 				}
 			}
 		},
-		120_000,
+		STAND_IN_SHIM_STOP_TIMEOUT_MS,
 	);
 });
 

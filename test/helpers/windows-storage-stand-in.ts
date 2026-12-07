@@ -687,6 +687,7 @@ export function installPowerShellShim(standIn: WindowsStorageStandIn): () => voi
 			'import { spawn } from "node:child_process";',
 			'import { appendFileSync } from "node:fs";',
 			"let stopped = false;",
+			"let spawned = false;",
 			"let exited = false;",
 			"let child;",
 			"const stop = () => {",
@@ -702,7 +703,8 @@ export function installPowerShellShim(standIn: WindowsStorageStandIn): () => voi
 			"const patched = rewrites.reduce((text, [from, to]) => text.replaceAll(from, to), script);",
 			`child = spawn(${JSON.stringify(pwshExecutable)}, ["-NoProfile", "-NonInteractive", "-Command", \`. '${standIn.preludeFile}'; \${patched}\`], { stdio: "inherit", env: { ...process.env, ...${JSON.stringify(standIn.env)} } });`,
 			`const timer = setTimeout(() => { process.stderr.write("PowerShell 7 didn't finish the script within ${POWERSHELL_RUN_TIMEOUT_MS / 1000} s\\n"); child.kill("SIGKILL"); }, ${POWERSHELL_RUN_TIMEOUT_MS});`,
-			'child.on("error", (error) => { exited = true; clearTimeout(timer); if (!stopped) process.stderr.write("PowerShell 7 couldn\'t start: " + error.message + "\\n"); process.exit(1); });',
+			'child.once("spawn", () => { spawned = true; });',
+			'child.on("error", (error) => { if (spawned || child.pid !== undefined || error?.syscall === "kill") { process.stderr.write("PowerShell 7 couldn\'t be stopped: " + error.message + "\\n"); return; } exited = true; clearTimeout(timer); if (!stopped) process.stderr.write("PowerShell 7 couldn\'t start: " + error.message + "\\n"); process.exit(1); });',
 			'child.on("exit", (code) => { exited = true; clearTimeout(timer); process.exit(stopped ? 1 : (code ?? 1)); });',
 		].join("\n"),
 	);
