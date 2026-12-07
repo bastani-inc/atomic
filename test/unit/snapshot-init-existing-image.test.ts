@@ -41,7 +41,7 @@ function mountController(): SnapshotMountController {
 }
 
 describe("init on a worktree that already has an image", () => {
-	test("keeps the image and says how to mount it or replace it; --force replaces it", async () => {
+	test("keeps the image and says how to mount it or replace it; force: true replaces it", async () => {
 		const root = mkdtempSync(join(tmpdir(), "snap-init-again-"));
 		roots.push(root);
 		const snapshots = {
@@ -67,11 +67,11 @@ describe("init on a worktree that already has an image", () => {
 				error.code === "chain-conflict" &&
 				error.message.includes(`"${first.imagePath}" already holds a worktree image`) &&
 				error.message.includes("atomic snapshots restore --into") &&
-				error.message.includes("--force"),
+				error.message.endsWith("call initSnapshotWorktree again with `force: true`."),
 		);
 		assert.deepEqual(readFileSync(first.imagePath), edited, "the image was replaced");
 
 		await initSnapshotWorktree({ cwd: work, baseId: prepared.base.baseId, chain: "c1", force: true, ...common });
-		assert.notDeepEqual(readFileSync(first.imagePath), edited, "--force kept the old image");
+		assert.notDeepEqual(readFileSync(first.imagePath), edited, "force: true kept the old image");
 	});
 });

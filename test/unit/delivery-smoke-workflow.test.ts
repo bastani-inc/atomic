@@ -81,3 +81,47 @@ test("a dispatch refuses numbers that bash arithmetic would wrap or read as octa
 		}
 	}
 });
+
+test("the smoke takes --profile, which also turns on --stacks, and refuses a value for it", () => {
+	const smoke = (...args: string[]) =>
+		spawnSync("bun", ["run", join(ROOT, "scripts/perf/delivery-smoke/smoke.ts"), ...args], { encoding: "utf8" });
+	assert.match(smoke("--help").stdout, /--profile {2,}/);
+	const extra = smoke("--bin", "atomic", "--out", "out", "--profile", "yes");
+	assert.equal(extra.status, 2, "--profile takes no value");
+	assert.match(extra.stderr, /Unknown argument: yes/);
+});
+
+test("a dispatch with profile=true passes --profile to the smoke, and one without passes nothing", () => {
+	const workflow = parse(readFileSync(join(ROOT, ".github/workflows/delivery-smoke.yml"), "utf8")) as {
+		on: { workflow_dispatch: { inputs: Record<string, { type: string; default?: unknown }> } };
+		jobs: { smoke: { steps: { name?: string; run?: string; env?: Record<string, string> }[] } };
+	};
+	assert.equal(workflow.on.workflow_dispatch.inputs.profile?.type, "boolean");
+	assert.equal(workflow.on.workflow_dispatch.inputs.profile?.default, false);
+	const step = workflow.jobs.smoke.steps.find((candidate) => candidate.name === "Run the delivery smoke");
+	assert.ok(step?.run && step.env);
+	assert.match(step.env.PROFILE ?? "", /inputs\.profile && '--profile' \|\| ''/);
+	// Run the step's script with bun replaced by a stub that prints its arguments.
+	const argsOf = (profile: string): string => {
+		const script = `bun() { printf '%s\\n' "$@"; }\n${step.run}`;
+		const result = spawnSync("bash", ["-c", script], {
+			encoding: "utf8",
+			env: {
+				...process.env,
+				BIN: "atomic",
+				RUNNER_TEMP: "/tmp",
+				CHILDREN: "20",
+				MINUTES: "10",
+				CONTEXT_WINDOW: "65536",
+				BLOCK_MS: "50",
+				STACKS: "",
+				HEAP_HISTORY: "",
+				PROFILE: profile,
+			},
+		});
+		assert.equal(result.status, 0, result.stderr);
+		return result.stdout;
+	};
+	assert.match(argsOf("--profile"), /^--profile$/m);
+	assert.doesNotMatch(argsOf(""), /--profile/);
+});

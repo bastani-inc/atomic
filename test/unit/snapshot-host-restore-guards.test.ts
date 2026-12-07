@@ -103,23 +103,31 @@ describe("restore with --head-must-be", () => {
 		assert.equal(error.expectedGeneration, 3);
 	});
 
-	test("refuses to publish an older generation over the head without --skip-unacknowledged", async () => {
+	test("refuses to publish an older generation over the head unless asked to skip it, by the caller's option name", async () => {
 		const env = await twoGenerations();
 		const callsBefore = env.mock.calls.length;
-		const error = await refusal(() =>
-			restoreSnapshotInternal({
-				cwd: env.sandbox.mount("b"),
-				chain: CHAIN,
-				generation: 1,
-				headMustBe: 2,
-				...env.common,
-			}),
-		);
-		assert.equal(error.code, "chain-conflict");
-		assert.equal(error.conflict, "head-advanced");
-		assert.equal(error.retryable, false);
-		assert.equal(error.headGeneration, 2);
-		assert.match(error.message, /would publish it over head generation 2.*--skip-unacknowledged/u);
+		const refused =
+			'Restoring generation 1 of chain "host-restore" would publish it over head generation 2; nothing was mounted or changed.';
+		for (const [layers, fix] of [
+			[{}, " Pass `skipUnacknowledged: true` to replace that head on purpose."],
+			[{ cli: {} }, " Pass --skip-unacknowledged to replace that head on purpose."],
+		] as const) {
+			const error = await refusal(() =>
+				restoreSnapshotInternal({
+					cwd: env.sandbox.mount("b"),
+					chain: CHAIN,
+					generation: 1,
+					headMustBe: 2,
+					...env.common,
+					...layers,
+				}),
+			);
+			assert.equal(error.code, "chain-conflict");
+			assert.equal(error.conflict, "head-advanced");
+			assert.equal(error.retryable, false);
+			assert.equal(error.headGeneration, 2);
+			assert.equal(error.message, `${refused}${fix}`);
+		}
 		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
 		assert.equal((await head(env)).head?.generation, 2);
 	});

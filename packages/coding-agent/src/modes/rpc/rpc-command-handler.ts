@@ -8,6 +8,7 @@ import type { AgentSessionInternalSurface } from "../../core/agent-session-metho
 import { type AgentSessionRuntime, HOST_STARTED_SESSION } from "../../core/agent-session-runtime.ts";
 import {
 	recordSessionSnapshotCheck,
+	runSessionSnapshotSave,
 	sessionSnapshotWorktree,
 	withholdAddedQuitHooks,
 } from "../../core/agent-session-snapshots.js";
@@ -1275,10 +1276,12 @@ export function createRpcCommandHandler({
 						session,
 						reason === "release" ? "release" : "save",
 						() =>
-							session.snapshots.save({
+							// The session's own save, with errors that name what an RPC client can send.
+							runSessionSnapshotSave(session as unknown as AgentSessionInternalSurface, {
 								reason,
 								stopBackgroundWork: command.stopBackgroundWork,
 								newChain: command.newChain,
+								surface: "rpc",
 							}),
 						(saved) => saved.saved,
 					);
@@ -1319,6 +1322,7 @@ export function createRpcCommandHandler({
 						// reads that chain does releasing the worktree and rolling back again work.
 						const releaseChain = await sessionSaveChain(session);
 						return rollbackSnapshotInternal({
+							surface: "rpc",
 							cwd: runtimeHost.services.cwd,
 							chain: command.chain,
 							defaultChain: session.sessionId || undefined,
@@ -1345,6 +1349,7 @@ export function createRpcCommandHandler({
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
 					const fork = () =>
 						forkSnapshotInternal({
+							surface: "rpc",
 							...(command.fromChain !== undefined ? { fromChain: command.fromChain } : {}),
 							// Without `fromChain` or `newChain`, a fork copies a generation of the session's chain, read from
 							// the same settings, in the session's folder, as the storage it is read from.

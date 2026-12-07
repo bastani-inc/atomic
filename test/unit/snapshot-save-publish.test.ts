@@ -843,7 +843,7 @@ describe("saving after snapshot storage changed", () => {
 		assert.equal(moved.error.code, "base-unavailable");
 		assert.equal(
 			moved.error.message,
-			`This worktree's base "${prepared.base.baseId}" isn't in snapshot storage ${newStorage}: the worktree was set up with ${sandbox.storeUrl}, and its base is still there. Set snapshots.baseStorage (or --base-storage) to ${sandbox.storeUrl} so saves read the base from there, or set snapshots.storage back to it.`,
+			`This worktree's base "${prepared.base.baseId}" isn't in snapshot storage ${newStorage}; the worktree was set up with ${sandbox.storeUrl}. Set the SDK option snapshots.baseStorage (or snapshots.baseStorage in settings.json) to the storage that holds that base (${sandbox.storeUrl}, if it still does) so saves read the base from there, or set the snapshot storage from the SDK option snapshots.storage back to ${sandbox.storeUrl}.`,
 		);
 
 		const readingOldBases = await saveSnapshot({
@@ -853,6 +853,35 @@ describe("saving after snapshot storage changed", () => {
 			env: {},
 		});
 		assert.equal(readingOldBases.saved, true, readingOldBases.saved ? "" : readingOldBases.error.message);
+	});
+
+	test("a worktree whose base is gone from the storage it was set up with too isn't told the base is there", async () => {
+		const sandbox = createSnapshotSandbox("atomic-save-moved-base-gone-");
+		const mock = createMockMount();
+		const common = { snapshots: snapshotSettings(sandbox, mock.controller), agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareTestBase(sandbox, mock.controller);
+		const mount = sandbox.mount("a");
+		const init = await initSnapshotWorktree({ cwd: mount, baseId: prepared.base.baseId, ...common });
+		writeImageBlock(init.imagePath, BLOCK * 4, 0xab);
+		rmSync(join(sandbox.storeDir, "bases", `${prepared.base.baseId}.json`));
+
+		const newStoreDir = join(sandbox.root, "new-store");
+		mkdirSync(newStoreDir, { recursive: true });
+		const newStorage = pathToFileURL(newStoreDir).toString();
+		const moved = await saveSnapshot({
+			cwd: mount,
+			snapshots: { ...common.snapshots, storage: newStorage },
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.equal(moved.saved, false);
+		if (moved.saved) throw new Error("unreachable");
+		assert.equal(moved.error.code, "base-unavailable");
+		assert.doesNotMatch(moved.error.message, /still there/u);
+		assert.ok(
+			moved.error.message.includes(`to the storage that holds that base (${sandbox.storeUrl}, if it still does)`),
+			moved.error.message,
+		);
 	});
 
 	test("a worktree with saved generations names where it last saved, and the base a new chain here needs", async () => {
@@ -883,10 +912,10 @@ describe("saving after snapshot storage changed", () => {
 		assert.equal(
 			moved.error.message,
 			`Chain "${CHAIN}" has no head in snapshot storage ${newStorage}, and this worktree last saved generation 1 of it to ${sandbox.storeUrl}. ` +
-				`To keep saving to that chain, set snapshots.storage back to ${sandbox.storeUrl}, with the snapshots.baseStorage setting you used then, if any. ` +
+				`To keep saving to that chain, set the snapshot storage from the SDK option snapshots.storage back to ${sandbox.storeUrl}, with the base storage it used then, if any. ` +
 				`To start a new chain in ${newStorage} from this worktree instead, Atomic needs its base "${prepared.base.baseId}", which it didn't find in ${newStorage}: ` +
-				"set snapshots.baseStorage (or --base-storage) to the storage that held that base when this worktree last saved, " +
-				"then run `atomic snapshots save --new-chain` (or pass `newChain: true`).",
+				"set the SDK option snapshots.baseStorage (or snapshots.baseStorage in settings.json) to the storage that held " +
+				"that base when this worktree last saved, then pass a new `chain` with the same options.",
 		);
 
 		// The way out it names works: the base storage set to where the base is, then a new chain.
@@ -930,8 +959,8 @@ describe("saving after snapshot storage changed", () => {
 		assert.equal(
 			refused.error.message,
 			`Chain "${CHAIN}" has no head in snapshot storage ${newStorage}, and this worktree last saved generation 1 of it to ${sandbox.storeUrl}. ` +
-				`To keep saving to that chain, set snapshots.storage back to ${sandbox.storeUrl}, with the snapshots.baseStorage setting you used then, if any. ` +
-				`To start a new chain in ${newStorage} from this worktree instead, run \`atomic snapshots save --new-chain\` (or pass \`newChain: true\`); ` +
+				`To keep saving to that chain, set the snapshot storage from the SDK option snapshots.storage back to ${sandbox.storeUrl}, with the base storage it used then, if any. ` +
+				`To start a new chain in ${newStorage} from this worktree instead, pass a new \`chain\` with the same options; ` +
 				`its base "${prepared.base.baseId}" is in ${sandbox.storeUrl}.`,
 		);
 
@@ -945,6 +974,87 @@ describe("saving after snapshot storage changed", () => {
 		});
 		assert.equal(newChain.saved, true, newChain.saved ? "" : newChain.error.message);
 	});
+
+	for (const [surface, override, fixes] of [
+		[
+			"cli",
+			(storage: string) => ({ cli: { storage } }),
+			{
+				keep: "set the snapshot storage from --storage back to",
+				found: "run the save again with --chain <new id> and its other options kept; its base",
+				notFound:
+					"set snapshots.baseStorage (or --base-storage) to the storage that held that base when this worktree last saved, then run the save again with --chain <new id> and its other options kept.",
+				earlier: "Set snapshots.baseStorage (or --base-storage) to",
+			},
+		],
+		[
+			"rpc",
+			(storage: string) => ({ surface: "rpc" as const, rpc: { storage } }),
+			{
+				keep: "set the snapshot storage from the RPC command set_snapshots back to",
+				found: "send set_snapshots with a new `chain`, then save_snapshot again; its base",
+				notFound:
+					"set snapshots.baseStorage in settings.json (or ATOMIC_SNAPSHOTS_BASE_STORAGE) to the storage that held that base when this worktree last saved, then send set_snapshots with a new `chain`, then save_snapshot again.",
+				earlier: "Set snapshots.baseStorage in settings.json (or ATOMIC_SNAPSHOTS_BASE_STORAGE) to",
+			},
+		],
+	] as const) {
+		test(`after a storage change, the refusals name the ${surface} caller's way to a new chain and to the base storage`, async () => {
+			const sandbox = createSnapshotSandbox(`atomic-save-moved-${surface}-`);
+			const mock = createMockMount();
+			const common = { snapshots: snapshotSettings(sandbox, mock.controller), agentDir: sandbox.agentDir, env: {} };
+			const prepared = await prepareTestBase(sandbox, mock.controller);
+			const newStoreDir = join(sandbox.root, "new-store");
+			mkdirSync(newStoreDir, { recursive: true });
+			const newStorage = pathToFileURL(newStoreDir).toString();
+
+			// A worktree set up with the first storage, before it ever saved: its base is still there.
+			const fresh = sandbox.mount("fresh");
+			await initSnapshotWorktree({ cwd: fresh, baseId: prepared.base.baseId, ...common });
+			// The SDK layer outranks the command line's, so the storage the setup used leaves it.
+			const { storage: _setupStorage, ...withoutStorage } = common.snapshots;
+			// The new storage comes from this caller's own override, which wins over the settings it would otherwise read.
+			const earlier = await saveSnapshotInternal({
+				cwd: fresh,
+				...common,
+				snapshots: withoutStorage,
+				...override(newStorage),
+			});
+			assert.equal(earlier.saved, false);
+			if (earlier.saved) throw new Error("unreachable");
+			assert.ok(earlier.error.message.includes(fixes.earlier), earlier.error.message);
+			assert.ok(
+				earlier.error.message.endsWith(`, or ${fixes.keep} ${sandbox.storeUrl}.`),
+				`${earlier.error.message}\nexpected to end with: , or ${fixes.keep} ${sandbox.storeUrl}.`,
+			);
+
+			const mount = sandbox.mount("a");
+			const init = await initSnapshotWorktree({ cwd: mount, baseId: prepared.base.baseId, ...common });
+			writeImageBlock(init.imagePath, BLOCK * 4, 0xab);
+			const first = await saveSnapshot({ cwd: mount, chain: CHAIN, ...common });
+			assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+			writeImageBlock(init.imagePath, BLOCK * 5, 0xcd);
+			for (const [baseStorage, fix] of [
+				[undefined, fixes.notFound],
+				[sandbox.storeUrl, fixes.found],
+			] as const) {
+				const refused = await saveSnapshotInternal({
+					cwd: mount,
+					chain: CHAIN,
+					...common,
+					snapshots: { ...withoutStorage, ...(baseStorage ? { baseStorage } : {}) },
+					...override(newStorage),
+				});
+				assert.equal(refused.saved, false);
+				if (refused.saved) throw new Error("unreachable");
+				assert.equal(refused.error.code, "chain-conflict");
+				assert.ok(refused.error.message.includes(`${fixes.keep} ${sandbox.storeUrl},`), refused.error.message);
+				assert.ok(refused.error.message.includes(fix), refused.error.message);
+				assert.doesNotMatch(refused.error.message, surface === "cli" ? /newChain/u : /--new-chain|--base-storage/u);
+				assert.doesNotMatch(refused.error.message, /atomic snapshots save --new-chain/u);
+			}
+		});
+	}
 
 	test("a base record without its data object doesn't count as the base being there", async () => {
 		const sandbox = createSnapshotSandbox("atomic-save-moved-base-data-gone-");

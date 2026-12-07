@@ -206,7 +206,7 @@ export async function lockRestoreSlot(
  * Moves `from` to `to` only while nothing is at `to`: `false`, with nothing moved, when something is there. Throws
  * `io` when the file system can't move without replacing, so a caller never falls back to a replacing rename.
  */
-export async function moveNoReplace(from: string, to: string): Promise<boolean> {
+export async function moveNoReplace(from: string, to: string, force?: string): Promise<boolean> {
 	try {
 		return await nativeRestoreSlot().renameNoReplaceAsync(from, to);
 	} catch (error) {
@@ -214,7 +214,7 @@ export async function moveNoReplace(from: string, to: string): Promise<boolean> 
 			code: "io",
 			message:
 				`Can't move "${from}" to "${to}" without risking replacing a file there: ${error instanceof Error ? error.message : String(error)}. ` +
-				"Keep snapshots.imageDir on a local file system (ext4, XFS, APFS or NTFS), or pass --force (force: true) to replace what is at the target.",
+				`Keep snapshots.imageDir on a local file system (ext4, XFS, APFS or NTFS)${force !== undefined ? `, or pass ${force} to replace what is at the target` : ""}.`,
 			retryable: false,
 			cause: error,
 		});
@@ -225,8 +225,8 @@ export async function moveNoReplace(from: string, to: string): Promise<boolean> 
  * Moves a file Atomic just wrote to `to` without replacing anything there: `false`, with nothing moved, when something
  * is there. Retried on Windows while another program holds the new file open.
  */
-export async function publishNewFile(from: string, to: string, signal?: AbortSignal): Promise<boolean> {
-	return await retryWhileWindowsHoldsNewFile(from, to, () => moveNoReplace(from, to), signal);
+export async function publishNewFile(from: string, to: string, signal?: AbortSignal, force?: string): Promise<boolean> {
+	return await retryWhileWindowsHoldsNewFile(from, to, () => moveNoReplace(from, to, force), signal);
 }
 
 /**

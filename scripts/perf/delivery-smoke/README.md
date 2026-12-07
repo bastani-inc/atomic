@@ -176,7 +176,7 @@ The `--out` folder holds the verdict and the records behind it:
 | `minutes.jsonl` | One line a minute: live subagents, requests, notice and search latencies, and tool errors with samples |
 | `probe.jsonl` | One line a minute for each Atomic process: event-loop delay, memory, and, for the engine, the heap after a full collection |
 | `threads.jsonl` | The engine's CPU seconds for each thread, every 5 seconds: by thread name on Linux, and as `MAIN` and `other` on macOS and Windows |
-| `event-loop-blocks.jsonl` | Atomic's own event-loop log: each process's start, and any stall of 50 ms or longer, or of `--block-ms`. With `--stacks`, each stall also lists its busiest sampled frames as `hotFrames`: few or none for a stall with few samples, and none when a process's start record says `stacks` is `unavailable` |
+| `event-loop-blocks.jsonl` | Atomic's own event-loop log: each process's start, and any stall of 50 ms or longer, or of `--block-ms`. With `--stacks`, each stall also lists its busiest sampled frames as `hotFrames`: few or none for a stall with few samples, and none when a process's start record says `stacks` is `unavailable`. With `--profile`, each process also logs a `profile` line for each window of profiler samples, up to 5 seconds long, with the frames it spent the most time in, by self time and inclusive |
 | `screens.txt` | The terminal at launch, after the steers, and at the end |
 | `import.log` | The output of each saved-session import |
 | `events.jsonl` | Launches and errors of the scripted model server |

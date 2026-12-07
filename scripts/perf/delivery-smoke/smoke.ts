@@ -98,6 +98,11 @@ Options:
                     logs each stall's busiest sampled frames as hotFrames; a stall with few samples lists few or
                     none. Each process's start line says stacks "profiler", or "unavailable" when its runtime has
                     no profiler (default off, as the nightly runs)
+  --profile         Also --stacks, and each Atomic process logs a profile line to event-loop-blocks.jsonl for each
+                    window of profiler samples, up to 5 s long (a stall can end one sooner): the frames its CPU
+                    profiler sampled most, by self time and inclusive, whether or not they stalled the event loop.
+                    Needs an Atomic that writes them (ATOMIC_EVENT_LOOP_PROFILE_SUMMARY); an older one writes none
+                    (default off)
   --seed N          Seed for the imported history and the model's choices, 0-2147483647 (default 1)
   --keep            Keep the run's temporary folder (the Atomic home and the imported sessions)
   -h, --help        Show this help
@@ -112,6 +117,7 @@ interface Options {
 	readonly heapHistory: string | undefined;
 	readonly blockMs: number;
 	readonly stacks: boolean;
+	readonly profile: boolean;
 	readonly seed: number;
 	readonly keep: boolean;
 }
@@ -123,11 +129,13 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 	const values = new Map<string, string>();
 	let keep = false;
 	let stacks = false;
+	let profile = false;
 	for (let index = 0; index < argv.length; index++) {
 		const arg = argv[index] ?? "";
-		if (arg === "--keep" || arg === "--stacks") {
+		if (arg === "--keep" || arg === "--stacks" || arg === "--profile") {
 			if (arg === "--keep") keep = true;
-			else stacks = true;
+			else if (arg === "--stacks") stacks = true;
+			else profile = true;
 			continue;
 		}
 		const valued = [
@@ -165,7 +173,8 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		contextWindow: integer("context-window", 65_536, 32_768, 10_000_000),
 		heapHistory: values.has("heap-history") ? resolve(values.get("heap-history") as string) : undefined,
 		blockMs: integer("block-ms", 50, 10, 1000),
-		stacks,
+		stacks: stacks || profile,
+		profile,
 		seed: integer("seed", 1, 0, 2 ** 31 - 1),
 		keep,
 	};
@@ -455,6 +464,7 @@ const pty = startPty({
 		// Each Atomic process writes a "start" record here: the engine check counts the engine's.
 		ATOMIC_EVENT_LOOP_BLOCK_MS: String(options.blockMs),
 		ATOMIC_EVENT_LOOP_BLOCK_STACKS: options.stacks ? "1" : "0",
+		...(options.profile ? { ATOMIC_EVENT_LOOP_PROFILE_SUMMARY: "1" } : {}),
 		ATOMIC_EVENT_LOOP_BLOCK_LOG: join(out, "event-loop-blocks.jsonl"),
 		TERM: "xterm-256color",
 		COLORTERM: "truecolor",

@@ -280,7 +280,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 				error.message ===
 					`An earlier restore into "${env.imageB}" was interrupted. The image at that path is the restored generation 2 ` +
 						`of chain "${CHAIN}", changed since that restore placed it; your previous image is kept at "${backup}". Keep ` +
-						`the one you want at "${env.imageB}", delete the other, then retry, or pass --force (force: true) to restore ` +
+						`the one you want at "${env.imageB}", delete the other, then retry, or pass \`force: true\` to restore ` +
 						`over "${env.imageB}" and delete "${backup}".`,
 		);
 		assert.deepEqual(blockOf(env.imageB, BLOCK * 5), Buffer.alloc(BLOCK, 0x55));
@@ -444,7 +444,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 				error.message ===
 					`An earlier restore into "${env.imageB}" was interrupted. The image at that path is the restored generation 2 ` +
 						`of chain "${CHAIN}", or a file that appeared there; your previous image is kept at "${backup}". Keep ` +
-						`the one you want at "${env.imageB}", delete the other, then retry, or pass --force (force: true) to restore ` +
+						`the one you want at "${env.imageB}", delete the other, then retry, or pass \`force: true\` to restore ` +
 						`over "${env.imageB}" and delete "${backup}".`,
 		);
 		assert.equal(readFileSync(env.imageB, "utf8"), "another program's file\n");

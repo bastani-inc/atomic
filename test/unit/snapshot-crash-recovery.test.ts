@@ -15,6 +15,7 @@ import {
 	resolveWorktreeStateDir,
 	restoreSnapshot,
 	restoreSnapshotInternal,
+	rollbackSnapshotInternal,
 	saveSnapshot,
 	saveSnapshotInternal,
 	snapshotHead,
@@ -313,7 +314,7 @@ describe("mounting a fresh image over a folder that has files", () => {
 		const busy = env.sandbox.mount("busy");
 		mkdirSync(busy, { recursive: true });
 		writeFileSync(join(busy, "notes.txt"), "keep me");
-		const notEmpty = `The folder "${busy}" is not empty (notes.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force (force: true in the SDK) to mount over it anyway.`;
+		const notEmpty = `The folder "${busy}" is not empty (notes.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass \`force: true\` to mount over it anyway.`;
 
 		await assert.rejects(
 			initSnapshotWorktree({ cwd: busy, baseId: env.prepared.base.baseId, chain: "other", ...env.common }),
@@ -322,6 +323,18 @@ describe("mounting a fresh image over a folder that has files", () => {
 		await assert.rejects(
 			restoreSnapshot({ cwd: busy, chain: CHAIN, ...env.common }),
 			(error) => isSnapshotError(error) && error.code === "target-not-empty" && error.message === notEmpty,
+		);
+		const notEmptyHead = `The folder "${busy}" is not empty (notes.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one`;
+		await assert.rejects(
+			restoreSnapshotInternal({ cwd: busy, chain: CHAIN, ...env.common, cli: {} }),
+			(error) =>
+				isSnapshotError(error) && error.message === `${notEmptyHead}, or pass --force to mount over it anyway.`,
+			"the command line names its flag",
+		);
+		await assert.rejects(
+			rollbackSnapshotInternal({ cwd: busy, chain: CHAIN, generation: 1, ...env.common, surface: "rpc" }),
+			(error) => isSnapshotError(error) && error.message === `${notEmptyHead}.`,
+			"rollback_snapshot has no force option, so RPC is told none",
 		);
 		assert.equal(readFileSync(join(busy, "notes.txt"), "utf8"), "keep me");
 

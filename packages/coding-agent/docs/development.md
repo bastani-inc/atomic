@@ -71,6 +71,7 @@ The following table describes each record type in `event-loop-blocks.jsonl`:
 | `start` | When monitoring starts | `at`, `role`, `pid`, `runtime` (`"node"` or `"bun"`), `thresholdMs`, and `stacks` (`"profiler"`, `"disabled"`, or `"unavailable"` if the inspector can't connect). |
 | `block` | After each stall at or above `thresholdMs` | `at` (when the event loop was due to respond), `role`, `pid`, `durationMs`, `thresholdMs`, `samples`, `hotFrames` (up to 10 most specific functions first), and `stacks` (up to 3 most common stacks, trimmed to the first 12 and last 12 frames). |
 | `delay` | When ready for input (`startup`), when starting to quit (`session`), and on exit (`shutdown`) | `at`, `role`, `pid`, `phase` (`"startup"`, `"session"`, or `"shutdown"`), `durationMs`, `ticks`, `p50Ms`, `p99Ms`, and `maxMs`. |
+| `profile` | Every 5 seconds, with `ATOMIC_EVENT_LOOP_PROFILE_SUMMARY=1` and stacks on | `at`, `role`, `pid`, `durationMs`, `samples`, `idleSamples`, `selfFrames` (the 40 functions most samples were in; a built-in function also names its nearest caller with a source location), and `totalFrames` (the 40 functions most samples were in or under). |
 
 Quit Atomic cleanly, close the terminal or console window, or sign out of Windows so the final `shutdown` delay summary flushes to disk. Block records contain function names and source paths—never prompts or message text. Atomic never trims `event-loop-blocks.jsonl`, so delete it before reproducing a fresh issue.
 
@@ -83,6 +84,12 @@ ATOMIC_EVENT_LOOP_BLOCK_MS=100 ATOMIC_EVENT_LOOP_BLOCK_STACKS=0 atomic
 ```
 
 In delay-only mode, `start` records report `stacks: "disabled"` and `block` records have zero samples, while Atomic still records every stall duration and delay summary.
+
+Stalls show only work that holds the event loop at least `ATOMIC_EVENT_LOOP_BLOCK_MS`. A busy process can spend most of its time in many shorter tasks, which no `block` record shows. To see where all of that time goes, also set `ATOMIC_EVENT_LOOP_PROFILE_SUMMARY=1`. Atomic then writes a `profile` record for every 5 seconds of samples, whether or not the loop stalled:
+
+```bash
+ATOMIC_EVENT_LOOP_BLOCK_MS=100 ATOMIC_EVENT_LOOP_PROFILE_SUMMARY=1 atomic
+```
 
 ## Capture terminal rendering diagnostics
 

@@ -121,7 +121,7 @@ const THROWN_REFUSALS = [
 	{
 		code: "target-not-empty",
 		message:
-			'The folder "/work/repo" is not empty (my-work.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force (force: true in the SDK) to mount over it anyway.',
+			'The folder "/work/repo" is not empty (my-work.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force to mount over it anyway.',
 	},
 ] as const;
 
@@ -171,17 +171,13 @@ describe("atomic snapshots restore and rollback refusals", () => {
 	/** How each command words the engine's force advice: only its own flag, and the command that was run. */
 	const onCommandLine: Readonly<Record<string, (message: string) => string>> = {
 		restore: (message) =>
-			message
-				.replace(" (force: true in the SDK)", "")
-				.replace("`atomic snapshots restore --force`", "`atomic snapshots restore --chain c1 --force`"),
+			message.replace("`atomic snapshots restore --force`", "`atomic snapshots restore --chain c1 --force`"),
 		rollback: (message) =>
-			message
-				.replace(" (force: true in the SDK)", "")
-				.replace(
-					"`atomic snapshots restore --force`",
-					"`atomic snapshots rollback --chain c1 --generation 1 --force`",
-				),
-		init: (message) => message.replace(", or pass --force (force: true in the SDK) to mount over it anyway.", "."),
+			message.replace(
+				"`atomic snapshots restore --force`",
+				"`atomic snapshots rollback --chain c1 --generation 1 --force`",
+			),
+		init: (message) => message.replace(", or pass --force to mount over it anyway.", "."),
 	};
 
 	for (const command of [
@@ -453,16 +449,16 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		const folder = join(tempDir, "with-work");
 		await mkdir(folder);
 		await writeFile(join(folder, "my-work.txt"), "keep me\n");
-		await assert.rejects(assertMountPointEmptyBeforeFreshMount(folder), (error: unknown) => {
+		await assert.rejects(assertMountPointEmptyBeforeFreshMount(folder, { surface: "cli" }), (error: unknown) => {
 			assert.ok(error instanceof SnapshotError);
 			assert.equal(error.code, "target-not-empty");
 			assert.equal(
 				error.message,
-				`The folder "${folder}" is not empty (my-work.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force (force: true in the SDK) to mount over it anyway.`,
+				`The folder "${folder}" is not empty (my-work.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force to mount over it anyway.`,
 			);
 			return true;
 		});
-		await assert.doesNotReject(assertMountPointEmptyBeforeFreshMount(join(tempDir, "missing")));
+		await assert.doesNotReject(assertMountPointEmptyBeforeFreshMount(join(tempDir, "missing"), { surface: "cli" }));
 	});
 
 	it.skipIf(process.platform === "win32")(

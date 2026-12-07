@@ -151,27 +151,42 @@ describe("restore re-checks the worktree right before replacing it", () => {
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 8), Buffer.alloc(BLOCK, 0xd8));
 	}, 120_000);
 
-	test("keeps a file that appeared at the target while the image was being staged", async () => {
-		const env = await savedChain();
-		const mountC = env.sandbox.mount("c");
-		const stateDir = await stateDirOf(env.sandbox, mountC);
-		const target = join(stateDir, `worktree${imageExtensionForFormat(platformImageFormat())}`);
-		env.hooks.onUnmount = (mountPoint) => {
-			if (mountPoint === mountC) writeFileSync(target, "someone else's file");
-		};
-		await assert.rejects(
-			restoreSnapshot({ cwd: mountC, chain: CHAIN, ...env.common }),
-			(error) =>
-				isSnapshotError(error) &&
-				error.code === "chain-conflict" &&
-				error.retryable === false &&
-				error.message ===
-					`A local file appeared at "${target}" during restore staging; keeping it unchanged. Pass --force (force: true) to replace it.`,
-		);
-		assert.equal(readFileSync(target, "utf8"), "someone else's file");
-		assert.deepEqual(
-			readdirSync(stateDir).filter((name) => name.startsWith(".atomic-restore-stage-")),
-			[],
-		);
-	}, 120_000);
+	for (const [surface, fix] of [
+		["sdk", " Pass `force: true` to replace it."],
+		["cli", " Pass --force to replace it."],
+		["rpc", ""],
+	] as const) {
+		test(`keeps a file that appeared at the target while the image was being staged, naming the caller's force option (${surface})`, async () => {
+			const env = await savedChain();
+			const mountC = env.sandbox.mount("c");
+			const stateDir = await stateDirOf(env.sandbox, mountC);
+			const target = join(stateDir, `worktree${imageExtensionForFormat(platformImageFormat())}`);
+			env.hooks.onUnmount = (mountPoint) => {
+				if (mountPoint === mountC) writeFileSync(target, "someone else's file");
+			};
+			const restore =
+				surface === "sdk"
+					? restoreSnapshot({ cwd: mountC, chain: CHAIN, ...env.common })
+					: restoreSnapshotInternal({
+							cwd: mountC,
+							chain: CHAIN,
+							...env.common,
+							...(surface === "cli" ? { cli: {} } : { surface }),
+						});
+			await assert.rejects(
+				restore,
+				(error) =>
+					isSnapshotError(error) &&
+					error.code === "chain-conflict" &&
+					error.retryable === false &&
+					error.message ===
+						`A local file appeared at "${target}" during restore staging; keeping it unchanged.${fix}`,
+			);
+			assert.equal(readFileSync(target, "utf8"), "someone else's file");
+			assert.deepEqual(
+				readdirSync(stateDir).filter((name) => name.startsWith(".atomic-restore-stage-")),
+				[],
+			);
+		}, 120_000);
+	}
 });
