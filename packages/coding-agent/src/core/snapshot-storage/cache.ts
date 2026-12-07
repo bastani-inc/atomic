@@ -38,6 +38,7 @@ import {
 	objectStored,
 	readExactSize,
 	readFileRangeVerified,
+	readOpenFileOfSize,
 	sha256Bytes,
 	syncDirectoryBestEffort,
 	verifyFileIntegrity,
@@ -368,7 +369,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 
 	/** Reads a kept entry that must be `sizeBytes` long, never holding more of it than that and one byte. */
 	private async readKept(path: string, key: string, sizeBytes: number): Promise<Buffer> {
-		const handle = await open(path, "r");
+		const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
 		try {
 			const kept = (await handle.stat()).size;
 			if (kept !== sizeBytes) throw objectSizeMismatch(this.url, key, sizeBytes, kept);
@@ -535,20 +536,39 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		}
 		const sync = options?.sync !== false;
 		const result = await this.withCachedFile(key, digest, options?.signal, options?.sizeBytes, async (path) => {
-			const destDir = dirname(destPath);
-			await mkdir(destDir, { recursive: true });
 			const sizeBytes = options?.sizeBytes;
 			if (sizeBytes !== undefined) {
-				const kept = (await lstat(path)).size;
-				if (kept !== sizeBytes) throw objectSizeMismatch(this.url, key, sizeBytes, kept);
+				// A read that names a size copies exactly that many bytes through one descriptor, so a kept copy replaced or
+				// grown since it was checked can't pass, and nothing past the size is read.
+				const handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+				try {
+					const kept = (await handle.stat()).size;
+					if (kept !== sizeBytes) throw objectSizeMismatch(this.url, key, sizeBytes, kept);
+					await writeStreamToFileAtomic(
+						readOpenFileOfSize(handle, sizeBytes, this.url, key, options?.signal),
+						destPath,
+						{
+							expectedSha256: digest,
+							expectedSize: sizeBytes,
+							storageUrl: this.url,
+							key,
+							sync,
+							signal: options?.signal,
+						},
+					);
+				} finally {
+					await handle.close();
+				}
+				return true;
 			}
+			const destDir = dirname(destPath);
+			await mkdir(destDir, { recursive: true });
 			// Reflink or copy beside destPath, verify the copy itself, then rename: destPath only ever holds verified bytes.
 			const tempDest = join(destDir, `.atomic-cache-copy-${randomUUID()}`);
 			try {
 				await copyFile(path, tempDest, constants.COPYFILE_FICLONE).catch(() => copyFile(path, tempDest));
 				await verifyFileIntegrity(tempDest, {
 					expectedSha256: digest,
-					expectedSize: options?.sizeBytes,
 					storageUrl: this.url,
 					key,
 					signal: options?.signal,

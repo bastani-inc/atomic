@@ -14,7 +14,10 @@ import { EncryptedSnapshotObjectStore } from "../../packages/coding-agent/src/co
 import { SnapshotStoreError } from "../../packages/coding-agent/src/core/snapshot-storage/errors.js";
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import { sha256Bytes } from "../../packages/coding-agent/src/core/snapshot-storage/stream-utils.js";
-import { dataObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+import {
+	dataObjectKey,
+	type SnapshotObjectStore,
+} from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 
 /** Runs once a `stat` of a path has answered, before the caller goes on. */
 const fsHooks = vi.hoisted(() => ({ afterStat: undefined as ((path: string) => Promise<void>) | undefined }));
@@ -199,5 +202,31 @@ describe("a read that names the object's size", () => {
 		}
 		assert.deepEqual(await readdir(out), []);
 		assert.equal((await cached.cacheStats()).files, 0, "nothing was read into the cache");
+	});
+
+	test("the object cache never hands a read that names a size the download of one that doesn't", async () => {
+		const { dir, store, bytes, sha, key, out } = await storedObject();
+		const asked: (number | undefined)[] = [];
+		let release = () => {};
+		const held = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const gated: SnapshotObjectStore = Object.assign(Object.create(store) as SnapshotObjectStore, {
+			getToFile: async (...args: Parameters<SnapshotObjectStore["getToFile"]>) => {
+				asked.push(args[2]?.sizeBytes);
+				await held;
+				return store.getToFile(...args);
+			},
+		});
+		const cached = new CachedSnapshotObjectStore(gated, { cacheDir: join(dir, "cache"), cacheMaxBytes: 1024 * 1024 });
+		const unsized = cached.get(key, { expectedSha256: sha });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		const sized = cached.getToFile(key, join(out, "object"), { expectedSha256: sha, sizeBytes: bytes.length });
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		release();
+		assert.deepEqual(await unsized, new Uint8Array(bytes));
+		assert.equal(await sized, true);
+		assert.deepEqual(asked, [undefined, bytes.length], "the sized read started its own download, held to its size");
+		assert.deepEqual(await readFile(join(out, "object")), bytes);
 	});
 });
