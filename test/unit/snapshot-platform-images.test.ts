@@ -55,6 +55,7 @@ import {
 	platformImageFormat,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
+	CHECKPOINT_BINDING_FILENAME,
 	readChainMarker,
 	readRestoreMarker,
 	resolveWorktreeStateDir,
@@ -365,7 +366,17 @@ describe("turn-end saves on macOS", () => {
 				assert.ok(writtenBeforeSave >= 20, `the writer wrote only ${writtenBeforeSave} files`);
 				const saved = await turnEnd();
 				assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
-				if (saved.saved) assert.equal(saved.engine, "metadata-only");
+				if (saved.saved) {
+					assert.equal(saved.engine, "metadata-only");
+					// The save keeps its clone of the image, bound to the head it published, for the next save to diff against.
+					const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, worktree);
+					const binding = JSON.parse(readFileSync(join(stateDir, CHECKPOINT_BINDING_FILENAME), "utf8")) as {
+						readonly snapshotId: string;
+						readonly parent: string;
+					};
+					assert.equal(binding.snapshotId, saved.snapshotId);
+					assert.ok(existsSync(join(stateDir, binding.parent)), binding.parent);
+				}
 			} finally {
 				writer.kill();
 				await new Promise((settle) => writer.once("exit", settle));
