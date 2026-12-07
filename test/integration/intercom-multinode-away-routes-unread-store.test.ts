@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { afterAll, beforeAll, test, vi } from "vitest";
+import { queryIntercomBroker } from "../../packages/intercom/broker/control.js";
+import {
+	BROKER_STORE_OPEN_DELAY_ENV,
+	BROKER_STORE_PREPARATION_WAIT_ENV,
+} from "../../packages/intercom/broker/crash-points.js";
+import { BROKER_LEASE_RENEW_INTERVAL_MS } from "../../packages/intercom/broker/multinode-state-store.js";
+import { getBrokerAwayAsksPath } from "../../packages/intercom/broker/paths.js";
+import { getJitiCliPath } from "../../packages/intercom/broker/spawn.js";
+import {
+	TWO_BROKER_HARNESS_START_TIMEOUT_MS,
+	type TwoBrokerClient,
+	TwoBrokerHarness,
+} from "../helpers/intercom-two-broker-harness.js";
+
+const extensionDir = resolve(import.meta.dirname, "../../packages/intercom");
+const WAIT = { timeout: 15_000, interval: 50 };
+
+let harness: TwoBrokerHarness;
+
+beforeAll(async () => {
+	harness = await TwoBrokerHarness.start();
+}, TWO_BROKER_HARNESS_START_TIMEOUT_MS);
+
+afterAll(() => harness?.cleanup(), TWO_BROKER_HARNESS_START_TIMEOUT_MS);
+
+test(
+	"restarting broker with an unread durable away-ask file does not retire predecessor or advertise home lease, keeping peer replies retryable until readable (#4997)",
+	async () => {
+		const askId = randomUUID();
+		const group = `g-${randomUUID().slice(0, 8)}`;
+		const outcomes: string[] = [];
+		const watch = (client: TwoBrokerClient) => {
+			client.client.on("message", (_from: unknown, msg: { replyTo?: string; replyError?: string }) => {
+				if (msg.replyTo === askId) outcomes.push(msg.replyError === undefined ? "reply" : "failed");
+			});
+		};
+		const asker = await harness.connect("b", `asker-${randomUUID().slice(0, 8)}`, { group, beforeConnect: watch });
+		const recipient = await harness.connect("b", `recipient-${randomUUID().slice(0, 8)}`, { group });
+		const ids = { asker: asker.sessionId, recipient: recipient.sessionId };
+		const sent = await asker.client.send(ids.recipient, { messageId: askId, text: "q?", expectsReply: true });
+		assert.equal(sent.delivered, true, sent.reason);
+		await vi.waitFor(() => assert.equal(recipient.messagesWithId(askId).length, 1), WAIT);
+
+		await harness.stopBroker("b", "SIGKILL");
+		const askerOnA = await harness.connect("a", asker.name, {
+			group,
+			returnAddress: asker.returnAddress,
+			preferredSessionId: ids.asker,
+			beforeConnect: watch,
+		});
+		const recipientOnA = await harness.connect("a", recipient.name, {
+			group,
+			returnAddress: recipient.returnAddress,
+			preferredSessionId: ids.recipient,
+		});
+		assert.deepEqual({ asker: askerOnA.sessionId, recipient: recipientOnA.sessionId }, ids);
+
+		// Age broker b's crashed membership lease past BROKER_UNRESPONSIVE_AFTER_MS without sleeping 20 s.
+		const shared = await harness.openSharedStorage("a");
+		const leasesBefore = await shared.all<{ key: string; subject_json: string }>(
+			"SELECT key, subject_json FROM mn_intercom_leases WHERE kind = 'broker' AND holder_id IS NOT NULL",
+		);
+		const crashedB = leasesBefore.find((row) => {
+			const parsed = JSON.parse(row.subject_json) as { instanceKey?: string };
+			return parsed.instanceKey?.endsWith(harness.socketPath("b"));
+		});
+		assert.ok(crashedB !== undefined, "crashed broker b lease exists");
+		await shared.run(
+			"UPDATE mn_intercom_leases SET renewed_at = renewed_at - ? WHERE kind = 'broker' AND key = ?",
+			2 * BROKER_LEASE_RENEW_INTERVAL_MS,
+			crashedB.key,
+		);
+
+		// Lock broker b's away-asks.sqlite exclusively and start broker b with a 500 ms preparation wait so
+		// prepareStores() times out and openDeliveredMessages() falls back to memory without reading disk routes.
+		const lock = new DatabaseSync(getBrokerAwayAsksPath(harness.agentDir("b")));
+		lock.exec("BEGIN EXCLUSIVE");
+		const fallbackBroker = spawn(
+			process.execPath,
+			[getJitiCliPath(extensionDir), join(extensionDir, "broker/broker.ts")],
+			{
+				env: {
+					...process.env,
+					ATOMIC_CODING_AGENT_DIR: harness.agentDir("b"),
+					[BROKER_STORE_OPEN_DELAY_ENV]: "0",
+					[BROKER_STORE_PREPARATION_WAIT_ENV]: "500",
+				},
+				stdio: "ignore",
+			},
+		);
+		try {
+			await vi.waitFor(async () => {
+				assert.equal(fallbackBroker.exitCode, null, "fallback broker exited unexpectedly");
+				const status = await queryIntercomBroker(harness.agentDir("b"));
+				assert.equal(status.state, "running");
+				// Must settle to "unavailable" rather than "on" while away-asks.sqlite is unread on disk.
+				assert.notEqual(status.report.multiNode.status, "starting");
+				assert.equal(
+					status.report.multiNode.status,
+					"unavailable",
+					`expected unavailable with unread away-asks.sqlite, got ${JSON.stringify(status.report.multiNode)}`,
+				);
+			}, WAIT);
+
+			// Crashed predecessor's lease is still untouched and peer replies stay retryable route_unavailable.
+			const leasesDuring = await shared.all<{ key: string }>(
+				"SELECT key FROM mn_intercom_leases WHERE kind = 'broker' AND holder_id IS NOT NULL",
+			);
+			assert.ok(
+				leasesDuring.some((row) => row.key === crashedB.key),
+				"crashed broker lease was not retired",
+			);
+			const refused = await recipientOnA.client.send(ids.asker, {
+				text: "answer-during-unread",
+				replyTo: askId,
+				requirePendingReply: true,
+				expectedRecipientId: ids.asker,
+			});
+			assert.equal(refused.delivered, false);
+			assert.equal(refused.reasonCode, "route_unavailable", refused.reason);
+			assert.deepEqual(outcomes, []);
+		} finally {
+			fallbackBroker.kill("SIGKILL");
+			await new Promise<void>((resolveExit) => {
+				if (fallbackBroker.exitCode !== null || fallbackBroker.signalCode !== null) resolveExit();
+				else fallbackBroker.once("close", () => resolveExit());
+			});
+			lock.exec("ROLLBACK");
+			lock.close();
+		}
+
+		// Once the file lock clears and broker b restarts cleanly, it reads away-asks.sqlite, publishes the route,
+		// retires the crashed lease, and the reply delivers immediately.
+		await harness.startBroker("b");
+		const replied = await recipientOnA.client.send(ids.asker, {
+			text: "answer-after-clean-restart",
+			replyTo: askId,
+			requirePendingReply: true,
+			expectedRecipientId: ids.asker,
+		});
+		assert.equal(replied.delivered, true, replied.reason);
+		await vi.waitFor(() => assert.deepEqual(outcomes, ["reply"]), WAIT);
+		for (const client of [recipientOnA, askerOnA]) await harness.disconnect(client);
+	},
+	TWO_BROKER_HARNESS_START_TIMEOUT_MS + 30_000,
+);

@@ -377,3 +377,139 @@ test("transient database errors during reply route authorization refuse as retry
 	assert.equal(reasonOf(outD), UNAUTHORIZED_REPLY_REASON);
 	assert.deepEqual(messageFrames(localAsker, forged.id), []);
 });
+
+test("healthy peer refuses reply as retryable route_unavailable after a one-off runtime away-route write failure, then delivers once automatic retry publishes (#4997)", async () => {
+	const [a, b] = await cluster(2);
+	const asker = await a!.connect("asker-on-peer");
+	const replier = await a!.connect("replier-on-peer");
+	const bystander = await a!.connect("bystander-on-peer");
+	const ask = message({ content: { text: "legitimate ask originating before the sessions moved" } });
+	const question = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: ask.id };
+	b!.pendingQuestions.keepDormant([question], asker.registrationReturnAddress, () => true);
+
+	const routes = b!.opened.state.pendingAsks;
+	const origRecord = routes.record.bind(routes);
+	let failOnce = true;
+	Object.assign(routes, {
+		record: async (arg: Parameters<typeof origRecord>[0]) => {
+			if (arg.messageId === ask.id && failOnce) {
+				failOnce = false;
+				throw new Error("one-off away-route write failure");
+			}
+			return origRecord(arg);
+		},
+	});
+
+	await b!.router.publishAwayRoutes([question]);
+	assert.equal(failOnce, false);
+	assert.equal(b!.pendingQuestions.isDormant(question), true);
+
+	// While broker b still holds the unpublished ask, peer broker a must refuse as retryable route_unavailable,
+	// never permanent UNAUTHORIZED_REPLY_REASON and never delivering the reply.
+	const before = message({ replyTo: ask.id, content: { text: "before-retry" } });
+	a!.send(replier, asker.info.id, before, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	const failed = await waitFor(() => outcomeOf(replier, before.id));
+	assert.equal(failed.type, "delivery_failed");
+	assert.equal(failed.type === "delivery_failed" && failed.routeUnavailable, true, reasonOf(failed));
+	assert.notEqual(reasonOf(failed), UNAUTHORIZED_REPLY_REASON);
+	assert.deepEqual(messageFrames(asker, before.id), []);
+
+	// Automatic bounded backoff retry publishes the ask without any manual re-call or new registration.
+	await vi.waitFor(
+		async () => {
+			assert.equal(b!.pendingQuestions.isDormant(question), false, "automatic retry publishes the ask");
+			const match = await routes.matchesReply({
+				replySenderSessionId: replier.info.id,
+				replyTargetSessionId: asker.info.id,
+				replyTo: ask.id,
+			});
+			assert.equal(match.status, "match");
+		},
+		{ timeout: CROSS_NODE_WAIT_MS, interval: 50 },
+	);
+
+	// Once published, the same reply succeeds and delivers once.
+	const after = message({ replyTo: ask.id, content: { text: "after-retry" } });
+	a!.send(replier, asker.info.id, after, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	await waitFor(() => messageFrames(asker, after.id)[0]);
+	a!.router.received(asker, after.id);
+	const delivered = await waitFor(() => outcomeOf(replier, after.id));
+	assert.equal(delivered.type, "delivered", reasonOf(delivered));
+
+	// With broker b's unpublished flag cleared, an unauthorized bystander receives permanent UNAUTHORIZED_REPLY_REASON.
+	const forged = message({ replyTo: ask.id, content: { text: "forged" } });
+	a!.send(bystander, asker.info.id, forged, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	const refused = await waitFor(() => outcomeOf(bystander, forged.id));
+	assert.equal(refused.type, "delivery_failed");
+	assert.equal(refused.type === "delivery_failed" && refused.routeUnavailable, undefined, reasonOf(refused));
+	assert.equal(reasonOf(refused), UNAUTHORIZED_REPLY_REASON);
+	assert.deepEqual(messageFrames(asker, forged.id), []);
+});
+
+test("runtime publishAwayRoutes retries failed shared-route settlement when an ask is answered locally mid-publish (#4997)", async () => {
+	const [a, b] = await cluster(2);
+	const asker = await a!.connect("asker");
+	const replier = await a!.connect("replier");
+	const askId = randomUUID();
+	const question = { senderSessionId: asker.info.id, targetSessionId: replier.info.id, messageId: askId };
+	b!.pendingQuestions.keepDormant([question], asker.registrationReturnAddress, () => true);
+
+	const routes = b!.opened.state.pendingAsks;
+	const origRecord = routes.record.bind(routes);
+	const origClear = routes.clearReply.bind(routes);
+	const origRelease = routes.releaseRoute.bind(routes);
+	let failSettlementOnce = true;
+	Object.assign(routes, {
+		record: async (arg: Parameters<typeof origRecord>[0]) => {
+			const res = await origRecord(arg);
+			// Ask is answered locally while its shared write was in flight (no longer dormant and no longer live).
+			if (arg.messageId === askId) b!.pendingQuestions.forgetDormant(question);
+			return res;
+		},
+		clearReply: async (route: Parameters<typeof origClear>[0]) => {
+			if (route.replyTo === askId && failSettlementOnce) {
+				failSettlementOnce = false;
+				throw new Error("transient clearReply error");
+			}
+			return origClear(route);
+		},
+		releaseRoute: async (route: Parameters<typeof origRelease>[0]) => {
+			if (route.replyTo === askId && failSettlementOnce) {
+				failSettlementOnce = false;
+				throw new Error("transient releaseRoute error");
+			}
+			return origRelease(route);
+		},
+	});
+
+	await b!.router.publishAwayRoutes([question]);
+	assert.equal(failSettlementOnce, false);
+	assert.equal(b!.pendingQuestions.isDormant(question), false);
+
+	// Automatic retry clears and settles the leaked shared row so no second reply can be authorized on peer broker a.
+	await vi.waitFor(
+		async () => {
+			const match = await routes.matchesReply({
+				replySenderSessionId: replier.info.id,
+				replyTargetSessionId: asker.info.id,
+				replyTo: askId,
+			});
+			assert.equal(match.status, "no-match", "failed withdrawal must be retried until shared row is removed");
+			const settled = await routes.isSettled({
+				replySenderSessionId: replier.info.id,
+				replyTargetSessionId: asker.info.id,
+				replyTo: askId,
+			});
+			assert.equal(settled, true, "locally answered ask must be recorded settled in shared state");
+		},
+		{ timeout: CROSS_NODE_WAIT_MS, interval: 50 },
+	);
+
+	const duplicate = message({ replyTo: askId, content: { text: "duplicate-after-local-answer" } });
+	a!.send(replier, asker.info.id, duplicate, { requirePendingReply: true, expectedRecipientId: asker.info.id });
+	const refused = await waitFor(() => outcomeOf(replier, duplicate.id));
+	assert.equal(refused.type, "delivery_failed");
+	assert.equal(refused.type === "delivery_failed" && refused.routeUnavailable, undefined, reasonOf(refused));
+	assert.equal(reasonOf(refused), UNAUTHORIZED_REPLY_REASON);
+	assert.deepEqual(messageFrames(asker, duplicate.id), []);
+});
