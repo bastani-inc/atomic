@@ -434,17 +434,66 @@ export function acknowledgeReleasedChildWake(
 	});
 }
 
+const RECONNECT_END_REPORT_ERROR_NAMES: ReadonlySet<string> = new Set([
+	"IntercomBrokerTimeoutError",
+	"IntercomClientDisconnectedError",
+	"IntercomBrokerRetiringError",
+]);
+
+function classifyEndReportError(error: unknown): "reconnect" | "timeout" | "failed" {
+	let current: unknown = error;
+	let sawTimeout = false;
+	for (let depth = 0; depth <= 4; depth += 1) {
+		if (typeof current !== "object" || current === null) break;
+		const tagged = current as {
+			readonly name?: unknown;
+			readonly code?: unknown;
+			readonly message?: unknown;
+			readonly cause?: unknown;
+			readonly intercomRecoverableDisconnect?: unknown;
+		};
+		if (
+			tagged.intercomRecoverableDisconnect === true ||
+			(typeof tagged.name === "string" && RECONNECT_END_REPORT_ERROR_NAMES.has(tagged.name))
+		) {
+			return "reconnect";
+		}
+		if (
+			tagged.code === "restoring_recipient_timeout" ||
+			tagged.name === "RestoringRecipientRequestTimeoutError" ||
+			tagged.message === "Restoring-recipient request timeout"
+		) {
+			sawTimeout = true;
+		}
+		current = tagged.cause;
+	}
+	return sawTimeout ? "timeout" : "failed";
+}
+
 /**
- * Tell the broker how these children ended. A report that fails leaves sends to them answered as not found; the
- * failure is logged once, unless the launching session has closed and nobody is left to send to them.
+ * Tell the broker how these children ended. A broker refusal leaves sends to them answered as not found, while a
+ * timeout or disconnect leaves the outcome unknown (the broker may have applied it late, or reconnect will report
+ * again). Logged once, unless the launching session has closed and nobody is left to send to them.
  */
 export function markEndedChildren(events: IntercomEventBus, children: readonly EndedChildMark[]): Promise<void> {
 	if (children.length === 0) return Promise.resolve();
 	return emitIntercomRequest(events, SUBAGENT_MARK_ENDED_CHILDREN_EVENT, { children }).catch((error: Error) => {
 		if (closedOwnerSession(error)) return;
-		console.error(
-			`Subagent end report failed (${children.map((child) => child.childName).join(", ")}); sends to them answer Session not found: ${error.message}`,
-		);
+		const names = children.map((child) => child.childName).join(", ");
+		const kind = classifyEndReportError(error);
+		if (kind === "timeout") {
+			console.error(
+				`Subagent end report outcome unknown (${names}); the broker may have applied it late: ${error.message}`,
+			);
+			return;
+		}
+		if (kind === "reconnect") {
+			console.error(
+				`Subagent end report outcome unknown (${names}); ended subagents are reported again on reconnect: ${error.message}`,
+			);
+			return;
+		}
+		console.error(`Subagent end report failed (${names}); sends to them answer Session not found: ${error.message}`);
 	});
 }
 

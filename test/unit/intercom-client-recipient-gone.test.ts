@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { Socket } from "node:net";
 import { test, vi } from "vitest";
+import {
+	IntercomBrokerTimeoutError,
+	isRecoverableIntercomDisconnect,
+} from "../../packages/intercom/recoverable-disconnect.js";
 import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
 
 useTemporaryAgentDir();
@@ -193,4 +197,91 @@ test("exactly 500 ended subagents go in one frame (#4639)", async () => {
 	receive({ type: "released_children_ack", requestId: frames[0]!.requestId });
 	await marked;
 	assert.equal(frames.length, 1);
+});
+
+test("a late ended-subagent reply arriving before the timeout health check still settles the request", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		const { client, frames, receive } = connectedClient();
+		const marked = client.markEndedChildren([{ childName: "subagent-child-1", outcome: "completed" }]);
+		assert.equal(frames.length, 1);
+		const markId = frames[0]!.requestId;
+		await vi.advanceTimersByTimeAsync(5_000);
+		assert.equal(frames.length, 2);
+		assert.equal(frames[1]!.type, "list_groups");
+		const healthId = frames[1]!.requestId;
+		receive({ type: "released_children_ack", requestId: markId });
+		receive({ type: "groups", requestId: healthId, groups: [] });
+		await marked;
+		assert.equal(client["socket"]?.destroyed, false);
+
+		const refused = client.markEndedChildren([{ childName: "subagent-child-2", outcome: "failed" }]);
+		assert.equal(frames.length, 3);
+		const refusalId = frames[2]!.requestId;
+		await vi.advanceTimersByTimeAsync(5_000);
+		assert.equal(frames.length, 4);
+		assert.equal(frames[3]!.type, "list_groups");
+		receive({
+			type: "released_children_ack",
+			requestId: refusalId,
+			refusal: { code: "not_owner", childName: "subagent-child-2" },
+		});
+		receive({ type: "groups", requestId: frames[3]!.requestId, groups: [] });
+		await assert.rejects(
+			refused,
+			(error: Error) => error instanceof ReleasedChildReservationError && error.code === "not_owner",
+		);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+test("an unanswered ended-subagent report on a responsive broker rejects with a coded timeout error", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		const { client, frames, receive } = connectedClient();
+		const marked = client.markEndedChildren([{ childName: "subagent-child-1", outcome: "completed" }]);
+		await vi.advanceTimersByTimeAsync(5_000);
+		assert.equal(frames[1]!.type, "list_groups");
+		receive({ type: "groups", requestId: frames[1]!.requestId, groups: [] });
+		await assert.rejects(marked, (error: Error & { code?: unknown }) => {
+			assert.equal(error.name, "RestoringRecipientRequestTimeoutError");
+			assert.equal(error.code, "restoring_recipient_timeout");
+			assert.equal(error.message, "Restoring-recipient request timeout");
+			assert.equal(isRecoverableIntercomDisconnect(error), false);
+			return true;
+		});
+		assert.equal(client["socket"]?.destroyed, false);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+test("a failed health check attributes the timeout only to requests whose own timer fired", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	try {
+		const { client, frames } = connectedClient();
+		const first = client.markEndedChildren([{ childName: "subagent-child-1", outcome: "completed" }]);
+		await vi.advanceTimersByTimeAsync(5_000);
+		assert.equal(frames[1]!.type, "list_groups");
+		const second = client.markEndedChildren([{ childName: "subagent-child-2", outcome: "completed" }]);
+		const firstOutcome = assert.rejects(first, (error: Error) => {
+			assert.ok(error instanceof IntercomBrokerTimeoutError);
+			assert.equal(error.message, "Restoring-recipient request timeout");
+			assert.ok(error.cause instanceof IntercomBrokerTimeoutError);
+			assert.equal(isRecoverableIntercomDisconnect(error), true);
+			return true;
+		});
+		const secondOutcome = assert.rejects(second, (error: Error) => {
+			assert.ok(error instanceof IntercomBrokerTimeoutError);
+			assert.equal(error.message, "Broker health check timed out");
+			assert.equal(isRecoverableIntercomDisconnect(error), true);
+			return true;
+		});
+		await vi.advanceTimersByTimeAsync(5_000);
+		await Promise.all([firstOutcome, secondOutcome]);
+		assert.equal(client["socket"]?.destroyed, true);
+	} finally {
+		vi.useRealTimers();
+	}
 });
