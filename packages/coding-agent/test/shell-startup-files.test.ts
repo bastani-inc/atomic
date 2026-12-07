@@ -553,6 +553,8 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		const setup = await files.prepare("bash", undefined);
 		const env = environment();
 		setup?.applyEnvironment(env);
+		// The trace goes to stdout, past the stderr each load silences.
+		env.BASH_XTRACEFD = "1";
 
 		const result = spawnSync(
 			"/bin/bash",
