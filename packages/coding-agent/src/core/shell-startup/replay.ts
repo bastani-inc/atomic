@@ -93,10 +93,12 @@ export function bashEvalFile(file: string): string {
  * `body` run with bash's xtrace off, then on again if it was. A command's shell traces from its first line when its
  * environment asks for it (`SHELLOPTS=xtrace`), and `BASH_XTRACEFD` can send the trace past the stderr that the loads
  * silence. A traced load would print the whole replay, its aliases and function bodies included
- * (`+ builtin eval $'…'`). Only the `set +x` that turns tracing off is traced.
+ * (`+ builtin eval $'…'`). Only the `builtin set +x` that turns tracing off is traced. `body` runs only once `$-` shows
+ * tracing off: a `set` or `builtin` function, or a disabled `set`, can leave it on, and then nothing is read. `body`
+ * defines the startup files' functions, `unset` or `set` among them, so what runs after it goes through `\builtin`.
  */
 export function bashUntraced(body: string): string {
-	return `case $- in *x*) set +x; __atomic_trace=x ;; *) __atomic_trace= ;; esac; ${body}; case $__atomic_trace in x) unset __atomic_trace; set -x ;; *) unset __atomic_trace ;; esac`;
+	return `case $- in *x*) \\builtin set +x; __atomic_trace=x ;; *) __atomic_trace= ;; esac; case $- in *x*) ;; *) ${body} ;; esac; case $__atomic_trace in x) \\builtin unset __atomic_trace; \\builtin set -x ;; *) \\builtin unset __atomic_trace ;; esac`;
 }
 
 function definitionLine(definition: string, isolate: boolean): string {
@@ -366,7 +368,7 @@ function pathOrderLine(posixPath: string): string {
 		.reverse()
 		.map(posixQuote)
 		.join(" ");
-	return `__atomic_path=":$PATH:"; for __atomic_entry in ${entries}; do case "$__atomic_path" in *":$__atomic_entry:"*) __atomic_path=":$__atomic_entry\${__atomic_path/":$__atomic_entry:"/:}" ;; esac; done; PATH="\${__atomic_path:1:\${#__atomic_path}-2}"; unset __atomic_path __atomic_entry`;
+	return `__atomic_path=":$PATH:"; for __atomic_entry in ${entries}; do case "$__atomic_path" in *":$__atomic_entry:"*) __atomic_path=":$__atomic_entry\${__atomic_path/":$__atomic_entry:"/:}" ;; esac; done; PATH="\${__atomic_path:1:\${#__atomic_path}-2}"; \\builtin unset __atomic_path __atomic_entry`;
 }
 
 /** Words in shell text that could name a function. */
@@ -488,13 +490,14 @@ function deferredLoaderName(definitions: ShellDefinitions): string {
 
 /**
  * The file a command reads when it first calls a deferred function: their definitions, read with extglob on as the
- * other functions are, which replace the stubs.
+ * other functions are, which replace the stubs. It runs after the startup files' functions and aliases are defined, so
+ * its own commands go through `\builtin`.
  */
 export function renderDeferredBashFunctions(definitions: ShellDefinitions, options: { isolate: boolean }): string {
 	return [
-		"shopt -q extglob || { __atomic_extglob_off=1; shopt -s extglob; }",
+		"\\builtin shopt -q extglob || { __atomic_extglob_off=1; \\builtin shopt -s extglob; }",
 		...deferredBashFunctions(definitions).map((fn) => definitionLine(fn.definition, options.isolate)),
-		`[ -z "$\{__atomic_extglob_off-}" ] || shopt -u extglob; unset __atomic_extglob_off`,
+		`[[ -z $\{__atomic_extglob_off-} ]] || \\builtin shopt -u extglob; \\builtin unset __atomic_extglob_off`,
 		"",
 	].join("\n");
 }
@@ -516,19 +519,26 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 						definitionLine(`${fn.name}() { ${loader} && ${fn.name} \${1+"$@"}; }`, options.isolate)
 					: definitionLine(fn.definition, options.isolate),
 			);
-		// The loader removes itself first: a stub its file does not replace then fails, instead of calling itself. It fails
-		// when its file can't be read, as `.` would (`eval` of nothing succeeds), and reads the file once, so a file removed
-		// in between can't turn into an empty success. It reads untraced, as the replay is (see {@link bashUntraced}).
-		if (file !== undefined && deferred.size > 0)
+		// The loader runs once and removes itself: a stub its file does not replace then fails instead of calling itself. It
+		// fails when its file can't be read, as `.` would (`eval` of nothing succeeds), and reads the file once, so a file
+		// removed in between can't turn into an empty success. It reads untraced, as the replay is, and not at all while
+		// tracing stays on (see {@link bashUntraced}). Startup files can define `unset`, `local` or `set` functions, so it
+		// calls those through `builtin`; its once-only guard and its status come from assignments and `[[ ]]`, which no
+		// function can replace.
+		if (file !== undefined && deferred.size > 0) {
+			const ran = `${loader}_ran`;
+			const read = `{ __atomic_functions=$(< ${posixQuote(file)}) && builtin eval "$__atomic_functions"; } 2>/dev/null; __atomic_status=$?`;
 			lines.push(
-				`${loader}() { unset -f ${loader}; local __atomic_functions __atomic_trace= __atomic_status; case $- in *x*) set +x; __atomic_trace=x ;; esac; { __atomic_functions=$(< ${posixQuote(file)}) && builtin eval "$__atomic_functions"; } 2>/dev/null; __atomic_status=$?; [[ $__atomic_trace != x ]] || set -x; return $__atomic_status; }`,
+				`${loader}() { [[ -z $\{${ran}-} ]] && { ${ran}=1; builtin unset -f ${loader}; builtin local __atomic_functions __atomic_trace __atomic_status; __atomic_trace=; __atomic_status=1; case $- in *x*) builtin set +x; __atomic_trace=x ;; esac; case $- in *x*) ;; *) ${read} ;; esac; [[ $__atomic_trace != x ]] || builtin set -x; [[ $__atomic_status == 0 ]]; }; }`,
 			);
+		}
+		// The startup files' functions are defined from here on, so Atomic's own commands go through `\builtin`.
 		const on = definitions.options.filter((option) => option.on && BASH_REPLAYED_OPTIONS.has(option.name));
 		const off = definitions.options.filter((option) => !option.on && BASH_REPLAYED_OPTIONS.has(option.name));
-		if (on.length > 0) lines.push(`shopt -s ${on.map((option) => option.name).join(" ")} 2>/dev/null`);
-		if (off.length > 0) lines.push(`shopt -u ${off.map((option) => option.name).join(" ")} 2>/dev/null`);
+		if (on.length > 0) lines.push(`\\builtin shopt -s ${on.map((option) => option.name).join(" ")} 2>/dev/null`);
+		if (off.length > 0) lines.push(`\\builtin shopt -u ${off.map((option) => option.name).join(" ")} 2>/dev/null`);
 		if (definitions.disabledBuiltins.length > 0)
-			lines.push(`enable -n ${definitions.disabledBuiltins.map(posixQuote).join(" ")} 2>/dev/null`);
+			lines.push(`\\builtin enable -n ${definitions.disabledBuiltins.map(posixQuote).join(" ")} 2>/dev/null`);
 		for (const alias of definitions.aliases)
 			if (!isPromptingAlias(alias.value)) lines.push(aliasLine("alias", alias.name, alias.value, options.isolate));
 		if (definitions.posixPath !== undefined) lines.push(pathOrderLine(definitions.posixPath));
