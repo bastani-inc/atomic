@@ -453,7 +453,7 @@ describe("blueprint build locks (#4748)", () => {
 		assert.equal((warnings as string[]).length, 1);
 		assert.match(
 			(warnings as string[])[0]!,
-			/^Another process \(pid \d+\) still seemed to build .* after 1 s; building it anyway\.$/,
+			/^Another process \(pid \d+\) still seemed to build .* after 600 milliseconds; building it anyway\.$/,
 		);
 		assert.equal(waits.length, 1);
 		assert.match(waits[0]!, /^Waiting for another Atomic process's blueprint build of /);
@@ -468,7 +468,9 @@ describe("blueprint build locks (#4748)", () => {
 		try {
 			const waits: string[] = [];
 			const warnings = await settle([root()], { waitMs: 600, onWait: (_root, message) => waits.push(message) });
-			assert.deepEqual(warnings, [`Another process still seemed to build ${root()} after 1 s; building it anyway.`]);
+			assert.deepEqual(warnings, [
+				`Another process still seemed to build ${root()} after 600 milliseconds; building it anyway.`,
+			]);
 			assert.deepEqual(waits, [`Waiting for another Atomic process's blueprint build of ${root()} to end`]);
 		} finally {
 			other.release();

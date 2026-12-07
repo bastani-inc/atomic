@@ -527,7 +527,7 @@ test("a signal cancels the call, before it starts or while it runs, and the serv
 	const started = Date.now();
 	await assert.rejects(caller.api.callMcpTool("declared", "lookup", { key: "slow" }), {
 		code: "McpRequestTimedOut",
-		message: `MCP request timed out after ${SERVER_TIMEOUT_SECONDS * 1000}ms`,
+		message: "MCP request timed out after 1 second",
 	});
 	assert.ok(Date.now() - started < SLOW_TOOL_MS, "the server's timeout ended the call before the tool answered");
 });

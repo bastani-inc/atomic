@@ -3,6 +3,8 @@
  * setting, and of the decision model's resolution. Catch the family or a concrete class and branch on `code`.
  */
 
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
+
 /** `invalid-setting`: invalid `decisionModel`. `renamed-setting`: legacy, decode-only compatibility for older builds. */
 export type DecisionConfigErrorCode = "invalid-setting" | "renamed-setting";
 
@@ -276,7 +278,7 @@ export class DecisionTimeoutError extends DecisionError {
 		const hint = "Retry, or allow a longer deadline (httpIdleTimeoutMs).";
 		const text = message(
 			"Decision timed out",
-			`no answer within its ${fields.timeoutMs}ms deadline while waiting for the ${PHASE_SUBJECTS[fields.phase]}`,
+			`no answer within its deadline of ${formatDurationText(fields.timeoutMs)} while waiting for the ${PHASE_SUBJECTS[fields.phase]}`,
 			"timeout",
 			hint,
 		);
@@ -349,7 +351,7 @@ export interface DecisionProviderErrorFields {
 
 function providerHint(fields: DecisionProviderErrorFields): string {
 	if (!fields.providerCode) return "Check the decision model's provider configuration and connectivity.";
-	const after = fields.retryAfterMs === undefined ? "a moment" : `${fields.retryAfterMs}ms`;
+	const after = fields.retryAfterMs === undefined ? "a moment" : formatDurationText(fields.retryAfterMs, "up");
 	return `Retry after ${after}; the provider reported ${fields.providerCode}.`;
 }
 

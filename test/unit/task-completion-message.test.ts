@@ -340,11 +340,11 @@ test("a shell its execution timeout stopped names the timeout's length and how t
 		shell,
 		"suite still running",
 	);
-	assert.match(notice, /^Background shell timed out after 300 seconds: /);
-	assert.match(notice, /Stop reason: execution-timeout \(timed out after 300 seconds\)\n/);
+	assert.match(notice, /^Background shell timed out after 5 minutes: /);
+	assert.match(notice, /Stop reason: execution-timeout \(timed out after 5 minutes\)\n/);
 	assert.match(
 		notice,
-		/Its execution timeout stopped it after 300 seconds, before it finished\. If its result is still needed, run it again with a larger timeout, or with none so it runs until it finishes\.$/,
+		/Its execution timeout stopped it after 5 minutes, before it finished\. If its result is still needed, run it again with a larger timeout, or with none so it runs until it finishes\.$/,
 	);
 	assert.doesNotMatch(notice, /Do not restart it/);
 });
@@ -381,10 +381,10 @@ test("a shell a day-long timeout stopped is not told to split its run: a timeout
 		{ ...envelope, result: { kind: "cancelled", cause: "execution-timeout", executionTimeoutMs: 86_400_000 } },
 		taskRecord("day-timeout-shell", "command"),
 	);
-	assert.match(notice, /^Background shell timed out after 86400 seconds: /);
+	assert.match(notice, /^Background shell timed out after 1 day: /);
 	assert.match(
 		notice,
-		/Its execution timeout stopped it after 86400 seconds, before it finished\. If its result is still needed, run it again with a larger timeout, or with none so it runs until it finishes\.$/,
+		/Its execution timeout stopped it after 1 day, before it finished\. If its result is still needed, run it again with a larger timeout, or with none so it runs until it finishes\.$/,
 	);
 	assert.doesNotMatch(notice, /split/);
 });
@@ -488,7 +488,7 @@ test.each([
 	{ result: { kind: "cancelled", cause: "user" }, line: /^ ◯ Background command "npm test" was stopped$/ },
 	{
 		result: { kind: "cancelled", cause: "execution-timeout", executionTimeoutMs: 300_000 },
-		line: /^ ◯ Background command "npm test" timed out after 300 seconds$/,
+		line: /^ ◯ Background command "npm test" timed out after 5 minutes$/,
 	},
 	{
 		result: { kind: "cancelled", cause: "owner-close", ownerClose: "session-close" },

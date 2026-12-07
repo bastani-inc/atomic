@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import { SNAPSHOT_CLOUD_STORAGE_DOCS_URL, SnapshotStoreError } from "./errors.js";
 import type { ResolvedProxyConfig } from "./proxy.js";
@@ -114,7 +115,7 @@ export async function loadOptionalCloudAuthPackage<T = Record<string, unknown>>(
 }
 
 const dispatcherCache = new Map<string, Promise<unknown>>();
-const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
+export const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
 
 async function getHttpDispatcher(proxyUrl: string | undefined, idleTimeoutMs: number): Promise<unknown> {
 	const timeout = Math.max(1, idleTimeoutMs);
@@ -160,7 +161,7 @@ export class SnapshotIdleTimeoutError extends Error {
 	readonly idleTimeoutMs: number;
 
 	constructor(idleTimeoutMs: number) {
-		super(`No data sent or received for ${idleTimeoutMs} ms`);
+		super(`No data sent or received for ${formatDurationText(idleTimeoutMs)}`);
 		this.name = "SnapshotIdleTimeoutError";
 		this.idleTimeoutMs = idleTimeoutMs;
 	}

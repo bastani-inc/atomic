@@ -12,6 +12,7 @@ import {
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAMES } from "../config.js";
 import { parseJsonFileContent } from "../utils/json.ts";
@@ -366,7 +367,7 @@ function trustLockWait(path: string): Omit<LockWait, "takeOver"> {
 			),
 		contended: (error, waitedMs) =>
 			new Error(
-				`Could not save the trust decision: other processes kept saving to ${path} for ${Math.round(waitedMs / 1000)} s`,
+				`Could not save the trust decision: other processes kept saving to ${path} for ${formatDurationText(waitedMs)}`,
 				{ cause: error },
 			),
 	};

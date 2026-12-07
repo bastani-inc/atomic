@@ -1,5 +1,6 @@
 import type { ChildProcess, ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { setLongTimeout } from "@bastani/atomic-timers";
 import {
 	processLaunch,
@@ -266,7 +267,11 @@ export class DefaultPackageManager implements PackageManager {
 			child.once("close", (code, signal) => {
 				timeout?.clear();
 				if (timedOut) {
-					reject(new Error(`${command} ${args.join(" ")} timed out after ${options?.timeoutMs}ms`));
+					reject(
+						new Error(
+							`${command} ${args.join(" ")} timed out after ${formatDurationText(options?.timeoutMs ?? 0)}`,
+						),
+					);
 					return;
 				}
 				if (code === 0) {

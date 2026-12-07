@@ -1,5 +1,6 @@
 /** Typed failures of event subscriptions (`ctx.subscribe`, `ctx.events`, `session.subscribe`, event sources). */
 
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { StorageUnavailableError } from "../storage/errors.js";
 
 export type SubscriptionErrorCode =
@@ -458,11 +459,15 @@ export class SubscriptionTimeoutError extends SubscriptionError {
 		options?: { readonly cause?: unknown },
 	) {
 		const hint = TIMEOUT_HINT[phase];
-		super("timeout", failureMessage(`Timed out after ${timeoutMs} ms`, TIMEOUT_SUBJECT[phase], "timeout", hint), {
-			hint,
-			retryable: true,
-			...(options?.cause === undefined ? {} : { cause: options.cause }),
-		});
+		super(
+			"timeout",
+			failureMessage(`Timed out after ${formatDurationText(timeoutMs)}`, TIMEOUT_SUBJECT[phase], "timeout", hint),
+			{
+				hint,
+				retryable: true,
+				...(options?.cause === undefined ? {} : { cause: options.cause }),
+			},
+		);
 		this.phase = phase;
 		this.timeoutMs = timeoutMs;
 		this.elapsedMs = elapsedMs;

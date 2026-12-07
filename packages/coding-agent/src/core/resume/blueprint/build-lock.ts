@@ -16,6 +16,7 @@ import { constants, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs
 import { access, mkdir, readFile, rm } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { killProcessTree } from "../../../utils/shell.ts";
 import { windowsPowerShellEnvironment } from "../../../utils/windows-powershell.ts";
 import { type AsyncTakeoverMutex, takeTakeoverMutexAsync } from "../../lock-takeover.js";
@@ -475,9 +476,9 @@ async function settleOtherBuild(file: string, root: string, options: SettleOther
 		const { warnings, cancelled } = await settleLock(file, root, options, wait);
 		// Without the mutex, the process that holds it builds, though it may not have written its lock yet.
 		if (mutex !== undefined || warnings.length > 0) return { warnings, mutex, cancelled };
-		const waited = Math.round((options.waitMs ?? BUILD_LOCK_WAIT_MS) / 1000);
+		const waited = formatDurationText(options.waitMs ?? BUILD_LOCK_WAIT_MS);
 		return {
-			warnings: [`Another process still seemed to build ${root} after ${waited} s; building it anyway.`],
+			warnings: [`Another process still seemed to build ${root} after ${waited}; building it anyway.`],
 			mutex,
 			cancelled: true,
 		};
@@ -517,7 +518,7 @@ async function settleLock(
 			// Building anyway: the steps proven to be that build's stop first, so two builds never run in the worktree.
 			await stopProven(steps, options.signal);
 			return settled([
-				`Another process (pid ${lock.pid}) still seemed to build ${root} after ${Math.round((options.waitMs ?? BUILD_LOCK_WAIT_MS) / 1000)} s; building it anyway.`,
+				`Another process (pid ${lock.pid}) still seemed to build ${root} after ${formatDurationText(options.waitMs ?? BUILD_LOCK_WAIT_MS)}; building it anyway.`,
 			]);
 		}
 		if (!stopped) {

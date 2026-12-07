@@ -281,12 +281,18 @@ describe.skipIf(postgresSkipReason !== undefined)("live PostgreSQL session recov
 						if (stalledCall !== undefined) {
 							await Promise.all([stalledCall, discarded.promise]);
 							assert.match(errors, /Waiting for PostgreSQL to save this session \(\d+s elapsed\)/);
-							assert.match(errors, /PostgreSQL saved session changes after \d+s/);
+							assert.match(
+								errors,
+								/PostgreSQL saved session changes after \d+(?:m \d+s| (?:milliseconds?|seconds?|minutes?))\./,
+							);
 							assert.doesNotMatch(errors, /could not persist|no longer owns its writer/);
 						}
 						if (outageMs === LONG_OUTAGE_MS) {
 							assert.match(errors, /Waiting for PostgreSQL to reconnect to save this session \(\d+s elapsed\)/);
-							assert.match(errors, /PostgreSQL reconnected after \d+s; session changes saved/);
+							assert.match(
+								errors,
+								/PostgreSQL reconnected after \d+(?:m \d+s| (?:milliseconds?|seconds?|minutes?)); session changes saved/,
+							);
 						}
 						let previous = -1;
 						for (const text of ["Delegate the answer.", FIRST_ANSWER, "Continue.", SECOND_ANSWER]) {

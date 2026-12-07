@@ -391,7 +391,7 @@ describe("workspace error family (#3109)", () => {
 		assert.equal(held!.retryable, true);
 		assert.equal(
 			held!.message,
-			"Workspace repository lock wait timed out: process 4242 held /repos/api/.git/atomic-repository-lock.sqlite for 600012ms, limit 600000ms (timeout). Wait for process 4242 to finish its fetch or worktree change, or stop it if it is stuck, then retry.",
+			"Workspace repository lock wait timed out: process 4242 held /repos/api/.git/atomic-repository-lock.sqlite for 10m 1s, limit 10 minutes (timeout). Wait for process 4242 to finish its fetch or worktree change, or stop it if it is stuck, then retry.",
 		);
 		assert.match(unknownHolder!.message, /another process held/);
 		const checkout = new WorkspaceTimeoutError({
@@ -659,7 +659,7 @@ describe("workspace error messages (#3109)", () => {
 		);
 		assert.equal(
 			samples.timeout().message,
-			"Workspace git command timed out: git clone x ran 600004ms during clone, limit 600000ms (timeout). Check network access to the remote, then retry.",
+			"Workspace git command timed out: git clone x ran 10m 1s during clone, limit 10 minutes (timeout). Check network access to the remote, then retry.",
 		);
 		assert.equal(
 			samples.sandbox().message,

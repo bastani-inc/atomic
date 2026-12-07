@@ -1,0 +1,3 @@
+### Changed
+
+- Timeout errors across Atomic give durations in words, as provider errors already do. For example, `Session start timed out: … did not start within 5 minutes`, `MCP request timed out after 1 minute`, `… took longer than 30 seconds`, and `Command admission timed out after 5.1 seconds (limit 5 seconds)`. This covers storage, snapshot storage, Intercom, blueprints, MCP, git and tool downloads, workspaces, compaction, decisions, event subscriptions, package installs, background task timeouts, and waits for other processes saving settings or credentials. An elapsed time is rounded up and its limit rounded down, so a time over its limit never reads as equal to it ([#7467](https://github.com/bastani-inc/atomic/issues/7467)).

@@ -1,3 +1,4 @@
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import type { CancelCause, OwnerCloseCause, TaskResult } from "./contracts.js";
 
 export type CancelledTaskResult = Extract<TaskResult, { kind: "cancelled" }>;
@@ -23,8 +24,7 @@ const OWNER_CLOSE_TEXT: Record<OwnerCloseCause | "stage-close", string> = {
 
 /** A timeout in milliseconds as whole or fractional seconds: `300 seconds`, `1 second`. */
 export function formatTimeoutSeconds(timeoutMs: number): string {
-	const seconds = timeoutMs / 1000;
-	return `${seconds} ${seconds === 1 ? "second" : "seconds"}`;
+	return formatDurationText(timeoutMs);
 }
 
 /**

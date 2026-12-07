@@ -1,3 +1,5 @@
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
+
 const MANAGED_TOOL_ERROR_NAME = "ManagedToolError";
 const MANAGED_TOOL_DOWNLOAD_ERROR_NAME = "ManagedToolDownloadError";
 const MANAGED_TOOL_TIMEOUT_ERROR_NAME = "ManagedToolTimeoutError";
@@ -116,7 +118,7 @@ export class ManagedToolTimeoutError extends ManagedToolError {
 				code: "download-timeout",
 				message: composeMessage(
 					fields,
-					`did not finish within ${fields.timeoutMs}ms (stopped after ${fields.elapsedMs}ms)`,
+					`did not finish within ${formatDurationText(fields.timeoutMs, "down")} (stopped after ${formatDurationText(fields.elapsedMs, "up")})`,
 					"download-timeout",
 					hint,
 				),

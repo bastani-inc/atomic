@@ -212,7 +212,7 @@ describe("blueprint error messages and properties (#4588)", () => {
 			[
 				`The repository blueprint ${BLUEPRINT} is invalid: 'uses' steps are not supported in maintenance sections (maintenance[0]) (blueprint-invalid). Fix the blueprint; the next build picks the change up.`,
 				`${STEP_SUMMARY} exited with status 7 (blueprint-step-failed). Check the build log /store/log.log for the exact error, then fix the environment and the blueprint; the next build runs it again.`,
-				`${STEP_SUMMARY} did not finish within 10800000 ms (blueprint-step-timed-out). Check the build log /store/log.log, make the step finish sooner or non-interactive, then fix the blueprint; the next build runs it again.`,
+				`${STEP_SUMMARY} did not finish within 3 hours (blueprint-step-timed-out). Check the build log /store/log.log, make the step finish sooner or non-interactive, then fix the blueprint; the next build runs it again.`,
 				`${STEP_SUMMARY} cannot run github.com/acme/docker-action@v1: Docker actions are not supported (blueprint-uses-unsupported). Replace the action with a \`run\` step, or use a Node.js or composite action; details are in /store/log.log.`,
 				"The blueprint build stopped while reading or writing the build ledger: the build ledger could not be written (blueprint-build-failed). Check that the agent directory is readable and writable; the next resume builds again.",
 			],

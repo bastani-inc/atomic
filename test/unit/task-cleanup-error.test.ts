@@ -289,7 +289,7 @@ test("a command admission that timed out behind unconfirmed cleanup is a retryab
 	assert.deepEqual(error.failures, [{ taskId: "task-1", resources: [drain] }]);
 	assert.equal(
 		error.message,
-		`Command admission timed out after 5012 ms (limit 5000 ms) behind unconfirmed task cleanup: task-1 process-group:4242: Output reader drain was not confirmed (task_cleanup_unconfirmed). ${error.hint}.`,
+		`Command admission timed out after 5.1 seconds (limit 5 seconds) behind unconfirmed task cleanup: task-1 process-group:4242: Output reader drain was not confirmed (task_cleanup_unconfirmed). ${error.hint}.`,
 	);
 	assert.equal(admissionTimeoutError().cause, undefined);
 	assert.equal(isTaskCleanupError(error), true);

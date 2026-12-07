@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { type Credential, OAUTH_REFRESH_LOCK_HOLD_MS, OAUTH_REFRESH_TIMEOUT_MS } from "@bastani/atomic-ai";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import {
 	chmodSync,
 	existsSync,
@@ -322,7 +323,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 				stuck: (error) => error as Error,
 				contended: (error, waitedMs) =>
 					Object.assign(
-						new Error(`Other sessions kept refreshing ${path} for ${Math.round(waitedMs / 1000)} s`, {
+						new Error(`Other sessions kept refreshing ${path} for ${formatDurationText(waitedMs)}`, {
 							cause: error,
 						}),
 						{ code: "ELOCKED" },
@@ -363,7 +364,7 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 			stuck: (error) => error as Error,
 			contended: (error, waitedMs) =>
 				Object.assign(
-					new Error(`Other processes kept saving ${path} for ${Math.round(waitedMs / 1000)} s`, { cause: error }),
+					new Error(`Other processes kept saving ${path} for ${formatDurationText(waitedMs)}`, { cause: error }),
 					{
 						code: "ELOCKED",
 					},

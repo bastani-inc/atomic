@@ -90,7 +90,7 @@ describe("SessionStartTimeoutError (#4319)", () => {
 	test("renders what blocked the start and what to do next (UX contract)", () => {
 		assert.equal(
 			timeout().message,
-			"Session start timed out: subagent worker_1 (id run-1:0) did not start within 5 min, still creating its agent session (session-start-timeout, phase setup). Its session was still being set up: check its session store and extension startup, or raise sessionStartTimeoutMs, then retry.",
+			"Session start timed out: subagent worker_1 (id run-1:0) did not start within 5 minutes, still creating its agent session (session-start-timeout, phase setup). Its session was still being set up: check its session store and extension startup, or raise sessionStartTimeoutMs, then retry.",
 		);
 	});
 
@@ -114,11 +114,11 @@ describe("SessionStartTimeoutError (#4319)", () => {
 	});
 
 	test("states its budget in minutes, seconds or milliseconds", () => {
-		assert.ok(timeout({ timeoutMs: 120_000 }).message.includes("within 2 min,"));
-		assert.ok(timeout({ timeoutMs: 10_000 }).message.includes("within 10s,"));
-		assert.ok(timeout({ timeoutMs: 1_499 }).message.includes("within 1s,"));
-		assert.ok(timeout({ timeoutMs: 1_000 }).message.includes("within 1s,"));
-		assert.ok(timeout({ timeoutMs: 999 }).message.includes("within 999 ms,"));
+		assert.ok(timeout({ timeoutMs: 120_000 }).message.includes("within 2 minutes,"));
+		assert.ok(timeout({ timeoutMs: 10_000 }).message.includes("within 10 seconds,"));
+		assert.ok(timeout({ timeoutMs: 1_499 }).message.includes("within 1.5 seconds,"));
+		assert.ok(timeout({ timeoutMs: 1_000 }).message.includes("within 1 second,"));
+		assert.ok(timeout({ timeoutMs: 999 }).message.includes("within 999 milliseconds,"));
 	});
 
 	test("survives a process boundary as the same class with its fields (round trip)", () => {

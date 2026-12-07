@@ -1,3 +1,4 @@
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import type { OwnerCloseCause, ResourceFailure, TaskId } from "./contracts.js";
 
 /** Stable codes of {@link TaskCleanupError}. */
@@ -83,7 +84,7 @@ export class TaskCleanupAdmissionTimeoutError extends TaskCleanupError {
 
 	constructor(failures: readonly TaskCleanupFailure[], timing: TaskCleanupAdmissionTiming, options?: ErrorOptions) {
 		super("command-admission", failures, options);
-		this.message = `Command admission timed out after ${timing.elapsedMs} ms (limit ${timing.timeoutMs} ms) behind unconfirmed task cleanup: ${failureSubject(failures)} (${TASK_CLEANUP_ERROR_CODE}). ${TASK_CLEANUP_HINT}.`;
+		this.message = `Command admission timed out after ${formatDurationText(timing.elapsedMs, "up")} (limit ${formatDurationText(timing.timeoutMs, "down")}) behind unconfirmed task cleanup: ${failureSubject(failures)} (${TASK_CLEANUP_ERROR_CODE}). ${TASK_CLEANUP_HINT}.`;
 		this.timeoutMs = timing.timeoutMs;
 		this.elapsedMs = timing.elapsedMs;
 	}

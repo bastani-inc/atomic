@@ -27,6 +27,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
 import {
@@ -39,6 +40,7 @@ import {
 } from "./errors.js";
 import { chainConflictError, isSameChainHeadWrite } from "./local.js";
 import {
+	DEFAULT_IDLE_TIMEOUT_MS,
 	defaultOptionalSdkSearchPaths,
 	loadOptionalCloudAuthPackage,
 	snapshotHttpFetch,
@@ -485,7 +487,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `${snapshotEndpointOrigin(this.apiBaseUrl)} took longer than ${this.tuning.requestTimeoutMs} ms ${doing}`,
+				summary: `${snapshotEndpointOrigin(this.apiBaseUrl)} took longer than ${formatDurationText(this.tuning.requestTimeoutMs)} ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.requestTimeoutMs.",
 				retryable: true,
 				cause: error,
@@ -497,7 +499,7 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 				storageUrl: this.url,
 				key,
 				operation,
-				summary: `${snapshotEndpointOrigin(this.apiBaseUrl)} sent and received nothing for ${this.tuning.idleTimeoutMs} ms while ${doing}`,
+				summary: `${snapshotEndpointOrigin(this.apiBaseUrl)} sent and received nothing for ${formatDurationText(this.tuning.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS)} while ${doing}`,
 				hint: "Check network connectivity or raise snapshots.tuning.idleTimeoutMs.",
 				retryable: true,
 				cause: error,

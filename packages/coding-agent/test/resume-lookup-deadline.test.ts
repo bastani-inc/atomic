@@ -62,7 +62,10 @@ test("the lookup stays pending until its deadline and fails typed and retryable 
 		["catalog-timeout", true, "catalog-lookup", 40, 40, "abc", "postgres"],
 	);
 	assert.ok(isRetryableResumeError(error));
-	assert.match(error.message, /^Cannot look up the session abc: the storage \(postgres\) did not answer within 40 ms/);
+	assert.match(
+		error.message,
+		/^Cannot look up the session abc: the storage \(postgres\) did not answer within 40 milliseconds/,
+	);
 	assert.equal(vi.getTimerCount(), 2, "only the unrelated timers are still armed");
 	await vi.advanceTimersByTimeAsync(960);
 	assert.equal(unrelatedCalls, 2);

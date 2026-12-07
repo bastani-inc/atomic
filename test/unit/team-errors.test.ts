@@ -153,7 +153,7 @@ test("a timeout is a retryable team error carrying its deadline, elapsed time an
 			15000,
 			15003,
 			"connect",
-			"no answer within 15000 ms (connect)",
+			"no answer within 15 seconds (connect)",
 		],
 	);
 	assert.equal(isTeamProfileTimeoutError(timeout), true);

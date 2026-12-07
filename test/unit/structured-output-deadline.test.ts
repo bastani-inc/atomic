@@ -19,7 +19,7 @@ import {
 import { toolContext } from "../helpers/tool-context.js";
 
 const DEADLINE_MS = 1_000;
-const DEADLINE_ERROR = `Decision timed out: no answer within its ${DEADLINE_MS}ms deadline while waiting for the chat model (timeout). Retry, or allow a longer deadline (httpIdleTimeoutMs).`;
+const DEADLINE_ERROR = `Decision timed out: no answer within its deadline of 1 second while waiting for the chat model (timeout). Retry, or allow a longer deadline (httpIdleTimeoutMs).`;
 const CANCELLED_ERROR = "Structured output cancelled; no decision was accepted.";
 const NO_RETRY = { enabled: false, maxRetries: 0, baseDelayMs: 1 } as const;
 
@@ -221,7 +221,7 @@ test("transport retries and their backoff count toward the deadline, each reques
 	assert.equal(outcome.state, "rejected");
 	assert.equal(
 		outcome.error?.message,
-		"Decision timed out: no answer within its 5000ms deadline while waiting for the chat model (timeout). Retry, or allow a longer deadline (httpIdleTimeoutMs). Attempts: 1) stopReason=error 100ms; 2) stopReason=error 100ms.",
+		"Decision timed out: no answer within its deadline of 5 seconds while waiting for the chat model (timeout). Retry, or allow a longer deadline (httpIdleTimeoutMs). Attempts: 1) stopReason=error 100ms; 2) stopReason=error 100ms.",
 	);
 	assert.equal(stream.mock.calls.length, 2, "the third retry would have started after the deadline");
 });
@@ -244,7 +244,7 @@ test("a hung routing classifier ends at the deadline without switching to the ch
 	await vi.advanceTimersByTimeAsync(DEADLINE_MS);
 
 	assert.equal(outcome.state, "rejected");
-	assert.match(outcome.error?.message ?? "", /^Decision timed out: no answer within its 1000ms deadline/);
+	assert.match(outcome.error?.message ?? "", /^Decision timed out: no answer within its deadline of 1 second/);
 	assert.equal(classify.mock.calls.length, 1);
 	assert.equal(chat.mock.calls.length, 0);
 });
@@ -260,14 +260,17 @@ test("the default deadline follows the httpIdleTimeoutMs setting and an explicit
 	assert.equal(fromSetting.state, "pending");
 	await vi.advanceTimersByTimeAsync(1);
 	assert.equal(fromSetting.state, "rejected");
-	assert.match(fromSetting.error?.message ?? "", /^Decision timed out: no answer within its 2000ms deadline/);
+	assert.match(fromSetting.error?.message ?? "", /^Decision timed out: no answer within its deadline of 2 seconds/);
 
 	const overridden = observe(
 		routeModel({ ...routerRequest(stream), settings, timeoutMs: 500 }, undefined, { model: chatDecisionModel() }),
 	);
 	await vi.advanceTimersByTimeAsync(500);
 	assert.equal(overridden.state, "rejected");
-	assert.match(overridden.error?.message ?? "", /^Decision timed out: no answer within its 500ms deadline/);
+	assert.match(
+		overridden.error?.message ?? "",
+		/^Decision timed out: no answer within its deadline of 500 milliseconds/,
+	);
 });
 
 test("httpIdleTimeoutMs 0 disables the idle timeout, so the deadline falls back to the largest timer delay (#3806)", async () => {
@@ -282,7 +285,7 @@ test("httpIdleTimeoutMs 0 disables the idle timeout, so the deadline falls back 
 	await vi.advanceTimersByTimeAsync(1);
 
 	assert.equal(outcome.state, "rejected");
-	assert.match(outcome.error?.message ?? "", /^Decision timed out: no answer within its 2147483647ms deadline/);
+	assert.match(outcome.error?.message ?? "", /^Decision timed out: no answer within its deadline of 24d 21h/);
 });
 
 test("a call with no reachable settings is bounded by the default httpIdleTimeoutMs (#3806)", async () => {
@@ -306,10 +309,7 @@ test("a call with no reachable settings is bounded by the default httpIdleTimeou
 
 	for (const outcome of [generated, routed]) {
 		assert.equal(outcome.state, "rejected");
-		assert.match(
-			outcome.error?.message ?? "",
-			new RegExp(`^Decision timed out: no answer within its ${defaultMs}ms`),
-		);
+		assert.match(outcome.error?.message ?? "", /^Decision timed out: no answer within its deadline of 10 minutes/);
 	}
 });
 
@@ -339,7 +339,7 @@ test("a valid timeoutMs longer than the native timer limit keeps the full decisi
 	await vi.advanceTimersByTimeAsync(1);
 
 	assert.equal(outcome.state, "rejected");
-	assert.match(outcome.error?.message ?? "", /^Decision timed out: no answer within its 3000000000ms deadline/);
+	assert.match(outcome.error?.message ?? "", /^Decision timed out: no answer within its deadline of 34d 17h/);
 });
 
 test("an exhausted repair budget reports how each attempt ended and how long it took (#3806)", async () => {
@@ -469,7 +469,7 @@ test("the structured_output tool bounds a decision by its timeoutMs option (#380
 	await vi.advanceTimersByTimeAsync(DEADLINE_MS);
 
 	assert.equal(outcome.state, "rejected");
-	assert.match(outcome.error?.message ?? "", /^Decision timed out: no answer within its 1000ms deadline/);
+	assert.match(outcome.error?.message ?? "", /^Decision timed out: no answer within its deadline of 1 second/);
 	assert.equal(stream.mock.calls.length, 1);
 });
 
@@ -496,5 +496,5 @@ test("the structured_output tool takes its default deadline from the session's h
 	await vi.advanceTimersByTimeAsync(1);
 
 	assert.equal(outcome.state, "rejected");
-	assert.match(outcome.error?.message ?? "", /^Decision timed out: no answer within its 2500ms deadline/);
+	assert.match(outcome.error?.message ?? "", /^Decision timed out: no answer within its deadline of 2.5 seconds/);
 });

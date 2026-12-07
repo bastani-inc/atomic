@@ -838,7 +838,7 @@ describe("snapshot storage error classification", () => {
 						err instanceof SnapshotStoreError &&
 						err.code === "unreachable" &&
 						new RegExp(
-							`^${escapeRegExp(silent.url)}(?: \\(from [^)]+\\))? took longer than 100 ms ${escapeRegExp(target.replace(failing.url, slow.url))}$`,
+							`^${escapeRegExp(silent.url)}(?: \\(from [^)]+\\))? took longer than 100 milliseconds ${escapeRegExp(target.replace(failing.url, slow.url))}$`,
 							"u",
 						).test(err.summary),
 				);
@@ -850,7 +850,7 @@ describe("snapshot storage error classification", () => {
 						err instanceof SnapshotStoreError &&
 						err.code === "unreachable" &&
 						new RegExp(
-							`^${escapeRegExp(silent.url)}(?: \\(from [^)]+\\))? sent and received nothing for 100 ms while ${escapeRegExp(target.replace(failing.url, stalled.url))}$`,
+							`^${escapeRegExp(silent.url)}(?: \\(from [^)]+\\))? sent and received nothing for 100 milliseconds while ${escapeRegExp(target.replace(failing.url, stalled.url))}$`,
 							"u",
 						).test(err.summary),
 				);
