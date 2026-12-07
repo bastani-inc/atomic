@@ -381,6 +381,8 @@ describe("zstd file compression", () => {
 				feeder.once("error", reject);
 				feeder.once("exit", (code) => reject(new Error(`the feeder exited (${code}) before it wrote`)));
 			});
+			// Rejected before it is awaited (a feeder that never started), it is reported where the start is awaited.
+			fed.catch(() => {});
 			try {
 				// A feeder that never started would leave the decompression waiting to open the pipe.
 				await within(
