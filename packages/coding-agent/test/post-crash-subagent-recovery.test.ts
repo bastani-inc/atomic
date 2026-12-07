@@ -484,4 +484,111 @@ describe("the replacement's restore and the receipt lookups of the same recovery
 		await restored;
 		assert.deepEqual(calls, ["find_queued_messages", "start_pending_recovery_restore"]);
 	});
+
+	test("disposing the runtime while waiting for a lookup ends the restore promptly without sending it", async () => {
+		const calls: string[] = [];
+		const runtime = await isolatedRuntime({
+			findQueuedMessages: () => {
+				calls.push("find_queued_messages");
+				return new Promise(() => {});
+			},
+			requestInternal: async (command: { type: string }) => {
+				calls.push(command.type);
+				return { replayed: 0, dropped: 0, completions: 0, notices: [] };
+			},
+		});
+
+		const startedAt = performance.now();
+		const restored = runtime.startPendingRecoveryRestore("resume");
+		void runtime.findQueuedMessages(taken, child);
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		await runtime.dispose();
+		const report = await restored;
+		const elapsedMs = performance.now() - startedAt;
+
+		assert.deepEqual(report, { replayed: 0, dropped: 0, completions: 0, notices: [] });
+		assert.deepEqual(calls, ["find_queued_messages"]);
+		assert.ok(
+			elapsedMs < RECEIPT_LOOKUP_TIMEOUT_MS / 2,
+			`expected disposal to abort the wait promptly, took ${Math.round(elapsedMs)}ms`,
+		);
+	});
+
+	test("a restore started for a generation that dies during the lookup wait never fires into the replacement generation", async () => {
+		const calls: Array<{ type: string; generation: number }> = [];
+		let generation = 2;
+		const endedListeners = new Set<(event: { generation: number; expected: boolean; reason: string }) => void>();
+		const answer = Promise.withResolvers<{ saved: string[]; absent: string[] }>();
+		const runtime = await isolatedRuntime({
+			getGeneration: () => generation,
+			onGenerationEnded: (listener: (event: { generation: number; expected: boolean; reason: string }) => void) => {
+				endedListeners.add(listener);
+				return () => endedListeners.delete(listener);
+			},
+			restart: async () => {},
+			findQueuedMessages: () => {
+				calls.push({ type: "find_queued_messages", generation });
+				return answer.promise;
+			},
+			requestInternal: async (command: { type: string }) => {
+				calls.push({ type: command.type, generation });
+				return { replayed: 0, dropped: 0, completions: 0, notices: [] };
+			},
+		});
+
+		const startedAt = performance.now();
+		const staleRestore = runtime.startPendingRecoveryRestore("resume");
+		void runtime.findQueuedMessages(taken, child);
+		await new Promise((resolve) => setTimeout(resolve, 25));
+
+		// Generation 2 ends and advances to generation 3 while the gen-2 lookup is still pending.
+		generation = 3;
+		for (const listener of endedListeners) listener({ generation: 2, expected: true, reason: "shutdown" });
+		const report = await staleRestore;
+		const elapsedMs = performance.now() - startedAt;
+
+		// Even if the stale gen-2 lookup later settles, gen-2's restore must never send into gen 3.
+		answer.resolve({ saved: [], absent: ["receipt-1"] });
+		await new Promise((resolve) => setTimeout(resolve, 25));
+
+		assert.deepEqual(report, { replayed: 0, dropped: 0, completions: 0, notices: [] });
+		assert.deepEqual(calls, [{ type: "find_queued_messages", generation: 2 }]);
+		assert.ok(
+			elapsedMs < RECEIPT_LOOKUP_TIMEOUT_MS / 2,
+			`expected generation change to abort the stale wait promptly, took ${Math.round(elapsedMs)}ms`,
+		);
+	});
+
+	test("a hanging lookup from an earlier generation never delays a newer generation's restore", async () => {
+		const calls: Array<{ type: string; generation: number }> = [];
+		let generation = 2;
+		const runtime = await isolatedRuntime({
+			getGeneration: () => generation,
+			findQueuedMessages: () => {
+				calls.push({ type: "find_queued_messages", generation });
+				return new Promise(() => {});
+			},
+			requestInternal: async (command: { type: string }) => {
+				calls.push({ type: command.type, generation });
+				return { replayed: 0, dropped: 0, completions: 0, notices: [] };
+			},
+		});
+
+		// Gen 2 starts a lookup that hangs forever, then gen 3 replaces it.
+		void runtime.findQueuedMessages(taken, child);
+		generation = 3;
+
+		const startedAt = performance.now();
+		await runtime.startPendingRecoveryRestore("resume");
+		const elapsedMs = performance.now() - startedAt;
+
+		assert.deepEqual(calls, [
+			{ type: "find_queued_messages", generation: 2 },
+			{ type: "start_pending_recovery_restore", generation: 3 },
+		]);
+		assert.ok(
+			elapsedMs < RECEIPT_LOOKUP_TIMEOUT_MS / 2,
+			`expected gen-3 restore not to wait on gen-2 lookup, took ${Math.round(elapsedMs)}ms`,
+		);
+	});
 });
