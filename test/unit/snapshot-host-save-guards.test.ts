@@ -8,6 +8,8 @@ import {
 	existsSync,
 	openSync,
 	readdirSync,
+	readlinkSync,
+	realpathSync,
 	statSync,
 	symlinkSync,
 	truncateSync,
@@ -15,7 +17,7 @@ import {
 	writeSync,
 } from "node:fs";
 import { join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
 	initSnapshotWorktree,
@@ -26,6 +28,10 @@ import {
 	saveSnapshotInternal,
 	toSnapshotError,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	loadNativeBlockdiff,
+	type NativeBlockdiffBinding,
+} from "../../packages/coding-agent/src/core/snapshots/native-blockdiff.js";
 import {
 	assertNoSecretsInChangedRanges,
 	readSecretScanValues,
@@ -69,6 +75,19 @@ function writeSecretsFile(dir: string, values: readonly unknown[], mode = 0o600)
 	writeFileSync(path, JSON.stringify({ values }), { mode });
 	chmodSync(path, mode);
 	return path;
+}
+
+/** A secrets file holding exactly `text`, mode 0600. */
+function writeRawSecretsFile(dir: string, text: string): string {
+	const path = join(dir, `secrets-${Math.random().toString(16).slice(2)}.json`);
+	writeFileSync(path, text, { mode: 0o600 });
+	chmodSync(path, 0o600);
+	return path;
+}
+
+/** `count` different values, each one a whole credential of 18 bytes. */
+function manyValues(count: number): string[] {
+	return Array.from({ length: count }, (_, i) => `ghs_value_${String(i).padStart(8, "0")}`);
 }
 
 function filesUnder(dir: string): string[] {
@@ -154,7 +173,38 @@ describe("the secrets file a host passes to save", () => {
 			why: /: it is larger than 1048576 bytes\. Nothing was saved\.$/u,
 		},
 		{ name: "an empty list", make: (dir) => writeSecretsFile(dir, []), why: /list is empty/u },
-		{ name: "an empty value", make: (dir) => writeSecretsFile(dir, [SECRET, ""]), why: /value #2/u },
+		{
+			name: "an empty value",
+			make: (dir) => writeSecretsFile(dir, [SECRET, ""]),
+			why: /: value #2 is not a non-empty string\. Nothing was saved\.$/u,
+		},
+		{
+			name: "a value that isn't a string",
+			make: (dir) => writeSecretsFile(dir, [SECRET, 12345678]),
+			why: /: value #2 is not a non-empty string\. Nothing was saved\.$/u,
+		},
+		...(
+			[
+				["JSON null", "null"],
+				["a list rather than an object", JSON.stringify([SECRET])],
+				["an object without a values list", JSON.stringify({ value: [SECRET] })],
+				["an object whose values aren't a list", JSON.stringify({ values: SECRET })],
+			] as const
+		).map(([name, text]) => ({
+			name,
+			make: (dir: string) => writeRawSecretsFile(dir, text),
+			why: /: it has no "values" list\. Nothing was saved\.$/u,
+		})),
+		{
+			name: "more than 4096 values",
+			make: (dir) => writeSecretsFile(dir, manyValues(4097)),
+			why: /: it lists more than 4096 values\. Nothing was saved\.$/u,
+		},
+		{
+			name: "a value longer than 64 KiB",
+			make: (dir) => writeSecretsFile(dir, [SECRET, "v".repeat(64 * 1024 + 1)]),
+			why: /: value #2 is longer than 65536 bytes\. Nothing was saved\.$/u,
+		},
 		{
 			name: "a value too short to tell from ordinary data",
 			make: (dir) => writeSecretsFile(dir, [SECRET, "1234567"]),
@@ -233,6 +283,92 @@ describe("the secrets file a host passes to save", () => {
 		);
 	});
 
+	test("reads 4096 values, the most a file may list, and a value of exactly 64 KiB", async () => {
+		const sandbox = createSnapshotSandbox();
+		const values = [...manyValues(4095), "v".repeat(64 * 1024)];
+		const read = await readSecretScanValues(writeSecretsFile(sandbox.root, values));
+		assert.equal(read.length, 4096);
+		assert.deepEqual(
+			read.map((v) => v.toString("utf8")),
+			values,
+		);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"refuses a file owned by another account than the one Atomic runs as",
+		async () => {
+			const sandbox = createSnapshotSandbox();
+			const path = writeSecretsFile(sandbox.root, [SECRET]);
+			// As root, or with an access list that lets it read, Atomic could open another account's file.
+			const owner = statSync(path).uid;
+			const getuid = vi.spyOn(process, "getuid").mockReturnValue(owner + 1);
+			try {
+				const error = await readSecretScanValues(path).then(
+					() => undefined,
+					(e: unknown) => toSnapshotError(e),
+				);
+				assert.equal(
+					error?.message,
+					`The secrets file "${path}" can't be used: it is owned by another user. Nothing was saved.`,
+				);
+			} finally {
+				getuid.mockRestore();
+			}
+		},
+	);
+
+	test.skipIf(process.platform !== "win32")(
+		"refuses a file Windows won't let it read as permission denied",
+		async (context) => {
+			const sandbox = createSnapshotSandbox();
+			const path = writeSecretsFile(sandbox.root, [SECRET]);
+			const account = execFileSync("whoami", { encoding: "utf8" }).trim();
+			execFileSync("icacls", [path, "/deny", `${account}:(R)`]);
+			try {
+				// An account with the backup privilege turned on reads past the access list, as root does on Linux.
+				let readable = true;
+				try {
+					closeSync(openSync(path, "r"));
+				} catch {
+					readable = false;
+				}
+				if (readable) context.skip("this account reads past a file's access list");
+				const error = await readSecretScanValues(path).then(
+					() => undefined,
+					(e: unknown) => toSnapshotError(e),
+				);
+				assert.equal(
+					error?.message,
+					`The secrets file "${path}" can't be used: permission denied. Nothing was saved.`,
+				);
+			} finally {
+				execFileSync("icacls", [path, "/remove:d", account]);
+			}
+		},
+	);
+
+	test.skipIf(process.platform !== "linux")(
+		"leaves the secrets file closed, whether it reads it or refuses it",
+		async () => {
+			const sandbox = createSnapshotSandbox();
+			const good = writeSecretsFile(sandbox.root, [SECRET]);
+			const bad = writeRawSecretsFile(sandbox.root, "null");
+			// /proc shows each descriptor's file by its path with every link resolved.
+			const files = [realpathSync(good), realpathSync(bad)];
+			await readSecretScanValues(good);
+			await readSecretScanValues(bad).catch(() => {});
+			const open = readdirSync("/proc/self/fd").flatMap((fd) => {
+				try {
+					const target = readlinkSync(join("/proc/self/fd", fd));
+					return files.includes(target) ? [target] : [];
+				} catch {
+					return [];
+				}
+			});
+			assert.deepEqual(open, []);
+		},
+	);
+
 	for (const refusal of refusals) {
 		test.skipIf(refusal.posix === true && onWindows)(
 			`refuses ${refusal.name} with invalid-setting, never naming a value`,
@@ -244,6 +380,7 @@ describe("the secrets file a host passes to save", () => {
 				);
 				assert.ok(error, "expected a refusal");
 				assert.equal(error.code, "invalid-setting");
+				assert.equal(error.retryable, false);
 				assert.match(error.message, refusal.why);
 				assert.doesNotMatch(error.message, new RegExp(SECRET, "u"));
 			},
@@ -270,7 +407,108 @@ describe("scanning the changed ranges of an image", () => {
 			(e: unknown) => toSnapshotError(e),
 		);
 		assert.equal(error?.code, "secret-in-diff");
-		assert.match(error?.message ?? "", /value #1 .* at byte 8388611 /u);
+		assert.equal(error?.retryable, false);
+		assert.equal(
+			error?.message,
+			"The save found listed secret value #1 (UTF-8) in changed data at byte 8388611 of the image, so nothing was " +
+				"uploaded and the chain head is unchanged. Overwrite the value where it is, in the file that holds it: " +
+				"deleting the file leaves its bytes in the image's free space, where the next save finds them again. Or " +
+				"have the host trim the worktree's free space (for example `fstrim` on its mount). Then save again with " +
+				"the same scan.",
+		);
+	});
+
+	test("finds a value in a changed range listed after a later one", async () => {
+		const sandbox = createSnapshotSandbox();
+		const image = join(sandbox.root, "unsorted.img");
+		writeFileSync(image, Buffer.alloc(4 * BLOCK, 0x20));
+		writeBytes(image, BLOCK + 100, Buffer.from(SECRET));
+		const error = await assertNoSecretsInChangedRanges({
+			source: { path: image },
+			ranges: [
+				{ offset: 3 * BLOCK, length: BLOCK },
+				{ offset: BLOCK, length: BLOCK },
+			],
+			size: 4 * BLOCK,
+			values: [Buffer.from(SECRET)],
+		}).then(
+			() => undefined,
+			(e: unknown) => toSnapshotError(e),
+		);
+		assert.equal(error?.code, "secret-in-diff");
+		assert.match(error?.message ?? "", new RegExp(` at byte ${BLOCK + 100} `, "u"));
+	});
+
+	test("finds a value past the end of a changed range that lies inside another one", async () => {
+		const sandbox = createSnapshotSandbox();
+		const image = join(sandbox.root, "nested.img");
+		writeFileSync(image, Buffer.alloc(4 * BLOCK, 0x20));
+		writeBytes(image, 3 * BLOCK + 100, Buffer.from(SECRET));
+		const error = await assertNoSecretsInChangedRanges({
+			source: { path: image },
+			ranges: [
+				{ offset: 0, length: 4 * BLOCK },
+				{ offset: 100, length: 10 },
+			],
+			size: 4 * BLOCK,
+			values: [Buffer.from(SECRET)],
+		}).then(
+			() => undefined,
+			(e: unknown) => toSnapshotError(e),
+		);
+		assert.equal(error?.code, "secret-in-diff");
+		assert.match(error?.message ?? "", new RegExp(` at byte ${3 * BLOCK + 100} `, "u"));
+	});
+
+	test("passes without reading when no value is listed or no range changed", async () => {
+		const sandbox = createSnapshotSandbox();
+		const image = join(sandbox.root, "plain.img");
+		writeFileSync(image, Buffer.alloc(BLOCK, 0x20));
+		writeBytes(image, 100, Buffer.from(SECRET));
+		await assertNoSecretsInChangedRanges({
+			source: { path: image },
+			ranges: [{ offset: 0, length: BLOCK }],
+			size: BLOCK,
+			values: [],
+		});
+		// An image that isn't there: with no changed range, there is nothing to open.
+		await assertNoSecretsInChangedRanges({
+			source: { path: join(sandbox.root, "absent.img") },
+			ranges: [],
+			size: BLOCK,
+			values: [Buffer.from(SECRET)],
+		});
+	});
+
+	test("reports a stop that comes as the scan finishes, even when the scan found nothing", async () => {
+		const sandbox = createSnapshotSandbox();
+		const image = join(sandbox.root, "plain.img");
+		writeFileSync(image, Buffer.alloc(BLOCK, 0x20));
+		const controller = new AbortController();
+		const reason = new Error("stopped by the test");
+		// The native scan sees no abort while it runs; the stop arrives just as its result does.
+		const binding = loadNativeBlockdiff() as { secretScanFind: NativeBlockdiffBinding["secretScanFind"] };
+		const scanFind = binding.secretScanFind;
+		binding.secretScanFind = async (options) => {
+			const found = await scanFind.call(binding, options);
+			controller.abort(reason);
+			return found;
+		};
+		try {
+			const outcome = await assertNoSecretsInChangedRanges({
+				source: { path: image },
+				ranges: [{ offset: 0, length: BLOCK }],
+				size: BLOCK,
+				values: [Buffer.from(SECRET)],
+				signal: controller.signal,
+			}).then(
+				() => "passed",
+				(error: unknown) => error,
+			);
+			assert.equal(outcome, reason);
+		} finally {
+			binding.secretScanFind = scanFind;
+		}
 	});
 
 	for (const [encoding, encode] of Object.entries(ENCODINGS)) {
@@ -542,7 +780,11 @@ describe("scanning the changed ranges of an image", () => {
 			(e: unknown) => toSnapshotError(e),
 		);
 		assert.equal(error?.code, "io");
-		assert.match(error?.message ?? "", /couldn't read the image/u);
+		assert.equal(error?.retryable, false);
+		assert.match(
+			error?.message ?? "",
+			/^The secret scan couldn't read the image \(.+\), so nothing was uploaded and the chain head is unchanged\.$/u,
+		);
 	});
 });
 
