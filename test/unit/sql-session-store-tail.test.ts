@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -666,6 +666,86 @@ describe("SqlSessionStore tail reads (#5249)", () => {
 				const passing = brackets.filter((bracket) => bracket.cpuPassed).length;
 				assert.ok(passing >= CPU_CONFIRMATION_MIN_PASSES, JSON.stringify(brackets));
 			}
+		},
+		120_000,
+	);
+
+	const canResetLinuxVmHwm = (() => {
+		if (process.platform !== "linux") return false;
+		try {
+			writeFileSync("/proc/self/clear_refs", "5\n");
+			return /^VmHWM:\s+\d+\s+kB$/m.test(readFileSync("/proc/self/status", "utf8"));
+		} catch {
+			return false;
+		}
+	})();
+
+	it.runIf(canResetLinuxVmHwm)(
+		"measures the rebuild fixture's own peak RSS on Linux even when the parent holds a large allocation (#5590)",
+		async () => {
+			const path = databasePath();
+			const chunkedEntries = 12;
+			const targetBytes = 3 * SESSION_ENTRY_CHUNK_BYTES;
+			const fragment = 'line "a"\\b\n';
+			const text = fragment.repeat(Math.floor(targetBytes / (JSON.stringify(fragment).length - 2)));
+			const entries = Array.from({ length: chunkedEntries }, (_, i) =>
+				entry(i + 1, {
+					message: {
+						role: "assistant",
+						timestamp: i,
+						provider: "p",
+						model: "m",
+						api: "openai-completions",
+						stopReason: "stop",
+						content: [
+							{ type: "text", text },
+							{ type: "toolCall", id: "t", name: "edit", arguments: {} },
+						],
+						usage: {
+							input: 1,
+							output: 1,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 2,
+							cost: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						},
+					},
+				}),
+			);
+			await writeSession(path, entries);
+			// A large live parent allocation inflates a vfork/execve child's getrusage().ru_maxrss on Linux; the
+			// measurement fixture must still report the child process's own peak resident memory growth.
+			const parentHolder = Buffer.alloc(256 * 1024 * 1024, 1);
+			type RebuildSample = {
+				micros: number;
+				peakBytes: number;
+				peakSource: "vmhwm" | "maxrss";
+				readBytes: number;
+				toolCalls: number;
+			};
+			const measure = (mode: string) =>
+				JSON.parse(
+					execFileSync(
+						process.execPath,
+						[
+							"--expose-gc",
+							"--import",
+							"jiti/register",
+							"test/fixtures/session-resume-rebuild-cost.ts",
+							path,
+							mode,
+						],
+						{ encoding: "utf8", env: { ...process.env, GLIBC_TUNABLES: FIXED_MMAP_THRESHOLD } },
+					),
+				) as RebuildSample;
+			const joined = measure("joined");
+			const stored = measure("stored");
+			assert.equal(parentHolder[0], 1);
+			assert.equal(joined.peakSource, "vmhwm", JSON.stringify({ joined, stored }));
+			assert.equal(stored.peakSource, "vmhwm", JSON.stringify({ joined, stored }));
+			const minExpectedPeakBytes = 16 * SESSION_ENTRY_CHUNK_BYTES;
+			assert.ok(joined.peakBytes >= minExpectedPeakBytes, JSON.stringify({ joined, stored }));
+			assert.ok(stored.peakBytes >= minExpectedPeakBytes, JSON.stringify({ joined, stored }));
 		},
 		120_000,
 	);
