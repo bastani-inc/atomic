@@ -1,3 +1,4 @@
+import { storeSessionKey } from "../session-in-process-writers.ts";
 import type { SessionManager } from "../session-manager.ts";
 import type { SessionStore } from "../storage/session/types.js";
 import type { SupervisedCommandOwner } from "../tools/bash-pty-native.js";
@@ -31,7 +32,17 @@ export type ChildNoticeSession = Pick<
 	| "getSessionRecoveryState"
 	| "getSessionStore"
 	| "getSessionId"
+	| "getSessionFile"
 >;
+
+/** A child's session while a route to it is held, and the store and file it was last seen in. */
+export interface ChildNoticeLocation {
+	readonly live?: ChildNoticeSession;
+	readonly store?: SessionStore;
+	readonly file?: string;
+	/** The session by its store and id (`storeSessionKey`), which an open through its store names it by. */
+	readonly storeKey?: string;
+}
 
 /** Live delivery into the child that launched a shell task, while that child still runs. */
 export interface ChildTaskCompletionRoute {
@@ -77,8 +88,14 @@ class ChildCommandTaskRoutes {
 	private readonly kept = new Map<string, KeptNotice[]>();
 	private readonly deliveries = new Map<string, Promise<void>>();
 	private readonly flushes = new Map<string, { again: boolean }>();
-	/** The store each child's session was in when it was last bound, so its records are found there once it closed. */
-	private readonly stores = new Map<string, WeakRef<SessionStore>>();
+	/**
+	 * Where each child's session was when it was last bound, its store and the file it is kept in if it has one of its
+	 * own, so its records are found there once it closed.
+	 */
+	private readonly locations = new Map<
+		string,
+		{ readonly store: WeakRef<SessionStore>; readonly file?: string; readonly storeKey: string }
+	>();
 	/** The child sessions whose saved notice records were taken in, once per session opened. */
 	private readonly adopted = new WeakSet<ChildNoticeSession>();
 	/** Takes in the notice records the session of the child `childId` saved, as it is bound. */
@@ -88,7 +105,13 @@ class ChildCommandTaskRoutes {
 		this.routes.set(childId, route);
 		const records = route.records;
 		if (records !== undefined) {
-			this.stores.set(childId, new WeakRef(records.getSessionStore()));
+			const file = records.getSessionFile();
+			const store = records.getSessionStore();
+			this.locations.set(childId, {
+				store: new WeakRef(store),
+				...(file === undefined ? {} : { file }),
+				storeKey: storeSessionKey(store, childId),
+			});
 			if (!this.adopted.has(records)) {
 				this.adopted.add(records);
 				this.adopt?.(childId, records);
@@ -97,11 +120,17 @@ class ChildCommandTaskRoutes {
 		this.flushKept(childId);
 	}
 
-	/** The session of `childId` while a route to it is held, and the store it was last seen in. */
-	noticeSession(childId: string): { readonly live?: ChildNoticeSession; readonly store?: SessionStore } {
+	/** The session of `childId` while a route to it is held, and the store and file it was last seen in. */
+	noticeSession(childId: string): ChildNoticeLocation {
 		const live = this.routes.get(childId)?.records;
-		const store = this.stores.get(childId)?.deref();
-		return { ...(live === undefined ? {} : { live }), ...(store === undefined ? {} : { store }) };
+		const location = this.locations.get(childId);
+		const store = location?.store.deref();
+		return {
+			...(live === undefined ? {} : { live }),
+			...(store === undefined ? {} : { store }),
+			...(location?.file === undefined ? {} : { file: location.file }),
+			...(location === undefined ? {} : { storeKey: location.storeKey }),
+		};
 	}
 
 	unbind(childId: string): void {
@@ -290,10 +319,7 @@ export function deliverToLaunchingSession(
  * The session of the child `childId` that launched shells in `host`'s owner, while a route to it is held, and the store
  * its session was in when last bound.
  */
-export function childNoticeSession(
-	host: AgentTaskHost,
-	childId: string,
-): { readonly live?: ChildNoticeSession; readonly store?: SessionStore } {
+export function childNoticeSession(host: AgentTaskHost, childId: string): ChildNoticeLocation {
 	return routesByHost.get(host)?.noticeSession(childId) ?? {};
 }
 
