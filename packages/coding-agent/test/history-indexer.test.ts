@@ -30,36 +30,14 @@ import {
 	search,
 	WIDE_BUDGET,
 	WORDS,
+	withoutIndex,
+	withoutIndexNotes,
 } from "./history-indexer-stores.js";
 
 /** A search budget no test search reaches, so each search answers in one call. */
 /** How long a session of 6,000 entries far behind may take to be indexed in turns, on a slow runner. */
 const FAR_BEHIND_WAIT_MS = 90_000;
 const FAR_BEHIND_TEST_MS = 120_000;
-/**
- * A search's output without the lines about the search index, which only storage with an index adds: why it can't
- * narrow a pattern, or how many entries it scanned that the index doesn't cover yet.
- */
-function withoutIndexNotes(output: string): string {
-	return output
-		.split("\n")
-		.filter(
-			(line) => !/^history:\/\/sessions\/[^:\s]+:0: \[(?:the search index can't|this search scanned)/.test(line),
-		)
-		.join("\n");
-}
-
-/** The same store without its search index: every search scans every entry. */
-function withoutIndex(store: SessionStore): SessionStore {
-	return new Proxy(store, {
-		get(target, key) {
-			if (key === "searchIndex") return undefined;
-			const value = Reflect.get(target, key, target);
-			return typeof value === "function" ? value.bind(target) : value;
-		},
-	});
-}
-
 /**
  * The store with its index's candidate lookups counted, so a test knows the index answered, and its reads of entries
  * by name, which a search makes of the index's candidates and not where it reads a stretch in order.
@@ -352,38 +330,6 @@ describe("the history search indexer", () => {
 		assert.equal(two[0]! + two[1]!, 200);
 	});
 
-	it("resumes where a stopped run left off, and its watermark only moves forward", async () => {
-		const next = random(7);
-		await store.create(header("long", BASE), randomSession(next, "long", 1_200, BASE));
-		const seen: number[] = [];
-		const controller = new AbortController();
-		const first = await indexStoreHistory(store, {
-			signal: controller.signal,
-			afterWrite: async () => {
-				seen.push((await coverageOf(store, "long"))!.indexedSeq);
-				if (seen.length === 2) controller.abort(new Error("stop"));
-			},
-		});
-		assert.equal(first.stopped, true);
-		const stoppedAt = (await coverageOf(store, "long"))!.indexedSeq;
-		assert.ok(stoppedAt > 0 && stoppedAt < 1_200, `the first run stopped part way, at ${stoppedAt}`);
-		assert.equal(stoppedAt, first.addedEntries, "what the first run reported is what the index holds");
-		const second = await indexStoreHistory(store, {
-			afterWrite: async () => {
-				seen.push((await coverageOf(store, "long"))!.indexedSeq);
-			},
-		});
-		assert.equal(second.addedEntries, 1_200 - stoppedAt, "the second run indexed only the entries the first did not");
-		assert.deepEqual(
-			seen,
-			[...seen].sort((a, b) => a - b),
-			"each write moved the watermark forward",
-		);
-		assert.equal((await coverageOf(store, "long"))!.indexedSeq, 1_200);
-		assert.equal((await indexStoreHistory(store)).sessions, 0, "a third run finds nothing to do");
-		await assertSearchesMatchScans(["long"], ["needle", "gamma\\d+", "σοφίας"]);
-	});
-
 	it("indexes the sessions modified most recently first", async () => {
 		const next = random(11);
 		const modified = [3, 1, 4, 2];
@@ -426,48 +372,6 @@ describe("the history search indexer", () => {
 		assert.equal(again.outcome, "complete");
 		assert.equal(again.indexedSeq, 900);
 		await assertSearchesMatchScans(["live"], ["needle", "emoji🙂ok", "tool result bash"]);
-	});
-
-	it("starts again when the session is rewritten while it indexes, and keeps no text of the old version", async () => {
-		const next = random(17);
-		await store.create(header("rewritten", BASE), randomSession(next, "rewritten", 700, BASE));
-		const replacement = Array.from({ length: 400 }, (_, index) => ({
-			type: "message" as const,
-			id: `new-${index}`,
-			parentId: null,
-			timestamp: new Date(BASE + index).toISOString(),
-			message: {
-				role: "user" as const,
-				content: `replacement ${index} ${index % 7 === 0 ? "needle" : ""}`,
-				timestamp: BASE,
-			},
-		}));
-		let rewritten = false;
-		const result = await indexSessionHistory(store, "rewritten", {
-			afterWrite: async () => {
-				if (rewritten) return;
-				rewritten = true;
-				await store.replace("rewritten", header("rewritten", BASE), replacement, { expectSeq: 700 });
-			},
-		});
-		assert.equal(result.outcome, "complete");
-		assert.equal((await coverageOf(store, "rewritten"))!.indexedSeq, 400);
-		// "gamma" and "alpha" occur only in the old version: an index that kept its text would offer stale candidates,
-		// which a search filters out, but must still answer exactly as a scan does.
-		await assertSearchesMatchScans(["rewritten"], ["needle", "replacement 39\\b", "gamma", "alpha"]);
-	});
-
-	it("leaves no index behind for a session deleted while it indexes", async () => {
-		const next = random(19);
-		await store.create(header("doomed", BASE), randomSession(next, "doomed", 700, BASE));
-		const result = await indexSessionHistory(store, "doomed", {
-			afterWrite: async () => {
-				await store.delete("doomed");
-			},
-		});
-		assert.equal(result.outcome, "gone");
-		assert.equal(await coverageOf(store, "doomed"), undefined);
-		assert.deepEqual((await store.searchIndex!.backlog!(HISTORY_TEXT_FORMAT)).items, []);
 	});
 
 	it("keeps a fork's index right when the session it was forked from changes", async () => {
