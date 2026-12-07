@@ -11,8 +11,10 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { AgentTool } from "@bastani/atomic-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
-import { afterEach, beforeEach, describe, test } from "vitest";
+import { Type } from "typebox";
+import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { type CommandShellSetup, ShellStartupFiles } from "../src/core/shell-startup/shell-startup-files.ts";
 import { createHarness, type Harness } from "./suite/harness.js";
 
@@ -247,4 +249,45 @@ describe.runIf(process.platform !== "win32")("a session's first turn", () => {
 
 		assert.equal(reads(), 0);
 	});
+});
+
+/** A tool named `name` that the model never calls here: the session lists it, as it lists its shell tools. */
+function shellTool(name: "bash" | "powershell"): AgentTool {
+	return {
+		name,
+		label: name,
+		description: `The ${name} tool`,
+		parameters: Type.Object({}),
+		execute: async () => ({ content: [{ type: "text", text: "" }], details: {} }),
+	};
+}
+
+test("while the model answers, only bash's startup files start loading: PowerShell's start with its first command", async () => {
+	// Starting PowerShell can hold the thread that starts it for a second on Windows when an antivirus checks the new
+	// process, and the answer would stop for that long; bash starts in milliseconds.
+	const preloaded: string[] = [];
+	vi.spyOn(ShellStartupFiles.prototype, "preload").mockImplementation((tool) => {
+		preloaded.push(tool);
+	});
+	try {
+		harness = await createHarness({
+			cwd: sandbox,
+			settings: { loadShellStartupFiles: true },
+			tools: [shellTool("bash"), shellTool("powershell")],
+		});
+		harness.setResponses([
+			// A model that takes a while to answer, as real ones do.
+			async () => {
+				await until(() => preloaded.length > 0, 5_000);
+				await new Promise((resolve) => setTimeout(resolve, 100));
+				return fauxAssistantMessage("no commands");
+			},
+		]);
+
+		await harness.session.prompt("hello");
+
+		assert.deepEqual(preloaded, ["bash"]);
+	} finally {
+		vi.restoreAllMocks();
+	}
 });
