@@ -6,7 +6,12 @@ import { afterEach, describe, it, vi } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
 import { getBuiltinPackagePaths } from "../src/core/builtin-packages.ts";
-import { canonicalizeBuiltinOrPathAsync } from "../src/core/builtin-resource-cache.ts";
+import {
+	canonicalizeBuiltinOrPathAsync,
+	clearBuiltinResourceCache,
+	getOrLoadBuiltinDiscovery,
+	getOrLoadBuiltinSkillPath,
+} from "../src/core/builtin-resource-cache.ts";
 import { clearExtensionCache } from "../src/core/extensions/loader.ts";
 import type { ExtensionFactory } from "../src/core/extensions/types.ts";
 import { ModelRuntime } from "../src/core/model-runtime.ts";
@@ -669,5 +674,174 @@ describe("dedicated session resource loader reuse and bundled asset cache", () =
 				"direct load of symlinked external SKILL.md must not be served from stale builtin cache",
 			);
 		}
+	});
+
+	it("never caches discovery choices read from a symlinked external package.json manifest", async () => {
+		const { root, cwd, agentDir } = makeTempDirs();
+		const pkgDir = join(root, "override-manifest-pkg");
+		const intercomRoot = join(pkgDir, "dist", "builtin", "intercom");
+		const skillOneDir = join(intercomRoot, "skills", "s1");
+		const skillTwoDir = join(intercomRoot, "skills", "s2");
+		mkdirSync(skillOneDir, { recursive: true });
+		mkdirSync(skillTwoDir, { recursive: true });
+		writeFileSync(join(intercomRoot, "index.bundle.mjs"), "export default () => {};\n");
+		writeFileSync(join(skillOneDir, "SKILL.md"), "---\nname: s1\ndescription: skill one\n---\nbody\n");
+		writeFileSync(join(skillTwoDir, "SKILL.md"), "---\nname: s2\ndescription: skill two\n---\nbody\n");
+
+		const externalManifest = join(cwd, "external-manifest.json");
+		writeFileSync(
+			externalManifest,
+			JSON.stringify({ name: "@bastani/intercom", atomic: { skills: ["./skills/s1"] } }),
+		);
+		let manifestLinked = false;
+		try {
+			symlinkSync(externalManifest, join(intercomRoot, "package.json"), "file");
+			manifestLinked = true;
+		} catch (error) {
+			if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+		}
+		if (!manifestLinked) return;
+
+		const prevAtomicPackageDir = process.env.ATOMIC_PACKAGE_DIR;
+		const prevPiPackageDir = process.env.PI_PACKAGE_DIR;
+		process.env.ATOMIC_PACKAGE_DIR = pkgDir;
+		delete process.env.PI_PACKAGE_DIR;
+		cleanups.push(() => {
+			if (prevAtomicPackageDir === undefined) delete process.env.ATOMIC_PACKAGE_DIR;
+			else process.env.ATOMIC_PACKAGE_DIR = prevAtomicPackageDir;
+			if (prevPiPackageDir === undefined) delete process.env.PI_PACKAGE_DIR;
+			else process.env.PI_PACKAGE_DIR = prevPiPackageDir;
+		});
+
+		clearExtensionCache();
+		const firstLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			builtinPackagePaths: [intercomRoot],
+			noExtensions: true,
+			noBuiltinExtensions: true,
+		});
+		await firstLoader.reload({ useLoadedSettings: true });
+		assert.deepEqual(
+			firstLoader.getSkills().skills.map((s) => s.name),
+			["s1"],
+		);
+
+		// Update the external manifest to include s2 without clearing the cache.
+		writeFileSync(
+			externalManifest,
+			JSON.stringify({ name: "@bastani/intercom", atomic: { skills: ["./skills/s1", "./skills/s2"] } }),
+		);
+		const secondLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			builtinPackagePaths: [intercomRoot],
+			noExtensions: true,
+			noBuiltinExtensions: true,
+		});
+		await secondLoader.reload({ useLoadedSettings: true });
+		assert.deepEqual(
+			secondLoader
+				.getSkills()
+				.skills.map((s) => s.name)
+				.sort(),
+			["s1", "s2"],
+			"discovery must not cache choices from a linked external package.json manifest",
+		);
+	});
+
+	it("does not allow pre-clear in-flight builtin cache reads to overwrite a cleared cache", async () => {
+		const { root } = makeTempDirs();
+		const pkgDir = join(root, "override-gen-pkg");
+		const intercomRoot = join(pkgDir, "dist", "builtin", "intercom");
+		const skillDir = join(intercomRoot, "skills", "sample");
+		mkdirSync(skillDir, { recursive: true });
+		const skillFile = join(skillDir, "SKILL.md");
+		writeFileSync(
+			join(intercomRoot, "package.json"),
+			JSON.stringify({ name: "@bastani/intercom", atomic: { skills: ["./skills"] } }),
+		);
+		writeFileSync(join(intercomRoot, "index.bundle.mjs"), "export default () => {};\n");
+		writeFileSync(skillFile, "---\nname: sample\ndescription: v1\n---\nbody\n");
+
+		const prevAtomicPackageDir = process.env.ATOMIC_PACKAGE_DIR;
+		const prevPiPackageDir = process.env.PI_PACKAGE_DIR;
+		process.env.ATOMIC_PACKAGE_DIR = pkgDir;
+		delete process.env.PI_PACKAGE_DIR;
+		cleanups.push(() => {
+			if (prevAtomicPackageDir === undefined) delete process.env.ATOMIC_PACKAGE_DIR;
+			else process.env.ATOMIC_PACKAGE_DIR = prevAtomicPackageDir;
+			if (prevPiPackageDir === undefined) delete process.env.PI_PACKAGE_DIR;
+			else process.env.PI_PACKAGE_DIR = prevPiPackageDir;
+		});
+
+		clearBuiltinResourceCache();
+		const releaseOldSkill = Promise.withResolvers<void>();
+		const makeSkillResult = (description: string) => {
+			const skill = {
+				name: "sample",
+				description,
+				filePath: skillFile,
+				baseDir: skillDir,
+				sourceInfo: { path: skillFile, source: "local", scope: "temporary" as const, origin: "package" as const },
+				disableModelInvocation: false,
+			};
+			return { skills: [skill], candidates: [skill], diagnostics: [] };
+		};
+
+		const oldSkillLoad = getOrLoadBuiltinSkillPath(skillFile, async () => {
+			await releaseOldSkill.promise;
+			return makeSkillResult("old");
+		});
+
+		// Clear the cache while the old load is still in flight, then populate fresh "new" data.
+		clearBuiltinResourceCache();
+		const freshSkill = await getOrLoadBuiltinSkillPath(skillFile, async () => makeSkillResult("new"));
+		assert.equal(freshSkill.skills[0]?.description, "new");
+
+		// Now let the pre-clear read settle; it must NOT overwrite the post-clear cache entry.
+		releaseOldSkill.resolve();
+		const settledOld = await oldSkillLoad;
+		assert.equal(settledOld.skills[0]?.description, "old");
+
+		const afterSettle = await getOrLoadBuiltinSkillPath(skillFile, async () =>
+			makeSkillResult("unexpected-recompute"),
+		);
+		assert.equal(afterSettle.skills[0]?.description, "new");
+
+		// Same generation fence check for getOrLoadBuiltinDiscovery.
+		clearBuiltinResourceCache();
+		const releaseOldDiscovery = Promise.withResolvers<void>();
+		const makeDiscovery = (tag: string) => ({
+			extensions: [],
+			skills: [
+				{
+					path: skillFile,
+					enabled: true,
+					metadata: { source: tag, scope: "temporary" as const, origin: "package" as const },
+				},
+			],
+			prompts: [],
+			themes: [],
+			legacyWorkflowFiles: [],
+			agents: [],
+			mcpServers: [],
+		});
+
+		const oldDiscovery = getOrLoadBuiltinDiscovery([intercomRoot], async () => {
+			await releaseOldDiscovery.promise;
+			return makeDiscovery("old-source");
+		});
+		clearBuiltinResourceCache();
+		const freshDiscovery = await getOrLoadBuiltinDiscovery([intercomRoot], async () => makeDiscovery("new-source"));
+		assert.equal(freshDiscovery.skills[0]?.metadata.source, "new-source");
+
+		releaseOldDiscovery.resolve();
+		await oldDiscovery;
+
+		const afterDiscovery = await getOrLoadBuiltinDiscovery([intercomRoot], async () => makeDiscovery("unexpected"));
+		assert.equal(afterDiscovery.skills[0]?.metadata.source, "new-source");
 	});
 });
