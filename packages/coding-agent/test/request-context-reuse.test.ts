@@ -650,6 +650,18 @@ describe("a session's context with a message not saved yet", () => {
 			expect(finalize()).toEqual(["SAVED", "BEFORE"]);
 			pending.content = "after";
 			expect(finalize()).toEqual(["SAVED", "AFTER"]);
+			// Kept while a call said it was saved, then not saved again: made anew once more.
+			const finalizeSettled = (settled: number) =>
+				finalizeProjectedMessages(
+					session,
+					[...projected, pending],
+					undefined,
+					session._requestToolPairing,
+					settled,
+				).map((message) => (message as { content: string }).content);
+			expect(finalizeSettled(projected.length + 1)).toEqual(["SAVED", "AFTER"]);
+			pending.content = "again";
+			expect(finalizeSettled(projected.length)).toEqual(["SAVED", "AGAIN"]);
 		} finally {
 			await harness.cleanup();
 		}

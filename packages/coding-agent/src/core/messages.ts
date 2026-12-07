@@ -703,7 +703,8 @@ export class PerMessageTransformRun {
 		}
 		const shared = Math.min(this.input.length, messages.length);
 		let kept = 0;
-		while (kept < shared && this.input[kept] === messages[kept]) kept++;
+		// A message kept while it was saved and now not saved again (a call that says less is settled) is made anew too.
+		while (kept < shared && this.input[kept] === messages[kept] && !unsettled?.has(messages[kept]!)) kept++;
 		this.input.length = kept;
 		this.output.length = kept;
 		let index = kept;
