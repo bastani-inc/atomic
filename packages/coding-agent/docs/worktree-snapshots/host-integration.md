@@ -196,7 +196,7 @@ A failure exits `1`. With `--json`, or in the `--json-events` result line, the c
 }
 ```
 
-Without `--json`, the command prints only Atomic's code and the helper's message. See [`SnapshotError` codes](/worktree-snapshots/reference#errors).
+In text mode, without `--json` or `--json-events`, the command prints only Atomic's code and the helper's message. See [`SnapshotError` codes](/worktree-snapshots/reference#errors).
 
 ### Scan a save for secrets
 
