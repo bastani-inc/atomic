@@ -117,6 +117,9 @@ describe("an alias that would make a command wait for an answer", () => {
 		"r\\m -i",
 		"rm -'i'",
 		"cp '--interactive'",
+		String.raw`rm '\-\-' -i`,
+		'A="x y" rm -i',
+		'echo "a;b" && rm -i',
 		"sudo rm -i",
 		"doas mv -i",
 		"env rm -i",
@@ -154,6 +157,9 @@ describe("an alias that would make a command wait for an answer", () => {
 		"xsudo rm -i",
 		"sudox rm -i",
 		"echo rm -i",
+		String.raw`printf '%s\n' 'Example; r"m" -i'`,
+		"echo 'a && rm -i'",
+		String.raw`echo a\; rm -i`,
 	];
 
 	test("is one whose command is rm, cp, mv or ln with -i, -I or --interactive, or read", () => {

@@ -297,17 +297,56 @@ const ASKING_COMMANDS = new Set(["rm", "cp", "mv", "ln"]);
 const COMMAND_PREFIX_WORD = /^(?:[A-Za-z_][A-Za-z0-9_]*=.*|command|builtin|exec|nocorrect|noglob|-|sudo|doas|env)$/;
 
 /**
+ * The commands of `value` as the shell reads them, each as its words: split at `;`, `&`, `|` and newlines and at blanks
+ * outside quotes, with quotes and backslashes removed as the shell removes them. Inside single quotes a backslash stays;
+ * inside double quotes it escapes only `$`, `` ` ``, `"`, `\` and a newline.
+ */
+function shellCommandWords(value: string): string[][] {
+	const commands: string[][] = [];
+	let words: string[] = [];
+	let word: string | undefined;
+	let quote: "'" | '"' | undefined;
+	const endWord = () => {
+		if (word !== undefined) words.push(word);
+		word = undefined;
+	};
+	for (let at = 0; at < value.length; at++) {
+		const char = value[at]!;
+		const next = value[at + 1];
+		if (quote === "'") {
+			if (char === "'") quote = undefined;
+			else word = (word ?? "") + char;
+		} else if (quote === '"') {
+			if (char === '"') quote = undefined;
+			else if (char === "\\" && next !== undefined && '$`"\\\n'.includes(next)) {
+				if (next !== "\n") word = (word ?? "") + next;
+				at++;
+			} else word = (word ?? "") + char;
+		} else if (char === "'" || char === '"') {
+			quote = char;
+			word ??= "";
+		} else if (char === "\\" && next !== undefined) {
+			if (next !== "\n") word = (word ?? "") + next;
+			at++;
+		} else if (char === ";" || char === "&" || char === "|" || char === "\n") {
+			endWord();
+			if (words.length > 0) commands.push(words);
+			words = [];
+		} else if (/\s/.test(char)) endWord();
+		else word = (word ?? "") + char;
+	}
+	endWord();
+	if (words.length > 0) commands.push(words);
+	return commands;
+}
+
+/**
  * Whether an alias would make a command wait for an answer, such as RHEL's `alias rm='rm -i'`. A command has no input,
- * so `rm -i` reads end-of-file as "no": it removes nothing and often exits 0. Such aliases are not replayed.
+ * so `rm -i` reads end-of-file as "no": it removes nothing and often exits 0. Such aliases are not replayed. Each word
+ * is read as the shell passes it on, so `r'm' -i` and `r\m -i` count as `rm -i`.
  */
 export function isPromptingAlias(value: string): boolean {
-	for (const part of value.split(/;|&&|\|\||\||\n/)) {
-		const words = part
-			.trim()
-			.split(/\s+/)
-			.filter((word) => word !== "")
-			// The word as the shell hands it on: quotes and backslashes go wherever they are (`r'm'` and `r\\m` run `rm`).
-			.map((word) => word.replace(/\\(.)|['"]/g, "$1"));
+	for (const words of shellCommandWords(value)) {
 		let at = 0;
 		while (at < words.length && COMMAND_PREFIX_WORD.test(words[at]!)) at++;
 		const command = words[at]?.split("/").pop();
