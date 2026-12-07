@@ -20,6 +20,7 @@ import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
 	diskpartCanName,
+	KEPT_STAGE_PREFIX,
 	NewImageLeftAttached,
 	windowsUnnamedHolderRetryWait,
 	windowsUnnamedHolderTryFits,
@@ -49,13 +50,19 @@ import {
  * A late timer: while `lateByMs` is set, the next wait doesn't sleep but moves the clock `performance.now()` reads ahead
  * by what it asked for plus `lateByMs`, as a timer that wakes that much late does. Every other wait sleeps as usual.
  */
-const lateTimer = vi.hoisted(() => ({ lateByMs: 0, clockAheadMs: 0 }));
+const lateTimer = vi.hoisted(() => ({ lateByMs: 0, clockAheadMs: 0, spacedWaits: [] as number[] }));
 
 vi.mock("@bastani/atomic-timers", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
 	return {
 		...actual,
 		sleepFor: async (delayMs: number, options?: { readonly signal?: AbortSignal }) => {
+			// The wait between two diskpart scripts (15 s) is noted and passes at once.
+			if (delayMs >= 15_000) {
+				lateTimer.spacedWaits.push(delayMs);
+				options?.signal?.throwIfAborted();
+				return;
+			}
 			if (lateTimer.lateByMs === 0) return await actual.sleepFor(delayMs, options);
 			lateTimer.clockAheadMs += delayMs + lateTimer.lateByMs;
 			lateTimer.lateByMs = 0;
@@ -1737,8 +1744,61 @@ controllerTest("the staged copy of a generation saved while its worktree was att
 
 		assert.ok(isSnapshotError(error));
 		assert.match(error.message, /its log is still there after diskpart/u);
-		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
+		assert.equal(w.standIn.callsTo("diskpart.exe").length, 2, "played back once more before refusing");
 		assert.ok(existsSync(staged), "the copy is back where the command's clean-up removes it");
+	});
+
+	test("plays the log back once more, as far apart as diskpart asks, when the first play-back didn't take", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		const want = await identityOfChain(w, "chain-c");
+		lateTimer.spacedWaits.length = 0;
+		w.standIn.update((model) => {
+			// The first run leaves the log as it was; the second plays it back.
+			model.diskpartWritesFromRun = 2;
+		});
+
+		await assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" });
+
+		assert.equal(w.standIn.callsTo("diskpart.exe").length, 2);
+		assert.deepEqual(lateTimer.spacedWaits, [15_000]);
+		assert.deepEqual(await readVhdxIdentity(staged), want);
+	});
+
+	test("quotes what diskpart said after its banner when the log is still there", async () => {
+		const w = world();
+		const staged = stagedCopy(w, { playsBack: false });
+		w.standIn.update((model) => {
+			model.diskpartOutput =
+				"Microsoft DiskPart version 10.0.26100.1150\nCopyright (C) Microsoft Corporation.\nOn computer: T\nDiskPart has encountered an error: The device is not ready.";
+		});
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.match(error.message, /after diskpart \(DiskPart has encountered an error: The device is not ready\.\)/u);
+		assert.doesNotMatch(error.message, /Microsoft DiskPart version/u);
+	});
+
+	test("puts the copy back, with nothing left under the kept name, when the shell isn't elevated", async () => {
+		const w = world();
+		const staged = stagedCopy(w);
+		w.standIn.update((model) => {
+			model.admin = false;
+		});
+
+		const error = await rejection(
+			assignWorktreeImageIdentity({ imagePath: staged, format: "vhdx-ntfs", chain: "chain-c" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "privileges");
+		assert.ok(existsSync(staged));
+		assert.deepEqual(
+			readdirSync(dirname(staged)).filter((name) => name.startsWith(KEPT_STAGE_PREFIX)),
+			[],
+		);
 	});
 
 	test("plays nothing back in a copy Windows says is attached already", async () => {

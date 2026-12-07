@@ -5707,6 +5707,24 @@ async function runDiskpartPlayBack(
  * too unless `runsToTheEnd`. A failure once diskpart is being started is returned, not thrown: by then it may have
  * attached the image.
  */
+/**
+ * What diskpart said about a failure: the last two lines of its output that hold anything, after its version banner
+ * (`Microsoft DiskPart version …`, copyright, computer name), which tell what went wrong.
+ */
+function diskpartSaid(res: CommandResult): string {
+	const lines = `${res.stdout}\n${res.stderr}`
+		.split(/\r?\n/u)
+		.map((line) => line.trim())
+		.filter((line) => line !== "" && !/^(Microsoft DiskPart version |Copyright \(C\)|On computer:)/u.test(line));
+	return lines.slice(-2).join(" ") || `exit ${res.exitCode}`;
+}
+
+/** The name a staged copy is moved to while diskpart plays its log back, which no clean-up or sweep removes. */
+export const KEPT_STAGE_PREFIX = ".atomic-kept-stage-";
+
+/** About how long Microsoft asks to leave between two diskpart scripts. */
+const DISKPART_SCRIPT_SPACING_MS = 15_000;
+
 async function runDiskpartScript(
 	commands: readonly string[],
 	refuse: (why: string) => Error,
@@ -5737,7 +5755,8 @@ async function runDiskpartScript(
 			return error instanceof Error ? error : new Error(String(error));
 		});
 	} finally {
-		await rm(folder, { recursive: true, force: true }).catch(() => {});
+		// A scanner or diskpart's own exit can still hold the new script file for a moment.
+		await rm(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});
 	}
 }
 
@@ -5763,7 +5782,7 @@ async function playBackStagedImageLog(imagePath: string, signal?: AbortSignal): 
 				`and Atomic couldn't write them into its copy: ${detail}. ${fix}`,
 			retryable: false,
 		});
-	const aside = join(dirname(imagePath), `.atomic-kept-stage-${randomUUID()}${parse(imagePath).ext}`);
+	const aside = join(dirname(imagePath), `${KEPT_STAGE_PREFIX}${randomUUID()}${parse(imagePath).ext}`);
 	if (!diskpartCanName(imagePath) || !diskpartCanName(aside)) {
 		throw refuse(
 			"the copy's path has characters diskpart's commands can't carry exactly",
@@ -5806,26 +5825,38 @@ async function playBackStagedImageLog(imagePath: string, signal?: AbortSignal): 
 			() => refuse(detail),
 			() => refuse(`${detail}; it is left at "${aside}", which you can delete`),
 		);
-	const run = await runDiskpartScript(
-		windowsPlayBackLogCommands(aside),
-		(why) => refuse(`Atomic couldn't write diskpart's commands where only this account can change them (${why})`),
-		signal,
-		true,
-	).catch(async (error: unknown) => {
-		// Nothing started: the copy goes back where it was.
-		await rename(aside, imagePath).catch(() => {});
-		throw error;
-	});
-	if (!(run instanceof Error) && /^NOTADMIN\s*$/mu.test(run.stdout)) {
-		await rename(aside, imagePath).catch(() => {});
-		throw windowsNotAdministratorError();
-	}
-	const ran =
-		run instanceof Error
-			? run.message
-			: powershellErrorText(run.stderr.trim() || run.stdout.trim() || `exit ${run.exitCode}`);
+	// diskpart never attached it: back where it was, or else removed, so no copy is left under a name no clean-up removes.
+	const putBack = () => rename(aside, imagePath).catch(() => unlink(aside).catch(() => {}));
+	const playBack = async (): Promise<CommandResult | Error> => {
+		const run = await runDiskpartScript(
+			windowsPlayBackLogCommands(aside),
+			(why) => refuse(`Atomic couldn't write diskpart's commands where only this account can change them (${why})`),
+			signal,
+			true,
+		).catch(async (error: unknown) => {
+			// Nothing started.
+			await putBack();
+			throw error;
+		});
+		if (!(run instanceof Error) && /^NOTADMIN\s*$/mu.test(run.stdout)) {
+			await putBack();
+			throw windowsNotAdministratorError();
+		}
+		return run;
+	};
+	let run = await playBack();
 	// A check that can't run says as little as one that can't tell.
-	const attachment = await windowsImageAttachment(aside).catch(() => "unknown" as const);
+	let attachment = await windowsImageAttachment(aside).catch(() => "unknown" as const);
+	if (attachment === "detached" && (await readVhdxLogState(aside).catch(() => undefined))?.pending === true) {
+		// Once in a while a play-back doesn't take; one more, as far apart as Microsoft asks between diskpart scripts.
+		await sleepFor(DISKPART_SCRIPT_SPACING_MS, signal ? { signal } : undefined).catch(async (error: unknown) => {
+			await putBack();
+			throw error;
+		});
+		run = await playBack();
+		attachment = await windowsImageAttachment(aside).catch(() => "unknown" as const);
+	}
+	const ran = run instanceof Error ? run.message : diskpartSaid(run);
 	const path = powershellLiteral(aside);
 	if (attachment === "attached") {
 		throw refuse(
@@ -5955,7 +5986,7 @@ function createWindowsMountController(): SnapshotMountController {
 		if (/^NOTADMIN\s*$/mu.test(res.stdout)) throw windowsNotAdministratorError();
 		const after = await readVhdxLogState(imagePath).catch(() => undefined);
 		const detached = await imageAttachment(imagePath, signal);
-		const said = powershellErrorText(res.stderr.trim() || res.stdout.trim() || `exit ${res.exitCode}`);
+		const said = diskpartSaid(res);
 		if (after === undefined) throw refuse(`Atomic couldn't read its headers after diskpart (${said})`);
 		if (after.pending) {
 			// The commands to run by hand only for an image that still shows its chain's identity and is detached.
