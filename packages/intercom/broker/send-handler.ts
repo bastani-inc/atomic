@@ -1323,12 +1323,12 @@ export function handleBrokerSend(
           targetIdentity,
           frame: outbound,
           complete: finishDelivery,
-          expire: (waiting) => {
+          expire: (waiting, reason) => {
             write(waiting.socket, {
               type: "delivery_failed",
               messageId: message.id,
               attemptId: waiting.attemptId,
-              reason: UNCERTAIN_RECEIPT_REASON,
+              reason: reason ?? UNCERTAIN_RECEIPT_REASON,
               outcomeUnknown: true,
             });
           },
