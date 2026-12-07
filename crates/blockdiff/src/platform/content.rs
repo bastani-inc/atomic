@@ -375,7 +375,7 @@ pub fn read_and_validate_header(
 	Ok((header, prefix.data_start, file_len))
 }
 
-/// Creates a `.bdiff` file by comparing 4 KiB blocks against `base_file`, `base_block_hashes`,
+/// Creates a `.bdiff` file by comparing 4 KiB blocks against `base_path`, `base_block_hashes`,
 /// or an empty sparse file when neither is supplied.
 #[allow(clippy::too_many_arguments)]
 pub fn create_diff_content(
@@ -389,14 +389,39 @@ pub fn create_diff_content(
 	max_target_bytes: Option<u64>,
 	range_budget: Option<RangeBudget>,
 ) -> Result<CreateResult, BlockdiffError> {
+	create_diff_content_with_base(
+		bdiff_output,
+		target_path,
+		base_path.map(crate::DiffBase::Path),
+		base_block_hashes,
+		explicit_base_size,
+		reported_engine,
+		verify,
+		max_target_bytes,
+		range_budget,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_diff_content_with_base(
+	bdiff_output: &Path,
+	target_path: &Path,
+	base: Option<crate::DiffBase<'_>>,
+	base_block_hashes: Option<&[u8]>,
+	explicit_base_size: Option<u64>,
+	reported_engine: CaptureEngine,
+	verify: bool,
+	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
+) -> Result<CreateResult, BlockdiffError> {
 	let mut target = open_for_sequential_scan(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
 	})?;
-	create_diff_content_from_file(
+	create_diff_content_from_file_with_base(
 		bdiff_output,
 		&mut target,
 		target_path,
-		base_path,
+		base,
 		base_block_hashes,
 		explicit_base_size,
 		reported_engine,
@@ -415,6 +440,33 @@ pub fn create_diff_content_from_file(
 	target: &mut File,
 	target_path: &Path,
 	base_path: Option<&Path>,
+	base_block_hashes: Option<&[u8]>,
+	explicit_base_size: Option<u64>,
+	reported_engine: CaptureEngine,
+	verify: bool,
+	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
+) -> Result<CreateResult, BlockdiffError> {
+	create_diff_content_from_file_with_base(
+		bdiff_output,
+		target,
+		target_path,
+		base_path.map(crate::DiffBase::Path),
+		base_block_hashes,
+		explicit_base_size,
+		reported_engine,
+		verify,
+		max_target_bytes,
+		range_budget,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_diff_content_from_file_with_base(
+	bdiff_output: &Path,
+	target: &mut File,
+	target_path: &Path,
+	base: Option<crate::DiffBase<'_>>,
 	base_block_hashes: Option<&[u8]>,
 	explicit_base_size: Option<u64>,
 	reported_engine: CaptureEngine,
@@ -441,11 +493,17 @@ pub fn create_diff_content_from_file(
 	advise_sequential(target);
 
 	let (base_size, diff_ranges) = if let Some(hashes) = base_block_hashes {
-		let b_size = match (explicit_base_size, base_path) {
+		let b_size = match (explicit_base_size, base) {
 			(Some(s), _) => s,
-			(None, Some(bp)) => std::fs::metadata(bp)
+			(None, Some(crate::DiffBase::Path(bp))) => std::fs::metadata(bp)
 				.map_err(|err| {
 					BlockdiffError::io(format!("Failed to stat base file '{}'", bp.display()), err)
+				})?
+				.len(),
+			(None, Some(crate::DiffBase::File(bf, label))) => bf
+				.metadata()
+				.map_err(|err| {
+					BlockdiffError::io(format!("Failed to stat base file '{}'", label.display()), err)
 				})?
 				.len(),
 			(None, None) => {
@@ -471,22 +529,57 @@ pub fn create_diff_content_from_file(
 		}
 		let ranges = diff_target_against_hashes(target, target_path, target_size, hashes, b_size)?;
 		(b_size, ranges)
-	} else if let Some(bp) = base_path {
-		let mut base = open_for_sequential_scan(bp).map_err(|err| {
-			BlockdiffError::io(format!("Failed to open base file '{}'", bp.display()), err)
-		})?;
-		let b_size = base
-			.metadata()
-			.map_err(|err| {
-				BlockdiffError::io(format!("Failed to stat base file '{}'", bp.display()), err)
-			})?
-			.len();
-		if b_size > i64::MAX as u64 {
-			return Err(BlockdiffError::invalid_input("base file size exceeds i64::MAX"));
+	} else if let Some(base_src) = base {
+		match base_src {
+			crate::DiffBase::Path(bp) => {
+				let mut base_handle = open_for_sequential_scan(bp).map_err(|err| {
+					BlockdiffError::io(format!("Failed to open base file '{}'", bp.display()), err)
+				})?;
+				let b_size = base_handle
+					.metadata()
+					.map_err(|err| {
+						BlockdiffError::io(format!("Failed to stat base file '{}'", bp.display()), err)
+					})?
+					.len();
+				if b_size > i64::MAX as u64 {
+					return Err(BlockdiffError::invalid_input("base file size exceeds i64::MAX"));
+				}
+				let ranges = diff_target_against_base(
+					target,
+					target_path,
+					target_size,
+					&mut base_handle,
+					bp,
+					b_size,
+				)?;
+				(b_size, ranges)
+			},
+			crate::DiffBase::File(base_handle, label) => {
+				let base_meta = base_handle.metadata().map_err(|err| {
+					BlockdiffError::io(format!("Failed to stat base file '{}'", label.display()), err)
+				})?;
+				if !base_meta.is_file() {
+					return Err(BlockdiffError::invalid_input(format!(
+						"base '{}' is not a regular file",
+						label.display()
+					)));
+				}
+				let b_size = base_meta.len();
+				if b_size > i64::MAX as u64 {
+					return Err(BlockdiffError::invalid_input("base file size exceeds i64::MAX"));
+				}
+				advise_sequential(base_handle);
+				let ranges = diff_target_against_base(
+					target,
+					target_path,
+					target_size,
+					base_handle,
+					label,
+					b_size,
+				)?;
+				(b_size, ranges)
+			},
 		}
-		let ranges =
-			diff_target_against_base(target, target_path, target_size, &mut base, bp, b_size)?;
-		(b_size, ranges)
 	} else {
 		let ranges = diff_target_against_zeros(target, target_path, target_size)?;
 		(0, ranges)

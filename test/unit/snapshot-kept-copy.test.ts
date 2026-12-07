@@ -5,11 +5,14 @@ import {
 	closeSync,
 	copyFileSync,
 	constants as fsConstants,
+	linkSync,
+	lstatSync,
 	mkdirSync,
 	mkdtempSync,
 	openSync,
 	readdirSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	truncateSync,
 	writeFileSync,
@@ -20,12 +23,31 @@ import { join } from "node:path";
 import { blockdiffApply, blockdiffCreate } from "@bastani/atomic-natives";
 import { afterEach, describe, test, vi } from "vitest";
 import {
+	openSnapshotObjectStore,
+	type SnapshotObjectStore,
+} from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import { loadImageManifest } from "../../packages/coding-agent/src/core/snapshots/capture.js";
+import {
 	advanceKeptCopy,
 	type CheckpointHead,
 	keptLowerLayersCheckedAt,
 	keptStackParent,
 } from "../../packages/coding-agent/src/core/snapshots/checkpoint-clone.js";
+import {
+	initSnapshotWorktree,
+	resolveWorktreeStateDir,
+	saveSnapshot,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { spawnSyncCollect } from "../helpers/runtime.js";
+import {
+	BLOCK,
+	createMockMount,
+	createSnapshotSandbox,
+	prepareTestBase,
+	removeSnapshotSandboxes,
+	snapshotSettings,
+	writeImageBlock,
+} from "../helpers/snapshot-image-fixtures.js";
 
 const KIB4 = 4096;
 
@@ -42,6 +64,11 @@ const disk = vi.hoisted(() => ({ freeBytes: undefined as number | undefined }));
 const watch = vi.hoisted(() => ({
 	onOpen: undefined as ((path: string, flags: unknown) => void) | undefined,
 	onRename: undefined as ((from: string, to: string) => void) | undefined,
+	onBlockdiffCreate: undefined as
+		| ((opts: { readonly baseFile?: string; readonly baseFd?: number }) => void)
+		| undefined,
+	/** When true, strip usedBaseFd from blockdiffCreate results to simulate an older native binary. */
+	stripUsedBaseFd: false,
 	/** A path whose removal fails with this error code. */
 	failUnlink: undefined as { path: string; code: string } | undefined,
 }));
@@ -81,13 +108,41 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 	};
 });
 
-const tempDirs: string[] = [];
+vi.mock("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/native-blockdiff.js")>();
+	return {
+		...actual,
+		loadNativeBlockdiff: () => {
+			const native = actual.loadNativeBlockdiff();
+			return {
+				...native,
+				blockdiffCreate: async (opts: Parameters<typeof native.blockdiffCreate>[0]) => {
+					const res = await native.blockdiffCreate(opts);
+					watch.onBlockdiffCreate?.({ baseFile: opts.baseFile, baseFd: opts.baseFd });
+					if (watch.stripUsedBaseFd) {
+						const { usedBaseFd: _omitted, ...legacy } = res;
+						return legacy;
+					}
+					return res;
+				},
+			};
+		},
+	};
+});
 
-afterEach(() => {
+const tempDirs: string[] = [];
+const stores: SnapshotObjectStore[] = [];
+
+afterEach(async () => {
 	disk.freeBytes = undefined;
 	watch.onOpen = undefined;
 	watch.onRename = undefined;
+	watch.onBlockdiffCreate = undefined;
+	watch.stripUsedBaseFd = false;
 	watch.failUnlink = undefined;
+	while (stores.length > 0) await stores.pop()!.close();
+	removeSnapshotSandboxes();
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -474,4 +529,238 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 		assert.equal(await keptStackParent(stateDir, head(1), imagePath), undefined);
 		assert.deepEqual(keptFiles(stateDir), []);
 	});
+
+	test("refuses a writable hard-linked, replaced, or out-of-folder kept copy without writing it or binding it", async (context) => {
+		const { dir, stateDir, imagePath, basePath } = worktree(16);
+		writeAt(imagePath, 0, Buffer.alloc(KIB4, 0x41));
+		const full = join(dir, "full.bdiff");
+		await blockdiffCreate({ bdiffOutput: full, targetFile: imagePath, baseFile: basePath, engine: "auto" });
+		assert.deepEqual(
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(1),
+				bdiffPath: full,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: CHECKED_AT,
+			}),
+			{ kept: true },
+		);
+		const parent = await keptStackParent(stateDir, head(1), imagePath);
+		assert.ok(parent !== undefined);
+		const parentBefore = readFileSync(parent);
+		writeAt(imagePath, 2 * KIB4, Buffer.alloc(KIB4, 0x42));
+		const layer = join(dir, "layer.bdiff");
+		await blockdiffCreate({ bdiffOutput: layer, targetFile: imagePath, baseFile: parent, engine: "auto" });
+
+		// 1. Writable hard-linked kept copy: refused before writing, leaving both links untouched and nothing bound.
+		const alias = join(dir, "external-hardlink.img");
+		try {
+			linkSync(parent, alias);
+		} catch {
+			context.skip("this account can't make hard links here");
+		}
+		const hardlinkResult = await advanceKeptCopy({
+			stateDir,
+			imagePath,
+			head: head(2),
+			bdiffPath: layer,
+			parent,
+			basePath,
+			baseRawSha256: sha256File(basePath),
+			lowerLayersCheckedAt: CHECKED_AT,
+		});
+		assert.deepEqual(hardlinkResult, { kept: false });
+		assert.ok(readFileSync(alias).equals(parentBefore), "hard-linked external file was never modified");
+		assert.equal(await keptStackParent(stateDir, head(2), imagePath), undefined);
+		assert.deepEqual(keptFiles(stateDir), []);
+
+		// 2. Parent path outside stateDir: refused without touching the outside file.
+		const outside = join(dir, "checkpoint-outside.img");
+		writeFileSync(outside, parentBefore);
+		const outsideResult = await advanceKeptCopy({
+			stateDir,
+			imagePath,
+			head: head(2),
+			bdiffPath: layer,
+			parent: outside,
+			basePath,
+			baseRawSha256: sha256File(basePath),
+			lowerLayersCheckedAt: CHECKED_AT,
+		});
+		assert.deepEqual(outsideResult, { kept: false });
+		assert.ok(readFileSync(outside).equals(parentBefore), "out-of-folder file was never modified");
+		assert.equal(await keptStackParent(stateDir, head(2), imagePath), undefined);
+
+		// 3. Re-establish clean kept copy, then replace it with a same-size file after capturing identity.
+		assert.deepEqual(
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(1),
+				bdiffPath: full,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+				lowerLayersCheckedAt: CHECKED_AT,
+			}),
+			{ kept: true },
+		);
+		const parent2 = await keptStackParent(stateDir, head(1), imagePath);
+		assert.ok(parent2 !== undefined);
+		const parent2Stat = lstatSync(parent2, { bigint: true });
+		const swappedBytes = Buffer.alloc(parentBefore.byteLength, 0x5a);
+		const swapTmp = join(dir, "swap.img");
+		writeFileSync(swapTmp, swappedBytes);
+		renameSync(swapTmp, parent2);
+		const swapResult = await advanceKeptCopy({
+			stateDir,
+			imagePath,
+			head: head(2),
+			bdiffPath: layer,
+			parent: parent2,
+			parentIdentity: {
+				dev: parent2Stat.dev,
+				ino: parent2Stat.ino,
+				size: parent2Stat.size,
+				mtimeNs: parent2Stat.mtimeNs,
+				ctimeNs: parent2Stat.ctimeNs,
+			},
+			basePath,
+			baseRawSha256: sha256File(basePath),
+			lowerLayersCheckedAt: CHECKED_AT,
+		});
+		assert.deepEqual(swapResult, { kept: false });
+		assert.equal(await keptStackParent(stateDir, head(2), imagePath), undefined);
+		assert.deepEqual(keptFiles(stateDir), []);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"saveSnapshot falls back to a full diff without stacking when the kept parent changes mid-save",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-parent-mid-save-");
+			const mock = createMockMount();
+			const prepared = await prepareTestBase(sandbox, mock.controller);
+			const { mountController: _, ...builtIn } = snapshotSettings(sandbox, mock.controller);
+			const common = { agentDir: sandbox.agentDir, env: {} };
+			const cwd = sandbox.mount("a");
+			const init = await initSnapshotWorktree({
+				cwd,
+				baseId: prepared.base.baseId,
+				chain: "mid-save",
+				snapshots: snapshotSettings(sandbox, mock.controller),
+				...common,
+			});
+			await mock.controller.unmount({
+				imagePath: init.imagePath,
+				mountPoint: cwd,
+				format: prepared.base.imageFormat,
+			});
+			const { stateDir } = await resolveWorktreeStateDir(builtIn.imageDir, cwd);
+
+			// Save 1 establishes the kept copy bound to generation 1.
+			writeImageBlock(init.imagePath, 40 * BLOCK, 0xa1, 3 * BLOCK);
+			const first = await saveSnapshot({
+				cwd,
+				chain: "mid-save",
+				imagePath: init.imagePath,
+				snapshots: builtIn,
+				...common,
+			});
+			if (!first.saved) throw first.error;
+			const keptBefore = readdirSync(stateDir).filter(
+				(name) => name.startsWith("checkpoint-") && name.endsWith(".img"),
+			);
+			assert.equal(keptBefore.length, 1);
+			const parentPath = join(stateDir, keptBefore[0]!);
+
+			// Save 2: while blockdiffCreate diffs against the verified open parent FD (with baseFile omitted),
+			// atomically swap the kept parent pathname with a same-size file.
+			writeImageBlock(init.imagePath, 100 * BLOCK, 0xa2);
+			let swapped = false;
+			let sawBaseFd = false;
+			watch.onBlockdiffCreate = (opts) => {
+				if (!swapped && typeof opts.baseFd === "number") {
+					assert.equal(opts.baseFile, undefined, "stacked diff omits baseFile when passing baseFd");
+					sawBaseFd = true;
+					swapped = true;
+					const replacement = join(sandbox.root, "parent-swapped.img");
+					writeFileSync(replacement, Buffer.alloc(readFileSync(parentPath).byteLength, 0xee));
+					renameSync(replacement, parentPath);
+				}
+			};
+			const second = await saveSnapshot({
+				cwd,
+				chain: "mid-save",
+				imagePath: init.imagePath,
+				snapshots: builtIn,
+				...common,
+			});
+			if (!second.saved) throw second.error;
+			assert.equal(sawBaseFd, true, "stacked save passed baseFd for the opened kept parent");
+			assert.equal(swapped, true, "hook observed save diffing against the kept parent");
+
+			const store = await openSnapshotObjectStore({ url: sandbox.storeUrl, cacheMaxBytes: 0 });
+			stores.push(store);
+			const manifest = await loadImageManifest(store, second.snapshotId);
+			assert.equal(
+				manifest.version,
+				3,
+				"a kept parent replaced mid-diff must not be stacked; save falls back to a full v3 diff against base",
+			);
+
+			// Save 3: replace the bound kept copy with a different regular single-link file of the exact same size
+			// BEFORE saveSnapshot starts — binding.parentStamp must reject it and fall back to a full v3 diff against base.
+			const keptAfterSecond = readdirSync(stateDir).filter(
+				(name) => name.startsWith("checkpoint-") && name.endsWith(".img"),
+			);
+			assert.equal(keptAfterSecond.length, 1);
+			const preSwapParent = join(stateDir, keptAfterSecond[0]!);
+			const preSwapTmp = join(sandbox.root, "pre-save-swapped-parent.img");
+			writeFileSync(preSwapTmp, Buffer.alloc(readFileSync(preSwapParent).byteLength, 0xdd));
+			renameSync(preSwapTmp, preSwapParent);
+
+			writeImageBlock(init.imagePath, 120 * BLOCK, 0xa3);
+			let diffedWithBaseFd = false;
+			watch.onBlockdiffCreate = (opts) => {
+				if (typeof opts.baseFd === "number") diffedWithBaseFd = true;
+			};
+			const third = await saveSnapshot({
+				cwd,
+				chain: "mid-save",
+				imagePath: init.imagePath,
+				snapshots: builtIn,
+				...common,
+			});
+			if (!third.saved) throw third.error;
+			assert.equal(
+				diffedWithBaseFd,
+				false,
+				"a kept copy replaced before save starts must fail binding.parentStamp before diffing",
+			);
+			const manifest3 = await loadImageManifest(store, third.snapshotId);
+			assert.equal(manifest3.version, 3, "pre-save swapped kept copy falls back to a full v3 diff against base");
+
+			// Save 4: simulate an older native binary that does not confirm usedBaseFd: stacking is refused and falls
+			// back to a full v3 diff against the base.
+			writeImageBlock(init.imagePath, 140 * BLOCK, 0xa4);
+			watch.onBlockdiffCreate = undefined;
+			watch.stripUsedBaseFd = true;
+			const fourth = await saveSnapshot({
+				cwd,
+				chain: "mid-save",
+				imagePath: init.imagePath,
+				snapshots: builtIn,
+				...common,
+			});
+			watch.stripUsedBaseFd = false;
+			if (!fourth.saved) throw fourth.error;
+			const manifest4 = await loadImageManifest(store, fourth.snapshotId);
+			assert.equal(
+				manifest4.version,
+				3,
+				"an older native binary that omits usedBaseFd must not stack; save falls back to a full v3 diff",
+			);
+		},
+	);
 });

@@ -276,15 +276,36 @@ pub fn create_diff_metadata(
 	max_target_bytes: Option<u64>,
 	range_budget: Option<RangeBudget>,
 ) -> Result<CreateResult, BlockdiffError> {
+	create_diff_metadata_with_base(
+		bdiff_output,
+		target_path,
+		base_path.map(crate::DiffBase::Path),
+		require_shared_with_base,
+		verify,
+		max_target_bytes,
+		range_budget,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_diff_metadata_with_base(
+	bdiff_output: &Path,
+	target_path: &Path,
+	base: Option<crate::DiffBase<'_>>,
+	require_shared_with_base: bool,
+	verify: bool,
+	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
+) -> Result<CreateResult, BlockdiffError> {
 	let mut target = File::open(target_path).map_err(|err| {
 		BlockdiffError::io(format!("Failed to open target file '{}'", target_path.display()), err)
 	})?;
-	create_diff_metadata_from_file(
+	create_diff_metadata_from_file_with_base(
 		bdiff_output,
 		&mut target,
 		target_path,
 		false,
-		base_path,
+		base,
 		require_shared_with_base,
 		verify,
 		max_target_bytes,
@@ -305,12 +326,37 @@ pub fn create_diff_metadata_from_file(
 	max_target_bytes: Option<u64>,
 	range_budget: Option<RangeBudget>,
 ) -> Result<CreateResult, BlockdiffError> {
+	create_diff_metadata_from_file_with_base(
+		bdiff_output,
+		target,
+		target_path,
+		is_fd_only,
+		base_path.map(crate::DiffBase::Path),
+		require_shared_with_base,
+		verify,
+		max_target_bytes,
+		range_budget,
+	)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn create_diff_metadata_from_file_with_base(
+	bdiff_output: &Path,
+	target: &mut File,
+	target_path: &Path,
+	is_fd_only: bool,
+	base: Option<crate::DiffBase<'_>>,
+	require_shared_with_base: bool,
+	verify: bool,
+	max_target_bytes: Option<u64>,
+	range_budget: Option<RangeBudget>,
+) -> Result<CreateResult, BlockdiffError> {
 	create_diff_metadata_with_cache(
 		bdiff_output,
 		target,
 		target_path,
 		is_fd_only,
-		base_path,
+		base,
 		require_shared_with_base,
 		verify,
 		max_target_bytes,
@@ -325,7 +371,7 @@ fn create_diff_metadata_with_cache(
 	target: &mut File,
 	target_path: &Path,
 	is_fd_only: bool,
-	base_path: Option<&Path>,
+	base: Option<crate::DiffBase<'_>>,
 	require_shared_with_base: bool,
 	verify: bool,
 	max_target_bytes: Option<u64>,
@@ -363,7 +409,7 @@ fn create_diff_metadata_with_cache(
 		candidates.push(parent_dir_of(target_path));
 	}
 	candidates.push(parent_dir_of(bdiff_output));
-	if let Some(bp) = base_path {
+	if let Some(crate::DiffBase::Path(bp)) = &base {
 		candidates.push(parent_dir_of(bp));
 	}
 	let mut facts = None;
@@ -385,20 +431,27 @@ fn create_diff_metadata_with_cache(
 
 	let target_extents = read_extents(target, target_path, target_size)?;
 
-	let base = match base_path {
-		Some(bp) => Some((
-			File::open(bp).map_err(|err| {
+	let owned_base: File;
+	let base_ref: Option<(&File, &Path)> = match base {
+		Some(crate::DiffBase::Path(bp)) => {
+			owned_base = File::open(bp).map_err(|err| {
 				BlockdiffError::io(format!("Failed to open base file '{}'", bp.display()), err)
-			})?,
-			bp,
-		)),
+			})?;
+			Some((&owned_base, bp))
+		},
+		Some(crate::DiffBase::File(f, label)) => Some((&*f, label)),
 		None => None,
 	};
-	let (base_size, base_extents, shared_extents_found) = if let Some((base, bp)) = &base {
-		let bp: &Path = bp;
-		let base_meta = base.metadata().map_err(|err| {
+	let (base_size, base_extents, shared_extents_found) = if let Some((base_file, bp)) = base_ref {
+		let base_meta = base_file.metadata().map_err(|err| {
 			BlockdiffError::io(format!("Failed to stat base file '{}'", bp.display()), err)
 		})?;
+		if !base_meta.is_file() {
+			return Err(BlockdiffError::invalid_input(format!(
+				"base '{}' is not a regular file",
+				bp.display()
+			)));
+		}
 		// Device offsets are comparable only within one volume.
 		if base_meta.dev() != target_meta.dev() {
 			return Err(BlockdiffError::unsupported(
@@ -410,7 +463,7 @@ fn create_diff_metadata_with_cache(
 		if b_size > i64::MAX as u64 {
 			return Err(BlockdiffError::invalid_input("base file size exceeds i64::MAX"));
 		}
-		let b_exts = read_extents(base, bp, b_size)?;
+		let b_exts = read_extents(base_file, bp, b_size)?;
 		let any_shared = shares_a_block(&target_extents, &b_exts, target_size.min(b_size));
 		let both_all_holes = target_extents.is_empty() && b_exts.is_empty();
 		if require_shared_with_base && !any_shared && !both_all_holes && target_size > 0 && b_size > 0
@@ -432,13 +485,7 @@ fn create_diff_metadata_with_cache(
 		target_size,
 		&ranges,
 	);
-	check_skipped_holes_read_zero(
-		target,
-		target_path,
-		base.as_ref().map(|(file, path)| (file, *path)),
-		&skipped,
-		base_size,
-	)?;
+	check_skipped_holes_read_zero(target, target_path, base_ref, &skipped, base_size)?;
 
 	// Merged gaps are copied from the target with positioned reads, within the size checked above.
 	let ranges = match &range_budget {

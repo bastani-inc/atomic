@@ -95,13 +95,33 @@ pub fn measure_diff(
 	is_fd_only: bool,
 	base_file: &Path,
 ) -> Result<MeasureResult, BlockdiffError> {
+	measure_diff_with_base(target, target_label, is_fd_only, DiffBase::Path(base_file))
+}
+
+/// Same as [`measure_diff`], comparing against an already-open `base` handle without reopening its path.
+pub fn measure_diff_from_files(
+	target: &mut File,
+	target_label: &Path,
+	is_fd_only: bool,
+	base: &mut File,
+	base_label: &Path,
+) -> Result<MeasureResult, BlockdiffError> {
+	measure_diff_with_base(target, target_label, is_fd_only, DiffBase::File(base, base_label))
+}
+
+fn measure_diff_with_base(
+	target: &mut File,
+	target_label: &Path,
+	is_fd_only: bool,
+	base: DiffBase<'_>,
+) -> Result<MeasureResult, BlockdiffError> {
 	#[cfg(target_os = "linux")]
 	{
-		platform::linux::measure_diff_metadata(target, target_label, is_fd_only, base_file)
+		platform::linux::measure_diff_metadata_with_base(target, target_label, is_fd_only, base)
 	}
 	#[cfg(not(target_os = "linux"))]
 	{
-		let _ = (target, target_label, is_fd_only, base_file);
+		let _ = (target, target_label, is_fd_only, base);
 		Err(BlockdiffError::unsupported(
 			"measuring a diff from extent maps requires Linux XFS (reflink=1) or btrfs",
 		))
@@ -196,6 +216,13 @@ pub fn dup_target_fd(fd: i64) -> Result<File, BlockdiffError> {
 	}
 }
 
+/// Source of a base file for diff creation or measurement: either a pathname to open or an
+/// already-open handle (eliminating pathname reopen TOCTOU races).
+pub enum DiffBase<'a> {
+	Path(&'a Path),
+	File(&'a mut File, &'a Path),
+}
+
 /// Creates a `.bdiff` file atomically from an already-open `target` handle without reopening it.
 /// Used when diffing a read-only clone descriptor received from a privileged mount helper.
 pub fn create_diff_from_file(
@@ -203,7 +230,29 @@ pub fn create_diff_from_file(
 	target_label: &Path,
 	options: &CreateOptions<'_>,
 ) -> Result<CreateResult, BlockdiffError> {
-	create_diff_for_target(DiffTarget::File(target, target_label), options)
+	create_diff_for_target(
+		DiffTarget::File(target, target_label),
+		options.base_file.map(DiffBase::Path),
+		options,
+	)
+}
+
+/// Creates a `.bdiff` file atomically, optionally using already-open handles for `target` and/or
+/// `base` without reopening those paths.
+pub fn create_diff_with_handles(
+	target: Option<(&mut File, &Path)>,
+	base: Option<(&mut File, &Path)>,
+	options: &CreateOptions<'_>,
+) -> Result<CreateResult, BlockdiffError> {
+	let diff_target = match target {
+		Some((file, label)) => DiffTarget::File(file, label),
+		None => DiffTarget::Path(options.target_file),
+	};
+	let diff_base = match base {
+		Some((file, label)) => Some(DiffBase::File(file, label)),
+		None => options.base_file.map(DiffBase::Path),
+	};
+	create_diff_for_target(diff_target, diff_base, options)
 }
 
 /// Creates a `.bdiff` file atomically using the requested (or auto-probed) capture engine.
@@ -212,7 +261,11 @@ pub fn create_diff_from_file(
 /// BEFORE being published at `options.bdiff_output`, so read errors never leave an unreadable
 /// file at the final path.
 pub fn create_diff(options: &CreateOptions<'_>) -> Result<CreateResult, BlockdiffError> {
-	create_diff_for_target(DiffTarget::Path(options.target_file), options)
+	create_diff_for_target(
+		DiffTarget::Path(options.target_file),
+		options.base_file.map(DiffBase::Path),
+		options,
+	)
 }
 
 enum DiffTarget<'a> {
@@ -223,13 +276,14 @@ enum DiffTarget<'a> {
 impl DiffTarget<'_> {
 	fn create_content(
 		&mut self,
+		base: Option<DiffBase<'_>>,
 		options: &CreateOptions<'_>,
 	) -> Result<CreateResult, BlockdiffError> {
 		match self {
-			Self::Path(path) => platform::content::create_diff_content(
+			Self::Path(path) => platform::content::create_diff_content_with_base(
 				options.bdiff_output,
 				path,
-				options.base_file,
+				base,
 				options.base_block_hashes,
 				options.base_size,
 				CaptureEngine::Content,
@@ -237,11 +291,11 @@ impl DiffTarget<'_> {
 				options.max_target_bytes,
 				options.range_budget,
 			),
-			Self::File(file, label) => platform::content::create_diff_content_from_file(
+			Self::File(file, label) => platform::content::create_diff_content_from_file_with_base(
 				options.bdiff_output,
 				file,
 				label,
-				options.base_file,
+				base,
 				options.base_block_hashes,
 				options.base_size,
 				CaptureEngine::Content,
@@ -255,6 +309,7 @@ impl DiffTarget<'_> {
 	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	fn create_metadata(
 		&mut self,
+		base: Option<DiffBase<'_>>,
 		options: &CreateOptions<'_>,
 		require_shared_with_base: bool,
 	) -> Result<CreateResult, BlockdiffError> {
@@ -263,21 +318,21 @@ impl DiffTarget<'_> {
 		#[cfg(target_os = "macos")]
 		use platform::macos as block_map;
 		match self {
-			Self::Path(path) => block_map::create_diff_metadata(
+			Self::Path(path) => block_map::create_diff_metadata_with_base(
 				options.bdiff_output,
 				path,
-				options.base_file,
+				base,
 				require_shared_with_base,
 				options.verify,
 				options.max_target_bytes,
 				options.range_budget,
 			),
-			Self::File(file, label) => block_map::create_diff_metadata_from_file(
+			Self::File(file, label) => block_map::create_diff_metadata_from_file_with_base(
 				options.bdiff_output,
 				file,
 				label,
 				true,
-				options.base_file,
+				base,
 				require_shared_with_base,
 				options.verify,
 				options.max_target_bytes,
@@ -289,10 +344,11 @@ impl DiffTarget<'_> {
 
 fn create_diff_for_target(
 	mut target: DiffTarget<'_>,
+	mut base: Option<DiffBase<'_>>,
 	options: &CreateOptions<'_>,
 ) -> Result<CreateResult, BlockdiffError> {
 	match options.engine {
-		EngineRequest::Content => target.create_content(options),
+		EngineRequest::Content => target.create_content(base, options),
 		EngineRequest::MetadataOnly => {
 			if options.base_block_hashes.is_some() {
 				return Err(BlockdiffError::invalid_input(
@@ -301,10 +357,11 @@ fn create_diff_for_target(
 			}
 			#[cfg(any(target_os = "linux", target_os = "macos"))]
 			{
-				target.create_metadata(options, false)
+				target.create_metadata(base, options, false)
 			}
 			#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 			{
+				let _ = &mut base;
 				select_engine(TargetOs::current(), "unknown", &ProbeFacts::default(), options.engine)?;
 				Err(BlockdiffError::unsupported(
 					"metadata-only requires Linux XFS (reflink=1) or btrfs, or macOS APFS; use --engine auto",
@@ -312,6 +369,7 @@ fn create_diff_for_target(
 			}
 		},
 		EngineRequest::CloneBase => {
+			let _ = &mut base;
 			select_engine(TargetOs::current(), "unknown", &ProbeFacts::default(), options.engine)?;
 			Err(BlockdiffError::unsupported(
 				"clone-base is not available; use --engine auto or --engine content",
@@ -320,20 +378,25 @@ fn create_diff_for_target(
 		EngineRequest::Auto => {
 			#[cfg(any(target_os = "linux", target_os = "macos"))]
 			if options.base_block_hashes.is_none() {
-				match target.create_metadata(options, true) {
+				let meta_base = match &mut base {
+					Some(DiffBase::Path(p)) => Some(DiffBase::Path(p)),
+					Some(DiffBase::File(f, l)) => Some(DiffBase::File(f, l)),
+					None => None,
+				};
+				match target.create_metadata(meta_base, options, true) {
 					Ok(result) => return Ok(result),
 					Err(
 						err @ (BlockdiffError::Unsupported { .. }
 						| BlockdiffError::UnsafeFileState { .. }),
 					) => {
-						let mut result = target.create_content(options)?;
+						let mut result = target.create_content(base, options)?;
 						result.fallback_reason = Some(err.to_string());
 						return Ok(result);
 					},
 					Err(err) => return Err(err),
 				}
 			}
-			target.create_content(options)
+			target.create_content(base, options)
 		},
 	}
 }
@@ -2704,6 +2767,61 @@ mod tests {
 		.unwrap();
 		assert_eq!(fs::read(&applied_hashes).unwrap(), target_bytes);
 
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn create_diff_with_base_fd_never_reopens_base_path_after_swap() {
+		let dir = temp_test_dir("base-fd-no-reopen");
+		let base = dir.join("base.img");
+		let target = dir.join("target.img");
+		let swapped = dir.join("swapped.img");
+		let bdiff = dir.join("out.bdiff");
+		let rebuilt = dir.join("rebuilt.img");
+
+		let base_bytes = vec![0x11u8; 4 * 4096];
+		let mut target_bytes = base_bytes.clone();
+		target_bytes[4096..2 * 4096].fill(0x22);
+		fs::write(&base, &base_bytes).unwrap();
+		fs::write(&target, &target_bytes).unwrap();
+
+		let mut base_handle = fs::File::open(&base).unwrap();
+		// Replace the pathname with completely different bytes BEFORE calling create_diff_with_handles.
+		fs::write(&swapped, vec![0x99u8; 4 * 4096]).unwrap();
+		fs::rename(&swapped, &base).unwrap();
+
+		let created = create_diff_with_handles(
+			None,
+			Some((&mut base_handle, &base)),
+			&CreateOptions {
+				bdiff_output: &bdiff,
+				target_file: &target,
+				base_file: None,
+				engine: EngineRequest::Auto,
+				base_block_hashes: None,
+				base_size: None,
+				verify: true,
+				max_target_bytes: None,
+				range_budget: None,
+			},
+		)
+		.unwrap();
+		assert_eq!(created.diff_data_bytes, 4096);
+
+		// Applying the bdiff onto the original base bytes reproduces target_bytes exactly
+		// (proving create_diff_with_handles read from base_handle, not the swapped pathname).
+		let orig_base = dir.join("orig-base.img");
+		fs::write(&orig_base, &base_bytes).unwrap();
+		apply_diff(&ApplyOptions {
+			bdiff_input: &bdiff,
+			target_file: &rebuilt,
+			base_file: Some(&orig_base),
+			expected_base_sha256: None,
+			allow_no_base: false,
+			verify: true,
+		})
+		.unwrap();
+		assert_eq!(fs::read(&rebuilt).unwrap(), target_bytes);
 		let _ = fs::remove_dir_all(&dir);
 	}
 }
