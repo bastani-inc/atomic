@@ -478,18 +478,21 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
       ): Promise<IntercomAttemptResult> => {
       const place = fanOut?.place ?? callPlace;
       /**
-       * Waits for this call's turn in the session's send order and returns the live connection to write on. A connection
-       * lost while waiting is replaced by a new one. No `await` may come between this and the write.
+       * Waits for this call's turn in the session's send order, then runs `write` on the live connection in the same
+       * continuation as the last check, so no earlier call can lose its place in between. `write` writes at once and
+       * calls `place.wrote`. A connection lost while waiting is replaced by a new one. Undefined when cancelled first.
        */
-      const turnOn = async (client: IntercomClient): Promise<IntercomClient> => {
+      const inTurn = async <T>(
+        client: IntercomClient,
+        write: (connection: IntercomClient) => T,
+      ): Promise<{ readonly connection: IntercomClient; readonly written: T } | undefined> => {
         let current = client;
-        if (place === undefined) return current;
         for (;;) {
-          await place.ready(current, _signal);
-          if (_signal?.aborted || (place.mayWrite(current) && (current as SendConnection).isConnected?.() !== false)) {
-            return current;
-          }
-          current = await ensureConnected("tool", _signal);
+          if (_signal?.aborted) return undefined;
+          const live = (current as SendConnection).isConnected?.() !== false;
+          if (place === undefined || (live && place.mayWrite(current))) return { connection: current, written: write(current) };
+          if (live) await place.ready(current, _signal);
+          else current = await ensureConnected("tool", _signal);
         }
       };
       const fanOutRecipient = fanOut?.recipient;
@@ -800,7 +803,6 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               };
             }
             const sendTo = fanOut?.sendTo ?? await resolveRecipient(connectedClient, to);
-            connectedClient = await turnOn(connectedClient);
             if (_signal?.aborted) {
               const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
               retryIdentity = undefined;
@@ -822,20 +824,34 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
                 details: retryErrorDetails(retained.retryToken),
               };
             }
-            const sending = sendUnlessWorkflowTarget(connectedClient, sendTo, {
-              messageId: retryIdentity.messageId,
-              beforeWrite: guardWrite(retryIdentity.messageId),
-              logicalTarget: to,
-              text: message,
-              attachments,
-              replyTo,
-              ...(broadcastId === undefined ? {} : { broadcastId }),
-              // #5999: a subagent that ended but can be resumed is resumed for a message to it alone, never for a pattern.
-              ...(fanOut === undefined ? { wakeEndedRecipient: true as const } : {}),
-              ...deliveryOption,
+            const messageId = retryIdentity.messageId;
+            const turn = await inTurn(connectedClient, (connection) => {
+              const sending = sendUnlessWorkflowTarget(connection, sendTo, {
+                messageId,
+                beforeWrite: guardWrite(messageId),
+                logicalTarget: to,
+                text: message,
+                attachments,
+                replyTo,
+                ...(broadcastId === undefined ? {} : { broadcastId }),
+                // #5999: a subagent that ended but can be resumed is resumed for a message to it alone, never for a pattern.
+                ...(fanOut === undefined ? { wakeEndedRecipient: true as const } : {}),
+                ...deliveryOption,
+              });
+              place?.wrote(connection);
+              return sending;
             });
-            place?.wrote(connectedClient);
-            const result = await sending;
+            if (turn === undefined) {
+              const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
+              retryIdentity = undefined;
+              return {
+                content: [{ type: "text", text: "Cancelled" }],
+                isError: true,
+                details: retryErrorDetails(retained.retryToken),
+              };
+            }
+            connectedClient = turn.connection;
+            const result = await turn.written;
 
             if (result.queued === true) {
               retryIdentities.release(retryIdentity);
@@ -1077,7 +1093,6 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
               };
             }
 
-            connectedClient = await turnOn(connectedClient);
             if (_signal?.aborted) {
               const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
               retryIdentity = undefined;
@@ -1091,44 +1106,49 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
 			const budgetMs = askWait?.kind === "background"
 				? 0
 				: askWait?.budgetMs !== undefined ? askWait.budgetMs : automaticAskWaitBudgetMs(ctx);
-			outboundAsks().open({ askId: questionId, to, recipientId: replyFrom, question });
-			if (budgetMs !== 0) {
-				// The caller's own signal, not the retry operation's: a delivered ask's wait outlives retry recovery.
-				const admission = beginReplyWait(replyFrom, questionId, signal, budgetMs ?? null);
-				if (!admission.ok && admission.reason === "cancelled") {
-					outboundAsks().forget(questionId);
-					const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
-					retryIdentity = undefined;
-					return {
-						content: [{ type: "text", text: "Cancelled" }],
-						isError: true,
-						details: retryErrorDetails(retained.retryToken),
-					};
-				}
-				// With every reply-wait slot taken, the ask still goes out; its reply arrives as a message.
-				if (admission.ok) wait = admission.wait;
-			}
-            const asking = sendUnlessWorkflowTarget(connectedClient, sendTo, {
-              messageId: questionId,
-              beforeWrite: guardWrite(questionId),
-              logicalTarget: to,
-              text: question,
-              attachments,
-              replyTo,
-              expectsReply: true,
-              // #5999: a subagent that ended but can be resumed is resumed for the ask; its reply arrives as a message.
-              wakeEndedRecipient: true,
-              ...deliveryOption,
-              // The broker names the recipient it authorized to answer, so its reply is matched to this ask: a target
-              // the listing could not resolve (such as a peer's own session id, #3760), or a recipient that
-              // reconnected under a new session id before confirming (#3761).
-              onReplyTarget: (sender) => {
-                replyFrom = sender;
-                wait?.bindSender(sender);
-              },
+            const turn = await inTurn(connectedClient, (connection) => {
+              outboundAsks().open({ askId: questionId, to, recipientId: replyFrom, question });
+              let admitted: ReplyWait | null = null;
+              if (budgetMs !== 0) {
+                // The caller's own signal, not the retry operation's: a delivered ask's wait outlives retry recovery.
+                const admission = beginReplyWait(replyFrom, questionId, signal, budgetMs ?? null);
+                if (!admission.ok && admission.reason === "cancelled") {
+                  outboundAsks().forget(questionId);
+                  return undefined;
+                }
+                // With every reply-wait slot taken, the ask still goes out; its reply arrives as a message.
+                if (admission.ok) admitted = admission.wait;
+              }
+              const asking = sendUnlessWorkflowTarget(connection, sendTo, {
+                messageId: questionId,
+                beforeWrite: guardWrite(questionId),
+                logicalTarget: to,
+                text: question,
+                attachments,
+                replyTo,
+                expectsReply: true,
+                // #5999: a subagent that ended but can be resumed is resumed for the ask; its reply arrives as a message.
+                wakeEndedRecipient: true,
+                ...deliveryOption,
+                // The broker names the recipient it authorized to answer, so its reply is matched to this ask: a target
+                // the listing could not resolve (such as a peer's own session id, #3760), or a recipient that
+                // reconnected under a new session id before confirming (#3761).
+                onReplyTarget: (sender) => {
+                  replyFrom = sender;
+                  admitted?.bindSender(sender);
+                },
+              });
+              place?.wrote(connection);
+              return { asking, admitted };
             });
-            place?.wrote(connectedClient);
-            const sendResult = await asking;
+            if (turn?.written === undefined) {
+              const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
+              retryIdentity = undefined;
+              return { content: [{ type: "text", text: "Cancelled" }], isError: true, details: retryErrorDetails(retained.retryToken) };
+            }
+            connectedClient = turn.connection;
+            wait = turn.written.admitted;
+            const sendResult = await turn.written.asking;
             // The ask's message is answered: its wait for the reply holds no later call.
             if (sendResult.delivered || sendResult.queued === true) place?.finish();
 
@@ -1395,14 +1415,8 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
                 details: retryErrorDetails(retained.retryToken),
               };
             }
-            connectedClient = await turnOn(connectedClient);
-            if (_signal?.aborted) {
-              const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
-              retryIdentity = undefined;
-              return { content: [{ type: "text", text: "Cancelled" }], isError: true, details: retryErrorDetails(retained.retryToken) };
-            }
             const replyMessageId = retryIdentity.messageId;
-            const sendReply = (targetId: string) => sendUnlessWorkflowTarget(connectedClient, targetId, {
+            const sendReply = (connection: IntercomClient, targetId: string) => sendUnlessWorkflowTarget(connection, targetId, {
               messageId: replyMessageId,
               logicalTarget: replyLogicalTarget,
               ...(route.expectsReply ? { requirePendingReply: true as const } : {}),
@@ -1413,13 +1427,25 @@ export function registerIntercomTool(atomic: ExtensionAPI, deps: IntercomToolDep
             });
             // A reply that may be sent again to the sender's name holds later calls until its answer.
             const mayResendByName = to === undefined && replyTo === undefined && route.senderName !== undefined;
-            const replying = sendReply(replySendTo);
-            if (!mayResendByName) place?.wrote(connectedClient);
-            let result = await replying;
-            if (mayResendByName && result.delivered === false && result.reasonCode === "session_not_found") {
-              connectedClient = await turnOn(connectedClient);
-              result = await sendReply(route.senderName!);
+            let turn = await inTurn(connectedClient, (connection) => {
+              const replying = sendReply(connection, replySendTo);
+              if (!mayResendByName) place?.wrote(connection);
+              return replying;
+            });
+            if (turn !== undefined) {
+              connectedClient = turn.connection;
+              const firstResult = await turn.written;
+              if (mayResendByName && firstResult.delivered === false && firstResult.reasonCode === "session_not_found") {
+                turn = await inTurn(connectedClient, (connection) => sendReply(connection, route.senderName!));
+              }
             }
+            if (turn === undefined) {
+              const retained = retainInconclusiveRetry(retryIdentities, retryIdentity);
+              retryIdentity = undefined;
+              return { content: [{ type: "text", text: "Cancelled" }], isError: true, details: retryErrorDetails(retained.retryToken) };
+            }
+            connectedClient = turn.connection;
+            const result = await turn.written;
             place?.wrote(connectedClient);
             if (result.queued === true) {
               retryIdentities.release(retryIdentity);
