@@ -383,7 +383,7 @@ describe("atomic snapshots host: the flags a host passes", () => {
 		assert.equal(recorded.imagePath, "/images/vm-1.img");
 		assert.equal(recorded.into, undefined);
 		assert.deepEqual(recorded.memory, {
-			into: "/images/vm-1.memory",
+			into: resolve(tempDir, "/images/vm-1.memory"),
 			keyFile: resolve(tempDir, "keys/memory.key"),
 			snapshotId: id,
 		});
@@ -466,6 +466,8 @@ describe("atomic snapshots host: the flags a host passes", () => {
 			storedBytes: 1024,
 			files: [{ name: "memory-ranges", bytes: 4096 }],
 		};
+		// The folder as the command resolves it from where it ran: on Windows, on that drive.
+		const into = resolve(tempDir, "/images/vm-1.memory");
 		const args = [
 			"restore",
 			"--chain",
@@ -484,11 +486,11 @@ describe("atomic snapshots host: the flags a host passes", () => {
 			for (const [resumesFromMemory, said] of [
 				[
 					true,
-					"The mount helper attached /images/vm-1.img as a virtual machine's disk; the machine resumes from a memory snapshot the helper also verified. attach-disk doesn't name that snapshot, so this doesn't say it's the memory image Atomic wrote into /images/vm-1.memory.",
+					`The mount helper attached /images/vm-1.img as a virtual machine's disk; the machine resumes from a memory snapshot the helper also verified. attach-disk doesn't name that snapshot, so this doesn't say it's the memory image Atomic wrote into ${into}.`,
 				],
 				[
 					false,
-					"The mount helper attached /images/vm-1.img as a virtual machine's disk; the machine boots the disk, with no memory snapshot. The helper didn't use the memory image Atomic wrote into /images/vm-1.memory.",
+					`The mount helper attached /images/vm-1.img as a virtual machine's disk; the machine boots the disk, with no memory snapshot. The helper didn't use the memory image Atomic wrote into ${into}.`,
 				],
 			] as const) {
 				restoreOutcome.report = {
@@ -503,7 +505,7 @@ describe("atomic snapshots host: the flags a host passes", () => {
 				const result = await run(args);
 				assert.equal(result.code, 0, result.stderr);
 				assert.deepEqual(result.stdout.trim().split("\n"), [
-					`restored memory image ${memory.snapshotId} into /images/vm-1.memory (1 files, 1.0 KiB stored, key ID af794d8c2307fe97)`,
+					`restored memory image ${memory.snapshotId} into ${into} (1 files, 1.0 KiB stored, key ID af794d8c2307fe97)`,
 					"current s1 (generation 1, base b1)",
 					said,
 				]);
