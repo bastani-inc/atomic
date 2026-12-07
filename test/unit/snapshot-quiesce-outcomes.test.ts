@@ -342,7 +342,7 @@ describe("what a release save reports and checks", () => {
 		"a mount helper's descriptor that a caller's controller without release hands over is closed once the diff is done",
 		async () => {
 			const w = worktree();
-			const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-quiesce-helper-fd-")));
+			const root = realpathSync(mkdtempSync(join(tmpdir(), "aqfd-")));
 			tempDirs.push(root);
 			const folders = { imageDir: join(root, "images"), slotDir: join(root, "slots") };
 			mkdirSync(folders.imageDir);

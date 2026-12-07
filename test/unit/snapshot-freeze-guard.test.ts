@@ -43,12 +43,12 @@ vi.mock("node:child_process", async (importOriginal) => {
 
 const tempDirs: string[] = [];
 const openFds: number[] = [];
-/** Lets every held freeze finish, so a test that failed early leaves no stand-in waiting. */
-const gates: (() => void)[] = [];
+/** Lets every held freeze finish before its folder is removed, so a test that failed early leaves no stand-in waiting. */
+const gates: (() => Promise<void>)[] = [];
 
-afterEach(() => {
+afterEach(async () => {
 	noShell.on = false;
-	while (gates.length > 0) gates.pop()!();
+	while (gates.length > 0) await gates.pop()!();
 	while (openFds.length > 0) closeSync(openFds.pop()!);
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
@@ -65,19 +65,30 @@ function fakeFsfreeze(options: { readonly held?: boolean; readonly busy?: boolea
 	const log = join(dir, "calls.log");
 	const command = join(dir, "fsfreeze");
 	const gate = join(dir, "release");
-	const release = () => writeFileSync(gate, "");
-	if (options.held) gates.push(release);
+	const released = join(dir, "released");
+	const release = () => {
+		if (existsSync(dir)) writeFileSync(gate, "");
+	};
+	if (options.held) {
+		gates.push(async () => {
+			release();
+			if (existsSync(log)) await until(() => existsSync(released), 2_000);
+		});
+	}
 	writeFileSync(
 		command,
 		[
 			"#!/bin/sh",
+			'dir=$(dirname -- "$0")',
 			'target=$(readlink -f "$2")',
-			`echo "$1 $target" >> "${log}"`,
+			'echo "$1 $target" >> "$dir/calls.log"',
 			'if [ "$1" = --freeze ]; then',
-			options.held ? `  i=0; while [ ! -e "${gate}" ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i + 1)); done` : "  :",
+			options.held
+				? '  i=0; while [ -d "$dir" ] && [ ! -e "$dir/release" ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i + 1)); done; if [ -d "$dir" ]; then : > "$dir/released"; fi'
+				: "  :",
 			options.busy ? '  echo "fsfreeze: $target: freeze failed: Device or resource busy" >&2; exit 1' : "  :",
 			"fi",
-			`echo "$1 $target done" >> "${log}"`,
+			'echo "$1 $target done" >> "$dir/calls.log"',
 		].join("\n"),
 	);
 	chmodSync(command, 0o755);
@@ -172,7 +183,15 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 		tempDirs.push(dir);
 		const log = join(dir, "env.log");
 		const command = join(dir, "fsfreeze");
-		writeFileSync(command, `#!/bin/sh\necho "$1 \${ATOMIC_SNAPSHOTS_ENCRYPTION_KEY-unset}" >> "${log}"\n`);
+		writeFileSync(
+			command,
+			[
+				"#!/bin/sh",
+				'dir=$(dirname -- "$0")',
+				`echo "$1 \${ATOMIC_SNAPSHOTS_ENCRYPTION_KEY-unset}" >> "$dir/env.log"`,
+				"",
+			].join("\n"),
+		);
 		chmodSync(command, 0o755);
 		const rootFd = openSync(dir, "r");
 		openFds.push(rootFd);
@@ -314,7 +333,7 @@ describe.skipIf(process.platform !== "linux")("the guard that pauses a worktree 
 		const marker = join(earlyBin, "impostor-ran");
 		const impostorName = "atomic-freeze-impostor";
 		const impostor = join(earlyBin, impostorName);
-		writeFileSync(impostor, `#!/bin/sh\n: > "${marker}"\necho frozen\n`);
+		writeFileSync(impostor, '#!/bin/sh\ndir=$(dirname -- "$0")\n: > "$dir/impostor-ran"\necho frozen\n');
 		chmodSync(impostor, 0o755);
 		const savedPath = process.env.PATH;
 		process.env.PATH = `${earlyBin}:${savedPath ?? ""}`;
