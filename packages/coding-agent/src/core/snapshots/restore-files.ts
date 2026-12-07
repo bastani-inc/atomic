@@ -175,6 +175,11 @@ function assertInPlaceRestoreAvailable(cwd: string, generation: number): void {
 const STAGING_PREFIX = ".atomic-restore-files-";
 /** The two versions a restore attaches read-only: the one it restores, and the one its first save made. */
 const STAGED_COPIES = ["target", "saved"] as const;
+/**
+ * The name a staged copy is given when playing back its VHDX log may have left it attached. The refusal names that
+ * path for the person to detach and delete, so the folder that holds it stays.
+ */
+const KEPT_STAGE_PREFIX = ".atomic-kept-stage-";
 
 /**
  * Refuses while programs other than this session use the worktree: what they write while files change could be
@@ -229,7 +234,7 @@ interface SyncResult {
 /**
  * Whether anything may still be attached in `stagingDir`: a copy's folder is on another device than the folder holding
  * it, a copy's image is attached as an image whatever its folder shows (`imageMayBeAttached`: an attach that failed
- * part way can leave it so), or that can't be checked. A copy whose attach or detach failed part way can still be
+ * part way can leave it so), a copy folder holds a kept staged copy (`KEPT_STAGE_PREFIX`), or that can't be checked. A copy whose attach or detach failed part way can still be
  * attached without a detacher for it, so the staging folder is removed only once this says no.
  */
 async function mayHoldMount(stagingDir: string): Promise<boolean> {
@@ -248,6 +253,8 @@ async function mayHoldMount(stagingDir: string): Promise<boolean> {
 		);
 		if (names === undefined) return true;
 		for (const name of names) {
+			// A copy kept under its own name because it may still be attached stays where its refusal says it is.
+			if (name.startsWith(KEPT_STAGE_PREFIX)) return true;
 			if (/^generation\.(?!bdiff$)[^.]+$/u.test(name) && (await imageMayBeAttached(join(copyDir, name))))
 				return true;
 		}
@@ -380,6 +387,7 @@ async function syncFromGeneration(options: {
 		throw error;
 	} finally {
 		// Never remove a folder tree with a copy still mounted in it: the next restore here removes it once it is detached.
+		// Nor one that holds a kept copy, whose path a refusal gave.
 		if (!keepStaging && !(await mayHoldMount(stagingDir))) {
 			await rm(stagingDir, { recursive: true, force: true }).catch(() => {});
 		}

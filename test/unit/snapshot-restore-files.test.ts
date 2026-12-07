@@ -36,13 +36,25 @@ import { afterEach, describe, test, vi } from "vitest";
  * failed do. `loopWithoutMount`: attaching it sets up a loop device for the copy and then fails before mounting it, so the
  * copy is attached as an image with nothing at its folder; `loops` are those devices, detached after the test.
  */
-const attachFault = vi.hoisted(() => ({ remountAndDetachFail: false, loopWithoutMount: false, loops: [] as string[] }));
+const attachFault = vi.hoisted(() => ({
+	remountAndDetachFail: false,
+	loopWithoutMount: false,
+	loops: [] as string[],
+	/** Giving the staged copy its disk identity renames it to a kept name and fails, as a VHDX log play-back can. */
+	keptStage: false,
+}));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", async (importOriginal) => {
 	const actual =
 		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/image-platform.js")>();
 	return {
 		...actual,
+		assignWorktreeImageIdentity: async (...args: Parameters<typeof actual.assignWorktreeImageIdentity>) => {
+			if (!attachFault.keptStage) return await actual.assignWorktreeImageIdentity(...args);
+			const kept = join(dirname(args[0].imagePath), ".atomic-kept-stage-test.vhdx");
+			renameSync(args[0].imagePath, kept);
+			throw new Error(`The staged copy may still be attached. Detach it, then delete "${kept}".`);
+		},
 		attachPrivateLinuxCopyReadOnly: async (...args: Parameters<typeof actual.attachPrivateLinuxCopyReadOnly>) => {
 			const [copyPath, folder] = args;
 			const root = typeof process.getuid === "function" && process.getuid() === 0;
@@ -100,6 +112,7 @@ function detachFaultLoops(): void {
 afterEach(() => {
 	attachFault.remountAndDetachFail = false;
 	attachFault.loopWithoutMount = false;
+	attachFault.keptStage = false;
 	detachFaultLoops();
 	while (cleanups.length > 0) cleanups.pop()!();
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
@@ -495,6 +508,36 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		detachFaultLoops();
 		assert.equal((await restore(2)).status, "restored");
 		assert.equal(existsSync(killed), false, "once detached, the sweep removes it");
+	});
+
+	test("a staged copy kept under its own name because it may still be attached keeps its folder, through the failed restore and the next one's sweep", async (context) => {
+		const xfsRoot = linuxXfsRoot();
+		if (xfsRoot === undefined) return context.skip();
+		const wt = await realWorktreeWithTwoVersions(xfsRoot);
+		const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir!, wt.cwd);
+		const restore = () =>
+			restoreFilesInPlace({
+				cwd: wt.cwd,
+				generation: 1,
+				snapshots: wt.snapshots,
+				agentDir: wt.agentDir,
+				env: {},
+				saveCurrent: wt.save,
+				saveResult: wt.save,
+			});
+		attachFault.keptStage = true;
+
+		await assert.rejects(restore(), /may still be attached/u);
+		attachFault.keptStage = false;
+		const left = readdirSync(stateDir).filter((name) => name.startsWith(".atomic-restore-files-"));
+		assert.equal(left.length, 1, "the failed restore's folder stays");
+		// As if the process that kept it had ended: a later restore's sweep looks at it.
+		const killed = join(stateDir, `.atomic-restore-files-2147483643-${await tempOwnerTag()}-KeptAb`);
+		renameSync(join(stateDir, left[0]!), killed);
+		assert.equal(existsSync(join(killed, "target", ".atomic-kept-stage-test.vhdx")), true);
+
+		assert.equal((await restore()).status, "restored");
+		assert.equal(existsSync(join(killed, "target", ".atomic-kept-stage-test.vhdx")), true, "the sweep leaves it");
 	});
 
 	test("a file a running program writes after the first save is kept and reported, never overwritten", async (context) => {
