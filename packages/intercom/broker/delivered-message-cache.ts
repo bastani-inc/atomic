@@ -764,17 +764,19 @@ export class DeliveredMessageCache {
 	close(): void {
 		this.commitBatch();
 		this.closing = true;
-		// What was committed but not yet synced is synced here, on this thread, before the connection closes: every batch
-		// still waiting for its sync is settled by that one, made on the log the connection writes.
+		// What was committed but not yet synced is flushed here, on this thread, before the connection closes, as well as it
+		// can be. Every batch still waiting is refused all the same: the syncing thread may have failed its sync with the
+		// answer not yet read here, and a sync that succeeds after one that failed does not show the records reached the
+		// disk.
 		if (this.unsynced.length > 0) {
 			const waiting = this.unsynced.splice(0);
 			try {
-				if (this.walFd === undefined) throw new Error("the log was never opened to be synced");
-				fsyncSync(this.heldLog(this.walFd));
-				for (const batch of waiting) batch.resolve();
-			} catch (error) {
-				for (const batch of waiting) batch.reject(error);
+				if (this.walFd !== undefined) fsyncSync(this.heldLog(this.walFd));
+			} catch {
+				// Refused below in any case.
 			}
+			const unconfirmed = new Error("the delivery records were closed before their sync was confirmed");
+			for (const batch of waiting) batch.reject(unconfirmed);
 		}
 		this.syncer?.stop();
 		if (this.walFd !== undefined) {

@@ -99,7 +99,7 @@ test("a failed sync rejects the wait of every write in it, and the cache then an
 	}
 });
 
-test("closing the cache while syncs run syncs what it committed before the connection closes, and settles every batch waiting", async () => {
+test("closing the cache while syncs run flushes what it committed, and refuses every batch whose sync it had not confirmed", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-sync-close-"));
 	const path = join(dir, "delivered.sqlite");
 	try {
@@ -114,10 +114,12 @@ test("closing the cache while syncs run syncs what it committed before the conne
 			assert.notEqual(first, second, "two batches, each committed and waiting for its sync");
 			const started = performance.now();
 			cache.close();
-			await Promise.all([first, second]);
+			// The syncing thread may have failed with its answer not yet read: no batch is reported durable at close.
+			await assert.rejects(first!, /closed before their sync was confirmed/);
+			await assert.rejects(second!, /closed before their sync was confirmed/);
 			assert.ok(
 				performance.now() - started < 4_000,
-				"close synced the log itself, without waiting for the slow syncs",
+				"close settled them at once, without waiting for the slow syncs",
 			);
 			const outside = new DatabaseSync(path);
 			assert.equal(Number(outside.prepare("SELECT count(*) AS n FROM delivered_messages").get()?.n), 2);
