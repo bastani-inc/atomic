@@ -27,6 +27,7 @@ import {
 } from "./files-in-place.js";
 import {
 	attachImageReadOnly,
+	attachPrivateLinuxCopyReadOnly,
 	commandInFolder,
 	detachLeftoverReadOnlyCopy,
 	programsUsingWorktree,
@@ -275,7 +276,13 @@ async function syncFromGeneration(options: {
 			});
 			const folder = join(copyDir, "files");
 			await mkdir(folder, { mode: 0o700 });
-			detachers.push(await attachImageReadOnly(staged.imagePath, staged.format, folder, options.signal));
+			// On Linux the staged image is this restore's own copy, which a save's freeze can leave with a log to replay: it
+			// is attached read-write first, so XFS replays that log, then made read-only.
+			detachers.push(
+				staged.format === "xfs-raw" && process.platform === "linux"
+					? await attachPrivateLinuxCopyReadOnly(staged.imagePath, folder, options.signal)
+					: await attachImageReadOnly(staged.imagePath, staged.format, folder, options.signal),
+			);
 			return folder;
 		};
 		const readOnlyFolder = await attachCopy("target", options.generation);

@@ -29,7 +29,7 @@ import {
 	saveSnapshot,
 } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
-import { attachImageReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import { attachPrivateLinuxCopyReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	readRestoreFilesMarker,
 	resolveWorktreeStateDir,
@@ -336,7 +336,7 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		mkdirSync(join(running, "target", "files"), { recursive: true });
 		// The killed restore's read-only copy is still attached.
 		copyFileSync(join(stateDir, "worktree.img"), join(killed, "target", "generation.img"));
-		await attachImageReadOnly(join(killed, "target", "generation.img"), "xfs-raw", join(killed, "target", "files"));
+		await attachPrivateLinuxCopyReadOnly(join(killed, "target", "generation.img"), join(killed, "target", "files"));
 		cleanups.push(() => unmount(join(killed, "target", "files")));
 		assert.equal(existsSync(join(killed, "target", "files", "app.js")), true);
 		// A killed restore's folder whose copy is a link to somewhere else is left alone, and so is where it points.

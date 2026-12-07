@@ -4555,20 +4555,60 @@ export async function attachImageReadOnly(
 		}
 		return { root: folder, detach: detachSession };
 	}
-	if (format === "xfs-raw" && process.platform === "linux") {
-		// A private copy can share its file system's UUID with the mounted worktree (`nouuid`), and its log is never
-		// replayed: a read-only check must not write to the image (`norecovery`).
+	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
+}
+
+/**
+ * Attaches the private copy of a Linux worktree image at `copyPath` (one only the caller opens) at `folder` as a
+ * read-only copy: read-write first, so XFS replays the copy's log (a read-only attach refuses a log that needs replaying), then
+ * remounted read-only, so nothing writes the copy while the caller reads it and a later sweep finds it attached
+ * read-only (see detachLeftoverReadOnlyCopy). Returns the function that detaches it.
+ */
+export async function attachPrivateLinuxCopyReadOnly(
+	copyPath: string,
+	folder: string,
+	signal?: AbortSignal,
+): Promise<() => Promise<void>> {
+	const detach = await attachLinuxLoop(copyPath, folder, "rw", signal);
+	try {
 		await runLinuxPrivileged(
 			"mount",
-			["-o", "loop,ro,norecovery,nouuid,nosuid,nodev,noexec", imagePath, folder],
-			`attach "${imagePath}" read-only`,
+			["-o", "remount,ro", folder],
+			`make the copy of "${copyPath}" at "${folder}" read-only`,
 			signal,
+			"/",
 		);
-		return async () => {
-			await runLinuxPrivileged("umount", [folder], `detach the read-only copy at "${folder}"`);
-		};
+	} catch (error) {
+		await detach().catch(() => undefined);
+		throw error;
 	}
-	throw new Error(`Atomic has no read-only attach for "${format}" images.`);
+	return detach;
+}
+
+async function attachLinuxLoop(
+	imagePath: string,
+	folder: string,
+	access: "ro" | "rw",
+	signal?: AbortSignal,
+): Promise<() => Promise<void>> {
+	const what = access === "ro" ? "read-only" : "private copy";
+	const undoPartialAttach = () =>
+		runLinuxPrivileged("umount", [folder], `unmount "${folder}"`, undefined, "/").catch(() => undefined);
+	try {
+		await runLinuxPrivileged(
+			"mount",
+			["-o", `loop,${access === "ro" ? "ro," : ""}nouuid,nosuid,nodev,noexec,noatime`, imagePath, folder],
+			access === "ro" ? `attach "${imagePath}" read-only at "${folder}"` : `attach "${imagePath}" at "${folder}"`,
+			signal,
+			"/",
+		);
+	} catch (error) {
+		if (await isLinuxMountPointMounted(folder).catch(() => false)) await undoPartialAttach();
+		throw error;
+	}
+	return async () => {
+		await runLinuxPrivileged("umount", [folder], `unmount the ${what} attach of "${imagePath}"`, undefined, "/");
+	};
 }
 
 /** The start of the names of the files where Windows saves record the shadow copies they make for `imagePath`. */
