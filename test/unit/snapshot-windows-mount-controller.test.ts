@@ -1183,11 +1183,12 @@ controllerTest("the current folder of a process inside a worktree the Windows co
 			startedBy(model, [[31, "134000000000001000"]]);
 			model.holders = ["31\tpwsh.exe\t134000000000001000"];
 			// The detach's own search for programs run from the worktree answers at once; the reading of Windows'
-			// process table that checks the holder hangs.
-			model.processListingDelaysMs = [0, 30_000];
+			// process table that checks the holder hangs for a minute.
+			model.processListingDelaysMs = [0, 60_000];
 		});
 		const stop = new AbortController();
 
+		let settled = false;
 		const unmounting = rejection(
 			w.controller.unmount({
 				imagePath: w.image,
@@ -1196,21 +1197,24 @@ controllerTest("the current folder of a process inside a worktree the Windows co
 				forceWhenOnlyHeldBy: [process.pid, 31],
 				signal: stop.signal,
 			}),
-		);
-		for (let waited = 0; w.standIn.callsTo("Get-CimInstance").length < 2; waited += 50) {
-			assert.ok(waited < 20_000, "the holder check reads the process table");
+		).finally(() => {
+			settled = true;
+		});
+		// However long the stand-in's PowerShell takes to start on a loaded machine, the unmount reaches the holder check.
+		while (w.standIn.callsTo("Get-CimInstance").length < 2) {
+			assert.equal(settled, false, "the holder check reads the process table");
 			await new Promise((resolve) => setTimeout(resolve, 50));
 		}
 		const stoppedAt = performance.now();
 		stop.abort(new Error("stopped"));
 		const error = await unmounting;
 
-		assert.ok(performance.now() - stoppedAt < 10_000, "settles without waiting for the process table");
+		assert.ok(performance.now() - stoppedAt < 30_000, "settles without waiting for the process table");
 		assert.equal(error.message, "stopped");
 		assert.equal(process.cwd(), w.inside);
 		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "no forced detach");
 		assert.deepEqual(w.standIn.read().attached, [w.image]);
-	}, 60_000);
+	}, 120_000);
 
 	test("stays where it was when the detach fails", async () => {
 		const w = await attachedFrom();
