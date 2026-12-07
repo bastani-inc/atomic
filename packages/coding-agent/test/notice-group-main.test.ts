@@ -1127,6 +1127,117 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 		} finally {
 			shiftHost.dispose();
 		}
+
+		// Embedded header click does not collapse a different group after offscreen separator discard regroups entries
+		const regroupHost = new ChatSessionHost({
+			style: themedChatHostStyle(),
+			editorTheme: getEditorTheme(),
+			getChatRenderSettings: () => ({
+				toolOutputExpanded: true,
+				getCustomMessageRenderer: () => (message: CustomMessage) =>
+					new Text(
+						`regroup ${(message.details as { message?: { id?: string } } | undefined)?.message?.id ?? ""}`,
+						1,
+						0,
+					),
+			}),
+		});
+		const mkPeer = (id: string): CustomMessage => ({
+			role: "custom",
+			customType: "intercom_message",
+			display: true,
+			content: id,
+			timestamp: 1,
+			details: { from: { id: "s", name: "peer" }, message: { id, timestamp: 1, content: { text: id } } },
+		});
+		try {
+			regroupHost.replaceMessages([mkPeer("a"), mkPeer("b")]);
+			const separator = regroupHost.showSavedPage([{ role: "user", content: "sep", timestamp: 1 }], "older");
+			regroupHost.prependMessages([mkPeer("x"), mkPeer("y")]);
+			regroupHost.renderBody(100, 30);
+			regroupHost.scrollToBottom();
+			const view = regroupHost.renderBody(100, 4).map((line) => stripTerminalSequences(line));
+			const headerY = view.findIndex((line) => line.includes("▾ 2 messages"));
+			assert.ok(headerY >= 0, view.join("\n"));
+			const pendingHeaderClick = regroupHost.handleBodyClick({
+				type: "click",
+				button: "left",
+				clicks: 1,
+				x: 3,
+				y: headerY,
+				screenX: 3,
+				screenY: headerY,
+				width: 100,
+				height: 4,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			assert.ok(pendingHeaderClick?.whenSingleClick);
+			separator.discard();
+			const afterDiscard = regroupHost.renderBody(100, 30).map((line) => stripTerminalSequences(line));
+			assert.ok(
+				afterDiscard.some((line) => line.includes("▾ 4 messages")),
+				afterDiscard.join("\n"),
+			);
+			pendingHeaderClick.whenSingleClick();
+			const afterClick = regroupHost.renderBody(100, 30).map((line) => stripTerminalSequences(line));
+			assert.ok(
+				afterClick.some((line) => line.includes("▾ 4 messages")),
+				"header click for old [a,b] group must not collapse regrouped [x,y,a,b] group",
+			);
+		} finally {
+			regroupHost.dispose();
+		}
+
+		// Main StartupChatContainer deferred header click does not collapse a replacement group after eviction/clear
+		const evictBox = new StartupChatContainer();
+		evictBox.releaseStartupOutput();
+		const evictMode = {
+			...makeMode(() => []),
+			chatContainer: evictBox,
+			toolOutputExpanded: true,
+			session: {
+				extensionRunner: {
+					getMarkdownTransformers: () => [],
+					getMessageRenderer: () => (message: CustomMessage) =>
+						new Text(
+							`evict ${(message.details as { message?: { id?: string } } | undefined)?.message?.id ?? ""}`,
+							1,
+							0,
+						),
+					getEntryRenderer: () => undefined,
+				},
+				modelRuntime: { getModel: () => undefined },
+			},
+		};
+		for (const id of ["a", "b"]) evictMode.addMessageToChat(mkPeer(id));
+		const evictLines = renderLines(evictBox, 100);
+		const evictHeaderY = evictLines.findIndex((line) => line.includes("▾ 2 messages"));
+		assert.ok(evictHeaderY >= 0, evictLines.join("\n"));
+		const pendingMainHeaderClick = evictBox.handleMouse({
+			type: "click",
+			button: "left",
+			clicks: 1,
+			x: 3,
+			y: evictHeaderY,
+			screenX: 3,
+			screenY: evictHeaderY,
+			width: 100,
+			height: evictLines.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.ok(pendingMainHeaderClick?.whenSingleClick);
+		evictBox.clear();
+		for (const id of ["x", "y", "a", "b"]) evictMode.addMessageToChat(mkPeer(id));
+		renderLines(evictBox, 100);
+		pendingMainHeaderClick.whenSingleClick();
+		assert.ok(
+			renderLines(evictBox, 100).some((line) => line.includes("▾ 4 messages")),
+			"pending click from evicted group must not collapse replacement group",
+		);
 	});
 });
 

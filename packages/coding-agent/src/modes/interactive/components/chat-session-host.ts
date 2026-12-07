@@ -934,6 +934,19 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 		const generation = state.expansionGeneration;
 		const target = transcriptEntryName(state, clicked.target);
 		const clickedBodyRow = clicked.bodyRow;
+		const headEntryNameOfGroup = (groupObj: object): string | undefined => {
+			for (const item of state.transcript) {
+				if (
+					isChatMessageEntry(item) &&
+					item.kind === "custom" &&
+					item.noticeGroupRole?.kind === "head" &&
+					item.noticeGroupRole.group === groupObj
+				) {
+					return transcriptEntryName(state, item);
+				}
+			}
+			return undefined;
+		};
 		const initialNoticeAction =
 			isChatMessageEntry(clicked.target) &&
 			clicked.target.kind === "custom" &&
@@ -942,19 +955,42 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 				? (() => {
 						const role = clicked.target.noticeGroupRole;
 						const { group } = role;
+						const headEntryName = headEntryNameOfGroup(group);
 						if (role.kind === "head") {
-							if (!group.groupExpanded)
-								return { kind: "expand-group" as const, collapseEpoch: group.collapseEpoch };
-							if (clickedBodyRow <= 1)
-								return { kind: "collapse-group" as const, collapseEpoch: group.collapseEpoch };
+							if (!group.groupExpanded) {
+								return {
+									kind: "expand-group" as const,
+									group,
+									roleKind: role.kind,
+									headEntryName,
+									collapseEpoch: group.collapseEpoch,
+								};
+							}
+							if (clickedBodyRow <= 1) {
+								return {
+									kind: "collapse-group" as const,
+									group,
+									roleKind: role.kind,
+									headEntryName,
+									collapseEpoch: group.collapseEpoch,
+								};
+							}
 						}
-						if (!group.groupExpanded) return undefined;
+						if (!group.groupExpanded) return null;
 						const sawExpanded =
 							expandedOverride(state, clicked.target) ??
 							state.getChatRenderSettings?.()?.toolOutputExpanded === true;
-						return { kind: "toggle-member" as const, collapseEpoch: group.collapseEpoch, sawExpanded };
+						return {
+							kind: "toggle-member" as const,
+							group,
+							roleKind: role.kind,
+							headEntryName,
+							collapseEpoch: group.collapseEpoch,
+							sawExpanded,
+						};
 					})()
 				: undefined;
+		if (initialNoticeAction === null) return undefined;
 		return {
 			handled: true,
 			whenSingleClick: () => {
@@ -967,16 +1003,23 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 					return;
 				const entry = state.transcript.find((item) => transcriptEntryName(state, item) === target);
 				if (!entry) return;
-				if (
-					isChatMessageEntry(entry) &&
-					entry.kind === "custom" &&
-					entry.noticeGroupRole &&
-					entry.noticeGroupRole.kind !== "standalone"
-				) {
-					if (!initialNoticeAction) return;
+				if (initialNoticeAction !== undefined) {
+					if (
+						!isChatMessageEntry(entry) ||
+						entry.kind !== "custom" ||
+						!entry.noticeGroupRole ||
+						entry.noticeGroupRole.kind === "standalone"
+					)
+						return;
 					const role = entry.noticeGroupRole;
 					const { group } = role;
-					if (group.collapseEpoch !== initialNoticeAction.collapseEpoch) return;
+					if (
+						group !== initialNoticeAction.group ||
+						role.kind !== initialNoticeAction.roleKind ||
+						group.collapseEpoch !== initialNoticeAction.collapseEpoch ||
+						headEntryNameOfGroup(group) !== initialNoticeAction.headEntryName
+					)
+						return;
 					if (initialNoticeAction.kind === "expand-group") {
 						if (group.groupExpanded) return;
 						group.groupExpanded = true;
@@ -1015,6 +1058,13 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 					expandEntries([entry], !currentExpanded);
 					return;
 				}
+				if (
+					isChatMessageEntry(entry) &&
+					entry.kind === "custom" &&
+					entry.noticeGroupRole &&
+					entry.noticeGroupRole.kind !== "standalone"
+				)
+					return;
 				const width = state.bodyViewport.paintedContentWidth;
 				const group = state.transcriptComponent.currentClickGroup(width, entry);
 				const head = group?.entries[0];
