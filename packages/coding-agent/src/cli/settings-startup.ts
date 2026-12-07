@@ -3,7 +3,6 @@ import { isDecisionConfigError } from "../core/decision/errors.js";
 import { SESSION_ALREADY_OPEN_EXIT_CODE, SessionAlreadyOpenError } from "../core/session-manager-errors.js";
 import { SessionConflictError } from "../core/storage/session/errors.js";
 import { isRpcTransportFailure } from "../modes/rpc/rpc-transport-error.ts";
-import { stateFolderRefusalMessage } from "./state-folder-refusal.ts";
 
 function isStorageConfigErrorLike(error: unknown): error is Error {
 	return error instanceof Error && error.name === "StorageConfigError";
@@ -25,6 +24,8 @@ const PROCESS_IO: StartupFailureIo = {
  * runtime's stack trace; every other failure goes to {@link exitOnDecisionConfigError}.
  */
 export async function exitOnStartupFailure(error: unknown, io: StartupFailureIo = PROCESS_IO): Promise<never> {
+	// Loaded only once startup has failed: it reads Atomic's configuration, which this standalone startup module mustn't carry.
+	const { stateFolderRefusalMessage } = await import("./state-folder-refusal.ts");
 	const refused = await stateFolderRefusalMessage(error);
 	if (refused !== undefined) {
 		io.error(chalk.red(refused));
