@@ -2106,7 +2106,6 @@ describe("a refusal for this machine's clock while a host credential expires", (
 			const expiry = Date.parse(expiresAt);
 			let now = expiry - 10 * 60_000;
 			let requests = 0;
-			const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
 			const srv = await startHttpServer(async (req, res) => {
 				await drain(req);
 				requests += 1;
@@ -2129,22 +2128,27 @@ describe("a refusal for this machine's clock while a host credential expires", (
 						? { type: "azure-sas", sas: "sv=2025-01-05&se=2030-01-01T00%3A00%3A00Z&sp=rcw&sig=OK", expiresAt }
 						: { type: "aws-session", accessKeyId: "testkey", secretAccessKey: "testsecret", expiresAt },
 			);
-			const store = azure
-				? await openSnapshotObjectStore({
-						url: "az://devstoreaccount1/snapshots/prefix",
-						azure: { endpoint: srv.url },
-						credential,
-					})
-				: await openSnapshotObjectStore({
-						url: "s3://classified-bucket/prefix",
-						s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
-						credential,
-					});
 			let refusal: unknown;
+			const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
 			try {
-				refusal = await rejection(() => store.get("manifests/a.json"));
+				const store = azure
+					? await openSnapshotObjectStore({
+							url: "az://devstoreaccount1/snapshots/prefix",
+							azure: { endpoint: srv.url },
+							credential,
+						})
+					: await openSnapshotObjectStore({
+							url: "s3://classified-bucket/prefix",
+							s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+							credential,
+						});
+				try {
+					refusal = await rejection(() => store.get("manifests/a.json"));
+				} finally {
+					await store.close();
+				}
 			} finally {
-				await store.close();
+				// The clock is global: it goes back even when opening or closing the store fails.
 				clock.mockRestore();
 				await srv.close();
 			}

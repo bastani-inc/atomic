@@ -334,7 +334,12 @@ function isExplicitlyExpiredAzureError(error: unknown): boolean {
 
 /** Azure's answer to a request whose date is too far from the server's clock ("Request date header too old"). */
 function isClockSkewAzureError(error: unknown): boolean {
-	return azureAnswerText(error as AzureHttpError).includes("request date header too old");
+	const err = error as AzureHttpError | undefined;
+	return (
+		err?.statusCode === 403 &&
+		err.errorCode === "AuthenticationFailed" &&
+		azureAnswerText(err).includes("request date header too old")
+	);
 }
 
 /** Azure's answer to a SAS whose signature or fields are wrong, as opposed to an expired one. */
@@ -805,7 +810,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		const rawMsg = error instanceof Error ? error.message : String(error);
 
 		// Azure refuses a request whose x-ms-date is too far from its own clock, whatever the credentials allow.
-		if (status === 403 && code === "AuthenticationFailed" && isClockSkewAzureError(error)) {
+		if (isClockSkewAzureError(error)) {
 			return clockSkewError({
 				service: "Azure Blob Storage",
 				storageUrl: this.url,
