@@ -194,15 +194,28 @@ describe("a session's saved row", () => {
 		const row = async () =>
 			(await database.get<{ summary_state: string }>("SELECT summary_state FROM session_sessions WHERE id = ?", id))!
 				.summary_state;
+		// The saved index: in the row's `resume_index` column where the state names its seq (#7111), else in the state.
+		const savedIndex = async () => {
+			const saved = (await database.get<{ summary_state: string; resume_index: string | null }>(
+				"SELECT summary_state, resume_index FROM session_sessions WHERE id = ?",
+				id,
+			))!;
+			const state = JSON.parse(saved.summary_state) as { resume?: Record<string, unknown>; resumeAt?: number };
+			return (
+				state.resumeAt !== undefined && saved.resume_index !== null ? JSON.parse(saved.resume_index) : state.resume
+			) as Record<string, unknown>;
+		};
 		// A tail open saves the index the branch move left to rebuild.
 		await SessionManager.open(store, id, undefined, { history: "tail" });
-		// The pairs an earlier release kept: intent seq, acknowledgement seq.
-		const state = JSON.parse(await row()) as { resume: Record<string, unknown> };
-		assert.equal(typeof state.resume.intents, "object");
+		// The pairs an earlier release kept: intent seq, acknowledgement seq. An earlier release keeps its index in the
+		// summary state.
+		const index = await savedIndex();
+		assert.equal(typeof index.intents, "object");
+		const { resumeAt: _at, resumeBytes: _bytes, ...state } = JSON.parse(await row()) as Record<string, unknown>;
 		const earlier = JSON.stringify({
 			...state,
 			resume: {
-				...state.resume,
+				...index,
 				version: 11,
 				acks: Array.from({ length: 50 }, (_, n) => [2 + 2 * n, 3 + 2 * n]),
 			},
@@ -221,7 +234,7 @@ describe("a session's saved row", () => {
 		await tail.appendMessage({ role: "user", content: "after", timestamp: 4 });
 		const saved = await row();
 		assert.ok(saved.length < earlier.length);
-		assert.equal("acks" in (JSON.parse(saved) as { resume: object }).resume, false);
+		assert.equal("acks" in (await savedIndex()), false);
 		const reopened = await SessionManager.open(store, id, undefined, { history: "tail" });
 		assert.deepEqual(pendingTaskCompletionIntents(reopened), whole);
 	});

@@ -27,7 +27,7 @@ import * as migrations from "../migrations.js";
 import { ensureStorageSchema, withShortSchemaLockWaits } from "../migrations.js";
 import { renderStorageIdentifiers, storageMigrationTable, validateStoragePrefix } from "../prefix.js";
 import { assertStorageSchemaVersion, assertStoredSchemaVersion } from "../schema.js";
-import { schemaCatalogOf, withStorageSchemaCatalog } from "../schema-catalog.js";
+import { type StorageSchemaCatalog, schemaCatalogOf, withStorageSchemaCatalog } from "../schema-catalog.js";
 import { flushStorageSchemaSetups, queueSqliteSchemaSetup } from "../sqlite-open-batch.js";
 import { applyStorageMigrationsTogether, statementBatch } from "../statement-batches.js";
 import { sequenceRunner } from "../statement-sequence.js";
@@ -341,6 +341,10 @@ interface SharedForkDonor {
 	readonly epoch: string;
 	readonly segments: readonly ForkSegment[];
 	readonly state?: StoredSummaryState;
+	/** With `state`, the donor's `resume_index` column, which can hold an earlier fold of its resume index (#7111). */
+	readonly resumeIndex?: string | null;
+	/** With `state`, the revision of the donor's row. */
+	readonly revision?: string;
 	/** What the fork's read of the child's ID found. */
 	readonly child: NewSessionRow | undefined;
 	/** Whether the reads locked the child's tombstone and the forks reading it, in order with the donor's rows. */
@@ -408,6 +412,10 @@ type WrittenState = {
 	 */
 	readonly tail: string;
 	readonly state: StoredSummaryState;
+	/** The session's resume index as of the write, which the `resume_index` column can hold an earlier fold of. */
+	readonly index: SessionResumeIndex | undefined;
+	/** About how many bytes the state and the index take, as text: what the store's bound counts. */
+	readonly cost: number;
 };
 
 /** Whether `row`, as `headRead` read it, holds the state `written` describes. */
@@ -418,7 +426,7 @@ function isWrittenState(row: HeaderRow, written: WrittenState): boolean {
 		Number(row.state_bytes) === written.bytes
 	);
 }
-type SummaryStateRow = HeaderRow & { summary_state: string; parent_facts?: string };
+type SummaryStateRow = HeaderRow & { summary_state: string; parent_facts?: string; resume_index?: string | null };
 type ResumeRow = SummaryStateRow & { revision: string };
 
 type StoredSummaryState = SessionSummaryState & {
@@ -426,7 +434,49 @@ type StoredSummaryState = SessionSummaryState & {
 	readonly windowResume?: SessionResumeIndex;
 	readonly parentLinksCheckedThrough?: number;
 	readonly epoch?: string;
+	/** Where the row's `resume_index` column holds the session's resume index: the seq it was folded through (#7111). */
+	readonly resumeAt?: number;
+	/** The bytes of that index's text, which set how many appends it may fall behind. */
+	readonly resumeBytes?: number;
 };
+
+/**
+ * The fewest appends a session's resume index in the `resume_index` column falls behind before an append writes it again
+ * (#7111). A larger index is written less often: about {@link RESUME_INDEX_BYTES_PER_APPEND} of its text per append.
+ */
+const RESUME_INDEX_MIN_LAG = 16;
+const RESUME_INDEX_BYTES_PER_APPEND = 64 * 1024;
+/** The most entries a read folds into a stored index to bring it up to the session's last entry; past that it rebuilds. */
+const RESUME_FOLD_FORWARD_MAX = 4096;
+
+/** How many appends past the index in the `resume_index` column an append may leave it, for an index of `bytes`. */
+function resumeIndexLag(bytes: number | undefined): number {
+	return Math.max(RESUME_INDEX_MIN_LAG, Math.floor((bytes ?? 0) / RESUME_INDEX_BYTES_PER_APPEND));
+}
+
+/**
+ * The newest resume index stored for a session whose last entry is `lastSeq`: one current in its summary state, as an
+ * older build keeps it, else the one in its `resume_index` column, folded through an earlier seq, when that index is the
+ * one the state names (`resumeAt`), of the session's generation `epoch`. Undefined when neither is.
+ */
+function storedResumeIndex(
+	state: StoredSummaryState,
+	column: string | null | undefined,
+	lastSeq: number,
+): SessionResumeIndex | undefined {
+	const current = windowIndex(state, lastSeq);
+	if (current !== undefined || typeof column !== "string") return current;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(column);
+	} catch {
+		return undefined;
+	}
+	const seq = (parsed as { readonly seq?: unknown } | null)?.seq;
+	if (typeof seq !== "number" || seq !== state.resumeAt || seq > lastSeq || !isSessionResumeIndex(parsed, seq))
+		return undefined;
+	return state.epoch === undefined || parsed.epoch === state.epoch ? parsed : undefined;
+}
 
 /** The saved index of a session whose last entry is `seq`, in this version's format (see `resumeIndexAt`). */
 function windowIndex(state: StoredSummaryState, seq: number): SessionResumeIndex | undefined {
@@ -973,6 +1023,11 @@ export class SqlSessionStore implements SessionStore {
 	 * `atomic storage migrate` creates it. Absent elsewhere, where appends take their two round trips as before.
 	 */
 	private readonly appendFunction?: string;
+	/**
+	 * Whether the sessions table has the `resume_index` column (#7111): each session's resume index is kept there, written
+	 * every few appends, and folded forward by a read, rather than in its summary state on every append.
+	 */
+	private readonly resumeIndexColumn: boolean;
 	/** The row each recent write of this store left for its session, which an append through the function plans from. */
 	private readonly writtenRows = new Map<string, WrittenRow>();
 	/**
@@ -993,9 +1048,11 @@ export class SqlSessionStore implements SessionStore {
 		searchIndex: SqlSessionSearchIndex | undefined,
 		entryByteLength: (expression: string) => string,
 		appendFunction?: string,
+		resumeIndexColumn = false,
 	) {
 		this.database = database;
 		if (appendFunction !== undefined) this.appendFunction = appendFunction;
+		this.resumeIndexColumn = resumeIndexColumn;
 		this.dialect = dialectOf(database);
 		this.entryByteLength = entryByteLength;
 		this.tables = tables;
@@ -1043,9 +1100,48 @@ export class SqlSessionStore implements SessionStore {
 			false,
 			undefined,
 			await entryByteLengthOf(database),
+			undefined,
+			await SqlSessionStore.resumeIndexColumn(database, tables, undefined, storageMigrationTable(undefined)),
 		);
 		await reader.assertReadableSchema(database);
 		return reader;
+	}
+
+	/**
+	 * Whether the sessions table has the `resume_index` column, which holds each session's resume index apart from its
+	 * summary state (#7111), adding it where it is missing and the connection may: a column an older build never reads,
+	 * so no schema version changes. Where it can't be added (a read-only connection, a role that may not alter the table),
+	 * the store keeps the index in the summary state as before.
+	 */
+	private static async resumeIndexColumn(
+		database: SqliteDatabase,
+		tables: Tables,
+		catalog: StorageSchemaCatalog | undefined,
+		ledger: string,
+	): Promise<boolean> {
+		const dialect = dialectOf(database);
+		const probe = dialect.columnExists(tables.sessions, "resume_index");
+		const found = async () => (await database.get(probe.sql, ...probe.params).catch(() => undefined)) !== undefined;
+		// The open's catalog may predate the table: a new database's is created with the column.
+		if (catalog?.hasColumn(tables.sessions, "resume_index") === true || (await found())) return true;
+		if (database.readOnly === true) return false;
+		const exists = dialect.name === "postgres" ? "IF NOT EXISTS " : "";
+		try {
+			// One process at a time adds it; on PostgreSQL its table lock waits only briefly, so writers never queue long
+			// behind it.
+			await database.transaction(
+				(tx) =>
+					withShortSchemaLockWaits(tx, dialect, () =>
+						tx.exec(`ALTER TABLE ${tables.sessions} ADD COLUMN ${exists}resume_index ${dialect.types.text}`),
+					),
+				{ retryTransientFailures: true, concurrency: { kind: "serial", domain: ledger } },
+			);
+		} catch {
+			// Another process added it first, this role may not alter the table, or its lock stayed taken: the probe below
+			// tells which, and a later open tries again.
+		}
+		refreshStorageSchemaCatalog(database);
+		return found();
 	}
 
 	static async open(
@@ -1067,6 +1163,8 @@ export class SqlSessionStore implements SessionStore {
 		const forkTables = sessionForkTables(options.prefix);
 		// Whether this open created the sessions schema, at the version of shared-history forks.
 		let createdShared = false;
+		// Whether this open found the sessions table's `resume_index` column as it set the schema up (#7111).
+		let resumeIndexFound = false;
 		const createTables = async (tx: SqliteExecutor, dialect: StorageDialect) => {
 			const { int, text, blob } = dialect.types;
 			const strict = dialect.tableOptions;
@@ -1097,7 +1195,8 @@ export class SqlSessionStore implements SessionStore {
 					first_message ${text} NOT NULL CHECK(${json("first_message")}),
 					name ${text} CHECK(name IS NULL OR ${json("name")}), has_name ${int} NOT NULL,
 					summary ${text} CHECK(summary IS NULL OR ${json("summary")}), summarized_through_id ${text},
-					summary_state ${text} NOT NULL CHECK(${json("summary_state")}), revision ${text} NOT NULL DEFAULT ''${dialect.rowOrderColumn}
+					summary_state ${text} NOT NULL CHECK(${json("summary_state")}), revision ${text} NOT NULL DEFAULT '',
+					resume_index ${text}${dialect.rowOrderColumn}
 				)${strict};
 				CREATE TABLE IF NOT EXISTS ${tables.entries} (
 					session_id ${text} NOT NULL, seq ${int} NOT NULL, entry_id ${text} NOT NULL,
@@ -1120,7 +1219,7 @@ export class SqlSessionStore implements SessionStore {
 			// shared-history forks, with their tables, in this transaction, so its open costs no switch of its own. An
 			// older build that set the schema up first wrote its version here, and the switch waits for its sessions.
 			const created = versions.length === 0;
-			const [revision, data] = await statementBatch(
+			const [revision, data, resumeIndex] = await statementBatch(
 				tx,
 				[
 					created && {
@@ -1135,10 +1234,15 @@ export class SqlSessionStore implements SessionStore {
 							params: [SESSION_DOMAIN, SESSION_SCHEMA_VERSION_SHARED_HISTORY],
 						},
 				],
-				[columnExists(tables.sessions, "revision"), columnExists(tables.blobs, "data")],
+				[
+					columnExists(tables.sessions, "revision"),
+					columnExists(tables.blobs, "data"),
+					columnExists(tables.sessions, "resume_index"),
+				],
 			);
 			createdShared = created;
 			legacyBlobData = data;
+			resumeIndexFound = resumeIndex;
 			const [chunks] = legacyBlobData
 				? await statementBatch(tx, [], [columnExists(tables.blobs, "chunks")])
 				: [true];
@@ -1243,6 +1347,7 @@ export class SqlSessionStore implements SessionStore {
 				reset() {
 					createdShared = false;
 					legacyBlobData = false;
+					resumeIndexFound = false;
 				},
 				done: async (freshCatalog) => {
 					const present =
@@ -1277,7 +1382,8 @@ export class SqlSessionStore implements SessionStore {
 					first_message ${text} NOT NULL CHECK(${json("first_message")}),
 					name ${text} CHECK(name IS NULL OR ${json("name")}), has_name ${int} NOT NULL,
 					summary ${text} CHECK(summary IS NULL OR ${json("summary")}), summarized_through_id ${text},
-					summary_state ${text} NOT NULL CHECK(${json("summary_state")}), revision ${text} NOT NULL DEFAULT ''${dialect.rowOrderColumn}
+					summary_state ${text} NOT NULL CHECK(${json("summary_state")}), revision ${text} NOT NULL DEFAULT '',
+					resume_index ${text}${dialect.rowOrderColumn}
 				)${strict};
 				CREATE TABLE IF NOT EXISTS ${tables.entries} (
 					session_id ${text} NOT NULL, seq ${int} NOT NULL, entry_id ${text} NOT NULL,
@@ -1318,6 +1424,7 @@ export class SqlSessionStore implements SessionStore {
 						for (const table of [...requiredTables, ...Object.values(forkTables)]) ctx.noteTableCreated(table);
 						createdShared = true;
 						legacyBlobData = false;
+						resumeIndexFound = true;
 						return;
 					}
 					await ctx.flushWrites();
@@ -1463,6 +1570,8 @@ export class SqlSessionStore implements SessionStore {
 		).append;
 		const appendsThroughFunction =
 			catalog?.hasFunction?.(appendFunction) === true && database.autocommit !== undefined;
+		const resumeIndexColumn =
+			resumeIndexFound || (await SqlSessionStore.resumeIndexColumn(database, tables, catalog, ledger));
 		const store = new SqlSessionStore(
 			database,
 			tables,
@@ -1472,6 +1581,7 @@ export class SqlSessionStore implements SessionStore {
 			searchIndex,
 			entryByteLength,
 			appendsThroughFunction ? appendFunction : undefined,
+			resumeIndexColumn,
 		);
 		store.openMarkers = markers;
 		if (shared) store.noteSchemaVersion(SESSION_SCHEMA_VERSION_SHARED_HISTORY);
@@ -2025,6 +2135,8 @@ export class SqlSessionStore implements SessionStore {
 		const existing = this.newSessionRead(header.id);
 		let written: WrittenEntry[] = [];
 		let writtenRow: WrittenRow | undefined;
+		let writtenState: StoredSummaryState | undefined;
+		let writtenIndex: SessionResumeIndex | undefined;
 		const created = await this.transactionCheckedAlongside(
 			async (tx, checked) => {
 				writtenRow = undefined;
@@ -2034,6 +2146,9 @@ export class SqlSessionStore implements SessionStore {
 				await checked;
 				written = [];
 				writtenRow = summary.row;
+				// The next append plans from the state and the index this one leaves, as after an append (#7111).
+				writtenState = summary.state;
+				writtenIndex = summary.index;
 				await this.writeEntries(
 					tx,
 					summary.statement,
@@ -2046,7 +2161,7 @@ export class SqlSessionStore implements SessionStore {
 		this.noteWritten(header.id, created.epoch, written);
 		if (this.appendFunction !== undefined && writtenRow !== undefined && entries.length <= WRITTEN_PARENT_POSITIONS)
 			writtenRow = { ...writtenRow, parents: new SessionParentIndex(entries) };
-		this.rememberWritten(header.id, writtenRow);
+		this.rememberWritten(header.id, writtenRow, writtenState, writtenIndex);
 		return { ...created, ...repairedWriteResult(prepared) };
 	}
 
@@ -2892,7 +3007,30 @@ export class SqlSessionStore implements SessionStore {
 				: captured === undefined
 					? undefined
 					: (JSON.parse(captured.state) as StoredSummaryState);
-			const index = captured?.index ?? (state === undefined ? undefined : windowIndex(state, prefix.through));
+			// At the head, the index this store's last write of the donor left, where the donor's row is that write's; else
+			// the donor's index, which can be a few appends behind in its `resume_index` column, folded forward (#7111).
+			const kept = this.writtenStates.get(source.sessionId);
+			const stored =
+				captured?.index ??
+				(atHead &&
+				kept !== undefined &&
+				kept.revision === shared.revision &&
+				kept.lastSeq === shared.lastSeq &&
+				kept.state.epoch === shared.epoch &&
+				kept.index?.seq === prefix.through
+					? kept.index
+					: undefined) ??
+				(state === undefined
+					? undefined
+					: storedResumeIndex(
+							state,
+							atHead && this.resumeIndexColumn && state.resumeAt !== undefined ? shared.resumeIndex : undefined,
+							prefix.through,
+						));
+			const index =
+				stored === undefined || stored.seq === prefix.through
+					? stored
+					: await this.foldForward(tx, source.sessionId, stored, prefix.through);
 			if (state !== undefined && index !== undefined && (state.parentLinksCheckedThrough ?? -1) >= prefix.through)
 				return this.writeSharedPrefixFork(tx, header, source.sessionId, shared, state, index);
 		}
@@ -2916,6 +3054,8 @@ export class SqlSessionStore implements SessionStore {
 			this.legacyBlobData,
 			undefined,
 			this.entryByteLength,
+			undefined,
+			this.resumeIndexColumn,
 		);
 		// The reader's reads outside a transaction run in this one, which has read the schema already.
 		reader.sharedHistorySeen = await this.sharedHistoryForks(tx);
@@ -3101,13 +3241,14 @@ export class SqlSessionStore implements SessionStore {
 			exists: this.newSessionRead(child),
 			ordered,
 			lock: {
-				sql: `SELECT id, last_seq, CASE WHEN id = ? THEN ${epoch} END AS epoch${withState ? ", CASE WHEN id = ? THEN summary_state END AS summary_state" : ""}
+				sql: `SELECT id, last_seq, CASE WHEN id = ? THEN ${epoch} END AS epoch${withState ? ", CASE WHEN id = ? THEN summary_state END AS summary_state" : ""}${withState && this.resumeIndexColumn ? ", CASE WHEN id = ? THEN resume_index END AS resume_index, CASE WHEN id = ? THEN revision END AS revision" : ""}
 					FROM ${this.tables.sessions} WHERE (${inJsonList(this.dialect, "id")}
 						OR id IN (SELECT source_id FROM ${this.forkTables.forkSegments} WHERE session_id = ?)${readers})
 					AND NOT EXISTS (SELECT 1 FROM ${this.tables.sessions} c WHERE c.id = ?) ORDER BY id${this.dialect.lockClause(ordered ? "update" : "key-share")}`,
 				params: [
 					donor,
 					...(withState ? [donor] : []),
+					...(withState && this.resumeIndexColumn ? [donor, donor] : []),
 					JSON.stringify(ids),
 					donor,
 					...(ordered ? [child] : []),
@@ -3141,7 +3282,14 @@ export class SqlSessionStore implements SessionStore {
 		source: ForkArchiveSource,
 		reads: SharedForkReads,
 	): Promise<SharedForkDonor> {
-		type Locked = SqliteRow & { id: string; last_seq: number; epoch: string | null; summary_state?: string | null };
+		type Locked = SqliteRow & {
+			id: string;
+			last_seq: number;
+			epoch: string | null;
+			summary_state?: string | null;
+			resume_index?: string | null;
+			revision?: string | null;
+		};
 		type Segment = SqliteRow & { source_id: string; from_seq: number; to_seq: number; base_seq: number };
 		const settle = <T>(read: Promise<T>) =>
 			read.then(
@@ -3190,7 +3338,11 @@ export class SqlSessionStore implements SessionStore {
 			child: found,
 			ordered: reads.ordered,
 			...(typeof row.summary_state === "string"
-				? { state: JSON.parse(row.summary_state) as StoredSummaryState }
+				? {
+						state: JSON.parse(row.summary_state) as StoredSummaryState,
+						resumeIndex: row.resume_index,
+						...(typeof row.revision === "string" ? { revision: row.revision } : {}),
+					}
 				: {}),
 		};
 	}
@@ -3310,19 +3462,18 @@ export class SqlSessionStore implements SessionStore {
 		let written: WrittenEntry[] = [];
 		let writtenRow: WrittenRow | undefined;
 		let writtenState: StoredSummaryState | undefined;
+		let writtenIndex: SessionResumeIndex | undefined;
+		let throughFunction = false;
 		const appended = await this.transactionCheckedAlongside(
 			async (tx, checked) => {
 				writtenRow = undefined;
 				writtenState = undefined;
-				const { row: previous, state: summaryState } = await this.forWrite(
-					tx,
-					sessionId,
-					options,
-					true,
-					true,
-					leading,
-					stateWritten,
-				);
+				writtenIndex = undefined;
+				const {
+					row: previous,
+					state: summaryState,
+					index: storedIndex,
+				} = await this.forWrite(tx, sessionId, options, true, true, leading, stateWritten);
 				// A logical fork can see earlier rows stored by a donor; its own rows are not the whole session.
 				const forked =
 					previous.forked !== undefined
@@ -3344,7 +3495,9 @@ export class SqlSessionStore implements SessionStore {
 					await this.appendedResume(
 						tx,
 						sessionId,
-						windowIndex(summaryState, previous.last_seq),
+						storedIndex === undefined
+							? undefined
+							: await this.foldForward(tx, sessionId, storedIndex, previous.last_seq),
 						previous.last_seq,
 						entries,
 					),
@@ -3353,9 +3506,12 @@ export class SqlSessionStore implements SessionStore {
 				const statements = this.entryWrites(sessionId, entries, previous.last_seq, summary.texts, true, written);
 				await checked;
 				// A session with fork segments links its entries itself, behind them in the same batch (see `forkLinks`).
-				// Its appends go through a transaction, never the append function, which writes no link.
-				writtenRow = forked ? undefined : summary.row;
-				writtenState = forked ? undefined : summary.state;
+				// Its appends go through a transaction, never the append function, which writes no link; they still read
+				// the state and the index this one leaves rather than the database (#7111).
+				writtenRow = summary.row;
+				writtenState = summary.state;
+				writtenIndex = summary.index;
+				throughFunction = !forked;
 				const links = forked
 					? entries.map((_, index) => this.forkLinks().entry(sessionId, previous.last_seq + index + 1))
 					: [];
@@ -3375,32 +3531,49 @@ export class SqlSessionStore implements SessionStore {
 			throw error;
 		});
 		this.noteWritten(sessionId, appended.epoch, written);
-		this.rememberWritten(sessionId, writtenRow, writtenState);
+		this.rememberWritten(sessionId, writtenRow, writtenState, writtenIndex, throughFunction);
 		const { epoch: _epoch, ...result } = appended;
 		return result;
 	}
 
 	/**
 	 * Remembers `row`, the session's row a committed write of this store left, for the next append to plan from, where
-	 * appends go through the append function, and `state`, the summary state it stores, for the next append to read
-	 * rather than the database (#7111); forgets both when `row` is undefined. At most {@link WRITTEN_ROWS} sessions are
-	 * remembered, the latest written, and states of at most {@link WRITTEN_STATE_BYTES} bytes together.
+	 * appends go through the append function (unless `throughFunction` is false), and `state`, the summary state it
+	 * stores, with `index`, the resume index as of the write, for the next append to read rather than the database
+	 * (#7111); forgets them when `row` is undefined. At most {@link WRITTEN_ROWS} sessions are remembered, the latest
+	 * written, and states and indexes of at most {@link WRITTEN_STATE_BYTES} bytes together.
 	 */
-	private rememberWritten(sessionId: string, row: WrittenRow | undefined, state?: StoredSummaryState): void {
+	private rememberWritten(
+		sessionId: string,
+		row: WrittenRow | undefined,
+		state?: StoredSummaryState,
+		index?: SessionResumeIndex,
+		throughFunction = true,
+	): void {
 		this.forgetWritten(sessionId);
 		if (row === undefined) return;
 		if (state !== undefined) {
 			const bytes = Buffer.byteLength(row.summary_state, "utf8");
+			// The index's text was last measured where it was written; it grows by little in between.
+			const cost = bytes + (this.resumeIndexColumn ? (state.resumeBytes ?? 0) : 0);
 			const tail = typeof state.epoch === "string" ? `,"epoch":${JSON.stringify(state.epoch)}}` : undefined;
 			// Only a state whose generation ends its text can be told apart from a rewrite that starts another one.
-			if (bytes <= WRITTEN_STATE_BYTES && tail !== undefined && row.summary_state.endsWith(tail)) {
-				this.writtenStates.set(sessionId, { revision: row.revision, lastSeq: row.last_seq, bytes, tail, state });
-				this.writtenStateBytes += bytes;
+			if (cost <= WRITTEN_STATE_BYTES && tail !== undefined && row.summary_state.endsWith(tail)) {
+				this.writtenStates.set(sessionId, {
+					revision: row.revision,
+					lastSeq: row.last_seq,
+					bytes,
+					tail,
+					state,
+					index,
+					cost,
+				});
+				this.writtenStateBytes += cost;
 				while (this.writtenStateBytes > WRITTEN_STATE_BYTES || this.writtenStates.size > WRITTEN_ROWS)
 					this.forgetWrittenState(this.writtenStates.keys().next().value!);
 			}
 		}
-		if (this.appendFunction === undefined) return;
+		if (this.appendFunction === undefined || !throughFunction) return;
 		this.writtenRows.set(sessionId, row);
 		while (this.writtenRows.size > WRITTEN_ROWS) this.writtenRows.delete(this.writtenRows.keys().next().value!);
 	}
@@ -3415,7 +3588,7 @@ export class SqlSessionStore implements SessionStore {
 		const state = this.writtenStates.get(sessionId);
 		if (state === undefined) return;
 		this.writtenStates.delete(sessionId);
-		this.writtenStateBytes -= state.bytes;
+		this.writtenStateBytes -= state.cost;
 	}
 
 	/**
@@ -3440,12 +3613,13 @@ export class SqlSessionStore implements SessionStore {
 		if (previous.last_seq !== options.expectSeq) return undefined;
 		const remembered = this.writtenStates.get(sessionId);
 		// The function checks the stored row against `previous` before it writes, so the state it was written from will do.
-		const state =
-			remembered?.revision === previous.revision && remembered.lastSeq === previous.last_seq
-				? remembered.state
-				: (JSON.parse(previous.summary_state) as StoredSummaryState);
+		const kept = remembered?.revision === previous.revision && remembered.lastSeq === previous.last_seq;
+		const state = kept ? remembered.state : (JSON.parse(previous.summary_state) as StoredSummaryState);
 		if (options.epoch !== undefined && state.epoch !== options.epoch) return undefined;
-		const window = windowIndex(state, previous.last_seq);
+		const window = kept ? remembered.index : windowIndex(state, previous.last_seq);
+		// The function writes no `resume_index` column: an append that would plan without the index, or write it, goes
+		// through a transaction (#7111).
+		if (this.resumeIndexColumn && state.resumeAt !== undefined && window === undefined) return undefined;
 		// An entry whose resume fold looks up an earlier entry's seq reads in the append's transaction.
 		if (isSessionResumeIndex(window, previous.last_seq) && foreignResumeIds(window, entries).length > 0)
 			return undefined;
@@ -3468,6 +3642,7 @@ export class SqlSessionStore implements SessionStore {
 			state,
 			await this.appendedResume(this.database, sessionId, window, previous.last_seq, entries),
 		);
+		if (summary.indexWritten) return undefined;
 		const rows: [string, string][] = [];
 		const written: WrittenEntry[] = [];
 		let bytes = statementBytes(summary.statement);
@@ -3509,7 +3684,8 @@ export class SqlSessionStore implements SessionStore {
 					previous.revision,
 					await sha256Hex(new TextEncoder().encode(`${previous.header_json}\n${previous.summary_state}`)),
 					null,
-					...summary.statement.params.slice(1),
+					// The function takes the row's columns but `resume_index`, which an append it plans never writes.
+					...summary.statement.params.slice(1, this.resumeIndexColumn ? -1 : undefined),
 					JSON.stringify(rows),
 					JSON.stringify(texts),
 				],
@@ -3521,8 +3697,8 @@ export class SqlSessionStore implements SessionStore {
 				this.noteWritten(sessionId, summary.epoch, written);
 				if (parents !== undefined && lastSeq <= WRITTEN_PARENT_POSITIONS) {
 					for (const { entry, seq } of written) parents.note(entry, seq);
-					this.rememberWritten(sessionId, { ...summary.row, parents }, summary.state);
-				} else this.rememberWritten(sessionId, summary.row, summary.state);
+					this.rememberWritten(sessionId, { ...summary.row, parents }, summary.state, summary.index);
+				} else this.rememberWritten(sessionId, summary.row, summary.state, summary.index);
 				return { lastSeq };
 			case "version":
 				assertStorageSchemaVersion(
@@ -3749,9 +3925,9 @@ $grant$`);
 		this.forgetWritten(header.id);
 		return this.transaction(
 			async (tx) => {
-				const { row, state } = await this.forWrite(tx, header.id, options, true);
+				const { row, state, index } = await this.forWrite(tx, header.id, options, true);
 				const epoch = newRevision();
-				const resume = windowIndex(state, row.last_seq);
+				const resume = index === undefined ? undefined : await this.foldForward(tx, header.id, index, row.last_seq);
 				const { statement } = this.summaryWrite(
 					header.id,
 					{ header, entries: [], lastSeq: row.last_seq },
@@ -5181,10 +5357,75 @@ $grant$`);
 		// Whether the session has fork segments, where this store has seen shared history (#6560): a leading read goes
 		// out before the transaction's schema check answers.
 		const forked = this.forkedColumn(this.sharedHistorySeen ? this.forkTables.forkSegments : undefined);
+		// The `resume_index` column, unless this store knows the index of the row's revision already (#7111).
+		const known = this.knownIndexRevision(sessionId);
+		const column = !this.resumeIndexColumn
+			? ""
+			: known === undefined
+				? ",resume_index"
+				: ",CASE WHEN revision = ? THEN NULL ELSE resume_index END AS resume_index";
 		return {
-			sql: `SELECT header_json,last_seq,summary_state,revision${forked} FROM ${this.tables.sessions} WHERE id = ?`,
-			params: [sessionId],
+			sql: `SELECT header_json,last_seq,summary_state,revision${column}${forked} FROM ${this.tables.sessions} WHERE id = ?`,
+			params: [...(this.resumeIndexColumn && known !== undefined ? [known] : []), sessionId],
 		};
+	}
+
+	/** The revision of `sessionId`'s row whose current resume index this store holds, if any. */
+	private knownIndexRevision(sessionId: string): string | undefined {
+		const written = this.writtenStates.get(sessionId);
+		if (written?.index !== undefined) return written.revision;
+		return this.resumeIndexes.get(sessionId)?.revision;
+	}
+
+	/**
+	 * The resume index of `row`, `sessionId`'s row as read in transaction `tx`, as of its last entry: the one this store
+	 * holds for the row's revision, else the stored one, folded forward over the entries after it where the
+	 * `resume_index` column holds an earlier fold (#7111). Undefined when only a rebuild gives it. With `outsideSnapshot`,
+	 * where `tx` reads each statement in a snapshot of its own, a folded index counts only once the row is found as it was
+	 * after the entries were read: a session replaced meanwhile could have had them read from its next generation.
+	 */
+	private async currentResumeIndex(
+		tx: SqliteExecutor,
+		sessionId: string,
+		row: ResumeRow,
+		state: StoredSummaryState,
+		outsideSnapshot = false,
+	): Promise<SessionResumeIndex | undefined> {
+		const lastSeq = Number(row.last_seq);
+		// The row is the one this store's last write left, unless another writer rewrote its state in place since.
+		const written = this.writtenStates.get(sessionId);
+		if (
+			written?.revision === row.revision &&
+			written.lastSeq === lastSeq &&
+			written.index?.seq === lastSeq &&
+			Buffer.byteLength(row.summary_state, "utf8") === written.bytes &&
+			row.summary_state.endsWith(written.tail)
+		)
+			return written.index;
+		const remembered = this.resumeIndexes.get(sessionId);
+		if (
+			remembered?.revision === row.revision &&
+			isSessionResumeIndex(remembered.index, lastSeq) &&
+			(state.epoch === undefined || remembered.index.epoch === state.epoch)
+		)
+			return remembered.index;
+		const stored = storedResumeIndex(
+			state,
+			this.resumeIndexColumn && state.resumeAt !== undefined ? row.resume_index : undefined,
+			lastSeq,
+		);
+		if (stored === undefined || stored.seq === lastSeq) return stored;
+		const folded = await this.foldForward(tx, sessionId, stored, lastSeq);
+		if (folded === undefined) return undefined;
+		if (outsideSnapshot) {
+			const now = await tx.get<SqliteRow & { revision: string; last_seq: number }>(
+				`SELECT revision,last_seq FROM ${this.tables.sessions} WHERE id = ?`,
+				sessionId,
+			);
+			if (now?.revision !== row.revision || Number(now.last_seq) !== lastSeq) return undefined;
+		}
+		this.cacheResumeIndex(sessionId, row.revision, folded);
+		return folded;
 	}
 
 	/**
@@ -5241,16 +5482,34 @@ $grant$`);
 			return true;
 		};
 		if (this.database.readOnly === true) return checkReadOnly();
-		const updatedState = JSON.stringify({
-			...state,
-			...windowFields(state, index, index.seq, index.epoch),
-			epoch: index.epoch,
-		});
+		const indexText = this.resumeIndexColumn ? JSON.stringify(index) : undefined;
+		const {
+			resume: _resume,
+			windowResume: _window,
+			resumeAt: _at,
+			resumeBytes: _bytes,
+			epoch: _epoch,
+			...listed
+		} = state;
+		const updatedState = JSON.stringify(
+			indexText === undefined
+				? { ...state, ...windowFields(state, index, index.seq, index.epoch), epoch: index.epoch }
+				: // The index goes to its own column, and the state names the seq it holds (#7111). An older client's own
+					// index of this row stays, as it would without the column.
+					{
+						...listed,
+						...windowFields(state, undefined, index.seq, index.epoch),
+						resumeAt: index.seq,
+						resumeBytes: Buffer.byteLength(indexText, "utf8"),
+						epoch: index.epoch,
+					},
+		);
 		let updated: (SqliteRow & { revision: string }) | undefined;
 		try {
 			updated = await this.database.get<SqliteRow & { revision: string }>(
-				`UPDATE ${this.tables.sessions} SET summary_state = ? WHERE id = ? AND revision = ? AND last_seq = ? RETURNING revision`,
+				`UPDATE ${this.tables.sessions} SET summary_state = ?${indexText === undefined ? "" : ", resume_index = ?"} WHERE id = ? AND revision = ? AND last_seq = ? RETURNING revision`,
 				updatedState,
+				...(indexText === undefined ? [] : [indexText]),
 				sessionId,
 				row.revision,
 				row.last_seq,
@@ -5292,13 +5551,12 @@ $grant$`);
 					const row = await tx.get<ResumeRow & { forked?: number }>(rowRead.sql, ...rowRead.params);
 					if (!row) throw new SessionNotFoundError(sessionId);
 					this.noteForked(tx, sessionId, row.forked);
-					const stored = windowIndex(JSON.parse(row.summary_state) as StoredSummaryState, Number(row.last_seq));
-					const remembered = this.resumeIndexes.get(sessionId);
-					const index = isSessionResumeIndex(stored, Number(row.last_seq))
-						? stored
-						: remembered?.revision === row.revision
-							? remembered.index
-							: undefined;
+					const index = await this.currentResumeIndex(
+						tx,
+						sessionId,
+						row,
+						JSON.parse(row.summary_state) as StoredSummaryState,
+					);
 					if (!index || !isSessionResumeIndex(index, Number(row.last_seq))) return { kind: "stale", row };
 					return {
 						kind: "value",
@@ -5356,19 +5614,14 @@ $grant$`);
 				attempt === 0 && options?.initialRow !== undefined
 					? options.initialRow
 					: await this.database.get<ResumeRow & { forked?: number }>(
-							`SELECT header_json,last_seq,summary_state,revision${this.outsideForkedColumn("id")} FROM ${this.tables.sessions} WHERE id = ?`,
+							`SELECT header_json,last_seq,summary_state,revision${this.resumeIndexColumn ? ",resume_index" : ""}${this.outsideForkedColumn("id")} FROM ${this.tables.sessions} WHERE id = ?`,
 							sessionId,
 						);
 			if (!row) throw new SessionNotFoundError(sessionId);
 			this.noteForked(undefined, sessionId, row.forked);
 			const lastSeq = Number(row.last_seq);
 			const state = JSON.parse(row.summary_state) as StoredSummaryState;
-			const remembered = this.resumeIndexes.get(sessionId);
-			const currentIndex =
-				windowIndex(state, lastSeq) ??
-				(remembered?.revision === row.revision && isSessionResumeIndex(remembered.index, lastSeq)
-					? remembered.index
-					: undefined);
+			const currentIndex = await this.currentResumeIndex(this.database, sessionId, row, state, true);
 			const limit = throughSeq ?? lastSeq;
 			if (limit > lastSeq) throw new SessionConflictError(sessionId, limit, lastSeq);
 			const selected =
@@ -6801,7 +7054,7 @@ $grant$`);
 			return {
 				sql: withForkViews(
 					leafViews,
-					`SELECT header_json,last_seq,summary_state,revision,CASE WHEN EXISTS (SELECT 1 FROM ${snapshots.sources} WHERE source='session-entries' AND backfilled_through>=watermark) THEN (SELECT max(seq) FROM leaf_0) ELSE (SELECT max(seq) FROM leaf_1) END AS leaf_seq${this.forkedColumn(sharedSegments, "s.id")} FROM ${this.tables.sessions} s WHERE s.id=?`,
+					`SELECT header_json,last_seq,summary_state,revision${this.resumeIndexColumn ? ",resume_index" : ""},CASE WHEN EXISTS (SELECT 1 FROM ${snapshots.sources} WHERE source='session-entries' AND backfilled_through>=watermark) THEN (SELECT max(seq) FROM leaf_0) ELSE (SELECT max(seq) FROM leaf_1) END AS leaf_seq${this.forkedColumn(sharedSegments, "s.id")} FROM ${this.tables.sessions} s WHERE s.id=?`,
 				),
 				params: [...forkViewParams(leafViews), sessionId],
 			};
@@ -6838,8 +7091,7 @@ $grant$`);
 				// The session's generation in this snapshot, in which the entries read are noted for a fork to share (#6560).
 				const generation = state.epoch ?? row.revision;
 				const count = Number(row.last_seq);
-				const cached = this.resumeIndexes.get(sessionId);
-				const ready = windowIndex(state, count) ?? (cached?.revision === row.revision ? cached.index : undefined);
+				const ready = await this.currentResumeIndex(tx, sessionId, row, state);
 				const leaf = Number(row.leaf_seq);
 				if (!leaf) return undefined;
 				const metadata = async (seqs: readonly number[]) => {
@@ -7400,7 +7652,11 @@ $grant$`);
 		forked?: boolean,
 		leading?: SqliteStatement,
 		written?: WrittenState,
-	): Promise<{ readonly row: SummaryStateRow; readonly state: StoredSummaryState }>;
+	): Promise<{
+		readonly row: SummaryStateRow;
+		readonly state: StoredSummaryState;
+		readonly index: SessionResumeIndex | undefined;
+	}>;
 	private forWrite(
 		tx: SqliteExecutor,
 		sessionId: string,
@@ -7415,19 +7671,27 @@ $grant$`);
 		forked = false,
 		leading?: SqliteStatement,
 		written?: WrittenState,
-	): Promise<{ readonly row: HeaderRow; readonly state?: StoredSummaryState }> {
+	): Promise<{
+		readonly row: HeaderRow;
+		readonly state?: StoredSummaryState;
+		readonly index?: SessionResumeIndex | undefined;
+	}> {
 		const read = leading ?? this.headRead(sessionId, options, includeSummaryState, forked);
-		const row = await tx.get<HeaderRow>(read.sql, ...read.params);
+		const row = await tx.get<
+			HeaderRow & { resume_index?: string | null; fold_rows?: string | null; fold_count?: number | string }
+		>(read.sql, ...read.params);
 		if (!row) throw new SessionNotFoundError(sessionId);
 		let stored: unknown = row.summary_state;
+		const kept = stored === null && written !== undefined && isWrittenState(row, written);
 		// The read left the state out: it is the one `written` holds, unless the row says otherwise after all.
-		if (stored === null && !(written !== undefined && isWrittenState(row, written)))
-			stored = (
-				await tx.get<SqliteRow & { summary_state: string }>(
-					`SELECT summary_state FROM ${this.tables.sessions} WHERE id = ?`,
-					sessionId,
-				)
-			)?.summary_state;
+		if (stored === null && !kept) {
+			const reread = await tx.get<SqliteRow & { summary_state: string; resume_index?: string | null }>(
+				`SELECT summary_state${this.resumeIndexColumn ? ", resume_index" : ""} FROM ${this.tables.sessions} WHERE id = ?`,
+				sessionId,
+			);
+			stored = reread?.summary_state;
+			if (reread !== undefined && this.resumeIndexColumn) row.resume_index = reread.resume_index ?? null;
+		}
 		const state =
 			stored === undefined
 				? undefined
@@ -7437,7 +7701,39 @@ $grant$`);
 		if (row.last_seq !== options.expectSeq || (options.epoch !== undefined && state?.epoch !== options.epoch)) {
 			throw new SessionConflictError(sessionId, options.expectSeq, row.last_seq);
 		}
-		return { row, state };
+		if (!includeSummaryState || state === undefined) return { row, state };
+		if (kept) return { row, state, index: written!.index };
+		const lastSeq = Number(row.last_seq);
+		// The index this store folded last for the row as it stands, such as a resume's.
+		const cached = this.resumeIndexes.get(sessionId);
+		if (
+			row.revision !== undefined &&
+			cached?.revision === row.revision &&
+			isSessionResumeIndex(cached.index, lastSeq) &&
+			(state.epoch === undefined || cached.index.epoch === state.epoch)
+		)
+			return { row, state, index: cached.index };
+		// Else the stored one, which can be a few appends behind, with the entries after it where the read brought them
+		// (#7111).
+		const column =
+			!this.resumeIndexColumn || state.resumeAt === undefined
+				? undefined
+				: row.resume_index !== undefined
+					? row.resume_index
+					: (
+							await tx.get<SqliteRow & { resume_index: string | null }>(
+								`SELECT resume_index FROM ${this.tables.sessions} WHERE id = ?`,
+								sessionId,
+							)
+						)?.resume_index;
+		const index = storedResumeIndex(state, column, lastSeq);
+		if (index === undefined || index.seq === lastSeq || typeof row.fold_rows !== "string")
+			return { row, state, index };
+		const behind = JSON.parse(row.fold_rows) as SessionEntry[];
+		if (behind.length !== lastSeq - index.seq || Number(row.fold_count) !== behind.length)
+			return { row, state, index };
+		const folded = await this.appendedResume(tx, sessionId, index, index.seq, behind);
+		return { row, state, index: isSessionResumeIndex(folded, lastSeq) ? folded : index };
 	}
 
 	/**
@@ -7464,22 +7760,40 @@ $grant$`);
 				: this.dialect.name === "sqlite"
 					? ` AND substr(CAST(summary_state AS BLOB), -${written.tail.length}) = CAST(? AS BLOB)`
 					: ` AND right(summary_state, ${written.tail.length}) = ?`;
+		const column = this.resumeIndexColumn;
+		// Where the row is that write's, each of these reads NULL.
+		const unlessWritten = (expression: string) =>
+			`CASE WHEN revision = ? AND last_seq = ? AND ${bytes} = ?${tail} THEN NULL ELSE ${expression} END`;
 		const state = !withState
 			? ""
 			: written === undefined
-				? ", summary_state"
-				: `, revision, ${bytes} AS state_bytes, CASE WHEN revision = ? AND last_seq = ? AND ${bytes} = ?${tail} THEN NULL ELSE summary_state END AS summary_state`;
+				? `, summary_state${column ? `, resume_index, revision${this.foldRowsColumns((expression) => expression)}` : ""}`
+				: `, revision, ${bytes} AS state_bytes, ${unlessWritten("summary_state")} AS summary_state${column ? `, ${unlessWritten("resume_index")} AS resume_index${this.foldRowsColumns(unlessWritten)}` : ""}`;
+		const writtenParams =
+			written === undefined ? [] : [written.revision, written.lastSeq, written.bytes, written.tail];
 		return {
 			sql: `SELECT header_json, last_seq${state}${forked ? this.outsideForkedColumn("id") : ""}${facts === undefined ? "" : `, (${facts.sql}) AS parent_facts`}
 			 FROM ${this.tables.sessions} WHERE id = ?`,
 			params: [
-				...(withState && written !== undefined
-					? [written.revision, written.lastSeq, written.bytes, written.tail]
-					: []),
+				...(withState ? Array.from({ length: column ? 4 : 1 }, () => writtenParams).flat() : []),
 				...(facts?.params ?? []),
 				sessionId,
 			],
 		};
+	}
+
+	/**
+	 * Columns for `headRead` that read, beside the row, the entries a stored resume index of the row is behind by, from
+	 * the session's own rows, so an append that folds them in takes no round trip of its own for them (#7111): `fold_rows`,
+	 * a JSON array of those stored whole, in seq order, and `fold_count`, how many rows there are. A session whose rows
+	 * after the index are not all its own and whole (a fork, a long entry in chunks) has them read apart.
+	 */
+	private foldRowsColumns(guard: (expression: string) => string): string {
+		const sessions = this.tables.sessions;
+		const at = `CAST(${this.dialect.jsonText(`${sessions}.summary_state`, "resumeAt")} AS BIGINT)`;
+		const tail = `e.session_id = ${sessions}.id AND e.seq > ${at} AND e.seq <= ${at} + ${RESUME_FOLD_FORWARD_MAX}`;
+		const rows = this.dialect.orderedConcat("entry_json", "','", "seq");
+		return `, ${guard(`(SELECT '[' || ${rows} || ']' FROM (SELECT seq, entry_json FROM ${this.tables.entries} e WHERE ${tail} AND e.chunks = 0 ORDER BY seq) AS tail)`)} AS fold_rows, ${guard(`(SELECT count(*) FROM ${this.tables.entries} e WHERE ${tail})`)} AS fold_count`;
 	}
 
 	/** Indexed ID lookups and links that might become forward links if a new ID is published. */
@@ -7596,6 +7910,31 @@ $grant$`);
 	}
 
 	/**
+	 * `index`, a stored resume index of `sessionId` folded through an earlier seq, brought up to `lastSeq` by folding the
+	 * entries after it in, as an append does (#7111). Undefined when the index is too far behind to fold forward, or the
+	 * entries it folds need the whole history rebuilt (a branch the fold can't follow).
+	 */
+	private async foldForward(
+		tx: SqliteExecutor,
+		sessionId: string,
+		index: SessionResumeIndex,
+		lastSeq: number,
+	): Promise<SessionResumeIndex | undefined> {
+		if (index.seq === lastSeq) return index;
+		if (index.seq > lastSeq || lastSeq - index.seq > RESUME_FOLD_FORWARD_MAX) return undefined;
+		const rows = await this.readRows(tx, sessionId, { from: index.seq + 1, through: lastSeq });
+		if (rows.length !== lastSeq - index.seq) return undefined;
+		const folded = await this.appendedResume(
+			tx,
+			sessionId,
+			index,
+			index.seq,
+			rows.map(({ entry }) => entry),
+		);
+		return isSessionResumeIndex(folded, lastSeq) ? folded : undefined;
+	}
+
+	/**
 	 * Single-statement lookup of the latest seq of `entryId` in session `sessionId` through `viewTables`: checks
 	 * whether `snapshot_index_sources` has a complete `'session-entries'` backfill in the same snapshot and reads
 	 * `sessionLinks` when complete or `entries` otherwise. With `requireSession`, anchors the row on `sessions` so a
@@ -7687,6 +8026,10 @@ $grant$`);
 		readonly row: WrittenRow;
 		/** The summary state `row` stores, as an object. */
 		readonly state: StoredSummaryState;
+		/** The session's resume index as of `snapshot`'s last entry, wherever it is stored. */
+		readonly index: SessionResumeIndex | undefined;
+		/** Whether the statement writes `index` to the `resume_index` column. */
+		readonly indexWritten: boolean;
 	} {
 		const { header, lastSeq } = snapshot;
 		const { state: listed, texts } = applySessionSummaryEntries(previous, snapshot.entries);
@@ -7697,12 +8040,41 @@ $grant$`);
 			(previous === undefined || previous.parentLinksCheckedThrough === lastSeq - snapshot.entries.length
 				? lastSeq
 				: undefined);
-		const state: StoredSummaryState = {
-			...listed,
-			...windowFields(previous, resume, lastSeq, epoch),
-			...(checked === undefined ? {} : { parentLinksCheckedThrough: checked }),
-			epoch,
-		};
+		// With the `resume_index` column, an append writes the index there only every few appends, which its size sets, or
+		// when the session's generation changes; any other write of the row writes the index it has. The summary state names
+		// the seq the column's index was folded through, and a read folds the entries after it in (#7111).
+		const column = this.resumeIndexColumn;
+		const appending = previous !== undefined && snapshot.entries.length > 0;
+		const indexWritten =
+			column &&
+			resume !== undefined &&
+			(!appending ||
+				previous.resumeAt === undefined ||
+				previous.epoch !== epoch ||
+				resume.seq < previous.resumeAt ||
+				resume.seq - previous.resumeAt >= resumeIndexLag(previous.resumeBytes));
+		const indexText = indexWritten ? this.encode(resume) : undefined;
+		// An append that has no index, such as one past a move of the leaf the fold can't follow, leaves none either: the
+		// stored one no longer folds forward, and the next resume rebuilds it.
+		const keeps = appending && resume !== undefined;
+		const resumeAt = indexWritten ? resume!.seq : keeps ? previous.resumeAt : undefined;
+		const resumeBytes =
+			indexText !== undefined ? Buffer.byteLength(indexText, "utf8") : keeps ? previous.resumeBytes : undefined;
+		const state: StoredSummaryState = column
+			? {
+					...listed,
+					// An older client's own index of this very row stays, as it would without the column.
+					...windowFields(previous, undefined, lastSeq, epoch),
+					...(checked === undefined ? {} : { parentLinksCheckedThrough: checked }),
+					...(resumeAt === undefined ? {} : { resumeAt, resumeBytes }),
+					epoch,
+				}
+			: {
+					...listed,
+					...windowFields(previous, resume, lastSeq, epoch),
+					...(checked === undefined ? {} : { parentLinksCheckedThrough: checked }),
+					epoch,
+				};
 		const summary = materializeSessionSummaryMetadata(header, state);
 		const row: WrittenRow = {
 			header_json: this.encode(header),
@@ -7713,15 +8085,15 @@ $grant$`);
 		};
 		const sql = `INSERT INTO ${this.tables.sessions}
 				(id, cwd, created_at, header_json, internal, last_seq, modified_at, message_count,
-				 first_message, name, has_name, summary, summarized_through_id, summary_state, revision)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 first_message, name, has_name, summary, summarized_through_id, summary_state, revision${column ? ", resume_index" : ""})
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${column ? ", ?" : ""})
 				ON CONFLICT(id) DO UPDATE SET
 				cwd = excluded.cwd, created_at = excluded.created_at, header_json = excluded.header_json,
 				internal = excluded.internal, last_seq = excluded.last_seq, modified_at = excluded.modified_at,
 				message_count = excluded.message_count, first_message = excluded.first_message, name = excluded.name,
 				has_name = excluded.has_name, summary = excluded.summary,
 				summarized_through_id = excluded.summarized_through_id,
-				summary_state = excluded.summary_state, revision = excluded.revision`;
+				summary_state = excluded.summary_state, revision = excluded.revision${column ? `, resume_index = COALESCE(excluded.resume_index, ${this.tables.sessions}.resume_index)` : ""}`;
 		const params = [
 			sessionId,
 			header.cwd,
@@ -7738,8 +8110,10 @@ $grant$`);
 			summary.summarizedThroughId ?? null,
 			row.summary_state,
 			row.revision,
+			// Last, so the session append function, which takes the others, can leave it out.
+			...(column ? [indexText ?? null] : []),
 		];
-		return { statement: { sql, params }, texts, epoch, row, state };
+		return { statement: { sql, params }, texts, epoch, row, state, index: resume, indexWritten };
 	}
 
 	/**
@@ -7898,7 +8272,9 @@ $grant$`);
 		await statementBatch(tx, statements, []);
 	}
 
-	private encode(value: SessionRecordHeader | SessionEntry | StoredSummaryState | string): string {
+	private encode(
+		value: SessionRecordHeader | SessionEntry | StoredSummaryState | SessionResumeIndex | string,
+	): string {
 		try {
 			return JSON.stringify(value);
 		} catch (cause) {

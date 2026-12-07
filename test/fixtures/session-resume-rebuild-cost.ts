@@ -80,8 +80,11 @@ try {
 	} else {
 		await store.findLatestCompaction("session");
 		operationReadBytes = readBytes() - bytesBefore;
-		const row = await db.get<{ summary_state: string }>("SELECT summary_state FROM session_sessions WHERE id = 'session'");
-		toolCalls = JSON.parse(row!.summary_state).resume.totals.toolCalls;
+		const row = await db.get<{ summary_state: string; resume_index: string | null }>(
+			"SELECT summary_state, resume_index FROM session_sessions WHERE id = 'session'",
+		);
+		const index = row!.resume_index === null ? JSON.parse(row!.summary_state).resume : JSON.parse(row!.resume_index);
+		toolCalls = index.totals.toolCalls;
 	}
 	const cpu = cpuUsage(start);
 	console.log(JSON.stringify({
