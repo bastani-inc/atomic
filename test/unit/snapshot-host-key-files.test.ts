@@ -396,7 +396,9 @@ describe("a host's storage key and base store key, each from its own file", () =
 					(error: unknown) =>
 						error instanceof SnapshotStoreError &&
 						error.code === "invalid-setting" &&
-						error.message.includes(base ? "--base-encryption-key-file" : "--encryption-key-file"),
+						error.message.includes(
+							`pass its path as ${base ? "--base-encryption-key-file" : "--encryption-key-file"}`,
+						),
 					base ? "base store" : "storage",
 				);
 				assert.deepEqual(await readFile(atOther), firstCopy);
@@ -454,7 +456,7 @@ describe("a host's storage key and base store key, each from its own file", () =
 				(error: unknown) =>
 					error instanceof SnapshotStoreError &&
 					error.code === "invalid-setting" &&
-					/written with in baseEncryption\.key\./u.test(error.message) &&
+					/Set baseEncryption\.key to the key it was written with/u.test(error.message) &&
 					!error.message.includes("keyFile"),
 			);
 		} finally {

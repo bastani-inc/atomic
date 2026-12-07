@@ -344,6 +344,17 @@ const SUPPLY_THE_KEY =
 	"snapshots.encryption.keyFile (from the SDK, pass it as snapshots.encryption.key)";
 
 /**
+ * How to supply the key storage was written with, through `keySetting`, the setting the store's key came from: a key
+ * file setting takes a file's path, never the key. Without one, the storage key's own settings.
+ */
+function supplyTheKey(keySetting: string | undefined): string {
+	if (keySetting === undefined) return `Set the key it was written with ${SUPPLY_THE_KEY}`;
+	return /key-?file$/iu.test(keySetting)
+		? `Put the key it was written with in a file only you can read (mode 0600) and pass its path as ${keySetting}`
+		: `Set ${keySetting} to the key it was written with`;
+}
+
+/**
  * What to say when bytes that client-side encryption wrote are read from a store opened without it: a setting to
  * change, not damage. Names the key ID they were written with, when they say one. None when the bytes aren't
  * encrypted.
@@ -460,7 +471,7 @@ export function decryptSnapshotPayload(
 	if (writtenKeyId !== ourKeyId) {
 		mismatch(
 			`Snapshot object "${key}" was encrypted with the key whose key ID is ${writtenKeyId}, but this storage was opened with the key whose key ID is ${ourKeyId}`,
-			`Set the key it was written with ${keySetting === undefined ? SUPPLY_THE_KEY : `in ${keySetting}`}. A key ID names a key without revealing it.`,
+			`${supplyTheKey(keySetting)}. A key ID names a key without revealing it.`,
 		);
 	}
 	const ivStart = ENVELOPE_MAGIC.byteLength + KEY_ID_BYTES;
