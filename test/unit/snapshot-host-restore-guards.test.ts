@@ -166,6 +166,28 @@ describe("restore with --head-must-be", () => {
 });
 
 describe("restore with --expect-generation", () => {
+	test("a rollback whose record names another generation, or another base, is refused before it mounts anything", async () => {
+		const env = await twoGenerations();
+		const callsBefore = env.mock.calls.length;
+		const wrongGeneration = await refusal(() =>
+			rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, to: 1, expectGeneration: 2, ...env.common }),
+		);
+		assert.equal(wrongGeneration.code, "chain-conflict");
+		assert.match(wrongGeneration.message, /names generation 2 .* would mount generation 1/u);
+		const wrongBase = await refusal(() =>
+			rollbackSnapshot({
+				cwd: env.mountA,
+				chain: CHAIN,
+				to: 1,
+				expectBase: { baseId: env.prepared.base.baseId, rawSha256: "0".repeat(64) },
+				...env.common,
+			}),
+		);
+		assert.equal(wrongBase.code, "wrong-base");
+		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
+		assert.equal((await head(env)).head?.generation, 2);
+	});
+
 	test("refuses before mounting when the record names another generation", async () => {
 		const env = await twoGenerations();
 		const callsBefore = env.mock.calls.length;

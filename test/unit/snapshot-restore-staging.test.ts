@@ -357,6 +357,28 @@ describe("a worktree with unsaved changes is mounted again before a restore refu
 		},
 	);
 
+	test("a worktree with no record of its files is refused while a controller that names mounted images reports it mounted, and restored once it doesn't", async () => {
+		const env = await savedChain();
+		const mountB = env.sandbox.mount("b");
+		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		const controller = env.mock.controller;
+		delete controller.isMounted;
+		controller.mountedImagePath = async (mountPoint) => env.mock.mounted.get(mountPoint);
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common }),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "chain-conflict" &&
+				error.message.includes("Atomic has no record of its files to compare with"),
+		);
+		env.mock.mounted.delete(mountB);
+		const again = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		assert.equal(again.status, "current", JSON.stringify(again));
+		assert.equal(env.mock.mounted.get(mountB), woke.imagePath);
+	});
+
 	test("a controller that names the image mounted at a folder decides it is detached", async () => {
 		const env = await changedBehindHead();
 		const controller = env.mock.controller;
