@@ -30,6 +30,14 @@ const { workerData, parentPort } = builtin("node:worker_threads");
 const { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, statSync, unlinkSync } = builtin("node:fs");
 process.emitWarning = () => {};
 const { DatabaseSync } = builtin("node:sqlite");
+const { pathToFileURL } = builtin("node:url");
+// SQLite opens the file this thread opened or made, and never makes one itself (mode=rw): a file it would make could land
+// in a directory made again at the path, outside what the checks below can remove.
+const existingOnly = (path) => {
+  const url = pathToFileURL(path);
+  url.searchParams.set("mode", "rw");
+  return url;
+};
 const FENCE = "its Intercom directory is no longer this broker's";
 // The directory the broker holds, by the identity directory-hold.ts gives it: checked right before each step that can
 // create or write a file in it, and again right after, with the file the step used.
@@ -103,7 +111,13 @@ try {
     };
     try {
       if (!landed()) throw new Error(FENCE);
-      database = new DatabaseSync(file.path);
+      pause("open");
+      try {
+        database = new DatabaseSync(existingOnly(file.path));
+      } catch (error) {
+        if (!landed()) throw new Error(FENCE);
+        throw error;
+      }
       if (!landed()) throw new Error(FENCE);
       if (process.platform !== "win32") fchmodSync(fd, 0o600);
       database.exec("PRAGMA busy_timeout = " + file.busyTimeoutMs);
@@ -163,10 +177,11 @@ export interface StorePreparationOptions {
 	/** The directory the broker holds, the files' own: nothing is opened or written once another is at its path. */
 	readonly directory?: { readonly path: string; readonly identity: string };
 	/**
-	 * Tests only: the thread stops at `step` ("create", right before it opens or makes a file; "committed", right after
-	 * its schema committed), sets `signal[0]` to 1, and goes on once the test sets it to 2 and notifies.
+	 * Tests only: the thread stops at `step` ("create", right before it opens or makes a file; "open", right before
+	 * SQLite opens it; "committed", right after its schema committed), sets `signal[0]` to 1, and goes on once the test
+	 * sets it to 2 and notifies.
 	 */
-	readonly pauseAt?: { readonly step: "create" | "committed"; readonly signal: Int32Array };
+	readonly pauseAt?: { readonly step: "create" | "open" | "committed"; readonly signal: Int32Array };
 }
 
 /**

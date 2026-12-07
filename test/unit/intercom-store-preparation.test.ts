@@ -50,7 +50,7 @@ test("a preparation whose thread waits in a write past the preparation's wait is
 });
 
 /** A preparation of one file in `directory`, which the test holds, stopped at `step` until the test lets it go on. */
-function pausedPreparation(directory: string, step: "create" | "committed") {
+function pausedPreparation(directory: string, step: "create" | "open" | "committed") {
 	const held = holdDirectory(directory);
 	assert.ok(held);
 	const signal = new Int32Array(new SharedArrayBuffer(4));
@@ -96,6 +96,27 @@ test("a file made after the held directory was replaced is removed again, and th
 		preparation.release();
 	}
 });
+
+// Windows refuses to move a directory while a file in it is open, so no swap happens there at this step.
+test.skipIf(process.platform === "win32")(
+	"a preparation whose held directory is replaced before SQLite opens its file refuses, and SQLite makes no file in the new one",
+	async () => {
+		const directory = join(root, "replaced-before-open");
+		mkdirSync(directory);
+		const preparation = pausedPreparation(directory, "open");
+		try {
+			await preparation.stopped();
+			renameSync(directory, `${directory}-held`);
+			mkdirSync(directory);
+			preparation.goOn();
+			await assert.rejects(preparation.prepared, /no longer this broker's/);
+			assert.deepEqual(readdirSync(directory), [], "SQLite made no file in the new directory");
+			assert.deepEqual(readdirSync(`${directory}-held`), ["kept.sqlite"], "the file stays where it was made");
+		} finally {
+			preparation.release();
+		}
+	},
+);
 
 // Windows refuses to move a directory while a file in it is open, so no swap happens there at this step.
 test.skipIf(process.platform === "win32")(
