@@ -1163,6 +1163,39 @@ unixOnly(
 			} finally {
 				chmodSync(badIntermediate, 0o700);
 			}
+
+			// Validation runs root-downward before inspecting children or the leaf: when outer, inner, and leaf are all bad, outer is reported first.
+			const outer = tempDir("5040-order-outer-");
+			const inner = join(outer, "inner");
+			const badLeaf = join(inner, uidDir);
+			makeDirectorySync(badLeaf, { recursive: true });
+			chmodSync(badLeaf, 0o755);
+			chmodSync(inner, 0o777);
+			chmodSync(outer, 0o777);
+			const outerFirst = (error: Error) =>
+				error.message.includes(`its ancestor ${outer}`) &&
+				!error.message.includes(`its folder ${inner}`) &&
+				!error.message.includes("mode 755");
+			try {
+				assert.throws(
+					() =>
+						withDirectories({ XDG_RUNTIME_DIR: inner, TMPDIR: inner }, () =>
+							chooseBrokerSocketPath(process.platform, agentDir),
+						),
+					outerFirst,
+				);
+				await assert.rejects(
+					() =>
+						withDirectoriesAsync({ XDG_RUNTIME_DIR: inner, TMPDIR: inner }, () =>
+							chooseBrokerSocketPathAsync(process.platform, agentDir),
+						),
+					outerFirst,
+				);
+			} finally {
+				chmodSync(outer, 0o700);
+				chmodSync(inner, 0o700);
+				chmodSync(badLeaf, 0o700);
+			}
 		} finally {
 			chmodSync(sticky, 0o700);
 		}

@@ -219,7 +219,7 @@ function socketPathAncestors(directory: string): string[] {
     if (parent === current) break;
     current = parent;
   }
-  return ancestors;
+  return ancestors.reverse();
 }
 
 function socketParentChainProblem(parent: string, uid: number | undefined): string | undefined {
@@ -253,27 +253,27 @@ async function socketParentChainProblemAsync(parent: string, uid: number | undef
 }
 
 function privateDirectoryProblem(directory: string, uid: number | undefined): string | undefined {
+  const parentProblem = socketParentChainProblem(dirname(directory), uid);
+  if (parentProblem !== undefined) return parentProblem;
   let stats: Stats;
   try {
     stats = lstatSync(directory);
   } catch {
     return "it does not exist";
   }
-  const problem = inspectPrivateDirectoryStats(stats, uid);
-  if (problem !== undefined) return problem;
-  return socketParentChainProblem(dirname(directory), uid);
+  return inspectPrivateDirectoryStats(stats, uid);
 }
 
 async function privateDirectoryProblemAsync(directory: string, uid: number | undefined): Promise<string | undefined> {
+  const parentProblem = await socketParentChainProblemAsync(dirname(directory), uid);
+  if (parentProblem !== undefined) return parentProblem;
   let stats: Stats;
   try {
     stats = await lstat(directory);
   } catch {
     return "it does not exist";
   }
-  const problem = inspectPrivateDirectoryStats(stats, uid);
-  if (problem !== undefined) return problem;
-  return socketParentChainProblemAsync(dirname(directory), uid);
+  return inspectPrivateDirectoryStats(stats, uid);
 }
 
 interface SocketBaseCandidate {
