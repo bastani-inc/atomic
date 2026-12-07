@@ -22,9 +22,11 @@ import { fileURLToPath } from "node:url";
 import {
 	appendStepSummary,
 	buildGithubUrl,
+	canonicalShortSha,
 	changedPaths,
 	decide,
 	fetchGithubJson,
+	formatStepSummary,
 	formatSummary,
 	parseCommitSha,
 	parsePullNumber,
@@ -253,6 +255,48 @@ test("decide strips newlines and control characters from workflow paths and revi
 	for (const reason of result.reasons) {
 		assert.equal(/[\r\n\0]/u.test(reason), false, `reason must stay single-line without control chars: ${reason}`);
 	}
+});
+
+test("decide rejects arbitrary non-hex commit_id text and omits untrusted workflow/review strings from step summary reasons", () => {
+	const result = decide({
+		head: HEAD,
+		labels: [],
+		reviews: [
+			review(`**Code review: APPROVE** at \`${HEAD}\`.`, "<img src=x>"),
+			review(`**Security review: Changes requested** <script>alert(1)</script> at \`${HEAD}\`.`, HEAD),
+		],
+		files: [".github/workflows/[click](https://evil.example).yml"],
+	});
+	assert.equal(result.ok, false);
+	assert.match(result.reasons.join("\n"), /posted on unknown, not on the head/u);
+	assert.ok(Array.isArray(result.summaryReasons) && result.summaryReasons.length === 2);
+	const joinedSummary = result.summaryReasons.join("\n");
+	assert.equal(
+		joinedSummary.includes("evil.example"),
+		false,
+		`untrusted filename leaked into step summary: ${joinedSummary}`,
+	);
+	assert.equal(
+		joinedSummary.includes("<script>"),
+		false,
+		`untrusted review text leaked into step summary: ${joinedSummary}`,
+	);
+	assert.equal(
+		joinedSummary.includes("<img"),
+		false,
+		`untrusted commit_id leaked into step summary: ${joinedSummary}`,
+	);
+	assert.match(joinedSummary, /changes a file under \.github\//u);
+	assert.match(joinedSummary, /the latest security verdict is not clean$/mu);
+
+	const stepSummary = formatStepSummary(7, HEAD, result);
+	assert.equal(stepSummary.includes("evil.example"), false);
+	assert.equal(stepSummary.includes("<script>"), false);
+	assert.equal(stepSummary.includes("<img"), false);
+	assert.match(stepSummary, new RegExp(`^#7 at ${HEAD} is not approved at its exact head:`, "u"));
+	assert.equal(canonicalShortSha(OLD), "bbbbbbbbbb");
+	assert.equal(canonicalShortSha("<img src=x>"), "unknown");
+	assert.equal(canonicalShortSha("abc"), "unknown");
 });
 
 test("parseRepository and buildGithubUrl keep outbound API requests within https://api.github.com/repos/", () => {
