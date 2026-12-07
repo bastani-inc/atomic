@@ -45,9 +45,9 @@ const CONCURRENT_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Commands that give a subagent shown on the host's screen the next message the host's prompt sent it. They run one at a
- * time per view, in the order they arrive, so the subagent queues the messages in the order they were typed; other
- * views' commands and the rest of the concurrent lane don't wait for them.
+ * Commands that give a subagent shown on the host's screen the next message the host's prompt sent it. They run one
+ * at a time per view, in the order they arrive, so the subagent queues the messages in the order they were typed;
+ * other views' commands and the rest of the concurrent lane don't wait for them.
  */
 const VIEW_MESSAGE_COMMANDS: ReadonlySet<string> = new Set(["agent_view_prompt", "agent_view_resume"]);
 
@@ -178,10 +178,7 @@ export function createRpcInputScheduler(
 				const before = viewId === undefined ? undefined : viewLanes.get(viewId);
 				// The first message to a view starts at once, as every concurrent frame does; a later one after it, unless the
 				// queued input was cancelled meanwhile, as queued ordinary frames are.
-				const run =
-					before === undefined
-						? invoke(line)
-						: before.then(() => (cancelled ? undefined : invoke(line)));
+				const run = before === undefined ? invoke(line) : before.then(() => (cancelled ? undefined : invoke(line)));
 				const settled = run.catch((error: unknown) => {
 					options.onError?.(error);
 				});
