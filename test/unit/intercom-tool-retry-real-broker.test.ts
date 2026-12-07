@@ -695,25 +695,26 @@ test("a raw name and its exact resolved ID remain distinct intentional tool call
 	await disconnected;
 	await reconnectStarted.promise;
 	await connect(sender, "sender");
-	const exactCall = await tool.execute(
+	// The exact-ID call is made while the name-addressed call waits to retry, so it goes out after that retry.
+	const exactExecution = tool.execute(
 		"exact-id-call",
 		{ action: "send", to: recipientId, message: "same payload" },
 		undefined,
 		undefined,
 		context,
 	);
+	reconnectReady.resolve();
+	const nameRetry = await firstExecution;
+	assertNoRetryToken(nameRetry);
+	assert.equal(nameRetry.isError, false, nameRetry.content[0]?.text);
+	assert.equal(nameRetry.details?.messageId, received[0]?.id);
+	const exactCall = await exactExecution;
 	assert.equal(exactCall.isError, false, exactCall.content[0]?.text);
 	// The broker reports the send delivered once the recipient acknowledges it or its receipt wait
 	// passes (#3983), and the recipient reads the message on its own socket; neither orders the
 	// recipient's "message" event before this call returns, so wait for the delivery itself.
 	await waitUntil(() => received.length === 2, "the caller's distinct exact-ID operation is delivered");
 	assert.notEqual(received[1]?.id, received[0]?.id);
-
-	reconnectReady.resolve();
-	const nameRetry = await firstExecution;
-	assertNoRetryToken(nameRetry);
-	assert.equal(nameRetry.isError, false, nameRetry.content[0]?.text);
-	assert.equal(nameRetry.details?.messageId, received[0]?.id);
 	assert.equal(received.length, 2);
 });
 

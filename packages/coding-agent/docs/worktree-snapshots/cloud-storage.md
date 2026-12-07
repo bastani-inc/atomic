@@ -449,7 +449,7 @@ A host that sleeps sessions and wakes them on fresh machines shouldn't give a wo
 
 ### Restrict configuration sources
 
-Set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` on host-launched processes so Atomic ignores project `.atomic/settings.json` and user `~/.atomic/agent/settings.json` completely and reads only environment variables and CLI flags. Accepted comma-separated tokens are `env`, `flags` (or `cli`), `sdk`, `rpc`, `project`, and `user` (or `global`). Under `env,flags`, `atomic snapshots on`, `off`, and `storage` change no `settings.json` file: they exit `1` and give the `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` value that adds the file. Pass settings to host-launched processes as environment variables or flags instead.
+Set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` on host-launched processes so Atomic ignores project `.atomic/settings.json` and user `~/.atomic/agent/settings.json` completely and reads only environment variables and CLI flags. Accepted comma-separated tokens are `env`, `flags` (or `cli`), `sdk`, `rpc`, `project`, and `user` (or `global`).
 
 ### Share read-only prepared bases separately (`snapshots.baseStorage`)
 

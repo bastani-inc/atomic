@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, test } from "vitest";
 import { getFixtureModel } from "../../../test/helpers/catalog-model-fixtures.ts";
+import type { BuiltinExtensionAPI } from "../src/core/extensions/builtin-api.ts";
 import { McpServerRegistry } from "../src/core/extensions/mcp-server-registry.ts";
 import type { ExtensionAPI } from "../src/core/extensions/types.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.js";
@@ -490,7 +491,7 @@ test("registering a name only mcp.json defines doesn't reach that file's server 
 
 test("an extension can't serve every extension's calls: only the built-in MCP integration does (#7066)", () => {
 	assert.throws(
-		() => caller.api.serveMcpToolCalls!(async () => ({ content: [] })),
+		() => (caller.api as BuiltinExtensionAPI).serveMcpToolCalls!(async () => ({ content: [] })),
 		/can't serve MCP tool calls: only the built-in MCP integration does/,
 	);
 });

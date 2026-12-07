@@ -36,6 +36,7 @@ import type { TSchema } from "@bastani/atomic-ai/utils/typebox/index";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import type { SelectItem } from "@bastani/atomic-tui";
 import { CONFIG_DIR_NAME, getAgentDir } from "../../config.js";
+import type { BuiltinExtensionAPI } from "../../core/extensions/builtin-api.ts";
 import type {
 	BuildSystemPromptOptions,
 	ExtensionAPI,
@@ -1757,7 +1758,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		atomic.on("session_start", async (_event, ctx) => {
 			stopServingToolCalls?.();
 			try {
-				stopServingToolCalls = atomic.serveMcpToolCalls?.(callToolForExtension);
+				stopServingToolCalls = (atomic as BuiltinExtensionAPI).serveMcpToolCalls?.(callToolForExtension);
 			} catch {
 				// A copy of this integration loaded from a file other than Atomic's own may not serve extensions' calls;
 				// those calls then fail with McpNotStarted, and the session runs on.

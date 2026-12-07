@@ -191,7 +191,7 @@ test("one tool invocation recovers after broker acceptance and acknowledgement l
 	assert.equal(received.length, 1, "the broker must not forward a duplicate delivery");
 });
 
-test("a byte-identical concurrent call remains distinct while the first invocation recovers", async () => {
+test("a byte-identical concurrent call remains distinct and goes out after the first invocation's recovery", async () => {
 	const recipient = await connect("recipient");
 	recipient.on("message", (_from: SessionInfo, message: Message) => received.push(message));
 	const sender = await connect("sender");
@@ -209,18 +209,28 @@ test("a byte-identical concurrent call remains distinct while the first invocati
 
 	const firstExecution = tool.execute("recovering-a", params, undefined, undefined, context);
 	await recoveryStarted.promise;
-	try {
-		const intentional = await tool.execute("fresh-b", params, undefined, undefined, context);
-		assert.equal(intentional.isError, false, intentional.content[0]?.text);
-		assert.doesNotMatch(JSON.stringify(intentional), /retryToken/);
-	} finally {
-		recoveryGate.resolve();
-	}
+	const intentionalExecution = tool.execute("fresh-b", params, undefined, undefined, context);
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.equal(attemptedIds.length, 1, "the later call waits for the earlier call's recovery");
+	recoveryGate.resolve();
 	const recovered = await firstExecution;
 	assert.equal(recovered.isError, false, recovered.content[0]?.text);
 	assert.doesNotMatch(JSON.stringify(recovered), /retryToken/);
-	assert.deepEqual(attemptedIds, [received[0]?.id, received[1]?.id, received[0]?.id]);
-	assert.equal(received.length, 2);
+	const intentional = await intentionalExecution;
+	assert.equal(intentional.isError, false, intentional.content[0]?.text);
+	assert.doesNotMatch(JSON.stringify(intentional), /retryToken/);
+	assert.equal(attemptedIds.length, 3);
+	assert.equal(attemptedIds[1], attemptedIds[0], "the first invocation's recovery reuses its identity");
+	assert.notEqual(attemptedIds[2], attemptedIds[0], "the later intentional call is distinct and goes out last");
+	assert.equal(recovered.details?.messageId, attemptedIds[0]);
+	assert.equal(intentional.details?.messageId, attemptedIds[2]);
+	// The recipient reads its messages on its own socket, after the broker reports them delivered.
+	for (let polls = 0; received.length < 2 && polls < 200; polls += 1)
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.deepEqual(
+		received.map(({ id }) => id),
+		[attemptedIds[0], attemptedIds[2]],
+	);
 });
 
 test("an intentional identical send after a successful result gets a fresh identity and delivery", async () => {

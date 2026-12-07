@@ -768,6 +768,12 @@ export async function ensureLocalBaseImage(
 		readonly verifyBase?: boolean;
 		readonly onProgress?: (progress: SnapshotRestoreProgress) => void;
 		readonly signal?: AbortSignal;
+		/**
+		 * True when `base` was read from its stored record, `bases/<baseId>.json`. A base whose stored object doesn't build
+		 * the image it names is then that record's fault, and the refusal says to delete it. A snapshot's copy of a base
+		 * record leaves it unset: deleting the stored record can't fix the copy, and that record may be healthy.
+		 */
+		readonly fromBaseRecord?: boolean;
 	},
 ): Promise<{ readonly filePath: string; readonly cacheHit: boolean }> {
 	assertValidBase(base, "snapshot metadata");
@@ -916,8 +922,16 @@ export async function ensureLocalBaseImage(
 			});
 			if (applied.targetSize !== base.imageBytes || !(await baseImageMatches(tempImgPath, base, options.signal))) {
 				throw corruptBase(
-					`Materialized base "${base.baseId}" is not the image its record names (${base.imageBytes} bytes with ` +
-						`SHA-256 ${base.rawSha256}): the base object or its record is damaged. Prepare the base again.`,
+					options.fromBaseRecord === true
+						? `Materialized base "${base.baseId}" is not the image its record names (${base.imageBytes} bytes with ` +
+								`SHA-256 ${base.rawSha256}): the base object or its record is damaged. Delete ` +
+								`"${baseMetadataObjectKey(base.baseId)}" from the storage that holds prepared bases (snapshots.baseStorage ` +
+								"when set, else snapshots.storage), then prepare the base again and use the base ID it prints: as long as " +
+								"that record is stored, preparing the same image again reuses it."
+						: `Materialized base "${base.baseId}" is not the image this snapshot's copy of its base record names ` +
+								`(${base.imageBytes} bytes with SHA-256 ${base.rawSha256}): the base object or that copy is damaged. ` +
+								`The stored record "${baseMetadataObjectKey(base.baseId)}" isn't read here, so deleting it or preparing ` +
+								"the base again doesn't change this.",
 				);
 			}
 			if (process.platform !== "win32") {
@@ -1152,6 +1166,7 @@ export async function buildAndUploadSnapshotBase(
 					baseCacheDir: options.baseCacheDir,
 					maxImageBytes: effectiveMaxImageBytes,
 					signal: options.signal,
+					fromBaseRecord: true,
 				});
 				return { base: found.base, localBasePath: cached.filePath, reused: true };
 			}

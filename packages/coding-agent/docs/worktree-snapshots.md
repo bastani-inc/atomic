@@ -77,8 +77,6 @@ In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure sto
          --storage az://ACCOUNT_NAME/atomic-snapshots/team-a
        ```
 
-       Confirm that it prints `Snapshots turned on in global settings (storage: URL).` If it prints `Saved snapshots on` instead, an environment variable such as `ATOMIC_SNAPSHOTS=0`, or the project's settings, keeps your setting from applying here; the same line names which one and how to use your setting.
-
     2. Check the storage, and check that this machine can mount worktree images:
 
        ```bash
