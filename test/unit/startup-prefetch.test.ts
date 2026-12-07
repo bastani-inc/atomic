@@ -17,13 +17,20 @@ import {
 	startupFilePaths,
 } from "../../packages/coding-agent/src/utils/startup-prefetch-reader.ts";
 import { NODE_TS_SOURCE_HOOK } from "../helpers/node-ts-sources.js";
-import { isGone, recordProcess, signalRecordedProcess, waitUntilGone } from "../helpers/recorded-process.js";
-import { makeTempDirectory, removeTempDirectory, spawnProcess, spawnSyncCollect } from "../helpers/runtime.js";
+import {
+	isGone,
+	type RecordedProcess,
+	recordProcess,
+	signalRecordedProcess,
+	waitUntilGone,
+} from "../helpers/recorded-process.js";
+import { makeTempDirectory, removeTempDirectory, sleep, spawnProcess, spawnSyncCollect } from "../helpers/runtime.js";
 
 const codingAgent = new URL("../../packages/coding-agent/", import.meta.url);
 // The package bundles the module that starts the reader into its CLI, and ships the reader, which runs by path, as a file.
 const prefetchModule = new URL("src/utils/startup-prefetch.ts", codingAgent).href;
 const readerModule = new URL("dist/utils/startup-prefetch-reader.js", codingAgent).href;
+const recordedProcessModule = new URL("../helpers/recorded-process.ts", import.meta.url).href;
 /** One child process start: generous, since the child is only waited on. */
 const CHILD_TIMEOUT_MS = 20_000;
 /** How long a reader that outlived its parent may take to be ended. */
@@ -236,6 +243,7 @@ interface ReaderStart {
 	readonly nodeOptions: string | undefined;
 	readonly pid: number;
 	readonly cwd: string;
+	readonly recorded?: RecordedProcess;
 }
 
 const marker = () => join(dir, "reader-started.json");
@@ -279,14 +287,28 @@ import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { existsSync } from "node:fs";
 let started = 0;
+let readerPid;
 const spawn = childProcess.spawn;
-childProcess.spawn = (...args) => { started++; return spawn(...args); };
+childProcess.spawn = (...args) => {
+	started++;
+	const child = spawn(...args);
+	readerPid = child.pid;
+	return child;
+};
 syncBuiltinESMExports();
 const { startStartupPrefetch } = await import(${JSON.stringify(prefetchModule)});
 startStartupPrefetch(${JSON.stringify(packageDir)});
-if (started > 0) while (!existsSync(${JSON.stringify(marker())})) await new Promise((resolve) => setTimeout(resolve, 10));
-console.log(JSON.stringify({ started }));
-${stay ? "setInterval(() => {}, 1000);" : ""}
+let reader;
+if (started > 0) {
+	while (!existsSync(${JSON.stringify(marker())})) await new Promise((resolve) => setTimeout(resolve, 10));
+	// Capture the reader's start token while this parent is still alive and holding its stdin open.
+	if (readerPid !== undefined) {
+		const { recordProcess } = await import(${JSON.stringify(recordedProcessModule)});
+		reader = await recordProcess(readerPid);
+	}
+}
+console.log(JSON.stringify({ started, reader }));
+${stay ? "setTimeout(() => {}, 60_000);" : ""}
 `,
 	);
 }
@@ -309,18 +331,25 @@ function startPrefetchIn(nodeFlags: readonly string[] = [], env: Record<string, 
 		},
 	});
 	assert.equal(result.exitCode, 0, result.stderr.toString());
-	const { started } = JSON.parse(result.stdout.toString().trim().split("\n").at(-1) ?? "{}") as { started: number };
+	const { started, reader } = JSON.parse(result.stdout.toString().trim().split("\n").at(-1) ?? "{}") as {
+		started: number;
+		reader?: RecordedProcess;
+	};
 	if (started === 0) return undefined;
 	assert.equal(started, 1);
-	return JSON.parse(readFileSync(marker(), "utf8")) as ReaderStart;
+	const data = JSON.parse(readFileSync(marker(), "utf8")) as ReaderStart;
+	return { ...data, ...(reader === undefined ? {} : { recorded: reader }) };
 }
 
-async function expectGone(pid: number): Promise<void> {
-	const reader = await recordProcess(pid);
+async function expectGone(reader: RecordedProcess): Promise<void> {
 	try {
 		assert.equal(await waitUntilGone(reader, READER_EXIT_TIMEOUT_MS), true, "the reader ended with its parent");
 	} finally {
-		if (!(await isGone(reader))) await signalRecordedProcess(reader, "SIGKILL");
+		if (!(await isGone(reader))) {
+			if (await signalRecordedProcess(reader, "SIGKILL")) {
+				await waitUntilGone(reader, READER_EXIT_TIMEOUT_MS);
+			}
+		}
 	}
 }
 
@@ -352,7 +381,8 @@ test.runIf(process.platform === "win32")(
 			`reader cwd ${start.cwd} pinned ${packageDir}`,
 		);
 		assert.notEqual(start.cwd.toLowerCase(), tmpdir().toLowerCase(), `reader cwd ${start.cwd} inherited parent cwd`);
-		await expectGone(start.pid);
+		assert.ok(start.recorded, "reader process identity recorded while alive");
+		await expectGone(start.recorded);
 	},
 );
 
@@ -366,7 +396,8 @@ test.runIf(process.platform === "win32")(
 		const expectReaderStarted = async (reason: string) => {
 			const start = startPrefetchIn();
 			assert.ok(start, reason);
-			await expectGone(start.pid);
+			assert.ok(start.recorded, `${reason}: reader identity recorded while alive`);
+			await expectGone(start.recorded);
 		};
 		record(VERSION, packageDir, machineStartTimeMs());
 		assert.equal(startPrefetchIn(), undefined, "read since this start");
@@ -443,6 +474,7 @@ test.runIf(process.platform === "win32")("the reader ends when its parent is kil
 	const parent = spawnProcess([process.execPath, parentScript], { cwd: tmpdir(), stdout: "pipe", stderr: "pipe" });
 	assert.ok(parent.pid !== undefined);
 	const recordedParent = await recordProcess(parent.pid);
+	let recordedReader: RecordedProcess | undefined;
 	try {
 		// Until the reader records its start, or the parent ends without one.
 		const deadline = Date.now() + CHILD_TIMEOUT_MS;
@@ -450,13 +482,23 @@ test.runIf(process.platform === "win32")("the reader ends when its parent is kil
 			await new Promise((resolve) => setTimeout(resolve, 10));
 		assert.ok(existsSync(marker()), "the reader started");
 		const start = JSON.parse(readFileSync(marker(), "utf8")) as ReaderStart;
-		await signalRecordedProcess(recordedParent, "SIGKILL");
-		await parent.exited;
-		await expectGone(start.pid);
+		// Record the reader's start token while the parent is still alive holding its stdin open.
+		recordedReader = await recordProcess(start.pid);
+		assert.equal(await signalRecordedProcess(recordedParent, "SIGKILL"), true, "killed the parent");
+		assert.equal(await waitUntilGone(recordedParent, READER_EXIT_TIMEOUT_MS), true, "the killed parent ended");
+		await Promise.race([parent.exited, sleep(1_000)]);
+		await expectGone(recordedReader);
 	} finally {
 		if (!(await isGone(recordedParent))) {
-			await signalRecordedProcess(recordedParent, "SIGKILL");
-			await parent.exited;
+			if (await signalRecordedProcess(recordedParent, "SIGKILL")) {
+				await waitUntilGone(recordedParent, READER_EXIT_TIMEOUT_MS);
+				await Promise.race([parent.exited, sleep(1_000)]);
+			}
+		}
+		if (recordedReader !== undefined && !(await isGone(recordedReader))) {
+			if (await signalRecordedProcess(recordedReader, "SIGKILL")) {
+				await waitUntilGone(recordedReader, READER_EXIT_TIMEOUT_MS);
+			}
 		}
 	}
 });
@@ -518,7 +560,7 @@ import { dirname } from "node:path";
 const [, listPath, packageDir, markerPath, version] = process.argv.slice(1);
 if (!existsSync(dirname(markerPath))) process.exit(2);
 const tempPath = markerPath + "." + process.pid + ".tmp";
-writeFileSync(tempPath, JSON.stringify({ version, install: packageDir, listPath, readerCwd: process.cwd(), pid: process.pid }));
+writeFileSync(tempPath, JSON.stringify({ version, install: packageDir, listPath, readerCwd: process.cwd() }));
 renameSync(tempPath, markerPath);
 process.exit(0);
 `,
@@ -526,12 +568,37 @@ process.exit(0);
 		const runner = file(
 			join(dir, "rel-prefetch-runner.mjs"),
 			`${NODE_TS_SOURCE_HOOK}
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { existsSync } from "node:fs";
+let readerSpawned = false;
+let readerDone = false;
+let onReaderDone;
+const spawn = childProcess.spawn;
+childProcess.spawn = (...args) => {
+	readerSpawned = true;
+	const child = spawn(...args);
+	child.once("exit", () => {
+		readerDone = true;
+		onReaderDone?.();
+	});
+	return child;
+};
+syncBuiltinESMExports();
 const { startStartupPrefetch } = await import(${JSON.stringify(prefetchModule)});
 startStartupPrefetch(".\\\\rel-pkg");
 const deadline = Date.now() + 10_000;
 while (!existsSync(${JSON.stringify(join(relAgentDir, STARTUP_FILES_READ_MARKER))}) && Date.now() < deadline) {
 	await new Promise((r) => setTimeout(r, 25));
+}
+if (readerSpawned && !readerDone) {
+	await new Promise((resolve) => {
+		const timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+		onReaderDone = () => {
+			clearTimeout(timer);
+			resolve();
+		};
+	});
 }
 `,
 		);
@@ -557,10 +624,8 @@ while (!existsSync(${JSON.stringify(join(relAgentDir, STARTUP_FILES_READ_MARKER)
 		const written = JSON.parse(readFileSync(markerFile, "utf8")) as {
 			install: string;
 			readerCwd: string;
-			pid: number;
 		};
 		assert.equal(written.install.toLowerCase(), relPkgDir.toLowerCase());
 		assert.notEqual(written.readerCwd.toLowerCase(), relParentDir.toLowerCase());
-		await expectGone(written.pid);
 	},
 );
