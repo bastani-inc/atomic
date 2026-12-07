@@ -257,7 +257,10 @@ describe("publishing a base from a read-only descriptor", () => {
 						compression: "none",
 						format: "xfs-raw",
 					}),
-					snapshotError("changed-during-save", /changed while it was read, so no base was published/u),
+					(error) =>
+						snapshotError("changed-during-save", /changed while it was read, so no base was published/u)(error) &&
+						isSnapshotError(error) &&
+						error.retryable,
 				),
 			);
 			assert.equal(packs, 0, "the image was packed before the change was noticed");
