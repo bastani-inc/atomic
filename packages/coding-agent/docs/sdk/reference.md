@@ -946,7 +946,7 @@ await sm.createBranchedSession(leafId);       // Extract path to new file
 
 - **`runtime.rehydrate(sessionId)`:** Applies the same preparation when bringing a released session back from storage and bounds shared-storage lookup by `RESUME_CATALOG_TIMEOUT_MS` (15 seconds).
 - **`createAgentSession({ sessionManager, snapshots })`:** Worktree snapshots are off by default on fresh installs and after upgrading from 0.10.x. When requested on with a valid `snapshots.storage` URL, `createAgentSession()` restores the session's disk-image snapshot on the same OS and returns `snapshotRestore` alongside `session`. When snapshots are off, storage isn't configured or is unreachable, or the snapshot came from another OS (`os-mismatch`), `createAgentSession()` still opens the session conversation-only with one plain notice and writes no snapshot data anywhere. See [Worktree snapshots reference](/worktree-snapshots/reference).
-- **Path mapping:** Host code that remaps checkout roots can run inside `withWorktreeRootMappings(mappings, work, outer)` and call `mapPathForCwd(path, cwd)` (`outer` defaults to `currentWorktreeRootMappings()`).
+- **Path mapping (deprecated):** `withWorktreeRootMappings`, `mapPathForCwd`, `mapPathForCwdAsync`, `mapRestoredPath`, `currentWorktreeRestoreNotices` and `withWorktreeRestoreNotices` leave the package root in 0.12.0, and a host that moves checkouts maps its own paths. `currentWorktreeRootMappings`, `mapRestoredPathAsync` and `WorktreeRootMapping` aren't deprecated in 0.11.
 - **`prepareSessionResume(sessionManager, options)`:** Prepares a `SessionManager` you opened yourself, describing repository blueprints in place and returning `{ status: "ready", sessionManager, notices, blueprintNotices, blueprintContext }`. Retrieve runtime resume notices once through `runtime.takeResumeNotices()`.
 - **Shared-storage timeout:** `switchSession()` and `rehydrate()` bound catalog lookup by `RESUME_CATALOG_TIMEOUT_MS` (15 seconds).
 
@@ -1460,7 +1460,7 @@ Use the asynchronous helpers in a host that must keep accepting input while it r
 | --- | --- |
 | `getProjectTrustOptionsAsync`, `hasProjectTrustInputsAsync`, `hasTrustRequiringProjectResourcesAsync`, `savedProjectTrustAsync` | Read project trust inputs without synchronous file access; `savedProjectTrustAsync()` returns a predicate whose trust result must be awaited |
 | `buildSkillCatalogAsync`, `emptySkillCatalog` | Load a skill catalog asynchronously, or create an empty catalog without reading files |
-| `latestSessionSnapshotAsync`, `mapPathForCwdAsync`, `mapRestoredPathAsync`, `workspaceSessionCwdAsync` | Read snapshot metadata and resolve restored paths and workspace working directories asynchronously |
+| `latestSessionSnapshotAsync`, `mapRestoredPathAsync`, `workspaceSessionCwdAsync` | Read snapshot metadata and resolve restored paths and workspace working directories asynchronously |
 | `updateMcpServerConfigAsync` | Edit MCP server configuration asynchronously (synchronous form: `updateMcpServerConfig`); await edits before reading their result |
 | `AuthStorage.createAsync`, `SettingsManager.createAsync` | Load credential or settings storage asynchronously |
 | `ModelRuntime.getCompatibilityRequestConfigAsync`, `ModelRuntime.getCatalogInputsGenerationAsync` | Read provider request configuration or observe catalog input changes asynchronously |
