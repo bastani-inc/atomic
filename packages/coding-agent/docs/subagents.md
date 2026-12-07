@@ -128,8 +128,8 @@ Temporary worktrees follow these rules:
 - **Parallel mode only.** Atomic creates temporary worktrees only for parallel `tasks: [...]` batches (or multiple single-agent calls emitted in one assistant message). On a standalone `{ agent, task }` call, `worktree: true` has no effect; use `worktree: { branch }` instead.
 - **Clean tracked tree required.** Launch fails before starting any subagent if tracked files have staged or unstaged edits (`git status --porcelain --untracked-files=no`). Untracked files don't block launch.
 - **Base branch.** Temporary worktrees branch from `origin/DEFAULT_BRANCH` (fetching if needed), falling back to `HEAD` when no `origin` remote or default branch exists:
-  - Atomic reads the default branch from `origin/HEAD` (set by `git clone`, and updated on `git fetch` from Git 2.48). If `origin/HEAD` isn't set, Atomic queries `origin` once and caches the result until exit or until `origin`'s URL changes (failed queries or empty remotes retry on the next launch).
-  - To set or refresh `origin/HEAD` manually, run `git remote set-head origin --auto` (or `git config remote.origin.followRemoteHEAD always` on Git 2.48 and later so `git fetch` tracks changes).
+  - Atomic reads the default branch from `origin/HEAD` (set by `git clone`, and set when missing by `git fetch` from Git 2.48; by default `git fetch` doesn't update an existing `origin/HEAD`). If `origin/HEAD` isn't set, Atomic queries `origin` once and caches the result until exit or until `origin`'s URL changes (failed queries or empty remotes retry on the next launch).
+  - To update an existing `origin/HEAD` manually after the remote's default branch changes, run `git remote set-head origin --auto` (or enable `git config remote.origin.followRemoteHEAD always` on Git 2.48 and later so `git fetch` tracks changes).
   - On a single-branch clone, track a new default branch first with `git remote set-branches --add origin NEW_BRANCH` and fetch, replacing `NEW_BRANCH` with the remote's new default branch.
 - **Automatic post-creation setup.** After creating each worktree, Atomic copies `.atomic/settings.local.json` and any untracked `.atomic/settings.json`, shares `.husky` or `.git/hooks` through `core.hooksPath`, symlinks (or creates a Windows junction for) `node_modules`, copies gitignored files listed in `.worktreeinclude`, and runs `worktreeSetupHook` if configured in [subagent `config.json`](/subagents/reference#subagent-config-json-reference).
 - **Shared `cwd`.** Every task in a `worktree: true` batch must share the same `cwd`; per-task `cwd` overrides that differ are rejected.
@@ -239,7 +239,7 @@ Use `pause`, `quit`, and `resume` to control subagent runs. The `id` parameter a
 
 A subagent gets a new task ID each time it's resumed or woken. Any task ID it has run as still targets it for `pause`, `quit`, and `resume`, and the action applies to its current task. By contrast, `wait` reports only the specific task ID you name, even after the subagent moved on to a newer task.
 
-Because task numbers restart when Atomic restarts, an older task ID can match more than one subagent. Atomic prefers a subagent running as that task ID now, then one whose latest task had it, then one that ran as it earlier. If two or more subagents tie at the same step, the call fails, lists their child IDs, and changes nothing. Use `childId` when you aren't sure.
+Because task numbers restart when Atomic restarts, an older task ID can match more than one subagent. Atomic prefers a subagent running as that task ID now, then one whose latest task had it, then one that ran as it earlier. If two or more subagents tie at the same step, the call fails, lists their child IDs, and changes nothing. Pass the child ID as `id` when you aren't sure.
 
 The following examples show common run-control calls:
 
@@ -366,7 +366,9 @@ subagent({
 
 Tune parallel limits and group boundaries when running large subagent batches:
 
-- **Automatic admission and optional limits.** By default, `parallel.maxTasks` is unbounded (a single call caps eager expansion at 10,000 tasks and at 64 `worktree: true` or distinct named worktrees; split larger swarms across multiple calls), while `parallel.concurrency` and `parallel.runningCapacity` size automatically to your machine's CPU, memory, heap, and file-descriptor headroom. Extra subagents queue in first-in, first-out (FIFO) order (marked queued with `○` in `/tasks` and the agent panel) and start automatically as slots free, with automatic back-pressure when the event loop or heap is under load. Set any of those three keys in `config.json` to enforce an explicit cap.
+- **Automatic admission and optional limits.**
+  - By default, `parallel.maxTasks` is unbounded (a single call caps eager expansion at 10,000 tasks and at 64 `worktree: true` or distinct named worktrees; split larger swarms across multiple calls), `parallel.concurrency` adds no separate per-launch cap, and `parallel.runningCapacity` uses a process-wide machine-sized slot pool (sized from host CPU, memory, heap, and Linux open-file limits).
+  - Slots are shared across sessions with first-in, first-out (FIFO) order within each session; extra subagents wait as queued (`○` in `/tasks` and the agent panel) and start automatically as slots free, with automatic back-pressure when the event loop or heap is under load. Set `parallel.maxTasks`, `parallel.concurrency` (or per-call `concurrency`), or `parallel.runningCapacity` in `config.json` to enforce an explicit cap.
 - **Teams.** Intercom groups have no member cap. Give each team a named `group` (or `group: true` for a unique shared universally unique identifier (UUID) group); members can still reach the supervisor through `contact_supervisor`. The supervisor isn't a member of a team's group unless it joins the team's `intercomGroup`.
 
 ### Launch subagents from codemode scripts {#from-codemode-scripts}
