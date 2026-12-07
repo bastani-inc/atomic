@@ -11,7 +11,6 @@ import {
 	createAgentSession,
 	ModelRuntime,
 	SessionManager,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotMountController,
 } from "@bastani/atomic";
 import { fauxAssistantMessage, fauxText, fauxToolCall, registerFauxProvider } from "@bastani/atomic-ai/compat";
@@ -59,7 +58,9 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 	};
 });
 
-const { SnapshotError } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+const { SnapshotError, SNAPSHOT_POINTER_CUSTOM_TYPE } = await import(
+	"../../packages/coding-agent/src/core/snapshots/index.js"
+);
 const { saveSnapshotAtSessionEnd } = await import("../../packages/coding-agent/src/core/agent-session-snapshots.js");
 const { createRpcCommandHandler } = await import("../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js");
 

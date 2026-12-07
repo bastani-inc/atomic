@@ -12,7 +12,6 @@ import {
 	ModelRuntime,
 	prepareSnapshotBase,
 	SessionManager,
-	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotMountController,
 	type SnapshotSdkOptions,
 } from "@bastani/atomic";
@@ -64,7 +63,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/git-trust.js", () => ({
 	},
 }));
 
-const { SnapshotError, LEGACY_SNAPSHOT_TOMBSTONE_TYPE } = await import(
+const { SnapshotError, SNAPSHOT_POINTER_CUSTOM_TYPE, LEGACY_SNAPSHOT_TOMBSTONE_TYPE } = await import(
 	"../../packages/coding-agent/src/core/snapshots/index.js"
 );
 const { announceSessionSnapshots, snapshotsMayBeOnAfterOpen } = await import(
