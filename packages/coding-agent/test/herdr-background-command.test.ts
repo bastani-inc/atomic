@@ -8,6 +8,7 @@ import { SessionManager } from "../src/core/session-manager.js";
 import { AgentTaskHost } from "../src/core/tasks/agent-adapter.js";
 import { createHerdrExtension } from "../src/extensions/herdr/index.js";
 import { arg, fakeHerdr } from "./helpers/herdr.js";
+import { shellGate } from "./helpers/shell-gate.js";
 
 // Supervised shell execution is currently a POSIX host path.
 test.runIf(process.platform !== "win32").each([undefined, "child-session"])(
@@ -35,9 +36,10 @@ test.runIf(process.platform !== "win32").each([undefined, "child-session"])(
 			await runner.emit({ type: "session_start" });
 			await fake.waitFor(1);
 			const { supervisor, owner } = host.ownerBinding;
+			const gate = shellGate("bash");
 			const started = await supervisor.startCommandTask(
 				owner,
-				{ kind: "command", command: "cat", terminal: { kind: "pipe" }, launchedBy },
+				{ kind: "command", command: gate.command, terminal: { kind: "pipe" }, launchedBy },
 				"shell",
 			);
 			assert.ok(started.ok);
@@ -46,9 +48,7 @@ test.runIf(process.platform !== "win32").each([undefined, "child-session"])(
 			assert.equal(arg((await fake.waitFor(2))[1].args, "--state"), "working");
 			await runner.emit({ type: "agent_settled" });
 			assert.equal(arg((await fake.waitFor(3))[2].args, "--state"), "working");
-			const input = supervisor.taskStdin(started.value);
-			assert.ok(input.ok);
-			assert.ok((await supervisor.writeTaskInput(input.value, "eof", { kind: "eof" })).ok);
+			gate.open();
 			assert.equal(arg((await fake.waitFor(4))[3].args, "--state"), "idle");
 		} finally {
 			await runner.emit({ type: "session_shutdown", reason: "quit" });
