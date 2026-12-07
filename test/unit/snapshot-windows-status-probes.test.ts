@@ -48,15 +48,16 @@ let bin = "";
 
 beforeEach(() => {
 	bin = makeTempDir();
-	// PowerShell: logs each start, answers the shadow-copy probe, and names the image mounted at the worktree when the
-	// file `mounted` says which. With the file `meet` there, each start waits (for up to 10 seconds) until another has
-	// started too, and notes `alone` when none did: two starts that overlap both see the other.
+	// PowerShell: logs each start as one line, answers the shadow-copy probe, and names the image mounted at the worktree
+	// when the file `mounted` says which. With the file `meet` there, each start waits (for up to 10 seconds) until another
+	// has started too, and notes `alone` when none did: two starts that overlap both see the other. A start writes its
+	// line, newline included, in one append, so two starts at the same time never run their lines together.
 	writeFileSync(
 		join(bin, "powershell.exe"),
 		[
 			"#!/bin/sh",
 			'd=$(dirname "$0"); script=$6',
-			'printf "%s\\n" "$script" | head -c 200 >> "$d/powershell.log"; printf "\\n" >> "$d/powershell.log"',
+			'line=$(printf "%s" "$script" | head -c 200); printf "%s\\n" "$line" >> "$d/powershell.log"',
 			'if [ -f "$d/meet" ]; then',
 			'  echo start >> "$d/powershell.starts"; i=0',
 			'  while [ "$(grep -c start "$d/powershell.starts")" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done',
