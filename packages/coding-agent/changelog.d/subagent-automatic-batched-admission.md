@@ -1,0 +1,4 @@
+### Changed
+
+- Launching large subagent swarms no longer hits a default 1,000-task cap or starts every child at once. When `parallel.maxTasks`, `parallel.concurrency`, and `parallel.runningCapacity` are not set, Atomic accepts any number of subagents (in one parallel batch or across concurrent calls), bounds active subagents and concurrent session startups to the machine's CPU, memory, heap, and file-descriptor headroom, and queues extra children in FIFO order (shown as `Queued` in `/tasks` and the agent panel) with automatic back-pressure when the event loop or heap is under load.
+- Large simultaneous bursts of task completion notices (more than five arriving together for the same session) now coalesce into one summary notice card listing outcome counts, up to ten detailed entries, compact references for remaining tasks, and a pointer to `/tasks`, instead of flooding the transcript with separate cards.

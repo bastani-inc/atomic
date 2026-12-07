@@ -563,30 +563,54 @@ export function createExecutionBurstDispatcher(input: {
 		const groups = byLegacyWait(burst);
 		// A burst whose calls merge runs as one, as every burst does. Only calls that passed different `wait` values and
 		// cannot merge launch by `wait` as separate runs, side by side, as they did before every launch ran in the
-		// background; otherwise a field they do not share would fail them all (#5686). Each keeps its collected task list,
-		// so a call with both `agent` and `tasks` launches all of its children also when it is alone in its group.
-		const runs = groups.length > 1 && mergeBurst(burst).error !== undefined ? groups : [burst];
+		// background; otherwise a field they do not share would fail them all (#5686). For task-hosted bursts whose
+		// sibling calls differ in run-wide fields (such as fresh vs fork context), partition into compatible runs so
+		// parallel calls never fail each other.
+		let runs: BurstItem[][];
+		if (groups.length > 1 && mergeBurst(burst).error !== undefined) {
+			runs = groups;
+		} else if (
+			burst.length > 1 &&
+			burst.every((item) => item.ctx.getAgentTaskHost !== undefined) &&
+			mergeBurst(burst).error !== undefined
+		) {
+			runs = [];
+			for (const item of burst) {
+				const compat = runs.find((group) => mergeBurst([...group, item]).error === undefined);
+				if (compat) compat.push(item);
+				else runs.push([item]);
+			}
+		} else {
+			runs = [burst];
+		}
 		// The last run to finish frees the executor in the same step, so a call made once its result arrives is not
-		// refused as a duplicate.
+		// refused as a duplicate. Any task-hosted follow-on burst that arrived during admission flushes next.
 		let remaining = runs.length;
 		const finish = (): void => {
-			if (--remaining === 0) input.setActive(false);
+			if (--remaining === 0) {
+				input.setActive(false);
+				if (queue.length > 0 && !flushScheduled) {
+					flushScheduled = true;
+					setImmediate(flush);
+				}
+			}
 		};
 		for (const items of runs) void run(items, finish);
 	};
 
 	const flush = (): void => {
 		flushScheduled = false;
+		if (input.isActive() || queue.length === 0) return;
 		const items = queue;
 		queue = [];
 		void runBurst(items);
 	};
 
 	return (id, params, signal, onUpdate, ctx, legacyWait) => {
-		if (input.isActive()) return Promise.resolve(input.duplicateResult(params));
+		if (input.isActive() && ctx.getAgentTaskHost === undefined) return Promise.resolve(input.duplicateResult(params));
 		return new Promise<SubagentToolResult>((resolve, reject) => {
 			queue.push({ id, params, signal, onUpdate, ctx, settled: false, resolve, reject, legacyWait });
-			if (!flushScheduled) {
+			if (!input.isActive() && !flushScheduled) {
 				flushScheduled = true;
 				setImmediate(flush);
 			}

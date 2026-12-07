@@ -1,0 +1,455 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ExtensionAPI, ExtensionContext, SessionManager } from "@bastani/atomic";
+import { afterEach, describe, test } from "vitest";
+import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
+import type { TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
+import type { AgentConfig } from "../../packages/subagents/src/agents/agents.js";
+import { createSubagentExecutor } from "../../packages/subagents/src/runs/foreground/subagent-executor.js";
+import { createExecutionScheduler } from "../../packages/subagents/src/runs/shared/parallel-utils.js";
+import {
+	machineSubagentLimit,
+	machineSubagentStartLimit,
+	resetSharedSubagentSlotPoolForTests,
+	SubagentSlotQueue,
+	setSharedSubagentSlotPoolForTests,
+} from "../../packages/subagents/src/runs/shared/subagent-slots.js";
+import {
+	resolveTopLevelParallelMaxTasks,
+	type SingleResult,
+	type SubagentState,
+} from "../../packages/subagents/src/shared/types.js";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+	resetSharedSubagentSlotPoolForTests();
+	while (cleanups.length > 0) {
+		await cleanups.pop()!();
+	}
+});
+
+function makeAgent(name: string, defaultContext?: "fresh" | "fork"): AgentConfig {
+	return {
+		name,
+		description: "test worker",
+		systemPrompt: "work",
+		systemPromptMode: "replace",
+		inheritProjectContext: false,
+		inheritSkills: false,
+		source: "builtin",
+		filePath: `/tmp/${name}.md`,
+		...(defaultContext ? { defaultContext } : {}),
+	};
+}
+
+function makeOkResult(agent: string, task: string): SingleResult {
+	return {
+		agent,
+		task,
+		status: "ok",
+		messages: [{ role: "assistant", content: [{ type: "text", text: `done:${task}` }] } as never],
+		usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+	};
+}
+
+function makeHostContext(cwd: string, sessionId = "owner-scale-test") {
+	const host = new AgentTaskHost({
+		scope: { kind: "session", sessionId },
+		authorizeLaunch: () => {},
+	});
+	cleanups.push(async () => {
+		await host.close("session-close").catch(() => {});
+	});
+	const entries: unknown[] = [];
+	const sessionManager = {
+		getSessionId: () => sessionId,
+		getSessionFile: () => undefined,
+		getCwd: () => cwd,
+		getLeafId: () => "leaf-1",
+		getEntry: () => undefined,
+		getBranch: () => [],
+		getEntries: () => entries,
+		getSessionStore: () => undefined,
+		captureFork: () => async () => {
+			throw new Error("should not call default captureFork");
+		},
+	} as unknown as SessionManager;
+	const ctx = {
+		cwd,
+		sessionManager,
+		model: { provider: "openai", id: "gpt-5" },
+		thinkingLevel: "medium",
+		modelRegistry: { getAvailable: () => [{ provider: "openai", id: "gpt-5" }] },
+		getAgentTaskHost: () => host,
+	} as unknown as ExtensionContext;
+	return { host, ctx };
+}
+
+function makeExecutor(input: {
+	cwd: string;
+	agents?: AgentConfig[];
+	parallel?: { maxTasks?: number; concurrency?: number; runningCapacity?: number };
+	runSync: (
+		cwd: string,
+		agents: AgentConfig[],
+		agent: string,
+		task: string,
+		options?: import("../../packages/subagents/src/shared/types.js").RunSyncOptions,
+	) => Promise<SingleResult>;
+}) {
+	const state: SubagentState = {
+		baseCwd: input.cwd,
+		currentSessionId: null,
+		lastUiContext: null,
+		foregroundControls: new Map(),
+		lastForegroundControlId: null,
+		subagentInProgress: false,
+	};
+	const pi = {
+		events: {
+			on: () => () => {},
+			emit: () => {},
+		},
+		getSessionName: () => "parent-session",
+		getSettings: () => ({}),
+		appendEntry: () => {},
+		sendMessage: () => {},
+	} as unknown as ExtensionAPI;
+	const agents = input.agents ?? [makeAgent("worker")];
+	return createSubagentExecutor({
+		pi,
+		state,
+		config: {
+			intercomBridge: { mode: "off" },
+			...(input.parallel ? { parallel: input.parallel } : {}),
+		},
+		discoverAgents: () => ({ agents }),
+		tempArtifactsDir: join(input.cwd, "artifacts"),
+		getSubagentSessionRoot: () => join(input.cwd, "sessions"),
+		expandTilde: (p) => p,
+		runtime: { runSync: input.runSync },
+	});
+}
+
+describe("machineSubagentLimit and SubagentSlotQueue", () => {
+	test("derives machine-bounded active and startup limits across small, medium, and large hosts", () => {
+		const GiB = 1024 * 1024 * 1024;
+		// Tiny 1-core / 512 MiB container bounded by RAM
+		assert.equal(
+			machineSubagentLimit({ cpus: 1, totalMemoryBytes: 512 * 1024 * 1024, heapLimitBytes: 512 * 1024 * 1024 }),
+			4,
+		);
+		// 4-core / 8 GiB laptop
+		assert.equal(machineSubagentLimit({ cpus: 4, totalMemoryBytes: 8 * GiB, heapLimitBytes: 4 * GiB }), 8);
+		// 8-core / 16 GiB workstation
+		assert.equal(machineSubagentLimit({ cpus: 8, totalMemoryBytes: 16 * GiB, heapLimitBytes: 4 * GiB }), 16);
+		// 32-core / 128 GiB server capped to protect single JS event loop
+		assert.equal(machineSubagentLimit({ cpus: 32, totalMemoryBytes: 128 * GiB, heapLimitBytes: 4 * GiB }), 48);
+		// Low open-file limit clamps further
+		assert.equal(
+			machineSubagentLimit({ cpus: 32, totalMemoryBytes: 128 * GiB, heapLimitBytes: 4 * GiB, openFiles: 128 }),
+			8,
+		);
+		// Startup wave concurrency stays bounded
+		assert.equal(machineSubagentStartLimit(8), 2);
+		assert.equal(machineSubagentStartLimit(16), 4);
+		assert.equal(machineSubagentStartLimit(48), 8);
+	});
+
+	test("enforces active limit, startup wave limit, FIFO per session, round-robin across sessions, and cancel cleanup", () => {
+		const q = new SubagentSlotQueue<string>({ activeLimit: 3, startLimit: 2 });
+		// Session A submits 4, session B submits 2
+		assert.deepEqual(q.enqueue("A", "a1"), ["a1"]);
+		assert.deepEqual(q.enqueue("A", "a2"), ["a2"]);
+		// Startup wave limit (2) holds a3, a4 even though activeLimit is 3
+		assert.deepEqual(q.enqueue("A", "a3"), []);
+		assert.deepEqual(q.enqueue("A", "a4"), []);
+		assert.deepEqual(q.enqueue("B", "b1"), []);
+		assert.deepEqual(q.enqueue("B", "b2"), []);
+		assert.equal(q.active, 2);
+		assert.equal(q.starting, 2);
+		assert.equal(q.waiting, 4);
+
+		// Finishing startup of a1 frees a startup slot: A was waiting first so a3 goes first, cursor moves to B
+		assert.deepEqual(q.finishStart("a1"), ["a3"]);
+		assert.equal(q.active, 3);
+		assert.equal(q.starting, 2);
+		// Finishing startup of a2 frees startup slot, but activeLimit (3) is full
+		assert.deepEqual(q.finishStart("a2"), []);
+		assert.equal(q.active, 3);
+		assert.equal(q.starting, 1);
+
+		// Cancel waiting b2 before dispatch: removed immediately, never granted
+		assert.equal(q.cancel("b2"), true);
+		assert.equal(q.cancel("b2"), false);
+		assert.equal(q.waiting, 2);
+
+		// Releasing a1 grants b1 (fair round-robin serves B ahead of A's a4)
+		assert.deepEqual(q.release("a1"), ["b1"]);
+		assert.equal(q.waiting, 1);
+		assert.equal(q.active, 3);
+
+		// Releasing a2 frees an active slot, while a3 and b1 still fill the startup wave (startLimit = 2)
+		assert.deepEqual(q.release("a2"), []);
+		assert.equal(q.active, 2);
+		assert.equal(q.starting, 2);
+
+		// Once a3 finishes startup, a4 enters immediately (FIFO within A)
+		assert.deepEqual(q.finishStart("a3"), ["a4"]);
+		assert.equal(q.waiting, 0);
+		assert.equal(q.active, 3);
+	});
+
+	test("overload back-pressure pauses dispatch while active >= 1 and never deadlocks at active == 0", () => {
+		let pressure = true;
+		const q = new SubagentSlotQueue<string>({
+			activeLimit: 4,
+			startLimit: 4,
+			underPressure: () => pressure,
+		});
+		// At active == 0, pressure NEVER blocks: first item dispatches for liveness
+		assert.deepEqual(q.enqueue("s1", "t1"), ["t1"]);
+		// While active >= 1 and pressure is true, t2 and t3 wait
+		assert.deepEqual(q.enqueue("s1", "t2"), []);
+		assert.deepEqual(q.enqueue("s1", "t3"), []);
+		assert.equal(q.active, 1);
+		assert.equal(q.waiting, 2);
+
+		// Releasing t1 drops active to 0: even with pressure still true, t2 dispatches (no starvation!)
+		assert.deepEqual(q.release("t1"), ["t2"]);
+		assert.equal(q.active, 1);
+		assert.equal(q.waiting, 1);
+
+		// Pressure clears -> dispatch() grants t3 immediately
+		pressure = false;
+		assert.deepEqual(q.dispatch(), ["t3"]);
+		assert.equal(q.active, 2);
+		assert.equal(q.waiting, 0);
+	});
+
+	test("handles > 2,000 queued items in O(N) time without caps", () => {
+		const q = new SubagentSlotQueue<number>({ activeLimit: 4, startLimit: 2 });
+		const t0 = performance.now();
+		for (let i = 0; i < 2500; i++) q.enqueue("s1", i);
+		assert.equal(q.active, 2);
+		assert.equal(q.waiting, 2498);
+		// Reserve 2,000 tickets on createExecutionScheduler in O(N)
+		const sched = createExecutionScheduler(4);
+		const tickets = Array.from({ length: 2000 }, () => sched.reserve!());
+		for (const ticket of tickets) ticket.release();
+		assert.ok(performance.now() - t0 < 2000, "2,000+ reservations stay fast (O(N))");
+	});
+});
+
+describe("automatic subagent admission without fixed default cap", () => {
+	test("default parallel.maxTasks has no fixed 1000-task cap while explicit maxTasks still enforces its cap", () => {
+		assert.equal(resolveTopLevelParallelMaxTasks(undefined), Number.POSITIVE_INFINITY);
+		assert.equal(resolveTopLevelParallelMaxTasks(100), 100);
+	});
+
+	test("launches 1,050 tasks in one call with no default cap, queues beyond machine limit FIFO, and completes all", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-1050-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		setSharedSubagentSlotPoolForTests({ activeLimit: 6, startLimit: 3 });
+
+		const { host, ctx } = makeHostContext(cwd, "owner-1050");
+		let active = 0;
+		let peak = 0;
+		let completed = 0;
+		const order: number[] = [];
+		const allDone = Promise.withResolvers<void>();
+		const total = 1050;
+
+		const executor = makeExecutor({
+			cwd,
+			runSync: async (_cwd, _agents, agent, task) => {
+				const idx = Number(task.split("-")[1]);
+				order.push(idx);
+				active++;
+				peak = Math.max(peak, active);
+				await Promise.resolve();
+				active--;
+				completed++;
+				if (completed === total) allDone.resolve();
+				return makeOkResult(agent, task);
+			},
+		});
+
+		const tasks = Array.from({ length: total }, (_, i) => ({ agent: "worker", task: `job-${i}` }));
+		const result = await executor.execute("launch-1050", { tasks }, new AbortController().signal, undefined, ctx);
+		assert.notEqual(result.isError, true, "1,050 tasks are admitted without a fixed default cap");
+		const response = result.details?.taskResponse;
+		assert.equal(response?.kind, "parallel");
+		assert.equal(response.slots.length, total);
+
+		// Wait for all 1,050 tasks to drain through the 6-slot machine pool
+		await allDone.promise;
+		assert.ok(peak <= 6, `peak active ${peak} never exceeds machine limit 6`);
+		assert.equal(completed, total);
+		// FIFO order preserved
+		assert.deepEqual(
+			order.slice(0, 20),
+			Array.from({ length: 20 }, (_, i) => i),
+		);
+		void host;
+	});
+
+	test("50 concurrent task-hosted subagent calls all succeed without duplicate rejection and share the machine pool", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-50calls-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		setSharedSubagentSlotPoolForTests({ activeLimit: 4, startLimit: 2 });
+
+		const { ctx } = makeHostContext(cwd, "owner-50");
+		const gate = Promise.withResolvers<void>();
+		let active = 0;
+		let peak = 0;
+		let done = 0;
+		const allDone = Promise.withResolvers<void>();
+
+		const executor = makeExecutor({
+			cwd,
+			runSync: async (_cwd, _agents, agent, task) => {
+				active++;
+				peak = Math.max(peak, active);
+				await gate.promise;
+				active--;
+				done++;
+				if (done === 50) allDone.resolve();
+				return makeOkResult(agent, task);
+			},
+		});
+
+		// Launch 25 calls immediately + 25 calls in a follow-on tick while admission may still be running
+		const wave1 = Array.from({ length: 25 }, (_, i) =>
+			executor.execute(
+				`w1-${i}`,
+				{ agent: "worker", task: `call-${i}` },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			),
+		);
+		await new Promise((r) => setImmediate(r));
+		const wave2 = Array.from({ length: 25 }, (_, i) =>
+			executor.execute(
+				`w2-${i}`,
+				{ agent: "worker", task: `call-${25 + i}` },
+				new AbortController().signal,
+				undefined,
+				ctx,
+			),
+		);
+
+		const results = await Promise.all([...wave1, ...wave2]);
+		for (const r of results) {
+			assert.notEqual(r.isError, true, `call failed: ${r.content[0]?.type === "text" ? r.content[0].text : ""}`);
+		}
+		// While blocked on gate, active must never exceed machine limit 4, and remaining children show as queued
+		await new Promise((r) => setTimeout(r, 30));
+		assert.ok(peak <= 4, `peak active ${peak} <= 4 across all 50 calls`);
+		const watched = ctx.getAgentTaskHost!().watchOwnerTasks();
+		assert.ok(watched.ok);
+		const queuedCount = watched.value.snapshot.tasks.filter((t) => t.execution.kind === "queued").length;
+		watched.value.dispose();
+		assert.ok(queuedCount >= 40, `expected >= 40 queued tasks, got ${queuedCount}`);
+
+		gate.resolve();
+		await allDone.promise;
+		assert.equal(done, 50);
+	});
+
+	test("cancelling a queued child removes it from the machine slot queue so it never starts", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-cancel-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		setSharedSubagentSlotPoolForTests({ activeLimit: 1, startLimit: 1 });
+
+		const { host, ctx } = makeHostContext(cwd, "owner-cancel");
+		const gate = Promise.withResolvers<void>();
+		const started: string[] = [];
+		const finished = Promise.withResolvers<void>();
+
+		const executor = makeExecutor({
+			cwd,
+			runSync: async (_cwd, _agents, agent, task) => {
+				started.push(task);
+				if (task === "first") await gate.promise;
+				if (task === "third") finished.resolve();
+				return makeOkResult(agent, task);
+			},
+		});
+
+		const res = await executor.execute(
+			"cancel-batch",
+			{
+				tasks: [
+					{ agent: "worker", task: "first" },
+					{ agent: "worker", task: "second" },
+					{ agent: "worker", task: "third" },
+				],
+			},
+			new AbortController().signal,
+			undefined,
+			ctx,
+		);
+		assert.equal(res.details?.taskResponse?.kind, "parallel");
+		const slots = res.details!.taskResponse!.slots;
+		const secondTaskId = (slots[1]!.outcome as { kind: "admitted"; observation: { taskId: TaskId } }).observation
+			.taskId;
+		// Cancel the queued second task before first finishes
+		const cancel = await host.cancelTask(secondTaskId, "user");
+		assert.ok(cancel.ok);
+		gate.resolve();
+		await finished.promise;
+		assert.deepEqual(started, ["first", "third"]);
+	});
+
+	test("defers fork SessionManager creation until a queued child is dispatched", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "atomic-engine-scale-lazy-fork-"));
+		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+		setSharedSubagentSlotPoolForTests({ activeLimit: 2, startLimit: 2 });
+
+		let forkOpens = 0;
+		const { ctx } = makeHostContext(cwd, "owner-fork");
+		(ctx.sessionManager as unknown as { captureFork: () => () => Promise<SessionManager> }).captureFork =
+			() => async () => {
+				forkOpens++;
+				return {
+					getSessionId: () => `fork-${forkOpens}`,
+					appendCustomEntry: async () => "e1",
+				} as unknown as SessionManager;
+			};
+
+		const gate = Promise.withResolvers<void>();
+		let done = 0;
+		const allDone = Promise.withResolvers<void>();
+		const executor = makeExecutor({
+			cwd,
+			agents: [makeAgent("worker", "fork")],
+			runSync: async (_cwd, _agents, agent, task) => {
+				await gate.promise;
+				done++;
+				if (done === 8) allDone.resolve();
+				return makeOkResult(agent, task);
+			},
+		});
+
+		const tasks = Array.from({ length: 8 }, (_, i) => ({ agent: "worker", task: `fork-${i}` }));
+		const res = await executor.execute(
+			"fork-batch",
+			{ tasks, context: "fork" },
+			new AbortController().signal,
+			undefined,
+			ctx,
+		);
+		assert.notEqual(res.isError, true);
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(forkOpens, 2, "only the 2 dispatched children forked while 6 remain queued");
+
+		gate.resolve();
+		await allDone.promise;
+		assert.equal(forkOpens, 8, "remaining children fork lazily when dispatched");
+	});
+});

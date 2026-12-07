@@ -129,9 +129,9 @@ The following table lists every supported `config.json` key:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `parallel.maxTasks` | `1000` | Maximum tasks allowed in one parallel launch (counted after `tasks[].count` expansion). No hard upper cap. |
-| `parallel.concurrency` | `1000` | Default maximum concurrent tasks per parallel launch. Overridden by per-call `concurrency`. |
-| `parallel.runningCapacity` | `1000` | Maximum simultaneously running subagents across this session (also caps concurrent released-subagent wakes). Takes effect when the first subagent starts; restart Atomic after changing. |
+| `parallel.maxTasks` | Unbounded | Optional maximum tasks allowed in one parallel launch (counted after `tasks[].count` expansion). When omitted, any number of tasks can be launched and excess tasks wait in FIFO order. |
+| `parallel.concurrency` | Automatic | Optional maximum concurrent tasks per parallel launch. Overridden by per-call `concurrency`. When omitted, tasks share the process-wide machine-bounded slot pool. |
+| `parallel.runningCapacity` | Automatic (machine-sized) | Optional override for simultaneously running subagents across this session (also caps concurrent released-subagent wakes). When omitted, Atomic automatically bounds active subagents and startup waves to the machine's CPU, memory, heap, and file-descriptor limits and queues extra subagents in FIFO order. |
 | `resumeInFlight` | `"never"` | Controls how startup and `/resume` handle paused or quit subagents awaiting resume: `"never"`, `"ask"` (one confirmation prompt; falls back to `"never"` without a UI), or `"auto"`. |
 | `sessionStartTimeoutMs` | `300000` | Startup budget per attempt in milliseconds (`1` to `2147483647`). Queue wait under `parallel.runningCapacity` doesn't count. |
 | `worktreeSetupHook` | None | Executable script path (absolute, `~/...`, or repo-relative containing `/` or `\`) run after creating each `worktree: true` temporary worktree (see [Worktree setup hook contract](#worktree-setup-hook-contract)). |

@@ -21,14 +21,21 @@ import type {
 import { mapConcurrent } from "../../shared/utils.js";
 import { inheritedIntercomGroup, resolveChildIntercomGroup } from "../shared/intercom-group.js";
 import { currentModelFullId } from "../shared/model-fallback.js";
-import { createExecutionScheduler, type ExecutionScheduler, type ExecutionTicket } from "../shared/parallel-utils.js";
+import {
+	composeExecutionSchedulers,
+	createExecutionScheduler,
+	type ExecutionScheduler,
+	type ExecutionTicket,
+} from "../shared/parallel-utils.js";
 import { injectSingleOutputInstruction, resolveSingleOutputPath } from "../shared/single-output.js";
 import { subagentStartHoldMs } from "../shared/start-progress.js";
+import { sharedSubagentSlotPool } from "../shared/subagent-slots.js";
 import type { WorktreeSetup } from "../shared/worktree.js";
 import { runOwnerlessChild } from "./ownerless-children.js";
 import { boundedWorktreeReply, type registerRunWorktrees } from "./run-worktrees.js";
 import { holdStartingChild, type StartingChildHold } from "./subagent-child-hold.js";
 import type { SubagentChildRecordSink } from "./subagent-child-records.js";
+import { subagentChildOwner } from "./subagent-child-records.js";
 import {
 	isScriptSubagentCall,
 	NAMED_WORKTREE,
@@ -79,6 +86,7 @@ interface ForegroundParallelRunInput {
 	foregroundControl?: SubagentState["foregroundControls"] extends Map<string, infer T> ? T : never;
 	concurrencyLimit: number;
 	runningCapacity?: number;
+	forked?: boolean;
 	sessionStartTimeoutMs?: number;
 	schedule?: ExecutionScheduler;
 	liveResults: (SingleResult | undefined)[];
@@ -158,20 +166,39 @@ function unstartedChildResult(task: TaskParam, error: unknown): SingleResult {
 	};
 }
 
+/** Maximum concurrent launch admissions in one parallel batch so 1,000-task launches do not flood the event loop or broker. */
+const PARALLEL_ADMISSION_CONCURRENCY = 16;
+
 export async function runForegroundParallelTasks(input: ForegroundParallelRunInput): Promise<SingleResult[]> {
 	const intercomDetachController = new AbortController();
 	const host = input.ctx.getAgentTaskHost?.();
 	// Admit observations independently; only actual execution holds a concurrency slot.
-	const schedule = input.schedule ?? createExecutionScheduler(input.concurrencyLimit);
+	// When no explicit runningCapacity overrides machine sizing, share the process-wide machine slot pool
+	// across all runs and sessions (strict lock order: per-run concurrency -> machine active slots -> startup wave).
+	const sessionKey = host ? subagentChildOwner(input.ctx).sessionId : input.runId;
+	const machineSchedule =
+		input.runningCapacity === undefined ? sharedSubagentSlotPool().forSession(sessionKey) : undefined;
+	const perRunSchedule = Number.isFinite(input.concurrencyLimit)
+		? createExecutionScheduler(input.concurrencyLimit)
+		: undefined;
+	const schedule =
+		input.schedule ??
+		(perRunSchedule && machineSchedule
+			? composeExecutionSchedulers(perRunSchedule, machineSchedule)
+			: (perRunSchedule ?? machineSchedule ?? createExecutionScheduler(Number.POSITIVE_INFINITY)));
 	const tickets = input.tasks.map(() => schedule.reserve?.());
-	const cwdVerdicts = await Promise.all(
-		input.tasks.map((task, index) =>
-			checkLaunchCwd(resolveParallelTaskCwd(task, input.paramsCwd, input.worktreeSetup, index)),
-		),
-	).catch((error: unknown) => {
+	const taskCwds = input.tasks.map((task, index) =>
+		resolveParallelTaskCwd(task, input.paramsCwd, input.worktreeSetup, index),
+	);
+	const uniqueCwds = [...new Set(taskCwds)];
+	const cwdVerdictMap = new Map<string, Awaited<ReturnType<typeof checkLaunchCwd>>>();
+	await mapConcurrent(uniqueCwds, PARALLEL_ADMISSION_CONCURRENCY, async (cwd) => {
+		cwdVerdictMap.set(cwd, await checkLaunchCwd(cwd));
+	}).catch((error: unknown) => {
 		for (const ticket of tickets) ticket?.release();
 		throw error;
 	});
+	const cwdVerdicts = taskCwds.map((cwd) => cwdVerdictMap.get(cwd)!);
 	// Each child's hold on its Intercom target, until it registers or its start ends.
 	const startHolds = new Map<number, StartingChildHold>();
 	const runChild = async (
@@ -259,7 +286,8 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 			index,
 			sessionDir: input.sessionDirForIndex(index),
 			...(input.sessionStore ? { sessionStore: input.sessionStore } : {}),
-			sessionManager: await input.sessionManagerForIndex(index),
+			// For task-hosted children, defer fork SessionManager creation until the child leaves the queue and starts.
+			sessionManager: host ? undefined : await input.sessionManagerForIndex(index),
 			share: input.shareEnabled,
 			artifactsDir: input.artifactConfig.enabled ? input.artifactsDir : undefined,
 			artifactConfig: input.artifactConfig,
@@ -355,6 +383,11 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 				intentTask: task.task,
 				options: runOptions,
 				runtime: input.runtime,
+				...(input.forked === undefined ? {} : { forked: input.forked }),
+				openSessionManager: () => input.sessionManagerForIndex(index),
+				onDispatched: () => {
+					void startHold.renew();
+				},
 				...((task.heartbeatMs ?? input.heartbeatMs) === undefined
 					? {}
 					: { heartbeatMs: task.heartbeatMs ?? input.heartbeatMs }),
@@ -401,7 +434,10 @@ export async function runForegroundParallelTasks(input: ForegroundParallelRunInp
 		});
 	};
 	input.runWorktrees?.beginLaunches();
-	return mapConcurrent(input.tasks, input.tasks.length, async (task, index) => {
+	const admissionConcurrency = host
+		? Math.min(input.tasks.length, PARALLEL_ADMISSION_CONCURRENCY)
+		: input.tasks.length;
+	return mapConcurrent(input.tasks, Math.max(1, admissionConcurrency), async (task, index) => {
 		const ticket = tickets[index];
 		let result: SingleResult;
 		try {

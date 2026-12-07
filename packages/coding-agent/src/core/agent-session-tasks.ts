@@ -36,6 +36,7 @@ import {
 	type TaskCompletionEnvelope,
 	TaskCompletionOutbox,
 } from "./tasks/completion.js";
+import { coalesceTaskCompletionMessages, LIVE_NOTICE_COALESCE_THRESHOLD } from "./tasks/completion-coalesce.js";
 import {
 	COMMAND_OUTPUT_UNAVAILABLE,
 	type CommandOutputExcerpt,
@@ -226,23 +227,34 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 				...(live ? { persistWhenStreaming: true } : {}),
 				stageAdmissionKey: key,
 			};
+			const coalesced = own.length > LIVE_NOTICE_COALESCE_THRESHOLD;
 			const deliver = () =>
 				own.length === 1
 					? this.sendCustomMessage(own[0]!.message, options)
-					: this.sendCustomMessages(
-							own.map((notice) => notice.message),
-							// Each notice keeps its own entry, recognized by its own completion after a restart.
-							{ ...options, stageAdmissionKeys: own.map((notice) => notice.envelope.completionId) },
-						);
+					: coalesced
+						? this.sendCustomMessage(coalesceTaskCompletionMessages(own), options)
+						: this.sendCustomMessages(
+								own.map((notice) => notice.message),
+								// Each notice keeps its own entry, recognized by its own completion after a restart.
+								{ ...options, stageAdmissionKeys: own.map((notice) => notice.envelope.completionId) },
+							);
 			await admission.admit(key, deliver, () => {
 				throw new Error("Task owner is closed");
 			});
 			// Without a turn, a notice admitted mid-turn waits in memory for that turn's end; it is acknowledged once saved (#5047).
-			if (!live)
-				for (const notice of own) {
-					const saved = pendingCustomMessageSaved(this, notice.envelope.completionId);
-					if (saved !== undefined) admitted[envelopes.indexOf(notice.envelope)] = { saved };
+			if (!live) {
+				if (coalesced) {
+					const saved = pendingCustomMessageSaved(this, key);
+					if (saved !== undefined) {
+						for (const notice of own) admitted[envelopes.indexOf(notice.envelope)] = { saved };
+					}
+				} else {
+					for (const notice of own) {
+						const saved = pendingCustomMessageSaved(this, notice.envelope.completionId);
+						if (saved !== undefined) admitted[envelopes.indexOf(notice.envelope)] = { saved };
+					}
 				}
+			}
 		} catch {
 			for (const notice of own) admitted[envelopes.indexOf(notice.envelope)] = { failed: true };
 		}

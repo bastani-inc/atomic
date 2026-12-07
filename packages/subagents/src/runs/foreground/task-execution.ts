@@ -465,6 +465,8 @@ const queuedChildren = new Map<
 		readonly start: QueuedSubagentChildStart;
 		finishWorktree?: ReturnType<typeof beginWorktreeExecution>;
 		stopped: boolean;
+		/** Remove this queued child from its slot queue immediately on cancel so it never consumes a slot. */
+		readonly cancelSlot?: () => boolean;
 		/** Its launch's end: it never runs. */
 		readonly ended: () => void;
 	}
@@ -483,6 +485,7 @@ export function stopQueuedSubagentChild(taskId: string, status: string): boolean
 	const queued = queuedChildren.get(taskId);
 	if (queued?.stopped !== false) return false;
 	queued.stopped = true;
+	queued.cancelSlot?.();
 	// The host will skip this dispatch. Don't hold the batch until a scheduler slot eventually opens.
 	const finish = queued.finishWorktree;
 	queued.finishWorktree = undefined;
@@ -692,6 +695,10 @@ export async function runAgentTask(input: {
 	recordChild?: SubagentChildRecordSink;
 	/** Whether the child was launched with `context: "fork"`; by default, whether `options` fork a session for it. */
 	forked?: boolean;
+	/** Lazily open the child's forked SessionManager when it leaves the queue and starts, rather than while queued. */
+	openSessionManager?: () => Promise<import("@bastani/atomic").SessionManager | undefined>;
+	/** Called when a queued task leaves the queue and starts executing (for renewing starting holds). */
+	onDispatched?: () => void;
 	/** Launch operation id; a resumed child needs a fresh one, since the host replays a repeated operation. */
 	operation?: string;
 	/** Task heartbeat cadence the caller chose; omitted uses the owner default. */
@@ -775,7 +782,9 @@ export async function runAgentTask(input: {
 					: {}),
 			inherited: subagentChildInheritance(input.options),
 			...subagentChildModelChoice(input.options, agentConfig),
-			...(input.schedule?.limit === undefined ? {} : { runConcurrency: input.schedule.limit }),
+			...(input.schedule?.limit === undefined || !Number.isFinite(input.schedule.limit)
+				? {}
+				: { runConcurrency: input.schedule.limit }),
 			...(input.heartbeatMs === undefined ? {} : { heartbeatMs: input.heartbeatMs }),
 			...(recordsPause ? { pausedByUser: state === "running" && turnPaused } : {}),
 			...(recordsPause && state === "running" && turnPaused && pausedAtLeafId !== undefined
@@ -908,7 +917,10 @@ export async function runAgentTask(input: {
 				const elapsedSpan: TaskElapsedSpan = { dispatchedAt: Date.now() };
 				recordSpan = elapsedSpan;
 				dispatched = true;
-				if (queuedChildren.delete(context.ref.taskId)) recordChildTask(context.ref.taskId, "running");
+				if (queuedChildren.delete(context.ref.taskId)) {
+					recordChildTask(context.ref.taskId, "running");
+					input.onDispatched?.();
+				}
 				// This execution owns the child's worktree now; a stopped child's worktree was kept for it until here.
 				claimRunWorktree(runId, index);
 				const cleaned = Promise.withResolvers<Cleanup>();
@@ -962,6 +974,7 @@ export async function runAgentTask(input: {
 				// task settles (the `finally` below clears it).
 				const reportStart = (progress: SubagentStartProgress | undefined) => {
 					recordSubagentStartProgress(context.ref.taskId, progress);
+					if (progress === undefined) ticket?.finishStart?.();
 					// A start ends started only once its task was dispatched; one that failed earlier keeps its last step.
 					if (progress === undefined && lastStartStep !== "dispatching-task") return;
 					lastStartStep = progress?.step;
@@ -1023,8 +1036,12 @@ export async function runAgentTask(input: {
 					try {
 						const ownerSessionId = input.recordChild?.ownerSessionId;
 						let settledReply: WeakRef<AssistantMessage> | undefined;
+						const sessionManager =
+							input.options.sessionManager ??
+							(input.openSessionManager ? await input.openSessionManager() : undefined);
 						const running = input.runtime.runSync(input.cwd, input.agents, input.agent, input.task, {
 							...input.options,
+							...(sessionManager === undefined ? {} : { sessionManager }),
 							elapsedSpan,
 							onElapsedSpanChanged: () => recordChild("running"),
 							cwdVerdict,
@@ -1231,6 +1248,7 @@ export async function runAgentTask(input: {
 						end();
 						throw error;
 					} finally {
+						ticket?.finishStart?.();
 						ticket?.onEntered();
 						recordSubagentStartProgress(context.ref.taskId, undefined);
 						// A refusal before session admission has no session resources to reap.
@@ -1301,6 +1319,7 @@ export async function runAgentTask(input: {
 			start: queuedStart(),
 			stopped: false,
 			finishWorktree,
+			cancelSlot: () => ticket?.cancel?.() ?? false,
 			ended: end,
 		});
 	const lease = new WeakRef(started.value.lease);
