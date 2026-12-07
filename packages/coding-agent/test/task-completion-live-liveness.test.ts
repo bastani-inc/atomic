@@ -12,6 +12,7 @@ import {
 	TASK_COMPLETION_MESSAGE_TYPE,
 	TaskCompletionOutbox,
 } from "../src/core/tasks/completion.js";
+import type { TaskId } from "../src/core/tasks/contracts.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 import { OWNER, receipt } from "./task-completion-outbox-sessions.js";
 
@@ -604,5 +605,170 @@ describe("task completion live liveness", () => {
 			outbox.close();
 		}
 		assert.deepEqual(admitted, ["completion-1", "completion-2", "completion-3"]);
+	});
+
+	test("a final flush() waits for intents already recorded before it even when an earlier round exits after GATHER_PASSES", async () => {
+		const manager = await SessionManager.create(new MemorySessionStore(), process.cwd());
+		const secondStarted = Promise.withResolvers<void>();
+		const secondRelease = Promise.withResolvers<void>();
+		const thirdStarted = Promise.withResolvers<void>();
+		const thirdRelease = Promise.withResolvers<void>();
+		const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+		manager.appendCustomEntries = async (entries, holds) => {
+			const ids = entries
+				.filter(({ customType }) => customType === "task-completion-intent")
+				.map(({ data }) => (data as { completionId?: string } | undefined)?.completionId);
+			if (ids.includes("completion-1")) outbox.record(OWNER, receipt(2), "agent");
+			if (ids.includes("completion-2")) {
+				secondStarted.resolve();
+				await secondRelease.promise;
+			}
+			if (ids.includes("completion-3")) {
+				thirdStarted.resolve();
+				await thirdRelease.promise;
+			}
+			return appendCustomEntries(entries, holds);
+		};
+		const outbox = new TaskCompletionOutbox(
+			manager,
+			() => false,
+			async () => {
+				throw new Error("closed session must not admit");
+			},
+		);
+
+		outbox.record(OWNER, receipt(1), "agent");
+		void outbox.flush();
+		await secondStarted.promise;
+
+		outbox.record(OWNER, receipt(3), "agent");
+		void outbox.flush();
+
+		let drained = false;
+		const finalDrain = outbox.flush().then(() => {
+			drained = true;
+		});
+		secondRelease.resolve();
+		await thirdStarted.promise;
+		await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(drained, false, "final flush() must not resolve before completion-3 intent finishes persisting");
+
+		thirdRelease.resolve();
+		await finalDrain;
+		outbox.close();
+		assert.deepEqual(
+			pendingTaskCompletionIntents(manager).map((e) => e.completionId),
+			["completion-1", "completion-2", "completion-3"],
+		);
+	});
+
+	test("a restored retry rechecks unconfirmed interrupted-command fallbacks for that session without waiting on stalled child fallbacks", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		try {
+			const manager = await SessionManager.create(new MemorySessionStore(), process.cwd());
+			const stalledChild = await SessionManager.create(new MemorySessionStore(), process.cwd());
+			const childId = stalledChild.getSessionId();
+			const earlier = { token: "101-aaaaaaaaaaaaaaaa", pid: 101, host: "fixture" };
+			const first = new TaskCompletionOutbox(
+				manager,
+				() => true,
+				async () => undefined,
+				() => {},
+				() => true,
+				() => {},
+				{
+					launcher: earlier,
+					childRecords: async (id) => (id === childId ? stalledChild : undefined),
+				},
+			);
+			await first.saveInterruptedFallback(OWNER, "task-1-0-2" as TaskId, {});
+			await first.saveInterruptedFallback(OWNER, "task-1-0-9" as TaskId, { launchedBy: childId });
+			first.close();
+			await manager.appendCustomEntry("task-completion-intent", {
+				completionId: "ordinary",
+				ownerId: OWNER,
+				taskId: "task-1-0-3",
+				terminalSequence: "3",
+				result: { kind: "completed", exitCode: 0 },
+				display: false,
+				taskKind: "command",
+			});
+			// Child has a replaced fallback whose ack write hangs forever.
+			await stalledChild.appendCustomEntry("task-completion-intent", {
+				completionId: "child-settled",
+				ownerId: OWNER,
+				taskId: "task-1-0-9",
+				terminalSequence: "9",
+				result: { kind: "completed", exitCode: 0 },
+				display: false,
+				taskKind: "command",
+				launchedBy: childId,
+				launchedIn: manager.getSessionId(),
+				fallbackId: `restart-interrupted:${earlier.token}:${OWNER}:task-1-0-9`,
+			});
+			const releaseStalledChild = Promise.withResolvers<void>();
+			const childAppend = stalledChild.appendCustomEntries.bind(stalledChild);
+			stalledChild.appendCustomEntries = async (entries, holds) => {
+				await releaseStalledChild.promise;
+				return childAppend(entries, holds);
+			};
+
+			let launcherChecks = 0;
+			let running = true;
+			let refuseOrdinaryAck = true;
+			const delivered: string[] = [];
+			const appendCustomEntries = manager.appendCustomEntries.bind(manager);
+			manager.appendCustomEntries = async (entries, holds) => {
+				if (
+					refuseOrdinaryAck &&
+					entries.some(
+						({ customType, data }) =>
+							customType === "task-completion-ack" &&
+							(data as { completionId?: string } | undefined)?.completionId === "ordinary",
+					)
+				) {
+					refuseOrdinaryAck = false;
+					throw new Error("transient ack failure");
+				}
+				return appendCustomEntries(entries, holds);
+			};
+			const outbox = new TaskCompletionOutbox(
+				manager,
+				() => true,
+				async () => undefined,
+				() => {},
+				() => true,
+				({ completionId }) => delivered.push(completionId),
+				{
+					childRecords: async (id) => (id === childId ? stalledChild : undefined),
+					launcherRuns: async () => {
+						launcherChecks++;
+						return running;
+					},
+				},
+			);
+			outbox.adoptLaunchedIntents(childId, stalledChild);
+
+			// Start restored flush (child's replaced fallback stalls, own lane runs immediately and schedules retry).
+			const restoredFlush = outbox.flushRestored();
+			await vi.advanceTimersByTimeAsync(0);
+			assert.deepEqual(delivered, []);
+			assert.equal(launcherChecks, 1);
+
+			running = false;
+			await vi.advanceTimersByTimeAsync(1_100);
+			assert.ok(launcherChecks >= 2, "restored retry rechecked unconfirmed fallback launcher");
+			assert.ok(
+				delivered.some((id) => id.startsWith("restart-interrupted:")),
+				"unconfirmed interrupted fallback was promoted and delivered on restored retry",
+			);
+			assert.ok(delivered.includes("ordinary"));
+
+			releaseStalledChild.resolve();
+			await restoredFlush;
+			outbox.close();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
