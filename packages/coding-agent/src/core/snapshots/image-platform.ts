@@ -71,6 +71,7 @@ import {
 	logReplayImageRecord,
 	MOUNT_HELPER_ID,
 	mountHelperSlotIn,
+	readChainMarker,
 	readLinuxMountPoints,
 	sweepStalePidTempEntries,
 	tempOwnerName,
@@ -5787,7 +5788,7 @@ async function macOsVolumeHolders(mountPoint: string, limit = 6): Promise<string
  */
 type MacOsFolderShows =
 	| { readonly kind: "volume"; readonly volume: string }
-	| ({ readonly kind: "unreadable"; readonly volume: string; readonly disk: string } & MacOsUnreadableRoot)
+	| ({ readonly kind: "unreadable"; readonly volume: string; readonly chain?: string } & MacOsUnreadableRoot)
 	| { readonly kind: "nothing" }
 	| { readonly kind: "unknown"; readonly reason: string };
 
@@ -5859,14 +5860,17 @@ function modeLetsThisAccountList(st: { readonly mode: number; readonly uid: numb
  */
 function macOsUnreadableError(
 	mountPoint: string,
-	shows: { readonly volume: string; readonly disk: string } & MacOsUnreadableRoot,
+	shows: { readonly volume: string; readonly chain?: string } & MacOsUnreadableRoot,
 ): SnapshotError {
+	const folder = quoteShellWord(mountPoint);
 	return new SnapshotError({
 		code: "io",
 		message: shows.stoppedResponding
 			? `The worktree's disk image stopped responding: macOS still lists "${shows.volume}" as mounted at "${mountPoint}", but ${shows.code === "ESRCH" ? shows.message : `its files can't be read (${shows.code})`}. ` +
-				`Atomic left it as it is. Detach it with \`hdiutil detach -force ${shows.disk}\`, then run ` +
-				`\`atomic snapshots restore --into ${quoteShellWord(mountPoint)}\`, which mounts the worktree again with the changes it hasn't saved.`
+				"macOS's detach commands can't remove it, and restarting the Mac clears it; Atomic left it as it is. " +
+				`After the restart, run \`atomic snapshots restore --into ${folder}\`, which mounts the worktree again with what reached its image. ` +
+				`To keep working before then, restore the last save into an empty folder: \`atomic snapshots restore --chain ${shows.chain !== undefined ? quoteShellWord(shows.chain) : "CHAIN_ID"} --into NEW_FOLDER\`` +
+				`${shows.chain !== undefined ? "" : ", where CHAIN_ID is the worktree's chain"}.`
 			: `Atomic can't read the worktree folder "${mountPoint}" (${shows.message}), so it left the worktree as it is.`,
 		retryable: false,
 	});
@@ -5884,7 +5888,6 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 		if (info.exitCode === 0) {
 			let currentImagePath: string | undefined;
 			// The first device of an image's block is its whole disk; detaching it detaches the image.
-			let blockDisk: string | undefined;
 			// The process `hdiutil info` lists as serving the image of the current block, when it lists one.
 			let blockProcess: number | undefined;
 			for (const line of info.stdout.split("\n")) {
@@ -5898,7 +5901,6 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 				}
 				if (line.startsWith("===")) {
 					currentImagePath = undefined;
-					blockDisk = undefined;
 					blockProcess = undefined;
 					continue;
 				}
@@ -5908,15 +5910,18 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 					continue;
 				}
 				const cols = line.split("\t");
-				const device = /^\/dev\/disk\d+/u.exec(cols[0] ?? "")?.[0];
-				if (device !== undefined && blockDisk === undefined) blockDisk = device;
 				const mp = cols[cols.length - 1]?.trim();
 				if (mp && mp === target && currentImagePath) {
 					const image = currentImagePath;
 					const volume = await realpath(image).catch(() => resolve(image));
 					const unreadable = macOsImageServerGone(blockProcess) ?? (await macOsUnreadableRoot(target));
 					return unreadable
-						? { kind: "unreadable", volume, disk: blockDisk ?? cols[0]!.trim(), ...unreadable }
+						? {
+								kind: "unreadable",
+								volume,
+								...(await macOsWorktreeChain(image)),
+								...unreadable,
+							}
 						: { kind: "volume", volume };
 				}
 			}
@@ -5936,6 +5941,12 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 		if (match?.[2] === target) return { kind: "volume", volume: match[1]! };
 	}
 	return { kind: "nothing" };
+}
+
+/** The chain the worktree whose image is at `imagePath` saves to, from the record beside it, when it can be read. */
+async function macOsWorktreeChain(imagePath: string): Promise<{ readonly chain?: string }> {
+	const marker = await readChainMarker(dirname(imagePath)).catch(() => undefined);
+	return marker?.chain !== undefined ? { chain: marker.chain } : {};
 }
 
 /** The refusal of a detach where Atomic can't tell what a macOS folder shows. */

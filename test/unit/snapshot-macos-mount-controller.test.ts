@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { attachImageReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
@@ -10,6 +10,7 @@ import {
 	isSnapshotError,
 	quoteShellWord,
 	withQuiescedImage,
+	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { type FakeCommands, installFakeCommands } from "../helpers/fake-commands.ts";
 
@@ -1152,13 +1153,14 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.ok(!fakes.callsTo("hdiutil").some((args) => args.includes("-force")));
 	});
 
-	test("a worktree whose disk image stopped responding is reported with the detach and restore commands, and nothing is detached", async () => {
+	test("a worktree whose disk image stopped responding is reported with what clears it and how to keep working, and nothing is detached", async () => {
 		const { image, folder, ctx } = worktree();
 		const darwin = createDefaultMountController("darwin");
 		const stoppedResponding = (code: string) =>
 			`The worktree's disk image stopped responding: macOS still lists "${image}" as mounted at "${folder}", but its files can't be read (${code}). ` +
-			`Atomic left it as it is. Detach it with \`hdiutil detach -force /dev/disk4\`, then run ` +
-			`\`atomic snapshots restore --into ${quoteShellWord(folder)}\`, which mounts the worktree again with the changes it hasn't saved.`;
+			"macOS's detach commands can't remove it, and restarting the Mac clears it; Atomic left it as it is. " +
+			`After the restart, run \`atomic snapshots restore --into ${quoteShellWord(folder)}\`, which mounts the worktree again with what reached its image. ` +
+			"To keep working before then, restore the last save into an empty folder: `atomic snapshots restore --chain CHAIN_ID --into NEW_FOLDER`, where CHAIN_ID is the worktree's chain.";
 		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) });
 
 		// EIO and ENXIO, and EACCES on a folder whose mode lets this account list it, mean the image stopped responding.
@@ -1212,10 +1214,27 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.equal(ended.status, 0);
 		const gone = ended.pid!;
 		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder, processId: gone }]) });
+		// The worktree's record beside its image names its chain, which the message passes on.
+		await writeChainMarker(dirname(image), {
+			version: 2,
+			worktreeId: "wt-0123456789abcdef01234567",
+			chain: "chain-5c1e0d9a7b3f4e2a",
+			generation: 1,
+			snapshotId: "snap-1",
+			manifestSha256: "a".repeat(64),
+			baseId: "base-1",
+			baseRawSha256: "b".repeat(64),
+			imagePath: image,
+			mountPoint: folder,
+			imageFormat: "apfs-sparseimage",
+			imageBytes: 1024,
+			updatedAt: "2026-12-07T05:00:00.000Z",
+		});
 		const expected =
 			`The worktree's disk image stopped responding: macOS still lists "${image}" as mounted at "${folder}", but the program serving it (process ${gone}) has stopped. ` +
-			"Atomic left it as it is. Detach it with `hdiutil detach -force /dev/disk4`, then run " +
-			`\`atomic snapshots restore --into ${quoteShellWord(folder)}\`, which mounts the worktree again with the changes it hasn't saved.`;
+			"macOS's detach commands can't remove it, and restarting the Mac clears it; Atomic left it as it is. " +
+			`After the restart, run \`atomic snapshots restore --into ${quoteShellWord(folder)}\`, which mounts the worktree again with what reached its image. ` +
+			"To keep working before then, restore the last save into an empty folder: `atomic snapshots restore --chain chain-5c1e0d9a7b3f4e2a --into NEW_FOLDER`.";
 		for (const check of [
 			() => darwin.mountedImagePath!(folder),
 			() => darwin.isMounted!(folder),
