@@ -154,6 +154,15 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 			image.onAttachedProbe?.(imagePath);
 			return image.attachedAnywhere;
 		},
+		// What Windows answers before a restore recovers an interrupted one that placed a Windows image.
+		checkWindowsImageAttachmentState: async (imagePath: string) => {
+			image.onAttachedProbe?.(imagePath);
+			return image.attachedAnywhere === true
+				? "attached"
+				: image.attachedAnywhere === false
+					? "detached"
+					: "unknown";
+		},
 		resolveMountController: (options: Parameters<typeof real.resolveMountController>[0]) =>
 			options.mountController === undefined && options.mountHelper === undefined && image.builtIn !== undefined
 				? image.builtIn
@@ -620,6 +629,24 @@ describe("a release save", () => {
 	});
 });
 
+/**
+ * The refusal of a restore that would delete or replace the image an interrupted restore placed while the system says
+ * it may still be attached: on macOS this change's attach check (`busy`), on Windows the check that asks Windows first
+ * (`chain-conflict`); either way nothing is undone.
+ */
+function assertKeptWhileAttached(
+	format: "apfs-sparseimage" | "vhdx-ntfs",
+	error: { readonly code?: string; readonly message?: string },
+): void {
+	if (format === "apfs-sparseimage") {
+		assert.equal(error.code, "busy", String(error.message));
+		assert.match(String(error.message), /nothing was undone/u);
+	} else {
+		assert.equal(error.code, "chain-conflict", String(error.message));
+		assert.match(String(error.message), /without detaching, replacing, or deleting anything/u);
+	}
+}
+
 describe("a restore whose read-only check of the placed image may leave it attached", () => {
 	for (const format of ["apfs-sparseimage", "vhdx-ntfs"] as const) {
 		test(`undoes nothing, keeps both images and the restore record, and the next restore finishes it (${format})`, async () => {
@@ -672,8 +699,7 @@ describe("a restore whose read-only check of the placed image may leave it attac
 					() => assert.fail("the restore went ahead while the image may still be attached"),
 					(error: unknown) => error as { readonly code?: string; readonly message?: string },
 				);
-				assert.equal(retry.code, "busy", String(retry.message));
-				assert.match(String(retry.message), /nothing was undone/u);
+				assertKeptWhileAttached(format, retry);
 				assert.equal(w.mounted.has(w.cwd), false);
 				assert.ok(readFileSync(w.imagePath).length > 0, "the placed image is still there");
 				assert.equal(aside().length, 1, "and so is the previous one");
@@ -741,8 +767,7 @@ describe("a restore whose read-only check of the placed image may leave it attac
 				() => assert.fail("the forced restore replaced an image that may still be attached"),
 				(error: unknown) => error as { readonly code?: string; readonly message?: string },
 			);
-			assert.equal(forced.code, "busy", String(forced.message));
-			assert.match(String(forced.message), /nothing was undone/u);
+			assertKeptWhileAttached(format, forced);
 			assert.equal(readFileSync(w.imagePath)[20480], 0xc1, "the placed image stays");
 			assert.equal(aside().length, 1, "and so does the previous one");
 			assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");

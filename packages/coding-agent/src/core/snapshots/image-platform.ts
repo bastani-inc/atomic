@@ -4033,22 +4033,9 @@ export class ImageAttachedElsewhere extends SnapshotError {
 }
 
 /**
- * PowerShell that prints whether Windows has the image at `imagePath` attached anywhere: `ATTACHED`, `DETACHED`, or
- * `UNKNOWN` when Windows doesn't say.
- */
-export function windowsImageAttachedScript(imagePath: string): string {
-	return [
-		"$ErrorActionPreference = 'Stop'",
-		`$img = ${powershellLiteral(imagePath)}`,
-		"try { $s = Get-DiskImage -ImagePath $img } catch { Write-Output 'UNKNOWN'; exit 0 }",
-		"if ($null -eq $s -or $s.Attached -isnot [bool]) { Write-Output 'UNKNOWN' } elseif ($s.Attached) { Write-Output 'ATTACHED' } else { Write-Output 'DETACHED' }",
-	].join("; ");
-}
-
-/**
  * Whether the macOS or Windows image at `imagePath` is attached anywhere, at a worktree or at a read-only check's
- * private folder: `false` only when the system confirms it isn't, `undefined` when that can't be told. `undefined` for
- * other formats.
+ * private folder: `false` only when the system confirms it isn't, `undefined` when that can't be told. On Windows this
+ * is `checkWindowsImageAttachmentState`'s answer. `undefined` for other formats.
  */
 export async function imageAttachedAnywhere(
 	imagePath: string,
@@ -4056,16 +4043,8 @@ export async function imageAttachedAnywhere(
 ): Promise<boolean | undefined> {
 	if (format === "apfs-sparseimage") return await macImageAttached(imagePath);
 	if (format !== "vhdx-ntfs") return undefined;
-	const res = await runCommandAsync("powershell.exe", [
-		"-NoProfile",
-		"-NonInteractive",
-		"-ExecutionPolicy",
-		"Bypass",
-		"-Command",
-		windowsImageAttachedScript(imagePath),
-	]).catch(() => undefined);
-	const answer = res?.exitCode === 0 ? res.stdout.trim().split(/\r?\n/u).at(-1) : undefined;
-	return answer === "ATTACHED" ? true : answer === "DETACHED" ? false : undefined;
+	const state = await checkWindowsImageAttachmentState(imagePath).catch(() => "unknown" as const);
+	return state === "attached" ? true : state === "detached" ? false : undefined;
 }
 
 /** Detaches a macOS or Linux read-only check of `imagePath` at `folder`; throws unless the detach is confirmed. */

@@ -2082,15 +2082,15 @@ async function restoreSnapshotAttempt(
 				let ownReplacement =
 					installedStamp !== undefined &&
 					backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
-				// On macOS and Windows, the read-only check of the image the interrupted restore placed may still hold it
-				// privately (on Linux the gate above refuses then). Nothing that would delete or replace that image runs until
-				// Windows or macOS confirms it is attached nowhere, whatever its stamp says: both images and the restore record
-				// stay.
+				// On macOS, the read-only check of the image the interrupted restore placed may still hold it privately (on
+				// Linux the gate above refuses then, and a Windows image it placed takes the branch above, which asks Windows
+				// first). Nothing that would delete or replace that image runs until macOS confirms it is attached nowhere,
+				// whatever its stamp says: both images and the restore record stay.
 				const fencedByAttach =
 					options.mountController === undefined &&
 					options.snapshots?.mountController === undefined &&
 					!config.mountHelper &&
-					recordsListing(localFormat) &&
+					localFormat === "apfs-sparseimage" &&
 					(ownReplacement || options.force === true);
 				if ((ownReplacement && installedStamp !== undefined) || fencedByAttach) {
 					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after. A
