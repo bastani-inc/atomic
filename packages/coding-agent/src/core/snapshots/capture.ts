@@ -2551,11 +2551,13 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			message: WORKTREE_UNMOUNTED_SINCE_SAVE,
 		};
 		/**
-		 * Whether the worktree holds what `marker` recorded. With the built-in Linux mount and a copy of the image kept
-		 * for the marker's generation, the image's extent maps against that copy decide while mounted (see
-		 * checkpoint-clone.ts). Otherwise: its backing image is untouched since, or (when still mounted and the image
-		 * file moved, or when the marker recorded no stamp) its files match the listing it recorded. When the worktree
-		 * was saved/set up while mounted and is now unmounted with the same backing image file whose stamp moved,
+		 * Whether the worktree holds what `marker` recorded. With Atomic's own mount while mounted: on Linux, the
+		 * image's extent maps against the kept checkpoint copy decide first (see checkpoint-clone.ts), then a
+		 * verified-root flush before checking a clean image stamp (`linuxImageUnchangedSince`), then the recorded
+		 * listing; on macOS and Windows, only the recorded listing decides (never an unsynced host image stamp, which
+		 * can lag behind writes in the OS page cache). If `isMounted` fails on Atomic's own mount, fail closed. For
+		 * detached images and host `mountController`s, an untouched backing image stamp proves unchanged; when a
+		 * worktree saved/set up while mounted is now unmounted with the same backing image file whose stamp moved,
 		 * Atomic cannot distinguish unmount bookkeeping from unsaved edits and reports `"unmounted-after-mounted-save"`.
 		 */
 		const checkWorktreeState = async (
@@ -2567,16 +2569,45 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			});
 			const hasIsMounted = typeof controller.isMounted === "function";
 			const mounted = hasIsMounted ? await controller.isMounted!(mountPoint).catch(() => undefined) : undefined;
-			if (mounted === true && options.snapshots?.mountController === undefined && config.mountHelper === undefined) {
-				const byCheckpoint = await mountedImageUnchangedSinceCheckpoint({
-					stateDir,
-					imagePath: marker.imagePath,
-					mountPoint,
-					format: marker.imageFormat,
-					head: marker,
+			const usesBuiltIn = options.snapshots?.mountController === undefined && config.mountHelper === undefined;
+			if (mounted === true && usesBuiltIn) {
+				if (process.platform === "linux" && marker.imageFormat === "xfs-raw") {
+					const byCheckpoint = await mountedImageUnchangedSinceCheckpoint({
+						stateDir,
+						imagePath: marker.imagePath,
+						mountPoint,
+						format: marker.imageFormat,
+						head: marker,
+						signal: options.signal,
+					});
+					if (byCheckpoint !== undefined) return byCheckpoint ? "unchanged" : "changed";
+					if (
+						marker.imageStamp !== undefined &&
+						(await linuxImageUnchangedSince(
+							{
+								imagePath: marker.imagePath,
+								mountPoint,
+								format: marker.imageFormat,
+								chain: marker.chain,
+								generation: marker.generation,
+								baseId: marker.baseId,
+								signal: options.signal,
+							},
+							marker.imageStamp,
+						))
+					) {
+						return "unchanged";
+					}
+				}
+				return (await worktreeMatchesRecordedListing(mountPoint, recordedListingOf(marker), {
+					isMounted: controller.isMounted!.bind(controller),
 					signal: options.signal,
-				});
-				if (byCheckpoint !== undefined) return byCheckpoint ? "unchanged" : "changed";
+				}))
+					? "unchanged"
+					: "changed";
+			}
+			if (usesBuiltIn && mounted !== false) {
+				return "changed";
 			}
 			// A marker that recorded no image stamp proves nothing by itself: only a matching listing says unchanged.
 			const liveStamp: BackingFileStatStamp | undefined = await readBackingFileStamp(marker.imagePath).catch(

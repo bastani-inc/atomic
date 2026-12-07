@@ -9409,9 +9409,19 @@ export async function linuxImageUnchangedSince(
 	) {
 		return false;
 	}
-	if (!(await syncLinuxWorktree(context))) return false;
-	await fdatasyncFile(context.imagePath);
-	return backingFileUnchanged(stamp, await readBackingFileStamp(context.imagePath));
+	const root = await openWorktreeImageRoot(context.mountPoint, context.imagePath).catch(() => undefined);
+	if (root === undefined) return false;
+	try {
+		if (!(await syncLinuxWorktree(context, `/proc/${process.pid}/fd/${root.fd}`))) return false;
+	} finally {
+		await root.close().catch(() => {});
+	}
+	try {
+		await fdatasyncFile(context.imagePath);
+		return backingFileUnchanged(stamp, await readBackingFileStamp(context.imagePath));
+	} catch {
+		return false;
+	}
 }
 
 /**
