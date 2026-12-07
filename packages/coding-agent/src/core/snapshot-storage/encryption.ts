@@ -514,9 +514,13 @@ export function decryptSnapshotPayload(
 		decipher.setAuthTag(tag);
 		const first = decipher.update(ciphertext);
 		const rest = decipher.final();
-		const plaintext = new Uint8Array(first.byteLength + rest.byteLength);
-		plaintext.set(first, 0);
-		plaintext.set(rest, first.byteLength);
+		// GCM hands back every byte from `update`: joining an empty `final` onto it would hold a third copy.
+		let plaintext = new Uint8Array(first.buffer, first.byteOffset, first.byteLength);
+		if (rest.byteLength > 0) {
+			plaintext = new Uint8Array(first.byteLength + rest.byteLength);
+			plaintext.set(first, 0);
+			plaintext.set(rest, first.byteLength);
+		}
 		if (expectedPlaintextSha256 !== undefined) {
 			const actualSha = sha256Bytes(plaintext);
 			if (actualSha !== expectedPlaintextSha256) {

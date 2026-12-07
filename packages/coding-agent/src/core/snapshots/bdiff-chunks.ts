@@ -577,7 +577,8 @@ export const REASSEMBLE_MAX_REQUESTS = 128;
 /**
  * Bytes the downloads in flight may hold in memory together. A download holds at most twice its chunk's stored bytes
  * (client-side encryption holds the envelope and the plaintext, and a body read into memory is joined from its pieces),
- * plus {@link REQUEST_OVERHEAD_BYTES} for its connection.
+ * plus {@link REQUEST_OVERHEAD_BYTES} for its connection. The largest chunk a manifest may name (64 MiB and the most
+ * zstd adds) costs a little more than all of it, and downloads alone: the pool holds at most the larger of the two.
  */
 const MAX_REASSEMBLE_IN_FLIGHT_BYTES = 128 * 1024 * 1024;
 const REQUEST_OVERHEAD_BYTES = 256 * 1024;

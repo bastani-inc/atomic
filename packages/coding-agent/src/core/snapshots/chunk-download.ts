@@ -44,10 +44,13 @@ export function chunkZstdWindowLog(rawBytes: number): number {
 	return Math.min(ZSTD_DECOMPRESS_WINDOW_LOG_MAX, Math.max(OWN_FRAME_WINDOW_LOG, fits));
 }
 
-/** The most memory decoding `chunk` holds at once: its zstd window, a 1 MiB read and 256 KiB of output. */
+/**
+ * The most memory decoding `chunk` holds at once: its zstd window; the 1 MiB read being decoded and the next one read
+ * ahead; and the 256 KiB of output being written and the next piece decoded. Uncompressed, its one 1 MiB read.
+ */
 export function chunkDecodeBytes(chunk: Pick<StoredChunkObject, "encoding" | "rawBytes">): number {
 	return chunk.encoding === "zstd"
-		? 2 ** chunkZstdWindowLog(chunk.rawBytes) + ZSTD_DECOMPRESS_READ_BYTES + ZSTD_DECOMPRESS_OUTPUT_BYTES
+		? 2 ** chunkZstdWindowLog(chunk.rawBytes) + 2 * ZSTD_DECOMPRESS_READ_BYTES + 2 * ZSTD_DECOMPRESS_OUTPUT_BYTES
 		: RAW_READ_BYTES;
 }
 

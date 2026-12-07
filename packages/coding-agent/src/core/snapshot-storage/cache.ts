@@ -298,9 +298,12 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		if (staging) {
 			await unlink(path).catch(() => {});
 		} else if (
-			this.shared.estimatedBytes !== undefined &&
-			this.shared.estimatedBytes > this.cacheMaxBytes &&
-			!this.lastScanStillHolds()
+			// A scan still running may have skipped this entry; the last read to end waits for it and scans again if
+			// that left the cache over its cap, even before the first scan has measured the cache.
+			(this.shared.pins.size === 0 && this.shared.pendingEviction !== undefined) ||
+			(this.shared.estimatedBytes !== undefined &&
+				this.shared.estimatedBytes > this.cacheMaxBytes &&
+				!this.lastScanStillHolds())
 		) {
 			// Pinned entries were skipped while in use; bring what is kept back under the cap.
 			await this.evictIfNeeded();

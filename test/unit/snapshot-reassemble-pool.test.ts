@@ -379,13 +379,13 @@ describe("rebuilding a stack's layers from stored chunks", () => {
 
 	test("decodes only as many chunks at once as their zstd windows fit in the decoding budget, and rebuilds them all", async () => {
 		const dir = tempDir();
-		// 2 MiB and a byte each, so each chunk's frames may ask for a 4 MiB window: 5.25 MiB with the decoder's buffers.
+		// 2 MiB and a byte each, so each chunk's frames may ask for a 4 MiB window: 6.5 MiB with the decoder's buffers.
 		const { store, chunks, layer } = await storedLayer(dir, 16, 2 * MIB + 1, 4 * MIB);
 		decoders.firstInputDelayMs = 20;
 		const bdiff = layer("wide.bdiff");
 		await reassembleBdiffsFromChunks(store, { bdiffs: [bdiff] });
-		// 32 MiB of decoding budget holds 6 of them; the downloads, each a few hundred bytes, aren't held back by it.
-		assert.ok(decoders.max >= 2 && decoders.max <= 6, `${decoders.max} decoders at once`);
+		// 32 MiB of decoding budget holds 4 of them; the downloads, each a few hundred bytes, aren't held back by it.
+		assert.ok(decoders.max >= 2 && decoders.max <= 4, `${decoders.max} decoders at once`);
 		const rebuilt = readFileSync(bdiff.outBdiffPath);
 		assert.ok(
 			rebuilt
