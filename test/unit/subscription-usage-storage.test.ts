@@ -1281,6 +1281,8 @@ test("slow or failing optional post-fetch binding checks stay within the remaini
 		fetchReturned = true;
 		return Response.json({ seven_day: { utilization: 55, resets_at: null } });
 	}, fetch);
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 	try {
 		const call = loadAccountUsage(runtime, "anthropic", undefined, { maxAgeMs: 0, fetch: slowFetch });
@@ -1293,8 +1295,18 @@ test("slow or failing optional post-fetch binding checks stay within the remaini
 			settled = true;
 		});
 		await vi.advanceTimersByTimeAsync(500);
-		// Let the final required bindingStillValid (real fs read) settle without advancing more time.
-		for (let i = 0; !settled && i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+		// Let the final required bindingStillValid (real fs read) settle in real time without advancing fake timers.
+		let realGuard: ReturnType<typeof realSetTimeout> | undefined;
+		try {
+			await Promise.race([
+				tracked,
+				new Promise<void>((resolve) => {
+					realGuard = realSetTimeout(resolve, 5_000);
+				}),
+			]);
+		} finally {
+			if (realGuard !== undefined) realClearTimeout(realGuard);
+		}
 		assert.equal(settled, true, "optional post-fetch binding check exceeded the remaining live deadline");
 		const usage = await tracked;
 		assert.equal(usage.status, "ready", JSON.stringify(usage));
