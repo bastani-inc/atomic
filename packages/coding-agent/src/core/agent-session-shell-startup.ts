@@ -55,8 +55,9 @@ const outsideAnySession = AsyncLocalStorage.snapshot();
  * and the session's close cancel it ({@link cancelShellStartupPreload}); a later turn tries again. The timer holds the
  * session weakly and never keeps the process alive. Never throws.
  *
- * PowerShell's profiles load with the first powershell command instead: on Windows, starting PowerShell can hold the
- * thread that starts it for a second when an antivirus checks the new process, which would stop the answer that long.
+ * PowerShell's profiles load with the session's first PowerShell command instead, the `powershell` tool's or a `!`
+ * command's on native Windows: on Windows, starting PowerShell can hold the thread that starts it for a second when an
+ * antivirus checks the new process, which would stop the answer that long.
  */
 export function preloadShellStartupFiles(session: AgentSession): void {
 	if (preloadTimers.has(session)) return;

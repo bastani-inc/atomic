@@ -18,7 +18,7 @@ print("hello")
 PY
 ```
 
-Once a model turn has run for a quarter of a second, your shell starts reading its startup files, if it hasn't already this session, so they usually load while the model answers. A command that runs before they finish waits for the rest. PowerShell profiles are the exception: PowerShell reads them when the session's first `powershell` command runs, because on Windows an antivirus can make starting PowerShell hold the answer for a second. If your shell takes longer than 10 seconds, Atomic stops it and runs commands without your definitions. Atomic reads the files once per session, so a change to a startup file applies after you start a new session with `/new` or restart Atomic.
+Once a model turn has run for a quarter of a second, your shell starts reading its startup files, if it hasn't already this session, so they usually load while the model answers. A command that runs before they finish waits for the rest. PowerShell profiles are the exception: PowerShell reads them at the session's first PowerShell command, whether the model uses the `powershell` tool or you run `!` or `!!` on native Windows. On Windows an antivirus can make starting PowerShell hold the answer for a second. If your shell takes longer than 10 seconds, Atomic stops it and runs commands without your definitions. Atomic reads the files once per session, so a change to a startup file applies after you start a new session with `/new` or restart Atomic.
 
 ### Sessions that start together
 
@@ -197,7 +197,7 @@ To stop the note without fixing the startup file, set `"loadShellStartupFiles": 
 
 ### The first command of a session is slow
 
-Your shell starts reading its startup files during the first model turn that runs for a quarter of a second. The first command waits for whatever is left, for at most 10 seconds in all. The first `powershell` command waits for all of PowerShell's profiles, which are read only then. A `!` command you run before that turn waits for all of it. Tools that set themselves up at shell start, such as version managers, can take seconds. Skip the parts commands don't need with an `ATOMIC_SESSION_ID` check.
+Your shell starts reading its startup files during the first model turn that runs for a quarter of a second. The first command waits for whatever is left, for at most 10 seconds in all. The session's first PowerShell command, from the model's `powershell` tool or a `!` or `!!` command on native Windows, waits for all of PowerShell's profiles, which are read only then. A `!` command you run before that turn waits for all of it. Tools that set themselves up at shell start, such as version managers, can take seconds. Skip the parts commands don't need with an `ATOMIC_SESSION_ID` check.
 
 ### An alias would prompt or behaves differently than you expect
 
