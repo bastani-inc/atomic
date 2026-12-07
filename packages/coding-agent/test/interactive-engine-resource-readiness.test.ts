@@ -336,7 +336,7 @@ describe("interactive engine resource readiness", () => {
 			assert.ok(response?.success && response.command === "set_snapshots", JSON.stringify(response));
 			assert.equal(waitForResources.mock.calls.length, 0);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
