@@ -539,6 +539,8 @@ The following table lists every supported `snapshots.*` setting in `settings.jso
 
 Settings resolve from highest to lowest precedence across surfaces: **RPC** → **SDK** → **CLI flags** → **environment variables** → **trusted project `.atomic/settings.json`** → **global `~/.atomic/agent/settings.json`** → **default (`off`)**. On hosts running inside untrusted workspaces, set `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES=env,flags` so Atomic ignores both project and global `settings.json` files completely.
 
+`atomic snapshots on`, `off`, and `storage` write `snapshots.*` in one of these files. When a higher layer, such as `ATOMIC_SNAPSHOTS=0` or the trusted project's settings over a global write, overrides what they save, they still save it, print `Saved …`, and name what applies here and how to use your setting. When `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` leaves out the file they write, they change nothing and exit `1`.
+
 Atomic rejects secrets and host credential paths placed inside `settings.json` (`credential`, `credentials`, `credentialFile`, `baseCredential`, `baseCredentialFile`, `sas`, `sasToken`, `sasUrl`, `accessKey`, `accessKeyId`, `secretAccessKey`, `sessionToken`, `token`, `accessToken`, `password`, `connectionString`, `accountKey`, `encryptionKey`, and `encryption.key`) with `credential-in-config`. Supply short-lived host credentials through `ATOMIC_SNAPSHOTS_CREDENTIAL_FILE` (and `ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE`), CLI flags, SDK options, or RPC `set_snapshots`.
 
 If your `settings.json` contains snapshot or resume settings removed in 0.11.0, Atomic doesn't crash; `atomic snapshots status` prints one plain notice per key naming what replaces it:
