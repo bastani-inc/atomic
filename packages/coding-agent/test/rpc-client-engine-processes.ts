@@ -47,7 +47,7 @@ export function startEngine(behavior: EngineBehavior): { client: RpcClient; reco
 		script,
 		`import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 // Tell the test where the host writes the guardian's stop file.
-export const bootstrap = process.argv[process.argv.indexOf("--internal-engine-bootstrap") + 1];
+const bootstrap = process.argv[process.argv.indexOf("--internal-engine-bootstrap") + 1];
 writeFileSync(${JSON.stringify(started)}, JSON.parse(readFileSync(bootstrap, "utf8")).guardFile);
 if (${JSON.stringify(behavior)} === "ignores-sigterm") {
 	// As an engine busy in a tool that does not end on SIGTERM; in place before the engine says it is ready.
