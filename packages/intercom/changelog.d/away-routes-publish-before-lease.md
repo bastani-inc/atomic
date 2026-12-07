@@ -1,0 +1,3 @@
+### Fixed
+
+- Multi-node Intercom brokers now publish locally stored away-ask routes to shared storage before retiring a crashed predecessor's membership lease or acquiring their own lease, preventing peer brokers from permanently refusing replies during slow-store restarts with `"Pending question route does not authorize this public reply"`. Transient database errors while publishing away routes or checking shared reply authorization now isolate per ask, retry automatically on broker renewal and backup polls, and return retryable `route_unavailable` refusals instead of permanent authorization refusals.

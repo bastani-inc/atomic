@@ -2601,6 +2601,9 @@ class IntercomBroker {
           await this.prepareStores();
           const opened = await opener.openIntercomBrokerState(source);
           this.openSharedEndedQueue = opened.state.openEndedChildQueue;
+          // #4997: open the away store before `MultiNodeRouter.start` so the router can publish any locally kept
+          // dormant asks before retiring the previous broker's lease or acquiring its own membership lease.
+          this.openDeliveredMessages();
           let router: MultiNodeRouter;
           try {
             router = await MultiNodeRouter.start({
@@ -2670,10 +2673,7 @@ class IntercomBroker {
               router.restoringReleased(reservation.capability, reservation.ownerSessionId, reservation.gone);
             }
           }
-          // #4997: the asks a crashed or stopped broker left here between two top-level sessions move to the shared
-          // state, as an away session's do, since either session may come back on another broker.
-          // The away store opens with the delivered-message authority, at the first registration otherwise.
-          this.openDeliveredMessages();
+          // #4997: also publish any asks that became dormant while routing was finishing startup.
           void router.publishAwayRoutes(this.pendingQuestions.movableDormant());
           if (this.shuttingDown) await router.close().catch(() => {});
           this.multiNode = router;
