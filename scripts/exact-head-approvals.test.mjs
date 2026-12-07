@@ -154,9 +154,7 @@ test("a pull request that changes a file under .github/ needs a clean security v
 		false,
 		"no file under .github/: out of scope",
 	);
-	assert.equal(
-		decide({ head: HEAD, labels: [], reviews: [approve()], files: null }).ok,
-		false,
-		"changed files that couldn't all be listed may include .github/",
-	);
+	const unlisted = decide({ head: HEAD, labels: [], reviews: [approve()], files: null });
+	assert.equal(unlisted.ok, false, "changed files that couldn't all be listed may include .github/");
+	assert.match(unlisted.reasons.join("\n"), /didn't list all its changed files/u);
 });

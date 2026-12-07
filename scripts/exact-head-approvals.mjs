@@ -62,7 +62,7 @@ export function decide({ head, labels, reviews, files = [] }) {
 	const workflowFile = files?.find((file) => file.startsWith(".github/"));
 	const scopeReason =
 		files === null
-			? "has more changed files than GitHub lists (a change under .github/ can't be ruled out)"
+			? "GitHub's comparison didn't list all its changed files (a change under .github/ can't be ruled out)"
 			: workflowFile
 				? `changes ${workflowFile}`
 				: labels.includes(SECURITY_LABEL)
