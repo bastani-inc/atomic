@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
+import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
+import {
+	dataObjectKey,
+	manifestObjectKey,
+	type SnapshotChainHead,
+} from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+import { assertRemoteBaseIntact } from "../../packages/coding-agent/src/core/snapshots/base-image.js";
+import { isSnapshotError } from "../../packages/coding-agent/src/core/snapshots/index.js";
+
+/**
+ * While `root` is set, every stat of a file under it reports one file id and one modification time, as on Windows when
+ * a new file gets an id that a Number stat can't tell from the old one's, in the same clock tick.
+ */
+const sameFile = vi.hoisted(() => ({ root: undefined as string | undefined }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	const asOneFile = <T extends object>(path: unknown, st: T): T => {
+		if (sameFile.root === undefined || !String(path).startsWith(sameFile.root)) return st;
+		return new Proxy(st, {
+			get(target, property) {
+				const value = Reflect.get(target, property, target);
+				const big = typeof Reflect.get(target, "size", target) === "bigint";
+				if (property === "ino") return big ? 77n : 77;
+				if (property === "mtimeNs") return 1_000_000_000n;
+				if (property === "mtimeMs") return big ? 1000n : 1000;
+				if (property === "mtime") return new Date(1000);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+	};
+	return {
+		...actual,
+		stat: (async (...args: Parameters<typeof actual.stat>) =>
+			asOneFile(args[0], await actual.stat(...args))) as typeof actual.stat,
+		open: (async (...args: Parameters<typeof actual.open>) => {
+			const handle = await actual.open(...args);
+			const statOf = handle.stat.bind(handle);
+			handle.stat = (async (...statArgs: Parameters<typeof handle.stat>) =>
+				asOneFile(args[0], await statOf(...statArgs))) as typeof handle.stat;
+			return handle;
+		}) as typeof actual.open,
+	};
+});
+
+const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+function chainHead(generation: number): SnapshotChainHead {
+	return {
+		version: 1,
+		generation,
+		writerId: "writer",
+		snapshotId: `snap-${generation}`,
+		manifestKey: manifestObjectKey(`snap-${generation}`),
+		manifestSha256: "0".repeat(64),
+		baseFingerprint: "base-1",
+		updatedAt: new Date(0).toISOString(),
+	};
+}
+
+let tempDir: string;
+beforeEach(async () => {
+	tempDir = await mkdtemp(join(tmpdir(), "atomic-local-versions-"));
+});
+afterEach(async () => {
+	sameFile.root = undefined;
+	await rm(tempDir, { recursive: true, force: true });
+});
+
+describe("local snapshot store versions", () => {
+	it("tell apart two versions of an object with other bytes, even with the same file id, size and time", async () => {
+		const root = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(root);
+		sameFile.root = root;
+		const key = "locks/probe-test-1.json";
+		const first = new TextEncoder().encode(JSON.stringify({ probe: 1 }));
+		const second = new TextEncoder().encode(JSON.stringify({ probe: 2 }));
+		await store.putIfAbsent(key, first, { sha256: sha256(first), size: first.byteLength });
+		const before = await store.head(key);
+		assert.ok(before?.etag);
+		await store.putConditional(key, second, {
+			sha256: sha256(second),
+			size: second.byteLength,
+			ifMatchEtag: before.etag,
+		});
+		const after = await store.head(key);
+		assert.notEqual(after?.etag, before.etag);
+
+		const stale = await store.deleteMany([{ key, ifMatchEtag: before.etag }]);
+		assert.deepEqual(stale.skippedPrecondition, [key]);
+		assert.deepEqual(await store.get(key, { expectedSha256: null }), second);
+
+		const one = await store.compareAndSwapHead("chain-a", chainHead(1), { expectedHeadGeneration: 0 });
+		const two = await store.compareAndSwapHead("chain-a", chainHead(2), { expectedHeadGeneration: 1 });
+		assert.notEqual(two.etag, one.etag);
+		await assert.rejects(
+			store.compareAndSwapHead("chain-a", chainHead(3), { expectedHeadGeneration: 2, expectedEtag: one.etag }),
+			(error: unknown) => (error as { code?: string }).code === "chain-conflict",
+		);
+		assert.equal((await store.getHead("chain-a"))?.head.generation, 2);
+	});
+
+	it("don't take a base read recorded with a version from before this format as proof the base is intact", async () => {
+		const root = join(tempDir, "store");
+		const store = new LocalSnapshotObjectStore(root);
+		const bytes = new TextEncoder().encode("compact base bytes");
+		const compactKey = dataObjectKey(sha256(bytes));
+		await store.putIfAbsent(compactKey, bytes, { sha256: sha256(bytes), size: bytes.byteLength });
+		const base = {
+			baseId: "base-a",
+			rawSha256: "1".repeat(64),
+			compactKey,
+			compactSha256: sha256(bytes),
+			compactBytes: bytes.byteLength,
+		};
+		const options = { baseCacheDir: join(tempDir, "bases"), scope: "scope-a", encrypted: false, workDir: tempDir };
+		await assertRemoteBaseIntact(store, base, options);
+		const recordDir = join(options.baseCacheDir, ".verified-reads");
+		const [scopeDir] = await readdir(recordDir);
+		const recordPath = join(recordDir, scopeDir!, `${(await readdir(join(recordDir, scopeDir!)))[0]}`);
+		const objectPath = join(root, ...compactKey.split("/"));
+		/** Records the base as read with the version an earlier Atomic gave the object's file as it is now. */
+		const recordEarlierVersion = async () => {
+			const st = await stat(objectPath);
+			const record = JSON.parse(await readFile(recordPath, "utf8")) as { token: string };
+			record.token = `etag:"local-${st.ino}-${st.size}-${Math.trunc(st.mtimeMs * 1000)}"`;
+			await writeFile(recordPath, JSON.stringify(record));
+			return record.token;
+		};
+
+		// Other bytes of the same size, recorded as read: the earlier version describes this file, but isn't trusted.
+		await writeFile(objectPath, new TextEncoder().encode("compact base BYTES"));
+		await recordEarlierVersion();
+		await assert.rejects(
+			assertRemoteBaseIntact(store, base, options),
+			(error: unknown) => isSnapshotError(error) && error.code === "corrupt",
+		);
+
+		// The base's own bytes, recorded with an earlier version: read through once, then recorded afresh.
+		await writeFile(objectPath, bytes);
+		const earlier = await recordEarlierVersion();
+		await assertRemoteBaseIntact(store, base, options);
+		const recorded = JSON.parse(await readFile(recordPath, "utf8")) as { token: string };
+		assert.notEqual(recorded.token, earlier);
+	});
+});
