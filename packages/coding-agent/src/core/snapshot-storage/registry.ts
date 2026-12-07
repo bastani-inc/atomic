@@ -126,6 +126,7 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 				: parseSnapshotStorageUrl(options.distinctFrom, "sdk", "snapshots.storage");
 		const local = new LocalSnapshotObjectStore(parsed.rootDir, parsed.canonicalUrl, {
 			key: localStoreKey(options, encryptionKey),
+			...(options.existingRootOnly === true ? { existingRootOnly: true } : {}),
 		});
 		// A store under a key holds its folder from the start, so a path changed before its first write can't move it.
 		if (encryptionKey !== undefined || other?.storageType === "local") {

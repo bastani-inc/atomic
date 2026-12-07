@@ -291,7 +291,12 @@ function isSafeShortString(value: unknown, maxLen: number): value is string {
  */
 export async function assertMountPointEmptyBeforeFreshMount(
 	mountPoint: string,
-	options: { readonly released?: boolean; readonly surface: SnapshotCallerSurface },
+	options: {
+		readonly released?: boolean;
+		readonly surface: SnapshotCallerSurface;
+		/** The command can't mount over a folder that holds files (host fork): its refusal names no force option. */
+		readonly withoutForce?: boolean;
+	},
 ): Promise<void> {
 	const kind = await mountFolderKindRefusal(mountPoint);
 	if (kind !== undefined) throw kind;
@@ -304,7 +309,7 @@ export async function assertMountPointEmptyBeforeFreshMount(
 	if (entries.length > 0) {
 		const sample = entries.slice(0, 3).join(", ");
 		const suffix = entries.length > 3 ? ` (+${entries.length - 3} more)` : "";
-		const force = snapshotOptionWords(options.surface).force;
+		const force = options.withoutForce === true ? undefined : snapshotOptionWords(options.surface).force;
 		throw new SnapshotError({
 			code: "target-not-empty",
 			message: options.released

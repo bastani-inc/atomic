@@ -45,6 +45,7 @@ import {
 	fetchSnapshotBase,
 	forkSnapshotInternal,
 	formatBytesHuman,
+	hostForkSnapshot,
 	initSnapshotWorktreeInternal,
 	isSnapshotError,
 	listSnapshotsInternal,
@@ -210,6 +211,7 @@ const HOST_HELP = `Usage:
   ${APP_NAME} snapshots host seed <file|baseId> [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
   ${APP_NAME} snapshots host verify [--all] [--json]
   ${APP_NAME} snapshots host detach --image <path> [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
+  ${APP_NAME} snapshots host fork --from-chain <chain-id> [--generation <n> | --snapshot <id>] --from-storage <url> [--from-credential-file <path>] [--from-encryption-key-file <path>] --into <dir> [--chain <chain-id>] [--image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
   ${APP_NAME} snapshots host init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
   ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--scan-secrets-file <path>] [--sleep --memory-encryption-key-file <path> [--memory-snapshot <id>]] [--json] [--json-events]
   ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir> | --attach-disk] [--image <path>] [--verify-base] [--memory-into <dir> --memory-encryption-key-file <path> [--memory-snapshot <id>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
@@ -232,9 +234,16 @@ Commands for a program that runs worktrees for others (a pool host), usually wit
   detach      Ask the mount helper to detach one image, for example after a host run was killed. An image the
               helper has nothing attached for counts as detached. It needs --mount-helper (or
               ATOMIC_SNAPSHOTS_MOUNT_HELPER).
+  fork        Start a worktree at generation 0 from a stored generation of another chain (the head without
+              --generation or --snapshot), read from --from-storage only: the image is that generation's base with
+              its layers, attached against the record of generation 0 (--expect). It publishes nothing and writes to
+              no store; the worktree's next host save publishes generation 1 of the chain it names, diffed against
+              the base. The worktree must be new: nothing at its image path, no record of it, and nothing
+              mounted at a folder Atomic mounts itself (a helper's attach decides for its slots), so a fork never
+              replaces anything.
   init, save, restore, rollback
-              The commands of the same name, with the host options below. host restore doesn't fork: to start a
-              new chain from a stored generation, run ${APP_NAME} snapshots fork --from-chain <chain-id>.
+              The commands of the same name, with the host options below. host restore doesn't fork: host fork
+              does, publishing nothing.
 
 Examples:
   Start generation 0 in a helper slot, then save one turn (helper, folders and storage set by flags or
@@ -251,15 +260,19 @@ Host options (only these commands take them; the same commands without \`host\` 
                         only IDs.
   --mount-helper-slot-dir <dir>  The mount helper's slots folder: a worktree is <dir>/<slot>.root, and Atomic never
                         creates, lists or resolves it. Without --image, a slot's worktree uses <image dir>/<slot>.img.
-  --expect <file|json>  (init, restore, rollback) The record the mount helper checks before it attaches: a file
-                        holding it, or the value itself. With a mount helper it must be JSON.
-  --expect-generation <n>  (init, restore, rollback) The generation that record names; any other generation refuses
-                        before anything is mounted. init accepts only 0.
+  --expect <file|json>  (init, fork, restore, rollback) The record the mount helper checks before it attaches: a
+                        file holding it, or the value itself. With a mount helper it must be JSON.
+  --expect-generation <n>  (init, fork, restore, rollback) The generation that record names; any other generation
+                        refuses before anything is mounted. init and fork accept only 0.
   --head-must-be <n>    (init, restore, rollback, save) Refuse unless the stored chain head is generation <n> (0 = no
                         head), before anything is mounted, checkpointed or written. init accepts only 0.
   --expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]
-                        (init, restore, rollback) Refuse with wrong-base before any image is made unless the base
-                        is exactly this one.
+                        (init, fork, restore, rollback) Refuse with wrong-base before any image is made unless the
+                        base is exactly this one.
+  --from-storage <url> [--from-credential-file <path>] [--from-encryption-key-file <path>]
+                        (fork) The storage the forked chain is read from, its credential file, and its client-side
+                        encryption key file. Only these reach it: the worktree's own storage, credentials and keys
+                        don't, and nothing is written to it.
   --skip-unacknowledged  (restore, with --head-must-be) Restore an older --generation over that newer head: its
                         files become the next generation. Without it, restore refuses rather than replace the head.
   --scan-secrets-file <path>  (save, publish) A file listing values that must never be uploaded in a disk image:
@@ -362,6 +375,7 @@ const HOST_VERBS: ReadonlyMap<string, readonly string[]> = new Map(
 		seed: ["base", "seed"],
 		verify: ["base", "verify"],
 		detach: ["detach"],
+		fork: ["host-fork"],
 		init: ["init"],
 		save: ["save"],
 		restore: ["restore"],
@@ -1648,7 +1662,9 @@ async function runSnapshotsSubcommand(
 	}
 	if (context.hostVerb === undefined) {
 		// Host commands have one spelling, under `snapshots host`.
-		if (subcommand === "detach") throw new SnapshotsUsageError(`Unknown snapshots subcommand "${subcommand}"`);
+		if (subcommand === "detach" || subcommand === "host-fork") {
+			throw new SnapshotsUsageError(`Unknown snapshots subcommand "${subcommand}"`);
+		}
 		if (subcommand === "base" && HOST_BASE_ACTIONS.has(args[1] ?? "")) {
 			throw new SnapshotsUsageError(`Unknown "${APP_NAME} snapshots base" action "${args[1]}"; expected create`);
 		}
@@ -3795,6 +3811,172 @@ async function runSnapshotsSubcommand(
 			case "conversation-only":
 				errOut(errorLine(report.error?.code ?? report.why, cliText(humanMessage(report.error, report.message))));
 				return 1;
+		}
+	}
+
+	if (subcommand === "host-fork") {
+		let asJson = false;
+		let verifyBase = false;
+		let fromChain: string | undefined;
+		let generation: number | undefined;
+		let snapshotId: string | undefined;
+		let fromStorage: string | undefined;
+		let fromCredentialFile: string | undefined;
+		let fromEncryptionKeyFile: string | undefined;
+		let into: string | undefined;
+		let chainOverride: string | undefined;
+		let imagePath: string | undefined;
+		let expectValue: unknown;
+		let expectGeneration: number | undefined;
+		let mountHelperOverride: string | undefined;
+		const helperDirs: { mountHelperImageDir?: string; mountHelperSlotDir?: string } = {};
+		let storageOverride: string | undefined;
+		let credFileOverride: string | undefined;
+		let baseStorageOverride: string | undefined;
+		let baseCredFileOverride: string | undefined;
+		let encryptionKeyFile: string | undefined;
+		let baseEncryptionKeyFile: string | undefined;
+		const expectBaseFlags: ExpectBaseFlags = {};
+		for (let i = 1; i < args.length; i++) {
+			const arg = args[i]!;
+			if (arg === "--json") asJson = true;
+			else if (arg === "--verify-base") verifyBase = true;
+			else if (arg === "--from-chain") {
+				fromChain = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--generation") {
+				generation = parseGenerationValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--snapshot") {
+				snapshotId = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--from-storage") {
+				fromStorage = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--from-credential-file") {
+				fromCredentialFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--from-encryption-key-file") {
+				fromEncryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--into") {
+				into = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--chain") {
+				chainOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--image") {
+				imagePath = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--storage") {
+				storageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--credential-file") {
+				credFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-storage") {
+				baseStorageOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--base-credential-file") {
+				baseCredFileOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--encryption-key-file") {
+				encryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--base-encryption-key-file") {
+				baseEncryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--expect") {
+				expectValue = parseExpectArg(parseFlagValue(args, i, arg), ranIn);
+				i += 1;
+			} else if (arg === "--expect-generation") {
+				const value = parseCountValue(args, i, arg);
+				if (value !== 0) {
+					throw new SnapshotsUsageError(
+						`--expect-generation on fork must be 0: the forked worktree starts at generation 0, before its chain has a head`,
+					);
+				}
+				expectGeneration = value;
+				i += 1;
+			} else if (arg === "--mount-helper") {
+				mountHelperOverride = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--mount-helper-image-dir" || arg === "--mount-helper-slot-dir") {
+				helperDirs[arg === "--mount-helper-image-dir" ? "mountHelperImageDir" : "mountHelperSlotDir"] = resolve(
+					ranIn,
+					parseFlagValue(args, i, arg),
+				);
+				i += 1;
+			} else if (isExpectBaseFlag(arg)) {
+				expectBaseFlags[EXPECT_BASE_FLAGS[arg]] = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--head-must-be" || arg === "--new-chain") {
+				throw new SnapshotsUsageError(
+					`${arg} names the forked worktree's next save, not the fork, which publishes nothing: pass it to "${APP_NAME} snapshots host save"`,
+				);
+			} else if (arg === "--help" || arg === "-h") {
+				out(help);
+				return 0;
+			} else {
+				throw new SnapshotsUsageError(`Unknown option for "${named("fork")}": ${arg}`);
+			}
+		}
+		if (fromChain === undefined) throw new SnapshotsUsageError(`"${named("fork")}" needs --from-chain <chain-id>`);
+		if (fromStorage === undefined) throw new SnapshotsUsageError(`"${named("fork")}" needs --from-storage <url>`);
+		if (into === undefined) throw new SnapshotsUsageError(`"${named("fork")}" needs --into <dir>`);
+		if (generation !== undefined && snapshotId !== undefined) {
+			throw new SnapshotsUsageError(`"${named("fork")}" takes --generation or --snapshot, not both`);
+		}
+		const expectBase = expectBaseOption(expectBaseFlags, named("fork"));
+		const shellInside = mountHelperOverride === undefined ? mountCoversShell(into) : undefined;
+		if (shellInside !== undefined) {
+			errOut(
+				`Error: Atomic would mount the worktree image over ${shellInside}, the folder your shell is in. Your shell would keep showing the empty folder underneath, and edits made there would never be saved. Run it from another folder instead.`,
+			);
+			return 1;
+		}
+		try {
+			const res = await hostForkSnapshot({
+				into,
+				fromChain,
+				...(generation !== undefined ? { generation } : {}),
+				...(snapshotId !== undefined ? { snapshotId } : {}),
+				from: {
+					storage: fromStorage,
+					...(fromCredentialFile !== undefined ? { credentialFile: fromCredentialFile } : {}),
+					...(fromEncryptionKeyFile !== undefined ? { encryptionKeyFile: fromEncryptionKeyFile } : {}),
+				},
+				...(imagePath !== undefined ? { imagePath } : {}),
+				...(verifyBase ? { verifyBase: true } : {}),
+				...(expectValue !== undefined ? { expect: expectValue } : {}),
+				...(expectGeneration !== undefined ? { expectGeneration } : {}),
+				...(expectBase !== undefined ? { expectBase } : {}),
+				agentDir: context.agentDir,
+				env: context.env,
+				signal: context.signal,
+				cli: {
+					...(chainOverride !== undefined ? { chain: chainOverride } : {}),
+					...(storageOverride ? { storage: storageOverride } : {}),
+					...(credFileOverride ? { credentialFile: credFileOverride } : {}),
+					...(baseStorageOverride !== undefined ? { baseStorage: baseStorageOverride } : {}),
+					...(baseCredFileOverride !== undefined ? { baseCredentialFile: baseCredFileOverride } : {}),
+					...encryptionKeyFileLayer(encryptionKeyFile, baseEncryptionKeyFile),
+					...(mountHelperOverride !== undefined ? { mountHelper: mountHelperOverride } : {}),
+					...helperDirs,
+				},
+			});
+			const stopped = reportIfStopped(asJson);
+			if (stopped !== undefined) return stopped;
+			if (asJson) out(cliJson(res));
+			else {
+				out(
+					`forked ${res.forkedFrom.chain} gen ${res.forkedFrom.generation} into ${res.mountPoint} as generation 0 of chain ${res.chain}; ` +
+						`nothing was published. Its next save publishes generation 1: ${APP_NAME} snapshots host save --worktree ${quoteShellWord(res.mountPoint)}`,
+				);
+			}
+			return 0;
+		} catch (error) {
+			return reportFailure(error, asJson);
 		}
 	}
 

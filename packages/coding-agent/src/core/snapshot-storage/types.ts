@@ -470,6 +470,9 @@ export interface OpenSnapshotObjectStoreOptions {
 	 * A local folder opens only once both folders exist and are different directories.
 	 */
 	readonly distinctFrom?: string;
+	/** For a local folder store: bind its folder only when it is already there, and never make it (a read that must
+	 * write nothing). */
+	readonly existingRootOnly?: boolean;
 	readonly tuning?: Partial<SnapshotStorageTuning>;
 	/** Optional HTTP/HTTPS proxy override (otherwise honors HTTP_PROXY, HTTPS_PROXY, NO_PROXY). */
 	readonly proxyUrl?: string;

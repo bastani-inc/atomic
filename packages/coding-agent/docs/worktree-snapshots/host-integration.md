@@ -105,6 +105,7 @@ atomic snapshots host ensure BASE_ID [--verify-base] [--storage URL] [--base-sto
 atomic snapshots host seed FILE_OR_BASE_ID [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
 atomic snapshots host verify [--all] [--json]
 atomic snapshots host detach --image PATH [--mount-helper PATH] [--mount-helper-image-dir DIR] [--json]
+atomic snapshots host fork --from-chain CHAIN_ID [--generation N | --snapshot SNAPSHOT_ID] --from-storage URL [--from-credential-file PATH] [--from-encryption-key-file PATH] --into DIR [--chain CHAIN_ID] [--image PATH] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--expect FILE_OR_JSON] [--expect-generation N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
 atomic snapshots host init --base BASE_ID [--worktree DIR] [--chain CHAIN_ID] [--image PATH] [--force] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
 atomic snapshots host save [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--new-chain] [--force] [--base BASE_ID] [--image PATH] [--base-image PATH] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--turn TURN_ID] [--helper-base-id HELPER_BASE_ID] [--head-must-be N] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--scan-secrets-file PATH] [--sleep --memory-encryption-key-file PATH [--memory-snapshot ID]] [--json] [--json-events]
 atomic snapshots host restore [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--generation N | --snapshot SNAPSHOT_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N [--skip-unacknowledged]] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR | --attach-disk] [--image PATH] [--verify-base] [--memory-into DIR --memory-encryption-key-file PATH [--memory-snapshot ID]] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
@@ -166,6 +167,34 @@ A virtual machine's disk detaches only with its attachment token:
   - The token never appears in a message: when a detach that carried it fails, the error gives Atomic's code and the helper's, but not the helper's words.
 - **Without a record:** when Atomic holds no record of the disk, for example because the helper's answer to `attach-disk` was lost, the helper refuses the detach with `other-owner` and Atomic says it has no token to send. The helper then keeps the disk until it is detached with that token, or released on the helper itself.
 - **Older helpers:** with a helper that gives no tokens, disks detach by image ID as before.
+
+### Fork a stored generation into a new worktree
+
+Use `host fork` when a worktree should start from a generation another chain saved, such as a template's, and from then on save to a chain of its own. It changes no chain and writes to no store:
+
+1. It reads the generation from `--from-storage` only: the head of `--from-chain`, or `--generation N` or `--snapshot SNAPSHOT_ID`. The worktree's own storage, credentials and keys never reach that store. Pass its credential file and its client-side encryption key file with `--from-credential-file` and `--from-encryption-key-file`.
+2. It builds the worktree's image from that generation's base, read from the worktree's own base store (`--base-storage`, or `--storage` without it), and the generation's layers. The base's record there must be the base the generation names. The worktree must be new, so a fork never replaces anything. It refuses with `chain-conflict`, and changes nothing, when there is an image at its image path, a record of it here (a worktree, or a restore that isn't settled), or, where Atomic mounts it itself, something mounted at its folder. Atomic never looks inside a helper's slot: whether a slot already holds another image is for the helper's `attach` to refuse. A local `--from-storage` or base store folder that doesn't exist refuses with `storage-not-found`, since a fork makes no folder in a store. A base store with its own key that must be another folder than the storage refuses with `invalid-setting` instead, as on every command (see [Pass encryption keys in files](#pass-encryption-keys-in-files)). The generation's layers together must fit `snapshots.maxDiffBytes`, as for a restore (`image-too-large`).
+3. It attaches the image as a new worktree at generation 0. `--expect` is the record of generation 0 the helper checks, and `--expect-generation` accepts only `0`.
+
+If the attach fails, the image stays at the image path and Atomic writes no record of the worktree. After the helper's own refusal nothing holds the image, so delete it and fork again. After any other failure the image may be attached: make sure nothing holds it first, then delete it and fork again.
+
+Once the image is attached, Atomic's record of the worktree is the one `host init` writes on that base: generation 0 of `--chain` (or a new chain ID), with nothing to stack on. So the worktree's next `host save` publishes generation 1 of the chain it names. That generation holds the forked files, with any edits since, as one diff against the base. A save refuses as usual if that chain already has a head.
+
+For example, with the helper, its folders and the worktree's storage set by `ATOMIC_SNAPSHOTS_*` variables:
+
+1. Fork the head of a template's chain into a slot:
+
+   ```bash
+   atomic snapshots host fork --from-chain TEMPLATE_CHAIN --from-storage TEMPLATE_URL --from-credential-file template-credential.json --into HELPER_SLOT_DIR/SLOT.root --expect record.json --expect-generation 0 --json
+   ```
+
+2. Save the slot's first turn as generation 1 of its own chain:
+
+   ```bash
+   atomic snapshots host save --worktree HELPER_SLOT_DIR/SLOT.root --chain CHAIN_ID --turn TURN_ID --head-must-be 0 --json
+   ```
+
+`--json` prints the chain the next save publishes to unless it names another, `generation` (`0`), `baseId`, `forkedFrom` (the chain, generation and snapshot ID forked), `imagePath`, `mountPoint`, and `ms`. `--head-must-be` and `--new-chain` name the next save, so `host fork` refuses them as usage mistakes: pass them to `host save`.
 
 ### Start, save, restore, and roll back with checks
 
@@ -415,6 +444,7 @@ The following table maps each host command to the TypeScript SDK function that d
 | --- | --- | --- | --- |
 | Cache or verify a base image | `host ensure\|seed\|verify [--all]` | None (CLI) | None (CLI) |
 | Detach one image through the mount helper | `host detach --image PATH --mount-helper PATH` | None (CLI) | None (CLI) |
+| Start a worktree from a stored generation of another chain, publishing nothing | `host fork --from-chain CHAIN_ID --from-storage URL --into DIR` | None (CLI) | None (CLI) |
 | Keep, publish, or release a mount helper's copy of a base | `host checkpoint\|publish\|release` | None (CLI) | None (CLI) |
 | Fetch the base a host expects | `host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` | None (CLI) | None (CLI) |
 | Save or restore a virtual machine's memory with a generation | `host save --sleep`, `host restore --memory-into DIR` | None (CLI) | None (CLI) |
