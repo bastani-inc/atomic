@@ -283,6 +283,18 @@ describe("garbage collection's refusals say what stopped it", () => {
 		);
 	});
 
+	test("a delete check whose object is gone doesn't try to re-stamp it", async () => {
+		const { store } = newStore();
+		const absent = withOverrides(store, {
+			head: async (key, options) => (key.startsWith("locks/probe-") ? undefined : store.head(key, options)),
+			touch: async () => {
+				throw new Error("a separate request failed");
+			},
+		});
+		const error = await refusal(collectSnapshotStoreGarbage(absent, { graceSeconds: HOUR }));
+		assert.deepEqual([error.code, error.retryable], ["gc-active", true]);
+	});
+
 	test("a delete check whose object was gone after its re-stamp, twice", async () => {
 		const { store } = newStore();
 		const heads = new Map<string, number>();
@@ -418,6 +430,51 @@ const EARLIER = "00000000-0000-0000-0000-000000000000";
 const EARLIER_LOCK = `locks/gc-${EARLIER}.json`;
 
 describe("other collectors' locks and check objects", () => {
+	/** `store`, but the lock listing has no store clock and every lock's last-modified time is unknown (the epoch). */
+	const withoutLockClock = (store: SnapshotObjectStore): SnapshotObjectStore =>
+		withOverrides(store, {
+			listPage: async (prefix, options) => {
+				const { storeNow: _storeNow, ...page } = await store.listPage(prefix, options);
+				if (prefix !== "locks/gc-") return { ...page, ...(_storeNow !== undefined ? { storeNow: _storeNow } : {}) };
+				return { ...page, objects: page.objects.map((object) => ({ ...object, lastModified: new Date(0) })) };
+			},
+		});
+
+	test("with no store clock for the locks, collects, and takes every lock's age as zero", async () => {
+		const plain = newStore();
+		assert.equal(
+			(await collectSnapshotStoreGarbage(withoutLockClock(plain.store), { graceSeconds: HOUR })).status,
+			"collected",
+		);
+
+		const zeroLength = newStore();
+		await zeroLength.put(EARLIER_LOCK, { ...lockOf(0) });
+		const result = await collectSnapshotStoreGarbage(withoutLockClock(zeroLength.store), { graceSeconds: HOUR });
+		assert.equal(result.status, "collected");
+		assert.equal(await zeroLength.exists(EARLIER_LOCK), false);
+	});
+
+	test("never removes its own lock before its delete check, even when the store says it is old", async () => {
+		const s = newStore();
+		let own: string | undefined;
+		let ownHeldAtCheck: boolean | undefined;
+		const aging = withOverrides(s.store, {
+			putIfAbsent: async (key, bytes, options) => {
+				if (key.startsWith("locks/probe-") && own !== undefined) ownHeldAtCheck = await s.exists(own);
+				const result = await s.store.putIfAbsent(key, bytes, options);
+				if (key.startsWith("locks/gc-")) own = key;
+				return result;
+			},
+		});
+		const listed = withListing(aging, {
+			"locks/gc-": {
+				storeNow: new Date(Date.now() + 2 * HOUR * 1000),
+			},
+		});
+		const result = await collectSnapshotStoreGarbage(listed, { graceSeconds: HOUR });
+		assert.deepEqual([result.status, ownHeldAtCheck], ["collected", true]);
+	});
+
 	test("ignores an object beside the locks that isn't a lock", async () => {
 		const s = newStore();
 		await s.put("locks/gc--notes.txt", "not a lock");

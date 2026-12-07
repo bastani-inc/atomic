@@ -51,7 +51,12 @@ function newStore(now = Date.now()) {
 		return put(dataObjectKey(sha256Bytes(bytes)), text, ageSeconds);
 	};
 	const exists = async (key: string): Promise<boolean> => (await store.head(key)) !== undefined;
-	return { store, put, data, exists };
+	/** Sets the last-modified time of an object already in the store to `ageSeconds` before `now`. */
+	const age = (key: string, ageSeconds: number): void => {
+		const at = new Date(now - ageSeconds * 1000);
+		utimesSync(join(root, ...key.split("/")), at, at);
+	};
+	return { store, put, data, exists, age };
 }
 
 function v3Manifest(
@@ -212,6 +217,59 @@ describe("pruning manifests a chain has moved past", () => {
 		await s.put("heads/c1.json", chainHead("s2", m2.sha256, 2));
 		const result = await collect(withStoreClock(s.store, new Date(now)), { graceSeconds: 0 });
 		assert.deepEqual(result.prunedManifests, [m1.key]);
+	});
+
+	test("keeps what a head and its history name when they are published after the second pass lists the manifests", async () => {
+		const s = newStore();
+		const headOnly = await s.data("named only by the new head's manifest");
+		const historyOnly = await s.data("named only by the new head's history");
+		let manifestListings = 0;
+		let headListings = 0;
+		let published!: () => void;
+		const publishing = new Promise<void>((resolve) => {
+			published = resolve;
+		});
+		const racing = withOverrides(s.store, {
+			listPage: async (prefix, options) => {
+				// The second pass lists heads only after the save, and manifests just before it.
+				if (prefix === "heads/" && ++headListings === 2) await publishing;
+				const page = await s.store.listPage(prefix, options);
+				if (prefix === "manifests/" && ++manifestListings === 2) {
+					try {
+						const older = await s.put(manifestObjectKey("s1"), v3Manifest("s1", 1, [historyOnly]));
+						const current = await s.put(
+							manifestObjectKey("s2"),
+							v3Manifest("s2", 2, [headOnly], { history: [historyRecord("s1", older, 1)] }),
+						);
+						await s.put("heads/c1.json", chainHead("s2", current.sha256, 2));
+					} finally {
+						published();
+					}
+				}
+				return page;
+			},
+		});
+		const result = await collect(racing, { dryRun: true });
+		assert.deepEqual([result.candidateObjects, result.liveObjects], [[], 2]);
+	});
+
+	test("keeps a superseded manifest a save re-stamps between the two passes, deleting it only with the first pass's condition", async () => {
+		const c = await supersededChain();
+		let restamped = false;
+		const restamping = withOverrides(c.store, {
+			listPage: async (prefix, options) => {
+				if (prefix === "data/sha256/" && !restamped) {
+					// Still older than the grace, but no longer the time the first pass recorded.
+					restamped = true;
+					c.age(c.m1.key, 2 * HOUR - 10);
+				}
+				return c.store.listPage(prefix, options);
+			},
+		});
+		const result = await collect(restamping);
+		assert.deepEqual(result.skippedPrecondition, [c.m1.key]);
+		assert.equal("prunedManifests" in result, false, JSON.stringify(result));
+		assert.equal(await c.exists(c.m1.key), true);
 	});
 
 	test("keeps a manifest that appears between its two mark passes, and the objects it names", async () => {
