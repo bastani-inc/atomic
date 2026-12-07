@@ -25,7 +25,9 @@ import {
 	parseAllowedSettingsSources,
 	parseSnapshotStorageUrl,
 	probeSnapshotStorage,
+	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,
+	resolveSnapshotStorageRequest,
 	type SnapshotConfigError,
 	type SnapshotSettingLayer,
 	type SnapshotStorageProbeResult,
@@ -1171,6 +1173,14 @@ async function runSnapshotsSubcommand(
 	};
 	/** The layers `on`, `off` and `storage` read what applies here from, besides the settings files. */
 	const settingsHere = { env: context.env, cwd: context.cwd, agentDir: context.agentDir };
+	/** The storage the highest layer here names, read without resolving the other snapshot settings. */
+	const storageRequest = () =>
+		resolveSnapshotStorageRequest({
+			globalSettings: settings.getGlobalSettings().snapshots as RawSnapshotSettingsInput | undefined,
+			projectSettings: settings.getProjectSettings().snapshots as RawSnapshotSettingsInput | undefined,
+			projectTrusted: settings.isProjectTrusted(),
+			...settingsHere,
+		});
 
 	if (subcommand === "status") {
 		let check = false;
@@ -1447,7 +1457,7 @@ async function runSnapshotsSubcommand(
 			canonicalStorage = parseSnapshotStorageUrl(storageUrl, "cli", "snapshots.storage").canonicalUrl;
 			storageText = canonicalStorage;
 		} else {
-			const configured = settings.getSnapshotStorageRequest(settingsHere);
+			const configured = storageRequest();
 			if (configured.storage === undefined) {
 				const onSource = settings.getSnapshotsOnRequest(settingsHere).source;
 				const why = snapshotStorageError({ on: false, onSource, storageError: configured.storageError });
@@ -1482,7 +1492,7 @@ async function runSnapshotsSubcommand(
 		const overridden = [
 			onOverrideNotice(true, requested, context.env ?? process.env, context.cwd),
 			canonicalStorage !== undefined
-				? storageOverrideNotice(canonicalStorage, settings.getSnapshotStorageRequest(settingsHere), context.cwd)
+				? storageOverrideNotice(canonicalStorage, storageRequest(), context.cwd)
 				: undefined,
 		].filter((notice) => notice !== undefined);
 		out(
@@ -1603,11 +1613,7 @@ async function runSnapshotsSubcommand(
 			const parsed = parseSnapshotStorageUrl(urlArg, "cli", "snapshots.storage");
 			settings.setSnapshotStorageSettings({ storage: parsed.canonicalUrl }, scope);
 			await settings.flush();
-			const overridden = storageOverrideNotice(
-				parsed.canonicalUrl,
-				settings.getSnapshotStorageRequest(settingsHere),
-				context.cwd,
-			);
+			const overridden = storageOverrideNotice(parsed.canonicalUrl, storageRequest(), context.cwd);
 			out(
 				`Saved snapshot storage ${parsed.canonicalUrl} (${parsed.storageType}) in ${scope} settings.${overridden !== undefined ? ` ${overridden}` : ""}`,
 			);
