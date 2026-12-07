@@ -1148,6 +1148,37 @@ describe("fetching the base a host expects", () => {
 	);
 
 	test.skipIf(!canPlaceFetchedBase || runsAsRoot)(
+		"keeps an exact copy already at the output without touching the base cache, even one it can't write",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const root = realpathSync(sandbox.root);
+			const output = join(root, "out", "b.img");
+			await fetchSnapshotBase({
+				...settings(sandbox),
+				output,
+				expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+			});
+			const readOnly = join(root, "read-only");
+			mkdirSync(readOnly);
+			chmodSync(readOnly, 0o555);
+			try {
+				const kept = await fetchSnapshotBase({
+					snapshots: { storage: sandbox.storeUrl, baseCacheDir: join(readOnly, "cache") },
+					agentDir: sandbox.agentDir,
+					env: {},
+					output,
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				});
+				assert.deepEqual([kept.alreadyPresent, kept.path], [true, output]);
+			} finally {
+				chmodSync(readOnly, 0o755);
+			}
+			assert.deepEqual(readdirSync(readOnly), []);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase || runsAsRoot)(
 		"reports the error it gets making the base cache's own folders as it is, before it downloads anything",
 		async () => {
 			const sandbox = createSnapshotSandbox("atomic-host-fetch-");

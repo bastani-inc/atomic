@@ -310,11 +310,15 @@ export async function fetchSnapshotBase(
 		// Nothing is made before the output is known not to lead into the cache; then the cache's own folders are made
 		// and checked before the output's, so the cache never follows a folder someone else made in its place.
 		const plan = await planOutputPath(output, cacheDir.path, uid);
+		// An exact copy already in place needs no cache: it is checked, and kept, before the cache is touched.
+		if (plan.missing.length === 0) {
+			const there = join(plan.real, plan.name);
+			if (await holdsExactReadOnlyBase(there, base, options.signal)) {
+				return { base, path: there, cacheHit: true, alreadyPresent: true };
+			}
+		}
 		await makeOwnerOnlyBaseCache(cacheDir, store, uid);
 		const placed = await makeOutputFolders(plan, uid);
-		if (await holdsExactReadOnlyBase(placed, base, options.signal)) {
-			return { base, path: placed, cacheHit: true, alreadyPresent: true };
-		}
 		const ensured = await ensureLocalBaseImage(store, base, {
 			baseCacheDir: cacheDir.path,
 			verifyBase: true,
@@ -375,13 +379,7 @@ async function makeOwnerOnlyBaseCache(
 	const refuse = cachingIn(cacheDir.path);
 	for (let current = cacheDir.existing; ; current = dirname(current)) {
 		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, refuse);
-		const fileSystem = (await statfs(current)).type;
-		if (!MODE_ONLY_FILE_SYSTEMS.has(fileSystem)) {
-			throw refuse(
-				`"${current}" is on a file system (type 0x${fileSystem.toString(16)}) whose permissions its mode may not show; ` +
-					`Atomic keeps a base cache it vouches for only on ${[...MODE_ONLY_FILE_SYSTEMS.values()].join(", ")}`,
-			);
-		}
+		await assertModeOnlyFileSystem(current, refuse);
 		if (dirname(current) === current) break;
 	}
 	const folders: string[] = [];
@@ -407,6 +405,18 @@ async function makeOwnerOnlyBaseCache(
 			});
 		}
 		assertOnlyOwnerRenamesIn(made, st, uid, refuse);
+		await assertModeOnlyFileSystem(made, refuse);
+	}
+}
+
+/** Refuses a base cache folder on a file system whose permissions a folder's mode may not show. */
+async function assertModeOnlyFileSystem(folder: string, refuse: FolderRefusal): Promise<void> {
+	const fileSystem = (await statfs(folder)).type;
+	if (!MODE_ONLY_FILE_SYSTEMS.has(fileSystem)) {
+		throw refuse(
+			`"${folder}" is on a file system (type 0x${fileSystem.toString(16)}) whose permissions its mode may not show; ` +
+				`Atomic keeps a base cache it vouches for only on ${[...MODE_ONLY_FILE_SYSTEMS.values()].join(", ")}`,
+		);
 	}
 }
 
@@ -597,6 +607,14 @@ async function makeOutputFolders(plan: OutputPlan, uid: number): Promise<string>
 			if (error.code !== "EEXIST") throw error;
 		});
 		assertOnlyOwnerRenamesIn(folder, await lstat(folder), uid, placingIn(folder));
+		const fileSystem = (await statfs(folder)).type;
+		if (!MODE_ONLY_FILE_SYSTEMS.has(fileSystem)) {
+			throw unsafeFetchFolder(
+				folder,
+				`"${folder}" is on a file system (type 0x${fileSystem.toString(16)}) whose permissions its mode may not show; ` +
+					`Atomic places a fetched base only on ${[...MODE_ONLY_FILE_SYSTEMS.values()].join(", ")}`,
+			);
+		}
 	}
 	return join(folder, plan.name);
 }
