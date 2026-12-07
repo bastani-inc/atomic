@@ -751,7 +751,7 @@ export type SnapshotSaveReport =
 			 * needed: the size of a new copy, or, for the copy kept since the last save, the bytes this save changed. Only
 			 * where the image folder can't clone files.
 			 */
-			readonly noRoomForCheckpointCopy?: SnapshotImageDiskSpace & { readonly copyBytes: number };
+			readonly noRoomForSaveCopy?: SnapshotImageDiskSpace & { readonly copyBytes: number };
 			/**
 			 * Present when something was written into the worktree's folder while this save had the image detached.
 			 * Mounting the image again would have hidden it, so it was kept in a new folder next to the worktree (or,

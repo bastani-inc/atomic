@@ -2154,8 +2154,8 @@ export function lowDiskSpaceNotice(space: SnapshotImageDiskSpace): string {
 	);
 }
 
-/** The warning for a save that kept no copy of itself for lack of room (`noRoomForCheckpointCopy` on its report). */
-export function noRoomForCheckpointCopyNotice(space: SnapshotImageDiskSpace & { readonly copyBytes: number }): string {
+/** The warning for a save that kept no copy of itself for lack of room (`noRoomForSaveCopy` on its report). */
+export function noRoomForSaveCopyNotice(space: SnapshotImageDiskSpace & { readonly copyBytes: number }): string {
 	const [needed, free] = formatNeededAndFree({ ...space, neededBytes: space.neededBytes + space.copyBytes });
 	return (
 		`Not enough room in ${space.dir} to keep a copy of this save (needs ${needed}, ${free} free), so the next save ` +
