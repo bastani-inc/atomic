@@ -112,6 +112,20 @@ describe.runIf(zsh !== undefined)("zsh startup files, bash commands", () => {
 		}
 	});
 
+	test("an alias that would prompt, or any alias when ~/.zshrc turns aliases off, isn't carried to bash commands", async () => {
+		writeFileSync(join(home, "scratch"), "");
+		zshrc("alias rm='rm -i'\nalias hi='echo hi'\n");
+		const prompting = await loaded();
+
+		assert.equal(runInBash(prompting.setup, "rm scratch && [ ! -e scratch ] && hi").output, "hi\n");
+		await prompting.files.dispose();
+		zshrc("alias hi='echo hi'\nzf() { echo zf ran; }\nunsetopt aliases\n");
+		const off = await loaded();
+
+		assert.equal(runInBash(off.setup, "type hi >/dev/null 2>&1 || zf").output, "zf ran\n");
+		await off.files.dispose();
+	});
+
 	test("the python heredoc runs through an alias in ~/.zshrc", async () => {
 		executable(join(bin, "test-python3"), '#!/bin/sh\necho "python3 read:"; cat\n');
 		zshrc("alias python=test-python3\n");
@@ -296,7 +310,7 @@ describe.runIf(zsh !== undefined)("zsh startup files, commands run by zsh (`shel
 		const result = runInZshTool(
 			setup,
 			// biome-ignore lint/suspicious/noTemplateCurlyInString: zsh's own parameter expansion, run by zsh
-			'hi; greet x; echo abc UP; test-zt; echo "$FROM_ZSHENV ${ZDOTDIR-unset} $(wc -l < ~/zshenv-runs)"',
+			'hi; greet x; echo abc UP; test-zt; echo "$FROM_ZSHENV ${ZDOTDIR-unset} $(( $(wc -l < ~/zshenv-runs) ))"',
 		);
 
 		assert.equal(result.output, "hi\ngreet x\nABC\nzt ran\nyes unset 1\n");
@@ -326,6 +340,23 @@ describe.runIf(zsh !== undefined)("zsh startup files, commands run by zsh (`shel
 		const setup = await files.prepare("bash", zsh);
 
 		assert.equal(runInZshTool(setup, "hi").output, "hi from zshrc\n");
+		await files.dispose();
+	});
+
+	test("what ~/.zshrc removed or turned off stays so, and an alias that would prompt is left out", async () => {
+		writeFileSync(join(home, ".zshenv"), "alias gone='echo still here'\nalias -s old=cat\n");
+		zshrc("unalias gone\nunalias -s old\nunsetopt nomatch\nalias rm='rm -i'\nalias -s txt=cat\n");
+		writeFileSync(join(home, "notes.txt"), "notes\n");
+		writeFileSync(join(home, "scratch"), "");
+		const files = startupFiles();
+		const setup = await files.prepare("bash", zsh);
+
+		const result = runInZshTool(
+			setup,
+			"(( $+aliases[gone] + $+saliases[old] )) && echo kept; echo *.none; rm scratch && [[ ! -e scratch ]] && echo removed; notes.txt",
+		);
+
+		assert.equal(result.output, "*.none\nremoved\nnotes\n");
 		await files.dispose();
 	});
 });
