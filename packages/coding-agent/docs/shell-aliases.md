@@ -18,7 +18,7 @@ print("hello")
 PY
 ```
 
-After a model turn has run for a quarter of a second, your shell starts reading its startup files if it hasn't already this session, so they usually load while the model answers (a command that runs sooner waits for the rest). PowerShell profiles are the exception: PowerShell reads them at the session's first PowerShell command (`powershell` tool or `!` / `!!` on native Windows), where Windows antivirus can hold the first answer for about a second.
+After a model turn has run for a quarter of a second, your shell starts reading its startup files if it hasn't already this session, so they usually load while the model answers (a command that runs sooner waits for the rest). PowerShell profiles are the exception: PowerShell reads them at the session's first PowerShell command (`powershell` tool or `!` / `!!` on native Windows) so Windows antivirus scanning doesn't pause the first answer for about a second.
 
 If your shell takes longer than 10 seconds to start, Atomic stops it and runs commands without your definitions. Atomic reads startup files once per session, so changes apply after `/new` or restarting Atomic.
 
