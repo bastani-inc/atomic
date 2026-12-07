@@ -36,10 +36,16 @@ import {
 import { afterEach, describe, test, vi } from "vitest";
 import { detachedImageShowsListing } from "../../packages/coding-agent/src/core/snapshots/detached-image.js";
 import {
+	assertUnmountedFolder,
 	assignWorktreeImageIdentity,
+	attachedDiskImages,
 	attachImageReadOnly,
 	type BuiltInCheckpointContext,
 	cloneImageReflinkOrCopy,
+	detachCopyCommand,
+	detachLeftoverReadOnlyCopy,
+	inspectCopyCommand,
+	LeftoverCopyRefusal,
 	quoteShellWord,
 	readBackingFileStamp,
 	windowsAttachmentScript,
@@ -223,6 +229,290 @@ function writeBlock(path: string, offset: number, fill: number): void {
 		closeSync(fd);
 	}
 }
+
+describe("read-only copies a killed restore left attached", () => {
+	test("hdiutil's list of attached images gives each image's devices and the folders its volumes are mounted at", () => {
+		const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>framework</key><string>671</string><key>images</key><array>
+<dict><key>autodiskmount</key><true/><key>image-path</key><string>/private/var/a/target/generation.sparseimage</string>
+<key>system-entities</key><array>
+<dict><key>content-hint</key><string>GUID_partition_scheme</string><key>dev-entry</key><string>/dev/disk7</string></dict>
+<dict><key>dev-entry</key><string>/dev/disk7s1</string><key>mount-point</key><string>/private/var/a/target/files</string></dict>
+</array></dict>
+<dict><key>image-path</key><string>/Users/me/R&amp;D &lt;copy&gt; &quot;new&quot; it&apos;s.dmg</string><key>system-entities</key><array>
+<dict><key>dev-entry</key><string>/dev/disk8</string></dict></array></dict>
+</array></dict></plist>`;
+
+		assert.deepEqual(attachedDiskImages(plist), [
+			{
+				imagePath: "/private/var/a/target/generation.sparseimage",
+				devices: ["/dev/disk7", "/dev/disk7s1"],
+				mountPoints: ["/private/var/a/target/files"],
+			},
+			{ imagePath: `/Users/me/R&D <copy> "new" it's.dmg`, devices: ["/dev/disk8"], mountPoints: [] },
+		]);
+	});
+
+	test("the command that detaches a copy Atomic left attached is each system's own", () => {
+		assert.equal(
+			detachCopyCommand("/state/copy/files", "/state/copy/generation.sparseimage", "darwin"),
+			"hdiutil detach /state/copy/files",
+		);
+		assert.equal(
+			detachCopyCommand("C:\\state\\copy\\files", "C:\\state\\copy\\generation.vhdx", "win32"),
+			"Dismount-DiskImage -ImagePath C:\\state\\copy\\generation.vhdx",
+		);
+		assert.equal(
+			detachCopyCommand("/state/my copy/files", "/state/my copy/generation.img", "linux"),
+			"sudo umount '/state/my copy/files'",
+		);
+	});
+
+	test("the command to look at what a refused leftover copy's folder holds changes nothing, on each system", () => {
+		assert.equal(
+			inspectCopyCommand("/state/copy/files", "/state/copy/generation.sparseimage", "darwin"),
+			"hdiutil info",
+		);
+		assert.equal(
+			inspectCopyCommand("C:\\state\\copy\\files", "C:\\state\\copy\\generation.vhdx", "win32"),
+			"Get-DiskImage -ImagePath C:\\state\\copy\\generation.vhdx | Get-Disk",
+		);
+		assert.equal(
+			inspectCopyCommand("/state/my copy/files", "/state/my copy/generation.img", "linux"),
+			"findmnt '/state/my copy/files'",
+		);
+	});
+
+	test("hdiutil's list says whether each image is attached writable, when its entry does", () => {
+		const plist = `<plist version="1.0"><dict><key>images</key><array>
+<dict><key>image-path</key><string>/a.sparseimage</string><key>system-entities</key><array></array><key>writeable</key><false/></dict>
+<dict><key>image-path</key><string>/b.sparseimage</string><key>system-entities</key><array></array><key>writeable</key><true/></dict>
+<dict><key>image-path</key><string>/c.sparseimage</string><key>system-entities</key><array></array></dict>
+</array></dict></plist>`;
+
+		assert.deepEqual(
+			attachedDiskImages(plist)?.map((image) => [image.imagePath, image.writeable]),
+			[
+				["/a.sparseimage", false],
+				["/b.sparseimage", true],
+				["/c.sparseimage", undefined],
+			],
+		);
+	});
+
+	test("hdiutil's list is read entry by entry: what an image's entry says is its own, spaces around values and all", () => {
+		const plist = `<plist><dict><key>images</key><array>
+<dict><key>system-entities</key><array></array><key>writeable</key><false/><key>image-path</key><string>/a.sparseimage</string></dict>
+<dict><key>image-path</key>
+	<string>/private/var/b/saved/generation.sparseimage</string>
+<key>system-entities</key><array>
+<dict><key>dev-entry</key>
+	<string>/dev/disk10</string><key>mount-point</key>
+	<string>/private/var/b/saved/files</string></dict></array></dict>
+<dict><key>image-alias</key><data>
+	AAEC
+	Aw==
+	</data><key>image-path</key><string>/c.sparseimage</string><key>since</key><date>2026-12-07T13:00:00Z</date><key>writeable</key><true/></dict>
+</array></dict></plist>`;
+
+		assert.deepEqual(attachedDiskImages(plist), [
+			{ imagePath: "/a.sparseimage", devices: [], mountPoints: [], writeable: false },
+			{
+				imagePath: "/private/var/b/saved/generation.sparseimage",
+				devices: ["/dev/disk10"],
+				mountPoints: ["/private/var/b/saved/files"],
+			},
+			{ imagePath: "/c.sparseimage", devices: [], mountPoints: [], writeable: true },
+		]);
+		assert.deepEqual(attachedDiskImages("<plist><dict><key>images</key><array/></dict></plist>"), []);
+	});
+
+	test("a listing hdiutil gives that can't be read in whole is no list of images", () => {
+		const listing = (entries: string) => `<plist><dict><key>images</key><array>${entries}</array></dict></plist>`;
+		const ours = "<dict><key>image-path</key><string>/a.sparseimage</string></dict>";
+
+		for (const [what, plist] of [
+			["a later entry that doesn't name its file", listing(`${ours}<dict><key>writeable</key><false/></dict>`)],
+			["an entry whose path isn't text", listing("<dict><key>image-path</key><integer>7</integer></dict>")],
+			["an entry whose path is data", listing("<dict><key>image-path</key><data>L2E=</data></dict>")],
+			[
+				"a mount point that is a date",
+				listing(
+					"<dict><key>image-path</key><string>/a</string><key>system-entities</key><array><dict><key>mount-point</key><date>2026-12-07T13:00:00Z</date></dict></array></dict>",
+				),
+			],
+			[
+				"a data that isn't base64",
+				listing(
+					"<dict><key>image-path</key><string>/a</string><key>image-alias</key><data>not base64!</data></dict>",
+				),
+			],
+			[
+				"a writeable that isn't true or false",
+				listing("<dict><key>image-path</key><string>/a</string><key>writeable</key><string>false</string></dict>"),
+			],
+			[
+				"a device that isn't text",
+				listing(
+					"<dict><key>image-path</key><string>/a</string><key>system-entities</key><array><dict><key>dev-entry</key><integer>9</integer></dict></array></dict>",
+				),
+			],
+			["an entry that isn't a dictionary", listing("<string>/a.sparseimage</string>")],
+			["a listing cut short", listing(ours).slice(0, -20)],
+			["no listing", "hdiutil: info failed - Resource busy"],
+		] as const) {
+			assert.equal(attachedDiskImages(plist), undefined, what);
+		}
+	});
+
+	test("a folder tree is removed only when its folder is ordinary, with nothing mounted at it", async () => {
+		const root = makeTempDir("atomic-unmounted-folder-");
+		mkdirSync(join(root, "plain"));
+		await assertUnmountedFolder(join(root, "plain"));
+		await assertUnmountedFolder(join(root, "missing"));
+		if (process.platform !== "win32") {
+			symlinkSync(join(root, "plain"), join(root, "link"));
+			await assert.rejects(assertUnmountedFolder(join(root, "link")), /isn't a plain folder/u);
+		}
+		// A folder that can't be looked at is never taken for a missing one.
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			mkdirSync(join(root, "closed/inner"), { recursive: true });
+			chmodSync(join(root, "closed"), 0o000);
+			try {
+				await assert.rejects(assertUnmountedFolder(join(root, "closed/inner")), (error: NodeJS.ErrnoException) => {
+					return error.code === "EACCES";
+				});
+			} finally {
+				chmodSync(join(root, "closed"), 0o755);
+			}
+		}
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"a copy hdiutil lists as attached writable, without saying, or in a listing Atomic can't read in whole, is left attached and only to be looked at",
+		async () => {
+			const root = makeTempDir("atomic-macos-writable-");
+			const folder = join(root, "copy", "files");
+			mkdirSync(folder, { recursive: true });
+			const image = join(root, "copy", "generation.sparseimage");
+			writeFileSync(image, "");
+			const listed = join(realpathSync(join(root, "copy")), "generation.sparseimage");
+			const bin = join(root, "bin");
+			mkdirSync(bin);
+			const log = join(root, "hdiutil.log");
+			const listing = join(root, "info.plist");
+			writeFileSync(log, "");
+			// A stand-in hdiutil: `info` prints the listing a case sets, and every call is logged.
+			writeFileSync(
+				join(bin, "hdiutil"),
+				`#!/bin/sh\necho "$@" >> ${quoteShellWord(log)}\nif [ "$1" = info ]; then cat ${quoteShellWord(listing)}; fi\nexit 0\n`,
+			);
+			chmodSync(join(bin, "hdiutil"), 0o755);
+			const ours = (writeable: string) =>
+				`<dict><key>image-path</key><string>${listed}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk9</string></dict></array>${writeable}</dict>`;
+			const listingOf = (...entries: string[]) =>
+				`<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array>${entries.join("")}</array></dict></plist>`;
+			const readOnly = "<key>writeable</key><false/>";
+			const previousPath = process.env.PATH;
+			process.env.PATH = `${bin}${delimiter}${previousPath ?? ""}`;
+			try {
+				for (const [entries, refusal] of [
+					[[ours("<key>writeable</key><true/>")], /is attached writable, not as a read-only copy/u],
+					[[ours("")], /can't be checked/u],
+					// What a later entry that doesn't name its file says is not this copy's.
+					[[ours(""), `<dict>${readOnly}</dict>`], /can't be checked/u],
+					[[ours(readOnly), ours(readOnly)], /can't be checked/u],
+					[[ours(readOnly), "<dict><key>image-path</key><integer>7</integer></dict>"], /can't be checked/u],
+				] as const) {
+					writeFileSync(listing, listingOf(...entries));
+					await assert.rejects(
+						detachLeftoverReadOnlyCopy(folder, image, "apfs-sparseimage"),
+						(error: unknown) =>
+							error instanceof LeftoverCopyRefusal && !error.detachable && refusal.test(error.message),
+					);
+				}
+				assert.doesNotMatch(readFileSync(log, "utf8"), /detach/u, "nothing was detached");
+				writeFileSync(listing, listingOf(ours(readOnly)));
+				assert.equal(await detachLeftoverReadOnlyCopy(folder, image, "apfs-sparseimage"), true);
+				assert.match(readFileSync(log, "utf8"), /^detach \/dev\/disk9$/mu);
+			} finally {
+				process.env.PATH = previousPath;
+			}
+		},
+	);
+
+	test.skipIf(process.platform !== "darwin")(
+		"on macOS the named copy is detached, and a folder holding another image is left as it is",
+		async () => {
+			const root = makeTempDir("atomic-macos-leftover-");
+			const controller = createDefaultMountController("darwin");
+			const ours = join(root, "copy", "generation.sparseimage");
+			const other = join(root, "other.sparseimage");
+			mkdirSync(join(root, "copy", "files"), { recursive: true });
+			await controller.createImage!({ imagePath: ours, sizeBytes: 64 * 1024 * 1024, format: "apfs-sparseimage" });
+			await controller.createImage!({ imagePath: other, sizeBytes: 64 * 1024 * 1024, format: "apfs-sparseimage" });
+			const folder = join(root, "copy", "files");
+
+			// As a killed restore leaves it: the copy attached read-only, nobody left to detach it.
+			const detachOurs = (await attachImageReadOnly(ours, "apfs-sparseimage", folder)).detach;
+			cleanups.push(() => detachOurs().catch(() => {}));
+			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "apfs-sparseimage"), true);
+			assert.equal(
+				attachedDiskImages(spawnSync("hdiutil", ["info", "-plist"], { encoding: "utf8" }).stdout)?.some(
+					(image) => image.imagePath === realpathSync.native(ours),
+				),
+				false,
+			);
+			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "apfs-sparseimage"), false, "nothing left");
+
+			const detachOther = (await attachImageReadOnly(other, "apfs-sparseimage", folder)).detach;
+			cleanups.push(() => detachOther().catch(() => {}));
+			await assert.rejects(detachLeftoverReadOnlyCopy(folder, ours, "apfs-sparseimage"), /leaves it attached/u);
+			await assert.rejects(assertUnmountedFolder(folder), /has something mounted at it/u);
+		},
+		120_000,
+	);
+
+	test.skipIf(!isElevatedWindows())(
+		"on Windows the named copy is detached, and nothing else is",
+		{ timeout: 180_000 },
+		async () => {
+			const root = makeTempDir("atomic-windows-leftover-");
+			const controller = createDefaultMountController("win32");
+			const ours = join(root, "copy", "generation.vhdx");
+			mkdirSync(join(root, "copy", "files"), { recursive: true });
+			await controller.createImage!({ imagePath: ours, sizeBytes: 1024 ** 3, format: "vhdx-ntfs" });
+			const folder = join(root, "copy", "files");
+			const attached = () =>
+				spawnSync(
+					"powershell.exe",
+					["-NoProfile", "-Command", "[string](Get-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE).Attached"],
+					{ encoding: "utf8", env: windowsPowerShellEnvironment({ ...process.env, ATOMIC_TEST_IMAGE: ours }) },
+				).stdout.trim();
+
+			const detachOurs = (await attachImageReadOnly(ours, "vhdx-ntfs", folder)).detach;
+			cleanups.push(() => detachOurs().catch(() => {}));
+			assert.equal(attached(), "True");
+			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "vhdx-ntfs"), true);
+			assert.equal(attached(), "False");
+			assert.equal(await detachLeftoverReadOnlyCopy(folder, ours, "vhdx-ntfs"), false, "nothing left");
+
+			// Attached writable, the image isn't a copy a restore attached: it is left attached.
+			const powershell = (command: string) =>
+				spawnSync("powershell.exe", ["-NoProfile", "-Command", command], {
+					encoding: "utf8",
+					env: windowsPowerShellEnvironment({ ...process.env, ATOMIC_TEST_IMAGE: ours }),
+				});
+			const mounted = powershell("Mount-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE -NoDriveLetter | Out-Null");
+			assert.equal(mounted.status, 0, mounted.stderr);
+			cleanups.push(async () => {
+				powershell("Dismount-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE | Out-Null");
+			});
+			await assert.rejects(detachLeftoverReadOnlyCopy(folder, ours, "vhdx-ntfs"), /attached writable/u);
+			assert.equal(attached(), "True");
+		},
+	);
+});
 
 describe("worktree images on macOS", () => {
 	test.skipIf(process.platform !== "darwin")(

@@ -410,10 +410,13 @@ export function createRpcCommandHandler({
 			succeeded = worked(result);
 			return { ran: true, result };
 		} finally {
+			// A fork that restores files replaced the session with one in the same worktree: the worktree as that session
+			// sees it decides, and a worktree left unmounted holds watching stopped for it.
+			const current = getSession();
 			const mounted = worktree.tellsMount
-				? await seesWorktreeMountedSoon(session)
+				? await seesWorktreeMountedSoon(current)
 				: command !== "release" && succeeded;
-			if (!mounted) unmountedWithGitWatchingPaused = { session };
+			if (!mounted) unmountedWithGitWatchingPaused = { session: current };
 			snapshotCommandsPausing -= 1;
 			resumeGitWatchingIfFree();
 		}
@@ -547,6 +550,18 @@ export function createRpcCommandHandler({
 		await fallbackShortcutKeybindings.reloadAsync();
 		return fallbackShortcutKeybindings.getEffectiveConfig();
 	};
+	/**
+	 * Restoring files saves the worktree before and after, and on macOS and Windows those saves detach it, so the restore
+	 * runs as a save does ({@link withGitWatchingPaused}): the session's git watching stops while it runs, and starts
+	 * again once the worktree is mounted again, or, with a controller that can't say, once the restore `worked`.
+	 */
+	const whileRestoringFiles = async <T>(
+		restoreFiles: boolean | undefined,
+		run: () => Promise<T>,
+		worked?: (result: T) => boolean,
+	): Promise<T> =>
+		restoreFiles === true ? await withGitWatchingPaused(getSession(), "save", run, worked) : await run();
+
 	const runCommand = async (
 		command: EngineRpcCommand,
 		phase?: SessionLoadPhase,
@@ -1359,7 +1374,9 @@ export function createRpcCommandHandler({
 			case "restore_files": {
 				try {
 					// A refused save names what an RPC client can send.
-					const report = await session.snapshots.restoreFiles({ generation: command.generation, surface: "rpc" });
+					const report = await whileRestoringFiles(true, () =>
+						session.snapshots.restoreFiles({ generation: command.generation, surface: "rpc" }),
+					);
 					return createRpcSuccessResponse(id, "restore_files", report);
 				} catch (error) {
 					return createRpcErrorResponse(id, "restore_files", formatRpcErrorMessage(error), error);
@@ -1530,9 +1547,14 @@ export function createRpcCommandHandler({
 			}
 
 			case "fork": {
-				const result = await runtimeHost.fork(
-					command.entryId,
-					command.restoreFiles === true ? { restoreFiles: true, surface: "rpc" } : undefined,
+				const result = await whileRestoringFiles(
+					command.restoreFiles,
+					() =>
+						runtimeHost.fork(
+							command.entryId,
+							command.restoreFiles === true ? { restoreFiles: true, surface: "rpc" } : undefined,
+						),
+					(forked) => forked.filesRestoreError === undefined,
 				);
 				if (!result.cancelled) {
 					await rebindSession();
@@ -1699,9 +1721,14 @@ export function createRpcCommandHandler({
 			}
 
 			case "navigate_tree": {
-				const result = await session.navigateTree(
-					command.targetId,
-					command.options?.restoreFiles === true ? { ...command.options, surface: "rpc" } : command.options,
+				const result = await whileRestoringFiles(
+					command.options?.restoreFiles,
+					() =>
+						session.navigateTree(
+							command.targetId,
+							command.options?.restoreFiles === true ? { ...command.options, surface: "rpc" } : command.options,
+						),
+					(moved) => moved.filesRestoreError === undefined,
 				);
 				return createRpcSuccessResponse(id, "navigate_tree", {
 					cancelled: result.cancelled,

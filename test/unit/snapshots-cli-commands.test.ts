@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import {
+	chmodSync,
 	closeSync,
 	copyFileSync,
 	existsSync,
@@ -40,6 +41,11 @@ import {
 	snapshotStatus,
 	WORKTREE_NOT_SET_UP,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	resolveWorktreeStateDir,
+	tempOwnerTag,
+	writeChainMarker,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
 import { createMockMount } from "../helpers/snapshot-image-fixtures.js";
 import { type StandInMountHelper, startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
@@ -628,6 +634,89 @@ describe("atomic snapshots on, off and storage", () => {
 });
 
 describe("atomic snapshots status", () => {
+	test("in a worktree, a read-only copy a killed restore left that can't be detached is named with how to see what is there", async () => {
+		const ws = newWorkspace("atomic-cli-status-leftover-");
+		const env = { ...ws.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl };
+		const { stateDir } = await resolveWorktreeStateDir(ws.imageDir, ws.cwd);
+		await writeChainMarker(stateDir, {
+			version: 2,
+			chain: "c1",
+			generation: 1,
+			snapshotId: "s1",
+			baseId: "b",
+			baseRawSha256: "a".repeat(64),
+			manifestSha256: "",
+			imagePath: join(ws.imageDir, "worktree.img"),
+		} as Parameters<typeof writeChainMarker>[1]);
+		const tag = await tempOwnerTag();
+		// A dead restore's copy whose folder isn't a plain folder any more: Atomic won't detach it.
+		const copyDir = join(stateDir, `.atomic-restore-files-2147483640-${tag}-AbCdEf`, "target");
+		mkdirSync(copyDir, { recursive: true });
+		writeFileSync(join(copyDir, "files"), "not a folder");
+		// Another dead restore's, whose record names no image: the record is ignored, and nothing is attached there.
+		const unrecorded = join(stateDir, `.atomic-restore-files-2147483641-${tag}-AbCdEf`);
+		mkdirSync(join(unrecorded, "target"), { recursive: true });
+		writeFileSync(
+			join(unrecorded, "target", "copy.json"),
+			JSON.stringify({ version: 1, format: "xfs-raw", imagePath: 5, folder: join(unrecorded, "target", "files") }),
+		);
+
+		const status = await cli(ws, ["status"], { env });
+		const statusJson = json<{ leftoverCopies: { folder: string; detached: boolean; problem?: string }[] }>(
+			await cli(ws, ["status", "--json"], { env }),
+		);
+
+		const line = status.out.find((text) => text.startsWith("A stopped restore of files left a read-only copy"));
+		assert.ok(line, status.out.join("\n"));
+		assert.ok(
+			line.startsWith(`A stopped restore of files left a read-only copy attached at "${join(copyDir, "files")}": `),
+		);
+		// A folder that isn't a plain folder isn't the restore's copy: the line says how to look, not how to detach.
+		assert.match(line, /To see what is attached there, run `/u);
+		assert.doesNotMatch(line, /To detach it/u);
+		assert.deepEqual(
+			statusJson.leftoverCopies.map((copy) => ({ folder: copy.folder, detached: copy.detached })),
+			[{ folder: join(copyDir, "files"), detached: false }],
+		);
+		assert.match(statusJson.leftoverCopies[0]?.problem ?? "", /To see what is attached there, run `/u);
+		assert.equal(existsSync(copyDir), true, "the copy's folder stays");
+		assert.equal(existsSync(unrecorded), false, "a folder with nothing attached goes");
+	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"in a worktree, status still answers when what a killed restore left can't be removed",
+		async () => {
+			const ws = newWorkspace("atomic-cli-status-leftover-locked-");
+			const env = { ...ws.env, ATOMIC_SNAPSHOTS: "1", ATOMIC_SNAPSHOTS_STORAGE: ws.storageUrl };
+			const { stateDir } = await resolveWorktreeStateDir(ws.imageDir, ws.cwd);
+			await writeChainMarker(stateDir, {
+				version: 2,
+				chain: "c1",
+				generation: 1,
+				snapshotId: "s1",
+				baseId: "b",
+				baseRawSha256: "a".repeat(64),
+				manifestSha256: "",
+				imagePath: join(ws.imageDir, "worktree.img"),
+			} as Parameters<typeof writeChainMarker>[1]);
+			const locked = join(stateDir, `.atomic-restore-files-2147483640-${await tempOwnerTag()}-AbCdEf`, "locked");
+			mkdirSync(locked, { recursive: true });
+			writeFileSync(join(locked, "file"), "stays");
+			chmodSync(locked, 0o555);
+
+			try {
+				const status = await cli(ws, ["status"], { env });
+				const statusJson = await cli(ws, ["status", "--json"], { env });
+
+				assert.equal(status.code, 0, status.err.join("\n"));
+				assert.equal(statusJson.code, 0, statusJson.err.join("\n"));
+				assert.deepEqual(json<{ leftoverCopies: unknown[] }>(statusJson).leftoverCopies, []);
+			} finally {
+				chmodSync(locked, 0o755);
+			}
+		},
+	);
+
 	test("with nothing configured reports snapshots off with every default and exits 0", async () => {
 		const ws = newWorkspace("atomic-cli-status-default-");
 		const env = {};
@@ -698,6 +787,7 @@ describe("atomic snapshots status", () => {
 			check: null,
 			checkError: null,
 			mountCheck: null,
+			leftoverCopies: [],
 		});
 	});
 

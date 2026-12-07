@@ -73,7 +73,6 @@ export {
 	sha256FdStreaming,
 	sha256FileStreaming,
 } from "./compression.js";
-export { inPlaceFilesSupported } from "./files-in-place.js";
 export {
 	checkpointSnapshotBase,
 	detachSnapshotImage,
@@ -188,8 +187,10 @@ export {
 } from "./restore.js";
 export {
 	beginRestoreFiles,
+	detachLeftoverRestoreCopies,
 	forgetInterruptedRestoreFiles,
 	interruptedRestoreFiles,
+	type LeftoverRestoreCopy,
 	type PendingRestoreFiles,
 	restoreFilesInPlace,
 } from "./restore-files.js";

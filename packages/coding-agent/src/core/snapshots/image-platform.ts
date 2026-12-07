@@ -4294,14 +4294,16 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 	return false;
 }
 
+/** Whether `value` is a dictionary `parsePlistXml` read: the only value it gives without a prototype. */
 function isPlistDict(value: unknown): value is Readonly<Record<string, unknown>> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
+	return typeof value === "object" && value !== null && Object.getPrototypeOf(value) === null;
 }
 
 /**
  * The value of an XML property list (`<plist>` with `dict`, `array`, `key`, `string`, `data`, `date`, `integer`,
  * `real`, `true` and `false`), or `undefined` when it isn't one, in whole: an unknown element, a stray text or tag, a
- * key given twice in one dictionary, or a document that ends early. Dictionaries have no prototype.
+ * key given twice in one dictionary, a `data` that isn't base64 or a `date` that isn't one, or a document that ends
+ * early. Only a `string` is a string: a `data` is its bytes, a `date` a `Date`. Dictionaries have no prototype.
  */
 export function parsePlistXml(xml: string): unknown {
 	const body = xml.replace(/^\s*<\?xml[^>]*\?>/u, "").replace(/<!DOCTYPE[^>]*>/u, "");
@@ -4380,9 +4382,19 @@ export function parsePlistXml(xml: string): unknown {
 				}
 			}
 			case "string":
-			case "data":
-			case "date":
 				return empty ? "" : textUntil(name);
+			case "data": {
+				const base64 = (empty ? "" : textUntil(name)).replace(/\s+/gu, "");
+				if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(base64)) {
+					throw new Error("bad <data>");
+				}
+				return new Uint8Array(Buffer.from(base64, "base64"));
+			}
+			case "date": {
+				const date = new Date(empty ? Number.NaN : textUntil(name));
+				if (Number.isNaN(date.getTime())) throw new Error("bad <date>");
+				return date;
+			}
 			case "integer":
 			case "real": {
 				const number = Number(empty ? Number.NaN : textUntil(name));
@@ -4897,42 +4909,261 @@ function unescapeMountInfoPath(path: string): string {
 	return path.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 }
 
+/** One disk image `hdiutil info -plist` lists as attached (see `attachedDiskImages`). */
+export interface AttachedDiskImage {
+	readonly imagePath: string;
+	/** Its devices, the whole disk first. */
+	readonly devices: string[];
+	/** The folders its volumes are mounted at. */
+	readonly mountPoints: string[];
+	/** Its own `writeable`, when its entry says it. */
+	readonly writeable?: boolean;
+}
+
 /**
- * Detaches the read-only copy of `imagePath` still attached at `folder` (`attachImageReadOnly` attached it there, and
- * the process that did ended before it could detach it). Linux only. Nothing happens when nothing is attached there;
- * anything else attached there, or a `folder` that is a link, is refused rather than detached.
+ * The disk images `hdiutil info -plist` lists as attached, each read from its own entry in `images`: `image-path`, the
+ * `dev-entry` and `mount-point` of each of its `system-entities`, and `writeable`. `undefined` when the listing isn't
+ * one Atomic can read in whole: not a property list, an entry that doesn't name its file, or a value of the wrong kind.
  */
-export async function detachLeftoverReadOnlyCopy(folder: string, imagePath: string): Promise<void> {
+export function attachedDiskImages(plist: string): AttachedDiskImage[] | undefined {
+	const listing = parsePlistXml(plist);
+	const images = isPlistDict(listing) && Object.hasOwn(listing, "images") ? listing.images : undefined;
+	if (!Array.isArray(images)) return undefined;
+	const read: AttachedDiskImage[] = [];
+	for (const image of images) {
+		if (!isPlistDict(image)) return undefined;
+		const imagePath = Object.hasOwn(image, "image-path") ? image["image-path"] : undefined;
+		const entities = Object.hasOwn(image, "system-entities") ? image["system-entities"] : [];
+		const writeable = Object.hasOwn(image, "writeable") ? image.writeable : undefined;
+		if (typeof imagePath !== "string" || imagePath === "" || !Array.isArray(entities)) return undefined;
+		if (writeable !== undefined && typeof writeable !== "boolean") return undefined;
+		const devices: string[] = [];
+		const mountPoints: string[] = [];
+		for (const entity of entities) {
+			if (!isPlistDict(entity)) return undefined;
+			for (const [key, into] of [
+				["dev-entry", devices],
+				["mount-point", mountPoints],
+			] as const) {
+				if (!Object.hasOwn(entity, key)) continue;
+				const value = entity[key];
+				if (typeof value !== "string") return undefined;
+				into.push(value);
+			}
+		}
+		read.push({ imagePath, devices, mountPoints, ...(writeable !== undefined ? { writeable } : {}) });
+	}
+	return read;
+}
+
+/**
+ * Why `detachLeftoverReadOnlyCopy` left something attached. `detachable` only when it is the restore's own read-only
+ * copy, identified as such, that couldn't be detached: then detaching it by hand is the way out. Anything else (another
+ * image, a writable attach, a state that can't be read) is only to be looked at.
+ */
+export class LeftoverCopyRefusal extends Error {
+	readonly detachable: boolean;
+
+	constructor(message: string, detachable: boolean) {
+		super(message);
+		this.name = "LeftoverCopyRefusal";
+		this.detachable = detachable;
+	}
+}
+
+/** The command a person runs to see what is attached at `folder`, or as `imagePath`, without changing anything. */
+export function inspectCopyCommand(
+	folder: string,
+	imagePath: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	if (platform === "darwin") return "hdiutil info";
+	if (platform === "win32") return `Get-DiskImage -ImagePath ${quoteShellWord(imagePath, platform)} | Get-Disk`;
+	return `findmnt ${quoteShellWord(folder, platform)}`;
+}
+
+/** The command a person runs to detach a copy Atomic left attached at `folder` from `imagePath`. */
+export function detachCopyCommand(
+	folder: string,
+	imagePath: string,
+	platform: NodeJS.Platform = process.platform,
+): string {
+	if (platform === "darwin") return `hdiutil detach ${quoteShellWord(folder, platform)}`;
+	if (platform === "win32") return `Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, platform)}`;
+	return `sudo umount ${quoteShellWord(folder, platform)}`;
+}
+
+/**
+ * PowerShell that detaches a read-only copy a restore of files attached at `folder` on Windows: checks again that the
+ * image has one record, attached, on one disk Windows reports read-only (`WRITABLE`, exit 3, or `UNVERIFIED`, exit 4,
+ * otherwise, and nothing changes; any other failure of that check fails before `VERIFIED` is printed), prints
+ * `VERIFIED`, removes the folder's mount of that disk, detaches the image, and fails unless Windows then reports the
+ * image detached. Only the copy's own disk is touched.
+ */
+function windowsDetachCopyScript(imagePath: string, folder: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$img = ${powershellLiteral(imagePath)}`,
+		`$mp = ${powershellLiteral(windowsFolder(folder))}`,
+		// Checked again here, right before anything changes: one image record, attached, on one disk Windows reports
+		// read-only.
+		"$imgs = @(Get-DiskImage -ImagePath $img)",
+		"if ($imgs.Count -ne 1 -or $imgs[0].Attached -isnot [bool] -or -not $imgs[0].Attached) { Write-Output 'UNVERIFIED'; exit 4 }",
+		"$disks = @($imgs[0] | Get-Disk)",
+		"if ($disks.Count -ne 1 -or $disks[0].IsReadOnly -isnot [bool]) { Write-Output 'UNVERIFIED'; exit 4 }",
+		"if (-not $disks[0].IsReadOnly) { Write-Output 'WRITABLE'; exit 3 }",
+		// From here on it is the copy, attached read-only: a failure says so with `VERIFIED` before it.
+		"Write-Output 'VERIFIED'",
+		"foreach ($part in @(Get-Partition -DiskNumber $disks[0].Number -ErrorAction SilentlyContinue)) { if (@($part.AccessPaths) -icontains $mp) { Remove-PartitionAccessPath -InputObject $part -AccessPath $mp -ErrorAction SilentlyContinue } }",
+		"Dismount-DiskImage -ImagePath $img | Out-Null",
+		// Detached only when Windows says so of the image itself.
+		"$after = (Get-DiskImage -ImagePath $img).Attached",
+		"if ($after -isnot [bool] -or $after) { throw ('The copy is still attached, or Windows does not say it is detached: ' + $img) }",
+	].join("; ");
+}
+
+/**
+ * Detaches the read-only copy of `imagePath` that `attachImageReadOnly` attached at `folder` and that is still
+ * attached because the process that attached it ended first. Returns whether it detached one; nothing happens when
+ * nothing is attached there. Anything else attached there, or a `folder` that is a link, is refused (an error saying
+ * so) rather than detached:
+ *
+ * - Linux: exactly one read-only file system mounted at the folder, from a loop device backed by `imagePath`.
+ * - macOS: `hdiutil info` shows `imagePath` attached once, read-only (`writeable` false), and nothing else is mounted
+ *   at the folder.
+ * - Windows: Windows lists `imagePath` as attached, read-only; the folder's mount of it is removed, then the image
+ *   detached, and Windows must then list it as detached. A state Windows doesn't report as true or false is refused.
+ */
+export async function detachLeftoverReadOnlyCopy(
+	folder: string,
+	imagePath: string,
+	format: WorktreeImageFormat,
+): Promise<boolean> {
 	// Only a folder that isn't there is nothing to detach: one that can't be looked at may hold a copy.
 	const here = await lstat(folder).catch((error: NodeJS.ErrnoException) => {
 		if (error.code === "ENOENT") return undefined;
 		throw error;
 	});
-	if (here === undefined) return;
-	if (!here.isDirectory()) throw new Error(`"${folder}" isn't a folder, so Atomic leaves it as it is.`);
+	if (here === undefined) return false;
+	const refuse = (what: string, detachable = false): never => {
+		throw new LeftoverCopyRefusal(`"${folder}" ${what}, so Atomic leaves it attached.`, detachable);
+	};
+	if (!here.isDirectory()) refuse("isn't a plain folder");
+	const image = await lstat(imagePath).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return undefined;
+		throw error;
+	});
+	if (image !== undefined && !image.isFile()) refuse(`has a link, not a copy file, at "${imagePath}" beside it`);
 	const mountPoint = join(await realpath(dirname(folder)), basename(folder));
+	const expectedImage = join(await realpath(dirname(imagePath)), basename(imagePath));
+	if (format === "apfs-sparseimage") {
+		const info = await runCommandAsync("hdiutil", ["info", "-plist"]);
+		if (info.exitCode !== 0) refuse(`can't be checked (hdiutil info: ${info.stderr.trim() || info.stdout.trim()})`);
+		const images =
+			attachedDiskImages(info.stdout) ?? refuse("can't be checked (hdiutil info lists something Atomic can't read)");
+		const matches = images.filter(
+			(attached) => attached.imagePath === imagePath || attached.imagePath === expectedImage,
+		);
+		const other = images.find(
+			(attached) =>
+				!matches.includes(attached) &&
+				(attached.mountPoints.includes(mountPoint) || attached.mountPoints.includes(folder)),
+		);
+		if (other !== undefined) refuse(`holds "${other.imagePath}", not the copy a restore attached there`);
+		if (matches.length === 0) return false;
+		if (matches.length > 1) refuse("can't be checked (hdiutil lists the copy attached more than once)");
+		const ours = matches[0]!;
+		// A copy a restore attached is read-only; one attached writable is something else, left as it is.
+		if (ours.writeable === true) refuse("is attached writable, not as a read-only copy");
+		if (ours.writeable !== false) refuse("can't be checked (hdiutil doesn't say whether it is attached read-only)");
+		// The whole disk, so every volume of the copy goes.
+		const device = ours.devices[0] ?? ours.mountPoints[0];
+		if (device === undefined) refuse("shows the copy attached without a device to detach");
+		const detached = await runCommandAsync("hdiutil", ["detach", device!]);
+		if (detached.exitCode !== 0) {
+			const forced = await runCommandAsync("hdiutil", ["detach", "-force", device!]);
+			if (forced.exitCode !== 0) {
+				refuse(`couldn't be detached (${forced.stderr.trim() || forced.stdout.trim()})`, true);
+			}
+		}
+		return true;
+	}
+	if (format === "vhdx-ntfs") {
+		const powershell = (script: string) =>
+			runCommandAsync("powershell.exe", [
+				"-NoProfile",
+				"-NonInteractive",
+				"-ExecutionPolicy",
+				"Bypass",
+				"-Command",
+				script,
+			]);
+		// A lookup that fails is not "not attached": only a definite answer counts.
+		const state = await powershell(
+			`$ErrorActionPreference = 'Stop'; $img = ${powershellLiteral(imagePath)}; if (-not (Test-Path -LiteralPath $img)) { 'MISSING' } else { $a = (Get-DiskImage -ImagePath $img).Attached; if ($a -isnot [bool]) { 'UNKNOWN' } elseif (-not $a) { 'DETACHED' } elseif ((Get-DiskImage -ImagePath $img | Get-Disk).IsReadOnly -eq $true) { 'ATTACHED' } else { 'WRITABLE' } }`,
+		);
+		const answer = state.stdout.trim().split(/\r?\n/u).at(-1);
+		// A copy a restore attached is read-only; one attached writable is something else, left as it is.
+		if (state.exitCode === 0 && answer === "WRITABLE") refuse("is attached writable, not as a read-only copy");
+		if (state.exitCode !== 0 || (answer !== "ATTACHED" && answer !== "DETACHED" && answer !== "MISSING")) {
+			refuse(`can't be checked (${state.stderr.trim() || state.stdout.trim() || `exit ${state.exitCode}`})`);
+		}
+		if (answer !== "ATTACHED") return false;
+		const detached = await powershell(windowsDetachCopyScript(imagePath, folder));
+		const said = detached.stdout.trim().split(/\r?\n/u);
+		if (detached.exitCode === 3 && said.at(-1) === "WRITABLE")
+			refuse("is attached writable, not as a read-only copy");
+		if (detached.exitCode !== 0 && !said.includes("VERIFIED")) {
+			// The check before anything changed didn't finish: nothing is known to be the copy.
+			refuse(
+				`can't be checked (${detached.exitCode === 4 ? "Windows doesn't say plainly that it is the copy, attached read-only" : detached.stderr.trim() || detached.stdout.trim() || `exit ${detached.exitCode}`})`,
+			);
+		}
+		if (detached.exitCode !== 0) {
+			refuse(`couldn't be detached (${detached.stderr.trim() || detached.stdout.trim()})`, true);
+		}
+		return true;
+	}
 	const mounts = (await readFile("/proc/self/mountinfo", "utf8"))
 		.split("\n")
 		.map((line) => line.split(" "))
 		.filter((fields) => fields.length > 4 && unescapeMountInfoPath(fields[4]!) === mountPoint);
-	if (mounts.length === 0) return;
-	const refuse = (what: string): never => {
-		throw new Error(`"${folder}" ${what}, so Atomic leaves it attached.`);
-	};
+	if (mounts.length === 0) return false;
 	if (mounts.length > 1) refuse("has more than one file system mounted on it");
 	const mount = mounts[0]!;
 	if (!mount[5]!.split(",").includes("ro")) refuse("is mounted writable, not as a read-only copy");
 	const source = mount[mount.indexOf("-") + 2] ?? "";
 	const loop = /^\/dev\/(loop\d+)$/u.exec(source)?.[1];
 	if (loop === undefined) refuse(`holds "${source}", not a restore's copy`);
-	const image = await lstat(imagePath).catch(() => undefined);
-	if (image?.isFile() !== true) refuse(`has no copy file "${imagePath}" beside it`);
-	const expected = join(await realpath(dirname(imagePath)), basename(imagePath));
+	if (image === undefined) refuse(`has no copy file "${imagePath}" beside it`);
 	const backing = (await readFile(`/sys/block/${loop}/loop/backing_file`, "utf8").catch(() => "")).trim();
-	if (backing !== expected && backing !== `${expected} (deleted)`) {
+	if (backing !== expectedImage && backing !== `${expectedImage} (deleted)`) {
 		refuse(`holds "${backing || source}", not the copy "${imagePath}" a restore attached there`);
 	}
-	await runLinuxPrivileged("umount", [mountPoint], `detach the read-only copy left at "${folder}"`);
+	await runLinuxPrivileged("umount", [mountPoint], `detach the read-only copy left at "${folder}"`).catch(
+		(error: unknown) =>
+			refuse(`couldn't be detached (${error instanceof Error ? error.message : String(error)})`, true),
+	);
+	return true;
+}
+
+/**
+ * Throws unless `folder` is missing or an ordinary folder with nothing mounted at it: not a link or other reparse
+ * point, on the same volume as the folder holding it. Checked right before a folder tree is removed, so a removal never
+ * reaches into a mount, whatever a lookup of attached images said.
+ */
+export async function assertUnmountedFolder(folder: string): Promise<void> {
+	const here = await lstat(folder).catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT") return undefined;
+		throw error;
+	});
+	if (here === undefined) return;
+	if (!here.isDirectory())
+		throw new Error(`"${folder}" isn't a plain folder (a link or mount point), so Atomic leaves it.`);
+	const [followed, parent] = await Promise.all([stat(folder), stat(dirname(folder))]);
+	if (followed.dev !== parent.dev || followed.ino !== here.ino) {
+		throw new Error(`"${folder}" has something mounted at it, so Atomic leaves it.`);
+	}
 }
 
 /** `name (pid N)` for each `HOLDER<tab><pid><tab><name>` line, one per process (the first name found for it). */
@@ -7051,7 +7282,53 @@ function errorCodeOf(error: unknown): string | undefined {
  * account may inspect are seen: not other accounts' (root's services, other users; unless this runs as root), nor
  * ones that hide their details (see `linuxProcessUsesDevice`).
  */
-export async function programsUsingWorktree(mountPoint: string): Promise<string[]> {
+export async function programsUsingWorktree(mountPoint: string, heldFiles: readonly string[] = []): Promise<string[]> {
+	if (process.platform === "darwin") return await macOsProgramsUsingWorktree(mountPoint);
+	if (process.platform === "win32") return await windowsProgramsUsingWorktree(mountPoint, heldFiles);
+	return await linuxProgramsUsingWorktree(mountPoint);
+}
+
+/**
+ * On macOS, from `lsof`: every process with a file of the volume at `mountPoint` open, including its current folder
+ * and program. A run that fails is an error, not "no programs".
+ */
+async function macOsProgramsUsingWorktree(mountPoint: string): Promise<string[]> {
+	const lsof = await runCommandAsync("/usr/sbin/lsof", ["-F", "pc", "+f", "--", mountPoint], { cwd: "/" });
+	// lsof exits with 1 when nothing has a file there open.
+	if (lsof.exitCode !== 0 && !(lsof.exitCode === 1 && lsof.stdout.trim() === "")) {
+		throw new Error(
+			`lsof couldn't list the programs using "${mountPoint}": ${lsof.stderr.trim() || lsof.stdout.trim()}`,
+		);
+	}
+	return holdersOutside(lsofHolders(lsof.stdout, Number.POSITIVE_INFINITY), await sessionProcessIds());
+}
+
+/**
+ * On Windows: processes whose program is inside the volume at `mountPoint`, and the ones the Restart Manager finds
+ * holding its most recently written files or any of `heldFiles` (the files a restore just moved out of the way).
+ * Windows itself refuses to move or remove a file a program opened without sharing deletion.
+ */
+async function windowsProgramsUsingWorktree(mountPoint: string, heldFiles: readonly string[]): Promise<string[]> {
+	const mp = mountPoint.endsWith("\\") ? mountPoint : `${mountPoint}\\`;
+	const script = [
+		"$ErrorActionPreference = 'Stop'",
+		`$mp = ${powershellLiteral(mp)}`,
+		`Add-Type -TypeDefinition ${powershellLiteral(WINDOWS_VOLUME_HELPER_SOURCE)}`,
+		"$found = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($mp, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [string]$_.ProcessId + [char]9 + $_.Name })",
+		`$files = @([AtomicWorktreeVolume]::RecentFiles($mp.TrimEnd('\\'), 1000)) + @(${heldFiles.length === 0 ? "" : heldFiles.map(powershellLiteral).join(", ")})`,
+		"$found += @([AtomicWorktreeVolume]::Holders([string[]]$files))",
+		"$found | Select-Object -Unique | ForEach-Object { 'HOLDER' + [char]9 + $_ }",
+	].join("; ");
+	const result = await runCommandAsync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]);
+	if (result.exitCode !== 0) {
+		throw new Error(
+			`Atomic couldn't list the programs using "${mountPoint}": ${result.stderr.trim() || result.stdout.trim()}`,
+		);
+	}
+	return holdersOutside(windowsHolders(result.stdout), await sessionProcessIds());
+}
+
+async function linuxProgramsUsingWorktree(mountPoint: string): Promise<string[]> {
 	const dev = (await stat(mountPoint)).dev;
 	// `/proc/<pid>/maps` names a device as hexadecimal major:minor.
 	const major = ((dev >>> 8) & 0xfff) | (Math.floor(dev / 2 ** 32) & ~0xfff);

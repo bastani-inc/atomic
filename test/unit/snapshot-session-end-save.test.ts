@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -39,6 +39,11 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		isUnnamedHolderRefusal: (error: unknown) =>
 			(typeof error === "object" && error !== null && store.unnamedRefusals.has(error)) ||
 			actual.isUnnamedHolderRefusal(error),
+		// A restore of files that only makes its two saves: before it changes files, and after.
+		beginRestoreFiles: async (options: {
+			readonly saveCurrent: () => Promise<number>;
+			readonly saveResult: () => Promise<number | undefined>;
+		}) => [await options.saveCurrent(), await options.saveResult()],
 		readChainMarker: async () =>
 			store.worktree ? { chain: "c", snapshotId: "previous", imagePath: store.imagePath } : undefined,
 		restoreSnapshotInternal: async (...args: Parameters<typeof actual.restoreSnapshotInternal>) =>
@@ -68,7 +73,11 @@ vi.mock("../../packages/coding-agent/src/core/tasks/stop-all.ts", async (importO
 const { SnapshotError, changeFolderCommand, commandInFolder, quoteShellWord } = await import(
 	"../../packages/coding-agent/src/core/snapshots/index.js"
 );
-const { saveSnapshotAtSessionEnd } = await import("../../packages/coding-agent/src/core/agent-session-snapshots.js");
+const { beginSessionRestoreFiles, openSessionSnapshots, saveSnapshotAtSessionEnd } = await import(
+	"../../packages/coding-agent/src/core/agent-session-snapshots.js"
+);
+const { readRestoreFilesMarker, resolveWorktreeStateDir, tempOwnerTag, writeChainMarker, writeRestoreFilesMarker } =
+	await import("../../packages/coding-agent/src/core/snapshots/markers.js");
 
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];
@@ -230,6 +239,37 @@ describe("the save a session makes when its person ends it", () => {
 		} else {
 			assert.equal(letGo, undefined, "Linux saves a busy worktree without detaching it");
 		}
+	});
+
+	test("on macOS and Windows a restore of files saves before and after it the same way, and on Linux it doesn't", async () => {
+		const { session: s, cwd, snapshotEvents } = await session();
+		// The save before the restore detached the worktree from under the shell that started Atomic.
+		store.outcomes = [{ ...saved(5), forcedWhileInUse: ["zsh (pid 4242)"] }, saved(6)];
+
+		await beginSessionRestoreFiles(s as unknown as Parameters<typeof beginSessionRestoreFiles>[0], { generation: 2 });
+
+		assert.equal(store.saves.length, 2);
+		assert.deepEqual(
+			store.saves.map((save) => save.reason),
+			["manual", "manual"],
+			"saves the person asked for, not the end of the session",
+		);
+		for (const save of store.saves) {
+			const letGo = save.forceWhenOnlyHeldBy as readonly number[] | undefined;
+			if (process.platform === "darwin" || process.platform === "win32") {
+				assert.ok(letGo?.includes(process.pid), "Atomic's own process");
+				assert.ok(letGo?.includes(process.ppid), "the process that started it");
+			} else {
+				assert.equal(letGo, undefined, "Linux saves a busy worktree without detaching it");
+			}
+		}
+		assert.deepEqual(
+			snapshotEvents().map((event) => (event.type === "snapshot_saved" ? event.notice : event.type)),
+			[
+				`Your shell is still in the folder the worktree was detached from to save it; after you quit Atomic, run \`${changeFolderCommand(cwd)}\` to see the worktree again.`,
+				undefined,
+			],
+		);
 	});
 
 	test("the terminal UI's engine steps out of the worktree for the save and back in after, also when the save fails", async () => {
@@ -514,7 +554,7 @@ describe("the save a session makes when its person ends it", () => {
 	});
 
 	test("a save that had to detach the worktree from under its shell says how to see the worktree again", async () => {
-		const { cwd, session: s } = await session({ folder: "my work" });
+		const { cwd, session: s, snapshotEvents } = await session({ folder: "my work" });
 		store.outcomes = [{ ...saved(5), forcedWhileInUse: ["zsh (pid 2365)"] }];
 
 		const outcome = await saveSnapshotAtSessionEnd(s);
@@ -523,6 +563,33 @@ describe("the save a session makes when its person ends it", () => {
 		assert.equal(
 			outcome?.notice,
 			`Your shell is still in the folder the worktree was detached from to save it; run \`${changeFolderCommand(cwd)}\` to see the worktree again.`,
+		);
+		// Said once, after the screen stopped: the saved event carries no second copy with "after you quit".
+		const savedEvents = snapshotEvents().filter((event) => event.type === "snapshot_saved");
+		assert.equal(savedEvents.length, 1);
+		assert.equal(savedEvents[0]?.type === "snapshot_saved" ? savedEvents[0].notice : "", undefined);
+	});
+
+	test("a save short of disk space that also detached the worktree from under its shell says both, one after the other", async () => {
+		const { session: s, snapshotEvents } = await session();
+		store.outcomes = [
+			{
+				...saved(5),
+				forcedWhileInUse: ["zsh (pid 4242)"],
+				lowDiskSpace: { dir: "/images", freeBytes: 1024 ** 3, neededBytes: 2 * 1024 ** 3 },
+			},
+			saved(6),
+		];
+
+		await beginSessionRestoreFiles(s as unknown as Parameters<typeof beginSessionRestoreFiles>[0], { generation: 2 });
+
+		const first = snapshotEvents()[0];
+		assert.ok(first?.type === "snapshot_saved");
+		const notice = first.notice ?? "";
+		assert.ok(notice.startsWith("The disk holding the worktree image (/images) has "), notice);
+		assert.match(
+			notice,
+			/Free up space on that disk\. Your shell is still in the folder the worktree was detached from/u,
 		);
 	});
 
@@ -650,6 +717,124 @@ describe("the save a session makes when its person ends it", () => {
 			outcome?.notice,
 		);
 	});
+
+	test("an open that brings the worktree back from storage forgets a stopped restore of files; one that finds it as it was reports it", async () => {
+		const cwd = makeTempDir("atomic-open-stopped-restore-cwd-");
+		const agentDir = makeTempDir("atomic-open-stopped-restore-agent-");
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(makeTempDir("atomic-open-stopped-restore-store-")).href,
+			imageDir: makeTempDir("atomic-open-stopped-restore-images-"),
+		};
+		const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, cwd);
+		// The worktree's record of its chain, which the stopped restore must belong to.
+		await writeChainMarker(stateDir, {
+			version: 2,
+			chain: "c",
+			generation: 3,
+			snapshotId: "s3",
+			baseId: "b",
+			baseRawSha256: "a".repeat(64),
+			manifestSha256: "",
+			imagePath: join(snapshots.imageDir, "worktree.img"),
+		} as Parameters<typeof writeChainMarker>[1]);
+		const stopped = {
+			version: 1 as const,
+			chain: "c",
+			targetGeneration: 2,
+			previousGeneration: 1,
+			startedAt: new Date().toISOString(),
+		};
+		const open = () =>
+			openSessionSnapshots({
+				cwd,
+				agentDir,
+				sessionManager: SessionManager.inMemory(cwd),
+				snapshots,
+				signal: undefined,
+			});
+		const opened = { snapshotId: "s3", chain: "c", generation: 3, baseId: "b" };
+
+		await writeRestoreFilesMarker(stateDir, stopped);
+		store.openOutcome = { status: "current", ...opened };
+		const current = await open();
+		assert.match(current.notice ?? "", /to version 2 stopped part way/u);
+		assert.deepEqual(await readRestoreFilesMarker(stateDir), stopped, "kept until the person finishes or goes back");
+
+		store.openOutcome = { status: "restored", ...opened };
+		const restored = await open();
+		assert.doesNotMatch(restored.notice ?? "", /stopped part way/u);
+		assert.equal(await readRestoreFilesMarker(stateDir), undefined, "the files are a saved version, whole");
+	});
+
+	test("an open that brought back or verified the worktree names a read-only copy a killed restore left; any other open leaves it alone", async () => {
+		const cwd = makeTempDir("atomic-open-leftover-cwd-");
+		const agentDir = makeTempDir("atomic-open-leftover-agent-");
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(makeTempDir("atomic-open-leftover-store-")).href,
+			imageDir: makeTempDir("atomic-open-leftover-images-"),
+		};
+		const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, cwd);
+		// A dead restore's copy whose folder isn't a plain folder any more: Atomic won't detach it.
+		const staging = join(stateDir, `.atomic-restore-files-2147483640-${await tempOwnerTag()}-AbCdEf`);
+		mkdirSync(join(staging, "target"), { recursive: true });
+		writeFileSync(join(staging, "target", "files"), "not a folder");
+		const open = () =>
+			openSessionSnapshots({
+				cwd,
+				agentDir,
+				sessionManager: SessionManager.inMemory(cwd),
+				snapshots,
+				signal: undefined,
+			});
+		const opened = { snapshotId: "s3", chain: "c", generation: 3, baseId: "b" };
+		const leftover = `A restore of files that stopped part way left a read-only copy attached at "${join(staging, "target", "files")}" that Atomic couldn't detach: `;
+
+		for (const status of ["restored", "current"] as const) {
+			store.openOutcome = { status, ...opened };
+			assert.ok((await open()).notice?.includes(leftover), status);
+		}
+		store.openOutcome = {
+			status: "conversation-only",
+			why: "error",
+			message: "Snapshot storage can't be reached.",
+		};
+		assert.equal((await open()).notice?.includes("read-only copy") ?? false, false);
+		assert.equal(existsSync(join(staging, "target", "files")), true);
+	});
+
+	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"an open goes on, saying nothing about copies, when what a killed restore left can't be removed",
+		async () => {
+			const cwd = makeTempDir("atomic-open-leftover-locked-cwd-");
+			const agentDir = makeTempDir("atomic-open-leftover-locked-agent-");
+			const snapshots = {
+				on: true,
+				storage: pathToFileURL(makeTempDir("atomic-open-leftover-locked-store-")).href,
+				imageDir: makeTempDir("atomic-open-leftover-locked-images-"),
+			};
+			const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, cwd);
+			const locked = join(stateDir, `.atomic-restore-files-2147483640-${await tempOwnerTag()}-AbCdEf`, "locked");
+			mkdirSync(locked, { recursive: true });
+			writeFileSync(join(locked, "file"), "stays");
+			chmodSync(locked, 0o555);
+			cleanups.push(() => chmodSync(locked, 0o755));
+			store.openOutcome = { status: "current", snapshotId: "s3", chain: "c", generation: 3, baseId: "b" };
+
+			const result = await openSessionSnapshots({
+				cwd,
+				agentDir,
+				sessionManager: SessionManager.inMemory(cwd),
+				snapshots,
+				signal: undefined,
+			});
+
+			assert.equal(result.report.status, "current");
+			assert.equal(result.notice?.includes("read-only copy") ?? false, false);
+			assert.equal(existsSync(join(locked, "file")), true);
+		},
+	);
 
 	test("a cause the session reported when it opened is not reported again when it ends", async () => {
 		const unreachable = new SnapshotError({

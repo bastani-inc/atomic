@@ -98,4 +98,23 @@ describe("an RPC host bound to a session", () => {
 		binding.gitWatching.resume();
 		assert.equal(resumed.mock.calls.length, 1);
 	});
+
+	test("a session bound while git watching is stopped, as a fork that restores files binds one, starts watching only once resumed", async () => {
+		const { session, cwd, agentDir } = await openSession();
+		const { binding } = bindingFor(session, cwd, agentDir);
+		const started = vi.spyOn(FooterDataProvider.prototype, "startGitWatcher");
+
+		binding.gitWatching.pause();
+		await binding.rebindSession();
+
+		// The new footer doesn't start watching, nor look for the worktree's .git, while watching is stopped.
+		assert.equal(started.mock.calls.length, 0);
+		binding.gitWatching.resume();
+		assert.equal(started.mock.calls.length, 1);
+		const footer = started.mock.contexts[0];
+		// Stopped again, then resumed: it is the same footer that starts again.
+		binding.gitWatching.pause();
+		binding.gitWatching.resume();
+		assert.ok(started.mock.contexts.every((context) => context === footer));
+	});
 });
