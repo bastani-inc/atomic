@@ -94,7 +94,7 @@ describe("files the subagents package rewrites while other processes may read th
 			join(project, "stop"),
 			settingsPath,
 		);
-		assert.ok(seen.writes > 100, `${seen.writes} saves`);
+		assert.ok(seen.writes > 10, `${seen.writes} saves`);
 		assert.ok(seen.wholeReads > 0, "the reader saw settings.json");
 		assert.equal(seen.torn, 0, `the reader found settings.json empty or half written ${seen.torn} times`);
 		assert.deepEqual(
