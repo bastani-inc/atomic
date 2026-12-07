@@ -1,3 +1,4 @@
+import { normalizeProviderId } from "@bastani/atomic-ai";
 import { type Api, clampThinkingLevel, type Model } from "@bastani/atomic-ai/compat";
 import { raceWithAbortSignal } from "../utils/abort.js";
 import { accountModelListProblems, notInAccountModelList, retryAccountModelLists } from "./account-model-list.ts";
@@ -8,15 +9,6 @@ import { findInitialModel } from "./model-resolver-initial.ts";
 import { sessionLifetime } from "./session-lifecycle-work.ts";
 import { isUnknownModel } from "./unknown-model.ts";
 
-/**
- * Before a turn, read again each account model list whose newest read failed: the list of the turn's provider, or every
- * such list while the session has no model. A failed read is never kept past the next message.
- *
- * The turn waits for the read at most 15 seconds, or until the session closes; then it goes on with what is known, so a
- * list still unread stops it with that error. A session that started on no model because of the failure starts this
- * turn on the model and thinking level a new session would start on, once the list reads. A turn on a model the list,
- * once read, doesn't offer stops with an error naming models it does offer, before the provider would refuse it.
- */
 /**
  * The model a session's turn was stopped on because the account's list, read again, didn't offer it: later turns on the
  * same model stop the same way while the list still leaves it out, though nothing needs reading again.
@@ -36,6 +28,23 @@ function notOffered(runtime: AgentSession["_modelRuntime"], model: Model<Api>): 
 	);
 }
 
+/** What {@link readAccountModelListsAgain} reads again while the turn waits for it, and how long it waits. */
+interface Reading {
+	readonly runtime: AgentSession["_modelRuntime"];
+	readonly model: Model<Api> | undefined;
+	readonly noModel: boolean;
+	readonly signal: AbortSignal;
+}
+
+/**
+ * Before a turn, read again each account model list whose newest read failed: the list of the turn's provider, or every
+ * such list while the session has no model. A failed read is never kept past the next message.
+ *
+ * The turn waits for the read at most 15 seconds, or until the session closes; then it goes on with what is known, so a
+ * list still unread stops it with that error. A session that started on no model because of the failure starts this
+ * turn on the model and thinking level a new session would start on, once the list reads. A turn on a model the list,
+ * once read, doesn't offer stops with an error naming models it does offer, before the provider would refuse it.
+ */
 export async function readAccountModelListsAgain(session: AgentSession): Promise<void> {
 	const runtime = session._modelRuntime;
 	const model = session.model;
@@ -45,11 +54,29 @@ export async function readAccountModelListsAgain(session: AgentSession): Promise
 		if (refused) throw refused;
 		refusedModels.delete(session);
 	}
-	const signal = AbortSignal.any([
-		sessionLifetime(session),
-		AbortSignal.timeout(INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS),
-	]);
-	const reading = runtime[retryAccountModelLists]?.(noModel ? undefined : [model.provider], signal);
+	// Most turns have nothing to read again: they make no signal, timer or listener, so a session keeps none of them.
+	const provider = noModel ? undefined : normalizeProviderId(model.provider);
+	const unread = (runtime[accountModelListProblems]?.() ?? []).some(
+		(problem) => provider === undefined || problem.provider === provider,
+	);
+	if (!unread) return;
+	const lifetime = sessionLifetime(session);
+	const bound = new AbortController();
+	const stop = () => bound.abort();
+	if (lifetime.aborted) stop();
+	lifetime.addEventListener("abort", stop, { once: true });
+	const timer = setTimeout(stop, INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS);
+	timer.unref?.();
+	try {
+		await readWithin(session, { runtime, model, noModel, signal: bound.signal });
+	} finally {
+		clearTimeout(timer);
+		lifetime.removeEventListener("abort", stop);
+	}
+}
+
+async function readWithin(session: AgentSession, { runtime, model, noModel, signal }: Reading): Promise<void> {
+	const reading = runtime[retryAccountModelLists]?.(noModel || !model ? undefined : [model.provider], signal);
 	if (!reading) return;
 	let readAgain: boolean;
 	try {
@@ -60,7 +87,7 @@ export async function readAccountModelListsAgain(session: AgentSession): Promise
 		return;
 	}
 	if (!readAgain || signal.aborted || session.model !== model) return;
-	if (!noModel) {
+	if (!noModel && model) {
 		// A list that now reads, and doesn't offer the model the session is on, would only have the provider refuse it.
 		const refused = notOffered(runtime, model);
 		if (refused) {
