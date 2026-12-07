@@ -14,6 +14,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
+	describeAsyncResourcesSince,
+	markAsyncResources,
+	trackAsyncResources,
+} from "../../../scripts/perf/idle-agents/async-resources.js";
+import {
 	type CommandShellSetup,
 	SHARED_CAPTURE_WINDOW_MS,
 	ShellStartupFiles,
@@ -23,6 +28,7 @@ let sandbox: string;
 let home: string;
 let savedShell: string | undefined;
 let sessions: ShellStartupFiles[];
+let stopTrackingTimers: (() => void) | undefined;
 
 beforeEach(() => {
 	sandbox = realpathSync(mkdtempSync(join(tmpdir(), "shell-startup-shared-")));
@@ -36,6 +42,8 @@ beforeEach(() => {
 afterEach(async () => {
 	vi.useRealTimers();
 	await Promise.all(sessions.map((session) => session.dispose()));
+	stopTrackingTimers?.();
+	stopTrackingTimers = undefined;
 	if (savedShell === undefined) delete process.env.SHELL;
 	else process.env.SHELL = savedShell;
 	rmSync(sandbox, { recursive: true, force: true });
@@ -50,6 +58,23 @@ function bashrc(text: string): void {
 function reads(): number {
 	const file = join(home, "reads");
 	return existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).length : 0;
+}
+
+/** Start counting this thread's timers, unref'd ones too; the mark to pass to {@link timersSince}. */
+function trackTimers(): number {
+	stopTrackingTimers = trackAsyncResources({ origins: true });
+	return markAsyncResources();
+}
+
+/**
+ * The timers armed since `mark` and still armed, each with the stack that armed it. A cleared timer is reported gone a
+ * turn of the event loop later, so the count waits a few turns first.
+ */
+async function timersSince(mark: number): Promise<string[]> {
+	for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setImmediate(resolve));
+	return describeAsyncResourcesSince(mark)
+		.split("\n\n")
+		.filter((resource) => resource.startsWith("Timeout"));
 }
 
 function environment(sessionId: string | undefined, intercomId?: string, relativeHome = false): NodeJS.ProcessEnv {
@@ -291,6 +316,43 @@ describe.runIf(process.platform !== "win32")("sessions that start together share
 		assert.match(failed?.notice ?? "", /exited while starting/);
 		assert.equal(runWith("s2", second, "greet").trim(), "second read");
 		assert.equal(reads(), 2);
+	});
+
+	test("a read cut short by its session's close leaves no timer behind", async () => {
+		bashrc("sleep 3\nalias greet='echo late'\n");
+		const mark = trackTimers();
+		const reader = session("s1");
+		const reading = reader.prepare("bash", undefined);
+		await vi.waitFor(() => assert.equal(reads(), 1));
+
+		await reader.dispose();
+		await reading;
+
+		assert.deepEqual(await timersSince(mark), [], "the closed session's read keeps no timer in the process");
+	});
+
+	test("a read that fails leaves no timer behind", async () => {
+		bashrc("exit 1\n");
+		const mark = trackTimers();
+
+		const setup = await session("s1").prepare("bash", undefined);
+
+		assert.match(setup?.notice ?? "", /exited while starting/);
+		assert.deepEqual(await timersSince(mark), [], "the failed read keeps no timer in the process");
+	});
+
+	test("a read that replaces one whose window has passed leaves one timer, its own", async () => {
+		bashrc("alias greet='echo hello'\n");
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const mark = trackTimers();
+		await session("s1").prepare("bash", undefined);
+
+		vi.setSystemTime(Date.now() + SHARED_CAPTURE_WINDOW_MS);
+		await session("s2").prepare("bash", undefined);
+
+		assert.equal(reads(), 2);
+		const timers = await timersSince(mark);
+		assert.equal(timers.length, 1, timers.join("\n\n"));
 	});
 
 	test("closing the session that reads the startup files doesn't fail the session waiting on it", async () => {

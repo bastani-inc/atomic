@@ -21,7 +21,7 @@ import { type FileHandle, mkdir, open, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve as resolvePath, win32 } from "node:path";
 import { setImmediate } from "node:timers";
-import { setLongTimeout } from "@bastani/atomic-timers";
+import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment, waitForChildProcess } from "../../utils/child-process.ts";
 import {
 	getPowerShellConfigAsync,
@@ -376,6 +376,14 @@ export const SHARED_CAPTURE_WINDOW_MS = 30_000;
 interface SharedCapture {
 	readonly startedAt: number;
 	readonly result: Promise<SharedCaptureResult>;
+	/** Forgets the read once {@link SHARED_CAPTURE_WINDOW_MS} passes; cleared when the read is forgotten sooner. */
+	window?: LongTimeout;
+}
+
+/** Forget `capture`, the read of `key`, and stop its window's timer: nothing of a forgotten read stays armed. */
+function forgetCapture(key: string, capture: SharedCapture): void {
+	capture.window?.clear();
+	if (sharedCaptures.get(key) === capture) sharedCaptures.delete(key);
 }
 
 /**
@@ -564,12 +572,14 @@ async function sharedCapture(
 	}
 	const { promise, resolve } = Promise.withResolvers<SharedCaptureResult>();
 	const own: SharedCapture = { startedAt: Date.now(), result: promise };
+	// The read this one replaces, if any (its window passed by the clock, or another session's started while this one
+	// waited), is forgotten now rather than when its timer fires.
+	const replaced = sharedCaptures.get(key);
+	if (replaced !== undefined) forgetCapture(key, replaced);
 	sharedCaptures.set(key, own);
 	// Armed inside this session's async context, the timer would keep the session reachable for the whole window.
-	outsideAnySession(() =>
-		setLongTimeout(() => {
-			if (sharedCaptures.get(key) === own) sharedCaptures.delete(key);
-		}, SHARED_CAPTURE_WINDOW_MS).unref(),
+	own.window = outsideAnySession(() =>
+		setLongTimeout(() => forgetCapture(key, own), SHARED_CAPTURE_WINDOW_MS).unref(),
 	);
 	let settled = false;
 	try {
@@ -591,7 +601,7 @@ async function sharedCapture(
 	} finally {
 		if (!settled) {
 			resolve({ kind: "failed" });
-			if (sharedCaptures.get(key) === own) sharedCaptures.delete(key);
+			forgetCapture(key, own);
 		}
 	}
 }
