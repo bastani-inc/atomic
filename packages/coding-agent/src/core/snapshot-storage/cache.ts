@@ -484,7 +484,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	async getToFile(key: string, destPath: string, options?: SnapshotGetToFileOptions): Promise<boolean> {
 		const digest = this.requestDigest(key, options?.expectedSha256);
 		options?.signal?.throwIfAborted();
-		if (!this.usesCache(key, digest)) {
+		if (!this.usesCache(key, digest) || (options?.sizeBytes ?? 0) > this.cacheMaxBytes) {
 			return this.inner.getToFile(key, destPath, options);
 		}
 		const sync = options?.sync !== false;

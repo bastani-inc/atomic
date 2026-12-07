@@ -27,6 +27,7 @@ import {
 	type SnapshotDeleteTarget,
 	type SnapshotObjectMeta,
 	type SnapshotObjectStore,
+	sha256FromDataObjectKey,
 } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 import {
 	cachedBaseImagePath,
@@ -2263,6 +2264,121 @@ describe("Snapshot publication and mark-and-sweep GC", () => {
 				valid: 0,
 				evicted: 0,
 			});
+			assert.deepEqual(
+				(await readdir(cacheRoot)).filter((name) => !name.startsWith(".")),
+				[],
+				"a refused base leaves nothing in the cache",
+			);
+		});
+
+		it("reports a base download that fails for another reason with that reason, not as a damaged object", async () => {
+			const storeRoot = join(tempDir, "store");
+			const prepared = await prepareTestBase(tempDir, storeRoot);
+			const local = new LocalSnapshotObjectStore(storeRoot);
+			const outage = new SnapshotStoreError({
+				code: "unreachable",
+				storageUrl: local.url,
+				key: prepared.base.compactKey,
+				operation: "getToFile",
+				summary: "Couldn't reach the store",
+				hint: "Check the network.",
+				retryable: true,
+			});
+			const unreachable: SnapshotObjectStore = Object.assign(Object.create(local) as SnapshotObjectStore, {
+				getToFile: async () => {
+					throw outage;
+				},
+			});
+			await assert.rejects(
+				() => ensureLocalBaseImage(unreachable, prepared.base, { baseCacheDir: join(tempDir, "fresh-bases") }),
+				(err: unknown) => err === outage,
+			);
+		});
+
+		it("builds a base while a save on another machine re-stamps its compact object", async () => {
+			const storeRoot = join(tempDir, "store");
+			const prepared = await prepareTestBase(tempDir, storeRoot);
+			const local = new LocalSnapshotObjectStore(storeRoot);
+			// A cloud store reads a large object in ranges. A save elsewhere re-stamps the object's metadata, which gives it
+			// a new version with the same bytes: a download with a SHA-256 to check finishes anyway, but one without has to
+			// keep every range on the version it started with, so it fails with precondition-failed.
+			const restampedWhileRead: SnapshotObjectStore = Object.assign(Object.create(local) as SnapshotObjectStore, {
+				async getToFile(key: string, destPath: string, options?: Parameters<SnapshotObjectStore["getToFile"]>[2]) {
+					const digest =
+						options?.expectedSha256 === null
+							? undefined
+							: (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
+					if (digest === undefined) {
+						throw new SnapshotStoreError({
+							code: "precondition-failed",
+							storageUrl: local.url,
+							key,
+							operation: "getToFile",
+							summary: `Precondition failed during getToFile on "${key}"`,
+							hint: "The object's version changed while it was read.",
+							retryable: false,
+						});
+					}
+					return local.getToFile(key, destPath, options);
+				},
+			});
+
+			const built = await ensureLocalBaseImage(restampedWhileRead, prepared.base, {
+				baseCacheDir: join(tempDir, "fresh-bases"),
+			});
+			assert.equal(built.cacheHit, false);
+			assert.equal((await stat(built.filePath)).size, prepared.base.imageBytes);
+		});
+
+		it("refuses a compact base object whose length isn't the one its record names, before building any image", async () => {
+			const storeRoot = join(tempDir, "store");
+			const prepared = await prepareTestBase(tempDir, storeRoot);
+			const cacheRoot = join(tempDir, "fresh-bases");
+			const recordedBytes = prepared.base.compactBytes + 1;
+
+			await assert.rejects(
+				() =>
+					ensureLocalBaseImage(
+						new LocalSnapshotObjectStore(storeRoot),
+						{ ...prepared.base, compactBytes: recordedBytes },
+						{ baseCacheDir: cacheRoot },
+					),
+				(err: unknown) =>
+					err instanceof SnapshotError &&
+					err.code === "corrupt" &&
+					err.message.includes(
+						`is ${prepared.base.compactBytes} bytes, not the ${recordedBytes} bytes its record names`,
+					),
+			);
+			assert.deepEqual(
+				(await readdir(cacheRoot)).filter((name) => !name.startsWith(".")),
+				[],
+				"a refused base leaves nothing in the cache",
+			);
+		});
+
+		it("refuses a compact base object whose stored bytes changed, before building any image", async () => {
+			const storeRoot = join(tempDir, "store");
+			const prepared = await prepareTestBase(tempDir, storeRoot);
+			const objectPath = join(storeRoot, ...prepared.base.compactKey.split("/"));
+			const bytes = await readFile(objectPath);
+			bytes[bytes.byteLength - 1] = bytes[bytes.byteLength - 1]! ^ 0x01;
+			await rm(objectPath, { force: true });
+			await writeFile(objectPath, bytes);
+			const cacheRoot = join(tempDir, "fresh-bases");
+
+			await assert.rejects(
+				() =>
+					ensureLocalBaseImage(new LocalSnapshotObjectStore(storeRoot), prepared.base, {
+						baseCacheDir: cacheRoot,
+					}),
+				(err: unknown) =>
+					err instanceof SnapshotError &&
+					err.code === "corrupt" &&
+					err.message.includes(
+						`doesn't match the ${prepared.base.compactBytes} bytes with SHA-256 ${prepared.base.compactSha256}`,
+					),
+			);
 			assert.deepEqual(
 				(await readdir(cacheRoot)).filter((name) => !name.startsWith(".")),
 				[],

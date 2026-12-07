@@ -37,7 +37,7 @@ import { createModuleRequire } from "../../utils/module-require.js";
 import { type BoundDirectory, bindDirectory, isSameDirectory } from "./bound-directory.js";
 import { SnapshotStoreError } from "./errors.js";
 import {
-	hashFileStreaming,
+	hashFileOffMainThread,
 	iterateSourceChunks,
 	readFileByteRange,
 	renameReplacing,
@@ -943,14 +943,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			throw this.wrapFsError("touch", key, error);
 		}
 		if (options?.expectedSha256 !== undefined) {
-			const actual = await hashFileStreaming(target, options.signal);
-			if (actual.sha256 !== options.expectedSha256) {
+			const actualSha256 = (await hashFileOffMainThread(target, options.signal)).sha256;
+			if (actualSha256 !== options.expectedSha256) {
 				throw new SnapshotStoreError({
 					code: "corrupt",
 					storageUrl: this.url,
 					key,
 					operation: "touch",
-					summary: `Checksum mismatch touching "${key}": expected SHA-256 ${options.expectedSha256}, got ${actual.sha256}`,
+					summary: `Checksum mismatch touching "${key}": expected SHA-256 ${options.expectedSha256}, got ${actualSha256}`,
 					hint: "The existing object does not match the expected hash and was not re-stamped.",
 					retryable: false,
 				});

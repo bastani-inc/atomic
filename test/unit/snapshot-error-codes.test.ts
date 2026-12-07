@@ -173,6 +173,27 @@ describe("converting failures into snapshot errors", () => {
 		assert.equal(toSnapshotError(storeError("throttled")).conflict, undefined);
 	});
 
+	test("a read keeps every other storage code's meaning, and a read without a key names the object plainly", () => {
+		const during = (code: SnapshotStoreErrorCode, operation: string, key?: string) =>
+			toSnapshotError(
+				new SnapshotStoreError({
+					code,
+					storageUrl: "az://acct/container/prefix",
+					...(key === undefined ? {} : { key }),
+					operation,
+					summary: `store said ${code}`,
+					hint: "Try again.",
+				}),
+			);
+		assert.equal(during("throttled", "get").code, "throttled");
+		assert.equal(during("not-found", "getToFile").code, "corrupt");
+		assert.equal(during("access-denied", "head").code, "access-denied");
+		assert.equal(
+			during("precondition-failed", "get").message,
+			"An object in snapshot storage changed while Atomic was reading it, so the read stopped. Run the command again.",
+		);
+	});
+
 	test("a read stopped because the object changed under it is a retryable I/O error, not a chain conflict", () => {
 		for (const operation of ["head", "get", "getToFile", "list"]) {
 			const changed = toSnapshotError(
