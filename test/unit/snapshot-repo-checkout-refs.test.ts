@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { createDefaultMountController } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	checkoutBaseRepository,
@@ -12,6 +12,19 @@ import {
 	volumeRootGitExcludes,
 } from "../../packages/coding-agent/src/core/snapshots/repo-checkout.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
+
+/** This machine's own platform, before a test reports it as win32. */
+const host = vi.hoisted(() => ({ platform: process.platform }));
+
+// A test that runs the name check as on Windows (the platform reads win32) still runs this machine's own git, found
+// the way this machine finds programs: Windows' rules would take no folder of this machine's PATH.
+vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (importOriginal) => {
+	const real = await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/host-tools.js")>();
+	return {
+		...real,
+		findProgram: (command: string, env?: NodeJS.ProcessEnv) => real.findProgram(command, env, host.platform),
+	};
+});
 
 const tempDirs: string[] = [];
 

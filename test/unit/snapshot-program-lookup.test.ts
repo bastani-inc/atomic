@@ -137,8 +137,15 @@ describe("the folders Windows programs are looked for in", () => {
 			"\\\\server\\share\\bin",
 			"\\\\server",
 			"D:/bin",
+			'"C:\\Program Files\\Git\\cmd"',
+			'"\\quoted"',
 		].join(";");
-		assert.deepEqual(programFolders({ Path }, "win32"), ["C:\\Tools", "\\\\server\\share\\bin", "D:/bin"]);
+		assert.deepEqual(programFolders({ Path }, "win32"), [
+			"C:\\Tools",
+			"\\\\server\\share\\bin",
+			"D:/bin",
+			"C:\\Program Files\\Git\\cmd",
+		]);
 	});
 
 	test("PowerShell only from a SystemRoot that is a full path on a drive, never a guessed or relative one", () => {

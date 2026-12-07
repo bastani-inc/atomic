@@ -108,7 +108,9 @@ export function programFolders(
 	const value = key === undefined ? undefined : env[key];
 	if (value === undefined) return windows ? [] : ["/usr/bin", "/bin"];
 	const path = windows ? win32 : posix;
-	return value.split(path.delimiter).filter((folder) => fullyQualified(folder, windows));
+	// Windows lets a PATH entry be quoted ("C:\Program Files\Git\cmd"), as Windows itself and Node's own lookup read it.
+	const folders = value.split(path.delimiter).map((folder) => (windows ? folder.replace(/^"(.*)"$/u, "$1") : folder));
+	return folders.filter((folder) => fullyQualified(folder, windows));
 }
 
 /**
