@@ -432,6 +432,31 @@ export class PendingQuestionIndex {
     this.forgetLive(away);
   }
 
+  /** Asks from the wake queue dispatched while their asker is away, by id: see {@link keepForAwayAskerWhenRecorded}. */
+  private readonly awayWhenRecorded = new Map<
+    string,
+    { readonly senderSessionId: string; readonly senderReturnAddress: string; readonly stillAway: () => boolean }
+  >();
+
+  /**
+   * #5999 durable wake queue: an ask dispatched while its asker is away. Its route is kept for the asker as it is
+   * recorded, the moment the ask reaches its recipient, unless `stillAway` says the asker is back by then: the recipient
+   * can answer it before its sender would be told it arrived, which waits for the record of the delivery to be durable.
+   * Returns what forgets it once the ask's outcome is known.
+   */
+  keepForAwayAskerWhenRecorded(
+    messageId: string,
+    senderSessionId: string,
+    senderReturnAddress: string,
+    stillAway: () => boolean,
+  ): () => void {
+    const away = { senderSessionId, senderReturnAddress, stillAway };
+    this.awayWhenRecorded.set(messageId, away);
+    return () => {
+      if (this.awayWhenRecorded.get(messageId) === away) this.awayWhenRecorded.delete(messageId);
+    };
+  }
+
   record(senderSessionId: string, targetSessionId: string, messageId: string): void {
     const routes = this.questions.get(messageId) ?? [];
     if (routes.some((route) => route.senderSessionId === senderSessionId && route.targetSessionId === targetSessionId)) return;
@@ -439,6 +464,10 @@ export class PendingQuestionIndex {
     routes.push(question);
     this.questions.set(messageId, routes);
     this.writeLive(question);
+    const away = this.awayWhenRecorded.get(messageId);
+    if (away === undefined || away.senderSessionId !== senderSessionId) return;
+    this.awayWhenRecorded.delete(messageId);
+    if (away.stillAway()) this.keepForAwayAsker(messageId, senderSessionId, away.senderReturnAddress);
   }
 
   private answered: (question: PendingQuestion) => void = () => {};

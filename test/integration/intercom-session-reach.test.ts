@@ -13,7 +13,7 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "../../packages/coding-agent/src/index.js";
-import { IntercomClient } from "../../packages/intercom/broker/client.js";
+import { IntercomClient, type SendResult } from "../../packages/intercom/broker/client.js";
 import { queryIntercomBroker } from "../../packages/intercom/broker/control.js";
 import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
 import { getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
@@ -188,9 +188,12 @@ test(
 			),
 		);
 
+		const replies: Array<Promise<SendResult>> = [];
 		b.client.on("message", (from: SessionInfo, message: Message) => {
 			if (message.expectsReply === true)
-				void b.client.send(from.id, { text: "the answer", replyTo: message.id, requirePendingReply: true });
+				replies.push(
+					b.client.send(from.id, { text: "the answer", replyTo: message.id, requirePendingReply: true }),
+				);
 		});
 		const ask = await a.intercom({
 			action: "ask",
@@ -204,6 +207,11 @@ test(
 		const unprompted = await b.client.send(idA, { text: "may I?" });
 		assert.equal(unprompted.delivered, false);
 		assert.match(unprompted.reason ?? "", /outside this session's Intercom reach/);
+		// B hears its reply delivered once the broker's record of it is durable, which can come after A has the reply.
+		assert.deepEqual(
+			(await Promise.all(replies)).map((reply) => reply.delivered),
+			[true],
+		);
 	},
 	REAL_BROKER_SESSION_TIMEOUT_MS,
 );
