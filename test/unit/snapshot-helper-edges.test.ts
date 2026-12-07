@@ -125,9 +125,10 @@ describe.skipIf(process.platform === "win32")("a worktree the mount helper mount
 		const marker = await readChainMarker(stateDir);
 		assert.equal(marker?.generation, 1);
 		assert.equal(marker?.imageGeneration, 0);
-		// Where the diff reads changes from shared extents (Linux XFS or btrfs with reflinks, where this stand-in helper's
-		// copy shares the image's blocks) it needs no fallback. Elsewhere, and on macOS, where the stand-in's copy is a full
-		// one, it falls back to reading the image, and the reason it gives is the helper's, never a folder's limits.
+		// Linux and macOS try the metadata engine first. Where it reads changes from shared extents (Linux XFS or btrfs with
+		// reflinks, where this stand-in helper's copy shares the image's blocks) it needs no fallback. Elsewhere, and on
+		// macOS, where the stand-in's copy is a full one, it falls back to reading the image, and the reason it gives is the
+		// helper's, never a folder's limits.
 		const probed = await loadNativeBlockdiff().blockdiffProbe(host.sandbox.root);
 		assert.equal(
 			saved.fallbackReason,

@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, test } from "vitest";
+import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { posixQuote } from "../src/core/shell-startup/definitions.ts";
 import { renderBashReplay } from "../src/core/shell-startup/replay.ts";
 import {
@@ -209,6 +209,68 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		);
 
 		assert.equal(`${result.stdout}${result.stderr}`, "tool ran in project\nsession unset none\n");
+		await files.dispose();
+	});
+
+	test("variables that describe the terminal's own shell, Atomic's own and providers' credentials keep the command's values", async () => {
+		const kept = [
+			"PSModulePath",
+			"OLDPWD",
+			"SHLVL",
+			"PS1",
+			"PS2",
+			"PS3",
+			"PS4",
+			"PROMPT",
+			"RPROMPT",
+			"PROMPT_COMMAND",
+			"HISTFILE",
+			"HISTSIZE",
+			"HISTFILESIZE",
+			"HISTCONTROL",
+			"HISTIGNORE",
+			"HISTTIMEFORMAT",
+			"SAVEHIST",
+			"COLUMNS",
+			"LINES",
+			"TERM",
+			"ZDOTDIR",
+			"BASH_ENV",
+			"ENV",
+			"ATOMIC_EXAMPLE",
+			"PI_EXAMPLE",
+			"OPENAI_API_KEY",
+			"openai_api_key",
+			"ANTHROPIC_AUTH_TOKEN",
+			"EXAMPLE_OAUTH_TOKEN",
+			"AWS_WEB_IDENTITY_TOKEN_FILE",
+			"EXAMPLE_AUTHORIZATION_TOKEN",
+			"HF_TOKEN",
+			"COPILOT_GITHUB_TOKEN",
+			"GOOGLE_APPLICATION_CREDENTIALS",
+			"AWS_ACCESS_KEY_ID",
+			"AWS_SECRET_ACCESS_KEY",
+			"AWS_SESSION_TOKEN",
+			"AWS_BEARER_TOKEN_BEDROCK",
+		];
+		const carried = ["EXAMPLE_SETTING", "EXAMPLE_API_KEYS", "HF_TOKEN_CACHE", "MY_HF_TOKEN", "ATOMICITY", "PIPELINE"];
+		bashrc(`${[...kept, ...carried].map((name) => `export ${name}=from-rc`).join("\n")}\n`);
+		const started = () => ({
+			...environment(),
+			...Object.fromEntries([...kept, ...carried].map((name) => [name, "from-atomic"])),
+		});
+		const files = new ShellStartupFiles({
+			enabled: () => true,
+			tempDir: () => sessionTemp,
+			cwd: () => sandbox,
+			env: async () => started(),
+		});
+		const setup = await files.prepare("bash", undefined);
+		const env: NodeJS.ProcessEnv = started();
+		setup?.applyEnvironment(env);
+
+		for (const name of kept) assert.equal(env[name], "from-atomic", name);
+		for (const name of carried) assert.equal(env[name], "from-rc", name);
 		await files.dispose();
 	});
 
@@ -982,6 +1044,97 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		await new Promise((resolve) => setTimeout(resolve, 1500));
 		assert.equal(existsSync(join(home, "still-ran")), false);
 		assert.deepEqual(existsSync(sessionTemp) ? readdirSync(sessionTemp) : [], []);
+	});
+
+	test("once closing the session finishes, the shell reading the startup files has stopped and its files are gone", async () => {
+		bashrc('echo $$ > "$HOME/rc-pid"\nsleep 8\n');
+		const files = startupFiles();
+		try {
+			const pending = files.prepare("bash", undefined);
+			const pid = await vi.waitFor(
+				() => {
+					const written = Number(readFileSync(join(home, "rc-pid"), "utf8"));
+					assert.ok(Number.isInteger(written) && written > 0);
+					return written;
+				},
+				{ timeout: 5000, interval: 20 },
+			);
+
+			const closing = Date.now();
+			await files.dispose();
+
+			assert.ok(Date.now() - closing < 4000, `closing took ${Date.now() - closing} ms`);
+			assert.deepEqual(readdirSync(sessionTemp), []);
+			assert.throws(() => process.kill(pid, 0));
+			assert.match((await pending)?.notice ?? "", /because this session has closed\./);
+		} finally {
+			await files.dispose();
+		}
+	});
+
+	test("a program the startup files start in the background is stopped once they have been read", async () => {
+		bashrc('sleep 30 &\necho $! > "$HOME/background-pid"\nalias hi="echo hi"\n');
+		const files = startupFiles();
+		try {
+			const result = runWith(await files.prepare("bash", undefined), "hi");
+
+			assert.equal(result.output, "hi\n");
+			const pid = Number(readFileSync(join(home, "background-pid"), "utf8"));
+			assert.throws(() => process.kill(pid, 0));
+		} finally {
+			await files.dispose();
+		}
+	});
+
+	test("a command cancelled while the startup files load gets nothing at once, and the next command gets them", async () => {
+		bashrc('while [ ! -e "$HOME/go" ]; do sleep 0.05; done\nalias hi="echo hi"\n');
+		const files = startupFiles();
+		try {
+			const stillWaiting = () => new Promise((resolve) => setTimeout(() => resolve("still waiting"), 3000));
+			const cancelled = new AbortController();
+			const first = files.prepare("bash", undefined, cancelled.signal);
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			cancelled.abort();
+			const alreadyCancelled = new AbortController();
+			alreadyCancelled.abort();
+
+			assert.equal(await Promise.race([first, stillWaiting()]), undefined);
+			assert.equal(
+				await Promise.race([files.prepare("bash", undefined, alreadyCancelled.signal), stillWaiting()]),
+				undefined,
+			);
+			writeFileSync(join(home, "go"), "");
+			assert.equal(
+				runWith(await files.prepare("bash", undefined, new AbortController().signal), "hi").output,
+				"hi\n",
+			);
+		} finally {
+			await files.dispose();
+		}
+	});
+
+	test("commands read the startup files of the login shell in SHELL when it is bash or zsh, and the running bash's otherwise", async () => {
+		bashrc(
+			'if [ -n "$FROM_LOGIN_SHELL" ]; then alias which-bash="echo login"; else alias which-bash="echo own"; fi\n',
+		);
+		mkdirSync(join(sandbox, "login"));
+		executable(join(sandbox, "login", "bash"), '#!/bin/sh\nFROM_LOGIN_SHELL=1 exec /bin/bash "$@"\n');
+		const shells: [string | undefined, string][] = [
+			[join(sandbox, "login", "bash"), "login"],
+			[undefined, "own"],
+			["bash", "own"],
+			["/bin/sh", "own"],
+			[join(sandbox, "missing", "bash"), "own"],
+		];
+		for (const [shell, expected] of shells) {
+			if (shell === undefined) delete process.env.SHELL;
+			else process.env.SHELL = shell;
+			const files = startupFiles();
+			const result = runWith(await files.prepare("bash", undefined), "which-bash");
+			await files.dispose();
+
+			assert.equal(result.output, `${expected}\n`, `SHELL=${shell}`);
+		}
 	});
 
 	test("startup files that print without end still load", async () => {
