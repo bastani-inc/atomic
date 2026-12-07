@@ -41,6 +41,7 @@ async function storedRows(database: SqliteDatabase, prefix: string, id: string) 
 	const rows = await stored(database, prefix, id);
 	const resume = (rows.session.summary_state as { resume?: Record<string, unknown> }).resume;
 	if (resume !== undefined) delete resume.needsBranchRebuild;
+	if (rows.session.resume_index) delete rows.session.resume_index.needsBranchRebuild;
 	return rows;
 }
 

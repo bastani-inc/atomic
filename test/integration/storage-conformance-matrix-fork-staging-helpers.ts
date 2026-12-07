@@ -190,25 +190,34 @@ const digest = (value: SqliteValue) => sha256(value as Uint8Array);
 export async function stored(database: SqliteDatabase, prefix: string, id: string) {
 	const t = renderStorageIdentifiers("sessions", SESSION_TABLES, prefix);
 	const session = await database.get(
-		`SELECT cwd, created_at, header_json, internal, last_seq, modified_at, message_count, first_message, name, has_name, summary, summarized_through_id, summary_state FROM ${t.sessions} WHERE id = ?`,
+		`SELECT cwd, created_at, header_json, internal, last_seq, modified_at, message_count, first_message, name, has_name, summary, summarized_through_id, summary_state, resume_index FROM ${t.sessions} WHERE id = ?`,
 		id,
 	);
 	assert.ok(session, `session ${id} exists`);
-	const { epoch: _epoch, ...state } = JSON.parse(String(session.summary_state)) as Record<string, unknown> & {
+	// The resume index, in the summary state or in its own column (#7111), and the length of the latter's text.
+	const {
+		epoch: _epoch,
+		resumeBytes: _bytes,
+		...state
+	} = JSON.parse(String(session.summary_state)) as Record<string, unknown> & {
 		resume?: Record<string, unknown>;
 	};
 	if (state.resume !== undefined) {
 		const { epoch: _resumeEpoch, ...resume } = state.resume;
 		state.resume = resume;
 	}
+	const { resume_index: column, ...columns } = session;
+	const resumeIndex =
+		typeof column === "string" ? (({ epoch: _indexEpoch, ...index }) => index)(JSON.parse(column)) : column;
 	return {
 		session: {
-			...session,
+			...columns,
 			internal: int(session.internal!),
 			last_seq: int(session.last_seq!),
 			message_count: int(session.message_count!),
 			has_name: int(session.has_name!),
 			summary_state: state,
+			resume_index: resumeIndex as Record<string, unknown> | null | undefined,
 		},
 		entries: (
 			await database.all(

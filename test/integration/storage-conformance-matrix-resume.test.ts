@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import pg from "pg";
 import { test, vi } from "vitest";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.ts";
-import type { SqliteRow, SqliteValue } from "../../packages/coding-agent/src/core/storage/database.js";
+import type { SqliteDatabase, SqliteRow, SqliteValue } from "../../packages/coding-agent/src/core/storage/database.js";
 import { renderStorageIdentifiers } from "../../packages/coding-agent/src/core/storage/prefix.js";
 import {
 	SESSION_ENTRY_CHUNK_BYTES,
@@ -17,6 +17,28 @@ import { storageBackends } from "../helpers/storage-backends.js";
 import { useTemporaryAgentDir } from "../helpers/temporary-agent-dir.js";
 
 useTemporaryAgentDir();
+
+/** The fields of a stored resume index these tests read. */
+type StoredResume = {
+	readonly totals: { readonly toolCalls: number };
+	readonly latest: Readonly<Record<string, readonly unknown[]>>;
+};
+
+/** The session's stored resume index: in its `resume_index` column where its state names one (#7111), else in its state. */
+async function storedResume(db: SqliteDatabase, table: string, id: string): Promise<StoredResume> {
+	const row = (await db.get<{ summary_state: string; resume_index: string | null }>(
+		`SELECT summary_state, resume_index FROM ${table} WHERE id = ?`,
+		id,
+	))!;
+	const state = JSON.parse(row.summary_state);
+	return state.resumeAt !== undefined && row.resume_index !== null ? JSON.parse(row.resume_index) : state.resume;
+}
+
+/** `state`, a summary state's text, without the resume index it holds or names: as a session saved without one. */
+function withoutResume(state: string): string {
+	const { resume: _resume, windowResume: _window, resumeAt: _at, resumeBytes: _bytes, ...rest } = JSON.parse(state);
+	return JSON.stringify(rest);
+}
 const timestamp = "2026-11-16T00:00:00.000Z";
 const header = { id: "old-session", version: 4 as const, cwd: "/project", createdAt: timestamp };
 const op = '🙂\\"op';
@@ -141,8 +163,8 @@ for (const backend of storageBackends) {
 			const summary = async () =>
 				(await db.get<{ summary_state: string }>(`SELECT summary_state FROM ${table} WHERE id = ?`, header.id))!
 					.summary_state;
-			const { resume, ...base } = JSON.parse(await summary());
-			const missing = JSON.stringify(base);
+			const resume = await storedResume(db, table, header.id);
+			const missing = withoutResume(await summary());
 			await db.run(`UPDATE ${table} SET summary_state = ? WHERE id = ?`, missing, header.id);
 			const realNow = performance.now.bind(performance);
 			let elapsed = 0;
@@ -174,7 +196,7 @@ for (const backend of storageBackends) {
 			};
 			assert.equal(await reopened.findLatestCompaction(header.id), undefined);
 			assert.deepEqual(starts, [1, page + 1]);
-			assert.equal(JSON.stringify(JSON.parse(await summary()).resume), JSON.stringify(resume));
+			assert.equal(JSON.stringify(await storedResume(db, table, header.id)), JSON.stringify(resume));
 			await reopened.close();
 		} finally {
 			await scope.close();
@@ -239,11 +261,7 @@ for (const backend of storageBackends) {
 				const table = renderStorageIdentifiers("sessions", SESSION_TABLES, scope.prefix).sessions;
 				await db.run(`UPDATE ${table} SET summary_state = '{}' WHERE id = ?`, header.id);
 				assert.equal((await store.findLatestCompaction(header.id))?.entry.id, "boundary");
-				const state = (await db.get<{ summary_state: string }>(
-					`SELECT summary_state FROM ${table} WHERE id = ?`,
-					header.id,
-				))!;
-				assert.equal(JSON.parse(state.summary_state).resume.totals.toolCalls, 1);
+				assert.equal((await storedResume(db, table, header.id)).totals.toolCalls, 1);
 			} finally {
 				await scope.close();
 			}
@@ -575,19 +593,15 @@ for (const backend of storageBackends) {
 							header.id,
 						))!.summary_state,
 					);
-				const { resume: _ignored, ...summary } = await state();
+				const summary = withoutResume(JSON.stringify(await state()));
 				const rebuild = async (refused = false) => {
-					await db.run(
-						`UPDATE ${tables.sessions} SET summary_state = ? WHERE id = ?`,
-						JSON.stringify(summary),
-						header.id,
-					);
+					await db.run(`UPDATE ${tables.sessions} SET summary_state = ? WHERE id = ?`, summary, header.id);
 					const connection = await scope.connect();
 					const reader = await SqlSessionStore.open(connection, { prefix: scope.prefix });
 					if (refused) refuseChunkProjection(connection, entries[0]!.id);
 					try {
 						await reader.readResume(header.id);
-						return JSON.stringify((await state()).resume);
+						return JSON.stringify(await storedResume(db, tables.sessions, header.id));
 					} finally {
 						await reader.close();
 					}
@@ -671,25 +685,22 @@ for (const backend of storageBackends) {
 						))!.summary_state,
 					);
 				// The index the store folded from the whole entries as it wrote them.
-				const { resume: written, ...summary } = await state();
+				const written = await storedResume(db, tables.sessions, header.id);
+				const summary = withoutResume(JSON.stringify(await state()));
 				assert.equal(
 					written.latest["intercom_session_memberships:s"][0],
 					protocols.length,
 					"the latest membership, whose groups are null, is the valid one",
 				);
 				const rebuild = async (refused = false) => {
-					await db.run(
-						`UPDATE ${tables.sessions} SET summary_state = ? WHERE id = ?`,
-						JSON.stringify(summary),
-						header.id,
-					);
+					await db.run(`UPDATE ${tables.sessions} SET summary_state = ? WHERE id = ?`, summary, header.id);
 					const connection = await scope.connect();
 					const reader = await SqlSessionStore.open(connection, { prefix: scope.prefix });
 					// Refused, the chunked entries are read by the bounded reader instead of the database's projection.
 					if (refused) refuseChunkProjection(connection, entries[0]!.id);
 					try {
 						await reader.readResume(header.id);
-						return (await state()).resume;
+						return storedResume(db, tables.sessions, header.id);
 					} finally {
 						await reader.close();
 					}
@@ -773,8 +784,12 @@ for (const backend of storageBackends) {
 				`SELECT summary_state FROM ${table} WHERE id = ?`,
 				header.id,
 			);
-			const { resume, ...summary } = JSON.parse(row!.summary_state);
-			await database.run(`UPDATE ${table} SET summary_state = ? WHERE id = ?`, JSON.stringify(summary), header.id);
+			const resume = await storedResume(database, table, header.id);
+			await database.run(
+				`UPDATE ${table} SET summary_state = ? WHERE id = ?`,
+				withoutResume(row!.summary_state),
+				header.id,
+			);
 			const lost = await scope.connect();
 			const interrupted = await SqlSessionStore.open(lost, { prefix: scope.prefix });
 			refuseChunkProjection(lost, "receipt");
@@ -794,11 +809,7 @@ for (const backend of storageBackends) {
 				["kept", "boundary"],
 			);
 			assert.deepEqual(actual.recovery.deliveryOpIds, [op]);
-			const rebuilt = await database.get<{ summary_state: string }>(
-				`SELECT summary_state FROM ${table} WHERE id = ?`,
-				header.id,
-			);
-			assert.equal(JSON.stringify(JSON.parse(rebuilt!.summary_state).resume), JSON.stringify(resume));
+			assert.equal(JSON.stringify(await storedResume(database, table, header.id)), JSON.stringify(resume));
 		} finally {
 			await scope.close();
 		}
