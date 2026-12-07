@@ -675,4 +675,69 @@ describe("a message typed to the isolated engine's subagent while it works", () 
 			await child.cleanup();
 		}
 	});
+
+	test("taken back with Esc, comes back when the engine is lost while Esc waits for the turn to end", async () => {
+		const toolHold = createGate();
+		const child = await createHarness({ tools: [holdTool(toolHold)] });
+		child.setResponses(busyTurnResponses());
+		const view = await isolatedSubagent(child);
+		try {
+			void child.session.prompt("first").catch(() => {});
+			await toolHold.entered.promise;
+			await waitFor("the subagent working on the host", () => view.port.status().busy);
+			const steering = hostSteering(view.port);
+			assert.deepEqual(await steering.submit("old", "auto"), { kind: "queued" });
+			await waitFor("the old message listed on the host", () => view.port.status().queued.steering.includes("old"));
+
+			// Esc takes the message out of the subagent's queue at once, and answers once the turn's tool call ends.
+			view.port.pause().catch(() => {});
+			await waitFor("the old message taken back", () => child.session.getSteeringMessages().length === 0);
+			assert.deepEqual(await steering.submit("newer", "auto"), { kind: "queued" });
+			await waitFor("the newer message listed on the host", () =>
+				view.port.status().queued.steering.includes("newer"),
+			);
+			await flush();
+
+			// The engine is lost before Esc answers: what Esc took is in neither the subagent's queue nor an answer.
+			steering.loseTarget();
+			assert.deepEqual(steering.recoverTarget(), ["old", "newer"]);
+		} finally {
+			toolHold.release.resolve();
+			await view.dispose();
+			await child.cleanup();
+		}
+	});
+	test("taken back by two Esc presses on their way, all comes back when the engine is lost before either answers", async () => {
+		const toolHold = createGate();
+		const child = await createHarness({ tools: [holdTool(toolHold)] });
+		child.setResponses(busyTurnResponses());
+		const view = await isolatedSubagent(child);
+		try {
+			void child.session.prompt("first").catch(() => {});
+			await toolHold.entered.promise;
+			await waitFor("the subagent working on the host", () => view.port.status().busy);
+			const steering = hostSteering(view.port);
+			assert.deepEqual(await steering.submit("old", "auto"), { kind: "queued" });
+			await waitFor("the old message listed on the host", () => view.port.status().queued.steering.includes("old"));
+
+			// The first Esc takes the old message and waits for the turn to end; a newer message is queued and listed,
+			// and a second Esc takes it while the first still waits.
+			view.port.pause().catch(() => {});
+			await waitFor("the old message taken back", () => child.session.getSteeringMessages().length === 0);
+			assert.deepEqual(await steering.submit("newer", "auto"), { kind: "queued" });
+			await waitFor("the newer message listed on the host", () =>
+				view.port.status().queued.steering.includes("newer"),
+			);
+			view.port.pause().catch(() => {});
+			await waitFor("the newer message taken back", () => child.session.getSteeringMessages().length === 0);
+			await flush();
+
+			steering.loseTarget();
+			assert.deepEqual(steering.recoverTarget(), ["old", "newer"]);
+		} finally {
+			toolHold.release.resolve();
+			await view.dispose();
+			await child.cleanup();
+		}
+	});
 });

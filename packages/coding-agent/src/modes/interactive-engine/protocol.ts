@@ -1479,6 +1479,15 @@ export function parseAgentViewStatus(value: JsonValue | undefined): AgentViewSta
 		(value.unsaved === undefined || isStringList(value.unsaved));
 	if (!valid) return undefined;
 	let result: Record<string, JsonValue> = value;
+	// Messages an Esc is taking back that are not as an engine writes them are left out.
+	const taking = result.takingBack;
+	if (
+		taking !== undefined &&
+		!(isJsonObject(taking) && isStringList(taking.steering) && isStringList(taking.followUp))
+	) {
+		const { takingBack: _takingBack, ...rest } = result;
+		result = rest;
+	}
 	// Receipts that are not as an engine writes them are left out: its messages are then reported as unconfirmed.
 	if (result.receipts !== undefined && !isAgentViewReceipts(result.receipts)) {
 		const { receipts: _receipts, ...rest } = result;
