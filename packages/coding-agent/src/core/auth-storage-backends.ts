@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { type Credential, OAUTH_REFRESH_LOCK_HOLD_MS, OAUTH_REFRESH_TIMEOUT_MS } from "@bastani/atomic-ai";
 import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
-import { chmodSync, existsSync, lstatSync, mkdirSync, rmSync, statSync, writeFileSync } from "fs";
-import { chmod, lstat, mkdir, readFile, rm, stat, writeFile } from "fs/promises";
-import { basename, dirname, join } from "path";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readlinkSync, rmSync, statSync, writeFileSync } from "fs";
+import { chmod, lstat, mkdir, readFile, readlink, rm, stat, writeFile } from "fs/promises";
+import { basename, dirname, join, resolve } from "path";
 import lockfile, { type LockOptions } from "proper-lockfile";
 import { getAgentDir } from "../config.js";
 import { pathExists } from "../utils/path-exists.ts";
@@ -17,6 +17,12 @@ import { releaseLock, releaseLockSync } from "./lock-release.ts";
 import { guardLockRemoval } from "./lock-takeover.js";
 import { type LockWait, waitForLock, waitForLockSync } from "./lock-wait.ts";
 import { renameReplacing, renameReplacingAsync } from "./rename-retry.ts";
+import {
+	type ReplacedFile,
+	type ReplacedFileAsync,
+	readReplacedFile,
+	readReplacedFileSync,
+} from "./replaced-file-read.ts";
 
 export type LockResult<T> = {
 	result: T;
@@ -101,6 +107,55 @@ async function resolveExistingAuthPathAsync(path: string): Promise<string> {
 		} catch (error) {
 			const code = error instanceof Error && "code" in error ? error.code : undefined;
 			if (code !== "ENOENT" || attempt === REALPATH_ATTEMPTS || !(await pathExists(path))) throw error;
+		}
+	}
+}
+
+/**
+ * An auth file a read takes without its lock. A save locks the file's real path, so a read that finds it missing
+ * looks for that lock: a link's target when the file is a link that names nothing during the save.
+ */
+function authFileForRead(path: string): ReplacedFile {
+	return {
+		path,
+		lockPath: () => `${authReadLockPath(path)}.lock`,
+		lockStaleMs: AUTH_FILE_LOCK_STALE_MS,
+		// As before: a file the process cannot see, such as one in an unreadable folder, is not there (#3620).
+		isMissing: () => !existsSync(path),
+	};
+}
+
+function authReadLockPath(path: string): string {
+	try {
+		return resolveAuthLockPath(path);
+	} catch {
+		try {
+			const target = resolve(dirname(path), readlinkSync(path));
+			return join(realPathSync(dirname(target)), basename(target));
+		} catch {
+			return path;
+		}
+	}
+}
+
+function authFileForReadAsync(path: string): ReplacedFileAsync {
+	return {
+		path,
+		lockPath: async () => `${await authReadLockPathAsync(path)}.lock`,
+		lockStaleMs: AUTH_FILE_LOCK_STALE_MS,
+		isMissing: async () => !(await pathExists(path)),
+	};
+}
+
+async function authReadLockPathAsync(path: string): Promise<string> {
+	try {
+		return await resolveAuthLockPathAsync(path);
+	} catch {
+		try {
+			const target = resolve(dirname(path), await readlink(path));
+			return join(await realPathAsync(dirname(target)), basename(target));
+		} catch {
+			return path;
 		}
 	}
 }
@@ -235,7 +290,10 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		try {
 			signal?.throwIfAborted();
 			if (compromised) throw compromised;
-			const originalData = JSON.parse((await this.readMergedAuthAsync()) ?? "{}") as AuthStorageData;
+			// The provider's lock is not auth.json's: another process may be saving auth.json now.
+			const originalData = JSON.parse(
+				(await this.readMergedAuthAsync({ unlocked: true })) ?? "{}",
+			) as AuthStorageData;
 			const original = JSON.stringify(originalData[provider]);
 			const next = await fn(originalData[provider]);
 			// Even when another process took over the provider lock meanwhile, `next` may be a token rotation the
@@ -360,26 +418,40 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		};
 	}
 
-	private readMergedAuth(): string | undefined {
+	/**
+	 * The auth files merged, the first read path last. `unlocked` is for a read that holds no lock on auth.json: one that
+	 * finds a file missing while another process saves it waits for that save (#4952).
+	 */
+	private readMergedAuth(options: { readonly unlocked?: boolean } = {}): string | undefined {
 		let merged: AuthStorageData = {};
 		let found = false;
 		for (let i = this.readPaths.length - 1; i >= 0; i--) {
 			const readPath = this.readPaths[i]!;
-			if (!existsSync(readPath)) continue;
-			const parsed = JSON.parse(stripBom(readTextFileSync(readPath))) as AuthStorageData;
+			const content = options.unlocked
+				? readReplacedFileSync(authFileForRead(readPath))
+				: existsSync(readPath)
+					? readTextFileSync(readPath)
+					: undefined;
+			if (content === undefined) continue;
+			const parsed = JSON.parse(stripBom(content)) as AuthStorageData;
 			merged = { ...merged, ...normalizeProviderKeys(parsed) };
 			found = true;
 		}
 		return found ? JSON.stringify(merged, null, 2) : undefined;
 	}
 
-	private async readMergedAuthAsync(): Promise<string | undefined> {
+	private async readMergedAuthAsync(options: { readonly unlocked?: boolean } = {}): Promise<string | undefined> {
 		let merged: AuthStorageData = {};
 		let found = false;
 		for (let i = this.readPaths.length - 1; i >= 0; i--) {
 			const readPath = this.readPaths[i]!;
-			if (!(await pathExists(readPath))) continue;
-			const parsed = JSON.parse(stripBom(await readFile(readPath, "utf-8"))) as AuthStorageData;
+			const content = options.unlocked
+				? await readReplacedFile(authFileForReadAsync(readPath))
+				: (await pathExists(readPath))
+					? await readFile(readPath, "utf-8")
+					: undefined;
+			if (content === undefined) continue;
+			const parsed = JSON.parse(stripBom(content)) as AuthStorageData;
 			merged = { ...merged, ...normalizeProviderKeys(parsed) };
 			found = true;
 		}
@@ -436,11 +508,11 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 	}
 
 	read(): string | undefined {
-		return this.readMergedAuth();
+		return this.readMergedAuth({ unlocked: true });
 	}
 
 	async readAsync(): Promise<string | undefined> {
-		return this.readMergedAuthAsync();
+		return this.readMergedAuthAsync({ unlocked: true });
 	}
 
 	version(): string {
