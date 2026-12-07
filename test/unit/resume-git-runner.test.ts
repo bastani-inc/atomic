@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -60,6 +60,44 @@ async function rejection(run: Promise<unknown>): Promise<unknown> {
 		return error;
 	}
 	assert.fail("expected the Git command to fail");
+}
+
+/** Whether process `pid` still runs; one that ended and only waits to be reaped by its parent has ended. */
+function stillRuns(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+	} catch (error) {
+		assert.equal((error as NodeJS.ErrnoException).code, "ESRCH");
+		return false;
+	}
+	if (process.platform !== "linux") return true;
+	try {
+		return !/^\d+ \(.*\) Z /su.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
+	} catch {
+		return false;
+	}
+}
+
+/** Whether process `pid` ends within `ms`: a signalled process can take a moment to exit after the signal is sent. */
+async function endsWithin(pid: number, ms: number): Promise<boolean> {
+	const deadline = Date.now() + ms;
+	while (stillRuns(pid)) {
+		if (Date.now() > deadline) return false;
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	return true;
+}
+
+/** The process ids the stand-in Git wrote to `file` once it started: its own, then its helper's. */
+async function startedProcesses(file: string): Promise<readonly [number, number]> {
+	const deadline = Date.now() + 10_000;
+	while (Date.now() < deadline) {
+		const text = existsSync(file) ? readFileSync(file, "utf8") : "";
+		const match = /^(\d+) (\d+)$/u.exec(text);
+		if (match) return [Number(match[1]), Number(match[2])];
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	assert.fail("the stand-in Git never started");
 }
 
 describe.skipIf(process.platform === "win32")("snapshot Git commands", () => {
@@ -201,6 +239,31 @@ describe.skipIf(process.platform === "win32")("snapshot Git commands", () => {
 		setTimeout(() => during.abort(new Error("cancelled while running")), 100);
 		assert.equal(((await rejection(running)) as Error).message, "cancelled while running");
 		assert.ok(Date.now() - started < 10_000, "the command was ended, not waited for");
+	});
+
+	test("end the running Git process before reporting the cancel, and for a remote command the helpers it started", async () => {
+		const pids = join(tempDir(), "pids");
+		useFakeGit(`sleep 30 >/dev/null 2>&1 &\nprintf '%s %s' "$$" "$!" > '${pids}'\nwait`);
+		for (const nonInteractive of [false, true]) {
+			rmSync(pids, { force: true });
+			const cancel = new AbortController();
+			const running = runGit(["fetch"], { cwd: tempDir(), signal: cancel.signal, nonInteractive });
+			const [git, helper] = await startedProcesses(pids);
+			try {
+				assert.deepEqual([stillRuns(git), stillRuns(helper)], [true, true], "both run until the cancel");
+				cancel.abort(new Error("cancelled while running"));
+				assert.equal(((await rejection(running)) as Error).message, "cancelled while running");
+				assert.equal(
+					stillRuns(git),
+					false,
+					`Git ended before the cancel was reported (nonInteractive: ${nonInteractive})`,
+				);
+				if (nonInteractive)
+					assert.ok(await endsWithin(helper, 2_000), "a remote command's own process group ends with it");
+			} finally {
+				if (stillRuns(helper)) process.kill(helper, "SIGKILL");
+			}
+		}
 	});
 });
 

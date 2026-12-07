@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, it } from "vitest";
 import {
 	formatSnapshotSettingSource,
@@ -18,6 +18,9 @@ const DOCS = "https://docs.bastani.ai/worktree-snapshots/cloud-storage";
 const STORAGE = "az://acct/container/snapshot-settings-refusals";
 const BASE_STORAGE = "az://acct/container/snapshot-settings-refusals-bases";
 const KEY_32 = Buffer.alloc(32, 7).toString("base64");
+
+/** A path from the root of the current drive, absolute on every platform (`/creds/x` here, `C:\creds\x` on Windows). */
+const absolute = (...parts: string[]): string => resolve("/", ...parts);
 
 /** The parts of a settings refusal a person reads. */
 interface Refusal {
@@ -359,7 +362,7 @@ describe("snapshot settings refuse each invalid value with the setting, its sour
 	});
 
 	it("uses a mount helper, base credential file and local folders only when they hold more than spaces", () => {
-		const cwd = "/work/folder";
+		const cwd = absolute("work", "folder");
 		const blank = resolveSnapshotStorageConfig({
 			cli: { mountHelper: "   ", baseCredentialFile: "  ", imageDir: " ", baseCacheDir: " ", cacheDir: " " },
 			env: {},
@@ -797,9 +800,9 @@ describe("store options carry exactly what the settings resolved", () => {
 			sdk: {
 				storage: STORAGE,
 				baseStorage: BASE_STORAGE,
-				baseCredentialFile: "/creds/base.json",
-				credentialFile: "/creds/storage.json",
-				cacheDir: "/cache",
+				baseCredentialFile: absolute("creds", "base.json"),
+				credentialFile: absolute("creds", "storage.json"),
+				cacheDir: absolute("cache"),
 				encryption,
 				s3: s3 as unknown as RawSnapshotSettingsInput["s3"],
 				gcs: gcs as unknown as RawSnapshotSettingsInput["gcs"],
@@ -813,9 +816,9 @@ describe("store options carry exactly what the settings resolved", () => {
 		assert.deepEqual(options, {
 			url: BASE_STORAGE,
 			agentDir: "/agent",
-			cacheDir: "/cache",
+			cacheDir: absolute("cache"),
 			cacheMaxBytes: resolved.cacheMaxBytes,
-			credentialFile: "/creds/base.json",
+			credentialFile: absolute("creds", "base.json"),
 			azure,
 			s3,
 			gcs,
@@ -839,13 +842,17 @@ describe("store options carry exactly what the settings resolved", () => {
 
 	it("opens the snapshot store with the storage and its own credential file, never the base one", () => {
 		const resolved = resolveSnapshotStorageConfig({
-			sdk: { storage: STORAGE, credentialFile: "/creds/storage.json", baseCredentialFile: "/creds/base.json" },
+			sdk: {
+				storage: STORAGE,
+				credentialFile: absolute("creds", "storage.json"),
+				baseCredentialFile: absolute("creds", "base.json"),
+			},
 			env: {},
 			agentDir: "/agent",
 		});
 		const options = toOpenSnapshotObjectStoreOptions(resolved);
 		assert.equal(options.url, STORAGE);
-		assert.equal(options.credentialFile, "/creds/storage.json");
+		assert.equal(options.credentialFile, absolute("creds", "storage.json"));
 	});
 });
 

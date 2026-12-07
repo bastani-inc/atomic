@@ -128,9 +128,10 @@ describe.each(["node", "bun"] as const)("a module this release removed, under %s
 				path: "retired.js",
 				exports: ["kept", "not-a-name", "default"],
 				importer: 'import gone, { kept } from "./retired.js";\nexport { gone, kept };\n',
+				appName: "atomic-dev",
 			});
 			assert.ok(
-				outcome.message?.startsWith("atomic was updated to 2.0.0 while this session was running; restart it"),
+				outcome.message?.startsWith("atomic-dev was updated to 2.0.0 while this session was running; restart it"),
 				JSON.stringify(outcome),
 			);
 		},
@@ -154,25 +155,29 @@ describe.each(["node", "bun"] as const)("a module this release removed, under %s
 		},
 		CHILD_TIMEOUT_MS,
 	);
-});
 
-describe("the source of a removed module's gate", () => {
-	test("exports each name a module can bind, and a default only when the module had one", () => {
-		const source = retiredGateSource({
-			path: "a/b/c.js",
-			exports: ["one", "default", "two-words", "$two"],
-			probes: [],
-			version: "3.0.0",
-		});
-		const lines = source.split("\n");
-		assert.deepEqual(
-			lines.filter((line) => line.startsWith("export ")),
-			["export let one;", "export let $two;", "export default undefined;"],
-		);
-		assert.ok(lines.includes('const root = new URL("../../", import.meta.url);'), source);
-		assert.equal(lines.at(-1), "", "the source ends with a newline");
-		const withoutDefault = retiredGateSource({ path: "c.js", exports: ["one"], probes: [], version: "3.0.0" });
-		assert.ok(!withoutDefault.includes("export default"), withoutDefault);
-		assert.ok(withoutDefault.includes('const root = new URL("./", import.meta.url);'), withoutDefault);
-	});
+	test(
+		"lets an importer bind each name a module can export, and a default only when the module had one",
+		() => {
+			const linked = importRetired(runtime, {
+				path: "a/b/c.js",
+				exports: ["one", "default", "two-words", "$two"],
+				importer: 'import gone, { one, $two } from "./a/b/c.js";\nexport { gone, one, $two };\n',
+				appName: "atomic-dev",
+			});
+			assert.ok(
+				linked.message?.startsWith("atomic-dev was updated to 2.0.0 while this session was running; restart it"),
+				JSON.stringify(linked),
+			);
+
+			const withoutDefault = importRetired(runtime, {
+				path: "c.js",
+				exports: ["one"],
+				importer: 'import gone from "./c.js";\nexport { gone };\n',
+			});
+			assert.match(withoutDefault.message ?? "", /default/u);
+			assert.ok(!withoutDefault.message?.includes("restart it"), JSON.stringify(withoutDefault));
+		},
+		CHILD_TIMEOUT_MS,
+	);
 });

@@ -35,6 +35,13 @@ afterEach(async () => {
 	await rm(root, { recursive: true, force: true });
 });
 
+/** `command` run from `folder` as the busy message suggests it: PowerShell's `Set-Location` on Windows, `cd` elsewhere. */
+function fromFolder(folder: string, command: string): string {
+	return process.platform === "win32"
+		? `Set-Location -LiteralPath ${folder} -ErrorAction Stop; ${command}`
+		: `cd ${folder} && ${command}`;
+}
+
 async function fork(args: readonly string[], shellIn: string, busyMessage: string) {
 	engine.forkError = new SnapshotError({ code: "busy", message: busyMessage, retryable: true });
 	vi.spyOn(process, "cwd").mockReturnValue(shellIn);
@@ -56,7 +63,7 @@ describe("fork --new-chain on a busy worktree", () => {
 		const run = await fork(["fork", "--new-chain", "--worktree", worktree], root, mac);
 		assert.equal(run.code, 1);
 		assert.deepEqual(run.err, [
-			`Error (busy): Cannot detach macOS worktree image at "${worktree}" because it is busy (tried 3 times over 2 seconds). Close shells or editors inside the worktree or run \`cd ${root} && atomic snapshots fork --new-chain --worktree ${worktree}\` and retry. (Resource busy)`,
+			`Error (busy): Cannot detach macOS worktree image at "${worktree}" because it is busy (tried 3 times over 2 seconds). Close shells or editors inside the worktree or run \`${fromFolder(root, `atomic snapshots fork --new-chain --worktree ${worktree}`)}\` and retry. (Resource busy)`,
 		]);
 
 		const linux =

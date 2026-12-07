@@ -298,9 +298,18 @@ describe("paths the image's filesystem would store as one name", () => {
 		const files = ["README.md", "readme.md", "Docs/a.txt", "docs/b.txt", "caf\u00e9.txt", "cafe\u0301.txt"];
 		const repo = makeBareRepoWithFiles(files);
 		const commit = commitOf(repo.url, repo.env).slice(0, 12);
+		// Each case sets both, because `git init` writes the temp folder's own behaviour into the new repository's config.
 		for (const [settings, differ, pairs] of [
-			[{ "core.ignorecase": "true" }, "letter case", '"Docs" and "docs"; "README.md" and "readme.md"'],
-			[{ "core.precomposeunicode": "true" }, "Unicode normalization", '"cafe\u0301.txt" and "caf\u00e9.txt"'],
+			[
+				{ "core.ignorecase": "true", "core.precomposeunicode": "false" },
+				"letter case",
+				'"Docs" and "docs"; "README.md" and "readme.md"',
+			],
+			[
+				{ "core.ignorecase": "false", "core.precomposeunicode": "true" },
+				"Unicode normalization",
+				'"cafe\u0301.txt" and "caf\u00e9.txt"',
+			],
 			[
 				{ "core.ignorecase": "true", "core.precomposeunicode": "true" },
 				"letter case or Unicode normalization",
