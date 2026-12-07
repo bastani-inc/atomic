@@ -4236,8 +4236,8 @@ export async function macImageAttached(
 /**
  * Whether the image file at `imagePath` may be attached, whatever a folder shows: an attach that failed part way can
  * leave it attached with nothing mounted where it was to show. Linux: `losetup` lists a loop device whose backing file
- * has its device and inode, whatever path names it now, or a loop device in use that `losetup` doesn't describe reads
- * it, or a file that can't be looked up, by the path sysfs gives. macOS: `hdiutil info` lists it (`macImageAttached`).
+ * has its device and inode, whatever path names it now, or a loop device in use is one `losetup` doesn't describe
+ * (which may read it). macOS: `hdiutil info` lists it (`macImageAttached`).
  * Windows: `Get-DiskImage` doesn't say plainly that it is detached. `true` when that can't be read.
  */
 export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
@@ -4274,8 +4274,9 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 		if (backing.join(" ") === identity) return true;
 		if (backing.length === 2) described.add(basename(name));
 	}
-	// losetup can leave out a device it can't open (one a container wasn't given): every loop device sysfs shows in
-	// use must be one it described, or one whose backing file is, by its path, another file.
+	// losetup can leave out a device it can't open (one a container wasn't given). A loop device sysfs shows in use that
+	// losetup didn't describe may read this image: the path sysfs gives can't rule that out (it can name another file
+	// now, or a deleted name of this one), so it counts.
 	const devices = await readdir("/sys/block").catch(() => undefined);
 	if (devices === undefined) return true;
 	for (const device of devices) {
@@ -4283,12 +4284,8 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 		const backing = await readFile(`/sys/block/${device}/loop/backing_file`, "utf8").catch(
 			(error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? "" : undefined),
 		);
-		if (backing === undefined) return true;
-		const file = backing.trim();
-		// Not in use, or reading a file since deleted, which isn't this one.
-		if (file === "" || file.endsWith(" (deleted)")) continue;
-		const backed = await stat(file, { bigint: true }).catch(() => undefined);
-		if (backed === undefined || (backed.dev === image.dev && backed.ino === image.ino)) return true;
+		// A device not in use has no backing file.
+		if (backing === undefined || backing.trim() !== "") return true;
 	}
 	return false;
 }
