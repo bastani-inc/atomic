@@ -2,6 +2,7 @@ import { readFile, stat } from "node:fs/promises";
 import { nativeProcessCreationTime, readProcessStartToken, wroteFileAt } from "./broker-process.js";
 import { isProcessAlive } from "./broker-stop.js";
 import { getBrokerPidPath, getBrokerSpawnLockPath } from "./paths.js";
+import { isValidPositivePid } from "./process-group-signal.js";
 import { isSocketAnswering } from "./socket-liveness.js";
 import { completeLines, writerStateAsync } from "./stale-lock-file.js";
 import { processCreationTimeOf, recognisedProcessStart } from "./start-announcement.js";
@@ -19,8 +20,9 @@ export type BrokerPidStat =
 
 function parsePositivePid(value: string): number | undefined {
 	const trimmed = value.trim();
-	const pid = Number.parseInt(trimmed, 10);
-	return Number.isSafeInteger(pid) && pid > 0 && String(pid) === trimmed ? pid : undefined;
+	if (!/^[1-9]\d*$/u.test(trimmed)) return undefined;
+	const pid = Number(trimmed);
+	return isValidPositivePid(pid) ? pid : undefined;
 }
 
 function parseLeadingPositivePid(line: string): number | undefined {

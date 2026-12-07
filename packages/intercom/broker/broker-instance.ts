@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, win32 } from "node:path";
 import { hostCommandEnvironment } from "./host-command-environment.js";
 import { getIntercomDirPath } from "./paths.js";
+import { isValidPositivePid } from "./process-group-signal.js";
 import { resolveSafeWindowsWorkingDirectoryAsync } from "./windows-cwd.js";
 
 /**
@@ -239,12 +240,12 @@ export async function processStartedAt(
 	sources: HostIdentitySources = systemSources(),
 ): Promise<number | null | undefined> {
 	if (sources.platform !== "win32") return null;
+	if (!isValidPositivePid(pid)) return undefined;
 	try {
 		process.kill(pid, 0);
 	} catch (error) {
 		return (error as NodeJS.ErrnoException).code === "EPERM" ? Date.now() : undefined;
 	}
-	if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
 	const output = await hostCommandOutput(sources, "powershell", [
 		"-NoProfile",
 		"-NonInteractive",
@@ -257,6 +258,7 @@ export async function processStartedAt(
 
 /** Whether a process with this id runs here; one this process may not signal still runs. */
 export function isProcessAlive(pid: number): boolean {
+	if (!isValidPositivePid(pid)) return false;
 	try {
 		process.kill(pid, 0);
 		return true;

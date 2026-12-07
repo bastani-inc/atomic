@@ -14,6 +14,15 @@ function errnoCode(error: unknown): string | undefined {
 }
 
 /**
+ * Whether `pid` is a valid positive signed 32-bit POSIX PID (`[1, 0x7fffffff]`)
+ * suitable for read-only liveness probes (`process.kill(pid, 0)`) and PID
+ * admission checks.
+ */
+export function isValidPositivePid(pid: unknown): pid is number {
+	return typeof pid === "number" && Number.isInteger(pid) && pid >= 1 && pid <= MAX_POSIX_PID;
+}
+
+/**
  * Whether `pid` is a valid positive signed 32-bit POSIX process-group leader ID
  * (`>= 2`) that negates cleanly to `[-0x7fffffff, -2]` without wrapping or
  * targeting `0` or `-1`.

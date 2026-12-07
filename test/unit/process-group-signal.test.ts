@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import { endProcessGroupAtExit } from "../../packages/coding-agent/src/modes/interactive-engine/engine-quit-intent.js";
@@ -11,7 +12,15 @@ import {
 	killTrackedDetachedChildren,
 	trackDetachedChildPid,
 } from "../../packages/coding-agent/src/utils/shell.js";
+import { isProcessAlive as isInstanceProcessAlive } from "../../packages/intercom/broker/broker-instance.js";
+import { endUnansweredBroker } from "../../packages/intercom/broker/broker-process.js";
+import { isBrokerStatusReport } from "../../packages/intercom/broker/broker-status.js";
+import { isProcessAlive as isStopProcessAlive } from "../../packages/intercom/broker/broker-stop.js";
+import { queryIntercomBroker, restartIntercomBroker } from "../../packages/intercom/broker/control.js";
+import { getBrokerPidPath, getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
 import * as intercomGuard from "../../packages/intercom/broker/process-group-signal.js";
+import { pidOf } from "../../packages/intercom/broker/stale-lock-file.js";
+import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
@@ -280,4 +289,103 @@ describe("guarded process-group call sites (mocked process.kill)", () => {
 		}
 		assert.deepEqual(killCalls, []);
 	});
+
+	test("Intercom endUnansweredBroker on macOS refuses invalid or self PIDs even with missing start time, and still signals valid brokers", async () => {
+		Object.defineProperty(process, "platform", { configurable: true, value: "darwin" });
+
+		for (const bad of [...INVALID_EXTERNAL_PIDS, process.pid]) {
+			await endUnansweredBroker({
+				pid: bad as number,
+				started: undefined,
+				wroteBrokerPid: "unknown",
+			});
+		}
+		assert.deepEqual(vi.mocked(process.kill).mock.calls, []);
+
+		const validPid = validExternalPid(54_321);
+		await endUnansweredBroker({
+			pid: validPid,
+			started: undefined,
+			wroteBrokerPid: "unknown",
+		});
+		assert.deepEqual(vi.mocked(process.kill).mock.calls, [[validPid, "SIGTERM"]]);
+	});
+
+	test("Intercom status admission, lock pidOf, and broker liveness probes reject invalid PIDs without calling process.kill", () => {
+		const invalidPositivePids: readonly unknown[] = [
+			undefined,
+			null,
+			0,
+			-0,
+			-1,
+			-42,
+			0.5,
+			1.5,
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			Number.NEGATIVE_INFINITY,
+			0x8000_0000,
+			2 ** 32,
+			2 ** 32 + 1,
+			"1234",
+		];
+		for (const bad of invalidPositivePids) {
+			assert.equal(
+				isBrokerStatusReport({ pid: bad as number, sessions: 0, multiNode: { status: "off" } }),
+				false,
+				`expected status report rejection for pid=${String(bad)}`,
+			);
+			assert.equal(isStopProcessAlive(bad as number), false, `expected stop liveness false for pid=${String(bad)}`);
+			assert.equal(
+				isInstanceProcessAlive(bad as number),
+				false,
+				`expected instance liveness false for pid=${String(bad)}`,
+			);
+		}
+		assert.deepEqual(vi.mocked(process.kill).mock.calls, []);
+
+		for (const valid of [1, validExternalPid(), intercomGuard.MAX_POSIX_PID]) {
+			assert.equal(isBrokerStatusReport({ pid: valid, sessions: 0, multiNode: { status: "off" } }), true);
+			assert.equal(isStopProcessAlive(valid), true);
+			assert.equal(isInstanceProcessAlive(valid), true);
+		}
+		assert.equal(pidOf("-1\n"), undefined);
+		assert.equal(pidOf("0\n"), undefined);
+		assert.equal(pidOf("4294967297\n"), undefined);
+		assert.equal(pidOf("123abc\n"), undefined);
+		assert.equal(pidOf("4242 123456\n"), 4242);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"legacy Intercom broker control rejects invalid broker.pid values without probing or signalling process.kill",
+		async () => {
+			const agentDir = makeTempDirectory("pgkill-legacy-");
+			const socketPath = getBrokerSocketPath(process.platform, agentDir);
+			const pidPath = getBrokerPidPath(agentDir);
+			mkdirSync(dirname(socketPath), { recursive: true });
+			const server = createServer((socket) => {
+				socket.once("data", () => socket.destroy());
+			});
+			await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+			try {
+				for (const badContent of ["-1\n", "0\n", "1.5\n", "4294967297\n", "2147483648\n", "123abc\n"]) {
+					writeFileSync(pidPath, badContent, "utf8");
+					const query = await queryIntercomBroker(agentDir, 500);
+					assert.deepEqual(
+						query,
+						{ state: "legacy" },
+						`expected legacy without pid for ${JSON.stringify(badContent)}`,
+					);
+					await assert.rejects(
+						() => restartIntercomBroker(agentDir, { stopTimeoutMs: 200, reconnectTimeoutMs: 200 }),
+						/does not name its process/u,
+					);
+				}
+				assert.deepEqual(vi.mocked(process.kill).mock.calls, []);
+			} finally {
+				await new Promise<void>((resolve) => server.close(() => resolve()));
+				removeTempDirectory(agentDir);
+			}
+		},
+	);
 });

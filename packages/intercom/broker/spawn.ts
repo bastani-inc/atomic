@@ -7,7 +7,7 @@ import { createRequire } from "module";
 import { isSocketAnswering } from "./socket-liveness.js";
 import {
   isProcessGroupAlive,
-  MAX_POSIX_PID,
+  isValidPositivePid,
   type ProcessGroupSignalOutcome,
   signalProcessGroup,
 } from "./process-group-signal.js";
@@ -1659,8 +1659,10 @@ async function isBrokerRunning(): Promise<boolean> {
   }
 
   try {
-    const pid = parseInt((await readFile(getBrokerPidPath(), "utf-8")).trim(), 10);
-    if (!Number.isInteger(pid) || pid < 1 || pid > MAX_POSIX_PID) return false;
+    const raw = (await readFile(getBrokerPidPath(), "utf-8")).trim();
+    if (!/^[1-9]\d*$/u.test(raw)) return false;
+    const pid = Number(raw);
+    if (!isValidPositivePid(pid)) return false;
     process.kill(pid, 0);
     return checkSocketConnectable();
   } catch {
@@ -1921,7 +1923,7 @@ export async function replaceStaleSpawnLockAsync(
 }
 
 function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid < 1 || pid > MAX_POSIX_PID) return false;
+  if (!isValidPositivePid(pid)) return false;
   try {
     process.kill(pid, 0);
     return true;
