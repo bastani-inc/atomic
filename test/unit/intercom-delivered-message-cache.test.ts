@@ -152,6 +152,34 @@ test.skipIf(process.platform === "win32")(
 	},
 );
 
+// Windows refuses to replace a file SQLite holds open, so only POSIX can give the log's name to another file.
+test.skipIf(process.platform === "win32")(
+	"a sync never takes a file that took the log's name for the log the cache's connection writes",
+	async () => {
+		const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-sync-replaced-"));
+		const path = join(dir, "delivered.sqlite");
+		try {
+			await withEnv({ [BROKER_RECORD_SYNC_DELAY_ENV]: "500" }, async () => {
+				const cache = new DeliveredMessageCache(undefined, undefined, path);
+				assert.equal(cache.reserve("first", "signature-first"), "recorded");
+				await cache.durable();
+				assert.equal(cache.reserve("second", "signature-second"), "recorded");
+				const durable = cache.durable() ?? Promise.resolve();
+				await new Promise((resolve) => setImmediate(resolve));
+				// The connection keeps writing the log it holds open; an empty file now has its name.
+				renameSync(`${path}-wal`, join(dir, "held-wal"));
+				writeFileSync(`${path}-wal`, "");
+				await assert.rejects(durable, /not the one the database writes/);
+				rmSync(`${path}-wal`);
+				renameSync(join(dir, "held-wal"), `${path}-wal`);
+				cache.close();
+			});
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	},
+);
+
 test("a delete blocked by another writer fails within its short busy timeout, and later deletes still land (#5096)", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "intercom-forget-busy-"));
 	const path = join(directory, "delivered.db");

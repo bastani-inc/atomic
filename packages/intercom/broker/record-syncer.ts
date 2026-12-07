@@ -9,26 +9,22 @@ const fs = builtin("node:fs");
 process.emitWarning = () => {};
 const { DatabaseSync } = builtin("node:sqlite");
 const walPath = workerData.path + "-wal";
-let wal;
 let database;
 let commitsSinceCheckpoint = 0;
-// The log the connection writes, as it is now: opened again when the file at its path is no longer the one held. A log
-// that is not there was not written where this thread looks, so nothing it could sync is known to be durable.
-function currentLog() {
+// The log the writing connection holds open, as its owner opened it once: synced only while its path still names that
+// file. A log moved or replaced at its path is not the one recovery would read after a crash, so nothing synced in it
+// is known to be durable, and nothing is synced in a file that only took its name.
+function heldLog(wal) {
+  const held = fs.fstatSync(wal);
   const atPath = fs.statSync(walPath);
-  if (wal !== undefined) {
-    const held = fs.fstatSync(wal);
-    if (held.ino === atPath.ino && held.dev === atPath.dev) return wal;
-    fs.closeSync(wal);
-    wal = undefined;
-  }
-  wal = fs.openSync(walPath, "r+");
+  if (held.ino !== atPath.ino || held.dev !== atPath.dev) throw new Error("the log at " + walPath + " is not the one the database writes");
   return wal;
 }
 parentPort.on("message", (first) => {
   // Every request already queued is answered by the same sync: each asks that what was committed before it is durable.
   let through = first.id;
   let commits = first.commits;
+  const wal = first.wal;
   for (let next = receiveMessageOnPort(parentPort); next !== undefined; next = receiveMessageOnPort(parentPort)) {
     through = next.message.id;
     commits += next.message.commits;
@@ -36,7 +32,7 @@ parentPort.on("message", (first) => {
   try {
     if (workerData.delayMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, workerData.delayMs);
     if (workerData.fails) throw new Error("disk I/O error");
-    fs.fsyncSync(currentLog());
+    fs.fsyncSync(heldLog(wal));
     // The writing connection never checkpoints (that would sync on its thread): the log is copied into the database
     // here once about as much was committed as SQLite's own automatic checkpoint waits for. Counted in commits, not in
     // the log's size: a log that was copied keeps its size as it is written over again.
@@ -70,8 +66,12 @@ const CHECKPOINT_COMMITS = 250;
  * thread; what it committed is durable once a sync it asked for after the commit has resolved.
  */
 export interface RecordSyncer {
-	/** Resolves once everything committed before this call is durable; rejects when the sync failed or cannot run. */
-	sync(): Promise<void>;
+	/**
+	 * Resolves once everything committed before this call is durable; rejects when the sync failed or cannot run. `wal`:
+	 * the descriptor of the log, opened once by the cache that writes it (worker threads share the process's
+	 * descriptors), so the sync never takes a file that only has the log's name.
+	 */
+	sync(wal: number): Promise<void>;
 	/**
 	 * Ends the thread. Every sync still waiting, and every later one, is rejected: the caller syncs the log itself as it
 	 * closes, and settles what waited on those syncs from that.
@@ -116,13 +116,13 @@ export function startRecordSyncer(
 	worker.on("error", (error) => end(error));
 	worker.on("exit", (code) => end(new Error(`the thread syncing the log exited with code ${code}`)));
 	return {
-		sync: () => {
+		sync: (wal) => {
 			if (ended !== undefined) return Promise.reject(ended);
 			const id = ++nextId;
 			const answered = new Promise<void>((resolve, reject) => waiting.set(id, { resolve, reject }));
 			worker.ref();
 			// One request per commit: the thread counts them toward its next copy of the log into the database.
-			worker.postMessage({ id, commits: 1 });
+			worker.postMessage({ id, commits: 1, wal });
 			return answered;
 		},
 		stop: () => {

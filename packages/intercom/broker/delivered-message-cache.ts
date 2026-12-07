@@ -3,11 +3,13 @@ import {
 	chmodSync,
 	closeSync,
 	fchmodSync,
+	fstatSync,
 	fsyncSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
 	rmSync,
+	statSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
@@ -504,6 +506,8 @@ export class DeliveredMessageCache {
 		[];
 	/** Set as the cache closes: what it synced itself settles its batches, not the syncer's ended thread. */
 	private closing = false;
+	/** The log this connection writes, opened once after its first commit: what the syncs are made on. */
+	private walFd?: number;
 	/** Syncs what this cache commits off the caller's thread; undefined when it commits with a sync of its own. */
 	private syncer?: RecordSyncer;
 
@@ -755,25 +759,40 @@ export class DeliveredMessageCache {
 		this.commitBatch();
 		this.closing = true;
 		// What was committed but not yet synced is synced here, on this thread, before the connection closes: every batch
-		// still waiting for its sync is settled by that one.
-		if (this.unsynced.length > 0 && this.storagePath !== undefined) {
+		// still waiting for its sync is settled by that one, made on the log the connection writes.
+		if (this.unsynced.length > 0) {
 			const waiting = this.unsynced.splice(0);
 			try {
-				const wal = openSync(`${this.storagePath}-wal`, "r+");
-				try {
-					fsyncSync(wal);
-				} finally {
-					closeSync(wal);
-				}
+				if (this.walFd === undefined) throw new Error("the log was never opened to be synced");
+				fsyncSync(this.heldLog(this.walFd));
 				for (const batch of waiting) batch.resolve();
 			} catch (error) {
 				for (const batch of waiting) batch.reject(error);
 			}
 		}
 		this.syncer?.stop();
+		if (this.walFd !== undefined) {
+			try {
+				closeSync(this.walFd);
+			} catch {
+				// Already closed with the process's other descriptors.
+			}
+			this.walFd = undefined;
+		}
 		this.restrictArtifacts();
 		this.database?.close();
 		this.restrictArtifacts();
+	}
+
+	/**
+	 * `wal`, while the log's path still names it: a log moved or replaced at its path is not the one recovery reads after
+	 * a crash, so nothing synced in it is known to be durable.
+	 */
+	private heldLog(wal: number): number {
+		const held = fstatSync(wal);
+		const atPath = statSync(`${this.storagePath}-wal`);
+		if (held.ino !== atPath.ino || held.dev !== atPath.dev) throw new Error("the log at its path is not the one the database writes");
+		return wal;
 	}
 
 	/** Makes the next write part of the open batch, opening one (and scheduling its commit) when none is open. */
@@ -826,7 +845,16 @@ export class DeliveredMessageCache {
 			this.unsynced.splice(index, 1);
 			return true;
 		};
-		syncer.sync().then(
+		let sync: Promise<void>;
+		try {
+			// The log this connection now writes, opened once after its first commit made it: each sync is made on that file,
+			// never on one that later takes its name.
+			this.walFd ??= openSync(`${this.storagePath}-wal`, "r+");
+			sync = syncer.sync(this.walFd);
+		} catch (error) {
+			sync = Promise.reject(error);
+		}
+		sync.then(
 			() => {
 				if (settled()) batch.resolve();
 			},
