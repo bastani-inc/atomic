@@ -15,6 +15,7 @@ import { AuthStorage } from "../src/core/auth-storage.js";
 import { ModelRuntime } from "../src/core/model-runtime.js";
 import { SessionManager } from "../src/core/session-manager.js";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
+import { RECEIPT_LOOKUP_TIMEOUT_MS } from "../src/modes/interactive/interactive-queueing.ts";
 import { IsolatedInteractiveRuntime } from "../src/modes/interactive-engine/isolated-runtime.js";
 import { rpcTransportError } from "../src/modes/rpc/rpc-transport-error.ts";
 import {
@@ -367,5 +368,120 @@ describe("post-crash subagent recovery (PR A)", () => {
 		publishRecovery(true);
 		await new Promise<void>((resolve) => setImmediate(resolve));
 		assert.deepEqual(calls, ["start_pending_recovery_restore"], "shutdown never triggers post-crash restore");
+	});
+});
+
+/** An isolated runtime over `client`, as a host has one, with a local session it never uses here. */
+async function isolatedRuntime(client: object): Promise<IsolatedInteractiveRuntime> {
+	const cwd = mkdtempSync(join(tmpdir(), "post-crash-lookup-"));
+	const agentDir = mkdtempSync(join(tmpdir(), "post-crash-lookup-agent-"));
+	const faux = registerFauxProvider();
+	const model = faux.getModel();
+	const authStorage = AuthStorage.inMemory({ [model.provider]: { type: "api_key", key: "faux-key" } });
+	const modelRuntime = await ModelRuntime.create({ credentials: authStorage, modelsPath: null });
+	const createRuntime: CreateAgentSessionRuntimeFactory = async (opts) => {
+		const services = await createAgentSessionServices({
+			cwd: opts.cwd,
+			agentDir: opts.agentDir,
+			modelRuntime,
+			resourceLoaderOptions: {
+				cwd: opts.cwd,
+				agentDir: opts.agentDir,
+				builtinPackagePaths: [],
+				extensionFactories: [],
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			},
+		});
+		const created = await createUnstartedAgentSessionFromServices({
+			services,
+			sessionManager: opts.sessionManager,
+			model,
+			builtins: { subagents: false, mcp: false, "web-access": false, intercom: false },
+		});
+		return { ...created, services, diagnostics: services.diagnostics };
+	};
+	const local = await createAgentSessionRuntime(createRuntime, {
+		cwd,
+		agentDir,
+		sessionManager: SessionManager.inMemory(cwd),
+	});
+	const runtime = new IsolatedInteractiveRuntime(local, createRuntime, {
+		onEvent: () => () => {},
+		onQueuedDeliveryChange: () => () => {},
+		onExtensionUIRequest: () => () => {},
+		onGenerationEnded: () => () => {},
+		onInteractiveEngineMessage: () => () => {},
+		onInteractiveEngineKeybindingState: () => () => {},
+		getGeneration: () => 2,
+		getEnginePid: () => 12345,
+		getReadyEngineChildPid: () => 12345,
+		stop: async () => {},
+		...client,
+	} as never);
+	cleanups.push(async () => {
+		await runtime.dispose();
+		faux.unregister();
+		rmSync(cwd, { recursive: true, force: true });
+		rmSync(agentDir, { recursive: true, force: true });
+	});
+	return runtime;
+}
+
+describe("the replacement's restore and the receipt lookups of the same recovery", () => {
+	const taken = [{ receipt: { id: "receipt-1", after: 4, epoch: "epoch-1", local: true as const } }];
+	const child = { sessionId: "child-session", sessionFile: "/sessions/child.jsonl" };
+
+	test("the restore, though asked for first, starts once a lookup of the sessions it writes is answered", async () => {
+		const calls: string[] = [];
+		const answer = Promise.withResolvers<{ saved: string[]; absent: string[] }>();
+		const runtime = await isolatedRuntime({
+			findQueuedMessages: () => {
+				calls.push("find_queued_messages");
+				return answer.promise;
+			},
+			requestInternal: async (command: { type: string }) => {
+				calls.push(command.type);
+				return { replayed: 0, dropped: 0, completions: 0, notices: [] };
+			},
+		});
+
+		// As a recovery's listeners run: the host's restore first, then the lookup of a subagent's lost messages.
+		const restored = runtime.startPendingRecoveryRestore("resume");
+		const found = runtime.findQueuedMessages(taken, child);
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		assert.deepEqual(
+			calls,
+			["find_queued_messages"],
+			"the restore waits while the lookup reads the subagent's session",
+		);
+
+		answer.resolve({ saved: [], absent: ["receipt-1"] });
+		assert.deepEqual([...(await found).absent], ["receipt-1"]);
+		await restored;
+		assert.deepEqual(calls, ["find_queued_messages", "start_pending_recovery_restore"]);
+	});
+
+	test("a lookup that is not answered holds the restore no longer than the host waits for it", async () => {
+		const calls: string[] = [];
+		const runtime = await isolatedRuntime({
+			findQueuedMessages: () => {
+				calls.push("find_queued_messages");
+				return new Promise(() => {});
+			},
+			requestInternal: async (command: { type: string }) => {
+				calls.push(command.type);
+				return { replayed: 0, dropped: 0, completions: 0, notices: [] };
+			},
+		});
+
+		const restored = runtime.startPendingRecoveryRestore("resume");
+		void runtime.findQueuedMessages(taken, child);
+		await new Promise((resolve) => setTimeout(resolve, RECEIPT_LOOKUP_TIMEOUT_MS / 2));
+		assert.deepEqual(calls, ["find_queued_messages"]);
+		await restored;
+		assert.deepEqual(calls, ["find_queued_messages", "start_pending_recovery_restore"]);
 	});
 });
