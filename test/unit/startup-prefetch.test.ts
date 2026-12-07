@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { availableParallelism, constants, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterEach, beforeEach, test } from "vitest";
+import { afterEach, beforeEach, test, vi } from "vitest";
 import { VERSION } from "../../packages/coding-agent/src/config.js";
 import {
 	machineStartTimeMs,
@@ -19,9 +19,11 @@ import {
 import { NODE_TS_SOURCE_HOOK } from "../helpers/node-ts-sources.js";
 import {
 	isGone,
+	READS_PROCESS_STARTS,
 	type RecordedProcess,
 	recordProcess,
 	signalRecordedProcess,
+	stillRuns,
 	waitUntilGone,
 } from "../helpers/recorded-process.js";
 import { makeTempDirectory, removeTempDirectory, sleep, spawnProcess, spawnSyncCollect } from "../helpers/runtime.js";
@@ -349,13 +351,25 @@ function startPrefetchIn(nodeFlags: readonly string[] = [], env: Record<string, 
 	return { ...data, ...(reader === undefined ? {} : { recorded: reader }) };
 }
 
+/** Refuses missing, invalid (outside (1, 0x7fffffff]), self, or unrecorded reader identities loudly before any wait or signal. */
+function assertRecordedReader(reader: RecordedProcess | undefined, label: string): RecordedProcess {
+	assert.ok(reader !== undefined, `${label}: reader process identity was not recorded`);
+	assert.ok(
+		Number.isInteger(reader.pid) && reader.pid > 1 && reader.pid <= 0x7fffffff && reader.pid !== process.pid,
+		`${label}: refused invalid reader pid ${String(reader.pid)}`,
+	);
+	assert.ok(reader.started !== undefined, `${label}: refused reader pid ${reader.pid} without a verified start token`);
+	return reader;
+}
+
 async function expectGone(reader: RecordedProcess): Promise<void> {
+	const verified = assertRecordedReader(reader, "expectGone");
 	try {
-		assert.equal(await waitUntilGone(reader, READER_EXIT_TIMEOUT_MS), true, "the reader ended with its parent");
+		assert.equal(await waitUntilGone(verified, READER_EXIT_TIMEOUT_MS), true, "the reader ended with its parent");
 	} finally {
-		if (!(await isGone(reader))) {
-			if (await signalRecordedProcess(reader, "SIGKILL")) {
-				await waitUntilGone(reader, READER_EXIT_TIMEOUT_MS);
+		if (!(await isGone(verified))) {
+			if (await signalRecordedProcess(verified, "SIGKILL")) {
+				await waitUntilGone(verified, READER_EXIT_TIMEOUT_MS);
 			}
 		}
 	}
@@ -389,8 +403,7 @@ test.runIf(process.platform === "win32")(
 			`reader cwd ${start.cwd} pinned ${packageDir}`,
 		);
 		assert.notEqual(start.cwd.toLowerCase(), tmpdir().toLowerCase(), `reader cwd ${start.cwd} inherited parent cwd`);
-		assert.ok(start.recorded, "reader process identity recorded while alive");
-		await expectGone(start.recorded);
+		await expectGone(assertRecordedReader(start.recorded, "interactive start"));
 	},
 );
 
@@ -404,8 +417,7 @@ test.runIf(process.platform === "win32")(
 		const expectReaderStarted = async (reason: string) => {
 			const start = startPrefetchIn();
 			assert.ok(start, reason);
-			assert.ok(start.recorded, `${reason}: reader identity recorded while alive`);
-			await expectGone(start.recorded);
+			await expectGone(assertRecordedReader(start.recorded, reason));
 		};
 		record(VERSION, packageDir, machineStartTimeMs());
 		assert.equal(startPrefetchIn(), undefined, "read since this start");
@@ -495,8 +507,7 @@ test.runIf(process.platform === "win32")("the reader ends when its parent is kil
 			reader?: RecordedProcess;
 		};
 		assert.equal(started, 1, "one reader started");
-		assert.ok(reader?.started !== undefined, "reader process identity recorded while alive");
-		recordedReader = reader;
+		recordedReader = assertRecordedReader(reader, "parent-kill test");
 		assert.equal(await signalRecordedProcess(recordedParent, "SIGKILL"), true, "killed the parent");
 		assert.equal(await waitUntilGone(recordedParent, READER_EXIT_TIMEOUT_MS), true, "the killed parent ended");
 		await Promise.race([parent.exited, sleep(1_000)]);
@@ -513,6 +524,42 @@ test.runIf(process.platform === "win32")("the reader ends when its parent is kil
 				await waitUntilGone(recordedReader, READER_EXIT_TIMEOUT_MS);
 			}
 		}
+	}
+});
+
+test("stale or invalid reader markers are refused loudly without signalling a live process", async () => {
+	const killSpy = vi.spyOn(process, "kill");
+	try {
+		for (const bad of [
+			undefined,
+			{ pid: 0, started: "1" },
+			{ pid: 1, started: "1" },
+			{ pid: -1, started: "1" },
+			{ pid: 0x80000000, started: "1" },
+			{ pid: 0xffffffff, started: "1" },
+			{ pid: 0x100000000, started: "1" },
+			{ pid: 0x100000001, started: "1" },
+			{ pid: process.pid, started: "1" },
+			{ pid: process.pid, started: undefined },
+		]) {
+			assert.throws(() => assertRecordedReader(bad, "stale marker check"));
+			if (bad !== undefined) {
+				assert.equal(await signalRecordedProcess(bad, "SIGKILL"), false);
+				assert.equal(await signalRecordedProcess(bad, "SIGKILL", { group: true }), false);
+			}
+		}
+		if (READS_PROCESS_STARTS) {
+			const stale = { pid: process.pid, started: "stale-reader-start-token" };
+			assert.equal(await stillRuns(stale), false);
+			assert.equal(await signalRecordedProcess(stale, "SIGKILL"), false);
+			assert.equal(await isGone(stale), true);
+		}
+		const nonProbeKills = killSpy.mock.calls.filter(([, signal]) => signal !== 0);
+		assert.deepEqual(nonProbeKills, [], "no termination signal was sent for stale or invalid markers");
+		const badPidKills = killSpy.mock.calls.filter(([pid]) => !Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff);
+		assert.deepEqual(badPidKills, [], "process.kill was never called with invalid pid");
+	} finally {
+		killSpy.mockRestore();
 	}
 });
 
