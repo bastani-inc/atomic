@@ -9,6 +9,11 @@ import { DiagnosticWriter } from "./diagnostic-writer.ts";
 export const EVENT_LOOP_BLOCK_MS_ENV = "ATOMIC_EVENT_LOOP_BLOCK_MS";
 export const EVENT_LOOP_BLOCK_LOG_ENV = "ATOMIC_EVENT_LOOP_BLOCK_LOG";
 export const EVENT_LOOP_BLOCK_STACKS_ENV = "ATOMIC_EVENT_LOOP_BLOCK_STACKS";
+/**
+ * Set to `1`, with stacks on, the log also gets a `profile` record for every few seconds of the thread's time: where all
+ * of its samples were, not only those of stalls, so work made of many short tasks shows too (#7111).
+ */
+export const EVENT_LOOP_PROFILE_SUMMARY_ENV = "ATOMIC_EVENT_LOOP_PROFILE_SUMMARY";
 export const EVENT_LOOP_BLOCK_LOG_NAME = "event-loop-blocks.jsonl";
 
 export type EventLoopProcessRole = "host" | "engine";
@@ -56,12 +61,25 @@ export type EventLoopRecord =
 			readonly hotFrames: readonly EventLoopHotFrame[];
 			readonly stacks: readonly EventLoopBlockStack[];
 	  })
-	| (RecordBase & { readonly type: "delay"; readonly phase: EventLoopPhase } & EventLoopDelaySummary);
+	| (RecordBase & { readonly type: "delay"; readonly phase: EventLoopPhase } & EventLoopDelaySummary)
+	| (RecordBase & {
+			readonly type: "profile";
+			/** The time the profile covers, from its first sample's start to its last's. */
+			readonly durationMs: number;
+			readonly samples: number;
+			/** Samples of the thread waiting for work. */
+			readonly idleSamples: number;
+			/** The frames samples were in, most first; a built-in function also names the frame that called it. */
+			readonly selfFrames: readonly EventLoopHotFrame[];
+			/** The frames samples were in or under, each counted once a sample, most first. */
+			readonly totalFrames: readonly EventLoopHotFrame[];
+	  });
 
 const HEARTBEAT_MS = 20;
 const STACK_END_FRAMES = 12;
 const MAX_BLOCK_STACKS = 3;
 const MAX_HOT_FRAMES = 10;
+const MAX_PROFILE_FRAMES = 40;
 const PROFILE_SAMPLING_INTERVAL_US = 2_000;
 const PROFILE_WINDOW_MS = 5_000;
 const DELAY_RESOLUTION_MS = 10;
@@ -153,6 +171,71 @@ export function profileStacksBetween(profile: Profiler.Profile, fromUs: number, 
 	return stacks;
 }
 
+/**
+ * Where `profile`'s samples were: the frame each was in (`selfFrames`), and every frame each was in or under
+ * (`totalFrames`), the `limit` most sampled of each. A built-in function, which has no source location, names the
+ * nearest caller that has one. Idle samples count apart.
+ */
+export function profileFrames(
+	profile: Profiler.Profile,
+	limit = MAX_PROFILE_FRAMES,
+): {
+	readonly samples: number;
+	readonly idleSamples: number;
+	readonly selfFrames: EventLoopHotFrame[];
+	readonly totalFrames: EventLoopHotFrame[];
+} {
+	const nodes = new Map(profile.nodes.map((node) => [node.id, node]));
+	const parents = new Map<number, number>();
+	for (const node of profile.nodes) for (const child of node.children ?? []) parents.set(child, node.id);
+	const frameOf = (id: number) => {
+		const { functionName, url, lineNumber, columnNumber } = nodes.get(id)!.callFrame;
+		return formatStackFrame(functionName, url, lineNumber, columnNumber);
+	};
+	const selfKeys = new Map<number, string>();
+	const selfKeyOf = (id: number) => {
+		let key = selfKeys.get(id);
+		if (key !== undefined) return key;
+		key = frameOf(id);
+		if (nodes.get(id)!.callFrame.url === "") {
+			for (let up = parents.get(id); up !== undefined && parents.get(up) !== undefined; up = parents.get(up))
+				if (nodes.get(up)!.callFrame.url !== "") {
+					key = `${key} < ${frameOf(up)}`;
+					break;
+				}
+		}
+		selfKeys.set(id, key);
+		return key;
+	};
+	const self = new Map<string, number>();
+	const total = new Map<string, number>();
+	let idleSamples = 0;
+	const samples = profile.samples ?? [];
+	for (const id of samples) {
+		const node = nodes.get(id);
+		if (node === undefined) continue;
+		if (node.callFrame.functionName === "(idle)") {
+			idleSamples++;
+			continue;
+		}
+		const key = selfKeyOf(id);
+		self.set(key, (self.get(key) ?? 0) + 1);
+		const seen = new Set<string>();
+		for (let at: number | undefined = id; at !== undefined && parents.get(at) !== undefined; at = parents.get(at)) {
+			const frame = frameOf(at);
+			if (seen.has(frame)) continue;
+			seen.add(frame);
+			total.set(frame, (total.get(frame) ?? 0) + 1);
+		}
+	}
+	const top = (counts: Map<string, number>) =>
+		[...counts]
+			.sort((left, right) => right[1] - left[1])
+			.slice(0, limit)
+			.map(([frame, count]) => ({ count, frame }));
+	return { samples: samples.length, idleSamples, selfFrames: top(self), totalFrames: top(total) };
+}
+
 interface StackSampler {
 	readonly source: EventLoopStackSource;
 	readonly ready?: Promise<void>;
@@ -177,9 +260,11 @@ class ProfileSampler implements StackSampler {
 	}[] = [];
 
 	private readonly session: Session;
+	private readonly onProfile: ((profile: Profiler.Profile) => void) | undefined;
 
-	constructor(session: Session, nowUs: number) {
+	constructor(session: Session, nowUs: number, onProfile?: (profile: Profiler.Profile) => void) {
 		this.session = session;
+		this.onProfile = onProfile;
 		this.observedUs = nowUs;
 		session.post("Profiler.enable");
 		session.post("Profiler.setSamplingInterval", { interval: PROFILE_SAMPLING_INTERVAL_US });
@@ -224,6 +309,9 @@ class ProfileSampler implements StackSampler {
 							hrtimeEpochOffsetUs(),
 						);
 				this.completed.push({ profile, epochOffsetUs });
+				try {
+					this.onProfile?.(profile);
+				} catch {}
 			}
 			for (const request of batch) {
 				request.settle(
@@ -285,14 +373,14 @@ const noStacks: StackSampler = {
 
 const delayOnly: StackSampler = { ...noStacks, source: "disabled" };
 
-function createSampler(nowUs: number): StackSampler {
+function createSampler(nowUs: number, onProfile?: (profile: Profiler.Profile) => void): StackSampler {
 	try {
 		const { Session: InspectorSession } = createModuleRequire(import.meta.url)("node:inspector") as {
 			Session: typeof Session;
 		};
 		const session = new InspectorSession();
 		session.connect();
-		return new ProfileSampler(session, nowUs);
+		return new ProfileSampler(session, nowUs, onProfile);
 	} catch {
 		return noStacks;
 	}
@@ -371,14 +459,25 @@ class EventLoopMonitor {
 	private readonly thresholdMs: number;
 	private readonly logPath: string;
 
-	constructor(role: EventLoopProcessRole, thresholdMs: number, logPath: string, collectStacks: boolean) {
+	constructor(
+		role: EventLoopProcessRole,
+		thresholdMs: number,
+		logPath: string,
+		collectStacks: boolean,
+		profileSummary = false,
+	) {
 		this.role = role;
 		this.thresholdMs = thresholdMs;
 		this.logPath = logPath;
 		this.lastBeatUs = epochUs();
 		this.phaseStartedUs = this.lastBeatUs;
 		this.histogram = startDelayHistogram();
-		this.sampler = collectStacks ? createSampler(this.lastBeatUs) : delayOnly;
+		this.sampler = collectStacks
+			? createSampler(
+					this.lastBeatUs,
+					profileSummary ? (profile) => this.write(this.profileRecord(profile)) : undefined,
+				)
+			: delayOnly;
 		this.sampler.beat(this.lastBeatUs);
 		setInterval(() => this.beat(), HEARTBEAT_MS).unref();
 		process.once("exit", () => {
@@ -444,6 +543,17 @@ class EventLoopMonitor {
 		};
 	}
 
+	private profileRecord(profile: Profiler.Profile): EventLoopRecord {
+		return {
+			type: "profile",
+			at: new Date().toISOString(),
+			role: this.role,
+			pid: process.pid,
+			durationMs: roundMs((profile.endTime - profile.startTime) / 1000),
+			...profileFrames(profile),
+		};
+	}
+
 	private delayRecord(lateMs = 0): EventLoopRecord {
 		const lagMs = (nanoseconds: number) =>
 			roundMs(Math.max(0, nanoseconds / 1e6 - (isBunRuntime ? 0 : DELAY_RESOLUTION_MS)));
@@ -492,7 +602,8 @@ export function startEventLoopMonitor(role: EventLoopProcessRole, env: NodeJS.Pr
 	}
 	if (env[EVENT_LOOP_BLOCK_LOG_ENV]?.trim()) env[EVENT_LOOP_BLOCK_LOG_ENV] = logPath;
 	const collectStacks = env[EVENT_LOOP_BLOCK_STACKS_ENV]?.trim() !== "0";
-	monitor = new EventLoopMonitor(role, thresholdMs, logPath, collectStacks);
+	const profileSummary = env[EVENT_LOOP_PROFILE_SUMMARY_ENV]?.trim() === "1";
+	monitor = new EventLoopMonitor(role, thresholdMs, logPath, collectStacks, profileSummary);
 	return true;
 }
 
