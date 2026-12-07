@@ -112,6 +112,22 @@ describe("an alias that would make a command wait for an answer", () => {
 		"'rm' -i",
 		'"cp" -i',
 		"/bin/rm -i",
+		"r'm' -i",
+		'"r"m -i',
+		"r\\m -i",
+		"rm -'i'",
+		"cp '--interactive'",
+		String.raw`rm '\-\-' -i`,
+		'A="x y" rm -i',
+		'echo "a;b" && rm -i',
+		"rm 2>&1 -i scratch",
+		"rm &>/dev/null -i",
+		"rm >|out -i",
+		"echo a & rm -i",
+		"echo 'answer>'|rm -i scratch",
+		String.raw`echo answer\>|rm -i scratch`,
+		'echo ">"&& rm -i',
+		"echo <in 2>&1 | rm -i",
 		"sudo rm -i",
 		"doas mv -i",
 		"env rm -i",
@@ -149,6 +165,11 @@ describe("an alias that would make a command wait for an answer", () => {
 		"xsudo rm -i",
 		"sudox rm -i",
 		"echo rm -i",
+		String.raw`printf '%s\n' 'Example; r"m" -i'`,
+		"echo 'a && rm -i'",
+		String.raw`echo a\; rm -i`,
+		"echo >&rm -i",
+		"echo 2>&1 rm -i",
 	];
 
 	test("is one whose command is rm, cp, mv or ln with -i, -I or --interactive, or read", () => {
@@ -279,11 +300,14 @@ describe.runIf(bashOptions !== undefined && process.platform !== "win32")(
 
 describe.runIf(zshOptions !== undefined)("the user's zsh options a command gets", () => {
 	/**
-	 * Kept as the command's own zsh has them: how the shell was started and what its prompt does, and `unset`, since a
-	 * command reading a variable only the terminal set would stop with the user's `NO_UNSET`.
+	 * Kept as the command's own zsh has them: how the shell was started and what its prompt does; `unset`, since a
+	 * command reading a variable only the terminal set would stop with the user's `NO_UNSET`; and tracing, which would
+	 * trace the replay into every command's output.
 	 */
 	const kept = [
 		"unset",
+		"xtrace",
+		"verbose",
 		"interactive",
 		"login",
 		"monitor",

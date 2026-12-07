@@ -369,9 +369,28 @@ describe.runIf(zsh !== undefined)("zsh startup files, commands run by zsh (`shel
 		await files.dispose();
 	});
 
+	test("tracing ~/.zshrc turns on (`setopt xtrace`, `setopt verbose`) neither stops the load nor traces commands", async () => {
+		for (const option of ["xtrace", "verbose"]) {
+			zshrc(`alias hi='echo hi'\nsetopt ${option}\n`);
+			const files = startupFiles();
+			try {
+				const inBash = await files.prepare("bash", undefined);
+				const inZsh = await files.prepare("bash", zsh);
+
+				assert.equal(inBash?.notice, undefined, option);
+				assert.equal(inZsh?.notice, undefined, option);
+				assert.equal(runInBash(inBash, "hi").output, "hi\n", option);
+				assert.equal(runInZshTool(inZsh, "hi").output, "hi\n", option);
+			} finally {
+				await files.dispose();
+			}
+		}
+	});
+
 	test("what ~/.zshrc removed or turned off stays so, and an alias that would prompt is left out", async () => {
-		writeFileSync(join(home, ".zshenv"), "alias gone='echo still here'\nalias -s old=cat\n");
-		zshrc("unalias gone\nunalias -s old\nunsetopt nomatch\nalias rm='rm -i'\nalias -s txt=cat\n");
+		writeFileSync(join(home, ".zshenv"), "alias gone='echo still here'\nalias -g GG=still\nalias -s old=cat\n");
+		// Quoted, so zsh doesn't expand the global alias in the line that removes it.
+		zshrc("unalias gone 'GG'\nunalias -s old\nunsetopt nomatch\nalias rm='rm -i'\nalias -s txt=cat\n");
 		writeFileSync(join(home, "notes.txt"), "notes\n");
 		writeFileSync(join(home, "scratch"), "");
 		const files = startupFiles();
@@ -379,7 +398,7 @@ describe.runIf(zsh !== undefined)("zsh startup files, commands run by zsh (`shel
 
 		const result = runInZshTool(
 			setup,
-			"(( $+aliases[gone] + $+saliases[old] )) && echo kept; echo *.none; rm scratch && [[ ! -e scratch ]] && echo removed; notes.txt",
+			"(( $+aliases[gone] + $+galiases[GG] + $+saliases[old] )) && echo kept; echo *.none; rm scratch && [[ ! -e scratch ]] && echo removed; notes.txt",
 		);
 
 		assert.equal(result.output, "*.none\nremoved\nnotes\n");

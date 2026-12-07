@@ -46,9 +46,13 @@ const BASH_REPLAYED_OPTIONS = new Set([
 /**
  * zsh options that describe how the shell was started or what its prompt does; a command's shell keeps its own. So does
  * `unset`: with the user's `NO_UNSET`, a command reading a variable that only the terminal set (unexported) would stop.
+ * And so do `xtrace` and `verbose`, as bash commands never get the startup files' `set -x`: replayed, they would trace
+ * the replay itself into every command's output.
  */
 const ZSH_KEPT_OPTIONS = new Set([
 	"unset",
+	"xtrace",
+	"verbose",
 	"interactive",
 	"login",
 	"monitor",
@@ -293,16 +297,66 @@ const ASKING_COMMANDS = new Set(["rm", "cp", "mv", "ln"]);
 const COMMAND_PREFIX_WORD = /^(?:[A-Za-z_][A-Za-z0-9_]*=.*|command|builtin|exec|nocorrect|noglob|-|sudo|doas|env)$/;
 
 /**
+ * The commands of `value` as the shell reads them, each as its words: split at `;`, `&`, `|` and newlines (not the `&`
+ * or `|` of a redirection) and at blanks outside quotes, with quotes and backslashes removed as the shell removes them. Inside single quotes a backslash stays;
+ * inside double quotes it escapes only `$`, `` ` ``, `"`, `\` and a newline.
+ */
+function shellCommandWords(value: string): string[][] {
+	const commands: string[][] = [];
+	let words: string[] = [];
+	let word: string | undefined;
+	let quote: "'" | '"' | undefined;
+	/** Whether the character before this one was an unquoted, unescaped `<` or `>`. */
+	let afterRedirect = false;
+	const endWord = () => {
+		if (word !== undefined) words.push(word);
+		word = undefined;
+	};
+	for (let at = 0; at < value.length; at++) {
+		const char = value[at]!;
+		const next = value[at + 1];
+		const redirecting = afterRedirect;
+		afterRedirect = false;
+		if (quote === "'") {
+			if (char === "'") quote = undefined;
+			else word = (word ?? "") + char;
+		} else if (quote === '"') {
+			if (char === '"') quote = undefined;
+			else if (char === "\\" && next !== undefined && '$`"\\\n'.includes(next)) {
+				if (next !== "\n") word = (word ?? "") + next;
+				at++;
+			} else word = (word ?? "") + char;
+		} else if (char === "'" || char === '"') {
+			quote = char;
+			word ??= "";
+		} else if (char === "\\" && next !== undefined) {
+			if (next !== "\n") word = (word ?? "") + next;
+			at++;
+		} else if ((char === "&" || char === "|") && (redirecting || (char === "&" && next === ">"))) {
+			// Part of a redirection (`2>&1`, `>&file`, `&>file`, `>|file`), not a command separator.
+			word = (word ?? "") + char;
+		} else if (char === ";" || char === "&" || char === "|" || char === "\n") {
+			endWord();
+			if (words.length > 0) commands.push(words);
+			words = [];
+		} else if (/\s/.test(char)) endWord();
+		else {
+			word = (word ?? "") + char;
+			afterRedirect = char === "<" || char === ">";
+		}
+	}
+	endWord();
+	if (words.length > 0) commands.push(words);
+	return commands;
+}
+
+/**
  * Whether an alias would make a command wait for an answer, such as RHEL's `alias rm='rm -i'`. A command has no input,
- * so `rm -i` reads end-of-file as "no": it removes nothing and often exits 0. Such aliases are not replayed.
+ * so `rm -i` reads end-of-file as "no": it removes nothing and often exits 0. Such aliases are not replayed. Each word
+ * is read as the shell passes it on, so `r'm' -i` and `r\m -i` count as `rm -i`.
  */
 export function isPromptingAlias(value: string): boolean {
-	for (const part of value.split(/;|&&|\|\||\||\n/)) {
-		const words = part
-			.trim()
-			.split(/\s+/)
-			.filter((word) => word !== "")
-			.map((word) => word.replace(/^\\/, "").replace(/^['"]|['"]$/g, ""));
+	for (const words of shellCommandWords(value)) {
 		let at = 0;
 		while (at < words.length && COMMAND_PREFIX_WORD.test(words[at]!)) at++;
 		const command = words[at]?.split("/").pop();
@@ -633,7 +687,7 @@ export function replayDefinesCd(definitions: ShellDefinitions, runner: "bash" | 
 
 /** The file zsh sources: before each command when zsh runs commands, and before running one of the user's functions. */
 export function renderZshReplay(definitions: ShellDefinitions, options: { isolate: boolean }): string {
-	const lines = ["unalias -m '*' 2>/dev/null", "unalias -gm '*' 2>/dev/null", "unalias -sm '*' 2>/dev/null"];
+	const lines = ["unalias -m '*' 2>/dev/null", "unalias -sm '*' 2>/dev/null"];
 	for (const option of definitions.options) {
 		if (ZSH_KEPT_OPTIONS.has(option.name)) continue;
 		lines.push(`${option.on ? "setopt" : "unsetopt"} ${posixQuote(option.name)} 2>/dev/null`);
