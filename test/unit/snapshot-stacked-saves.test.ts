@@ -99,7 +99,8 @@ const stores: SnapshotObjectStore[] = [];
 afterEach(async () => {
 	manifestWriteLimit.bytes = undefined;
 	while (stores.length > 0) await stores.pop()!.close();
-	while (mounts.length > 0) spawnSync("sudo", ["-n", "umount", mounts.pop()!], { stdio: "ignore" });
+	while (mounts.length > 0)
+		spawnSync(systemProgram("sudo"), ["-n", systemProgram("umount"), mounts.pop()!], { stdio: "ignore" });
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -736,6 +737,29 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		const woke = await restoreSnapshot({ cwd: woken, chain: "merge", ...t.a.common });
 		assert.equal(woke.status, "restored", JSON.stringify(woke));
 		assert.ok(readFileSync(join(woken, "table.db")).equals(readFileSync(join(wt, "table.db"))));
+	}, 240_000);
+
+	test("one diff whose record fits keeps every range, however many chunks the rest of the image has", async () => {
+		// The base holds a 16 MiB file; the worktree rewrites 1,500 single blocks of it, no two adjacent, within two or
+		// three of the image's 64 chunks.
+		const t = await setUp("atomic-stack-merge-fits-xfs-", {}, (mp) =>
+			writeFileSync(join(mp, "table.db"), Buffer.alloc(16 * 1024 * 1024, 0x20)),
+		);
+		const wt = t.mount("wt");
+		await t.init(wt, "fits");
+		const fd = openSync(join(wt, "table.db"), "r+");
+		try {
+			for (let i = 0; i < 1500; i += 1) writeSync(fd, Buffer.alloc(4096, (i % 250) + 1), 0, 4096, i * 2 * 4096);
+		} finally {
+			closeSync(fd);
+		}
+		// Room for the 1,500 ranges and the chunks they touch, though not beside a record for every chunk of the image.
+		manifestWriteLimit.bytes = 160 * 1024;
+		const saved = await t.a.save(wt, "fits");
+		const manifest = await manifestOf(t.store, saved.snapshotId);
+		assert.equal(manifest.version, 3);
+		assert.ok(manifest.diff.rangeCount >= 1500, `${manifest.diff.rangeCount} ranges, none merged`);
+		await assertGenerationsRebuild(t.store, [saved.snapshotId], t.prepared.localBasePath, join(t.root, "rebuilt"));
 	}, 240_000);
 
 	test("a kept copy bound to another snapshot of the head's generation is never stacked on", async () => {

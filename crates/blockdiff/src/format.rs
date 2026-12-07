@@ -49,13 +49,13 @@ pub struct RangeBudget {
 	pub bucket_record_bytes: u64,
 	/// The most the record may take.
 	pub max_record_bytes: u64,
-	/// The most data the diff may carry once the gaps it merges are counted.
-	pub max_data_bytes: Option<u64>,
+	/// The most bytes the `.bdiff` may take, its header included, once the gaps it merges are counted.
+	pub max_diff_bytes: Option<u64>,
 }
 
 /// When the record of `ranges` (sorted, not overlapping) would pass `budget`, merges neighbouring ranges within one
-/// bucket across the smallest gaps first, each merge saving one piece, until it fits; and only while the data stays
-/// within `budget.max_data_bytes`, so the record may still not fit. Ranges whose record fits are left as they are:
+/// bucket across the smallest gaps first, each merge saving one piece, until it fits; and only while the `.bdiff` stays
+/// within `budget.max_diff_bytes`, so the record may still not fit. Ranges whose record fits are left as they are:
 /// merging across buckets never makes a record smaller. A merged range also covers its gaps, whose bytes are written
 /// from the target like any other: they are the same in target and base, so applying them changes nothing, except that
 /// a hole in such a gap is written as zeros (only its sparseness is lost). The `.bdiff` stays plain `BDIFFv1`.
@@ -93,6 +93,15 @@ pub fn coalesce_ranges(ranges: Vec<DiffRange>, budget: &RangeBudget) -> Vec<Diff
 		.map(|(i, pair)| (pair[1].logical_offset - (pair[0].logical_offset + pair[0].length), i))
 		.collect();
 	gaps.sort_unstable();
+	// What the `.bdiff` takes with `count` ranges holding `data_bytes`: each merge adds its gap and drops a range.
+	let diff_bytes = |count: u64, data_bytes: u64| {
+		HEADER_FIXED_LEN
+			.saturating_add(count.saturating_mul(RANGE_ENCODED_LEN))
+			.div_ceil(BLOCK_SIZE)
+			.saturating_mul(BLOCK_SIZE)
+			.saturating_add(data_bytes)
+	};
+	let mut count = ranges.len() as u64;
 	let mut data_bytes = ranges.iter().map(|range| range.length).fold(0u64, u64::saturating_add);
 	let mut close = vec![false; ranges.len().saturating_sub(1)];
 	for &(gap, i) in &gaps {
@@ -100,10 +109,11 @@ pub fn coalesce_ranges(ranges: Vec<DiffRange>, budget: &RangeBudget) -> Vec<Diff
 			break;
 		}
 		let grown = data_bytes.saturating_add(gap);
-		if budget.max_data_bytes.is_some_and(|max| grown > max) {
+		if budget.max_diff_bytes.is_some_and(|max| diff_bytes(count - 1, grown) > max) {
 			break;
 		}
 		data_bytes = grown;
+		count -= 1;
 		pieces -= 1;
 		close[i] = true;
 	}

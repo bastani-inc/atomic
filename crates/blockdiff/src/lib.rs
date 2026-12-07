@@ -1628,12 +1628,12 @@ mod tests {
 			r(11 * 4096, 4096),
 			r(12 * 4096, 4096),
 		];
-		let budget = |max_record_bytes: u64, max_data_bytes: Option<u64>| RangeBudget {
+		let budget = |max_record_bytes: u64, max_diff_bytes: Option<u64>| RangeBudget {
 			bucket_size: 8 * 4096,
 			piece_bytes: 10,
 			bucket_record_bytes: 100,
 			max_record_bytes,
-			max_data_bytes,
+			max_diff_bytes,
 		};
 		// Six pieces and two buckets: 260 bytes fits 260, so nothing merges.
 		assert_eq!(format::coalesce_ranges(ranges.clone(), &budget(260, None)), ranges);
@@ -1647,10 +1647,10 @@ mod tests {
 			format::coalesce_ranges(ranges.clone(), &budget(0, None)),
 			vec![r(0, 6 * 4096), r(9 * 4096, 4 * 4096)],
 		);
-		// A data budget stops the merging before a gap would pass it: 6 blocks of data, plus the 0- and 1-block gaps is 7,
-		// and the next 1-block gap would make it 8.
+		// A size budget stops the merging before a gap would take the `.bdiff` past it: a block of header and 6 of data,
+		// plus the 0- and 1-block gaps is 8, and the next 1-block gap would make it 9.
 		assert_eq!(
-			format::coalesce_ranges(ranges, &budget(0, Some(7 * 4096))),
+			format::coalesce_ranges(ranges, &budget(0, Some(8 * 4096))),
 			vec![r(0, 3 * 4096), r(5 * 4096, 4096), r(9 * 4096, 4096), r(11 * 4096, 2 * 4096)],
 		);
 		assert_eq!(format::coalesce_ranges(Vec::new(), &budget(0, None)), Vec::new());
@@ -1740,25 +1740,37 @@ mod tests {
 				piece_bytes: 1,
 				bucket_record_bytes: 0,
 				max_record_bytes: 2,
-				max_data_bytes: None,
+				max_diff_bytes: None,
 			};
 			let (merged_bdiff, merged) = create("merged.bdiff", Some(budget));
 			assert_eq!(merged.range_count, 2, "{engine:?} {reflink}: {merged:?}");
-			let restored = dir.join("restored.img");
-			apply_diff(&ApplyOptions {
-				bdiff_input: &merged_bdiff,
-				target_file: &restored,
-				base_file: Some(&base),
-				expected_base_sha256: None,
-				allow_no_base: false,
-				verify: false,
-			})
-			.unwrap();
-			assert_eq!(
-				fs::read(&restored).unwrap(),
-				fs::read(&target).unwrap(),
-				"{engine:?} {reflink}"
+			// The same budget with room for two more blocks in the `.bdiff`: only the two 1-block gaps close.
+			let max_diff_bytes = plain.bdiff_file_bytes + 2 * 4096;
+			let (capped_bdiff, capped) = create(
+				"capped.bdiff",
+				Some(RangeBudget { max_diff_bytes: Some(max_diff_bytes), ..budget }),
 			);
+			assert!(capped.bdiff_file_bytes <= max_diff_bytes, "{engine:?} {reflink}: {capped:?}");
+			assert_eq!(capped.range_count, plain.range_count - 2, "{engine:?} {reflink}: {capped:?}");
+			for bdiff in [&merged_bdiff, &capped_bdiff] {
+				let restored = dir.join("restored.img");
+				let _ = fs::remove_file(&restored);
+				apply_diff(&ApplyOptions {
+					bdiff_input: bdiff,
+					target_file: &restored,
+					base_file: Some(&base),
+					expected_base_sha256: None,
+					allow_no_base: false,
+					verify: false,
+				})
+				.unwrap();
+				assert_eq!(
+					fs::read(&restored).unwrap(),
+					fs::read(&target).unwrap(),
+					"{engine:?} {reflink} {}",
+					bdiff.display()
+				);
+			}
 			let _ = fs::remove_dir_all(&dir);
 		}
 	}

@@ -1427,7 +1427,7 @@ function stackedManifestGrowthBound(
 /**
  * What the record of one diff against the base's ranges may take in its manifest, within MAX_MANIFEST_WRITE_BYTES: what
  * is left after the fixed fields and the chain's history, at 48 bytes a range piece (a range is split at every chunk
- * boundary it crosses) and 640 a chunk (its record and blob key). Its data stays within `maxDiffBytes`. Undefined when
+ * boundary it crosses) and 640 a chunk (its record and blob key). Its `.bdiff` stays within `maxDiffBytes`. Undefined when
  * that leaves nothing: merging can't help then, and the save refuses as it would anyway.
  */
 function rangeBudgetForOneDiff(options: {
@@ -1442,7 +1442,7 @@ function rangeBudgetForOneDiff(options: {
 				pieceBytes: 48,
 				bucketRecordBytes: 512 + 128,
 				maxRecordBytes,
-				maxDataBytes: options.maxDiffBytes,
+				maxDiffBytes: options.maxDiffBytes,
 			}
 		: undefined;
 }

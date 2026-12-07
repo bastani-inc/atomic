@@ -177,8 +177,8 @@ pub struct BlockdiffRangeBudget {
 	pub bucket_record_bytes: i64,
 	/// The most the record may take.
 	pub max_record_bytes: i64,
-	/// The most data the diff may carry once the gaps it merges are counted.
-	pub max_data_bytes: Option<i64>,
+	/// The most bytes the `.bdiff` may take, its header included, once the gaps it merges are counted.
+	pub max_diff_bytes: Option<i64>,
 }
 
 /// Input options for [`blockdiff_measure`].
@@ -390,8 +390,8 @@ pub fn blockdiff_create<'env>(
 					"rangeBudget.bucketRecordBytes",
 				)?,
 				max_record_bytes: i64_to_u64(budget.max_record_bytes, "rangeBudget.maxRecordBytes")?,
-				max_data_bytes: match budget.max_data_bytes {
-					Some(v) => Some(i64_to_u64(v, "rangeBudget.maxDataBytes")?),
+				max_diff_bytes: match budget.max_diff_bytes {
+					Some(v) => Some(i64_to_u64(v, "rangeBudget.maxDiffBytes")?),
 					None => None,
 				},
 			}),

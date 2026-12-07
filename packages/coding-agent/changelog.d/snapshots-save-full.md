@@ -4,4 +4,4 @@
 
 ### Fixed
 
-- A save whose one diff against the base changed the image in more separate places than one generation's record can list merges nearby changed ranges within a chunk, storing the unchanged bytes between them (within `snapshots.maxDiffBytes`), instead of refusing; a hole between two merged ranges is stored as zeros. Not with a separate `snapshots.baseStorage`, whose bytes stay there.
+- A save whose one diff against the base changed the image in more separate places than one generation's record can list now merges nearby changed ranges within a chunk, storing the unchanged bytes between them, instead of refusing, as long as the diff stays within `snapshots.maxDiffBytes`. A hole between two merged ranges is stored as zeros. With a separate `snapshots.baseStorage`, ranges are never merged, so the base's bytes stay only in that storage, and such a save is still refused.

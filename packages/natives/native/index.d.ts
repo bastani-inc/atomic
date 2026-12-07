@@ -511,8 +511,8 @@ export interface BlockdiffRangeBudget {
   bucketRecordBytes: number
   /** The most the record may take. */
   maxRecordBytes: number
-  /** The most data the diff may carry once the gaps it merges are counted. */
-  maxDataBytes?: number
+  /** The most bytes the `.bdiff` may take, its header included, once the gaps it merges are counted. */
+  maxDiffBytes?: number
 }
 
 /** One byte range inside a `.bdiff` file. */
