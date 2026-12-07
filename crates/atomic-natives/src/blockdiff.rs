@@ -13,8 +13,9 @@ use std::sync::{LazyLock, Mutex};
 
 use blockdiff::{
 	ApplyOptions, BlockdiffError, CapabilityReport, CaptureEngine, CreateOptions, EngineRequest,
-	ViewResult, apply_diff, clone_file, compute_block_hashes, create_diff, create_diff_from_file,
-	dup_target_fd, format_view, measure_diff, parse_hex_offset, probe_capabilities,
+	RangeBudget, ViewResult, apply_diff, clone_file, compute_block_hashes, create_diff,
+	create_diff_from_file, dup_target_fd, format_view, measure_diff, parse_hex_offset,
+	probe_capabilities,
 	segment_hash::{hash_file_segments, verify_segment_hashes},
 	view_path,
 };
@@ -158,10 +159,26 @@ pub struct BlockdiffCreateOptions {
 	pub verify: Option<bool>,
 	/// When set, a target larger than this many bytes is refused with code `TARGET_TOO_LARGE` before any of it is read.
 	pub max_target_bytes: Option<i64>,
-	/// When set, the `.bdiff` carries at most this many ranges (at least 1): neighbouring ranges are merged across the
-	/// smallest gaps first, the gaps' bytes copied from the target, which equal the base's there. A hole in a merged gap
-	/// is stored as zeros. The file stays plain `BDIFFv1`.
-	pub max_ranges: Option<u32>,
+	/// When set and the record of the diff's ranges (a piece per bucket a range crosses, a record per bucket touched)
+	/// would pass it, neighbouring ranges within one bucket are merged across the smallest gaps first, the gaps' bytes
+	/// copied from the target, which equal the base's there. A hole in a merged gap is stored as zeros. The file stays
+	/// plain `BDIFFv1`.
+	pub range_budget: Option<BlockdiffRangeBudget>,
+}
+
+/// What the record of a diff's ranges may take (see [`BlockdiffCreateOptions::range_budget`]).
+#[napi(object)]
+pub struct BlockdiffRangeBudget {
+	/// The size of the buckets the record splits ranges into.
+	pub bucket_size: i64,
+	/// What each piece of a range within one bucket takes in the record.
+	pub piece_bytes: i64,
+	/// What each bucket the ranges touch takes in the record.
+	pub bucket_record_bytes: i64,
+	/// The most the record may take.
+	pub max_record_bytes: i64,
+	/// The most data the diff may carry once the gaps it merges are counted.
+	pub max_data_bytes: Option<i64>,
 }
 
 /// Input options for [`blockdiff_measure`].
@@ -352,7 +369,7 @@ pub fn blockdiff_create<'env>(
 	let base_block_hashes = options.base_block_hashes.map(|b| b.to_vec());
 	let base_size_raw = options.base_size;
 	let max_target_bytes_raw = options.max_target_bytes;
-	let max_ranges = options.max_ranges.map(|v| v as usize);
+	let range_budget_raw = options.range_budget;
 	let verify = options.verify.unwrap_or(false);
 
 	// Duplicate `targetFd` synchronously on the calling thread so the Tokio worker owns an
@@ -362,6 +379,22 @@ pub fn blockdiff_create<'env>(
 	spawn_blockdiff(env, move || {
 		let base_size = match base_size_raw {
 			Some(v) => Some(i64_to_u64(v, "baseSize")?),
+			None => None,
+		};
+		let range_budget = match range_budget_raw {
+			Some(budget) => Some(RangeBudget {
+				bucket_size: i64_to_u64(budget.bucket_size, "rangeBudget.bucketSize")?,
+				piece_bytes: i64_to_u64(budget.piece_bytes, "rangeBudget.pieceBytes")?,
+				bucket_record_bytes: i64_to_u64(
+					budget.bucket_record_bytes,
+					"rangeBudget.bucketRecordBytes",
+				)?,
+				max_record_bytes: i64_to_u64(budget.max_record_bytes, "rangeBudget.maxRecordBytes")?,
+				max_data_bytes: match budget.max_data_bytes {
+					Some(v) => Some(i64_to_u64(v, "rangeBudget.maxDataBytes")?),
+					None => None,
+				},
+			}),
 			None => None,
 		};
 		let max_target_bytes = match max_target_bytes_raw {
@@ -384,7 +417,7 @@ pub fn blockdiff_create<'env>(
 						base_size,
 						verify,
 						max_target_bytes,
-						max_ranges,
+						range_budget,
 					},
 				)?
 			},
@@ -401,7 +434,7 @@ pub fn blockdiff_create<'env>(
 					base_size,
 					verify,
 					max_target_bytes,
-					max_ranges,
+					range_budget,
 				})?
 			},
 		};

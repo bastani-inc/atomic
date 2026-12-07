@@ -1026,8 +1026,10 @@ export interface SaveSnapshotOptions {
 	readonly newChain?: boolean;
 	/**
 	 * Store everything that changed since the base, not only what changed since the last save: one diff against the base,
-	 * which starts the chain's stack of layers over. Older saves then stop keeping data deleted since, once cleanup drops
-	 * them.
+	 * which starts the chain's stack of layers over, even when nothing changed since a stacked save. Once cleanup drops
+	 * the older generations, no stored layer keeps data deleted since. It stores the image as it is: a deleted file's
+	 * blocks are still in it until the file system trims its free space (`fstrim` on Linux), and other kept generations
+	 * and chains keep their own copies.
 	 */
 	readonly full?: boolean;
 	readonly reason?: SnapshotSaveReason;

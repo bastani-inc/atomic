@@ -710,7 +710,7 @@ fn create(dir: &TestDir, target: &Path, base: &Path) -> PathBuf {
 		base_size: None,
 		verify: false,
 		max_target_bytes: None,
-		max_ranges: None,
+		range_budget: None,
 	})
 	.unwrap();
 	out

@@ -14,7 +14,7 @@ import { constants as fsConstants } from "node:fs";
 import { access, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, unlink } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { BlockdiffActiveEngine, BlockdiffCreateResult } from "@bastani/atomic-natives";
+import type { BlockdiffActiveEngine, BlockdiffCreateResult, BlockdiffRangeBudget } from "@bastani/atomic-natives";
 import { getAgentDir, getProjectConfigPaths } from "../../config.js";
 import { parseJsonFileContent } from "../../utils/json.ts";
 import { SettingsManager } from "../settings-manager.ts";
@@ -1425,20 +1425,26 @@ function stackedManifestGrowthBound(
 }
 
 /**
- * At most how many ranges one diff against the base may carry for its manifest to stay within MAX_MANIFEST_WRITE_BYTES:
- * what is left after the fixed fields, the chain's history and a chunk record and blob key per bucket of the image, at
- * 48 bytes a range entry (a range splits once per bucket boundary it crosses). Undefined when that leaves no room for
- * a range: merging can't help then, and the save refuses as it would anyway.
+ * What the record of one diff against the base's ranges may take in its manifest, within MAX_MANIFEST_WRITE_BYTES: what
+ * is left after the fixed fields and the chain's history, at 48 bytes a range piece (a range is split at every chunk
+ * boundary it crosses) and 640 a chunk (its record and blob key). Its data stays within `maxDiffBytes`. Undefined when
+ * that leaves nothing: merging can't help then, and the save refuses as it would anyway.
  */
-function maxRangesForOneDiff(options: {
+function rangeBudgetForOneDiff(options: {
 	readonly historyBytes: number;
-	readonly imageBytes: number;
 	readonly chunkSizeBytes: number;
-}): number | undefined {
-	const chunks = Math.ceil(options.imageBytes / options.chunkSizeBytes);
-	const fixedBytes = 64 * 1024 + 2 * options.historyBytes + chunks * (512 + 128);
-	const ranges = Math.floor((MAX_MANIFEST_WRITE_BYTES - fixedBytes) / 48) - chunks;
-	return ranges >= 1 ? ranges : undefined;
+	readonly maxDiffBytes: number;
+}): BlockdiffRangeBudget | undefined {
+	const maxRecordBytes = MAX_MANIFEST_WRITE_BYTES - 64 * 1024 - 2 * options.historyBytes;
+	return maxRecordBytes > 0
+		? {
+				bucketSize: options.chunkSizeBytes,
+				pieceBytes: 48,
+				bucketRecordBytes: 512 + 128,
+				maxRecordBytes,
+				maxDataBytes: options.maxDiffBytes,
+			}
+		: undefined;
 }
 
 /**
@@ -3183,6 +3189,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			memoryToSave === undefined &&
 			!hasExplicitCheckpointHost &&
 			!releaseMount &&
+			// A full save of a stacked head stores it as one diff even with nothing written since: starting the stack over
+			// is what it is for.
+			!(options.full === true && headManifest.version === 4) &&
 			localMarker !== undefined &&
 			localMarker.chain === chain &&
 			localMarker.generation === headState.head.generation &&
@@ -3320,14 +3329,18 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				.catch(() => undefined);
 			advanceKeptCopyAfterPublish = stagedCheckpoint === undefined;
 		};
-		// One diff against the base merges its closest ranges, writing the unchanged bytes between them, as far as it must
-		// for its manifest to stay within what a save writes: a worktree changed in more separate places than one record
-		// can list still saves, uploading a little more.
-		const fullDiffMaxRanges = maxRangesForOneDiff({
-			historyBytes: Buffer.byteLength(JSON.stringify(headManifest?.history ?? [])),
-			imageBytes: baseRef.imageBytes,
-			chunkSizeBytes: config.chunkSizeBytes,
-		});
+		// When the record of one diff against the base wouldn't fit in what a save writes, the diff merges nearby ranges
+		// within a chunk, writing the unchanged bytes between them, as far as the record needs and its data stays within
+		// snapshots.maxDiffBytes: a worktree changed in more separate places than one record can list still saves,
+		// uploading a little more. Not with a separate base storage: the bytes between changes are the base's, which
+		// that storage keeps under its own access.
+		const fullDiffRangeBudget = hasExternalBaseStore
+			? undefined
+			: rangeBudgetForOneDiff({
+					historyBytes: Buffer.byteLength(JSON.stringify(headManifest?.history ?? [])),
+					chunkSizeBytes: config.chunkSizeBytes,
+					maxDiffBytes: config.maxDiffBytes,
+				});
 		/** Diffs the image at `targetPath` against the kept parent when stacking is right, else against the base. */
 		const diffAgainstParentOrBase = async (
 			targetPath: string,
@@ -3436,7 +3449,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				baseFile: localBasePath,
 				engine: "auto",
 				verify: true,
-				maxRanges: fullDiffMaxRanges,
+				rangeBudget: fullDiffRangeBudget,
 			});
 			return { created, stacked: false };
 		};
@@ -3596,7 +3609,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								baseFile: localBasePath,
 								engine: "auto",
 								verify: true,
-								maxRanges: fullDiffMaxRanges,
+								rangeBudget: fullDiffRangeBudget,
 							});
 							await scanChangedRanges({ fd: target.fd }, rawBdiffPath);
 							const post = await readFdStatStamp(target.fd);

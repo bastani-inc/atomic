@@ -72,6 +72,21 @@ const canMountXfs =
 	spawnSync("which", ["fsfreeze"], { stdio: "ignore" }).status === 0;
 
 const IMAGE_BYTES = 512 * 1024 * 1024;
+
+/** A system program by its full path in the system folders, never one found through PATH or the current folder. */
+function systemProgram(name: string): string {
+	const found = ["/usr/sbin", "/sbin", "/usr/bin", "/bin"]
+		.map((dir) => join(dir, name))
+		.find((path) => existsSync(path));
+	if (found === undefined) throw new Error(`${name} isn't in the system folders`);
+	return found;
+}
+
+/** Trims the free space of the mounted worktree, which punches holes in its image where deleted files were. */
+function trimWorktree(mountPoint: string): void {
+	const trimmed = spawnSync(systemProgram("sudo"), ["-n", systemProgram("fstrim"), mountPoint], { stdio: "ignore" });
+	assert.equal(trimmed.status, 0, "fstrim ran");
+}
 /** A folder on another file system than the XFS one, for a base cache the image can't share blocks with. */
 const otherFileSystemRoot =
 	xfsRoot === undefined
@@ -232,7 +247,7 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			() => {
 				rmSync(join(wt, "one.bin"));
 				const before = allocatedBytes();
-				assert.equal(spawnSync("sudo", ["-n", "fstrim", wt], { stdio: "ignore" }).status, 0);
+				trimWorktree(wt);
 				assert.ok(allocatedBytes() <= before - 512 * 1024, "the trim punched holes in the image");
 			},
 		];
@@ -646,8 +661,12 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		const stacked = await t.a.save(wt, "full");
 		assert.equal(manifestLayers(await manifestOf(t.store, stacked.snapshotId)).length, 2);
 		rmSync(join(wt, "secret.bin"));
-		assert.equal(spawnSync("sudo", ["-n", "fstrim", wt], { stdio: "ignore" }).status, 0);
+		trimWorktree(wt);
+		// A turn's own save stores the deletion as one more layer: the layers under it still hold the file.
+		const autosaved = await t.a.save(wt, "full");
+		assert.equal(manifestLayers(await manifestOf(t.store, autosaved.snapshotId)).length, 3);
 
+		// Nothing was written since, and a full save still starts the stack over.
 		const full = await saveSnapshot({
 			cwd: wt,
 			chain: "full",
@@ -658,6 +677,8 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		});
 		assert.equal(full.saved, true, full.saved ? "" : full.error.message);
 		if (!full.saved) throw new Error("unreachable");
+		assert.equal(full.unchanged, false);
+		assert.equal(full.generation, autosaved.generation + 1);
 		assert.equal((await manifestOf(t.store, full.snapshotId)).version, 3, "one diff against the base");
 		await collectSnapshotStoreGarbage(t.store, { graceSeconds: 0, noActiveWriters: true });
 

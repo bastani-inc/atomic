@@ -425,11 +425,12 @@ export interface BlockdiffCreateOptions {
   /** When set, a target larger than this many bytes is refused with code `TARGET_TOO_LARGE` before any of it is read. */
   maxTargetBytes?: number
   /**
-   * When set, the `.bdiff` carries at most this many ranges (at least 1): neighbouring ranges are merged across the
-   * smallest gaps first, the gaps' bytes copied from the target, which equal the base's there. A hole in a merged gap
-   * is stored as zeros. The file stays plain `BDIFFv1`.
+   * When set and the record of the diff's ranges (a piece per bucket a range crosses, a record per bucket touched)
+   * would pass it, neighbouring ranges within one bucket are merged across the smallest gaps first, the gaps' bytes
+   * copied from the target, which equal the base's there. A hole in a merged gap is stored as zeros. The file stays
+   * plain `BDIFFv1`.
    */
-  maxRanges?: number
+  rangeBudget?: BlockdiffRangeBudget
 }
 
 /** Result returned by [`blockdiff_create`]. */
@@ -499,6 +500,20 @@ export interface BlockdiffMeasureResult {
  * the recommended capture engine tier, on a Tokio blocking thread.
  */
 export declare function blockdiffProbe(directory: string): Promise<BlockdiffCapabilities>
+
+/** What the record of a diff's ranges may take (see [`BlockdiffCreateOptions::range_budget`]). */
+export interface BlockdiffRangeBudget {
+  /** The size of the buckets the record splits ranges into. */
+  bucketSize: number
+  /** What each piece of a range within one bucket takes in the record. */
+  pieceBytes: number
+  /** What each bucket the ranges touch takes in the record. */
+  bucketRecordBytes: number
+  /** The most the record may take. */
+  maxRecordBytes: number
+  /** The most data the diff may carry once the gaps it merges are counted. */
+  maxDataBytes?: number
+}
 
 /** One byte range inside a `.bdiff` file. */
 export interface BlockdiffRangeInfo {
