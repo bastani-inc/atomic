@@ -55,6 +55,7 @@ import {
 } from "./capture.js";
 import { sha256FdStreaming } from "./compression.js";
 import { assertExpectedSnapshotBase, assertGenerationOption, assertMountHelperRecord } from "./host-guards.js";
+import { readListingBeforeMount, recordsListing } from "./image-listing.js";
 import {
 	assertImageHostRoom,
 	assertMountHelperTarget,
@@ -108,7 +109,7 @@ import {
 	type SnapshotSdkOptions,
 	toSnapshotError,
 } from "./types.js";
-import { readClock, readListingToRecord } from "./worktree-changes.js";
+import { type RecordedListing, readClock, readListingToRecord } from "./worktree-changes.js";
 
 /** Options every host base operation takes: the snapshot settings layers it resolves its configuration from. */
 export interface SnapshotHostOptions {
@@ -1204,8 +1205,19 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		}
 		stagedImagePath = undefined;
 
-		// 5. Attached as a new worktree at generation 0, against the record the host names for it.
-		const mountedAt = await readClock();
+		// 5. Attached as a new worktree at generation 0, against the record the host names for it. With Atomic's own mount
+		// on macOS and Windows, the listing recorded is the image's as it is before the mount, which nothing writes (see
+		// image-listing.ts). Otherwise (Linux, or a host's controller) it is read from the worktree once the mount has fixed
+		// its content; a helper's slot is the helper's, so the host never walks it and keeps no listing of it.
+		const readsImage = explicitController === undefined && !usesMountHelper && recordsListing(format);
+		let listingBeforeMount: RecordedListing | undefined;
+		try {
+			listingBeforeMount = readsImage ? await readListingBeforeMount(imagePath, format, options.signal) : undefined;
+		} catch (readError) {
+			// The read-only check of the image may still hold it.
+			throw unattachedForkError(readError, imagePath, true);
+		}
+		const mountedAt = readsImage || usesMountHelper ? undefined : await readClock();
 		try {
 			await controller.mount({
 				imagePath,
@@ -1220,10 +1232,10 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 			throw unattachedForkError(mountError, imagePath, !(usesMountHelper && isMountHelperRefusal(mountError)));
 		}
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
-		// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
-		const recordedListing = usesMountHelper
-			? undefined
-			: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
+		const recordedListing =
+			mountedAt === undefined
+				? listingBeforeMount
+				: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
 		// `host init`'s record on the forked generation's base: generation 0, with no copy of a save to stack on and no
 		// save of another image still pending.
 		await removeCheckpointBinding(stateDir);

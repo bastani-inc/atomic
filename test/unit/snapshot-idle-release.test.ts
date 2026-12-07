@@ -1050,3 +1050,50 @@ describe("a save that keeps the worktree mounted", () => {
 		assert.deepEqual(await w.generations(), [1]);
 	});
 });
+
+describe("a host fork into a folder Atomic mounts itself", () => {
+	for (const format of ["apfs-sparseimage", "vhdx-ntfs"] as const) {
+		test.skipIf(!formatsHere.includes(format))(
+			`records the listing read from its image before the mount, so a write once it is mounted isn't taken for saved (${format})`,
+			async () => {
+				const { hostForkSnapshot } = await import("../../packages/coding-agent/src/core/snapshots/index.js");
+				const { readWorktreeListing } = await import(
+					"../../packages/coding-agent/src/core/snapshots/worktree-changes.js"
+				);
+				image.linuxFormat = format;
+				const w = await savedWorktree();
+				const into = join(w.root, "forked");
+				// Mounted, the forked image shows the saved files; then a program writes one more before anything else.
+				w.hooks.afterMount = () => {
+					if (!w.mounted.has(into)) return;
+					image.events.push("mounted");
+					for (const name of readdirSync(w.cwd)) copyFileSync(join(w.cwd, name), join(into, name));
+					writeFileSync(join(into, "written-once-mounted"), "not saved");
+				};
+				// Older than the margin a listing's change times are checked against.
+				await new Promise((resolve) => setTimeout(resolve, 200));
+				image.events.length = 0;
+
+				const forked = await hostForkSnapshot({
+					into,
+					fromChain: "doc",
+					from: { storage: w.snapshots.storage },
+					snapshots: w.snapshots,
+					agentDir: w.agentDir,
+					env: {},
+				});
+
+				assert.deepEqual(image.events, ["listing read", "mounted"], "the image is read before it is mounted");
+				const marker = JSON.parse(readFileSync(join(dirname(forked.imagePath), "chain.json"), "utf8")) as {
+					readonly worktreeListingDigest?: string;
+				};
+				assert.equal(
+					marker.worktreeListingDigest,
+					(await readWorktreeListing(w.cwd, { os: "darwin" })).digest,
+					"the listing recorded is the saved files'",
+				);
+				assert.notEqual(marker.worktreeListingDigest, (await readWorktreeListing(into, { os: "darwin" })).digest);
+			},
+		);
+	}
+});
