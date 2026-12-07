@@ -14,7 +14,6 @@ import {
 	statfsSync,
 	statSync,
 	symlinkSync,
-	truncateSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1759,8 +1758,8 @@ describe.skipIf(process.platform !== "linux")("the disk behind an image folder t
 	test("refuses a save whose writes its disk can't hold, naming that disk and the file", async () => {
 		const { folder, backingFile } = loopBackedFolder();
 		const image = join(folder, "worktree.img");
-		writeFileSync(image, "");
-		truncateSync(image, 2 ** 50);
+		// An image that has 64 KiB written: a save may write that much, which with the spare is more than the 1 MiB free.
+		writeFileSync(image, Buffer.alloc(64 * 1024, 1));
 
 		const error = await rejection(assertSaveRoom(image, 2 ** 50, "linux"));
 
@@ -1795,8 +1794,8 @@ describe("the disk an image folder is on", () => {
 	test("refuses, on macOS, a save whose writes it can't hold, before detaching anything", async () => {
 		const folder = makeTempDir();
 		const image = join(folder, "worktree.sparseimage");
-		writeFileSync(image, "");
-		truncateSync(image, 2 ** 50);
+		writeFileSync(image, Buffer.alloc(64 * 1024, 1));
+		host.freeBytes.set(folder, 1024 * 1024);
 
 		const error = await rejection(assertSaveRoom(image, 2 ** 50, "darwin"));
 
