@@ -14,7 +14,7 @@ import { join, relative } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	restoreSnapshotInternal,
 	rollbackSnapshotInternal,
 	saveSnapshotInternal,
@@ -138,7 +138,7 @@ function sleepSave(host: VmHost, extra: object = {}) {
 }
 
 async function headOf(host: VmHost) {
-	return (await listSnapshotGenerations({ cwd: host.slot("planner-1"), chain: CHAIN, ...host.common })).head;
+	return (await listSnapshots({ cwd: host.slot("planner-1"), chain: CHAIN, ...host.common })).head;
 }
 
 function manifestOf(host: VmHost, snapshotId: string): Record<string, unknown> {
@@ -448,7 +448,7 @@ describe.skipIf(process.platform !== "linux")("a host sleep save and a wake with
 		const rolled = await rollbackSnapshotInternal({
 			cwd: host.slot("planner-1"),
 			chain: CHAIN,
-			to: withMemory.generation,
+			generation: withMemory.generation,
 			force: true,
 			...host.common,
 		});
