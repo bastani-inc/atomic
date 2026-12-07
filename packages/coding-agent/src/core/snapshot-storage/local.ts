@@ -322,6 +322,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	/** A root bound before the store was made, which its first binding takes as it is. */
 	private adoptedRoot?: BoundDirectory;
 	private readonly key?: LocalSnapshotStoreKey;
+	/** Bind only a root folder that is already there, and never make one. */
+	private readonly existingRootOnly: boolean;
 	/** The folder this store holds under its key in `folderKeys`. */
 	private claimedFolder?: string;
 	private closed = false;
@@ -335,13 +337,18 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 	constructor(
 		rootDir: string,
 		canonicalUrl?: string,
-		options: { readonly key?: LocalSnapshotStoreKey; readonly root?: BoundDirectory } = {},
+		options: {
+			readonly key?: LocalSnapshotStoreKey;
+			readonly root?: BoundDirectory;
+			readonly existingRootOnly?: boolean;
+		} = {},
 	) {
 		this.rootDir = resolve(rootDir);
 		const normalized = this.rootDir.replaceAll("\\", "/");
 		this.url = canonicalUrl ?? (normalized.startsWith("/") ? `file://${normalized}` : `file:///${normalized}`);
 		this.key = options.key;
 		this.adoptedRoot = options.root;
+		this.existingRootOnly = options.existingRootOnly === true;
 	}
 
 	/**
@@ -443,8 +450,12 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		let bound = this.adoptedRoot;
 		this.adoptedRoot = undefined;
 		if (bound === undefined) {
-			await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
-			bound = await bindDirectory(await realpath(this.rootDir));
+			if (!this.existingRootOnly) await mkdir(this.rootDir, { recursive: true, mode: 0o700 });
+			const real = await realpath(this.rootDir).catch((error: unknown) => {
+				if (this.existingRootOnly && isErrno(error, "ENOENT", "ENOTDIR")) throw this.rootMissingError();
+				throw error;
+			});
+			bound = await bindDirectory(real);
 			if (bound === undefined) throw this.rootReplacedError();
 		}
 		try {
@@ -490,6 +501,16 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 			storageUrl: this.url,
 			summary: `Local snapshot storage folder ${this.rootDir} was used after its store was closed`,
 			hint: "Open the store again with openSnapshotObjectStore() to keep using it.",
+			retryable: false,
+		});
+	}
+
+	private rootMissingError(): SnapshotStoreError {
+		return new SnapshotStoreError({
+			code: "storage-not-found",
+			storageUrl: this.url,
+			summary: `Local snapshot storage folder ${this.rootDir} isn't there, and this store makes no folder`,
+			hint: "Check the storage URL: it must name a folder that exists.",
 			retryable: false,
 		});
 	}

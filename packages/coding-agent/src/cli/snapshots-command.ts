@@ -237,8 +237,9 @@ Commands for a program that runs worktrees for others (a pool host), usually wit
               --generation or --snapshot), read from --from-storage only: the image is that generation's base with
               its layers, attached against the record of generation 0 (--expect). It publishes nothing and writes to
               no store; the worktree's next host save publishes generation 1 of the chain it names, diffed against
-              the base. The worktree must be new: nothing at its image path or mounted at its folder, and no
-              record of it, so a fork never replaces anything.
+              the base. The worktree must be new: nothing at its image path, no record of it, and nothing
+              mounted at a folder Atomic mounts itself (a helper's attach decides for its slots), so a fork never
+              replaces anything.
   init, save, restore, rollback
               The commands of the same name, with the host options below. host restore doesn't fork: host fork
               does, publishing nothing.

@@ -339,13 +339,13 @@ describe.skipIf(process.platform === "win32")("a host fork", () => {
 				...pool.host,
 				...extra,
 			});
-		const source = await refusal(() => fork({ from: { storage: pathToFileURL(gone).toString() } }));
-		assert.equal(source.code, "invalid-setting");
+		const storageNotFound = (error: unknown) => (error as { code?: unknown }).code === "storage-not-found";
+		await assert.rejects(fork({ from: { storage: pathToFileURL(gone).toString() } }), storageNotFound);
 		assert.equal(existsSync(gone), false);
-		const base = await refusal(() =>
+		await assert.rejects(
 			fork({ snapshots: { ...pool.host.snapshots, baseStorage: pathToFileURL(gone).toString() } }),
+			storageNotFound,
 		);
-		assert.equal(base.code, "invalid-setting");
 		assert.equal(existsSync(gone), false);
 		assert.deepEqual(pool.helper.ops, []);
 	});

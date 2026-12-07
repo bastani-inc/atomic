@@ -25,7 +25,6 @@ import {
 	statfs,
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
 import {
 	openSnapshotObjectStore,
 	type ResolvedSnapshotStorageConfig,
@@ -938,28 +937,6 @@ export interface HostForkReport {
 }
 
 /**
- * A local `file://` store that isn't there: opening it would make its folder, and a fork writes to no store, so it is
- * refused first. Other stores are only read.
- */
-async function refuseMissingLocalStore(url: string, what: string): Promise<void> {
-	if (!url.startsWith("file:")) return;
-	let folder: string;
-	try {
-		folder = fileURLToPath(url);
-	} catch {
-		return;
-	}
-	const found = await stat(folder).catch(() => undefined);
-	if (found?.isDirectory() !== true) {
-		throw new SnapshotError({
-			code: "invalid-setting",
-			message: `${what} "${url}" isn't a folder that exists, and a fork makes nothing in a store. Check the URL.`,
-			retryable: false,
-		});
-	}
-}
-
-/**
  * Forks generation `generation` (the head without it) of the chain `fromChain` in the store `from` into the worktree
  * `into`, as a new worktree at generation 0, without publishing or writing to any store. The worktree must be new:
  * nothing at its image path, nothing mounted at its folder, and no record of it here, so nothing a fork replaces is
@@ -1016,13 +993,16 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		mountHelperImageDir: config.mountHelperImageDir,
 		mountHelperSlotDir: config.mountHelperSlotDir,
 	});
-	const baseStoreOptions = baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env);
-	await refuseMissingLocalStore(options.from.storage, "--from-storage");
-	await refuseMissingLocalStore(baseStoreOptions.url, "The base store");
+	// A fork writes to no store: a local folder store is bound only where its folder is already there.
+	const baseStoreOptions = {
+		...(baseStoreOpts ?? toOpenSnapshotObjectStoreOptions(config, options.env)),
+		existingRootOnly: true,
+	};
 
 	// The source store is opened with exactly the options that name it.
 	const sourceStore = await openSnapshotObjectStore({
 		url: options.from.storage,
+		existingRootOnly: true,
 		...(options.from.credentialFile !== undefined
 			? { credentialFile: resolve(process.cwd(), options.from.credentialFile) }
 			: {}),
