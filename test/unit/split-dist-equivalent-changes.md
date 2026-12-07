@@ -54,21 +54,16 @@ of a one-layer owner mask into the group of the smallest mask that contains it.
 
 ## Modules a release retired (`split-dist.mjs`)
 
-- split-dist.mjs (retired modules): changing `.modules?.["@bastani/atomic"]` to `.modules["@bastani/atomic"]` can't
-  change behaviour because this package's `in-place-update/retired.json` always has `modules`: without it the split
-  stops anyway, since 0.10.3 imports modules on demand that were retired.
 - split-dist.mjs (retired modules): reading `retired.json` with the encoding `""` instead of `"utf8"` can't change
-  behaviour because `readFileSync` then returns a buffer, and `JSON.parse` reads a buffer as its UTF-8 text.
-- split-dist.mjs (retired modules): changing `/^dist\//` to `/dist\//` can't change behaviour because every path in
-  `retired.json` starts with `dist/`, so the first match is that prefix either way.
-- split-dist.mjs (retired modules): changing `atomic.files?.[...]` to `atomic.files[...]` can't change behaviour
-  because every release record has `files`: the release tooling writes it with the record.
+  behaviour because `readFileSync` then returns a buffer, and `JSON.parse` reads a buffer as its UTF-8 text, the same
+  text `"utf8"` gives.
 - split-dist.mjs (retired modules): changing the names of a path no record lists (`?? []`) to
-  `["Stryker was here"]` can't change behaviour because a gate exports only names that are identifiers.
-- split-dist.mjs (retired modules): dropping the `sort()` of a gate's names can't change behaviour because it only
-  orders the gate's `export let` lines, which export the same names in any order.
+  `["Stryker was here"]` can't change behaviour because `retiredGateSource` writes an `export let` line only for a name
+  that is an identifier, and that name isn't one, so the gate is the same.
 
-## Gates (`in-place-update-gate.mjs`)
+One change differs only for a `retired.json` that the release's export check refuses:
 
-- in-place-update-gate.mjs retiredGateSource: changing the second comment line to `""` can't change behaviour because
-  it is a comment: the gate's code and its first line, which marks the file as the build's, stay the same.
+- split-dist.mjs (retired modules): changing `/^dist\//` to `/dist\//` changes only a key that doesn't start with
+  `dist/` but has `dist/` further on. Every key in this package's `retired.json` starts with `dist/`, and
+  `scripts/in-place-update-exports.mjs` matches retired keys against the records' `dist/` paths, so a release whose
+  `retired.json` has such a key fails that check whatever the split wrote.
