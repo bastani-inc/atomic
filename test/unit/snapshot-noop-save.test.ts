@@ -30,12 +30,17 @@ import {
 	resolveWorktreeStateDir,
 	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { CHANGE_TIME_MARGIN_MS } from "../../packages/coding-agent/src/core/snapshots/worktree-changes.js";
 
 const tempDirs: string[] = [];
 
 afterEach(() => {
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+}
 
 function writeBlock(path: string, offset: number, fill: number): void {
 	const fd = openSync(path, "r+");
@@ -168,7 +173,7 @@ async function worktree(controller: SnapshotMountController) {
 }
 
 describe("a save with no changes since the last one", () => {
-	test("with a host's mount controller every save takes the full path: Atomic can't read the saved content's files", async () => {
+	test("uploads nothing and keeps the head, though detaching and mounting rewrote image bookkeeping", async () => {
 		const { controller } = churningController();
 		const wt = await worktree(controller);
 		wt.edit("notes.txt", 0xa1, 2 * 1024 * 1024);
@@ -177,12 +182,36 @@ describe("a save with no changes since the last one", () => {
 		if (!first.saved) throw new Error("unreachable");
 		assert.equal(first.unchanged, false);
 
-		const again = await wt.save();
-		assert.equal(again.saved, true, again.saved ? "" : again.error.message);
-		if (!again.saved) throw new Error("unreachable");
-		assert.equal(again.unchanged, false);
-		assert.equal(again.generation, first.generation + 1);
-		assert.equal((await wt.head()).saved, false, "after the host's mount rewrote the image, it may hold changes");
+		const before = storeObjects(wt.storeDir);
+		for (const _ of [1, 2]) {
+			const again = await wt.save();
+			assert.equal(again.saved, true, again.saved ? "" : again.error.message);
+			if (!again.saved) throw new Error("unreachable");
+			assert.equal(again.unchanged, true);
+			assert.equal(again.generation, first.generation);
+			assert.equal(again.snapshotId, first.snapshotId);
+			assert.equal(again.uploadedBytes, 0);
+		}
+		assert.deepEqual(writtenSince(before, storeObjects(wt.storeDir)), []);
+	});
+
+	test("says the worktree is saved right after a save and after a while, and not after an edit", async () => {
+		const { controller } = churningController();
+		const wt = await worktree(controller);
+		wt.edit("notes.txt", 0xa2, 2 * 1024 * 1024);
+		const saved = await wt.save();
+		assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+		if (!saved.saved) throw new Error("unreachable");
+
+		const now = await wt.head();
+		assert.equal(now.saved, true);
+		if (!now.saved) throw new Error("unreachable");
+		assert.equal(now.generation, saved.generation);
+		await sleep(CHANGE_TIME_MARGIN_MS * 2);
+		assert.equal((await wt.head()).saved, true);
+
+		wt.edit("notes.txt", 0xa3, 2 * 1024 * 1024);
+		assert.equal((await wt.head()).saved, false);
 	});
 
 	test("a worktree whose record holds no image stamp and no file list isn't called saved", async () => {

@@ -212,7 +212,7 @@ Save the worktree at any quiet point (when no agent turn is running):
    Nothing changed since generation 2 on chain CHAIN_ID; nothing uploaded. Restore elsewhere with: atomic snapshots restore --chain CHAIN_ID --into <empty-folder>
    ```
 
-   With `--json`, and in the SDK's save report, that's `unchanged: true` with zero bytes uploaded. Atomic decides that from the worktree's files, compared with the list of files it recorded from the saved or restored content, never from file times. With `snapshots.mountHelper` or an SDK `mountController`, and for a save that starts while Atomic still reads that list right after a restore, the save runs in full and returns `unchanged: true` only when the image's bytes match the last save. For details, see [Save report](/worktree-snapshots/reference#sdk-options-and-behaviors).
+   With `--json`, and in the SDK's save report, that's `unchanged: true` with zero bytes uploaded.
 
 2. Inspect status, storage connectivity, or session snapshot timings:
 

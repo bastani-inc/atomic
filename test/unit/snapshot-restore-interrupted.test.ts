@@ -21,7 +21,6 @@ import {
 	initSnapshotWorktree,
 	prepareSnapshotBase,
 	restoreSnapshot,
-	restoreSnapshotInternal,
 	SnapshotError,
 	type SnapshotMountController,
 	saveSnapshot,
@@ -37,7 +36,7 @@ import {
 	restoreSlotLockPath,
 	restoreWorktreeLockPath,
 } from "../../packages/coding-agent/src/core/snapshots/restore-slot.js";
-import { mountFolderOlderThanRestore, recordFilesOf } from "../helpers/snapshot-image-fixtures.js";
+import { mountFolderOlderThanRestore } from "../helpers/snapshot-image-fixtures.js";
 
 const IMAGE_BYTES = 16 * 1024 * 1024;
 const BLOCK = 4096;
@@ -157,9 +156,6 @@ async function behindHeadWorktree(hooks: MountHooks = {}) {
 	editWorktree(init.imagePath, workA, BLOCK, 0x20);
 	assert.equal((await saveSnapshot({ cwd: workA, chain: CHAIN, ...common })).saved, true);
 	const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, workB);
-	// The host's controller records no list of worktree B's files, and an explicit restore over a mounted worktree with
-	// none refuses: B is given one, as a worktree on Atomic's own mount has.
-	await recordFilesOf(stateDir, workB);
 	return { root, mount, common, workB, imageB: woke.imagePath, stateDir };
 }
 
@@ -396,12 +392,7 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			startedAt: new Date().toISOString(),
 		});
 
-		const reopened = await restoreSnapshotInternal({
-			cwd: env.workB,
-			chain: CHAIN,
-			allowOverwrite: false,
-			...env.common,
-		});
+		const reopened = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
 
 		assert.equal(reopened.status, "current");
 		assert.equal(existsSync(leftover), false);
@@ -599,12 +590,7 @@ describe("one restore into an image at a time", () => {
 		for (const leftover of ["", `${process.pid}:old`, "1:old", "999999999:old"]) {
 			writeFileSync(restoreWorktreeLockPath(env.stateDir), leftover);
 			writeFileSync(restoreSlotLockPath(env.imageB), leftover);
-			const restored = await restoreSnapshotInternal({
-				cwd: env.workB,
-				chain: CHAIN,
-				allowOverwrite: false,
-				...env.common,
-			});
+			const restored = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
 			assert.notEqual(restored.status, "conversation-only", JSON.stringify({ leftover, restored }));
 		}
 	});

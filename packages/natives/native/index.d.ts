@@ -992,13 +992,6 @@ export interface Match {
 }
 
 /**
- * Milliseconds on the system's monotonic clock: Linux `CLOCK_BOOTTIME`, macOS `CLOCK_MONOTONIC`, Windows interrupt
- * time. It counts from boot, keeps counting while the machine sleeps, never steps when the wall clock is set, and is
- * the same in every process of this boot.
- */
-export declare function monotonicClockMs(): number
-
-/**
  * Sends one JSON-line request to a host mount helper Unix socket (receiving optional `SCM_RIGHTS`
  * read-only file descriptors on Unix) or Windows named pipe, off the JS event loop.
  */

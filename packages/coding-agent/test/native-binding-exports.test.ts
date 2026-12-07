@@ -62,7 +62,6 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"holdWindowsProcessExit",
 	"invalidateFsScanCache",
 	"killSupervisedProcessTrees",
-	"monotonicClockMs",
 	"mountHelperRequest",
 	"nativeVersion",
 	"pendingStdinInput",
