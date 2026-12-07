@@ -925,4 +925,161 @@ describe("snapshot storage URL canonical form and error text", () => {
 			}
 		}
 	});
+
+	it("classifies S3 endpoints by parsed URL hostname rather than substring matches", async () => {
+		const nonAwsEndpoints = [
+			"https://amazonaws.com.attacker.example",
+			"https://s3.amazonaws.com.cn.attacker.example",
+			"https://notamazonaws.com",
+			"https://notamazonaws.com.cn",
+			"https://minio.internal/amazonaws.com",
+			"https://minio.internal/?host=amazonaws.com",
+			"https://amazonaws.com@minio.internal:9000",
+			"https://user:pass@s3.us-east-1.amazonaws.com",
+			"https://.amazonaws.com",
+			"https://a..amazonaws.com",
+			"https://s3.us-east-1.amazonaws.com..",
+			"ftp://s3.us-east-1.amazonaws.com",
+			"http://127.0.0.1:9000/amazonaws.com",
+			"http://localhost:9000/amazonaws.com",
+			"http://[::1]:9000",
+			"not-a-url amazonaws.com",
+		];
+		for (const endpoint of nonAwsEndpoints) {
+			const store = await openSnapshotObjectStore({
+				url: "s3://my-bucket/prefix",
+				s3: { endpoint, region: "us-east-1" },
+				env: {},
+			});
+			try {
+				assert.ok(
+					store.cacheNamespace?.endsWith(" path-style"),
+					`expected path-style default for non-AWS endpoint ${endpoint}, got ${store.cacheNamespace}`,
+				);
+			} finally {
+				await store.close();
+			}
+		}
+
+		const awsEndpoints = [
+			"https://s3.us-east-1.amazonaws.com",
+			"HTTPS://S3.US-EAST-1.AMAZONAWS.COM",
+			"https://s3.us-gov-west-1.amazonaws.com",
+			"https://s3.cn-north-1.amazonaws.com.cn",
+			"https://s3.us-east-1.amazonaws.com.",
+			"https://amazonaws.com",
+			"https://s3.us-east-1.amazonaws.com/localhost",
+		];
+		for (const endpoint of awsEndpoints) {
+			const store = await openSnapshotObjectStore({
+				url: "s3://my-bucket/prefix",
+				s3: { endpoint, region: "us-east-1" },
+				env: {},
+			});
+			try {
+				assert.ok(
+					store.cacheNamespace?.endsWith(" virtual-hosted"),
+					`expected virtual-hosted default for AWS endpoint ${endpoint}, got ${store.cacheNamespace}`,
+				);
+			} finally {
+				await store.close();
+			}
+		}
+	});
+
+	it("sends default AES256 SSE header only for parsed AWS S3 hostnames, not lookalikes or path matches", async () => {
+		const seen: Array<{ method: string; url: string; host: string | undefined; sse: string | string[] | undefined }> =
+			[];
+		const payload = new TextEncoder().encode('{"manifest":1}');
+		const sha256 = sha256Bytes(payload);
+		const payloadMd5 = `"${(await import("node:crypto")).createHash("md5").update(payload).digest("hex")}"`;
+		let stored = false;
+		const server = createServer((req, res) => {
+			req.resume();
+			req.on("end", () => {
+				seen.push({
+					method: req.method ?? "",
+					url: req.url ?? "",
+					host: req.headers.host,
+					sse: req.headers["x-amz-server-side-encryption"],
+				});
+				if (req.method === "PUT") {
+					stored = true;
+					const checksum = req.headers["x-amz-checksum-sha256"];
+					res.writeHead(200, {
+						etag: payloadMd5,
+						...(typeof checksum === "string" ? { "x-amz-checksum-sha256": checksum } : {}),
+					});
+					res.end();
+					return;
+				}
+				if (req.method === "HEAD") {
+					res.writeHead(
+						stored ? 200 : 404,
+						stored ? { etag: payloadMd5, "content-length": String(payload.byteLength) } : {},
+					);
+					res.end();
+					return;
+				}
+				if (req.method === "GET" && stored) {
+					res.writeHead(200, { etag: payloadMd5, "content-length": String(payload.byteLength) });
+					res.end(payload);
+					return;
+				}
+				res.writeHead(404);
+				res.end();
+			});
+		});
+		await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+		const address = server.address();
+		assert.ok(address !== null && typeof address === "object");
+		const proxyUrl = `http://127.0.0.1:${address.port}`;
+		const env = { AWS_ACCESS_KEY_ID: "testkey", AWS_SECRET_ACCESS_KEY: "testsecret", AWS_REGION: "us-east-1" };
+
+		try {
+			const cases: ReadonlyArray<{ endpoint: string; useProxy: boolean; expectAws: boolean }> = [
+				{ endpoint: `${proxyUrl}/amazonaws.com`, useProxy: false, expectAws: false },
+				{ endpoint: "http://amazonaws.com.attacker.example", useProxy: true, expectAws: false },
+				{ endpoint: "http://notamazonaws.com", useProxy: true, expectAws: false },
+				{ endpoint: "http://minio.internal/amazonaws.com", useProxy: true, expectAws: false },
+				{ endpoint: "http://S3.US-EAST-1.AMAZONAWS.COM", useProxy: true, expectAws: true },
+				{ endpoint: "http://s3.cn-north-1.amazonaws.com.cn", useProxy: true, expectAws: true },
+			];
+
+			for (const testCase of cases) {
+				seen.length = 0;
+				stored = false;
+				const store = await openSnapshotObjectStore({
+					url: "s3://my-bucket/prefix",
+					s3: { endpoint: testCase.endpoint, region: "us-east-1" },
+					proxyUrl: testCase.useProxy ? proxyUrl : undefined,
+					env,
+					tuning: { maxRetries: 0 },
+				});
+				try {
+					await store.putIfAbsent(manifestObjectKey("m1"), payload, { sha256, size: payload.byteLength });
+				} finally {
+					await store.close();
+				}
+				const put = seen.find((entry) => entry.method === "PUT");
+				assert.ok(put, `expected PUT request for ${testCase.endpoint}`);
+				if (testCase.expectAws) {
+					assert.equal(put.sse, "AES256", `expected AES256 SSE header for ${testCase.endpoint}`);
+					assert.ok(
+						put.host?.startsWith("my-bucket."),
+						`expected virtual-hosted host for ${testCase.endpoint}, got ${put.host}`,
+					);
+				} else {
+					assert.equal(put.sse, undefined, `unexpected SSE header for non-AWS endpoint ${testCase.endpoint}`);
+					assert.ok(
+						put.url.includes("/my-bucket/prefix/manifests/m1.json"),
+						`expected path-style URL for ${testCase.endpoint}, got ${put.url}`,
+					);
+				}
+			}
+		} finally {
+			server.closeAllConnections();
+			await new Promise<void>((resolve) => server.close(() => resolve()));
+		}
+	});
 });

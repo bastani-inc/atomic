@@ -37,15 +37,32 @@ export function usageCredentialToken(credential: Credential): string | undefined
 	return credential.type === "oauth" ? credential.access : credential.key;
 }
 
-function chatGptSubject(token: string): string | undefined {
+function isSafeClaimId(value: unknown): value is string {
+	if (typeof value !== "string" || value.trim().length === 0) return false;
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code < 0x20 || code === 0x7f) return false;
+	}
+	return true;
+}
+
+function parseJwtClaimsObject(jwt: string | undefined): Record<string, unknown> | undefined {
+	const parts = jwt?.split(".");
+	if (parts?.length !== 3 || !parts[1]) return undefined;
 	try {
-		const body = token.split(".");
-		if (body.length !== 3 || !body[1]) return undefined;
-		const claims: { sub?: unknown } | null = JSON.parse(Buffer.from(body[1], "base64url").toString("utf8"));
-		return typeof claims?.sub === "string" && claims.sub.length > 0 ? claims.sub : undefined;
+		const claims: unknown = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+		return typeof claims === "object" && claims !== null && !Array.isArray(claims)
+			? (claims as Record<string, unknown>)
+			: undefined;
 	} catch {
 		return undefined;
 	}
+}
+
+function chatGptSubject(jwt: string): string | undefined {
+	const claims = parseJwtClaimsObject(jwt);
+	if (!claims || !Object.hasOwn(claims, "sub")) return undefined;
+	return isSafeClaimId(claims.sub) ? claims.sub : undefined;
 }
 
 const UUID_RE = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -66,19 +83,10 @@ function claudeAccountIdentity(credential: Credential): readonly string[] | unde
 const ACCOUNT_ID_RE = /^[A-Za-z0-9_-]{8,128}$/;
 
 /** The issuer and subject a signed (JWT) access token names: one principal, whichever login holds it. */
-function tokenPrincipal(token: string | undefined): readonly string[] | undefined {
-	const payload = token?.split(".");
-	if (payload?.length !== 3 || !payload[1]) return undefined;
-	try {
-		const claims: { iss?: unknown; sub?: unknown } | null = JSON.parse(
-			Buffer.from(payload[1], "base64url").toString("utf8"),
-		);
-		return typeof claims?.iss === "string" && claims.iss && typeof claims.sub === "string" && claims.sub
-			? ["jwt", claims.iss, claims.sub]
-			: undefined;
-	} catch {
-		return undefined;
-	}
+function tokenPrincipal(jwt: string | undefined): readonly string[] | undefined {
+	const claims = parseJwtClaimsObject(jwt);
+	if (!claims || !Object.hasOwn(claims, "iss") || !Object.hasOwn(claims, "sub")) return undefined;
+	return isSafeClaimId(claims.iss) && isSafeClaimId(claims.sub) ? ["jwt", claims.iss, claims.sub] : undefined;
 }
 
 /**
@@ -97,8 +105,7 @@ function subscriptionAccount(kind: UsageProvider, credential: Credential): reado
 		if (credential.type !== "oauth") return undefined;
 		const subject = chatGptSubject(credential.access);
 		const workspace =
-			codexAccountId(credential.access) ??
-			(typeof credential.accountId === "string" ? credential.accountId : undefined);
+			codexAccountId(credential.access) ?? (isSafeClaimId(credential.accountId) ? credential.accountId : undefined);
 		return subject && workspace ? ["chatgpt", "account", workspace, subject] : undefined;
 	}
 	const reported = credential.usageAccountId;
@@ -146,10 +153,8 @@ export function loginUsageAccount(login: UsageLogin, others: readonly UsageLogin
 		.digest("hex");
 }
 
-function storageKey(kind: UsageProvider, identity: readonly (string | undefined)[]): string {
-	return createHash("sha256")
-		.update(JSON.stringify([kind, ...identity]))
-		.digest("hex");
+function accountKeyDigest(parts: readonly (string | undefined)[]): string {
+	return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
 /**
@@ -158,12 +163,7 @@ function storageKey(kind: UsageProvider, identity: readonly (string | undefined)
  */
 export function sharedUsageAccount(kind: UsageProvider, credential: Credential): string | undefined {
 	const account = subscriptionAccount(kind, credential);
-	return (
-		account &&
-		createHash("sha256")
-			.update(JSON.stringify(["subscription-account", ...account]))
-			.digest("hex")
-	);
+	return account && accountKeyDigest(["subscription-account", ...account]);
 }
 
 /**
@@ -196,8 +196,7 @@ function accountStorageIdentity(
 		if (credential.type !== "oauth") return undefined;
 		const subject = chatGptSubject(credential.access);
 		const workspace =
-			codexAccountId(credential.access) ??
-			(typeof credential.accountId === "string" ? credential.accountId : undefined);
+			codexAccountId(credential.access) ?? (isSafeClaimId(credential.accountId) ? credential.accountId : undefined);
 		return subject && workspace ? ["account", workspace, subject] : undefined;
 	}
 	const account = subscriptionAccount(kind, credential);
@@ -211,7 +210,7 @@ function accountStorageIdentity(
 export function legacyUsageAccountKey(kind: UsageProvider, credential: Credential): string | undefined {
 	const loginId = credential.usageObservationId;
 	if (kind === "codex" || kind === "openai-direct" || !accountStorageIdentity(kind, credential)) return undefined;
-	return typeof loginId === "string" && UUID_RE.test(loginId) ? storageKey(kind, ["login", loginId]) : undefined;
+	return typeof loginId === "string" && UUID_RE.test(loginId) ? accountKeyDigest([kind, "login", loginId]) : undefined;
 }
 
 /** Never key shared storage by an alias or by a digest of an access or refresh token. */
@@ -220,7 +219,7 @@ export function usageAccountKey(kind: UsageProvider, credential: Credential): st
 	const identity =
 		accountStorageIdentity(kind, credential) ??
 		(typeof loginId === "string" && UUID_RE.test(loginId) ? ["login", loginId] : undefined);
-	return identity && storageKey(kind, identity);
+	return identity && accountKeyDigest([kind, ...identity]);
 }
 
 /**
@@ -237,7 +236,7 @@ export function openAiDirectLocalAccountKey(token: string, credential?: Credenti
 	const subject = chatGptSubject(token);
 	const workspace =
 		codexAccountId(token) ??
-		(matchingCredential?.type === "oauth" && typeof matchingCredential.accountId === "string"
+		(matchingCredential?.type === "oauth" && isSafeClaimId(matchingCredential.accountId)
 			? matchingCredential.accountId
 			: undefined);
 	if (subject && workspace) {

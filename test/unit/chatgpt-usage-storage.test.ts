@@ -1,15 +1,20 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { afterEach, test } from "vitest";
 import { AuthStorage } from "../../packages/coding-agent/src/core/auth-storage.js";
 import { ModelRuntime } from "../../packages/coding-agent/src/core/model-runtime.js";
+import { codexAccountId } from "../../packages/coding-agent/src/core/provider-account.js";
 import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
 import {
 	setUsageObservationStore,
 	UsageObservationStore,
 } from "../../packages/coding-agent/src/core/storage/session/usage-observations.js";
 import { loadAccountUsage } from "../../packages/coding-agent/src/core/subscription-usage.js";
-import { usageAccountKey } from "../../packages/coding-agent/src/core/subscription-usage-identity.js";
+import {
+	sharedUsageAccount,
+	usageAccountKey,
+} from "../../packages/coding-agent/src/core/subscription-usage-identity.js";
 import { getFixtureModel } from "../helpers/catalog-model-fixtures.js";
 import { makeTempDirectory, removeTempDirectory, writeFileEnsuringDir } from "../helpers/runtime.js";
 
@@ -149,5 +154,65 @@ test.each([
 	assert.equal(
 		usageAccountKey(kind, full("1", "11111111-1111-4111-8111-111111111111")),
 		usageAccountKey(kind, full("2", "22222222-2222-4222-8222-222222222222")),
+	);
+});
+
+test("ChatGPT account identity hashes only validated non-secret JWT claims and rejects malformed or blank identifiers", () => {
+	const encodeJwt = (payload: unknown) =>
+		`${Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")}.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.sig`;
+
+	for (const badId of ["", "   ", "\t\n", "acct\r\nX-Injected: 1", "acct\0evil"]) {
+		const jwt = encodeJwt({
+			sub: "user-1",
+			"https://api.openai.com/auth": { chatgpt_account_id: badId },
+		});
+		assert.equal(codexAccountId(jwt), undefined, `codexAccountId should reject ${JSON.stringify(badId)}`);
+		assert.equal(
+			usageAccountKey("codex", { type: "oauth", access: jwt, refresh: "r", expires }),
+			undefined,
+			`usageAccountKey should reject workspace ${JSON.stringify(badId)}`,
+		);
+		assert.equal(
+			sharedUsageAccount("codex", { type: "oauth", access: jwt, refresh: "r", expires }),
+			undefined,
+			`sharedUsageAccount should reject workspace ${JSON.stringify(badId)}`,
+		);
+	}
+
+	for (const badSub of ["", "   ", "user\0evil", "user\nline"]) {
+		const jwt = encodeJwt({
+			sub: badSub,
+			"https://api.openai.com/auth": { chatgpt_account_id: "acct-1" },
+		});
+		assert.equal(
+			usageAccountKey("codex", { type: "oauth", access: jwt, refresh: "r", expires }),
+			undefined,
+			`usageAccountKey should reject sub ${JSON.stringify(badSub)}`,
+		);
+		assert.equal(
+			sharedUsageAccount("codex", { type: "oauth", access: jwt, refresh: "r", expires }),
+			undefined,
+			`sharedUsageAccount should reject sub ${JSON.stringify(badSub)}`,
+		);
+	}
+
+	assert.equal(codexAccountId("sk-opaque-secret-value"), undefined);
+	assert.equal(codexAccountId(encodeJwt(null)), undefined);
+	assert.equal(codexAccountId(encodeJwt(["not-an-object"])), undefined);
+	assert.equal(usageAccountKey("codex", { type: "api_key", key: "sk-opaque-secret-value" }), undefined);
+	assert.equal(sharedUsageAccount("codex", { type: "api_key", key: "sk-opaque-secret-value" }), undefined);
+
+	const validJwt = chatGptToken({ sub: "user-42", workspace: "acct-99" });
+	assert.equal(codexAccountId(validJwt), "acct-99");
+	const expectedStorage = createHash("sha256")
+		.update(JSON.stringify(["codex", "account", "acct-99", "user-42"]))
+		.digest("hex");
+	const expectedShared = createHash("sha256")
+		.update(JSON.stringify(["subscription-account", "chatgpt", "account", "acct-99", "user-42"]))
+		.digest("hex");
+	assert.equal(usageAccountKey("codex", { type: "oauth", access: validJwt, refresh: "r", expires }), expectedStorage);
+	assert.equal(
+		sharedUsageAccount("codex", { type: "oauth", access: validJwt, refresh: "r", expires }),
+		expectedShared,
 	);
 });
