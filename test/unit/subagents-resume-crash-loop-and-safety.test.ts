@@ -379,3 +379,36 @@ test("live wake events arriving during session_start before durable recovery-sta
 		removeTempDirectory(cwd);
 	}
 });
+
+test("a second crash outside the crash-loop stabilization window (after healthy) auto-recovers running subagents as before", async () => {
+	const cwd = makeTempDirectory("subagent-crash-after-healthy-");
+	const resumedHost = taskHost("parent-after-healthy");
+	try {
+		const parent = parentSession(cwd);
+		await launchInterruptedChild(cwd, parent, "healthy1");
+		const sessionId = parent.sessionManager.getSessionId();
+		// Previous recovery started and stabilized past the crash-loop window (wrote `healthy`), then crashed later.
+		await parent.sessionManager.appendCustomEntry(SESSION_LIFECYCLE_ENTRY_TYPE, {
+			event: "start",
+			sessionId,
+			token: "earlier-proc:222",
+			attemptKind: "recovery",
+		});
+		await parent.sessionManager.appendCustomEntry(SESSION_LIFECYCLE_ENTRY_TYPE, {
+			event: "healthy",
+			sessionId,
+			token: "earlier-proc:222",
+		});
+
+		const launched: RunSyncOptions[] = [];
+		const deps = restoreDeps(parent, launched);
+		const outcomes = await restoreSubagentChildren(deps, parent.ctx(resumedHost));
+
+		assert.equal(launched.length, 1, "child auto-recovers normally when previous recovery stabilized");
+		assert.equal(outcomes.length, 1);
+		assert.equal(outcomes[0]?.kind, "restored");
+	} finally {
+		await resumedHost.close("session-close");
+		removeTempDirectory(cwd);
+	}
+});

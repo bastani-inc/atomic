@@ -383,7 +383,7 @@ describe("post-crash subagent recovery in a real PTY", () => {
 	);
 
 	test(
-		"a second crash while the restored subagent is mid-restore recovers cleanly into engine #3 with no duplicate wake notes (#6856)",
+		"a second crash while the restored subagent is mid-restore pauses it in engine #3 with no duplicate wake notes and recovers once on explicit resume (#6856)",
 		async () => {
 			const root = makeTempDirectory("atomic-post-crash-second-");
 			const agentDir = join(root, "agent");
@@ -435,6 +435,39 @@ describe("post-crash subagent recovery in a real PTY", () => {
 							new Promise<void>((resolve) => response.once("close", resolve)),
 						]);
 						if (!response.destroyed) sseEnd(response, "stop");
+						return;
+					}
+
+					if (last?.role === "tool" && allText.includes("RESUME_PAUSED_WORKER")) {
+						response.write(sseChunk({ content: "WORKER_RESUMED_OK" }));
+						sseEnd(response, "stop");
+						return;
+					}
+
+					if (last?.role === "user" && lastUserText.includes("RESUME_PAUSED_WORKER")) {
+						const match = /action:\s*"resume",\s*id:\s*"([^"]+)"/.exec(allText);
+						assert.ok(match?.[1], `expected recovery notice with resume child id in prompt: ${allText}`);
+						response.write(sseChunk({ content: "Resuming paused worker." }));
+						response.write(
+							sseChunk({
+								tool_calls: [
+									{
+										index: 0,
+										id: "call_resume_worker_3",
+										type: "function",
+										function: {
+											name: "subagent",
+											arguments: JSON.stringify({
+												action: "resume",
+												id: match[1],
+												message: "CONTINUE_AFTER_CRASH_LOOP",
+											}),
+										},
+									},
+								],
+							}),
+						);
+						sseEnd(response, "tool_calls");
 						return;
 					}
 
@@ -549,20 +582,45 @@ describe("post-crash subagent recovery in a real PTY", () => {
 					}),
 				]);
 
-				// Crash #2 while worker is mid-restore in engine #2 -> engine #3 restores worker cleanly.
+				// Crash #2 while worker is mid-restore in engine #2 -> engine #3 trips the crash-loop guard and pauses the child.
 				assert.equal(await signalRecordedProcess(engine2Proc, "SIGKILL"), true);
 				await waitUntilGone(engine2Proc, 10_000);
 
 				await waitForEngineStartup(pidFile, 3);
+				await program.waitForScreen(
+					(screen) =>
+						screen.includes("Paused · awaiting resume") &&
+						screen.includes("Session recovery") &&
+						screen.includes("paused · awaiting resume"),
+					STEP_TIMEOUT_MS,
+					"engine #3 crash-loop pause notice",
+				);
+				assert.equal(
+					childRequestsPayloads.length,
+					2,
+					"crash-loop guard pauses the child in engine #3 instead of auto-restarting it",
+				);
+				assert.doesNotMatch(program.screen(), /Session recovery failed/i);
+
+				// Explicit user resume recovers the paused child exactly once with no duplicate restart wake notes.
+				program.write("RESUME_PAUSED_WORKER\r");
 				await Promise.race([
 					childGen3Started.promise,
 					sleep(STEP_TIMEOUT_MS).then(() => {
-						throw new Error(`Child never restored in gen3. Screen:\n${program?.screen()}`);
+						throw new Error(`Child never resumed explicitly in gen3. Screen:\n${program?.screen()}`);
 					}),
 				]);
+				await program.waitForScreen(
+					(screen) => screen.includes("WORKER_RESUMED_OK"),
+					STEP_TIMEOUT_MS,
+					"explicit resume reply in gen3",
+				);
 
-				// Exactly one child turn per generation (initial + one per crash) and one restart note per interrupted turn.
-				assert.equal(childRequestsPayloads.length, 3, "exactly one child turn per generation");
+				assert.equal(
+					childRequestsPayloads.length,
+					3,
+					"exactly one child turn per generation (initial, auto-restore, explicit resume)",
+				);
 				const gen2Notes = childRequestsPayloads[1]!.messages.filter((message) =>
 					messageText(message).includes("Atomic restarted while you were working"),
 				);
@@ -570,14 +628,26 @@ describe("post-crash subagent recovery in a real PTY", () => {
 					messageText(message).includes("Atomic restarted while you were working"),
 				);
 				assert.equal(gen2Notes.length, 1, `expected 1 restart note in gen2, got ${gen2Notes.length}`);
-				assert.equal(gen3Notes.length, 2, `expected 2 restart notes across 2 crashes, got ${gen3Notes.length}`);
+				assert.equal(
+					gen3Notes.length,
+					1,
+					`expected no duplicate restart note on explicit gen3 resume, got ${gen3Notes.length}`,
+				);
+				assert.ok(
+					childRequestsPayloads[2]!.messages.some((message) =>
+						messageText(message).includes("CONTINUE_AFTER_CRASH_LOOP"),
+					),
+					"explicit resume delivers the user's message to the recovered child",
+				);
 
 				program.write("/tasks\r");
 				await program.waitForScreen(
 					(screen) =>
-						screen.includes("enter/→ open") && screen.includes("worker") && screen.includes("HOLD_WORKER_TASK"),
+						screen.includes("enter/→ open") &&
+						screen.includes("worker") &&
+						screen.includes("CONTINUE_AFTER_CRASH_LOOP"),
 					STEP_TIMEOUT_MS,
-					"restored worker listed in /tasks after second crash",
+					"resumed worker listed in /tasks after explicit resume",
 				);
 				assert.doesNotMatch(program.screen(), /Session recovery failed/i);
 
