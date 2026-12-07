@@ -1503,3 +1503,93 @@ mod seek_probe_tests {
 		assert_eq!(actual, expected);
 	}
 }
+
+#[cfg(test)]
+mod window_tests {
+	use super::compute_aligned_window_end;
+
+	const MIB: u64 = 1024 * 1024;
+
+	#[test]
+	fn a_scan_window_is_at_most_4_mib_and_ends_on_a_block_boundary() {
+		// A whole 4 MiB window from the start of a larger file.
+		assert_eq!(compute_aligned_window_end(0, u64::MAX, 10 * MIB), 4 * MIB);
+		// A limit inside a block is rounded down to the block's start.
+		assert_eq!(compute_aligned_window_end(4096, 4096 + 5000, 10 * MIB), 8192);
+		// A limit inside the window's first block still takes that whole block.
+		assert_eq!(compute_aligned_window_end(4096, 4096 + 100, 10 * MIB), 8192);
+		// The file's end ends the window, aligned or not.
+		assert_eq!(compute_aligned_window_end(0, u64::MAX, 5000), 5000);
+		assert_eq!(compute_aligned_window_end(4096, 4096 + 100, 4096 + 50), 4096 + 50);
+	}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_seek_data_tests {
+	use std::fs::File;
+
+	use super::{linux_seek_data_trusted, probe_linux_seek_data};
+
+	/// A fresh folder in the temporary folder, by its real path: `/proc/self/fd` names files by their real paths.
+	fn temp_dir(name: &str) -> std::path::PathBuf {
+		let dir = std::env::temp_dir().join(format!("blockdiff-seek-{name}-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::canonicalize(dir).unwrap()
+	}
+
+	/// The magic number of the file system that holds `dir`.
+	fn fs_magic(dir: &std::path::Path) -> i64 {
+		use std::os::unix::ffi::OsStrExt;
+		let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+		let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
+		// SAFETY: `path` is NUL-terminated and `buf` is a valid out-pointer.
+		assert_eq!(unsafe { libc::statfs(path.as_ptr(), &mut buf) }, 0);
+		#[allow(clippy::unnecessary_cast)]
+		let magic = buf.f_type as i64;
+		magic
+	}
+
+	/// The descriptors of this process that name something in `dir`, as `/proc/self/fd` shows them.
+	fn descriptors_in(dir: &std::path::Path) -> usize {
+		std::fs::read_dir("/proc/self/fd")
+			.unwrap()
+			.filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+			.filter(|target| target.starts_with(dir))
+			.count()
+	}
+
+	#[test]
+	fn file_systems_that_misreport_holes_are_never_trusted_and_the_known_local_ones_always_are() {
+		let dir = temp_dir("lists");
+		let file = File::create(dir.join("f")).unwrap();
+		// NFS and FUSE, by the magic numbers of linux/magic.h.
+		assert!(!linux_seek_data_trusted(&file, 0x6969));
+		assert!(!linux_seek_data_trusted(&file, 0x6573_5546));
+		// XFS and ext4.
+		assert!(linux_seek_data_trusted(&file, 0x5846_5342));
+		assert!(linux_seek_data_trusted(&file, 0xEF53));
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[test]
+	fn the_probe_gives_a_verdict_in_a_writable_folder_and_leaves_nothing_behind() {
+		let dir = temp_dir("probe");
+		let verdict = probe_linux_seek_data(&dir);
+		// ext4, XFS, btrfs and tmpfs report the probe's holes exactly; another file system may not.
+		if matches!(fs_magic(&dir), 0xEF53 | 0x5846_5342 | 0x9123_683E | 0x0102_1994) {
+			assert_eq!(verdict, Some(true));
+		} else {
+			assert!(verdict.is_some(), "a verdict, whichever it is");
+		}
+		assert_eq!(descriptors_in(&dir), 0, "the probe closes its file");
+		assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "the probe leaves no file");
+		std::fs::remove_dir_all(dir).unwrap();
+	}
+
+	#[test]
+	fn a_folder_no_probe_file_can_be_made_in_gives_no_verdict() {
+		// Nobody, root included, can make a file in /proc.
+		assert_eq!(probe_linux_seek_data(std::path::Path::new("/proc")), None);
+	}
+}
