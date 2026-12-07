@@ -104,11 +104,14 @@ export async function findQueuedMessagesInFile(
 ): Promise<QueuedMessagesFound> {
 	let store: JsonlSessionStore | undefined;
 	try {
-		// Only a file that is there is read: its folder is never made again.
+		// Only a file that is there is read: its folder is never made again. The host waits for the answer only briefly,
+		// so the read writes nothing back: an index written next to the file waits for the file's lock, which the
+		// subagent's restore may hold, and for a busy disk.
 		store = await JsonlSessionStore.open(dirname(sessionFile), {
 			exactDirectory: true,
 			scanExisting: false,
 			createDirectory: false,
+			persistIndexes: false,
 		});
 		if ((await store.readHeaderFile(sessionFile)).id !== sessionId) return { saved: [], absent: [] };
 		store[bindSessionFile](sessionId, sessionFile);

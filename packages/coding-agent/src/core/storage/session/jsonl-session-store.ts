@@ -1152,6 +1152,8 @@ export class JsonlSessionStore implements SessionStore {
 
 	private readonly exactDirectory: boolean;
 	private readonly lockFs: SessionLockFs | undefined;
+	/** Whether a read that built or grew a file's index writes it next to the file (see `open`). */
+	private readonly persistIndexes: boolean;
 	/** Stripes currently held by this store's active locked operation in `heldLockDirectory`, if narrowed. */
 	private heldStripes: ReadonlySet<number> | undefined;
 	private heldLockDirectory: string | undefined;
@@ -1161,8 +1163,9 @@ export class JsonlSessionStore implements SessionStore {
 	 */
 	private readonly unreleased = new Map<string, number>();
 
-	private constructor(directory: string, exactDirectory: boolean, lockFs?: SessionLockFs) {
+	private constructor(directory: string, exactDirectory: boolean, lockFs?: SessionLockFs, persistIndexes = true) {
 		this.exactDirectory = exactDirectory;
+		this.persistIndexes = persistIndexes;
 		this.directory = resolve(directory);
 		registerForkScope(this, () => ({ kind: "jsonl", directory: this.directory, exact: this.exactDirectory }));
 		this.lockFs = lockFs;
@@ -1171,13 +1174,26 @@ export class JsonlSessionStore implements SessionStore {
 
 	/**
 	 * Open the store of `directory`, made when it is missing. With `createDirectory: false` a missing directory is left
-	 * missing, for a caller that only reads files that are there.
+	 * missing, for a caller that only reads files that are there. With `persistIndexes: false` a read never writes the
+	 * index it built of a file next to that file, which takes the file's lock and can wait behind its writers, for a
+	 * caller that reads once and must answer soon.
 	 */
 	static async open(
 		directory: string,
-		options?: { exactDirectory?: boolean; scanExisting?: boolean; lockFs?: SessionLockFs; createDirectory?: boolean },
+		options?: {
+			exactDirectory?: boolean;
+			scanExisting?: boolean;
+			lockFs?: SessionLockFs;
+			createDirectory?: boolean;
+			persistIndexes?: boolean;
+		},
 	): Promise<JsonlSessionStore> {
-		const store = new JsonlSessionStore(directory, options?.exactDirectory === true, options?.lockFs);
+		const store = new JsonlSessionStore(
+			directory,
+			options?.exactDirectory === true,
+			options?.lockFs,
+			options?.persistIndexes !== false,
+		);
 		const create = options?.createDirectory !== false;
 		if (options?.scanExisting === false) {
 			if (create) await store.run(() => mkdir(store.directory, { recursive: true }).then(() => {}), false);
@@ -3005,7 +3021,7 @@ export class JsonlSessionStore implements SessionStore {
 			jsonl.torn ? jsonl.size : undefined,
 			stats,
 		);
-		if (needsPersist) await this.persistSidecarUnderLock(path, jsonl, stats);
+		if (needsPersist && this.persistIndexes) await this.persistSidecarUnderLock(path, jsonl, stats);
 	}
 
 	private async persistSidecarUnderLock(path: string, jsonl: JsonlIndex, stats: BigIntStats): Promise<void> {
