@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
+import { sha256OfFile } from "../helpers/snapshot-image-fixtures.js";
 
 /** Runs right before restore's next `link` or `rename` from the worktree image, like another program racing it. */
 const race: {
@@ -29,6 +30,8 @@ const race: {
 	afterUnlinkOf?: { readonly path: string; readonly run: (to?: string) => void };
 	/** Makes restore's next move back of a file whose name starts with this fail, as the file system refusing it. */
 	failMoveBackFrom?: string;
+	/** Makes restore's next unlink of a file whose name starts with this fail with EPERM. */
+	failUnlinkPrefix?: string;
 	/** Answers restore's next look at `path` (after `skip` more) with an error of this code, after `run`. */
 	failLstatOf?: { readonly path: string; readonly code: string; readonly run: () => void; skip?: number };
 } = {};
@@ -80,6 +83,11 @@ vi.mock("node:fs/promises", async (original) => {
 			return await fs.lstat(path, options as never);
 		},
 		async unlink(path: string) {
+			const failPrefix = race.failUnlinkPrefix;
+			if (failPrefix && basename(String(path)).startsWith(failPrefix)) {
+				race.failUnlinkPrefix = undefined;
+				throw Object.assign(new Error(`EPERM: operation not permitted, unlink '${path}'`), { code: "EPERM" });
+			}
 			await fs.unlink(path);
 			const hook = race.afterUnlinkOf;
 			if (hook && String(path) === hook.path) {
@@ -131,6 +139,7 @@ afterEach(() => {
 	race.beforeInstallLink = undefined;
 	race.failLstatOf = undefined;
 	race.failMoveBackFrom = undefined;
+	race.failUnlinkPrefix = undefined;
 	race.afterMoveAside = undefined;
 	race.beforeMoveAside = undefined;
 	race.afterUnlinkOf = undefined;
@@ -157,6 +166,9 @@ function mountController(hooks: { failMount?: (imagePath: string) => boolean } =
 		},
 		async mountedImagePath(mountPoint) {
 			return mounted.get(resolve(mountPoint));
+		},
+		async imageDigest({ imagePath }) {
+			return [...mounted.values()].includes(resolve(imagePath)) ? undefined : sha256OfFile(imagePath);
 		},
 	};
 	return { controller, mounted };
@@ -197,6 +209,7 @@ async function interruptedRestore(env: Awaited<ReturnType<typeof behindHeadWorkt
 		originalStamp,
 		originalClean: true,
 		installedStamp: await markImageClean(env.imageB),
+		installedDigest: sha256OfFile(env.imageB),
 		startedAt: new Date().toISOString(),
 	});
 	return { backup };
@@ -312,6 +325,7 @@ describe("a restore that must put the worktree's image back only puts back and m
 			originalStamp,
 			originalClean: true,
 			installedStamp: await markImageClean(env.imageB),
+			installedDigest: sha256OfFile(env.imageB),
 			startedAt: new Date().toISOString(),
 		});
 		const previous = readFileSync(backup);
@@ -521,7 +535,9 @@ describe("a restore that must put the worktree's image back only puts back and m
 			await unmount(context);
 			// The detach flushes a write into the image; the restore then looks at the image's path to find it and to
 			// check it, and the look that decides whether to mount it again fails.
-			writeFileSync(env.imageB, readFileSync(env.imageB));
+			const flushed = readFileSync(env.imageB);
+			flushed[BLOCK * 3] = (flushed[BLOCK * 3]! + 1) & 0xff;
+			writeFileSync(env.imageB, flushed);
 			race.failLstatOf = { path: env.imageB, code: "EACCES", run: () => {}, skip: 2 };
 		};
 
@@ -565,5 +581,133 @@ describe("a restore that must put the worktree's image back only puts back and m
 		assert.deepEqual(readFileSync(env.imageB), otherBytes);
 		assert.equal(env.mount.mounted.has(resolve(env.workB)), false);
 		assert.notEqual(await readRestoreMarker(env.stateDir), undefined);
+	});
+
+	test("backup disposal journals holdBackupPath before rename, reports exact paths on unlink or put-back failure, and retries inspection-only", async () => {
+		const setupFinishedWithLeftover = async () => {
+			const env = await behindHeadWorktree();
+			const done = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+			assert.equal(done.status, "restored");
+			const leftover = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
+			copyFileSync(env.imageB, leftover);
+			await writeRestoreMarker(env.stateDir, {
+				version: 2,
+				chain: CHAIN,
+				snapshotId: "snap-finished",
+				generation: 2,
+				targetImagePath: env.imageB,
+				backupImagePath: leftover,
+				phase: "installed",
+				forced: true,
+				originalStamp: await readBackingFileStamp(leftover),
+				originalClean: false,
+				installedStamp: await readBackingFileStamp(env.imageB),
+				startedAt: new Date().toISOString(),
+			});
+			return { env, leftover, record: join(env.stateDir, "restore.json") };
+		};
+
+		// Case 1: stopped right after rename(backup -> holdPath) -> holdBackupPath was ALREADY journaled before rename;
+		// retry refuses inspection-only naming holdPath & live image (never clearing restore.json), and deleting holdPath settles it.
+		{
+			const { env, leftover, record } = await setupFinishedWithLeftover();
+			let holdPath = "";
+			race.afterUnlinkOf = {
+				path: leftover,
+				run: (to) => {
+					holdPath = to ?? "";
+					throw new Error("killed right after rename to holdPath");
+				},
+			};
+			await assert.rejects(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+			assert.ok(basename(holdPath).startsWith(".atomic-restore-hold-"), holdPath);
+			assert.equal(existsSync(holdPath), true);
+			assert.equal((await readRestoreMarker(env.stateDir))?.holdBackupPath, holdPath);
+			assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, leftover);
+
+			// Retry refuses inspection-only without moving or deleting anything (even with force: true).
+			for (const force of [false, true]) {
+				await assert.rejects(
+					restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...(force ? { force: true } : {}), ...env.common }),
+					(error) =>
+						error instanceof SnapshotError &&
+						error.code === "chain-conflict" &&
+						error.message.includes(`"${holdPath}"`) &&
+						error.message.includes(`"${env.imageB}"`) &&
+						error.message.includes(`"${record}"`) &&
+						error.message.includes("Nothing was moved, mounted, or deleted") &&
+						!error.message.includes(`move it back to "${env.imageB}"`),
+				);
+				assert.equal(existsSync(holdPath), true);
+				assert.equal((await readRestoreMarker(env.stateDir))?.holdBackupPath, holdPath);
+			}
+
+			// Once the user deletes holdPath and reruns, restore clears restore.json and returns current.
+			rmSync(holdPath);
+			const settled = await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common });
+			assert.equal(settled.status, "current");
+			assert.equal(await readRestoreMarker(env.stateDir), undefined);
+		}
+
+		// Case 2: unlink(holdPath) fails -> keeps holdPath & restore.json with clear next step naming both files.
+		{
+			const { env, leftover, record } = await setupFinishedWithLeftover();
+			race.failUnlinkPrefix = ".atomic-restore-hold-";
+			let holdPath = "";
+			await assert.rejects(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }), (error) => {
+				if (!(error instanceof SnapshotError) || error.code !== "chain-conflict") return false;
+				const match = /to "([^"]+\.atomic-restore-hold-[^"]+)" to remove it, but could not delete/u.exec(
+					error.message,
+				);
+				holdPath = match?.[1] ?? "";
+				return (
+					holdPath !== "" &&
+					error.message.includes(`"${leftover}"`) &&
+					error.message.includes(`"${record}"`) &&
+					error.message.includes(`"${env.imageB}"`) &&
+					error.message.includes(`delete "${holdPath}" and run the command again`)
+				);
+			});
+			assert.equal(existsSync(holdPath), true);
+			assert.equal((await readRestoreMarker(env.stateDir))?.holdBackupPath, holdPath);
+		}
+
+		// Case 3: put-back conflict after rename(backup -> holdPath) (moved backup changed + newcomer at backupPath) ->
+		// names holdPath, backupPath, live image, and restore.json, and keeps both files for inspection on retry.
+		{
+			const { env, leftover, record } = await setupFinishedWithLeftover();
+			let holdPath = "";
+			race.afterUnlinkOf = {
+				path: leftover,
+				run: (to) => {
+					holdPath = to ?? "";
+					utimesSync(holdPath, new Date(), new Date(Date.now() + 60_000));
+					writeFileSync(leftover, "newcomer at backup path\n");
+				},
+			};
+			await assert.rejects(
+				restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+				(error) =>
+					error instanceof SnapshotError &&
+					error.code === "chain-conflict" &&
+					error.message.includes(`Both "${holdPath}" and "${leftover}" were kept`) &&
+					error.message.includes(`"${env.imageB}"`) &&
+					error.message.includes(`"${record}"`) &&
+					error.message.includes(`Inspect "${holdPath}" and "${leftover}" against "${env.imageB}"`),
+			);
+			assert.equal(existsSync(holdPath), true);
+			assert.equal(readFileSync(leftover, "utf8"), "newcomer at backup path\n");
+			assert.equal((await readRestoreMarker(env.stateDir))?.holdBackupPath, holdPath);
+			// Retry refuses inspection-only naming BOTH holdPath and leftover.
+			await assert.rejects(
+				restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+				(error) =>
+					error instanceof SnapshotError &&
+					error.code === "chain-conflict" &&
+					error.message.includes(`"${holdPath}"`) &&
+					error.message.includes(`"${leftover}"`) &&
+					error.message.includes(`"${env.imageB}"`),
+			);
+		}
 	});
 });

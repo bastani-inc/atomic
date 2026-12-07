@@ -13,6 +13,7 @@ import {
 	isSnapshotError,
 	listSnapshots,
 	quoteShellWord,
+	resolveWorktreeStateDir,
 	rollbackSnapshot,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
@@ -23,6 +24,7 @@ import {
 	mountFolderOlderThanRestore,
 	prepareTestBase,
 	readImageSlice,
+	recordImageDigestOf,
 	removeSnapshotSandboxes,
 	snapshotSettings,
 	writeImageBlock,
@@ -142,6 +144,8 @@ describe("a head update the storage may have taken before it throttled", () => {
 	test("a rollback says it can't tell whether the storage took it, and leaves the worktree as it was", async () => {
 		const env = await savedOnce();
 		assert.equal((await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common })).saved, true);
+		const { stateDir } = await resolveWorktreeStateDir(env.common.snapshots.imageDir, env.mountA);
+		recordImageDigestOf(stateDir);
 		env.faults.after = "lost-reply";
 
 		const error = await rollbackSnapshot({ cwd: env.mountA, chain: CHAIN, generation: 1, ...env.common }).then(

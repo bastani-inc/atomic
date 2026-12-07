@@ -65,7 +65,7 @@ import {
 	windowsReclaimDetachedLeftoverScript,
 	windowsRemoveAndConfirmExtraAccessPathScript,
 } from "../../packages/coding-agent/src/core/snapshots/windows-leftover-reclaim.js";
-import { mountFolderOlderThanRestore } from "../helpers/snapshot-image-fixtures.js";
+import { mountFolderOlderThanRestore, sha256OfFile } from "../helpers/snapshot-image-fixtures.js";
 import { pwshExecutable } from "../helpers/windows-storage-stand-in.js";
 
 const SAMPLE_RECEIPT: WindowsMountAttemptDelta = {
@@ -121,9 +121,11 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 		platformImageFormat: (...args: Parameters<typeof actual.platformImageFormat>) =>
 			psMock.win32Restore !== undefined ? "vhdx-ntfs" : actual.platformImageFormat(...args),
 		attachesReadOnly: (format: Parameters<typeof actual.attachesReadOnly>[0]) =>
-			psMock.win32Restore?.readOnlyAttachError !== undefined ? true : actual.attachesReadOnly(format),
+			psMock.win32Restore?.readOnlyAttachError !== undefined || psMock.win32Restore?.placedImageFiles !== undefined
+				? true
+				: actual.attachesReadOnly(format),
 		reclaimStaleReadOnlyChecks: (async (...args: Parameters<typeof actual.reclaimStaleReadOnlyChecks>) =>
-			psMock.win32Restore?.readOnlyAttachError !== undefined
+			psMock.win32Restore?.readOnlyAttachError !== undefined || psMock.win32Restore?.placedImageFiles !== undefined
 				? undefined
 				: await actual.reclaimStaleReadOnlyChecks(...args)) as typeof actual.reclaimStaleReadOnlyChecks,
 		attachImageReadOnly: (async (
@@ -138,12 +140,18 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 			if (sim !== undefined) {
 				// The stand-in images hold no file system, and a read-only check never reaches Windows (where it would find
 				// none and refuse). Before the mount it shows the placed image's files where a case names them, which the
-				// restore records, and reads nothing otherwise; the check a case makes fail is the one after the mount.
+				// restore records; after the mount it throws `readOnlyAttachError` if set, or else shows `placedImageFiles`
+				// when provided so rollback verifies real file content instead of timestamps.
 				if (sim.mounted !== true && sim.placedImageFiles !== undefined) {
 					return { root: sim.placedImageFiles, detach: async () => {} };
 				}
-				if (sim.readOnlyAttachError === undefined) throw new Error("the stand-in image holds no file system");
-				throw sim.readOnlyAttachError(imagePath, folder);
+				if (sim.readOnlyAttachError !== undefined) {
+					throw sim.readOnlyAttachError(imagePath, folder);
+				}
+				if (sim.placedImageFiles !== undefined) {
+					return { root: sim.placedImageFiles, detach: async () => {} };
+				}
+				throw new Error("the stand-in image holds no file system");
 			}
 			return await actual.attachImageReadOnly(imagePath, format, folder, signal, expectedFile, windowsSession);
 		}) as typeof actual.attachImageReadOnly,
@@ -680,6 +688,9 @@ describe("Windows leftover attached chain-image reclaim", () => {
 			},
 			async isMounted(mountPoint) {
 				return mounted.has(mountPoint);
+			},
+			async imageDigest({ imagePath }) {
+				return mounted.size > 0 ? undefined : sha256OfFile(imagePath);
 			},
 		};
 		const common = { snapshots, agentDir, env: {}, mountController: controller };
@@ -1433,8 +1444,11 @@ describe("Windows leftover attached chain-image reclaim", () => {
 
 		// Case D: owned attachment + unknown extra path + CONFIRMED audit rollback -> no duplicate detach; fresh untouched state cleaned.
 		const wtD = join(root, "wt-d");
+		const placedFilesD = join(root, "placed-files-d");
+		mkdirSync(placedFilesD, { recursive: true });
+		await mountFolderOlderThanRestore(placedFilesD);
 		let rollbackAttemptsD = 0;
-		psMock.win32Restore = { mountStdout: () => ownedReceiptLine, unmountCalls: 0 };
+		psMock.win32Restore = { mountStdout: () => ownedReceiptLine, unmountCalls: 0, placedImageFiles: placedFilesD };
 		psMock.handler = (script) => {
 			if (script.includes("Write-Output 'DONE'")) return { exitCode: 0, stdout: "DONE\n", stderr: "" };
 			if (script.includes("Write-Output ('ACCESS'")) {
@@ -1552,6 +1566,88 @@ describe("Windows leftover attached chain-image reclaim", () => {
 		);
 		const { stateDir: stateF } = await resolveWorktreeStateDir(snapshots.imageDir, wtF);
 		assert.ok(await readRestoreMarker(stateF), "restore.json preserved when read-only check left image attached");
+	});
+
+	test("fresh restore rollback keeps the image and restore record when no file list proves the image untouched", async () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-win-fresh-no-list-"));
+		tempDirs.push(root);
+		const storeDir = join(root, "store");
+		const agentDir = join(root, "agent");
+		mkdirSync(storeDir, { recursive: true });
+		mkdirSync(agentDir, { recursive: true });
+		const imageSizeBytes = 16 * 1024 * 1024;
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(storeDir).href,
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes,
+		};
+		const mounted = new Set<string>();
+		const setupController: SnapshotMountController = {
+			async createImage({ imagePath, sizeBytes }) {
+				writeFileSync(imagePath, Buffer.alloc(4096, 1));
+				truncateSync(imagePath, sizeBytes);
+			},
+			async mount({ mountPoint }) {
+				mkdirSync(mountPoint, { recursive: true });
+				mounted.add(mountPoint);
+			},
+			async unmount({ mountPoint }) {
+				mounted.delete(mountPoint);
+			},
+			async isMounted(mountPoint) {
+				return mounted.has(mountPoint);
+			},
+		};
+		const ownedReceiptLine = "MOUNTED\t1\t1\t3\t{D3}\t{P3}\t\\\\?\\Volume{11111111-aaaa-bbbb-cccc-000000000001}\\\n";
+		psMock.win32Restore = { mountStdout: () => ownedReceiptLine, unmountCalls: 0 };
+		const setupCommon = { snapshots, agentDir, env: {}, mountController: setupController };
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes,
+			setup: (mp) => writeFileSync(join(mp, "a.txt"), "hello\n"),
+			...setupCommon,
+		});
+		const wt1 = join(root, "wt1");
+		await initSnapshotWorktree({ cwd: wt1, baseId: prepared.base.baseId, chain: "c-nolist", ...setupCommon });
+		const saved = await saveSnapshot({ cwd: wt1, chain: "c-nolist", reason: "release", ...setupCommon });
+		assert.equal(saved.saved, true);
+
+		// Case D setup WITHOUT placedImageFiles (no pre-mount listing): audit refuses and confirms detach,
+		// so rollbackLocalSwap has no file list to prove the placed VHDX untouched and must keep both image & marker.
+		const wtNoList = join(root, "wt-no-list");
+		const unknownPath = join(root, "mystery-path");
+		let rollbackAttempts = 0;
+		psMock.win32Restore = { mountStdout: () => ownedReceiptLine, unmountCalls: 0 };
+		psMock.handler = (script) => {
+			if (script.includes("Write-Output 'DONE'")) return { exitCode: 0, stdout: "DONE\n", stderr: "" };
+			if (script.includes("Write-Output ('ACCESS'")) {
+				return {
+					exitCode: 0,
+					stdout: `ACCESS\t2\t${unknownPath}\\\nACCESS\t2\t${wtNoList}\\\nCHECKED\n`,
+					stderr: "",
+				};
+			}
+			if (script.includes("Dismount-DiskImage")) {
+				rollbackAttempts += 1;
+				return { exitCode: 0, stdout: "ROLLED_BACK\t1\t1\n", stderr: "" };
+			}
+			assert.fail(`unexpected script: ${script.slice(0, 120)}`);
+		};
+		const err = await restoreSnapshot({ cwd: wtNoList, chain: "c-nolist", snapshots, agentDir, env: {} }).then(
+			() => assert.fail("expected mount-mismatch"),
+			(e: unknown) => e,
+		);
+		assert.ok(isSnapshotError(err) && err.code === "mount-mismatch", String(err));
+		assert.equal(rollbackAttempts, 1, "audit rollback detached once");
+		assert.equal(psMock.win32Restore.unmountCalls, 0, "outer rollbackLocalSwap did not call unmount again");
+		const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, wtNoList);
+		const placedImage = join(stateDir, "worktree.vhdx");
+		const marker = await readRestoreMarker(stateDir);
+		assert.equal(marker?.phase, "installed", "restore.json stays when no file list proves the image untouched");
+		assert.equal(existsSync(placedImage), true, "placed image stays at its path");
+		assert.match(err.message, /may have been written to while attached/u);
+		assert.match(err.message, /copy .* aside first/u);
 	});
 
 	test("outside-folder CLI rollback recovery preserves rollback operation, selected generation, and typed store/credential overrides and executes cleanly", async () => {

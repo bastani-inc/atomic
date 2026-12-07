@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
 	closeSync,
 	copyFileSync,
@@ -6,6 +7,7 @@ import {
 	mkdtempSync,
 	openSync,
 	readdirSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	statSync,
@@ -40,6 +42,7 @@ import {
 import { readChainMarker, resolveWorktreeStateDir } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { forkSnapshotInternal } from "../../packages/coding-agent/src/core/snapshots/restore.js";
 import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
+import { recordImageDigestOf } from "../helpers/snapshot-image-fixtures.js";
 
 /**
  * While `fullUnder` is set, the file system under that folder reports 5 MiB free, as a full disk does. While
@@ -190,6 +193,11 @@ function fakeMounts(
 			mountCheckWaits.next = undefined;
 			if (wait !== undefined) await wait;
 			return mounted.has(mountPoint);
+		},
+		async imageDigest({ imagePath, mountPoint }) {
+			return mounted.has(mountPoint)
+				? undefined
+				: createHash("sha256").update(readFileSync(imagePath)).digest("hex");
 		},
 		async freeze() {
 			calls.push("freeze");
@@ -1261,6 +1269,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			// The host releases the worktree, as on sleep, so the rollback mounts it again.
 			edit(12288, 0xea);
 			assert.ok((await handler({ id: "s2", type: "save_snapshot", reason: "release" } as never))?.success);
+			recordImageDigestOf((await resolveWorktreeStateDir(snapshots.imageDir, cwd)).stateDir);
 			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
 			engine.child = true;
 			process.chdir(cwd);
@@ -1351,6 +1360,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			// controller mounted, so a rollback into it while it is mounted would refuse without force.
 			edit(12288, 0xe7);
 			assert.ok((await handler({ id: "s2", type: "save_snapshot", reason: "release" } as never))?.success);
+			recordImageDigestOf((await resolveWorktreeStateDir(snapshots.imageDir, cwd)).stateDir);
 			// The folder without the image mounted shows none of the worktree's files.
 			for (const name of readdirSync(cwd)) rmSync(join(cwd, name), { recursive: true, force: true });
 			const before = mock.calls.length;

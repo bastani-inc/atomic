@@ -1,6 +1,17 @@
-import { closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+	closeSync,
+	copyFileSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	prepareSnapshotBaseInternal as prepareSnapshotBase,
@@ -77,6 +88,21 @@ export async function mountFolderOlderThanRestore(folder: string): Promise<void>
 	await new Promise((resolve) => setTimeout(resolve, CHANGE_TIME_MARGIN_MS + 50));
 }
 
+/**
+ * Records in the worktree's chain marker the content digest a stand-in host gives for its image now, as a save that
+ * left the image detached does (see SnapshotMountController.imageDigest).
+ */
+export function recordImageDigestOf(stateDir: string): void {
+	const markerPath = join(stateDir, "chain.json");
+	const marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
+	writeFileSync(markerPath, JSON.stringify({ ...marker, imageDigest: sha256OfFile(String(marker.imagePath)) }));
+}
+
+/** The SHA-256 of a file's bytes, the content digest the stand-in hosts in these tests give for an image. */
+export function sha256OfFile(path: string): string {
+	return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
 export function removeSnapshotSandboxes(): void {
 	while (sandboxes.length > 0) {
 		rmSync(sandboxes.pop()!, { recursive: true, force: true });
@@ -89,6 +115,8 @@ export interface MockMountOptions {
 	readonly onUnmount?: (ctx: SnapshotMountContext) => void;
 	readonly withoutCheckpoint?: boolean;
 	readonly withoutIsMounted?: boolean;
+	/** A host that reports no content digest for its images (see SnapshotMountController.imageDigest). */
+	readonly withoutImageDigest?: boolean;
 }
 
 export interface MockMount {
@@ -156,6 +184,13 @@ export function createMockMount(options: MockMountOptions = {}): MockMount {
 	}
 	if (!options.withoutIsMounted) {
 		controller.isMounted = async (mountPoint) => mounted.has(mountPoint);
+	}
+	if (!options.withoutImageDigest) {
+		// The digest of an image's bytes, while nothing has it mounted.
+		controller.imageDigest = async ({ imagePath }) =>
+			[...mounted.values()].some((path) => resolve(path) === resolve(imagePath))
+				? undefined
+				: sha256OfFile(imagePath);
 	}
 	return { controller, mounted, calls, expects };
 }

@@ -1,19 +1,11 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import {
-	chmodSync,
-	existsSync,
-	mkdirSync,
-	mkdtempSync,
-	readdirSync,
-	readFileSync,
-	rmSync,
-	writeFileSync,
-} from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { initSnapshotWorktree, prepareSnapshotBase, restoreSnapshot, saveSnapshot } from "@bastani/atomic";
 import { afterEach, describe, test } from "vitest";
+import { resolveWorktreeStateDir, tempOwnerName } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 
 /** A loopback XFS folder with `sudo -n`, `mkfs.xfs` and `bun`, as the Linux snapshot job sets up; otherwise these skip. */
 const xfsRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
@@ -128,7 +120,7 @@ async function restoreInAnotherProcess(
 			step.write !== undefined
 				? `      echo late > ${JSON.stringify(step.write)} 2> "${steps}/write-error"`
 				: step.fail === true
-					? '      echo "FAILED" >> "' + steps + '/log"; exit 1'
+					? `      echo "FAILED" >> "${steps}/log"; exit 1`
 					: `      touch "${steps}/reached"; exec sleep 600`,
 			"    fi ;;",
 			"esac",
@@ -208,12 +200,19 @@ async function restoreInAnotherProcess(
 /** The privileged steps of a restore that swaps a mounted worktree's image, as shell patterns of their arguments. */
 const swapSteps = (a: string) => [
 	// No longer a step: the restore never makes the worktree read-only. Only an older restore stops here.
-	{ name: "the read-only remount of the worktree", match: "*remount,ro*", reached: false },
-	{ name: "the unmount of the worktree", match: `*umount ${a}`, reached: true },
-	{ name: "the read-only check's mount", match: "*losetup --find*", reached: true },
-	{ name: "the read-only check's binding", match: "*losetup --list*", reached: true },
-	{ name: "the read-only check's unmount", match: "*umount *.atomic-image-check-*", reached: true },
-	{ name: "the mount of the restored image", match: `*noatime*${a}`, reached: true },
+	{ name: "the read-only remount of the worktree", match: "*remount,ro*", reached: false, putBackReached: false },
+	{ name: "the unmount of the worktree", match: `*umount ${a}`, reached: true, putBackReached: true },
+	// No longer a step on Linux: built-in Linux verifies detached content via xfs_logprint + FIEMAP (no read-only mount).
+	{ name: "the read-only check's mount", match: "*losetup --find*", reached: false, putBackReached: false },
+	{ name: "the read-only check's binding", match: "*losetup --list*", reached: true, putBackReached: true },
+	{
+		name: "the read-only check's unmount",
+		match: "*umount *.atomic-image-check-*",
+		reached: false,
+		putBackReached: false,
+	},
+	// On Linux rollback CAS failure, rollbackLocalSwap unmounts the restored image and keeps both images unmounted.
+	{ name: "the mount of the restored image", match: `*noatime*${a}`, reached: true, putBackReached: false },
 ];
 
 describe.runIf(canMount)("a Linux restore killed at any step", () => {
@@ -235,15 +234,15 @@ describe.runIf(canMount)("a Linux restore killed at any step", () => {
 			const w = await chainWithTwoWorktrees({ atHead: true });
 			const step = swapSteps(w.a)[index]!;
 
-			// Rolling back to generation 1 publishes a generation, which fails once B moved the chain on: the restore puts
-			// A's previous image back, and this step is that second pass.
+			// Rolling back to generation 1 publishes a generation, which fails once B moved the chain on: on Linux,
+			// rollbackLocalSwap unmounts the newly mounted image (second unmount) and keeps both images on disk.
 			const run = await restoreInAnotherProcess(
 				w,
 				{ match: step.match, occurrence: 2 },
-				{ generation: 1, advanceFrom: w.b },
+				{ generation: 1, advanceFrom: w.b, force: true },
 			);
 
-			assert.equal(run.killed, step.reached, `${step.name}: ${JSON.stringify(run.result)}`);
+			assert.equal(run.killed, step.putBackReached, `${step.name}: ${JSON.stringify(run.result)}`);
 			const options = mountOptions(w.a);
 			assert.ok(options === undefined || options[0] === "rw", `${step.name}: ${JSON.stringify({ run, options })}`);
 		}, 150_000);
@@ -251,40 +250,34 @@ describe.runIf(canMount)("a Linux restore killed at any step", () => {
 });
 
 describe.runIf(canMount)("a Linux restore that swaps a mounted worktree's image", () => {
-	test("whose read-only check can't be detached keeps everything and doesn't mount the worktree again", async () => {
+	test("when a leftover read-only check can't be detached, keeps everything and doesn't mount the worktree again", async () => {
 		const w = await chainWithTwoWorktrees();
-
-		// The check's own unmount fails, so its read-only mount of the image stays.
-		const run = await restoreInAnotherProcess(w, {
-			match: "*umount *.atomic-image-check-*",
-			occurrence: 1,
-			fail: true,
+		// Unmount A and plant an active leftover `.atomic-image-check-*` read-only mount of A's image from an exited PID.
+		spawnSync("sudo", ["-n", "umount", w.a], { stdio: "ignore" });
+		const { stateDir: stateA } = await resolveWorktreeStateDir(w.snapshots.imageDir, w.a);
+		const imgPath = join(stateA, "worktree.img");
+		const exitedPid = spawnSync(process.execPath, ["-e", "0"]).pid;
+		const ownerTag = (await tempOwnerName()).replace(/^\d+/u, String(exitedPid));
+		const checkDir = join(stateA, `.atomic-image-check-${ownerTag}-leftover`);
+		const checkMnt = join(checkDir, "mnt");
+		mkdirSync(checkMnt, { recursive: true });
+		const loopSetup = spawnSync("sudo", ["-n", "losetup", "--find", "--show", "--read-only", imgPath], {
+			encoding: "utf8",
 		});
+		assert.equal(loopSetup.status, 0, loopSetup.stderr);
+		const loopDev = loopSetup.stdout.trim();
+		cleanups.push(() => {
+			spawnSync("sudo", ["-n", "umount", checkMnt], { stdio: "ignore" });
+			spawnSync("sudo", ["-n", "losetup", "--detach", loopDev], { stdio: "ignore" });
+		});
+		const mountCheck = spawnSync("sudo", ["-n", "mount", "-o", "ro,nouuid,norecovery", loopDev, checkMnt], {
+			encoding: "utf8",
+		});
+		assert.equal(mountCheck.status, 0, mountCheck.stderr);
+		// Detach the loop device while mounted so the kernel sets LO_FLAGS_AUTOCLEAR and frees it on umount.
+		assert.equal(spawnSync("sudo", ["-n", "losetup", "--detach", loopDev], { encoding: "utf8" }).status, 0);
 
-		assert.equal(run.result?.ok, false, JSON.stringify(run));
-		assert.equal(run.result?.code, "chain-conflict", JSON.stringify(run));
-		assert.match(run.result?.message ?? "", /couldn't detach it again/u);
-		const failedAt = run.log.indexOf("FAILED");
-		assert.ok(failedAt > 0, JSON.stringify(run.log));
-		assert.deepEqual(
-			run.log.slice(failedAt).filter((line) => /[ /]mount /u.test(` ${line} `) && line.includes(w.a)),
-			[],
-			"no mount of the worktree after the check couldn't be detached",
-		);
-		assert.equal(mountOptions(w.a), undefined, "the worktree stays unmounted");
-		assert.ok(
-			readdirSync(join(w.root, "images")).some((name) => existsSync(join(w.root, "images", name, "restore.json"))),
-			"the restore marker stays",
-		);
-
-		// A retry while the check still can't be detached, even a forced one, changes nothing: no recovery, no swap, no
-		// mount; the marker stays.
-		const markerOf = () =>
-			readdirSync(join(w.root, "images"))
-				.map((name) => join(w.root, "images", name, "restore.json"))
-				.filter((path) => existsSync(path))
-				.map((path) => readFileSync(path, "utf8"));
-		const marker = markerOf();
+		// A retry while the leftover check can't be detached, even a forced one, changes nothing: no swap, no mount.
 		for (const force of [false, true]) {
 			const retry = await restoreInAnotherProcess(
 				w,
@@ -299,12 +292,10 @@ describe.runIf(canMount)("a Linux restore that swaps a mounted worktree's image"
 				"no mount of the worktree while the check may still be attached",
 			);
 			assert.equal(mountOptions(w.a), undefined);
-			assert.deepEqual(markerOf(), marker, `the restore marker stays as it was (force: ${force})`);
 		}
 
-		// Once the check can be detached, the next restore detaches it first, then mounts the worktree's own image again
-		// (still refusing to put generation 2 over it, as the image changed since its marker).
-		const settled = await restoreInAnotherProcess(w, { match: "*no such step*", occurrence: 1 });
+		// Once the leftover check can be detached, the next restore detaches it first and mounts the worktree writable.
+		const settled = await restoreInAnotherProcess(w, { match: "*no such step*", occurrence: 1 }, { force: true });
 		const reclaimedAt = settled.log.findIndex((line) => / umount .*\.atomic-image-check-/u.test(` ${line}`));
 		const mountedAt = settled.log.findIndex((line) => /[ /]mount /u.test(` ${line} `) && line.includes(w.a));
 		assert.ok(reclaimedAt >= 0 && mountedAt > reclaimedAt, JSON.stringify(settled.log));

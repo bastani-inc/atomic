@@ -28,7 +28,7 @@ import {
 	saveSnapshot,
 	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
-import { mountFolderOlderThanRestore } from "../helpers/snapshot-image-fixtures.js";
+import { mountFolderOlderThanRestore, sha256OfFile } from "../helpers/snapshot-image-fixtures.js";
 
 /** How a hard link into a worktree's image path fails, as on a file system without no-replace installs. */
 const io = vi.hoisted(() => ({
@@ -105,6 +105,9 @@ function mountController(): SnapshotMountController {
 		},
 		async mountedImagePath(mountPoint) {
 			return mounted.get(resolve(mountPoint));
+		},
+		async imageDigest({ imagePath }) {
+			return [...mounted.values()].includes(resolve(imagePath)) ? undefined : sha256OfFile(imagePath);
 		},
 	};
 }
@@ -356,7 +359,7 @@ describe("a restore installs the new image only where nothing else is at its pat
 	});
 
 	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-		"an image path that can't be looked at once the worktree is detached is refused, and the worktree mounted again",
+		"an image path that can't be looked at once the worktree is detached is refused and leaves the worktree unmounted with restore.json kept",
 		async () => {
 			const env = await behindHead();
 			const folder = dirname(env.imageB);
@@ -374,10 +377,11 @@ describe("a restore installs the new image only where nothing else is at its pat
 					error.message.startsWith(`Cannot stat target image "${env.imageB}" before swap: EACCES`),
 					error.message,
 				);
-				assert.equal(mountedByFolder.get(resolve(env.workB)), resolve(env.imageB));
+				assert.equal(mountedByFolder.has(resolve(env.workB)), false);
 			} finally {
 				chmodSync(folder, 0o700);
 			}
+			assert.equal(readdirSync(folder).includes("restore.json"), true);
 		},
 	);
 

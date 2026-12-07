@@ -1267,15 +1267,38 @@ describe.skipIf(!canMountXfs)("one-shot snapshot CLI and SDK processes on real l
 		assert.equal(restoreRes.generation, 2);
 		assert.equal(readFileSync(join(wt2, "two.txt"), "utf8"), "gen-2\n");
 
-		// 9. rollback to generation 1
-		const rollbackRes = parseJsonOutput<{ status: string; generation: number }>(
+		// 9. rollback to generation 1: an unforced rollback over a dirty worktree refuses with chain-conflict and
+		// leaves the local edit untouched before an explicit --force rollback replaces it.
+		writeFileSync(join(wt2, "unsaved.txt"), "local-edit\n");
+		const unforcedRollback = parseJsonOutput<{ error: { code: string; message: string; retryable: boolean } }>(
 			await runCli(["rollback", "--generation", "1", "--worktree", wt2, "--chain", "xfs-chain", "--json"]),
+			"xfs unforced rollback refusal",
+			1,
+		);
+		assert.equal(unforcedRollback.error.code, "chain-conflict");
+		assert.equal(readFileSync(join(wt2, "unsaved.txt"), "utf8"), "local-edit\n");
+		assert.equal(readFileSync(join(wt2, "one.txt"), "utf8"), "gen-1\n");
+		assert.equal(readFileSync(join(wt2, "two.txt"), "utf8"), "gen-2\n");
+
+		const rollbackRes = parseJsonOutput<{ status: string; generation: number }>(
+			await runCli([
+				"rollback",
+				"--generation",
+				"1",
+				"--worktree",
+				wt2,
+				"--chain",
+				"xfs-chain",
+				"--force",
+				"--json",
+			]),
 			"xfs rollback",
 		);
 		assert.equal(rollbackRes.status, "restored");
 		assert.equal(rollbackRes.generation, 3);
 		assert.equal(readFileSync(join(wt2, "one.txt"), "utf8"), "gen-1\n");
 		assert.equal(existsSync(join(wt2, "two.txt")), false);
+		assert.equal(existsSync(join(wt2, "unsaved.txt")), false);
 
 		// 10. fork (--from-chain)
 		const wt3 = join(root, "wt3");
@@ -1351,6 +1374,43 @@ describe.skipIf(!canMountXfs)("one-shot snapshot CLI and SDK processes on real l
 		);
 		assert.deepEqual(sdkRestoreReport, { status: "restored", generation: 3, wokeOne: "gen-1\n" });
 
+		writeFileSync(join(wtSdk, "unsaved-sdk.txt"), "local-sdk-edit\n");
+		const sdkUnforcedRollbackScript = join(root, "xfs-sdk-rollback-unforced-only.mjs");
+		writeFileSync(
+			sdkUnforcedRollbackScript,
+			[
+				NODE_TS_SOURCE_HOOK,
+				'import { existsSync, readFileSync } from "node:fs";',
+				'import { join } from "node:path";',
+				`const { rollbackSnapshot } = await import(${JSON.stringify(SNAPSHOTS_MODULE)});`,
+				`const cwd = ${JSON.stringify(wtSdk)};`,
+				"try {",
+				`  await rollbackSnapshot({ cwd, chain: "xfs-chain", generation: 2, ...${sdkCommonLiteral} });`,
+				"  console.log(JSON.stringify({ refused: false }));",
+				"} catch (error) {",
+				"  const err = error && typeof error === 'object' ? error : {};",
+				"  console.log(JSON.stringify({ refused: true, code: err.code ?? null, keptUnsaved: readFileSync(join(cwd, 'unsaved-sdk.txt'), 'utf8'), keptOne: readFileSync(join(cwd, 'one.txt'), 'utf8'), hasTwo: existsSync(join(cwd, 'two.txt')) }));",
+				"}",
+			].join("\n"),
+		);
+		const sdkUnforcedRollbackRes = await runProcess(process.execPath, [sdkUnforcedRollbackScript], {
+			cwd: root,
+			env: baseEnv,
+			xfsFixture,
+		});
+		const sdkUnforcedReport = parseJsonOutput<{
+			refused: boolean;
+			code: string | null;
+			keptUnsaved: string;
+			keptOne: string;
+			hasTwo: boolean;
+		}>(sdkUnforcedRollbackRes, "xfs standalone SDK unforced rollback refusal");
+		assert.equal(sdkUnforcedReport.refused, true);
+		assert.equal(sdkUnforcedReport.code, "chain-conflict");
+		assert.equal(sdkUnforcedReport.keptUnsaved, "local-sdk-edit\n");
+		assert.equal(sdkUnforcedReport.keptOne, "gen-1\n");
+		assert.equal(sdkUnforcedReport.hasTwo, false);
+
 		const sdkRollbackScript = join(root, "xfs-sdk-rollback-only.mjs");
 		writeFileSync(
 			sdkRollbackScript,
@@ -1360,8 +1420,8 @@ describe.skipIf(!canMountXfs)("one-shot snapshot CLI and SDK processes on real l
 				'import { join } from "node:path";',
 				`const { rollbackSnapshot } = await import(${JSON.stringify(SNAPSHOTS_MODULE)});`,
 				`const cwd = ${JSON.stringify(wtSdk)};`,
-				`const rolled = await rollbackSnapshot({ cwd, chain: "xfs-chain", generation: 2, ...${sdkCommonLiteral} });`,
-				"console.log(JSON.stringify({ status: rolled.status, generation: rolled.status === 'restored' ? rolled.generation : null, rolledTwo: rolled.status === 'restored' ? readFileSync(join(cwd, 'two.txt'), 'utf8') : null, hasTwo: existsSync(join(cwd, 'two.txt')) }));",
+				`const rolled = await rollbackSnapshot({ cwd, chain: "xfs-chain", generation: 2, force: true, ...${sdkCommonLiteral} });`,
+				"console.log(JSON.stringify({ status: rolled.status, generation: rolled.status === 'restored' ? rolled.generation : null, rolledTwo: rolled.status === 'restored' ? readFileSync(join(cwd, 'two.txt'), 'utf8') : null, hasTwo: existsSync(join(cwd, 'two.txt')), hasUnsaved: existsSync(join(cwd, 'unsaved-sdk.txt')) }));",
 			].join("\n"),
 		);
 		const sdkRollbackRes = await runProcess(process.execPath, [sdkRollbackScript], {
@@ -1374,12 +1434,14 @@ describe.skipIf(!canMountXfs)("one-shot snapshot CLI and SDK processes on real l
 			generation: number;
 			rolledTwo: string;
 			hasTwo: boolean;
+			hasUnsaved: boolean;
 		}>(sdkRollbackRes, "xfs standalone SDK rollbackSnapshot");
 		assert.deepEqual(sdkRollbackReport, {
 			status: "restored",
 			generation: 4,
 			rolledTwo: "gen-2\n",
 			hasTwo: true,
+			hasUnsaved: false,
 		});
 	}, 300_000);
 });

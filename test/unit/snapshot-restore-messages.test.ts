@@ -17,16 +17,17 @@ describe("the refusal of a restore over a worktree Atomic can't compare with wha
 		assert.equal(
 			error.message,
 			'"/work/repo" holds a worktree of chain "main" that Atomic set up, and Atomic can\'t tell whether it has unsaved ' +
-				"changes: its image was written after the save. Nothing was restored. To keep any changes, save the worktree " +
-				"first; to discard them and restore generation 7, run `atomic snapshots restore --into /work/repo --force` " +
-				"(force: true).",
+				"changes: its image was written after the save. Nothing was restored. To keep any changes, save them first " +
+				"(`atomic snapshots save --worktree /work/repo`, or `atomic snapshots fork --new-chain --worktree /work/repo` " +
+				"when the chain's head has moved on); then, or right away to discard them, restore generation 7 with " +
+				"`atomic snapshots restore --into /work/repo --force` (force: true).",
 		);
 	});
 
 	test("names the generation or snapshot asked for", () => {
 		assert.ok(
 			unconfirmedWorktreeError("/work/repo", "main", 3, why, { generation: 3 }).message.endsWith(
-				"run `atomic snapshots restore --generation 3 --into /work/repo --force` (force: true).",
+				"with `atomic snapshots restore --generation 3 --into /work/repo --force` (force: true).",
 			),
 		);
 		assert.ok(
@@ -34,7 +35,7 @@ describe("the refusal of a restore over a worktree Atomic can't compare with wha
 				snapshotId: "snap one",
 				generation: 3,
 			}).message.endsWith(
-				"run `atomic snapshots restore --snapshot 'snap one' --into /work/repo --force` (force: true).",
+				"with `atomic snapshots restore --snapshot 'snap one' --into /work/repo --force` (force: true).",
 			),
 		);
 	});
@@ -42,7 +43,7 @@ describe("the refusal of a restore over a worktree Atomic can't compare with wha
 	test("names a rollback by the worktree it rolls back", () => {
 		assert.ok(
 			unconfirmedWorktreeError("/work/my repo", "main", 2, why, { rollback: true, generation: 2 }).message.endsWith(
-				"to discard them and restore generation 2, run `atomic snapshots rollback --generation 2 --worktree '/work/my repo' --force` (force: true).",
+				"to discard them, restore generation 2 with `atomic snapshots rollback --generation 2 --worktree '/work/my repo' --force` (force: true).",
 			),
 		);
 	});
@@ -78,17 +79,18 @@ describe("whether a worktree's image file is still the one recorded", () => {
 	const remounted = { ...recorded, mtimeNs: "1765000000500000000", ctimeNs: "1765000000500000000" };
 
 	test("with its files shown unchanged, only the file itself must be the same", () => {
-		assert.equal(localImageUntouched(recorded, remounted, true), true);
-		assert.equal(localImageUntouched(recorded, { ...remounted, ino: "132" }, true), false);
+		assert.equal(localImageUntouched(recorded, remounted, true, false), true);
+		assert.equal(localImageUntouched(recorded, { ...remounted, ino: "132" }, true, true), false);
 	});
 
-	test("without that, its times must show nothing wrote to it", () => {
-		assert.equal(localImageUntouched(recorded, { ...recorded }, false), true);
-		assert.equal(localImageUntouched(recorded, remounted, false), false);
+	test("without that, only a matching host digest counts as untouched, never file times alone", () => {
+		assert.equal(localImageUntouched(recorded, remounted, false, true), true);
+		assert.equal(localImageUntouched(recorded, { ...recorded }, false, false), false);
+		assert.equal(localImageUntouched(recorded, remounted, false, false), false);
 	});
 
 	test("never when either stamp is missing", () => {
-		assert.equal(localImageUntouched(undefined, recorded, true), false);
-		assert.equal(localImageUntouched(recorded, undefined, true), false);
+		assert.equal(localImageUntouched(undefined, recorded, true, true), false);
+		assert.equal(localImageUntouched(recorded, undefined, true, true), false);
 	});
 });
