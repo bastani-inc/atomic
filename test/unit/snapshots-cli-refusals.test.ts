@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -485,6 +485,39 @@ describe("atomic snapshots restore and rollback refusals", () => {
 				/^Error: Atomic would mount the worktree image over .*, the folder your shell is in\./,
 			);
 			assert.match(stderr.join("\n"), /`cd \S+ && atomic snapshots init --base b1 --worktree .*`, then `cd .*`\.$/);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"init refuses to mount over the folder the shell is in when that folder's path goes through a link, as the temporary folder's does on macOS",
+		async () => {
+			await mkdir(join(tempDir, "real", "wt"), { recursive: true });
+			await symlink(join(tempDir, "real"), join(tempDir, "link"));
+			const worktree = join(tempDir, "link", "wt");
+			const before = restore.initCalls;
+			const stderr: string[] = [];
+			const previous = process.cwd();
+			process.chdir(worktree);
+			let code: number;
+			try {
+				code = await runSnapshotsCommand(["init", "--base", "b1"], {
+					cwd: worktree,
+					agentDir: join(tempDir, "agent"),
+					env: {},
+					stdout: () => undefined,
+					stderr: (line) => stderr.push(line),
+				});
+			} finally {
+				process.chdir(previous);
+			}
+			assert.equal(code, 1);
+			assert.equal(restore.initCalls, before);
+			assert.ok(
+				stderr[0]?.startsWith(
+					`Error: Atomic would mount the worktree image over ${worktree}, the folder your shell is in.`,
+				),
+				stderr.join("\n"),
+			);
 		},
 	);
 

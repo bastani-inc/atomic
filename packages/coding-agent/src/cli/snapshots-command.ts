@@ -84,6 +84,7 @@ import {
 	UNUSABLE_STORAGE_ERROR_CODES,
 } from "../core/snapshots/types.js";
 import { projectTrust } from "../core/storage/storage-status.js";
+import { realPathSync } from "../utils/real-path.ts";
 
 const HELP = `Usage:
   ${APP_NAME} snapshots status [--check] [--json] [--worktree <dir>] [--snapshots | --no-snapshots] [--storage <url>] [--base-storage <url>] [--chain <chain-id>] [--credential-file <path>] [--base-credential-file <path>] [--mount-helper <path>]
@@ -704,13 +705,25 @@ const WORKTREE_SUBCOMMANDS: ReadonlySet<string> = new Set([
 
 /**
  * The folder a mount at `mountPoint` would cover while this process (and the shell that started it) is inside it, on
- * systems where a shell keeps its old folder after something is mounted over it.
+ * systems where a shell keeps its old folder after something is mounted over it. The folders are compared by their
+ * real paths, because the current folder is always reported with links resolved: on macOS the temporary folder under
+ * `/var` is reported under `/private/var`.
  */
 function mountCoversShell(mountPoint: string): string | undefined {
 	if (process.platform === "win32") return undefined;
 	const target = resolve(mountPoint);
-	const shellCwd = resolve(process.cwd());
-	return shellCwd === target || shellCwd.startsWith(`${target}${sep}`) ? target : undefined;
+	const realTarget = realPathOr(target);
+	const shellCwd = realPathOr(process.cwd());
+	return shellCwd === realTarget || shellCwd.startsWith(`${realTarget}${sep}`) ? target : undefined;
+}
+
+/** The real path of `path`, or `path` resolved as it is when a part of it doesn't exist or can't be read. */
+function realPathOr(path: string): string {
+	try {
+		return realPathSync(path);
+	} catch {
+		return resolve(path);
+	}
 }
 
 /** Whether `folder` is where a file system is mounted (its device differs from its parent's). */
