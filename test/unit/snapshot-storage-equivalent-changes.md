@@ -33,7 +33,7 @@ the code it changes.
 
 ## Changes only an error's `cause` shows
 
-- packages/coding-agent/src/core/snapshots/restore-slot.ts nativeRestoreSlot: changing the refusal's code `"io"` to `""`, or its `retryable: false` to `true`, changes only the error that another error carries as its `cause`. Both callers, tryLockFile and moveNoReplace, catch it and throw their own `io` error that isn't retryable, quoting its message, so the error a restore, save or init rejects with keeps its code, retryable flag and message. An SDK caller that reads that error's `cause` sees the changed fields: they are diagnostics, which Atomic itself doesn't read.
+- packages/coding-agent/src/core/snapshots/restore-slot.ts nativeRestoreSlot: changing the refusal's code `"io"` to `""`, or its `retryable: false` to `true`, changes only the error that another error carries as its `cause`. Both callers, tryLockFile and moveNoReplace, catch it and throw their own `io` error that isn't retryable, quoting its message, so the outer error Atomic returns or throws keeps its code, retryable flag and message. An SDK caller that reads that error's `cause` sees the changed fields: they are diagnostics, which Atomic itself doesn't read.
 
 ## Changes only Windows can show
 
