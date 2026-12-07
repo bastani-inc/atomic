@@ -22,8 +22,10 @@ source "$script_dir/lib.sh"
   exit 2
 }
 tag=$1
-asset_dir=${2%/}
-[[ -n "$asset_dir" ]] || asset_dir=/
+asset_dir=$2
+while [[ "$asset_dir" == */ && "$asset_dir" != "/" ]]; do
+  asset_dir=${asset_dir%/}
+done
 if [[ -L "$asset_dir" || ! -d "$asset_dir" ]]; then
   echo "Asset directory $asset_dir must be a regular, non-symlink directory." >&2
   exit 1

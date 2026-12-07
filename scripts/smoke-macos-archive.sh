@@ -19,8 +19,9 @@ fi
 archive="$1"
 arch="$2"
 archive_dir="$(dirname -- "$archive")"
-archive_dir="${archive_dir%/}"
-[[ -n "$archive_dir" ]] || archive_dir="/"
+while [[ "$archive_dir" == */ && "$archive_dir" != "/" ]]; do
+    archive_dir="${archive_dir%/}"
+done
 if [[ -L "$archive_dir" || ! -d "$archive_dir" ]]; then
     echo "Archive directory $archive_dir must be a regular, non-symlink directory." >&2
     exit 1
@@ -29,7 +30,7 @@ if [[ -L "$archive" || ! -f "$archive" ]]; then
     echo "Archive $archive must be a regular, non-symlink file." >&2
     exit 1
 fi
-root="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
+root="${SMOKE_TAG_ROOT:-$(cd -- "$(dirname -- "$0")/.." && pwd -P)}"
 version="$(node -p 'require(process.argv[1]).version' "$root/scripts/bundled-sqlite.json")"
 
 smoke="$(mktemp -d "${TMPDIR:-/tmp}/atomic-macos-smoke.XXXXXX")"

@@ -562,6 +562,21 @@ describe("stage-github-release", () => {
 		assert.notEqual(run.exitCode, 0);
 		assert.match(run.output, /must be a regular, non-symlink directory/);
 		assert.equal(ghCalls(run, "create") + ghCalls(run, "view"), 0);
+
+		const multiSlash = spawnSyncCollect(
+			[
+				"bash",
+				join(root, "scripts/release/stage-github-release.sh"),
+				"1.2.3",
+				`${join(rel.cwd, "release-assets")}///`,
+			],
+			{ cwd: rel.cwd, env: { ...process.env, GH_REPO: "bastani-inc/atomic" } },
+		);
+		assert.notEqual(multiSlash.exitCode, 0);
+		assert.match(
+			`${multiSlash.stdout.toString()}${multiSlash.stderr.toString()}`,
+			/must be a regular, non-symlink directory/,
+		);
 	});
 
 	test("refuses a symlinked archive, release notes, or SHA256SUMS inside release-assets", () => {
@@ -602,9 +617,6 @@ describe("nsc version floor before download-artifact", () => {
 
 	function runNscGate(job: "macos-binary-smoke" | "stage-github-release", env: Record<string, string>) {
 		const rel = release();
-		if (job === "macos-binary-smoke") {
-			symlinkSync(join(root, "scripts"), join(rel.cwd, "scripts"));
-		}
 		const githubEnv = join(rel.cwd, "github.env");
 		writeFileSync(githubEnv, "");
 		const run = runStep(rel, job, "Require hardened nsc for artifact extraction", {
@@ -615,17 +627,58 @@ describe("nsc version floor before download-artifact", () => {
 		return { run, githubEnv: readFileSync(githubEnv, "utf8"), rel };
 	}
 
-	test("both macos-binary-smoke and stage-github-release run the hardened nsc gate immediately before download-artifact", () => {
+	test("both macos-binary-smoke and stage-github-release check out workflow release-tooling and gate nsc right before download-artifact", () => {
 		for (const jobName of ["macos-binary-smoke", "stage-github-release"] as const) {
-			const steps = workflow.jobs[jobName]?.steps as Array<{ name?: string; uses?: string }> | undefined;
+			const steps = workflow.jobs[jobName]?.steps as
+				| Array<{ name?: string; uses?: string; with?: Record<string, unknown> }>
+				| undefined;
 			assert.ok(steps, `missing job ${jobName}`);
+			const workflowShaRef = ["$", "{{ github.workflow_sha }}"].join("");
+			const toolingCheckout = steps.findIndex(
+				(step) =>
+					step.uses?.startsWith("actions/checkout@") &&
+					step.with?.path === "release-tooling" &&
+					step.with?.ref === workflowShaRef,
+			);
 			const gateIndex = steps.findIndex((step) => step.name === "Require hardened nsc for artifact extraction");
 			const firstDownloadIndex = steps.findIndex((step) =>
 				step.uses?.startsWith("namespace-actions/download-artifact@"),
 			);
-			assert.ok(gateIndex >= 0, `${jobName} missing nsc gate step`);
+			assert.ok(toolingCheckout >= 0, `${jobName} must check out release-tooling from github.workflow_sha`);
+			assert.ok(gateIndex > toolingCheckout, `${jobName} must gate nsc after checking out release-tooling`);
 			assert.equal(firstDownloadIndex, gateIndex + 1, `${jobName} must gate nsc right before download-artifact`);
 		}
+	});
+
+	test("macos-binary-smoke recovery runs the workflow commit's nsc gate and smoke guards when an older tag lacks them", () => {
+		// Simulate an older verified tag checkout at rel.cwd whose scripts/ has no check-nsc-version.sh
+		// and no hardened smoke-macos-archive.sh, while release-tooling holds this workflow commit.
+		const rel = release();
+		mkdirSync(join(rel.cwd, "scripts"), { recursive: true });
+		writeFileSync(join(rel.cwd, "scripts/bundled-sqlite.json"), JSON.stringify({ version: "3.99.0" }));
+		const fakeBin = join(rel.cwd, "fake-nsc");
+		writeFakeNsc(fakeBin, "v0.0.599");
+		const githubEnv = join(rel.cwd, "github.env");
+		writeFileSync(githubEnv, "");
+
+		const gateRun = runStep(rel, "macos-binary-smoke", "Require hardened nsc for artifact extraction", {
+			GITHUB_ENV: githubEnv,
+			NSC_BIN_PATH: "",
+			PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ""}`,
+		});
+		assert.equal(gateRun.exitCode, 0, gateRun.output);
+		assert.match(readFileSync(githubEnv, "utf8"), /^NSC_BIN_PATH=.*fake-nsc$/m);
+
+		// Symlinked archive in release-assets is rejected by the workflow commit's hardened smoke script.
+		const assets = join(rel.cwd, "release-assets");
+		mkdirSync(assets, { recursive: true });
+		const outside = join(rel.cwd, "outside.tar.gz");
+		writeFileSync(outside, "not-an-archive");
+		symlinkSync(outside, join(assets, "atomic-darwin-arm64.tar.gz"));
+
+		const smokeRun = runStep(rel, "macos-binary-smoke", "Smoke Apple silicon archive", {});
+		assert.notEqual(smokeRun.exitCode, 0);
+		assert.match(smokeRun.output, /must be a regular, non-symlink file/);
 	});
 
 	test("accepts v0.0.599 and newer and pins NSC_BIN_PATH in GITHUB_ENV for both jobs", () => {
@@ -636,9 +689,6 @@ describe("nsc version floor before download-artifact", () => {
 			const rel = release();
 			const fakeBin = join(rel.cwd, "fake-nsc");
 			writeFakeNsc(fakeBin, version);
-			if (job === "macos-binary-smoke") {
-				symlinkSync(join(root, "scripts"), join(rel.cwd, "scripts"));
-			}
 			const githubEnv = join(rel.cwd, "github.env");
 			writeFileSync(githubEnv, "");
 			const run = runStep(rel, job, "Require hardened nsc for artifact extraction", {
