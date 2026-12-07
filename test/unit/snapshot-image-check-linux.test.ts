@@ -35,6 +35,11 @@ import { readChainMarker, tempOwnerName } from "../../packages/coding-agent/src/
 
 /** Whether the programs Atomic runs as root are looked up on PATH, as any other program is (see the mock below). */
 const lookup = vi.hoisted(() => ({ onPath: true }));
+/** When set, the next pause Atomic takes lasts until this `performance.now()` time (a wake that comes late), and calls `onLateWake` as it starts. */
+const pause = vi.hoisted(() => ({
+	wakeLateAt: undefined as number | undefined,
+	onLateWake: undefined as (() => void) | undefined,
+}));
 
 // The stand-in `sudo` these tests put first on PATH is the one Atomic runs: Atomic takes its programs to run as root from
 // the system's folders, so here they are looked up on PATH, as any other program is, unless a test says otherwise.
@@ -44,6 +49,20 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/host-tools.js", async (i
 		...real,
 		findPrivilegedProgram: (command: string) =>
 			lookup.onPath ? real.findProgram(command) : real.findPrivilegedProgram(command),
+	};
+});
+
+vi.mock("@bastani/atomic-timers", async (importOriginal) => {
+	const real = await importOriginal<typeof import("@bastani/atomic-timers")>();
+	return {
+		...real,
+		sleepFor: (delayMs: number, options?: Parameters<typeof real.sleepFor>[1]) => {
+			const wakeAt = pause.wakeLateAt;
+			if (wakeAt === undefined) return real.sleepFor(delayMs, options);
+			pause.wakeLateAt = undefined;
+			pause.onLateWake?.();
+			return real.sleepFor(Math.max(delayMs, Math.ceil(wakeAt - performance.now())), options);
+		},
 	};
 });
 
@@ -475,11 +494,12 @@ describe.runIf(canMount)("the Linux read-only check of a detached image", () => 
 		assert.equal(isMountPoint(w.cwd), false, "the worktree isn't mounted, read-only or otherwise");
 	}, 120_000);
 
-	test("a mount of the image waits for a read-only loop device of it for 10 seconds at most, also when a late listing would hang", async () => {
+	test("a mount of the image starts no listing of the loop devices with less than 2 seconds of its 10-second wait left, also after a pause that wakes late", async () => {
 		const w = await savedWorktree();
 		await detach(w);
 		const loop = readOnlyLoopOf(w.image, join(dirname(w.image), "alias.img"));
-		// From 9 seconds on, a listing of the loop devices hangs.
+		// Each listing of the loop devices notes that it started; after the pause that wakes late, one hangs.
+		const listings = join(w.root, "listings");
 		const hang = join(w.root, "listings-hang");
 		const realSudo = spawnSync("sh", ["-c", "command -v sudo"], { encoding: "utf8" }).stdout.trim();
 		const bin = join(w.root, "bin");
@@ -488,7 +508,10 @@ describe.runIf(canMount)("the Linux read-only check of a detached image", () => 
 			join(bin, "sudo"),
 			[
 				"#!/bin/sh",
-				`case "$*" in *NAME,BACK-MAJ:MIN,BACK-INO,RO*) [ -e "${hang}" ] && exec sleep 30 ;; esac`,
+				'case "$*" in *NAME,BACK-MAJ:MIN,BACK-INO,RO*)',
+				`  echo started >> "${listings}"`,
+				`  [ -e "${hang}" ] && exec sleep 30 ;;`,
+				"esac",
 				`exec "${realSudo}" "$@"`,
 				"",
 			].join("\n"),
@@ -496,8 +519,18 @@ describe.runIf(canMount)("the Linux read-only check of a detached image", () => 
 		chmodSync(join(bin, "sudo"), 0o755);
 		const previousPath = process.env.PATH;
 		process.env.PATH = `${bin}${delimiter}${previousPath ?? ""}`;
+		const listed = () => readFileSync(listings, "utf8").split("\n").filter(Boolean).length;
+		let listedBeforeWake = 0;
 		const started = performance.now();
-		const hangs = setTimeout(() => writeFileSync(hang, ""), 9_000);
+		// 7.5 seconds in, with room left for another listing, the next pause wakes only 12 seconds in, past the wait.
+		const wakeAt = started + 12_000;
+		pause.onLateWake = () => {
+			listedBeforeWake = listed();
+			writeFileSync(hang, "");
+		};
+		const late = setTimeout(() => {
+			pause.wakeLateAt = wakeAt;
+		}, 7_500);
 		try {
 			await assert.rejects(assertNoReadOnlyCheckMounted(w.image), (error: unknown) => {
 				assert.ok(error instanceof SnapshotError);
@@ -506,11 +539,15 @@ describe.runIf(canMount)("the Linux read-only check of a detached image", () => 
 				return true;
 			});
 		} finally {
-			clearTimeout(hangs);
+			clearTimeout(late);
+			pause.wakeLateAt = undefined;
+			pause.onLateWake = undefined;
 			process.env.PATH = previousPath;
 		}
-		const waited = performance.now() - started;
-		assert.ok(waited < 10_500, `the mount waited ${Math.round(waited)} ms`);
+		const answeredAfterWake = performance.now() - wakeAt;
+		assert.ok(existsSync(hang), "a pause woke late");
+		assert.equal(listed(), listedBeforeWake, "no listing started after the late wake");
+		assert.ok(answeredAfterWake < 700, `the mount answered ${Math.round(answeredAfterWake)} ms after the late wake`);
 	}, 120_000);
 
 	test("a mount of the image lists the loop devices again when a listing fails as a device goes away", async () => {

@@ -3775,18 +3775,19 @@ export async function assertNoReadOnlyCheckMounted(imagePath: string, signal?: A
 		);
 	}
 	const deadline = performance.now() + LINUX_READ_ONLY_LOOP_WAIT_MS;
-	// The devices the last listing that went through found.
+	// The devices the last listing that went through found, and why the last one that didn't failed.
 	let seen: readonly string[] | undefined;
+	let unreadable: unknown;
+	// Loop devices that other processes set up or free while they are listed can make one listing fail (a device gone
+	// mid-read answers ENODEV): it is read again while the wait has room for another listing. A listing starts only with
+	// LINUX_LOOP_LISTING_MS of the wait left, checked as it is about to start (a wake from the pause can come late), and
+	// one that hangs ends with the wait.
 	for (;;) {
-		// Loop devices that other processes set up or free while they are listed can make one listing fail (a device
-		// gone mid-read answers ENODEV): it is read again while the wait has room for another listing. A listing that
-		// hangs ends with the wait.
 		signal?.throwIfAborted();
+		const left = deadline - performance.now();
+		if (left < LINUX_LOOP_LISTING_MS) break;
 		let readOnly: readonly string[] | undefined;
-		let unreadable: unknown;
-		const listingDeadline = createTimeoutSignal(
-			Math.max(LINUX_LOOP_LISTING_MS, Math.ceil(deadline - performance.now())),
-		);
+		const listingDeadline = createTimeoutSignal(Math.ceil(left));
 		try {
 			readOnly = await linuxReadOnlyLoopDevicesOf(
 				imagePath,
@@ -3801,34 +3802,33 @@ export async function assertNoReadOnlyCheckMounted(imagePath: string, signal?: A
 		signal?.throwIfAborted();
 		if (readOnly?.length === 0) return;
 		if (readOnly !== undefined) seen = readOnly;
-		if (performance.now() + LINUX_LOOP_LISTING_PAUSE_MS + LINUX_LOOP_LISTING_MS > deadline) {
-			// Loop devices that can't be listed at all may hold the image: nothing goes on, neither a mount nor what a
-			// restore does before it.
-			if (seen === undefined) {
-				const detail = (unreadable instanceof Error ? unreadable.message : String(unreadable)).trim();
-				throw new SnapshotError({
-					code: "busy",
-					message:
-						`Atomic couldn't list the loop devices that read the worktree image "${imagePath}" (${detail}), so it ` +
-						"won't mount the image: a read-only one would get it mounted read-only. Check with " +
-						`\`sudo losetup -j ${quoteShellWord(imagePath)}\`, then run the command again.`,
-					retryable: true,
-					cause: unreadable,
-				});
-			}
-			// What was seen, not a device to detach: by the time anyone reads this, that number may name another device.
-			throw new SnapshotError({
-				code: "busy",
-				message:
-					`A read-only loop device of the worktree image "${imagePath}" is still set up (${seen.join(", ")} when ` +
-					`Atomic looked), so Atomic won't mount the image: it would be mounted read-only. See which devices read it ` +
-					`now with \`sudo losetup -j ${quoteShellWord(imagePath)}\`, detach any that nothing uses with ` +
-					"`sudo losetup --detach`, then run the command again.",
-				retryable: true,
-			});
-		}
+		if (deadline - performance.now() < LINUX_LOOP_LISTING_PAUSE_MS + LINUX_LOOP_LISTING_MS) break;
 		await sleepFor(LINUX_LOOP_LISTING_PAUSE_MS, signal ? { signal } : undefined);
 	}
+	// Loop devices that can't be listed at all may hold the image: nothing goes on, neither a mount nor what a restore
+	// does before it.
+	if (seen === undefined) {
+		const detail = (unreadable instanceof Error ? unreadable.message : String(unreadable)).trim();
+		throw new SnapshotError({
+			code: "busy",
+			message:
+				`Atomic couldn't list the loop devices that read the worktree image "${imagePath}" (${detail}), so it ` +
+				"won't mount the image: a read-only one would get it mounted read-only. Check with " +
+				`\`sudo losetup -j ${quoteShellWord(imagePath)}\`, then run the command again.`,
+			retryable: true,
+			cause: unreadable,
+		});
+	}
+	// What was seen, not a device to detach: by the time anyone reads this, that number may name another device.
+	throw new SnapshotError({
+		code: "busy",
+		message:
+			`A read-only loop device of the worktree image "${imagePath}" is still set up (${seen.join(", ")} when ` +
+			`Atomic looked), so Atomic won't mount the image: it would be mounted read-only. See which devices read it ` +
+			`now with \`sudo losetup -j ${quoteShellWord(imagePath)}\`, detach any that nothing uses with ` +
+			"`sudo losetup --detach`, then run the command again.",
+		retryable: true,
+	});
 }
 
 /**
