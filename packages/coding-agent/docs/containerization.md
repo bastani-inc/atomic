@@ -60,7 +60,7 @@ Confirm the following prerequisites on your host:
     - `PROJECT_DIR`: The path to the host project directory to mount at `/workspace`.
   </Step>
   <Step title="Verify VM routing">
-    Run `/gondolin` in the session. Confirm that the output shows the VM ID, host workspace, `/workspace` guest path, and guest shell, and that the footer displays `Gondolin: VM_ID (/workspace)`.
+    Run `/gondolin` in the session. Confirm that the output shows the full VM ID, host workspace, `/workspace` guest path, and guest shell, and that the footer displays `Gondolin: VM_ID_PREFIX (/workspace)` (where `VM_ID_PREFIX` is the first eight characters of the VM ID).
   </Step>
 </Steps>
 
@@ -73,7 +73,7 @@ Don't copy the extension into `~/.atomic/agent/extensions/gondolin` unless you w
 The example Gondolin extension routes selected built-in tools into the VM while leaving others on the host:
 
 - **Workspace mount:** Mounts your current host working directory at `/workspace` inside the VM. Edits under `/workspace` write through to your host files.
-- **Routed tools and status:** Overrides `read`, `write`, `edit`, `bash`, `find`, and `ls`, plus interactive `!` commands. Registers the `/gondolin` command and a footer status item (`Gondolin: VM_ID (/workspace)`).
+- **Routed tools and status:** Overrides `read`, `write`, `edit`, `bash`, `find`, and `ls`, plus interactive `!` commands. Registers the `/gondolin` command and a footer status item (`Gondolin: VM_ID_PREFIX (/workspace)`).
 - **Environment isolation:** Doesn't forward host shell environment variables into VM commands, keeping host API keys out of the VM.
 - **Guest shell and tool caveats:** Probes `bash` first inside the guest and falls back to `/bin/sh`. Routed `find` skips `.git` and `node_modules` only and doesn't apply `.gitignore`. Routed `read` detects images by filename extension (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`), and routed `write` writes UTF-8 text.
 - **Unrouted tools:** `search` stays on the host and isn't routed into the VM. Run searches inside the guest through `bash` or `!`.
