@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, vi } from "vitest";
+import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
 import { HISTORY_SEARCHES_AT_ONCE, runAsHistorySearch } from "../src/core/tools/history-admission.js";
+import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
 import { historyTaskDeadline } from "../src/core/tools/history-session.js";
 import {
 	BACKGROUND_HISTORY_TIME_MS,
 	type HistoryTaskKind,
 	HistoryTaskRegistry,
 	MAX_ACTIVE_HISTORY_TASKS,
-	namesHistoryUrl,
 } from "../src/core/tools/history-tasks.js";
+import type { InternalResourceContext } from "../src/core/tools/resource-selectors.js";
+import { createSearchToolDefinition } from "../src/core/tools/search.js";
 
 interface Started {
 	readonly name: string;
@@ -239,12 +245,41 @@ describe("history searches the process runs at once", () => {
 		await settle();
 	});
 
-	it("knows a history URL among the paths of one string, as search takes them", () => {
-		assert.equal(namesHistoryUrl("readme.txt; history://sessions"), true);
-		assert.equal(namesHistoryUrl("readme.txt,history://sessions/abc"), true);
-		assert.equal(namesHistoryUrl("src history://"), true);
-		assert.equal(namesHistoryUrl(["readme.txt", " history://sessions"]), true);
-		assert.equal(namesHistoryUrl("docs/history-notes.md; src"), false);
+	it("routes a search by the paths it resolves: a quoted history URL is a history search, a local file named like one isn't", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "history-admission-"));
+		try {
+			mkdirSync(join(dir, "notes history:"));
+			writeFileSync(join(dir, "notes history:", "entry.txt"), "needle\n");
+			const registry = new HistoryTaskRegistry({ notify: () => {}, automaticBudgetMs: () => 0 });
+			const store = new MemorySessionStore();
+			const router = createHistoryRouter({ cwd: dir, sessionStore: () => store });
+			const ctx = { internalResourceRouter: router, cwd: dir } as InternalResourceContext;
+			const search = createSearchToolDefinition(dir, { historyTasks: () => registry });
+			const run = (paths: string) =>
+				search.execute(
+					"search",
+					{ pattern: "needle", paths, wait: { kind: "background" } } as never,
+					undefined,
+					undefined,
+					ctx as never,
+				);
+			const quoted = await run('"history://sessions"');
+			assert.ok(
+				(quoted.details as { historyTask?: unknown } | undefined)?.historyTask,
+				"a quoted history URL runs as a history task",
+			);
+			const joined = await run("notes.txt; history://sessions");
+			assert.ok(
+				(joined.details as { historyTask?: unknown } | undefined)?.historyTask,
+				"so does one joined to another path",
+			);
+			const local = await run("notes history://entry.txt");
+			assert.equal((local.details as { historyTask?: unknown } | undefined)?.historyTask, undefined);
+			assert.match(local.content.map((block) => ("text" in block ? block.text : "")).join("\n"), /needle/);
+			await registry.close();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	it("lets reads start while every search place is taken", async () => {

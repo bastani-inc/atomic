@@ -996,7 +996,17 @@ export function createSearchToolDefinition(
 			const { wait, ...params } = input;
 			if (typeof params.pattern !== "string")
 				throw new Error("Invalid search call: pattern is required; id and budgetMs require action wait");
-			const history = namesHistoryUrl(params.paths);
+			// Whether the search reads session history is decided from its paths as the search resolves them, so a
+			// quoted or joined history URL counts and a local file whose name holds "history://" doesn't. A path that
+			// starts with the URL resolves to it, so only the others are resolved here.
+			const history =
+				namesHistoryUrl(params.paths) ||
+				((typeof params.paths === "string" ? [params.paths] : (params.paths ?? [])).some((path) =>
+					path.includes("history://"),
+				) &&
+					(await normalizeSearchTargets(params.paths, ctx?.cwd || cwd)).some((target) =>
+						target.internal?.startsWith("history://"),
+					));
 			const registry = history ? options?.historyTasks?.() : undefined;
 			if (!registry) {
 				// Without the session's history tasks, a history search still takes its place among the process's searches.

@@ -387,13 +387,10 @@ function outcomePhrase(outcome: Outcome): string {
 	return "was stopped";
 }
 
-/**
- * Whether a `read` path or `search` paths name a `history://` URL, including one among several paths that a single
- * string separates with semicolons, commas or spaces, as `search` takes them.
- */
+/** Whether a `read` path or `search` paths name a `history://` URL. */
 export function namesHistoryUrl(paths: string | readonly string[] | undefined): boolean {
 	if (paths === undefined) return false;
-	return (typeof paths === "string" ? [paths] : paths).some((path) => /(?:^|[;,\s])history:\/\//.test(path.trim()));
+	return (typeof paths === "string" ? [paths] : paths).some((path) => path.trim().startsWith("history://"));
 }
 
 /** The properties that observe an existing history task instead of starting a call. */
