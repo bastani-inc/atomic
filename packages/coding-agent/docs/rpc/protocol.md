@@ -27,11 +27,11 @@ Ordinary commands execute sequentially in FIFO order, while interrupts, `extensi
 Several additional commands on the internal TypeScript `RpcCommand` union (`open_task_inspector`, `open_agent_panel`, `set_stop_all_notice`, `agent_view_*`, `get_task_prompts`, `set_viewed_agent`, and `start_pending_recovery_restore`) are internal to Atomic's interactive TUI engine and either reject with `"requires an interactive host"` or aren't intended for standalone RPC clients.
 </Note>
 
-### Prompting
+### Prompts {#prompting}
 
 #### prompt
 
-Send a user prompt to the agent. Atomic emits the command response once the prompt is accepted, queued, or handled. Session events then stream asynchronously.
+Send a user prompt to the agent. Atomic emits the command response after the prompt is accepted, queued, or handled. Session events then stream asynchronously.
 
 ```json
 {"id": "req-1", "type": "prompt", "message": "Hello, world!"}
@@ -100,7 +100,7 @@ Response:
 
 #### follow_up
 
-Queue a follow-up message to run after the agent finishes, once no tool calls or steering messages remain.
+Queue a follow-up message to run after the agent finishes, when no tool calls or steering messages remain.
 
 If no run is active and the session already has messages, Atomic starts a turn to deliver it. On an empty session, or after `abort`, the message stays queued until the next `prompt`. Skill commands and prompt templates expand; extension commands are rejected.
 
@@ -246,8 +246,8 @@ Key fields on `data`:
 - `model`: full [Model](#model-type) object when a model is selected, or **omitted** (not `null`) when no model is active. Its `contextWindow` is the model's token budget.
 - `modelFallbackMessage` / `modelFallbackReason`: present when startup fell back from a requested or default model.
 - `sessionLocation`: display path or store label for saved sessions; **omitted** for unsaved (`--no-session`) sessions.
-- `sessionName`: display name set via `set_session_name` or `--name`, omitted when unset.
-- `queuedMessagesPaused`: `true` when queued message delivery is currently held.
+- `sessionName`: display name set with `set_session_name` or `--name`, omitted when unset.
+- `queuedMessagesPaused`: `true` when queued message delivery is held.
 - `retryStatus`: present while waiting to retry or switch fallback models. Use `retryStatus` rather than `isStreaming` to render retry waits. Either an `auto_retry_start` object with an added `retryAt` Unix epoch timestamp in milliseconds (`{"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "...", "retryAt": 1760000002000}`) or a `model_fallback_start` object (`{"type": "model_fallback_start", "from": "anthropic/claude-sonnet-4", "to": "openai/gpt-5", "reason": "...", "attempt": 1}`).
 - `turnStartedAt`: Unix epoch timestamp in milliseconds of the active turn's first request; stays stable across retries and fallbacks and is omitted when idle.
 - `compactionReason` / `compactionStartedAt`: present only while `isCompacting` is `true`, reporting why compaction started and its start timestamp in Unix epoch milliseconds.
@@ -452,13 +452,18 @@ For example, to roll back to generation 1, send these two requests:
 
 If `snapshots.keepGenerations` caps the chain, a release that saves changes adds a generation and can drop the one you're rolling back to. The refusal then says so, and names the least `snapshots.keepGenerations` that keeps it. Raise the setting to that first, then release and roll back.
 
-In any other case, releasing doesn't reliably help: a release saves the session's own chain, and a save refuses once another save has moved the chain's head. To keep any changes, the refusal says to send `fork_snapshot` with `"newChain": true` first, which saves the worktree as it is onto a new chain. A fork saves to the session's storage and needs the worktree's base, either in that storage or in the configured `snapshots.baseStorage`. The worktree's record says where the worktree last saved. When the session uses other storage than that, the refusal first says to send `set_snapshots` with that `storage` and, if it needs one, its `credential`. A base kept in separate storage is set with `snapshots.baseStorage` in the environment, the settings, or the SDK, because `set_snapshots` doesn't take it. Check that the fork saved before you run the forced rollback, which discards changes no save holds. The refusal also names that forced CLI rollback, to run from a shell:
+In any other case, releasing doesn't reliably help: a release saves the session's own chain, and a save refuses after another save has moved the chain's head. To keep local changes, the refusal instructs you to send `fork_snapshot` with `"newChain": true` first, saving the worktree as it is onto a new chain (using the session's storage and needing the worktree's base in that storage or `snapshots.baseStorage`).
+
+If the session uses different storage from the worktree's recorded storage, the refusal first asks you to send `set_snapshots` with that `storage` and any `credential` it needs (a separate base store must be set through `snapshots.baseStorage` in the environment, settings, or SDK, since `set_snapshots` doesn't accept it). Confirm that the fork saved before running the forced rollback, which discards unsaved changes. The refusal also prints the forced CLI rollback command:
 
 ```bash
 atomic snapshots rollback --snapshot SNAPSHOT_ID --chain CHAIN --storage STORAGE_URL --worktree WORKTREE_DIR --force
 ```
 
-`SNAPSHOT_ID` is the snapshot of the generation you asked for, `CHAIN` is the chain the rollback names, and `WORKTREE_DIR` is the worktree's folder. Because the command names the snapshot itself, it either restores that very snapshot or refuses. That holds even when the shell's settings choose another chain or storage, for example when `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` leaves out command-line flags. `--storage STORAGE_URL` appears only when the session's own settings name the storage, which a shell doesn't see. It is never a secret: when the address carries one, the refusal shows `SESSION_STORAGE_URL` for you to fill in. A credential that only the session holds isn't passed on either, so give the shell the same storage credential, for example with `--credential-file`. The forced rollback discards changes no save holds.
+Replace the following placeholders when running the command in a shell:
+
+- `SNAPSHOT_ID`, `CHAIN`, and `WORKTREE_DIR`: the requested snapshot, chain, and worktree folder. Because the command names the snapshot directly, it restores that exact snapshot or refuses—even when shell settings select a different chain or storage (for example when `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` excludes CLI flags).
+- `--storage STORAGE_URL`: included only when session settings specify the storage (never prints secrets; shows `SESSION_STORAGE_URL` when an address held a secret). Session-only credentials aren't printed either, so supply the same credential to the shell (for example with `--credential-file`). Forced rollback discards unsaved changes.
 
 When Atomic can't name the snapshot to restore, such as in a mount helper's slot, the refusal gives no shell command. It says to keep changes with `fork_snapshot`, and to discard them with a forced rollback that uses this session's settings, from the SDK or the CLI.
 
@@ -542,7 +547,9 @@ Response:
 }
 ```
 
-`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed while or after they were restored, or the programs in `programs`, as `name (pid N)`, started using the worktree meanwhile), or `"already-current"`. `keptIn`, when present, is the folder at the top of the worktree where Atomic kept files it replaced instead of deleting them (under `kept/` and their own paths). `previousGeneration` holds the files from before; restore it to undo. The command fails with `busy` while a turn runs or while another program uses the worktree (the message names each one and the `atomic snapshots fork` command that puts that version's files in a new folder instead), and with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree.
+`status` is `"restored"`, `"restored-with-differences"` (some paths in `differences` changed during or after restore, or `programs` lists `name (pid N)` processes that entered the worktree meanwhile), or `"already-current"`. `keptIn`, when present, names the top-level worktree folder holding replaced files (under `kept/` at their original paths), and `previousGeneration` holds the prior version for undo.
+
+The command fails with `busy` while a turn runs or another program uses the worktree (naming each program and suggesting `atomic snapshots fork`), and with `privileges` when a mount controller or `snapshots.mountHelper` mounts the worktree.
 
 #### get_usage
 
@@ -702,7 +709,7 @@ Response:
 
 #### set_model
 
-Switch to a specific authenticated model. `set_model` checks only the currently available (authenticated) model snapshot and returns `Model not found: <provider>/<modelId>` for unauthenticated catalog models (unlike `set_scoped_models`, which accepts unauthenticated models from the catalog).
+Switch to a specific authenticated model. `set_model` checks only the active available (authenticated) model snapshot and returns `Model not found: <provider>/<modelId>` for unauthenticated catalog models (unlike `set_scoped_models`, which accepts unauthenticated models from the catalog).
 
 Pass optional `thinkingLevel` (`"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, or `"max"`) to set both model and reasoning level in one call. Unsupported levels for that model clamp to a supported level; unrecognized values return an error response without changing the model.
 
@@ -865,7 +872,7 @@ if (capabilities?.supportsStrictTools) {
 Start an interactive OAuth sign-in flow (or, inside Atomic's interactive host only, an API-key login form), save the resulting credential, and refresh the catalog.
 
 <Warning>
-**API-key login via `login_provider` is unavailable in standalone RPC mode.** `authType` defaults to `"api_key"`, which requires Atomic's interactive input host and fails in standalone `atomic --mode rpc` with `"Provider login requires an interactive input host"`. This also affects `RpcClient.loginProvider()` because it omits `authType`.
+**API-key login through `login_provider` is unavailable in standalone RPC mode.** `authType` defaults to `"api_key"`, which requires Atomic's interactive input host and fails in standalone `atomic --mode rpc` with `"Provider login requires an interactive input host"`. This also affects `RpcClient.loginProvider()` because it omits `authType`.
 
 In standalone RPC mode:
 - Use [`save_provider_credential`](#save_provider_credential) to save API keys directly.
@@ -1498,7 +1505,7 @@ Response:
 {"id": "req-2", "type": "response", "command": "delete_session", "success": true}
 ```
 
-You cannot delete the session currently open in this process; start or switch to another session first. Deleting an ID that does not exist succeeds without error.
+You can't delete the session open in this process; start or switch to another session first. Deleting an ID that doesn't exist succeeds without error.
 
 ```json
 {"id": "req-2", "type": "response", "command": "delete_session", "success": false, "error": "Cannot delete the session that is currently open: 019fdf86-cf98-7327-8a73-21365028f6ae"}
@@ -1666,7 +1673,7 @@ Response:
 
 `notices` holds resume warnings (`{"type": "warning", "message": "..."}`), such as partial [blueprint](/guides/resume-on-any-machine) builds.
 
-When restoring a worktree, `switch_session` responds once the worktree is ready while the blueprint build continues in the background behind the first turn. Tool calls and `bash` commands in that worktree wait for the build, and `blueprint_build_finished` delivers any warnings. Set `resume.waitForBlueprint` to `"prompt"` to wait before responding ([details](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs)).
+When restoring a worktree, `switch_session` responds after the worktree is ready while the blueprint build continues in the background behind the first turn. Tool calls and `bash` commands in that worktree wait for the build, and `blueprint_build_finished` delivers any warnings. Set `resume.waitForBlueprint` to `"prompt"` to wait before responding ([details](/guides/resume-on-any-machine#start-the-first-turn-while-the-build-runs)).
 
 If the session's stored working directory does not exist on this machine, `switch_session` fails before opening anything with `errorCode: "missing_session_cwd"` and serialized `MissingSessionCwdError` fields (`sessionCwd`, `fallbackCwd`, and optional `sessionFile`) in `errorDetails`. Retry with `cwdOverride` to open in another directory:
 
@@ -1868,7 +1875,7 @@ Response:
 }
 ```
 
-Each page contains up to 64 entries and 1 MiB of serialized JSON. Normal entries arrive as `{"seq": number, "entry": SessionEntry}`. Any entry exceeding the page limit is returned as an `OversizedSessionEntry` reference (`{"kind": "oversized", "sessionId": string, "epoch": string, "seq": number, "bytes": number}`) readable via [`get_history_chunk`](#get_history_chunk). Later appends do not shift the snapshot's end sequence.
+Each page contains up to 64 entries and 1 MiB of serialized JSON. Normal entries arrive as `{"seq": number, "entry": SessionEntry}`. Any entry exceeding the page limit is returned as an `OversizedSessionEntry` reference (`{"kind": "oversized", "sessionId": string, "epoch": string, "seq": number, "bytes": number}`) readable through [`get_history_chunk`](#get_history_chunk). Later appends don't shift the snapshot's end sequence.
 
 #### get_history_chunk
 
@@ -1900,7 +1907,7 @@ Decode `data.data` from base64 and continue requesting at `data.nextOffset` unti
 
 #### find_queued_messages
 
-Check which queued message IDs (assigned via `prompt.queuedMessageId`) were committed to the session store after entry sequence `after` (optional `epoch`, `sessionId`, and `sessionFile` to inspect another session in the same store or JSONL file).
+Check which queued message IDs (assigned with `prompt.queuedMessageId`) were committed to the session store after entry sequence `after` (optional `epoch`, `sessionId`, and `sessionFile` to inspect another session in the same store or JSONL file).
 
 ```json
 {
@@ -2257,7 +2264,7 @@ Emitted when the agent begins an attempt. `turnStartedAt` records when the turn'
 {"type": "agent_end", "messages": []}
 ```
 
-`agent_settled` fires once no automatic retries, compaction continuations, or queued turns remain:
+`agent_settled` fires after no automatic retries, compaction continuations, or queued turns remain:
 
 ```json
 {"type": "agent_settled", "aborted": false}
@@ -2807,7 +2814,7 @@ Created by the direct `bash` and `user_bash` RPC commands (not by model tool cal
 
 ### CustomMessage
 
-Injected by extensions via `atomic.sendMessage()`:
+Injected by extensions through `atomic.sendMessage()`:
 
 ```json
 {

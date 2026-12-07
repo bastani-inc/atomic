@@ -352,7 +352,7 @@ Apply these safeguards before exposing the endpoint:
 - **Isolate the process:** Run the server in a container, VM, or restricted OS account whenever callers must not reach other server files or when you enable write or shell tools. See [Containerization](/containerization).
 - **Keep credentials server-side:** Provider keys live in the server's `ModelRuntime`. Never forward them to browsers or accept raw keys from untrusted clients.
 
-## Troubleshooting
+## Troubleshoot HTTP streaming {#troubleshooting}
 
 Use the following table to resolve common Next.js and HTTP streaming issues:
 

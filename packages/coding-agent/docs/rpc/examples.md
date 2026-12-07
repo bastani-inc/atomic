@@ -316,7 +316,7 @@ process.on("SIGINT", () => {
 
 Confirm that the script prints the assistant's reply and exits cleanly after `agent_settled` closes stdin.
 
-## Troubleshooting
+## Troubleshoot RPC examples {#troubleshooting}
 
 Use the following table to resolve common RPC client errors:
 

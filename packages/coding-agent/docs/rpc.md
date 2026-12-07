@@ -207,7 +207,7 @@ Confirm that the script prints the assistant's sentence to stdout and exits with
 Hello! How can I help you today?
 ```
 
-## Troubleshooting
+## Troubleshoot RPC mode {#troubleshooting}
 
 Use the following table to resolve common RPC mode issues:
 

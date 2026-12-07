@@ -843,7 +843,7 @@ When upgrading an older Node.js host, apply these changes:
 - **Diagnostics and packaging:** Capture operational events through `extensionBindings.onDiagnostic`. If creation fails with `code: "BuiltinUnavailable"`, reinstall the full package instead of copying only `dist/index.js`.
 - **Removed experimental client:** Atomic removed `@bastani/atomic/client`. Embed `createAgentSession()` directly or drive [RPC mode](/rpc) (`--mode rpc` or `@bastani/atomic/rpc-entry`).
 
-## Troubleshooting
+## Troubleshoot SDK issues {#troubleshooting}
 
 Use the following table to resolve common SDK errors:
 
