@@ -387,7 +387,7 @@ function rollbackTarget(options: {
 		generation !== undefined &&
 		snapshotId === undefined &&
 		Number.isSafeInteger(generation) &&
-		(generation as number) >= 0
+		(generation as number) >= 1
 	)
 		return { generation: generation as number };
 	if (
@@ -400,7 +400,7 @@ function rollbackTarget(options: {
 	throw new SnapshotError({
 		code: "invalid-setting",
 		message:
-			"A rollback needs exactly one of `generation` (a whole number of 0 or more) or `snapshotId` (a non-empty string): name the generation to roll back to.",
+			"A rollback needs exactly one of `generation` (a whole number of 1 or more) or `snapshotId` (a non-empty string): name the generation to roll back to.",
 		retryable: false,
 	});
 }

@@ -31,6 +31,7 @@ const MALFORMED_TARGETS: readonly Record<string, unknown>[] = [
 	{},
 	{ generation: 1, snapshotId: "snap-1" },
 	{ generation: null },
+	{ generation: 0 },
 	{ generation: -1 },
 	{ generation: 1.5 },
 	{ generation: "1" },
@@ -46,7 +47,7 @@ test("a rollback names exactly one well-typed generation or snapshotId, and refu
 			(error: unknown) =>
 				isSnapshotError(error) &&
 				error.code === "invalid-setting" &&
-				/exactly one of `generation` \(a whole number of 0 or more\) or `snapshotId` \(a non-empty string\)/.test(
+				/exactly one of `generation` \(a whole number of 1 or more\) or `snapshotId` \(a non-empty string\)/.test(
 					error.message,
 				),
 			JSON.stringify(target),

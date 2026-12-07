@@ -427,7 +427,7 @@ Example request:
 
 Supported options and response:
 
-- `generation` (a whole number of 0 or more) or `snapshotId` (a non-empty string): the generation to roll back (or forward) to. Give exactly one; both, neither, or a value of the wrong type is refused with `invalid-setting` before anything runs.
+- `generation` (a whole number of 1 or more) or `snapshotId` (a non-empty string): the generation to roll back (or forward) to. Give exactly one; both, neither, or a value of the wrong type is refused with `invalid-setting` before anything runs.
 - `chain` (optional string): chain identifier (defaults to the active session chain).
 - Returns `data` matching `SnapshotRestoreReport`.
 
