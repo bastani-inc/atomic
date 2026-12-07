@@ -1,0 +1,507 @@
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import type { SqliteDatabase, SqliteExecutor } from "@bastani/atomic/storage";
+import pg from "pg";
+import { describe, test } from "vitest";
+import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
+import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/storage/node-sqlite.js";
+import {
+	buildHotSessionLinksIndex,
+	ensureSessionEntryLinksSchema,
+} from "../../packages/coding-agent/src/core/storage/session/entry-links.js";
+import { SqlSessionStore } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
+import { SESSION_FORMAT_VERSION } from "../../packages/coding-agent/src/core/storage/session/types.js";
+import {
+	type PostgresScope,
+	postgresSkipReason,
+	postgresTestPassword,
+	withPostgresDatabase,
+} from "../helpers/postgres-database.js";
+import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
+
+/**
+ * The session links' index of anchored rows on PostgreSQL (#6560). An earlier release indexed only leaves
+ * (`children = 0`), so every new child updated the index; the anchored index leaves `children` out, which lets those
+ * updates stay heap-only. A store swaps the earlier index for it when it opens a small table it owns, and records the
+ * step `schema:snapshot-links-hot` in the ledger; a large table, one it does not own, or one whose index a failed
+ * build left invalid is left to `atomic storage migrate`, which builds the index concurrently.
+ */
+
+const LINKS = "snapshot_session_links";
+const STEP = "schema:snapshot-links-hot";
+const HOT = [
+	`${LINKS}_anchored: (session_id, anchor_seq) WHERE (anchor_seq IS NOT NULL)`,
+	`${LINKS}_broken: (session_id) WHERE (broken = 1)`,
+	`${LINKS}_entry: (session_id, entry_id)`,
+	`${LINKS}_pkey: (session_id, seq)`,
+];
+const EARLIER = [
+	`${LINKS}_broken: (session_id) WHERE (broken = 1)`,
+	`${LINKS}_entry: (session_id, entry_id)`,
+	`${LINKS}_leaves: (session_id, anchor_seq) WHERE ((children = 0) AND (anchor_seq IS NOT NULL))`,
+	`${LINKS}_pkey: (session_id, seq)`,
+];
+
+function entry(id: string, parentId: string | null): SessionEntry {
+	return {
+		type: "message",
+		id,
+		parentId,
+		timestamp: "2026-12-07T00:00:00.000Z",
+		message: { role: "user", content: id, timestamp: 1 },
+	} as SessionEntry;
+}
+
+/** Opens a session store on `database`, saves a session of two entries in it, and closes it. */
+async function saveSession(database: SqliteDatabase): Promise<void> {
+	const store = await SqlSessionStore.open(database);
+	try {
+		const id = `s-${randomUUID()}`;
+		const created = await store.create(
+			{ id, version: SESSION_FORMAT_VERSION, cwd: "/work", createdAt: "2026-12-07T00:00:00.000Z" },
+			[],
+		);
+		await store.append(id, [entry("first", null), entry("second", "first")], {
+			expectSeq: created.lastSeq,
+			epoch: created.epoch,
+		});
+	} finally {
+		await store.close();
+	}
+}
+
+async function schemaOf(database: SqliteDatabase): Promise<string> {
+	const row = await database.get<{ schema: string }>("SELECT current_schema() AS schema");
+	return String(row?.schema);
+}
+
+async function indexes(database: SqliteDatabase): Promise<string[]> {
+	const rows = await database.all<{ name: string; definition: string }>(
+		"SELECT indexname AS name, indexdef AS definition FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ? ORDER BY indexname",
+		LINKS,
+	);
+	return rows.map((index) => `${index.name}: ${index.definition.replace(/^.* USING btree /, "")}`);
+}
+
+async function steps(database: SqliteDatabase): Promise<string[]> {
+	const rows = await database.all<{ domain: string }>(
+		"SELECT domain FROM atomic_migrations WHERE domain LIKE 'schema:%' ORDER BY domain",
+	);
+	return rows.map((row) => row.domain);
+}
+
+async function anchoredIndex(database: SqliteDatabase): Promise<{ oid: number; valid: boolean } | undefined> {
+	const row = await database.get<{ oid: number; valid: number }>(
+		"SELECT c.oid::bigint AS oid, x.indisvalid AS valid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_index x ON x.indexrelid = c.oid WHERE c.relnamespace = current_schema()::regnamespace AND c.relname = ?",
+		`${LINKS}_anchored`,
+	);
+	return row === undefined ? undefined : { oid: Number(row.oid), valid: Number(row.valid) === 1 };
+}
+
+/** As an earlier release left the schema: the index of leaves, and no ledger record of the step. */
+async function asEarlierRelease(database: SqliteDatabase): Promise<void> {
+	await database.exec(`DROP INDEX IF EXISTS ${LINKS}_anchored`);
+	await database.exec(
+		`CREATE INDEX ${LINKS}_leaves ON ${LINKS} (session_id, anchor_seq) WHERE children = 0 AND anchor_seq IS NOT NULL`,
+	);
+	await database.run("DELETE FROM atomic_migrations WHERE domain = ?", STEP);
+}
+
+/** Leaves the anchored index invalid, as a concurrent build that failed does, in place of the leaves' index. */
+async function withInvalidAnchoredIndex(database: SqliteDatabase): Promise<void> {
+	await asEarlierRelease(database);
+	await assert.rejects(database.exec(`CREATE UNIQUE INDEX CONCURRENTLY ${LINKS}_anchored ON ${LINKS} (session_id)`));
+	assert.equal((await anchoredIndex(database))?.valid, false);
+}
+
+/** `database`, recording each statement it is sent, a transaction's included; without an identity with `anonymous`. */
+function recording(database: SqliteDatabase, statements: string[], anonymous = false): SqliteDatabase {
+	const executor = <E extends SqliteExecutor>(target: E): E =>
+		new Proxy(target, {
+			get(object, key, receiver) {
+				const value = Reflect.get(object, key, receiver);
+				if (anonymous && key === "databaseIdentity") return () => undefined;
+				if (key === "exec" || key === "run" || key === "get" || key === "all")
+					return (sql: string, ...params: unknown[]) => {
+						statements.push(sql);
+						return (value as (...args: unknown[]) => unknown).call(object, sql, ...params);
+					};
+				if (key === "transaction")
+					return (body: (tx: SqliteExecutor) => Promise<unknown>, ...rest: unknown[]) =>
+						(value as (...args: unknown[]) => unknown).call(
+							object,
+							(tx: SqliteExecutor) => body(executor(tx)),
+							...rest,
+						);
+				return typeof value === "function" ? value.bind(object) : value;
+			},
+		});
+	return executor(database);
+}
+
+const ownerChecks = (statements: readonly string[]) => statements.filter((sql) => sql.includes("relowner")).length;
+
+/** `database` as a driver that answers the catalog's booleans as `true` and `false`, where this one answers 1 and 0. */
+function booleanDriver(database: SqliteDatabase): SqliteDatabase {
+	return new Proxy(database, {
+		get(object, key, receiver) {
+			const value = Reflect.get(object, key, receiver);
+			if (key === "get")
+				return async (sql: string, ...params: unknown[]) => {
+					const row = await (value as (...args: unknown[]) => Promise<Record<string, unknown> | undefined>).call(
+						object,
+						sql,
+						...params,
+					);
+					if (row === undefined || !sql.includes("relowner")) return row;
+					return Object.fromEntries(
+						Object.entries(row).map(([name, field]) => [
+							name,
+							name === "bytes" || field === null ? field : Number(field) === 1,
+						]),
+					);
+				};
+			return typeof value === "function" ? value.bind(object) : value;
+		},
+	});
+}
+
+/** A store opened as a role that may read and write the tables, but owns none of them. */
+async function withNonOwner<T>(scope: PostgresScope, body: (database: SqliteDatabase) => Promise<T>): Promise<T> {
+	const role = `atomic_writer_${randomBytes(4).toString("hex")}`;
+	const password = `pw-${randomUUID()}`;
+	const owner = await scope.open();
+	const schema = await schemaOf(owner);
+	await scope.admin.exec(`CREATE ROLE ${role} LOGIN PASSWORD '${password}'`);
+	try {
+		for (const statement of [
+			`GRANT CONNECT ON DATABASE ${scope.name} TO ${role}`,
+			`GRANT USAGE ON SCHEMA ${schema} TO ${role}`,
+			`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA ${schema} TO ${role}`,
+			`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ${schema} TO ${role}`,
+			`GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA ${schema} TO ${role}`,
+		])
+			await owner.exec(statement);
+		const url = new URL(scope.url);
+		url.username = role;
+		const { openPostgresDatabase } = await import("../../packages/storage-postgres/postgres.js");
+		const database = await openPostgresDatabase({ url: url.href, password });
+		try {
+			return await body(database);
+		} finally {
+			await database.close();
+		}
+	} finally {
+		await owner.exec(`REASSIGN OWNED BY ${role} TO CURRENT_USER; DROP OWNED BY ${role}`);
+		await scope.admin.exec(`DROP ROLE IF EXISTS ${role}`);
+	}
+}
+
+describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored index on PostgreSQL (#6560)", () => {
+	test("a new store builds the anchored index and records both of its links steps", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const database = await open();
+			await saveSession(database);
+			assert.deepEqual(await indexes(database), HOT);
+			const recorded = await steps(database);
+			assert.ok(recorded.includes("schema:session-entry-links"), recorded.join(", "));
+			assert.ok(recorded.includes(STEP), recorded.join(", "));
+		});
+	});
+
+	test("a store opening a small table it owns swaps the earlier leaves' index for the anchored one and records the step", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const database = await open();
+			await saveSession(database);
+			await asEarlierRelease(database);
+			assert.deepEqual(await indexes(database), EARLIER);
+			await saveSession(await open());
+			assert.deepEqual(await indexes(database), HOT);
+			assert.ok((await steps(database)).includes(STEP));
+		});
+	});
+
+	test("a store leaves an anchored index a failed build left invalid, for migrate to build again, and asks only once", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const database = await open();
+			await saveSession(database);
+			await withInvalidAnchoredIndex(database);
+			const statements: string[] = [];
+			const recorded = recording(await open(), statements);
+			await saveSession(recorded);
+			await saveSession(recorded);
+			assert.equal(ownerChecks(statements), 1, "one process asks once whether to build");
+			assert.equal((await anchoredIndex(database))?.valid, false);
+			assert.ok(!(await steps(database)).includes(STEP));
+
+			assert.equal(await buildHotSessionLinksIndex(database), "built");
+			assert.deepEqual(await indexes(database), HOT);
+			assert.equal((await anchoredIndex(database))?.valid, true);
+			assert.ok((await steps(database)).includes(STEP));
+			assert.equal(await buildHotSessionLinksIndex(database), "current");
+		});
+	});
+
+	test("a store asks again at every open of a database it cannot tell from another", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const database = await open();
+			await saveSession(database);
+			await withInvalidAnchoredIndex(database);
+			const statements: string[] = [];
+			await saveSession(recording(await open(), statements, true));
+			await saveSession(recording(await open(), statements, true));
+			assert.equal(ownerChecks(statements), 2);
+		});
+	});
+
+	test("a process that built the index builds it again when an earlier release's schema comes back", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const database = await open();
+			await saveSession(database);
+			for (let round = 1; round <= 2; round++) {
+				await asEarlierRelease(database);
+				await saveSession(await open());
+				assert.deepEqual(await indexes(database), HOT, `round ${round}`);
+			}
+		});
+	});
+
+	test("a store leaves the index of a table over 16 MiB to migrate, which builds it", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const database = await open();
+			await saveSession(database);
+			await database.exec(
+				`INSERT INTO ${LINKS} (session_id, seq, entry_id, parent_id, anchor_seq, children, broken) SELECT 'bulk', g, 'entry-' || g, NULL, NULL, 0, 0 FROM generate_series(1, 400000) AS g`,
+			);
+			const size = await database.get<{ bytes: number }>("SELECT pg_relation_size(?::regclass) AS bytes", LINKS);
+			assert.ok(Number(size?.bytes) > 16 * 1024 * 1024, `the table holds ${size?.bytes} bytes`);
+			await asEarlierRelease(database);
+			await saveSession(await open());
+			assert.deepEqual(await indexes(database), EARLIER);
+			assert.ok(!(await steps(database)).includes(STEP));
+			assert.equal(await buildHotSessionLinksIndex(database), "built");
+			assert.deepEqual(await indexes(database), HOT);
+		});
+	}, 120_000);
+
+	test("building the index keeps a valid anchored index, drops the leaves' index, and answers current afterwards", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const database = await open();
+			await saveSession(database);
+			const kept = await anchoredIndex(database);
+			await database.exec(
+				`CREATE INDEX ${LINKS}_leaves ON ${LINKS} (session_id, anchor_seq) WHERE children = 0 AND anchor_seq IS NOT NULL`,
+			);
+			await database.run("DELETE FROM atomic_migrations WHERE domain = ?", STEP);
+			assert.equal(await buildHotSessionLinksIndex(database), "built");
+			assert.deepEqual(await indexes(database), HOT);
+			assert.deepEqual(await anchoredIndex(database), kept);
+			assert.equal(await buildHotSessionLinksIndex(database), "current");
+		});
+	});
+
+	test("a driver answering the catalog's booleans as true and false gets the same decisions", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const database = await open();
+			await saveSession(database);
+			await asEarlierRelease(database);
+			await saveSession(booleanDriver(await open()));
+			assert.deepEqual(await indexes(database), HOT, "a small table it owns gets the anchored index");
+			await withInvalidAnchoredIndex(database);
+			assert.equal(await buildHotSessionLinksIndex(booleanDriver(await open())), "built");
+			assert.equal((await anchoredIndex(database))?.valid, true);
+		});
+	});
+
+	test("setting the links schema up outside a store's open swaps an earlier release's leaves' index too", async () => {
+		await withPostgresDatabase(async ({ open }) => {
+			const database = await open();
+			await saveSession(database);
+			await asEarlierRelease(database);
+			await ensureSessionEntryLinksSchema(await open());
+			assert.deepEqual(await indexes(database), HOT);
+			assert.ok((await steps(database)).includes(STEP));
+		});
+	});
+
+	test("a store leaves the index alone while another index of the table is being built", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const database = await scope.open();
+			await saveSession(database);
+			await asEarlierRelease(database);
+			const url = new URL(scope.url);
+			if (postgresTestPassword !== undefined) url.password = postgresTestPassword;
+			const client = () => new pg.Client({ connectionString: url.href });
+			const snapshot = client();
+			const builder = client();
+			await snapshot.connect();
+			await builder.connect();
+			try {
+				const schema = await schemaOf(database);
+				await builder.query(`SET search_path TO ${schema}`);
+				// A concurrent build waits for every transaction older than it before it finishes.
+				await snapshot.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+				await snapshot.query("SELECT 1");
+				const built = builder.query(`CREATE INDEX CONCURRENTLY ${LINKS}_other ON ${LINKS} (entry_id)`);
+				for (let wait = 0; ; wait++) {
+					const row = await database.get<{ n: number }>(
+						"SELECT count(*) AS n FROM pg_stat_progress_create_index WHERE relid = ?::regclass",
+						LINKS,
+					);
+					if (Number(row?.n) === 1) break;
+					assert.ok(wait < 200, "the concurrent build started");
+					await new Promise((resolve) => setTimeout(resolve, 50));
+				}
+				const statements: string[] = [];
+				let timer: NodeJS.Timeout | undefined;
+				await Promise.race([
+					saveSession(recording(await scope.open(), statements)),
+					new Promise((_, reject) => {
+						timer = setTimeout(() => reject(new Error("the store waited for the other build")), 20_000);
+					}),
+				]).finally(() => clearTimeout(timer));
+				assert.deepEqual(
+					statements.filter((sql) => /^\s*(CREATE|DROP)\s+INDEX\b/i.test(sql)),
+					[],
+					"no index is built or dropped beside the other build",
+				);
+				assert.ok(!(await steps(database)).includes(STEP));
+				await snapshot.query("COMMIT");
+				await built;
+			} finally {
+				await snapshot.end();
+				await builder.end();
+			}
+		});
+	}, 60_000);
+
+	test("building the index waits for another build of it to finish and keeps what that build made", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const database = await scope.open();
+			await saveSession(database);
+			await asEarlierRelease(database);
+			const url = new URL(scope.url);
+			if (postgresTestPassword !== undefined) url.password = postgresTestPassword;
+			const snapshot = new pg.Client({ connectionString: url.href });
+			const builder = new pg.Client({ connectionString: url.href });
+			await snapshot.connect();
+			await builder.connect();
+			try {
+				await builder.query(`SET search_path TO ${await schemaOf(database)}`);
+				await snapshot.query("BEGIN ISOLATION LEVEL REPEATABLE READ");
+				await snapshot.query("SELECT 1");
+				// Another migrate building the anchored index, held back until the older transaction ends.
+				const other = builder.query(
+					`CREATE INDEX CONCURRENTLY ${LINKS}_anchored ON ${LINKS} (session_id, anchor_seq) WHERE anchor_seq IS NOT NULL`,
+				);
+				let theirs: { oid: number; valid: boolean } | undefined;
+				for (let wait = 0; theirs === undefined; wait++) {
+					assert.ok(wait < 200, "the other build started");
+					await new Promise((resolve) => setTimeout(resolve, 50));
+					theirs = await anchoredIndex(database);
+				}
+				const built = buildHotSessionLinksIndex(database);
+				await new Promise((resolve) => setTimeout(resolve, 1_000));
+				await snapshot.query("COMMIT");
+				await other;
+				assert.equal(await built, "built");
+				assert.deepEqual(await anchoredIndex(database), { oid: theirs.oid, valid: true });
+				assert.deepEqual(await indexes(database), HOT);
+			} finally {
+				await snapshot.end();
+				await builder.end();
+			}
+		});
+	}, 60_000);
+
+	test("building the index answers absent where no session was stored, and not-owner for a role that does not own the table", async () => {
+		await withPostgresDatabase(async (scope) => {
+			assert.equal(await buildHotSessionLinksIndex(await scope.open()), "absent");
+			const database = await scope.open();
+			await saveSession(database);
+			await asEarlierRelease(database);
+			await withNonOwner(scope, async (writer) => {
+				const statements: string[] = [];
+				await saveSession(recording(writer, statements));
+				assert.deepEqual(
+					statements.filter((sql) => /^\s*(CREATE|DROP|ALTER)\b/i.test(sql)),
+					[],
+					"the role that does not own the table runs no DDL",
+				);
+				assert.equal(await buildHotSessionLinksIndex(writer), "not-owner");
+			});
+			assert.deepEqual(await indexes(database), EARLIER);
+		});
+	});
+});
+
+test("building the index answers current on SQLite, which has no such index to build", async () => {
+	const directory = makeTempDirectory("atomic-hot-links-");
+	try {
+		const database = await openNodeSqliteDatabase(`${directory}/sessions.sqlite`);
+		try {
+			await saveSession(database);
+			assert.equal(await buildHotSessionLinksIndex(database), "current");
+		} finally {
+			await database.close();
+		}
+	} finally {
+		removeTempDirectory(directory);
+	}
+});
+
+test("setting the links schema up on SQLite outside a store's open creates its tables and triggers, drops an earlier release's fork trigger, and a store then links its rows", async () => {
+	const directory = makeTempDirectory("atomic-links-schema-");
+	try {
+		const database = await openNodeSqliteDatabase(`${directory}/sessions.sqlite`);
+		try {
+			await database.exec(
+				"CREATE TABLE session_entries (session_id TEXT NOT NULL, seq INTEGER NOT NULL, entry_id TEXT NOT NULL, entry_json TEXT NOT NULL, chunks INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (session_id, seq))",
+			);
+			// The trigger an earlier release linked forks' rows with, which the links' own triggers replace.
+			await database.exec(
+				"CREATE TRIGGER session_entries_fork_links_v1 AFTER INSERT ON session_entries BEGIN SELECT 1; END",
+			);
+			await ensureSessionEntryLinksSchema(database);
+			const objects = await database.all<{ name: string }>(
+				"SELECT name FROM sqlite_schema WHERE name LIKE 'snapshot%' OR name LIKE 'session_entries_%' OR name LIKE 'atomic%' ORDER BY name",
+			);
+			assert.deepEqual(
+				objects.map((object) => object.name),
+				[
+					"session_entries_snapshot_links",
+					"session_entries_snapshot_pending",
+					"session_entries_snapshot_refs_delete",
+					"snapshot_index_sources",
+					"snapshot_session_links",
+					"snapshot_session_links_broken",
+					"snapshot_session_links_entry",
+					"snapshot_session_links_leaves",
+				],
+				"no migrations ledger or schema stamps: SQLite keeps none for this setup",
+			);
+			await database.run(
+				"INSERT INTO session_entries (session_id, seq, entry_id, entry_json) VALUES (?, 1, ?, ?), (?, 2, ?, ?)",
+				"s",
+				"first",
+				JSON.stringify(entry("first", null)),
+				"s",
+				"second",
+				JSON.stringify(entry("second", "first")),
+			);
+			assert.deepEqual(
+				await database.all(
+					"SELECT seq, entry_id, parent_id, children, broken FROM snapshot_session_links WHERE session_id = 's' ORDER BY seq",
+				),
+				[
+					{ seq: 1, entry_id: "first", parent_id: null, children: 1, broken: 0 },
+					{ seq: 2, entry_id: "second", parent_id: "first", children: 0, broken: 0 },
+				],
+			);
+		} finally {
+			await database.close();
+		}
+	} finally {
+		removeTempDirectory(directory);
+	}
+});
