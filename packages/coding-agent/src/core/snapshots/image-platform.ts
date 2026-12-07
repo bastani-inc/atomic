@@ -3344,6 +3344,13 @@ export function isUnnamedHolderRefusal(error: unknown): boolean {
 }
 
 /**
+ * PowerShell for the partitions Windows lists, read through CIM from the class `Get-Partition` returns. Loading the
+ * Storage module that holds `Get-Partition`, `Get-Volume` and `Get-Disk` takes Windows about a second, while the same
+ * classes read through CIM answer in about a fifth of that.
+ */
+const WINDOWS_PARTITIONS = "@(Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_Partition)";
+
+/**
  * PowerShell lines that find the local volume holding the file or folder in `$target`: the partition whose folder or
  * drive (an access path) is the longest one `$target` starts with, so a volume mounted in a folder of another drive
  * counts as itself, never as the drive around it. They set `$hostVolume` (that volume), `$volumeRoot` (its folder,
@@ -3355,13 +3362,16 @@ function windowsTargetVolumeLines(unavailable: string): string[] {
 	return [
 		"$full = [System.IO.Path]::GetFullPath($target)",
 		"$best = $null",
-		"foreach ($p in @(Get-Partition)) { foreach ($a in @($p.AccessPaths)) { if ($a -match '^[A-Za-z]:\\\\') { $r = if ($a.EndsWith('\\')) { $a } else { $a + '\\' }; if ($full.StartsWith($r, [System.StringComparison]::OrdinalIgnoreCase) -and (-not $best -or $r.Length -gt $best.Root.Length)) { $best = [pscustomobject]@{ Part = $p; Root = $r } } } } }",
+		`foreach ($p in ${WINDOWS_PARTITIONS}) { foreach ($a in @($p.AccessPaths)) { if ($a -match '^[A-Za-z]:\\\\') { $r = if ($a.EndsWith('\\')) { $a } else { $a + '\\' }; if ($full.StartsWith($r, [System.StringComparison]::OrdinalIgnoreCase) -and (-not $best -or $r.Length -gt $best.Root.Length)) { $best = [pscustomobject]@{ Part = $p; Root = $r } } } } }`,
 		`if (-not $best) { $reason = 'Windows shows no local volume that holds ' + $full; ${unavailable} }`,
 		"$volumeRoot = $best.Root",
 		"$d = [System.IO.Path]::GetDirectoryName($full)",
 		`while ($d -and ($d + '\\').Length -gt $volumeRoot.Length) { if ([System.IO.File]::GetAttributes($d) -band [System.IO.FileAttributes]::ReparsePoint) { $reason = $d + ' is a link or another mounted folder'; ${unavailable} }; $d = [System.IO.Path]::GetDirectoryName($d) }`,
-		"$hostVolume = Get-Volume -Partition $best.Part",
-		`if ([string]$hostVolume.DriveType -ne 'Fixed' -or @('NTFS', 'ReFS') -notcontains [string]$hostVolume.FileSystemType) { $reason = 'it is on a ' + $hostVolume.FileSystemType + ' ' + $hostVolume.DriveType + ' volume'; ${unavailable} }`,
+		"$hostVolume = Get-CimAssociatedInstance -InputObject $best.Part -ResultClassName MSFT_Volume",
+		// Read through CIM, the drive type is its number (3 for a fixed drive); once the Storage module is loaded, its name.
+		"$driveType = @{ '2' = 'Removable'; '3' = 'Fixed'; '4' = 'Remote'; '5' = 'CD-ROM'; '6' = 'RAM Disk' }[[string]$hostVolume.DriveType]",
+		"if (-not $driveType) { $driveType = [string]$hostVolume.DriveType }",
+		`if ($driveType -ne 'Fixed' -or @('NTFS', 'ReFS') -notcontains [string]$hostVolume.FileSystem) { $reason = 'it is on a ' + $hostVolume.FileSystem + ' ' + $driveType + ' volume'; ${unavailable} }`,
 		// Nor `$target` itself, where it is there at all (a dangling link included; the probe's stand-in name isn't).
 		"$leaf = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue",
 		`if ($leaf -and ($leaf.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { $reason = $full + ' is a link'; ${unavailable} }`,
@@ -3540,9 +3550,36 @@ function windowsImageInUseError(mountPoint: string, imagePath: string, holders: 
 	});
 }
 
+/**
+ * Whether, for certain, no volume is mounted at the folder `mountPoint`, told without PowerShell from the folder's
+ * entry in the folder above it: a volume is mounted at a folder through a reparse point on that folder, and Windows
+ * lists a folder that has one as a link. A plain folder, or no folder there at all, has nothing mounted at it.
+ * `false` when that isn't certain: the folder is a reparse point (a volume mounted there, or a link), its entry can't
+ * be found by its name (a short 8.3 name) or read, or it is a drive's own folder.
+ */
+async function windowsNothingMountedAt(mountPoint: string): Promise<boolean> {
+	const folder = resolve(mountPoint.replace(/(?<=[^:\\/])[\\/]+$/u, ""));
+	const above = dirname(folder);
+	if (above === folder) return false;
+	const entries = await readdir(above, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) =>
+		error.code === "ENOENT" ? [] : undefined,
+	);
+	if (entries === undefined) return false;
+	const name = basename(folder).toLowerCase();
+	const matching = entries.filter((entry) => entry.name.toLowerCase() === name);
+	if (matching.length === 0) {
+		// Missing for certain, or listed under another name (a short 8.3 name): the entry itself tells, without following
+		// a reparse point on it, whose target may be gone while the entry is there.
+		return await lstat(folder).then(
+			() => false,
+			(error: NodeJS.ErrnoException) => error.code === "ENOENT",
+		);
+	}
+	return matching.length === 1 && matching[0]!.isDirectory() && !matching[0]!.isSymbolicLink();
+}
+
 /** PowerShell that sets `$part` to the partition whose access paths include the folder `$target`, or to nothing. */
-const WINDOWS_PARTITION_AT_TARGET =
-	"$part = Get-Partition | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $target }) } | Select-Object -First 1";
+const WINDOWS_PARTITION_AT_TARGET = `$part = ${WINDOWS_PARTITIONS} | Where-Object { $_.AccessPaths -and ($_.AccessPaths | Where-Object { $_.TrimEnd('\\') -ieq $target }) } | Select-Object -First 1`;
 
 /** PowerShell that prints `attached` or `detached` for the image `$img`; a missing file is detached. */
 const WINDOWS_IMAGE_ATTACHED =
@@ -3945,6 +3982,7 @@ function createWindowsMountController(): SnapshotMountController {
 		},
 
 		async mountedImagePath(mountPoint: string): Promise<string | undefined> {
+			if (await windowsNothingMountedAt(mountPoint)) return undefined;
 			const mp = psEscapeSingle(mountPoint.replace(/\\+$/u, ""));
 			// An error answers "can't tell" (exit 5), never "nothing is mounted there".
 			const script = [
@@ -3953,7 +3991,7 @@ function createWindowsMountController(): SnapshotMountController {
 				"try {",
 				`  ${WINDOWS_PARTITION_AT_TARGET}`,
 				`  if ($part) {`,
-				`    $disk = Get-Disk -Number $part.DiskNumber`,
+				`    $disk = Get-CimInstance -Namespace root/Microsoft/Windows/Storage -ClassName MSFT_Disk -Filter ('Number = ' + [uint32]$part.DiskNumber)`,
 				`    $img = if ($disk -and $disk.Location) { $disk.Location } else { '' }`,
 				`    if (-not $img) { $img = 'MOUNTED:' + $part.DiskNumber }`,
 				`    Write-Output $img`,

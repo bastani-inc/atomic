@@ -251,9 +251,8 @@ describe("saving a mounted Windows worktree through a shadow copy", () => {
 			/** Runs the cleanup with stand-ins for Windows' storage and shadow copy commands. */
 			const cleanup = (shadowVolume: string): string => {
 				const standIns = [
-					`function Get-Partition { @([pscustomobject]@{ Name = 'outer'; AccessPaths = @('${root.slice(0, 3)}', '\\\\?\\Volume{outer}\\') }, [pscustomobject]@{ Name = 'nested'; AccessPaths = @('${volumeFolder}\\', '\\\\?\\Volume{nested}\\') }) }`,
-					"function Get-Volume { param($Partition) [pscustomobject]@{ Path = ('\\\\?\\Volume{' + $Partition.Name + '}\\'); DriveType = 'Fixed'; FileSystemType = 'NTFS' } }",
-					`function Get-CimInstance { param($ClassName) [pscustomobject]@{ ID = '${id}'; VolumeName = '${shadowVolume}'; ClientAccessible = $true; NoWriters = $true } }`,
+					`function Get-CimInstance { param($Namespace, $ClassName, $Filter) if ($ClassName -eq 'MSFT_Partition') { @([pscustomobject]@{ Name = 'outer'; AccessPaths = @('${root.slice(0, 3)}', '\\\\?\\Volume{outer}\\') }, [pscustomobject]@{ Name = 'nested'; AccessPaths = @('${volumeFolder}\\', '\\\\?\\Volume{nested}\\') }) } else { [pscustomobject]@{ ID = '${id}'; VolumeName = '${shadowVolume}'; ClientAccessible = $true; NoWriters = $true } } }`,
+					"function Get-CimAssociatedInstance { param($InputObject, $ResultClassName) [pscustomobject]@{ Path = ('\\\\?\\Volume{' + $InputObject.Name + '}\\'); DriveType = 3; FileSystem = 'NTFS' } }",
 					"function Remove-CimInstance { process { } }",
 				].join("; ");
 				const res = spawnSync(

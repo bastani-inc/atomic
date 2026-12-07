@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -77,6 +86,16 @@ function world(): World {
 	cleanups.push(() => standIn.dispose());
 	cleanups.push(installPowerShellShim(standIn));
 	return { dir, image, mountPoint, standIn, controller: createDefaultMountController("win32") };
+}
+
+/**
+ * Makes `w.mountPoint` a link to another folder. On Windows a folder with a volume mounted at it is a reparse point, and
+ * the controller asks Windows' storage what is mounted at a folder only then; a link is a reparse point here too.
+ */
+function asMountedFolder(w: World): void {
+	rmSync(w.mountPoint, { recursive: true });
+	mkdirSync(join(w.dir, "volume"));
+	symlinkSync(join(w.dir, "volume"), w.mountPoint, "dir");
 }
 
 function dataGuid(identity: VhdxIdentity): string {
@@ -739,6 +758,7 @@ controllerTest("the current folder of a process inside a worktree the Windows co
 controllerTest("what the built-in Windows controller says is mounted and attached", () => {
 	test("names the image whose volume a folder shows, with or without a trailing backslash", async () => {
 		const w = world();
+		asMountedFolder(w);
 		w.standIn.update((model) => knowImage(model, w.image, "{P3}", { folder: w.mountPoint }));
 
 		assert.equal(await w.controller.mountedImagePath!(w.mountPoint), w.image);
@@ -748,6 +768,7 @@ controllerTest("what the built-in Windows controller says is mounted and attache
 
 	test("names the disk when the folder shows a disk that isn't an image", async () => {
 		const w = world();
+		asMountedFolder(w);
 		w.standIn.update((model) => {
 			const disk = imageDisk(4, "", "{P4}", OTHER_VOLUME);
 			disk.partitions[1]?.AccessPaths.push(`${w.mountPoint}\\`);
@@ -767,6 +788,7 @@ controllerTest("what the built-in Windows controller says is mounted and attache
 
 	test("says it can't tell, and why, when Windows doesn't answer", async () => {
 		const w = world();
+		asMountedFolder(w);
 		w.standIn.update((model) => {
 			model.fail["Get-Partition"] = "The service is unavailable.";
 		});
