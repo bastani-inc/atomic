@@ -146,10 +146,18 @@ describe("a cold wake admits a base image only when every byte hashes to its rec
 		const store = await openStore(sandbox);
 		const coldCache = join(sandbox.root, "victim-bases");
 
-		await assert.rejects(
-			ensureLocalBaseImage(store, poisoned, { baseCacheDir: coldCache }),
-			isCorrupt(/is not the image /),
-		);
+		await assert.rejects(ensureLocalBaseImage(store, poisoned, { baseCacheDir: coldCache }), (error) => {
+			assert.ok(isSnapshotError(error));
+			assert.equal(error.code, "corrupt");
+			assert.equal(
+				error.message,
+				`Materialized base "${poisoned.baseId}" is not the image this snapshot's copy of its base record names ` +
+					`(16777216 bytes with SHA-256 ${otherRawSha256}): the base object or that copy is damaged. The stored ` +
+					`record "bases/${poisoned.baseId}.json" isn't read here, so deleting it or preparing the base again ` +
+					"doesn't change this.",
+			);
+			return true;
+		});
 		assert.deepEqual(cacheEntries(baseCacheDirForStore(coldCache, store.url)), []);
 	});
 
@@ -264,6 +272,30 @@ describe("a cold wake admits a base image only when every byte hashes to its rec
 		assert.equal(await fileSha256(fromRecord.localBasePath), prepared.base.rawSha256);
 	});
 
+	test("a save of a worktree on such a base records the base's segment states in its manifest", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-segments-");
+		const mock = createMockMount();
+		const imageSizeBytes = GIB + 4 * 1024 * 1024;
+		const snapshots = snapshotSettings(sandbox, mock.controller, { imageSizeBytes });
+		const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareSnapshotBase({ imageSizeBytes, ...common });
+		const mount = sandbox.mount("a");
+		const init = await initSnapshotWorktree({
+			cwd: mount,
+			baseId: prepared.base.baseId,
+			chain: "segments",
+			...common,
+		});
+		writeImageBlock(init.imagePath, 4096 * 4, 0xaa);
+		const saved = await saveSnapshot({ cwd: mount, chain: "segments", ...common });
+		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		const manifest = JSON.parse(
+			readFileSync(join(sandbox.storeDir, "manifests", `${saved.snapshotId}.json`), "utf8"),
+		) as { base: { rawSha256SegmentStates?: string[] } };
+		assert.equal(manifest.base.rawSha256SegmentStates?.length, 1);
+		assert.deepEqual(manifest.base.rawSha256SegmentStates, prepared.base.rawSha256SegmentStates);
+	});
+
 	test("a record with segment states that don't fit its size is refused before anything is downloaded", async () => {
 		const sandbox = createSnapshotSandbox("atomic-base-states-");
 		const mock = createMockMount();
@@ -303,6 +335,7 @@ describe("recorded segment states", () => {
 	const states = (count: number) => Array.from({ length: count }, (_, i) => i.toString(16).padStart(64, "0"));
 
 	test("are one per whole GiB before the image's end, up to 1023 for a 1 TiB image", () => {
+		assert.equal(invalidBaseRefField(record(0, [])), undefined);
 		assert.equal(invalidBaseRefField(record(GIB)), undefined);
 		assert.equal(invalidBaseRefField(record(GIB, [])), undefined);
 		assert.equal(invalidBaseRefField(record(GIB + 4096, states(1))), undefined);
@@ -332,6 +365,12 @@ describe("recorded segment states", () => {
 		assert.equal(
 			invalidBaseRefField({ ...record(20 * GIB), rawSha256SegmentStates: "0".repeat(64) as never }),
 			"rawSha256SegmentStates is not a list",
+		);
+		const nested: unknown[] = states(19);
+		nested[3] = ["0".repeat(64)];
+		assert.equal(
+			invalidBaseRefField(record(20 * GIB, nested as string[])),
+			"rawSha256SegmentStates holds a value that is not 64 lowercase hex characters",
 		);
 	});
 });
