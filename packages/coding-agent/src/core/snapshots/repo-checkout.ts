@@ -9,7 +9,9 @@
 
 import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { quoteShellWord } from "../../utils/shell-word.ts";
 import { isWindowsChangedOrReservedName } from "../../utils/windows-file-names.js";
+import { type SnapshotCallerSurface, snapshotOptionWords } from "../snapshot-storage/errors.js";
 import { type CommandResult, runCommandAsync } from "./image-platform.js";
 import { SnapshotError } from "./types.js";
 
@@ -25,6 +27,8 @@ export interface CheckoutBaseRepositoryOptions {
 	readonly originUrl: string | undefined;
 	/** Branch, tag or commit to check out; defaults to the remote's default branch. */
 	readonly ref?: string;
+	/** The surface whose name for `ref` an error's advice uses; the SDK's when unset. */
+	readonly surface?: SnapshotCallerSurface;
 	readonly env?: NodeJS.ProcessEnv;
 	readonly signal?: AbortSignal;
 }
@@ -260,6 +264,9 @@ function carriesCredentials(repoUrl: string): boolean {
 	return /::|:\/\/|@|[?#]/u.test(repoUrl);
 }
 
+/** The line of `git ls-remote --symref <url> HEAD` that gives the commit HEAD names. */
+const HEAD_COMMIT_LINE = /^([0-9a-f]{40,64})\s+HEAD$/mu;
+
 /** Whether `value` holds a character Git can't take in an argument, such as NUL or a line break. */
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/u;
 
@@ -366,7 +373,7 @@ export async function checkoutBaseRepository(
 	if (options.originUrl) await gitOrThrow(["remote", "add", "origin", options.originUrl], fetchWhat);
 	const remoteHead = await gitOrThrow(["ls-remote", "--symref", options.repoUrl, "HEAD"], fetchWhat, env, true);
 	const defaultBranch = remoteHead.stdout.match(/^ref: refs\/heads\/(\S+)\s+HEAD$/mu)?.[1];
-	const detachedRemoteHead = remoteHead.stdout.match(/^([0-9a-f]{40,64})\s+HEAD$/mu)?.[1];
+	const detachedRemoteHead = remoteHead.stdout.match(HEAD_COMMIT_LINE)?.[1];
 	await gitOrThrow(
 		["fetch", "--quiet", options.repoUrl, "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*"],
 		fetchWhat,
@@ -382,6 +389,87 @@ export async function checkoutBaseRepository(
 			if (commit) branch = defaultBranch;
 		}
 		if (!commit && detachedRemoteHead) commit = await resolveCommit(detachedRemoteHead);
+		if (!commit && detachedRemoteHead) {
+			// No branch or tag holds the commit HEAD named (a detached HEAD can name any commit): fetch HEAD itself.
+			const fetched = await git(["fetch", "--quiet", options.repoUrl, "HEAD"], fetchEnv);
+			if (fetched.exitCode === 0) commit = await resolveCommit("FETCH_HEAD");
+			if (!commit) {
+				// The remote is listed again: only a HEAD that names another commit, or none, now says it changed.
+				const listedAgain = await git(["ls-remote", "--symref", options.repoUrl, "HEAD"]);
+				if (listedAgain.exitCode === 0 && listedAgain.stdout.match(HEAD_COMMIT_LINE)?.[1] !== detachedRemoteHead) {
+					const what = defaultBranch ? "default branch" : "HEAD";
+					throw new SnapshotError({
+						code: "io",
+						message: `The ${what} of ${displayedUrl ? `"${displayedUrl}"` : "the base repository"} changed while Atomic fetched it. Nothing was checked out. Run the command again.`,
+						retryable: true,
+					});
+				}
+				throw new SnapshotError({
+					code: "io",
+					message: `${fetchWhat}: ${detail(fetched, true)}`,
+					retryable: false,
+				});
+			}
+		}
+		if (!commit) {
+			// HEAD names no commit. Without a branch or tag the remote is empty; with them, it names a branch it doesn't have.
+			const listed = await gitOrThrow(
+				["for-each-ref", "--format=%(refname)", "refs/remotes/origin/", "refs/tags/"],
+				`Failed to list the branches and tags of the base repository in "${options.dir}"`,
+			);
+			const refs = listed.stdout.split("\n").filter(Boolean);
+			const named = (prefix: string): string[] =>
+				refs.filter((ref) => ref.startsWith(prefix)).map((ref) => ref.slice(prefix.length));
+			const branches = named("refs/remotes/origin/");
+			const tags = named("refs/tags/");
+			if (branches.length > 0 || tags.length > 0) {
+				// The example is one the caller can pass as the ref and that checks out a commit the way that ref would: a
+				// branch Git can check out as a branch, or a tag no branch of that name, checking out a commit, takes first.
+				const usable = async (name: string, isBranch: boolean): Promise<boolean> => {
+					if (name.startsWith("-")) return false;
+					if (isBranch) {
+						const valid = await git(["check-ref-format", "--branch", name]);
+						return valid.exitCode === 0 && (await resolveCommit(`refs/remotes/origin/${name}`)) !== undefined;
+					}
+					return (
+						(await resolveCommit(`refs/remotes/origin/${name}`)) === undefined &&
+						(await resolveCommit(`refs/tags/${name}`)) !== undefined
+					);
+				};
+				let example: string | undefined;
+				for (const [name, isBranch] of [
+					...(branches.includes("main") ? [["main", true] as const] : []),
+					...branches.map((name) => [name, true] as const),
+					...tags.map((name) => [name, false] as const),
+				]) {
+					if (await usable(name, isBranch)) {
+						example = name;
+						break;
+					}
+				}
+				const surface = options.surface ?? "sdk";
+				const ref = snapshotOptionWords(surface).ref;
+				const cli = surface === "cli";
+				const suchAs =
+					example === undefined
+						? ""
+						: `, such as ${cli ? `${ref} ${quoteShellWord(example)}` : JSON.stringify(example)}`;
+				const advice =
+					ref === undefined
+						? ""
+						: cli
+							? ` Pass ${ref} with the branch, tag or commit to check out${suchAs}.`
+							: ` Pass the branch, tag or commit to check out as ${ref}${suchAs}.`;
+				throw new SnapshotError({
+					code: "io",
+					message:
+						`${displayedUrl ? `The base repository "${displayedUrl}"` : "The base repository"} has ` +
+						`${branches.length > 0 ? "branches" : "tags"}, but its default branch (HEAD) names a branch it doesn't ` +
+						`have, so Atomic can't tell what to check out. Nothing was checked out.${advice}`,
+					retryable: false,
+				});
+			}
+		}
 	} else {
 		commit = await resolveCommit(`refs/remotes/origin/${options.ref}`);
 		if (commit) branch = options.ref;

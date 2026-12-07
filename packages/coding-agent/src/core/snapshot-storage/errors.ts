@@ -255,6 +255,8 @@ export interface SnapshotOptionWords {
 	readonly baseStorage: string;
 	/** Prepare a worktree from a base again, replacing its image. */
 	readonly initAgain: string;
+	/** The branch, tag or commit a new base checks out; unset where the surface can't prepare a base. */
+	readonly ref?: string;
 }
 
 interface StorageSurface {
@@ -318,6 +320,7 @@ const STORAGE_SURFACES: Readonly<Record<SnapshotConfigSource, StorageSurface>> =
 			baseId: "--base <baseId>",
 			baseStorage: "snapshots.baseStorage (or --base-storage)",
 			initAgain: "run init again with --force",
+			ref: "--ref",
 		},
 	},
 	sdk: {
@@ -332,6 +335,7 @@ const STORAGE_SURFACES: Readonly<Record<SnapshotConfigSource, StorageSurface>> =
 			baseId: "`baseId`",
 			baseStorage: "the SDK option snapshots.baseStorage (or snapshots.baseStorage in settings.json)",
 			initAgain: "call initSnapshotWorktree again with `force: true`",
+			ref: "`ref`",
 			...SHARED_OPTION_WORDS,
 		},
 	},
