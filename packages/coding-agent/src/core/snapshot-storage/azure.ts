@@ -37,6 +37,7 @@ import { HostCredentialManager } from "./credentials.js";
 import {
 	clockSkewError,
 	describeSnapshotStorageOperation,
+	isClockSkewError,
 	knownRejectionCode,
 	refusalCause,
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
@@ -348,6 +349,8 @@ function isExpiredAuthAzureError(error: unknown, credManager?: HostCredentialMan
 	const err = error as AzureHttpError | undefined;
 	const status = err?.statusCode;
 	if (status !== 401 && status !== 403) return false;
+	// A refusal for this machine's clock is not the credential's: reading the credential again can't help.
+	if (isClockSkewAzureError(error)) return false;
 	if (status === 401) return true;
 	if (isInvalidSasAzureError(error)) return false;
 	if (isExplicitlyExpiredAzureError(error)) return true;
@@ -1897,7 +1900,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 	 * A refused HEAD answer has no body, so an `AuthenticationFailed` refusal, or one with no code, can't say whether a
 	 * SAS was tampered with, expired, or lacks a permission. One ranged GET of the same blob, sent once and with its body
 	 * released, gets the answer with its body; its error replaces the HEAD's only when it names a credential or storage
-	 * cause, and the caller's cancellation stands. A refusal Azure already named, such as the firewall's
+	 * cause or this machine's clock, and the caller's cancellation stands. A refusal Azure already named, such as the firewall's
 	 * `AuthorizationFailure`, is never probed.
 	 */
 	private async explainHeadRefusal(
@@ -1922,7 +1925,10 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				{ headers: { "x-ms-range": "bytes=0-0" }, signal, singleAttempt: true },
 			);
 		} catch (explained) {
-			if (explained instanceof SnapshotStoreError && HEAD_REFUSAL_EXPLAINED_CODES.has(explained.code))
+			if (
+				explained instanceof SnapshotStoreError &&
+				(HEAD_REFUSAL_EXPLAINED_CODES.has(explained.code) || isClockSkewError(explained))
+			)
 				throw explained;
 		}
 		throw error;

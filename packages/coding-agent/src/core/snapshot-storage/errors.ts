@@ -127,8 +127,16 @@ export function clockSkewError(init: {
 			`storage server's (${init.errorCode})`,
 		hint: "Set this machine's clock right or turn on its time sync (NTP), then run the command again.",
 		retryable: false,
-		cause: refusalCause(init.service, init.statusCode, init.errorCode),
+		cause: refusalCause(init.service, init.statusCode, init.errorCode, { clockSkew: true }),
 	});
+}
+
+/** Whether `error` is the refusal `clockSkewError` makes: the storage refused a request for this machine's clock. */
+export function isClockSkewError(error: unknown): boolean {
+	return (
+		error instanceof SnapshotStoreError &&
+		(error.cause as { readonly clockSkew?: unknown } | undefined)?.clockSkew === true
+	);
 }
 
 /**

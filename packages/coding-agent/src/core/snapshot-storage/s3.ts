@@ -32,6 +32,7 @@ import { HostCredentialManager } from "./credentials.js";
 import {
 	clockSkewError,
 	describeSnapshotStorageOperation,
+	isClockSkewError,
 	isS3StorageFullAnswer,
 	knownRejectionCode,
 	refusalCause,
@@ -352,6 +353,8 @@ function isExpiredAuthS3Error(error: unknown, credManager?: HostCredentialManage
 	const err = error as S3HttpError | undefined;
 	const status = err?.statusCode;
 	if (status !== 401 && status !== 403) return false;
+	// A refusal for this machine's clock is not the credential's: reading the credential again can't help.
+	if (err?.errorCode === "RequestTimeTooSkewed") return false;
 	if (status === 401) return true;
 	const code = (err?.errorCode ?? "").toLowerCase();
 	const msg = String(err?.message ?? "").toLowerCase();
@@ -3015,7 +3018,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 	/**
 	 * A refused HEAD answer has no body, so it can't say whether the signature or a permission is wrong. One ranged GET
 	 * of the same object, sent once and with its body released, gets the answer with its code; its error replaces the
-	 * HEAD's only when it names a credential or storage cause, and the caller's cancellation stands. Presigned requests
+	 * HEAD's only when it names a credential or storage cause or this machine's clock, and the caller's cancellation stands. Presigned requests
 	 * aren't probed: each URL is signed for one method.
 	 */
 	private async explainHeadRefusal(
@@ -3043,7 +3046,8 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				(explained.code === "aborted" ||
 					explained.code === "credentials-invalid" ||
 					explained.code === "credentials-expired" ||
-					explained.code === "storage-not-found")
+					explained.code === "storage-not-found" ||
+					isClockSkewError(explained))
 			) {
 				throw explained;
 			}

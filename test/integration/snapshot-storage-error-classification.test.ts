@@ -9,7 +9,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
-import { afterEach, describe, it } from "vitest";
+import { afterEach, describe, it, vi } from "vitest";
 import {
 	describeSnapshotStorageOperation,
 	refusalCause,
@@ -20,6 +20,7 @@ import {
 	loadOptionalCloudAuthPackage,
 	openSnapshotObjectStore,
 	S3_MIN_MULTIPART_PART_BYTES,
+	type SnapshotCredential,
 	SnapshotStoreError,
 	sha256Bytes,
 	validateHostCredential,
@@ -416,6 +417,29 @@ describe("snapshot storage error classification", () => {
 				["HEAD", "GET"],
 			);
 			await store.close();
+		});
+
+		it("explains a refused HEAD whose GET says this machine's clock is off, and only that rejection", async () => {
+			for (const [status, code, expected] of [
+				[403, "RequestTimeTooSkewed", "request-rejected"],
+				[400, "InvalidRequest", "access-denied"],
+			] as const) {
+				const srv = await refusedHeadServer((_req, res) => {
+					res.writeHead(status, { "content-type": "application/xml" });
+					res.end(`<Error><Code>${code}</Code><Message>unused</Message></Error>`);
+				});
+				closers.push(srv.close);
+				const store = await openS3(srv.url);
+				const refusal = await rejection(() => store.head("manifests/a.json"));
+				assert.ok(isStoreError(expected, false)(refusal), shown(refusal));
+				if (expected === "request-rejected") {
+					assert.match(
+						(refusal as Error).message,
+						/because this machine's clock is too far from the storage server's \(RequestTimeTooSkewed\)/u,
+					);
+				}
+				await store.close();
+			}
 		});
 
 		it("explains a refused HEAD with one GET only, releases a GET that succeeds, and keeps a cancellation", async () => {
@@ -1233,6 +1257,41 @@ describe("snapshot storage error classification", () => {
 			await store.close();
 		});
 
+		it("says this machine's clock is off when Azure's AuthenticationErrorDetail says the request date is too old, on a GET and a refused HEAD", async () => {
+			const skewed =
+				'<?xml version="1.0" encoding="utf-8"?><Error><Code>AuthenticationFailed</Code><Message>Server failed to authenticate the request. Make sure the value of Authorization header is formed correctly including the signature.</Message><AuthenticationErrorDetail>Request date header too old: \'Mon, 07 Dec 2026 12:00:00 GMT\'</AuthenticationErrorDetail></Error>';
+			const srv = await refusedHeadServer((_req, res) => {
+				res.writeHead(403, { "content-type": "application/xml", "x-ms-error-code": "AuthenticationFailed" });
+				res.end(skewed);
+			}, "AuthenticationFailed");
+			closers.push(srv.close);
+			const store = await openAzure(srv.url);
+			const expected = {
+				code: "request-rejected",
+				retryable: false,
+				statusCode: 403,
+				summary: `Azure Blob Storage refused the request while reading ${target} because this machine's clock is too far from the storage server's (AuthenticationFailed)`,
+				hint: "Set this machine's clock right or turn on its time sync (NTP), then run the command again.",
+				cause: {
+					message: "Azure Blob Storage answered HTTP 403 AuthenticationFailed",
+					statusCode: 403,
+					errorCode: "AuthenticationFailed",
+				},
+			};
+			const read = described(await rejection(() => store.get("manifests/a.json")));
+			for (const [field, value] of Object.entries(expected)) {
+				assert.deepEqual(read[field as keyof typeof read], value, `get: ${field}`);
+			}
+			const head = await rejection(() => store.head("manifests/a.json"));
+			assert.ok(isStoreError("request-rejected", false)(head), shown(head));
+			assert.doesNotMatch(
+				shown(head),
+				/Request date header|Server failed to authenticate/u,
+				"Azure's own text stays out",
+			);
+			await store.close();
+		});
+
 		it("keeps Azure's authentication detail out of a refusal and an expiry, and their causes", async () => {
 			const detailed = (code: string, message: string, detail: string) =>
 				startHttpServer(async (req, res) => {
@@ -1365,22 +1424,6 @@ describe("snapshot storage error classification", () => {
 						statusCode: 403,
 						summary: `Azure rejected the host-supplied SAS as invalid while reading ${target}`,
 						hint: "The SAS signature or fields are wrong, so refreshing the same SAS won't help; mint a new SAS for this prefix.",
-						cause: {
-							message: "Azure Blob Storage answered HTTP 403 AuthenticationFailed",
-							statusCode: 403,
-							errorCode: "AuthenticationFailed",
-						},
-					},
-				],
-				[
-					"a request dated too far from the server's clock",
-					answer(403, "AuthenticationFailed", "Request date header too old: 'Mon, 07 Dec 2026 12:00:00 GMT'"),
-					{
-						code: "request-rejected",
-						retryable: false,
-						statusCode: 403,
-						summary: `Azure Blob Storage refused the request while reading ${target} because this machine's clock is too far from the storage server's (AuthenticationFailed)`,
-						hint: "Set this machine's clock right or turn on its time sync (NTP), then run the command again.",
 						cause: {
 							message: "Azure Blob Storage answered HTTP 403 AuthenticationFailed",
 							statusCode: 403,
@@ -2052,4 +2095,66 @@ describe("snapshot storage error classification", () => {
 			}
 		});
 	});
+});
+
+describe("a refusal for this machine's clock while a host credential expires", () => {
+	it.each(["S3", "Azure"] as const)(
+		"%s's clock refusal stands, with the credential read once, though the credential's expiry passed during the request",
+		async (service) => {
+			const azure = service === "Azure";
+			const expiresAt = "2030-01-01T00:00:00Z";
+			const expiry = Date.parse(expiresAt);
+			let now = expiry - 10 * 60_000;
+			let requests = 0;
+			const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+			const srv = await startHttpServer(async (req, res) => {
+				await drain(req);
+				requests += 1;
+				now = expiry + 1;
+				res.writeHead(
+					403,
+					azure
+						? { "x-ms-error-code": "AuthenticationFailed", "content-type": "application/xml" }
+						: { "content-type": "application/xml" },
+				);
+				res.end(
+					azure
+						? "<Error><Code>AuthenticationFailed</Code><Message>Server failed to authenticate the request.</Message><AuthenticationErrorDetail>Request date header too old</AuthenticationErrorDetail></Error>"
+						: "<Error><Code>RequestTimeTooSkewed</Code><Message>The difference between the request time and the current time is too large.</Message></Error>",
+				);
+			});
+			const credential = vi.fn(
+				async (): Promise<SnapshotCredential> =>
+					azure
+						? { type: "azure-sas", sas: "sv=2025-01-05&se=2030-01-01T00%3A00%3A00Z&sp=rcw&sig=OK", expiresAt }
+						: { type: "aws-session", accessKeyId: "testkey", secretAccessKey: "testsecret", expiresAt },
+			);
+			const store = azure
+				? await openSnapshotObjectStore({
+						url: "az://devstoreaccount1/snapshots/prefix",
+						azure: { endpoint: srv.url },
+						credential,
+					})
+				: await openSnapshotObjectStore({
+						url: "s3://classified-bucket/prefix",
+						s3: { endpoint: srv.url, region: "us-east-1", forcePathStyle: true },
+						credential,
+					});
+			let refusal: unknown;
+			try {
+				refusal = await rejection(() => store.get("manifests/a.json"));
+			} finally {
+				await store.close();
+				clock.mockRestore();
+				await srv.close();
+			}
+			assert.ok(isStoreError("request-rejected", false)(refusal), shown(refusal));
+			assert.match(
+				(refusal as SnapshotStoreError).summary,
+				/this machine's clock is too far from the storage server's/u,
+			);
+			assert.equal(requests, 1);
+			assert.equal(credential.mock.calls.length, 1);
+		},
+	);
 });
