@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, test, vi } from "vitest";
 import { BROKER_CONNECT_TIMEOUT_MS } from "../../packages/intercom/broker/client.js";
@@ -71,10 +72,14 @@ test(
 			// other session goes on asking for the id until its own claim gives up, which can outlast what the returning
 			// session's registration waits for that write: its answer does not wait for that.
 			await vi.waitFor(() => assert.ok(existsSync(`${marker}.contended`)), WAIT);
-			writeFileSync(`${marker}.resume`, "");
+			// Written off this thread, so a slow file system holds neither the client's own wait nor this measure of it.
+			const resumed = writeFile(`${marker}.resume`, "");
+			resumed.catch(() => {});
 
 			const back = await returning;
-			assert.ok(performance.now() - started < BROKER_CONNECT_TIMEOUT_MS, "answered within its client's own wait");
+			const answeredMs = performance.now() - started;
+			await resumed;
+			assert.ok(answeredMs < BROKER_CONNECT_TIMEOUT_MS, "answered within its client's own wait");
 			assert.equal(back.sessionId, id);
 			writeFileSync(`${marker}.allow-fresh`, "");
 			const other = await asking;
