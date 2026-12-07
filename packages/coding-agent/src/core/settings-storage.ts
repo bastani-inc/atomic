@@ -94,15 +94,16 @@ function privateAgentFolder(scope: SettingsScope): { recursive: true; mode?: num
 	return scope === "global" ? { recursive: true, mode: 0o700 } : { recursive: true };
 }
 
-/**
- * A settings file a read takes without the write lock. Saves lock the primary file's path, also when it is a link, so a
- * layer at that path looks for that lock; another layer is never saved, and its lock is never held.
- */
-function settingsFileForRead(readPath: string, primaryPath: string): ReplacedFile {
-	const lockedPath = readPath === normalizePath(primaryPath) ? primaryPath : readPath;
+/** Whether the layer at `readPath` is the primary settings file at `primaryPath`, the one this storage saves. */
+function isPrimary(readPath: string, primaryPath: string): boolean {
+	return readPath === normalizePath(primaryPath);
+}
+
+/** The primary settings file a read takes without the write lock: saves lock its path, also when it is a link. */
+function primarySettingsFileForRead(primaryPath: string, readPath: string): ReplacedFile {
 	return {
 		path: readPath,
-		lockPath: `${lockedPath}.lock`,
+		lockPath: `${primaryPath}.lock`,
 		lockStaleMs: SETTINGS_LOCK_STALE_MS,
 		isMissing: (error) => error.code === "ENOENT" || error.code === "ENOTDIR",
 	};
@@ -513,15 +514,19 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 	readLayers(scope: SettingsScope): SettingsLayer[] {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 		const readPaths = scope === "global" ? this.globalReadPaths : this.projectReadPaths;
-		const read = () => {
+		// Without the lock, a read of the primary file waits for a save of it in progress; under the lock none can be.
+		const read = (unlocked: boolean) => {
 			const layers: SettingsLayer[] = [];
 			for (const readPath of readPaths) {
-				const content = readReplacedFileSync(settingsFileForRead(readPath, path));
+				const content =
+					unlocked && isPrimary(readPath, path)
+						? readReplacedFileSync(primarySettingsFileForRead(path, readPath))
+						: contentIfPresent(readPath);
 				if (content !== undefined) layers.push({ path: readPath, content });
 			}
 			return layers;
 		};
-		const layers = read();
+		const layers = read(true);
 		if (layers.every(({ content }) => parsesAsJson(content)) || !existsSync(path))
 			return this.rememberLayers(scope, layers);
 		let release: () => void;
@@ -531,7 +536,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 			return this.rememberLayers(scope, layers);
 		}
 		try {
-			return this.rememberLayers(scope, read());
+			return this.rememberLayers(scope, read(false));
 		} finally {
 			releaseLockSync(release, path);
 		}
@@ -540,15 +545,18 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 	async readLayersAsync(scope: SettingsScope): Promise<SettingsLayer[]> {
 		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 		const readPaths = scope === "global" ? this.globalReadPaths : this.projectReadPaths;
-		const read = async () => {
+		const read = async (unlocked: boolean) => {
 			const layers: SettingsLayer[] = [];
 			for (const readPath of readPaths) {
-				const content = await readReplacedFile(settingsFileForRead(readPath, path));
+				const content =
+					unlocked && isPrimary(readPath, path)
+						? await readReplacedFile(primarySettingsFileForRead(path, readPath))
+						: await readIfPresent(readPath);
 				if (content !== undefined) layers.push({ path: readPath, content });
 			}
 			return layers;
 		};
-		const layers = await read();
+		const layers = await read(true);
 		if (layers.every(({ content }) => parsesAsJson(content)) || !(await pathExists(path)))
 			return this.rememberLayers(scope, layers);
 		return inLockTurn(path, async () => {
@@ -559,7 +567,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 				return this.rememberLayers(scope, layers);
 			}
 			try {
-				return this.rememberLayers(scope, await read());
+				return this.rememberLayers(scope, await read(false));
 			} finally {
 				await releaseLock(release, path);
 			}

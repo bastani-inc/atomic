@@ -22,6 +22,10 @@ import {
 	type ReplacedFileAsync,
 	readReplacedFile,
 	readReplacedFileSync,
+	replacedFileReadDeadline,
+	type SaveLock,
+	type SaveLockAsync,
+	whileSavingAsync,
 } from "./replaced-file-read.ts";
 
 export type LockResult<T> = {
@@ -111,53 +115,61 @@ async function resolveExistingAuthPathAsync(path: string): Promise<string> {
 	}
 }
 
-/**
- * An auth file a read takes without its lock. A save locks the file's real path, so a read that finds it missing
- * looks for that lock: a link's target when the file is a link that names nothing during the save.
- */
-function authFileForRead(path: string): ReplacedFile {
-	return {
-		path,
-		lockPath: () => `${authReadLockPath(path)}.lock`,
-		lockStaleMs: AUTH_FILE_LOCK_STALE_MS,
-		// As before: a file the process cannot see, such as one in an unreadable folder, is not there (#3620).
-		isMissing: () => !existsSync(path),
-	};
+/** How many links a path to an auth file may pass through before finding its lock fails, as for realpath. */
+const AUTH_LINK_HOPS = 40;
+
+function tooManyAuthLinks(path: string): Error {
+	return Object.assign(new Error(`ELOOP: too many symbolic links encountered, ${path}`), { code: "ELOOP", path });
 }
 
-function authReadLockPath(path: string): string {
-	try {
-		return resolveAuthLockPath(path);
-	} catch {
-		try {
-			const target = resolve(dirname(path), readlinkSync(path));
-			return join(realPathSync(dirname(target)), basename(target));
-		} catch {
-			return path;
-		}
+/**
+ * Where the auth file `path` names is, following its links even when the file they name is missing: a save on Windows
+ * leaves it missing for a moment (#4952). Its folder is resolved as {@link resolveAuthLockPath} resolves it.
+ */
+function authFileTarget(path: string): string {
+	let pending = path;
+	for (let hop = 0; ; hop++) {
+		const stats = lstatSync(pending, { throwIfNoEntry: false });
+		if (stats === undefined || !stats.isSymbolicLink())
+			return join(realPathSync(dirname(pending)), basename(pending));
+		if (hop === AUTH_LINK_HOPS) throw tooManyAuthLinks(path);
+		pending = resolve(dirname(pending), readlinkSync(pending));
 	}
+}
+
+async function authFileTargetAsync(path: string): Promise<string> {
+	let pending = path;
+	for (let hop = 0; ; hop++) {
+		const stats = await lstat(pending).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return undefined;
+			throw error;
+		});
+		if (stats === undefined || !stats.isSymbolicLink())
+			return join(await realPathAsync(dirname(pending)), basename(pending));
+		if (hop === AUTH_LINK_HOPS) throw tooManyAuthLinks(path);
+		pending = resolve(dirname(pending), await readlink(pending));
+	}
+}
+
+/** The lock a save of the auth file `path` holds: the one beside the file its links name. */
+function authSaveLock(path: string): SaveLock {
+	return { lockPath: () => `${authFileTarget(path)}.lock`, lockStaleMs: AUTH_FILE_LOCK_STALE_MS };
+}
+
+function authSaveLockAsync(path: string): SaveLockAsync {
+	return { lockPath: async () => `${await authFileTargetAsync(path)}.lock`, lockStaleMs: AUTH_FILE_LOCK_STALE_MS };
+}
+
+/**
+ * An auth file a read takes without its lock (#4952). A file the process cannot see, such as one in an unreadable
+ * folder, is not there, as before (#3620).
+ */
+function authFileForRead(path: string): ReplacedFile {
+	return { path, ...authSaveLock(path), isMissing: () => !existsSync(path) };
 }
 
 function authFileForReadAsync(path: string): ReplacedFileAsync {
-	return {
-		path,
-		lockPath: async () => `${await authReadLockPathAsync(path)}.lock`,
-		lockStaleMs: AUTH_FILE_LOCK_STALE_MS,
-		isMissing: async () => !(await pathExists(path)),
-	};
-}
-
-async function authReadLockPathAsync(path: string): Promise<string> {
-	try {
-		return await resolveAuthLockPathAsync(path);
-	} catch {
-		try {
-			const target = resolve(dirname(path), await readlink(path));
-			return join(await realPathAsync(dirname(target)), basename(target));
-		} catch {
-			return path;
-		}
-	}
+	return { path, ...authSaveLockAsync(path), isMissing: async () => !(await pathExists(path)) };
 }
 
 /**
@@ -272,8 +284,15 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 		signal?: AbortSignal,
 	): Promise<LockResult<Credential | undefined>> {
 		await this.ensureParentDirAsync();
-		// The provider id is not a credential: its digest only names the provider's lock file beside auth.json.
-		const providerPath = `${await resolveAuthLockPathAsync(this.authPath)}.${createHash("sha256").update(provider).digest("hex")}`;
+		// The provider id is not a credential: its digest only names the provider's lock file beside auth.json. Reached
+		// through a link, auth.json can be missing while another process saves it: the path waits for that save (#4952).
+		const authLockPath = await whileSavingAsync(
+			() => resolveAuthLockPathAsync(this.authPath),
+			(error) => (error as NodeJS.ErrnoException).code === "ENOENT",
+			authSaveLockAsync(this.authPath),
+			replacedFileReadDeadline(),
+		);
+		const providerPath = `${authLockPath}.${createHash("sha256").update(provider).digest("hex")}`;
 		let compromised: Error | undefined;
 		const release = await this.acquireProviderLock(
 			providerPath,
@@ -294,6 +313,9 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 			const originalData = JSON.parse(
 				(await this.readMergedAuthAsync({ unlocked: true })) ?? "{}",
 			) as AuthStorageData;
+			// The read may have waited for that save: the provider lock and the caller may have changed meanwhile.
+			signal?.throwIfAborted();
+			if (compromised) throw compromised;
 			const original = JSON.stringify(originalData[provider]);
 			const next = await fn(originalData[provider]);
 			// Even when another process took over the provider lock meanwhile, `next` may be a token rotation the
@@ -425,10 +447,11 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 	private readMergedAuth(options: { readonly unlocked?: boolean } = {}): string | undefined {
 		let merged: AuthStorageData = {};
 		let found = false;
+		const deadline = replacedFileReadDeadline();
 		for (let i = this.readPaths.length - 1; i >= 0; i--) {
 			const readPath = this.readPaths[i]!;
 			const content = options.unlocked
-				? readReplacedFileSync(authFileForRead(readPath))
+				? readReplacedFileSync(authFileForRead(readPath), deadline)
 				: existsSync(readPath)
 					? readTextFileSync(readPath)
 					: undefined;
@@ -443,10 +466,11 @@ export class FileAuthStorageBackend implements AuthStorageBackend, AsyncAuthStor
 	private async readMergedAuthAsync(options: { readonly unlocked?: boolean } = {}): Promise<string | undefined> {
 		let merged: AuthStorageData = {};
 		let found = false;
+		const deadline = replacedFileReadDeadline();
 		for (let i = this.readPaths.length - 1; i >= 0; i--) {
 			const readPath = this.readPaths[i]!;
 			const content = options.unlocked
-				? await readReplacedFile(authFileForReadAsync(readPath))
+				? await readReplacedFile(authFileForReadAsync(readPath), deadline)
 				: (await pathExists(readPath))
 					? await readFile(readPath, "utf-8")
 					: undefined;
