@@ -2783,9 +2783,23 @@ async function flushLinuxWorktreeBeforeDetach(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 ): Promise<void> {
+	// Only the worktree's own image: through its root, opened and verified here, never another file system that is (or
+	// becomes) mounted at the folder, as a trim does.
+	const root = await openWorktreeImageRoot(context.mountPoint, context.imagePath).catch(() => undefined);
+	if (root === undefined) {
+		throw new SnapshotError({
+			code: "io",
+			message:
+				`Atomic couldn't confirm that the folder "${context.mountPoint}" shows the worktree image "${context.imagePath}" ` +
+				"before detaching it. Nothing was saved and nothing was changed. Run the command again.",
+			retryable: true,
+		});
+	}
 	try {
 		// Through the write-error record, so an error reported only to this sync still stops every later save.
-		if (!(await syncLinuxWorktree(context))) throw new Error("the system's sync could not be run");
+		if (!(await syncLinuxWorktree(context, `/proc/${process.pid}/fd/${root.fd}`))) {
+			throw new Error("the system's sync could not be run");
+		}
 		if (typeof controller.freeze === "function" && typeof controller.thaw === "function") {
 			const unstoppable = { ...context, signal: undefined };
 			await controller.freeze(unstoppable);
@@ -2807,6 +2821,8 @@ async function flushLinuxWorktreeBeforeDetach(
 			retryable: true,
 			cause: error,
 		});
+	} finally {
+		await root.close().catch(() => {});
 	}
 }
 
@@ -2977,12 +2993,12 @@ export async function assertNoWorktreeWriteErrorSinceMount(
  * incomplete files. When no record can be kept, the file system is stopped instead, which fails every later flush.
  * Returns whether the flush ran.
  */
-export async function syncLinuxWorktree(context: SnapshotMountContext): Promise<boolean> {
+export async function syncLinuxWorktree(context: SnapshotMountContext, target = context.mountPoint): Promise<boolean> {
 	if (process.platform !== "linux") return false;
 	// The system's own `sync`, never one found on the caller's PATH.
 	const program = await findPrivilegedProgram("sync");
 	if (program === undefined) return false;
-	const res = await runCommandAsync(program, ["-f", context.mountPoint], { signal: context.signal }).catch((error) => {
+	const res = await runCommandAsync(program, ["-f", target], { signal: context.signal }).catch((error) => {
 		if (context.signal?.aborted) throw error;
 		return undefined;
 	});
@@ -3002,7 +3018,7 @@ export async function syncLinuxWorktree(context: SnapshotMountContext): Promise<
 		// Nowhere to keep the record: stop the file system instead, so every later flush fails until it is mounted again.
 		const stopped = await runLinuxPrivileged(
 			"xfs_io",
-			["-x", "-c", "shutdown", context.mountPoint],
+			["-x", "-c", "shutdown", target],
 			"stop the worktree's file system",
 		).then(
 			() => true,
