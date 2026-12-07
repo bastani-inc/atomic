@@ -1,8 +1,8 @@
 # Changes to the host snapshot commands that no test catches, and why
 
 Each line names a one-expression change that no test fails on, and why. Some changes can't change behaviour. Some only
-delay an abort, cost work, or differ only in a case the line names. Some only macOS or Windows can show. Some only a
-race or a disk error inside one check can show. The rest need root to reach. The races a fetch or publish can meet
+delay an abort, cost work, or differ only in a case the line names. Some only macOS or Windows can show. Some only an
+error the tests don't produce can show. The rest need root to reach. The races a fetch or publish can meet
 (another program acting at the output, the copy changed or replaced, an abort while storage is slow) are staged by
 test/unit/snapshot-host-base-checks.test.ts. The lines are about `packages/coding-agent/src/core/snapshots/host.ts`
 unless they name another file.
@@ -31,15 +31,16 @@ unless they name another file.
 - host.ts ownerOnlyOutputPath: changing `typeof process.getuid === "function"` to `true` changes nothing on Linux and macOS, which have `process.getuid`. On Windows, which doesn't, calling it throws a `TypeError` in place of the refusal above, and the same test fails there.
 - packages/coding-agent/src/core/snapshot-storage/bound-directory.ts bindDirectory: changing the Windows `release: () => Promise.resolve()` to `() => undefined` changes nothing on Linux and macOS, which don't run that branch. On Windows, test/unit/snapshot-bound-directory.test.ts ("release resolves on every platform, and a second release shares the first") fails, because release no longer returns a promise.
 
-## Changes only a race or a disk error can show
+## Changes only an error the tests don't produce can show
 
-The tests stage the races at the output and in storage. These two need a file removed, or a disk error, in the moment
-between two system calls inside one check, which the tests don't stage:
+These differ only when a call fails with an error the tests don't produce. That could be a file removed, or a disk error,
+between two calls of one check. It could also be a different error from a seccomp filter (which an unprivileged
+program can install), a security module, or the file system. They are untested, not unreachable:
 
-- host.ts notAFolderOnTheWay: emptying the `catch` around `stat` (so every error walks on), changing `error.code === "ENOTDIR" || error.code === "ENOENT"` to `true`, dropping its `ENOENT` part (to `false` or `""`), or changing `=== "ENOENT"` to `!==`. It runs only after `realpath` of the output's folder failed with `ENOTDIR`, so a file stands on the path. Walking up to it, `stat` of each folder fails with `ENOTDIR` until it reaches that file. It fails with `ENOENT`, or another error, only if that file is removed, or the disk fails, in between.
-- host.ts holdsExactReadOnlyBase: replacing the `lstat` error handler with one that takes every error for a folder it may not look inside, or changing `lookError.code === "EACCES" || lookError.code === "EPERM"` to `true`, dropping its `EPERM` part (to `false` or `""`), or changing `=== "EPERM"` to `!==`. It runs right after `open` failed with `EACCES`. `lstat` of the same path then fails with the same `EACCES` when the folder can't be searched, and succeeds when the file can't be read. Any other error needs the file removed, or the disk to fail, in between.
+- host.ts notAFolderOnTheWay: emptying the `catch` around `stat` (so every error walks on), changing `error.code === "ENOTDIR" || error.code === "ENOENT"` to `true`, dropping its `ENOENT` part (to `false` or `""`), or changing `=== "ENOENT"` to `!==`. It runs only after `realpath` of the output's folder failed with `ENOTDIR`, so a file stands on the path. Walking up to it, `stat` of each folder fails with `ENOTDIR` until it reaches that file. Another error needs one of the outcomes above.
+- host.ts holdsExactReadOnlyBase: replacing the `lstat` error handler with one that takes every error for a folder it may not look inside, or changing `lookError.code === "EACCES" || lookError.code === "EPERM"` to `true`, dropping its `EPERM` part (to `false` or `""`), or changing `=== "EPERM"` to `!==`. It runs right after `open` failed with `EACCES` or `EPERM`. Under the system's own permission checks, `lstat` of the same path then fails with `EACCES` when the folder can't be searched, and succeeds when the file can't be read. Another error needs one of the outcomes above.
+- host.ts holdsExactReadOnlyBase: changing `code === "EACCES" || code === "EPERM"` to `code === "EACCES" || false`, or `"EPERM"` to `""`. Each differs only when opening the output fails with `EPERM`. The system's own permission checks refuse this open with `EACCES`, so `EPERM` needs one of the outcomes above.
 
 ## Changes that need root to reach
 
 - host.ts writeVerifiedReadOnlyCopy: changing `!st.isFile() || copied.size !== base.imageBytes || copied.sha256 !== base.rawSha256` to `false || copied.sha256 !== base.rawSha256`, or to `!st.isFile() && copied.size !== base.imageBytes || copied.sha256 !== base.rawSha256`. Each differs only when what Atomic opens at the copy's name isn't a regular file and still hashes to the base's SHA-256. The copy's name is in a fresh `mkdtemp` folder that only this user (or root) can write in, and the open doesn't follow a link. The hash reads by position, so a pipe fails with `ESPIPE` and a folder with `EISDIR` before this check. Only a device node could be read there, and only root can make one.
-- host.ts holdsExactReadOnlyBase: changing `code === "EACCES" || code === "EPERM"` to `code === "EACCES" || false`, or `"EPERM"` to `""`. Each differs only when opening the output fails with `EPERM`. Linux refuses this open for lack of permission with `EACCES`. `EPERM` there comes from a security module or a file-access monitor, which only root sets up.
