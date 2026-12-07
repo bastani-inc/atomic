@@ -6237,7 +6237,13 @@ function createMacOsMountController(): SnapshotMountController {
 			try {
 				currentCwd = await realpath(process.cwd());
 			} catch {
-				currentCwd = resolve(process.cwd());
+				// On macOS, process.cwd() itself fails (EACCES) when a folder above the working folder can't be entered. The
+				// working folder then counts as outside the worktree: if this process does hold it, the detach says `busy`.
+				try {
+					currentCwd = resolve(process.cwd());
+				} catch {
+					currentCwd = undefined;
+				}
 			}
 			const mountKey = resolve(mountPoint);
 			let escapedFrom: string | undefined;

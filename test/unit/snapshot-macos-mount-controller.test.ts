@@ -417,6 +417,21 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 		assert.deepEqual(waits.delays, [1000, 2000, 4000, 2000, 2000]);
 	});
 
+	test("detaches when this process's working folder can't be read, as when a folder above it can't be entered", async () => {
+		const dir = makeTempDir();
+		fakes.respond("hdiutil", { code: 0 });
+		// On macOS, process.cwd() fails this way when a folder above the working folder isn't searchable.
+		const cwd = vi.spyOn(process, "cwd").mockImplementation(() => {
+			throw Object.assign(new Error("EACCES: permission denied, uv_cwd"), { code: "EACCES", syscall: "uv_cwd" });
+		});
+		try {
+			assert.equal(await createDefaultMountController("darwin").unmount(context(dir)), undefined);
+		} finally {
+			cwd.mockRestore();
+		}
+		assert.ok(fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
+	});
+
 	test("gives up on Git after two minutes and says how long it waited", async () => {
 		const dir = makeTempDir();
 		const { mountPoint } = context(dir);
