@@ -11,12 +11,13 @@
  *   has no such operation instead of replacing what is there.
  */
 
-import { lstat, readFile, unlink, writeFile } from "node:fs/promises";
+import { lstat, readFile, unlink } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createModuleRequire } from "../../utils/module-require.js";
 import { type ProcessRecord, processMayRunAsync } from "../lock-takeover.js";
 import { processStartTokenAsync } from "../process-start-token.js";
+import { writeFileWhole } from "../write-file-whole.ts";
 import { type BackingFileStatStamp, retryWhileWindowsHoldsNewFile } from "./image-platform.js";
 import { ensurePrivateStateFolder } from "./private-state.js";
 import { SnapshotError } from "./types.js";
@@ -149,7 +150,7 @@ export async function lockWorktree(
 	};
 	const holderPath = worktreeLockHolderPath(stateDir);
 	// Only a refusal reads it, to say who holds the worktree, and names the process only while it may still run.
-	await writeFile(holderPath, JSON.stringify(holder), { mode: 0o600 }).catch(() => {});
+	await writeFileWhole(holderPath, JSON.stringify(holder), { mode: 0o600 }).catch(() => {});
 	return {
 		async release() {
 			// Removed before the lock is released, so it never names a process that holds the worktree no longer, and the

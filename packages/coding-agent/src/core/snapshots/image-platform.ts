@@ -55,6 +55,7 @@ import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { powershellLiteral, quoteShellWord } from "../../utils/shell-word.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { processStartTokenAsync } from "../process-start-token.js";
+import { writeFileWhole } from "../write-file-whole.ts";
 import {
 	findPrivilegedProgram,
 	findProgram,
@@ -5231,7 +5232,15 @@ async function deleteOwnShadow(marker: string, signal?: AbortSignal): Promise<vo
 		await unlink(marker).catch(() => {});
 		return;
 	}
-	if (typeof shadowId !== "string" || !/^\{[0-9A-Fa-f-]{36}\}$/u.test(shadowId)) return;
+	if (typeof shadowId === "string") await deleteRecordedShadow(shadowId, marker, signal);
+}
+
+/**
+ * Deletes the shadow copy `shadowId` names, which this process made, and then its record `marker`. A copy that can't be
+ * deleted keeps its record for a later save in another process.
+ */
+async function deleteRecordedShadow(shadowId: string, marker: string, signal?: AbortSignal): Promise<void> {
+	if (!/^\{[0-9A-Fa-f-]{36}\}$/u.test(shadowId)) return;
 	const res = await runCommandAsync(
 		"powershell.exe",
 		[
@@ -7295,8 +7304,8 @@ function createWindowsMountController(): SnapshotMountController {
 			// The record names this process by its id and its start, so a later save can tell whether it still runs.
 			const started = await processStartTokenAsync(process.pid).catch(() => undefined);
 			const owner = { pid: process.pid, ...(started !== undefined ? { started } : {}) };
-			await writeFile(marker, JSON.stringify(owner));
 			// On the disk before the shadow copy exists, so a save cut off by a power loss leaves the record that deletes it.
+			await writeFileWhole(marker, JSON.stringify(owner), { durable: true });
 			await fdatasyncFile(marker).catch(() => {});
 			const res = await runPsRaw(
 				windowsCheckpointImageScript(imagePath, mountPoint, { markerPath: marker, owner }),
@@ -7324,7 +7333,14 @@ function createWindowsMountController(): SnapshotMountController {
 				});
 			}
 			const shadowId = shadow[1].trim();
-			await writeFile(marker, JSON.stringify({ ...owner, shadowId }));
+			try {
+				await writeFileWhole(marker, JSON.stringify({ ...owner, shadowId }), { durable: true });
+			} catch (error) {
+				// The caller never gets a handle to release this shadow copy with, so it goes now, by the id Windows
+				// returned, even when the save was cancelled meanwhile.
+				await deleteRecordedShadow(shadowId, marker);
+				throw error;
+			}
 			await fdatasyncFile(marker).catch(() => {});
 			return { clonePath: shadow[2].trim(), handle: { shadowId, marker } };
 		},

@@ -1,7 +1,8 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import type { SessionManager } from "../../session-manager.ts";
 import { pathExists } from "../../tools/path-utils.ts";
+import { writeFileWhole } from "../../write-file-whole.ts";
 import {
 	type BlueprintBuildConfig,
 	type BlueprintBuildOutcome,
@@ -250,7 +251,7 @@ async function persistRootContexts(
 				continue;
 			}
 			await mkdir(dirname(file), { recursive: true });
-			await writeFile(file, context, { mode: 0o600 });
+			await writeFileWhole(file, context, { mode: 0o600 });
 		}
 		return [];
 	} catch (error) {
