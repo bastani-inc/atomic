@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The instructions a subagent gets for reaching its supervisor say that `contact_supervisor` is a direct tool to call directly, never from a codemode script.
+
+### Fixed
+
+- A main session running many subagents saves its record of each subagent within about one write of a change, not up to half a minute later behind every earlier record: the records that a busy session observes while it writes are saved together in its next write. Before, an Atomic engine stopped in that window lost the record of subagents it had just launched, so they were never resumed after the restart ([#7728](https://github.com/bastani-inc/atomic/pull/7728))
+- A subagent end report that times out on a responsive broker connection now logs that its outcome is unknown instead of reporting it as failed with `Session not found`, while definite broker refusals keep logging as failed ([#7830](https://github.com/bastani-inc/atomic/pull/7830)).
+- Reading the subagents extension's configuration no longer crashes the process on Node 24.21 to 24.23 when another program rewrites the file at that moment: it is read as bytes and decoded.
+- A subagent resumed or woken after upgrading from 0.10 no longer sends its file edits to a worktree that 0.10 restored its checkout into, while its shell works in the original checkout. That split could make edits seem lost: `edit`, `write` and `read` saw one copy, and `bash` saw another. The subagent now continues where its records say it worked, so its file tools and its shell see the same files. If that earlier worktree is still on disk, Atomic prints one warning naming it, so you can inspect and recover anything written there ([#7640](https://github.com/bastani-inc/atomic/pull/7640)).
+
 ## [0.11.0-alpha.2] - 2026-12-07
 
 ### Fixed
