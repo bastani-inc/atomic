@@ -341,6 +341,7 @@ export interface AgentSessionMethodSurface extends AgentSessionQueuePauseControl
 	pauseTurn(): Promise<ClearedQueue>;
 	/** Continues a session `pauseTurn` paused: its hold is released, so the user's message sent next starts the turn. */
 	resumeTurn(): Promise<void>;
+	_hasActiveChildShellHold(): boolean;
 	_sealMessageAdmissionIfDrained(): boolean;
 	setSteeringMode(mode: "all" | "one-at-a-time"): void;
 	setFollowUpMode(mode: "all" | "one-at-a-time"): void;

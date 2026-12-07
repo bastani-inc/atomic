@@ -294,6 +294,8 @@ function attemptChild(task: TaskRecord): string | undefined {
 	return typeof task.launchOperationId === "string" ? childOfAttempt(task) : undefined;
 }
 
+const EMPTY_ATTEMPTED: ReadonlySet<string> = new Set();
+
 const NONE_SUPERSEDED: ReadonlySet<TaskId> = new Set();
 
 /**
@@ -817,6 +819,9 @@ export class TaskCompletionOutbox {
 	/** The live flush running in each lane, this session's own notices and those of the subagents' shells. */
 	private readonly deliveries = new Map<LiveLane, Promise<void>>();
 	private restoredDelivery: Promise<void> | undefined;
+	private restoredFlushing = 0;
+	/** Callbacks notified after each outbox batch iteration or close, so ending subagents can wait for their notices. */
+	private readonly batchWaiters = new Set<(attempted: ReadonlySet<string>) => void>();
 	/**
 	 * The flushes asked for while one of the same kind (restored, or a live lane) ran: it tried some notices already, so
 	 * it runs again once it ends.
@@ -982,9 +987,99 @@ export class TaskCompletionOutbox {
 		const delivery = this.deliver(false, lane).finally(() => {
 			this.deliveries.delete(lane);
 			if (this.flushAgain.delete(lane)) void this.flushLane(lane);
+			else this.notifyBatchFinished(EMPTY_ATTEMPTED);
 		});
 		this.deliveries.set(lane, delivery);
 		return delivery;
+	}
+
+	/** Whether `childId` has any pending notice not yet handed to its route (optionally filtered by `include`). */
+	hasPendingDeliveryFor(childId: string, include?: (completionId: string) => boolean): boolean {
+		if (this.closed) return false;
+		for (const [completionId, envelope] of this.entries) {
+			if (envelope.launchedBy !== childId || this.saving.has(completionId)) continue;
+			if (include !== undefined && !include(completionId)) continue;
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Waits until every currently pending notice for `childId` (matching `include`) has been handed to its route,
+	 * failed an attempted batch iteration, or `signal` aborts. Drives the existing flush lanes without starting a
+	 * competing delivery path.
+	 */
+	async waitForChildDeliveries(
+		childId: string,
+		signal?: AbortSignal,
+		include?: (completionId: string) => boolean,
+	): Promise<void> {
+		if (this.closed || signal?.aborted) return;
+		try {
+			if (!this.isOpen()) return;
+		} catch {
+			return;
+		}
+		const remaining = new Set<string>();
+		let hasLive = false;
+		let hasRestored = false;
+		for (const [completionId, envelope] of this.entries) {
+			if (envelope.launchedBy !== childId || this.saving.has(completionId)) continue;
+			if (include !== undefined && !include(completionId)) continue;
+			remaining.add(completionId);
+			if (this.restored.has(completionId)) hasRestored = true;
+			else hasLive = true;
+		}
+		if (remaining.size === 0) return;
+
+		await new Promise<void>((resolve) => {
+			let settled = false;
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				this.batchWaiters.delete(onBatch);
+				signal?.removeEventListener("abort", finish);
+				resolve();
+			};
+			const prune = (attempted: ReadonlySet<string>) => {
+				if (this.closed || signal?.aborted) {
+					finish();
+					return;
+				}
+				try {
+					if (!this.isOpen()) {
+						finish();
+						return;
+					}
+				} catch {
+					finish();
+					return;
+				}
+				for (const id of [...remaining]) {
+					if (!this.entries.has(id) || this.saving.has(id) || attempted.has(id)) {
+						remaining.delete(id);
+						continue;
+					}
+					const isRestored = this.restored.has(id);
+					const stillRunning = isRestored
+						? this.restoredFlushing > 0 || this.restoredDelivery !== undefined || this.flushAgain.has(true)
+						: this.deliveries.has("launched") || this.flushAgain.has("launched");
+					if (!stillRunning) remaining.delete(id);
+				}
+				if (remaining.size === 0) finish();
+			};
+			const onBatch = (attempted: ReadonlySet<string>) => prune(attempted);
+			this.batchWaiters.add(onBatch);
+			signal?.addEventListener("abort", finish, { once: true });
+
+			if (hasLive) void this.flushLane("launched").catch(() => {});
+			if (hasRestored) void this.flushRestored().catch(() => {});
+			prune(EMPTY_ATTEMPTED);
+		});
+	}
+
+	private notifyBatchFinished(attempted: ReadonlySet<string>): void {
+		for (const waiter of [...this.batchWaiters]) waiter(attempted);
 	}
 
 	/**
@@ -1033,16 +1128,25 @@ export class TaskCompletionOutbox {
 
 	/** Deliver intents an earlier process left unacknowledged; returns how many were delivered. */
 	async flushRestored(): Promise<number> {
-		await this.settleInterruptedFallbacks();
-		const own = [...this.restored].filter((id) => this.entries.get(id)?.launchedBy === undefined);
-		if (this.restoredDelivery !== undefined) this.flushAgain.add(true);
-		else
-			this.restoredDelivery = this.deliver(true).finally(() => {
-				this.restoredDelivery = undefined;
-				if (this.flushAgain.delete(true)) void this.flushRestored();
-			});
-		await this.restoredDelivery;
-		return own.filter((id) => !this.restored.has(id)).length;
+		this.restoredFlushing++;
+		try {
+			await this.settleInterruptedFallbacks();
+			const own = [...this.restored].filter((id) => this.entries.get(id)?.launchedBy === undefined);
+			if (this.restoredDelivery !== undefined) this.flushAgain.add(true);
+			else
+				this.restoredDelivery = this.deliver(true).finally(() => {
+					this.restoredDelivery = undefined;
+					if (this.flushAgain.delete(true)) void this.flushRestored();
+					else this.notifyBatchFinished(EMPTY_ATTEMPTED);
+				});
+			await this.restoredDelivery;
+			return own.filter((id) => !this.restored.has(id)).length;
+		} finally {
+			this.restoredFlushing--;
+			if (this.restoredFlushing === 0 && this.restoredDelivery === undefined && !this.flushAgain.has(true)) {
+				this.notifyBatchFinished(EMPTY_ATTEMPTED);
+			}
+		}
 	}
 
 	/**
@@ -1056,6 +1160,7 @@ export class TaskCompletionOutbox {
 		this.retrying.clear();
 		this.overdueCheck?.clear();
 		this.overdueCheck = undefined;
+		this.notifyBatchFinished(EMPTY_ATTEMPTED);
 	}
 
 	/**
@@ -1133,6 +1238,7 @@ export class TaskCompletionOutbox {
 		for (;;) {
 			let ready: TaskCompletionEnvelope[] = [];
 			let found = false;
+			const iterationAttempted = new Set<string>();
 			// Gather the notices recorded now and those recorded while their intents are saved: tasks that finish together
 			// join the same admission, so they reach the model in one request. Later ones wait for the next admission, so a
 			// steady stream of finishes never holds back the ones already gathered.
@@ -1146,7 +1252,10 @@ export class TaskCompletionOutbox {
 				);
 				if (fresh.length === 0) break;
 				found = true;
-				for (const { completionId } of fresh) attempted.add(completionId);
+				for (const { completionId } of fresh) {
+					attempted.add(completionId);
+					iterationAttempted.add(completionId);
+				}
 				// The missing intents are saved in one write, so a slow store costs one write, not one per intent (#7111).
 				// A write that fails saves none of them: they wait for a later flush.
 				// Each notice's records are in the session that launched its task (#7111); its card is shown there too.
@@ -1195,7 +1304,10 @@ export class TaskCompletionOutbox {
 				}
 			}
 			if (!found) return;
-			if (ready.length === 0) continue;
+			if (ready.length === 0) {
+				this.notifyBatchFinished(iterationAttempted);
+				continue;
+			}
 			const admittedWhole: TaskCompletionEnvelope[] = [];
 			for (const [envelope, pending] of await this.admitReady(ready, restored)) {
 				if (pending === undefined) {
@@ -1218,6 +1330,7 @@ export class TaskCompletionOutbox {
 					})
 					.finally(() => this.saving.delete(completionId));
 			}
+			this.notifyBatchFinished(iterationAttempted);
 			await this.acknowledgeAll(admittedWhole, restored);
 		}
 	}

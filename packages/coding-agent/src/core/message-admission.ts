@@ -15,6 +15,7 @@ function admissionKeys(entries: Iterable<PersistedAdmission>): string[] {
 /** Ordered, idempotent admission of subagent messages and task notices. */
 export class MessageAdmissionBoundary {
 	private open = true;
+	private readonly sealedListeners = new Set<() => void>();
 	private readonly completed = new SessionKeyDigests();
 	private readonly inFlight = new Map<string, Promise<void>>();
 	private readonly pending = new Set<Promise<void>>();
@@ -125,9 +126,27 @@ export class MessageAdmissionBoundary {
 		return completion;
 	}
 
-	/** Join already-reserved queue commits before a native turn polls its input. */
-	async waitForPendingDeliveries(): Promise<void> {
-		await Promise.allSettled([...this.pending]);
+	/**
+	 * Join already-reserved queue commits before a native turn polls its input.
+	 * Without `signal`, awaits only the initial snapshot (matching ordinary turn boundaries);
+	 * with `signal`, drains overlapping arrivals until empty or `signal` aborts.
+	 */
+	async waitForPendingDeliveries(signal?: AbortSignal): Promise<void> {
+		if (signal === undefined) {
+			await Promise.allSettled([...this.pending]);
+			return;
+		}
+		while (this.pending.size > 0 && !signal.aborted) {
+			const joined = Promise.allSettled([...this.pending]).then(() => {});
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					signal.removeEventListener("abort", done);
+					resolve();
+				};
+				signal.addEventListener("abort", done, { once: true });
+				void joined.then(done, done);
+			});
+		}
 	}
 
 	hasPendingDeliveries(): boolean {
@@ -138,8 +157,29 @@ export class MessageAdmissionBoundary {
 		return this.open;
 	}
 
+	/** Invokes `listener` once when this boundary seals (or immediately if already sealed); returns unsubscribe. */
+	onSealed(listener: () => void): () => void {
+		if (!this.open) {
+			listener();
+			return () => {};
+		}
+		this.sealedListeners.add(listener);
+		return () => {
+			this.sealedListeners.delete(listener);
+		};
+	}
+
 	seal(): void {
+		if (!this.open) return;
 		this.open = false;
+		for (const listener of [...this.sealedListeners]) {
+			this.sealedListeners.delete(listener);
+			try {
+				listener();
+			} catch {
+				// Listener failures never prevent sealing or other notifications.
+			}
+		}
 	}
 
 	private invoke(callback: () => void | Promise<void>): Promise<void> {

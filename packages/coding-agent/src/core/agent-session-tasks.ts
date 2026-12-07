@@ -16,6 +16,7 @@ import { sessionOpenProcessMarker, sessionProcessRuns } from "./session-open-mar
 import { AgentTaskHost, type CommandInBackground } from "./tasks/agent-adapter.js";
 import {
 	adoptChildNoticeRecords,
+	bindChildNoticeDelivery,
 	type ChildTaskCompletionRoute,
 	childHeartbeatTarget,
 	childNoticeSession,
@@ -370,6 +371,16 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 	adoptChildNoticeRecords(host, (childId, records) => {
 		outbox.adoptLaunchedIntents(childId, records);
 		void outbox.flushRestored();
+	});
+	// Before an ending subagent closes its message admission, it flushes any of its own shells that already exited.
+	const deliverableChildNotice = (completionId: string): boolean => !settledShells.ranInForeground(completionId);
+	bindChildNoticeDelivery(host, {
+		hasPending: (childId) =>
+			!sessionGenerationClosing.has(this) && outbox.hasPendingDeliveryFor(childId, deliverableChildNotice),
+		waitForPending: (childId, signal) =>
+			sessionGenerationClosing.has(this)
+				? Promise.resolve()
+				: outbox.waitForChildDeliveries(childId, signal, deliverableChildNotice),
 	});
 	const { supervisor, owner } = host.ownerBinding;
 	const store = new OwnerTaskStore(supervisor, owner);

@@ -3178,8 +3178,14 @@ export class SubagentControlRuntime {
 				return ended;
 			};
 			const interruptTurn = async (): Promise<void> => {
-				// A turn is interrupted while it streams, and between two attempts of a retry, where nothing streams.
-				if ((!transcriptSession.isStreaming && !transcriptSession.isRetrying) || termination !== undefined) return;
+				// A turn is interrupted while it streams, between two attempts of a retry, or while holding for exited child shells.
+				if (
+					(!transcriptSession.isStreaming &&
+						!transcriptSession.isRetrying &&
+						!transcriptSession._hasActiveChildShellHold?.()) ||
+					termination !== undefined
+				)
+					return;
 				await endTurn(() => transcriptSession.interruptTurn());
 			};
 			/**

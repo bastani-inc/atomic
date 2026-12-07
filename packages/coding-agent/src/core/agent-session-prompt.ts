@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { ImageContent, TextContent } from "@bastani/atomic-ai/compat";
+import { setLongTimeout } from "@bastani/atomic-timers";
 import { processImage } from "../utils/image-process.ts";
 import { accountModelListError, accountModelListProblems } from "./account-model-list.ts";
 import { readAccountModelListsAgain } from "./account-model-list-turn.ts";
@@ -281,6 +282,7 @@ async function admittedPrompt(this: AgentSession, text: string, options?: Prompt
 			this._activePromptCount === 1 &&
 			!this.isStreaming &&
 			!this._queuedMessagesPaused &&
+			boundary?.isOpen() !== false &&
 			(this._priorityInterruptPending || boundary?.hasMessageDeliveries())
 		) {
 			// A command/input hook may consume the original prompt during preflight.
@@ -1021,40 +1023,152 @@ async function runBeforeSettleContinuations(session: AgentSession): Promise<void
 	}
 }
 
+/** Maximum time an ending subagent waits for already-exited shell notices to flush before sealing admission. */
+export const CHILD_END_HOLD_TIMEOUT_MS = 30_000;
+
+const activeChildShellHolds = new WeakMap<AgentSession, Set<() => void>>();
+
+/** Whether an active end-path hold is currently waiting for already-exited shells of `session`. */
+export function hasActiveChildShellHold(session: AgentSession): boolean {
+	return activeChildShellHolds.has(session);
+}
+
+export function _hasActiveChildShellHold(this: AgentSession): boolean {
+	return activeChildShellHolds.has(this);
+}
+
+/** Immediately cancel any active end-path shell hold on `session` (for example on user pause or interrupt). */
+export function cancelActiveChildShellHolds(session: AgentSession): void {
+	const holds = activeChildShellHolds.get(session);
+	if (holds === undefined) return;
+	for (const stop of [...holds]) stop();
+}
+
+type ChildShellHoldOutcome = "delivered" | "empty" | "stopped";
+
+function canHoldSettledChildShells(
+	session: AgentSession,
+	admission: NonNullable<AgentSession["_subagentMessageAdmission"]>,
+): boolean {
+	if (!admission.isOpen()) return false;
+	if (
+		session._queuedMessagesPaused ||
+		session._agentRunAbortRequested ||
+		session._persistenceFailure !== undefined ||
+		session._stopAfterTurnBlockedContinuation ||
+		session._turnInterruptedByUser ||
+		session._awaitingStartAfterInterrupt ||
+		session._turnPause !== undefined ||
+		session._disposed ||
+		sessionGenerationClosing.has(session) ||
+		sessionLifetime(session).aborted ||
+		session._subagentPolicy?.executionEnded?.aborted === true ||
+		holdsTurnsForDetachedResults(session)
+	)
+		return false;
+	return session._parentCommandTaskOwner?.flushSettled !== undefined;
+}
+
+function hasSettledChildShells(session: AgentSession): boolean {
+	return session._parentCommandTaskOwner?.hasSettled?.(session.sessionManager.getSessionId()) === true;
+}
+
+async function holdSettledChildShells(
+	session: AgentSession,
+	admission: NonNullable<AgentSession["_subagentMessageAdmission"]>,
+): Promise<ChildShellHoldOutcome> {
+	const flushSettled = session._parentCommandTaskOwner?.flushSettled;
+	if (flushSettled === undefined || !canHoldSettledChildShells(session, admission)) return "empty";
+	const controller = new AbortController();
+	const stop = () => controller.abort();
+	let holds = activeChildShellHolds.get(session);
+	if (holds === undefined) {
+		holds = new Set();
+		activeChildShellHolds.set(session, holds);
+	}
+	holds.add(stop);
+	const unsubSeal = admission.onSealed(stop);
+	const lifetime = sessionLifetime(session);
+	const executionEnded = session._subagentPolicy?.executionEnded;
+	const signals = executionEnded ? [lifetime, executionEnded] : [lifetime];
+	for (const signal of signals) {
+		if (signal.aborted) stop();
+		else signal.addEventListener("abort", stop, { once: true });
+	}
+	const timer = setLongTimeout(stop, CHILD_END_HOLD_TIMEOUT_MS, { ref: false });
+	try {
+		await flushSettled(session.sessionManager.getSessionId(), controller.signal);
+		// Carry the same hold deadline and cancellation signal through any pending child admission commit.
+		if (!controller.signal.aborted && admission.hasPendingDeliveries()) {
+			await admission.waitForPendingDeliveries(controller.signal);
+		}
+	} catch {
+		// Fail closed: any undelivered notice remains in the parent outbox/kept queue for the child's next run.
+	} finally {
+		timer.clear();
+		unsubSeal();
+		holds.delete(stop);
+		if (holds.size === 0) activeChildShellHolds.delete(session);
+		for (const signal of signals) signal.removeEventListener("abort", stop);
+	}
+	if (controller.signal.aborted || admission.hasPendingDeliveries()) return "stopped";
+	return session._priorityInterruptPending || session.agent.hasQueuedMessages() ? "delivered" : "empty";
+}
+
 async function settleSubagentMessages(session: AgentSession, keepMessageAdmissionOpen = false): Promise<void> {
 	const admission = session._subagentMessageAdmission!;
 	// A host-requested stop is terminal for a child, like cancellation. Retain
 	// protected input for persistence without restarting work or spinning on it.
-	if (session._stopAfterTurnBlockedContinuation) session.pauseQueuedMessages();
-	// Keep receiving while admitted input is answered. Seal synchronously only
-	// after both producer commits and native continuations have drained.
-	do {
-		await admission.waitForPendingDeliveries();
-		await session._continueQueuedAgentMessages();
+	const drain = async (): Promise<void> => {
 		if (session._stopAfterTurnBlockedContinuation) session.pauseQueuedMessages();
-	} while (
-		admission.hasPendingDeliveries() ||
-		// #4226: a child that could not save a message stops; its queued input waits for its next prompt.
-		(!session._queuedMessagesPaused && session._persistenceFailure === undefined && session.agent.hasQueuedMessages())
-	);
-	// #5224: a turn the user interrupted from the child's chat is not the child's end. Its admission stays open for the
-	// next message, which starts a turn; the child's execution ending seals it.
-	if (session._turnInterruptedByUser || session._awaitingStartAfterInterrupt) {
-		session._turnInterruptedByUser = false;
-		session._awaitingStartAfterInterrupt = true;
-		session._awaitingMessageAfterInterrupt = true;
-		settleTurnPause(session);
-		return;
+		// Keep receiving while admitted input is answered. Seal synchronously only
+		// after both producer commits and native continuations have drained.
+		do {
+			await admission.waitForPendingDeliveries();
+			await session._continueQueuedAgentMessages();
+			if (session._stopAfterTurnBlockedContinuation) session.pauseQueuedMessages();
+		} while (
+			admission.hasPendingDeliveries() ||
+			// #4226: a child that could not save a message stops; its queued input waits for its next prompt.
+			(!session._queuedMessagesPaused &&
+				session._persistenceFailure === undefined &&
+				session.agent.hasQueuedMessages())
+		);
+	};
+	const shouldLeaveOpen = (): boolean => {
+		// #5224: a turn the user interrupted or paused from the child's chat is not the child's end. Its admission stays
+		// open for the next message, which starts a turn; the child's execution ending seals it.
+		if (session._turnInterruptedByUser || session._awaitingStartAfterInterrupt || session._turnPause !== undefined) {
+			session._turnInterruptedByUser = false;
+			session._awaitingStartAfterInterrupt = true;
+			session._awaitingMessageAfterInterrupt = true;
+			settleTurnPause(session);
+			return true;
+		}
+		// A turn that settles before the child's execution gave it its task, such as one an extension's interrupt started
+		// while the task was still being sent, leaves admission open for that task.
+		return (
+			keepMessageAdmissionOpen ||
+			session._subagentPolicy?.taskPending?.() === true ||
+			(session._deferredSettledActions?.length ?? 0) > 0 ||
+			messageAdmissionHolds.has(session)
+		);
+	};
+	await drain();
+	if (shouldLeaveOpen()) return;
+	// Before sealing admission at a normal end, flush any of this child's own shells that have already exited so their
+	// completion notices reach this child before it ends instead of waiting for a later resume.
+	while (canHoldSettledChildShells(session, admission) && hasSettledChildShells(session)) {
+		const outcome = await holdSettledChildShells(session, admission);
+		if (outcome === "stopped") {
+			if (shouldLeaveOpen()) return;
+			break;
+		}
+		if (outcome !== "delivered") break;
+		await drain();
+		if (shouldLeaveOpen()) return;
 	}
-	// A turn that settles before the child's execution gave it its task, such as one an extension's interrupt started
-	// while the task was still being sent, leaves admission open for that task.
-	if (
-		!keepMessageAdmissionOpen &&
-		session._subagentPolicy?.taskPending?.() !== true &&
-		(session._deferredSettledActions?.length ?? 0) === 0 &&
-		!messageAdmissionHolds.has(session)
-	)
-		admission.seal();
+	admission.seal();
 }
 
 function subagentExecutionEnded(session: AgentSession): boolean {
@@ -1101,9 +1215,54 @@ export function _sealMessageAdmissionIfDrained(this: AgentSession): boolean {
 	)
 		return false;
 	const admission = this._subagentMessageAdmission;
-	if (admission === undefined || !admission.isOpen() || holdsTurnsForDetachedResults(this)) return true;
+	if (
+		admission === undefined ||
+		!admission.isOpen() ||
+		holdsTurnsForDetachedResults(this) ||
+		this._turnPause !== undefined ||
+		this._turnInterruptedByUser ||
+		this._awaitingStartAfterInterrupt
+	)
+		return true;
 	if (awaitsSubagentAnswer(this, admission)) {
 		void this._runAgentContinuation(async () => {}, "settle").catch(() => {});
+		return false;
+	}
+	if (canHoldSettledChildShells(this, admission) && hasSettledChildShells(this)) {
+		const release = holdSubagentMessageAdmission(this);
+		this._activePromptCount += 1;
+		void trackSessionWork(this, async () => {
+			let outcome: ChildShellHoldOutcome = "empty";
+			try {
+				outcome = await holdSettledChildShells(this, admission);
+			} finally {
+				if (outcome !== "stopped" && awaitsSubagentAnswer(this, admission)) {
+					const continuation = this._runAgentContinuation(async () => {}, "settle").catch(() => {});
+					this._activePromptCount -= 1;
+					release();
+					await continuation;
+				} else {
+					this._activePromptCount -= 1;
+					release();
+					if (this._turnPause !== undefined || this._turnInterruptedByUser || this._awaitingStartAfterInterrupt) {
+						this._turnInterruptedByUser = false;
+						this._awaitingStartAfterInterrupt = true;
+						this._awaitingMessageAfterInterrupt = true;
+						settleTurnPause(this);
+						this._subagentPolicy?.onTurnDrained?.();
+					} else if (
+						!this.isStreaming &&
+						!this.isRetrying &&
+						this._activePromptCount === 0 &&
+						this._pendingInterruptDeliveries === 0 &&
+						!messageAdmissionHolds.has(this)
+					) {
+						if (admission.isOpen() && !holdsTurnsForDetachedResults(this)) admission.seal();
+						this._subagentPolicy?.onTurnDrained?.();
+					}
+				}
+			}
+		}).catch(() => {});
 		return false;
 	}
 	admission.seal();
@@ -1598,6 +1757,7 @@ export const agentSessionPromptMethods = {
 	_runAgentContinue,
 	_runAgentContinuation,
 	_continueQueuedAgentMessages,
+	_hasActiveChildShellHold,
 	_sealMessageAdmissionIfDrained,
 	_tryExecuteExtensionCommand,
 	_expandSkillCommand,
