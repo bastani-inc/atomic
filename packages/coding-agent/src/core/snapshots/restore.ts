@@ -19,7 +19,7 @@
 
 import { randomUUID } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, unlink } from "node:fs/promises";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { snapshotOptionWords } from "../snapshot-storage/errors.js";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
@@ -934,8 +934,9 @@ function heldImageAdvice(held: HeldImage): string {
 				`To restore again, detach it first through that same helper with \`${detach} ${mountHelperFlags(held.helper)}\`, ` +
 				`run where ${ENV_SNAPSHOTS_SETTINGS_SOURCES} is unset or includes flags so that helper is the one asked, ${confirmed}. `
 			: `Atomic has no record of the mount helper the restore that placed it went through. Find that helper and ask it whether it holds ${what}: ` +
-				`if it does, it stays usable as it is. To restore again, detach it first through that helper with \`${detach}\` and its socket and images folder ` +
-				`as --mount-helper and --mount-helper-image-dir, ${confirmed}: another helper's answer says nothing about it. `;
+				`if it does, it stays usable as it is. To restore again, detach "${held.targetImagePath}" first through that helper, with the atomic snapshots host detach command ` +
+				`and that helper's socket and images folder as --mount-helper and --mount-helper-image-dir, where ${ENV_SNAPSHOTS_SETTINGS_SOURCES} is unset or includes flags, ` +
+				`${confirmed}: another helper's answer says nothing about it. `;
 	const kept = [held.targetImagePath, held.backupPath, held.memoryFolder]
 		.filter((path): path is string => path !== undefined)
 		.map((path) => `"${path}"`);
@@ -1231,11 +1232,15 @@ async function restoreSnapshotAttempt(
 				});
 	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
 	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
-	// The helper this restore goes through, as its record names it: a later restore's advice must name this one.
+	// The helper this restore goes through, as its record names it: a later restore's advice must name this one. A
+	// relative socket path is connected to from the process's working folder, so the record puts that folder in front of
+	// it as it is: normalizing `..` away could name another socket past a symbolic link.
 	const mountHelperRoute: MountHelperRoute | undefined =
 		usesMountHelper && config.mountHelper !== undefined
 			? {
-					socket: resolve(config.mountHelper),
+					socket: isAbsolute(config.mountHelper)
+						? config.mountHelper
+						: `${process.cwd()}${sep}${config.mountHelper}`,
 					...(config.mountHelperImageDir !== undefined ? { imageDir: config.mountHelperImageDir } : {}),
 				}
 			: undefined;

@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
@@ -368,6 +377,8 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 			/Atomic has no record of the mount helper the restore that placed it went through/u,
 		);
 		assert.doesNotMatch(noRoute.message, /--mount-helper \//u);
+		assert.doesNotMatch(noRoute.message, /`atomic snapshots host detach --image/u);
+		assert.match(noRoute.message, /where ATOMIC_SNAPSHOTS_SETTINGS_SOURCES is unset or includes flags/u);
 		assert.deepEqual(other.ops, []);
 
 		// With both images moved aside to keep them and the record deleted, the restore builds the generation again.
@@ -391,6 +402,56 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
 		assert.ok(readFileSync(join(keptCopies, "restored.img")).equals(restored));
 		assert.equal(readFileSync(join(keptCopies, "previous.img"), "utf8"), "the previous disk");
+	});
+
+	test('the advice names the helper as the restore reached it, through a symbolic link and ".." as given', async () => {
+		const vm = await vmHost();
+		// "wrong/hop/.." goes back through the link to the sandbox, where the helper listens; dropping "hop/.." by hand
+		// would name "wrong/helper.sock", where another helper listens.
+		const nested = join(vm.sandbox.root, "nested");
+		const wrong = join(vm.sandbox.root, "wrong");
+		mkdirSync(nested);
+		mkdirSync(wrong);
+		symlinkSync(nested, join(wrong, "hop"));
+		const decoy = await startStandInMountHelper({
+			root: wrong,
+			images: vm.images,
+			slots: vm.slots,
+			makeSlots: false,
+			onCleanup: (cleanup) => cleanups.push(cleanup),
+		});
+		const named = `${wrong}/hop/../helper.sock`;
+		assert.equal(vm.helper.path, join(vm.sandbox.root, "helper.sock"));
+		vm.helper.garble("attach-disk");
+		const lost = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: join(vm.images, "disk-1.img"),
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			...vm.host,
+			snapshots: { ...vm.host.snapshots, mountHelper: named },
+		}).then(
+			() => assert.fail("the restore went ahead"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(lost), String(lost));
+		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+		assert.deepEqual(decoy.ops, []);
+		const command = /`(atomic snapshots host detach [^`]+)`/u.exec(lost.message)?.[1];
+		assert.ok(command?.includes(`--mount-helper ${named} `), lost.message);
+		const lines: string[] = [];
+		const code = await runSnapshotsCommand(shellWords(command!).slice(2), {
+			cwd: vm.sandbox.root,
+			agentDir: vm.sandbox.agentDir,
+			env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env,flags" },
+			stdout: (line) => lines.push(line),
+			stderr: (line) => lines.push(line),
+		});
+		assert.equal(code, 0, lines.join("\n"));
+		assert.deepEqual(vm.helper.ops, ["attach-disk", "detach"]);
+		assert.deepEqual(decoy.ops, []);
 	});
 
 	test("when the helper's answer to a slot's attach is lost, the advice is a slot's: it never mentions --attach-disk or a disk", async () => {
