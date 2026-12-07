@@ -22,9 +22,36 @@ source "$script_dir/lib.sh"
   exit 2
 }
 tag=$1
-cd "$2"
+asset_dir=${2%/}
+[[ -n "$asset_dir" ]] || asset_dir=/
+if [[ -L "$asset_dir" || ! -d "$asset_dir" ]]; then
+  echo "Asset directory $asset_dir must be a regular, non-symlink directory." >&2
+  exit 1
+fi
+cd "$asset_dir"
 
-sha256sum atomic-*.tar.gz atomic-*.zip >SHA256SUMS
+archive_assets=(
+  atomic-darwin-arm64.tar.gz
+  atomic-darwin-x64.tar.gz
+  atomic-linux-arm64-musl.tar.gz
+  atomic-linux-arm64.tar.gz
+  atomic-linux-x64-musl.tar.gz
+  atomic-linux-x64.tar.gz
+  atomic-windows-arm64.zip
+  atomic-windows-x64.zip
+)
+for input in "${archive_assets[@]}" RELEASE_NOTES.md; do
+  if [[ -L "$input" || ! -f "$input" ]]; then
+    echo "Release input $input must be a regular, non-symlink file." >&2
+    exit 1
+  fi
+done
+if [[ -L SHA256SUMS || (-e SHA256SUMS && ! -f SHA256SUMS) ]]; then
+  echo "SHA256SUMS must not be a symlink or non-regular file." >&2
+  exit 1
+fi
+
+sha256sum "${archive_assets[@]}" >SHA256SUMS
 fit_release_notes RELEASE_NOTES.md "$tag" "${GH_REPO:?GH_REPO is required}"
 # Assigned first so that a release state GitHub could not report stops the script.
 state=$(release_state "$tag")
@@ -48,7 +75,7 @@ delete_incomplete_draft() {
   fi
 }
 
-assets=(atomic-darwin-arm64.tar.gz atomic-darwin-x64.tar.gz atomic-linux-x64.tar.gz atomic-linux-arm64.tar.gz atomic-linux-x64-musl.tar.gz atomic-linux-arm64-musl.tar.gz atomic-windows-x64.zip atomic-windows-arm64.zip SHA256SUMS)
+assets=("${archive_assets[@]}" SHA256SUMS)
 for ((attempt = 1; ; attempt++)); do
   err=$(mktemp)
   if gh release create "$tag" --verify-tag --draft --title "$tag" --notes-file RELEASE_NOTES.md "${assets[@]}" 2>"$err"; then

@@ -1020,6 +1020,8 @@ jobs:
         with:
           node-version-file: package.json
           package-manager-cache: false
+      - name: Require hardened nsc for artifact extraction
+        run: ./scripts/release/check-nsc-version.sh 0.0.599
       - uses: namespace-actions/download-artifact@fbf216ada51833b8c5b42f629ca2191ed520a111 # v3.0.0
         with:
           name: release-assets-${{ env.RELEASE_TAG }}
@@ -1056,6 +1058,8 @@ jobs:
           path: release-tooling
           sparse-checkout: scripts/release
           persist-credentials: false
+      - name: Require hardened nsc for artifact extraction
+        run: release-tooling/scripts/release/check-nsc-version.sh 0.0.599
       - uses: namespace-actions/download-artifact@fbf216ada51833b8c5b42f629ca2191ed520a111 # v3.0.0
         with:
           name: release-assets-${{ env.RELEASE_TAG }}

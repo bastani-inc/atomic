@@ -546,4 +546,141 @@ describe("stage-github-release", () => {
 		assert.match(run.output, /already published\. Refusing to mutate a public release/);
 		assert.equal(ghCalls(run, "delete") + ghCalls(run, "create"), 0);
 	});
+
+	test("refuses a symlinked release-assets directory before hashing or publishing", () => {
+		const rel = release();
+		const target = join(rel.cwd, "real-assets");
+		mkdirSync(target, { recursive: true });
+		for (const name of RELEASE_ASSETS.filter((asset) => asset !== "SHA256SUMS"))
+			writeFileSync(join(target, name), name);
+		writeFileSync(join(target, "RELEASE_NOTES.md"), "notes\n");
+		symlinkSync(target, join(rel.cwd, "release-assets"));
+		const run = runStep(rel, "stage-github-release", "Validate and stage draft release", {
+			RELEASE_TAG: "1.2.3",
+			GH_REPO: "bastani-inc/atomic",
+		});
+		assert.notEqual(run.exitCode, 0);
+		assert.match(run.output, /must be a regular, non-symlink directory/);
+		assert.equal(ghCalls(run, "create") + ghCalls(run, "view"), 0);
+	});
+
+	test("refuses a symlinked archive, release notes, or SHA256SUMS inside release-assets", () => {
+		for (const poisoned of ["atomic-linux-x64.tar.gz", "RELEASE_NOTES.md", "SHA256SUMS"]) {
+			const rel = release();
+			const assets = join(rel.cwd, "release-assets");
+			mkdirSync(assets, { recursive: true });
+			for (const name of RELEASE_ASSETS.filter((asset) => asset !== "SHA256SUMS")) {
+				writeFileSync(join(assets, name), name);
+			}
+			writeFileSync(join(assets, "RELEASE_NOTES.md"), "notes\n");
+			const outside = join(rel.cwd, "outside.txt");
+			writeFileSync(outside, "outside-secret\n");
+			rmSync(join(assets, poisoned), { force: true });
+			symlinkSync(outside, join(assets, poisoned));
+
+			const run = runStep(rel, "stage-github-release", "Validate and stage draft release", {
+				RELEASE_TAG: "1.2.3",
+				GH_REPO: "bastani-inc/atomic",
+			});
+			assert.notEqual(run.exitCode, 0, `${poisoned} symlink should fail staging`);
+			assert.equal(ghCalls(run, "create") + ghCalls(run, "view"), 0, `${poisoned} should fail before calling gh`);
+			assert.equal(readFileSync(outside, "utf8"), "outside-secret\n", `${poisoned} target must not be overwritten`);
+		}
+	});
+});
+
+describe("nsc version floor before download-artifact", () => {
+	function writeFakeNsc(dir: string, versionOutput: string, exitCode = 0): void {
+		mkdirSync(dir, { recursive: true });
+		const bin = join(dir, "nsc");
+		writeFileSync(
+			bin,
+			`#!/usr/bin/env bash\nif [[ "\${1:-}" == "version" && "\${2:-}" == "--short" ]]; then\n  printf '%s\\n' ${JSON.stringify(versionOutput)}\n  exit ${exitCode}\nfi\nexit 1\n`,
+		);
+		chmodSync(bin, 0o755);
+	}
+
+	function runNscGate(job: "macos-binary-smoke" | "stage-github-release", env: Record<string, string>) {
+		const rel = release();
+		if (job === "macos-binary-smoke") {
+			symlinkSync(join(root, "scripts"), join(rel.cwd, "scripts"));
+		}
+		const githubEnv = join(rel.cwd, "github.env");
+		writeFileSync(githubEnv, "");
+		const run = runStep(rel, job, "Require hardened nsc for artifact extraction", {
+			GITHUB_ENV: githubEnv,
+			NSC_BIN_PATH: "",
+			...env,
+		});
+		return { run, githubEnv: readFileSync(githubEnv, "utf8"), rel };
+	}
+
+	test("both macos-binary-smoke and stage-github-release run the hardened nsc gate immediately before download-artifact", () => {
+		for (const jobName of ["macos-binary-smoke", "stage-github-release"] as const) {
+			const steps = workflow.jobs[jobName]?.steps as Array<{ name?: string; uses?: string }> | undefined;
+			assert.ok(steps, `missing job ${jobName}`);
+			const gateIndex = steps.findIndex((step) => step.name === "Require hardened nsc for artifact extraction");
+			const firstDownloadIndex = steps.findIndex((step) =>
+				step.uses?.startsWith("namespace-actions/download-artifact@"),
+			);
+			assert.ok(gateIndex >= 0, `${jobName} missing nsc gate step`);
+			assert.equal(firstDownloadIndex, gateIndex + 1, `${jobName} must gate nsc right before download-artifact`);
+		}
+	});
+
+	test("accepts v0.0.599 and newer and pins NSC_BIN_PATH in GITHUB_ENV for both jobs", () => {
+		for (const [job, version] of [
+			["macos-binary-smoke", "v0.0.599"],
+			["stage-github-release", "0.0.604"],
+		] as const) {
+			const rel = release();
+			const fakeBin = join(rel.cwd, "fake-nsc");
+			writeFakeNsc(fakeBin, version);
+			if (job === "macos-binary-smoke") {
+				symlinkSync(join(root, "scripts"), join(rel.cwd, "scripts"));
+			}
+			const githubEnv = join(rel.cwd, "github.env");
+			writeFileSync(githubEnv, "");
+			const run = runStep(rel, job, "Require hardened nsc for artifact extraction", {
+				GITHUB_ENV: githubEnv,
+				NSC_BIN_PATH: "",
+				PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ""}`,
+			});
+			assert.equal(run.exitCode, 0, run.output);
+			assert.match(readFileSync(githubEnv, "utf8"), /^NSC_BIN_PATH=.*fake-nsc$/m);
+		}
+	});
+
+	test("rejects v0.0.598, development builds, prereleases, and non-zero version checks", () => {
+		for (const [label, version, code] of [
+			["v0.0.598", "v0.0.598", 0],
+			["dev", "dev", 0],
+			["prerelease", "v0.0.599-rc1", 0],
+			["empty", "", 0],
+			["failing-version", "v0.0.604", 1],
+		] as const) {
+			const dir = mkdtempSync(join(tmpdir(), "atomic-nsc-reject-"));
+			workspaces.push(dir);
+			writeFakeNsc(dir, version, code);
+			const { run, githubEnv } = runNscGate("stage-github-release", {
+				PATH: `${dir}${delimiter}${process.env.PATH ?? ""}`,
+			});
+			assert.notEqual(run.exitCode, 0, `${label} should be rejected`);
+			assert.equal(githubEnv, "", `${label} must not pin NSC_BIN_PATH`);
+		}
+	});
+
+	test("checks NSC_BIN_PATH before PATH just like download-artifact's findNscBinary", () => {
+		const oldDir = mkdtempSync(join(tmpdir(), "atomic-nsc-old-"));
+		const newDir = mkdtempSync(join(tmpdir(), "atomic-nsc-new-"));
+		workspaces.push(oldDir, newDir);
+		writeFakeNsc(oldDir, "v0.0.598");
+		writeFakeNsc(newDir, "v0.0.604");
+		const { run, githubEnv } = runNscGate("stage-github-release", {
+			NSC_BIN_PATH: oldDir,
+			PATH: `${newDir}${delimiter}${process.env.PATH ?? ""}`,
+		});
+		assert.notEqual(run.exitCode, 0, "older NSC_BIN_PATH binary must fail even if PATH has a newer nsc");
+		assert.equal(githubEnv, "");
+	});
 });

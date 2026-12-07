@@ -18,6 +18,17 @@ if [[ $# -ne 2 ]]; then
 fi
 archive="$1"
 arch="$2"
+archive_dir="$(dirname -- "$archive")"
+archive_dir="${archive_dir%/}"
+[[ -n "$archive_dir" ]] || archive_dir="/"
+if [[ -L "$archive_dir" || ! -d "$archive_dir" ]]; then
+    echo "Archive directory $archive_dir must be a regular, non-symlink directory." >&2
+    exit 1
+fi
+if [[ -L "$archive" || ! -f "$archive" ]]; then
+    echo "Archive $archive must be a regular, non-symlink file." >&2
+    exit 1
+fi
 root="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
 version="$(node -p 'require(process.argv[1]).version' "$root/scripts/bundled-sqlite.json")"
 
