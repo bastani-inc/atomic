@@ -344,6 +344,76 @@ describe("version-adoption opt-outs", () => {
 		assert.equal(fetchMock.mock.calls.length, 0);
 	});
 
+	it("accepts valid SemVer 2.0.0 release strings (prerelease, build metadata, space-padded) and rejects non-SemVer or control-bearing versions without network or disk writes", async () => {
+		vi.stubEnv("ATOMIC_TELEMETRY", "1");
+		const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 204 })));
+		vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock);
+
+		const agentDir = join(tempDir!, "invalid-version-agent");
+		const cwd = join(tempDir!, "invalid-version-cwd");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(cwd, { recursive: true });
+		const fileManager = SettingsManager.create(cwd, agentDir);
+		const statePath = join(agentDir, "cache", "version-adoption-state.json");
+
+		const invalidVersions = [
+			"1.2.3\r\nX-Injected: 1",
+			"1.2.3\n",
+			"1.2.3\t",
+			"1.2.3&secret=token",
+			"../../etc/passwd",
+			"not-a-semver",
+			"v1.2.3",
+			"01.2.3",
+			"1.02.3",
+			"1.2.03",
+			"1.2",
+			"1.2.3.4",
+			"1.2.3-",
+			"1.2.3+",
+			"1.2.3-.a",
+			"1.2.3-a.",
+			"1.2.3+.a",
+			"1.2.3+a.",
+			"1.2.3-alpha..1",
+			"1.2.3+a..b",
+			"1.2.3+a+b",
+			"1.2.3-01",
+			"1.2.3-alpha.1".padEnd(65, "0"),
+			`${" ".repeat(260)}1.2.3`,
+			"1.2.3-\u03c0",
+		];
+
+		for (const badVersion of invalidVersions) {
+			reportInstallTelemetry({ settingsManager: SettingsManager.inMemory() }, badVersion);
+			reportInstallTelemetry({ settingsManager: fileManager }, badVersion);
+		}
+		await new Promise((resolve) => setTimeout(resolve, 40));
+		assert.equal(fetchMock.mock.calls.length, 0);
+		assert.equal(existsSync(statePath), false);
+
+		const validCases: ReadonlyArray<readonly [string, string]> = [
+			[" 1.2.4 ", "1.2.4"],
+			["0.11.0-alpha.2", "0.11.0-alpha.2"],
+			["0.11.0-rc.1+build.001", "0.11.0-rc.1+build.001"],
+			["1.2.3+a-b", "1.2.3+a-b"],
+			["1.2.3-0a", "1.2.3-0a"],
+			["1.2.3-0-1", "1.2.3-0-1"],
+			["1.2.3-0", "1.2.3-0"],
+		];
+		const memManager = SettingsManager.inMemory();
+		for (const [input] of validCases) {
+			reportInstallTelemetry({ settingsManager: memManager }, input);
+		}
+		assert.equal(fetchMock.mock.calls.length, validCases.length);
+		for (let i = 0; i < validCases.length; i += 1) {
+			const [, expected] = validCases[i]!;
+			const [inputUrl, init] = fetchMock.mock.calls[i]!;
+			assert.equal(fetchUrl(inputUrl), `${VERSION_ADOPTION_ORIGIN}?version=${encodeURIComponent(expected)}`);
+			assert.deepEqual(init?.headers, { "User-Agent": getPiUserAgent(expected) });
+		}
+	});
+
 	it("maps --offline onto ENV_OFFLINE=1 for this process and the engine it starts", () => {
 		vi.stubEnv("ATOMIC_OFFLINE", undefined);
 		vi.stubEnv("PI_OFFLINE", undefined);

@@ -24,6 +24,9 @@ const MAX_STATE_FILE_BYTES = 4096;
 const MAX_SETTINGS_READ_BYTES = 1024 * 1024;
 const MAX_REPORTED_VERSIONS = 64;
 const MAX_VERSION_LENGTH = 64;
+const MAX_RAW_VERSION_LENGTH = 256;
+const DIGIT_CHARS = "0123456789";
+const SEMVER_IDENT_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-";
 const MAX_TRACKED_AGENT_DIRS = 256;
 const MAX_BACKOFF_FAILURES = 16;
 const STATE_LOCK_WAIT_MS = 2_000;
@@ -844,6 +847,109 @@ async function dispatchFileBackedAdoptionPing(
 	});
 }
 
+function canonicalizeNumericSegment(input: string, start: number, end: number): string | undefined {
+	if (start >= end) return undefined;
+	if (end - start > 1 && input.charAt(start) === "0") return undefined;
+	let out = "";
+	for (let i = start; i < end; i += 1) {
+		const idx = DIGIT_CHARS.indexOf(input.charAt(i));
+		if (idx < 0) return undefined;
+		out += DIGIT_CHARS.charAt(idx);
+	}
+	return out;
+}
+
+function canonicalizeDotIdentifiers(
+	input: string,
+	start: number,
+	end: number,
+	rejectLeadingZeroNumeric: boolean,
+): string | undefined {
+	if (start >= end) return undefined;
+	let out = "";
+	let segStart = start;
+	for (let i = start; i <= end; i += 1) {
+		if (i < end && input.charAt(i) !== ".") continue;
+		if (i === segStart) return undefined;
+		let allDigits = true;
+		let segment = "";
+		for (let j = segStart; j < i; j += 1) {
+			const idx = SEMVER_IDENT_CHARS.indexOf(input.charAt(j));
+			if (idx < 0) return undefined;
+			if (idx >= 10) allDigits = false;
+			segment += SEMVER_IDENT_CHARS.charAt(idx);
+		}
+		if (rejectLeadingZeroNumeric && allDigits && i - segStart > 1 && segment.charAt(0) === "0") {
+			return undefined;
+		}
+		if (out.length > 0) out += ".";
+		out += segment;
+		segStart = i + 1;
+	}
+	return out;
+}
+
+function parseAdoptionVersion(raw: string): string | undefined {
+	if (typeof raw !== "string" || raw.length > MAX_RAW_VERSION_LENGTH) return undefined;
+	for (let i = 0; i < raw.length; i += 1) {
+		const code = raw.charCodeAt(i);
+		if (code < 0x20 || code === 0x7f) return undefined;
+	}
+	let start = 0;
+	let end = raw.length;
+	while (start < end && raw.charAt(start) === " ") start += 1;
+	while (end > start && raw.charAt(end - 1) === " ") end -= 1;
+	const length = end - start;
+	if (length === 0 || length > MAX_VERSION_LENGTH) return undefined;
+
+	let plusIdx = -1;
+	for (let i = start; i < end; i += 1) {
+		if (raw.charAt(i) === "+") {
+			plusIdx = i;
+			break;
+		}
+	}
+	const beforePlusEnd = plusIdx >= 0 ? plusIdx : end;
+
+	let dashIdx = -1;
+	for (let i = start; i < beforePlusEnd; i += 1) {
+		if (raw.charAt(i) === "-") {
+			dashIdx = i;
+			break;
+		}
+	}
+	const coreEnd = dashIdx >= 0 ? dashIdx : beforePlusEnd;
+
+	let dot1 = -1;
+	let dot2 = -1;
+	for (let i = start; i < coreEnd; i += 1) {
+		if (raw.charAt(i) === ".") {
+			if (dot1 < 0) dot1 = i;
+			else if (dot2 < 0) dot2 = i;
+			else return undefined;
+		}
+	}
+	if (dot1 < 0 || dot2 < 0) return undefined;
+
+	const major = canonicalizeNumericSegment(raw, start, dot1);
+	const minor = canonicalizeNumericSegment(raw, dot1 + 1, dot2);
+	const patch = canonicalizeNumericSegment(raw, dot2 + 1, coreEnd);
+	if (!major || !minor || !patch) return undefined;
+
+	let canonical = `${major}.${minor}.${patch}`;
+	if (dashIdx >= 0) {
+		const prerelease = canonicalizeDotIdentifiers(raw, dashIdx + 1, beforePlusEnd, true);
+		if (!prerelease) return undefined;
+		canonical += `-${prerelease}`;
+	}
+	if (plusIdx >= 0) {
+		const build = canonicalizeDotIdentifiers(raw, plusIdx + 1, end, false);
+		if (!build) return undefined;
+		canonical += `+${build}`;
+	}
+	return canonical;
+}
+
 export function sendVersionAdoptionPing(settingsManager: SettingsManager, version: string): void {
 	if (isOfflineModeEnabled()) {
 		return;
@@ -853,8 +959,8 @@ export function sendVersionAdoptionPing(settingsManager: SettingsManager, versio
 		return;
 	}
 
-	const normalizedVersion = version.trim();
-	if (!normalizedVersion || normalizedVersion.length > MAX_VERSION_LENGTH || isDevVersion(normalizedVersion)) {
+	const normalizedVersion = parseAdoptionVersion(version);
+	if (!normalizedVersion || isDevVersion(normalizedVersion)) {
 		return;
 	}
 
