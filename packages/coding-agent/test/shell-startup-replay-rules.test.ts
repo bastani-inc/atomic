@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { describe, test } from "vitest";
-import type { ShellFunction } from "../src/core/shell-startup/definitions.ts";
-import { isPromptingAlias, translateZshAlias } from "../src/core/shell-startup/replay.ts";
+import type { ShellDefinitions, ShellFunction } from "../src/core/shell-startup/definitions.ts";
+import {
+	isPromptingAlias,
+	renderBashReplay,
+	renderZshReplay,
+	translateZshAlias,
+} from "../src/core/shell-startup/replay.ts";
 
 /** The words a shell lists with `command`, or undefined when that shell isn't installed. */
 function shellWords(shell: string, command: string): string[] | undefined {
@@ -137,5 +142,132 @@ describe("an alias that would make a command wait for an answer", () => {
 
 	test("is not one that only looks similar", () => {
 		for (const value of notPrompting) assert.equal(isPromptingAlias(value), false, value);
+	});
+});
+
+/** Definitions with nothing in them but `options`, as a capture from `family` records them. */
+function withOptions(family: "bash" | "zsh", options: ShellDefinitions["options"]): ShellDefinitions {
+	return {
+		family,
+		options,
+		disabledBuiltins: [],
+		functions: [],
+		aliases: [],
+		globalAliases: [],
+		suffixAliases: [],
+		functionPath: [],
+		completionFunctions: [],
+		removedAliases: [],
+		removedFunctions: [],
+		environment: [],
+		removedEnvironment: [],
+	};
+}
+
+const bashOptions = shellWords("bash", 'shopt | while read -r name _; do echo "$name"; done');
+// biome-ignore lint/suspicious/noTemplateCurlyInString: zsh's own parameter expansion, run by zsh
+const zshOptions = shellWords("zsh", "print -l ${(k)options}");
+
+describe.runIf(bashOptions !== undefined)("the user's bash options a command gets", () => {
+	/**
+	 * Left out on purpose: options for the prompt, history, completion, job control and spelling, which a command never
+	 * uses; read-only ones; compatibility levels, which change many things at once; and `expand_aliases`, which the
+	 * replay always turns on itself.
+	 */
+	const leftOut = new Set([
+		"autocd",
+		"cdspell",
+		"checkjobs",
+		"checkwinsize",
+		"cmdhist",
+		"compat31",
+		"compat32",
+		"compat40",
+		"compat41",
+		"compat42",
+		"compat43",
+		"compat44",
+		"complete_fullquote",
+		"direxpand",
+		"dirspell",
+		"expand_aliases",
+		"extdebug",
+		"force_fignore",
+		"gnu_errfmt",
+		"histappend",
+		"histreedit",
+		"histverify",
+		"hostcomplete",
+		"huponexit",
+		"lithist",
+		"login_shell",
+		"mailwarn",
+		"no_empty_cmd_completion",
+		"progcomp",
+		"progcomp_alias",
+		"promptvars",
+		"restricted_shell",
+	]);
+
+	test("are every option bash has, except those left out on purpose, both on and off", () => {
+		const replayed = (on: boolean) => {
+			const replay = renderBashReplay(
+				withOptions(
+					"bash",
+					bashOptions!.map((name) => ({ name, on })),
+				),
+				{
+					isolate: false,
+				},
+			);
+			const line = replay.split("\n").find((text) => text.startsWith(`\\builtin shopt -${on ? "s" : "u"} `));
+			return (line ?? "")
+				.replace(/^\\builtin shopt -[su] /, "")
+				.replace(/ 2>\/dev\/null$/, "")
+				.split(" ");
+		};
+		const expected = bashOptions!.filter((name) => !leftOut.has(name));
+
+		assert.deepEqual(replayed(true), expected);
+		assert.deepEqual(replayed(false), expected);
+	});
+});
+
+describe.runIf(zshOptions !== undefined)("the user's zsh options a command gets", () => {
+	/**
+	 * Kept as the command's own zsh has them: how the shell was started and what its prompt does, and `unset`, since a
+	 * command reading a variable only the terminal set would stop with the user's `NO_UNSET`.
+	 */
+	const kept = [
+		"unset",
+		"interactive",
+		"login",
+		"monitor",
+		"zle",
+		"shinstdin",
+		"singlecommand",
+		"privileged",
+		"restricted",
+		"rcs",
+		"globalrcs",
+	];
+
+	test("are every option zsh has that differs from its default, except those that describe the shell itself", () => {
+		const replay = renderZshReplay(
+			withOptions(
+				"zsh",
+				zshOptions!.map((name) => ({ name, on: true })),
+			),
+			{
+				isolate: false,
+			},
+		);
+
+		for (const name of zshOptions!) {
+			const line = `setopt '${name}' 2>/dev/null`;
+			if (kept.includes(name)) assert.ok(!replay.includes(line), name);
+			else assert.ok(replay.includes(line), name);
+		}
+		assert.ok(kept.every((name) => zshOptions!.includes(name)));
 	});
 });
