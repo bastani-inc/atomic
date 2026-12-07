@@ -9,6 +9,7 @@ import {
 	readdirSync,
 	readFileSync,
 	readSync,
+	renameSync,
 	rmSync,
 	utimesSync,
 	writeSync,
@@ -482,6 +483,67 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 			[],
 		);
 		assert.equal(await controller.isMounted?.(b.cwd), true);
+	}, 120_000);
+
+	test("a rollback whose publish fails after another file took the image's path leaves that file and the previous image where they are", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-rollback-replaced-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const a = machineIn(root, store, "a");
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+		const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+		for (let generation = 1; generation <= 2; generation += 1) {
+			writeBlock(init.imagePath, generation, 0x10 + generation);
+			const saved = await saveSnapshot({ ...a, chain: "c1" });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		}
+		const b = machineIn(root, store, "b");
+		const current = await restoreSnapshot({ ...b, chain: "c1" });
+		assert.ok(current.status === "restored", JSON.stringify(current));
+
+		// While the rollback publishes, another program puts a file of its own at the image's path.
+		const controller = b.snapshots.mountController;
+		const mount = controller.mount.bind(controller);
+		let replaced = false;
+		controller.mount = async (request) => {
+			await mount(request);
+			if (replaced) return;
+			replaced = true;
+			const other = join(root, "other.img");
+			copyFileSync(request.imagePath, other);
+			writeBlock(other, 5, 0x55);
+			rmSync(request.imagePath);
+			renameSync(other, request.imagePath);
+		};
+		const put = LocalSnapshotObjectStore.prototype.putIfAbsent;
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "putIfAbsent").mockImplementation(async function (
+			this: LocalSnapshotObjectStore,
+			...args
+		) {
+			if (args[0].startsWith("manifests/")) throw new Error("RequestTimeTooSkewed");
+			return await put.apply(this, args);
+		});
+
+		const outcome = await rollbackSnapshot({ ...b, chain: "c1", generation: 1, force: true });
+
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		const folder = dirname(current.imagePath);
+		const [prev] = readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-"));
+		assert.ok(prev, outcome.message);
+		assert.equal(
+			outcome.message,
+			`RequestTimeTooSkewed The restored image stays at "${current.imagePath}" because it may have been written to while ` +
+				`mounted; your previous image is kept at "${join(folder, prev)}". Keep the one you want at "${current.imagePath}", ` +
+				"delete the other, then retry.",
+		);
+		assert.equal(blockBytes(current.imagePath, 6)[5], 0x55);
+		assert.deepEqual(blockBytes(join(folder, prev), 3), [0, 0x11, 0x12]);
+		assert.deepEqual(
+			readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-kept-")),
+			[],
+		);
 	}, 120_000);
 
 	test("while it runs, a restore repeats its latest progress on a timer", async () => {

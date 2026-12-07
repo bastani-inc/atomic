@@ -137,6 +137,11 @@ export interface WorktreeRestoreMarker {
 	 * say whether it holds the image the restore placed, so a later restore's advice names it, never its own helper.
 	 */
 	readonly mountHelper?: { readonly socket: string; readonly imageDir?: string };
+	/**
+	 * Where a rollback whose publish failed moves the restored image it couldn't show untouched, recorded before the
+	 * move: a later restore names that file instead of going on without it.
+	 */
+	readonly keptImagePath?: string;
 	readonly startedAt: string;
 }
 

@@ -83,6 +83,7 @@ import {
 	assignWorktreeImageIdentity,
 	type BackingFileStatStamp,
 	backingFileUnchanged,
+	builtInImageDetached,
 	checkWindowsImageAttachmentState,
 	defaultMountHelperImagePath,
 	detachStaleLogReplayCopy,
@@ -1714,6 +1715,23 @@ async function restoreSnapshotAttempt(
 		// anything there; what can't be settled is kept and named, and no marker stands in for the dirty guards below.
 		const boundMarker = boundRestoreMarker(pendingRestoreMarker, targetImagePath);
 		if (boundMarker) {
+			// An earlier rollback stopped while it put the previous image back, after it moved the image it restored aside.
+			if (
+				boundMarker.keptImagePath !== undefined &&
+				(await lstat(boundMarker.keptImagePath).catch(() => undefined)) !== undefined
+			) {
+				const kept = new SnapshotError({
+					code: "chain-conflict",
+					message:
+						`An earlier rollback into "${targetImagePath}" stopped after it moved the image it restored to "${boundMarker.keptImagePath}", ` +
+						"which may have been written to while mounted. Delete that file once you don't need it, then run the command again.",
+					retryable: false,
+				});
+				if (options.allowOverwrite === false) {
+					return { status: "conversation-only", why: "kept", message: kept.message };
+				}
+				throw kept;
+			}
 			const imageExtension = imageExtensionForFormat(localFormat);
 			const backup = await recordedBackup(boundMarker, targetImagePath, imageExtension);
 			if (backup.kind === "unsafe") {
@@ -2680,11 +2698,32 @@ async function restoreSnapshotAttempt(
 							if (usesMountHelper || !mountedHere || rollbackLeftAttached !== undefined || !backupImagePath) {
 								return false;
 							}
+							// Only the file this restore installed, which its platform shows attached nowhere.
+							const sameFile = (stamp: BackingFileStatStamp | undefined) =>
+								stamp !== undefined && stamp.dev === installedStamp.dev && stamp.ino === installedStamp.ino;
+							if (!sameFile(liveStamp)) return false;
+							if (
+								usesBuiltInMount &&
+								!(await builtInImageDetached(
+									targetImagePath,
+									localFormat,
+									installedStamp,
+									options.signal,
+								).catch(() => false))
+							) {
+								return false;
+							}
 							const keptPath = join(
 								dirname(targetImagePath),
 								`${RESTORE_KEPT_PREFIX}${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
 							);
+							// Recorded before the move, so a later restore names the kept file if this one stops midway.
+							await writeRestoreMarker(stateDir, { ...installedMarker, keptImagePath: keptPath });
 							if (!(await moveNoReplace(targetImagePath, keptPath).catch(() => false))) return false;
+							if (!sameFile(await readBackingFileStamp(keptPath).catch(() => undefined))) {
+								await moveNoReplace(keptPath, targetImagePath).catch(() => false);
+								return false;
+							}
 							keptRestoredPath = keptPath;
 						} else {
 							checkedFile = shown;
