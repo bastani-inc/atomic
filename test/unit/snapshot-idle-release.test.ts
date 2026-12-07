@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	prepareSnapshotBase,
 	type SnapshotMountContext,
 	type SnapshotMountController,
@@ -189,7 +189,7 @@ async function worktree(controller: SnapshotMountController, { host = false }: {
 		saveSnapshot({ cwd, chain: "doc", snapshots, agentDir, env: {}, ...extra });
 	const release = () => save({ reason: "release" });
 	const generations = async () =>
-		(await listSnapshotGenerations({ chain: "doc", snapshots, agentDir, env: {} })).generations.map(
+		(await listSnapshots({ chain: "doc", snapshots, agentDir, env: {} })).generations.map(
 			(generation) => generation.generation,
 		);
 	const stateDir = () => {
