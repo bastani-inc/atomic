@@ -2,7 +2,7 @@
  * The engine side of the subagents an isolated engine's host shows on its main screen. Each view is the same port the
  * in-process host uses (`LocalAgentViewPort`), over the session's owner task view, with its transcript mounted as a
  * remote component the host draws in its transcript area (`placement: "transcript"`). Every status change is sent
- * as `engine_agent_view_status`, once per microtask, and before the answer to the host's command that made it.
+ * as `engine_agent_view_status`, once per microtask, and before the answer to a message the host sends to it.
  */
 import type { TUI } from "@bastani/atomic-tui";
 import { getExtensionRuntimeEventBus } from "../../core/extensions/loader-core.js";
@@ -584,9 +584,8 @@ class EngineAgentViewRegistry implements EngineAgentViews {
 	}
 
 	/**
-	 * Send view `viewId`'s status as it is now, ahead of anything this engine sends after it: the answer to a command
-	 * that changed the status (a message queued, a queue taken back) never reaches the host before the status does, so
-	 * an engine lost in between never takes with it a message the host no longer shows anywhere.
+	 * Send view `viewId`'s status as it is now, ahead of anything this engine sends after it (see
+	 * `handleAgentViewPrompt`: the answer to a message the host sent never reaches it before the status that lists it).
 	 */
 	sendStatusNow(viewId: string): void {
 		this.views.get(viewId)?.sendStatusNow();

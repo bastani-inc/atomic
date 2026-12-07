@@ -23,25 +23,28 @@ async function onPort(
 ): Promise<RpcResponse> {
 	const port = viewPort(context, command.viewId);
 	if (port === undefined) return createRpcErrorResponse(command.id, command.type, VIEW_CLOSED);
-	let response: RpcResponse;
 	try {
-		response = createRpcSuccessResponse(command.id, command.type, await run(port));
+		return createRpcSuccessResponse(command.id, command.type, await run(port));
 	} catch (error) {
-		response = createRpcErrorResponse(command.id, command.type, formatRpcErrorMessage(error), error);
+		return createRpcErrorResponse(command.id, command.type, formatRpcErrorMessage(error), error);
 	}
-	// The view's status as the command left it goes out first: the host keeps a message it sent as a queued row only
-	// until the answer, and from then on in the queue the status lists, so an answer ahead of that status would leave
-	// an engine lost in between holding the message the host no longer shows (or the queue it already took back).
-	engineAgentViewRegistry(context.session)?.sendStatusNow(command.viewId);
-	return response;
 }
 
-/** Send the host's message to the viewed subagent: queued in its lane while it works, else its next turn. */
-export function handleAgentViewPrompt(
+/**
+ * Send the host's message to the viewed subagent: queued in its lane while it works, else its next turn.
+ *
+ * The view's status, which lists the message once its session queued it, goes out before the answer. The host shows
+ * the message as a queued row until the answer and from then on only in the queue the status lists, so an answer
+ * ahead of that status would leave an engine lost in between holding a message the host shows nowhere. Lost before
+ * the status, the host still holds its row; lost after it, the status lists the message. (A take-back keeps the
+ * opposite order: its answer carries the messages, and a status ahead of it would drop them from the listing a
+ * recovery reads.)
+ */
+export async function handleAgentViewPrompt(
 	command: Command<"agent_view_prompt">,
 	context: EngineAgentViewContext,
 ): Promise<RpcResponse> {
-	return onPort(command, context, async (port) => {
+	const response = await onPort(command, context, async (port) => {
 		let disposition: PromptDisposition | undefined;
 		await port.steering.prompt(command.message, {
 			...(command.streamingBehavior === undefined ? {} : { streamingBehavior: command.streamingBehavior }),
@@ -51,6 +54,8 @@ export function handleAgentViewPrompt(
 		});
 		return disposition === undefined ? {} : { disposition };
 	});
+	engineAgentViewRegistry(context.session)?.sendStatusNow(command.viewId);
+	return response;
 }
 
 /** Continue the paused or finished viewed subagent with the host's message. */
