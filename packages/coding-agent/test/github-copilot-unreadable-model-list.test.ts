@@ -3,10 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Credential } from "@bastani/atomic-ai";
+import { clampThinkingLevel } from "@bastani/atomic-ai/compat";
 import { GITHUB_COPILOT_MODELS } from "@bastani/atomic-ai/providers/github-copilot.models";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { accountModelListError, accountModelListProblems } from "../src/core/account-model-list.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import { ModelConfig } from "../src/core/model-config.js";
 import { findInitialModel } from "../src/core/model-resolver.js";
 import { ModelRuntime } from "../src/core/model-runtime.js";
 import { createAgentSession } from "../src/core/sdk.js";
@@ -104,7 +106,11 @@ async function refreshed(credential: Credential, saving?: () => Error): Promise<
 	return modelRuntime;
 }
 
-async function session(modelRuntime: ModelRuntime, model = undefined as ReturnType<ModelRuntime["getModel"]>) {
+async function session(
+	modelRuntime: ModelRuntime,
+	model = undefined as ReturnType<ModelRuntime["getModel"]>,
+	settings: Parameters<typeof SettingsManager.inMemory>[0] = {},
+) {
 	const cwd = join(agentDir, "project");
 	mkdirSync(cwd, { recursive: true });
 	return createAgentSession({
@@ -113,7 +119,7 @@ async function session(modelRuntime: ModelRuntime, model = undefined as ReturnTy
 		modelRuntime,
 		...(model ? { model } : {}),
 		sessionManager: SessionManager.inMemory(cwd),
-		settingsManager: SettingsManager.inMemory({}),
+		settingsManager: SettingsManager.inMemory(settings),
 		builtins: NO_BUILTINS,
 	});
 }
@@ -295,7 +301,7 @@ describe("a GitHub Copilot account model list Atomic can't fetch", () => {
 	it("reads the list again on the next message, and runs that turn on a model the list contains once it reads", async () => {
 		stubNetwork({ list: unavailable });
 		const modelRuntime = await refreshed(KEY);
-		const { session: created } = await session(modelRuntime);
+		const { session: created } = await session(modelRuntime, undefined, { defaultThinkingLevel: "low" });
 		try {
 			await assert.rejects(created.prompt("hello"), unfetchedList);
 			assert.deepEqual(chatRequests, []);
@@ -306,11 +312,34 @@ describe("a GitHub Copilot account model list Atomic can't fetch", () => {
 			await created.prompt("hello again");
 
 			assert.deepEqual(modelRuntime[accountModelListProblems](), []);
-			assert.ok(created.model && ACCOUNT_IDS.includes(created.model.id), `ran on ${created.model?.id}`);
+			const model = created.model;
+			assert.ok(model && ACCOUNT_IDS.includes(model.id), `ran on ${model?.id}`);
 			assert.ok(chatRequests.length > 0, "the turn never reached the model");
+			// The configured default level, as a new session on this model starts at, not Atomic's built-in one.
+			assert.notEqual(clampThinkingLevel(model, "low"), clampThinkingLevel(model, "medium"));
+			assert.equal(created.thinkingLevel, clampThinkingLevel(model, "low"));
 		} finally {
 			await created.dispose();
 		}
+	});
+
+	it("stops waiting for the read once the session closes, even while the read loads its configuration", async () => {
+		stubNetwork({ list: unavailable });
+		const modelRuntime = await refreshed(KEY);
+		const { session: created } = await session(modelRuntime);
+		const loading = vi.spyOn(ModelConfig, "load").mockImplementation(() => new Promise(() => {}));
+
+		const turn = created.prompt("hello").then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await vi.waitFor(() => assert.ok(loading.mock.calls.length > 0, "the turn never read the list again"), {
+			timeout: 10_000,
+		});
+		await created.dispose();
+
+		assert.equal(((await turn) as { code?: unknown } | undefined)?.code, "SessionClosed");
+		assert.ok(isUnknownModel(created.model), `started on ${created.model?.provider}/${created.model?.id}`);
 	});
 });
 

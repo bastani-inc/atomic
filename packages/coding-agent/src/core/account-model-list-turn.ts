@@ -1,6 +1,8 @@
 import { clampThinkingLevel } from "@bastani/atomic-ai/compat";
+import { raceWithAbortSignal } from "../utils/abort.js";
 import { retryAccountModelLists } from "./account-model-list.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
+import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import { INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS } from "./model-refresh-timeout.ts";
 import { findInitialModel } from "./model-resolver-initial.ts";
 import { sessionLifetime } from "./session-lifecycle-work.ts";
@@ -10,8 +12,9 @@ import { isUnknownModel } from "./unknown-model.ts";
  * Before a turn, read again each account model list whose newest read failed: the list of the turn's provider, or every
  * such list while the session has no model. A failed read is never kept past the next message.
  *
- * A session that started on no model because of that failure starts this turn on the model a new session would start
- * on, once the list reads.
+ * The turn waits for the read at most 15 seconds, or until the session closes; then it goes on with what is known, so a
+ * list still unread stops it with that error. A session that started on no model because of the failure starts this
+ * turn on the model and thinking level a new session would start on, once the list reads.
  */
 export async function readAccountModelListsAgain(session: AgentSession): Promise<void> {
 	const runtime = session._modelRuntime;
@@ -21,8 +24,17 @@ export async function readAccountModelListsAgain(session: AgentSession): Promise
 		sessionLifetime(session),
 		AbortSignal.timeout(INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS),
 	]);
-	const readAgain = await runtime[retryAccountModelLists]?.(noModel ? undefined : [model.provider], signal);
-	if (!readAgain || !noModel || session.model !== model) return;
+	const reading = runtime[retryAccountModelLists]?.(noModel ? undefined : [model.provider], signal);
+	if (!reading) return;
+	let readAgain: boolean;
+	try {
+		// The whole read, its configuration load included, is bounded: the refresh may go on, but the turn doesn't wait.
+		readAgain = await raceWithAbortSignal(reading, signal);
+	} catch {
+		// Past the bound, closed, or failed: the failure stays recorded, and the turn's own checks report it.
+		return;
+	}
+	if (!readAgain || !noModel || signal.aborted || session.model !== model) return;
 	const settings = session.settingsManager;
 	const initial = await findInitialModel({
 		scopedModels: [],
@@ -33,8 +45,13 @@ export async function readAccountModelListsAgain(session: AgentSession): Promise
 		modelThinkingLevels: settings.getAllModelThinkingLevels(),
 		modelRuntime: runtime,
 	});
-	if (!initial.model || session.model !== model) return;
+	if (!initial.model || signal.aborted || session.model !== model) return;
+	// The level a new session on this model starts at (see createAgentSession): the model's own, else the default.
+	const level =
+		settings.getModelThinkingLevel(initial.model.provider, initial.model.id) ??
+		settings.getDefaultThinkingLevel() ??
+		DEFAULT_THINKING_LEVEL;
 	session.agent.state.model = initial.model;
-	session.agent.state.thinkingLevel = clampThinkingLevel(initial.model, initial.thinkingLevel);
+	session.agent.state.thinkingLevel = clampThinkingLevel(initial.model, level);
 	session._refreshBaseSystemPromptFromActiveTools();
 }
