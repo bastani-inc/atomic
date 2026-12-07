@@ -284,4 +284,36 @@ describe("atomic snapshots words its messages for the command line", () => {
 			'Error: --worktree requires a value. Run "atomic snapshots --help" for usage.',
 		]);
 	});
+
+	it("handles multiple --force clauses and repeated unclosed prefixes in linear time", async () => {
+		const forkSays = async (message: string) => {
+			stubs.results.fork = [new SnapshotError({ code: "io", message, retryable: false })];
+			return (await run(["fork", "--from-chain", "c1"])).err;
+		};
+
+		assert.deepEqual(
+			await forkSays(
+				"First, or pass --force (force: true) to override. Second or pass --force (force: true in the SDK) to retry.",
+			),
+			["Error (io): First. Second."],
+		);
+		assert.deepEqual(await forkSays("No period, or pass --force (force: true) to finish"), [
+			"Error (io): No period, or pass --force (force: true) to finish",
+		]);
+		assert.deepEqual(await forkSays("No period. Pass --force (force: true) to finish"), [
+			"Error (io): No period. Pass --force (force: true) to finish",
+		]);
+
+		for (const repeated of [
+			" or pass --force (force: true) to ".repeat(10_000),
+			" or pass --force (force: true in the SDK) to ".repeat(10_000),
+			"Pass --force (force: true) to ".repeat(10_000),
+		]) {
+			const start = performance.now();
+			const err = await forkSays(repeated);
+			const elapsedMs = performance.now() - start;
+			assert.deepEqual(err, [`Error (io): ${repeated}`]);
+			assert.ok(elapsedMs < 250, `Expected linear-time rewrite, took ${elapsedMs.toFixed(1)} ms`);
+		}
+	});
 });
