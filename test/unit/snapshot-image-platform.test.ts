@@ -1113,11 +1113,19 @@ describe("quiescing an image for a save", () => {
 		const { context, calls } = setup();
 		const probe = await probeQuickImageCopy(dirname(context.imagePath));
 		if (probe.supported) return;
+		const darwin = createDefaultMountController("darwin");
+		// A folder that shows another image is refused before the clone check, so it is never detached.
+		darwin.mountedImagePath = async () => "/images/another.sparseimage";
+		await assert.rejects(
+			darwin.checkpoint!(context),
+			(error) => isSnapshotError(error) && error.code === "not-mounted",
+		);
+		darwin.mountedImagePath = async () => realpathSync(context.imagePath);
 		const cantClone = (error: unknown) =>
 			isSnapshotError(error) &&
 			error.code === "no-quick-copy" &&
 			error.message === noQuickCopyError(probe, "darwin").message;
-		await assert.rejects(createDefaultMountController("darwin").checkpoint!(context), cantClone);
+		await assert.rejects(darwin.checkpoint!(context), cantClone);
 		mkdirSync(context.mountPoint);
 		const result = await withQuiescedImage(
 			recorder(calls, { checkpoint: true, release: true, checkpointError: noQuickCopyError(probe, "darwin") }),

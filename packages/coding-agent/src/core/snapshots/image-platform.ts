@@ -4430,11 +4430,8 @@ function createMacOsMountController(): SnapshotMountController {
 		},
 
 		async checkpoint(context) {
-			// An image folder that can't clone files has no copy to diff while the worktree stays mounted: the save detaches
-			// the worktree, as macOS saves did before clones.
-			const quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
-			if (!quickCopy.supported) throw noQuickCopyError(quickCopy, "darwin");
-			// Only the image this folder shows is copied, so the volume flushed below is the worktree's own.
+			// Only the image this folder shows is copied, so the volume flushed below is the worktree's own. A folder that shows
+			// another image (or none) is refused before anything else, so a save never detaches it either.
 			const shown = await this.mountedImagePath!(context.mountPoint);
 			const expected = await realpath(context.imagePath).catch(() => resolve(context.imagePath));
 			if (shown === undefined || shown !== expected) {
@@ -4444,6 +4441,10 @@ function createMacOsMountController(): SnapshotMountController {
 					retryable: false,
 				});
 			}
+			// An image folder that can't clone files has no copy to diff while the worktree stays mounted: the save detaches
+			// the worktree, as macOS saves did before clones.
+			const quickCopy = await probeQuickImageCopy(dirname(context.imagePath));
+			if (!quickCopy.supported) throw noQuickCopyError(quickCopy, "darwin");
 			context.signal?.throwIfAborted();
 			// The image is copied only as the regular file this worktree was set up with, as its record names it (device and
 			// inode). Without that record nothing ties the path to the mounted image, so no copy is made: the save reports
