@@ -3080,8 +3080,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// With the built-in Linux mount on a reflink host, this save diffs against the copy of the head's image this
 		// worktree keeps, so it stores only what was written since: one more layer on the head's stack. It writes a
 		// full .bdiff against the base instead when no copy is bound to exactly this head and image, when the stack
-		// would pass MAX_STACK_LAYERS, or when the stack's layers would hold more than MAX_STACK_BYTES_PER_FULL_DIFF
-		// times the bytes of a full diff.
+		// would pass MAX_STACK_LAYERS, when a full diff can't be measured from extent maps, or when the stack's layers
+		// would hold more than MAX_STACK_BYTES_PER_FULL_DIFF times a full diff's bytes or more than
+		// snapshots.maxDiffBytes.
 		const headLayers = headManifest ? manifestLayers(headManifest) : [];
 		const stackParent =
 			linuxCheckpoints &&
@@ -3117,18 +3118,18 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						: await native
 								.blockdiffMeasure({ targetFile: targetPath, baseFile: localBasePath })
 								.catch(() => undefined);
-				// Both bounds need both measures: without the one against the base (a base cache on another file system), or
+				// The bounds need both measures: without the one against the base (a base cache on another file system), or
 				// when the image shares no blocks with the base (then a full diff compares contents, and can be smaller than
-				// the extent maps say), the save stores one diff against the base. A wake downloads every layer, so the stack must also fit in
-				// snapshots.maxDiffBytes, as restore checks: raw bytes, and stored bytes counting the new layer's as raw.
+				// the extent maps say), the save stores one diff against the base. A wake downloads every layer, so the
+				// stack must also fit in snapshots.maxDiffBytes, as restore checks: raw bytes, and stored bytes counting
+				// the new layer's as raw.
 				const stackBytes =
 					headLayers.reduce((sum, layer) => sum + layer.diffDataBytes, 0) + (delta?.diffDataBytes ?? 0);
 				const stackStoredBytes =
 					headLayers.reduce((sum, layer) => sum + layer.storedBytes, 0) + (delta?.diffDataBytes ?? 0);
 				if (
 					delta !== undefined &&
-					full !== undefined &&
-					full.sharedExtentsFound &&
+					full?.sharedExtentsFound === true &&
 					stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * full.diffDataBytes &&
 					stackBytes <= config.maxDiffBytes &&
 					stackStoredBytes <= config.maxDiffBytes

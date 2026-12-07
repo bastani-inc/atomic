@@ -665,6 +665,8 @@ For cloud snapshot storage, Atomic maintains two local caches:
 - **Prepared base cache (`snapshots.baseCacheDir`, default `~/.atomic/agent/snapshot-bases`):** Stores verified read-only (`0444`) sparse base images and stat stamps so wakes skip redownloading base images. Place `baseCacheDir` on the same reflink-capable filesystem as `snapshots.imageDir`.
 - **Object read-through cache (`snapshots.cacheDir`, default `~/.atomic/agent/snapshot-cache`, cap `snapshots.cacheMaxBytes`, default `512 MiB`):** Caches downloaded chunk objects per storage location (isolated by storage type, canonical URL, endpoint, and encryption key) after verifying their SHA-256 checksums. Objects larger than `snapshots.cacheMaxBytes` download through a temporary staging file without evicting cached entries. Set `snapshots.cacheMaxBytes` to `0` to disable disk caching.
 
+Upgrade every machine that runs snapshot cleanup on a shared snapshot storage to 0.11.0 before 0.11.0 machines save to it. An older prerelease's cleanup can remove older saved points of a chain that a later build saved; the latest saved point always stays restorable.
+
 To remove unreferenced data objects and superseded manifests from your bucket or container, run garbage collection from an operator identity with list and delete permissions on the prefix:
 
 ```bash
