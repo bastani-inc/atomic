@@ -26,6 +26,9 @@ const RELEASE_VERSION = "1.2.3";
 
 const changelogFixture = vi.hoisted(() => ({ path: "" }));
 const renameHook = vi.hoisted(() => ({ afterRename: undefined as (() => void) | undefined }));
+const boundReleaseHook = vi.hoisted(() => ({
+	wrapRelease: undefined as ((release: () => Promise<void>) => () => Promise<void>) | undefined,
+}));
 
 vi.mock("../src/core/rename-retry.ts", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("../src/core/rename-retry.ts")>();
@@ -34,6 +37,18 @@ vi.mock("../src/core/rename-retry.ts", async (importOriginal) => {
 		renameReplacingAsync: async (...args: Parameters<typeof actual.renameReplacingAsync>) => {
 			await actual.renameReplacingAsync(...args);
 			renameHook.afterRename?.();
+		},
+	};
+});
+
+vi.mock("../src/core/snapshot-storage/bound-directory.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/core/snapshot-storage/bound-directory.js")>();
+	return {
+		...actual,
+		bindDirectory: async (...args: Parameters<typeof actual.bindDirectory>) => {
+			const bound = await actual.bindDirectory(...args);
+			if (!bound || !boundReleaseHook.wrapRelease) return bound;
+			return { ...bound, release: boundReleaseHook.wrapRelease(bound.release) };
 		},
 	};
 });
@@ -117,6 +132,7 @@ afterEach(() => {
 	vi.restoreAllMocks();
 	changelogFixture.path = "";
 	renameHook.afterRename = undefined;
+	boundReleaseHook.wrapRelease = undefined;
 	if (tempDir) {
 		rmSync(tempDir, { recursive: true, force: true });
 		tempDir = undefined;
@@ -883,6 +899,46 @@ describe("version-adoption deduplication, persistence, and backoff", () => {
 		await vi.waitFor(() => assert.equal(overrideRenameRan, true));
 		await new Promise((resolve) => setTimeout(resolve, 30));
 		assert.equal(fetchMock.mock.calls.length, 0);
+
+		const offlineCancelDir = join(tempDir!, "midflight-offline-cancel-agent");
+		mkdirSync(offlineCancelDir, { recursive: true });
+		const offlineCancelManager = SettingsManager.create(cwd, offlineCancelDir);
+		let offlineRenameRan = false;
+		renameHook.afterRename = () => {
+			offlineRenameRan = true;
+			vi.stubEnv("ATOMIC_OFFLINE", "1");
+		};
+		reportInstallTelemetry({ settingsManager: offlineCancelManager }, "5.1.3");
+		await vi.waitFor(() => assert.equal(offlineRenameRan, true));
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(fetchMock.mock.calls.length, 0);
+		renameHook.afterRename = undefined;
+		vi.stubEnv("ATOMIC_OFFLINE", undefined);
+
+		const releaseOrderDir = join(tempDir!, "release-order-agent");
+		mkdirSync(releaseOrderDir, { recursive: true });
+		const events: string[] = [];
+		const orderedFetch = vi.fn(() => {
+			events.push("fetch");
+			return Promise.resolve(new Response(null, { status: 204 }));
+		});
+		vi.spyOn(globalThis, "fetch").mockImplementation(orderedFetch);
+		let finishRelease!: () => void;
+		const releaseGate = new Promise<void>((resolve) => {
+			finishRelease = resolve;
+		});
+		boundReleaseHook.wrapRelease = (origRelease) => async () => {
+			events.push("release-start");
+			boundReleaseHook.wrapRelease = undefined;
+			await releaseGate;
+			await origRelease();
+		};
+		const releaseOrderManager = SettingsManager.create(cwd, releaseOrderDir);
+		reportInstallTelemetry({ settingsManager: releaseOrderManager }, "5.1.4");
+		await vi.waitFor(() => {
+			assert.deepEqual(events, ["fetch", "release-start"]);
+		});
+		finishRelease();
 	});
 
 	it("does not let an earlier overlapping 2xx response clear a newer active 429 backoff", async () => {

@@ -638,28 +638,36 @@ async function readTrustedSettingsOptOut(trusted: TrustedCacheDirectory): Promis
 async function resolveFileBackedConsent(
 	trusted: TrustedCacheDirectory,
 	settingsManager: SettingsManager,
-): Promise<{ readonly allowed: boolean; readonly settingAllowed: boolean }> {
-	if (isOfflineModeEnabled()) return { allowed: false, settingAllowed: false };
+): Promise<{ readonly allowed: boolean; readonly settingAllowed: boolean; readonly diskVerified: boolean }> {
+	if (isOfflineModeEnabled()) return { allowed: false, settingAllowed: false, diskVerified: false };
 	const envTelemetry = getEnvValue(ENV_TELEMETRY);
 	if (envTelemetry !== undefined) {
-		return { allowed: isTruthyEnvFlag(envTelemetry), settingAllowed: settingsManager.getEnableInstallTelemetry() };
+		return {
+			allowed: isTruthyEnvFlag(envTelemetry),
+			settingAllowed: settingsManager.getEnableInstallTelemetry(),
+			diskVerified: false,
+		};
 	}
 	if (!settingsManager.getEnableInstallTelemetry()) {
-		return { allowed: false, settingAllowed: false };
+		return { allowed: false, settingAllowed: false, diskVerified: false };
 	}
 	const diskConsent = await readTrustedSettingsOptOut(trusted);
 	if (diskConsent === "opt-out") {
-		return { allowed: false, settingAllowed: false };
+		return { allowed: false, settingAllowed: false, diskVerified: false };
 	}
 	if (isOfflineModeEnabled()) {
-		return { allowed: false, settingAllowed: false };
+		return { allowed: false, settingAllowed: false, diskVerified: false };
 	}
 	const latestEnv = getEnvValue(ENV_TELEMETRY);
 	if (latestEnv !== undefined) {
-		return { allowed: isTruthyEnvFlag(latestEnv), settingAllowed: settingsManager.getEnableInstallTelemetry() };
+		return {
+			allowed: isTruthyEnvFlag(latestEnv),
+			settingAllowed: settingsManager.getEnableInstallTelemetry(),
+			diskVerified: true,
+		};
 	}
 	const settingAllowed = settingsManager.getEnableInstallTelemetry();
-	return { allowed: settingAllowed, settingAllowed };
+	return { allowed: settingAllowed, settingAllowed, diskVerified: true };
 }
 
 async function updatePersistedBackoff(
@@ -694,16 +702,15 @@ function dispatchAdoptionFetch(
 	settingAllowed: boolean,
 	admittedAtMs: number,
 	observedBackoff: BackoffRecord | undefined,
+	diskVerified: boolean,
 ): void {
 	if (isOfflineModeEnabled()) return;
-	if (
-		!isInstallTelemetryEnabled(
-			settingsManager,
-			undefined,
-			settingAllowed && settingsManager.getEnableInstallTelemetry(),
-		)
-	)
+	const envTelemetry = getEnvValue(ENV_TELEMETRY);
+	if (envTelemetry !== undefined) {
+		if (!isTruthyEnvFlag(envTelemetry)) return;
+	} else if (!diskVerified || !settingAllowed || !settingsManager.getEnableInstallTelemetry()) {
 		return;
+	}
 
 	void fetch(`${VERSION_ADOPTION_ENDPOINT}?version=${encodeURIComponent(version)}`, {
 		headers: {
@@ -767,30 +774,30 @@ async function dispatchFileBackedAdoptionPing(
 	state: ManagerTelemetryState,
 	agentDir: string,
 ): Promise<void> {
-	const decision = await withAgentDirQueue(agentDir, async () => {
+	await withAgentDirQueue(agentDir, async () => {
 		const trusted = await openTrustedCacheDirectory(agentDir);
-		if (!trusted) return undefined;
+		if (!trusted) return;
 		try {
-			return await withBoundStateLock(trusted, async () => {
+			await withBoundStateLock(trusted, async () => {
 				const initialConsent = await resolveFileBackedConsent(trusted, settingsManager);
-				if (!initialConsent.allowed) return undefined;
+				if (!initialConsent.allowed) return;
 
 				const readResult = await readPersistedState(trusted);
-				if (readResult.status === "untrusted") return undefined;
+				if (readResult.status === "untrusted") return;
 				const current: PersistedTelemetryState =
 					readResult.status === "ok" ? readResult.state : { reportedVersions: [] };
 
 				if (current.reportedVersions.includes(version)) {
-					return undefined;
+					return;
 				}
 
 				const admittedAtMs = Date.now();
 				if (current.backoff && isBackoffActive(current.backoff, admittedAtMs)) {
 					state.backoff = current.backoff;
-					return undefined;
+					return;
 				}
 				if (isBackoffActive(state.backoff, admittedAtMs)) {
-					return undefined;
+					return;
 				}
 
 				const observedBackoff = current.backoff ?? state.backoff;
@@ -812,36 +819,29 @@ async function dispatchFileBackedAdoptionPing(
 								reportedVersions: appendReportedVersion(current.reportedVersions, version),
 							};
 				const persisted = await writePersistedState(trusted, nextState);
-				if (!persisted) return undefined;
+				if (!persisted) return;
 
-				// Fresh final consent check as the last step before dispatch so an opt-out saved while
-				// the state write was pending (or an env override cleared mid-flight) blocks the request.
+				// Final consent check and synchronous fetch start inside the same continuation before
+				// awaiting lock/directory release so no awaited step separates consent from the request.
 				const finalConsent = await resolveFileBackedConsent(trusted, settingsManager);
-				if (!finalConsent.allowed) return undefined;
+				if (!finalConsent.allowed) return;
 
-				return {
+				dispatchAdoptionFetch(
+					settingsManager,
+					version,
+					state,
+					agentDir,
 					priorFailures,
-					settingAllowed: finalConsent.settingAllowed,
+					finalConsent.settingAllowed,
 					admittedAtMs,
 					observedBackoff,
-				};
+					finalConsent.diskVerified,
+				);
 			});
 		} finally {
 			await trusted.release();
 		}
 	});
-
-	if (!decision) return;
-	dispatchAdoptionFetch(
-		settingsManager,
-		version,
-		state,
-		agentDir,
-		decision.priorFailures,
-		decision.settingAllowed,
-		decision.admittedAtMs,
-		decision.observedBackoff,
-	);
 }
 
 export function sendVersionAdoptionPing(settingsManager: SettingsManager, version: string): void {
@@ -891,6 +891,7 @@ export function sendVersionAdoptionPing(settingsManager: SettingsManager, versio
 			settingsManager.getEnableInstallTelemetry(),
 			admittedAtMs,
 			observedBackoff,
+			true,
 		);
 		return;
 	}
