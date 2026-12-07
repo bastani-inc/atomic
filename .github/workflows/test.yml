@@ -594,12 +594,31 @@ jobs:
           docker run -d --name atomic-ci-gcs -p 127.0.0.1:19300:4443 \
             fsouza/fake-gcs-server@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef \
             -scheme http -port 4443 -external-url http://127.0.0.1:19300
+          # Docker accepts connections on a published port as soon as the container starts, before the server in it
+          # listens, and closes them while it can't reach that server. A TCP connect therefore passes at once, and
+          # Azurite (a Node.js server) can still be starting when the tests send their first request. Wait until each
+          # emulator gives a complete HTTP answer with a status from 200 to 499 (MinIO answers 503 until it has
+          # initialized). No probe starts after 90 seconds in all, and each probe gives up after 2 seconds; past that
+          # the step fails with the emulators' logs.
+          deadline=$((SECONDS + 90))
           for port in 19100 19200 19300; do
-            for i in $(seq 1 60); do
-              if (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; then break; fi
+            status= curl_exit=
+            while :; do
+              if [ "$SECONDS" -ge "$deadline" ]; then
+                echo "::error::The emulator on port $port was not ready within 90 seconds (last HTTP status: ${status:-none}, curl exit code: ${curl_exit:-none})" >&2
+                for name in atomic-ci-azurite atomic-ci-minio atomic-ci-gcs; do
+                  echo "--- docker logs $name" >&2
+                  docker logs --tail 50 "$name" >&2 || true
+                done
+                exit 1
+              fi
+              curl_exit=0
+              status=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 2 "http://127.0.0.1:$port/") || curl_exit=$?
+              if [ "$curl_exit" = 0 ]; then
+                case $status in [2-4][0-9][0-9]) break ;; esac
+              fi
               sleep 0.5
             done
-            (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null || { echo "Emulator port $port did not become ready" >&2; exit 1; }
           done
       # Run the adapter conformance matrix, the PostgreSQL adapter, Intercom and multi-node resume tests, the Intercom
       # outbox claim tests directly and through PgBouncer, forks on PostgreSQL, and the snapshot storage conformance
