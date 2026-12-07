@@ -17,6 +17,8 @@ import { FileAuthStorageBackend } from "../src/core/auth-storage.ts";
 import { REPLACED_FILE_READ_WAIT_MS } from "../src/core/replaced-file-read.ts";
 import { FileSettingsStorage } from "../src/core/settings-storage.ts";
 
+const posixOnly = process.platform === "win32" ? it.skip : it;
+
 /** How long the stand-in save below keeps the file missing while it holds the file's lock. */
 const SAVE_GAP_MS = 150;
 
@@ -141,37 +143,42 @@ describe("a read without the save lock while another process saves the file (#49
 		}
 	});
 
-	it("auth.json through a link whose target climbs out of a linked folder: a read waits for the save of that file", async () => {
-		// alias.json -> via/../auth.json, and via -> storage/nested: the system finds storage/auth.json.
-		const storage = join(sandbox, "storage");
-		mkdirSync(join(storage, "nested"), { recursive: true });
-		const authPath = join(storage, "auth.json");
-		const credential = { type: "api_key", key: "sk-saved" };
-		writeFileSync(authPath, JSON.stringify({ anthropic: credential }, null, 2));
-		symlinkSync(join(storage, "nested"), join(sandbox, "via"), "dir");
-		const alias = join(sandbox, "alias.json");
-		// Not path.join, which would drop the climb before the system could follow the linked folder.
-		symlinkSync(["via", "..", "auth.json"].join(sep), alias);
-		const backend = new FileAuthStorageBackend(alias, [alias]);
-		const gap = startSaveGap(authPath);
-		const finished = gap.finishInWorker();
-		try {
-			assert.deepEqual(JSON.parse(backend.read() ?? "{}"), { anthropic: credential });
-		} finally {
-			await finished;
-		}
-		const finish = startSaveGap(authPath).finishLater();
-		let seen: unknown;
-		try {
-			await backend.modifyProviderAsync("anthropic", async (current) => {
-				seen = current;
-				return current;
-			});
-		} finally {
-			clearTimeout(finish);
-		}
-		assert.deepEqual(seen, credential);
-	});
+	// Windows resolves a `..` in a link's target as text, before it follows the linked folder, so there the same link names
+	// the auth.json beside alias.json, and the read looks for that file's lock, as the system does.
+	posixOnly(
+		"auth.json through a link whose target climbs out of a linked folder: a read waits for the save of that file",
+		async () => {
+			// alias.json -> via/../auth.json, and via -> storage/nested: the system finds storage/auth.json.
+			const storage = join(sandbox, "storage");
+			mkdirSync(join(storage, "nested"), { recursive: true });
+			const authPath = join(storage, "auth.json");
+			const credential = { type: "api_key", key: "sk-saved" };
+			writeFileSync(authPath, JSON.stringify({ anthropic: credential }, null, 2));
+			symlinkSync(join(storage, "nested"), join(sandbox, "via"), "dir");
+			const alias = join(sandbox, "alias.json");
+			// Not path.join, which would drop the climb before the system could follow the linked folder.
+			symlinkSync(["via", "..", "auth.json"].join(sep), alias);
+			const backend = new FileAuthStorageBackend(alias, [alias]);
+			const gap = startSaveGap(authPath);
+			const finished = gap.finishInWorker();
+			try {
+				assert.deepEqual(JSON.parse(backend.read() ?? "{}"), { anthropic: credential });
+			} finally {
+				await finished;
+			}
+			const finish = startSaveGap(authPath).finishLater();
+			let seen: unknown;
+			try {
+				await backend.modifyProviderAsync("anthropic", async (current) => {
+					seen = current;
+					return current;
+				});
+			} finally {
+				clearTimeout(finish);
+			}
+			assert.deepEqual(seen, credential);
+		},
+	);
 
 	it("auth.json through a link: a provider's refresh during a save starts from the saved credential", async () => {
 		const authPath = join(sandbox, "auth.json");
