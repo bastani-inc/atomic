@@ -748,12 +748,23 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 			const own = await leftBehind("own");
 			// A folder whose record names another file: what is mounted there isn't what it says, so it stays.
 			const other = await leftBehind("other", join(root, "some-other.img"));
+			const earlyBin = makeTempDir("atomic-sweep-early-bin-");
+			const impostorMarker = join(earlyBin, "impostor-ran");
+			for (const tool of ["sudo", "umount"]) {
+				const script = join(earlyBin, tool);
+				writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' '${tool}' >> '${impostorMarker}'\nexit 0\n`);
+				chmodSync(script, 0o755);
+			}
+			const savedPath = process.env.PATH;
+			process.env.PATH = `${earlyBin}:${savedPath ?? ""}`;
 			try {
 				await sweepStaleImageTempFiles([root], { reclaimStaleMount: detachStaleLogReplayCopy });
+				assert.equal(existsSync(impostorMarker), false, "a planted sudo or umount on PATH was executed");
 				assert.equal(existsSync(own.staging), false, "the copy was detached and its folder removed");
 				assert.equal(existsSync(own.copy), false, "the copy was removed");
 				assert.ok(existsSync(join(other.staging, "mnt")), "a mount of another file stays, with its folder");
 			} finally {
+				process.env.PATH = savedPath;
 				for (const mountPoint of leftovers) spawnSync("sudo", ["-n", "umount", mountPoint], { stdio: "ignore" });
 			}
 		},
