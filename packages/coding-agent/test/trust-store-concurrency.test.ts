@@ -156,7 +156,7 @@ describe("trust store under concurrent sessions (#4952)", () => {
 		}
 	});
 
-	it("reads a missing trust.json as undecided at once when no save is in progress, or its lock is stale (#4952)", async () => {
+	it("reads a missing trust.json as undecided at once when no save is in progress, its lock is stale, or a file has the lock's name (#4952)", async () => {
 		const project = join(sandbox, "project");
 		const store = new ProjectTrustStore(agentDir);
 		const started = Date.now();
@@ -166,6 +166,11 @@ describe("trust store under concurrent sessions (#4952)", () => {
 		mkdirSync(lockPath);
 		const longAgo = new Date(Date.now() - 60_000);
 		utimesSync(lockPath, longAgo, longAgo);
+		assert.equal(store.get(project), null);
+		assert.equal(await store.getAsync(project), null);
+		// A file, not the folder a save holds, at the lock's name is no save in progress.
+		rmSync(lockPath, { recursive: true });
+		writeFileSync(lockPath, "");
 		assert.equal(store.get(project), null);
 		assert.equal(await store.getAsync(project), null);
 		const elapsed = Date.now() - started;

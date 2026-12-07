@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync, lstatSync, mkdirSync, rmSync, type Stats, statSync, writeFileSync } from "node:fs";
+import { lstat, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setTimeout as sleepAsync } from "node:timers/promises";
 import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
@@ -245,10 +245,13 @@ function isSaveGap(error: unknown): boolean {
 	return code === "ENOENT" || (process.platform === "win32" && (code === "EPERM" || code === "EACCES"));
 }
 
-/** Whether a save holds the trust store lock now: its lock exists and is not stale. */
+/**
+ * Whether a save holds the trust store lock now: its lock folder (not a file or a link of that name) exists and is not
+ * stale. Its age is by the wall clock, as the folder's time is.
+ */
 function saveInProgress(path: string): boolean {
 	try {
-		return Date.now() - statSync(`${path}.lock`).mtimeMs < TRUST_LOCK_STALE_MS;
+		return isFreshLock(lstatSync(`${path}.lock`));
 	} catch {
 		return false;
 	}
@@ -256,51 +259,67 @@ function saveInProgress(path: string): boolean {
 
 async function saveInProgressAsync(path: string): Promise<boolean> {
 	try {
-		return Date.now() - (await stat(`${path}.lock`)).mtimeMs < TRUST_LOCK_STALE_MS;
+		return isFreshLock(await lstat(`${path}.lock`));
 	} catch {
 		return false;
 	}
 }
 
+function isFreshLock(lock: Stats): boolean {
+	return lock.isDirectory() && Date.now() - lock.mtimeMs < TRUST_LOCK_STALE_MS;
+}
+
+/** How long a read waits before it reads again: a poll, or what is left of its wait if that is less. */
+function readPollMs(deadline: number): number {
+	return Math.max(0, Math.min(TRUST_READ_SAVE_POLL_MS, deadline - performance.now()));
+}
+
 /**
  * Reads trust.json without the lock. A read that finds it missing, or refused on Windows, while a save holds the lock
- * waits for that save, up to {@link TRUST_READ_SAVE_WAIT_MS}, and reads again; with no save in progress it reads once
- * more, as a save may have just ended. A store missing after that is empty.
+ * waits for that save, up to {@link TRUST_READ_SAVE_WAIT_MS} by the monotonic clock, and reads again. When it stops
+ * waiting (no save in progress, or the time is up) it reads once more, as a save may have just ended; a store missing
+ * then is empty.
  */
 function readTrustFileUnlocked(path: string): TrustFile {
-	const deadline = Date.now() + TRUST_READ_SAVE_WAIT_MS;
-	for (let attempt = 0; ; attempt++) {
+	const deadline = performance.now() + TRUST_READ_SAVE_WAIT_MS;
+	for (let lastRead = false; ; ) {
 		let content: string;
 		try {
 			content = readTextFileSync(path);
 		} catch (error) {
 			if (!isSaveGap(error)) throw error;
-			const saving = saveInProgress(path) && Date.now() < deadline;
-			if (saving) Atomics.wait(readSleeper, 0, 0, TRUST_READ_SAVE_POLL_MS);
-			if (saving || attempt === 0) continue;
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-			throw error;
+			if (lastRead) return missingOrThrow(error);
+			if (saveInProgress(path) && performance.now() < deadline)
+				Atomics.wait(readSleeper, 0, 0, readPollMs(deadline));
+			// The save may have ended between this read and the check: read once more before taking it as missing.
+			else lastRead = true;
+			continue;
 		}
 		return parseTrustFile(path, content);
 	}
 }
 
 async function readTrustFileUnlockedAsync(path: string): Promise<TrustFile> {
-	const deadline = Date.now() + TRUST_READ_SAVE_WAIT_MS;
-	for (let attempt = 0; ; attempt++) {
+	const deadline = performance.now() + TRUST_READ_SAVE_WAIT_MS;
+	for (let lastRead = false; ; ) {
 		let content: string;
 		try {
 			content = await readFile(path, "utf-8");
 		} catch (error) {
 			if (!isSaveGap(error)) throw error;
-			const saving = (await saveInProgressAsync(path)) && Date.now() < deadline;
-			if (saving) await sleepAsync(TRUST_READ_SAVE_POLL_MS);
-			if (saving || attempt === 0) continue;
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-			throw error;
+			if (lastRead) return missingOrThrow(error);
+			if ((await saveInProgressAsync(path)) && performance.now() < deadline) await sleepAsync(readPollMs(deadline));
+			else lastRead = true;
+			continue;
 		}
 		return parseTrustFile(path, content);
 	}
+}
+
+/** A store missing when a read stops waiting is empty; a read still refused fails as before. */
+function missingOrThrow(error: unknown): TrustFile {
+	if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+	throw error;
 }
 
 /** Reads trust.json for a caller that only reads: any failure is reported once and read as an empty store. */
