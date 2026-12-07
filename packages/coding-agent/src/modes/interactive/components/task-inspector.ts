@@ -792,7 +792,15 @@ export class TaskInspector implements Component {
 		this.navigationEntries = finalRows.map((row) => this.rowEntry(row));
 		this.navigationOrder = this.navigationEntries.map((entry) => entry.id);
 		if (anchor !== undefined) this.navigation.resolveFromAnchor(tasks, this.navigationEntries, anchor);
-		else this.navigation.update(tasks, this.navigationEntries);
+		else {
+			this.navigation.update(tasks, this.navigationEntries);
+			// A list nobody has moved in keeps its first row selected, as setBoardSource does: a row listed above it later,
+			// such as a subagent that finished before the list opened but that this view read only after its first frame,
+			// takes the selection.
+			const first = this.navigationEntries[0];
+			if (!this.selectionChosen && first !== undefined && this.navigation.focus.kind === "tasks")
+				this.navigation.select(first.id);
+		}
 		if (this.peekId !== undefined && !finalRows.some((row) => row.id === this.peekId)) this.closePeek();
 
 		const armed = this.navigation.stopConfirm.pending();

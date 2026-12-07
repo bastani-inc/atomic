@@ -81,10 +81,12 @@ test("task picker and detail show page-specific hints and wheel moves selection 
 		await h.fixture.start("Second task");
 		assert.match(h.text(), /↑↓ select · space peek · enter\/→ open · x stop · \/ filter · esc\/← close · \? keys/);
 		const initial = h.inspector.navigation.selectedTaskId;
-		h.inspector.handleInput(up);
-		assert.notEqual(h.inspector.navigation.selectedTaskId, initial);
 		h.inspector.handleInput(down);
+		assert.notEqual(h.inspector.navigation.selectedTaskId, initial);
+		h.inspector.handleInput(up);
 		assert.equal(h.inspector.navigation.selectedTaskId, initial);
+		h.inspector.handleInput(down);
+		const opened = h.inspector.navigation.selectedTaskId;
 		for (let i = 0; i < 12; i++)
 			h.fixture.runners[0].context.reportActivity({
 				reportId: `a-${i}`,
@@ -101,7 +103,7 @@ test("task picker and detail show page-specific hints and wheel moves selection 
 		h.inspector.handleInput(down);
 		const after = h.text(80, 10);
 		assert.notEqual(after, before);
-		assert.equal(h.inspector.navigation.selectedTaskId, initial);
+		assert.equal(h.inspector.navigation.selectedTaskId, opened);
 		h.inspector.handleInput(up);
 		assert.equal(h.text(80, 10), before);
 		await h.fixture.settle(0);

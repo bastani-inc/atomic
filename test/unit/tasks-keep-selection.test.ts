@@ -378,6 +378,43 @@ test("re-entering /tasks keeps selection when opened subagent finishes and re-so
 	assert.match(reentered, /second beta.*done/, "selection follows a2 into Done");
 });
 
+test("a fresh /tasks keeps its first row selected while nobody has moved, also when a newer subagent is listed after its first frame", async () => {
+	const session = { extensionRunner: {} };
+	const store = new FakeOwnerTaskStore([done(agent("a1", "first alpha", 1)), done(agent("a2", "second beta", 2))]);
+	bindOwnerTaskStore(session, store);
+	setAgentViewBridge(session, fakeBridge());
+
+	const seen: Record<string, string> = {};
+	await openTasks(
+		session,
+		store,
+		mountUi((component, rows) => {
+			seen.first = selectedLine(rows());
+			// The engine's task store can read a subagent that already finished only after the list drew its first frame.
+			store.set([
+				done(agent("a1", "first alpha", 1)),
+				done(agent("a2", "second beta", 2)),
+				done(agent("a3", "third gamma", 3)),
+			]);
+			seen.arrived = selectedLine(rows());
+			component.handleInput(DOWN);
+			seen.moved = selectedLine(rows());
+			store.set([
+				done(agent("a1", "first alpha", 1)),
+				done(agent("a2", "second beta", 2)),
+				done(agent("a3", "third gamma", 3)),
+				done(agent("a4", "fourth delta", 4)),
+			]);
+			seen.arrivedAfterMove = selectedLine(rows());
+			component.handleInput(ESC);
+		}).ui,
+	);
+	assert.match(seen.first ?? "", /second beta/, "the first frame selects its first row");
+	assert.match(seen.arrived ?? "", /third gamma/, "the newer subagent listed above it becomes the selected first row");
+	assert.match(seen.moved ?? "", /second beta/);
+	assert.match(seen.arrivedAfterMove ?? "", /second beta/, "a row the user moved to stays selected");
+});
+
 test("re-entering /tasks selects nearest neighbour (next, else previous) when opened subagent is gone", async () => {
 	// Case 1: middle item (a2 in [a3, a2, a1]) is dismissed while inside -> next neighbour a1 is selected.
 	const session1 = { extensionRunner: {} };
