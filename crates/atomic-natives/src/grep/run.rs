@@ -16,12 +16,12 @@ use super::{
 	SearchOptions, SearchParams, SearchResult, empty_search_result,
 	engine::{run_search, run_text_search},
 	fs::{
-		ReadFile, collect_files, matches_type_filter, read_file_bytes, resolve_search_path,
-		resolve_type_filter,
+		ExcludedFiles, ReadFile, collect_files, matches_type_filter, read_file_bytes,
+		resolve_search_path, resolve_type_filter,
 	},
 	output::{aggregate_parallel_results, push_content_matches, to_public_match},
 	pattern::{build_matcher, cached_matcher},
-	walk::{run_parallel_search, run_streaming_grep},
+	walk::{FileFilters, run_parallel_search, run_streaming_grep},
 };
 use crate::{fs_cache, glob_util, task};
 
@@ -120,6 +120,7 @@ pub(super) fn grep_sync(
 	let use_cache = options.cache.unwrap_or(false);
 	let glob_set = glob_util::try_compile_glob(options.glob.as_deref(), true)?;
 	let type_filter = resolve_type_filter(options.type_filter.as_deref());
+	let excluded = ExcludedFiles::parse(options.exclude_files.as_deref())?;
 
 	let params = SearchParams {
 		context_before,
@@ -176,7 +177,7 @@ pub(super) fn grep_sync(
 			}
 		}
 
-		let bytes = match read_file_bytes(&search_path) {
+		let bytes = match read_file_bytes(&search_path, &excluded) {
 			Ok(ReadFile::Bytes(bytes)) => bytes,
 			Ok(ReadFile::Oversized) => {
 				return Ok(GrepResult {
@@ -331,14 +332,17 @@ pub(super) fn grep_sync(
 			});
 		}
 		let skipped = AtomicU64::new(0);
-		let results = run_parallel_search(&entries, &matcher, params, &skipped);
+		let results = run_parallel_search(&entries, &matcher, params, &skipped, &excluded);
 		(results, skipped.load(Ordering::Relaxed))
 	} else {
 		run_streaming_grep(
 			&search_path,
 			&matcher,
-			glob_set.as_ref(),
-			type_filter.as_ref(),
+			FileFilters {
+				glob_set: glob_set.as_ref(),
+				type_filter: type_filter.as_ref(),
+				excluded: &excluded,
+			},
 			params,
 			scan_options,
 			&ct,
@@ -493,7 +497,52 @@ mod tests {
 			max_columns: None,
 			mode: None,
 			max_count_per_file: None,
+			exclude_files: None,
 		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn grep_leaves_an_excluded_file_unread_under_any_name() {
+		use std::os::unix::fs::MetadataExt;
+
+		let root = TempDirGuard::new();
+		write_file(&root.path().join("kept.txt"), "needle kept\n");
+		let held = root.path().join("held.txt");
+		write_file(&held, "needle held\n");
+		fs::hard_link(&held, root.path().join("alias.txt")).expect("hard link to the held file");
+		let metadata = fs::metadata(&held).expect("stat the held file");
+		let excluded = vec![format!("{}:{}", metadata.dev(), metadata.ino())];
+
+		for cache in [false, true] {
+			let mut config = base_grep_config(root.path());
+			config.cache = Some(cache);
+			config.exclude_files = Some(excluded.clone());
+			let result = grep_sync(config, None, task::CancelToken::default())
+				.expect("directory grep should succeed");
+			let paths: Vec<&str> = result.matches.iter().map(|found| found.path.as_str()).collect();
+			assert_eq!(paths, ["kept.txt"], "cache: {cache}");
+			assert_eq!(result.files_searched, 1, "cache: {cache}");
+		}
+
+		let mut config = base_grep_config(&root.path().join("alias.txt"));
+		config.exclude_files = Some(excluded);
+		let result =
+			grep_sync(config, None, task::CancelToken::default()).expect("file grep should succeed");
+		assert!(result.matches.is_empty());
+		assert_eq!(result.files_searched, 0);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn grep_refuses_an_excluded_file_id_it_cannot_parse() {
+		let root = TempDirGuard::new();
+		let mut config = base_grep_config(root.path());
+		config.exclude_files = Some(vec!["not-a-file".to_string()]);
+		let Err(error) = grep_sync(config, None, task::CancelToken::default()) else {
+			panic!("an id that isn't device:inode should fail the search");
+		};
+		assert!(error.reason.contains("Invalid excluded file: not-a-file"), "{}", error.reason);
 	}
 
 	#[cfg(unix)]

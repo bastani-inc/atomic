@@ -10,7 +10,7 @@ import type { ManagedToolError } from "../../utils/managed-tool-errors.ts";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
 import { withBuiltinToolBlockRenderers } from "./builtin-renderers.js";
-import { searchReachesOpenDatabase } from "./open-store-files.ts";
+import { searchExclusions } from "./open-store-files.ts";
 import { resolveToCwdAsync } from "./path-utils.ts";
 import { loadNativeSearchBinding, type NativeGrepMatch } from "./search-native.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -225,7 +225,8 @@ export function createGrepToolDefinition(
 						const formatPath = (filePath: string): string =>
 							isDirectory ? path.normalize(filePath).replace(/\\/g, "/") : path.basename(filePath);
 
-						if (!customOps && !literal && !(await searchReachesOpenDatabase(searchPath, isDirectory))) {
+						const exclusions = customOps || literal ? undefined : await searchExclusions(searchPath, isDirectory);
+						if (exclusions !== undefined && !exclusions.isolate) {
 							const nativeBinding = loadNativeSearchBinding();
 							if (nativeBinding) {
 								const nativeResult = await nativeBinding.grep({
@@ -248,6 +249,7 @@ export function createGrepToolDefinition(
 									maxCountPerFile,
 									maxColumns: GREP_MAX_LINE_LENGTH,
 									multiline: pattern.includes("\n") || pattern.includes("\\n"),
+									...(exclusions.exclude.length > 0 ? { excludeFiles: exclusions.exclude } : {}),
 									signal,
 									timeoutMs: timeoutMs ?? 30_000,
 								});

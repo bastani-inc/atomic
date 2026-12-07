@@ -21,7 +21,7 @@ use super::{
 		CollectedMatch, SearchResultInternal, build_searcher_for_params, per_file_params,
 		run_search_slice,
 	},
-	fs::{FileEntry, ReadFile, TypeFilter, matches_type_filter, read_file_bytes},
+	fs::{ExcludedFiles, FileEntry, ReadFile, TypeFilter, matches_type_filter, read_file_bytes},
 };
 use crate::{fs_cache, task};
 
@@ -41,6 +41,7 @@ pub(super) fn run_parallel_search(
 	matcher: &grep_regex::RegexMatcher,
 	params: SearchParams,
 	skipped_oversized: &AtomicU64,
+	excluded: &ExcludedFiles,
 ) -> Vec<FileSearchResult> {
 	let file_params = per_file_params(params);
 	let raw: Vec<Option<FileSearchResult>> = entries
@@ -48,7 +49,7 @@ pub(super) fn run_parallel_search(
 		.map_init(
 			|| build_searcher_for_params(file_params),
 			|searcher, entry| {
-				let bytes = match read_file_bytes(&entry.path).ok()? {
+				let bytes = match read_file_bytes(&entry.path, excluded).ok()? {
 					ReadFile::Bytes(bytes) => bytes,
 					ReadFile::Oversized => {
 						skipped_oversized.fetch_add(1, Ordering::Relaxed);
@@ -109,6 +110,7 @@ struct StreamingGrepVisitor<'a> {
 	error: Arc<Mutex<Option<String>>>,
 	collection_budget: Arc<AtomicU64>,
 	skipped_oversized: Arc<AtomicU64>,
+	excluded: &'a ExcludedFiles,
 	ct: &'a task::CancelToken,
 	visited: usize,
 }
@@ -156,7 +158,7 @@ impl ParallelVisitor for StreamingGrepVisitor<'_> {
 			return WalkState::Continue;
 		}
 
-		let bytes = match read_file_bytes(entry.path()) {
+		let bytes = match read_file_bytes(entry.path(), self.excluded) {
 			Ok(ReadFile::Bytes(bytes)) => bytes,
 			Ok(ReadFile::Oversized) => {
 				self.skipped_oversized.fetch_add(1, Ordering::Relaxed);
@@ -217,6 +219,7 @@ struct StreamingGrepVisitorBuilder<'a> {
 	error: Arc<Mutex<Option<String>>>,
 	collection_budget: Arc<AtomicU64>,
 	skipped_oversized: Arc<AtomicU64>,
+	excluded: &'a ExcludedFiles,
 	ct: &'a task::CancelToken,
 }
 
@@ -234,21 +237,30 @@ impl<'a> ParallelVisitorBuilder<'a> for StreamingGrepVisitorBuilder<'a> {
 			error: Arc::clone(&self.error),
 			collection_budget: Arc::clone(&self.collection_budget),
 			skipped_oversized: Arc::clone(&self.skipped_oversized),
+			excluded: self.excluded,
 			ct: self.ct,
 			visited: 0,
 		})
 	}
 }
 
+/// Which files a directory walk searches: those its glob and type filter take, but no excluded one.
+#[derive(Clone, Copy)]
+pub(super) struct FileFilters<'a> {
+	pub(super) glob_set: Option<&'a GlobSet>,
+	pub(super) type_filter: Option<&'a TypeFilter>,
+	pub(super) excluded: &'a ExcludedFiles,
+}
+
 pub(super) fn run_streaming_grep(
 	search_path: &Path,
 	matcher: &grep_regex::RegexMatcher,
-	glob_set: Option<&GlobSet>,
-	type_filter: Option<&TypeFilter>,
+	filters: FileFilters<'_>,
 	params: SearchParams,
 	scan_options: fs_cache::ScanOptions,
 	ct: &task::CancelToken,
 ) -> Result<(Vec<FileSearchResult>, u64)> {
+	let FileFilters { glob_set, type_filter, excluded } = filters;
 	let mut builder = fs_cache::build_walker(
 		search_path,
 		scan_options.include_hidden,
@@ -281,6 +293,7 @@ pub(super) fn run_streaming_grep(
 		error: Arc::clone(&error),
 		collection_budget: Arc::clone(&collection_budget),
 		skipped_oversized: Arc::clone(&skipped_oversized),
+		excluded,
 		ct,
 	};
 	ct.heartbeat()?;

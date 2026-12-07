@@ -70,6 +70,8 @@ export type NativeGrepOptions = {
 	maxColumns?: number;
 	mode?: "content" | "count" | "filesWithMatches";
 	maxCountPerFile?: number;
+	/** Files to leave unopened, as `device:inode` in decimal: the in-process walker skips them under any name. */
+	excludeFiles?: string[];
 	signal?: AbortSignal;
 	timeoutMs?: number;
 };
@@ -85,7 +87,17 @@ export type NativeGrepResult = {
 };
 export type NativeTextSearchOptions = Omit<
 	NativeGrepOptions,
-	"path" | "cwd" | "glob" | "type" | "hidden" | "gitignore" | "cache" | "maxCountPerFile" | "signal" | "timeoutMs"
+	| "path"
+	| "cwd"
+	| "glob"
+	| "type"
+	| "hidden"
+	| "gitignore"
+	| "cache"
+	| "maxCountPerFile"
+	| "excludeFiles"
+	| "signal"
+	| "timeoutMs"
 >;
 export type NativeTextSearchResult = {
 	matches: Array<Omit<NativeGrepMatch, "path">>;

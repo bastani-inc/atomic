@@ -104,6 +104,13 @@ pub struct GrepOptions<'env> {
 	/// from exhausting the global `max_count` budget before other files are
 	/// reached.
 	pub max_count_per_file: Option<u32>,
+	/// Files to leave unopened, each as `device:inode` in decimal, as `stat`
+	/// reports them. A file is checked with `stat`, which opens nothing, and
+	/// skipped before it is opened, whatever path or link reaches it. Atomic
+	/// passes the files that carry the locks of a SQLite database its own
+	/// process has open: closing any descriptor of such a file in the process
+	/// ends those locks. Ignored where the platform reports no inodes.
+	pub exclude_files: Option<Vec<String>>,
 	/// Abort signal for cancelling the operation.
 	pub signal: Option<Unknown<'env>>,
 	/// Timeout in milliseconds for the operation.
@@ -222,6 +229,7 @@ struct GrepConfig {
 	max_columns: Option<u32>,
 	mode: Option<GrepOutputMode>,
 	max_count_per_file: Option<u32>,
+	exclude_files: Option<Vec<String>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -331,6 +339,7 @@ pub fn grep(
 		max_columns,
 		mode,
 		max_count_per_file,
+		exclude_files,
 		timeout_ms,
 		signal,
 	} = options;
@@ -354,6 +363,7 @@ pub fn grep(
 		context,
 		max_columns,
 		mode,
+		exclude_files,
 	};
 	let ct = task::CancelToken::new(timeout_ms, signal);
 	task::blocking("grep", ct, move |ct| grep_sync(config, on_match.as_ref(), ct))

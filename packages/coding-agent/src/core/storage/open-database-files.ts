@@ -1,5 +1,4 @@
 import { stat } from "node:fs/promises";
-import { isPathInside } from "../../utils/path-inside.js";
 import { resolvePhysicalPathAsync } from "../../utils/physical-path.js";
 
 /** The database files this process's SQLite connections hold open, as they opened them, with how many hold each. */
@@ -34,36 +33,65 @@ export function holdOpenDatabaseFile(path: string): { release(): void } {
 	};
 }
 
-/** A file's device and inode, or its physical path where the file system reports no inode; undefined when missing. */
-async function identityOf(path: string): Promise<string | undefined> {
+/** A file that carries an open database's locks: the database file itself, or its `-shm` (a `sidecar`). */
+export interface LockedFile {
+	readonly database: string;
+	readonly sidecar: boolean;
+}
+
+/** A file's device and inode, as `stat` reports them, or undefined when it's missing or has no inode. */
+async function deviceAndInode(path: string): Promise<{ readonly dev: bigint; readonly ino: bigint } | undefined> {
 	try {
 		const { dev, ino } = await stat(path, { bigint: true });
-		return ino !== 0n ? `${dev}:${ino}` : `path:${await resolvePhysicalPathAsync(path)}`;
+		return ino === 0n ? undefined : { dev, ino };
 	} catch {
 		return undefined;
 	}
 }
 
+/** A file's identity: its device and inode, or its physical path where the file system reports no inode. */
+async function identityOf(path: string): Promise<string | undefined> {
+	const file = await deviceAndInode(path);
+	if (file !== undefined) return `${file.dev}:${file.ino}`;
+	try {
+		await stat(path);
+		return `path:${await resolvePhysicalPathAsync(path)}`;
+	} catch {
+		return undefined;
+	}
+}
+
+/** The files that carry the open databases' locks now, each with the database it belongs to. */
+function lockCarriers(): { readonly path: string; readonly locked: LockedFile }[] {
+	return [...registry.databases.keys()].flatMap((database) => [
+		{ path: database, locked: { database, sidecar: false } },
+		{ path: `${database}-shm`, locked: { database, sidecar: true } },
+	]);
+}
+
 /**
- * The open database whose locks `path` carries, when it names that database's file or its `-shm`, whatever the
- * spelling or link; undefined for any other file.
+ * What `path` is to the databases this process has open, compared by identity, so any spelling, link or hard link
+ * counts: the file of one of them, its `-shm`, or undefined for any other file. Nothing is opened.
  */
-export async function openDatabaseOfFile(path: string): Promise<string | undefined> {
+export async function lockedFileOf(path: string): Promise<LockedFile | undefined> {
 	if (registry.databases.size === 0) return undefined;
 	const identity = await identityOf(path);
 	if (identity === undefined) return undefined;
-	for (const database of registry.databases.keys()) {
-		for (const file of [database, `${database}-shm`]) if ((await identityOf(file)) === identity) return database;
-	}
+	for (const carrier of lockCarriers()) if ((await identityOf(carrier.path)) === identity) return carrier.locked;
 	return undefined;
 }
 
-/** Whether walking `folder`, without following links, reaches an open database's file or its `-shm`. */
-export async function folderHoldsOpenDatabase(folder: string): Promise<boolean> {
-	if (registry.databases.size === 0) return false;
-	const physical = await resolvePhysicalPathAsync(folder);
-	for (const database of registry.databases.keys()) {
-		if (isPathInside(physical, await resolvePhysicalPathAsync(database))) return true;
+/**
+ * The files that carry the open databases' locks, as `device:inode` in decimal, for code that walks folders in this
+ * process and leaves them unopened whatever names them; undefined when one exists on a file system that reports no
+ * inode, which only keeping such a walk out of this process can protect.
+ */
+export async function lockedFileIdentities(): Promise<string[] | undefined> {
+	const identities: string[] = [];
+	for (const carrier of lockCarriers()) {
+		const file = await deviceAndInode(carrier.path);
+		if (file !== undefined) identities.push(`${file.dev}:${file.ino}`);
+		else if ((await identityOf(carrier.path)) !== undefined) return undefined;
 	}
-	return false;
+	return identities;
 }

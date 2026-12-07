@@ -11,6 +11,7 @@ import {
 import { isPathInside } from "../../utils/path-inside.ts";
 import { resolvePhysicalPathAsync } from "../../utils/physical-path.ts";
 import { readConflictUrl } from "./conflict-registry.ts";
+import { refuseOpenDatabaseFile, refuseOpenDatabaseSidecar } from "./open-store-files.ts";
 import { pathExists } from "./path-utils.ts";
 import { loadNativeSearchBinding } from "./search-native.ts";
 import { plainShellWordMask } from "./shell-plain-words.ts";
@@ -153,6 +154,7 @@ export async function sqliteSelectorForPath(value: string, cwd: string): Promise
 	const selector = parseSqliteSelector(value);
 	if (!selector) return undefined;
 	const absolute = await resolveContainedLocalPath(cwd, selector.databasePath, "SQLite selector");
+	await refuseOpenDatabaseSidecar(absolute, "read");
 	if ((await existingSqliteFile(absolute)) !== true) return undefined;
 	return { ...selector, databasePath: absolute };
 }
@@ -183,7 +185,9 @@ export function parseArchiveSelector(value: string): ArchiveSelector | undefined
 	return undefined;
 }
 export async function resolveArchiveSelector(selector: ArchiveSelector, cwd: string): Promise<ArchiveSelector> {
-	return { ...selector, archivePath: await resolveContainedLocalPath(cwd, selector.archivePath, "Archive selector") };
+	const archivePath = await resolveContainedLocalPath(cwd, selector.archivePath, "Archive selector");
+	await refuseOpenDatabaseFile(archivePath, "read");
+	return { ...selector, archivePath };
 }
 const SQLITE_SELECTOR_SUFFIX = /^(?:\?q=(.+)|:([^:?]+)(?:\?(.+))?(?::([^:?]+))?)?$/i;
 export function parseSqliteSelector(value: string): SqliteSelector | undefined {
