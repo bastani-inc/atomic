@@ -1080,3 +1080,91 @@ unixOnly(
 		}
 	},
 );
+
+unixOnly(
+	"a missing explicit XDG_RUNTIME_DIR under a sticky ancestor creates and lstats each missing component before descending, refusing a dangling symlink or unsafe intermediate",
+	async () => {
+		const agentDir = agentDirWithSocketPathBytes(maxUnixSocketPathBytes(process.platform) + 20);
+		const uidDir = `atomic-intercom-${process.getuid?.()}`;
+		const sticky = tempDir("5040-sticky-");
+		chmodSync(sticky, 0o1777);
+
+		try {
+			// Valid missing multi-level XDG_RUNTIME_DIR under sticky ancestor: each component created 0700.
+			const missingSync = join(sticky, "s1", "rt");
+			const syncPath = withDirectories({ XDG_RUNTIME_DIR: missingSync, TMPDIR: sticky }, () =>
+				chooseBrokerSocketPath(process.platform, agentDir),
+			);
+			assert.equal(dirname(syncPath), join(missingSync, uidDir));
+			assert.equal(lstatSync(join(sticky, "s1")).mode & 0o777, 0o700);
+			assert.equal(lstatSync(missingSync).mode & 0o777, 0o700);
+			assert.equal(lstatSync(dirname(syncPath)).mode & 0o777, 0o700);
+
+			const missingAsync = join(sticky, "a1", "rt");
+			const asyncPath = await withDirectoriesAsync({ XDG_RUNTIME_DIR: missingAsync, TMPDIR: sticky }, () =>
+				chooseBrokerSocketPathAsync(process.platform, agentDir),
+			);
+			assert.equal(dirname(asyncPath), join(missingAsync, uidDir));
+			assert.equal(lstatSync(join(sticky, "a1")).mode & 0o777, 0o700);
+			assert.equal(lstatSync(missingAsync).mode & 0o777, 0o700);
+			assert.equal(lstatSync(dirname(asyncPath)).mode & 0o777, 0o700);
+
+			// Dangling symlink as an intermediate under sticky ancestor must refuse before descending or creating its target.
+			const targetRoot = tempDir("5040-dangle-target-");
+			const nonexistentTarget = join(targetRoot, "never-made");
+			const dangling = join(sticky, "dangling");
+			symlinkSync(nonexistentTarget, dangling);
+			const danglingChild = join(dangling, "rt");
+			const danglingRefusal = (error: Error) =>
+				error.message.includes(`its ancestor ${dangling}`) && error.message.includes("not a directory");
+			assert.throws(
+				() =>
+					withDirectories({ XDG_RUNTIME_DIR: danglingChild, TMPDIR: sticky }, () =>
+						chooseBrokerSocketPath(process.platform, agentDir),
+					),
+				danglingRefusal,
+			);
+			await assert.rejects(
+				() =>
+					withDirectoriesAsync({ XDG_RUNTIME_DIR: danglingChild, TMPDIR: sticky }, () =>
+						chooseBrokerSocketPathAsync(process.platform, agentDir),
+					),
+				danglingRefusal,
+			);
+			assert.equal(
+				existsSync(nonexistentTarget),
+				false,
+				"must not create target of a dangling intermediate symlink",
+			);
+
+			// Pre-existing unsafe (0777 non-sticky) intermediate under sticky ancestor with missing leaf must refuse before creating leaf.
+			const badIntermediate = join(sticky, "bad-mid");
+			makeDirectorySync(badIntermediate, { recursive: true });
+			chmodSync(badIntermediate, 0o777);
+			const missingLeaf = join(badIntermediate, "rt");
+			const badMidRefusal = (error: Error) =>
+				error.message.includes(badIntermediate) && error.message.includes("sticky");
+			try {
+				assert.throws(
+					() =>
+						withDirectories({ XDG_RUNTIME_DIR: missingLeaf, TMPDIR: sticky }, () =>
+							chooseBrokerSocketPath(process.platform, agentDir),
+						),
+					badMidRefusal,
+				);
+				await assert.rejects(
+					() =>
+						withDirectoriesAsync({ XDG_RUNTIME_DIR: missingLeaf, TMPDIR: sticky }, () =>
+							chooseBrokerSocketPathAsync(process.platform, agentDir),
+						),
+					badMidRefusal,
+				);
+				assert.equal(existsSync(missingLeaf), false, "must not create missing child under unsafe intermediate");
+			} finally {
+				chmodSync(badIntermediate, 0o700);
+			}
+		} finally {
+			chmodSync(sticky, 0o700);
+		}
+	},
+);

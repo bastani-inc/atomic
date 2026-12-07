@@ -284,7 +284,7 @@ interface SocketBaseCandidate {
 interface ResolvedSocketBase {
   readonly resolved: string;
   readonly existingAncestor: string;
-  readonly existed: boolean;
+  readonly missing: readonly string[];
 }
 
 function absoluteDirectory(value: string | undefined): string | undefined {
@@ -324,7 +324,7 @@ function resolveSocketBase(
 ): ResolvedSocketBase | undefined {
   try {
     const resolved = realpathSync(candidate.base);
-    return { resolved, existingAncestor: resolved, existed: true };
+    return { resolved, existingAncestor: resolved, missing: [] };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (candidate.skipIfParentUnusable) return undefined;
@@ -338,12 +338,12 @@ function resolveSocketBase(
     missing.unshift(basename(current));
     const parent = dirname(current);
     if (parent === current) {
-      return { resolved: candidate.base, existingAncestor: current, existed: false };
+      return { resolved: candidate.base, existingAncestor: current, missing };
     }
     current = parent;
     try {
       const realAncestor = realpathSync(current);
-      return { resolved: join(realAncestor, ...missing), existingAncestor: realAncestor, existed: false };
+      return { resolved: join(realAncestor, ...missing), existingAncestor: realAncestor, missing };
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
         throw socketDirectoryCreateError(join(candidate.base, `atomic-intercom-${uid}`), uid, error);
@@ -358,7 +358,7 @@ async function resolveSocketBaseAsync(
 ): Promise<ResolvedSocketBase | undefined> {
   try {
     const resolved = await realpath(candidate.base);
-    return { resolved, existingAncestor: resolved, existed: true };
+    return { resolved, existingAncestor: resolved, missing: [] };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (candidate.skipIfParentUnusable) return undefined;
@@ -372,16 +372,74 @@ async function resolveSocketBaseAsync(
     missing.unshift(basename(current));
     const parent = dirname(current);
     if (parent === current) {
-      return { resolved: candidate.base, existingAncestor: current, existed: false };
+      return { resolved: candidate.base, existingAncestor: current, missing };
     }
     current = parent;
     try {
       const realAncestor = await realpath(current);
-      return { resolved: join(realAncestor, ...missing), existingAncestor: realAncestor, existed: false };
+      return { resolved: join(realAncestor, ...missing), existingAncestor: realAncestor, missing };
     } catch (error) {
       if ((error as NodeJS.ErrnoException | undefined)?.code !== "ENOENT") {
         throw socketDirectoryCreateError(join(candidate.base, `atomic-intercom-${uid}`), uid, error);
       }
+    }
+  }
+}
+
+function createMissingIntermediates(
+  resolvedBase: ResolvedSocketBase,
+  leafDir: string,
+  uid: number | undefined,
+): void {
+  let current = resolvedBase.existingAncestor;
+  for (const segment of resolvedBase.missing) {
+    current = join(current, segment);
+    try {
+      mkdirSync(current, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") {
+        throw socketDirectoryCreateError(current, uid, error);
+      }
+    }
+    const label = current === resolvedBase.resolved ? `its folder ${current}` : `its ancestor ${current}`;
+    let stats: Stats;
+    try {
+      stats = lstatSync(current);
+    } catch {
+      throw socketDirectoryRefusalError(leafDir, `${label} cannot be read`);
+    }
+    const problem = inspectSocketParentStats(stats, uid);
+    if (problem !== undefined) {
+      throw socketDirectoryRefusalError(leafDir, `${label}: ${problem}`);
+    }
+  }
+}
+
+async function createMissingIntermediatesAsync(
+  resolvedBase: ResolvedSocketBase,
+  leafDir: string,
+  uid: number | undefined,
+): Promise<void> {
+  let current = resolvedBase.existingAncestor;
+  for (const segment of resolvedBase.missing) {
+    current = join(current, segment);
+    try {
+      await mkdir(current, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== "EEXIST") {
+        throw socketDirectoryCreateError(current, uid, error);
+      }
+    }
+    const label = current === resolvedBase.resolved ? `its folder ${current}` : `its ancestor ${current}`;
+    let stats: Stats;
+    try {
+      stats = await lstat(current);
+    } catch {
+      throw socketDirectoryRefusalError(leafDir, `${label} cannot be read`);
+    }
+    const problem = inspectSocketParentStats(stats, uid);
+    if (problem !== undefined) {
+      throw socketDirectoryRefusalError(leafDir, `${label}: ${problem}`);
     }
   }
 }
@@ -418,12 +476,10 @@ function prepareSocketCandidate(
     throw socketDirectoryRefusalError(leafDir, ancestorProblem);
   }
 
+  createMissingIntermediates(resolvedBase, leafDir, uid);
+
   try {
-    if (resolvedBase.existed) {
-      mkdirSync(leafDir, { mode: 0o700 });
-    } else {
-      mkdirSync(leafDir, { recursive: true, mode: 0o700 });
-    }
+    mkdirSync(leafDir, { mode: 0o700 });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code !== "EEXIST") {
@@ -459,12 +515,10 @@ async function prepareSocketCandidateAsync(
     throw socketDirectoryRefusalError(leafDir, ancestorProblem);
   }
 
+  await createMissingIntermediatesAsync(resolvedBase, leafDir, uid);
+
   try {
-    if (resolvedBase.existed) {
-      await mkdir(leafDir, { mode: 0o700 });
-    } else {
-      await mkdir(leafDir, { recursive: true, mode: 0o700 });
-    }
+    await mkdir(leafDir, { mode: 0o700 });
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
     if (code !== "EEXIST") {
