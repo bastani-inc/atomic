@@ -23,6 +23,7 @@ import {
 	rm,
 	stat,
 	statfs,
+	unlink,
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
@@ -59,11 +60,13 @@ import {
 	assertImageHostRoom,
 	assertMountHelperTarget,
 	assignWorktreeImageIdentity,
+	type BackingFileStatStamp,
 	checkpointMountHelperImage,
 	closeMountHelperDescriptor,
 	defaultMountHelperImagePath,
 	detachMountHelperImage,
 	imageExtensionForFormat,
+	isMountHelperRefusal,
 	type MountHelperCheckpoint,
 	mountHelperFoldersOf,
 	mountHelperImageId,
@@ -73,6 +76,7 @@ import {
 	readBackingFileStamp,
 	releaseMountHelperCheckpoint,
 	resolveMountController,
+	sameBackingFile,
 } from "./image-platform.js";
 import {
 	clearPendingSaveMarker,
@@ -1110,7 +1114,9 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		if (typeof controller.isMounted === "function" && (await controller.isMounted(mountPoint))) {
 			throw taken(`Something is mounted at ${mountPoint}`);
 		}
-		if (!usesMountHelper) await assertMountPointEmptyBeforeFreshMount(mountPoint, { surface: "cli" });
+		if (!usesMountHelper) {
+			await assertMountPointEmptyBeforeFreshMount(mountPoint, { surface: "cli", withoutForce: true });
+		}
 		await ensurePrivateStateFolder(stateDir);
 		await assertImageHostRoom(dirname(imagePath), manifest.imageBytes);
 
@@ -1184,22 +1190,43 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		if (explicitController === undefined && !config.mountHelper) {
 			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain, signal: options.signal });
 		}
+		// The folder Atomic mounts itself, checked again now that the downloads are done: nothing mounted on it and no
+		// files written into it meanwhile, before anything is placed.
+		if (!usesMountHelper) {
+			if (typeof controller.isMounted === "function" && (await controller.isMounted(mountPoint))) {
+				throw taken(`Something was mounted at ${mountPoint} while the fork built its image`);
+			}
+			await assertMountPointEmptyBeforeFreshMount(mountPoint, { surface: "cli", withoutForce: true });
+		}
 		// Put at the image path only while nothing is there.
 		if (!(await publishNewFile(stagedImagePath, imagePath, options.signal))) {
 			throw taken(`"${imagePath}" appeared while the fork built its image`);
 		}
 		stagedImagePath = undefined;
+		const placed = await readBackingFileStamp(imagePath);
 
 		// 5. Attached as a new worktree at generation 0, against the record the host names for it.
 		if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
 		const mountedAt = await readClock();
-		await controller.mount({
-			imagePath,
-			mountPoint,
-			format,
-			...(options.expect !== undefined ? { expect: options.expect, generation: 0, chain } : {}),
-			signal: options.signal,
-		});
+		try {
+			await controller.mount({
+				imagePath,
+				mountPoint,
+				format,
+				...(options.expect !== undefined ? { expect: options.expect, generation: 0, chain } : {}),
+				signal: options.signal,
+			});
+		} catch (mountError) {
+			throw await settleUnattachedFork(mountError, {
+				imagePath,
+				placed,
+				attached: usesMountHelper
+					? !isMountHelperRefusal(mountError)
+					: typeof controller.isMounted === "function"
+						? await controller.isMounted(mountPoint).catch(() => true)
+						: true,
+			});
+		}
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 		// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
 		const worktreeListingDigest = usesMountHelper
@@ -1246,4 +1273,31 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		await baseStore?.close();
 		await sourceStore.close();
 	}
+}
+
+/**
+ * The error of a fork whose attach failed, after the fork put its image at `imagePath`. When nothing can hold that
+ * image (the mount helper refused it, or Atomic's own mount says nothing is mounted), the fork takes back the very file
+ * it placed, so a corrected fork runs again; a file someone put there since is left. When the image may be attached,
+ * it stays, and the error says how to go on without detaching a slot the helper may hold.
+ */
+async function settleUnattachedFork(
+	failure: unknown,
+	fork: { readonly imagePath: string; readonly placed: BackingFileStatStamp; readonly attached: boolean },
+): Promise<SnapshotError> {
+	const cause = toSnapshotError(failure);
+	if (!fork.attached) {
+		const now = await readBackingFileStamp(fork.imagePath).catch(() => undefined);
+		if (now !== undefined && sameBackingFile(fork.placed, now)) await unlink(fork.imagePath).catch(() => {});
+		return cause;
+	}
+	return new SnapshotError({
+		code: cause.code,
+		message:
+			`${cause.message} The fork's image may be attached all the same, so Atomic left it at "${fork.imagePath}" and wrote no record ` +
+			"of the worktree. Ask the helper whether it holds that image; once it doesn't, delete the image and fork again.",
+		retryable: false,
+		...(cause.helperCode !== undefined ? { helperCode: cause.helperCode } : {}),
+		cause: failure,
+	});
 }

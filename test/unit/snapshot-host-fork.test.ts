@@ -375,4 +375,75 @@ describe.skipIf(process.platform === "win32")("a host fork", () => {
 		assert.equal(existsSync(pool.image("w1")), false);
 		assert.deepEqual(pool.helper.ops, []);
 	});
+
+	test("takes back its image when the helper refuses the attach, so a corrected fork runs again", async () => {
+		const pool = await forkHost();
+		const fork = () =>
+			hostForkSnapshot({
+				into: pool.slot("w1"),
+				fromChain: "src",
+				from: { storage: pool.sourceUrl },
+				expect: RECORD,
+				...pool.host,
+			});
+		pool.helper.refuse("attach", "bad-record", "The record doesn't name this image.");
+		const refused = await refusal(fork);
+		assert.equal(refused.helperCode, "bad-record");
+		assert.equal(existsSync(pool.image("w1")), false, "the refused image is taken back");
+		pool.helper.answerNormally("attach");
+		const forked = await fork();
+		assert.equal(forked.generation, 0);
+		assert.ok(readFileSync(pool.image("w1")).equals(pool.generations[1]!));
+	});
+
+	test("keeps its image, and says how to go on, when it can't tell whether the helper attached it", async () => {
+		const pool = await forkHost();
+		pool.helper.garble("attach");
+		const unknown = await refusal(() =>
+			hostForkSnapshot({
+				into: pool.slot("w1"),
+				fromChain: "src",
+				from: { storage: pool.sourceUrl },
+				expect: RECORD,
+				...pool.host,
+			}),
+		);
+		assert.match(
+			unknown.message,
+			/may be attached all the same, so Atomic left it at ".*w1\.img" and wrote no record/u,
+		);
+		assert.ok(readFileSync(pool.image("w1")).equals(pool.generations[1]!));
+		assert.deepEqual(pool.helper.ops, ["attach"], "nothing is detached");
+	});
+
+	test("refuses a folder with files where Atomic mounts the worktree itself, naming no --force", async () => {
+		const pool = await forkHost();
+		const into = pool.sandbox.mount("busy");
+		mkdirSync(into, { recursive: true });
+		writeFileSync(join(into, "notes.txt"), "someone's files");
+		const refused = await refusal(() =>
+			hostForkSnapshot({
+				into,
+				fromChain: "src",
+				from: { storage: pool.sourceUrl },
+				snapshots: snapshotSettings(pool.sandbox, pool.mock.controller, {
+					storage: pool.host.snapshots.storage,
+					baseStorage: pool.sandbox.storeUrl,
+					imageDir: join(pool.sandbox.root, "own-state"),
+				}),
+				agentDir: pool.sandbox.agentDir,
+				env: {},
+			}),
+		);
+		assert.equal(refused.code, "target-not-empty");
+		assert.doesNotMatch(refused.message, /--force|force: true/u);
+		assert.equal(readFileSync(join(into, "notes.txt"), "utf8"), "someone's files");
+		const ownState = join(pool.sandbox.root, "own-state");
+		const images = existsSync(ownState)
+			? readdirSync(ownState, { recursive: true, encoding: "utf8" }).filter(
+					(name) => name.endsWith("worktree.img") && !name.includes(".atomic-restore-lock-"),
+				)
+			: [];
+		assert.deepEqual(images, [], "no image was made");
+	});
 });
