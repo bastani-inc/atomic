@@ -41,10 +41,11 @@ function notAtHead(review, head, kind) {
 
 /**
  * Decides the check for one pull request at one head commit.
- * @param {{ head: string, labels: string[], reviews: Array<{ user?: { login?: string }, state?: string, body?: string, commit_id?: string, submitted_at?: string }> }} input
+ * @param {{ head: string, labels: string[], reviews: Array<{ user?: { login?: string }, state?: string, body?: string, commit_id?: string, submitted_at?: string }>, files?: string[] }} input
+ *   `files`: every path the pull request changes (both paths of a rename), or null when they couldn't all be listed.
  * @returns {{ ok: boolean, reasons: string[], securityScope: boolean }}
  */
-export function decide({ head, labels, reviews }) {
+export function decide({ head, labels, reviews, files = [] }) {
 	if (!/^[0-9a-f]{40}$/u.test(head ?? "")) return { ok: false, reasons: [`not a full commit SHA: ${head}`] };
 	const reasons = [];
 	const code = latest(reviews, CODE);
@@ -56,9 +57,21 @@ export function decide({ head, labels, reviews }) {
 		if (why) reasons.push(why);
 	}
 	const security = latest(reviews, SECURITY);
-	const securityScope = labels.includes(SECURITY_LABEL) || security !== undefined;
+	// A change under .github/ changes what the repository's checks run, so it always needs a security review. When the
+	// changed files couldn't all be listed, one of them may be there.
+	const workflowFile = files?.find((file) => file.startsWith(".github/"));
+	const workflowChange =
+		files === null
+			? "has more changed files than GitHub lists, so a change under .github/ can't be ruled out"
+			: workflowFile && `changes ${workflowFile}`;
+	const securityScope = labels.includes(SECURITY_LABEL) || security !== undefined || workflowChange !== undefined;
 	if (securityScope) {
-		if (!security) reasons.push(`labelled ${SECURITY_LABEL} but has no security verdict`);
+		if (!security)
+			reasons.push(
+				workflowChange
+					? `${workflowChange} (CI configuration needs a clean security verdict on the exact head), but has no security verdict`
+					: `labelled ${SECURITY_LABEL} but has no security verdict`,
+			);
 		else if (verdict(security, SECURITY) !== "clean")
 			reasons.push(`the latest security verdict is not clean: ${firstLine(security.body)}`);
 		else {
@@ -69,14 +82,18 @@ export function decide({ head, labels, reviews }) {
 	return { ok: reasons.length === 0, reasons, securityScope };
 }
 
-/** The pull request and head commit this run is about, from the event GitHub sent. */
+/**
+ * The pull request this run is about, and the head commit to check, from the event GitHub sent. For a merge queue entry
+ * the head is null: the SHA that ends a queue branch name is the base commit the entry was built on, so the caller
+ * checks the pull request's current head (the queue removes an entry whose pull request gets a new head).
+ */
 export function subject(eventName, event) {
 	if (eventName === "merge_group") {
-		const match = /^refs\/heads\/gh-readonly-queue\/[^/]+\/pr-(\d+)-([0-9a-f]{40})$/u.exec(
+		const match = /^refs\/heads\/gh-readonly-queue\/[^/]+\/pr-(\d+)-[0-9a-f]{40}$/u.exec(
 			event.merge_group?.head_ref ?? "",
 		);
 		if (!match) throw new Error(`unexpected merge queue ref: ${event.merge_group?.head_ref}`);
-		return { number: Number(match[1]), head: match[2] };
+		return { number: Number(match[1]), head: null };
 	}
 	return { number: event.pull_request.number, head: event.pull_request.head.sha };
 }
@@ -101,16 +118,28 @@ async function main() {
 		GH_TOKEN: token,
 	} = process.env;
 	const event = JSON.parse(await (await import("node:fs/promises")).readFile(eventPath, "utf8"));
-	const { number, head } = subject(eventName, event);
-	const reviews = [];
-	for (let page = 1; ; page += 1) {
-		const batch = await github(`/repos/${repo}/pulls/${number}/reviews?per_page=100&page=${page}`, token);
-		reviews.push(...batch);
-		if (batch.length < 100) break;
-	}
+	const { number, head: eventHead } = subject(eventName, event);
+	const paged = async (path) => {
+		const all = [];
+		for (let page = 1; ; page += 1) {
+			const batch = await github(`${path}?per_page=100&page=${page}`, token);
+			all.push(...batch);
+			if (batch.length < 100) return all;
+		}
+	};
+	const reviews = await paged(`/repos/${repo}/pulls/${number}/reviews`);
+	const listed = await paged(`/repos/${repo}/pulls/${number}/files`);
 	const pull = await github(`/repos/${repo}/pulls/${number}`, token);
+	// GitHub lists at most 3000 changed files.
+	const files =
+		listed.length < pull.changed_files
+			? null
+			: listed.flatMap((file) =>
+					file.previous_filename ? [file.filename, file.previous_filename] : [file.filename],
+				);
+	const head = eventHead ?? pull.head.sha;
 	const labels = (pull.labels ?? []).map((label) => label.name);
-	const result = decide({ head, labels, reviews });
+	const result = decide({ head, labels, reviews, files });
 	const summary = result.ok
 		? `#${number} is approved at its exact head ${head}${result.securityScope ? ", with a clean security review there" : ""}.`
 		: `#${number} at ${head} is not approved at its exact head:\n${result.reasons.map((reason) => `- ${reason}`).join("\n")}`;

@@ -96,12 +96,35 @@ test("a short or missing head never passes", () => {
 	assert.equal(decide({ head: HEAD.slice(0, 10), labels: [], reviews: [approve()] }).ok, false);
 });
 
-test("a merge queue run checks the pull request and head commit its queue branch names", () => {
-	const ref = `refs/heads/gh-readonly-queue/main/pr-7387-${HEAD}`;
-	assert.deepEqual(subject("merge_group", { merge_group: { head_ref: ref } }), { number: 7387, head: HEAD });
+test("a merge queue run checks the pull request its queue branch names, at that pull request's own head", () => {
+	// The SHA that ends a queue branch name is the base commit the entry was built on, not the pull request's head.
+	const ref = `refs/heads/gh-readonly-queue/main/pr-7387-${OLD}`;
+	assert.deepEqual(subject("merge_group", { merge_group: { head_ref: ref, base_sha: OLD } }), {
+		number: 7387,
+		head: null,
+	});
 	assert.deepEqual(subject("pull_request", { pull_request: { number: 7, head: { sha: HEAD } } }), {
 		number: 7,
 		head: HEAD,
 	});
 	assert.throws(() => subject("merge_group", { merge_group: { head_ref: "refs/heads/main" } }));
+});
+
+test("a pull request that changes a file under .github/ needs a clean security verdict on the exact head", () => {
+	const clean = review(`Security review: **Clean** at \`${HEAD}\`.`);
+	const workflow = ["docs/ci.md", ".github/workflows/test.yml"];
+	const missing = decide({ head: HEAD, labels: [], reviews: [approve()], files: workflow });
+	assert.equal(missing.ok, false);
+	assert.match(missing.reasons.join("\n"), /changes \.github\/workflows\/test\.yml .* no security verdict/u);
+	assert.equal(decide({ head: HEAD, labels: [], reviews: [approve(), clean], files: workflow }).ok, true);
+	assert.equal(
+		decide({ head: HEAD, labels: [], reviews: [approve()], files: ["docs/ci.md", "scripts/x.mjs"] }).securityScope,
+		false,
+		"no file under .github/: out of scope",
+	);
+	assert.equal(
+		decide({ head: HEAD, labels: [], reviews: [approve()], files: null }).ok,
+		false,
+		"changed files that couldn't all be listed may include .github/",
+	);
 });
