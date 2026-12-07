@@ -297,6 +297,19 @@ test("decide rejects arbitrary non-hex commit_id text and omits untrusted workfl
 	assert.equal(canonicalShortSha(OLD), "bbbbbbbbbb");
 	assert.equal(canonicalShortSha("<img src=x>"), "unknown");
 	assert.equal(canonicalShortSha("abc"), "unknown");
+
+	const cmdInjected = decide({
+		head: HEAD,
+		labels: [],
+		reviews: [review(`**Code review: Changes requested** ::error::injected ##[set-variable] at \`${HEAD}\`.`, HEAD)],
+		files: [".github/workflows/::add-mask::secret.yml"],
+	});
+	const formattedLog = formatSummary(7, HEAD, cmdInjected);
+	const formattedStep = formatStepSummary(7, HEAD, cmdInjected);
+	for (const output of [formattedLog, formattedStep]) {
+		assert.equal(output.includes("::"), false, `runner command marker leaked: ${output}`);
+		assert.equal(output.includes("##["), false, `legacy runner command marker leaked: ${output}`);
+	}
 });
 
 test("parseRepository and buildGithubUrl keep outbound API requests within https://api.github.com/repos/", () => {

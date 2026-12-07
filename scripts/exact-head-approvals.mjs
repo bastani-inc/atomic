@@ -29,6 +29,10 @@ const firstLine = (body) => (body ?? "").split("\n", 1)[0];
 const CODE = /^\s*\*\*(?:code review:\s*)?(approve|changes requested)\*\*/iu;
 const SECURITY = /^\s*(?:\*\*security review:\s*|security review:\s*\*\*)(clean|changes requested)\*\*/iu;
 
+function escapeRunnerCommands(text) {
+	return text.replaceAll("::", "%3A%3A").replaceAll("##[", "%23%23%5B");
+}
+
 function sanitizeInline(text, maxLen = 200) {
 	const raw = String(text ?? "");
 	let out = "";
@@ -399,7 +403,7 @@ export function formatSummary(number, head, result) {
 	const safeHead = parseCommitSha(head, "pull request head");
 	return result.ok
 		? `#${safeNumber} is approved at its exact head ${safeHead}${result.securityScope ? ", with a clean security review there" : ""}.`
-		: `#${safeNumber} at ${safeHead} is not approved at its exact head:\n${result.reasons.map((reason) => `- ${sanitizeInline(reason, 400)}`).join("\n")}`;
+		: `#${safeNumber} at ${safeHead} is not approved at its exact head:\n${result.reasons.map((reason) => `- ${escapeRunnerCommands(sanitizeInline(reason, 400))}`).join("\n")}`;
 }
 
 export function formatStepSummary(number, head, result) {
@@ -469,17 +473,17 @@ async function main() {
 			result.summaryReasons.push(moved);
 		}
 	}
-	const summary = formatSummary(number, head, result);
+	const summary = formatStepSummary(number, head, result);
 	console.log(summary);
 	if (process.env.GITHUB_STEP_SUMMARY) {
-		appendStepSummary(process.env.GITHUB_STEP_SUMMARY, formatStepSummary(number, head, result));
+		appendStepSummary(process.env.GITHUB_STEP_SUMMARY, summary);
 	}
 	if (!result.ok) process.exitCode = 1;
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
 	main().catch((error) => {
-		console.error(error);
+		console.error(escapeRunnerCommands(sanitizeInline(error?.message ?? String(error), 400)));
 		process.exitCode = 1;
 	});
 }
