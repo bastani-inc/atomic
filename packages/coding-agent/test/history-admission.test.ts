@@ -452,6 +452,30 @@ describe("history searches the process runs at once", () => {
 		await settle();
 	});
 
+	it("keeps no place for a search whose clock crosses its limit just as it is admitted", async () => {
+		const { started, call } = harness();
+		// The search asks at 0 and is admitted at 49 of its 50 ms; the clock reads 51 just after.
+		const real = performance.now.bind(performance);
+		const readings = [0, 49, 51];
+		const now = vi.spyOn(performance, "now").mockImplementation(() => readings.shift() ?? real());
+		let ran = false;
+		try {
+			await runAsHistorySearch(undefined, 50, async () => {
+				ran = true;
+			});
+		} finally {
+			now.mockRestore();
+		}
+		assert.ok(ran, "it was admitted in time and ran");
+		// Every place is free again: as many searches as the limit start at once.
+		const places = historySearchPlaces();
+		for (let index = 0; index < places; index++) await call(`after${index}`);
+		await settle();
+		assert.equal(started.length, places, "no place was kept");
+		for (const each of started) each.finish();
+		await settle();
+	});
+
 	it("keeps a router's own time budget when it is shorter than a search's limit from its call", async () => {
 		const store = new MemorySessionStore();
 		const next = random(5);

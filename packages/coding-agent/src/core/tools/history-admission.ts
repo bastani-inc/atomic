@@ -179,12 +179,14 @@ export async function runAsHistorySearch<T>(
 	const stop = signal ?? new AbortController().signal;
 	const asked = performance.now();
 	const release = await admitHistorySearch(stop, limitMs);
+	const admitted = performance.now();
 	// A place can come after the limit ran out, from a search that ended just before the wait's own timer fired: it
 	// goes back at once, as if the timer had fired first.
-	if (release !== undefined && performance.now() >= asked + limitMs) release();
-	if (release === undefined || performance.now() >= asked + limitMs)
+	if (release === undefined || admitted >= asked + limitMs) {
+		release?.();
+		stop.throwIfAborted();
 		return await historyCallBound.run(asked + limitMs, run);
-	const admitted = performance.now();
+	}
 	const holdMs = limitMs + HOLD_PAST_LIMIT_MS;
 	return await new Promise<T>((resolve, reject) => {
 		let endingEarly = false;
