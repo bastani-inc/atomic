@@ -91,6 +91,7 @@ interface UnsavedWrite {
 	 * the next `flush()` tries it again, and so does the save at exit, which reports it on stderr when it fails again.
 	 */
 	gaveUp?: boolean;
+	onSettled?: (succeeded: boolean) => void;
 }
 
 const unsavedWrites: UnsavedWrite[] = [];
@@ -798,6 +799,7 @@ export class SettingsManager {
 		scope: SettingsScope,
 		keys: Iterable<SettingsKey>,
 		makePersist: (keys: ReadonlySet<SettingsKey>, kept: ReadonlyMap<string, ReadonlySet<string>>) => PersistSettings,
+		onSettled?: (succeeded: boolean) => void,
 	): void {
 		const held = new Set(keys);
 		const kept = new Map<string, Set<string>>();
@@ -808,6 +810,7 @@ export class SettingsManager {
 			sequence: ++unsavedWriteSequence,
 			keys: held,
 			kept,
+			onSettled,
 		};
 		unsavedWrites.push(unsaved);
 		if (!exitSaveRegistered) {
@@ -821,6 +824,7 @@ export class SettingsManager {
 		const { scope, persist } = unsaved;
 		const owner = settingsWriteOwner.getStore() ?? ownedSettingsManagers.get(this);
 		unsaved.gaveUp = false;
+		let succeeded = false;
 		this.writeQueue = this.writeQueue
 			.then(async () => {
 				if (scope === "project") {
@@ -832,6 +836,7 @@ export class SettingsManager {
 				}
 				const written = new Set(unsaved.keys);
 				await SettingsManager.writePrimary(this.asyncStorage, scope, persist);
+				succeeded = true;
 				this.clearModifiedScope(scope);
 				recordSettingsWrite(owner, scope);
 				// An older write that gave up no longer saves the keys this one saved; it is done once it holds none.
@@ -849,6 +854,9 @@ export class SettingsManager {
 				if (error instanceof SettingsFileChangedError) unsaved.gaveUp = true;
 			})
 			.finally(() => {
+				const settle = unsaved.onSettled;
+				unsaved.onSettled = undefined;
+				settle?.(succeeded);
 				if (unsaved.gaveUp) return;
 				const index = unsavedWrites.indexOf(unsaved);
 				if (index >= 0) unsavedWrites.splice(index, 1);
@@ -1111,13 +1119,68 @@ export class SettingsManager {
 		return drained;
 	}
 
+	private persistLastChangelogVersion(version: string): boolean | Promise<boolean> {
+		if (this.globalSettingsLoadError) {
+			this.globalSettings.lastChangelogVersion = version;
+			this.dropOverride("lastChangelogVersion");
+			this.settings = this.mergeEffectiveSettings();
+			return false;
+		}
+		if (!(this.storage instanceof FileSettingsStorage)) {
+			this.globalSettings.lastChangelogVersion = version;
+			this.markModified("lastChangelogVersion");
+			this.save();
+			return true;
+		}
+		this.globalSettings.lastChangelogVersion = version;
+		this.dropOverride("lastChangelogVersion");
+		this.settings = this.mergeEffectiveSettings();
+		return new Promise<boolean>((resolve) => {
+			let transitioned = false;
+			const makePersist =
+				(held: ReadonlySet<SettingsKey>) =>
+				(currentPrimary: string | undefined): string | undefined => {
+					if (!held.has("lastChangelogVersion")) {
+						transitioned = false;
+						return undefined;
+					}
+					const { raw, saved, migrated } = SettingsManager.readSavedFile(currentPrimary);
+					if (migrated.lastChangelogVersion === version) {
+						transitioned = false;
+						return undefined;
+					}
+					transitioned = true;
+					const next = { ...saved, lastChangelogVersion: version } as Record<string, unknown>;
+					return JSON.stringify(
+						SettingsManager.keepDerivedSettings(next, raw, new Set(["lastChangelogVersion"])),
+						null,
+						2,
+					);
+				};
+			this.enqueueWrite("global", ["lastChangelogVersion"], makePersist, (succeeded) => {
+				resolve(succeeded && transitioned);
+			});
+		});
+	}
+
 	private touchSplitAccessorMethods(): void {
 		void this.assertProjectTrustedForWrite;
 		void this.dropOverride;
 		void this.markModified;
 		void this.markProjectModified;
 		void this.mergeEffectiveSettings;
+		void this.persistLastChangelogVersion;
 		void this.save;
 		void this.saveProjectSettings;
 	}
+}
+
+export function recordLastChangelogVersion(manager: SettingsManager, version: string): boolean | Promise<boolean> {
+	if (!(manager instanceof SettingsManager)) {
+		(manager as { setLastChangelogVersion(value: string): void }).setLastChangelogVersion(version);
+		return true;
+	}
+	return (
+		manager as unknown as { persistLastChangelogVersion(value: string): boolean | Promise<boolean> }
+	).persistLastChangelogVersion(version);
 }

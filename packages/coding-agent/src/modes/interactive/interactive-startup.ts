@@ -56,22 +56,21 @@ import {
 	getEntriesForVersion,
 	getMarkdownTheme,
 	getNewEntries,
-	getPiUserAgent,
-	isInstallTelemetryEnabled,
 	type MarkdownTheme,
 	needsChangelogPreload,
 	normalizeChangelogLinks,
 	onThemeChange,
 	path,
 	preloadChangelog,
+	recordLastChangelogVersion,
 	recordTimeSinceReset,
 	Spacer,
+	sendVersionAdoptionPing,
 	setRegisteredThemes,
 	spawn,
 	Text,
 	theme,
 	VERSION,
-	VERSION_ADOPTION_ENDPOINT,
 	visibleWidth,
 } from "./interactive-mode-deps.ts";
 import {
@@ -832,16 +831,24 @@ InteractiveModeBase.prototype.checkTmuxKeyboardSetup = async function (
 const FULL_CHANGELOG_HINT = "Run `/changelog` for the full list of changes.";
 
 InteractiveModeBase.prototype.getChangelogForDisplay = function (this: InteractiveModeBase): string | undefined {
-	// Skip changelog for resumed/continued sessions (already have messages)
 	if (this.session.state.messages.length > 0) {
 		return undefined;
 	}
 
+	const recordAndReportVersion = (version: string): void => {
+		const recorded = recordLastChangelogVersion(this.settingsManager, version);
+		if (typeof recorded === "boolean") {
+			if (recorded) this.reportInstallTelemetry(version);
+			return;
+		}
+		void recorded.then((persisted) => {
+			if (persisted) this.reportInstallTelemetry(version);
+		});
+	};
+
 	const lastVersion = this.settingsManager.getLastChangelogVersion();
 	if (!lastVersion) {
-		// Fresh install - record the version, send telemetry, don't show changelog
-		this.settingsManager.setLastChangelogVersion(VERSION);
-		this.reportInstallTelemetry(VERSION);
+		recordAndReportVersion(VERSION);
 		return undefined;
 	}
 
@@ -851,8 +858,7 @@ InteractiveModeBase.prototype.getChangelogForDisplay = function (this: Interacti
 	const newEntries = getNewEntries(entries, lastVersion, VERSION);
 	const currentEntries = getEntriesForVersion(newEntries, VERSION);
 	if (currentEntries.length > 0) {
-		this.settingsManager.setLastChangelogVersion(VERSION);
-		this.reportInstallTelemetry(VERSION);
+		recordAndReportVersion(VERSION);
 		return currentEntries
 			.map((e) => {
 				const highlights = getChangelogHighlights(e);
@@ -867,22 +873,7 @@ InteractiveModeBase.prototype.getChangelogForDisplay = function (this: Interacti
 };
 
 InteractiveModeBase.prototype.reportInstallTelemetry = function (this: InteractiveModeBase, version: string): void {
-	if (isOfflineModeEnabled()) {
-		return;
-	}
-
-	if (!isInstallTelemetryEnabled(this.settingsManager)) {
-		return;
-	}
-
-	void fetch(`${VERSION_ADOPTION_ENDPOINT}?version=${encodeURIComponent(version)}`, {
-		headers: {
-			"User-Agent": getPiUserAgent(version),
-		},
-		signal: AbortSignal.timeout(5000),
-	})
-		.then(() => undefined)
-		.catch(() => undefined);
+	sendVersionAdoptionPing(this.settingsManager, version);
 };
 
 InteractiveModeBase.prototype.getMarkdownThemeWithSettings = function (this: InteractiveModeBase): MarkdownTheme {

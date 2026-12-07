@@ -328,6 +328,12 @@ function parsesAsJson(content: string): boolean {
 	}
 }
 
+const fileSettingsAgentDirs = new WeakMap<FileSettingsStorage, string>();
+
+export function globalSettingsDirectoryOf(storage: unknown): string | undefined {
+	return storage instanceof FileSettingsStorage ? fileSettingsAgentDirs.get(storage) : undefined;
+}
+
 export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorage {
 	private globalSettingsPath: string;
 	private projectSettingsPath: string;
@@ -338,6 +344,7 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 	constructor(cwd: string, agentDir: string, options?: { globalReadPaths?: string[]; projectReadPaths?: string[] }) {
 		const resolvedCwd = resolvePath(cwd);
 		const resolvedAgentDir = resolvePath(agentDir);
+		fileSettingsAgentDirs.set(this, resolvedAgentDir);
 		this.globalSettingsPath = join(resolvedAgentDir, "settings.json");
 		this.projectSettingsPath = join(resolvedCwd, CONFIG_DIR_NAME, "settings.json");
 		this.globalReadPaths = (options?.globalReadPaths ?? [this.globalSettingsPath]).map((path) => normalizePath(path));

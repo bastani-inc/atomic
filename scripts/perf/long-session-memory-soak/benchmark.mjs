@@ -72,7 +72,7 @@ mkdirSync(join(cwd, ".atomic", "agents"), { recursive: true });
 mkdirSync(agentDir, { recursive: true });
 process.env.ATOMIC_CODING_AGENT_DIR = agentDir;
 process.env.ATOMIC_OFFLINE = "1";
-process.env.ATOMIC_TELEMETRY_DISABLED = "1";
+process.env.ATOMIC_TELEMETRY = "0";
 // The scripted provider would otherwise keep every session's last prompt as its simulated prompt cache.
 process.env.PI_CACHE_RETENTION = "none";
 writeFileSync(
