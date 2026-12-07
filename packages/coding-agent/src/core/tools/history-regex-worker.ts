@@ -1288,6 +1288,26 @@ export type EntryMatchOutcome =
 	| { readonly timedOut: true; readonly queued?: true; readonly progress?: EntryMatchProgress };
 
 /**
+ * The buffers of `items`' chunks that a worker task takes instead of a copy: those a chunk fills whole. A store hands its
+ * raw bytes to the reader (`SessionEntryAt.rawChunks`), so the reader may give them away; a chunk that is part of a
+ * larger buffer, as of Node's shared pool of small buffers, is copied, as it shares that buffer with others. A chunk
+ * taken is empty on this thread once the task starts.
+ */
+function wholeBuffers(items: readonly RawEntryItem[]): ArrayBuffer[] {
+	const taken = new Set<ArrayBuffer>();
+	for (const item of items)
+		for (const chunk of item.chunks)
+			if (
+				chunk.buffer instanceof ArrayBuffer &&
+				chunk.byteOffset === 0 &&
+				chunk.byteLength > 0 &&
+				chunk.byteLength === chunk.buffer.byteLength
+			)
+				taken.add(chunk.buffer);
+	return [...taken];
+}
+
+/**
  * Parses, renders and matches `items`, entries as their stored JSON, on the pattern worker, as a history search does on
  * its own thread: their lines in order, in batches of up to `batchChars` characters, each batch matched with the native
  * engine or JavaScript as `request` says. Entries of `skipTypes` render no line. Sends back what they matched, or
@@ -1308,6 +1328,7 @@ export async function matchEntriesInWorker(
 		{ op: "match-entries", items, skipTypes, request, batchChars, keep, progress },
 		timeoutMs,
 		signal,
+		wholeBuffers(items),
 	);
 	if ("timedOut" in result) return result;
 	if (result.value.entries !== undefined) return { matched: result.value.entries };
@@ -1324,18 +1345,12 @@ export async function searchTextsInWorker(
 	skipTypes: readonly string[],
 	signal?: AbortSignal,
 ): Promise<readonly SessionSearchText[]> {
-	const transfer = new Set<ArrayBuffer>();
-	for (const item of items)
-		for (const chunk of item.chunks)
-			if (
-				chunk.buffer instanceof ArrayBuffer &&
-				chunk.byteOffset === 0 &&
-				chunk.byteLength === chunk.buffer.byteLength
-			)
-				transfer.add(chunk.buffer);
-	const result = await runWorkerTask<"texts">({ op: "texts", items, skipTypes }, Number.POSITIVE_INFINITY, signal, [
-		...transfer,
-	]);
+	const result = await runWorkerTask<"texts">(
+		{ op: "texts", items, skipTypes },
+		Number.POSITIVE_INFINITY,
+		signal,
+		wholeBuffers(items),
+	);
 	if ("timedOut" in result) throw new Error("Rendering entries for the search index timed out");
 	return result.value.texts;
 }

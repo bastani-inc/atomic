@@ -511,6 +511,14 @@ function isLargeRawEntry(item: SessionEntryAt): boolean {
 	return item.rawChunks !== undefined && rawByteLength(item.rawChunks) > LARGE_ENTRY_BYTES;
 }
 
+/**
+ * Whether a pattern worker took `item`'s stored bytes: a buffer handed to another thread is left empty here. (An entry
+ * a store returned as an empty buffer of its own would read as taken too, and is only read again.)
+ */
+function handedOver(item: SessionEntryAt): boolean {
+	return item.rawChunks?.some((chunk) => chunk.byteLength === 0 && chunk.buffer.byteLength === 0) === true;
+}
+
 /** An entry a store read returned as its stored JSON, parsed as the store parses entries it returns parsed. */
 function parseRawEntry(chunks: readonly Uint8Array[], formatVersion: number | undefined): SessionEntry {
 	const parsed = JSON.parse(
@@ -1890,6 +1898,21 @@ class SessionSearcher {
 		if (onWorker) {
 			const step = await this.scanPageOnWorker(pos, page);
 			if (step !== undefined) return step;
+			// The worker took the page's bytes and then could not match them: this thread reads the page again.
+			if (page.entries.some(handedOver))
+				try {
+					page = await this.pager.page(
+						pos,
+						Math.min(capEnd, pos + budget.rowAllowance(PAGE_SEQS) - 1),
+						budget,
+						PAGE_CHARS,
+					);
+				} catch (error) {
+					if (isHistoryDeadlineError(error)) {
+						return { stop: { reason: "time", resume: { seq: pos, matchIndex: 0 } } };
+					}
+					throw error;
+				}
 		}
 		const rendered: RenderedEntry[] = [];
 		let prevSeq = pos - 1;

@@ -561,6 +561,11 @@ export interface SessionOpenMarkerStore {
 export interface SessionEntryAt {
 	readonly seq: number;
 	readonly entry: SessionEntry;
+	/**
+	 * The entry's stored JSON as bytes, where the store returns it so (`SessionEntriesQuery.raw`, `largeEntryBytes`). The
+	 * bytes are the reader's own: the store keeps no reference to their buffers and never hands them out again, so a reader
+	 * may hand a chunk that is its whole buffer to another thread, which empties it here.
+	 */
 	readonly rawChunks?: readonly Uint8Array[];
 	readonly rawFormatVersion?: number;
 }

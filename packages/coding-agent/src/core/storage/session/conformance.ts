@@ -21,6 +21,7 @@ import {
 	SESSION_HISTORY_CHUNK_BYTES,
 	SESSION_HISTORY_PAGE_BYTES,
 	SESSION_HISTORY_SCAN_ENTRIES,
+	type SessionEntryAt,
 	type SessionHistoryItem,
 	type SessionHistoryTotals,
 	type SessionRecordHeader,
@@ -1661,6 +1662,46 @@ export function registerSessionStoreConformance(
 				assert.deepEqual(none.entries, []);
 				assert.equal(none.throughSeq, 6);
 			});
+
+			check(
+				"hands out raw entry bytes the reader owns: taking them leaves the session as it was",
+				async (store, reload) => {
+					const large = message("e2", `large ${"x".repeat(300 * 1024)}`);
+					const entries = [message("e1", "first"), large, message("e3", "third"), message("e4", "fourth")];
+					await store.create(header(), entries);
+					store = await reload(store);
+					const query = { fromSeq: 1, toSeq: 4, raw: true, largeEntryBytes: 1024 } as const;
+					const decoded = (items: readonly SessionEntryAt[]) =>
+						items.map((item) =>
+							item.rawChunks === undefined
+								? item.entry
+								: JSON.parse(Buffer.concat([...item.rawChunks]).toString("utf8")),
+						);
+					const page = await store.readEntryRange!("session", query);
+					assert.ok(
+						page.entries.some((item) => item.rawChunks !== undefined),
+						"an entry larger than largeEntryBytes comes as its stored bytes",
+					);
+					assert.deepEqual(decoded(page.entries), entries);
+					// A reader may hand a chunk that is its whole buffer to another thread, which leaves the buffer empty here.
+					const taken = new Set<ArrayBuffer>();
+					for (const item of page.entries)
+						for (const chunk of item.rawChunks ?? [])
+							if (
+								chunk.buffer instanceof ArrayBuffer &&
+								chunk.byteOffset === 0 &&
+								chunk.byteLength > 0 &&
+								chunk.byteLength === chunk.buffer.byteLength
+							)
+								taken.add(chunk.buffer);
+					structuredClone([...taken], { transfer: [...taken] });
+					assert.deepEqual(decoded((await store.readEntryRange!("session", query)).entries), entries);
+					assert.deepEqual(
+						(await store.readEntryRange!("session", { fromSeq: 1, toSeq: 4 })).entries.map((item) => item.entry),
+						entries,
+					);
+				},
+			);
 
 			check("reads a session's tail with the state entries before it (#5249)", async (store, reload) => {
 				const entries = compactedSession();
