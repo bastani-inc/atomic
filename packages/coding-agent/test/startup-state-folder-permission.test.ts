@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import {
+	accessSync,
+	chmodSync,
+	constants,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
@@ -105,6 +115,51 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			execFileSync("sh", ["-c", fixCommand(printed)]);
 			assert.equal(mkdirFailure(workflows), undefined);
 		});
+
+		it("names the session store the native database driver couldn't open, which reports no path or code", async () => {
+			chmodSync(atomicHome, 0o755);
+			const workflows = join(atomicHome, "workflows");
+			mkdirSync(workflows);
+			const journal = join(workflows, "journal.sqlite");
+			writeFileSync(journal, "");
+			chmodSync(journal, 0o000);
+			// What the native driver gives: an os-error message, no errno code or path; the store adds its location.
+			const driver = Object.assign(new Error("Permission denied (os error 13)"), { code: "GenericFailure" });
+			const storage = Object.assign(
+				new Error(`Storage unavailable: node-sqlite at ${journal}: Permission denied (os error 13)`, {
+					cause: driver,
+				}),
+				{ name: "StorageUnavailableError", adapter: "node-sqlite", location: journal },
+			);
+
+			const { printed, code } = await startupFailure(storage);
+
+			assert.equal(code, 1);
+			assert.ok(printed.join("\n").includes(`Atomic can't open ${journal}: permission denied`), printed.join("\n"));
+			execFileSync("sh", ["-c", fixCommand(printed)]);
+			accessSync(journal, constants.R_OK | constants.W_OK);
+		});
+
+		it("offers no command for a folder a link in the state folder leads out to", async () => {
+			chmodSync(atomicHome, 0o755);
+			const outside = mkdtempSync(join(tmpdir(), "atomic outside "));
+			try {
+				symlinkSync(outside, join(atomicHome, "agent"));
+				chmodSync(outside, 0o555);
+				const refusal = mkdirFailure(join(atomicHome, "agent", "sessions"));
+				assert.equal(refusal?.code, "EACCES");
+
+				const { printed, code } = await startupFailure(refusal);
+
+				assert.equal(code, 1);
+				const text = printed.join("\n");
+				assert.doesNotMatch(text, /\brun\b/, text);
+				assert.ok(text.includes(`ask whoever manages ${realpathSync(outside)}`), text);
+			} finally {
+				chmodSync(outside, 0o755);
+				rmSync(outside, { recursive: true, force: true });
+			}
+		});
 	},
 );
 
@@ -138,8 +193,44 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 			execFileSync("sh", ["-c", command]);
 			assert.equal(mkdirFailure(agentDir), undefined);
 		});
+
+		it("offers no command for a home folder another account owns", async () => {
+			// root owns /etc on Linux and macOS, on a file system that can be written.
+			vi.stubEnv("HOME", "/etc");
+			const refusal = mkdirFailure(join("/etc", ".atomic", "agent"));
+			assert.equal(refusal?.code, "EACCES");
+
+			const { printed, code } = await startupFailure(refusal);
+
+			assert.equal(code, 1);
+			assert.doesNotMatch(printed.join("\n"), /\brun\b/, printed.join("\n"));
+		});
 	},
 );
+
+describe("a startup on a read-only file system", () => {
+	afterEach(() => {
+		vi.unstubAllEnvs();
+	});
+
+	it("names the variable that chose the refused agent folder", async () => {
+		const agentDir = join(tmpdir(), "read-only volume", "agent");
+		vi.stubEnv("ATOMIC_CODING_AGENT_DIR", agentDir);
+		const refusal = Object.assign(new Error(`EROFS: read-only file system, mkdir '${join(agentDir, "sessions")}'`), {
+			code: "EROFS",
+			syscall: "mkdir",
+			path: join(agentDir, "sessions"),
+		});
+
+		const { printed, code } = await startupFailure(refusal);
+
+		assert.equal(code, 1);
+		assert.ok(
+			printed.join("\n").includes("To fix it, set ATOMIC_CODING_AGENT_DIR to a folder on a writable file system."),
+			printed.join("\n"),
+		);
+	});
+});
 
 describe("other startup failures", () => {
 	it("still rethrows an error that isn't a refused file or folder", async () => {
