@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { closeSync, ftruncateSync, openSync, writeSync } from "node:fs";
+import { closeSync, ftruncateSync, openSync, readSync, writeSync } from "node:fs";
 import { gptCrc32, vhdxCrc32c, writeGuid } from "../../packages/coding-agent/src/core/snapshots/vhdx-identity.js";
 
 export const KiB = 1024;
@@ -294,6 +294,24 @@ export function writeVhdxFixture(
 		closeSync(fd);
 	}
 	return path;
+}
+
+/**
+ * Leaves the VHDX at `path` as a shutdown leaves an attached image: both its headers, with their sequence numbers kept,
+ * name the log `logGuid`, whose changes weren't written back.
+ */
+export function markVhdxLogPending(path: string, logGuid: string): void {
+	const fd = openSync(path, "r+");
+	try {
+		for (const offset of FIXTURE_OFFSETS.headers) {
+			const sequence = Buffer.alloc(8);
+			readSync(fd, sequence, 0, 8, offset + 8);
+			const header = vhdxHeader(sequence.readBigUInt64LE(0), logGuid);
+			writeSync(fd, header, 0, header.length, offset);
+		}
+	} finally {
+		closeSync(fd);
+	}
 }
 
 /** `bytes` at virtual sector `lba` on, sector by sector, so that a range across two blocks lands in both. */

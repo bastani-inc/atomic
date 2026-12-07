@@ -359,6 +359,8 @@ async function recordVerifiedRemoteBase(
 	};
 	try {
 		await writeFile(tmp, JSON.stringify(record), { mode: 0o600 });
+		// Its bytes reach the disk before its name does, so a power cut never leaves an empty or zero-filled record.
+		await fdatasyncFile(tmp).catch(() => {});
 		await rename(tmp, target);
 	} catch {
 		await unlink(tmp).catch(() => {});

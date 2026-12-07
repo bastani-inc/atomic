@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
+	copyFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
@@ -17,6 +18,7 @@ import { afterEach, describe, test, vi } from "vitest";
 import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
+	diskpartCanName,
 	NewImageLeftAttached,
 	windowsUnnamedHolderRetryWait,
 	windowsUnnamedHolderTryFits,
@@ -32,7 +34,7 @@ import {
 	setVhdxIdentity,
 	type VhdxIdentity,
 } from "../../packages/coding-agent/src/core/snapshots/vhdx-identity.js";
-import { writeVhdxFixture } from "../helpers/vhdx-fixture.ts";
+import { markVhdxLogPending, writeVhdxFixture } from "../helpers/vhdx-fixture.ts";
 import {
 	createWindowsStorageStandIn,
 	imageDisk,
@@ -155,6 +157,27 @@ async function identityOfChain(w: World, chain: string): Promise<VhdxIdentity> {
 	return readVhdxIdentity(reference);
 }
 
+const PENDING_LOG = "12345678-9abc-4def-8123-456789abcdef";
+
+/**
+ * Leaves `w.image` as a power cut leaves an attached worktree image: carrying chain `chain-b`'s identity, its headers
+ * naming a log that wasn't written back, and Windows refusing to describe or attach it ("Access is denied") until the
+ * log is played back. diskpart's attach and detach leave `played-back.vhdx` in its place (the same image with its log
+ * written in), unless `playsBack` is false.
+ */
+async function pendingLogImage(w: World, options: { readonly playsBack?: boolean } = {}): Promise<void> {
+	await assignWorktreeImageIdentity({ imagePath: w.image, format: "vhdx-ntfs", chain: "chain-b" });
+	const own = await readVhdxIdentity(w.image);
+	const playedBack = join(w.dir, "played-back.vhdx");
+	copyFileSync(w.image, playedBack);
+	markVhdxLogPending(w.image, PENDING_LOG);
+	w.standIn.update((model) => {
+		knowImage(model, w.image, dataGuid(own));
+		model.deniedUntilPlayedBack = [w.image];
+		if (options.playsBack !== false) model.diskpartWrites[w.image] = playedBack;
+	});
+}
+
 function folderPaths(w: World): string[] {
 	return w.standIn.read().disks.find((d) => d.Number === 3)?.partitions[1]?.AccessPaths ?? [];
 }
@@ -244,6 +267,226 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 			assert.deepEqual(await readVhdxIdentity(w.image), want);
 		});
 	}
+
+	test("plays back the log a power cut left in an image before attaching it, then mounts it", async () => {
+		const w = world();
+		await pendingLogImage(w);
+
+		await w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" });
+
+		assert.deepEqual(w.standIn.callsTo("diskpart.exe"), [
+			[`select vdisk file="${w.image}" | attach vdisk | detach vdisk`],
+		]);
+		const order = w.standIn
+			.calls()
+			.map((call) => call[0])
+			.filter((name) => ["Get-DiskImage", "Open-Exclusive", "diskpart.exe", "Mount-DiskImage"].includes(name));
+		assert.deepEqual(
+			order.slice(0, 4),
+			["Get-DiskImage", "Open-Exclusive", "diskpart.exe", "Get-DiskImage"],
+			"Windows refuses to describe it, its file opens for Atomic alone, and Windows says it is detached after",
+		);
+		assert.ok(order.indexOf("Mount-DiskImage") > order.indexOf("diskpart.exe"), "played back before it is attached");
+		assert.deepEqual(folderPaths(w), [VOLUME, `${w.mountPoint}\\`]);
+	});
+
+	test("refuses, saying how to play the log back by hand, when the log is still there after diskpart", async () => {
+		const w = world();
+		await pendingLogImage(w, { playsBack: false });
+		w.standIn.update((model) => {
+			model.diskpartOutput = "Virtual Disk Service error: Access is denied.";
+		});
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io", "not a missing privilege: the shell is elevated");
+		assert.match(error.message, /has an unfinished log from a shutdown that didn't detach it cleanly/u);
+		assert.match(
+			error.message,
+			/its log is still there after diskpart \(Virtual Disk Service error: Access is denied\.\)/u,
+		);
+		assert.ok(
+			error.message.includes(
+				`run \`diskpart\` and enter \`select vdisk file="${w.image}"\`, then \`attach vdisk\`, then \`detach vdisk\`, then run \`atomic snapshots restore --chain chain-b --into `,
+			),
+			error.message,
+		);
+		assert.deepEqual(w.standIn.callsTo("Mount-DiskImage"), [], "Windows is never asked to attach it");
+	});
+
+	test("names the restore without a chain when the caller names none", async () => {
+		const w = world();
+		await pendingLogImage(w, { playsBack: false });
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.ok(error.message.includes("then run `atomic snapshots restore --into "), error.message);
+		assert.doesNotMatch(error.message, /--chain|CHAIN_ID/u);
+	});
+
+	test("plays nothing back when Windows doesn't say whether the image is attached and another program holds it open", async () => {
+		const w = world();
+		await pendingLogImage(w);
+		const before = sha256(w.image);
+		w.standIn.update((model) => {
+			model.heldOpen = [w.image];
+		});
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.match(
+			error.message,
+			/Windows didn't say whether the image is attached, and its file couldn't be opened for Atomic alone/u,
+		);
+		assert.doesNotMatch(error.message, /select vdisk/u, "no diskpart commands for an image whose state isn't known");
+		assert.match(
+			error.message,
+			/First confirm that it is this worktree's own image and that nothing has it attached/u,
+		);
+		assert.deepEqual(w.standIn.callsTo("diskpart.exe"), []);
+		assert.deepEqual(w.standIn.callsTo("Mount-DiskImage"), []);
+		assert.equal(sha256(w.image), before);
+	});
+
+	test("gives no diskpart commands when the image doesn't show its chain's identity after diskpart, or can't be read", async () => {
+		for (const leftBehind of ["another-identity", "unreadable"] as const) {
+			const w = world();
+			await pendingLogImage(w, { playsBack: false });
+			// What diskpart leaves: its log still pending, but the file no longer shows the chain's identity, or isn't a VHDX.
+			const left = join(w.dir, `left-${leftBehind}.vhdx`);
+			if (leftBehind === "another-identity") {
+				writeVhdxFixture(left);
+				markVhdxLogPending(left, PENDING_LOG);
+			} else {
+				writeFileSync(left, "not a VHDX");
+			}
+			w.standIn.update((model) => {
+				model.diskpartWrites[w.image] = left;
+			});
+
+			const error = await rejection(
+				w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" }),
+			);
+
+			assert.ok(isSnapshotError(error), leftBehind);
+			assert.match(
+				error.message,
+				leftBehind === "another-identity"
+					? /its log is still there after diskpart/u
+					: /Atomic couldn't read its headers after diskpart/u,
+			);
+			assert.doesNotMatch(error.message, /select vdisk/u, leftBehind);
+			assert.match(error.message, /First confirm that it is this worktree's own image/u, leftBehind);
+		}
+	});
+
+	test("never detaches an attachment something else made between the check and the play-back", async () => {
+		const w = world();
+		await pendingLogImage(w);
+		// Attached by another program after Atomic found it detached: diskpart's own attach fails.
+		w.standIn.update((model) => {
+			model.attached = [w.image];
+		});
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.match(
+			error.message,
+			/its log is still there after diskpart \(Virtual Disk Service error: The virtual disk is already attached\.\)/u,
+		);
+		assert.deepEqual(w.standIn.read().attached, [w.image], "the other attachment is still there");
+		assert.deepEqual(w.standIn.callsTo("Mount-DiskImage"), []);
+	});
+
+	test("refuses to mount an image diskpart left attached after playing its log back", async () => {
+		const w = world();
+		await pendingLogImage(w);
+		w.standIn.update((model) => {
+			model.diskpartLeavesAttached = [w.image];
+		});
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.match(error.message, /diskpart left it attached/u);
+		assert.deepEqual(w.standIn.callsTo("Mount-DiskImage"), []);
+	});
+
+	test("plays nothing back in an image that doesn't carry its chain's disk identity", async () => {
+		const w = world();
+		markVhdxLogPending(w.image, PENDING_LOG);
+		const before = sha256(w.image);
+		w.standIn.update((model) => knowImage(model, w.image, "{P3}"));
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.match(error.message, /it doesn't carry the disk identity of chain chain-b/u);
+		assert.doesNotMatch(
+			error.message,
+			/select vdisk/u,
+			"no diskpart commands for an image that isn't shown to be its own",
+		);
+		assert.deepEqual(w.standIn.callsTo("diskpart.exe"), []);
+		assert.equal(sha256(w.image), before);
+	});
+
+	test("plays nothing back in an image whose path diskpart's commands can't name exactly, and gives no commands for it", async () => {
+		const w = world();
+		await pendingLogImage(w);
+		const image = join(w.dir, "images", "wörktree.vhdx");
+		copyFileSync(w.image, image);
+		const before = sha256(image);
+		const own = await readVhdxIdentity(join(w.dir, "played-back.vhdx"));
+		w.standIn.update((model) => knowImage(model, image, dataGuid(own)));
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.match(error.message, /its path can't be written into diskpart's commands exactly/u);
+		assert.doesNotMatch(error.message, /select vdisk/u);
+		assert.deepEqual(w.standIn.callsTo("diskpart.exe"), []);
+		assert.equal(sha256(image), before);
+	});
+
+	test("an image Windows refuses to attach in an elevated shell isn't reported as missing privileges", async () => {
+		const w = world();
+		w.standIn.update((model) => {
+			knowImage(model, w.image, "{P3}");
+			model.fail["Mount-DiskImage"] = "Access is denied.";
+		});
+
+		const error = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs", chain: "chain-b" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.match(error.message, /Access is denied/u);
+		assert.deepEqual(w.standIn.callsTo("diskpart.exe"), [], "an image without a pending log isn't played back");
+	});
 
 	test("leaves the identity of an image Windows has attached already, and shows it at the folder", async () => {
 		const w = world();
@@ -472,7 +715,7 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 		);
 	});
 
-	test("reports an attach Windows refuses with what PowerShell said, and an access denial as missing privileges", async () => {
+	test("reports an attach Windows refuses with what PowerShell said, and missing privileges only outside an elevated shell", async () => {
 		const w = world();
 		const own = await readVhdxIdentity(w.image);
 		w.standIn.update((model) => {
@@ -489,6 +732,7 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 		assert.ok(failed.message.startsWith(`Failed to mount VHDX "${w.image}" at "${w.mountPoint}": `), failed.message);
 		assert.ok(failed.message.endsWith("The file or directory is corrupted and unreadable."), failed.message);
 
+		// The script checks first that it runs elevated, so Windows denying the attach after that isn't about privileges.
 		w.standIn.update((model) => {
 			model.fail["Mount-DiskImage"] = "Access is denied.";
 		});
@@ -496,15 +740,18 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
 		);
 		assert.ok(isSnapshotError(denied));
-		assert.equal(denied.code, "privileges");
-		assert.ok(
-			denied.message.startsWith(
-				`Windows VHDX mount VHDX "${w.image}" at "${w.mountPoint}" requires Administrator privileges. ` +
-					"Run in an elevated shell, configure snapshots.mountHelper, or supply a custom mountController hook. (",
-			),
-			denied.message,
+		assert.equal(denied.code, "io");
+		assert.ok(denied.message.endsWith("Access is denied."), denied.message);
+
+		w.standIn.update((model) => {
+			model.admin = false;
+		});
+		const notElevated = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
 		);
-		assert.ok(denied.message.endsWith("Access is denied.)"), denied.message);
+		assert.ok(isSnapshotError(notElevated));
+		assert.equal(notElevated.code, "privileges");
+		assert.match(notElevated.message, /needs an Administrator shell or a mount helper/u);
 	});
 });
 
@@ -1314,6 +1561,18 @@ controllerTest("attaching a Windows worktree image read-only to check it", () =>
 		assert.deepEqual(folderPaths(w), [VOLUME]);
 	});
 
+	test("never plays back a pending log: a check writes nothing into the image", async () => {
+		const w = await detached();
+		writeVhdxFixture(w.image, { logGuid: "12345678-9abc-4def-8123-456789abcdef" });
+		const before = sha256(w.image);
+
+		const attached = await attachImageReadOnly(w.image, "vhdx-ntfs", w.folder);
+		await attached.detach();
+
+		assert.deepEqual(w.standIn.callsTo("diskpart.exe"), []);
+		assert.equal(sha256(w.image), before);
+	});
+
 	test("refuses an image that is attached already, as attached by another program, and leaves it attached", async () => {
 		const w = await detached();
 		w.standIn.update((model) => {
@@ -1420,6 +1679,29 @@ describe("giving a worktree image its disk identity", () => {
 		await assignWorktreeImageIdentity({ imagePath: image, format: "apfs-sparseimage", chain: "chain-c" });
 
 		assert.equal(sha256(image), before);
+	});
+});
+
+describe("the image paths diskpart's commands name exactly", () => {
+	test("a Windows path on a drive or a server share, in printable ASCII", () => {
+		for (const path of ["C:\\Users\\dev\\images\\wt-1\\worktree.vhdx", "\\\\server\\share\\images\\worktree.vhdx"]) {
+			assert.equal(diskpartCanName(path, "win32"), true, path);
+		}
+	});
+
+	test("no path relative to a drive or the current drive, with a quote, a line break or a character beyond ASCII", () => {
+		for (const path of [
+			"\\images\\worktree.vhdx",
+			"C:images\\worktree.vhdx",
+			"images\\worktree.vhdx",
+			"\\\\server\\worktree.vhdx",
+			'C:\\im"ages\\worktree.vhdx',
+			"C:\\images\\worktree.vhdx\nattach vdisk",
+			"C:\\Users\\José\\worktree.vhdx",
+			"C:\\Users\\田中\\worktree.vhdx",
+		]) {
+			assert.equal(diskpartCanName(path, "win32"), false, JSON.stringify(path));
+		}
 	});
 });
 
