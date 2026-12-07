@@ -10,6 +10,7 @@
 import { Buffer } from "node:buffer";
 import type { WriteStream } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
+import { holdOwnOutputFile } from "./open-store-files.ts";
 import { SESSION_TEMP_FILE_MODE } from "./session-temp-dir.ts";
 import { MAX_PERSISTED_OUTPUT_BYTES, PERSISTED_OUTPUT_TRUNCATION_MARKER } from "./tool-limits.js";
 
@@ -181,7 +182,10 @@ export class PersistedOutputFile {
 	static async create(path: string, options: PersistedOutputFileOptions = {}): Promise<PersistedOutputFile> {
 		const handle = await openFileWithEnforcedMode(path);
 		try {
-			return new PersistedOutputFile(path, handle.createWriteStream({ autoClose: true }), options);
+			const stream = handle.createWriteStream({ autoClose: true });
+			// While a SQLite database is open, tools refuse files this process holds open; this one carries no locks.
+			if (process.platform !== "win32") stream.once("close", holdOwnOutputFile(await handle.stat({ bigint: true })));
+			return new PersistedOutputFile(path, stream, options);
 		} catch (error) {
 			await handle.close();
 			throw error;

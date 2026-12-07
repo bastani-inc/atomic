@@ -15,6 +15,7 @@ import {
 } from "./edit-diff.ts";
 import { withResolvingFileMutationQueue } from "./file-mutation-queue.ts";
 import { EditInputError, EditTargetError, FileToolAbortedError } from "./file-tool-errors.ts";
+import { refuseOpenDatabaseFile } from "./open-store-files.ts";
 import { resolveToCwdAsync } from "./path-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -88,8 +89,14 @@ export interface EditOperations {
 }
 
 const defaultEditOperations: EditOperations = {
-	readFile: (path) => fsReadFile(path),
-	writeFile: (path, content) => fsWriteFile(path, content, "utf-8"),
+	readFile: async (path) => {
+		await refuseOpenDatabaseFile(path, "write");
+		return fsReadFile(path);
+	},
+	writeFile: async (path, content) => {
+		await refuseOpenDatabaseFile(path, "write");
+		await fsWriteFile(path, content, "utf-8");
+	},
 	access: (path) => fsAccess(path, constants.R_OK | constants.W_OK),
 };
 

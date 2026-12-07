@@ -34,6 +34,7 @@ const SPAWN_SITES: Record<string, "tool" | "atomic" | "types"> = {
 	"coding-agent/src/core/snapshots/image-platform.ts": "tool",
 	"coding-agent/src/core/snapshots/private-state.ts": "tool",
 	"coding-agent/src/core/storage/session/released-history-files.ts": "tool",
+	"coding-agent/src/core/tools/search-native.ts": "tool",
 	"coding-agent/src/core/tools/windows-directory-security.ts": "tool",
 	"coding-agent/src/extensions/herdr/transport.ts": "tool",
 	"coding-agent/src/extensions/mcp/client/transports/stdio.ts": "tool",

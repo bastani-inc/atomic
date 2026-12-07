@@ -21,6 +21,7 @@ import {
 	prepareHistoryAwareInput,
 	waitForHistoryTask,
 } from "./history-tasks.ts";
+import { refuseOpenDatabaseFile } from "./open-store-files.ts";
 import { pathExists, resolveToCwdAsync } from "./path-utils.ts";
 import {
 	type InternalResourceContext,
@@ -374,6 +375,7 @@ async function searchFileLineRanges(
 	if (!target.lineRanges?.length || target.glob || target.archive || target.sqlite || target.internal)
 		return undefined;
 	const absolutePath = await resolveToCwdAsync(target.path, cwd);
+	await refuseOpenDatabaseFile(absolutePath, "read");
 	let raw: string;
 	try {
 		const handle = await fsOpen(absolutePath, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
