@@ -4908,13 +4908,18 @@ function unescapePlistText(text: string): string {
 }
 
 /**
- * The disk images `hdiutil info -plist` lists as attached, each with its devices (the whole disk first) and the folders
- * its volumes are mounted at. Within one image's entry `image-path` comes before `system-entities`, which holds its
- * `dev-entry` and `mount-point` values.
+ * The disk images `hdiutil info -plist` lists as attached, each with its devices (the whole disk first), the folders
+ * its volumes are mounted at and, when the entry says, whether it is attached writable. Within one image's entry
+ * `image-path` comes before `system-entities`, which holds its `dev-entry` and `mount-point` values, and before
+ * `writeable`.
  */
-export function attachedDiskImages(
-	plist: string,
-): Array<{ readonly imagePath: string; readonly devices: string[]; readonly mountPoints: string[] }> {
+export function attachedDiskImages(plist: string): Array<{
+	readonly imagePath: string;
+	readonly devices: string[];
+	readonly mountPoints: string[];
+	/** The image's own `writeable`, when its entry says it. */
+	readonly writeable?: boolean;
+}> {
 	return plist
 		.split("<key>image-path</key>")
 		.slice(1)
@@ -4925,11 +4930,13 @@ export function attachedDiskImages(
 				[...chunk.matchAll(new RegExp(`<key>${key}</key>\\s*<string>([^<]*)</string>`, "gu"))].map((match) =>
 					unescapePlistText(match[1]!),
 				);
+			const writeable = /<key>writeable<\/key>\s*<(true|false)\s*\/>/u.exec(chunk)?.[1];
 			return [
 				{
 					imagePath: unescapePlistText(imagePath),
 					devices: values("dev-entry"),
 					mountPoints: values("mount-point"),
+					...(writeable !== undefined ? { writeable: writeable === "true" } : {}),
 				},
 			];
 		});
@@ -5008,7 +5015,8 @@ function windowsDetachCopyScript(imagePath: string, folder: string): string {
  * so) rather than detached:
  *
  * - Linux: exactly one read-only file system mounted at the folder, from a loop device backed by `imagePath`.
- * - macOS: `hdiutil info` shows `imagePath` attached, and nothing else is mounted at the folder.
+ * - macOS: `hdiutil info` shows `imagePath` attached once, read-only (`writeable` false), and nothing else is mounted
+ *   at the folder.
  * - Windows: Windows lists `imagePath` as attached, read-only; the folder's mount of it is removed, then the image
  *   detached, and Windows must then list it as detached. A state Windows doesn't report as true or false is refused.
  */
@@ -5038,13 +5046,21 @@ export async function detachLeftoverReadOnlyCopy(
 		const info = await runCommandAsync("hdiutil", ["info", "-plist"]);
 		if (info.exitCode !== 0) refuse(`can't be checked (hdiutil info: ${info.stderr.trim() || info.stdout.trim()})`);
 		const images = attachedDiskImages(info.stdout);
-		const ours = images.find((attached) => attached.imagePath === imagePath || attached.imagePath === expectedImage);
+		const matches = images.filter(
+			(attached) => attached.imagePath === imagePath || attached.imagePath === expectedImage,
+		);
 		const other = images.find(
 			(attached) =>
-				attached !== ours && (attached.mountPoints.includes(mountPoint) || attached.mountPoints.includes(folder)),
+				!matches.includes(attached) &&
+				(attached.mountPoints.includes(mountPoint) || attached.mountPoints.includes(folder)),
 		);
 		if (other !== undefined) refuse(`holds "${other.imagePath}", not the copy a restore attached there`);
-		if (ours === undefined) return false;
+		if (matches.length === 0) return false;
+		if (matches.length > 1) refuse("can't be checked (hdiutil lists the copy attached more than once)");
+		const ours = matches[0]!;
+		// A copy a restore attached is read-only; one attached writable is something else, left as it is.
+		if (ours.writeable === true) refuse("is attached writable, not as a read-only copy");
+		if (ours.writeable !== false) refuse("can't be checked (hdiutil doesn't say whether it is attached read-only)");
 		// The whole disk, so every volume of the copy goes.
 		const device = ours.devices[0] ?? ours.mountPoints[0];
 		if (device === undefined) refuse("shows the copy attached without a device to detach");

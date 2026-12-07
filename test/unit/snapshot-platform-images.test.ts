@@ -45,6 +45,7 @@ import {
 	detachCopyCommand,
 	detachLeftoverReadOnlyCopy,
 	inspectCopyCommand,
+	LeftoverCopyRefusal,
 	quoteShellWord,
 	readBackingFileStamp,
 	windowsAttachmentScript,
@@ -282,6 +283,23 @@ describe("read-only copies a killed restore left attached", () => {
 		);
 	});
 
+	test("hdiutil's list says whether each image is attached writable, when its entry does", () => {
+		const plist = `<plist version="1.0"><dict><key>images</key><array>
+<dict><key>image-path</key><string>/a.sparseimage</string><key>system-entities</key><array></array><key>writeable</key><false/></dict>
+<dict><key>image-path</key><string>/b.sparseimage</string><key>system-entities</key><array></array><key>writeable</key><true/></dict>
+<dict><key>image-path</key><string>/c.sparseimage</string><key>system-entities</key><array></array></dict>
+</array></dict></plist>`;
+
+		assert.deepEqual(
+			attachedDiskImages(plist).map((image) => [image.imagePath, image.writeable]),
+			[
+				["/a.sparseimage", false],
+				["/b.sparseimage", true],
+				["/c.sparseimage", undefined],
+			],
+		);
+	});
+
 	test("an image entry hdiutil lists without a path, or with spaces around it, is read as hdiutil wrote it", () => {
 		const plist = `<plist><dict><key>images</key><array>
 <dict><key>image-path</key><integer>7</integer><key>system-entities</key><array>
@@ -326,6 +344,52 @@ describe("read-only copies a killed restore left attached", () => {
 			}
 		}
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"a copy hdiutil lists as attached writable, or without saying, is left attached and only to be looked at",
+		async () => {
+			const root = makeTempDir("atomic-macos-writable-");
+			const folder = join(root, "copy", "files");
+			mkdirSync(folder, { recursive: true });
+			const image = join(root, "copy", "generation.sparseimage");
+			writeFileSync(image, "");
+			const listed = join(realpathSync(join(root, "copy")), "generation.sparseimage");
+			const bin = join(root, "bin");
+			mkdirSync(bin);
+			const log = join(root, "hdiutil.log");
+			const listing = join(root, "info.plist");
+			writeFileSync(log, "");
+			// A stand-in hdiutil: `info` prints the listing a case sets, and every call is logged.
+			writeFileSync(
+				join(bin, "hdiutil"),
+				`#!/bin/sh\necho "$@" >> ${quoteShellWord(log)}\nif [ "$1" = info ]; then cat ${quoteShellWord(listing)}; fi\nexit 0\n`,
+			);
+			chmodSync(join(bin, "hdiutil"), 0o755);
+			const entry = (writeable: string) =>
+				`<?xml version="1.0"?><plist version="1.0"><dict><key>images</key><array><dict><key>image-path</key><string>${listed}</string><key>system-entities</key><array><dict><key>dev-entry</key><string>/dev/disk9</string></dict></array>${writeable}</dict></array></dict></plist>`;
+			const previousPath = process.env.PATH;
+			process.env.PATH = `${bin}${delimiter}${previousPath ?? ""}`;
+			try {
+				for (const [writeable, refusal] of [
+					["<key>writeable</key><true/>", /is attached writable, not as a read-only copy/u],
+					["", /can't be checked/u],
+				] as const) {
+					writeFileSync(listing, entry(writeable));
+					await assert.rejects(
+						detachLeftoverReadOnlyCopy(folder, image, "apfs-sparseimage"),
+						(error: unknown) =>
+							error instanceof LeftoverCopyRefusal && !error.detachable && refusal.test(error.message),
+					);
+				}
+				assert.doesNotMatch(readFileSync(log, "utf8"), /detach/u, "nothing was detached");
+				writeFileSync(listing, entry("<key>writeable</key><false/>"));
+				assert.equal(await detachLeftoverReadOnlyCopy(folder, image, "apfs-sparseimage"), true);
+				assert.match(readFileSync(log, "utf8"), /^detach \/dev\/disk9$/mu);
+			} finally {
+				process.env.PATH = previousPath;
+			}
+		},
+	);
 
 	test.skipIf(process.platform !== "darwin")(
 		"on macOS the named copy is detached, and a folder holding another image is left as it is",
