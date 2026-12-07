@@ -6,6 +6,8 @@ description: "Atomic's default single-machine SQLite session store: file locatio
 
 By default, Atomic stores sessions in a local SQLite file on your machine with nothing to install or configure. Local SQLite supports [shared-history forks](/storage#shared-history-forks) and full `history://` search out of the box. Session storage keeps conversations, [snapshot storage](/worktree-snapshots/cloud-storage) keeps worktree snapshots, and snapshot data never goes into session storage.
 
+This page is for you if you keep sessions on one machine. It shows where the file lives, what Atomic keeps beside it, how many agents share it, and how SDK applications open it. To share sessions across machines, see [PostgreSQL](/storage/postgres).
+
 ## Where the file lives
 
 The following table maps each SQLite storage setting to its file path:
@@ -35,7 +37,7 @@ To store a single project's sessions in its own SQLite file, add this to the pro
 
 ### Sidecar files and runtime behavior
 
-Atomic automatically enables SQLite WAL mode, full disk syncs on commit (`synchronous=FULL`), and foreign keys. Alongside `<file>.sqlite`, Atomic and SQLite create several coordination files in the same directory:
+Atomic automatically enables SQLite WAL mode, full disk syncs on commit (`synchronous=FULL`), and foreign keys. It creates new database files in SQLite's incremental auto-vacuum mode, so `atomic storage cleanup` can return their free space to the disk while sessions keep them open; see [Return free space to the disk](/storage#return-free-space-to-the-disk). Alongside `<file>.sqlite`, Atomic and SQLite create several coordination files in the same directory:
 
 | Sidecar | Purpose |
 | --- | --- |
@@ -51,7 +53,7 @@ Atomic uses the SQLite library bundled with its runtime: package-manager install
 - **Never delete `-wal` after a crash.** Reopen the database with Atomic or SQLite so WAL recovery completes safely.
 </Warning>
 
-## Tuning for many concurrent agents
+## Many concurrent agents {#tuning-for-many-concurrent-agents}
 
 A SQLite file allows one writer at a time, and there are no concurrency settings to tune in `settings.json`. When multiple agents on the same machine write concurrently, Atomic queues their write transactions first-come-first-served across all processes. Reads run on a separate connection so they do not wait behind writes.
 

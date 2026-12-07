@@ -6144,6 +6144,15 @@ $grant$`);
 		if (result.touchedSessionIds && result.touchedSessionIds.length > 0) {
 			this.invalidateSweptSessionCaches(result.touchedSessionIds);
 		}
+		// What `atomic storage cleanup` would return to the disk, once the sweep removed something or finished.
+		if (this.dialect.name === "sqlite" && (result.deletedBlobs > 0 || result.done === true)) {
+			const { reclaimableSqliteBytes } = await import("../storage-cleanup.js");
+			return {
+				...result,
+				reclaimableBytes: await reclaimableSqliteBytes(this.database),
+				storeLocation: this.database.descriptor.location,
+			};
+		}
 		return result;
 	}
 
