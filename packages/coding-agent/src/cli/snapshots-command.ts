@@ -99,7 +99,7 @@ const HELP = `Usage:
   ${APP_NAME} snapshots rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--mount-helper <path>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--json]
   ${APP_NAME} snapshots fork (--from-chain <chain-id> [--generation <n> | --snapshot <id>] | --new-chain) [--worktree <dir>] [--chain <new-chain-id>] [--from-storage <url>] [--from-credential-file <path>] [--mount-helper <path>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--into <dir>] [--image <path>] [--verify-base] [--json]
   ${APP_NAME} snapshots remove --chain <chain-id> [--dry-run] [--yes] [--force] [--no-active-writers] [--worktree <dir>] [--storage <url>] [--credential-file <path>] [--json]
-  ${APP_NAME} snapshots cleanup [--dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--credential-file <path>] [--json]
+  ${APP_NAME} snapshots cleanup [-n | --dry-run] [--grace <seconds>] [--no-active-writers] [--storage <url>] [--credential-file <path>] [--json]
 
 Commands:
   status   Show whether worktree snapshots are turned on and whether they are being saved, the storage URL, the
@@ -145,7 +145,7 @@ Commands:
            the chain in this storage, it refuses too and says what to run. --no-active-writers: you assert that nothing
            saves to this storage, for storage that can't refuse deleting a head a save just changed.
   cleanup  Delete stored objects that no chain head, kept generation or prepared base uses any more, once
-           they are older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}, at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}). Pass --dry-run to preview.
+           they are older than --grace seconds (default ${DEFAULT_SNAPSHOT_GRACE_SECONDS}, at least ${MIN_SAFE_SNAPSHOT_GRACE_SECONDS}). Pass -n or --dry-run to preview.
            --no-active-writers: you assert that no save runs against this storage while cleanup runs; it allows
            a shorter --grace and stores that can't refuse a stale delete.
            It exits 3 when it deleted nothing because saves might be running (run it again with
@@ -3513,7 +3513,7 @@ async function runSnapshotsSubcommand(
 		let credFileOverride: string | undefined;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
-			if (arg === "--dry-run") dryRun = true;
+			if (arg === "--dry-run" || arg === "-n") dryRun = true;
 			else if (arg === "--no-active-writers") noActiveWriters = true;
 			else if (arg === "--json") asJson = true;
 			else if (arg === "--grace") {

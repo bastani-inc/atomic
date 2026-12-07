@@ -323,7 +323,7 @@ describe("atomic snapshots usage and argument errors", () => {
 		assert.equal(usage.out.length, 1);
 		const text = usage.out[0]!;
 		assert.ok(text.startsWith(`Usage:\n  ${APP_NAME} snapshots status [--check] [--json]`), text);
-		assert.ok(text.includes(`  ${APP_NAME} snapshots cleanup [--dry-run]`));
+		assert.ok(text.includes(`  ${APP_NAME} snapshots cleanup [-n | --dry-run]`));
 		assert.ok(text.includes("they are older than --grace seconds (default 3600, at least 1800)"));
 		assert.ok(text.includes("--no-active-writers"));
 		assert.ok(!text.endsWith("\n"));
@@ -1579,7 +1579,11 @@ describe("atomic snapshots cleanup", () => {
 			bytesReclaimed: number;
 		}>(await cli(ws, ["cleanup", "--dry-run", "--grace", "0", "--json", "--storage", ws.storageUrl], { env }));
 		assert.deepEqual(previewJson.candidateObjects, [dataObjectKey(orphanHash)]);
-		const preview = await cli(ws, ["cleanup", "--dry-run", "--grace", "0", "--storage", ws.storageUrl], { env });
+		const short = await cli(ws, ["cleanup", "-n", "--grace", "0", "--json", "--storage", ws.storageUrl], { env });
+		assert.equal(short.code, 0);
+		assert.deepEqual(json(short).candidateObjects, [dataObjectKey(orphanHash)]);
+		assert.equal(json(short).dryRun, true);
+		const preview = await cli(ws, ["cleanup", "-n", "--grace", "0", "--storage", ws.storageUrl], { env });
 		assert.deepEqual(preview, {
 			code: 0,
 			out: [
