@@ -147,7 +147,6 @@ const REMOVED_NO_OP_COMMANDS: ReadonlySet<string> = new Set([
 	"set_background_compaction_threshold",
 ]);
 
-/** The fields set_snapshots applies; any other field is refused rather than ignored. */
 /** How long `set_snapshots` waits for its storage check before it reports the storage as not answering. */
 const SET_SNAPSHOTS_CHECK_MS = 15_000;
 
@@ -157,6 +156,7 @@ interface RpcSnapshotsResolution {
 	readonly activeConfig?: Awaited<ReturnType<typeof resolveEffectiveSnapshotConfig>>;
 }
 
+/** The fields set_snapshots applies; any other field is refused rather than ignored. */
 const SET_SNAPSHOTS_FIELDS: ReadonlySet<string> = new Set([
 	"id",
 	"type",
