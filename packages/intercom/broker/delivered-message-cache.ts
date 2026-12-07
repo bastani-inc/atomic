@@ -3,21 +3,17 @@ import {
 	chmodSync,
 	closeSync,
 	fchmodSync,
-	fstatSync,
-	fsyncSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
 	rmSync,
-	statSync,
 	unlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DELIVERED_MESSAGE_TTL_MS } from "../retry-policy.js";
-import { recordSyncDelayMs, recordSyncFails, takeCommitFault } from "./crash-points.js";
-import { type RecordSyncer, startRecordSyncer } from "./record-syncer.js";
+import { takeCommitFault } from "./crash-points.js";
 import { prepareStoreFiles, type StorePreparationOptions } from "./store-preparation.js";
 
 export const DELIVERED_MESSAGE_MAX_ENTRIES = 10_000;
@@ -128,7 +124,7 @@ export const DELIVERY_NOT_CONFIRMED_REASON =
  * (see {@link DeliveredMessageCache.durable}).
  */
 export function afterDurable(
-	cache: Partial<Pick<DeliveredMessageCache, "durable">>,
+	cache: Pick<DeliveredMessageCache, "durable">,
 	then: () => void,
 	failed: () => void,
 ): void {
@@ -501,15 +497,6 @@ export class DeliveredMessageCache {
 	 * other work is done. `durable` resolves when it commits; nothing a write decides goes out before then.
 	 */
 	private batch?: { readonly committed: Promise<void>; resolve(): void; reject(error: unknown): void; failing?: true };
-	/** The committed batches whose sync has not answered yet, oldest first. */
-	private readonly unsynced: Array<{ readonly committed: Promise<void>; resolve(): void; reject(error: unknown): void }> =
-		[];
-	/** Set as the cache closes: what it synced itself settles its batches, not the syncer's ended thread. */
-	private closing = false;
-	/** The log this connection writes, opened once as the cache opened: what the syncs are made on. */
-	private walFd?: number;
-	/** Syncs what this cache commits off the caller's thread; undefined when it commits with a sync of its own. */
-	private syncer?: RecordSyncer;
 
 	constructor(
 		private readonly ttlMs = DELIVERED_MESSAGE_TTL_MS,
@@ -560,33 +547,6 @@ export class DeliveredMessageCache {
 			return;
 		}
 		this.database = database;
-		// From here on a commit writes the log without syncing it on this thread: a thread of its own syncs it (and copies it
-		// into the database once it has grown), and a batch counts as durable only once that sync answered.
-		let syncer: RecordSyncer | undefined;
-		let wal: number | undefined;
-		try {
-			// The log this connection writes, opened here, right after the connection's statements above opened it: every sync
-			// is made on this file, never on one that takes its name later. Without it, commits sync on this thread.
-			wal = openSync(`${storagePath}-wal`, "r+");
-			syncer = startRecordSyncer(storagePath, {
-				busyTimeoutMs: DATABASE_BUSY_TIMEOUT_MS,
-				delayMs: recordSyncDelayMs(),
-				fails: recordSyncFails(),
-			});
-			database.exec("PRAGMA synchronous = NORMAL");
-			database.exec("PRAGMA wal_autocheckpoint = 0");
-			this.syncer = syncer;
-			this.walFd = wal;
-		} catch {
-			// Without a thread to sync on, each commit syncs on this one, as before.
-			syncer?.stop();
-			if (wal !== undefined) closeSync(wal);
-			try {
-				database.exec("PRAGMA synchronous = FULL");
-			} catch {
-				// The setting it had kept.
-			}
-		}
 	}
 
 	lookup(messageId: string, signature: string, now = Date.now()): DeliveredMessageMatch {
@@ -748,59 +708,22 @@ export class DeliveredMessageCache {
 	}
 
 	/**
-	 * Answers for what this cache can read: resolves once every write made so far is durable (committed and synced), or
-	 * rejects when its commit failed; undefined when no write is waiting to be committed or synced, since every record a
-	 * lookup can find is then durable. A message forwarded or confirmed on a decision this cache made waits for it first. A
-	 * batch that is committed but not yet synced is still waited for: its records are read, but a crash of the machine
-	 * could lose them. A writer takes the answer in the same turn as its write and may await it later. Asked after that
-	 * write's batch ended, it answers for the batch open or syncing at that moment, or is undefined when none is, whether
-	 * or not the writer's batch failed; a lookup cannot tell the writer either, as another write of the same message may
-	 * have recorded it again.
+	 * Answers for what this cache can read: resolves once the open batch's writes are durable, or rejects when its commit
+	 * failed; undefined when no batch is open, since every record a lookup can find is then committed. A message
+	 * forwarded or confirmed on a decision this cache made waits for it first. A writer takes the answer in the same turn
+	 * as its write and may await it later. Asked after that write's batch ended, it answers for the batch open at that
+	 * moment, or is undefined when none is, whether or not the writer's batch failed; a lookup cannot tell the writer
+	 * either, as another write of the same message may have recorded it again.
 	 */
 	durable(): Promise<void> | undefined {
-		return this.batch?.committed ?? this.unsynced.at(-1)?.committed;
+		return this.batch?.committed;
 	}
 
 	close(): void {
 		this.commitBatch();
-		this.closing = true;
-		// What was committed but not yet synced is flushed here, on this thread, before the connection closes, as well as it
-		// can be. Every batch still waiting is refused all the same: the syncing thread may have failed its sync with the
-		// answer not yet read here, and a sync that succeeds after one that failed does not show the records reached the
-		// disk.
-		if (this.unsynced.length > 0) {
-			const waiting = this.unsynced.splice(0);
-			try {
-				if (this.walFd !== undefined) fsyncSync(this.heldLog(this.walFd));
-			} catch {
-				// Refused below in any case.
-			}
-			const unconfirmed = new Error("the delivery records were closed before their sync was confirmed");
-			for (const batch of waiting) batch.reject(unconfirmed);
-		}
-		this.syncer?.stop();
-		if (this.walFd !== undefined) {
-			try {
-				closeSync(this.walFd);
-			} catch {
-				// Already closed with the process's other descriptors.
-			}
-			this.walFd = undefined;
-		}
 		this.restrictArtifacts();
 		this.database?.close();
 		this.restrictArtifacts();
-	}
-
-	/**
-	 * `wal`, while the log's path still names it: a log moved or replaced at its path is not the one recovery reads after
-	 * a crash, so nothing synced in it is known to be durable.
-	 */
-	private heldLog(wal: number): number {
-		const held = fstatSync(wal);
-		const atPath = statSync(`${this.storagePath}-wal`);
-		if (held.ino !== atPath.ino || held.dev !== atPath.dev) throw new Error("the log at its path is not the one the database writes");
-		return wal;
 	}
 
 	/** Makes the next write part of the open batch, opening one (and scheduling its commit) when none is open. */
@@ -819,10 +742,7 @@ export class DeliveredMessageCache {
 		setImmediate(() => this.commitBatch());
 	}
 
-	/**
-	 * Commits the open batch: every write since it opened becomes durable at once, with one sync. With a syncer, the
-	 * commit only writes the log, and the sync runs on the syncer's thread; the batch waits for it.
-	 */
+	/** Commits the open batch: every write since it opened becomes durable at once, with one sync. */
 	private commitBatch(): void {
 		const batch = this.batch;
 		if (batch === undefined || this.database === undefined) return;
@@ -840,36 +760,7 @@ export class DeliveredMessageCache {
 			return;
 		}
 		this.restrictArtifacts();
-		const syncer = this.syncer;
-		const wal = this.walFd;
-		if (syncer === undefined || wal === undefined) {
-			batch.resolve();
-			return;
-		}
-		// Syncs end in the order they were asked for: each batch leaves the waiting list as its own sync answers.
-		this.unsynced.push(batch);
-		const settled = (): boolean => {
-			const index = this.unsynced.indexOf(batch);
-			if (index < 0) return false;
-			this.unsynced.splice(index, 1);
-			return true;
-		};
-		syncer.sync(wal).then(
-			() => {
-				if (!settled()) return;
-				// A batch whose sync answers after another one failed is not durable either: the cache answers for nothing now.
-				if (this.storageInvalid) batch.reject(new Error("an earlier sync of the delivery records failed"));
-				else batch.resolve();
-			},
-			(error: unknown) => {
-				// Closing settled it already, from its own sync.
-				if (!settled() || this.closing) return;
-				// What was committed may or may not be on the disk now: the cache answers for nothing from here on, so no send
-				// is forwarded or confirmed on a record that a crash could take back.
-				this.storageInvalid = true;
-				batch.reject(error);
-			},
-		);
+		batch.resolve();
 	}
 
 	private signatureAuthority(signature: string): string | undefined {

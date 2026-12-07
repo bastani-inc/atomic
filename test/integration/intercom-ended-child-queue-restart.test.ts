@@ -7,7 +7,6 @@ import { afterAll, afterEach, test, vi } from "vitest";
 import { EndedQueueMemory } from "../../packages/intercom/broker/client.js";
 import {
 	BROKER_CRASH_AT_ENV,
-	BROKER_RECORD_SYNC_DELAY_ENV,
 	ENDED_QUEUE_HANDED_OVER,
 	ENDED_QUEUE_KEPT,
 	ENDED_QUEUE_RECEIVED,
@@ -257,18 +256,11 @@ test(
 	RESTART_TEST_TIMEOUT_MS,
 );
 
-test.each([
-	["", {}],
-	// The subagent can reply before the broker has synced the record of the ask's delivery and told its sender.
-	[
-		", and the subagent replies before the record of its delivery is synced",
-		{ [BROKER_RECORD_SYNC_DELAY_ENV]: "1000" },
-	],
-] as const)(
-	"an ask that waited in the queue is answered when it reaches the subagent, also when its asker is away by then (#5999)%s",
-	async (_, env) => {
+test(
+	"an ask that waited in the queue is answered when it reaches the subagent, also when its asker is away by then (#5999)",
+	async () => {
 		const host = new Host();
-		await host.start(env);
+		await host.start();
 		const ownerSession = await owner(host, "away-asker");
 		await endedChild(host, ownerSession, "subagent-worker-away-asker-1", "completed");
 		const askerBefore = await connect(host, "away-asker");

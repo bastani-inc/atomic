@@ -1,3 +1,0 @@
-### Fixed
-
-- A broker on a busy disk no longer stops answering every session each time it saves delivery records. It used to sync `delivered-messages.sqlite` on its own thread once for every moment it handled sends, so under disk load each sync held every request for as long as the disk took. The sync now runs on a separate thread. Each message still waits until its record is synced before it is forwarded or answered `delivered`. In a test of 20 sends spread over a second, the broker's own thread made 2 synced writes instead of 42. If a sync fails, the broker treats the records as unreliable. It refuses to forward or confirm anything from them rather than answer from a record that may not be on the disk.
