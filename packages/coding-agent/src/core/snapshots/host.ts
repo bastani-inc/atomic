@@ -306,13 +306,17 @@ export async function fetchSnapshotBase(
 			});
 		}
 		const uid = linuxUserOrRefuse(output);
-		const cacheDir = await ownerOnlyBaseCache(config.baseCacheDir, store, uid);
-		const placed = await ownerOnlyOutputPath(output, cacheDir, uid);
+		const cacheDir = await resolveBaseCacheDir(config.baseCacheDir);
+		// Nothing is made before the output is known not to lead into the cache; then the cache's own folders are made
+		// and checked before the output's, so the cache never follows a folder someone else made in its place.
+		const plan = await planOutputPath(output, cacheDir.path, uid);
+		await makeOwnerOnlyBaseCache(cacheDir, store, uid);
+		const placed = await makeOutputFolders(plan, uid);
 		if (await holdsExactReadOnlyBase(placed, base, options.signal)) {
 			return { base, path: placed, cacheHit: true, alreadyPresent: true };
 		}
 		const ensured = await ensureLocalBaseImage(store, base, {
-			baseCacheDir: cacheDir,
+			baseCacheDir: cacheDir.path,
 			verifyBase: true,
 			fromBaseRecord: true,
 			...(options.signal !== undefined ? { signal: options.signal } : {}),
@@ -324,19 +328,20 @@ export async function fetchSnapshotBase(
 	}
 }
 
-/**
- * The base cache folder as it really is, once it is known that everything the cache writes stays inside it and that no
- * one but this user or root can change where that is. The part of the folder that exists, with its links resolved, and
- * each folder above it, must let no one else rename entries in them, on a file system whose modes show every grant; the
- * rest of the path, and the folders Atomic makes in the cache itself (one per storage, and `.tmp`), must not be links,
- * and those that exist are checked the same way. Refuses before anything is made in the cache.
- */
-async function ownerOnlyBaseCache(baseCacheDir: string, store: SnapshotObjectStore, uid: number): Promise<string> {
-	const rest: string[] = [];
-	let existing: string | undefined;
-	for (let at = resolve(baseCacheDir); existing === undefined; at = dirname(at)) {
+/** The base cache folder as it really is: the part that exists, with its links resolved, and the rest of its path. */
+interface ResolvedBaseCacheDir {
+	readonly path: string;
+	readonly existing: string;
+	readonly missing: readonly string[];
+}
+
+/** Resolves the base cache folder as far as it exists, refusing a link on the way to something that doesn't exist. */
+async function resolveBaseCacheDir(baseCacheDir: string): Promise<ResolvedBaseCacheDir> {
+	const missing: string[] = [];
+	for (let at = resolve(baseCacheDir); ; at = dirname(at)) {
 		try {
-			existing = await realpath(at);
+			const existing = await realpath(at);
+			return { path: join(existing, ...missing), existing, missing };
 		} catch (error) {
 			const code = (error as NodeJS.ErrnoException).code;
 			if ((code !== "ENOENT" && code !== "ENOTDIR") || dirname(at) === at) throw error;
@@ -350,12 +355,25 @@ async function ownerOnlyBaseCache(baseCacheDir: string, store: SnapshotObjectSto
 					retryable: false,
 				});
 			}
-			rest.unshift(basename(at));
+			missing.unshift(basename(at));
 		}
 	}
-	const cacheDir = join(existing, ...rest);
-	const refuse = cachingIn(cacheDir);
-	for (let current = existing; ; current = dirname(current)) {
+}
+
+/**
+ * Makes sure everything the base cache writes stays inside its folder and that no one but this user or root can change
+ * where that is. The part of the folder that exists and each folder above it must let no one else rename entries in
+ * them, on a file system whose modes show every grant. Each missing folder of its path, and the folders Atomic makes in
+ * the cache itself (one per storage, and `.tmp`), are then made here one at a time and checked once they're there: not
+ * a link, and changeable by no one else. A folder someone else made at one of those names first is refused, not used.
+ */
+async function makeOwnerOnlyBaseCache(
+	cacheDir: ResolvedBaseCacheDir,
+	store: SnapshotObjectStore,
+	uid: number,
+): Promise<void> {
+	const refuse = cachingIn(cacheDir.path);
+	for (let current = cacheDir.existing; ; current = dirname(current)) {
 		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, refuse);
 		const fileSystem = (await statfs(current)).type;
 		if (!MODE_ONLY_FILE_SYSTEMS.has(fileSystem)) {
@@ -366,25 +384,30 @@ async function ownerOnlyBaseCache(baseCacheDir: string, store: SnapshotObjectSto
 		}
 		if (dirname(current) === current) break;
 	}
-	for (const folder of [cacheDir, storeBaseCacheDir(cacheDir, store), join(cacheDir, ".tmp")]) {
-		const st = await lstat(folder).catch((error: NodeJS.ErrnoException) => {
-			if (error.code === "ENOENT") return undefined;
-			throw error;
+	const folders: string[] = [];
+	let folder = cacheDir.existing;
+	for (const name of cacheDir.missing) {
+		folder = join(folder, name);
+		folders.push(folder);
+	}
+	folders.push(storeBaseCacheDir(cacheDir.path, store), join(cacheDir.path, ".tmp"));
+	for (const made of folders) {
+		await mkdir(made, { mode: 0o755 }).catch((error: NodeJS.ErrnoException) => {
+			if (error.code !== "EEXIST") throw error;
 		});
-		if (st === undefined) continue;
+		const st = await lstat(made);
 		if (st.isSymbolicLink()) {
 			throw new SnapshotError({
 				code: "invalid-setting",
 				message:
-					`"${folder}" in the base cache folder "${cacheDir}" is a link. Atomic makes the folders in the base ` +
+					`"${made}" in the base cache folder "${cacheDir.path}" is a link. Atomic makes the folders in the base ` +
 					"cache itself and doesn't follow a link among them, so it can't tell where the cache would write. " +
 					"Remove the link; Atomic makes the folder again when it needs it.",
 				retryable: false,
 			});
 		}
-		assertOnlyOwnerRenamesIn(folder, st, uid, refuse);
+		assertOnlyOwnerRenamesIn(made, st, uid, refuse);
 	}
-	return cacheDir;
 }
 
 /** Whether `path` is a link. Only a path that can't be there (`ENOENT`, `ENOTDIR`) counts as no link; any other error is thrown. */
@@ -518,14 +541,19 @@ function linuxUserOrRefuse(output: string): number {
 	return uid;
 }
 
+/** Where a fetched base goes: the real folder that exists, the folders still to make in it, and the file's name. */
+interface OutputPlan {
+	readonly real: string;
+	readonly missing: readonly string[];
+	readonly name: string;
+}
+
 /**
- * The path a fetched base is placed at: `output`'s name in its folder as that folder really is, with links resolved,
- * once that folder and each folder above it are known to let no one but this user or root rename entries in them.
- * Missing folders are made one at a time, each inside a folder that passed that check, and are checked in turn. Every
- * later step uses the path returned here, so no link along the given spelling can redirect it. An output that leads
- * into `baseCacheDir` (as `ownerOnlyBaseCache` resolved it) is refused before any folder is made.
+ * Plans where a fetched base is placed: `output`'s folder as it really is, with links resolved, once that folder and
+ * each folder above it are known to let no one but this user or root rename entries in them. Refuses, before anything
+ * is made, an output that leads into the base cache at `baseCacheDir` (as `resolveBaseCacheDir` resolved it).
  */
-async function ownerOnlyOutputPath(output: string, baseCacheDir: string, uid: number): Promise<string> {
+async function planOutputPath(output: string, baseCacheDir: string, uid: number): Promise<OutputPlan> {
 	const missing: string[] = [];
 	let existing = dirname(output);
 	let real: string | undefined;
@@ -541,7 +569,6 @@ async function ownerOnlyOutputPath(output: string, baseCacheDir: string, uid: nu
 			existing = dirname(existing);
 		}
 	}
-	// Before any folder is made: with links resolved, the output must not lead into the base cache.
 	refuseOutputInBaseCache(join(real, ...missing, basename(output)), baseCacheDir);
 	for (let current = real; ; current = dirname(current)) {
 		assertOnlyOwnerRenamesIn(current, await lstat(current), uid, placingIn(real));
@@ -555,15 +582,23 @@ async function ownerOnlyOutputPath(output: string, baseCacheDir: string, uid: nu
 		}
 		if (dirname(current) === current) break;
 	}
-	let folder = real;
-	for (const name of missing) {
+	return { real, missing, name: basename(output) };
+}
+
+/**
+ * Makes the planned output's missing folders one at a time, each inside a folder that passed the check, and checks each
+ * in turn. Every later step uses the path returned here, so no link along the given spelling can redirect it.
+ */
+async function makeOutputFolders(plan: OutputPlan, uid: number): Promise<string> {
+	let folder = plan.real;
+	for (const name of plan.missing) {
 		folder = join(folder, name);
 		await mkdir(folder, { mode: 0o755 }).catch((error: NodeJS.ErrnoException) => {
 			if (error.code !== "EEXIST") throw error;
 		});
 		assertOnlyOwnerRenamesIn(folder, await lstat(folder), uid, placingIn(folder));
 	}
-	return join(folder, basename(output));
+	return join(folder, plan.name);
 }
 
 /**
@@ -657,7 +692,7 @@ async function holdsExactReadOnlyBase(
 
 /**
  * Copies `source` into a private folder beside `output` (in a folder only this user or root can change, see
- * `ownerOnlyOutputPath`), checks the copy's size and SHA-256 and makes it read-only through one descriptor, and
+ * `planOutputPath`), checks the copy's size and SHA-256 and makes it read-only through one descriptor, and
  * links that file into place without replacing anything. Returns `"placed"` once `output` names exactly the verified
  * file. When something was linked at `output` first (another fetch of the same base, most often), returns `"found"`
  * only if that is an exact read-only copy of the base, checked the way `holdsExactReadOnlyBase` checks it up front;

@@ -1148,7 +1148,7 @@ describe("fetching the base a host expects", () => {
 	);
 
 	test.skipIf(!canPlaceFetchedBase || runsAsRoot)(
-		"reports the error it gets looking for the base cache's own folders as it is, before it makes or downloads anything",
+		"reports the error it gets making the base cache's own folders as it is, before it downloads anything",
 		async () => {
 			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
 			const { base } = await published(sandbox);
@@ -1167,7 +1167,7 @@ describe("fetching the base a host expects", () => {
 					}),
 					(error) => {
 						const failed = error as NodeJS.ErrnoException;
-						return !isSnapshotError(error) && failed.code === "EACCES" && failed.syscall === "lstat";
+						return !isSnapshotError(error) && failed.code === "EACCES" && failed.syscall === "mkdir";
 					},
 				);
 			} finally {
