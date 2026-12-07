@@ -134,11 +134,16 @@ describe("the copy of the head's image a worktree keeps", () => {
 		const binding = (await readCheckpointBinding(stateDir))!;
 		assert.ok(binding.parentStamp !== undefined, "keepCheckpointClone records parentStamp");
 
-		// Before tampering, openVerifiedKeptStackParent succeeds and returns a verified open descriptor.
+		// Before tampering: on Unix, openVerifiedKeptStackParent succeeds and returns a verified open descriptor;
+		// on Windows it explicitly returns undefined because Node FileHandle.fd is a CRT descriptor, not a Win32 HANDLE.
 		const opened = await openVerifiedKeptStackParent(stateDir, head, imagePath);
-		assert.ok(opened !== undefined, "unmodified bound copy verifies");
-		assert.equal(opened.path, kept);
-		await opened.handle.close();
+		if (process.platform === "win32") {
+			assert.equal(opened, undefined, "openVerifiedKeptStackParent refuses on win32");
+		} else {
+			assert.ok(opened !== undefined, "unmodified bound copy verifies");
+			assert.equal(opened.path, kept);
+			await opened.handle.close();
+		}
 
 		// A binding missing parentStamp is never trusted for stacking or idle checks.
 		const { parentStamp: _omitted, ...legacyBinding } = binding;

@@ -367,20 +367,34 @@ describe("applying a .bdiff in place", () => {
 		copyFileSync(base, midSwap);
 		writeFileSync(other, Buffer.alloc(4 * KIB4, 11));
 		let swapped = false;
+		let swapRefused = false;
 		reads.path = layer;
 		reads.onRead = (position) => {
 			if (!swapped && position >= dataStartOffset) {
 				swapped = true;
-				renameSync(other, midSwap);
+				try {
+					renameSync(other, midSwap);
+				} catch {
+					swapRefused = true;
+				}
 			}
 		};
-		const swapErr = await applyBdiffInPlace(midSwap, layer).then(
-			() => assert.fail("expected refusal after mid-apply replacement"),
-			(error: unknown) => error,
-		);
-		assert.equal(swapped, true);
-		assert.ok(isSnapshotError(swapErr) && swapErr.code === "corrupt");
-		assert.ok(readFileSync(midSwap).equals(Buffer.alloc(4 * KIB4, 11)), "replacement at pathname untouched");
+		if (process.platform === "win32") {
+			// Windows refuses renaming over an open file, blocking mid-apply replacement at the OS layer.
+			await applyBdiffInPlace(midSwap, layer);
+			assert.equal(swapped, true);
+			assert.equal(swapRefused, true, "Windows refused replacing open file during apply");
+			assert.ok(readFileSync(midSwap).equals(readFileSync(target)));
+		} else {
+			const swapErr = await applyBdiffInPlace(midSwap, layer).then(
+				() => assert.fail("expected refusal after mid-apply replacement"),
+				(error: unknown) => error,
+			);
+			assert.equal(swapped, true);
+			assert.equal(swapRefused, false);
+			assert.ok(isSnapshotError(swapErr) && swapErr.code === "corrupt");
+			assert.ok(readFileSync(midSwap).equals(Buffer.alloc(4 * KIB4, 11)), "replacement at pathname untouched");
+		}
 
 		// 2. Hard link added to the opened file during apply.
 		const midLink = join(dir, "mid-link.img");
