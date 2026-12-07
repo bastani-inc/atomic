@@ -54,6 +54,7 @@ export interface ExtensionContextSource {
 	isProjectTrusted(): boolean;
 	getSignal(): AbortSignal | undefined;
 	getSessionSignal(): AbortSignal;
+	getSessionQuitSignal?(): AbortSignal | undefined;
 	abort(): void;
 	hasPendingMessages(): boolean;
 	isSessionSummaryEnabled?(): boolean;
@@ -245,6 +246,7 @@ export function createExtensionContext(source: ExtensionContextSource, owner: ob
 	const context: ExtensionContext = {
 		sessionSignal: source.getSessionSignal(),
 		getCurrentSessionSignal: () => source.getSessionSignal(),
+		getCurrentSessionQuitSignal: () => source.getSessionQuitSignal?.(),
 		getChildSessionOptions: (options) => {
 			source.assertActive();
 			source.assertAction?.();

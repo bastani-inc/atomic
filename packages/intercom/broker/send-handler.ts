@@ -15,7 +15,12 @@ import {
 	DELIVERY_NOT_RECORDED_REASON,
 	DeliveredMessageCache,
 } from "./delivered-message-cache.js";
-import { type ReceiptSender, type RecipientReceipts, UNCERTAIN_RECEIPT_REASON } from "./recipient-receipts.js";
+import {
+	type ReceiptSender,
+	type RecipientReceipts,
+	RECIPIENT_LEAVING_RECEIPT_REASON,
+	UNCERTAIN_RECEIPT_REASON,
+} from "./recipient-receipts.js";
 import { buildMessageSendSignature } from "./send-signature.js";
 import { SupervisorChannelCache } from "./supervisor-channel.js";
 import { isVerticalBypass } from "./group-isolation.js";
@@ -50,6 +55,8 @@ export interface BrokerConnectedSession {
 	readonly registrationReturnAddress?: string;
   /** When it reported that it can no longer reply, by `Date.now()`. */
   terminalAt?: number;
+  /** Its session is quitting: it confirms no more saves, so no sender waits for one (`leaving`). */
+  leaving?: true;
   /** Broker-bound supervisor relationship established by a capability. */
   supervisorId?: string;
   /** #4639: the supervisor's host session, as it registered: where its next session takes its subagents over. */
@@ -1346,13 +1353,19 @@ export function handleBrokerSend(
         receipts.drop(message.id);
         failDelivery();
       };
+      // A recipient whose session is quitting confirms no more saves: its sender hears at once, after the write.
+      const written = (): void => {
+        if (target.leaving === true) receipts.endSenderWait(message.id, RECIPIENT_LEAVING_RECEIPT_REASON);
+      };
       if (writeConfirmed !== undefined) {
-        writeConfirmed(target.socket, outbound, (written) => {
-          if (!written) unwritten();
+        writeConfirmed(target.socket, outbound, (ok) => {
+          if (!ok) unwritten();
+          else written();
         });
         return;
       }
       if (!write(target.socket, outbound)) unwritten();
+      else written();
       return;
     }
     if (writeConfirmed !== undefined) {

@@ -47,6 +47,8 @@ export function registerIntercomLifecycle(atomic: ExtensionAPI, deps: LifecycleD
   const activeReplyTracker = (): ReplyTracker =>
     typeof deps.replyTracker === "function" ? deps.replyTracker() : deps.replyTracker;
   let hasActiveSession = false;
+  /** Stops listening for the session's quit; set while a session is active. */
+  let stopWatchingQuit: (() => void) | undefined;
 
   async function cleanupRuntime(reason: string): Promise<void> {
     deps.setRuntimeStarted(false);
@@ -79,6 +81,26 @@ export function registerIntercomLifecycle(atomic: ExtensionAPI, deps: LifecycleD
     deps.setSessionStartedAt(null);
   }
 
+  /**
+   * As the session's quit begins, before it closes its tasks, the broker hears that the session confirms no more saves:
+   * a sender waiting on one, such as the session's own subagent asking it something, hears at once instead of after the
+   * whole wait. The connection stays for the session's shutdown handlers.
+   */
+  function announceLeavingWhenSessionQuits(ctx: ExtensionContext): void {
+    stopWatchingQuit?.();
+    stopWatchingQuit = undefined;
+    // A host from before this signal doesn't offer it: its senders keep the whole wait, as before.
+    const quit = (ctx as { getCurrentSessionQuitSignal?: () => AbortSignal | undefined }).getCurrentSessionQuitSignal?.();
+    if (quit === undefined) return;
+    const leaving = () => {
+      stopWatchingQuit = undefined;
+      if (hasActiveSession) deps.client()?.announceLeaving?.();
+    };
+    if (quit.aborted) return leaving();
+    quit.addEventListener("abort", leaving, { once: true });
+    stopWatchingQuit = () => quit.removeEventListener("abort", leaving);
+  }
+
   atomic.on("session_start", async (_event, ctx) => {
     if (hasActiveSession) await cleanupRuntime("Session replaced");
     hasActiveSession = true;
@@ -95,9 +117,12 @@ export function registerIntercomLifecycle(atomic: ExtensionAPI, deps: LifecycleD
     deps.activeTools.clear();
     await deps.setRuntimeContext(ctx);
     deps.bindReplyTracker?.(ctx);
+    announceLeavingWhenSessionQuits(ctx);
   });
 
   atomic.on("session_shutdown", async () => {
+    stopWatchingQuit?.();
+    stopWatchingQuit = undefined;
     if (!hasActiveSession) return;
     hasActiveSession = false;
     await cleanupRuntime("Session shutting down");

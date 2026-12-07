@@ -273,6 +273,11 @@ export type ClientMessage =
 	| { type: "received"; messageId: string; paused?: true }
 	/** #3983: the recipient is still saving this message; its sender keeps waiting. Sent only to a broker that advertised `extendsSaves`. */
 	| { type: "saving"; messageId: string }
+	/**
+	 * The recipient's session is quitting: it confirms no more saves, though its connection stays for its shutdown work.
+	 * Sent only to a broker that advertised `acceptsLeaving`.
+	 */
+	| { type: "leaving" }
   | { type: "list"; requestId: string; group?: string }
   | { type: "barrier"; requestId: string }
 	| { type: "list_groups"; requestId: string }
@@ -391,6 +396,8 @@ export type BrokerMessage =
 			brokerStatus?: true;
 			/** #3983: this broker accepts `saving`; absent on older brokers, which drop a client that sends it. */
 			extendsSaves?: true;
+			/** This broker accepts `leaving`; absent on older brokers, which drop a client that sends it. */
+			acceptsLeaving?: true;
 			/** #4639: this broker accepts `mark_ended_children`; absent on older brokers, which drop a client that sends it. */
 			marksEndedChildren?: true;
 			/** #5999: this broker wakes ended subagents for a send that asks it, and accepts `answer_ended_child_wake`. */

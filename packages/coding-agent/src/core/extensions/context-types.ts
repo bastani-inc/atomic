@@ -182,6 +182,11 @@ export interface ExtensionContext {
 	 * created, so it stays aborted for good once a reload that the host rolls back has begun.
 	 */
 	getCurrentSessionSignal?(): AbortSignal;
+	/**
+	 * @internal Aborts when the owning session starts to quit, before it closes its tasks and runs `session_shutdown`
+	 * handlers. A reload or a replacement doesn't abort it.
+	 */
+	getCurrentSessionQuitSignal?(): AbortSignal | undefined;
 	/** Abort the current agent operation */
 	abort(): void;
 	/** Whether there are queued messages waiting */

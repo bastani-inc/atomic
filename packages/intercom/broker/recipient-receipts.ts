@@ -14,6 +14,10 @@ export const UNCERTAIN_RECEIPT_REASON =
 export const RECIPIENT_LEFT_RECEIPT_REASON =
 	"The recipient left before it confirmed that it saved the message, so whether it arrived is uncertain. Check with the recipient before sending it again, because a new send is a new message.";
 
+/** The sender is told this when the recipient's session is quitting and hadn't confirmed a save. */
+export const RECIPIENT_LEAVING_RECEIPT_REASON =
+	"The recipient is shutting down and didn't confirm that it saved the message, so whether it arrived is uncertain. Check with the recipient before sending it again, because a new send is a new message.";
+
 export interface ReceiptSender {
 	readonly socket: net.Socket;
 	readonly attemptId?: string;
@@ -114,13 +118,23 @@ export class RecipientReceipts<Recipient> {
 	 */
 	endSenderWaitsFor(targetIdentity: string, reason: string): void {
 		for (const entry of this.pending.values()) {
-			if (entry.targetIdentity !== targetIdentity || entry.sender === undefined) continue;
-			if (entry.senderTimer !== undefined) clearTimeout(entry.senderTimer);
-			entry.senderTimer = undefined;
-			const waiting = entry.sender;
-			entry.sender = undefined;
-			entry.expire(waiting, reason);
+			if (entry.targetIdentity === targetIdentity) this.endSenderWaitOn(entry, reason);
 		}
+	}
+
+	/** As {@link endSenderWaitsFor}, for one message. */
+	endSenderWait(messageId: string, reason: string): void {
+		const entry = this.pending.get(messageId);
+		if (entry !== undefined) this.endSenderWaitOn(entry, reason);
+	}
+
+	private endSenderWaitOn(entry: PendingReceipt<Recipient>, reason: string): void {
+		if (entry.sender === undefined) return;
+		if (entry.senderTimer !== undefined) clearTimeout(entry.senderTimer);
+		entry.senderTimer = undefined;
+		const waiting = entry.sender;
+		entry.sender = undefined;
+		entry.expire(waiting, reason);
 	}
 
 	/** Settle a held message when the confirming recipient is the one it was written to. */
