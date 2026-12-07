@@ -108,6 +108,10 @@ export function createMockMount(options: MockMountOptions = {}): MockMount {
 	const calls: string[] = [];
 	const expects: unknown[] = [];
 	const controller: SnapshotMountController = {
+		// A real mount shows the image's own volume root at the folder; the stand-in has none, so the folder it shows is
+		// the one it makes as it mounts, after the restore read its clock, and Atomic records no listing of it however long
+		// the restore took to get there. `mountFolderOlderThanRestore` makes a folder whose listing it records.
+		async prepareMountPoint() {},
 		async createImage({ imagePath, sizeBytes }) {
 			calls.push("createImage");
 			const fd = openSync(imagePath, "w");
