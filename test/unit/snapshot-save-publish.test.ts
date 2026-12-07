@@ -980,7 +980,7 @@ describe("saving after snapshot storage changed", () => {
 			"cli",
 			(storage: string) => ({ cli: { storage } }),
 			{
-				keep: "set the snapshot storage from --snapshots-storage back to",
+				keep: "set the snapshot storage from --storage back to",
 				found: "run the save again with --chain <new id> and its other options kept; its base",
 				notFound:
 					"set snapshots.baseStorage (or --base-storage) to the storage that held that base when this worktree last saved, then run the save again with --chain <new id> and its other options kept.",

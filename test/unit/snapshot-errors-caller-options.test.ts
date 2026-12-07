@@ -6,11 +6,12 @@ import { afterEach, describe, test } from "vitest";
 import { chainHeadObjectKey } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 import { quoteShellWord, readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
+	forkSnapshotInternal,
 	initSnapshotWorktree,
 	initSnapshotWorktreeInternal,
 	isSnapshotError,
-	listSnapshotGenerations,
-	listSnapshotGenerationsInternal,
+	listSnapshots,
+	listSnapshotsInternal,
 	resolveWorktreeStateDir,
 	restoreSnapshot,
 	restoreSnapshotInternal,
@@ -155,11 +156,11 @@ describe("snapshot errors name the options of the surface that called", () => {
 		const tail =
 			" (or set ATOMIC_SNAPSHOTS_CHAIN); `atomic snapshots status` or the `atomic snapshots save` output in the worktree you saved from prints it.";
 		assert.equal(
-			await refusal(() => listSnapshotGenerations({ cwd: elsewhere, ...env.common })),
+			await refusal(() => listSnapshots({ cwd: elsewhere, ...env.common })),
 			`This checkout has no snapshot chain yet. Pass \`chain\`${tail}`,
 		);
 		assert.equal(
-			await refusal(() => listSnapshotGenerationsInternal({ cwd: elsewhere, ...env.common, cli: {} })),
+			await refusal(() => listSnapshotsInternal({ cwd: elsewhere, ...env.common, cli: {} })),
 			`This checkout has no snapshot chain yet. Pass --chain <id>${tail}`,
 		);
 	});
@@ -180,7 +181,26 @@ describe("snapshot errors name the options of the surface that called", () => {
 			await refusal(() => restoreSnapshotInternal({ ...asked, cli: {} })),
 			`${busy}, or restore into another directory with --into.`,
 		);
-		assert.equal(await refusal(() => rollbackSnapshotInternal({ ...asked, to: 1, surface: "rpc" })), `${busy}.`);
+		assert.equal(
+			await refusal(() => rollbackSnapshotInternal({ ...asked, generation: 1, surface: "rpc" })),
+			`${busy}.`,
+		);
+	});
+
+	test("an RPC fork whose restore refuses names RPC's options, not the SDK's", async () => {
+		const env = await savedWorktree();
+		const mountB = env.sandbox.mount("b");
+		const otherImage = join(env.sandbox.root, "other.img");
+		const controller = { ...env.mock.controller, mountedImagePath: async () => otherImage };
+		const snapshots = { ...env.snapshots, mountController: controller };
+		const busy = `"${mountB}" already has another disk image mounted ("${otherImage}"); restoring here would hide or detach it. Unmount it first`;
+		const asked = { cwd: mountB, fromChain: CHAIN, ...env.common, snapshots };
+		// The RPC fork takes its settings from RPC's own layer, and its restore must still speak RPC: no `into` to offer.
+		assert.equal(await refusal(() => forkSnapshotInternal({ ...asked, surface: "rpc", rpc: {} })), `${busy}.`);
+		assert.equal(
+			await refusal(() => forkSnapshotInternal(asked)),
+			`${busy}, or restore into another directory with \`into\`.`,
+		);
 	});
 
 	test("an interrupted restore that left two images offers force only where the caller can force", async () => {
@@ -216,7 +236,7 @@ describe("snapshot errors name the options of the surface that called", () => {
 					? restoreSnapshot(asked)
 					: surface === "cli"
 						? restoreSnapshotInternal({ ...asked, cli: {} })
-						: rollbackSnapshotInternal({ ...asked, to: 1, surface }),
+						: rollbackSnapshotInternal({ ...asked, generation: 1, surface }),
 			);
 			const retry = `Keep the one you want at "${woke.imagePath}", delete the other, then retry`;
 			const fix = {

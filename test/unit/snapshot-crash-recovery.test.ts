@@ -332,7 +332,7 @@ describe("mounting a fresh image over a folder that has files", () => {
 			"the command line names its flag",
 		);
 		await assert.rejects(
-			rollbackSnapshotInternal({ cwd: busy, chain: CHAIN, to: 1, ...env.common, surface: "rpc" }),
+			rollbackSnapshotInternal({ cwd: busy, chain: CHAIN, generation: 1, ...env.common, surface: "rpc" }),
 			(error) => isSnapshotError(error) && error.message === `${notEmptyHead}.`,
 			"rollback_snapshot has no force option, so RPC is told none",
 		);
