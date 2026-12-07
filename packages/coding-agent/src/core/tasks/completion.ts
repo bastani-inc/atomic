@@ -799,6 +799,11 @@ export class TaskCompletionOutbox {
 	private readonly restored = new Set<string>();
 	/** Admitted intents whose notice waits to be saved before they are acknowledged. */
 	private readonly saving = new Set<string>();
+	/**
+	 * The pending intents this outbox saved, so a later attempt to deliver one does not save it again: a stopped
+	 * subagent's session is not read for them, so each attempt would add another copy (#7111).
+	 */
+	private readonly intentSaved = new Set<string>();
 	/** The order each pending notice was recorded or taken in, which each session's notices keep. */
 	private readonly recorded = new Map<string, number>();
 	private nextRecordOrder = 0;
@@ -1151,6 +1156,7 @@ export class TaskCompletionOutbox {
 						if (!recordsBySession.has(key)) recordsBySession.set(key, await this.records(key));
 				const missing = fresh.filter(
 					(envelope) =>
+						!this.intentSaved.has(envelope.completionId) &&
 						!recordsBySession.get(this.recordsKey(envelope))!.hasTaskCompletionIntent(envelope.completionId),
 				);
 				let unsaved: ReadonlySet<TaskCompletionEnvelope> = new Set();
@@ -1159,6 +1165,7 @@ export class TaskCompletionOutbox {
 						customType: "task-completion-intent",
 						data: envelope,
 					}));
+					for (const envelope of missing) if (!unsaved.has(envelope)) this.intentSaved.add(envelope.completionId);
 					if (unsaved.size === 0) this.failuresInARow = 0;
 					else this.retryLater(restored);
 					ready = this.admissibleInOrder(ready, held);
@@ -1422,6 +1429,7 @@ export class TaskCompletionOutbox {
 						for (const { envelope, restored, acknowledged } of group) {
 							try {
 								this.entries.delete(envelope.completionId);
+								this.intentSaved.delete(envelope.completionId);
 								this.recorded.delete(envelope.completionId);
 								this.restored.delete(envelope.completionId);
 								this.legacy.delete(envelope.completionId);
