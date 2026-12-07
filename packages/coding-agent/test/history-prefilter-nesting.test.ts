@@ -2,11 +2,23 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
 import type { SqliteDatabase } from "../src/core/storage/database.js";
-import { StoragePayloadTooLargeError, StorageUnavailableError } from "../src/core/storage/errors.js";
+import { sqliteDialect } from "../src/core/storage/dialect.js";
+import {
+	StoragePayloadTooLargeError,
+	StorageRollbackError,
+	StorageUnavailableError,
+	StoreClosedError,
+} from "../src/core/storage/errors.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
+import {
+	SESSION_PAGE_INDEXES,
+	sessionMatchPageStatement,
+	sessionPageIndexSql,
+} from "../src/core/storage/session/session-pages.js";
 import { isSearchQueryShapeError } from "../src/core/storage/session/session-search-index.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import {
@@ -162,7 +174,80 @@ describe("history search prefilter flattening and query-shape fallback", () => {
 			),
 			false,
 		);
+		// Terminal rollback/closed failures and descriptor locations containing query-shape words must never trigger fallback.
+		assert.equal(
+			isSearchQueryShapeError(new StorageRollbackError(sqliteNestingError(descriptor), sqliteIoError(descriptor))),
+			false,
+		);
+		assert.equal(isSearchQueryShapeError(new StoreClosedError(descriptor)), false);
+		assert.equal(
+			isSearchQueryShapeError(
+				new StorageUnavailableError(
+					{
+						adapter: "node-sqlite",
+						location: "/tmp/VIEWs and/or subqueries nested too deep (SQLite code 1)/db.sqlite",
+					},
+					sqliteIoError(descriptor),
+					"disk I/O error (SQLite code 10)",
+				),
+			),
+			false,
+		);
+		assert.equal(
+			isSearchQueryShapeError(
+				new StorageUnavailableError(
+					{ adapter: "node-sqlite", location: "/tmp/fts5: syntax error (SQLite code 1)/db.sqlite" },
+					undefined,
+				),
+			),
+			false,
+		);
 		assert.equal(isSearchQueryShapeError(new Error("random failure")), false);
+	});
+
+	it("stops evaluating session predicates once limit + 1 sessions match in both probed and listed walks", () => {
+		const raw = new DatabaseSync(":memory:");
+		try {
+			const tables = { sessions: "sessions" };
+			raw.exec(
+				"CREATE TABLE sessions (id TEXT PRIMARY KEY, modified_at TEXT, created_at TEXT, cwd TEXT, last_seq INTEGER, internal INTEGER); CREATE TABLE search_state (session_id TEXT PRIMARY KEY);",
+			);
+			raw.exec(sessionPageIndexSql(sqliteDialect, tables, SESSION_PAGE_INDEXES));
+			raw.exec(
+				"WITH RECURSIVE cnt(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM cnt WHERE n < 300) INSERT INTO sessions SELECT 's-' || printf('%04d', n), strftime('%Y-%m-%dT%H:%M:%fZ', '2026-12-01', '+' || n || ' seconds'), strftime('%Y-%m-%dT%H:%M:%fZ', '2026-12-01', '+' || n || ' seconds'), '/p', 2, 0 FROM cnt;",
+			);
+			let probes = 0;
+			raw.function("count_probe", (id: unknown) => {
+				probes++;
+				return id !== null ? 1 : 0;
+			});
+			for (const listed of [false, true]) {
+				for (const limit of [1, 5]) {
+					const stmt = sessionMatchPageStatement(sqliteDialect, tables, {
+						scope: { cwds: ["/p"] },
+						limit,
+						otherTimesIndex: SESSION_PAGE_INDEXES.otherTimes,
+						filter: {
+							ctes: [],
+							covered: { sql: "1", params: [] },
+							keep: { sql: "count_probe(w.id) = 1", params: [] },
+							listed: { sql: listed ? "1 = 1" : "1 = 0", params: [] },
+							state: "search_state",
+						},
+					});
+					probes = 0;
+					const rows = raw.prepare(stmt.sql).all(...(stmt.params as never[]));
+					assert.equal(rows.length, limit + 1);
+					assert.equal(
+						probes,
+						limit + 1,
+						`listed=${listed} limit=${limit}: expected ${limit + 1} predicate evaluations, got ${probes}`,
+					);
+				}
+			}
+		} finally {
+			raw.close();
+		}
 	});
 
 	it("searches multi-alternation patterns with >= 7 literals on an indexed SQLite store without nesting errors", async () => {
@@ -335,13 +420,16 @@ describe("history search prefilter flattening and query-shape fallback", () => {
 			await store.prepareSessionPages();
 
 			// 1. Store-level fallback when filtered SQL raises a SQLite nesting error (never StorageUnavailableError).
-			let mode: "none" | "shape" | "ioerr" = "shape";
+			let mode: "none" | "shape" | "ioerr" | "rollback" = "shape";
 			const rawDb = (store as unknown as { database: SqliteDatabase }).database;
 			const origAll = rawDb.all.bind(rawDb);
 			const origTx = rawDb.transaction.bind(rawDb);
 			rawDb.all = (async (sql: string, ...params: unknown[]) => {
 				if (mode !== "none" && sql.includes("search_hits_")) {
-					throw mode === "shape" ? sqliteNestingError(rawDb.descriptor) : sqliteIoError(rawDb.descriptor);
+					if (mode === "shape") throw sqliteNestingError(rawDb.descriptor);
+					if (mode === "rollback")
+						throw new StorageRollbackError(sqliteNestingError(rawDb.descriptor), sqliteIoError(rawDb.descriptor));
+					throw sqliteIoError(rawDb.descriptor);
 				}
 				return origAll(sql, ...(params as never[]));
 			}) as typeof rawDb.all;
@@ -350,7 +438,10 @@ describe("history search prefilter flattening and query-shape fallback", () => {
 				options?: Parameters<typeof rawDb.transaction>[1],
 			) => {
 				if (mode !== "none" && options?.leading?.some((stmt) => stmt.sql.includes("session_search_fts"))) {
-					throw mode === "shape" ? sqliteNestingError(rawDb.descriptor) : sqliteIoError(rawDb.descriptor);
+					if (mode === "shape") throw sqliteNestingError(rawDb.descriptor);
+					if (mode === "rollback")
+						throw new StorageRollbackError(sqliteNestingError(rawDb.descriptor), sqliteIoError(rawDb.descriptor));
+					throw sqliteIoError(rawDb.descriptor);
 				}
 				return origTx(fn, options);
 			}) as typeof rawDb.transaction;
@@ -385,6 +476,10 @@ describe("history search prefilter flattening and query-shape fallback", () => {
 					StorageUnavailableError,
 				);
 				await assert.rejects(() => store.searchIndex!.candidates("s1", lits, 1, 2, 10), StorageUnavailableError);
+
+				// Failed rollback wrapping a query-shape error must STILL propagate as StorageRollbackError.
+				mode = "rollback";
+				await assert.rejects(() => store.searchIndex!.candidates("s1", lits, 1, 2, 10), StorageRollbackError);
 			} finally {
 				mode = "none";
 				rawDb.all = origAll;

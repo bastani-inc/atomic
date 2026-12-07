@@ -121,6 +121,15 @@ function positionSql(
 	};
 }
 
+/**
+ * Sessions `alias` ordered at or before the one row of the common table expression `cte` (columns `m`, `c` and `i`),
+ * or every session when it has none: an index range first, then the exact test.
+ */
+function upToSql(dialect: StorageDialect, alias: string, cte: string): string {
+	const c = dialect.byteOrderCollation;
+	return `${alias}.modified_at${c} >= coalesce((SELECT m FROM ${cte}), '') AND NOT EXISTS (SELECT 1 FROM ${cte} AS b WHERE ${alias}.modified_at${c} < b.m OR (${alias}.modified_at${c} = b.m AND (${alias}.created_at${c} < b.c OR (${alias}.created_at${c} = b.c AND ${alias}.id${c} > b.i))))`;
+}
+
 export interface PageStatementOptions {
 	readonly scope: PageScope;
 	readonly after?: SessionPagePosition;
@@ -249,8 +258,9 @@ export function sessionMatchPageStatement(
 		ctes.push(cte.sql);
 		params.push(...cte.params);
 	}
-	// Flatten the walk and filter into one linear CTE chain (walk_limit -> walked -> walk -> kept) so SQLite never
-	// expands `search_hits_*` exponentially across nested bound/stop CTEs on multi-literal patterns.
+	// Keep `walk` independent of `found` (eliminating the `page_stop` diamond that multiplied `search_hits_*`
+	// expansion across SQLite's AST) while letting `found` scan the sessions index in order and stop at `limit + 1`
+	// matches instead of evaluating `filter.keep` across the entire materialized walk.
 	ctes.push(
 		`walk_limit(n) AS MATERIALIZED (SELECT CASE WHEN ${filter.listed.sql} THEN CAST(? AS ${dialect.types.int}) ELSE CAST(? AS ${dialect.types.int}) END)`,
 	);
@@ -260,16 +270,22 @@ export function sessionMatchPageStatement(
 		Math.max(options.limit + 1, SESSION_PAGE_PROBED_WALK),
 	);
 	ctes.push(
-		`walked AS MATERIALIZED (SELECT w.id, w.modified_at, w.created_at, w.last_seq FROM ${tables.sessions} AS w WHERE ${from} ORDER BY ${order} LIMIT (SELECT n FROM walk_limit))`,
+		`walked AS MATERIALIZED (SELECT w.id, w.modified_at, w.created_at FROM ${tables.sessions} AS w WHERE ${from} ORDER BY ${order} LIMIT (SELECT n FROM walk_limit))`,
 	);
 	params.push(...fromParams);
 	ctes.push(
-		`walk AS MATERIALIZED (SELECT id, modified_at, created_at, last_seq, row_number() OVER (ORDER BY ${orderSql(dialect)}) AS n FROM walked)`,
+		`walk AS MATERIALIZED (SELECT id, modified_at, created_at, row_number() OVER (ORDER BY ${orderSql(dialect)}) AS n FROM walked)`,
 	);
 	ctes.push(
-		`kept AS MATERIALIZED (SELECT w.n, w.id, w.modified_at, w.created_at, (w.last_seq <= 1 OR ${filter.covered.sql}) AS covered FROM walk AS w LEFT JOIN ${filter.state} AS st ON st.session_id = w.id WHERE ${filter.keep.sql} ORDER BY w.n LIMIT ?)`,
+		`walk_bound AS MATERIALIZED (SELECT modified_at AS m, created_at AS c, id AS i FROM walk ORDER BY n DESC LIMIT 1)`,
 	);
-	params.push(...filter.covered.params, ...filter.keep.params, options.limit + 1);
+	ctes.push(
+		`found AS MATERIALIZED (SELECT w.id, w.modified_at, w.created_at, (w.last_seq <= 1 OR ${filter.covered.sql}) AS covered FROM ${tables.sessions} AS w LEFT JOIN ${filter.state} AS st ON st.session_id = w.id WHERE ${from} AND ${upToSql(dialect, "w", "walk_bound")} AND ${filter.keep.sql} ORDER BY ${order} LIMIT ?)`,
+	);
+	params.push(...filter.covered.params, ...fromParams, ...filter.keep.params, options.limit + 1);
+	ctes.push(
+		"kept AS MATERIALIZED (SELECT walk.n, found.id, found.modified_at, found.created_at, found.covered FROM found JOIN walk ON walk.id = found.id)",
+	);
 	const tail = pageTail(dialect, tables, options, "kept.n");
 	return { sql: `WITH ${ctes.join(",\n")}\n${tail.sql}`, params: [...params, ...tail.params] };
 }

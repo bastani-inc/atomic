@@ -8,7 +8,15 @@ import type {
 	SqliteValue,
 } from "../database.js";
 import { dialectOf, type StorageDialect, type StorageTrigger } from "../dialect.js";
-import { StoragePayloadTooLargeError, StorageUnavailableError } from "../errors.js";
+import {
+	StorageOutcomeUnknownError,
+	StoragePayloadTooLargeError,
+	StorageRollbackError,
+	StorageTransactionClosedError,
+	StorageUnavailableError,
+	StorageWriterQueueUnusableError,
+	StoreClosedError,
+} from "../errors.js";
 import * as migrations from "../migrations.js";
 import { applyStorageMigrations, ensureStorageSchema, withShortSchemaLockWaits } from "../migrations.js";
 import { renderStorageIdentifiers, storageMigrationTable } from "../prefix.js";
@@ -115,7 +123,7 @@ const POSTGRES_QUERY_SHAPE_CODES = new Set(["54000", "54001", "54011", "54023"])
 /**
  * Whether `error`, or a cause of it, is a deterministic SQL query-shape or complexity rejection from a search
  * prefilter (such as SQLite nesting/expression/FTS5 limits or PostgreSQL program-limit codes), rather than a
- * storage outage, lock, corruption, or cancellation.
+ * storage outage, rollback failure, closed store, lock, corruption, or cancellation.
  */
 export function isSearchQueryShapeError(error: unknown): boolean {
 	let current: unknown = error;
@@ -124,6 +132,15 @@ export function isSearchQueryShapeError(error: unknown): boolean {
 		depth < MAX_QUERY_SHAPE_CAUSE_DEPTH && typeof current === "object" && current !== null;
 		depth++
 	) {
+		// Terminal transaction/store failures must always propagate even if the underlying statement failed on query shape.
+		if (
+			current instanceof StorageRollbackError ||
+			current instanceof StoreClosedError ||
+			current instanceof StorageTransactionClosedError ||
+			current instanceof StorageWriterQueueUnusableError ||
+			current instanceof StorageOutcomeUnknownError
+		)
+			return false;
 		if (current instanceof StoragePayloadTooLargeError) return true;
 		const { code, errcode, message, cause } = current as {
 			readonly code?: unknown;
@@ -132,10 +149,16 @@ export function isSearchQueryShapeError(error: unknown): boolean {
 			readonly cause?: unknown;
 		};
 		if (typeof code === "string" && POSTGRES_QUERY_SHAPE_CODES.has(code)) return true;
-		if (typeof message === "string" && SQLITE_QUERY_SHAPE_MESSAGE.test(message)) {
+		if (current instanceof StorageUnavailableError) {
+			// Match only the driver detail after `Storage unavailable: <adapter> at <location>: `, never the location path.
+			const prefix = `Storage unavailable: ${current.adapter} at ${current.location}: `;
+			if (typeof message === "string" && message.startsWith(prefix)) {
+				const detail = message.slice(prefix.length);
+				if (SQLITE_QUERY_SHAPE_MESSAGE.test(detail) && /\(SQLite code 1\)$/.test(detail)) return true;
+			}
+		} else if (typeof message === "string" && SQLITE_QUERY_SHAPE_MESSAGE.test(message)) {
 			if (typeof errcode === "number" && (errcode & 0xff) === SQLITE_ERROR_CODE) return true;
 			if (code === "SQLITE_ERROR" && typeof errcode !== "number") return true;
-			if (current instanceof StorageUnavailableError && /\(SQLite code 1\)/.test(message)) return true;
 		}
 		current = cause;
 	}
