@@ -431,6 +431,7 @@ ${chalk.bold("Commands:")}
   ${APP_NAME} mcp <command>             Configure MCP servers, check connections, and sign in
   ${APP_NAME} storage <command>         Check and set up session storage; export and import sessions; free disk space
   ${APP_NAME} intercom <command>        Show, restart, or upgrade this machine's Intercom broker
+  ${APP_NAME} snapshots <command>       Save, restore, and roll back worktree snapshots
   ${APP_NAME} blueprint cache-key       Print cache keys and paths for a runner's cache action (actions/cache)
   ${APP_NAME} <command> --help          Show help for a command
 
