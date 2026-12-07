@@ -633,5 +633,24 @@ describe("restoring a generation stacked from layers", () => {
 				`generation ${generation}: only the image`,
 			);
 		}
+
+		// Over snapshots.maxDiffBytes, the refusal names the diff bytes and the stored bytes, before anything is staged.
+		const tooSmall = join(sandbox.root, "files-too-small");
+		mkdirSync(tooSmall, { mode: 0o700 });
+		await assert.rejects(
+			stageGenerationImage({
+				config: { ...config, maxDiffBytes: 1 },
+				chain: STACK,
+				generation: 4,
+				stagingDir: tooSmall,
+			}),
+			(error: unknown) =>
+				isSnapshotError(error) &&
+				error.code === "image-too-large" &&
+				/^Version 4 needs \d+ diff bytes \(\d+ stored\), more than snapshots\.maxDiffBytes \(1\) allows\./u.test(
+					error.message,
+				),
+		);
+		assert.deepEqual(readdirSync(tooSmall), []);
 	});
 });

@@ -3608,7 +3608,7 @@ export async function stageGenerationImage(options: {
 		if (layersDiffBytes > config.maxDiffBytes || layersStoredBytes > config.maxDiffBytes) {
 			throw new SnapshotError({
 				code: "image-too-large",
-				message: `Version ${record.generation} needs ${layersDiffBytes} diff bytes, more than snapshots.maxDiffBytes (${config.maxDiffBytes}). Raise snapshots.maxDiffBytes to restore it.`,
+				message: `Version ${record.generation} needs ${layersDiffBytes} diff bytes (${layersStoredBytes} stored), more than snapshots.maxDiffBytes (${config.maxDiffBytes}) allows. Raise snapshots.maxDiffBytes to restore it.`,
 				retryable: false,
 			});
 		}
