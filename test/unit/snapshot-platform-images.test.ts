@@ -80,6 +80,12 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/worktree-changes.js", as
 
 import { chainVhdxIdentity, readVhdxIdentity } from "../../packages/coding-agent/src/core/snapshots/vhdx-identity.js";
 
+/**
+ * How long a case that creates, attaches, saves and restores real worktree images may take: each runs the platform's
+ * own image tools and Git several times over.
+ */
+const REAL_IMAGE_TEST_TIMEOUT_MS = 300_000;
+
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
 
@@ -229,7 +235,7 @@ describe("worktree images on macOS", () => {
 			const names = readdirSync(restored).filter((name) => !name.startsWith("."));
 			assert.deepEqual(names.sort(), ["README.md", "package.json", "readme.md"]);
 		},
-		300_000,
+		REAL_IMAGE_TEST_TIMEOUT_MS,
 	);
 
 	test.skipIf(process.platform === "win32")(
@@ -408,7 +414,7 @@ describe("turn-end saves on macOS", () => {
 				}
 			});
 		},
-		300_000,
+		REAL_IMAGE_TEST_TIMEOUT_MS,
 	);
 
 	test.skipIf(process.platform !== "darwin")(
@@ -573,7 +579,7 @@ describe("waking a macOS worktree back in place", () => {
 			);
 			assert.equal(readFileSync(join(worktreeA, "package.json"), "utf8"), '{ "unsaved": "a" }\n');
 		},
-		300_000,
+		REAL_IMAGE_TEST_TIMEOUT_MS,
 	);
 });
 
@@ -644,7 +650,7 @@ describe("restoring over a worktree whose image is detached", () => {
 			// It is the worktree again, with the edit, so a fork onto a new chain can save it.
 			assert.equal(readFileSync(join(worktreeA, "package.json"), "utf8"), '{ "unsaved": "a" }\n');
 		},
-		300_000,
+		REAL_IMAGE_TEST_TIMEOUT_MS,
 	);
 });
 
@@ -710,7 +716,7 @@ describe("a macOS restore that fails after mounting", () => {
 				"the image put back is marked clean again",
 			);
 		},
-		300_000,
+		REAL_IMAGE_TEST_TIMEOUT_MS,
 	);
 });
 
@@ -761,7 +767,7 @@ describe("restoring a macOS worktree that already holds the head", () => {
 			assert.equal(forced.status, "restored", JSON.stringify(forced));
 			assert.equal(readFileSync(join(worktree, "package.json"), "utf8"), '{ "saved": true }\n');
 		},
-		300_000,
+		REAL_IMAGE_TEST_TIMEOUT_MS,
 	);
 });
 
@@ -1383,12 +1389,12 @@ describe("worktree images on Windows", () => {
 				"package.json",
 			]);
 		},
-		300_000,
+		REAL_IMAGE_TEST_TIMEOUT_MS,
 	);
 
 	test.skipIf(!isElevatedWindows())(
 		"a release of a worktree nobody changed since its last save detaches it and makes no new generation",
-		{ timeout: 300_000 },
+		{ timeout: REAL_IMAGE_TEST_TIMEOUT_MS },
 		async () => {
 			const root = makeTempDir("atomic-windows-idle-release-");
 			const snapshots = snapshotSettings(root);
@@ -1447,7 +1453,7 @@ describe("worktree images on Windows", () => {
 
 	test.skipIf(!isElevatedWindows())(
 		"a program running from the worktree stops a save that detaches it, which names it; a forced save detaches anyway",
-		{ timeout: 300_000 },
+		{ timeout: REAL_IMAGE_TEST_TIMEOUT_MS },
 		async () => {
 			const root = makeTempDir("atomic-windows-busy-");
 			const repo = makeRepo(root, ["README.md"]);
@@ -1540,7 +1546,7 @@ describe("worktree images on Windows", () => {
 					error.message.includes('"README.md" and "readme.md"'),
 			);
 		},
-		300_000,
+		REAL_IMAGE_TEST_TIMEOUT_MS,
 	);
 });
 
