@@ -1,4 +1,3 @@
-import { promisify } from "node:util";
 import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { randomUUID } from "crypto";
 import {
@@ -15,8 +14,6 @@ import {
 	type PathLike,
 	readFileSync,
 	readlinkSync,
-	realpath as realpathCallback,
-	realpathSync,
 	renameSync,
 	rmdirSync,
 	rmSync,
@@ -29,6 +26,7 @@ import { CONFIG_DIR_NAME } from "../config.js";
 import { parseJsonFileContent } from "../utils/json.ts";
 import { pathExists } from "../utils/path-exists.ts";
 import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { realPathAsync, realPathSync } from "../utils/real-path.ts";
 import { normalizeAzureSettings } from "./azure-provider-compat.js";
 import {
 	clearLockHolder,
@@ -163,7 +161,7 @@ const MAX_SYMLINK_HOPS = 40;
  * the link would.
  */
 export function settingsFileTarget(path: string): string {
-	if (existsSync(path)) return realpathSync(path);
+	if (existsSync(path)) return realPathSync(path);
 	let current = path;
 	for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop += 1) {
 		if (!lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink()) return current;
@@ -174,10 +172,8 @@ export function settingsFileTarget(path: string): string {
 	throw tooManySymlinks(path);
 }
 
-const realpathAsync = promisify(realpathCallback);
-
 export async function settingsFileTargetAsync(path: string): Promise<string> {
-	if (await pathExists(path)) return realpathAsync(path);
+	if (await pathExists(path)) return realPathAsync(path);
 	let current = path;
 	for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop += 1) {
 		if (!(await lstatIfPresent(current))?.isSymbolicLink()) return current;

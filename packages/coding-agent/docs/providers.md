@@ -149,10 +149,12 @@ Discovered account models keep their advertised IDs unchanged, inherit account-r
 
 After Atomic reads your account's `/models` list using an OAuth sign-in or saved API key, built-in Copilot models absent from that list are hidden across `/model`, `--list-models`, [scoped models](/settings#enabledmodels), and model cycling. Each saved credential and [extension provider alias](/custom-provider/registration) maintains its own filter list so accounts never mix models.
 
-Atomic never hides models on a guess:
+When Atomic has no list from your account, or reading one fails, it handles each case as follows (see [Troubleshooting](/models/choose-a-model#troubleshooting) for the errors):
 
-- Before the first successful refresh (such as an offline first start), the full built-in catalog and any cached models remain visible.
-- If a refresh fails offline or with `HTTP 401`, earlier saved lists stay intact and nothing is hidden.
+- Before Atomic first tries to read the list (such as an offline first start), the full built-in catalog and any cached models remain visible.
+- If Copilot refuses the token (`HTTP 400`, `401`, `403`, or `404`), earlier saved lists stay intact and nothing is hidden.
+- If Atomic can't fetch the list (such as `HTTP 503` or no network), a list saved earlier keeps deciding. Without one, the built-in models stay available to choose, but Atomic doesn't pick one by itself: a turn without a chosen model stops and asks you to choose one, and if Copilot refuses a model you chose, the error names the unfetched list as the likely cause.
+- If Atomic can't save the list on your machine (such as `EPERM` on a folder), a list saved earlier keeps deciding. Without one, Atomic offers none of Copilot's built-in models, and a turn on one of them stops with an error that names the file or folder, the operating system error, and the fix.
 - Models defined in `models.json` are never hidden.
 - Tokens supplied only with `COPILOT_GITHUB_TOKEN`, `--api-key`, environment-variable references, or shell commands don't maintain saved filter lists; save the token with `/login github-copilot` (**Use an API key**) to enable per-account filtering.
 

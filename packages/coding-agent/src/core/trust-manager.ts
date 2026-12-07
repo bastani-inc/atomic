@@ -1,23 +1,14 @@
 import { randomUUID } from "node:crypto";
-import {
-	existsSync,
-	mkdirSync,
-	readFileSync,
-	realpath as realpathCallback,
-	realpathSync,
-	rmSync,
-	statSync,
-	writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { promisify } from "node:util";
 import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAMES } from "../config.js";
 import { parseJsonFileContent } from "../utils/json.ts";
 import { pathExists } from "../utils/path-exists.ts";
 import { canonicalizePath, canonicalizePathAsync, getHomeDir, pathsEqual, resolvePath } from "../utils/paths.ts";
+import { realPathAsync, realPathSync } from "../utils/real-path.ts";
 import { releaseLock, releaseLockSync } from "./lock-release.ts";
 import { inLockTurn, type LockWait, waitForLock, waitForLockSync } from "./lock-wait.ts";
 import { renameReplacing, renameReplacingAsync } from "./rename-retry.ts";
@@ -291,7 +282,7 @@ function serializeTrustFile(data: TrustFile): string {
 /** Replaces trust.json whole: a sibling temporary file renamed over it, so a crash leaves the old or the new file. */
 function writeTrustFile(path: string, data: TrustFile): void {
 	// Replace the file a symbolic link names, not the link.
-	const target = existsSync(path) ? realpathSync(path) : path;
+	const target = existsSync(path) ? realPathSync(path) : path;
 	const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
 	try {
 		writeFileSync(temporary, serializeTrustFile(data));
@@ -302,10 +293,8 @@ function writeTrustFile(path: string, data: TrustFile): void {
 	}
 }
 
-const realpathAsync = promisify(realpathCallback);
-
 async function writeTrustFileAsync(path: string, data: TrustFile): Promise<void> {
-	const target = (await pathExists(path)) ? await realpathAsync(path) : path;
+	const target = (await pathExists(path)) ? await realPathAsync(path) : path;
 	const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
 	try {
 		await writeFile(temporary, serializeTrustFile(data));

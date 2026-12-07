@@ -12,6 +12,7 @@ import {
 	type TranscriptContext,
 } from "@bastani/atomic-ai";
 import { refreshGitHubCopilotAccountModelLists } from "@bastani/atomic-ai/providers/github-copilot";
+import { readingAccountModelList } from "./account-model-list.ts";
 
 export interface ProviderAliasConfig {
 	id: string;
@@ -160,7 +161,7 @@ export function createProviderAlias(config: ProviderAliasConfig, resolve: () => 
 			),
 	};
 	if (config.provider === "github-copilot") {
-		alias.refreshModels = refreshGitHubCopilotAccountModelLists;
+		alias.refreshModels = readingAccountModelList(refreshGitHubCopilotAccountModelLists);
 	}
 	if (source.fetchDeferred) {
 		alias.fetchDeferred = (model, handle, options) =>
