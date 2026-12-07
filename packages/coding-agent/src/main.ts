@@ -347,8 +347,8 @@ export async function main(argv: string[], options?: MainOptions) {
 	const usageCommand = args[0] === "usage";
 	if (usageCommand) {
 		if (args.includes("--help") || args.includes("-h")) {
-			const { USAGE_COMMAND_HELP } = await import("./cli/usage-help.js");
-			writeRawStdout(USAGE_COMMAND_HELP);
+			const { USAGE_COMMAND_HELP: usageHelp } = await import("./cli/usage-help.js");
+			writeRawStdout(usageHelp);
 			await exitAfterCommand();
 			return;
 		}
