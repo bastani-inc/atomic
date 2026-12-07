@@ -319,12 +319,20 @@ describe("the secrets file a host passes to save", () => {
 
 	test.skipIf(process.platform !== "win32")(
 		"refuses a file Windows won't let it read as permission denied",
-		async () => {
+		async (context) => {
 			const sandbox = createSnapshotSandbox();
 			const path = writeSecretsFile(sandbox.root, [SECRET]);
 			const account = execFileSync("whoami", { encoding: "utf8" }).trim();
 			execFileSync("icacls", [path, "/deny", `${account}:(R)`]);
 			try {
+				// An account with the backup privilege turned on reads past the access list, as root does on Linux.
+				let readable = true;
+				try {
+					closeSync(openSync(path, "r"));
+				} catch {
+					readable = false;
+				}
+				if (readable) context.skip("this account reads past a file's access list");
 				const error = await readSecretScanValues(path).then(
 					() => undefined,
 					(e: unknown) => toSnapshotError(e),
