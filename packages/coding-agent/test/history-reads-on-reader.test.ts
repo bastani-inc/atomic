@@ -1,20 +1,16 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
-import type { SessionEntry } from "../src/core/session-manager-types.js";
 import type { SqliteDatabase, SqliteRow, SqliteValue } from "../src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
 import { StoreClosedError } from "../src/core/storage/session/errors.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
-import { SESSION_FORMAT_VERSION, type SessionStore } from "../src/core/storage/session/types.js";
 import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
 import { HISTORY_TEXT_FORMAT } from "../src/core/tools/history-session.js";
-import type { InternalSearchRequest } from "../src/core/tools/resource-selectors.js";
+import { header, message, PROJECT, request, withoutSearchIndex } from "./history-reads.js";
 
-const PROJECT = resolve("/projects/history-reads");
-const BASE = Date.parse("2026-11-01T00:00:00.000Z");
 /** How long each history page read keeps the connection it runs on busy. */
 const SLOW_READ_MS = 30;
 const SEARCHES = 10;
@@ -28,24 +24,6 @@ const APPENDS = 20;
 const MEDIAN_APPEND_LIMIT_MS = 3 * SLOW_READ_MS;
 /** How long the searches may take to start their first slow page reads, one store read at a time, on a slow machine. */
 const READS_WAIT_MS = 60_000;
-
-function header(id: string) {
-	return { id, version: SESSION_FORMAT_VERSION, createdAt: new Date(BASE).toISOString(), cwd: PROJECT };
-}
-
-function message(seq: number, text: string): SessionEntry {
-	return {
-		type: "message",
-		id: `e${seq}`,
-		parentId: seq === 1 ? null : `e${seq - 1}`,
-		timestamp: new Date(BASE + seq * 1000).toISOString(),
-		message: { role: "user", content: text, timestamp: BASE + seq * 1000 },
-	} as SessionEntry;
-}
-
-function request(pattern: string): InternalSearchRequest {
-	return { pattern, ignoreCase: false, literal: false, contextBefore: 0, contextAfter: 0 };
-}
 
 /** A statement that keeps SQLite counting up to `rows`, busy on its connection's thread without touching the disk. */
 function countingRows(rows: number): string {
@@ -93,17 +71,6 @@ function withSlowPageReads(
 				};
 			if (key === "openReader" && target.openReader !== undefined)
 				return async () => withSlowPageReads(await target.openReader!(), rows, reads, "readers");
-			const value = Reflect.get(target, key, target);
-			return typeof value === "function" ? value.bind(target) : value;
-		},
-	});
-}
-
-/** A store whose sessions have no search index, so every search reads every page. */
-function withoutSearchIndex(store: SessionStore): SessionStore {
-	return new Proxy(store, {
-		get(target, key) {
-			if (key === "searchIndex") return undefined;
 			const value = Reflect.get(target, key, target);
 			return typeof value === "function" ? value.bind(target) : value;
 		},
@@ -187,30 +154,6 @@ describe("history:// reads beside appends (#7111)", () => {
 			await raw.close();
 		}
 	}, 120_000);
-
-	for (const indexed of [false, true])
-		it(`finds an entry this store started appending before the search began${indexed ? ", through the search index" : ""}`, async () => {
-			const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
-			const store = await SqlSessionStore.open(raw);
-			try {
-				await store.create(header("own"), [message(1, "first")]);
-				const router = createHistoryRouter({
-					cwd: PROJECT,
-					sessionStore: () => (indexed ? store : withoutSearchIndex(store)),
-				});
-				for (let seq = 2; seq <= 21; seq++) {
-					const appended = store.append("own", [message(seq, `marker-${seq}`)], { expectSeq: seq - 1 });
-					// A literal the index can look up, and a pattern it cannot.
-					const pattern = indexed ? `marker-${seq}` : `marker-${seq}\\b`;
-					const found = (await router.search!("history://sessions/own", request(pattern))) ?? "";
-					await appended;
-					assert.match(found, new RegExp(`^history://sessions/own:${seq}: marker-${seq}$`, "m"));
-				}
-			} finally {
-				await store.close();
-				await raw.close();
-			}
-		});
 
 	it("opens no reader for a read that comes after the store closed", async () => {
 		const raw = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
