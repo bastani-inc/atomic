@@ -91,7 +91,6 @@ import {
 	mountHelperImageId,
 	platformImageFormat,
 	prepareMountFolder,
-	psEscapeSingle,
 	quoteShellWord,
 	readBackingFileStamp,
 	resolveMountController,
@@ -1014,11 +1013,12 @@ function interruptedWindowsRestoreAttachmentKept(options: {
 			? "is still attached"
 			: "has an unknown attachment state (Windows could not confirm it is detached)";
 	const backupNote = backupPath !== undefined ? `, your previous image at "${backupPath}",` : "";
+	const quotedImage = quoteShellWord(targetImagePath, "win32");
 	const guidance =
 		state === "unknown"
-			? `Check whether Windows has "${targetImagePath}" attached (for example with \`Get-DiskImage -ImagePath ${psEscapeSingle(targetImagePath)}\` in an administrator PowerShell) ` +
+			? `Check whether Windows has "${targetImagePath}" attached (for example with \`Get-DiskImage -ImagePath ${quotedImage}\` in an administrator PowerShell) ` +
 				`and verify who owns it before taking any action; once confirmed detached, keep any image you want to preserve and retry.`
-			: `Verify who owns the live attachment of "${targetImagePath}" (for example with \`Get-DiskImage -ImagePath ${psEscapeSingle(targetImagePath)}\` in an administrator PowerShell) ` +
+			: `Verify who owns the live attachment of "${targetImagePath}" (for example with \`Get-DiskImage -ImagePath ${quotedImage}\` in an administrator PowerShell) ` +
 				`and copy aside any changes you want to keep before detaching it; once confirmed detached, retry.`;
 	return new SnapshotError({
 		code: "chain-conflict",

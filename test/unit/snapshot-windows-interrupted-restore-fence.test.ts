@@ -41,7 +41,9 @@ import {
 const mockState = vi.hoisted(() => ({
 	win32Mode: false,
 	attachmentAnswer: "unknown" as "detached" | "attached" | "unknown",
-	psHandler: undefined as ((script: string) => CommandResult | Promise<CommandResult>) | undefined,
+	psHandler: undefined as
+		| ((script: string, options?: { readonly env?: NodeJS.ProcessEnv }) => CommandResult | Promise<CommandResult>)
+		| undefined,
 	mountHook: undefined as ((ctx: SnapshotMountContext) => Promise<void> | void) | undefined,
 	unmountHook: undefined as ((ctx: SnapshotMountContext) => Promise<void> | void) | undefined,
 	unmountCalls: 0,
@@ -64,7 +66,9 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 			platform?: NodeJS.Platform,
 		) => {
 			if (mockState.psHandler !== undefined) {
-				const res = await mockState.psHandler(actual.windowsImageAttachmentStateScript(imagePath));
+				const res = await mockState.psHandler(actual.windowsImageAttachmentStateScript(), {
+					env: { ATOMIC_CHECK_IMAGE: imagePath },
+				});
 				if (res.exitCode !== 0) return "unknown";
 				const line = res.stdout.trim().split(/\r?\n/u).at(-1)?.trim() ?? "";
 				if (line === "DETACHED") return "detached";
@@ -99,7 +103,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 			if (mockState.psHandler !== undefined && command.toLowerCase().endsWith("powershell.exe")) {
 				const cmdIdx = args.indexOf("-Command");
 				const script = cmdIdx >= 0 ? (args[cmdIdx + 1] ?? "") : "";
-				return await mockState.psHandler(script);
+				return await mockState.psHandler(script, options as { readonly env?: NodeJS.ProcessEnv } | undefined);
 			}
 			return await actual.runCommandAsync(command, args, options as Parameters<typeof actual.runCommandAsync>[2]);
 		}) as typeof actual.runCommandAsync,
@@ -122,19 +126,28 @@ afterEach(async () => {
 });
 
 describe("Windows interrupted-restore attachment ownership fence", () => {
-	test("attachment state probe fails closed without SilentlyContinue, Test-Path shortcuts, or bare executables", async () => {
-		const script = windowsImageAttachmentStateScript("C:\\images\\wt-1\\worktree.vhdx");
+	test("attachment state probe keeps path as data, requires single bool record, and fails closed", async () => {
+		const script = windowsImageAttachmentStateScript();
 		assert.ok(script.includes("NOTADMIN"), "requires administrator check");
-		assert.ok(script.includes("Get-DiskImage -ImagePath $img"), "queries Get-DiskImage directly");
+		assert.ok(script.includes("$img = $env:ATOMIC_CHECK_IMAGE"), "passes path as env data, never interpolated");
+		assert.ok(script.includes("$records = @(Get-DiskImage -ImagePath $img)"), "collects Get-DiskImage records");
+		assert.ok(script.includes("$records.Count -ne 1"), "requires exactly one Get-DiskImage record");
+		assert.ok(script.includes("$di.Attached -is [bool]"), "requires strict boolean Attached property");
 		assert.ok(!/SilentlyContinue/iu.test(script), "never suppresses CIM/Storage errors");
 		assert.ok(!/Test-Path/iu.test(script), "never infers detached from file absence");
 		assert.ok(!/\.exe\b/iu.test(script), "spawns no bare executables");
 		assert.ok(script.includes("Write-Output 'ATTACHED'"));
 		assert.ok(script.includes("Write-Output 'DETACHED'"));
 
-		// Positive DETACHED readback only on exact exit 0 + DETACHED.
-		mockState.psHandler = () => ({ exitCode: 0, stdout: "DETACHED\n", stderr: "" });
-		assert.equal(await checkWindowsImageAttachmentState("C:\\img.vhdx", undefined, "win32"), "detached");
+		// Positive DETACHED readback only on exact exit 0 + DETACHED, passing typographic quotes safely as env data.
+		const typographicPath = "C:\\work\u2018quote\u2019\\worktree.vhdx";
+		let receivedEnvPath: string | undefined;
+		mockState.psHandler = (_s, opts) => {
+			receivedEnvPath = opts?.env?.ATOMIC_CHECK_IMAGE;
+			return { exitCode: 0, stdout: "DETACHED\n", stderr: "" };
+		};
+		assert.equal(await checkWindowsImageAttachmentState(typographicPath, undefined, "win32"), "detached");
+		assert.equal(receivedEnvPath, typographicPath);
 
 		mockState.psHandler = () => ({ exitCode: 0, stdout: "ATTACHED\n", stderr: "" });
 		assert.equal(await checkWindowsImageAttachmentState("C:\\img.vhdx", undefined, "win32"), "attached");

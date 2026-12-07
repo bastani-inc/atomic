@@ -3026,7 +3026,7 @@ function trimTrailingChar(value: string, charCode: number): string {
 	return end === value.length ? value : value.slice(0, end);
 }
 
-export function psEscapeSingle(value: string): string {
+function psEscapeSingle(value: string): string {
 	return `'${value.replace(/'/gu, "''")}'`;
 }
 
@@ -4504,25 +4504,30 @@ function windowsHolders(stdout: string): string[] {
 }
 
 /**
- * PowerShell that positively queries whether `imagePath` is currently attached (`ATTACHED` or `DETACHED`) via
- * `Get-DiskImage`, failing closed on non-elevated callers, missing/null `Attached`, or any CIM/Storage error (never
- * inferring detached from file absence alone).
+ * PowerShell that positively queries whether `$env:ATOMIC_CHECK_IMAGE` is currently attached (`ATTACHED` or
+ * `DETACHED`) via `Get-DiskImage`: keeps the image path strictly as data (never interpolated into PowerShell syntax),
+ * requires administrator elevation, requires exactly one record whose `Attached` property is a strict `[bool]`, and
+ * fails closed on any CIM/Storage error (never inferring detached from file absence alone).
  */
-export function windowsImageAttachmentStateScript(imagePath: string): string {
+export function windowsImageAttachmentStateScript(): string {
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		WINDOWS_ADMINISTRATOR_GUARD,
-		`$img = ${psEscapeSingle(imagePath)}`,
-		"$di = Get-DiskImage -ImagePath $img",
-		"if ($null -eq $di -or $null -eq $di.Attached) { throw ('Could not determine attach state for: ' + $img) }",
-		"if ($di.Attached -eq $true) { Write-Output 'ATTACHED' } elseif ($di.Attached -eq $false) { Write-Output 'DETACHED' } else { throw ('Unexpected attach state for: ' + $img) }",
+		"$img = $env:ATOMIC_CHECK_IMAGE",
+		"if (-not $img) { throw 'Missing image path' }",
+		"$records = @(Get-DiskImage -ImagePath $img)",
+		"if ($records.Count -ne 1) { throw ('Expected one disk image record, got ' + $records.Count + ' for: ' + $img) }",
+		"$di = $records[0]",
+		"if ($null -eq $di -or -not ($di.Attached -is [bool])) { throw ('Could not determine boolean attach state for: ' + $img) }",
+		"if ($di.Attached) { Write-Output 'ATTACHED' } else { Write-Output 'DETACHED' }",
 	].join("; ");
 }
 
 /**
  * Positively queries Windows for whether `imagePath` is currently attached: returns `"detached"` only on a confirmed
- * `DETACHED` (`Attached -eq $false`) readback from `Get-DiskImage`, `"attached"` on `ATTACHED`, and `"unknown"` on any
- * elevation failure, CIM/PowerShell error, or unexpected output.
+ * `DETACHED` (`Attached` strictly `[bool]` `false` on a single `Get-DiskImage` record), `"attached"` on `ATTACHED`,
+ * and `"unknown"` on any elevation failure, ambiguous record count, non-boolean property, CIM error, or unexpected
+ * output.
  */
 export async function checkWindowsImageAttachmentState(
 	imagePath: string,
@@ -4539,9 +4544,12 @@ export async function checkWindowsImageAttachmentState(
 				"-ExecutionPolicy",
 				"Bypass",
 				"-Command",
-				`${windowsImageAttachmentStateScript(imagePath)}; exit 0`,
+				`${windowsImageAttachmentStateScript()}; exit 0`,
 			],
-			{ signal },
+			{
+				env: { ...createChildProcessEnvironment(), ATOMIC_CHECK_IMAGE: imagePath },
+				signal,
+			},
 		);
 		if (res.exitCode !== 0) return "unknown";
 		const answer = res.stdout.trim().split(/\r?\n/u).at(-1)?.trim() ?? "";
