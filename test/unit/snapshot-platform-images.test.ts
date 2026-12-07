@@ -804,7 +804,7 @@ describe("worktree images on Windows", () => {
 
 	test.skipIf(powershell === undefined)("the PowerShell that creates and detaches a worktree image parses", () => {
 		const imagePath = "C:\\Users\\O'Brien\\atomic images\\wt-1.vhdx";
-		const createScript = windowsCreateImageScript(imagePath, 20 * 1024 ** 3);
+		const createScript = windowsCreateImageScript(imagePath, 20 * 1024 ** 3, `${imagePath}.new`);
 
 		assert.equal(parseErrors(createScript), "");
 		assert.equal(parseErrors(windowsUnmountImageScript(imagePath, "C:\\Users\\O'Brien\\wt")), "");

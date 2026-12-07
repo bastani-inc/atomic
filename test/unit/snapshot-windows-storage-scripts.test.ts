@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -8,6 +8,7 @@ import {
 	windowsDetachReadOnlyScript,
 	windowsMountImageScript,
 	windowsPrepareMountPointScript,
+	windowsSettleNewImageScript,
 	windowsUnmountImageScript,
 	windowsVerifyMountScript,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
@@ -65,41 +66,89 @@ function accessPaths(standIn: WindowsStorageStandIn, disk: number, partition = 2
 }
 
 pwshTest("the Windows script that creates a worktree image", () => {
+	/** A stand-in, the image path asked for, and the new name the image is made under first. */
+	function creation(change: (model: WindowsStorageModel, staged: string) => void = () => {}) {
+		const standIn = standInWith();
+		const image = join(standIn.dir, "wt.vhdx");
+		const staged = join(standIn.dir, ".atomic-mkfs-1-test.vhdx");
+		standIn.update((model) => change(model, staged));
+		return {
+			standIn,
+			image,
+			staged,
+			run: (size = 1024) => standIn.run(windowsCreateImageScript(image, size, staged)),
+		};
+	}
+	const writes = ["Set-Disk", "Initialize-Disk", "New-Partition", "Format-Volume"];
+
 	test("stops with NOTADMIN and exit 9 before touching anything when it doesn't run elevated", () => {
 		const standIn = standInWith((model) => {
 			model.admin = false;
 		});
-		const res = standIn.run(windowsCreateImageScript(IMG, 1024));
+		const res = standIn.run(windowsCreateImageScript(IMG, 1024, `${IMG}.new`));
 		assert.equal(res.exitCode, 9);
 		assert.deepEqual(lines(res.stdout), ["NOTADMIN"]);
 		assert.deepEqual(standIn.calls(), []);
 	});
 
-	test("asks diskpart only for the file, then sets up the disk Windows shows for that image: GPT, one NTFS partition", () => {
-		const standIn = standInWith();
-		const image = join(standIn.dir, "wt.vhdx");
-		const res = standIn.run(windowsCreateImageScript(image, 100 * 1024 * 1024 + 1));
+	test("asks diskpart only for a new file, sets up the disk Windows shows for that file (GPT, one NTFS partition), detaches it and moves it into place", () => {
+		const { standIn, image, staged, run } = creation();
+		const res = run(100 * 1024 * 1024 + 1);
 		assert.equal(res.exitCode, 0, res.stderr);
-		assert.deepEqual(standIn.callsTo("diskpart.exe"), [[`create vdisk file="${image}" maximum=101 type=expandable`]]);
-		const disk = String(standIn.read().images[image]);
+		assert.deepEqual(standIn.callsTo("diskpart.exe"), [
+			[`create vdisk file="${staged}" maximum=101 type=expandable`],
+		]);
+		const disk = String(standIn.read().images[staged]);
 		assert.deepEqual(
 			standIn
 				.calls()
-				.filter(([name]) => name !== "Get-DiskImage" && name !== "diskpart.exe")
+				.filter(([name]) => !["Get-DiskImage", "diskpart.exe", "Add-Type"].includes(name ?? ""))
 				.map((call) => call.join(" ")),
 			[
-				`Mount-DiskImage ${image} Access=ReadWrite`,
-				`Initialize-Disk ${disk} ${image} GPT`,
-				`New-Partition ${disk} ${image}`,
+				`Mount-DiskImage ${staged} Access=ReadWrite`,
+				`Initialize-Disk ${disk} ${staged} GPT`,
+				`New-Partition ${disk} ${staged}`,
 				`Format-Volume ${disk} 1 NTFS AtomicWorktree`,
-				`Dismount-DiskImage ${image}`,
+				`Dismount-DiskImage ${staged}`,
 			],
 		);
+		assert.ok(existsSync(image), "the new image is at the path asked for");
+		assert.equal(existsSync(staged), false);
+		assert.equal(existsSync(`${staged}.diskpart`), false, "diskpart's command file is removed");
+	});
+
+	test("never asks for an image smaller than 16 MiB", () => {
+		const { standIn, run } = creation();
+		run(1);
+		const [[script = ""] = []] = standIn.callsTo("diskpart.exe");
+		assert.match(script, / maximum=16 type=expandable$/u);
+	});
+
+	test("replaces an image left at the path asked for only once the new one is made, detaching the old one first", () => {
+		const { standIn, image, run } = creation();
+		writeFileSync(image, "left over");
+		const res = run();
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.notEqual(readFileSync(image, "utf8"), "left over");
+		const order = standIn.calls().map((call) => call.join(" "));
+		assert.ok(
+			order.indexOf(`Dismount-DiskImage ${image}`) > order.findIndex((call) => call.startsWith("Format-Volume")),
+		);
+	});
+
+	test("refuses to make the image under a name a file already has, running nothing", () => {
+		const { standIn, staged, run } = creation();
+		writeFileSync(staged, "someone's file");
+		const res = run();
+		assert.notEqual(res.exitCode, 0);
+		assert.ok(res.stderr.includes(`A file is already at the new image path ${staged}`), res.stderr);
+		assert.deepEqual(standIn.callsTo("diskpart.exe"), []);
+		assert.equal(readFileSync(staged, "utf8"), "someone's file");
 	});
 
 	test("never touches a disk another program attaches while the image is set up", () => {
 		const other = "D:\\images\\other.vhdx";
-		const standIn = standInWith((model) => {
+		const { standIn, run } = creation((model) => {
 			model.images[other] = 2;
 			model.disks.push({
 				Number: 2,
@@ -111,22 +160,38 @@ pwshTest("the Windows script that creates a worktree image", () => {
 			});
 			model.alsoAttachedOnMount = [other];
 		});
-		const image = join(standIn.dir, "wt.vhdx");
-		const res = standIn.run(windowsCreateImageScript(image, 1024));
+		const res = run();
 		assert.equal(res.exitCode, 0, res.stderr);
-		const writes = standIn
-			.calls()
-			.filter(([name]) => ["Set-Disk", "Initialize-Disk", "New-Partition", "Format-Volume"].includes(name ?? ""));
-		assert.equal(writes.length, 3);
-		for (const [, number] of writes) assert.notEqual(number, "2", writes.join(" / "));
+		const writeCalls = standIn.calls().filter(([name]) => writes.includes(name ?? ""));
+		assert.equal(writeCalls.length, 3);
+		for (const [, number] of writeCalls) assert.notEqual(number, "2", writeCalls.join(" / "));
 		assert.deepEqual(standIn.read().disks.find((d) => d.Number === 2)?.partitions, []);
+	});
+
+	test("sets up its own disk when Windows names the file differently, telling it by its identity, not its name", () => {
+		const { standIn, run } = creation((model, staged) => {
+			model.images[staged] = 7;
+			model.disks.push({
+				Number: 7,
+				Guid: "{D7}",
+				Location: `${staged}.alias`,
+				IsOffline: false,
+				partitions: [],
+				PartitionStyle: "RAW",
+			});
+			model.fileIds[`${staged}.alias`] = `id:${staged}`;
+		});
+		writeFileSync(`${standIn.dir}/.atomic-mkfs-1-test.vhdx.alias`, "");
+		const res = run();
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.equal(standIn.callsTo("Initialize-Disk").length, 1);
 	});
 
 	for (const [why, setUp, says] of [
 		[
 			"Windows shows another image's disk for it",
-			(model: WindowsStorageModel, image: string) => {
-				model.images[image] = 7;
+			(model: WindowsStorageModel, staged: string) => {
+				model.images[staged] = 7;
 				model.disks.push({
 					Number: 7,
 					Guid: "{D7}",
@@ -139,70 +204,60 @@ pwshTest("the Windows script that creates a worktree image", () => {
 			"the disk of /elsewhere/other.vhdx",
 		],
 		[
+			"the file behind the disk Windows shows is another file at its name",
+			(model: WindowsStorageModel, staged: string) => {
+				model.images[staged] = 7;
+				model.disks.push({
+					Number: 7,
+					Guid: "{D7}",
+					Location: staged,
+					IsOffline: false,
+					partitions: [],
+					PartitionStyle: "RAW",
+				});
+				model.fileIdsOnMount[staged] = "id:replaced";
+			},
+			`the disk of ${"STAGED"}`,
+		],
+		[
 			"Windows shows no disk for it",
-			(model: WindowsStorageModel, image: string) => {
-				model.images[image] = 7;
+			(model: WindowsStorageModel, staged: string) => {
+				model.images[staged] = 7;
 			},
 			"no disk",
 		],
 		[
 			"its disk already holds partitions",
-			(model: WindowsStorageModel, image: string) => {
-				model.images[image] = 7;
-				model.disks.push(imageDisk(7, image, "{P7}", "\\\\?\\Volume{p7}\\"));
+			(model: WindowsStorageModel, staged: string) => {
+				model.images[staged] = 7;
+				model.disks.push(imageDisk(7, staged, "{P7}", OUR_VOLUME));
 			},
 			"is not empty (GPT)",
 		],
 	] as const) {
-		test(`refuses when ${why}, writes to no disk, and detaches the image`, () => {
-			const standIn = standInWith();
-			const image = join(standIn.dir, "wt.vhdx");
-			standIn.update((model) => setUp(model, image));
-			const res = standIn.run(windowsCreateImageScript(image, 1024));
+		test(`refuses when ${why}, writing to no disk and leaving the path asked for alone`, () => {
+			const { standIn, image, staged, run } = creation(setUp);
+			const res = run();
 			assert.notEqual(res.exitCode, 0);
-			assert.ok(res.stderr.includes(says), res.stderr);
+			assert.ok(res.stderr.includes(says.replace("STAGED", staged)), res.stderr);
 			assert.ok(res.stderr.includes("nothing was written to any disk"), res.stderr);
 			const names = standIn.calls().map(([name]) => name);
-			for (const write of ["Set-Disk", "Initialize-Disk", "New-Partition", "Format-Volume"]) {
-				assert.ok(!names.includes(write), `${write} ran: ${names.join(", ")}`);
-			}
-			assert.deepEqual(standIn.callsTo("Dismount-DiskImage").at(-1), [image]);
+			for (const write of writes) assert.ok(!names.includes(write), `${write} ran: ${names.join(", ")}`);
+			assert.equal(existsSync(image), false);
 		});
 	}
 
-	test("never asks for an image smaller than 16 MiB", () => {
-		const standIn = standInWith();
-		const image = join(standIn.dir, "wt.vhdx");
-		standIn.run(windowsCreateImageScript(image, 1));
-		const [[script = ""] = []] = standIn.callsTo("diskpart.exe");
-		assert.match(script, / maximum=16 type=expandable$/u);
-	});
-
-	test("detaches and deletes an image left at the path before creating the new one", () => {
-		const standIn = standInWith();
-		const image = join(standIn.dir, "wt.vhdx");
-		writeFileSync(image, "left over");
-		const res = standIn.run(windowsCreateImageScript(image, 1024));
-		assert.equal(res.exitCode, 0, res.stderr);
-		assert.equal(existsSync(image), false, "the old image file is removed");
-		const order = standIn.calls().map(([name]) => name);
-		assert.ok(order.indexOf("Dismount-DiskImage") < order.indexOf("diskpart.exe"));
-	});
-
-	test("a diskpart failure stops the script with diskpart's exit code and output, and the temporary script file is removed", () => {
-		const standIn = standInWith((model) => {
+	test("a diskpart failure stops the script with diskpart's exit code and last words, and its command file is removed", () => {
+		const { standIn, staged, run } = creation((model) => {
 			model.diskpartExit = 2;
 			model.diskpartOutput = "  Virtual Disk Service error: the file exists.  ";
 		});
-		const temp = join(standIn.dir, "temp");
-		mkdirSync(temp);
-		const image = join(standIn.dir, "wt.vhdx");
-		const res = standIn.run(windowsCreateImageScript(image, 1024), { TMPDIR: `${temp}/` });
+		const res = run();
 		assert.notEqual(res.exitCode, 0);
 		assert.match(res.stderr, /diskpart failed \(exit 2\): Virtual Disk Service error: the file exists\./u);
 		assert.equal(standIn.callsTo("diskpart.exe").length, 1, "a failure for any other reason is not tried again");
-		assert.deepEqual(readdirSync(temp), [], "the diskpart script file is deleted");
-		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[image]], "whatever diskpart attached is detached");
+		assert.equal(existsSync(`${staged}.diskpart`), false, "the diskpart command file is deleted");
+		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), []);
 	});
 
 	const banner = [
@@ -218,26 +273,22 @@ pwshTest("the Windows script that creates a worktree image", () => {
 		exit: -2147212277,
 		output: [...banner, "DiskPart encountered an error starting the disk management services.", ""].join("\r\n"),
 	};
-	test("diskpart that couldn't start because another program changed the machine's disks runs again from the start, after what was left is removed", () => {
-		const standIn = standInWith((model) => {
+
+	test("diskpart that couldn't start because another program changed the machine's disks runs again 15 s later, touching nothing in between", () => {
+		const { standIn, run } = creation((model) => {
 			model.diskpartQueue = [disksChanged];
 		});
-		const image = join(standIn.dir, "wt.vhdx");
-		const res = standIn.run(windowsCreateImageScript(image, 1024));
+		const res = run();
 		assert.equal(res.exitCode, 0, res.stderr);
-		const order = standIn.calls().map(([name]) => name);
-		const runs = order.flatMap((name, i) => (name === "diskpart.exe" ? [i] : []));
+		const order = standIn.calls().map((call) => call.join(" "));
+		const runs = order.flatMap((call, i) => (call.startsWith("diskpart.exe") ? [i] : []));
 		assert.equal(runs.length, 2);
-		assert.ok(
-			order.slice(runs[0]! + 1, runs[1]).includes("Dismount-DiskImage"),
-			"whatever the first run attached is detached before diskpart starts again",
-		);
+		assert.deepEqual(order.slice(runs[0]! + 1, runs[1]), ["Start-Sleep 15"]);
 	});
 
 	for (const [exit, said] of [
 		[-2147212277, ["Virtual Disk Service error:", "The object has been deleted."]],
 		[-2147024809, ["Virtual Disk Service error:", "The parameter is incorrect."]],
-		// After a disk change kept the attached image's disk from diskpart, running it again could pick another disk.
 		[
 			-2147024809,
 			[
@@ -248,13 +299,13 @@ pwshTest("the Windows script that creates a worktree image", () => {
 		],
 	] as const) {
 		test(`diskpart failing with exit ${exit} and "${said.at(-1)}" is not run again, and the error names its last two lines`, () => {
-			const standIn = standInWith((model) => {
+			const { standIn, run } = creation((model) => {
 				model.diskpartQueue = [
 					{ exit, output: [...banner, ...said, ""].join("\r\n") },
 					{ exit: 0, output: "" },
 				];
 			});
-			const res = standIn.run(windowsCreateImageScript(join(standIn.dir, "wt.vhdx"), 1024));
+			const res = run();
 			assert.notEqual(res.exitCode, 0);
 			assert.equal(standIn.callsTo("diskpart.exe").length, 1);
 			assert.ok(res.stderr.includes(`diskpart failed (exit ${exit}): ${said.slice(-2).join(" ")}`), res.stderr);
@@ -262,16 +313,55 @@ pwshTest("the Windows script that creates a worktree image", () => {
 	}
 
 	test("diskpart that keeps failing because the machine's disks change gives up after three runs, naming what it said last", () => {
-		const standIn = standInWith((model) => {
+		const { standIn, run } = creation((model) => {
 			model.diskpartQueue = [disksChanged, disksChanged, disksChanged, { exit: 0, output: "" }];
 		});
-		const res = standIn.run(windowsCreateImageScript(join(standIn.dir, "wt.vhdx"), 1024));
+		const res = run();
 		assert.notEqual(res.exitCode, 0);
 		assert.equal(standIn.callsTo("diskpart.exe").length, 3);
 		assert.match(
 			res.stderr,
 			/diskpart failed \(exit -2147212277\): On computer: WIN-1 DiskPart encountered an error starting the disk management services\./u,
 		);
+	});
+});
+
+pwshTest("the Windows script that settles a stopped image creation", () => {
+	const staged = "/never/made/.atomic-mkfs-1-test.vhdx";
+	test("answers GONE, touching nothing, when no file was made", () => {
+		const standIn = standInWith();
+		const res = standIn.run(windowsSettleNewImageScript(staged));
+		assert.deepEqual(lines(res.stdout), ["GONE"]);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), []);
+	});
+
+	for (const [state, change] of [
+		["DETACHED", () => {}],
+		["ATTACHED", (model: WindowsStorageModel, image: string) => model.stuckAttached.push(image)],
+	] as const) {
+		test(`detaches the staged image Windows shows attached and answers ${state}`, () => {
+			const standIn = standInWith();
+			const image = join(standIn.dir, ".atomic-mkfs-1-test.vhdx");
+			writeFileSync(image, "new image");
+			standIn.update((model) => {
+				model.images[image] = 5;
+				model.attached.push(image);
+				change(model, image);
+			});
+			const res = standIn.run(windowsSettleNewImageScript(image));
+			assert.deepEqual(lines(res.stdout), [state]);
+			assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[image]]);
+		});
+	}
+
+	test("answers UNKNOWN when Windows can't tell whether the staged image is attached", () => {
+		const standIn = standInWith((model) => {
+			model.fail["Get-DiskImage"] = "The disk image service didn't answer.";
+		});
+		const image = join(standIn.dir, ".atomic-mkfs-1-test.vhdx");
+		writeFileSync(image, "new image");
+		const res = standIn.run(windowsSettleNewImageScript(image));
+		assert.deepEqual(lines(res.stdout), ["UNKNOWN"]);
 	});
 });
 

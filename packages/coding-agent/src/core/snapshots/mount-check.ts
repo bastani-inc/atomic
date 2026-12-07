@@ -5,6 +5,7 @@ import { LINUX_IMAGE_TOOLS, missingTools, missingToolsError } from "./host-tools
 import {
 	CONTAINER_MOUNT_FIX,
 	imageExtensionForFormat,
+	NewImageLeftAttached,
 	platformImageFormat,
 	prepareMountFolder,
 	quoteShellWord,
@@ -296,7 +297,9 @@ export async function checkSnapshotMounting(options: {
 		}
 		if (inUse(attachment)) left = attachment;
 	}
-	if (staging !== undefined && left === undefined)
+	// A creation that couldn't detach what it attached (or tell) names the image it kept: its folder stays, too.
+	const creationLeft = failure?.cause instanceof NewImageLeftAttached;
+	if (staging !== undefined && left === undefined && !creationLeft)
 		await rm(staging.folder, { recursive: true, force: true }).catch(() => {});
 
 	const earlierText = earlierLeft.map((text) => ` ${text}`).join("");

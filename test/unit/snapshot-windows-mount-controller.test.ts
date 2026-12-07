@@ -4,6 +4,7 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -16,6 +17,7 @@ import { afterEach, describe, test, vi } from "vitest";
 import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
+	NewImageLeftAttached,
 	windowsUnnamedHolderRetryWait,
 	windowsUnnamedHolderTryFits,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
@@ -971,18 +973,106 @@ controllerTest("creating a worktree image with the built-in Windows controller",
 		assert.equal(powershellRuns(w), 0);
 	});
 
-	test("makes the image's folder, then asks diskpart for the file", async () => {
+	test("makes the image's folder, asks diskpart for a new file there, and moves the set-up image into place", async () => {
 		const w = world();
 		const image = join(w.dir, "new", "images", "wt.vhdx");
 
 		await w.controller.createImage!({ imagePath: image, sizeBytes: 64 * 1024 * 1024, format: "vhdx-ntfs" });
 
-		assert.ok(existsSync(dirname(image)));
+		assert.ok(existsSync(image));
 		assert.equal(w.standIn.callsTo("diskpart.exe").length, 1);
 		assert.match(
 			w.standIn.callsTo("diskpart.exe")[0]?.[0] ?? "",
-			/^create vdisk file=".*wt\.vhdx" maximum=64 type=expandable$/u,
+			/^create vdisk file=".*[\\/]new[\\/]images[\\/]\.atomic-mkfs-[^"]+\.vhdx" maximum=64 type=expandable$/u,
 		);
+		assert.deepEqual(readdirSync(dirname(image)), ["wt.vhdx"]);
+	});
+
+	/** The image a creation made first under a new name in `folder`: what is left of it, and every detach of it. */
+	function staged(w: World, folder: string) {
+		const names = readdirSync(folder).filter((name) => name.startsWith(".atomic-mkfs-"));
+		const detaches = w.standIn
+			.callsTo("Dismount-DiskImage")
+			.map(([path]) => path ?? "")
+			.filter((path) => path.includes(".atomic-mkfs-"));
+		return { names, detaches };
+	}
+
+	test("a creation that stops after attaching its image detaches it, confirms it, and removes the half-made image", async () => {
+		const w = world();
+		const image = join(w.dir, "images", "made.vhdx");
+		w.standIn.update((model) => {
+			model.fail["Format-Volume"] = "The volume couldn't be formatted.";
+		});
+
+		const error = await rejection(
+			w.controller.createImage!({ imagePath: image, sizeBytes: 64 * 1024 * 1024, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.ok(error.message.includes("The volume couldn't be formatted."), error.message);
+		const left = staged(w, dirname(image));
+		assert.equal(left.detaches.length, 1, "the staged image is detached by the controller");
+		assert.deepEqual(left.names, [], "nothing of the half-made image is left");
+		assert.deepEqual(w.standIn.read().attached, []);
+		assert.equal(existsSync(image), false);
+	});
+
+	test("a creation whose staged image stays attached says so, names it, and keeps it", async () => {
+		const w = world();
+		const image = join(w.dir, "images", "made.vhdx");
+		w.standIn.update((model) => {
+			model.fail["Format-Volume"] = "The volume couldn't be formatted.";
+			model.stuckAttachedLike = ["*.atomic-mkfs-*"];
+		});
+
+		const error = await rejection(
+			w.controller.createImage!({ imagePath: image, sizeBytes: 64 * 1024 * 1024, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		const [kept = ""] = staged(w, dirname(image)).names;
+		assert.ok(kept.endsWith(".vhdx"), "the staged image is kept");
+		assert.ok(error.cause instanceof NewImageLeftAttached);
+		assert.equal(error.cause.imagePath, join(dirname(image), kept));
+		assert.ok(error.message.includes("The volume couldn't be formatted."), error.message);
+		assert.ok(
+			error.message.includes(`"${join(dirname(image), kept)}" is still attached, so Atomic kept it`),
+			error.message,
+		);
+		assert.ok(error.message.includes("Dismount-DiskImage -ImagePath '"), error.message);
+	});
+
+	test("a creation stopped while it sets up its disk still has its image detached and removed", async () => {
+		const w = world();
+		const image = join(w.dir, "images", "made.vhdx");
+		w.standIn.update((model) => {
+			model.hangOn = "Format-Volume";
+		});
+		const stop = new AbortController();
+		const creating = rejection(
+			w.controller.createImage!({
+				imagePath: image,
+				sizeBytes: 64 * 1024 * 1024,
+				format: "vhdx-ntfs",
+				signal: stop.signal,
+			}),
+		);
+		try {
+			const deadline = Date.now() + 30_000;
+			while (w.standIn.callsTo("Format-Volume").length === 0) {
+				assert.ok(Date.now() < deadline, "the creation reached Format-Volume");
+				await new Promise((resolve) => setTimeout(resolve, 50));
+			}
+			stop.abort();
+			await creating;
+			const left = staged(w, dirname(image));
+			assert.equal(left.detaches.length, 1, "the controller detached the staged image after the stop");
+			assert.deepEqual(left.names, []);
+			assert.deepEqual(w.standIn.read().attached, []);
+		} finally {
+			writeFileSync(`${w.standIn.stateFile}.release`, "");
+		}
 	});
 
 	test("reports a failed diskpart with its exit code and output", async () => {
