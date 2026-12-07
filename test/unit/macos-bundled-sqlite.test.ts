@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, test } from "vitest";
+import { prepareBundledMacosSqlite } from "../helpers/macos-sqlite.js";
 import { bunExecutable, makeTempDirectory, removeTempDirectory, spawnSyncCollect } from "../helpers/runtime.js";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
@@ -75,11 +76,7 @@ beforeAll(() => {
 	if (process.platform !== "darwin") return;
 	root = makeTempDirectory("atomic-bundled-sqlite-");
 	library = join(root, "libsqlite3.dylib");
-	const built = spawnSyncCollect(
-		["bash", join(repoRoot, "scripts/build-macos-sqlite.sh"), process.arch === "arm64" ? "arm64" : "x64", library],
-		{ cwd: repoRoot, timeout: SETUP_TIMEOUT_MS },
-	);
-	assert.equal(built.exitCode, 0, built.stderr.toString());
+	prepareBundledMacosSqlite(library, { timeoutMs: SETUP_TIMEOUT_MS });
 	binary = join(root, "binary", "atomic");
 	const compiled = spawnSyncCollect(
 		[

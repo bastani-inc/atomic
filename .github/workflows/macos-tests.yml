@@ -127,6 +127,26 @@ jobs:
           mkdir -p "$RUNNER_TEMP/atomic-test-bin"
           ln -s "$(brew --prefix coreutils)/bin/gtimeout" "$RUNNER_TEMP/atomic-test-bin/timeout"
           echo "$RUNNER_TEMP/atomic-test-bin" >> "$GITHUB_PATH"
+      - name: Restore bundled macOS SQLite library
+        if: inputs.project == 'unit'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/macos-sqlite
+          key: atomic-macos-sqlite-v1-darwin-arm64-${{ hashFiles('scripts/bundled-sqlite.json', 'scripts/build-macos-sqlite.sh') }}
+      - name: Prepare bundled macOS SQLite library
+        if: inputs.project == 'unit'
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sqlite_dir="$RUNNER_TEMP/macos-sqlite"
+          dylib="$sqlite_dir/libsqlite3.darwin-arm64.dylib"
+          mkdir -p "$sqlite_dir"
+          if [[ ! -s "$dylib" ]]; then
+            ./scripts/build-macos-sqlite.sh arm64 "$dylib"
+          fi
+          test -s "$dylib"
+          echo "ATOMIC_MACOS_SQLITE_DIR=$sqlite_dir" >> "$GITHUB_ENV"
       - name: Run the requested tests
         env:
           TESTS: ${{ inputs.tests }}
