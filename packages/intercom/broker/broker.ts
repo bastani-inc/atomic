@@ -1670,8 +1670,16 @@ class IntercomBroker {
         }
         const requester = currentId ? this.sessions.get(currentId) : undefined;
         if (requester === undefined) throw new Error("Session not found");
-        this.presenceFanout.flush(socket);
-        writeMessageIfOpen(socket, { type: "barrier_ack", requestId: clientMessage.requestId });
+        const requestId = clientMessage.requestId;
+        const reply = (): void => {
+          this.presenceFanout.flush(socket);
+          writeMessageIfOpen(socket, { type: "barrier_ack", requestId });
+        };
+        // Held startup sends wait on the open delivery-authority batch before writing to the child's socket, so wait
+        // for any open batch first so `barrier_ack` never overtakes a startup delivery on the wire.
+        const pendingDelivery = this.deliveredMessages.durable();
+        if (pendingDelivery === undefined) reply();
+        else void pendingDelivery.then(reply, reply);
         break;
       }
 

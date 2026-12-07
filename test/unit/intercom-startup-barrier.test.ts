@@ -128,7 +128,8 @@ describe("Intercom startup barrier and startupDeliveries optimization", () => {
 
 		const heldText = "held-before-first-turn";
 		const sendPromise = owner.send("subagent-resumed-1", { text: heldText });
-		await new Promise((r) => setTimeout(r, 40));
+		// Synchronize on the same FIFO socket so the broker has definitely received and held the send before child registration.
+		await owner.listGroups();
 
 		const child = new IntercomClient("child-resumed", {
 			brokerSocketPath: realSocketPath,
@@ -137,7 +138,7 @@ describe("Intercom startup barrier and startupDeliveries optimization", () => {
 		const received: Message[] = [];
 		child.on("message", (_from, msg: Message) => {
 			received.push(msg);
-			child.acknowledgeReceived(msg.id);
+			if (child.isConnected()) child.acknowledgeReceived(msg.id);
 		});
 		const listSpy = vi.spyOn(child, "listSessions");
 		await child.connect(makeSession("subagent-resumed-1"), {
