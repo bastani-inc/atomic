@@ -1,5 +1,14 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	realpathSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
@@ -143,6 +152,38 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 		assert.equal(result.output, `${SH_NOTE}\n`);
 	});
 
+	test("! cancelled before its command starts still shows the note, and the next command doesn't", async () => {
+		harness = await createHarness({ cwd: sandbox, settings: { shellPath: "/bin/sh", loadShellStartupFiles: true } });
+
+		const pending = harness.session.executeBash("echo never");
+		harness.session.abortBash();
+		const cancelled = await pending;
+		const next = harness.session.executeBash("echo never");
+		harness.session.abortBash();
+
+		assert.equal(cancelled.cancelled, true);
+		assert.equal(cancelled.output, `${SH_NOTE}\n`);
+		assert.equal((await next).output, "");
+	});
+
+	test("! gives a failing command its note when the startup files were skipped or failed to load", async () => {
+		harness = await createHarness({ cwd: sandbox, settings: { shellPath: "/bin/sh", loadShellStartupFiles: true } });
+
+		const skipped = await harness.session.executeBash("exit 3");
+
+		assert.equal(skipped.exitCode, 3);
+		assert.equal(skipped.output, `${SH_NOTE}\n`);
+		await harness.session.dispose();
+		harness.cleanup();
+		bashrc("exit\n");
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
+
+		const failed = await harness.session.executeBash("exit 3");
+
+		assert.equal(failed.exitCode, 3);
+		assert.match(failed.output, /^Note: commands run without .* because bash exited while starting\./);
+	});
+
 	test("! puts the note on the line after output that ends its own line", async () => {
 		harness = await createHarness({ cwd: sandbox, settings: { shellPath: "/bin/sh", loadShellStartupFiles: true } });
 
@@ -155,8 +196,11 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 		fakePython3();
 		bashrc("alias rm='rm -i'\nalias testpy=test-python3\n");
 		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
+		const streamed: string[] = [];
 
-		const result = await harness.session.executeBash("env testpy");
+		const result = await harness.session.executeBash("env testpy", (chunk, channel) => {
+			if (channel === "stderr") streamed.push(chunk);
+		});
 
 		const line =
 			"`testpy` is an alias for `test-python3` in your interactive shell; aliases expand only at the start of a command the shell reads, not after `sudo`, `xargs` or `timeout`, or in a new shell, so run `test-python3` there instead.";
@@ -164,6 +208,19 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 			"Note: Atomic skipped these aliases from your bash startup files because they would prompt and commands can't answer: rm='rm -i'.";
 		// env's own words differ between systems; Atomic's two lines follow them, each on its own line.
 		assert.ok(result.output.endsWith(`\n${line}\n${note}\n`), result.output);
+		assert.equal(streamed.at(-1), `${line}\n${note}\n`);
+	});
+
+	test("! runs the startup files' definitions, then the configured prefix, then the command", async () => {
+		bashrc("alias hi='echo hi'\n");
+		harness = await createHarness({
+			cwd: sandbox,
+			settings: { loadShellStartupFiles: true, shellCommandPrefix: "FROM_PREFIX=yes" },
+		});
+
+		const result = await harness.session.executeBash('hi; echo "$FROM_PREFIX"');
+
+		assert.equal(result.output, "hi\nyes\n");
 	});
 
 	test("! with operations of its own runs the command as given, without the startup files", async () => {
@@ -195,6 +252,35 @@ describe.runIf(process.platform !== "win32")("a session's commands and the user'
 		assert.equal(text(fromTool), "hi\n");
 		assert.equal(fromUser.output, "hi\n");
 		assert.doesNotMatch(JSON.stringify(harness.sessionManager.getEntries()), /SECRET-MARKER/);
+	});
+
+	test("startup files can tell they run for this session: they see its ATOMIC_SESSION_ID", async () => {
+		// Expanded as the startup file runs, so the alias holds what the user's shell saw then.
+		bashrc('alias sid="echo $ATOMIC_SESSION_ID"\n');
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
+
+		const result = await harness.session.executeBash("sid");
+
+		assert.equal(result.output, `${harness.sessionManager.getSessionId()}\n`);
+	});
+
+	test("each session keeps its copies in its own temp folder, though another session started after it", async () => {
+		bashrc("alias hi='echo hi'\n");
+		harness = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: true } });
+		const later = await createHarness({ cwd: sandbox, settings: { loadShellStartupFiles: false } });
+		try {
+			await harness.session.executeBash("hi");
+			const copies = (sessionId: string) => {
+				const dir = resolveSessionTempDirPath(sessionId);
+				return existsSync(dir) ? readdirSync(dir).filter((name) => name.startsWith("shell-startup")) : [];
+			};
+
+			assert.ok(copies(harness.sessionManager.getSessionId()).length > 0);
+			assert.deepEqual(copies(later.sessionManager.getSessionId()), []);
+		} finally {
+			await later.session.dispose();
+			later.cleanup();
+		}
 	});
 
 	test("closing the session deletes its copies of the startup files", async () => {

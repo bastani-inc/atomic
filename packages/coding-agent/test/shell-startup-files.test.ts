@@ -1046,6 +1046,79 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		assert.deepEqual(existsSync(sessionTemp) ? readdirSync(sessionTemp) : [], []);
 	});
 
+	test("once closing the session finishes, the shell reading the startup files has stopped and its files are gone", async () => {
+		bashrc('echo $$ > "$HOME/rc-pid"\nsleep 8\n');
+		const files = startupFiles();
+		const pending = files.prepare("bash", undefined);
+		while (!existsSync(join(home, "rc-pid"))) await new Promise((resolve) => setTimeout(resolve, 20));
+		const pid = Number(readFileSync(join(home, "rc-pid"), "utf8"));
+
+		const closing = Date.now();
+		await files.dispose();
+
+		assert.ok(Date.now() - closing < 4000, `closing took ${Date.now() - closing} ms`);
+		assert.deepEqual(readdirSync(sessionTemp), []);
+		assert.throws(() => process.kill(pid, 0));
+		assert.match((await pending)?.notice ?? "", /because this session has closed\./);
+	});
+
+	test("a program the startup files start in the background is stopped once they have been read", async () => {
+		bashrc('sleep 30 &\necho $! > "$HOME/background-pid"\nalias hi="echo hi"\n');
+		const files = startupFiles();
+
+		const result = runWith(await files.prepare("bash", undefined), "hi");
+
+		assert.equal(result.output, "hi\n");
+		const pid = Number(readFileSync(join(home, "background-pid"), "utf8"));
+		assert.throws(() => process.kill(pid, 0));
+		await files.dispose();
+	});
+
+	test("a command cancelled while the startup files load gets nothing at once, and the next command gets them", async () => {
+		bashrc('while [ ! -e "$HOME/go" ]; do sleep 0.05; done\nalias hi="echo hi"\n');
+		const files = startupFiles();
+		const stillWaiting = () => new Promise((resolve) => setTimeout(() => resolve("still waiting"), 3000));
+		const cancelled = new AbortController();
+		const first = files.prepare("bash", undefined, cancelled.signal);
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		cancelled.abort();
+		const alreadyCancelled = new AbortController();
+		alreadyCancelled.abort();
+
+		assert.equal(await Promise.race([first, stillWaiting()]), undefined);
+		assert.equal(
+			await Promise.race([files.prepare("bash", undefined, alreadyCancelled.signal), stillWaiting()]),
+			undefined,
+		);
+		writeFileSync(join(home, "go"), "");
+		assert.equal(runWith(await files.prepare("bash", undefined, new AbortController().signal), "hi").output, "hi\n");
+		await files.dispose();
+	});
+
+	test("commands read the startup files of the login shell in SHELL when it is bash or zsh, and the running bash's otherwise", async () => {
+		bashrc(
+			'if [ -n "$FROM_LOGIN_SHELL" ]; then alias which-bash="echo login"; else alias which-bash="echo own"; fi\n',
+		);
+		mkdirSync(join(sandbox, "login"));
+		executable(join(sandbox, "login", "bash"), '#!/bin/sh\nFROM_LOGIN_SHELL=1 exec /bin/bash "$@"\n');
+		const shells: [string | undefined, string][] = [
+			[join(sandbox, "login", "bash"), "login"],
+			[undefined, "own"],
+			["bash", "own"],
+			["/bin/sh", "own"],
+			[join(sandbox, "missing", "bash"), "own"],
+		];
+		for (const [shell, expected] of shells) {
+			if (shell === undefined) delete process.env.SHELL;
+			else process.env.SHELL = shell;
+			const files = startupFiles();
+			const result = runWith(await files.prepare("bash", undefined), "which-bash");
+			await files.dispose();
+
+			assert.equal(result.output, `${expected}\n`, `SHELL=${shell}`);
+		}
+	});
+
 	test("startup files that print without end still load", async () => {
 		bashrc("head -c 20000000 /dev/zero\nhead -c 20000000 /dev/zero >&2\nalias hi='echo hi'\n");
 		const files = startupFiles();

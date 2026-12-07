@@ -4,6 +4,7 @@ import { describe, test } from "vitest";
 import type { ShellDefinitions, ShellFunction } from "../src/core/shell-startup/definitions.ts";
 import {
 	isPromptingAlias,
+	mergePathList,
 	renderBashReplay,
 	renderZshReplay,
 	translateZshAlias,
@@ -83,6 +84,13 @@ describe("translating a zsh alias for bash", () => {
 		assert.deepEqual(translateZshAlias("n", "xnocorrect cp"), { kind: "alias", value: "xnocorrect cp" });
 	});
 
+	test("leaves out an alias for a command only zsh has when its name starts or ends with a character bash functions avoid", () => {
+		for (const name of ["p!", "!p", "-p"])
+			assert.deepEqual(translateZshAlias(name, "print x"), { kind: "none" }, name);
+		for (const name of ["p", "p-q", "p.q:r", "_p"])
+			assert.deepEqual(translateZshAlias(name, "print x"), { kind: "zsh" }, name);
+	});
+
 	test("reads the command from the alias's first word only", () => {
 		assert.deepEqual(translateZshAlias("p", ";print x"), { kind: "alias", value: ";print x" });
 		assert.deepEqual(translateZshAlias("p", "  print x"), { kind: "zsh" });
@@ -149,6 +157,31 @@ describe("an alias that would make a command wait for an answer", () => {
 
 	test("is not one that only looks similar", () => {
 		for (const value of notPrompting) assert.equal(isPromptingAlias(value), false, value);
+	});
+});
+
+describe("the search path a command gets", () => {
+	test("is the recorded entries in order, then the entries only the command's own list has, each once", () => {
+		assert.equal(
+			mergePathList("/home/me/bin:/usr/bin", "/usr/bin:/atomic/bin", ":", false),
+			"/home/me/bin:/usr/bin:/atomic/bin",
+		);
+		assert.equal(mergePathList("/a:/b:/a", "/b:/c:/c", ":", false), "/a:/b:/c");
+		assert.equal(mergePathList("/a", undefined, ":", false), "/a");
+	});
+
+	test("is the command's own list when nothing was recorded, so no empty entry adds the current folder", () => {
+		assert.equal(mergePathList("", "/usr/bin", ":", false), "/usr/bin");
+		assert.equal(mergePathList(undefined, "/usr/bin", ":", false), "/usr/bin");
+		assert.equal(mergePathList(undefined, undefined, ":", false), undefined);
+	});
+
+	test("matches Windows entries whatever their case, keeping the first spelling", () => {
+		assert.equal(
+			mergePathList("C:\\Tools;c:\\bin", "c:\\tools;C:\\Windows", ";", true),
+			"C:\\Tools;c:\\bin;C:\\Windows",
+		);
+		assert.equal(mergePathList("/A", "/a", ":", false), "/A:/a");
 	});
 });
 

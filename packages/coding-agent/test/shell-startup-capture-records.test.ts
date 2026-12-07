@@ -33,8 +33,17 @@ describe("reading what a bash or zsh capture recorded", () => {
 		]);
 	});
 
+	test("a listing that ends without a newline, or in a backslash, keeps its last value", () => {
+		assert.deepEqual(parsePosixCapture("bash", record(["aliases", "", "alias ll='ls -l'"])).aliases, [
+			{ name: "ll", value: "ls -l" },
+		]);
+		assert.deepEqual(parsePosixCapture("bash", record(["aliases", "", "alias b=x\\"])).aliases, [
+			{ name: "b", value: "x\\" },
+		]);
+	});
+
 	test("an alias listing that isn't one is refused", () => {
-		for (const listing of ["ll='ls -l'", "alias ll", "alias ll='ls -l"])
+		for (const listing of ["ll='ls -l'", "alias ll", "alias ll='ls -l", "unalias ll='ls -l'"])
 			assert.throws(
 				() => parsePosixCapture("bash", record(["aliases", "", listing])),
 				ShellCaptureFormatError,
@@ -180,6 +189,51 @@ describe("reading what the PowerShell capture recorded", () => {
 		assert.equal(parsed.blockedProfiles, undefined);
 	});
 
+	test("a record with nothing in it, or with null lists, defines nothing", () => {
+		const nothing = {
+			family: "powershell",
+			options: [],
+			disabledBuiltins: [],
+			functions: [],
+			aliases: [],
+			globalAliases: [],
+			suffixAliases: [],
+			functionPath: [],
+			completionFunctions: [],
+			removedAliases: [],
+			removedFunctions: [],
+			environment: [],
+			removedEnvironment: [],
+		};
+		assert.deepEqual(parsePowerShellCapture("{}"), nothing);
+		assert.deepEqual(
+			parsePowerShellCapture(
+				JSON.stringify({
+					aliases: null,
+					removedAliases: null,
+					removedFunctions: null,
+					modulePath: 1,
+					blockedProfiles: "2",
+				}),
+			),
+			nothing,
+		);
+	});
+
+	test("rows without a name and a value are skipped in every list", () => {
+		const parsed = parsePowerShellCapture(
+			JSON.stringify({
+				aliases: [["gs"], ["ll", "Get-ChildItem"]],
+				functions: [["f"]],
+				environment: [[], ["A", "1"]],
+			}),
+		);
+
+		assert.deepEqual(parsed.aliases, [{ name: "ll", value: "Get-ChildItem" }]);
+		assert.deepEqual(parsed.functions, []);
+		assert.deepEqual(parsed.environment, [{ name: "A", value: "1" }]);
+	});
+
 	test("a record that isn't the capture's object is refused", () => {
 		for (const text of [
 			"not json",
@@ -189,6 +243,7 @@ describe("reading what the PowerShell capture recorded", () => {
 			JSON.stringify({ aliases: "x" }),
 			JSON.stringify({ aliases: [[1, 2]] }),
 			JSON.stringify({ removedAliases: [1] }),
+			JSON.stringify({ removedAliases: 5 }),
 		])
 			assert.throws(() => parsePowerShellCapture(text), ShellCaptureFormatError, text);
 	});

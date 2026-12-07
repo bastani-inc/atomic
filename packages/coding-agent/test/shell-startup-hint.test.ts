@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import type { ShellDefinitions } from "../src/core/shell-startup/definitions.ts";
-import { explainMissingCommands } from "../src/core/shell-startup/hint.ts";
+import { aliasForDisplay, explainMissingCommands } from "../src/core/shell-startup/hint.ts";
 
 let sandbox: string;
 
@@ -292,5 +292,56 @@ describe("the line for each kind of definition", () => {
 			await explainMissingCommands(defined, "gci2", "bash: line 1: gci2: command not found\n", 1, "powershell"),
 			[],
 		);
+	});
+});
+
+describe("names that get no line, or the plain line, though they look like others that do", () => {
+	const missing = (name: string) => `bash: line 1: ${name}: command not found\n`;
+
+	test("a program on PATH that sudo couldn't start gets no line, whatever functions the shell has", async () => {
+		writeFileSync(join(sandbox, "mytool"), "#!/bin/sh\n");
+		chmodSync(join(sandbox, "mytool"), 0o755);
+		const defined = bashDefinitions({
+			path: sandbox,
+			functions: [{ name: "myfn", definition: "myfn () \n{ \n    :\n}" }],
+		});
+
+		assert.deepEqual(await explainMissingCommands(defined, "sudo mytool", "", 127, "bash"), []);
+	});
+
+	test("an alias launched in quotes gets its line", async () => {
+		const defined = bashDefinitions({ aliases: [{ name: "pyalias", value: "python3" }] });
+
+		for (const command of ["sudo 'pyalias'", 'timeout 5 "pyalias"'])
+			assert.deepEqual(
+				await explainMissingCommands(defined, command, "", 127, "bash"),
+				[aliasLine("pyalias", "python3")],
+				command,
+			);
+	});
+
+	test("a bash alias for a word only zsh has, or for its own name, gets the plain alias line", async () => {
+		const defined = bashDefinitions({
+			aliases: [
+				{ name: "p", value: "print" },
+				{ name: "mytool", value: "mytool " },
+			],
+		});
+
+		assert.deepEqual(await explainMissingCommands(defined, "true", missing("p"), 127, "bash"), [
+			aliasLine("p", "print"),
+		]);
+		assert.deepEqual(await explainMissingCommands(defined, "true", missing("mytool"), 127, "bash"), [
+			`\`mytool\` is an alias in your interactive shell; ${START_ONLY}. Run \`alias mytool\` to see what it runs.`,
+		]);
+	});
+});
+
+describe("an alias shown in the note about skipped aliases", () => {
+	test("shows its value only when the whole value is a few plain words", () => {
+		assert.equal(aliasForDisplay({ name: "rm", value: "rm -i" }), "rm='rm -i'");
+		assert.equal(aliasForDisplay({ name: "rm", value: "echo $SECRET; rm -i" }), "rm");
+		assert.equal(aliasForDisplay({ name: "rm", value: "rm -i --token=$(cat ~/.token)" }), "rm");
+		assert.equal(aliasForDisplay({ name: "rm", value: "rm -i x y z" }), "rm");
 	});
 });
