@@ -3016,12 +3016,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// nothing: detaching alone rewrites the image's own bookkeeping, which would otherwise make a new generation.
 		// The mounted listing is only the first sign. The proof is the detached image itself, attached read-only: a
 		// write that lands before the detach shows there, and then the save diffs and publishes as before. So this
-		// can only skip work, never lose a write. On Linux, which lets the same file be mounted more than once, only
-		// with the built-in mount, whose detach this save confirms.
+		// can only skip work, never lose a write. Only for a worktree Atomic mounts itself: a host's mount controller
+		// or mount helper owns its image, and Atomic neither attaches it nor stops the host's writers, so such a
+		// release saves in full.
 		const idleCandidate =
 			releaseMount &&
+			usesBuiltInMount &&
 			attachesReadOnly(format) &&
-			(format !== "xfs-raw" || usesBuiltInMount) &&
 			headState &&
 			headManifest &&
 			!hasExplicitCheckpointHost &&
@@ -3063,7 +3064,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			await waitOutChangeTimeMargin(started);
 			fixedAt = await readClock();
 		}
-		// A release that detaches the worktree reads its files once, just before the detach and after `fixedAt`. The
+		// A release that detaches a worktree Atomic mounts itself reads its files once, just before the detach and after
+		// `fixedAt`. The
 		// listing tells whether they are still the head generation's (only a sign; see above), and is what the release
 		// records with a generation it saves (a later write to any file changes what it shows), so that once the
 		// worktree is mounted again, the next save or release of the same files finds nothing changed. A write between
@@ -3071,7 +3073,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// full. It doesn't ask the controller whether the folder is the mounted worktree (a PowerShell call on
 		// Windows): a folder that isn't shows other files, so at worst the next save runs in full.
 		const listing =
-			releaseMount && fixedAt !== undefined && !hasExplicitCheckpointHost
+			releaseMount && usesBuiltInMount && fixedAt !== undefined && !hasExplicitCheckpointHost
 				? await readListingAt(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
 				: undefined;
 		const idleRelease =

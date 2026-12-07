@@ -37,6 +37,13 @@ const image = vi.hoisted(() => ({
 	onCheck: undefined as ((imagePath: string) => void) | undefined,
 	/** Why Windows wouldn't make the worktree's folder refuse new files while the release had it detached. */
 	unprotected: undefined as string | undefined,
+	/** How many times a release checked the detached image. */
+	checks: 0,
+	/**
+	 * Atomic's own mount controller in these tests (see `detachingMounts`): what a save or restore uses when the caller
+	 * names no controller, so it takes the path of a worktree Atomic mounts itself.
+	 */
+	builtIn: undefined as SnapshotMountController | undefined,
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/detached-image.js", async (importOriginal) => {
@@ -46,6 +53,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/detached-image.js", asyn
 	return {
 		...real,
 		detachedImageShowsListing: async (imagePath: string) => {
+			image.checks += 1;
 			image.onCheck?.(imagePath);
 			return image.atDetach === image.saved ? await readBackingFileStamp(imagePath) : undefined;
 		},
@@ -63,13 +71,26 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 			os === "linux" ? "apfs-sparseimage" : real.platformImageFormat(os),
 		unprotectedWorktreeFolder: (mountPoint: string) =>
 			image.unprotected ?? real.unprotectedWorktreeFolder(mountPoint),
+		createDefaultMountController: (os?: NodeJS.Platform) => image.builtIn ?? real.createDefaultMountController(os),
+		resolveMountController: (options: Parameters<typeof real.resolveMountController>[0]) =>
+			options.mountController === undefined && options.mountHelper === undefined && image.builtIn !== undefined
+				? image.builtIn
+				: real.resolveMountController(options),
 	};
 });
 
 const tempDirs: string[] = [];
 
 afterEach(() => {
-	Object.assign(image, { writes: 0, saved: -1, atDetach: -2, onCheck: undefined, unprotected: undefined });
+	Object.assign(image, {
+		writes: 0,
+		saved: -1,
+		atDetach: -2,
+		onCheck: undefined,
+		unprotected: undefined,
+		checks: 0,
+		builtIn: undefined,
+	});
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -115,7 +136,9 @@ function detachingMounts() {
 	return { controller, hooks, mounted };
 }
 
-async function worktree(controller: SnapshotMountController) {
+/** A worktree mounted by `controller`, as Atomic's own controller, or as a host's when `host` is set. */
+async function worktree(controller: SnapshotMountController, { host = false }: { readonly host?: boolean } = {}) {
+	if (!host) image.builtIn = controller;
 	const root = mkdtempSync(join(tmpdir(), "atomic-idle-release-"));
 	tempDirs.push(root);
 	const agentDir = join(root, "agent");
@@ -130,7 +153,7 @@ async function worktree(controller: SnapshotMountController) {
 		imageSizeBytes: 16 * 1024 * 1024,
 		chunkSizeBytes: 1024 * 1024,
 		compression: "none" as const,
-		mountController: controller,
+		...(host ? { mountController: controller } : {}),
 	};
 	const prepared = await prepareSnapshotBase({
 		imageSizeBytes: snapshots.imageSizeBytes,
@@ -175,9 +198,9 @@ async function worktree(controller: SnapshotMountController) {
 }
 
 /** A worktree saved once, at generation 1, with its files recorded, and mounted. */
-async function savedWorktree() {
+async function savedWorktree(options: { readonly host?: boolean } = {}) {
 	const mounts = detachingMounts();
-	const w = await worktree(mounts.controller);
+	const w = await worktree(mounts.controller, options);
 	w.edit(8192, 0xaa);
 	// The save at the end of a session: detaches to save, mounts again, and records the files it saved.
 	const first = await w.save({ reason: "release", keepMounted: true });
@@ -188,6 +211,17 @@ async function savedWorktree() {
 }
 
 describe("a release save", () => {
+	test("of a worktree a host's mount controller mounts saves in full and never reads the host's image", async () => {
+		const w = await savedWorktree({ host: true });
+
+		const released = await w.save({ reason: "release" });
+
+		assert.equal(released.saved && released.unchanged, false, released.saved ? "" : released.error.message);
+		assert.deepEqual(await w.generations(), [1, 2]);
+		assert.equal(image.checks, 0, "no read-only check of the host's image");
+		assert.equal(w.mounted.has(w.cwd), false, "the release still detaches the worktree");
+	});
+
 	test("of a worktree nobody changed detaches it and makes no new generation", async () => {
 		const w = await savedWorktree();
 
