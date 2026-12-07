@@ -508,6 +508,8 @@ Session storage (SQLite or PostgreSQL) keeps conversations and small snapshot po
 
 Snapshots are off by default on fresh installs and after upgrading from Atomic 0.10.x. In `settings.json`, worktree snapshots use `snapshots.on` (default `false`); a leftover 0.10.x `snapshots.enabled` key is ignored and never counts as requested, even after you set `snapshots.storage`. Snapshots are effectively on (`active: true`) only when requested on (with `snapshots.on: true`, CLI flags, `ATOMIC_SNAPSHOTS`, SDK, or RPC) and backed by valid `snapshots.storage` with resolvable credentials. If you request snapshots on without valid storage, Atomic writes no snapshot data anywhere, shows one plain notice naming the enabling surface and its fix, and continues the session normally.
 
+`snapshots` must be an object; `null` counts as unset. Any other value, such as `"snapshots": true`, turns nothing on: `atomic snapshots status` and the session notice show an `invalid-setting` error that names the file, and `atomic snapshots on --storage URL` replaces the value with a valid block.
+
 The following table lists every supported `snapshots.*` setting in `settings.json`:
 
 | Setting | Type | Default | Description |

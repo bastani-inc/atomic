@@ -22,6 +22,7 @@ import {
 	AuthStorage,
 	createAgentSession,
 	ModelRuntime,
+	SettingsManager,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotSdkOptions,
 	saveSnapshot,
@@ -676,6 +677,144 @@ describe("snapshots turned on without usable storage save nothing", () => {
 
 		assert.deepEqual(events, []);
 		assert.equal(faux.getPendingResponseCount(), 0);
+	});
+});
+
+describe("a settings.json snapshots value that isn't an object", () => {
+	/** The refusal for `"snapshots": <value>` in `file`, of JSON type `type`, fixed with `command`. */
+	function notAnObject(file: string, type: string, command = "atomic snapshots on --storage <url>"): string {
+		return `"snapshots" in ${file} must be an object, not ${type} (invalid-setting). Set it to an object such as "snapshots": { "on": true, "storage": "file:///path/to/snapshots" }, or run \`${command}\`, which writes one. To leave snapshots unset, remove the key or set it to null.`;
+	}
+
+	test("null counts as unset: snapshots stay off with no error, and a session opens without them", async () => {
+		const ws = newWorkspace("atomic-snapshots-null-");
+		writeFileSync(
+			join(ws.agentDir, "settings.json"),
+			JSON.stringify({ snapshots: null, defaultProjectTrust: "always" }),
+		);
+		mkdirSync(join(ws.cwd, ".atomic"), { recursive: true });
+		writeFileSync(join(ws.cwd, ".atomic", "settings.json"), JSON.stringify({ snapshots: null }));
+
+		const asJson = await cli(ws, ["status", "--json"]);
+		assert.equal(asJson.code, 0, asJson.err.join("\n"));
+		const payload = statusJson(asJson);
+		assert.equal(payload.on, false);
+		assert.equal(payload.active, false);
+		assert.equal(payload.source, "default");
+		assert.equal(payload.configError, null);
+
+		const text = await cli(ws, ["status"]);
+		assert.equal(text.code, 0);
+		assert.deepEqual(text.err, []);
+		assert.deepEqual(text.out.slice(0, 2), ["Snapshots: off (default)", "Snapshot storage: not configured"]);
+		assert.ok(text.out[2]!.startsWith("Image format: "), text.out.join("\n"));
+
+		const settings = SettingsManager.create(ws.cwd, ws.agentDir);
+		const config = settings.getSnapshotStorageConfig({ env: {}, cwd: ws.cwd, agentDir: ws.agentDir });
+		assert.deepEqual([config.on, config.active, config.onSource], [false, false, "default"]);
+
+		const { snapshotRestore } = await openSession(ws);
+		assert.equal(snapshotRestore?.status, "conversation-only");
+		if (snapshotRestore?.status === "conversation-only") assert.equal(snapshotRestore.why, "snapshots-off");
+	});
+
+	test("true, a string, a number or a list is refused, naming the file and its type: status exits 0, --check exits 1", async () => {
+		for (const [value, type] of [
+			[true, "boolean"],
+			["on", "string"],
+			[5, "number"],
+			[[], "array"],
+		] as const) {
+			const ws = newWorkspace("atomic-snapshots-not-object-");
+			const file = join(ws.agentDir, "settings.json");
+			writeFileSync(file, JSON.stringify({ snapshots: value }));
+			const refusal = notAnObject(file, type);
+
+			const asJson = await cli(ws, ["status", "--json"]);
+			assert.equal(asJson.code, 0, type);
+			const payload = statusJson(asJson);
+			assert.equal(payload.on, false, type);
+			assert.equal(payload.active, false, type);
+			assert.deepEqual(payload.configError, { code: "invalid-setting", message: refusal }, type);
+
+			const text = await cli(ws, ["status"]);
+			assert.equal(text.code, 0, type);
+			assert.deepEqual(text.err, [], type);
+			assert.equal(text.out[0], "Snapshots: off (default)", type);
+			assert.equal(text.out.filter((line) => line === refusal).length, 1, text.out.join("\n"));
+
+			assert.equal((await cli(ws, ["status", "--check"])).code, 1, type);
+
+			const settings = SettingsManager.create(ws.cwd, ws.agentDir);
+			assert.throws(
+				() => settings.getSnapshotStorageConfig({ env: {}, cwd: ws.cwd, agentDir: ws.agentDir }),
+				(error: unknown) =>
+					error instanceof Error &&
+					error.name === "SnapshotConfigError" &&
+					(error as Error & { code?: string }).code === "invalid-setting" &&
+					error.message === refusal,
+				type,
+			);
+		}
+	});
+
+	test("in a trusted project's settings it is refused naming that file and the project command", async () => {
+		const ws = newWorkspace("atomic-snapshots-not-object-project-");
+		writeFileSync(join(ws.agentDir, "settings.json"), JSON.stringify({ defaultProjectTrust: "always" }));
+		const file = join(ws.cwd, ".atomic", "settings.json");
+		mkdirSync(join(ws.cwd, ".atomic"), { recursive: true });
+		writeFileSync(file, JSON.stringify({ snapshots: true }));
+
+		const payload = statusJson(await cli(ws, ["status", "--json"]));
+		assert.deepEqual(payload.configError, {
+			code: "invalid-setting",
+			message: notAnObject(file, "boolean", "atomic snapshots on --project --storage <url>"),
+		});
+	});
+
+	test("a session opened on it says why snapshots are off, saves nothing and carries on", async () => {
+		const ws = newWorkspace("atomic-snapshots-not-object-session-");
+		const file = join(ws.agentDir, "settings.json");
+		writeFileSync(file, JSON.stringify({ snapshots: true }));
+		const refusal = notAnObject(file, "boolean");
+
+		const { session, faux, events, snapshotRestore } = await openSession(ws);
+		assert.equal(snapshotRestore?.status, "conversation-only");
+		if (snapshotRestore?.status === "conversation-only") {
+			assert.equal(snapshotRestore.why, "error");
+			assert.equal(snapshotRestore.error?.code, "invalid-setting");
+			assert.equal(snapshotRestore.message, refusal);
+		}
+		await promptWithFileWrite(session, faux, "first");
+		assert.deepEqual(events, []);
+		assert.equal(pointerCount(session), 0);
+		assert.equal(faux.getPendingResponseCount(), 0);
+		const status = (await session.snapshots.status()) as SwitchReport;
+		assert.equal(status.on, false);
+		assert.equal(status.active, false);
+		assert.deepEqual(status.configError, { code: "invalid-setting", message: refusal });
+		assert.deepEqual(snapshotLeftovers(ws), []);
+	});
+
+	test("atomic snapshots on, off and storage replace it with a valid block", async () => {
+		for (const value of ["on", true, ["on"]]) {
+			const ws = newWorkspace("atomic-snapshots-not-object-fix-");
+			const file = join(ws.agentDir, "settings.json");
+			writeFileSync(file, JSON.stringify({ snapshots: value }));
+			const turnedOn = await cli(ws, ["on", "--storage", ws.storageUrl]);
+			assert.equal(turnedOn.code, 0, turnedOn.err.join("\n"));
+			assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).snapshots, { on: true, storage: ws.storageUrl });
+			const payload = statusJson(await cli(ws, ["status", "--json"]));
+			assert.deepEqual([payload.on, payload.active, payload.configError], [true, true, null]);
+
+			writeFileSync(file, JSON.stringify({ snapshots: value }));
+			assert.equal((await cli(ws, ["off"])).code, 0);
+			assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).snapshots, { on: false });
+
+			writeFileSync(file, JSON.stringify({ snapshots: value }));
+			assert.equal((await cli(ws, ["storage", ws.storageUrl])).code, 0);
+			assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).snapshots, { storage: ws.storageUrl });
+		}
 	});
 });
 
