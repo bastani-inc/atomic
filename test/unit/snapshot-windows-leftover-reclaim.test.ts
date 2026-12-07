@@ -17,6 +17,7 @@ import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import { resolveSnapshotStorageConfig } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
+import { windowsPowerShell } from "../../packages/coding-agent/src/core/snapshots/host-tools.js";
 import {
 	runCommandAsync as actualRunCommandAsync,
 	type CommandResult,
@@ -1972,226 +1973,229 @@ describe("Windows leftover attached chain-image reclaim", () => {
 	});
 });
 
-describe.runIf(pwshExecutable !== undefined || process.platform === "win32")(
-	"PowerShell under-lock volume/partition verification fixtures",
-	() => {
-		const psBin = pwshExecutable ?? "powershell.exe";
-		const runUnderLockFixture = (options: {
-			readonly script: string;
-			readonly env: Readonly<Record<string, string>>;
-			readonly prelude: string;
-		}) => {
-			const dir = mkdtempSync(join(tmpdir(), "atomic-ps-lock-fixture-"));
-			tempDirs.push(dir);
-			const logFile = join(dir, "events.log");
-			const preludeFile = join(dir, "prelude.ps1");
-			const scriptFile = join(dir, "run.ps1");
-			const adminCheck =
-				"([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
-			writeFileSync(
-				preludeFile,
-				[
-					`$global:EventLog = ${JSON.stringify(logFile)}`,
-					"function Log-Event([string]$ev) { Add-Content -LiteralPath $global:EventLog -Value $ev }",
-					"function Add-Type { param([Parameter(ValueFromRemainingArguments=$true)]$Rest) }",
-					"class FakeVolHandle {",
-					"  [string]$Vol",
-					"  FakeVolHandle([string]$v) { $this.Vol = $v }",
-					"  [void] Dispose() { Log-Event ('DISPOSE:' + $this.Vol) }",
-					"}",
-					"class AtomicWorktreeVolume {",
-					"  static [FakeVolHandle] LockOnly([string]$v) {",
-					"    Log-Event ('LOCK_ONLY:' + $v)",
-					"    if ($global:RefuseLockVol -and $v -ieq $global:RefuseLockVol) { return $null }",
-					"    if ($global:OnLockOnly) { & $global:OnLockOnly $v }",
-					"    return [FakeVolHandle]::new($v)",
-					"  }",
-					"  static [void] DismountLocked([FakeVolHandle]$h) { Log-Event ('DISMOUNT_LOCKED:' + $h.Vol) }",
-					"  static [FakeVolHandle] LockAndDismount([string]$v) { Log-Event ('LOCK_AND_DISMOUNT:' + $v); return [FakeVolHandle]::new($v) }",
-					"}",
-					"class AtomicMountPoint {",
-					"  static [string] VolumeAt([string]$mp) {",
-					"    if ($global:MountPointVolume) { return $global:MountPointVolume }",
-					"    return $null",
-					"  }",
-					"  static [bool] Remove([string]$mp) { Log-Event ('MOUNT_REMOVE:' + $mp); $global:MountPointVolume = $null; return $true }",
-					"}",
-					options.prelude,
-				].join("\n"),
-			);
-			const rewritten = options.script.replaceAll(adminCheck, "$true");
-			writeFileSync(scriptFile, `. ${JSON.stringify(preludeFile)}\n${rewritten}\n`);
-			const res = spawnSync(psBin, ["-NoProfile", "-NonInteractive", "-File", scriptFile], {
-				encoding: "utf8",
-				env: { ...process.env, ...options.env },
-				timeout: 60_000,
-			});
-			const events = existsSync(logFile)
-				? readFileSync(logFile, "utf8")
-						.split(/\r?\n/u)
-						.filter((l) => l.length > 0)
-				: [];
-			return { exitCode: res.status ?? -1, stdout: res.stdout, stderr: res.stderr, events };
+const fixturePsBin = process.platform === "win32" ? windowsPowerShell() : pwshExecutable;
+
+describe.runIf(fixturePsBin !== undefined)("PowerShell under-lock volume/partition verification fixtures", () => {
+	const runUnderLockFixture = (options: {
+		readonly script: string;
+		readonly env: Readonly<Record<string, string>>;
+		readonly prelude: string;
+	}) => {
+		const dir = mkdtempSync(join(tmpdir(), "atomic-ps-lock-fixture-"));
+		tempDirs.push(dir);
+		const logFile = join(dir, "events.log");
+		const scriptFile = join(dir, "run.ps1");
+		const adminCheck =
+			"([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
+		const rewritten = options.script.replaceAll(adminCheck, "$true");
+		writeFileSync(
+			scriptFile,
+			[
+				"$ErrorActionPreference = 'Stop'",
+				"$global:EventLog = $env:ATOMIC_FIXTURE_EVENT_LOG",
+				"if (-not $global:EventLog) { throw 'Missing ATOMIC_FIXTURE_EVENT_LOG' }",
+				"function Log-Event([string]$ev) { Add-Content -LiteralPath $global:EventLog -Value $ev }",
+				"function Add-Type { param([Parameter(ValueFromRemainingArguments=$true)]$Rest) }",
+				"class FakeVolHandle {",
+				"  [string]$Vol",
+				"  FakeVolHandle([string]$v) { $this.Vol = $v }",
+				"  [void] Dispose() { Log-Event ('DISPOSE:' + $this.Vol) }",
+				"}",
+				"class AtomicWorktreeVolume {",
+				"  static [FakeVolHandle] LockOnly([string]$v) {",
+				"    Log-Event ('LOCK_ONLY:' + $v)",
+				"    if ($global:RefuseLockVol -and $v -ieq $global:RefuseLockVol) { return $null }",
+				"    if ($global:OnLockOnly) { & $global:OnLockOnly $v }",
+				"    return [FakeVolHandle]::new($v)",
+				"  }",
+				"  static [void] DismountLocked([FakeVolHandle]$h) { Log-Event ('DISMOUNT_LOCKED:' + $h.Vol) }",
+				"  static [FakeVolHandle] LockAndDismount([string]$v) { Log-Event ('LOCK_AND_DISMOUNT:' + $v); return [FakeVolHandle]::new($v) }",
+				"}",
+				"class AtomicMountPoint {",
+				"  static [string] VolumeAt([string]$mp) {",
+				"    if ($global:MountPointVolume) { return $global:MountPointVolume }",
+				"    return $null",
+				"  }",
+				"  static [bool] Remove([string]$mp) { Log-Event ('MOUNT_REMOVE:' + $mp); $global:MountPointVolume = $null; return $true }",
+				"}",
+				options.prelude,
+				rewritten,
+				"",
+			].join("\n"),
+		);
+		const psArgs =
+			process.platform === "win32"
+				? ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptFile]
+				: ["-NoProfile", "-NonInteractive", "-File", scriptFile];
+		const res = spawnSync(fixturePsBin!, psArgs, {
+			encoding: "utf8",
+			env: { ...process.env, ...options.env, ATOMIC_FIXTURE_EVENT_LOG: logFile },
+			timeout: 60_000,
+		});
+		const events = existsSync(logFile)
+			? readFileSync(logFile, "utf8")
+					.split(/\r?\n/u)
+					.filter((l) => l.length > 0)
+			: [];
+		return { exitCode: res.status ?? -1, stdout: res.stdout, stderr: res.stderr, events };
+	};
+
+	test("reclaim refuses without DismountLocked or Dismount-DiskImage when volume set changes or becomes unknown under held locks, or when a later lock fails", () => {
+		const id = chainExpectedWindowsIdentity("chain-ps-reclaim");
+		const diskGuid = `{${id.diskGuid}}`;
+		const partGuid1 = `{${id.partitionGuids[0]}}`;
+		const partGuid2 = `{${id.partitionGuids[1]}}`;
+		const vol1 = "\\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\";
+		const vol2 = "\\\\?\\Volume{22222222-2222-2222-2222-222222222222}\\";
+		const script = windowsReclaimDetachedLeftoverScript("C:\\images\\wt-1\\worktree.vhdx", id, {
+			diskNumber: 4,
+			diskGuid,
+		});
+
+		// 1. Volume/partition membership changes after LockOnly(vol1) succeeds: second partition+volume appears under lock.
+		const changed = runUnderLockFixture({
+			script,
+			env: { ATOMIC_IMAGE_PATH: "C:\\images\\wt-1\\worktree.vhdx", ATOMIC_DISK_GUID: diskGuid },
+			prelude: [
+				"$global:Attached = $true",
+				`$global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${partGuid1}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}') })`,
+				`$global:OnLockOnly = { param($v) $global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${partGuid1}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}') }, [pscustomobject]@{ PartitionNumber = 2; Guid = '${partGuid2}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol2}') }) }`,
+				"function Get-DiskImage { param($ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $global:Attached } }",
+				`function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) [pscustomobject]@{ Number = 4; Guid = '${diskGuid}'; NumberOfPartitions = $global:Parts.Count } }`,
+				"function Get-Partition { param($DiskNumber) $global:Parts }",
+				"function Dismount-DiskImage { param($ImagePath) Log-Event ('DISMOUNT_IMAGE:' + $ImagePath); $global:Attached = $false }",
+			].join("\n"),
+		});
+		assert.equal(changed.exitCode, 5, `expected WRONG_DISK (5), got ${changed.exitCode}: ${changed.stderr}`);
+		assert.equal(changed.stdout.trim(), "WRONG_DISK");
+		assert.ok(changed.events.includes(`LOCK_ONLY:${vol1.slice(0, -1)}`), JSON.stringify(changed.events));
+		assert.ok(changed.events.includes(`DISPOSE:${vol1.slice(0, -1)}`), JSON.stringify(changed.events));
+		assert.ok(
+			!changed.events.some((e) => e.startsWith("DISMOUNT_LOCKED:") || e.startsWith("DISMOUNT_IMAGE:")),
+			`changed volume under lock must never dismount: ${JSON.stringify(changed.events)}`,
+		);
+
+		// 2. Volume identity becomes unresolvable/unknown under held lock (partition drops AccessPaths and Get-Volume returns nothing).
+		const unknownVol = runUnderLockFixture({
+			script,
+			env: { ATOMIC_IMAGE_PATH: "C:\\images\\wt-1\\worktree.vhdx", ATOMIC_DISK_GUID: diskGuid },
+			prelude: [
+				"$global:Attached = $true",
+				`$global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${partGuid1}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}') })`,
+				`$global:OnLockOnly = { param($v) $global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${partGuid1}'; Type = 'Basic'; Size = 1048576; AccessPaths = @() }) }`,
+				"function Get-DiskImage { param($ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $global:Attached } }",
+				`function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) [pscustomobject]@{ Number = 4; Guid = '${diskGuid}'; NumberOfPartitions = $global:Parts.Count } }`,
+				"function Get-Partition { param($DiskNumber) $global:Parts }",
+				"function Get-Volume { param($Partition) @() }",
+				"function Dismount-DiskImage { param($ImagePath) Log-Event ('DISMOUNT_IMAGE:' + $ImagePath); $global:Attached = $false }",
+			].join("\n"),
+		});
+		assert.notEqual(unknownVol.exitCode, 0, "unknown volume under lock must refuse");
+		assert.ok(unknownVol.events.includes(`DISPOSE:${vol1.slice(0, -1)}`), JSON.stringify(unknownVol.events));
+		assert.ok(
+			!unknownVol.events.some((e) => e.startsWith("DISMOUNT_LOCKED:") || e.startsWith("DISMOUNT_IMAGE:")),
+			`unknown volume under lock must never dismount: ${JSON.stringify(unknownVol.events)}`,
+		);
+
+		// 3. Multi-volume disk where LockOnly fails on the second volume: first handle is disposed with zero dismounts.
+		const busySecond = runUnderLockFixture({
+			script,
+			env: { ATOMIC_IMAGE_PATH: "C:\\images\\wt-1\\worktree.vhdx", ATOMIC_DISK_GUID: diskGuid },
+			prelude: [
+				"$global:Attached = $true",
+				`$global:RefuseLockVol = '${vol2.slice(0, -1)}'`,
+				`$global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${partGuid1}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}') }, [pscustomobject]@{ PartitionNumber = 2; Guid = '${partGuid2}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol2}') })`,
+				"function Get-DiskImage { param($ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $global:Attached } }",
+				`function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) [pscustomobject]@{ Number = 4; Guid = '${diskGuid}'; NumberOfPartitions = $global:Parts.Count } }`,
+				"function Get-Partition { param($DiskNumber) $global:Parts }",
+				"function Dismount-DiskImage { param($ImagePath) Log-Event ('DISMOUNT_IMAGE:' + $ImagePath); $global:Attached = $false }",
+			].join("\n"),
+		});
+		assert.equal(busySecond.exitCode, 3, `expected IN_USE (3), got ${busySecond.exitCode}: ${busySecond.stderr}`);
+		assert.equal(busySecond.stdout.trim(), "IN_USE");
+		assert.ok(busySecond.events.includes(`LOCK_ONLY:${vol1.slice(0, -1)}`), JSON.stringify(busySecond.events));
+		assert.ok(busySecond.events.includes(`LOCK_ONLY:${vol2.slice(0, -1)}`), JSON.stringify(busySecond.events));
+		assert.ok(busySecond.events.includes(`DISPOSE:${vol1.slice(0, -1)}`), JSON.stringify(busySecond.events));
+		assert.ok(
+			!busySecond.events.some((e) => e.startsWith("DISMOUNT_LOCKED:") || e.startsWith("DISMOUNT_IMAGE:")),
+			`failed second lock must never dismount prior volume: ${JSON.stringify(busySecond.events)}`,
+		);
+	});
+
+	test("receipt rollback refuses without DismountLocked, Remove-PartitionAccessPath, or Dismount-DiskImage when disk volume membership changes under lock, and succeeds when unchanged", () => {
+		const vol1 = SAMPLE_RECEIPT.volumePath;
+		const vol2 = "\\\\?\\Volume{22222222-aaaa-bbbb-cccc-000000000002}\\";
+		const mp = "C:\\work\\wt-rb\\";
+		const script = windowsDetachOnlyTargetPathScript(SAMPLE_RECEIPT);
+		const baseEnv = {
+			ATOMIC_IMAGE_PATH: "C:\\images\\wt-rb\\worktree.vhdx",
+			ATOMIC_MOUNT_POINT: mp,
+			ATOMIC_DISK_GUID: SAMPLE_RECEIPT.diskGuid,
+			ATOMIC_PART_GUID: SAMPLE_RECEIPT.partitionGuid,
+			ATOMIC_VOL_PATH: vol1,
 		};
 
-		test("reclaim refuses without DismountLocked or Dismount-DiskImage when volume set changes or becomes unknown under held locks, or when a later lock fails", () => {
-			const id = chainExpectedWindowsIdentity("chain-ps-reclaim");
-			const diskGuid = `{${id.diskGuid}}`;
-			const partGuid1 = `{${id.partitionGuids[0]}}`;
-			const partGuid2 = `{${id.partitionGuids[1]}}`;
-			const vol1 = "\\\\?\\Volume{11111111-1111-1111-1111-111111111111}\\";
-			const vol2 = "\\\\?\\Volume{22222222-2222-2222-2222-222222222222}\\";
-			const script = windowsReclaimDetachedLeftoverScript("C:\\images\\wt-1\\worktree.vhdx", id, {
-				diskNumber: 4,
-				diskGuid,
-			});
-
-			// 1. Volume/partition membership changes after LockOnly(vol1) succeeds: second partition+volume appears under lock.
-			const changed = runUnderLockFixture({
-				script,
-				env: { ATOMIC_IMAGE_PATH: "C:\\images\\wt-1\\worktree.vhdx", ATOMIC_DISK_GUID: diskGuid },
-				prelude: [
-					"$global:Attached = $true",
-					`$global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${partGuid1}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}') })`,
-					`$global:OnLockOnly = { param($v) $global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${partGuid1}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}') }, [pscustomobject]@{ PartitionNumber = 2; Guid = '${partGuid2}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol2}') }) }`,
-					"function Get-DiskImage { param($ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $global:Attached } }",
-					`function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) [pscustomobject]@{ Number = 4; Guid = '${diskGuid}'; NumberOfPartitions = $global:Parts.Count } }`,
-					"function Get-Partition { param($DiskNumber) $global:Parts }",
-					"function Dismount-DiskImage { param($ImagePath) Log-Event ('DISMOUNT_IMAGE:' + $ImagePath); $global:Attached = $false }",
-				].join("\n"),
-			});
-			assert.equal(changed.exitCode, 5, `expected WRONG_DISK (5), got ${changed.exitCode}: ${changed.stderr}`);
-			assert.equal(changed.stdout.trim(), "WRONG_DISK");
-			assert.ok(changed.events.includes(`LOCK_ONLY:${vol1.slice(0, -1)}`), JSON.stringify(changed.events));
-			assert.ok(changed.events.includes(`DISPOSE:${vol1.slice(0, -1)}`), JSON.stringify(changed.events));
-			assert.ok(
-				!changed.events.some((e) => e.startsWith("DISMOUNT_LOCKED:") || e.startsWith("DISMOUNT_IMAGE:")),
-				`changed volume under lock must never dismount: ${JSON.stringify(changed.events)}`,
-			);
-
-			// 2. Volume identity becomes unresolvable/unknown under held lock (partition drops AccessPaths and Get-Volume returns nothing).
-			const unknownVol = runUnderLockFixture({
-				script,
-				env: { ATOMIC_IMAGE_PATH: "C:\\images\\wt-1\\worktree.vhdx", ATOMIC_DISK_GUID: diskGuid },
-				prelude: [
-					"$global:Attached = $true",
-					`$global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${partGuid1}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}') })`,
-					`$global:OnLockOnly = { param($v) $global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${partGuid1}'; Type = 'Basic'; Size = 1048576; AccessPaths = @() }) }`,
-					"function Get-DiskImage { param($ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $global:Attached } }",
-					`function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) [pscustomobject]@{ Number = 4; Guid = '${diskGuid}'; NumberOfPartitions = $global:Parts.Count } }`,
-					"function Get-Partition { param($DiskNumber) $global:Parts }",
-					"function Get-Volume { param($Partition) @() }",
-					"function Dismount-DiskImage { param($ImagePath) Log-Event ('DISMOUNT_IMAGE:' + $ImagePath); $global:Attached = $false }",
-				].join("\n"),
-			});
-			assert.notEqual(unknownVol.exitCode, 0, "unknown volume under lock must refuse");
-			assert.ok(unknownVol.events.includes(`DISPOSE:${vol1.slice(0, -1)}`), JSON.stringify(unknownVol.events));
-			assert.ok(
-				!unknownVol.events.some((e) => e.startsWith("DISMOUNT_LOCKED:") || e.startsWith("DISMOUNT_IMAGE:")),
-				`unknown volume under lock must never dismount: ${JSON.stringify(unknownVol.events)}`,
-			);
-
-			// 3. Multi-volume disk where LockOnly fails on the second volume: first handle is disposed with zero dismounts.
-			const busySecond = runUnderLockFixture({
-				script,
-				env: { ATOMIC_IMAGE_PATH: "C:\\images\\wt-1\\worktree.vhdx", ATOMIC_DISK_GUID: diskGuid },
-				prelude: [
-					"$global:Attached = $true",
-					`$global:RefuseLockVol = '${vol2.slice(0, -1)}'`,
-					`$global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${partGuid1}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}') }, [pscustomobject]@{ PartitionNumber = 2; Guid = '${partGuid2}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol2}') })`,
-					"function Get-DiskImage { param($ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $global:Attached } }",
-					`function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) [pscustomobject]@{ Number = 4; Guid = '${diskGuid}'; NumberOfPartitions = $global:Parts.Count } }`,
-					"function Get-Partition { param($DiskNumber) $global:Parts }",
-					"function Dismount-DiskImage { param($ImagePath) Log-Event ('DISMOUNT_IMAGE:' + $ImagePath); $global:Attached = $false }",
-				].join("\n"),
-			});
-			assert.equal(busySecond.exitCode, 3, `expected IN_USE (3), got ${busySecond.exitCode}: ${busySecond.stderr}`);
-			assert.equal(busySecond.stdout.trim(), "IN_USE");
-			assert.ok(busySecond.events.includes(`LOCK_ONLY:${vol1.slice(0, -1)}`), JSON.stringify(busySecond.events));
-			assert.ok(busySecond.events.includes(`LOCK_ONLY:${vol2.slice(0, -1)}`), JSON.stringify(busySecond.events));
-			assert.ok(busySecond.events.includes(`DISPOSE:${vol1.slice(0, -1)}`), JSON.stringify(busySecond.events));
-			assert.ok(
-				!busySecond.events.some((e) => e.startsWith("DISMOUNT_LOCKED:") || e.startsWith("DISMOUNT_IMAGE:")),
-				`failed second lock must never dismount prior volume: ${JSON.stringify(busySecond.events)}`,
-			);
+		// 1. Receipt partition & volume stay intact, but an extra volume appears on the disk after LockOnly(vol1).
+		const changed = runUnderLockFixture({
+			script,
+			env: baseEnv,
+			prelude: [
+				"$global:Attached = $true",
+				`$global:MountPointVolume = '${vol1}'`,
+				`$global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${SAMPLE_RECEIPT.partitionGuid}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}', '${mp}') })`,
+				`$global:OnLockOnly = { param($v) $global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${SAMPLE_RECEIPT.partitionGuid}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}', '${mp}') }, [pscustomobject]@{ PartitionNumber = 2; Guid = '{P-NEW}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol2}') }) }`,
+				"function Get-DiskImage { param($ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $global:Attached } }",
+				`function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) [pscustomobject]@{ Number = 3; Guid = '${SAMPLE_RECEIPT.diskGuid}'; NumberOfPartitions = $global:Parts.Count } }`,
+				"function Get-Partition { param($DiskNumber, $PartitionNumber) if ($PartitionNumber) { @($global:Parts | Where-Object { $_.PartitionNumber -eq $PartitionNumber }) } else { $global:Parts } }",
+				"function Remove-PartitionAccessPath { param($InputObject, $AccessPath) Log-Event ('REMOVE_PATH:' + $AccessPath) }",
+				"function Dismount-DiskImage { param($ImagePath) Log-Event ('DISMOUNT_IMAGE:' + $ImagePath); $global:Attached = $false }",
+			].join("\n"),
 		});
+		assert.notEqual(changed.exitCode, 0, `expected refusal on changed volume set under lock: ${changed.stdout}`);
+		assert.ok(changed.events.includes(`LOCK_ONLY:${vol1.slice(0, -1)}`), JSON.stringify(changed.events));
+		assert.ok(changed.events.includes(`DISPOSE:${vol1.slice(0, -1)}`), JSON.stringify(changed.events));
+		assert.ok(
+			!changed.events.some(
+				(e) => e.startsWith("DISMOUNT_LOCKED:") || e.startsWith("REMOVE_PATH:") || e.startsWith("DISMOUNT_IMAGE:"),
+			),
+			`changed volume set under lock must perform zero mutations: ${JSON.stringify(changed.events)}`,
+		);
 
-		test("receipt rollback refuses without DismountLocked, Remove-PartitionAccessPath, or Dismount-DiskImage when disk volume membership changes under lock, and succeeds when unchanged", () => {
-			const vol1 = SAMPLE_RECEIPT.volumePath;
-			const vol2 = "\\\\?\\Volume{22222222-aaaa-bbbb-cccc-000000000002}\\";
-			const mp = "C:\\work\\wt-rb\\";
-			const script = windowsDetachOnlyTargetPathScript(SAMPLE_RECEIPT);
-			const baseEnv = {
-				ATOMIC_IMAGE_PATH: "C:\\images\\wt-rb\\worktree.vhdx",
-				ATOMIC_MOUNT_POINT: mp,
-				ATOMIC_DISK_GUID: SAMPLE_RECEIPT.diskGuid,
-				ATOMIC_PART_GUID: SAMPLE_RECEIPT.partitionGuid,
-				ATOMIC_VOL_PATH: vol1,
-			};
-
-			// 1. Receipt partition & volume stay intact, but an extra volume appears on the disk after LockOnly(vol1).
-			const changed = runUnderLockFixture({
-				script,
-				env: baseEnv,
-				prelude: [
-					"$global:Attached = $true",
-					`$global:MountPointVolume = '${vol1}'`,
-					`$global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${SAMPLE_RECEIPT.partitionGuid}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}', '${mp}') })`,
-					`$global:OnLockOnly = { param($v) $global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${SAMPLE_RECEIPT.partitionGuid}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}', '${mp}') }, [pscustomobject]@{ PartitionNumber = 2; Guid = '{P-NEW}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol2}') }) }`,
-					"function Get-DiskImage { param($ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $global:Attached } }",
-					`function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) [pscustomobject]@{ Number = 3; Guid = '${SAMPLE_RECEIPT.diskGuid}'; NumberOfPartitions = $global:Parts.Count } }`,
-					"function Get-Partition { param($DiskNumber, $PartitionNumber) if ($PartitionNumber) { @($global:Parts | Where-Object { $_.PartitionNumber -eq $PartitionNumber }) } else { $global:Parts } }",
-					"function Remove-PartitionAccessPath { param($InputObject, $AccessPath) Log-Event ('REMOVE_PATH:' + $AccessPath) }",
-					"function Dismount-DiskImage { param($ImagePath) Log-Event ('DISMOUNT_IMAGE:' + $ImagePath); $global:Attached = $false }",
-				].join("\n"),
-			});
-			assert.notEqual(changed.exitCode, 0, `expected refusal on changed volume set under lock: ${changed.stdout}`);
-			assert.ok(changed.events.includes(`LOCK_ONLY:${vol1.slice(0, -1)}`), JSON.stringify(changed.events));
-			assert.ok(changed.events.includes(`DISPOSE:${vol1.slice(0, -1)}`), JSON.stringify(changed.events));
-			assert.ok(
-				!changed.events.some(
-					(e) =>
-						e.startsWith("DISMOUNT_LOCKED:") || e.startsWith("REMOVE_PATH:") || e.startsWith("DISMOUNT_IMAGE:"),
-				),
-				`changed volume set under lock must perform zero mutations: ${JSON.stringify(changed.events)}`,
-			);
-
-			// 2. Unchanged volume/partition set under lock succeeds in strict order: LockOnly -> DismountLocked -> Remove -> Dismount -> Dispose.
-			const okRun = runUnderLockFixture({
-				script,
-				env: baseEnv,
-				prelude: [
-					"$global:Attached = $true",
-					`$global:MountPointVolume = '${vol1}'`,
-					`$global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${SAMPLE_RECEIPT.partitionGuid}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}', '${mp}') })`,
-					"function Get-DiskImage { param($ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $global:Attached } }",
-					`function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) [pscustomobject]@{ Number = 3; Guid = '${SAMPLE_RECEIPT.diskGuid}'; NumberOfPartitions = $global:Parts.Count } }`,
-					"function Get-Partition { param($DiskNumber, $PartitionNumber) if ($PartitionNumber) { @($global:Parts | Where-Object { $_.PartitionNumber -eq $PartitionNumber }) } else { $global:Parts } }",
-					`function Remove-PartitionAccessPath { param($InputObject, $AccessPath) Log-Event ('REMOVE_PATH:' + $AccessPath); $global:MountPointVolume = $null; $global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${SAMPLE_RECEIPT.partitionGuid}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}') }) }`,
-					"function Dismount-DiskImage { param($ImagePath) Log-Event ('DISMOUNT_IMAGE:' + $ImagePath); $global:Attached = $false }",
-				].join("\n"),
-			});
-			assert.equal(okRun.exitCode, 0, `expected happy rollback to succeed: ${okRun.stderr}\n${okRun.stdout}`);
-			assert.equal(okRun.stdout.trim(), "ROLLED_BACK\t1\t1");
-			assert.deepEqual(okRun.events, [
-				`LOCK_ONLY:${vol1.slice(0, -1)}`,
-				`DISMOUNT_LOCKED:${vol1.slice(0, -1)}`,
-				`REMOVE_PATH:${mp}`,
-				"DISMOUNT_IMAGE:C:\\images\\wt-rb\\worktree.vhdx",
-				`DISPOSE:${vol1.slice(0, -1)}`,
-			]);
-
-			// 3. Missing/zero Get-DiskImage records fail closed on windowsIsImageAttachedScript.
-			const missingAttach = runUnderLockFixture({
-				script: windowsIsImageAttachedScript(),
-				env: { ATOMIC_IMAGE_PATH: "C:\\images\\missing\\worktree.vhdx" },
-				prelude: "function Get-DiskImage { param($ImagePath) @() }",
-			});
-			assert.notEqual(missingAttach.exitCode, 0, "zero Get-DiskImage records must never return False");
-			assert.ok(!missingAttach.stdout.includes("False"), missingAttach.stdout);
+		// 2. Unchanged volume/partition set under lock succeeds in strict order: LockOnly -> DismountLocked -> Remove -> Dismount -> Dispose.
+		const okRun = runUnderLockFixture({
+			script,
+			env: baseEnv,
+			prelude: [
+				"$global:Attached = $true",
+				`$global:MountPointVolume = '${vol1}'`,
+				`$global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${SAMPLE_RECEIPT.partitionGuid}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}', '${mp}') })`,
+				"function Get-DiskImage { param($ImagePath) [pscustomobject]@{ ImagePath = $ImagePath; Attached = $global:Attached } }",
+				`function Get-Disk { param([Parameter(ValueFromPipeline=$true)]$InputObject) [pscustomobject]@{ Number = 3; Guid = '${SAMPLE_RECEIPT.diskGuid}'; NumberOfPartitions = $global:Parts.Count } }`,
+				"function Get-Partition { param($DiskNumber, $PartitionNumber) if ($PartitionNumber) { @($global:Parts | Where-Object { $_.PartitionNumber -eq $PartitionNumber }) } else { $global:Parts } }",
+				`function Remove-PartitionAccessPath { param($InputObject, $AccessPath) Log-Event ('REMOVE_PATH:' + $AccessPath); $global:MountPointVolume = $null; $global:Parts = @([pscustomobject]@{ PartitionNumber = 1; Guid = '${SAMPLE_RECEIPT.partitionGuid}'; Type = 'Basic'; Size = 1048576; AccessPaths = @('${vol1}') }) }`,
+				"function Dismount-DiskImage { param($ImagePath) Log-Event ('DISMOUNT_IMAGE:' + $ImagePath); $global:Attached = $false }",
+			].join("\n"),
 		});
-	},
-);
+		assert.equal(okRun.exitCode, 0, `expected happy rollback to succeed: ${okRun.stderr}\n${okRun.stdout}`);
+		assert.equal(okRun.stdout.trim(), "ROLLED_BACK\t1\t1");
+		assert.deepEqual(okRun.events, [
+			`LOCK_ONLY:${vol1.slice(0, -1)}`,
+			`DISMOUNT_LOCKED:${vol1.slice(0, -1)}`,
+			`REMOVE_PATH:${mp}`,
+			"DISMOUNT_IMAGE:C:\\images\\wt-rb\\worktree.vhdx",
+			`DISPOSE:${vol1.slice(0, -1)}`,
+		]);
+
+		// 3. Missing/zero Get-DiskImage records fail closed on windowsIsImageAttachedScript.
+		const missingAttach = runUnderLockFixture({
+			script: windowsIsImageAttachedScript(),
+			env: { ATOMIC_IMAGE_PATH: "C:\\images\\missing\\worktree.vhdx" },
+			prelude: "function Get-DiskImage { param($ImagePath) @() }",
+		});
+		assert.notEqual(missingAttach.exitCode, 0, "zero Get-DiskImage records must never return False");
+		assert.ok(!missingAttach.stdout.includes("False"), missingAttach.stdout);
+	});
+});
 
 describe.runIf(elevatedWindows)("Windows real VHDX leftover reclaim after killed detach", () => {
 	test("reclaims a leftover attached image with no access path so restore --into W2 succeeds with W's files", async () => {
