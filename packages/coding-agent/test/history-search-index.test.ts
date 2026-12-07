@@ -188,7 +188,10 @@ describe("history:// search index (#5250)", () => {
 				}),
 			);
 			const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => store });
-			const first = (await router.search?.("history://sessions/nul", request("nul-needle"))) ?? "";
+			const scanned = (await router.search?.("history://sessions/nul", request("nul-needle"))) ?? "";
+			const scanNote = `history://sessions/nul:0: [this search scanned ${NUL_SESSION_ENTRIES} entries that the search index doesn't cover yet. Tip: run \`atomic storage index\` to index the rest of your history now, so later searches are faster; \`atomic storage index status\` shows coverage]\n`;
+			assert.ok(scanned.startsWith(scanNote), scanned);
+			const first = scanned.slice(scanNote.length);
 			assert.match(first, new RegExp(`^history://sessions/nul:${NEEDLE_SEQ}: the nul-needle entry$`, "m"));
 			await indexSessionHistory(store, "nul");
 			assert.equal(

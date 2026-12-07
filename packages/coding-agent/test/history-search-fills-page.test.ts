@@ -165,10 +165,34 @@ describe("history:// searches of one session fill their page", () => {
 		);
 	});
 
+	it("keeps the search index's note on a page that ends among one entry's matching lines", async () => {
+		const router = createHistoryRouter({ cwd: PROJECT, sessionStore: () => store });
+		// No 3 characters every match contains: the index can't narrow it, and the page says so.
+		const page = (await router.search!("history://sessions/many", { ...request(), pattern: "ne\\w{2}le" })) ?? "";
+		const lines = page.split("\n");
+		assert.ok(Buffer.byteLength(page) <= 40_000, `${Buffer.byteLength(page)} bytes`);
+		assert.match(lines[0]!, /continue with history:\/\/sessions\/many\?cursor=3\.\d+\]$/);
+		assert.equal(
+			lines[1],
+			"history://sessions/many:0: [the search index can't narrow this pattern, so this search scans every entry. Tip: include text of 3 or more characters that every match contains, so the index can narrow the search]",
+		);
+		assert.equal(lines[2], "history://sessions/many:1: first needle");
+		assert.match(lines.at(-1)!, /^history:\/\/sessions\/many:0: \[\+\d+ more in entry 3; read \S+ for them\]$/);
+	});
+
 	it("answers with the index exactly as a scan does", async () => {
 		assert.equal((await indexStoreHistory(store)).stopped, false);
-		for (const context of [0, 2])
-			assert.deepEqual(await searchAll(store, context), await searchAll(withoutIndex(store), context));
+		// A store with a search index keeps room on each page for a note about the index, so its pages can end a few
+		// lines sooner than a scan's: the lines they show, in order, are the same.
+		const shown = (pages: readonly string[]) =>
+			pages.flatMap((page) =>
+				page.split("\n").filter((line) => /^history:\/\/sessions\/many:[1-9]\d*[:-] /.test(line)),
+			);
+		for (const context of [0, 2]) {
+			const indexed = shown(await searchAll(store, context));
+			assert.ok(indexed.length >= 404, `${indexed.length} lines`);
+			assert.deepEqual(indexed, shown(await searchAll(withoutIndex(store), context)));
+		}
 	});
 
 	it("still shows at most 10 matches per session when it searches many sessions, and its note's URL shows the rest", async () => {
