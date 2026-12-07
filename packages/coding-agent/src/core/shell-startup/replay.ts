@@ -46,9 +46,13 @@ const BASH_REPLAYED_OPTIONS = new Set([
 /**
  * zsh options that describe how the shell was started or what its prompt does; a command's shell keeps its own. So does
  * `unset`: with the user's `NO_UNSET`, a command reading a variable that only the terminal set (unexported) would stop.
+ * And so do `xtrace` and `verbose`, as bash commands never get the startup files' `set -x`: replayed, they would trace
+ * the replay itself into every command's output.
  */
 const ZSH_KEPT_OPTIONS = new Set([
 	"unset",
+	"xtrace",
+	"verbose",
 	"interactive",
 	"login",
 	"monitor",
@@ -302,7 +306,8 @@ export function isPromptingAlias(value: string): boolean {
 			.trim()
 			.split(/\s+/)
 			.filter((word) => word !== "")
-			.map((word) => word.replace(/^\\/, "").replace(/^['"]|['"]$/g, ""));
+			// The word as the shell hands it on: quotes and backslashes go wherever they are (`r'm'` and `r\\m` run `rm`).
+			.map((word) => word.replace(/\\(.)|['"]/g, "$1"));
 		let at = 0;
 		while (at < words.length && COMMAND_PREFIX_WORD.test(words[at]!)) at++;
 		const command = words[at]?.split("/").pop();
@@ -633,7 +638,7 @@ export function replayDefinesCd(definitions: ShellDefinitions, runner: "bash" | 
 
 /** The file zsh sources: before each command when zsh runs commands, and before running one of the user's functions. */
 export function renderZshReplay(definitions: ShellDefinitions, options: { isolate: boolean }): string {
-	const lines = ["unalias -m '*' 2>/dev/null", "unalias -gm '*' 2>/dev/null", "unalias -sm '*' 2>/dev/null"];
+	const lines = ["unalias -m '*' 2>/dev/null", "unalias -sm '*' 2>/dev/null"];
 	for (const option of definitions.options) {
 		if (ZSH_KEPT_OPTIONS.has(option.name)) continue;
 		lines.push(`${option.on ? "setopt" : "unsetopt"} ${posixQuote(option.name)} 2>/dev/null`);

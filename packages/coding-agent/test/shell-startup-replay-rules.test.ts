@@ -112,6 +112,11 @@ describe("an alias that would make a command wait for an answer", () => {
 		"'rm' -i",
 		'"cp" -i',
 		"/bin/rm -i",
+		"r'm' -i",
+		'"r"m -i',
+		"r\\m -i",
+		"rm -'i'",
+		"cp '--interactive'",
 		"sudo rm -i",
 		"doas mv -i",
 		"env rm -i",
@@ -279,11 +284,14 @@ describe.runIf(bashOptions !== undefined && process.platform !== "win32")(
 
 describe.runIf(zshOptions !== undefined)("the user's zsh options a command gets", () => {
 	/**
-	 * Kept as the command's own zsh has them: how the shell was started and what its prompt does, and `unset`, since a
-	 * command reading a variable only the terminal set would stop with the user's `NO_UNSET`.
+	 * Kept as the command's own zsh has them: how the shell was started and what its prompt does; `unset`, since a
+	 * command reading a variable only the terminal set would stop with the user's `NO_UNSET`; and tracing, which would
+	 * trace the replay into every command's output.
 	 */
 	const kept = [
 		"unset",
+		"xtrace",
+		"verbose",
 		"interactive",
 		"login",
 		"monitor",

@@ -45,7 +45,7 @@ Each session also reads the startup files itself in these cases:
 Commands get the following definitions from your startup files:
 
 - **Aliases and functions:** every alias and function your startup files define, except aliases that would prompt (see [An alias would prompt or behaves differently than you expect](#an-alias-would-prompt-or-behaves-differently-than-you-expect)) and Tab completion's own functions, the ones `complete -F` names, when no other function or alias names them. Functions whose names start with `_` that no alias and no function without a leading `_` calls by name, such as completion and prompt helpers, are defined on their first call, unless they read the call stack (`FUNCNAME`, `caller`) or call a function that does; until then `type` and `declare -f` show a short stub for them. A function that reads the call stack and is reached only by a computed name (`"_${name}_helper"`) can see one extra frame on that first call.
-- **Shell options:** options that change how bash reads a command, such as `extglob`, `globstar`, or `nullglob`, and builtins turned off with `enable -n`. From zsh, every option your startup files change, except options about how the shell started, job control, and line editing.
+- **Shell options:** options that change how bash reads a command, such as `extglob`, `globstar`, or `nullglob`, and builtins turned off with `enable -n`. From zsh, every option your startup files change, except options about how the shell started, job control, line editing, and tracing (`xtrace`, `verbose`). bash commands don't get a `set -x` from your startup files either.
 - **`PATH`:** the directories your startup files put on `PATH` come first, followed by the directories already on the command's `PATH`, so Atomic's own tools stay reachable. In PowerShell, `PSModulePath` is merged the same way.
 - **Environment variables:** variables your startup files set, change, or remove, such as `NVM_DIR` or `JAVA_HOME`, so functions that need them work as in your terminal. On native Windows, the `bash` tool takes only `PATH` from Git Bash.
 - **Removed PowerShell aliases:** aliases and functions your profile removes stay removed, such as the built-in `curl` alias of Windows PowerShell 5.1.
@@ -201,7 +201,7 @@ Your shell starts reading its startup files during the first model turn that run
 
 ### An alias would prompt or behaves differently than you expect
 
-A command can't answer a prompt, so Atomic leaves out aliases that would ask: aliases that add `-i`, `-I`, or `--interactive` to `rm`, `cp`, `mv`, or `ln`, such as RHEL's `alias rm='rm -i'`, and aliases that run `read`. The first command of the session ends with one note that lists them:
+A command can't answer a prompt, so Atomic leaves out aliases that would ask: aliases that add `-i`, `-I`, or `--interactive` to `rm`, `cp`, `mv`, or `ln`, such as RHEL's `alias rm='rm -i'`, however the words are quoted (`r'm' -i` runs `rm -i` too), and aliases that run `read`. The first command of the session ends with one note that lists them:
 
 ```text
 Note: Atomic skipped these aliases from your bash startup files because they would prompt and commands can't answer: cp='cp -i', mv='mv -i', rm='rm -i'.
