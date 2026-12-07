@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import {
 	type Component,
 	getKeybindings,
-	mapSelectionRow,
 	setKeybindings,
 	stripTerminalSequences,
 	TuiAltScreen,
 } from "@bastani/atomic-tui";
+import { mapSelectionRow } from "@bastani/atomic-tui/dist/selection-rows/index.js";
 import { afterEach, beforeEach, describe, test } from "vitest";
 import { KeybindingsManager } from "../../packages/coding-agent/src/core/keybindings.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
