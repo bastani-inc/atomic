@@ -496,6 +496,34 @@ export function sameBackingFile(recorded: BackingFileStatStamp, live: BackingFil
 /** Waits before each retry of a rename Windows refused while another program still had the file open. */
 const WINDOWS_HELD_FILE_RETRY_DELAYS_MS = [100, 200, 500, 1_000, 2_000, 3_000] as const;
 
+/**
+ * How long after its first refusal a Windows detach is tried again while something Windows doesn't name holds the
+ * worktree, the same bound as a rename of a new file another program holds.
+ */
+const WINDOWS_UNNAMED_HOLDER_WAIT_MS = 7_000;
+
+/**
+ * Whether a try of a Windows detach that something Windows doesn't name holds, run as long as the last one
+ * (`lastRunMs`), still ends within `WINDOWS_UNNAMED_HOLDER_WAIT_MS` of the first refusal, `elapsedMs` ago.
+ */
+export function windowsUnnamedHolderTryFits(elapsedMs: number, lastRunMs: number): boolean {
+	return elapsedMs + lastRunMs <= WINDOWS_UNNAMED_HOLDER_WAIT_MS;
+}
+
+/**
+ * How long to wait before trying again a Windows detach that something Windows doesn't name holds, or `undefined` to
+ * refuse it: `retry` counts the tries again so far, `elapsedMs` is the time since the first refusal and `lastRunMs` how
+ * long the last try ran. The waits are those of a held rename, shortened so that the next try still fits
+ * ({@link windowsUnnamedHolderTryFits}); when even an immediate one wouldn't, the detach is refused.
+ */
+export function windowsUnnamedHolderRetryWait(retry: number, elapsedMs: number, lastRunMs: number): number | undefined {
+	if (!windowsUnnamedHolderTryFits(elapsedMs, lastRunMs)) return undefined;
+	return Math.min(
+		WINDOWS_HELD_FILE_RETRY_DELAYS_MS[Math.min(retry, WINDOWS_HELD_FILE_RETRY_DELAYS_MS.length - 1)]!,
+		WINDOWS_UNNAMED_HOLDER_WAIT_MS - elapsedMs - lastRunMs,
+	);
+}
+
 /** The errno of `error` or its cause when it says Windows refused a file another program has open, else `undefined`. */
 function windowsHeldFileCode(error: unknown): string | undefined {
 	for (let e: unknown = error, depth = 0; e !== undefined && e !== null && depth < 4; depth += 1) {
@@ -4043,7 +4071,29 @@ function createWindowsMountController(): SnapshotMountController {
 			};
 			let res: CommandResult;
 			try {
-				res = await runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force }), signal);
+				let lastRunMs = 0;
+				const detach = async (): Promise<CommandResult> => {
+					const startedAt = performance.now();
+					try {
+						return await runPsRaw(windowsUnmountImageScript(imagePath, mountPoint, { force }), signal);
+					} finally {
+						lastRunMs = performance.now() - startedAt;
+					}
+				};
+				res = await detach();
+				// Something Windows can't name, usually an antivirus scan or the search indexer reading a volume that was just
+				// written, can hold it for a few seconds: the detach is tried again for up to about 7 seconds after it was first
+				// refused, timed on a clock that changes to the time of day don't move (see windowsUnnamedHolderRetryWait),
+				// before it is refused. A program Windows names refuses it at once.
+				const refusedAt = performance.now();
+				for (let retry = 0; !force && res.exitCode === 3 && windowsHolders(res.stdout).length === 0; retry += 1) {
+					const wait = windowsUnnamedHolderRetryWait(retry, performance.now() - refusedAt, lastRunMs);
+					if (wait === undefined) break;
+					await sleepFor(wait, signal ? { signal } : undefined);
+					// A timer can wake late: no try starts once it no longer fits.
+					if (!windowsUnnamedHolderTryFits(performance.now() - refusedAt, lastRunMs)) break;
+					res = await detach();
+				}
 			} catch (error) {
 				restoreCwd();
 				throw error;

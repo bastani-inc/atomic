@@ -12,10 +12,12 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	assignWorktreeImageIdentity,
 	attachImageReadOnly,
+	windowsUnnamedHolderRetryWait,
+	windowsUnnamedHolderTryFits,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
 	createDefaultMountController,
@@ -37,6 +39,24 @@ import {
 	type WindowsStorageModel,
 	type WindowsStorageStandIn,
 } from "../helpers/windows-storage-stand-in.ts";
+
+/**
+ * A late timer: while `lateByMs` is set, the next wait doesn't sleep but moves the clock `performance.now()` reads ahead
+ * by what it asked for plus `lateByMs`, as a timer that wakes that much late does. Every other wait sleeps as usual.
+ */
+const lateTimer = vi.hoisted(() => ({ lateByMs: 0, clockAheadMs: 0 }));
+
+vi.mock("@bastani/atomic-timers", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
+	return {
+		...actual,
+		sleepFor: async (delayMs: number, options?: { readonly signal?: AbortSignal }) => {
+			if (lateTimer.lateByMs === 0) return await actual.sleepFor(delayMs, options);
+			lateTimer.clockAheadMs += delayMs + lateTimer.lateByMs;
+			lateTimer.lateByMs = 0;
+		},
+	};
+});
 
 // The built-in Windows controller runs here as it runs on Windows, except that `powershell.exe` is PowerShell 7 with a
 // stand-in for the storage commands (see the helper). Windows itself runs the elevated tests in
@@ -513,6 +533,7 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.equal(isUnnamedHolderRefusal(error), false);
 		assert.deepEqual(w.standIn.read().attached, [w.image]);
 		assert.deepEqual(folderPaths(w), [VOLUME, `${w.mountPoint}\\`]);
+		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "a program Windows names refuses the detach at once");
 	});
 
 	test("names at most eight programs that use the worktree", async () => {
@@ -529,24 +550,6 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 			error.message,
 			/using the folder: p0\.exe \(pid 100\), p1\.exe \(pid 101\), p2\.exe \(pid 102\), p3\.exe \(pid 103\), p4\.exe \(pid 104\), p5\.exe \(pid 105\), p6\.exe \(pid 106\), p7\.exe \(pid 107\)\. Stop them/u,
 		);
-	});
-
-	test("says what may use the worktree when Windows names no program", async () => {
-		const w = await attached((model) => {
-			model.lockFailures[LOCKED] = 3;
-		});
-
-		const error = await rejection(
-			w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
-		);
-
-		assert.ok(
-			error.message.startsWith(
-				`Windows can't detach the worktree image at "${w.mountPoint}" to save it, because programs are using the folder (a shell or editor whose current folder is inside it, or a program watching it). Stop them`,
-			),
-			error.message,
-		);
-		assert.equal(isUnnamedHolderRefusal(error), true);
 	});
 
 	test("detaches anyway when only the processes the caller lets go use the worktree, and reports them", async () => {
@@ -603,9 +606,46 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "no forced detach");
 	});
 
-	test("refuses when Windows names nobody, even with processes the caller lets go", async () => {
+	test("starts no try once a late timer wakes past the 7 seconds, though a try then would detach", async () => {
+		// The first detach finds the volume held; the next would detach it, but the wait before it wakes 7.2 s late.
 		const w = await attached((model) => {
-			model.lockFailures[LOCKED] = 6;
+			model.refusedDetaches[LOCKED] = 1;
+		});
+		const now = performance.now.bind(performance);
+		const clock = vi.spyOn(performance, "now").mockImplementation(() => now() + lateTimer.clockAheadMs);
+		lateTimer.lateByMs = 7_200;
+		try {
+			const error = await rejection(
+				w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+			);
+			assert.ok(isSnapshotError(error));
+			assert.equal(error.code, "busy");
+			assert.equal(isUnnamedHolderRefusal(error), true);
+		} finally {
+			clock.mockRestore();
+			lateTimer.lateByMs = 0;
+			lateTimer.clockAheadMs = 0;
+		}
+		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "no try after the late wake");
+		assert.deepEqual(w.standIn.read().attached, [w.image]);
+	}, 60_000);
+
+	test("detaches once something Windows doesn't name lets go of the worktree", async () => {
+		// As an antivirus scan or the search indexer holds a volume that was just written: the first detach finds it held.
+		const w = await attached((model) => {
+			model.refusedDetaches[LOCKED] = 1;
+		});
+
+		const outcome = await w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+
+		assert.equal(outcome, undefined);
+		assert.deepEqual(w.standIn.read().attached, []);
+		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 2, "the detach was tried again, once");
+	}, 60_000);
+
+	test("refuses when Windows names nobody until the retries run out, even with processes the caller lets go", async () => {
+		const w = await attached((model) => {
+			model.refusedDetaches[LOCKED] = -1;
 		});
 
 		const error = await rejection(
@@ -616,7 +656,16 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 				forceWhenOnlyHeldBy: [31],
 			}),
 		);
+		assert.ok(scriptsRun(w, "AtomicWorktreeVolume") > 1, "the detach was tried again");
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "busy");
 		assert.equal(isUnnamedHolderRefusal(error), true);
+		assert.ok(
+			error.message.startsWith(
+				`Windows can't detach the worktree image at "${w.mountPoint}" to save it, because programs are using the folder (a shell or editor whose current folder is inside it, or a program watching it). Stop them`,
+			),
+			error.message,
+		);
 
 		const none = await rejection(
 			w.controller.unmount({
@@ -629,7 +678,7 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.ok(isSnapshotError(none));
 		assert.equal(none.code, "busy");
 		assert.deepEqual(w.standIn.read().attached, [w.image]);
-	});
+	}, 60_000);
 
 	test("with force, detaches in one run although programs use the worktree, and reports them", async () => {
 		const w = await attached((model) => {
@@ -687,6 +736,43 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 	});
 });
 
+describe("when a Windows detach that something unnamed holds is tried again", () => {
+	test("waits as a held rename does, shortened so a try as long as the last one ends within 7 s of the first refusal", () => {
+		// [retry, ms since the first refusal, ms the last try ran] → ms to wait, or undefined to refuse.
+		for (const [retry, elapsedMs, lastRunMs, wait] of [
+			[0, 0, 300, 100],
+			[1, 400, 300, 200],
+			[5, 3_000, 300, 3_000],
+			[9, 3_000, 300, 3_000],
+			[2, 6_500, 300, 200],
+			[1, 6_700, 300, 0],
+			[0, 6_800, 300, undefined],
+			[0, 0, 7_001, undefined],
+			[0, 7_000, 0, 0],
+			[0, 7_001, 0, undefined],
+		] as const) {
+			assert.equal(
+				windowsUnnamedHolderRetryWait(retry, elapsedMs, lastRunMs),
+				wait,
+				`${retry}, ${elapsedMs}, ${lastRunMs}`,
+			);
+		}
+	});
+
+	test("starts a try only while one as long as the last ends within 7 s of the first refusal, also after a late timer", () => {
+		// [ms since the first refusal, ms the last try ran] → whether a try may start now.
+		for (const [elapsedMs, lastRunMs, fits] of [
+			[6_700, 300, true],
+			[6_701, 300, false],
+			[7_000, 0, true],
+			[7_200, 0, false],
+			[0, 7_001, false],
+		] as const) {
+			assert.equal(windowsUnnamedHolderTryFits(elapsedMs, lastRunMs), fits, `${elapsedMs}, ${lastRunMs}`);
+		}
+	});
+});
+
 controllerTest("the current folder of a process inside a worktree the Windows controller detaches", () => {
 	async function attachedFrom(): Promise<World & { readonly inside: string }> {
 		const w = world();
@@ -725,6 +811,7 @@ controllerTest("the current folder of a process inside a worktree the Windows co
 		const w = await attachedFrom();
 		w.standIn.update((model) => {
 			model.lockFailures[VOLUME.slice(0, -1)] = 3;
+			model.holders = ["40\teditor.exe"];
 		});
 
 		await rejection(w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }));
