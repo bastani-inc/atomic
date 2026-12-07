@@ -738,10 +738,10 @@ async function notAFolderOnTheWay(path: string, placedIn: string): Promise<Snaps
 /** Refuses unless `path` still names the file Atomic checked: the same device and inode, not a link to it. */
 async function assertStillNames(
 	path: string,
-	checked: { readonly dev: number; readonly ino: number },
+	checked: { readonly dev: bigint; readonly ino: bigint },
 	base: Pick<BlockdiffImageBaseRef, "baseId">,
 ): Promise<void> {
-	const named = await lstat(path).catch(() => undefined);
+	const named = await lstat(path, { bigint: true }).catch(() => undefined);
 	if (named === undefined || named.dev !== checked.dev || named.ino !== checked.ino) throw replacedOutput(path, base);
 }
 
@@ -791,14 +791,15 @@ async function holdsExactReadOnlyBase(
 		throw error;
 	}
 	try {
-		const st = await handle.stat();
-		const uid = typeof process.getuid === "function" ? process.getuid() : undefined;
+		const st = await handle.stat({ bigint: true });
+		const uid = typeof process.getuid === "function" ? BigInt(process.getuid()) : undefined;
 		const exact =
 			st.isFile() &&
 			// Its owner could make it writable again, so only this user's or root's copy counts.
-			(st.uid === uid || st.uid === 0) &&
-			(st.mode & 0o222) === 0 &&
-			st.size === base.imageBytes &&
+			(st.uid === uid || st.uid === 0n) &&
+			(st.mode & 0o222n) === 0n &&
+			Number.isSafeInteger(base.imageBytes) &&
+			st.size === BigInt(base.imageBytes) &&
 			(await sha256FdStreaming(handle.fd, signal)).sha256 === base.rawSha256;
 		if (!exact) throw notThisBase(output, base);
 		await assertStillNames(output, st, base);
@@ -828,7 +829,7 @@ async function writeVerifiedReadOnlyCopy(
 		await copyFile(source, staged, fsConstants.COPYFILE_FICLONE | fsConstants.COPYFILE_EXCL);
 		const handle = await open(staged, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
 		try {
-			const st = await handle.stat();
+			const st = await handle.stat({ bigint: true });
 			const copied = await sha256FdStreaming(handle.fd, signal);
 			if (!st.isFile() || copied.size !== base.imageBytes || copied.sha256 !== base.rawSha256) {
 				throw new SnapshotError({

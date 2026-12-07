@@ -7662,16 +7662,16 @@ function notMountedAdvice(context: SnapshotCheckpointContext): string {
  */
 export async function volumeMountFolder(path: string): Promise<string | undefined> {
 	let current = resolve(path);
-	let device: number | bigint;
+	let device: bigint;
 	try {
-		device = (await stat(current)).dev;
+		device = (await stat(current, { bigint: true })).dev;
 	} catch {
 		return undefined;
 	}
 	for (;;) {
 		const parent = dirname(current);
 		if (parent === current) return current;
-		const parentStats = await stat(parent).catch(() => undefined);
+		const parentStats = await stat(parent, { bigint: true }).catch(() => undefined);
 		if (parentStats === undefined || parentStats.dev !== device) return current;
 		current = parent;
 	}
