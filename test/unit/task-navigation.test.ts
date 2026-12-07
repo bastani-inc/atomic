@@ -34,7 +34,8 @@ test("list actions are namespaced without stealing global shortcuts (#5224)", ()
 	assert.deepEqual(keys.getKeys("app.tasks.open"), []);
 	assert.deepEqual(keys.getKeys("app.list.open"), ["enter", "right"]);
 	assert.deepEqual(keys.getKeys("app.list.stop"), ["x"]);
-	assert.deepEqual(keys.getKeys("app.tasks.input"), []);
+	// A letter only the /tasks list and detail read: typing it in the chat or a reply box types it.
+	assert.deepEqual(keys.getKeys("app.tasks.input"), ["i"]);
 	assert.deepEqual(keys.getKeys("app.tools.expand"), ["ctrl+o"]);
 	assert.deepEqual(keys.getKeys("app.exit"), ["ctrl+d"]);
 	assert.deepEqual(keys.getKeys("app.interrupt"), ["escape"]);

@@ -476,3 +476,43 @@ test("Ctrl+C during a picker-to-detail transition closes instead of reopening it
 		setKeybindings(previous);
 	}
 });
+
+test("a shell that takes input offers i on its row, its output and its detail; one without a terminal does not", async () => {
+	for (const takesInput of [true, false]) {
+		for (const view of ["list", "output", "detail"] as const) {
+			const sent: string[] = [];
+			const shell = taskRecord("shell", "command");
+			const h = await host((owner) => ({
+				...owner,
+				tasks: [shell],
+				backgroundTasks: [shell],
+				stdinAvailable: () => takesInput,
+				writeTaskInput: async (_id, text) => {
+					sent.push(text);
+					return { ok: true as const, value: { acceptedBytes: text.length + 1 } };
+				},
+				readTaskOutput: async () => ({ ok: true as const, value: { text: "output", omitted: false } }),
+			}));
+			try {
+				// Enter opens the shell's output; Space then Enter its detail page.
+				if (view === "output") await enter(h.inspector);
+				if (view === "detail") await peek(h.inspector);
+				const footer = h.lines().at(-1) ?? "";
+				assert.equal(footer.includes(" · i input · "), takesInput, `${view}: ${footer}`);
+				h.inspector.handleInput("i");
+				await flush();
+				assert.equal(
+					h.lines().join("\n").includes("Input to Task shell"),
+					takesInput,
+					`${view}: ${h.lines().join("\n")}`,
+				);
+				if (!takesInput) continue;
+				for (const key of "hello") h.inspector.handleInput(key);
+				await enter(h.inspector);
+				assert.deepEqual(sent, ["hello"], view);
+			} finally {
+				await h.dispose();
+			}
+		}
+	}
+});

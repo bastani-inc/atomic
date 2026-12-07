@@ -45,7 +45,10 @@ const APP_KEYBINDINGS = {
 	"app.history.search": { defaultKeys: "ctrl+r", description: "Search past prompts" },
 	"app.tools.expand": { defaultKeys: "ctrl+o", description: "Toggle tool output" },
 	"app.tasks.open": { defaultKeys: [], description: "Open task list" },
-	"app.tasks.input": { defaultKeys: [], description: "Input to selected task" },
+	"app.tasks.input": {
+		defaultKeys: "i",
+		description: "Type a line into the selected interactive (pty) shell in /tasks",
+	},
 	"app.tasks.openWaited": {
 		defaultKeys: "alt+w",
 		description: "Open the output of the shell a waiting subagent waits on",
