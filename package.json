@@ -21,7 +21,7 @@
     "generate:models": "npm --workspace=@bastani/atomic-ai run generate-models && npm --workspace=@bastani/atomic-ai run generate-decision-models",
     "hydrate:model-data": "npm --workspace=@bastani/atomic-ai run hydrate-model-data",
     "test": "npm run test:scripts && vitest --run && npm --workspaces --if-present run test",
-    "test:unit": "vitest --run --project unit",
+    "test:unit": "vitest --run --project unit --project unit-large-images",
     "test:integration": "vitest --run --project integration --project integration-ui-gate --project integration-packing",
     "test:ci-contracts": "vitest --run --project ci",
     "test:all": "npm run test:unit && npm run test:integration",

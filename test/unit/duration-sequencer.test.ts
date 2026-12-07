@@ -177,11 +177,12 @@ interface ShardedSuite {
 }
 
 const SHARDED_SUITES: readonly ShardedSuite[] = [
-	{ name: "unit", projects: ["unit"] },
+	{ name: "unit", projects: ["unit", "unit-large-images"] },
 	{ name: "integration", projects: ["integration", "integration-ui-gate", "integration-packing"] },
 	{ name: "coding-agent", root: "packages/coding-agent" },
 ];
 
+const UNIT = SHARDED_SUITES[0]!;
 const INTEGRATION = SHARDED_SUITES[1]!;
 const CODING_AGENT = SHARDED_SUITES[2]!;
 
@@ -318,6 +319,41 @@ test(
 			assert.deepEqual(
 				weights,
 				[...weights].sort((a, b) => b - a),
+			);
+		} finally {
+			await vitest.close();
+		}
+	},
+	REAL_VITEST_TIMEOUT_MS,
+);
+
+test(
+	"test:unit runs the unit file that writes gigabytes to the disk once, after every other file of its shard",
+	async () => {
+		const manifest = JSON.parse(await readText(join(repository, "package.json"))) as {
+			scripts: Record<string, string>;
+		};
+		const selected = [...(manifest.scripts["test:unit"] ?? "").matchAll(/--project[= ](\S+)/gu)].map(
+			(match) => match[1],
+		);
+		assert.deepEqual(selected, UNIT.projects, "test:unit selects the unit projects the sharding checks cover");
+		const { vitest, specifications } = await suiteSpecifications(UNIT, "1/1");
+		try {
+			const path = (specification: (typeof specifications)[number]) =>
+				relative(vitest.config.root, specification.moduleId).replaceAll("\\", "/");
+			const large = specifications.filter(
+				(specification) => path(specification) === "test/unit/snapshot-base-image-check.test.ts",
+			);
+			assert.equal(large.length, 1, "the 1 GiB image test runs exactly once");
+			const others = specifications.filter((specification) => specification !== large[0]);
+			assert.ok(others.length > 0);
+			// vitest starts a later group only once every file of the earlier groups has finished.
+			const latestOther = Math.max(
+				...others.map((specification) => specification.project.config.sequence.groupOrder),
+			);
+			assert.ok(
+				large[0]!.project.config.sequence.groupOrder > latestOther,
+				"the 1 GiB image test shares a group with other unit files, so it can run beside them",
 			);
 		} finally {
 			await vitest.close();
