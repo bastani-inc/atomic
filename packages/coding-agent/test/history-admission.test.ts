@@ -6,7 +6,7 @@ import { describe, it, vi } from "vitest";
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
 import { historySearchPlaces, runAsHistorySearch } from "../src/core/tools/history-admission.js";
 import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
-import { historyTaskDeadline } from "../src/core/tools/history-session.js";
+import { historyCallBound, historyTaskDeadline } from "../src/core/tools/history-session.js";
 import {
 	BACKGROUND_HISTORY_TIME_MS,
 	type HistoryTaskKind,
@@ -15,6 +15,7 @@ import {
 } from "../src/core/tools/history-tasks.js";
 import type { InternalResourceContext } from "../src/core/tools/resource-selectors.js";
 import { createSearchToolDefinition } from "../src/core/tools/search.js";
+import { BASE, header, PROJECT, random, randomSession } from "./history-indexer-stores.js";
 
 interface Started {
 	readonly name: string;
@@ -165,22 +166,23 @@ describe("history searches the process runs at once", () => {
 		);
 	});
 
-	it("ends a search that gets no place within its time limit as one past its limit, without running it", async () => {
+	it("ends a search that gets no place within its time limit as a search out of time, without a place", async () => {
 		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 		try {
 			const { started, call } = harness();
 			const places = historySearchPlaces();
 			for (let index = 0; index < places; index++) await call(`stuck${index}`);
-			const starved = await call("starved");
+			await call("starved");
 			await vi.advanceTimersByTimeAsync(BACKGROUND_HISTORY_TIME_MS - 1_000);
-			await call("later");
+			assert.ok(!started.some((each) => each.name === "starved"), "it waits while its time lasts");
 			await vi.advanceTimersByTimeAsync(1_000);
-			assert.match(
-				JSON.stringify((await starved.wait()).content),
-				/still running 120 seconds after it started, past its time limit/,
-			);
-			assert.ok(!started.some((each) => each.name === "starved"), "it never ran: nothing was searched for it");
+			const starved = started.find((each) => each.name === "starved");
+			assert.ok(starved, "it ended its wait when its time ran out");
+			assert.ok(starved.limitLeftMs <= 0, `it had ${starved.limitLeftMs} ms left, so it reads nothing`);
+			starved.finish();
 			// It took no place: the next search still waits for one.
+			await call("later");
+			await vi.advanceTimersByTimeAsync(20);
 			assert.ok(!started.some((each) => each.name === "later"), "every place is still taken");
 			for (const each of started) each.finish();
 			await vi.advanceTimersByTimeAsync(100);
@@ -322,7 +324,7 @@ describe("history searches the process runs at once", () => {
 		const asked = performance.now();
 		const direct = runAsHistorySearch(undefined, 60_000, async () => {
 			ran = true;
-			leftMs = (historyTaskDeadline.getStore() ?? Number.POSITIVE_INFINITY) - asked;
+			leftMs = (historyCallBound.getStore() ?? Number.POSITIVE_INFINITY) - asked;
 		});
 		await settle();
 		assert.equal(ran, false);
@@ -421,6 +423,69 @@ describe("history searches the process runs at once", () => {
 		);
 		assert.match(out ?? "", /the time budget ran out before this search started; continue with history:\/\/sessions/);
 		assert.equal(asked, 0, "no store was asked for");
+	});
+
+	it("gives back at once a place that comes after a search's limit ran out, before its wait's own timer", async () => {
+		const { started, call } = harness();
+		const places = historySearchPlaces();
+		for (let index = 0; index < places; index++) await call(`s${index}`);
+		let ran = false;
+		let leftMs = Number.POSITIVE_INFINITY;
+		const late = runAsHistorySearch(undefined, 50, async () => {
+			ran = true;
+			leftMs = (historyCallBound.getStore() ?? Number.POSITIVE_INFINITY) - performance.now();
+		});
+		// The limit runs out while the event loop is busy, so a place frees before the wait's timer can fire.
+		const busyUntil = performance.now() + 100;
+		while (performance.now() < busyUntil) {}
+		started[0]!.finish();
+		await late;
+		assert.ok(!ran || leftMs <= 0, `it ran with ${leftMs} ms left after its limit ran out`);
+		// The place it got went back: the next search takes it.
+		await call("next");
+		await settle();
+		assert.ok(
+			started.some((each) => each.name === "next"),
+			"the place it was given is free again",
+		);
+		for (const each of started) each.finish();
+		await settle();
+	});
+
+	it("keeps a router's own time budget when it is shorter than a search's limit from its call", async () => {
+		const store = new MemorySessionStore();
+		const next = random(5);
+		await store.create(header("slow", BASE), randomSession(next, "slow", 40, BASE));
+		const slow = new Proxy(store, {
+			get(target, key) {
+				const value = Reflect.get(target, key, target);
+				if (key === "readEntryRange")
+					return async (...args: unknown[]) => {
+						await new Promise((resolve) => setTimeout(resolve, 200));
+						return (value as (...a: unknown[]) => unknown).apply(target, args);
+					};
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const router = createHistoryRouter({
+			cwd: PROJECT,
+			sessionStore: () => slow,
+			budget: { timeMs: 20, timeLimitMs: 20 },
+		});
+		const request = {
+			pattern: "zzz-not-there",
+			ignoreCase: false,
+			literal: false,
+			contextBefore: 0,
+			contextAfter: 0,
+		};
+		const alone = await router.search!("history://sessions/slow", request);
+		// As a search run without the session's history tasks, with a limit far longer than the router's budget.
+		const bounded = await runAsHistorySearch(undefined, 60_000, async () =>
+			router.search!("history://sessions/slow", request),
+		);
+		assert.match(alone ?? "", /continue with/, "alone, the router's 20 ms run out on the slow store");
+		assert.match(bounded ?? "", /continue with/, "a later bound doesn't lengthen them");
 	});
 
 	it("lets reads start while every search place is taken", async () => {

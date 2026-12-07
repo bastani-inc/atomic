@@ -1,5 +1,5 @@
 import { setLongTimeout } from "@bastani/atomic-timers";
-import { historyTaskDeadline } from "./history-session.js";
+import { historyCallBound } from "./history-session.js";
 
 /**
  * How many history searches one Atomic process runs at once when it starts (#7111). Every running search shares the
@@ -159,9 +159,10 @@ export class HistorySearchOverdueError extends Error {
 /**
  * Runs `run` as a history search whose time limit, `limitMs`, runs from now: it waits for a place among the searches
  * the process runs at once ({@link admitHistorySearch}), and that wait counts toward its limit. Once it has its place,
- * `run` runs with what is left of the limit (`historyTaskDeadline`). A search that gets no place before its limit runs
- * out doesn't run: it ends at once with a {@link HistorySearchOverdueError}, as a search still running past its limit
- * does. A search that gets its place gives it back when it ends, however it ends. It also gives it back as soon as
+ * `run` runs with what is left of the limit as the most its history calls may take (`historyCallBound`). A search that
+ * gets no place before its limit runs out, or gets one only after, runs without a place and with no time left: each
+ * history URL it names reads nothing, not even which store holds it, and answers that its time ran out, with its
+ * `continue with` URL. A search that gets its place gives it back when it ends, however it ends. It also gives it back as soon as
  * `signal` aborts, or {@link HOLD_PAST_LIMIT_MS} past its limit, whether or not it has ended then, while fewer such
  * searches are still ending than the process lets run at once: a search stuck waiting on a store that stopped
  * answering then holds up no search behind it. Such a search ends for its caller then, with `signal`'s reason or a
@@ -178,7 +179,11 @@ export async function runAsHistorySearch<T>(
 	const stop = signal ?? new AbortController().signal;
 	const asked = performance.now();
 	const release = await admitHistorySearch(stop, limitMs);
-	if (release === undefined) throw new HistorySearchOverdueError(limitMs);
+	// A place can come after the limit ran out, from a search that ended just before the wait's own timer fired: it
+	// goes back at once, as if the timer had fired first.
+	if (release !== undefined && performance.now() >= asked + limitMs) release();
+	if (release === undefined || performance.now() >= asked + limitMs)
+		return await historyCallBound.run(asked + limitMs, run);
 	const admitted = performance.now();
 	const holdMs = limitMs + HOLD_PAST_LIMIT_MS;
 	return await new Promise<T>((resolve, reject) => {
@@ -200,7 +205,7 @@ export async function runAsHistorySearch<T>(
 		);
 		const ran = (async () => {
 			stop.throwIfAborted();
-			return await historyTaskDeadline.run(asked + limitMs, run);
+			return await historyCallBound.run(asked + limitMs, run);
 		})();
 		// A search that already ended for its caller drops what it finds; otherwise its result or failure is the caller's.
 		ran.then((value) => {

@@ -46,6 +46,7 @@ import {
 	HISTORY_TEXT_FORMAT,
 	type HistoryBudget,
 	HistoryCallBudget,
+	historyCallBound,
 	historyTaskDeadline,
 	isHistoryDeadlineError,
 	lineBytes,
@@ -724,8 +725,16 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 	const newBudget = (signal: AbortSignal | undefined, noteBytes?: number) => {
 		const deadline = historyTaskDeadline.getStore();
 		const timeMs = deadline === undefined ? undefined : Math.max(0, deadline - performance.now());
+		const budget = timeMs === undefined ? limits : { ...limits, timeMs, timeLimitMs: timeMs };
+		const bound = historyCallBound.getStore();
+		if (bound === undefined) return new HistoryCallBudget(budget, signal, noteBytes);
+		const leftMs = Math.max(0, bound - performance.now());
 		return new HistoryCallBudget(
-			timeMs === undefined ? limits : { ...limits, timeMs, timeLimitMs: timeMs },
+			{
+				...budget,
+				timeMs: Math.min(budget.timeMs, leftMs),
+				timeLimitMs: Math.min(budget.timeLimitMs ?? Number.POSITIVE_INFINITY, leftMs),
+			},
 			signal,
 			noteBytes,
 		);
@@ -1711,8 +1720,11 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				return render([note]);
 			};
 			// A call whose time ran out before this URL reads nothing, not even which store holds it.
-			const deadline = historyTaskDeadline.getStore();
-			if (deadline !== undefined && performance.now() >= deadline) return stopNote(OUT_OF_TIME_BEFORE_START);
+			const deadline = Math.min(
+				historyTaskDeadline.getStore() ?? Number.POSITIVE_INFINITY,
+				historyCallBound.getStore() ?? Number.POSITIVE_INFINITY,
+			);
+			if (performance.now() >= deadline) return stopNote(OUT_OF_TIME_BEFORE_START);
 			// Room for a note about the search index, which only storage with one adds (`searchIndexNote`), and only a
 			// search that reads entries.
 			const searched =
