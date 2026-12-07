@@ -1,7 +1,8 @@
 import { randomUUID } from "crypto";
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from "fs";
+import { mkdir, rm, writeFile } from "fs/promises";
 import { basename, dirname, join } from "path";
-import { renameWithRetry } from "./rename-retry.js";
+import { renameWithRetry, renameWithRetryAsync } from "./rename-retry.js";
 import {
   createLockFile,
   type HolderState,
@@ -30,6 +31,11 @@ export interface SocketReplacementLockOptions {
 export interface SocketReplacementLock {
   (): void;
   held(): boolean;
+  /**
+   * Releases the lock as the call does, with the directory renames that hand it on made off the caller's thread: for a
+   * broker that already serves its sessions. Settles once the lock is released (or was already).
+   */
+  releaseAsync(): Promise<void>;
 }
 
 export class SocketLockHolderUnknownError extends Error {
@@ -84,6 +90,31 @@ function removeDirectory(path: string): void {
   try {
     rmSync(path, { recursive: true, force: true });
   } catch {}
+}
+
+/** {@link createGeneration}, with its directory work off the caller's thread. */
+async function createGenerationAsync(lockPath: string, generation: number, record: string): Promise<boolean> {
+  const staging = join(dirname(lockPath), `${stagingPrefix(lockPath)}${ownIdentity()}-${randomUUID()}`);
+  try {
+    await mkdir(staging);
+    await writeFile(join(staging, "owner"), record);
+    await renameWithRetryAsync(staging, generationPath(lockPath, generation));
+    return true;
+  } catch {
+    await rm(staging, { recursive: true, force: true }).catch(() => {});
+    return false;
+  }
+}
+
+/** {@link removeGeneration}, with its directory work off the caller's thread. */
+async function removeGenerationAsync(lockPath: string, generation: number): Promise<void> {
+  const trash = join(dirname(lockPath), `${trashPrefix(lockPath)}${randomUUID()}`);
+  try {
+    await renameWithRetryAsync(generationPath(lockPath, generation), trash);
+  } catch {
+    return;
+  }
+  await rm(trash, { recursive: true, force: true }).catch(() => {});
 }
 
 function trashPrefix(lockPath: string): string {
@@ -257,5 +288,17 @@ export async function acquireSocketReplacementLock(
     if (!holdsGeneration()) return;
     if (createGeneration(lockPath, generation + 1, RELEASED)) removeGeneration(lockPath, generation);
   };
-  return Object.assign(release, { held });
+  let releasing: Promise<void> | undefined;
+  const releaseAsync = (): Promise<void> => {
+    if (releasing !== undefined) return releasing;
+    if (released) return Promise.resolve();
+    released = true;
+    releasing = (async () => {
+      removeFileIfUnchanged(lockPath, record);
+      if (!holdsGeneration()) return;
+      if (await createGenerationAsync(lockPath, generation + 1, RELEASED)) await removeGenerationAsync(lockPath, generation);
+    })().catch(() => {});
+    return releasing;
+  };
+  return Object.assign(release, { held, releaseAsync });
 }

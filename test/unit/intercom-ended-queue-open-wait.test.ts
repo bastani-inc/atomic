@@ -153,3 +153,86 @@ test("a test's longer open wait also holds while multi-node routing starts, so a
 	assert.equal(decided, true);
 	assert.equal(outcome.retired, true);
 });
+
+test("a broker that gives up on its store says the queue is kept in memory only once its retired marker is written", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	cleanups.push(() => {
+		vi.useRealTimers();
+	});
+	let markerWritten: () => void = () => {};
+	let retiring = false;
+	const queue = new DurableEndedQueue({
+		routingStarted: () => undefined,
+		storeCodeLoaded: () => Promise.resolve(),
+		openStore: async () => new Promise<never>(() => {}),
+		// The marker is written off the broker's thread; the disk takes its time.
+		retireStore: () => {
+			retiring = true;
+			return new Promise<void>((resolve) => {
+				markerWritten = resolve;
+			});
+		},
+		budget: new EndedChildWakeBudget(),
+		delivered: () => "unknown",
+		log: () => {},
+	});
+	cleanups.push(() => queue.close());
+	let decided = false;
+	void queue
+		.decide(() => {})
+		.then(() => {
+			decided = true;
+		});
+
+	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_OPEN_WAIT_MS);
+	assert.equal(retiring, true, "the store is given up after the open wait");
+	assert.equal(decided, false, "the sessions are not told their messages are in memory before the marker is written");
+	assert.equal(queue.holds("released-child-1"), true, "sends that may target a subagent still wait meanwhile");
+	markerWritten();
+	await vi.advanceTimersByTimeAsync(0);
+	assert.equal(decided, true);
+	assert.equal(queue.durable, false);
+	assert.equal(queue.holds("released-child-1"), false);
+});
+
+test("a store that opens while the broker writes the marker that gives it up is closed, not used", async () => {
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	cleanups.push(() => {
+		vi.useRealTimers();
+	});
+	let markerWritten: () => void = () => {};
+	let opened: (store: EndedChildQueueStore) => void = () => {};
+	let closed = false;
+	const late = {
+		id: "late-store",
+		close: async () => {
+			closed = true;
+		},
+	} as unknown as EndedChildQueueStore;
+	const queue = new DurableEndedQueue({
+		routingStarted: () => undefined,
+		storeCodeLoaded: () => Promise.resolve(),
+		openStore: async () =>
+			new Promise<EndedChildQueueStore>((resolve) => {
+				opened = resolve;
+			}),
+		retireStore: () =>
+			new Promise<void>((resolve) => {
+				markerWritten = resolve;
+			}),
+		budget: new EndedChildWakeBudget(),
+		delivered: () => "unknown",
+		log: () => {},
+	});
+	cleanups.push(() => queue.close());
+	const decided = queue.decide(() => assert.fail("a store given up is never restored from"));
+
+	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_OPEN_WAIT_MS);
+	opened(late);
+	await vi.advanceTimersByTimeAsync(0);
+	markerWritten();
+	await decided;
+	assert.equal(closed, true, "the store that opened too late is closed");
+	assert.equal(queue.durable, false);
+	assert.notEqual(queue.storeId, "late-store");
+});

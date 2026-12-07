@@ -5,7 +5,7 @@ import "./bounded-stderr-install.js";
 import "./announce-on-import.js";
 import net from "net";
 import { chmodSync, existsSync, writeFileSync, unlinkSync, mkdirSync, readFileSync, rmSync } from "fs";
-import { access } from "fs/promises";
+import { access, writeFile } from "fs/promises";
 import { hostname } from "os";
 import { dirname } from "path";
 import { createHash, randomUUID } from "crypto";
@@ -533,6 +533,9 @@ class IntercomBroker {
   private shuttingDown = false;
   /** Held from before this broker writes its pid file until it listens or gives up starting. */
   private releaseStartupLock: () => void = () => {};
+  private releaseStartupLockAsync: () => Promise<void> = async () => {};
+  /** Settles once the lock taken to start is released after the broker listens. */
+  private startupLockReleased: Promise<void> = Promise.resolve();
   private holdsStartupLock: () => boolean = () => false;
 
   constructor() {
@@ -590,6 +593,7 @@ class IntercomBroker {
       process.exit(1);
     }
     this.releaseStartupLock = startupLock;
+    this.releaseStartupLockAsync = startupLock.releaseAsync;
     this.holdsStartupLock = startupLock.held;
     // Read again under the lock: a broker that started meanwhile may have recorded a socket of its own.
     SOCKET_PATH = BROKER_SOCKET_PATH_OVERRIDE ?? getBrokerSocketPath();
@@ -633,7 +637,9 @@ class IntercomBroker {
         }
         this.boundSocketIdentity = identity;
       }
-      this.releaseStartupLock();
+      // Released off the broker's thread: it already serves its sessions, and handing the lock on renames directories,
+      // which a busy disk can make slow. Shutdown waits for it before it takes the lock again.
+      this.startupLockReleased = this.releaseStartupLockAsync();
       // The pid file takes over from the start-up announcement the moment the broker answers.
       retractBrokerStartAnnouncement();
       console.log(`Intercom broker started (pid: ${process.pid})`);
@@ -2688,13 +2694,14 @@ class IntercomBroker {
 
   /**
    * Durable wake queue: this broker keeps the queue in memory and names itself as what keeps it, so its sessions are
-   * told what an earlier broker's store kept was lost; the next broker that opens the store drops it.
+   * told what an earlier broker's store kept was lost; the next broker that opens the store drops it. Written off the
+   * broker's thread; the sessions are told once it is.
    */
-  private retireEndedQueueStore(): void {
+  private async retireEndedQueueStore(): Promise<void> {
     // A directory removed while this broker ran held nothing to retire, and one created since is another broker's.
     if (!this.holdsIntercomDirectory()) return;
     try {
-      writeFileSync(this.endedQueueRetiredMarker(), "retired\n", { mode: 0o600 });
+      await writeFile(this.endedQueueRetiredMarker(), "retired\n", { mode: 0o600 });
     } catch (error) {
       console.error(
         `Intercom broker could not mark its store of messages for subagents that ended as retired: ${error instanceof Error ? error.message : String(error)}`,
@@ -3546,6 +3553,8 @@ class IntercomBroker {
     // Node unlinks a Unix socket path on server.close() even after a successor rebound that path. The close happens
     // only under the socket lock every starting broker holds until it listens, and only while the pid file and the
     // socket inode are still this broker's (#5040); otherwise process.exit closes the fd without unlinking the path.
+    // The lock this broker took to start is handed on first, so it never waits for itself.
+    await this.startupLockReleased;
     const release = await acquireSocketLockWithin(SHUTDOWN_CLOSE_BOUND_MS);
     const ownsRuntime = this.readPidFile() === process.pid;
     this.unlinkRuntimeFilesIfOwned();

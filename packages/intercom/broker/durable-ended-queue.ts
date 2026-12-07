@@ -119,9 +119,10 @@ export interface DurableEndedQueueHost {
 	readonly storeCodeLoaded?: () => Promise<unknown> | undefined;
 	/**
 	 * This broker keeps the queue in memory although a store may hold messages: its sessions are told those were lost, so
-	 * the next broker that opens the store must drop them rather than deliver them.
+	 * the next broker that opens the store must drop them rather than deliver them. The sessions are told only once what
+	 * this returns has settled, so the marker the next broker reads is written first, off the broker's thread.
 	 */
-	readonly retireStore: () => void;
+	readonly retireStore: () => void | Promise<void>;
 	readonly budget: EndedChildWakeBudget;
 	/**
 	 * What the delivered-message authority knows of this message: its recipient confirmed it (`delivered`), or it was
@@ -395,15 +396,31 @@ export class DurableEndedQueue {
 			}
 		};
 		const timers: ReturnType<typeof setTimeout>[] = [];
+		// Set once the store is given up: a store that opens while the marker saying so is written is too late, as one that
+		// opens after this broker told its sessions.
+		let retiring = false;
+		const retire = (): void => {
+			retiring = true;
+			let written: Promise<void>;
+			try {
+				written = Promise.resolve(this.host.retireStore());
+			} catch (error) {
+				written = Promise.reject(error);
+			}
+			void written
+				.catch(() => {})
+				.finally(() => {
+					transitionToReady();
+					resolveDecided();
+				});
+		};
 		const wait = (ms: number) => {
 			const timer = setTimeout(() => {
-				if (this.restoreState.phase !== "deciding") return;
+				if (this.restoreState.phase !== "deciding" || retiring) return;
 				this.host.log(
 					`Intercom broker keeps messages for subagents that ended in memory only: their store did not open within ${ms} ms`,
 				);
-				this.host.retireStore();
-				transitionToReady();
-				resolveDecided();
+				retire();
 			}, ms);
 			timer.unref();
 			timers.push(timer);
@@ -427,17 +444,15 @@ export class DurableEndedQueue {
 					`Intercom broker keeps messages for subagents that ended in memory only: ${error instanceof Error ? error.message : String(error)}`,
 				);
 			}
-			if (this.restoreState.phase !== "deciding") {
-				// Too late: this broker already told its sessions their messages are kept in memory.
+			if (this.restoreState.phase !== "deciding" || retiring) {
+				// Too late: this broker already told its sessions their messages are kept in memory, or is telling them.
 				await store?.close().catch(() => {});
 				return;
 			}
 			for (const timer of timers) clearTimeout(timer);
 			this.store = store;
 			if (store === undefined) {
-				this.host.retireStore();
-				transitionToReady();
-				resolveDecided();
+				retire();
 				return;
 			}
 			this.journalBudget(store);
