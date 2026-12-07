@@ -219,6 +219,7 @@ async function runLoop(
 			}
 
 			// Process prepared and queued messages before the next assistant response.
+			let taken = pendingMessages.length;
 			for (const message of declareToolChanges(currentContext, [...preparedMessages, ...pendingMessages])) {
 				await emit({ type: "message_start", message });
 				await emit({ type: "message_end", message });
@@ -227,26 +228,43 @@ async function runLoop(
 			}
 			pendingMessages = [];
 
-			const requestUpdate = await config.prepareRequest?.(
-				{
-					context: currentContext,
-					model: config.model,
-					thinkingLevel: config.reasoning ?? "off",
-				},
-				signal,
-			);
-			if (requestUpdate) {
-				currentContext = requestUpdate.context ?? currentContext;
-				config = {
-					...config,
-					model: requestUpdate.model ?? config.model,
-					reasoning:
-						requestUpdate.thinkingLevel === undefined
-							? config.reasoning
-							: requestUpdate.thinkingLevel === "off"
-								? undefined
-								: requestUpdate.thinkingLevel,
-				};
+			const prepareRequest = async (again: boolean) => {
+				const requestUpdate = await config.prepareRequest?.(
+					{
+						context: currentContext,
+						model: config.model,
+						thinkingLevel: config.reasoning ?? "off",
+						...(again ? { again } : {}),
+					},
+					signal,
+				);
+				if (requestUpdate) {
+					currentContext = requestUpdate.context ?? currentContext;
+					config = {
+						...config,
+						model: requestUpdate.model ?? config.model,
+						reasoning:
+							requestUpdate.thinkingLevel === undefined
+								? config.reasoning
+								: requestUpdate.thinkingLevel === "off"
+									? undefined
+									: requestUpdate.thinkingLevel,
+					};
+				}
+			};
+			await prepareRequest(false);
+			// Steering accepted while the request was prepared joins it, rather than missing it for the next boundary.
+			for (let pass = 0; pass < LATE_STEERING_PASSES && config.getSteeringMessagesBeforeRequest; pass++) {
+				const late = await config.getSteeringMessagesBeforeRequest(taken);
+				if (late.length === 0) break;
+				for (const message of declareToolChanges(currentContext, late)) {
+					await emit({ type: "message_start", message });
+					await emit({ type: "message_end", message });
+					currentContext.messages.push(message);
+					newMessages.push(message);
+				}
+				taken += late.length;
+				await prepareRequest(true);
 			}
 
 			// Stream assistant response
@@ -381,6 +399,9 @@ function declareToolChanges(context: AgentContext, pendingMessages: AgentMessage
 }
 
 const NO_CHANGES: ToolStateChanges = { toolsAdded: [], toolsRemoved: [] };
+
+/** How many times a request takes steering queued while it was prepared, preparing it again each time. */
+const LATE_STEERING_PASSES = 3;
 
 /** Copy a system message with its tool fields replaced by `changes`; empty lists omit the field. */
 function withToolChanges(message: SystemMessage, { toolsAdded, toolsRemoved }: ToolStateChanges): SystemMessage {

@@ -63,6 +63,19 @@ afterEach(async () => {
 });
 
 /** The scripted world: a supervisor on `main`, a child whose `primary` model is missing and whose fallback answers. */
+/**
+ * The text of the newest user message since the last answer that `pattern` matches, or "": a notice queued while the
+ * request was prepared joins that request after the prompt it answers.
+ */
+function newestPrompt(messages: Parameters<FauxResponseFactory>[0]["messages"], pattern: RegExp): string {
+	for (let index = messages.length - 1; index >= 0 && messages[index]!.role !== "assistant"; index--) {
+		const message = messages[index]!;
+		if (message.role === "user" && pattern.test(JSON.stringify(message.content)))
+			return JSON.stringify(message.content);
+	}
+	return "";
+}
+
 async function supervisor() {
 	initTheme("dark");
 	// Real child sessions, not the scripted stand-in tests otherwise get.
@@ -112,8 +125,7 @@ async function supervisor() {
 			await (resumed ? gates.resumed : gates.backup).promise;
 			return fauxAssistantMessage(resumed ? "resumed" : "done");
 		}
-		const last = context.messages.at(-1);
-		const prompt = last?.role === "user" ? JSON.stringify(last.content) : "";
+		const prompt = newestPrompt(context.messages, /LAUNCH|RESUME/);
 		if (prompt.includes("LAUNCH"))
 			return fauxAssistantMessage(
 				[

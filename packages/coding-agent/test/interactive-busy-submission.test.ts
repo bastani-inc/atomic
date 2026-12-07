@@ -21,7 +21,7 @@ import {
 	sleep,
 	waitFor,
 } from "./helpers/busy-submission-rig.ts";
-import { getAssistantTexts, getUserTexts } from "./suite/harness.ts";
+import { getAssistantTexts, getMessageText, getUserTexts } from "./suite/harness.ts";
 
 function isShownOnceAsQueued(host: Rig["host"], text: string): boolean {
 	const pendingLines = host.pendingMessagesContainer.render(200).filter((line) => line.includes(text));
@@ -588,7 +588,7 @@ describe.each(["quiet", "loaded"] as const)("isolated host, %s process", (load) 
 				await holdFirstReply();
 				return fauxAssistantMessage("first answer");
 			},
-			fauxAssistantMessage("answer to the typed message"),
+			fauxAssistantMessage("second answer"),
 		]);
 		const pair = rig.pair;
 		assert.ok(pair);
@@ -609,10 +609,17 @@ describe.each(["quiet", "loaded"] as const)("isolated host, %s process", (load) 
 		);
 		turnStart.release.resolve();
 		firstReply.release.resolve();
-		await waitFor("the typed message to be answered", () =>
-			getAssistantTexts(rig.engine).includes("answer to the typed message"),
-		);
+		await waitFor("the typed message to be answered", () => getAssistantTexts(rig.engine).includes("first answer"));
 
+		// Typed while the first request was prepared, the message goes in that request, answered with the prompt.
+		assert.deepEqual(
+			rig.engine.session.messages.flatMap((message) =>
+				message.role === "user" || message.role === "assistant"
+					? [`${message.role}:${getMessageText(message)}`]
+					: [],
+			),
+			["user:P1", "user:M-stale", "assistant:first answer"],
+		);
 		assert.equal(countOf(getUserTexts(rig.engine), "M-stale"), 1, "the typed message was not delivered exactly once");
 		assert.deepEqual(rig.host.notices, [], "the busy engine rejected the message");
 	});

@@ -137,6 +137,8 @@ export function refreshContext(this: AgentSession): void {
 /** Route every provider request through the canonical session projection. */
 export function _installAgentRequestProjection(this: AgentSession): void {
 	const previousPrepareRequest = this.agent.prepareRequest;
+	/** Whether the request being prepared keeps a caller's complete replacement context. */
+	let callerReplaced = false;
 	this.agent.prepareRequest = async (request, signal) => {
 		// Session listeners persist messages asynchronously; the projection is canonical
 		// only once every queued event has been applied to the session manager. The whole
@@ -148,10 +150,12 @@ export function _installAgentRequestProjection(this: AgentSession): void {
 		// #4226: a run with a message that could not be saved sends no further request.
 		const stop = persistenceStopError(this);
 		if (stop) throw stop;
-		// Atomic honors a caller's complete replacement context from prepareNextTurnWithContext
-		// for exactly the request it prepared.
-		const callerReplaced = this._callerReplacedNextRequestContext;
-		this._callerReplacedNextRequestContext = false;
+		// Atomic honors a caller's complete replacement context from prepareNextTurnWithContext for exactly the request
+		// it prepared, also when steering joins that request and it is prepared again.
+		if (request.again !== true) {
+			callerReplaced = this._callerReplacedNextRequestContext;
+			this._callerReplacedNextRequestContext = false;
+		}
 		const canonicalContext = {
 			...request.context,
 			messages: callerReplaced ? request.context.messages : this._projectFinalizedMessages(),
