@@ -136,8 +136,10 @@ for (const { tool, args } of questions) {
 		scheduleReleasedReplyTimeouts(dispatcher, wakeKey, waitingOn);
 		forwardDetachedResults(dispatcher, wakeKey, [call], waitingOn);
 		await harness.session.dispose();
-		await call.result;
+		const outcome = await call.result;
 
+		// The supervisor already has the question, so the sender's call ends as handed over, never as an error.
+		assert.equal(outcome.isError, false, JSON.stringify(outcome));
 		assert.equal(await drained(dispatcher), 0);
 		assert.deepEqual(wakes, [], "nothing woke the child before its supervisor answered");
 		assert.equal(dispatcher.stats().scheduled, 1, "the question's deadline still waits");
