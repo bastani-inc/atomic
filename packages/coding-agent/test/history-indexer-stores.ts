@@ -161,3 +161,27 @@ export async function coverageOf(store: SessionStore, id: string) {
 }
 
 export const WIDE_BUDGET = { bytes: 8_000_000, rows: 50_000_000, timeMs: 120_000 };
+
+/**
+ * A search's output without the lines about the search index, which only storage with an index adds: why it can't
+ * narrow a pattern, or how many entries it scanned that the index doesn't cover yet.
+ */
+export function withoutIndexNotes(output: string): string {
+	return output
+		.split("\n")
+		.filter(
+			(line) => !/^history:\/\/sessions\/[^:\s]+:0: \[(?:the search index can't|this search scanned)/.test(line),
+		)
+		.join("\n");
+}
+
+/** The same store without its search index: every search scans every entry. */
+export function withoutIndex(store: SessionStore): SessionStore {
+	return new Proxy(store, {
+		get(target, key) {
+			if (key === "searchIndex") return undefined;
+			const value = Reflect.get(target, key, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
+}
