@@ -443,10 +443,14 @@ describe("save in progress marker", () => {
 			{ ...valid, generation: "4" },
 			{ ...valid, snapshotId: "" },
 			{ ...valid, snapshotId: 4 },
+			// A list that reads like the right value as text.
+			{ ...valid, snapshotId: ["snap-4"] },
 			{ ...valid, manifestSha256: "" },
 			{ ...valid, manifestSha256: "A".repeat(64) },
+			{ ...valid, manifestSha256: [valid.manifestSha256] },
 			{ ...valid, baseId: null },
 			{ ...valid, baseRawSha256: "short" },
+			{ ...valid, baseRawSha256: [valid.baseRawSha256] },
 			{ ...valid, imagePath: 1 },
 		]) {
 			writeRawFile(pendingSaveMarkerPath(stateDir), JSON.stringify(variant));

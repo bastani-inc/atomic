@@ -1,0 +1,723 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, test } from "vitest";
+import {
+	windowsAttachReadOnlyScript,
+	windowsCreateImageScript,
+	windowsDetachReadOnlyScript,
+	windowsMountImageScript,
+	windowsPrepareMountPointScript,
+	windowsUnmountImageScript,
+	windowsVerifyMountScript,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import {
+	createWindowsStorageStandIn,
+	emptyModel,
+	imageDisk,
+	pwshExecutable,
+	STAND_IN_SID,
+	type WindowsStorageModel,
+	type WindowsStorageStandIn,
+} from "../helpers/windows-storage-stand-in.ts";
+
+// The Windows scripts run unchanged under PowerShell 7 against a stand-in for the storage commands, so these checks run
+// on every operating system that has `pwsh`, elevated or not; the elevated Windows tests in snapshot-platform-images run
+// the scripts against Windows itself.
+function pwshTest(title: string, body: () => void): void {
+	if (pwshExecutable === undefined) describe.skip(`${title} (skipped: PowerShell 7, pwsh, isn't on PATH)`, body);
+	else describe(title, body);
+}
+
+const IMG = "C:\\atomic\\images\\wt.vhdx";
+const MP = "C:\\src\\repo";
+const MP_SLASH = "C:\\src\\repo\\";
+const OUR_VOLUME = "\\\\?\\Volume{11111111-aaaa-bbbb-cccc-000000000001}\\";
+const OTHER_VOLUME = "\\\\?\\Volume{22222222-aaaa-bbbb-cccc-000000000002}\\";
+
+const standIns: WindowsStorageStandIn[] = [];
+
+afterEach(() => {
+	for (const standIn of standIns.splice(0)) standIn.dispose();
+});
+
+function standInWith(change: (model: WindowsStorageModel) => void = () => {}): WindowsStorageStandIn {
+	const model = emptyModel();
+	change(model);
+	const standIn = createWindowsStorageStandIn(model);
+	standIns.push(standIn);
+	return standIn;
+}
+
+/** The model with this worktree's image known (detached) as disk 3, data partition `{P3}`. */
+function withImage(model: WindowsStorageModel): void {
+	model.images[IMG] = 3;
+	model.disks.push(imageDisk(3, IMG, "{P3}", OUR_VOLUME));
+}
+
+function lines(stdout: string): string[] {
+	return stdout.split(/\r?\n/u).filter((line) => line.length > 0);
+}
+
+function accessPaths(standIn: WindowsStorageStandIn, disk: number, partition = 2): string[] {
+	const found = standIn.read().disks.find((d) => d.Number === disk);
+	return found?.partitions.find((p) => p.PartitionNumber === partition)?.AccessPaths ?? [];
+}
+
+pwshTest("the Windows script that creates a worktree image", () => {
+	test("stops with NOTADMIN and exit 9 before touching anything when it doesn't run elevated", () => {
+		const standIn = standInWith((model) => {
+			model.admin = false;
+		});
+		const res = standIn.run(windowsCreateImageScript(IMG, 1024));
+		assert.equal(res.exitCode, 9);
+		assert.deepEqual(lines(res.stdout), ["NOTADMIN"]);
+		assert.deepEqual(standIn.calls(), []);
+	});
+
+	test("asks diskpart for an expandable GPT disk with one quick-formatted NTFS partition, sized in whole MiB", () => {
+		const standIn = standInWith();
+		const image = join(standIn.dir, "wt.vhdx");
+		const res = standIn.run(windowsCreateImageScript(image, 100 * 1024 * 1024 + 1));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(standIn.callsTo("diskpart.exe"), [
+			[
+				[
+					`create vdisk file="${image}" maximum=101 type=expandable`,
+					`select vdisk file="${image}"`,
+					"attach vdisk",
+					"convert gpt",
+					"create partition primary",
+					"format fs=ntfs quick label=AtomicWorktree",
+					"detach vdisk",
+				].join(" | "),
+			],
+		]);
+	});
+
+	test("never asks for an image smaller than 16 MiB", () => {
+		const standIn = standInWith();
+		const image = join(standIn.dir, "wt.vhdx");
+		standIn.run(windowsCreateImageScript(image, 1));
+		const [[script = ""] = []] = standIn.callsTo("diskpart.exe");
+		assert.match(script, / maximum=16 type=expandable \|/u);
+	});
+
+	test("detaches and deletes an image left at the path before creating the new one", () => {
+		const standIn = standInWith();
+		const image = join(standIn.dir, "wt.vhdx");
+		writeFileSync(image, "left over");
+		const res = standIn.run(windowsCreateImageScript(image, 1024));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.equal(existsSync(image), false, "the old image file is removed");
+		const order = standIn.calls().map(([name]) => name);
+		assert.ok(order.indexOf("Dismount-DiskImage") < order.indexOf("diskpart.exe"));
+	});
+
+	test("a diskpart failure stops the script with diskpart's exit code and output, and the temporary script file is removed", () => {
+		const standIn = standInWith((model) => {
+			model.diskpartExit = 2;
+			model.diskpartOutput = "  Virtual Disk Service error: the file exists.  ";
+		});
+		const temp = join(standIn.dir, "temp");
+		mkdirSync(temp);
+		const image = join(standIn.dir, "wt.vhdx");
+		const res = standIn.run(windowsCreateImageScript(image, 1024), { TMPDIR: `${temp}/` });
+		assert.notEqual(res.exitCode, 0);
+		assert.match(res.stderr, /diskpart failed \(exit 2\): Virtual Disk Service error: the file exists\./u);
+		assert.deepEqual(readdirSync(temp), [], "the diskpart script file is deleted");
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[image]], "whatever diskpart attached is detached");
+	});
+});
+
+pwshTest("the Windows script that detaches a worktree image", () => {
+	test("does nothing when the image file doesn't exist yet", () => {
+		const standIn = standInWith();
+		const res = standIn.run(windowsUnmountImageScript(join(standIn.dir, "missing.vhdx"), MP));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(standIn.calls(), []);
+	});
+
+	test("does nothing when the image isn't attached", () => {
+		const standIn = standInWith();
+		const image = join(standIn.dir, "wt.vhdx");
+		writeFileSync(image, "");
+		standIn.update((model) => {
+			model.images[image] = 3;
+			model.disks.push(imageDisk(3, image, "{P3}", OUR_VOLUME));
+		});
+		const res = standIn.run(windowsUnmountImageScript(image, MP));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), []);
+	});
+
+	function attachedAtFolder(change: (model: WindowsStorageModel, image: string) => void = () => {}) {
+		const standIn = standInWith();
+		const image = join(standIn.dir, "wt.vhdx");
+		writeFileSync(image, "");
+		standIn.update((model) => {
+			model.images[image] = 3;
+			const disk = imageDisk(3, image, "{P3}", OUR_VOLUME);
+			disk.partitions[1]?.AccessPaths.push(MP_SLASH, "C:\\elsewhere\\");
+			model.disks.push(disk);
+			model.attached.push(image);
+			change(model, image);
+		});
+		return { standIn, image };
+	}
+
+	test("locks the volume, removes only this folder's path and detaches, then releases the lock", () => {
+		const { standIn, image } = attachedAtFolder();
+		const res = standIn.run(windowsUnmountImageScript(image, MP));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(standIn.callsTo("AtomicWorktreeVolume.LockAndDismount"), [[OUR_VOLUME.slice(0, -1)]]);
+		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), [["3", "2", MP_SLASH]]);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[image]]);
+		const order = standIn.calls().map(([name]) => name);
+		assert.ok(order.indexOf("Dismount-DiskImage") < order.indexOf("FakeVolumeLock.Dispose"));
+		assert.deepEqual(standIn.read().attached, []);
+	});
+
+	test("treats a folder given with its trailing backslash the same", () => {
+		const { standIn, image } = attachedAtFolder();
+		const res = standIn.run(windowsUnmountImageScript(image, MP_SLASH));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), [["3", "2", MP_SLASH]]);
+	});
+
+	test("refuses with exit 3 and the programs found, detaching nothing, when the volume stays in use after three tries", () => {
+		const { standIn, image } = attachedAtFolder((model) => {
+			model.lockFailures[OUR_VOLUME.slice(0, -1)] = 3;
+			model.processes = [
+				{ ProcessId: 41, Name: "node.exe", ExecutablePath: "C:\\SRC\\REPO\\node_modules\\.bin\\node.exe" },
+				{ ProcessId: 42, Name: "code.exe", ExecutablePath: "C:\\Program Files\\Code\\code.exe" },
+				{ ProcessId: 43, Name: "nopath.exe", ExecutablePath: "" },
+			];
+			model.holders = ["7\tsearchindexer.exe", "41\tnode.exe"];
+		});
+		const res = standIn.run(windowsUnmountImageScript(image, MP));
+		assert.equal(res.exitCode, 3);
+		assert.deepEqual(lines(res.stdout), ["HOLDER\t41\tnode.exe", "HOLDER\t7\tsearchindexer.exe"]);
+		assert.equal(standIn.callsTo("AtomicWorktreeVolume.LockAndDismount").length, 3);
+		assert.deepEqual(standIn.callsTo("AtomicWorktreeVolume.RecentFiles"), [[MP, "1000"]]);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), []);
+		assert.deepEqual(standIn.read().attached, [image]);
+	});
+
+	test("detaches when the volume locks on a later try", () => {
+		const { standIn, image } = attachedAtFolder((model) => {
+			model.lockFailures[OUR_VOLUME.slice(0, -1)] = 2;
+		});
+		const res = standIn.run(windowsUnmountImageScript(image, MP));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.equal(standIn.callsTo("AtomicWorktreeVolume.LockAndDismount").length, 3);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[image]]);
+	});
+
+	test("with force, tries the lock once, names the programs and detaches anyway", () => {
+		const { standIn, image } = attachedAtFolder((model) => {
+			model.lockFailures[OUR_VOLUME.slice(0, -1)] = 1;
+			model.holders = ["7\tsearchindexer.exe"];
+		});
+		const res = standIn.run(windowsUnmountImageScript(image, MP, { force: true }));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(lines(res.stdout), ["HOLDER\t7\tsearchindexer.exe"]);
+		assert.equal(standIn.callsTo("AtomicWorktreeVolume.LockAndDismount").length, 1);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[image]]);
+	});
+
+	test("reports IMAGE_IN_USE with exit 9 and who holds the file when another program opened the image during the detach", () => {
+		const { standIn, image } = attachedAtFolder((model) => {
+			model.fail["Dismount-DiskImage"] =
+				"The process cannot access the file because it is being used by another process.";
+			model.failId["Dismount-DiskImage"] = "HRESULT 0x80070020";
+			model.holders = ["88\tbackup.exe"];
+		});
+		const res = standIn.run(windowsUnmountImageScript(image, MP));
+		assert.equal(res.exitCode, 9);
+		assert.deepEqual(lines(res.stdout), ["IMAGE_IN_USE", "HOLDER\t88\tbackup.exe"]);
+		assert.deepEqual(standIn.callsTo("AtomicWorktreeVolume.Holders"), [[image]]);
+		assert.ok(standIn.callsTo("FakeVolumeLock.Dispose").length > 0, "the volume lock is released");
+	});
+
+	test("any other failure of the detach stops the script with that error", () => {
+		const { standIn, image } = attachedAtFolder((model) => {
+			model.fail["Dismount-DiskImage"] = "The device is not ready.";
+		});
+		const res = standIn.run(windowsUnmountImageScript(image, MP));
+		assert.notEqual(res.exitCode, 0);
+		assert.notEqual(res.exitCode, 9);
+		assert.match(res.stderr, /The device is not ready\./u);
+		assert.doesNotMatch(res.stdout, /IMAGE_IN_USE/u);
+	});
+
+	test("fails when the image is still attached after the detach reported success", () => {
+		const { standIn, image } = attachedAtFolder((model, img) => {
+			model.stuckAttached.push(img);
+		});
+		const res = standIn.run(windowsUnmountImageScript(image, MP));
+		assert.notEqual(res.exitCode, 0);
+		assert.match(res.stderr, /The image is still attached after Dismount-DiskImage: /u);
+	});
+});
+
+pwshTest("the Windows script that prepares a mount folder", () => {
+	test("creates the folder when it doesn't exist", () => {
+		const standIn = standInWith();
+		const folder = join(standIn.dir, "repo");
+		const res = standIn.run(windowsPrepareMountPointScript(folder));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.equal(existsSync(folder), true);
+		assert.deepEqual(standIn.callsTo("AtomicMountPoint.Remove"), []);
+	});
+
+	test("refuses a link that isn't a volume mount point with LINK and exit 8, and doesn't remove it", () => {
+		const standIn = standInWith();
+		const folder = join(standIn.dir, "repo");
+		symlinkSync(standIn.dir, folder);
+		standIn.update((model) => {
+			model.staleMountPoints[`${folder}\\`] = "\\??\\C:\\somewhere\\else";
+		});
+		const res = standIn.run(windowsPrepareMountPointScript(folder));
+		assert.equal(res.exitCode, 8);
+		assert.deepEqual(lines(res.stdout), ["LINK\t\\??\\C:\\somewhere\\else"]);
+		assert.deepEqual(standIn.callsTo("AtomicMountPoint.Remove"), []);
+	});
+
+	test("removes a volume mount point whose volume is gone and says so", () => {
+		const standIn = standInWith();
+		const folder = join(standIn.dir, "repo");
+		symlinkSync(join(standIn.dir, "gone"), folder);
+		const target = "\\??\\Volume{33333333-aaaa-bbbb-cccc-000000000003}\\";
+		standIn.update((model) => {
+			model.staleMountPoints[`${folder}\\`] = target;
+		});
+		const res = standIn.run(windowsPrepareMountPointScript(folder));
+		assert.deepEqual(lines(res.stdout), [`REMOVED\t${target}`]);
+		assert.deepEqual(standIn.callsTo("AtomicMountPoint.Remove"), [[`${folder}\\`]]);
+	});
+
+	test("fails when a mount point of a missing volume can't be removed", () => {
+		const standIn = standInWith();
+		const folder = join(standIn.dir, "repo");
+		symlinkSync(join(standIn.dir, "gone"), folder);
+		standIn.update((model) => {
+			model.staleMountPoints[`${folder}\\`] = "\\??\\Volume{33333333-aaaa-bbbb-cccc-000000000003}\\";
+			model.fail["AtomicMountPoint.Remove"] = "refused";
+		});
+		const res = standIn.run(windowsPrepareMountPointScript(folder));
+		assert.notEqual(res.exitCode, 0);
+		assert.match(res.stderr, /Could not remove the mount point of a missing volume at /u);
+	});
+
+	test("keeps a volume mount point whose volume is present", () => {
+		const standIn = standInWith();
+		const folder = join(standIn.dir, "repo");
+		symlinkSync(standIn.dir, folder);
+		standIn.update((model) => {
+			model.staleMountPoints[`${folder}\\`] = "\\??\\Volume{11111111-aaaa-bbbb-cccc-000000000001}\\";
+			const disk = imageDisk(9, "", "{P9}", OUR_VOLUME);
+			disk.partitions[1]?.AccessPaths.push(`${folder}\\`);
+			model.disks.push(disk);
+		});
+		const res = standIn.run(windowsPrepareMountPointScript(folder));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(lines(res.stdout), []);
+		assert.deepEqual(standIn.callsTo("AtomicMountPoint.Remove"), []);
+	});
+});
+
+pwshTest("the Windows script that attaches a worktree image at its folder", () => {
+	const expected = { diskGuid: "D3", partitionGuids: ["P3"] };
+
+	test("stops with NOTADMIN and exit 9 before attaching when it doesn't run elevated", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.admin = false;
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.equal(res.exitCode, 9);
+		assert.deepEqual(lines(res.stdout), ["NOTADMIN"]);
+		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), []);
+	});
+
+	test("gives the image file its access list, attaches it without a drive letter and shows its data partition at the folder", () => {
+		const standIn = standInWith(withImage);
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		const [icacls = [], ...more] = standIn.callsTo("icacls.exe");
+		assert.deepEqual(more, []);
+		assert.deepEqual(icacls.slice(0, 5), [IMG, "/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"]);
+		assert.equal(icacls.length, 6);
+		assert.equal(icacls[5], `*${STAND_IN_SID}:(M)`);
+		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), [[IMG, "Access=ReadWrite"]]);
+		assert.deepEqual(standIn.callsTo("Add-PartitionAccessPath"), [["3", "2", MP_SLASH]]);
+		assert.deepEqual(standIn.read().attached, [IMG]);
+		assert.deepEqual(accessPaths(standIn, 3), [OUR_VOLUME, MP_SLASH]);
+	});
+
+	test("refuses with CLASH and exit 5, attaching nothing, when an attached disk already carries this image's disk identity", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.disks.push({ ...imageDisk(5, "D:\\copies\\twin.vhdx", "{P5}", OTHER_VOLUME), Guid: "{d3}" });
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.equal(res.exitCode, 5);
+		assert.deepEqual(lines(res.stdout), ["CLASH\tD:\\copies\\twin.vhdx"]);
+		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), []);
+		assert.deepEqual(standIn.callsTo("icacls.exe"), []);
+	});
+
+	test("refuses with CLASH when another disk carries one of this image's partition identities", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.disks.push(imageDisk(5, "D:\\copies\\twin.vhdx", "{p3}", OTHER_VOLUME));
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.equal(res.exitCode, 5);
+		assert.deepEqual(lines(res.stdout), ["CLASH\tD:\\copies\\twin.vhdx"]);
+		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), []);
+	});
+
+	test("without a known identity, attaches without looking for clashes before attaching", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.disks.push({ ...imageDisk(5, "D:\\copies\\other.vhdx", "{P5}", OTHER_VOLUME), Guid: "{}" });
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), [[IMG, "Access=ReadWrite"]]);
+	});
+
+	test("stops without attaching when icacls can't set the access list", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.icaclsExit = 5;
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.notEqual(res.exitCode, 0);
+		assert.match(
+			res.stderr,
+			/icacls could not set the access list of C:\\atomic\\images\\wt\.vhdx: Access is denied\./u,
+		);
+		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), []);
+	});
+
+	test("brings an offline disk online", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			const disk = model.disks[0];
+			if (disk) disk.IsOffline = true;
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		assert.deepEqual(standIn.callsTo("Set-Disk"), [["3", "IsOffline=False"]]);
+	});
+
+	test("leaves an online disk as it is", () => {
+		const standIn = standInWith(withImage);
+		standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.deepEqual(standIn.callsTo("Set-Disk"), []);
+	});
+
+	test("shows the last basic partition when there are several", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.disks[0]?.partitions.push({
+				PartitionNumber: 3,
+				Guid: "{P3b}",
+				Type: "Basic",
+				Size: 1024,
+				AccessPaths: [OTHER_VOLUME],
+			});
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, { diskGuid: "D3", partitionGuids: ["P3", "P3b"] }));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		assert.deepEqual(standIn.callsTo("Add-PartitionAccessPath"), [["3", "3", MP_SLASH]]);
+	});
+
+	test("without a basic partition, shows the first non-reserved partition that has a size", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			const disk = model.disks[0];
+			if (!disk) return;
+			disk.partitions = [
+				{ PartitionNumber: 1, Guid: "{R3}", Type: "Reserved", Size: 1024, AccessPaths: [] },
+				{ PartitionNumber: 2, Guid: "{E3}", Type: "IFS", Size: 0, AccessPaths: [] },
+				{ PartitionNumber: 3, Guid: "{P3}", Type: "IFS", Size: 2048, AccessPaths: [OUR_VOLUME] },
+				{ PartitionNumber: 4, Guid: "{Q3}", Type: "IFS", Size: 2048, AccessPaths: [OTHER_VOLUME] },
+			];
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		assert.deepEqual(standIn.callsTo("Add-PartitionAccessPath"), [["3", "3", MP_SLASH]]);
+	});
+
+	test("fails and detaches what it attached when the image has no data partition", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			const disk = model.disks[0];
+			if (disk)
+				disk.partitions = [{ PartitionNumber: 1, Guid: "{R3}", Type: "Reserved", Size: 1024, AccessPaths: [] }];
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.notEqual(res.exitCode, 0);
+		assert.match(res.stderr, /No data partition found in VHDX/u);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
+		assert.deepEqual(standIn.read().attached, []);
+	});
+
+	test("refuses with IDENTITY and exit 6, and detaches, when Windows shows a partition the image file doesn't hold", () => {
+		const standIn = standInWith(withImage);
+		const res = standIn.run(windowsMountImageScript(IMG, MP, { diskGuid: "D3", partitionGuids: ["P9"] }));
+		assert.equal(res.exitCode, 6);
+		assert.deepEqual(lines(res.stdout), ["IDENTITY\t{P3}"]);
+		assert.deepEqual(standIn.callsTo("Add-PartitionAccessPath"), []);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
+	});
+
+	test("refuses with CLASH and detaches when, once attached, another disk shows the same partition", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.disks.push(imageDisk(5, "D:\\copies\\twin.vhdx", "{P3}", OTHER_VOLUME));
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP));
+		assert.equal(res.exitCode, 5);
+		assert.deepEqual(lines(res.stdout), ["CLASH\tD:\\copies\\twin.vhdx"]);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
+	});
+
+	test("fails and detaches when Windows gave the volume no volume name", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			const part = model.disks[0]?.partitions[1];
+			if (part) part.AccessPaths = [];
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.notEqual(res.exitCode, 0);
+		assert.match(res.stderr, /Windows gave the worktree volume no volume name: C:\\atomic\\images\\wt\.vhdx/u);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
+	});
+
+	test("removes this volume's other folders, left by a crash, and keeps its volume name", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.disks[0]?.partitions[1]?.AccessPaths.push("C:\\old\\repo\\");
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), [["3", "2", "C:\\old\\repo\\"]]);
+		assert.deepEqual(accessPaths(standIn, 3), [OUR_VOLUME, MP_SLASH]);
+	});
+
+	test("doesn't add the folder again when the volume already shows there", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.disks[0]?.partitions[1]?.AccessPaths.push("c:\\src\\repo");
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		assert.deepEqual(standIn.callsTo("Add-PartitionAccessPath"), []);
+		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), []);
+	});
+
+	test("takes the folder back from another volume that is also mounted elsewhere", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			const other = imageDisk(7, "D:\\other.vhdx", "{P7}", OTHER_VOLUME);
+			other.partitions[1]?.AccessPaths.push(MP_SLASH, "D:\\other\\mount\\");
+			model.disks.push(other);
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), [["7", "2", MP_SLASH]]);
+		assert.deepEqual(accessPaths(standIn, 7), [OTHER_VOLUME, "D:\\other\\mount\\"]);
+		assert.deepEqual(accessPaths(standIn, 3), [OUR_VOLUME, MP_SLASH]);
+	});
+
+	test("refuses with FOREIGN and exit 7, and detaches, when the folder shows another volume mounted nowhere else", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			const other = imageDisk(7, "D:\\other.vhdx", "{P7}", OTHER_VOLUME);
+			other.partitions[1]?.AccessPaths.push(MP_SLASH);
+			model.disks.push(other);
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.equal(res.exitCode, 7);
+		assert.deepEqual(lines(res.stdout), ["FOREIGN\tD:\\other.vhdx"]);
+		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), []);
+		assert.deepEqual(standIn.callsTo("Add-PartitionAccessPath"), []);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
+		assert.deepEqual(accessPaths(standIn, 7), [OTHER_VOLUME, MP_SLASH]);
+	});
+
+	test("removes the folder it added and detaches when the folder still shows another volume after adding it", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.shadowedAfterAdd[MP_SLASH] = OTHER_VOLUME;
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, expected));
+		assert.equal(res.exitCode, 7);
+		assert.deepEqual(lines(res.stdout), [`FOREIGN\t${OTHER_VOLUME}`]);
+		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), [["3", "2", MP_SLASH]]);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
+	});
+
+	test("an image attached already is used as it is: no clash check, no access list, no attach, and never detached on failure", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.attached.push(IMG);
+			model.disks.push({ ...imageDisk(5, "D:\\copies\\twin.vhdx", "{P5}", OTHER_VOLUME), Guid: "{D3}" });
+		});
+		const res = standIn.run(windowsMountImageScript(IMG, MP, { diskGuid: "D3", partitionGuids: ["P9"] }));
+		assert.equal(res.exitCode, 6);
+		assert.deepEqual(standIn.callsTo("icacls.exe"), []);
+		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), []);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), []);
+		assert.deepEqual(standIn.read().attached, [IMG]);
+	});
+});
+
+pwshTest("the Windows scripts that attach a worktree image read-only for a check", () => {
+	const FOLDER = "C:\\atomic\\check\\ro";
+
+	test("attaches read-only without a drive letter and shows the data partition at the folder", () => {
+		const standIn = standInWith(withImage);
+		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), [[IMG, "Access=ReadOnly"]]);
+		assert.deepEqual(standIn.callsTo("Add-PartitionAccessPath"), [["3", "2", `${FOLDER}\\`]]);
+		assert.deepEqual(standIn.callsTo("Set-Disk"), [], "it never asks Windows to change the disk");
+	});
+
+	test("refuses an image that is attached already", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.attached.push(IMG);
+		});
+		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		assert.notEqual(res.exitCode, 0);
+		assert.match(res.stderr, /The image is attached already: C:\\atomic\\images\\wt\.vhdx/u);
+		assert.deepEqual(standIn.callsTo("Mount-DiskImage"), []);
+	});
+
+	test("refuses and detaches an image Windows attached offline", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			const disk = model.disks[0];
+			if (disk) disk.IsOffline = true;
+		});
+		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		assert.notEqual(res.exitCode, 0);
+		assert.match(res.stderr, /Windows attached the image offline: C:\\atomic\\images\\wt\.vhdx/u);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
+		assert.deepEqual(standIn.callsTo("Set-Disk"), []);
+	});
+
+	test("without a basic partition, shows the first non-reserved partition that has a size", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			const disk = model.disks[0];
+			if (!disk) return;
+			disk.partitions = [
+				{ PartitionNumber: 1, Guid: "{R3}", Type: "Reserved", Size: 1024, AccessPaths: [] },
+				{ PartitionNumber: 2, Guid: "{E3}", Type: "IFS", Size: 0, AccessPaths: [] },
+				{ PartitionNumber: 3, Guid: "{P3}", Type: "IFS", Size: 2048, AccessPaths: [OUR_VOLUME] },
+			];
+		});
+		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(standIn.callsTo("Add-PartitionAccessPath"), [["3", "3", `${FOLDER}\\`]]);
+	});
+
+	test("fails and detaches when the image has no data partition", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			const disk = model.disks[0];
+			if (disk)
+				disk.partitions = [{ PartitionNumber: 1, Guid: "{R3}", Type: "Reserved", Size: 1024, AccessPaths: [] }];
+		});
+		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		assert.notEqual(res.exitCode, 0);
+		assert.match(res.stderr, /No data partition found in VHDX/u);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
+	});
+
+	test("doesn't detach an image it didn't manage to attach", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.fail["Mount-DiskImage"] = "The file is in use.";
+		});
+		const res = standIn.run(windowsAttachReadOnlyScript(IMG, FOLDER));
+		assert.notEqual(res.exitCode, 0);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), []);
+	});
+
+	test("the detach removes only the check folder's path, then detaches", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.attached.push(IMG);
+			model.disks[0]?.partitions[1]?.AccessPaths.push(`${FOLDER}\\`, "C:\\keep\\");
+		});
+		const res = standIn.run(windowsDetachReadOnlyScript(IMG, FOLDER));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), [["3", "2", `${FOLDER}\\`]]);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
+		assert.deepEqual(standIn.read().attached, []);
+	});
+
+	test("the detach still detaches an image whose disk Windows no longer lists", () => {
+		const standIn = standInWith((model) => {
+			model.images[IMG] = 3;
+		});
+		const res = standIn.run(windowsDetachReadOnlyScript(IMG, FOLDER));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(standIn.callsTo("Remove-PartitionAccessPath"), []);
+		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[IMG]]);
+	});
+});
+
+pwshTest("the Windows script that checks which volume a worktree folder shows", () => {
+	test("accepts a folder that shows no volume", () => {
+		const standIn = standInWith(withImage);
+		const res = standIn.run(windowsVerifyMountScript(IMG, MP));
+		assert.equal(res.exitCode, 0, res.stderr);
+		assert.deepEqual(lines(res.stdout), []);
+	});
+
+	test("accepts a folder that shows this image's volume, whatever the letter case of the image path", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			model.attached.push(IMG);
+			model.disks[0]?.partitions[1]?.AccessPaths.push(MP_SLASH);
+			const disk = model.disks[0];
+			if (disk) disk.Location = IMG.toUpperCase();
+		});
+		const res = standIn.run(windowsVerifyMountScript(IMG, MP));
+		assert.equal(res.exitCode, 0, res.stderr + res.stdout);
+	});
+
+	test("refuses with FOREIGN and exit 7 a folder that shows another image's volume", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			const other = imageDisk(7, "D:\\other.vhdx", "{P7}", OTHER_VOLUME);
+			other.partitions[1]?.AccessPaths.push(MP_SLASH);
+			model.disks.push(other);
+		});
+		const res = standIn.run(windowsVerifyMountScript(IMG, MP));
+		assert.equal(res.exitCode, 7);
+		assert.deepEqual(lines(res.stdout), ["FOREIGN\tD:\\other.vhdx"]);
+	});
+
+	test("refuses with FOREIGN and the volume name a folder that shows a volume of no image", () => {
+		const standIn = standInWith((model) => {
+			withImage(model);
+			const other = imageDisk(0, "", "{P0}", OTHER_VOLUME);
+			other.partitions[1]?.AccessPaths.push(MP_SLASH);
+			model.disks.push(other);
+		});
+		const res = standIn.run(windowsVerifyMountScript(IMG, MP));
+		assert.equal(res.exitCode, 7);
+		assert.deepEqual(lines(res.stdout), [`FOREIGN\t${OTHER_VOLUME}`]);
+	});
+});

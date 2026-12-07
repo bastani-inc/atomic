@@ -1395,6 +1395,37 @@ describe("letting the shells that started Atomic go when a session's last save d
 		assert.equal(new Set(ancestors).size, ancestors.length);
 	});
 
+	(process.platform === "linux" ? test : test.skip)(
+		`the processes that started this one are each one's parent in turn, up to the first process of the system (at most 32)${process.platform === "linux" ? "" : " (skipped off Linux: it reads the parents from /proc)"}`,
+		async () => {
+			// The kernel's own record of each process's parent, read without `ps`.
+			const parentOf = (pid: number): number => {
+				const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+				return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+			};
+			const chain: number[] = [];
+			for (let pid = process.ppid; pid > 1 && chain.length < 32; pid = parentOf(pid)) chain.push(pid);
+			assert.ok(chain.length >= 2, "a test runner has a parent and a grandparent");
+
+			assert.deepEqual(await ancestorProcessIds(), chain);
+		},
+	);
+
+	(process.platform === "win32" ? test.skip : test)(
+		`finds the processes that started this one with a PATH that lists no folder${process.platform === "win32" ? " (skipped on Windows, where the process table comes from powershell.exe on PATH)" : ""}`,
+		async () => {
+			const savedPath = process.env.PATH;
+			process.env.PATH = "";
+			try {
+				const ancestors = await ancestorProcessIds();
+				assert.equal(ancestors[0], process.ppid);
+				assert.ok(ancestors.length >= 2, "more than the parent, which needs no process table");
+			} finally {
+				process.env.PATH = savedPath;
+			}
+		},
+	);
+
 	test("a shell that only holds its current folder lets the save go, a command the session started that writes there doesn't", async () => {
 		const dir = makeTempDir();
 		const writer = spawn(
