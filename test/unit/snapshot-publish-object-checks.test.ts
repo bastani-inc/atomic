@@ -26,6 +26,15 @@ const io = vi.hoisted(() => ({
 	afterUtimes: undefined as ((path: string) => void) | undefined,
 	afterStatOf: undefined as { readonly path: string; readonly run: () => void } | undefined,
 }));
+/** Runs the armed hook once, right after the store looks at its path. */
+function afterLook(path: string): void {
+	const hook = io.afterStatOf;
+	if (hook && path === hook.path) {
+		io.afterStatOf = undefined;
+		hook.run();
+	}
+}
+
 vi.mock("node:fs/promises", async (original) => {
 	const fs = await original<typeof import("node:fs/promises")>();
 	return {
@@ -36,13 +45,15 @@ vi.mock("node:fs/promises", async (original) => {
 		}) as typeof fs.utimes,
 		stat: (async (path: Parameters<typeof fs.stat>[0], options?: Parameters<typeof fs.stat>[1]) => {
 			const stats = await fs.stat(path, options);
-			const hook = io.afterStatOf;
-			if (hook && String(path) === hook.path) {
-				io.afterStatOf = undefined;
-				hook.run();
-			}
+			afterLook(String(path));
 			return stats;
 		}) as typeof fs.stat,
+		// The local store reads an object's times with `lstat`.
+		lstat: (async (path: Parameters<typeof fs.lstat>[0], options?: Parameters<typeof fs.lstat>[1]) => {
+			const stats = await fs.lstat(path, options);
+			afterLook(String(path));
+			return stats;
+		}) as typeof fs.lstat,
 	};
 });
 

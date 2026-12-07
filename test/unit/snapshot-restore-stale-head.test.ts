@@ -23,7 +23,7 @@ import { afterEach, describe, test, vi } from "vitest";
  */
 const staleRead = vi.hoisted(() => ({
 	of: undefined as { path: string; from: string; reads: boolean[] } | undefined,
-	/** Runs before every open or stat. */
+	/** Runs before every open, stat or lstat. */
 	beforeAccess: undefined as ((path: string) => void) | undefined,
 }));
 vi.mock("node:fs/promises", async (original) => {
@@ -42,6 +42,11 @@ vi.mock("node:fs/promises", async (original) => {
 			staleRead.beforeAccess?.(String(path));
 			return (fs.stat as (...args: unknown[]) => unknown)(path, ...rest);
 		}) as typeof fs.stat,
+		// The local store checks an object with `lstat` before it opens it.
+		lstat: ((path: string, ...rest: unknown[]) => {
+			staleRead.beforeAccess?.(String(path));
+			return (fs.lstat as (...args: unknown[]) => unknown)(path, ...rest);
+		}) as typeof fs.lstat,
 	};
 });
 
