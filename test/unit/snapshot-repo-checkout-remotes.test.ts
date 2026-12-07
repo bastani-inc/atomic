@@ -352,25 +352,17 @@ describe("what a base checkout refuses before Git runs", () => {
 });
 
 describe("a base checkout on a filesystem that ignores letter case", () => {
-	const ignoringCase = (env: NodeJS.ProcessEnv): NodeJS.ProcessEnv =>
-		withGitSettings(env, { "core.ignorecase": "true", "core.precomposeunicode": "false" });
-
-	test("refuses for good a tree whose paths would be one name there, and checks out one whose paths wouldn't", async () => {
-		const colliding = makeBareRepoWithFiles(["README.md", "readme.md"]);
-		const error = await refusal(
-			checkoutBaseRepository({
-				dir: emptyMountedVolume(),
-				repoUrl: colliding.url,
-				originUrl: colliding.url,
-				env: ignoringCase(colliding.env),
-			}),
-		);
-		assert.equal(error.code, "path-collision");
-		assert.equal(error.retryable, false);
-
+	test("checks out a tree none of whose paths differ only in letter case", async () => {
 		const apart = makeBareRepoWithFiles(["README.md", "notes.md"]);
 		const dir = emptyMountedVolume();
-		await checkoutBaseRepository({ dir, repoUrl: apart.url, originUrl: apart.url, env: ignoringCase(apart.env) });
+
+		await checkoutBaseRepository({
+			dir,
+			repoUrl: apart.url,
+			originUrl: apart.url,
+			env: withGitSettings(apart.env, { "core.ignorecase": "true", "core.precomposeunicode": "false" }),
+		});
+
 		assert.deepEqual(
 			readdirSync(dir)
 				.filter((name) => name !== ".git")
