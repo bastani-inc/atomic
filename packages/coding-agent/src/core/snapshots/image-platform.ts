@@ -2420,38 +2420,29 @@ export async function assertImageHostRoom(dir: string, imageBytes: number): Prom
 }
 
 /**
- * What a save of the image at `imagePath` may write beside it, as `assertSaveRoom` reserves it: the diff of the image
- * against its base, at most as large as the image's used blocks and never larger than `maxDiffBytes`. Undefined when
- * there's no image to measure.
- */
-export async function saveWriteBytes(imagePath: string, maxDiffBytes: number): Promise<number | undefined> {
-	const image = await lstat(imagePath).catch(() => undefined);
-	if (image === undefined) return undefined;
-	const usedBytes = image.blocks > 0 ? image.blocks * 512 : image.size;
-	return Math.min(usedBytes, maxDiffBytes);
-}
-
-/**
  * Refuses a save on macOS or Windows before it detaches the worktree when the disk that holds its image can't take what
  * the save writes there: the diff of the image against its base, at most as large as the image's used blocks and
  * never larger than `maxDiffBytes`, plus `IMAGE_HOST_SPARE_BYTES`. Those images grow as the worktree fills, and a
  * save that runs out of room partway fails with `no-space` after detaching the worktree. Linux checks a save its own
  * way (see `assertNoWorktreeWriteErrorSinceMount`), except where the image folder is stored in a file on another
  * disk: a full disk there loses the worktree's writes without an error, so that disk is checked the same way.
+ * Returns what it measured the save may write, or undefined when it measured nothing (no image, or another platform).
  */
 export async function assertSaveRoom(
 	imagePath: string,
 	maxDiffBytes: number,
 	platform: NodeJS.Platform = process.platform,
-): Promise<void> {
+): Promise<number | undefined> {
 	const detaches = platform === "darwin" || platform === "win32";
-	if (!detaches && platform !== "linux") return;
-	const writes = await saveWriteBytes(imagePath, maxDiffBytes);
-	if (writes === undefined) return;
+	if (!detaches && platform !== "linux") return undefined;
+	const image = await lstat(imagePath).catch(() => undefined);
+	if (image === undefined) return undefined;
+	const usedBytes = image.blocks > 0 ? image.blocks * 512 : image.size;
+	const writes = Math.min(usedBytes, maxDiffBytes);
 	const space = detaches
 		? await measureImageHostSpace(dirname(imagePath), writes)
 		: await measureLoopBackingSpace(dirname(imagePath), writes + IMAGE_HOST_SPARE_BYTES);
-	if (space === undefined || space.freeBytes >= space.neededBytes) return;
+	if (space === undefined || space.freeBytes >= space.neededBytes) return writes;
 	const [needed, free] = formatNeededAndFree(space);
 	if (space.loopFile !== undefined) {
 		throw new SnapshotError({
@@ -2474,6 +2465,20 @@ export async function assertSaveRoom(
 			"Free up space on that disk, or set snapshots.imageDir to a folder on a disk with room.",
 		retryable: false,
 	});
+}
+
+/**
+ * How large a save's diff may grow when it merges nearby changes, writing the unchanged bytes between them into
+ * `scratchDir`: no more than `measuredWrites`, what `assertSaveRoom` measured the save may write, and no more than
+ * leaves `IMAGE_HOST_SPARE_BYTES` free on the disk holding `scratchDir` (and on the disk holding the file that folder's
+ * file system is kept in, if it is). Undefined when that disk can't be measured or has no such room: the diff isn't
+ * merged then.
+ */
+export async function mergedDiffRoom(scratchDir: string, measuredWrites: number): Promise<number | undefined> {
+	const space = await measureImageHostSpace(scratchDir, 0).catch(() => undefined);
+	if (space === undefined) return undefined;
+	const room = Math.min(measuredWrites, space.freeBytes - IMAGE_HOST_SPARE_BYTES);
+	return room > 0 ? room : undefined;
 }
 
 /** A write error the worktree's file system reported, recorded so later saves of the same mount see it too. */

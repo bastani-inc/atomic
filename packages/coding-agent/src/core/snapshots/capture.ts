@@ -101,6 +101,7 @@ import {
 	linuxImageUnchangedSince,
 	type MountHelperMemoryFile,
 	measureImageHostSpace,
+	mergedDiffRoom,
 	mountFolderKindRefusal,
 	mountHelperFoldersOf,
 	noQuickCopyStatusNote,
@@ -112,7 +113,6 @@ import {
 	remountAfterFailedRelease,
 	renameNewFile,
 	resolveMountController,
-	saveWriteBytes,
 	supportsTurnEndSnapshots,
 	unprotectedWorktreeFolder,
 	WindowsReadOnlyCheckSession,
@@ -2813,8 +2813,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		await assertNoWorktreeWriteErrorSinceMount(imagePath, mountPoint, undefined, chain);
 		// The room check guards the detach of a mounted worktree. One that isn't mounted (a full disk detached it, a save
 		// released it, the machine restarted) has nothing to detach, and the save refuses it below with what happened.
-		await assertSaveRoom(imagePath, config.maxDiffBytes).catch(async (error: unknown) => {
-			if (typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint))) return;
+		const measuredWrites = await assertSaveRoom(imagePath, config.maxDiffBytes).catch(async (error: unknown) => {
+			if (typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint))) return undefined;
 			throw error;
 		});
 
@@ -3342,16 +3342,18 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				: priorHistory;
 		// When the record of one diff against the base wouldn't fit in what a save writes beside that list, the diff
 		// merges nearby ranges within a chunk, writing the unchanged bytes between them, as far as the record needs and
-		// while the diff stays within what the room check reserved for it: a worktree changed in more separate places
-		// than one record can list still saves, uploading a little more. Not with a separate base storage: the bytes
-		// between changes are the base's, which that storage keeps under its own access.
-		const fullDiffRangeBudget = hasExternalBaseStore
-			? undefined
-			: rangeBudgetForOneDiff({
-					historyBytes: Buffer.byteLength(JSON.stringify(keptHistory)),
-					chunkSizeBytes: config.chunkSizeBytes,
-					maxDiffBytes: (await saveWriteBytes(imagePath, config.maxDiffBytes)) ?? config.maxDiffBytes,
-				});
+		// while the diff stays within what the room check measured the save may write and the room on the disk it's
+		// written to, measured just before: a worktree changed in more separate places than one record can list still
+		// saves, uploading a little more. Not when the room check measured nothing, nor with a separate base storage: the
+		// bytes between changes are the base's, which that storage keeps under its own access.
+		const historyBytes = Buffer.byteLength(JSON.stringify(keptHistory));
+		const fullDiffRangeBudget = async (): Promise<BlockdiffRangeBudget | undefined> => {
+			if (hasExternalBaseStore || measuredWrites === undefined) return undefined;
+			const room = await mergedDiffRoom(dirname(rawBdiffPath), measuredWrites);
+			return room === undefined
+				? undefined
+				: rangeBudgetForOneDiff({ historyBytes, chunkSizeBytes: config.chunkSizeBytes, maxDiffBytes: room });
+		};
 		/** Diffs the image at `targetPath` against the kept parent when stacking is right, else against the base. */
 		const diffAgainstParentOrBase = async (
 			targetPath: string,
@@ -3460,7 +3462,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				baseFile: localBasePath,
 				engine: "auto",
 				verify: true,
-				rangeBudget: fullDiffRangeBudget,
+				rangeBudget: await fullDiffRangeBudget(),
 			});
 			return { created, stacked: false };
 		};
@@ -3620,7 +3622,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								baseFile: localBasePath,
 								engine: "auto",
 								verify: true,
-								rangeBudget: fullDiffRangeBudget,
+								rangeBudget: await fullDiffRangeBudget(),
 							});
 							await scanChangedRanges({ fd: target.fd }, rawBdiffPath);
 							const post = await readFdStatStamp(target.fd);
