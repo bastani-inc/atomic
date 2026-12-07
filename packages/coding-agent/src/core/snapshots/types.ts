@@ -350,7 +350,10 @@ export interface SnapshotDetachOutcome {
 export interface SnapshotCheckpointContext extends SnapshotMountContext {
 	/** The chain the save writes. */
 	readonly chain: string;
-	/** The generation the save publishes from this copy. */
+	/**
+	 * The generation the save publishes from this copy. A save that finds nothing changed publishes none and keeps the
+	 * existing generation, unless the copy carries an `attestation`.
+	 */
 	readonly generation: number;
 	/** Atomic's ID of the base the chain's generations apply onto. */
 	readonly baseId: string;
