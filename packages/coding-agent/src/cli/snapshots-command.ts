@@ -1026,15 +1026,16 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 			? message.replace(/ \(force: true(?: in the SDK)?\)/gu, "")
 			: replacePhraseToDelimiter(
 					replacePhraseToDelimiter(message, {
-						marker: " or pass --force (force: true",
-						suffixes: [") to ", " in the SDK) to "],
+						marker: " or pass --force",
+						suffixes: [" (force: true) to ", " (force: true in the SDK) to ", " to "],
 						optionalLeadingCharCode: 0x2c,
 						delimiter: ".",
 						replacement: ".",
 						global: true,
 					}),
 					{
-						marker: "Pass --force (force: true) to ",
+						marker: "Pass --force",
+						suffixes: [" (force: true) to ", " to "],
 						optionalLeadingCharCode: 0x20,
 						delimiter: ".",
 						replacement: "",

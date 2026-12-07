@@ -232,6 +232,31 @@ export function isSnapshotConfigError(error: unknown): error is SnapshotConfigEr
 	return error instanceof SnapshotConfigError;
 }
 
+/** The surfaces that call a snapshot operation, each with its own names for the operation's options. */
+export type SnapshotCallerSurface = Extract<SnapshotConfigSource, "cli" | "sdk" | "rpc">;
+
+/** How a surface spells the options a snapshot error tells its caller to pass. */
+export interface SnapshotOptionWords {
+	/** Mount over a folder that holds files, or replace a local image; unset where the surface has no such option. */
+	readonly force?: string;
+	/** Restore into another folder; unset where the surface restores only into its own. */
+	readonly into?: string;
+	/** Publish an older generation over a head the caller didn't name; unset where the surface can't. */
+	readonly skipUnacknowledged?: string;
+	/** Name the chain to use. */
+	readonly chain: string;
+	/** Fork a stored generation of another chain. */
+	readonly fromChain: string;
+	/** Start a new chain. */
+	readonly newChain: string;
+	/** Save against a prepared base that is already published. */
+	readonly baseId: string;
+	/** Where to name the storage that holds the worktree's base, after "set". */
+	readonly baseStorage: string;
+	/** Prepare a worktree from a base again, replacing its image. */
+	readonly initAgain: string;
+}
+
 interface StorageSurface {
 	/** Who turned snapshots on, as the person would recognize it. */
 	readonly turnedOnBy: string;
@@ -243,7 +268,16 @@ interface StorageSurface {
 	readonly turnOff: string;
 	/** Where a storage URL set on that surface came from, as the person would recognize it. */
 	readonly storageFrom: string;
+	/** The option names of a surface that calls snapshot operations. */
+	readonly options?: SnapshotOptionWords;
 }
+
+/** The option names the SDK and the RPC commands share; only the SDK can force or name the folder. */
+const SHARED_OPTION_WORDS = {
+	chain: "`chain`",
+	fromChain: "`fromChain`",
+	newChain: "`newChain: true`",
+} as const;
 
 const SETTINGS_SURFACE: StorageSurface = {
 	turnedOnBy: "in settings.json",
@@ -274,18 +308,44 @@ const STORAGE_SURFACES: Readonly<Record<SnapshotConfigSource, StorageSurface>> =
 		setStorage: "ATOMIC_SNAPSHOTS_STORAGE=<url>",
 		turnOff: "leave out --snapshots",
 		storageFrom: "--storage",
+		options: {
+			force: "--force",
+			into: "--into",
+			skipUnacknowledged: "--skip-unacknowledged",
+			chain: "--chain <id>",
+			fromChain: "--from-chain <source>",
+			newChain: "--new-chain",
+			baseId: "--base <baseId>",
+			baseStorage: "snapshots.baseStorage (or --base-storage)",
+			initAgain: "run init again with --force",
+		},
 	},
 	sdk: {
 		turnedOnBy: "by the SDK option snapshots.on",
 		setStorage: "the SDK option snapshots.storage",
 		turnOff: "pass snapshots.on: false",
 		storageFrom: "the SDK option snapshots.storage",
+		options: {
+			force: "`force: true`",
+			into: "`into`",
+			skipUnacknowledged: "`skipUnacknowledged: true`",
+			baseId: "`baseId`",
+			baseStorage: "the SDK option snapshots.baseStorage (or snapshots.baseStorage in settings.json)",
+			initAgain: "call initSnapshotWorktree again with `force: true`",
+			...SHARED_OPTION_WORDS,
+		},
 	},
 	rpc: {
 		turnedOnBy: "by the RPC command set_snapshots",
 		setStorage: "the RPC command set_snapshots",
 		turnOff: "send set_snapshots with on: false",
 		storageFrom: "the RPC command set_snapshots",
+		options: {
+			baseId: "`atomic snapshots save --base <baseId>`",
+			baseStorage: "snapshots.baseStorage in settings.json (or ATOMIC_SNAPSHOTS_BASE_STORAGE)",
+			initAgain: "run `atomic snapshots init --base <baseId> --force`",
+			...SHARED_OPTION_WORDS,
+		},
 	},
 };
 
@@ -304,6 +364,16 @@ export function storageUnusableError(error: SnapshotConfigError, onSource: Snaps
 		hint: `To turn snapshots off instead: ${on.turnOff}. ${error.hint}`,
 		cause: error,
 	});
+}
+
+/** Where snapshot storage set in `source` comes from, as the person would recognize it: a flag, a variable or a file. */
+export function snapshotStorageFrom(source: SnapshotConfigSource): string {
+	return STORAGE_SURFACES[source].storageFrom;
+}
+
+/** The option names a snapshot error gives a caller on `surface`, so it names only options that caller can pass. */
+export function snapshotOptionWords(surface: SnapshotCallerSurface): SnapshotOptionWords {
+	return STORAGE_SURFACES[surface].options!;
 }
 
 /** Every way to set storage, as the list after the lead fix names it. */

@@ -21,6 +21,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
+import { snapshotOptionWords } from "../snapshot-storage/errors.js";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
 	ENV_SNAPSHOTS_EXPECT,
@@ -44,6 +45,7 @@ import {
 	assertMountPointEmptyBeforeFreshMount,
 	assertValidChainHead,
 	assertWorktreeImagePathOption,
+	callerSurface,
 	extractChainHistory,
 	formatHeadAdvancedMessage,
 	loadImageManifest,
@@ -366,11 +368,10 @@ function notFoundOnEmptyChain(
 	});
 }
 
-export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions {
+export interface InternalRestoreSnapshotOptions extends RestoreSnapshotOptions, SnapshotCliLayerOptions {
 	readonly defaultChain?: string;
 	/** Take the worktree's recorded chain only when it was recorded with the storage in use (see `ownChainInStorage`). */
 	readonly ownChainInStorageOnly?: boolean;
-	readonly cli?: SnapshotSdkOptions;
 	readonly rpc?: SnapshotSdkOptions;
 	readonly hadLegacySnapshots?: boolean;
 	readonly legacySnapshotsAlreadyRemoved?: boolean;
@@ -759,6 +760,7 @@ export async function rollbackSnapshotInternal(
 		force: options.force,
 		snapshots: options.snapshots,
 		cli: options.cli,
+		...(options.surface !== undefined ? { surface: options.surface } : {}),
 		mountController: options.mountController,
 		agentDir: options.agentDir,
 		env: options.env,
@@ -799,6 +801,7 @@ async function assertNoOtherImageMounted(
 	controller: SnapshotMountController,
 	mountPoint: string,
 	targetImagePath: string,
+	into: string | undefined,
 ): Promise<void> {
 	if (typeof controller.mountedImagePath !== "function") return;
 	const mounted = await controller.mountedImagePath(mountPoint);
@@ -810,7 +813,7 @@ async function assertNoOtherImageMounted(
 	if (actual !== expected) {
 		throw new SnapshotError({
 			code: "chain-conflict",
-			message: `"${mountPoint}" already has another disk image mounted ("${mounted}"); restoring here would hide or detach it. Unmount it first, or restore into another directory with --into.`,
+			message: `"${mountPoint}" already has another disk image mounted ("${mounted}"); restoring here would hide or detach it. Unmount it first${into !== undefined ? `, or restore into another directory with ${into}` : ""}.`,
 			retryable: false,
 		});
 	}
@@ -899,6 +902,7 @@ function interruptedRestoreKept(
 	targetImagePath: string,
 	backupPath: string,
 	marker: WorktreeRestoreMarker,
+	force: string | undefined,
 ): SnapshotError {
 	const atTarget =
 		marker.phase === "installed"
@@ -908,8 +912,10 @@ function interruptedRestoreKept(
 		code: "chain-conflict",
 		message:
 			`An earlier restore into "${targetImagePath}" was interrupted. The image at that path is ${atTarget}; ` +
-			`your previous image is kept at "${backupPath}". Keep the one you want at "${targetImagePath}", delete the other, then retry, ` +
-			`or pass --force (force: true) to restore over "${targetImagePath}" and delete "${backupPath}".`,
+			`your previous image is kept at "${backupPath}". Keep the one you want at "${targetImagePath}", delete the other, then retry` +
+			(force !== undefined
+				? `, or pass ${force} to restore over "${targetImagePath}" and delete "${backupPath}".`
+				: "."),
 		retryable: false,
 	});
 }
@@ -925,8 +931,9 @@ async function putOriginalBack(
 	targetImagePath: string,
 	marker: WorktreeRestoreMarker,
 	localMarker: WorktreeChainMarker | undefined,
+	force: string | undefined,
 ): Promise<WorktreeChainMarker | undefined> {
-	if (!(await moveNoReplace(backupPath, targetImagePath))) {
+	if (!(await moveNoReplace(backupPath, targetImagePath, force))) {
 		throw new SnapshotError({
 			code: "chain-conflict",
 			message: `A file appeared at "${targetImagePath}" while putting back the image an interrupted restore had moved aside; both are kept. Your previous image is at "${backupPath}".`,
@@ -1164,6 +1171,7 @@ async function restoreSnapshotAttempt(
 				? ownChainInStorage(localMarker, config.storage)
 				: localMarker?.chain,
 			mintIfMissing: false,
+			surface: callerSurface(options),
 		});
 
 		// Authorize and read storage BEFORE creating local state directories or touching mounts.
@@ -1297,6 +1305,7 @@ async function restoreSnapshotAttempt(
 			options.skipUnacknowledged !== true &&
 			options.rollback !== true
 		) {
+			const skipUnacknowledged = snapshotOptionWords(callerSurface(options)).skipUnacknowledged;
 			throw new SnapshotError({
 				code: "chain-conflict",
 				conflict: "head-advanced",
@@ -1305,7 +1314,8 @@ async function restoreSnapshotAttempt(
 				headUpdatedAt: headState.head.updatedAt,
 				message:
 					`Restoring generation ${targetGenNumber} of chain "${chain}" would publish it over head generation ${headState.head.generation}; ` +
-					"nothing was mounted or changed. Pass --skip-unacknowledged (skipUnacknowledged) to replace that head on purpose.",
+					"nothing was mounted or changed." +
+					(skipUnacknowledged !== undefined ? ` Pass ${skipUnacknowledged} to replace that head on purpose.` : ""),
 				retryable: false,
 			});
 		}
@@ -1458,7 +1468,12 @@ async function restoreSnapshotAttempt(
 		});
 		await sweepStalePidTempEntries(join(dirname(targetImagePath), ".atomic-restore-tmp"), "wake-");
 		await sweepStaleWorktreeFolders(config.imageDir, { reclaimStaleMount: detachStaleLogReplayCopy });
-		await assertNoOtherImageMounted(controller, mountPoint, targetImagePath);
+		await assertNoOtherImageMounted(
+			controller,
+			mountPoint,
+			targetImagePath,
+			snapshotOptionWords(callerSurface(options)).into,
+		);
 		let pendingRestoreMarker = await readRestoreMarker(stateDir);
 		let targetImageStat: Awaited<ReturnType<typeof lstat>> | undefined;
 		try {
@@ -1519,7 +1534,12 @@ async function restoreSnapshotAttempt(
 					targetImageExists = false;
 				} else if (backupPath) {
 					if (options.force !== true) {
-						const kept = interruptedRestoreKept(targetImagePath, backupPath, boundMarker);
+						const kept = interruptedRestoreKept(
+							targetImagePath,
+							backupPath,
+							boundMarker,
+							snapshotOptionWords(callerSurface(options)).force,
+						);
 						if (options.allowOverwrite === false) {
 							return { status: "conversation-only", why: "kept", message: kept.message };
 						}
@@ -1529,7 +1549,14 @@ async function restoreSnapshotAttempt(
 				}
 			}
 			if (!targetImageExists && backupPath) {
-				localMarker = await putOriginalBack(stateDir, backupPath, targetImagePath, boundMarker, localMarker);
+				localMarker = await putOriginalBack(
+					stateDir,
+					backupPath,
+					targetImagePath,
+					boundMarker,
+					localMarker,
+					snapshotOptionWords(callerSurface(options)).force,
+				);
 				targetImageStat = await lstat(targetImagePath).catch(() => undefined);
 				targetImageExists = Boolean(targetImageStat?.isFile());
 			}
@@ -1592,7 +1619,10 @@ async function restoreSnapshotAttempt(
 				// Files written into the folder while the worktree was released would vanish under the mount. A helper's slot
 				// is the helper's: Atomic never reads it.
 				if (options.force !== true && !usesMountHelper) {
-					await assertMountPointEmptyBeforeFreshMount(mountPoint, { released: true });
+					await assertMountPointEmptyBeforeFreshMount(mountPoint, {
+						released: true,
+						surface: callerSurface(options),
+					});
 				}
 				// Mounting writes bookkeeping into the image, so its stamp no longer matches the marker's; the marker
 				// keeps its clean stamp and file listing, and the listing tells that bookkeeping from a write.
@@ -1653,7 +1683,10 @@ async function restoreSnapshotAttempt(
 					? await controller.isMounted(mountPoint, targetImagePath)
 					: false;
 			if (!alreadyMounted) {
-				await assertMountPointEmptyBeforeFreshMount(mountPoint, { released: targetImageExists });
+				await assertMountPointEmptyBeforeFreshMount(mountPoint, {
+					released: targetImageExists,
+					surface: callerSurface(options),
+				});
 			}
 		}
 
@@ -2126,7 +2159,7 @@ async function restoreSnapshotAttempt(
 			if (liveTargetExists && options.force !== true) {
 				if (!targetImageExists) {
 					return await abortKeepLocal(
-						`A local file appeared at "${targetImagePath}" during restore staging; keeping it unchanged. Pass --force (force: true) to replace it.`,
+						`A local file appeared at "${targetImagePath}" during restore staging; keeping it unchanged.${passForce(options, "to replace it")}`,
 					);
 				}
 				const flushedStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
@@ -2167,7 +2200,7 @@ async function restoreSnapshotAttempt(
 				(originalStamp === undefined || !sameBackingFile(checkedStamp, originalStamp))
 			) {
 				return await abortKeepLocal(
-					`A different file appeared at "${targetImagePath}" while the restore checked it; keeping it unchanged. Pass --force (force: true) to replace it.`,
+					`A different file appeared at "${targetImagePath}" while the restore checked it; keeping it unchanged.${passForce(options, "to replace it")}`,
 				);
 			}
 			const swappingMarker: WorktreeRestoreMarker = {
@@ -2224,7 +2257,7 @@ async function restoreSnapshotAttempt(
 						// The path changed between the check and the move: put that file back and touch nothing else.
 						if (await putBackupBack()) {
 							return await abortKeepLocal(
-								`A different file appeared at "${targetImagePath}" while the restore moved it aside; keeping it unchanged. Pass --force (force: true) to replace it.`,
+								`A different file appeared at "${targetImagePath}" while the restore moved it aside; keeping it unchanged.${passForce(options, "to replace it")}`,
 							);
 						}
 						throw backupNotPutBack(
@@ -2258,7 +2291,7 @@ async function restoreSnapshotAttempt(
 						);
 					}
 					return await abortKeepLocal(
-						`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}); keeping local image unchanged. Pass --force (force: true) to allow overwrite.`,
+						`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}); keeping local image unchanged.${passForce(options, "to allow overwrite")}`,
 					);
 				}
 			} else if (options.force !== true) {
@@ -2267,11 +2300,11 @@ async function restoreSnapshotAttempt(
 					stagedImagePath = undefined;
 				} else if (installed.status === "exists") {
 					return await abortKeepLocal(
-						`A local file appeared at "${targetImagePath}" right before install; keeping it unchanged. Pass --force (force: true) to replace it.`,
+						`A local file appeared at "${targetImagePath}" right before install; keeping it unchanged.${passForce(options, "to replace it")}`,
 					);
 				} else {
 					return await abortKeepLocal(
-						`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}); refusing to clobber "${targetImagePath}". Pass --force (force: true) to allow overwrite.`,
+						`Filesystem for "${targetImagePath}" does not support atomic no-replace install (${installed.code ?? "unsupported"}); refusing to clobber "${targetImagePath}".${passForce(options, "to allow overwrite")}`,
 					);
 				}
 			} else {
@@ -2694,24 +2727,29 @@ export interface InternalForkSnapshotOptions extends ForkSnapshotOptions, Snapsh
 function withForkSettings(
 	options: InternalForkSnapshotOptions,
 	values: SnapshotSdkOptions,
-): {
-	readonly snapshots?: SnapshotSdkOptions;
-	readonly cli?: SnapshotSdkOptions;
-	readonly rpc?: SnapshotSdkOptions;
-} {
+): SnapshotCliLayerOptions & { readonly snapshots?: SnapshotSdkOptions; readonly rpc?: SnapshotSdkOptions } {
+	const surface = options.surface !== undefined ? { surface: options.surface } : {};
 	if (options.rpc !== undefined) {
 		return {
 			rpc: { ...options.rpc, ...values },
 			...(options.snapshots !== undefined ? { snapshots: options.snapshots } : {}),
 			...(options.cli !== undefined ? { cli: options.cli } : {}),
+			...surface,
 		};
 	}
 	return options.cli !== undefined
 		? {
 				cli: { ...options.cli, ...values },
 				...(options.snapshots !== undefined ? { snapshots: options.snapshots } : {}),
+				...surface,
 			}
-		: { snapshots: { ...(options.snapshots ?? {}), ...values } };
+		: { snapshots: { ...(options.snapshots ?? {}), ...values }, ...surface };
+}
+
+/** The advice to pass the caller's force option for `purpose`, or nothing where its surface can't force. */
+function passForce(options: SnapshotCliLayerOptions, purpose: string): string {
+	const force = snapshotOptionWords(callerSurface(options)).force;
+	return force === undefined ? "" : ` Pass ${force} ${purpose}.`;
 }
 
 export async function forkSnapshot(options: ForkSnapshotOptions): Promise<ForkSnapshotReport> {
@@ -2728,10 +2766,10 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 	// onto generation 1 of a brand-new chain without touching or overwriting the advanced chain!
 	if (!options.fromChain && !sessionSource) {
 		if (!options.newChain) {
+			const forkWords = snapshotOptionWords(callerSurface(options));
 			throw new SnapshotError({
 				code: "no-chain",
-				message:
-					"Specify --from-chain <source> to fork a stored generation, or --new-chain to fork this worktree's local state into a new chain.",
+				message: `Specify ${forkWords.fromChain} to fork a stored generation, or ${forkWords.newChain} to fork this worktree's local state into a new chain.`,
 				retryable: false,
 			});
 		}
@@ -2831,6 +2869,7 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 			markerChain: ownChainInStorage(await readChainMarker(stateDir), sessionConfig.storage),
 			defaultChain: options.sourceFromSession?.defaultChain,
 			mintIfMissing: false,
+			surface: callerSurface(options),
 		});
 	} else if (fromElsewhere) {
 		sourceConfig = await resolveEffectiveSnapshotConfig({

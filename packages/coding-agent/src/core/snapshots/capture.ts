@@ -19,6 +19,12 @@ import { getAgentDir, getProjectConfigPaths } from "../../config.js";
 import { parseJsonFileContent } from "../../utils/json.ts";
 import { SettingsManager } from "../settings-manager.ts";
 import {
+	type SnapshotCallerSurface,
+	type SnapshotConfigSource,
+	snapshotOptionWords,
+	snapshotStorageFrom,
+} from "../snapshot-storage/errors.js";
+import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
 	dataObjectKey,
 	getManifest,
@@ -110,7 +116,6 @@ import {
 } from "./image-platform.js";
 import {
 	assertConfinedImagePath,
-	chainMarkerPath,
 	clearPendingSaveMarker,
 	isPathConfinedUnder,
 	readChainMarker,
@@ -272,7 +277,7 @@ function isSafeShortString(value: unknown, maxLen: number): value is string {
  */
 export async function assertMountPointEmptyBeforeFreshMount(
 	mountPoint: string,
-	options: { readonly released?: boolean } = {},
+	options: { readonly released?: boolean; readonly surface: SnapshotCallerSurface },
 ): Promise<void> {
 	const kind = await mountFolderKindRefusal(mountPoint);
 	if (kind !== undefined) throw kind;
@@ -285,11 +290,12 @@ export async function assertMountPointEmptyBeforeFreshMount(
 	if (entries.length > 0) {
 		const sample = entries.slice(0, 3).join(", ");
 		const suffix = entries.length > 3 ? ` (+${entries.length - 3} more)` : "";
+		const force = snapshotOptionWords(options.surface).force;
 		throw new SnapshotError({
 			code: "target-not-empty",
 			message: options.released
-				? `The worktree folder "${mountPoint}" has files that were written after the worktree was released (${sample}${suffix}); mounting its image again would hide them, and they aren't in any snapshot. Move them out of the folder, then open the session or run the restore again, or pass --force (force: true in the SDK) to mount over them anyway.`
-				: `The folder "${mountPoint}" is not empty (${sample}${suffix}), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force (force: true in the SDK) to mount over it anyway.`,
+				? `The worktree folder "${mountPoint}" has files that were written after the worktree was released (${sample}${suffix}); mounting its image again would hide them, and they aren't in any snapshot. Move them out of the folder, then open the session or run the restore again${force !== undefined ? `, or pass ${force} to mount over them anyway` : ""}.`
+				: `The folder "${mountPoint}" is not empty (${sample}${suffix}), and a worktree image mounted there would hide those files. Empty the folder or choose another one${force !== undefined ? `, or pass ${force} to mount over it anyway` : ""}.`,
 			retryable: false,
 		});
 	}
@@ -423,6 +429,8 @@ export function resolveChainKey(options: {
 	readonly markerChain?: string;
 	readonly mintIfMissing: boolean;
 	readonly forceNewRandom?: boolean;
+	/** Who asked, so the error names the option that caller passes. */
+	readonly surface: SnapshotCallerSurface;
 }): string {
 	const configured = options.config.chain?.trim();
 	if (configured) return configured;
@@ -435,8 +443,7 @@ export function resolveChainKey(options: {
 	if (options.mintIfMissing) return mintWorktreeChainId();
 	throw new SnapshotError({
 		code: "no-chain",
-		message:
-			"This checkout has no snapshot chain yet. Pass --chain <id> (or set ATOMIC_SNAPSHOTS_CHAIN); `atomic snapshots status` or the `atomic snapshots save` output in the worktree you saved from prints it.",
+		message: `This checkout has no snapshot chain yet. Pass ${snapshotOptionWords(options.surface).chain} (or set ATOMIC_SNAPSHOTS_CHAIN); \`atomic snapshots status\` or the \`atomic snapshots save\` output in the worktree you saved from prints it.`,
 		retryable: false,
 	});
 }
@@ -685,13 +692,12 @@ export async function resolveEffectiveSnapshotsOnRequest(
 	}
 }
 
-export interface InternalSaveSnapshotOptions extends SaveSnapshotOptions {
+export interface InternalSaveSnapshotOptions extends SaveSnapshotOptions, SnapshotCliLayerOptions {
 	/** Processes that may keep the worktree busy without stopping its detach (see `SnapshotMountContext`). */
 	readonly forceWhenOnlyHeldBy?: readonly number[];
 	/** Called as soon as the save has detached the worktree (before it mounts it again, or fails to). */
 	readonly onDetached?: () => void;
 	readonly defaultChain?: string;
-	readonly cli?: SnapshotSdkOptions;
 	readonly rpc?: SnapshotSdkOptions;
 	readonly onBeforeManifestPut?: () => Promise<void> | void;
 	/**
@@ -703,9 +709,8 @@ export interface InternalSaveSnapshotOptions extends SaveSnapshotOptions {
 	readonly memory?: { readonly keyFile: string; readonly snapshotId?: string };
 }
 
-export interface InternalSnapshotHeadOptions extends SnapshotHeadOptions {
+export interface InternalSnapshotHeadOptions extends SnapshotHeadOptions, SnapshotCliLayerOptions {
 	readonly defaultChain?: string;
-	readonly cli?: SnapshotSdkOptions;
 	readonly rpc?: SnapshotSdkOptions;
 }
 
@@ -1518,6 +1523,31 @@ export function appendGenerationHistory(
 /** What Atomic's own CLI passes besides the SDK options: its flags, a settings layer of their own. */
 export interface SnapshotCliLayerOptions {
 	readonly cli?: SnapshotSdkOptions;
+	/** The surface that called, when it isn't the CLI (which passes `cli`) or the SDK: the RPC host passes `"rpc"`. */
+	readonly surface?: SnapshotCallerSurface;
+}
+
+/** The surface whose option names an operation's errors use: the CLI's when it passed its flags, else the SDK's. */
+export function callerSurface(options: SnapshotCliLayerOptions): SnapshotCallerSurface {
+	return options.surface ?? (options.cli !== undefined ? "cli" : "sdk");
+}
+
+/**
+ * How a caller on `surface` starts another chain when the one its worktree recorded is gone from storage, retrying with
+ * the options this save ran with: a bare save could read other storage, or another worktree, than an override chose.
+ * `newChain` keeps a chain the caller named (a chain setting or option, or the session's own), so then only a new
+ * chain ID starts another chain.
+ */
+function newChainAdvice(surface: SnapshotCallerSurface, chainNamed: boolean): string {
+	if (surface === "cli") {
+		return chainNamed
+			? "run the save again with --chain <new id> and its other options kept"
+			: "run the save again with --new-chain added and its other options kept";
+	}
+	if (!chainNamed) return `pass ${snapshotOptionWords(surface).newChain} with the same options`;
+	return surface === "rpc"
+		? "send set_snapshots with a new `chain`, then save_snapshot again"
+		: `pass a new ${snapshotOptionWords(surface).chain} with the same options`;
 }
 
 /**
@@ -1582,6 +1612,7 @@ export async function listSnapshotsInternal(
 		markerChain: options.ownChainInStorageOnly ? ownChainInStorage(localMarker, config.storage) : localMarker?.chain,
 		defaultChain: options.defaultChain,
 		mintIfMissing: false,
+		surface: callerSurface(options),
 	});
 	const store = await openSnapshotObjectStore(toOpenSnapshotObjectStoreOptions(config, options.env));
 	try {
@@ -1792,7 +1823,10 @@ function baseInEarlierStorageError(
 		readonly baseId: string;
 		readonly setUpWith: string | undefined;
 		readonly storage: string | undefined;
+		/** Where the storage in use comes from, which is where the caller sets it back. */
+		readonly storageFrom: SnapshotConfigSource;
 		readonly hasBaseStorage: boolean;
+		readonly surface: SnapshotCallerSurface;
 	},
 ): unknown {
 	if (
@@ -1808,9 +1842,10 @@ function baseInEarlierStorageError(
 	return new SnapshotError({
 		code: "base-unavailable",
 		message:
-			`This worktree's base "${where.baseId}" isn't in snapshot storage ${where.storage}: the worktree was set up with ` +
-			`${where.setUpWith}, and its base is still there. Set snapshots.baseStorage (or --base-storage) to ${where.setUpWith} ` +
-			"so saves read the base from there, or set snapshots.storage back to it.",
+			`This worktree's base "${where.baseId}" isn't in snapshot storage ${where.storage}; the worktree was set up with ` +
+			`${where.setUpWith}. Set ${snapshotOptionWords(where.surface).baseStorage} to the storage that holds that base ` +
+			`(${where.setUpWith}, if it still does) so saves read the base from there, or set the snapshot storage from ` +
+			`${snapshotStorageFrom(where.storageFrom)} back to ${where.setUpWith}.`,
 		retryable: false,
 		cause: error,
 	});
@@ -1827,8 +1862,13 @@ async function storageChangedHeadMissing(where: {
 	readonly baseId: string;
 	readonly savedTo: string;
 	readonly storage: string;
+	/** Where the storage in use comes from: settings, a variable, a flag, an SDK option or the RPC session. */
+	readonly storageFrom: SnapshotConfigSource;
 	readonly baseStorage: string;
 	readonly baseStore: SnapshotObjectStore;
+	readonly surface: SnapshotCallerSurface;
+	/** Whether the caller named the chain, so that `newChain` would keep it. */
+	readonly chainNamed: boolean;
 	readonly signal?: AbortSignal;
 }): Promise<SnapshotError> {
 	const baseFound = await (async (): Promise<boolean | undefined> => {
@@ -1841,21 +1881,23 @@ async function storageChangedHeadMissing(where: {
 		}
 	})();
 	where.signal?.throwIfAborted();
-	const newChain = "`atomic snapshots save --new-chain` (or pass `newChain: true`)";
+	const words = snapshotOptionWords(where.surface);
+	const newChain = newChainAdvice(where.surface, where.chainNamed);
 	const startNew =
 		baseFound === true
-			? `To start a new chain in ${where.storage} from this worktree instead, run ${newChain}; its base "${where.baseId}" is in ${where.baseStorage}.`
+			? `To start a new chain in ${where.storage} from this worktree instead, ${newChain}; its base "${where.baseId}" is in ${where.baseStorage}.`
 			: `To start a new chain in ${where.storage} from this worktree instead, Atomic needs its base "${where.baseId}", ` +
-				`which it ${baseFound === false ? "didn't find" : "couldn't check"} in ${where.baseStorage}: set snapshots.baseStorage ` +
-				`(or --base-storage) to the storage that held that base when this worktree last saved, then run ${newChain}.`;
+				`which it ${baseFound === false ? "didn't find" : "couldn't check"} in ${where.baseStorage}: set ${words.baseStorage} ` +
+				`to the storage that held that base when this worktree last saved, then ${newChain}.`;
 	return new SnapshotError({
 		code: "chain-conflict",
 		conflict: "head-missing",
 		expectedGeneration: where.generation,
 		message:
 			`Chain "${where.chain}" has no head in snapshot storage ${where.storage}, and this worktree last saved generation ` +
-			`${where.generation} of it to ${where.savedTo}. To keep saving to that chain, set snapshots.storage back to ` +
-			`${where.savedTo}, with the snapshots.baseStorage setting you used then, if any. ${startNew}`,
+			`${where.generation} of it to ${where.savedTo}. To keep saving to that chain, set the snapshot storage from ` +
+			`${snapshotStorageFrom(where.storageFrom)} back to ${where.savedTo}, with the base storage it used then, if any. ` +
+			startNew,
 		retryable: false,
 	});
 }
@@ -2051,7 +2093,7 @@ export async function initSnapshotWorktreeInternal(
 	if (!baseStoreOpts && !config.storage) {
 		throw toSnapshotError(snapshotStorageError(config));
 	}
-	const chain = resolveChainKey({ config, mintIfMissing: true });
+	const chain = resolveChainKey({ config, mintIfMissing: true, surface: callerSurface(options) });
 	const namedImagePath =
 		options.imagePath ??
 		(usesMountHelper ? defaultMountHelperImagePath(mountHelperFoldersOf(config), mountPoint) : undefined);
@@ -2115,7 +2157,7 @@ export async function initSnapshotWorktreeInternal(
 		const alreadyMounted =
 			typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false;
 		if (!alreadyMounted && options.force !== true && !usesMountHelper) {
-			await assertMountPointEmptyBeforeFreshMount(mountPoint);
+			await assertMountPointEmptyBeforeFreshMount(mountPoint, { surface: callerSurface(options) });
 		}
 		await ensurePrivateStateFolder(stateDir);
 		const imagePath = namedImagePath
@@ -2135,13 +2177,20 @@ export async function initSnapshotWorktreeInternal(
 			// appeared meanwhile) is kept unless the caller forces a fresh copy of the base.
 			if (options.force === true) {
 				await renameNewFile(stagedImagePath, imagePath, options.signal);
-			} else if (!(await publishNewFile(stagedImagePath, imagePath, options.signal))) {
+			} else if (
+				!(await publishNewFile(
+					stagedImagePath,
+					imagePath,
+					options.signal,
+					snapshotOptionWords(callerSurface(options)).force,
+				))
+			) {
 				throw new SnapshotError({
 					code: "chain-conflict",
 					message:
 						`"${imagePath}" already holds a worktree image, so init left it as it is. To keep it, mount it with ` +
 						`\`atomic snapshots restore --into ${quoteShellWord(mountPoint)}\`; to replace it with a fresh copy of base ` +
-						`${base.baseId}, losing what it holds that no snapshot saved, run init again with --force.`,
+						`${base.baseId}, losing what it holds that no snapshot saved, ${snapshotOptionWords(callerSurface(options)).initAgain}.`,
 					retryable: false,
 				});
 			}
@@ -2251,6 +2300,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			defaultChain: options.defaultChain,
 			markerChain: localMarker?.chain,
 			mintIfMissing: false,
+			surface: callerSurface(options),
 		});
 		resolvedChain = chain;
 
@@ -2700,6 +2750,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			markerChain: localMarker?.chain,
 			mintIfMissing: true,
 			forceNewRandom: options.newChain === true,
+			surface: callerSurface(options),
 		});
 
 		const imagePath = options.imagePath
@@ -2861,6 +2912,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			assertHeadMatchesManifest(chain, headState.head, headManifest);
 		} else if (localMarker && localMarker.chain === chain && localMarker.generation > 0) {
 			if (options.newChain !== true) {
+				// `newChain` keeps a chain named by a setting or an option, and moves to the session's own chain when there is
+				// one (which may hold a head already), so then the advice asks for a new ID.
+				const chainNamed = (config.chain?.trim() ?? "") !== "" || (options.defaultChain?.trim() ?? "") !== "";
 				const savedTo = localMarker.storageUrl;
 				if (savedTo !== undefined && config.storage !== undefined && savedTo !== config.storage) {
 					// Snapshot storage changed since this worktree last saved. Say where it saved, and whether the base a new
@@ -2871,8 +2925,11 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						baseId: localMarker.baseId,
 						savedTo,
 						storage: config.storage,
+						storageFrom: config.storageSource === "default" ? "settings" : config.storageSource,
 						baseStorage: config.baseStorage ?? config.storage,
 						baseStore,
+						surface: callerSurface(options),
+						chainNamed,
 						signal: options.signal,
 					});
 				}
@@ -2880,7 +2937,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					code: "chain-conflict",
 					conflict: "head-missing",
 					expectedGeneration: localMarker.generation,
-					message: `Chain "${chain}" head is missing from storage although this worktree holds generation ${localMarker.generation}. If this storage is new or was emptied on purpose, start a new chain: run \`atomic snapshots save --new-chain\` (or pass \`newChain: true\`), pass --chain <new id> (ATOMIC_SNAPSHOTS_CHAIN), or delete ${chainMarkerPath(stateDir)}.`,
+					message: `Chain "${chain}" head is missing from storage although this worktree holds generation ${localMarker.generation}. If this storage is new or was emptied on purpose, start a new chain: ${newChainAdvice(callerSurface(options), chainNamed)}.`,
 					retryable: false,
 				});
 			}
@@ -2931,7 +2988,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						baseId: targetBaseId,
 						setUpWith: localMarker?.storageUrl,
 						storage: config.storage,
+						storageFrom: config.storageSource === "default" ? "settings" : config.storageSource,
 						hasBaseStorage: hasExternalBaseStore,
+						surface: callerSurface(options),
 					});
 				});
 				baseRefFromRecord = true;
@@ -3016,7 +3075,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					code: "invalid-setting",
 					message:
 						"A save that scans for secrets can't also upload a new base, because the scan reads only what changed against the base. " +
-						"Publish the base first (`atomic snapshots base create`), then save with --base <baseId>. Nothing was uploaded.",
+						`Publish the base first (\`atomic snapshots base create\`), then save with ${snapshotOptionWords(callerSurface(options)).baseId}. Nothing was uploaded.`,
 					retryable: false,
 				});
 			}

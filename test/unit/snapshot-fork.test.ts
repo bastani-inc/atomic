@@ -359,7 +359,7 @@ describe("forking a stored generation", () => {
 });
 
 describe("forking local worktree edits", () => {
-	test("asks for a source chain or a new chain", async () => {
+	test("asks for a source chain or a new chain, by the names of the SDK's options", async () => {
 		const env = await twoGenerations();
 		await assert.rejects(
 			forkSnapshot({ cwd: env.mountA, ...env.common }),
@@ -368,7 +368,7 @@ describe("forking local worktree edits", () => {
 				error.code === "no-chain" &&
 				error.retryable === false &&
 				error.message ===
-					"Specify --from-chain <source> to fork a stored generation, or --new-chain to fork this worktree's local state into a new chain.",
+					"Specify `fromChain` to fork a stored generation, or `newChain: true` to fork this worktree's local state into a new chain.",
 		);
 	});
 

@@ -179,7 +179,7 @@ describe("mounting over an existing directory", () => {
 		const link = join(sandbox.root, "linked");
 		symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
 		await assert.rejects(
-			assertMountPointEmptyBeforeFreshMount(link),
+			assertMountPointEmptyBeforeFreshMount(link, { surface: "sdk" }),
 			(error) =>
 				isSnapshotError(error) &&
 				error.code === "target-not-empty" &&
@@ -190,7 +190,7 @@ describe("mounting over an existing directory", () => {
 		const file = join(sandbox.root, "file");
 		writeFileSync(file, "x");
 		await assert.rejects(
-			assertMountPointEmptyBeforeFreshMount(file),
+			assertMountPointEmptyBeforeFreshMount(file, { surface: "sdk" }),
 			(error) =>
 				isSnapshotError(error) &&
 				error.code === "target-not-empty" &&
@@ -202,47 +202,70 @@ describe("mounting over an existing directory", () => {
 	test("refuses a directory that already holds files and allows an empty or missing one", async () => {
 		const sandbox = createSnapshotSandbox("atomic-mountpoint-");
 		const dir = join(sandbox.root, "target");
-		await assertMountPointEmptyBeforeFreshMount(dir);
+		await assertMountPointEmptyBeforeFreshMount(dir, { surface: "sdk" });
 		mkdirSync(dir);
-		await assertMountPointEmptyBeforeFreshMount(dir);
+		await assertMountPointEmptyBeforeFreshMount(dir, { surface: "sdk" });
 		for (const name of ["a.txt", "b.txt", "c.txt"]) writeFileSync(join(dir, name), "x");
-		await assert.rejects(
-			assertMountPointEmptyBeforeFreshMount(dir),
-			(error) =>
-				isSnapshotError(error) &&
-				error.code === "target-not-empty" &&
-				error.message ===
-					`The folder "${dir}" is not empty (a.txt, b.txt, c.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one, or pass --force (force: true in the SDK) to mount over it anyway.`,
-		);
+		const refusal = `The folder "${dir}" is not empty (a.txt, b.txt, c.txt), and a worktree image mounted there would hide those files. Empty the folder or choose another one`;
+		for (const [surface, fix] of [
+			["cli", ", or pass --force to mount over it anyway."],
+			["sdk", ", or pass `force: true` to mount over it anyway."],
+			["rpc", "."],
+		] as const) {
+			await assert.rejects(
+				assertMountPointEmptyBeforeFreshMount(dir, { surface }),
+				(error) =>
+					isSnapshotError(error) && error.code === "target-not-empty" && error.message === `${refusal}${fix}`,
+				surface,
+			);
+		}
 		writeFileSync(join(dir, "d.txt"), "x");
 		writeFileSync(join(dir, "e.txt"), "x");
 		await assert.rejects(
-			assertMountPointEmptyBeforeFreshMount(dir),
+			assertMountPointEmptyBeforeFreshMount(dir, { surface: "sdk" }),
 			/\(a\.txt, b\.txt, c\.txt \(\+2 more\)\), and /u,
 		);
 	});
 });
 
 describe("chain key choice", () => {
-	const noChain =
-		"This checkout has no snapshot chain yet. Pass --chain <id> (or set ATOMIC_SNAPSHOTS_CHAIN); `atomic snapshots status` or the `atomic snapshots save` output in the worktree you saved from prints it.";
+	const noChain = (chain: string) =>
+		`This checkout has no snapshot chain yet. Pass ${chain} (or set ATOMIC_SNAPSHOTS_CHAIN); \`atomic snapshots status\` or the \`atomic snapshots save\` output in the worktree you saved from prints it.`;
 
 	test("prefers the configured chain, then the worktree marker, then the session default", () => {
-		const all = { defaultChain: " session ", markerChain: " marker ", mintIfMissing: true };
+		const all = { defaultChain: " session ", markerChain: " marker ", mintIfMissing: true, surface: "sdk" } as const;
 		assert.equal(resolveChainKey({ config: { chain: " configured " }, ...all }), "configured");
 		assert.equal(resolveChainKey({ config: { chain: "   " }, ...all }), "marker");
 		assert.equal(resolveChainKey({ config: {}, ...all }), "marker");
 		assert.equal(resolveChainKey({ config: {}, ...all, markerChain: "  " }), "session");
 		assert.equal(resolveChainKey({ config: {}, ...all, defaultChain: "  " }), "marker");
-		assert.equal(resolveChainKey({ config: {}, markerChain: "marker", mintIfMissing: false }), "marker");
+		assert.equal(
+			resolveChainKey({ config: {}, markerChain: "marker", mintIfMissing: false, surface: "sdk" }),
+			"marker",
+		);
 	});
 
 	test("mints a fresh chain id only when allowed and when the marker is set aside", () => {
-		const minted = resolveChainKey({ config: {}, markerChain: "marker", forceNewRandom: true, mintIfMissing: true });
+		const minted = resolveChainKey({
+			config: {},
+			markerChain: "marker",
+			forceNewRandom: true,
+			mintIfMissing: true,
+			surface: "sdk",
+		});
 		assert.match(minted, /^chain-[0-9a-f]{16}$/u);
-		assert.match(resolveChainKey({ config: {}, markerChain: "  ", mintIfMissing: true }), /^chain-[0-9a-f]{16}$/u);
+		assert.match(
+			resolveChainKey({ config: {}, markerChain: "  ", mintIfMissing: true, surface: "sdk" }),
+			/^chain-[0-9a-f]{16}$/u,
+		);
 		assert.equal(
-			resolveChainKey({ config: {}, defaultChain: "session", forceNewRandom: true, mintIfMissing: true }),
+			resolveChainKey({
+				config: {},
+				defaultChain: "session",
+				forceNewRandom: true,
+				mintIfMissing: true,
+				surface: "sdk",
+			}),
 			"session",
 		);
 		assert.match(mintWorktreeChainId(), /^chain-[0-9a-f]{16}$/u);
@@ -251,19 +274,26 @@ describe("chain key choice", () => {
 		assert.doesNotMatch(mintWorktreeChainId(), /^wt-/u);
 	});
 
-	test("explains how to pick a chain when none is known and minting is not allowed", () => {
-		for (const options of [
-			{ config: {}, mintIfMissing: false },
-			{ config: {}, markerChain: "marker", forceNewRandom: true, mintIfMissing: false },
-		]) {
-			assert.throws(
-				() => resolveChainKey(options),
-				(error) =>
-					isSnapshotError(error) &&
-					error.code === "no-chain" &&
-					error.retryable === false &&
-					error.message === noChain,
-			);
+	test("explains how to pick a chain when none is known and minting is not allowed, in the caller's words", () => {
+		for (const [surface, chain] of [
+			["cli", "--chain <id>"],
+			["sdk", "`chain`"],
+			["rpc", "`chain`"],
+		] as const) {
+			for (const options of [
+				{ config: {}, mintIfMissing: false, surface },
+				{ config: {}, markerChain: "marker", forceNewRandom: true, mintIfMissing: false, surface },
+			]) {
+				assert.throws(
+					() => resolveChainKey(options),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "no-chain" &&
+						error.retryable === false &&
+						error.message === noChain(chain),
+					surface,
+				);
+			}
 		}
 	});
 });
