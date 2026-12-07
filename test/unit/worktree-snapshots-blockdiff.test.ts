@@ -99,6 +99,9 @@ function createMockMountController(
 	const calls: string[] = [];
 	const lastExpects: unknown[] = [];
 	const controller: SnapshotMountController = {
+		// The stand-in has no volume to show at the folder, so it makes the folder as it mounts, after the restore read
+		// its clock: Atomic then records no listing of it, however long the restore took to get there.
+		async prepareMountPoint() {},
 		async createImage({ imagePath, sizeBytes }) {
 			calls.push(`createImage:${sizeBytes}`);
 			const fd = openSync(imagePath, "w");
