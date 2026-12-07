@@ -1001,6 +1001,17 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"], ["info"]]);
 	});
 
+	test("names the image at a folder whose name ends in ===, which only looks like the end of a separator line", async () => {
+		const dir = makeTempDir();
+		const image = join(dir, "a.sparseimage");
+		writeFileSync(image, "");
+		const folder = join(dir, "wt===");
+		mkdirSync(folder);
+		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) });
+
+		assert.equal(await createDefaultMountController("darwin").mountedImagePath!(folder), image);
+	});
+
 	test("reads the mount point column without the spaces around it, and asks the mount table with no arguments", async () => {
 		const dir = makeTempDir();
 		const image = join(dir, "a.sparseimage");
@@ -1056,6 +1067,21 @@ posixDescribe("the disks the built-in macOS controller finds attached for an ima
 		assert.deepEqual(await controller.attachedDevices!(d), ["/dev/disk12"]);
 		assert.deepEqual(await controller.attachedDevices!(join(dir, "e.sparseimage")), []);
 		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"], ["info"], ["info"]]);
+	});
+
+	test("reads an image's path, its disks and the end of its block only from the start of their lines", async () => {
+		const dir = makeTempDir();
+		const image = join(dir, "a.sparseimage");
+		writeFileSync(image, "");
+		// Paths in other lines of the block that hold "image-path :", a disk name and a tab, or end in === name no image
+		// or disk, and end no block.
+		const info = hdiutilInfo([image]).replace(
+			"image-type      : sparse disk image\n",
+			`image-alias     : ${join(dir, "x image-path : other===")}\nshadow-path     : ${join(dir, "old/dev/disk9\tcopy")}\nimage-type      : sparse disk image\n`,
+		);
+		fakes.respond("hdiutil", { stdout: info });
+
+		assert.deepEqual(await createDefaultMountController("darwin").attachedDevices!(image), ["/dev/disk4"]);
 	});
 
 	test("compares an image that isn't there by its path", async () => {
