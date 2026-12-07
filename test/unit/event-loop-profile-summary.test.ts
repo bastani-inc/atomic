@@ -94,7 +94,14 @@ for (const runtime of [
 				.flatMap((record) => record.totalFrames)
 				.filter((entry) => entry.frame.startsWith("spinShortTask "))
 				.reduce((sum, entry) => sum + entry.count, 0);
-			assert.ok(spun > 100, `the short tasks took ${spun} samples: ${JSON.stringify(profiles)}`);
+			const busy = profiles.reduce((sum, record) => sum + record.samples - record.idleSamples, 0);
+			// The fixture spins about 3 ms of every 5 ms. How many samples that makes depends on the runtime's sampler: Bun
+			// on Windows takes about 20 a second, not one every 2 ms, and counts no idle ones. So the tasks must be most of
+			// what was sampled while the thread was busy.
+			assert.ok(
+				spun >= 10 && spun >= busy / 2,
+				`the short tasks took ${spun} of ${busy} busy samples: ${JSON.stringify(profiles)}`,
+			);
 			assert.ok(
 				!records.some(
 					(record) =>
