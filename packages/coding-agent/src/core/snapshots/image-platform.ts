@@ -389,6 +389,15 @@ export async function runCommandAsync(
 			options.signal?.removeEventListener("abort", onAbort);
 			void spawnFailure(command, err, options.cwd).then(rejectPromise);
 		});
+		// Stopped, the command is done once it has exited: a process it started may still hold its output open, and
+		// waiting for that output to close would wait for that process too.
+		child.once("exit", () => {
+			if (failedToRun || !options.signal?.aborted) return;
+			options.signal.removeEventListener("abort", onAbort);
+			child.stdout?.destroy();
+			child.stderr?.destroy();
+			rejectPromise(options.signal.reason ?? new Error("Aborted"));
+		});
 		child.once("close", (code) => {
 			options.signal?.removeEventListener("abort", onAbort);
 			// A command that couldn't start closes too; its error, worked out after this, is the result.
