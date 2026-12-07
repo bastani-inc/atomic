@@ -38,14 +38,17 @@ mkdir -p "$cache"
 checksum() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
 if [[ ! -f "$archive" || "$(checksum "$archive")" != "$sha256" ]]; then
     echo "==> Downloading SQLite $version"
-    curl -fsSL --retry 3 "$url" -o "$archive.part"
-    actual="$(checksum "$archive.part")"
+    # A download file of its own, so builds that run at once, as test files do, never move each other's.
+    part="$(mktemp "$archive.part.XXXXXX")"
+    trap 'rm -f "$part"' EXIT
+    curl -fsSL --retry 3 "$url" -o "$part"
+    actual="$(checksum "$part")"
     if [[ "$actual" != "$sha256" ]]; then
-        rm -f "$archive.part"
         echo "SHA-256 mismatch for $url: expected $sha256, got $actual" >&2
         exit 1
     fi
-    mv "$archive.part" "$archive"
+    mv -f "$part" "$archive"
+    trap - EXIT
 fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/atomic-sqlite.XXXXXX")"
