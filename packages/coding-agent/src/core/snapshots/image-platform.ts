@@ -2752,6 +2752,29 @@ const LOOP_MAJOR = "7";
 const MAX_LOOP_HOPS = 8;
 
 /**
+ * Whether the worktree at `mountPoint` is mounted, from this process's mount table; a table that can't be read refuses
+ * the save, which hasn't changed anything yet, rather than let a detach go on without the flush.
+ */
+async function linuxWorktreeMountedForDetach(mountPoint: string): Promise<boolean> {
+	let mountInfo: string;
+	try {
+		mountInfo = await readFile("/proc/self/mountinfo", "utf8");
+	} catch (error) {
+		const detail = error instanceof Error ? error.message : String(error);
+		throw new SnapshotError({
+			code: "io",
+			message:
+				`Atomic couldn't read this machine's mount table to tell whether the worktree at "${mountPoint}" is mounted ` +
+				`(${detail}). Nothing was saved and nothing was changed. Run the command again.`,
+			retryable: true,
+			cause: error,
+		});
+	}
+	const target = await realpath(mountPoint).catch(() => resolve(mountPoint));
+	return mountInfo.split("\n").some((line) => mountInfoPath(line.split(" ")[4] ?? "") === target);
+}
+
+/**
  * Writes every change of the mounted worktree's file system to its image before a detach: a sync of it, then a freeze
  * and thaw (the freeze writes everything first, and fails when it can't), through the system's own programs. The thaw
  * always runs, and no stop skips it. Any failure refuses the save, which hasn't changed anything yet.
@@ -8336,8 +8359,9 @@ async function detachForDiff(
 	// one too: the file system would stay alive with its latest writes in memory, and the save would read an image
 	// without them. So the worktree's file system (one, whatever namespaces hold it) is flushed and frozen first, which
 	// puts every write made before the save in the image. Any failure refuses the save with the worktree still mounted.
-	if (process.platform === "linux" && wasMounted && builtInLinuxControllers.has(controller)) {
-		await flushLinuxWorktreeBeforeDetach(controller, context);
+	if (process.platform === "linux" && builtInLinuxControllers.has(controller)) {
+		if (await linuxWorktreeMountedForDetach(context.mountPoint))
+			await flushLinuxWorktreeBeforeDetach(controller, context);
 	}
 	let detached: Awaited<ReturnType<SnapshotMountController["unmount"]>>;
 	try {

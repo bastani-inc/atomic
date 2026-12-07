@@ -373,6 +373,7 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		await t.a.save(wt, "release-ns");
 		// A process in a mount namespace of its own keeps a private copy of the worktree's mount: the unmount here no
 		// longer ends its file system, so only a flush before it puts the latest writes in the image.
+		// It runs until the test closes the pipe it reads from: nothing is ever stopped by a remembered pid.
 		const holder = spawn(
 			systemProgram("sudo"),
 			[
@@ -383,14 +384,14 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 				"private",
 				systemProgram("sh"),
 				"-c",
-				`echo $$; exec ${systemProgram("sleep")} 120`,
+				"echo ready; read line",
 			],
-			{ stdio: ["ignore", "pipe", "ignore"] },
+			{ stdio: ["pipe", "pipe", "ignore"] },
 		);
-		let holderPid: string | undefined;
+		const ended = new Promise<void>((done) => holder.once("exit", () => done()));
 		try {
-			holderPid = await new Promise<string>((resolvePid, reject) => {
-				holder.stdout!.once("data", (chunk: Buffer) => resolvePid(chunk.toString("utf8").trim()));
+			await new Promise<void>((ready, reject) => {
+				holder.stdout!.once("data", () => ready());
 				holder.once("exit", () => reject(new Error("the namespace holder ended early")));
 			});
 			const data = randomBytes(256 * 1024);
@@ -404,16 +405,8 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 				"the write made just before the release is saved",
 			);
 		} finally {
-			// Only while the holder still runs is its pid still its own.
-			if (
-				holder.exitCode === null &&
-				holder.signalCode === null &&
-				holderPid !== undefined &&
-				/^\d+$/u.test(holderPid)
-			) {
-				spawnSync(systemProgram("sudo"), ["-n", systemProgram("kill"), holderPid], { stdio: "ignore" });
-			}
-			holder.kill();
+			holder.stdin!.end();
+			await ended;
 		}
 	}, 180_000);
 
