@@ -69,6 +69,8 @@ const ENTRY = object({
 		requestId: exact,
 		message: protocolMessage,
 		historyOnly: exact,
+		completionId: exact,
+		completionIds: { kind: "array", item: exact },
 	}),
 	promptVersion: exact,
 	deletedTargets: leaf,

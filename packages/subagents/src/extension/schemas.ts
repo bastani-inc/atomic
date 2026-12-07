@@ -6,12 +6,7 @@ import { prepareWaitAction, type WaitActionSpec, waitBudgetSchema } from "@basta
 import { type Static, Type } from "@bastani/atomic-ai";
 import { withoutLegacyWait } from "../runs/foreground/legacy-foreground-wait.js";
 import { warnRemovedRoutingOption } from "../shared/removed-routing-warning.js";
-import {
-	MAX_PARALLEL_TASKS,
-	REMOVED_SUBAGENT_ACTIONS,
-	removedSubagentActionMessage,
-	SUBAGENT_ACTIONS,
-} from "../shared/types.js";
+import { REMOVED_SUBAGENT_ACTIONS, removedSubagentActionMessage, SUBAGENT_ACTIONS } from "../shared/types.js";
 
 const SkillOverride = Type.Unsafe({
 	anyOf: [{ type: "array", items: { type: "string" } }, { type: "boolean" }, { type: "string" }],
@@ -209,14 +204,15 @@ export const SubagentParams = Type.Object(
 		),
 		tasks: Type.Optional(
 			Type.Array(TaskItem, {
-				description: `PARALLEL mode: [{agent, task, count?, output?, outputMode?, reads?, progress?}, ...]. Maximum tasks after count expansion is configured by parallel.maxTasks (default ${MAX_PARALLEL_TASKS}).`,
+				description:
+					"PARALLEL mode: [{agent, task, count?, output?, outputMode?, reads?, progress?}, ...]. No fixed default task cap; tasks above the machine's automatic concurrency queue in FIFO order (optional cap with parallel.maxTasks).",
 			}),
 		),
 		concurrency: Type.Optional(
 			Type.Integer({
 				minimum: 1,
 				description:
-					"Top-level PARALLEL mode only: max concurrent tasks. Defaults to config.parallel.concurrency or 1000.",
+					"Top-level PARALLEL mode only: max concurrent tasks for this batch. Defaults to config.parallel.concurrency, or automatic machine-bounded concurrency with FIFO queuing.",
 			}),
 		),
 		group: Type.Optional(GroupSchema),

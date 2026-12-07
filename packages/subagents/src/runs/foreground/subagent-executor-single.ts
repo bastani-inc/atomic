@@ -35,10 +35,11 @@ import {
 	validateFileOnlyOutputMode,
 } from "../shared/single-output.js";
 import { subagentStartHoldMs } from "../shared/start-progress.js";
+import { sharedSubagentSlotPool } from "../shared/subagent-slots.js";
 import { runOwnerlessChild } from "./ownerless-children.js";
 import { formatParentAskHandoffOutput } from "./parent-ask-output.js";
 import { holdStartingChild, type StartingChildHold } from "./subagent-child-hold.js";
-import { createSubagentChildRecordSink } from "./subagent-child-records.js";
+import { createSubagentChildRecordSink, subagentChildOwner } from "./subagent-child-records.js";
 import {
 	createForegroundControlNotifier,
 	maybeBuildForegroundIntercomReceipt,
@@ -257,7 +258,7 @@ export async function runSinglePath(
 			runId,
 			sessionDir: sessionDirForIndex(0),
 			...(data.sessionStore ? { sessionStore: data.sessionStore } : {}),
-			sessionManager: await sessionManagerForIndex(0),
+			sessionManager: ctx.getAgentTaskHost ? undefined : await sessionManagerForIndex(0),
 			share: shareEnabled,
 			artifactsDir: artifactConfig.enabled ? artifactsDir : undefined,
 			artifactConfig,
@@ -298,25 +299,42 @@ export async function runSinglePath(
 		};
 		if (ctx.getAgentTaskHost) {
 			// A task-hosted child runs in the background: the launch returns once it is admitted, and the child reports
-			// by its completion notice.
+			// by its completion notice. Single calls share the process-wide machine slot pool with parallel batches.
 			let progressCleanup: Promise<void> | undefined;
 			if (isScriptSubagentCall(ctx)) signal.throwIfAborted();
-			const response = await runAgentTask({
-				host: ctx.getAgentTaskHost(),
-				cwd: ctx.cwd,
-				agents,
-				agent: params.agent!,
-				task,
-				intentTask: handoffTaskContext,
-				options: runOptions,
-				...(params.heartbeatMs === undefined ? {} : { heartbeatMs: params.heartbeatMs }),
-				runtime: deps.runtime,
-				recordChild: createSubagentChildRecordSink(deps.pi, ctx),
-				onTerminal: (child) => {
-					startHold?.settle(child);
-					progressCleanup = cleanupTransientProgress(progressDir, artifactConfig.enabled);
-				},
-			});
+			const machineSchedule =
+				deps.config.parallel?.runningCapacity === undefined
+					? sharedSubagentSlotPool().forSession(subagentChildOwner(ctx).sessionId)
+					: undefined;
+			const ticket = machineSchedule?.reserve?.();
+			let response: Awaited<ReturnType<typeof runAgentTask>>;
+			try {
+				response = await runAgentTask({
+					host: ctx.getAgentTaskHost(),
+					cwd: ctx.cwd,
+					agents,
+					agent: params.agent!,
+					task,
+					intentTask: handoffTaskContext,
+					options: runOptions,
+					...(params.heartbeatMs === undefined ? {} : { heartbeatMs: params.heartbeatMs }),
+					...(params.context === "fork" ? { forked: true } : {}),
+					openSessionManager: () => sessionManagerForIndex(0),
+					onDispatched: (wasQueued) => {
+						if (wasQueued) void startHold?.renew();
+					},
+					...(ticket || machineSchedule ? { schedule: ticket ?? machineSchedule } : {}),
+					awaitTicketAdmission: false,
+					runtime: deps.runtime,
+					recordChild: createSubagentChildRecordSink(deps.pi, ctx),
+					onTerminal: (child) => {
+						startHold?.settle(child);
+						progressCleanup = cleanupTransientProgress(progressDir, artifactConfig.enabled);
+					},
+				});
+			} finally {
+				ticket?.release();
+			}
 			if (response.kind === "unstarted") startHold?.settle();
 			await progressCleanup;
 			return await taskToolResultWithOutput(response, ctx.getAgentTaskHost());

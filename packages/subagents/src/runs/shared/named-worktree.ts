@@ -435,6 +435,94 @@ async function addWasCleanedUp(commonDir: string, worktreePath: string, siblingE
 	}
 }
 
+export interface ResolvedNamedWorktreeTarget {
+	/** Canonical checkout identity: normalized common git dir + branch + normalized worktree path (omits `base`). */
+	readonly key: string;
+	readonly repo: string;
+	readonly commonDir: string;
+	readonly worktreePath: string;
+	readonly cwdRelative: string;
+}
+
+export type NamedWorktreeRepoCache = Map<
+	string,
+	{ readonly toplevelReal: string; readonly repo: string; readonly commonDir: string }
+>;
+
+async function resolveRepositoryIdentity(
+	cwd: string,
+	repoCache?: NamedWorktreeRepoCache,
+): Promise<{ readonly toplevelReal: string; readonly repo: string; readonly commonDir: string }> {
+	const realCwd = await fs.realpath(cwd);
+	if (repoCache) {
+		// Walk upward to the nearest `.git` marker so nested repos/submodules never alias their parent repo,
+		// while N subdirectories of the same repo reuse one git lookup.
+		let dir = realCwd;
+		for (;;) {
+			if (await pathExists(path.join(dir, ".git"))) {
+				const hit = repoCache.get(dir);
+				if (hit) return hit;
+				break;
+			}
+			const parent = path.dirname(dir);
+			if (parent === dir) break;
+			dir = parent;
+		}
+	}
+	const toplevel = path.resolve((await gitChecked(cwd, ["rev-parse", "--show-toplevel"])).trim());
+	const toplevelReal = await fs.realpath(toplevel);
+	const cached = repoCache?.get(toplevelReal);
+	if (cached) return cached;
+	const repo = await findCanonicalGitRoot(toplevel);
+	if (repo === undefined) throw new Error(`unable to resolve canonical main Git repository root from ${toplevel}`);
+	const commonDir = await commonGitDirectory(repo);
+	const info = { toplevelReal, repo, commonDir };
+	repoCache?.set(toplevelReal, info);
+	return info;
+}
+
+/**
+ * Resolves a named worktree request's canonical checkout identity (`commonDir + branch + comparablePath`) and
+ * caller's repo-relative subdirectory without creating or locking any checkout.
+ */
+export async function resolveNamedWorktreeTarget(
+	cwd: string,
+	request: NamedWorktreeRequest,
+	repoCache?: NamedWorktreeRepoCache,
+): Promise<ResolvedNamedWorktreeTarget> {
+	const realCwd = await fs.realpath(cwd);
+	const info = await resolveRepositoryIdentity(cwd, repoCache);
+	const cwdRelative = path.relative(info.toplevelReal, realCwd);
+	const worktreePath =
+		request.path === undefined
+			? path.join(info.repo, ".atomic", "worktrees", request.branch.replaceAll("/", "+"))
+			: path.resolve(cwd, request.path);
+	const [normalizedCommonDir, normalizedWorktreePath] = await Promise.all([
+		comparablePath(info.commonDir),
+		comparablePath(worktreePath),
+	]);
+	return {
+		key: `${normalizedCommonDir}\0${request.branch}\0${normalizedWorktreePath}`,
+		repo: info.repo,
+		commonDir: info.commonDir,
+		worktreePath,
+		cwdRelative,
+	};
+}
+
+/** Reuses an already-prepared named worktree checkout for another task with its own source cwd. */
+export async function reusePreparedNamedWorktree(
+	prepared: NamedWorktree,
+	sourceCwd: string,
+	cwdRelative: string,
+): Promise<NamedWorktree> {
+	return {
+		...prepared,
+		source: sourceCwd,
+		agentCwd: await withAgentCwd(prepared.path, cwdRelative),
+	};
+}
+
 export async function ensureNamedWorktree(
 	cwd: string,
 	request: NamedWorktreeRequest,

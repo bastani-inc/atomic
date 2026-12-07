@@ -5849,6 +5849,10 @@ $grant$`);
 		const detailsExpr = this.dialect.jsonObject([
 			...dataKeys.map((key) => [key, j("details", key)] as const),
 			[
+				"completionIds",
+				`CASE WHEN ${jsonType("details", "completionIds")} = 'array' THEN ${j("details", "completionIds")} END`,
+			],
+			[
 				"message",
 				this.dialect.jsonObject(
 					["id", "replyTo", "expectsReply"].map((key) => [key, j("details", "message", key)] as const),
@@ -6134,7 +6138,7 @@ $grant$`);
 							data.message = decode(data.message as SqliteValue);
 							data.owner = decode(data.owner as SqliteValue);
 							data.tasks = decode(data.tasks as SqliteValue);
-							for (const field of ["groups", "queries", "urls", "messageIds", "askIds"])
+							for (const field of ["groups", "queries", "urls", "messageIds", "askIds", "completionIds"])
 								if (field in data) data[field] = decode(data[field] as SqliteValue);
 							if (data.timestamp !== null && data.timestamp !== undefined && typeof data.timestamp === "string")
 								data.timestamp = Number(data.timestamp);
