@@ -58,3 +58,33 @@ test("the notice records of many subagents' shells are written to their sessions
 	assert.equal(written.filter((line) => line.endsWith("task-completion-intent")).length, SUBAGENTS);
 	assert.equal(written.filter((line) => line.endsWith("task-completion-ack")).length, SUBAGENTS);
 });
+
+test("a subagent's shell notice that waits for a later attempt has its intent saved once, not once per attempt (#7111)", async () => {
+	const manager = await SessionManager.create(new MemorySessionStore(), process.cwd());
+	const written: string[] = [];
+	// A stopped subagent's session, which is not read: it never says it holds an intent.
+	const stopped: NoticeRecords = {
+		hasTaskCompletionIntent: () => false,
+		hasTaskCompletionNotice: () => false,
+		appendCustomEntries: async (entries) => {
+			for (const { customType } of entries) written.push(customType);
+		},
+	};
+	let attempts = 0;
+	const outbox = new TaskCompletionOutbox(
+		manager,
+		() => true,
+		async () => (++attempts < 3 ? { failed: true } : undefined),
+		() => {},
+		() => true,
+		() => {},
+		{ childRecords: async () => stopped },
+	);
+	outbox.record(OWNER, receipt(0), "command");
+
+	for (let flush = 0; flush < 3; flush++) await outbox.flush();
+
+	assert.equal(attempts, 3);
+	assert.deepEqual(outbox.pending, []);
+	assert.deepEqual(written, ["task-completion-intent", "task-completion-ack"]);
+});
