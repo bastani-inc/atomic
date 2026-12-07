@@ -73,8 +73,13 @@ function collectGarbage(): void {
 /**
  * The heap that data holds after full collections: the code and trusted spaces are left out, as the engine compiles
  * code for paths it runs for the first time and keeps it whatever the sessions do.
+ *
+ * It first waits for the model catalog refreshes sessions start in the background (opening one registers its
+ * provider) to finish. Such a refresh reads every provider's model file; under heavy I/O those reads queue in libuv's
+ * thread pool, and while they wait their promises and abort signals, about 300 KB, would be counted as the session's.
  */
-async function retainedDataBytes(): Promise<number> {
+async function retainedDataBytes(modelRuntime: ModelRuntime): Promise<number> {
+	await modelRuntime.whenRegistrationRefreshesSettled();
 	let least = Number.POSITIVE_INFINITY;
 	for (let sample = 0; sample < HEAP_SAMPLES; sample++) {
 		await new Promise((resolve) => setTimeout(resolve, 50));
@@ -177,12 +182,12 @@ async function host() {
 		]);
 		await session.prompt(`question ${turn}`);
 	};
-	return { directory, store, services, model, prompt };
+	return { directory, store, services, model, modelRuntime, prompt };
 }
 
 describe("a session's memory across release and rehydration (#7111)", () => {
 	test("release frees what a session held, and each rehydration brings the same back, cycle after cycle", async () => {
-		const { directory, store, services, model, prompt } = await host();
+		const { directory, store, services, model, modelRuntime, prompt } = await host();
 		const createRuntime: CreateAgentSessionRuntimeFactory = async (options) => {
 			const created = await createAgentSessionFromServices({
 				services: options.services ?? services,
@@ -213,13 +218,13 @@ describe("a session's memory across release and rehydration (#7111)", () => {
 		const released: number[] = [];
 		const reloaded: number[] = [];
 		const cycle = async () => {
-			released.push(await retainedDataBytes());
+			released.push(await retainedDataBytes(modelRuntime));
 			const session = await runtime.rehydrate(sessionId);
 			assert.deepEqual(conversation(session), history, "the rehydrated session has every message back, in order");
 			rehydrated.track(session);
 			rehydrated.track(session.agent);
 			rehydrated.track(session.sessionManager);
-			reloaded.push(await retainedDataBytes());
+			reloaded.push(await retainedDataBytes(modelRuntime));
 			await session.release();
 		};
 		for (let count = 0; count < CYCLES; count++) await cycle();
@@ -241,7 +246,7 @@ describe("a session's memory across release and rehydration (#7111)", () => {
 	}, 600_000);
 
 	test("session after session released leaves nothing of them on the heap", async () => {
-		const { directory, store, services, model, prompt } = await host();
+		const { directory, store, services, model, modelRuntime, prompt } = await host();
 		const open = async () =>
 			createAgentSessionFromServices({
 				services,
@@ -260,9 +265,9 @@ describe("a session's memory across release and rehydration (#7111)", () => {
 			await session.release();
 		};
 		for (let index = 0; index < WARM_SESSIONS + SESSIONS; index++) await runAndRelease();
-		const first = await retainedDataBytes();
+		const first = await retainedDataBytes(modelRuntime);
 		for (let index = 0; index < SESSIONS; index++) await runAndRelease();
-		const second = await retainedDataBytes();
+		const second = await retainedDataBytes(modelRuntime);
 		await collectEverythingTracked(sessions);
 		assert.deepEqual(sessions.uncollected(), [], "every released session is collected");
 		assert.ok(
