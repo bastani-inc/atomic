@@ -606,6 +606,10 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 			),
 			outcome.message,
 		);
+		// The restore's record stays, naming the replacement it installed, for the next run to settle.
+		const record = await readRestoreMarker(env.stateDir);
+		assert.equal(record?.phase, "installed");
+		assert.equal(record?.backupImagePath, aside[0]);
 	});
 
 	/** Worktree B, mounted, with a restore of the head into it whose mount fails, and `afterDetach` run as that restore detaches the new image. */
