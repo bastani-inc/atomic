@@ -62,7 +62,7 @@ The following table shows the generations that six saves make in a new worktree 
 
 Restoring a generation downloads every layer it's made of: generation 4 needs the layers of generations 1 to 4. A save writes one `.bdiff` against the base, which starts a new stack, when any of the following is true:
 
-- You ran `atomic snapshots save --full` (SDK `saveSnapshot({ full: true })`, RPC `save_snapshot` with `full`), even when no file changed since the last save.
+- You ran `atomic snapshots save --full` (SDK `saveSnapshot({ full: true })`, RPC `save_snapshot` with `full`). When the generation it builds on is made of more than one layer, it saves even if no file changed since the last save; when that generation is one `.bdiff` against the base, a save with no change still reports that nothing changed.
 - The generation it builds on already has 4 layers.
 - The layers would hold more than twice what one `.bdiff` against the base holds, or more than `snapshots.maxDiffBytes` together.
 - The generation's manifest, which lists every layer's chunks, would grow past the most a save writes as one manifest (just under 16 MiB). That takes a stack of saves that each changed the image in very many separate places.
@@ -417,7 +417,7 @@ The full save still builds on the worktree's prepared base. If the file was in t
    sudo fstrim WORKTREE_DIR && atomic snapshots save --full --worktree WORKTREE_DIR
    ```
 
-   A full save makes a new generation even when no file changed since the last save. Confirm that it prints a `saved` line, and that `atomic snapshots list --worktree WORKTREE_DIR` shows only that generation.
+   If it prints `Nothing changed since generation N` instead of a `saved` line, the generation it would build on is already one `.bdiff` against the base, and the save found no change since it: the trim alone doesn't always count as one. Create any file in the worktree, for example with `touch WORKTREE_DIR/.snapshot-prune`, and run the same `save --full` command again. Then confirm that `atomic snapshots list --worktree WORKTREE_DIR` shows only the generation that save made.
 
 4. Change into the worktree (`cd WORKTREE_DIR`) and delete the objects no kept generation refers to any more, as described in [Delete what removed generations and chains leave](#delete-what-removed-generations-and-chains-leave). Inside the worktree, those commands use the worktree's snapshot storage, credentials, and client-side encryption key, including those set in a project's `.atomic/settings.json` there. To run them from another folder or machine instead, give them the same storage (`--storage URL`), the same credentials (`--credential-file PATH`, if the storage needs one), and the same client-side encryption key, if the storage uses one (see [Opt in to client-side encryption](/worktree-snapshots/cloud-storage#opt-in-to-client-side-encryption)).
 
