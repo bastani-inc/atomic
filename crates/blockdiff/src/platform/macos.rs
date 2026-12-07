@@ -662,6 +662,7 @@ mod tests {
 			base_size: None,
 			verify: true,
 			max_target_bytes: None,
+			range_budget: None,
 		})
 	}
 
