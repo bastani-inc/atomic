@@ -81,6 +81,7 @@ export function _refreshToolRegistry(
 		});
 	}
 	this._toolDefinitions = definitionRegistry;
+	this._toolOriginsChecked = false;
 	this._toolPromptSnippets = new Map(
 		Array.from(definitionRegistry.values())
 			.map(({ definition }) => {

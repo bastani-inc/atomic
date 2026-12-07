@@ -210,11 +210,12 @@ export async function recordExplicitToolDeactivations(session: AgentSession, mes
 	for (const name of tools) session._explicitToolDeactivations.delete(name);
 }
 
-export async function recordToolOrigins(session: AgentSession, message: SystemMessage): Promise<void> {
+export async function recordToolOrigins(session: AgentSession, message?: SystemMessage): Promise<void> {
+	if (session._toolOriginsChecked && !message?.toolsAdded?.length) return;
 	const recorded = recordedToolLoadout(session);
 	const candidates = new Set<string>([
-		...(message.toolsAdded ?? []).map((tool) => tool.name),
-		...(recorded ? [...recorded.origins.keys()].filter((name) => session._toolDefinitions.has(name)) : []),
+		...session.getActiveToolNames(),
+		...(message?.toolsAdded ?? []).map((tool) => tool.name),
 	]);
 	const updates: Record<string, RecordedToolOrigin> = Object.create(null);
 	let count = 0;
@@ -231,10 +232,14 @@ export async function recordToolOrigins(session: AgentSession, message: SystemMe
 		updates[name] = actual;
 		count++;
 	}
-	if (count === 0) return;
+	if (count === 0) {
+		session._toolOriginsChecked = true;
+		return;
+	}
 	const data: ToolOriginsEntryData = { origins: { ...updates } };
 	try {
 		await session.sessionManager.appendCustomEntry(TOOL_ORIGINS_ENTRY_TYPE, data);
+		session._toolOriginsChecked = true;
 	} catch (error) {
 		reportDebug("storage", "tool-origins-not-recorded", failureDebugFields(error));
 	}
@@ -242,6 +247,7 @@ export async function recordToolOrigins(session: AgentSession, message: SystemMe
 
 export function _setActiveTools(this: AgentSession, toolNames: string[]): void {
 	const tools = applyToolLoadout(this, syncSessionHistoryTool(this, toolNames));
+	this._toolOriginsChecked = false;
 	for (const tool of tools) {
 		this._pendingToolNames.delete(tool.name);
 		this._explicitToolDeactivations.delete(tool.name);
@@ -701,6 +707,7 @@ export function activatesAfterRecordedLoadout(
 export function _restoreToolsFromTranscript(this: AgentSession, options?: { startup?: boolean }): void {
 	this._pendingToolNames.clear();
 	this._restoredToolNames.clear();
+	this._toolOriginsChecked = false;
 	const recorded = recordedToolLoadout(this);
 	this._branchToolDeactivations = new Set(recorded?.explicitlyRemoved);
 	// No recorded loadout: keep the current tools.

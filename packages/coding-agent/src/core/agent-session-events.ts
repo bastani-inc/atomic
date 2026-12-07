@@ -510,7 +510,13 @@ export async function _processAgentEvent(
 				);
 				if (event.message.role === "system") {
 					await recordExplicitToolDeactivations(this, event.message);
-					await recordToolOrigins(this, event.message);
+				}
+				if (
+					event.message.role === "system" ||
+					event.message.role === "user" ||
+					event.message.role === "assistant"
+				) {
+					await recordToolOrigins(this, event.message.role === "system" ? event.message : undefined);
 				}
 			}
 		} catch (error) {

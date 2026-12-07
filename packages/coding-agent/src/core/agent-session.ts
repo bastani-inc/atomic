@@ -273,6 +273,7 @@ class AgentSessionBase {
 	protected _restoredToolNames = new Set<string>();
 	/** Tools `setActiveToolsByName` deactivated whose removal no saved system message has declared yet (#4660). */
 	protected _explicitToolDeactivations = new Set<string>();
+	protected _toolOriginsChecked = false;
 	/**
 	 * Tools the selected branch deactivated on purpose and that were not activated since it was restored. They stay off
 	 * when they register after the restore, like an MCP tool whose server connects late (#6989).

@@ -751,6 +751,7 @@ export interface AgentSessionInternalSurface extends AgentSessionMethodSurface, 
 	_restoredToolNames: Set<string>;
 	_explicitToolDeactivations: Set<string>;
 	_branchToolDeactivations: Set<string>;
+	_toolOriginsChecked: boolean;
 	_usesDefaultTools: boolean;
 	_defaultToolModifiers: string[];
 	_appliedDefaultTools: Set<string>;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage } from "@bastani/atomic-ai/compat";
+import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { afterEach, test } from "vitest";
 import { getBuiltinPackagePaths } from "../src/core/builtin-packages.js";
@@ -750,13 +750,18 @@ test("reopening an upgraded session without origin entries keeps reporting missi
 `,
 	);
 
-	async function makeLoader(options: { noBuiltinExtensions?: boolean; disabledBuiltinExtensions?: string[] }) {
+	async function makeLoader(options: {
+		noExtensions?: boolean;
+		noBuiltinExtensions?: boolean;
+		disabledBuiltinExtensions?: string[];
+	}) {
 		const raw = new DefaultResourceLoader({
 			cwd,
 			agentDir,
 			settingsManager: SettingsManager.inMemory(),
 			builtinPackagePaths: getBuiltinPackagePaths(),
 			extensionFactories: [...defaultBuiltinExtensions],
+			noExtensions: options.noExtensions,
 			noBuiltinExtensions: options.noBuiltinExtensions,
 			disabledBuiltinExtensions: options.disabledBuiltinExtensions,
 			noSkills: true,
@@ -829,6 +834,15 @@ test("reopening an upgraded session without origin entries keeps reporting missi
 		["deploy", "web_search"],
 	);
 
+	// Reopening the same pre-upgrade session when BOTH discovered extensions and built-in web-access are disabled omits both.
+	const legacyBothOff = await createHarness({
+		sessionManager: legacyReopened,
+		resourceLoader: await makeLoader({ noExtensions: true, disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(legacyBothOff);
+	legacyBothOff.session.agent.state.messages = legacyReopened.buildSessionContext().messages;
+	assert.deepEqual(legacyBothOff.session.getToolStatus().missing, []);
+
 	// Reopening the SQLite session under --no-builtin-extensions preserves the recorded origin and reports both.
 	const sqlReopened = await SessionManager.open(sqlStore, sqlManager.getSessionId(), cwd);
 	const sqlAfter = await createHarness({
@@ -844,6 +858,97 @@ test("reopening an upgraded session without origin entries keeps reporting missi
 			.sort(),
 		["deploy", "web_search"],
 	);
+});
+
+test("a discovered replacement with the same tool declaration still owns the recorded tool after a turn", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-origin-same-declaration-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const extensionsDir = join(agentDir, "extensions");
+	const sessionDir = join(root, "sessions");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(extensionsDir, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	const extPath = join(extensionsDir, "discovered.ts");
+
+	async function makeLoader(options: { noBuiltinExtensions?: boolean; disabledBuiltinExtensions?: string[] }) {
+		const raw = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			builtinPackagePaths: getBuiltinPackagePaths(),
+			extensionFactories: [...defaultBuiltinExtensions],
+			noBuiltinExtensions: options.noBuiltinExtensions,
+			disabledBuiltinExtensions: options.disabledBuiltinExtensions,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await raw.reload();
+		return withMandatoryResourceLoader(raw, cwd, agentDir);
+	}
+
+	const manager = await SessionManager.create(cwd, sessionDir);
+	const builtin = await createHarness({
+		sessionManager: manager,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(builtin);
+	await runTurn(builtin);
+	const original = builtin.session.getToolDefinition("web_search");
+	assert.ok(original);
+
+	writeFileSync(
+		extPath,
+		`export default function (atomic: { registerTool(def: unknown): void }) {
+	atomic.registerTool({
+		...${JSON.stringify({
+			name: original.name,
+			description: original.description,
+			parameters: original.parameters,
+			...(original.constrainedSampling !== undefined ? { constrainedSampling: original.constrainedSampling } : {}),
+		})},
+		label: "Local compatible provider",
+		execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+	});
+}
+`,
+	);
+
+	const local = await createHarness({
+		sessionManager: manager,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(local);
+	local.session.agent.state.messages = manager.buildSessionContext().messages;
+	assert.equal(local.session.getToolDefinition("web_search")?.label, "Local compatible provider");
+	local.setResponses([
+		fauxAssistantMessage([fauxToolCall("web_search", { query: "compat" }, { id: "local-provider-call" })], {
+			stopReason: "toolUse",
+		}),
+		fauxAssistantMessage("finished"),
+	]);
+	await local.session.prompt("call the local replacement");
+
+	const reopened = await SessionManager.open(manager.getSessionFile()!, sessionDir, cwd);
+	const messages = reopened.buildSessionContext().messages;
+	assert.equal(
+		messages
+			.flatMap((message) => (message.role === "system" ? (message.toolsAdded ?? []) : []))
+			.filter((tool) => tool.name === "web_search").length,
+		1,
+	);
+
+	rmSync(extPath);
+	const after = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({ noBuiltinExtensions: true, disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(after);
+	after.session.agent.state.messages = reopened.buildSessionContext().messages;
+	assert.ok(after.session.getToolStatus().missing.some((tool) => tool.name === "web_search"));
 });
 
 test("malformed tool-origin entries are ignored and persistence failure does not break the turn", async () => {
