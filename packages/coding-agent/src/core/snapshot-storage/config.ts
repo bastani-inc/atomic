@@ -763,7 +763,7 @@ function lenientLayerAllowed(env: NodeJS.ProcessEnv): (source: SnapshotSettingLa
 }
 
 /**
- * The base store's own encryption, from the SDK, RPC or a command-line flag (never a settings file or the environment):
+ * The base store's own encryption, from the SDK or a command-line flag (never RPC, a settings file or the environment):
  * a key file or key bytes for client-side encryption. It needs a base store to apply to, other than the storage itself:
  * one store's objects are under one key, so the storage's own prepared bases are under the storage key. It refuses a
  * key in `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` beside it, which would leave unclear which key the caller meant.

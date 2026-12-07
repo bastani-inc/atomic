@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -530,7 +530,8 @@ describe("a base store with its own key", () => {
 		// A base key file others can read is refused before anything is read, naming the file and its flag.
 		if (process.platform !== "win32") {
 			const shared = join(sandbox.root, "shared-base.key");
-			writeFileSync(shared, Buffer.from(baseKey).toString("base64"), { mode: 0o644 });
+			writeFileSync(shared, Buffer.from(baseKey).toString("base64"));
+			chmodSync(shared, 0o644);
 			const open = await host(shared);
 			assert.notEqual(open.code, 0);
 			assert.ok(open.output.includes(shared), open.output);
