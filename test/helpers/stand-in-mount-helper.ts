@@ -20,6 +20,8 @@ export interface StandInMountHelper {
 	 * caller can't tell whether the helper did what it asked.
 	 */
 	garble(op: string): void;
+	/** Answers later `op` requests as usual again, after `refuse` or `garble`. */
+	answerNormally(op: string): void;
 }
 
 export interface StandInMountHelperOptions {
@@ -318,6 +320,12 @@ async function startSocketHelper(options: StandInMountHelperOptions, name: strin
 			const refusals = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>) : {};
 			writeFileSync(path, JSON.stringify({ ...refusals, [op]: { garble: true } }));
 		},
+		answerNormally(op) {
+			const path = join(options.root, `${name}-refusals.json`);
+			const refusals = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>) : {};
+			delete refusals[op];
+			writeFileSync(path, JSON.stringify(refusals));
+		},
 	};
 }
 
@@ -416,6 +424,10 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 		},
 		garble(op) {
 			garbled.add(op);
+		},
+		answerNormally(op) {
+			garbled.delete(op);
+			refusals.delete(op);
 		},
 	};
 }

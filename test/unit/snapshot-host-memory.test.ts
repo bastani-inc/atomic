@@ -280,6 +280,38 @@ describe.skipIf(memoryFilesRoot === undefined)("a host sleep save and a wake wit
 		assert.equal(existsSync(join(host.sandbox.root, "helper-images", "vm-refused.memory")), false);
 	});
 
+	test("a wake that fails after the helper attached the disk keeps the memory folder: nothing detached the disk", async () => {
+		const host = await vmHost();
+		writeImageBlock(host.image("planner-1"), BLOCK * 6, 0xbb);
+		const saved = await sleepSave(host);
+		if (!saved.saved) throw saved.error;
+		// The restore's record of which worktree a folder holds can't be written, a step after the attach.
+		const mountsIndex = join(host.common.snapshots.imageDir, "mounts.json");
+		rmSync(mountsIndex, { force: true });
+		mkdirSync(mountsIndex);
+		host.helper.clear();
+		const into = join(host.sandbox.root, "helper-images", "vm-attached.memory");
+		const outcome = await restoreSnapshotInternal({
+			cwd: host.sandbox.root,
+			chain: CHAIN,
+			imagePath: host.image("vm-attached"),
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			memory: { into, keyFile: host.key },
+			...host.common,
+		}).then(
+			(report) => report,
+			(error: unknown) => error,
+		);
+		assert.ok(
+			outcome instanceof Error || (outcome as { status?: string }).status === "conversation-only",
+			String(outcome),
+		);
+		assert.deepEqual(host.helper.ops, ["attach-disk"]);
+		assert.equal(readFileSync(join(into, "state.json"), "utf8"), '{"cpus":2}');
+	});
+
 	test("a wake whose memory folder still holds an older image refuses, keeps that folder as it was and attaches nothing", async () => {
 		const host = await vmHost();
 		writeImageBlock(host.image("planner-1"), BLOCK * 6, 0xbb);

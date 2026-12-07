@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -249,6 +249,11 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 			);
 		const lost = await restore();
 		assert.ok(isSnapshotError(lost), String(lost));
+		// It names what it kept, and asks for a detach before anything there is deleted.
+		assert.match(lost.message, /may have attached the restored image at ".*disk-1\.img" all the same/u);
+		assert.match(lost.message, /your previous image at ".*\.atomic-restore-prev-/u);
+		assert.match(lost.message, /restore\.json/u);
+		assert.match(lost.message, /detach the disk first with `atomic snapshots host detach --image /u);
 		const restored = readFileSync(image);
 		assert.notEqual(restored.toString("utf8"), "the previous disk", "the restored image stays at the path");
 		const aside = readdirSync(vm.images).filter((name) => name.startsWith(".atomic-restore-prev-"));
@@ -261,7 +266,10 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		const kept = await restore();
 		assert.ok(isSnapshotError(kept), String(kept));
 		assert.equal(kept.code, "chain-conflict");
-		assert.match(kept.message, /the mount helper may have attached the image it placed there/u);
+		assert.match(
+			kept.message,
+			/was interrupted after it placed the image, and the mount helper may have attached it/u,
+		);
 		assert.ok(readFileSync(image).equals(restored), "the restored image is still at the path");
 		assert.equal(readFileSync(join(vm.images, aside[0]!), "utf8"), "the previous disk");
 		assert.deepEqual(vm.helper.ops, []);
@@ -281,9 +289,62 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 			(error: unknown) => error,
 		);
 		assert.ok(isSnapshotError(slotRetry), String(slotRetry));
-		assert.match(slotRetry.message, /the mount helper may have attached the image it placed there/u);
+		assert.match(
+			slotRetry.message,
+			/A restore into a slot would detach that disk by name: restore it with --attach-disk/u,
+		);
 		assert.ok(readFileSync(image).equals(restored), "the restored image is still at the path");
 		assert.deepEqual(vm.helper.ops, []);
+
+		// The advice works: keeping the restored disk (deleting the previous image) lets a disk restore go on. It attaches
+		// the disk; a helper that held it would refuse, and the image would be put back.
+		rmSync(join(vm.images, aside[0]!));
+		vm.helper.answerNormally("attach-disk");
+		const settled = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: image,
+			attachDisk: true,
+			expect: RECORD,
+			expectGeneration: 1,
+			force: true,
+			...vm.host,
+		});
+		assert.equal(settled.status, "restored", settled.status === "conversation-only" ? settled.message : "");
+		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+	});
+
+	test("a disk restore interrupted before it moved anything leaves nothing to settle: the retry restores", async () => {
+		const vm = await vmHost();
+		const image = join(vm.images, "disk-1.img");
+		writeFileSync(image, "the previous disk");
+		const restore = (onAfterMarkerWritten?: () => void) =>
+			restoreSnapshotInternal({
+				cwd: vm.sandbox.root,
+				chain: CHAIN,
+				imagePath: image,
+				attachDisk: true,
+				expect: RECORD,
+				expectGeneration: 1,
+				force: true,
+				...(onAfterMarkerWritten !== undefined ? { onAfterMarkerWritten } : {}),
+				...vm.host,
+			});
+		// As a restore killed right after it recorded what it was about to do.
+		const interrupted = await restore(() => {
+			throw new Error("killed");
+		}).then(
+			(report) =>
+				report.status === "conversation-only" ? report.message : `the restore went ahead: ${report.status}`,
+			(error: unknown) => String(error),
+		);
+		assert.match(interrupted, /killed/u);
+		assert.equal(readFileSync(image, "utf8"), "the previous disk");
+		assert.deepEqual(vm.helper.ops, []);
+
+		const retried = await restore();
+		assert.equal(retried.status, "restored", retried.status === "conversation-only" ? retried.message : "");
+		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
 	});
 
 	test("a refused attach of a slot sends the helper no detach after it; the detach before the swap stays", async () => {
