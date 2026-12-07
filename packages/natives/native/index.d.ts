@@ -1574,10 +1574,11 @@ export declare function startHostProcess(options: HostProcessOptions, onEvent: (
  * process inherits its streams from a process that never runs, kept for the purpose, so this process never holds an
  * inheritable handle a process started at the same time on another thread could take. Resolves with the process, or
  * with the code and message the synchronous start throws with, or `ENOHOST` when that process cannot be started
- * (nothing was connected; start it with [`start_host_process`]). A detached start is refused with `ENOTSUP`. The
- * process's events reach `on_event` as they would from the synchronous start.
+ * (nothing was connected; start it with [`start_host_process`]). A detached start is refused with `ENOTSUP`. Once
+ * `signal` aborts, a start that has not let the process run yet ends it and resolves with `ECANCELED`. The process's
+ * events reach `on_event` as they would from the synchronous start.
  */
-export declare function startHostProcessAsync(options: HostProcessOptions, onEvent: (event: HostProcessEvent) => void): Promise<HostProcess | HostProcessStartFailure>
+export declare function startHostProcessAsync(options: HostProcessOptions, onEvent: (event: HostProcessEvent) => void, signal?: AbortSignal | undefined | null): Promise<HostProcess | HostProcessStartFailure>
 
 export interface SubscriptionDrain {
   reset: boolean

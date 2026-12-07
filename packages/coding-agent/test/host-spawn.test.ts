@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
@@ -344,6 +344,42 @@ describe("a host process started in a job of its own", () => {
 				clearInterval(spawner);
 				for (const child of ordinary) child.kill();
 			}
+		},
+		60_000,
+	);
+
+	test.runIf(process.platform === "win32")(
+		"a start cancelled before the process ran fails with ECANCELED, and the program never runs",
+		async () => {
+			const directory = realpathSync.native(mkdtempSync(join(tmpdir(), "atomic-contained-")));
+			try {
+				const marker = join(directory, "ran");
+				const cancel = new AbortController();
+				cancel.abort();
+				const child = await contained(
+					node,
+					["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker],
+					{ signal: cancel.signal },
+				);
+				const { events } = await ended(child);
+				assert.deepEqual(events, ["error ECANCELED", "close"]);
+				await sleep(500);
+				assert.equal(existsSync(marker), false, "the cancelled program ran");
+			} finally {
+				rmSync(directory, { recursive: true, force: true });
+			}
+		},
+	);
+
+	test.runIf(process.platform === "win32")(
+		"processes that write nothing and exit at once all close, whenever their empty streams end",
+		async () => {
+			const children = await Promise.all(
+				Array.from({ length: 24 }, () => contained(node, ["-e", ""], { stdio: ["ignore", "pipe", "pipe"] })),
+			);
+			const closed = Promise.all(children.map((child) => ended(child)));
+			const outcome = await Promise.race([closed, sleep(CLOSE_TIMEOUT_MS).then(() => "late" as const)]);
+			assert.notEqual(outcome, "late", "a process that exited never closed");
 		},
 		60_000,
 	);

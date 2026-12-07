@@ -175,6 +175,7 @@ export function createLocalPowerShellOperations(binding?: {
 				cwd,
 				env: withoutAtomicCredentials(createChildProcessEnvironment(undefined, launch?.env ?? shellEnv)),
 				stdin: "pipe",
+				...(options.signal === undefined ? {} : { signal: options.signal }),
 			});
 			const { child } = shellProcess;
 			let timedOut = false;

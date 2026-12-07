@@ -40,6 +40,11 @@ export interface HostSpawnOptions {
 	 * module (Linux); not the processes the child starts. Not for a detached child.
 	 */
 	readonly endWithParent?: boolean;
+	/**
+	 * For {@link spawnContainedProcess}: once it aborts, a start that has not let the process run yet ends it, and the
+	 * child reports `ECANCELED` as a failed start.
+	 */
+	readonly signal?: AbortSignal;
 }
 
 /** The part of `ChildProcess` both ways of starting a host process provide. */
@@ -92,6 +97,11 @@ export function chooseHostSpawnBackend({
 
 type StartHostProcess = typeof native.startHostProcess;
 type StartHostProcessAsync = typeof native.startHostProcessAsync;
+/** A native start of a contained process: the synchronous one, or the one on the native module's pool. */
+type NativeContainedStart = (
+	options: native.HostProcessOptions,
+	onEvent: (event: native.HostProcessEvent) => void,
+) => native.HostProcess | Promise<native.HostProcess | native.HostProcessStartFailure>;
 
 let nativeStart: StartHostProcess | null | undefined;
 let nativeStartAsync: StartHostProcessAsync | null | undefined;
@@ -117,24 +127,18 @@ function loadNativeStartAsync(): StartHostProcessAsync | null {
 }
 
 /**
- * Starts a contained process with the native start: off this thread when the native module can, since creating the
- * process, putting it in its job and connecting its streams can hold the thread for a second on a machine whose
- * antivirus checks each new process. The process, or the error code its start failed with.
+ * Starts a contained process with the native start: off this thread with `start` the native module's start that runs
+ * on its pool, since creating the process can hold the thread for a second on a machine whose antivirus checks each
+ * new process. The process, or the error code its start failed with.
  */
 async function startContained(
-	start: StartHostProcess,
+	start: NativeContainedStart,
 	options: native.HostProcessOptions,
 	onEvent: (event: native.HostProcessEvent) => void,
 ): Promise<native.HostProcess | { readonly code: string }> {
-	const startAsync = loadNativeStartAsync();
 	try {
-		if (startAsync !== null) {
-			const started = await startAsync(options, onEvent);
-			if ("pid" in started) return started;
-			// No process to inherit the streams from, and nothing connected yet: start it here, where no other start runs.
-			if (started.code !== "ENOHOST") return { code: started.code };
-		}
-		return start(options, onEvent);
+		const started = await start(options, onEvent);
+		return "pid" in started ? started : { code: started.code };
 	} catch (failure) {
 		return { code: (failure as NodeJS.ErrnoException).code ?? "EIO" };
 	}
@@ -227,6 +231,26 @@ export async function spawnContainedProcess(
 	}
 	const start = loadNativeStart();
 	if (start === null) return undefined;
+	const startAsync = loadNativeStartAsync();
+	if (startAsync !== null) {
+		const child = await startContainedOnce(file, args, options, (startOptions, onEvent) =>
+			startAsync(startOptions, onEvent, options.signal),
+		);
+		// Without the process its streams are inherited from, the start can't run off this thread: start it again here,
+		// where no other start runs, with streams of its own, since some of the first attempt's may have connected.
+		if (child !== "no-host") return child;
+	}
+	const child = await startContainedOnce(file, args, options, start);
+	return child === "no-host" ? undefined : child;
+}
+
+/** One attempt of {@link spawnContainedProcess}, with its own pipe server; `no-host` where `start` asks for another. */
+async function startContainedOnce(
+	file: string,
+	args: readonly string[],
+	options: HostSpawnOptions,
+	start: NativeContainedStart,
+): Promise<ContainedChildProcess | undefined | "no-host"> {
 	const piped = stdioOf(options).map((stdio) => stdio === "pipe");
 	const prefix = randomBytes(STREAM_PREFIX_BYTES);
 	const name = `\\\\.\\pipe\\atomic-host-process-${process.pid}-${randomBytes(16).toString("hex")}`;
@@ -258,7 +282,13 @@ export async function spawnContainedProcess(
 		// A native module that cannot start one here (ENOSYS), cannot contain it or connect its streams (ENOTSUP) ran
 		// nothing.
 		const code = started.code;
+		if (code === "ENOHOST") return "no-host";
 		if (code === "ENOSYS" || code === "ENOTSUP") return undefined;
+		// Cancelled before it ran: a failed start the caller sees as its child's error.
+		if (code === "ECANCELED") {
+			child.failedStart(spawnError(code, file, args), piped);
+			return child;
+		}
 		if (!ASYNC_SPAWN_ERRORS.has(code)) {
 			// As `child_process.spawn` throws one: without the program's name.
 			const error: NodeJS.ErrnoException = new Error(`spawn ${code}`);
@@ -585,7 +615,15 @@ class ContainedProcess extends EventEmitter implements ContainedChildProcess {
 		});
 	}
 
-	#output<T extends Readable>(stream: T): T {
+	#output<T extends Readable>(stream: T): Readable {
+		// A stream that already ended and closed while the start was awaited, as an empty one of a process that exited
+		// at once can: its reader gets an empty stream that ends and closes by itself, as that stream did.
+		if (stream.closed) {
+			const empty = this.#output(new Readable({ read() {} }));
+			empty.push(null);
+			empty.resume();
+			return empty;
+		}
 		this.#openOutputs++;
 		stream.once("close", () => {
 			this.#openOutputs--;

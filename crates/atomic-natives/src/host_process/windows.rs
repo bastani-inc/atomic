@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows_sys::Win32::Foundation::{
 	self, DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, FILETIME,
 	GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
-	WAIT_OBJECT_0,
+	WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -49,7 +49,8 @@ use windows_sys::Win32::System::Threading::{
 	CREATE_UNICODE_ENVIRONMENT, CreateEventW, CreateProcessW, DETACHED_PROCESS,
 	DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
 	GetProcessId, GetProcessTimes, INFINITE, InitializeProcThreadAttributeList, OpenProcess,
-	PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_INFORMATION,
+	PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+	PROCESS_INFORMATION,
 	PROCESS_QUERY_LIMITED_INFORMATION,
 	PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, ResumeThread, STARTF_USESHOWWINDOW,
 	STARTF_USESTDHANDLES, STARTUPINFOEXW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
@@ -126,11 +127,23 @@ struct HandleHost {
 	_job: Job,
 }
 
-static HANDLE_HOST: std::sync::OnceLock<Option<HandleHost>> = std::sync::OnceLock::new();
+static HANDLE_HOST: Mutex<Option<Arc<HandleHost>>> = Mutex::new(None);
 
-/// The handle host, started the first time one is needed; none when it cannot be started.
-fn handle_host() -> Option<&'static HandleHost> {
-	HANDLE_HOST.get_or_init(|| start_handle_host().ok()).as_ref()
+impl HandleHost {
+	/// Whether the host still exists: something outside this process may have ended it.
+	fn alive(&self) -> bool {
+		unsafe { WaitForSingleObject(raw(&self.process), 0) == WAIT_TIMEOUT }
+	}
+}
+
+/// The handle host, started when first needed or again once the last one ended; none when it cannot be started.
+fn handle_host() -> Option<Arc<HandleHost>> {
+	let mut host = locked(&HANDLE_HOST);
+	if let Some(current) = host.as_ref().filter(|current| current.alive()) {
+		return Some(current.clone());
+	}
+	*host = start_handle_host().ok().map(Arc::new);
+	host.clone()
 }
 
 fn start_handle_host() -> io::Result<HandleHost> {
@@ -140,18 +153,53 @@ fn start_handle_host() -> io::Result<HandleHost> {
 		return Err(io::Error::last_os_error());
 	}
 	directory.truncate(length);
+	let mut working = directory.clone();
+	working.push(0);
 	let mut application = directory;
 	application.extend("\\cmd.exe".encode_utf16());
 	application.push(0);
-	let mut line: Vec<u16> = "cmd.exe".encode_utf16().chain([0]).collect();
+	// It never runs; if it ever did, it would do nothing.
+	let mut line: Vec<u16> = "cmd.exe /d /c rem".encode_utf16().chain([0]).collect();
+	// No variables at all, so it holds none of this process's credentials.
+	let environment = [0u16, 0u16];
 	let job = unsafe { CreateJobObjectW(null(), null()) };
 	if job.is_null() {
 		return Err(io::Error::last_os_error());
 	}
 	let job = Job(unsafe { OwnedHandle::from_raw_handle(job) });
 	job.limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK)?;
+	// In its job from its creation: there is no moment this process could exit and leave it behind.
+	let jobs = [raw(&job.0)];
+	let mut attribute_size = 0;
+	unsafe {
+		InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attribute_size);
+	}
+	let mut attributes = vec![0usize; attribute_size.div_ceil(std::mem::size_of::<usize>())];
+	let attribute_list = attributes.as_mut_ptr().cast();
+	if unsafe { InitializeProcThreadAttributeList(attribute_list, 1, 0, &mut attribute_size) } == 0 {
+		return Err(io::Error::last_os_error());
+	}
+	let listed = unsafe {
+		UpdateProcThreadAttribute(
+			attribute_list,
+			0,
+			PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+			jobs.as_ptr().cast(),
+			std::mem::size_of_val(&jobs),
+			null_mut(),
+			null(),
+		)
+	};
+	if listed == 0 {
+		let error = io::Error::last_os_error();
+		unsafe {
+			DeleteProcThreadAttributeList(attribute_list);
+		}
+		return Err(error);
+	}
 	let mut startup = STARTUPINFOEXW::default();
 	startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+	startup.lpAttributeList = attribute_list;
 	let mut info = PROCESS_INFORMATION::default();
 	let created = unsafe {
 		CreateProcessW(
@@ -160,28 +208,27 @@ fn start_handle_host() -> io::Result<HandleHost> {
 			null(),
 			null(),
 			0,
-			CREATE_SUSPENDED | CREATE_NO_WINDOW,
-			null(),
-			null(),
+			CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+			environment.as_ptr().cast(),
+			working.as_ptr(),
 			&startup.StartupInfo,
 			&mut info,
 		)
 	};
+	let error = io::Error::last_os_error();
+	unsafe {
+		DeleteProcThreadAttributeList(attribute_list);
+	}
 	if created == 0 {
-		return Err(io::Error::last_os_error());
+		return Err(error);
 	}
 	let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
 	drop(unsafe { OwnedHandle::from_raw_handle(info.hThread) });
-	if let Err(error) = job.assign(raw(&process)) {
-		unsafe {
-			TerminateProcess(raw(&process), 1);
-		}
-		return Err(error);
-	}
 	Ok(HandleHost { process, _job: job })
 }
 
-/// Inheritable copies of `handles` in the handle host, for a process started with the host as its parent.
+/// Inheritable copies of `handles` in the handle host, for a process started with the host as its parent. Making them
+/// fails when the host ended meanwhile: the caller starts the process again, on the JavaScript thread.
 struct HostCopies<'a> {
 	host: &'a HandleHost,
 	handles: Vec<HANDLE>,
@@ -790,10 +837,8 @@ pub(super) fn start(
 	options: HostProcessOptions,
 	on_event: EventCallback,
 	off_thread: bool,
+	cancelled: &dyn Fn() -> bool,
 ) -> napi::Result<HostProcess, String> {
-	if options.detached && off_thread {
-		return Err(code_error("ENOTSUP", "a detached process starts on the JavaScript thread"));
-	}
 	if options.detached {
 		if let Some(pid) = options.watch_pid {
 			let Some(creation_time) = options.watch_creation_time else {
@@ -834,8 +879,11 @@ pub(super) fn start(
 	let stdout_child = stream(&options, options.pipe_stdout, 1)?;
 	let stderr_child = stream(&options, options.pipe_stderr, 2)?;
 	let children = [raw(&stdin_child), raw(&stdout_child), raw(&stderr_child)];
-	let copies = match host {
-		Some(host) => Some(HostCopies::make(host, &children).map_err(unsupported)?),
+	let copies = match host.as_deref() {
+		Some(host) => Some(
+			HostCopies::make(host, &children)
+				.map_err(|_| code_error("ENOHOST", "the handle host ended before the process started"))?,
+		),
 		None => {
 			for handle in children {
 				if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
@@ -849,7 +897,7 @@ pub(super) fn start(
 		Some(copies) => [copies.handles[0], copies.handles[1], copies.handles[2]],
 		None => children,
 	};
-	let parent: HANDLE = host.map_or(null_mut(), |host| raw(&host.process));
+	let parent: HANDLE = host.as_deref().map_or(null_mut(), |host| raw(&host.process));
 	let attribute_count = if host.is_some() { 2 } else { 1 };
 	let mut attribute_size = 0;
 	unsafe {
@@ -931,6 +979,9 @@ pub(super) fn start(
 	drop(copies);
 	drop((stdin_child, stdout_child, stderr_child));
 	if created == 0 {
+		if host.as_deref().is_some_and(|host| !host.alive()) {
+			return Err(code_error("ENOHOST", "the handle host ended before the process started"));
+		}
 		return Err(os_error(create_error));
 	}
 	let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
@@ -943,6 +994,11 @@ pub(super) fn start(
 			WaitForSingleObject(raw(&process), 3000);
 		}
 		return Err(unsupported(error));
+	}
+	// A start cancelled while it waited on the pool: the program has not run a single instruction, and never does.
+	if cancelled() {
+		job.terminate();
+		return Err(code_error("ECANCELED", "the start was cancelled before the process ran"));
 	}
 	if unsafe { ResumeThread(raw(&thread)) } == u32::MAX {
 		let error = io::Error::last_os_error();

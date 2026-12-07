@@ -178,6 +178,7 @@ async function runShell(shell: string, args: readonly string[], options: RunOpti
 			cwd: options.cwd,
 			env: createChildProcessEnvironment(undefined, options.env),
 			stdin: "ignore",
+			...(options.signal === undefined ? {} : { signal: options.signal }),
 		});
 	} catch {
 		throw new ShellStartupError(`${executableName(shell)} couldn't be started`);

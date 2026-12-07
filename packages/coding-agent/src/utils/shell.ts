@@ -672,10 +672,15 @@ export interface ShellProcess {
 export async function spawnShellProcess(
 	shell: string,
 	args: readonly string[],
-	options: { cwd: string; env: NodeJS.ProcessEnv; stdin: "pipe" | "ignore" },
+	options: { cwd: string; env: NodeJS.ProcessEnv; stdin: "pipe" | "ignore"; signal?: AbortSignal },
 ): Promise<ShellProcess> {
 	const stdio = [options.stdin, "pipe", "pipe"] as const;
-	const contained = await spawnContainedProcess(shell, args, { cwd: options.cwd, env: options.env, stdio });
+	const contained = await spawnContainedProcess(shell, args, {
+		cwd: options.cwd,
+		env: options.env,
+		stdio,
+		...(options.signal === undefined ? {} : { signal: options.signal }),
+	});
 	if (contained !== undefined) {
 		const endTree = () => {
 			contained.endTree();
