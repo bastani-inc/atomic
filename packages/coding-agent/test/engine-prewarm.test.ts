@@ -22,6 +22,7 @@ import {
 	shouldPrewarmInteractiveEngine,
 	waitForPrewarmedEngineReady,
 } from "../src/modes/interactive-engine/engine-prewarm.ts";
+import { RpcClient } from "../src/modes/rpc/rpc-client.ts";
 import {
 	prepareRpcClientBootstrap,
 	removePreparedRpcClientBootstrapAsync,
@@ -774,6 +775,33 @@ describe("adopting a prewarmed engine child", () => {
 			vi.unstubAllEnvs();
 			await removePreparedRpcClientBootstrapAsync(prepared);
 		}
+	});
+
+	// A host can give up on its engine before the engine starts, as one whose own runtime failed to start does: the wait
+	// for a silent prewarmed child must not hold that up, and the child must not outlive it.
+	test("an explicit stop while the host waits for a silent prewarmed child ends the start at once and stops the child", async () => {
+		const { script, dir } = writeTwoRoleScript("process.stdin.resume();");
+		const prewarmedPid = await prewarmTwoRole(script, dir);
+		const client = new RpcClient({
+			cliPath: script,
+			runtimeExecutable: process.execPath,
+			cwd: tmpdir(),
+			interactiveEngine: { onDiagnostic: () => {} },
+		});
+		const startedAt = performance.now();
+		const started = client.start();
+		started.catch(() => {});
+		// The start is waiting for the prewarmed child, which never announces itself.
+		await new Promise((resolve) => setTimeout(resolve, 200));
+		await client.stop();
+		await assert.rejects(started, /Agent process stopped/);
+		const endedAfterMs = performance.now() - startedAt;
+		assert.ok(
+			endedAfterMs < ENGINE_START_OR_EXIT_WAIT_MS / 3,
+			`the start ended after ${Math.round(endedAfterMs)} ms`,
+		);
+		await vi.waitFor(() => assert.equal(running(prewarmedPid), false), { timeout: ENGINE_START_OR_EXIT_WAIT_MS });
+		assert.equal(existsSync(join(dir, "fresh-pid")), false, "no engine was started");
 	});
 
 	// A host that ends while it waits leaves no prewarmed child behind: its exit stops the child, and a host killed outright
