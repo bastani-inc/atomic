@@ -31,8 +31,8 @@ const NOT_OBJECTS: readonly (readonly [string, unknown])[] = [
 	["an array", [{ type: "azure-sas", sas: "sv=2025-01-05&sig=SECRET" }]],
 ];
 
-function refusal(origin: "RPC" | "SDK"): string {
-	return `${origin} snapshot credential must be a JSON object (credentials-invalid). Provide a valid azure-sas, aws-session, or gcs-token JSON object. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`;
+function refusal(origin: "RPC" | "SDK", what = "snapshot credential"): string {
+	return `${origin} ${what} must be a JSON object (credentials-invalid). Provide a valid azure-sas, aws-session, or gcs-token JSON object. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`;
 }
 
 function newWorkspace(prefix: string) {
@@ -140,6 +140,31 @@ describe("a snapshot credential that isn't a credential object", () => {
 				assert.deepStrictEqual(
 					[saved.error.code, saved.error.message],
 					["credentials-invalid", refusal("SDK")],
+					name,
+				);
+			}
+		}
+	});
+
+	test("as an SDK base storage credential is refused by name", async () => {
+		for (const [name, baseCredential] of NOT_OBJECTS) {
+			const ws = newWorkspace("atomic-credential-not-object-base-");
+			const saved = await saveSnapshot({
+				cwd: ws.cwd,
+				agentDir: ws.agentDir,
+				env: {},
+				snapshots: {
+					on: true,
+					storage: ws.storageUrl,
+					baseStorage: ws.storageUrl,
+					baseCredential,
+				} as unknown as SnapshotSdkOptions,
+			});
+			assert.equal(saved.saved, false, name);
+			if (!saved.saved) {
+				assert.deepStrictEqual(
+					[saved.error.code, saved.error.message],
+					["credentials-invalid", refusal("SDK", "base storage credential")],
 					name,
 				);
 			}
