@@ -309,7 +309,10 @@ describe("read-only copies a killed restore left attached", () => {
 <dict><key>dev-entry</key>
 	<string>/dev/disk10</string><key>mount-point</key>
 	<string>/private/var/b/saved/files</string></dict></array></dict>
-<dict><key>image-path</key><string>/c.sparseimage</string><key>writeable</key><true/></dict>
+<dict><key>image-alias</key><data>
+	AAEC
+	Aw==
+	</data><key>image-path</key><string>/c.sparseimage</string><key>since</key><date>2026-12-07T13:00:00Z</date><key>writeable</key><true/></dict>
 </array></dict></plist>`;
 
 		assert.deepEqual(attachedDiskImages(plist), [
@@ -331,6 +334,19 @@ describe("read-only copies a killed restore left attached", () => {
 		for (const [what, plist] of [
 			["a later entry that doesn't name its file", listing(`${ours}<dict><key>writeable</key><false/></dict>`)],
 			["an entry whose path isn't text", listing("<dict><key>image-path</key><integer>7</integer></dict>")],
+			["an entry whose path is data", listing("<dict><key>image-path</key><data>L2E=</data></dict>")],
+			[
+				"a mount point that is a date",
+				listing(
+					"<dict><key>image-path</key><string>/a</string><key>system-entities</key><array><dict><key>mount-point</key><date>2026-12-07T13:00:00Z</date></dict></array></dict>",
+				),
+			],
+			[
+				"a data that isn't base64",
+				listing(
+					"<dict><key>image-path</key><string>/a</string><key>image-alias</key><data>not base64!</data></dict>",
+				),
+			],
 			[
 				"a writeable that isn't true or false",
 				listing("<dict><key>image-path</key><string>/a</string><key>writeable</key><string>false</string></dict>"),

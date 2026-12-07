@@ -4294,14 +4294,16 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 	return false;
 }
 
+/** Whether `value` is a dictionary `parsePlistXml` read: the only value it gives without a prototype. */
 function isPlistDict(value: unknown): value is Readonly<Record<string, unknown>> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
+	return typeof value === "object" && value !== null && Object.getPrototypeOf(value) === null;
 }
 
 /**
  * The value of an XML property list (`<plist>` with `dict`, `array`, `key`, `string`, `data`, `date`, `integer`,
  * `real`, `true` and `false`), or `undefined` when it isn't one, in whole: an unknown element, a stray text or tag, a
- * key given twice in one dictionary, or a document that ends early. Dictionaries have no prototype.
+ * key given twice in one dictionary, a `data` that isn't base64 or a `date` that isn't one, or a document that ends
+ * early. Only a `string` is a string: a `data` is its bytes, a `date` a `Date`. Dictionaries have no prototype.
  */
 export function parsePlistXml(xml: string): unknown {
 	const body = xml.replace(/^\s*<\?xml[^>]*\?>/u, "").replace(/<!DOCTYPE[^>]*>/u, "");
@@ -4380,9 +4382,19 @@ export function parsePlistXml(xml: string): unknown {
 				}
 			}
 			case "string":
-			case "data":
-			case "date":
 				return empty ? "" : textUntil(name);
+			case "data": {
+				const base64 = (empty ? "" : textUntil(name)).replace(/\s+/gu, "");
+				if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/u.test(base64)) {
+					throw new Error("bad <data>");
+				}
+				return new Uint8Array(Buffer.from(base64, "base64"));
+			}
+			case "date": {
+				const date = new Date(empty ? Number.NaN : textUntil(name));
+				if (Number.isNaN(date.getTime())) throw new Error("bad <date>");
+				return date;
+			}
 			case "integer":
 			case "real": {
 				const number = Number(empty ? Number.NaN : textUntil(name));
