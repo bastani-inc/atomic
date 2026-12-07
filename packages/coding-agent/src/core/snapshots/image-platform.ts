@@ -53,7 +53,9 @@ import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { processStartTokenAsync } from "../process-start-token.js";
 import { findPrivilegedProgram, findProgram, missingToolsError } from "./host-tools.js";
 import {
+	decodeMountInfoField,
 	isPathConfinedUnder,
+	logReplayImageRecord,
 	MOUNT_HELPER_ID,
 	mountHelperSlotIn,
 	readLinuxMountPoints,
@@ -1487,6 +1489,8 @@ async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): 
 	let failure: unknown;
 	try {
 		await mkdir(logCleanDir, { mode: 0o700 });
+		// Names the copy mounted here, so a later save can detach it if this process is killed or the unmount fails.
+		await writeFile(logReplayImageRecord(stagingDir), resolve(clonePath), { mode: 0o600, flag: "wx" });
 		await runLinuxPrivileged(
 			"mount",
 			["-o", "loop,nouuid,nosuid,nodev,noexec,noatime", clonePath, logCleanDir],
@@ -1518,16 +1522,60 @@ async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): 
 				code: "io",
 				message:
 					`A private copy of the worktree image is still mounted at "${logCleanDir}", so this save was not ` +
-					`published. Unmount it with \`sudo umount ${quoteShellWord(logCleanDir)}\`, then remove the folder ` +
-					`"${stagingDir}" and save again.`,
+					"published. You can save again now; a save after this process has ended detaches the copy and removes " +
+					`"${stagingDir}". To detach it sooner, run \`sudo umount ${quoteShellWord(logCleanDir)}\`.`,
 				retryable: false,
 				...(failure !== undefined ? { cause: failure } : {}),
 			});
 		}
 	}
 	await rmdir(logCleanDir).catch(() => {});
+	await unlink(logReplayImageRecord(stagingDir)).catch(() => {});
 	await rmdir(stagingDir).catch(() => {});
 	if (failure !== undefined) throw failure;
+}
+
+/**
+ * Detaches the copy a killed save left mounted in the log-replay folder `staging` (see MOUNT_STAGING_PREFIX in
+ * markers.ts), so a sweep can then remove the folder. Detaches only when the folder is a real folder of this account
+ * (no link anywhere in its path), exactly one mount sits at its `mnt`, and that mount is an XFS loop mount of exactly
+ * the copy the folder's `image` record names; anything else stays.
+ */
+export async function detachStaleLogReplayCopy(staging: string): Promise<void> {
+	if (process.platform !== "linux") return;
+	const path = resolve(staging);
+	const st = await lstat(path).catch(() => undefined);
+	if (st === undefined || !st.isDirectory() || st.uid !== process.getuid?.()) return;
+	const recordPath = logReplayImageRecord(path);
+	const record = await lstat(recordPath).catch(() => undefined);
+	if (record === undefined || !record.isFile()) return;
+	const expected = (await readFile(recordPath, "utf8").catch(() => "")).trim();
+	if (expected === "") return;
+	const folder = join(path, "mnt");
+	const mountInfo = await readFile("/proc/self/mountinfo", "utf8").catch(() => "");
+	// mountinfo shows paths with every link resolved, so a folder path through a link matches nothing.
+	const mounts = mountInfo
+		.split("\n")
+		.map((line) => {
+			const sep = line.indexOf(" - ");
+			if (sep < 0) return undefined;
+			const left = line.slice(0, sep).split(" ");
+			const [fsType, source] = line.slice(sep + 3).split(" ");
+			return {
+				mountPoint: left[4] === undefined ? undefined : decodeMountInfoField(left[4]),
+				fsType,
+				source: source === undefined ? "" : decodeMountInfoField(source),
+			};
+		})
+		.filter((mount) => mount?.mountPoint === folder);
+	if (mounts.length !== 1) return;
+	const mount = mounts[0]!;
+	if (mount.fsType !== "xfs" || !/^\/dev\/loop\d+$/u.test(mount.source)) return;
+	const backing = (await readFile(`/sys/block/${basename(mount.source)}/loop/backing_file`, "utf8").catch(() => ""))
+		.trim()
+		.replace(/ \(deleted\)$/u, "");
+	if (backing !== expected) return;
+	await runLinuxPrivileged("umount", [folder], `detach the copy left mounted at "${folder}"`, undefined, "/");
 }
 
 /** Whether something may be mounted at `folder`: true when it is, or when the list of mounts can't be read. */

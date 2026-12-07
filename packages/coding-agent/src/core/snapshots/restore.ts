@@ -77,6 +77,7 @@ import {
 	type BackingFileStatStamp,
 	backingFileUnchanged,
 	defaultMountHelperImagePath,
+	detachStaleLogReplayCopy,
 	imageExtensionForFormat,
 	type MountHelperAttachedDisk,
 	markImageClean,
@@ -1299,9 +1300,11 @@ async function restoreSnapshotAttempt(
 		// restore including one that finds the worktree already current (never sweep `.atomic-restore-prev-*` blindly;
 		// an orphaned backup may hold unsaved local work).
 		await sweepStalePidTempEntries(dirname(targetImagePath), [".atomic-restore-stage-", ".atomic-restore-discard-"]);
-		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir]);
+		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir], {
+			reclaimStaleMount: detachStaleLogReplayCopy,
+		});
 		await sweepStalePidTempEntries(join(dirname(targetImagePath), ".atomic-restore-tmp"), "wake-");
-		await sweepStaleWorktreeFolders(config.imageDir);
+		await sweepStaleWorktreeFolders(config.imageDir, { reclaimStaleMount: detachStaleLogReplayCopy });
 		await assertNoOtherImageMounted(controller, mountPoint, targetImagePath);
 		let pendingRestoreMarker = await readRestoreMarker(stateDir);
 		let targetImageStat: Awaited<ReturnType<typeof lstat>> | undefined;
