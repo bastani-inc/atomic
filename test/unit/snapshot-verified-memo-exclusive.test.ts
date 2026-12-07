@@ -119,8 +119,8 @@ describe("SnapshotVerifiedMemo exclusive temp file acquisition and bounded reads
 		afterStatHook = {
 			path: target,
 			run: async () => {
-				grewAfterStat = true;
 				await appendFile(target, " ".repeat(70 * 1024));
+				grewAfterStat = true;
 			},
 		};
 		assert.equal(await new SnapshotVerifiedMemo(location, cacheDir).has(key, sha, 1, '"etag-bound"'), false);
