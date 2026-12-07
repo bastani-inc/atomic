@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
 import {
+	checkpointSnapshotBase,
 	detachSnapshotImage,
 	initSnapshotWorktree,
 	isSnapshotError,
+	publishSnapshotBaseFromHandle,
 	quoteShellWord,
 	readChainMarker,
+	releaseSnapshotBaseCheckpoint,
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
 	type SnapshotError,
@@ -72,7 +75,7 @@ async function startPathOnlyHelper(sandbox: SnapshotSandbox): Promise<{
 
 const RECORD = { v: 1, keyId: "0123456789abcdef", payload: "eyJnIjowfQ", signature: "c2ln" };
 
-async function hostWithHelper(options: { readonly copyAttach?: boolean } = {}) {
+async function hostWithHelper(options: { readonly copyAttach?: boolean; readonly extraDescriptor?: boolean } = {}) {
 	const sandbox = createSnapshotSandbox("atomic-host-slots-");
 	const prepared = await prepareTestBase(sandbox, createMockMount().controller);
 	const images = join(sandbox.root, "helper-images");
@@ -87,6 +90,7 @@ async function hostWithHelper(options: { readonly copyAttach?: boolean } = {}) {
 		makeSlots: false,
 		attest: true,
 		...(options.copyAttach === true ? { copyAttach: true } : {}),
+		...(options.extraDescriptor === true ? { extraDescriptor: true } : {}),
 		onCleanup: (cleanup) => cleanups.push(cleanup),
 	});
 	const common = {
@@ -109,6 +113,7 @@ async function hostWithHelper(options: { readonly copyAttach?: boolean } = {}) {
 		prepared,
 		helper,
 		common,
+		images,
 		slot: (name: string) => join(slots, `${name}.root`),
 		image: (name: string) => join(images, `${name}.img`),
 		/** The private copy a copy-attaching helper mounts: where the worktree's edits land. */
@@ -125,6 +130,55 @@ async function refusal(run: () => Promise<unknown>): Promise<SnapshotError> {
 	}
 	assert.fail("expected the run to refuse");
 }
+
+describe.skipIf(process.platform !== "linux")("descriptors a mount helper hands over that nothing asked for", () => {
+	/** The stand-in's clones and images that a descriptor of this process still names. */
+	function openHelperFiles(host: Awaited<ReturnType<typeof hostWithHelper>>): string[] {
+		return readdirSync("/proc/self/fd")
+			.map((fd) => {
+				try {
+					return readlinkSync(join("/proc/self/fd", fd));
+				} catch {
+					return "";
+				}
+			})
+			.filter(
+				(target) =>
+					/\.helper-\d+( \(deleted\))?$/u.test(target) ||
+					(target.startsWith(`${host.images}/`) && target.includes(".img")),
+			);
+	}
+
+	test("are closed when the operation succeeds: attach, a save's checkpoint, a base checkpoint and open", async () => {
+		const host = await hostWithHelper({ extraDescriptor: true });
+		await initSnapshotWorktree({
+			cwd: host.slot("planner-1"),
+			baseId: host.prepared.base.baseId,
+			chain: "chain-a",
+			imagePath: host.image("planner-1"),
+			expect: RECORD,
+			expectGeneration: 0,
+			...host.common,
+		});
+		writeImageBlock(host.image("planner-1"), BLOCK * 4, 0xaa);
+		const saved = await saveSnapshotInternal({
+			cwd: host.slot("planner-1"),
+			imagePath: host.image("planner-1"),
+			turn: "turn-1",
+			...host.common,
+		});
+		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		const ckpt = await checkpointSnapshotBase({ ...host.common, imagePath: host.image("planner-1") });
+		const published = await publishSnapshotBaseFromHandle({ ...host.common, handle: ckpt.handle });
+		assert.match(published.base.baseId, /\S/u);
+		await releaseSnapshotBaseCheckpoint({ ...host.common, handle: ckpt.handle });
+		assert.deepEqual(
+			host.helper.ops.filter((op) => op !== "release"),
+			["attach", "checkpoint", "checkpoint", "open"],
+		);
+		assert.deepEqual(openHelperFiles(host), []);
+	});
+});
 
 describe.skipIf(process.platform === "win32")("a worktree in the mount helper's slot", () => {
 	test("init attaches generation 0 against the record, names the chain, and makes no folder at the slot", async () => {

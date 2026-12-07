@@ -71,6 +71,7 @@ export type SnapshotErrorCode =
 	| "no-space"
 	| "missing-tool"
 	| "secret-in-diff"
+	| "memory-missing"
 	| "aborted"
 	| "io";
 
@@ -574,7 +575,10 @@ export interface BlockdiffImageManifestV3 {
 	readonly arch: string;
 	readonly imageFormat: WorktreeImageFormat;
 	readonly imageBytes: number;
-	/** Optional opaque host attestation returned by `mountController.checkpoint`; Atomic never interprets it. */
+	/**
+	 * Optional opaque host attestation returned by `mountController.checkpoint`, stored verbatim. Atomic reads from it
+	 * only a mount helper's sleep checkpoint's `terminal` mark and memory file lengths.
+	 */
 	readonly attestation?: unknown;
 	readonly base: {
 		readonly baseId: string;
@@ -614,6 +618,11 @@ export interface BlockdiffImageManifestV3 {
 	readonly history?: readonly SnapshotGenerationRecord[];
 	/** Every referenced `data/sha256/...` object key (`[base.compactKey, ...chunks.map(c => c.dataKey)]`) for GC mark. */
 	readonly blobs: readonly string[];
+	/**
+	 * The memory image a host saved with this generation (`host save --sleep`), stored under `memory/<snapshotId>/`
+	 * and encrypted under the key `keyId` names. Never in `blobs`: collection neither keeps nor deletes it.
+	 */
+	readonly memory?: { readonly snapshotId: string; readonly keyId: string };
 }
 
 /**
@@ -669,6 +678,14 @@ export interface SnapshotImageDiskSpace {
 	readonly loopFile?: string;
 }
 
+/** A memory image a host save uploaded or a host restore wrote. `keyId` names its key, never the key's bytes. */
+export interface SnapshotMemoryImageReport {
+	readonly snapshotId: string;
+	readonly keyId: string;
+	readonly storedBytes: number;
+	readonly files: readonly { readonly name: string; readonly bytes: number }[];
+}
+
 export type SnapshotSaveReport =
 	| {
 			readonly saved: true;
@@ -687,6 +704,8 @@ export type SnapshotSaveReport =
 			readonly unchanged: boolean;
 			/** Opaque host attestation recorded with this generation when supplied by the mount helper. */
 			readonly attestation?: unknown;
+			/** The memory image saved with this generation (`host save --sleep`). */
+			readonly memory?: SnapshotMemoryImageReport;
 			readonly omitted: readonly SnapshotOmission[];
 			readonly notPreserved: readonly SnapshotNotPreserved[];
 			/**
@@ -770,6 +789,8 @@ export type SnapshotRestoreReport =
 			readonly notPreserved: readonly SnapshotNotPreserved[];
 			/** A host restore with `--attach-disk`: what the mount helper answered when it attached the disk. */
 			readonly attachedDisk?: { readonly resumesFromMemory: boolean };
+			/** The memory image written with this restore (`host restore --memory-into`). */
+			readonly memory?: SnapshotMemoryImageReport;
 	  }
 	| {
 			readonly status: "current";
@@ -784,6 +805,8 @@ export type SnapshotRestoreReport =
 			readonly mountedAgain?: { readonly unsavedChanges: boolean };
 			/** A host restore with `--attach-disk`: what the mount helper answered when it attached the disk. */
 			readonly attachedDisk?: { readonly resumesFromMemory: boolean };
+			/** The memory image written with this restore (`host restore --memory-into`). */
+			readonly memory?: SnapshotMemoryImageReport;
 	  }
 	| {
 			readonly status: "none";

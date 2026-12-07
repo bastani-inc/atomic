@@ -645,6 +645,12 @@ export interface FileSystemOf {
   local: boolean
 }
 
+/**
+ * The type of the file system holding the file open at descriptor `fd`: Linux's `fstatfs` `f_type`, a magic number
+ * such as `0x58465342` for XFS. It only reads the descriptor's file system, and throws off Linux.
+ */
+export declare function fileSystemTypeOfFd(fd: number): number
+
 /** Resolved filesystem entry kind for glob filters and match metadata. */
 export declare enum FileType {
   /** Regular file. */
@@ -1016,6 +1022,16 @@ export interface MountHelperResponse {
   responseJson: string
   /** Optional read-only file descriptor received via Unix `SCM_RIGHTS`. Release it only with `closeNativeFd`. */
   fd?: number
+  /**
+   * Every descriptor received with the answer, in the order the helper sent them (`fd` is the first). Release
+   * each only with `closeNativeFd`.
+   */
+  fds: Array<number>
+  /**
+   * True when the answer carried more than four descriptors, or more than fit: every one was closed, so `fd` and
+   * `fds` are empty, and only the answer's text is left, for the caller to give back what it names and refuse.
+   */
+  descriptorsRefused: boolean
 }
 
 export interface NativeAdmissionRefusal {
