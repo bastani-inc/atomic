@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
+	chmodSync,
 	closeSync,
 	copyFileSync,
 	constants as fsConstants,
@@ -101,6 +102,10 @@ function worktree(blocks: number): { dir: string; stateDir: string; imagePath: s
 	return { dir, stateDir, imagePath, basePath };
 }
 
+function sha256File(path: string): string {
+	return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
 function head(generation: number, label = "s"): CheckpointHead {
 	return {
 		chain: "chain-a",
@@ -166,6 +171,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				bdiffPath: layer,
 				...(parent !== undefined ? { parent } : {}),
 				basePath,
+				baseRawSha256: sha256File(basePath),
 			});
 			assert.deepEqual(advanced, { kept: true });
 			const kept = await keptStackParent(stateDir, head(generation), imagePath);
@@ -232,6 +238,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				bdiffPath: layer,
 				...(parent !== undefined ? { parent } : {}),
 				basePath,
+				baseRawSha256: sha256File(basePath),
 			});
 			assert.deepEqual(advanced, { kept: true });
 			parent = await keptStackParent(stateDir, head(generation), imagePath);
@@ -247,9 +254,19 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 		writeAt(imagePath, 0, Buffer.alloc(KIB4, 0x51));
 		const first = join(dir, "first.bdiff");
 		await blockdiffCreate({ bdiffOutput: first, targetFile: imagePath, baseFile: basePath, engine: "auto" });
-		assert.deepEqual(await advanceKeptCopy({ stateDir, imagePath, head: head(1), bdiffPath: first, basePath }), {
-			kept: true,
-		});
+		assert.deepEqual(
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(1),
+				bdiffPath: first,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+			}),
+			{
+				kept: true,
+			},
+		);
 		const parent = await keptStackParent(stateDir, head(1), imagePath);
 		assert.ok(parent !== undefined);
 
@@ -266,6 +283,7 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 				bdiffPath: second,
 				parent,
 				basePath,
+				baseRawSha256: sha256File(basePath),
 				signal: stop.signal,
 			}),
 			{ kept: false },
@@ -275,9 +293,19 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 		assert.deepEqual(keptFiles(stateDir), []);
 
 		// A layer made against another image is refused by the copy's size, and leaves nothing bound either.
-		assert.deepEqual(await advanceKeptCopy({ stateDir, imagePath, head: head(1), bdiffPath: first, basePath }), {
-			kept: true,
-		});
+		assert.deepEqual(
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(1),
+				bdiffPath: first,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+			}),
+			{
+				kept: true,
+			},
+		);
 		const kept = await keptStackParent(stateDir, head(1), imagePath);
 		assert.ok(kept !== undefined);
 		const other = join(dir, "other.img");
@@ -285,7 +313,15 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 		const foreign = join(dir, "foreign.bdiff");
 		await blockdiffCreate({ bdiffOutput: foreign, targetFile: imagePath, baseFile: other, engine: "auto" });
 		assert.deepEqual(
-			await advanceKeptCopy({ stateDir, imagePath, head: head(2), bdiffPath: foreign, parent: kept, basePath }),
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(2),
+				bdiffPath: foreign,
+				parent: kept,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+			}),
 			{ kept: false },
 		);
 		assert.equal(await keptStackParent(stateDir, head(1), imagePath), undefined);
@@ -298,9 +334,19 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 		writeAt(imagePath, 0, Buffer.alloc(KIB4, 0x81));
 		const first = join(dir, "first.bdiff");
 		await blockdiffCreate({ bdiffOutput: first, targetFile: imagePath, baseFile: basePath, engine: "auto" });
-		assert.deepEqual(await advanceKeptCopy({ stateDir, imagePath, head: head(1), bdiffPath: first, basePath }), {
-			kept: true,
-		});
+		assert.deepEqual(
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(1),
+				bdiffPath: first,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+			}),
+			{
+				kept: true,
+			},
+		);
 		const parent = await keptStackParent(stateDir, head(1), imagePath);
 		assert.ok(parent !== undefined);
 		const before = readFileSync(parent);
@@ -314,7 +360,15 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 			if (path === parent && flags !== "r") writes += 1;
 		};
 		assert.deepEqual(
-			await advanceKeptCopy({ stateDir, imagePath, head: head(2), bdiffPath: second, parent, basePath }),
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(2),
+				bdiffPath: second,
+				parent,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+			}),
 			{ kept: false },
 		);
 		assert.equal(writes, 0);
@@ -323,13 +377,75 @@ describe("the copy a worktree keeps where its folder can't clone", () => {
 		assert.equal(await keptStackParent(stateDir, head(2), imagePath), undefined);
 	});
 
+	test("a new copy checks the base it reads against the base's digest, and a read-only copy is never made writable", async () => {
+		const { dir, stateDir, imagePath, basePath } = worktree(16);
+		writeAt(imagePath, 0, Buffer.alloc(KIB4, 0x91));
+		const full = join(dir, "full.bdiff");
+		await blockdiffCreate({ bdiffOutput: full, targetFile: imagePath, baseFile: basePath, engine: "auto" });
+		const otherDigest = createHash("sha256").update("another base").digest("hex");
+		assert.deepEqual(
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(1),
+				bdiffPath: full,
+				basePath,
+				baseRawSha256: otherDigest,
+			}),
+			{ kept: false },
+		);
+		assert.equal(await keptStackParent(stateDir, head(1), imagePath), undefined);
+		assert.deepEqual(keptFiles(stateDir), []);
+
+		// A clone kept read-only (as a reflink host keeps it) is dropped rather than written.
+		assert.deepEqual(
+			await advanceKeptCopy({
+				stateDir,
+				imagePath,
+				head: head(1),
+				bdiffPath: full,
+				basePath,
+				baseRawSha256: sha256File(basePath),
+			}),
+			{ kept: true },
+		);
+		const parent = await keptStackParent(stateDir, head(1), imagePath);
+		assert.ok(parent !== undefined);
+		chmodSync(parent, 0o400);
+		const before = readFileSync(parent);
+		writeAt(imagePath, 3 * KIB4, Buffer.alloc(KIB4, 0x92));
+		const layer = join(dir, "layer.bdiff");
+		await blockdiffCreate({ bdiffOutput: layer, targetFile: imagePath, baseFile: parent, engine: "auto" });
+		const advanced = await advanceKeptCopy({
+			stateDir,
+			imagePath,
+			head: head(2),
+			bdiffPath: layer,
+			parent,
+			basePath,
+			baseRawSha256: sha256File(basePath),
+		});
+		if (process.getuid?.() === 0) return;
+		assert.deepEqual(advanced, { kept: false });
+		assert.equal(await keptStackParent(stateDir, head(2), imagePath), undefined);
+		assert.deepEqual(keptFiles(stateDir), []);
+		assert.equal(before.byteLength, 16 * KIB4);
+	});
+
 	test("keeps no copy, and says so, when the disk hasn't room for one on top of what the image may still take", async () => {
 		const { dir, stateDir, imagePath, basePath } = worktree(16);
 		writeAt(imagePath, 0, Buffer.alloc(KIB4, 0x61));
 		const full = join(dir, "full.bdiff");
 		await blockdiffCreate({ bdiffOutput: full, targetFile: imagePath, baseFile: basePath, engine: "auto" });
 		disk.freeBytes = 1024 * 1024;
-		const advanced = await advanceKeptCopy({ stateDir, imagePath, head: head(1), bdiffPath: full, basePath });
+		const advanced = await advanceKeptCopy({
+			stateDir,
+			imagePath,
+			head: head(1),
+			bdiffPath: full,
+			basePath,
+			baseRawSha256: sha256File(basePath),
+		});
 		assert.equal(advanced.kept, false);
 		assert.ok(!advanced.kept && advanced.noRoom !== undefined);
 		assert.equal(advanced.noRoom.copyBytes, 16 * KIB4);

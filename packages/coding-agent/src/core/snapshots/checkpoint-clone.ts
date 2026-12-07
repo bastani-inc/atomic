@@ -22,7 +22,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { chmod, link, lstat, readdir, rename, stat, unlink } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { link, lstat, open, readdir, rename, stat, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { applyBdiffInPlace, readBdiffHeader } from "./bdiff-chunks.js";
 import { cloneImageReflinkOrCopy, fdatasyncFile, measureImageHostSpace, syncLinuxWorktree } from "./image-platform.js";
@@ -185,6 +186,8 @@ export async function advanceKeptCopy(options: {
 	readonly bdiffPath: string;
 	readonly parent?: string;
 	readonly basePath: string;
+	/** The base image's SHA-256, which a new copy checks the base against as it reads it. */
+	readonly baseRawSha256: string;
 	readonly signal?: AbortSignal;
 }): Promise<KeptCopyAdvance> {
 	const { stateDir } = options;
@@ -207,8 +210,8 @@ export async function advanceKeptCopy(options: {
 		}
 		let file: string;
 		if (options.parent !== undefined) {
+			// Only a copy this function made is writable (0600); a read-only clone fails here and is dropped instead.
 			file = basename(options.parent);
-			await chmod(options.parent, 0o600);
 			await applyBdiffInPlace(options.parent, options.bdiffPath, options.signal ? { signal: options.signal } : {});
 		} else {
 			file = `${CLONE_PREFIX}${randomUUID()}.img`;
@@ -216,8 +219,16 @@ export async function advanceKeptCopy(options: {
 				bdiffInput: options.bdiffPath,
 				targetFile: join(stateDir, file),
 				baseFile: options.basePath,
+				expectedBaseSha256: options.baseRawSha256,
 			});
-			await chmod(join(stateDir, file), 0o600);
+			// Made writable through the file just written (never a link), so a later save can bring it up to date in place.
+			const copy = await open(join(stateDir, file), fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+			try {
+				if (!(await copy.stat()).isFile()) throw new Error("the copy isn't a regular file");
+				await copy.chmod(0o600);
+			} finally {
+				await copy.close();
+			}
 		}
 		options.signal?.throwIfAborted();
 		await writeCheckpointBinding(stateDir, {

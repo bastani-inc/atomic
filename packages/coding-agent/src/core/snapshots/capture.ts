@@ -4031,6 +4031,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					bdiffPath: rawBdiffPath,
 					...(stacked && stackParent !== undefined ? { parent: stackParent } : {}),
 					basePath: localBasePath,
+					baseRawSha256: baseRef.rawSha256,
 					...(options.signal ? { signal: options.signal } : {}),
 				})
 			: undefined;
@@ -4070,7 +4071,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				: {}),
 			...unprotectedFolderOf(mountPoint),
 			...(await lowDiskSpaceOf(imagePath)),
-			...(keptCopy?.kept === false && keptCopy.noRoom ? { noRoomForCheckpointCopy: keptCopy.noRoom } : {}),
+			...(keptCopy?.kept === false && keptCopy.noRoom ? { noRoomForSaveCopy: keptCopy.noRoom } : {}),
 			ms: Math.round(performance.now() - started),
 		};
 	} catch (error) {
