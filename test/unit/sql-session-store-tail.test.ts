@@ -670,6 +670,72 @@ describe("SqlSessionStore tail reads (#5249)", () => {
 		120_000,
 	);
 
+	it.runIf(process.platform === "linux")(
+		"measures the rebuild fixture's own peak RSS on Linux even when the parent holds a large allocation (#5590)",
+		async () => {
+			const path = databasePath();
+			const chunkedEntries = 12;
+			const targetBytes = 3 * SESSION_ENTRY_CHUNK_BYTES;
+			const fragment = 'line "a"\\b\n';
+			const text = fragment.repeat(Math.floor(targetBytes / (JSON.stringify(fragment).length - 2)));
+			const entries = Array.from({ length: chunkedEntries }, (_, i) =>
+				entry(i + 1, {
+					message: {
+						role: "assistant",
+						timestamp: i,
+						provider: "p",
+						model: "m",
+						api: "openai-completions",
+						stopReason: "stop",
+						content: [
+							{ type: "text", text },
+							{ type: "toolCall", id: "t", name: "edit", arguments: {} },
+						],
+						usage: {
+							input: 1,
+							output: 1,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 2,
+							cost: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						},
+					},
+				}),
+			);
+			await writeSession(path, entries);
+			// A large live parent allocation inflates a vfork/execve child's getrusage().ru_maxrss on Linux; the
+			// measurement fixture must still report the child process's own peak resident memory growth.
+			const parentHolder = Buffer.alloc(256 * 1024 * 1024, 1);
+			type RebuildSample = { micros: number; peakBytes: number; readBytes: number; toolCalls: number };
+			const measure = (mode: string) =>
+				JSON.parse(
+					execFileSync(
+						process.execPath,
+						[
+							"--expose-gc",
+							"--import",
+							"jiti/register",
+							"test/fixtures/session-resume-rebuild-cost.ts",
+							path,
+							mode,
+						],
+						{ encoding: "utf8", env: { ...process.env, GLIBC_TUNABLES: FIXED_MMAP_THRESHOLD } },
+					),
+				) as RebuildSample;
+			const joined = measure("joined");
+			const stored = measure("stored");
+			assert.equal(parentHolder[0], 1);
+			const minExpectedPeakBytes = 16 * SESSION_ENTRY_CHUNK_BYTES;
+			assert.ok(joined.peakBytes >= minExpectedPeakBytes, JSON.stringify({ joined, stored }));
+			assert.ok(stored.peakBytes >= minExpectedPeakBytes, JSON.stringify({ joined, stored }));
+			assert.ok(
+				stored.peakBytes <= joined.peakBytes + 2 * SESSION_ENTRY_CHUNK_BYTES,
+				JSON.stringify({ joined, stored }),
+			);
+		},
+		120_000,
+	);
+
 	it("interrupting a slower reader keeps a peer's published index (#5590)", async () => {
 		const path = databasePath();
 		await onDatabase(path, async (db) => {
