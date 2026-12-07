@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
@@ -14,6 +14,13 @@ import {
 /** Every listing of a cache's `stores` folder: one per full scan of the cache. */
 const scans = vi.hoisted(() => ({ count: 0 }));
 
+/** Waits a test can put before reading, after touching, and before removing a file, by its name. */
+const fsHooks = vi.hoisted(() => ({
+	beforeReadFile: undefined as ((name: string) => Promise<void>) | undefined,
+	afterUtimes: undefined as ((name: string) => void) | undefined,
+	beforeUnlink: undefined as ((name: string) => Promise<void>) | undefined,
+}));
+
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	return {
@@ -22,6 +29,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			if (basename(String(args[0])) === "stores") scans.count += 1;
 			return actual.readdir(...args);
 		}) as typeof actual.readdir,
+		readFile: (async (...args: Parameters<typeof actual.readFile>) => {
+			await fsHooks.beforeReadFile?.(basename(String(args[0])));
+			return actual.readFile(...args);
+		}) as typeof actual.readFile,
+		utimes: (async (...args: Parameters<typeof actual.utimes>) => {
+			await actual.utimes(...args);
+			fsHooks.afterUtimes?.(basename(String(args[0])));
+		}) as typeof actual.utimes,
+		unlink: (async (...args: Parameters<typeof actual.unlink>) => {
+			await fsHooks.beforeUnlink?.(basename(String(args[0])));
+			return actual.unlink(...args);
+		}) as typeof actual.unlink,
 	};
 });
 
@@ -33,6 +52,9 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	fsHooks.beforeReadFile = undefined;
+	fsHooks.afterUtimes = undefined;
+	fsHooks.beforeUnlink = undefined;
 	await rm(tempDir, { recursive: true, force: true });
 });
 
@@ -85,5 +107,62 @@ describe("a cache its readers keep over the cap", () => {
 		// least 4 MiB, so none here), and one once the last read lets go.
 		assert.ok(scans.count <= 4, `${scans.count} full scans for ${objects.length} fills`);
 		assert.ok((await cached.cacheStats()).bytes <= 1000, "the reads are over, so the cache is back under its cap");
+	});
+
+	test("the last read to end during a scan that skipped its entry scans again, and the cache ends under its cap", async () => {
+		const cacheDir = join(tempDir, "cache");
+		const origin = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		// Another store on the same folder keeps a larger cap, so filling the cache through it removes nothing.
+		const roomy = new CachedSnapshotObjectStore(origin, { cacheDir, cacheMaxBytes: 1000 });
+		const cached = new CachedSnapshotObjectStore(origin, { cacheDir, cacheMaxBytes: 100 });
+		const objects = [1, 2, 3].map((fill) => new Uint8Array(100).fill(fill));
+		const shas = objects.map((bytes) => sha256Bytes(bytes));
+		for (const [i, bytes] of objects.entries()) {
+			await roomy.putIfAbsent(dataObjectKey(shas[i]!), bytes, { sha256: shas[i]!, size: bytes.byteLength });
+		}
+		// Oldest first, so a scan would remove the first two before the third.
+		const stores = join(cacheDir, "stores");
+		const location = join(stores, (await readdir(stores))[0]!);
+		for (const [i, sha] of shas.entries()) {
+			const at = new Date(1_700_000_000_000 + 5_000 * i);
+			await utimes(join(location, sha.slice(0, 2), sha), at, at);
+		}
+
+		// Two reads hold the first two entries while a scan for the 100-byte cap skips them and removes the third.
+		const read = Promise.withResolvers<void>();
+		let reading = 0;
+		const bothReading = Promise.withResolvers<void>();
+		fsHooks.beforeReadFile = async (name) => {
+			if (name !== shas[0] && name !== shas[1]) return;
+			if (++reading === 2) bothReading.resolve();
+			await read.promise;
+		};
+		const reads = Promise.all([cached.get(dataObjectKey(shas[0]!)), cached.get(dataObjectKey(shas[1]!))]);
+		await bothReading.promise;
+		const removing = Promise.withResolvers<void>();
+		const remove = Promise.withResolvers<void>();
+		fsHooks.beforeUnlink = async (name) => {
+			if (name !== shas[2]) return;
+			removing.resolve();
+			await remove.promise;
+		};
+		const scan = cached.evictIfNeeded();
+		await removing.promise;
+
+		// Both reads end while that scan is still removing the third entry, so they wait for it.
+		let touched = 0;
+		const bothTouched = Promise.withResolvers<void>();
+		fsHooks.afterUtimes = (name) => {
+			if ((name === shas[0] || name === shas[1]) && ++touched === 2) bothTouched.resolve();
+		};
+		read.resolve();
+		await bothTouched.promise;
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		remove.resolve();
+
+		const [bytes] = await Promise.all([reads, scan]);
+		assert.deepEqual(bytes, objects.slice(0, 2));
+		// The scan ended over the cap with the first two entries in use; the last read to end scans again once it has.
+		assert.ok((await cached.cacheStats()).bytes <= 100, "no read holds an entry, so the cache is under its cap");
 	});
 });

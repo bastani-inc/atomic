@@ -122,11 +122,12 @@ class CacheDirectoryState {
 	/** Bytes ever added in this process; a scan compares it before and after to catch fills it didn't list. */
 	bytesAddedTotal = 0;
 	/**
-	 * True when the last scan couldn't bring the cache under its cap, because readers were using the entries it would
-	 * have removed or fills landed while it ran. Another scan then waits until more bytes have come in, or until no
-	 * entry is in use, instead of running for every fill: each scan lists every entry.
+	 * The cap the last scan used, when it couldn't bring the cache under it because readers were using the entries it
+	 * would have removed or fills landed while it ran. While entries are still in use, another scan for that cap or a
+	 * larger one would find the same: it then waits until more bytes have come in, or until no entry is in use, instead
+	 * of running for every fill, since each scan lists every entry.
 	 */
-	overCapAfterScan = false;
+	overCapAfterScan: number | undefined;
 	pendingEviction: Promise<number> | undefined;
 }
 
@@ -273,6 +274,15 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		await utimes(path, now, now).catch(() => {});
 	}
 
+	/**
+	 * Whether a scan now would find what the last one did: it ended over a cap no larger than this cache's, and entries
+	 * are still in use. Once none is, the entries it skipped can go.
+	 */
+	private lastScanStillHolds(): boolean {
+		const cap = this.shared.overCapAfterScan;
+		return cap !== undefined && cap <= this.cacheMaxBytes && this.shared.pins.size > 0;
+	}
+
 	private pin(path: string): void {
 		this.shared.pins.set(path, (this.shared.pins.get(path) ?? 0) + 1);
 	}
@@ -290,7 +300,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		} else if (
 			this.shared.estimatedBytes !== undefined &&
 			this.shared.estimatedBytes > this.cacheMaxBytes &&
-			(!this.shared.overCapAfterScan || this.shared.pins.size === 0)
+			!this.lastScanStillHolds()
 		) {
 			// Pinned entries were skipped while in use; bring what is kept back under the cap.
 			await this.evictIfNeeded();
@@ -704,7 +714,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		shared.bytesAddedSinceScan += delta;
 		const periodicResyncBytes = Math.max(4 * 1024 * 1024, Math.floor(this.cacheMaxBytes * 0.2));
 		if (
-			(shared.estimatedBytes > this.cacheMaxBytes && !shared.overCapAfterScan) ||
+			(shared.estimatedBytes > this.cacheMaxBytes && !this.lastScanStillHolds()) ||
 			shared.bytesAddedSinceScan >= periodicResyncBytes
 		) {
 			await this.evictIfNeeded();
@@ -724,10 +734,10 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				await shared.pendingEviction.catch(() => 0);
 			}
 			// The scan this waited for has just listed every entry: when it couldn't get under the cap, running another
-			// now would find the same entries in use.
+			// now would find the same entries in use, unless its cap was larger or the reads using them have ended.
 			if (
 				shared.estimatedBytes !== undefined &&
-				(shared.estimatedBytes <= this.cacheMaxBytes || shared.overCapAfterScan)
+				(shared.estimatedBytes <= this.cacheMaxBytes || this.lastScanStillHolds())
 			) {
 				return 0;
 			}
@@ -759,7 +769,7 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 				shared.bytesAddedSinceScan = 0;
 				if (addedDuringScan === 0 || shared.estimatedBytes <= this.cacheMaxBytes) break;
 			}
-			shared.overCapAfterScan = (shared.estimatedBytes ?? 0) > this.cacheMaxBytes;
+			shared.overCapAfterScan = (shared.estimatedBytes ?? 0) > this.cacheMaxBytes ? this.cacheMaxBytes : undefined;
 			return totalRemoved;
 		})().finally(() => {
 			if (shared.pendingEviction === run) {
