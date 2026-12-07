@@ -159,6 +159,7 @@ describe("foreground intercom detach routing", () => {
 			const emitter = new EventEmitter();
 			const bus = eventBus(emitter);
 			const firstLaunched = Promise.withResolvers<void>();
+			const firstExited = Promise.withResolvers<SingleResult>();
 			const first = runSync(dir, [bridgedAgent()], "fake-worker", "A", {
 				onChildLaunch: () => firstLaunched.resolve(),
 				cwd: dir,
@@ -168,6 +169,7 @@ describe("foreground intercom detach routing", () => {
 				allowIntercomDetach: true,
 				intercomEvents: bus,
 				testSession: { output: "eventual result", promptGate: firstGate.promise },
+				onDetachedExit: (result) => firstExited.resolve(result),
 			});
 			const secondLaunched = Promise.withResolvers<void>();
 			const second = runSync(dir, [bridgedAgent()], "fake-worker", "B", {
@@ -203,6 +205,9 @@ describe("foreground intercom detach routing", () => {
 			const b = await second;
 			assert.equal(b.status, "ok");
 			assert.equal(b.detached, undefined);
+			// The detached child can still be taking and releasing its session's lock files under `dir` after `second`
+			// settles: `dir` is removed only once it has exited (on Windows the removal otherwise fails with ENOTEMPTY).
+			assert.equal((await firstExited.promise).status, "ok");
 		});
 	});
 
