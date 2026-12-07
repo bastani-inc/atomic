@@ -82,6 +82,7 @@ import {
 	defaultMountHelperImagePath,
 	detachStaleLogReplayCopy,
 	imageExtensionForFormat,
+	isMountHelperRefusal,
 	type MountHelperAttachedDisk,
 	markImageClean,
 	mountHelperFoldersOf,
@@ -885,6 +886,29 @@ function interruptedRestoreKept(
 }
 
 /**
+ * The refusal of a restore into a virtual machine's disk after an earlier one was interrupted there: the mount helper
+ * may have attached the image that restore placed, and Atomic can't tell, so it keeps every image and the record.
+ */
+function interruptedDiskRestoreKept(
+	targetImagePath: string,
+	backupPath: string | undefined,
+	marker: WorktreeRestoreMarker,
+): SnapshotError {
+	const kept =
+		backupPath !== undefined
+			? `It keeps that image, and your previous image at "${backupPath}"; keep the one you want at "${targetImagePath}", delete the other, then retry.`
+			: `It keeps that image; delete it to restore there again.`;
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`An earlier restore of generation ${marker.generation} of chain "${marker.chain}" into the virtual machine's disk "${targetImagePath}" was interrupted, ` +
+			`and the mount helper may have attached the image it placed there, so Atomic doesn't touch it, even with --force (force: true). ` +
+			`Ask the helper whether it holds that disk first. ${kept}`,
+		retryable: false,
+	});
+}
+
+/**
  * Moves an interrupted restore's backup back to the target, never replacing anything there. When it is the image the
  * worktree's last clean save recorded, unchanged, the chain marker is stamped again so it still counts as clean
  * (moving a file changes its change time, not its bytes).
@@ -1493,17 +1517,23 @@ async function restoreSnapshotAttempt(
 			if (finishedButNotCleaned) {
 				// The restore finished and recorded its image; only deleting the previous image and the marker was left.
 				if (backupPath) await unlink(backupPath);
+			} else if (targetImageExists && (attachedDisk !== undefined || boundMarker.attachedDisk === true)) {
+				// The helper may have attached the image the interrupted restore placed before the restore could record it,
+				// and Atomic can't tell: every image and the restore's record stay, even with force, for the host to settle.
+				// That holds for a slot restore too: `--attach-disk` keeps its record as the slot named by the image ID.
+				const kept = interruptedDiskRestoreKept(targetImagePath, backupPath, boundMarker);
+				if (options.allowOverwrite === false) {
+					return { status: "conversation-only", why: "kept", message: kept.message };
+				}
+				throw kept;
 			} else if (targetImageExists) {
 				const installedStamp = boundMarker.phase === "installed" ? boundMarker.installedStamp : undefined;
 				let ownReplacement =
 					installedStamp !== undefined &&
 					backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 				if (ownReplacement && installedStamp !== undefined) {
-					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after. A
-					// virtual machine's disk is never detached on the way to a restore (see below).
-					if (attachedDisk === undefined) {
-						await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
-					}
+					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after.
+					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
 					ownReplacement = backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 				}
 				if (ownReplacement) {
@@ -2028,6 +2058,7 @@ async function restoreSnapshotAttempt(
 				targetImagePath,
 				backupImagePath: plannedBackupPath,
 				phase: "staged",
+				...(attachedDisk !== undefined ? { attachedDisk: true as const } : {}),
 				startedAt: restoreTimeIso,
 			});
 			if (options.onAfterMarkerWritten) {
@@ -2189,6 +2220,7 @@ async function restoreSnapshotAttempt(
 				targetImagePath,
 				backupImagePath: plannedBackupPath,
 				phase: "swapping",
+				...(attachedDisk !== undefined ? { attachedDisk: true as const } : {}),
 				...(originalStamp
 					? {
 							originalStamp,
@@ -2326,9 +2358,12 @@ async function restoreSnapshotAttempt(
 			let mountedHere = false;
 			// Puts the previous image back, `false` when it can't be sure the restored image is still untouched (it
 			// stays, the previous image stays aside, and restore.json keeps naming both). A read-only check it left
-			// attached is named in the error the restore fails with.
+			// attached is named in the error the restore fails with. `failure` is what stopped the restore.
 			let rollbackLeftAttached: string | undefined;
-			const rollbackLocalSwap = async (): Promise<boolean> => {
+			const rollbackLocalSwap = async (failure: unknown): Promise<boolean> => {
+				// A mount through a helper that failed without the helper's own refusal (its answer was lost, or wasn't one
+				// Atomic could read) may have attached the restored image all the same: it stays where it is, untouched.
+				if (usesMountHelper && !mountedHere && !isMountHelperRefusal(failure)) return false;
 				const installedStamp = installedMarker.installedStamp!;
 				try {
 					// A helper names what it detaches only by the image ID: after a refused attach, what it holds there isn't
@@ -2545,7 +2580,7 @@ async function restoreSnapshotAttempt(
 					}
 				}
 			} catch (mountOrCasErr) {
-				const rolledBack = await rollbackLocalSwap();
+				const rolledBack = await rollbackLocalSwap(mountOrCasErr);
 				const stillAttached = rollbackLeftAttached !== undefined ? ` ${rollbackLeftAttached}` : "";
 				if (!rolledBack && backupImagePath) {
 					const failure = toSnapshotError(mountOrCasErr);

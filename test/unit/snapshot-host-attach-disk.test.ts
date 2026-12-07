@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -225,6 +225,65 @@ describe.skipIf(process.platform === "win32")("a host restore of a virtual machi
 		assert.equal(refused.helperCode, "attached");
 		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
 		assert.equal(readFileSync(image, "utf8"), "the kept disk");
+	});
+
+	test("when the helper's answer to attach-disk is lost, the restore keeps both images and its record, and a retry, even forced, keeps them", async () => {
+		const vm = await vmHost();
+		const image = join(vm.images, "disk-1.img");
+		writeFileSync(image, "the previous disk");
+		// The helper may have attached the restored image: its answer doesn't say.
+		vm.helper.garble("attach-disk");
+		const restore = () =>
+			restoreSnapshotInternal({
+				cwd: vm.sandbox.root,
+				chain: CHAIN,
+				imagePath: image,
+				attachDisk: true,
+				expect: RECORD,
+				expectGeneration: 1,
+				force: true,
+				...vm.host,
+			}).then(
+				() => assert.fail("the restore went ahead"),
+				(error: unknown) => error,
+			);
+		const lost = await restore();
+		assert.ok(isSnapshotError(lost), String(lost));
+		const restored = readFileSync(image);
+		assert.notEqual(restored.toString("utf8"), "the previous disk", "the restored image stays at the path");
+		const aside = readdirSync(vm.images).filter((name) => name.startsWith(".atomic-restore-prev-"));
+		assert.equal(aside.length, 1, readdirSync(vm.images).join(", "));
+		assert.equal(readFileSync(join(vm.images, aside[0]!), "utf8"), "the previous disk");
+		assert.deepEqual(vm.helper.ops, ["attach-disk"]);
+
+		// The retry finds the interrupted restore's record and touches nothing, even forced.
+		vm.helper.clear();
+		const kept = await restore();
+		assert.ok(isSnapshotError(kept), String(kept));
+		assert.equal(kept.code, "chain-conflict");
+		assert.match(kept.message, /the mount helper may have attached the image it placed there/u);
+		assert.ok(readFileSync(image).equals(restored), "the restored image is still at the path");
+		assert.equal(readFileSync(join(vm.images, aside[0]!), "utf8"), "the previous disk");
+		assert.deepEqual(vm.helper.ops, []);
+
+		// A restore into the slot that shares the disk's record keeps them as well: it doesn't detach the disk by name.
+		const slotRetry = await restoreSnapshotInternal({
+			cwd: vm.sandbox.root,
+			chain: CHAIN,
+			imagePath: image,
+			into: join(vm.slots, "disk-1.root"),
+			expect: RECORD,
+			expectGeneration: 1,
+			force: true,
+			...vm.host,
+		}).then(
+			() => assert.fail("the restore went ahead"),
+			(error: unknown) => error,
+		);
+		assert.ok(isSnapshotError(slotRetry), String(slotRetry));
+		assert.match(slotRetry.message, /the mount helper may have attached the image it placed there/u);
+		assert.ok(readFileSync(image).equals(restored), "the restored image is still at the path");
+		assert.deepEqual(vm.helper.ops, []);
 	});
 
 	test("a refused attach of a slot sends the helper no detach after it; the detach before the swap stays", async () => {

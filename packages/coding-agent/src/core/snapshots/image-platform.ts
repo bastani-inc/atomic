@@ -862,13 +862,27 @@ interface HelperWireResponse {
 /** The form of a mount helper's refusal code that a `SnapshotError` keeps as `helperCode`. */
 const HELPER_CODE_PATTERN = /^[a-z0-9-]{1,64}$/u;
 
+/** The errors made from a mount helper's own refusal (`ok: false`): the helper answered, and did nothing. */
+const mountHelperRefusals = new WeakSet<object>();
+
+/**
+ * Whether `error` is a mount helper's own refusal of a request (`ok: false`), so the helper did nothing. Any other
+ * failure of a request, such as a lost or malformed answer, leaves unknown what the helper did.
+ */
+export function isMountHelperRefusal(error: unknown): boolean {
+	return typeof error === "object" && error !== null && mountHelperRefusals.has(error);
+}
+
 function mapHelperError(op: string, code: unknown, message: string | undefined): SnapshotError {
 	const known = typeof code === "string" ? code : undefined;
 	const detail = message || `Mount helper "${op}" failed${known ? ` (${known})` : ""}.`;
 	// The helper's own code, whichever of Atomic's codes it maps to, so a host can tell its refusals apart.
 	const helperCode = known !== undefined && HELPER_CODE_PATTERN.test(known) ? { helperCode: known } : {};
-	const refusal = (snapshotCode: SnapshotErrorCode, retryable: boolean): SnapshotError =>
-		new SnapshotError({ code: snapshotCode, message: detail, retryable, ...helperCode });
+	const refusal = (snapshotCode: SnapshotErrorCode, retryable: boolean): SnapshotError => {
+		const error = new SnapshotError({ code: snapshotCode, message: detail, retryable, ...helperCode });
+		mountHelperRefusals.add(error);
+		return error;
+	};
 	if (known === "privileges" || known === "permission-denied" || known === "access-denied") {
 		return refusal("privileges", false);
 	}
@@ -1085,9 +1099,18 @@ async function mountHelperCall(
 			retryable: false,
 		});
 	}
-	if (!data.ok) {
+	if (data.ok === false) {
 		for (const fd of descriptorsOf(raw)) native.closeNativeFd(fd);
 		throw mapHelperError(op, data.code, data.message);
+	}
+	// Only `ok: false` is a refusal: an answer that says neither leaves unknown what the helper did.
+	if (data.ok !== true) {
+		for (const fd of descriptorsOf(raw)) native.closeNativeFd(fd);
+		throw new SnapshotError({
+			code: "corrupt",
+			message: `Mount helper "${socketPath}" answered ${op} without saying whether it was done ("ok" true or false).`,
+			retryable: false,
+		});
 	}
 	const received = descriptorsOf(raw);
 	for (const extra of received.slice(keep)) native.closeNativeFd(extra);
