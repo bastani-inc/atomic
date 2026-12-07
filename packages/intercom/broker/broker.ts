@@ -490,7 +490,8 @@ class IntercomBroker {
   /**
    * Handles a frame now, or, while the first registration's files are made ready, once they are, in arrival order with
    * every other frame that came meanwhile: a connection's frames are never handled out of the order it sent them. A
-   * health request needs no file and is answered at once, so a broker waiting on its disk is not taken for a hung one.
+   * health or control request needs no file and is answered at once (on a connection with no frame held), so a broker
+   * waiting on its disk is not taken for a hung one, and one told to stop stops.
    * What is held across every connection stays under {@link HELD_INPUT_MAX_BYTES}: a frame past it ends its connection,
    * whose client connects again, as after any lost connection.
    */
@@ -502,13 +503,18 @@ class IntercomBroker {
     fail: (error: Error) => void,
   ): void {
     const health = typeof msg === "object" && msg !== null && !Array.isArray(msg) && msg.type === "health";
+    // Control requests (`atomic intercom restart`, `atomic storage status`) read no store either: like a health request,
+    // they are answered at once, so a broker told to stop while it waits stops then.
+    const control =
+      health ||
+      (typeof msg === "object" && msg !== null && !Array.isArray(msg) && (msg.type === "broker_status" || msg.type === "shutdown"));
     const registration =
       typeof msg === "object" && msg !== null && !Array.isArray(msg) && (msg.type === "register" || msg.type === "register_verified");
     if (this.heldInput === undefined && (this.storesReady || !registration || this.shuttingDown)) {
       handle();
       return;
     }
-    if (this.heldInput !== undefined && health && !this.pausedForHeldInput.has(socket)) {
+    if (this.heldInput !== undefined && control && !this.pausedForHeldInput.has(socket)) {
       handle();
       return;
     }

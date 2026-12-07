@@ -183,7 +183,7 @@ test(
 test(
 	"a broker told to stop while the first registration's files open refuses that registration at once, so its client registers with the next broker",
 	async () => {
-		const { root, socketPath, broker } = await startBroker();
+		const { root, socketPath } = await startBroker();
 		const first = await connected(socketPath);
 		const firstFrames = frames(first);
 		const now = Date.now();
@@ -199,8 +199,11 @@ test(
 			},
 		});
 		await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+		// Told to stop as `atomic intercom restart` tells it, on a connection of its own (a signal ends a Windows process).
+		const control = await connected(socketPath);
+		const controlFrames = frames(control);
 		const stopping = performance.now();
-		broker.kill("SIGTERM");
+		writeMessage(control, { type: "shutdown", requestId: randomUUID() });
 		await vi.waitFor(() => assert.ok(firstFrames.received.length > 0 || firstFrames.closed), {
 			timeout: BROKER_WAIT_MS,
 			interval: 20,
@@ -212,7 +215,12 @@ test(
 			"the held registration is refused as retiring, never registered with a broker that is stopping",
 		);
 		assert.ok(answeredMs < HEALTH_BOUND_MS, `the refusal came ${Math.round(answeredMs)} ms after the stop`);
+		assert.ok(
+			controlFrames.received.some((frame) => frame.type === "shutdown_ack"),
+			"the stop request was answered while the files opened",
+		);
 		first.destroy();
+		control.destroy();
 	},
 	SCENARIO_TIMEOUT_MS,
 );
