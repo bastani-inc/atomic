@@ -174,8 +174,6 @@ describe("CLI subcommand and sub-subcommand --help / -h sweep", () => {
 		[["join", "-h"]],
 		[["migrate", "--help"]],
 		[["migrate", "-h"]],
-		[["move-snapshot-chunks", "--help"]],
-		[["move-snapshot-chunks", "-h"]],
 		[["export", "--help"]],
 		[["export", "-h"]],
 		[["import", "--help"]],

@@ -161,7 +161,6 @@ describe("worktree snapshots never stop a session from opening, and say each pro
 		for (const surface of [
 			/atomic snapshots on --storage <url>/,
 			/settings\.json/,
-			/--snapshots-storage <url>/,
 			/ATOMIC_SNAPSHOTS_STORAGE/,
 			/the SDK option snapshots\.storage/,
 			/the RPC command set_snapshots/,

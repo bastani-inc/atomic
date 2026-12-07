@@ -146,27 +146,6 @@ describe("each snapshots command passes the settings its flags name, and only th
 		});
 	}
 
-	test("each flag also takes its snapshots- spelling", async () => {
-		const long = [
-			"--snapshots-chain",
-			"c1",
-			"--snapshots-storage",
-			"s3://bucket/prefix",
-			"--snapshots-credential-file",
-			"creds.json",
-			"--snapshots-base-storage",
-			"gs://bases/team",
-			"--snapshots-base-credential-file",
-			"base-creds.json",
-			"--snapshots-mount-helper",
-			"/run/helper.sock",
-		];
-		assert.deepEqual(await cliLayer(["restore", ...long]), {
-			name: "restore",
-			cli: { chain: "c1", ...STORAGE_LAYER, mountHelper: "/run/helper.sock" },
-		});
-	});
-
 	test("fork names the storage to fork from apart from the storage it forks into", async () => {
 		const code = await runSnapshotsCommand(
 			["fork", "--from-chain", "source", "--from-storage", "az://acct/c/p", "--from-credential-file", "from.json"],

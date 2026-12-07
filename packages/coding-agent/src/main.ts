@@ -390,13 +390,6 @@ export async function main(argv: string[], options?: MainOptions) {
 	if (parsed.debug) setEnvValue(ENV_DEBUG, "1");
 	setCliSnapshotFlags({
 		...(parsed.snapshotsEnabled !== undefined ? { on: parsed.snapshotsEnabled } : {}),
-		...(parsed.snapshotsStorage !== undefined ? { storage: parsed.snapshotsStorage } : {}),
-		...(parsed.snapshotsCredentialFile !== undefined ? { credentialFile: parsed.snapshotsCredentialFile } : {}),
-		...(parsed.snapshotsBaseStorage !== undefined ? { baseStorage: parsed.snapshotsBaseStorage } : {}),
-		...(parsed.snapshotsBaseCredentialFile !== undefined
-			? { baseCredentialFile: parsed.snapshotsBaseCredentialFile }
-			: {}),
-		...(parsed.snapshotsChain !== undefined ? { chain: parsed.snapshotsChain } : {}),
 	});
 	if (engineEnv.child === "1" && engineEnv.apiKey) parsed.apiKey = engineEnv.apiKey;
 	if (parsed.diagnostics.length > 0) {

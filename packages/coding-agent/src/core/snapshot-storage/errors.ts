@@ -271,9 +271,9 @@ const STORAGE_SURFACES: Readonly<Record<SnapshotConfigSource, StorageSurface>> =
 	},
 	cli: {
 		turnedOnBy: "by --snapshots",
-		setStorage: "--snapshots-storage <url>",
+		setStorage: "ATOMIC_SNAPSHOTS_STORAGE=<url>",
 		turnOff: "leave out --snapshots",
-		storageFrom: "--snapshots-storage",
+		storageFrom: "--storage",
 	},
 	sdk: {
 		turnedOnBy: "by the SDK option snapshots.on",
@@ -312,7 +312,6 @@ const EVERY_STORAGE_SURFACE: readonly { readonly setStorage: string; readonly li
 		setStorage: SETTINGS_SURFACE.setStorage,
 		listed: `${SETTINGS_SURFACE.setStorage} (snapshots.storage in settings.json)`,
 	},
-	{ setStorage: "--snapshots-storage <url>", listed: "--snapshots-storage <url>" },
 	{ setStorage: "ATOMIC_SNAPSHOTS_STORAGE=<url>", listed: "ATOMIC_SNAPSHOTS_STORAGE=<url>" },
 	{ setStorage: "the SDK option snapshots.storage", listed: "the SDK option snapshots.storage" },
 	{ setStorage: "the RPC command set_snapshots", listed: "the RPC command set_snapshots" },
