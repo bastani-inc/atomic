@@ -446,4 +446,32 @@ describe.skipIf(process.platform === "win32")("a host fork", () => {
 			: [];
 		assert.deepEqual(images, [], "no image was made");
 	});
+
+	test("keeps its image when a mount it runs itself fails, since that alone doesn't show the image is free", async () => {
+		const pool = await forkHost();
+		const into = pool.sandbox.mount("w-own");
+		const failing = {
+			...pool.mock.controller,
+			mount: async () => {
+				throw new Error("the mount failed partway");
+			},
+		};
+		const failed = await refusal(() =>
+			hostForkSnapshot({
+				into,
+				fromChain: "src",
+				from: { storage: pool.sourceUrl },
+				snapshots: snapshotSettings(pool.sandbox, failing, {
+					storage: pool.host.snapshots.storage,
+					baseStorage: pool.sandbox.storeUrl,
+					imageDir: join(pool.sandbox.root, "own-state"),
+				}),
+				agentDir: pool.sandbox.agentDir,
+				env: {},
+			}),
+		);
+		const left = /left it at "([^"]+)"/u.exec(failed.message)?.[1];
+		assert.ok(left !== undefined, failed.message);
+		assert.ok(readFileSync(left).equals(pool.generations[1]!), "the image stays");
+	});
 });
