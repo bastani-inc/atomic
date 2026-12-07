@@ -124,6 +124,11 @@ function localVersion(key: string, st: LocalFileStat, contentSha256: string | un
 	return `"${localFileStamp(st)}-${contentSha256}"`;
 }
 
+type LocalRegularOpenAttempt =
+	| { readonly kind: "ok"; readonly handle: FileHandle; readonly st: LocalFileStat }
+	| { readonly kind: "missing" }
+	| { readonly kind: "changed" };
+
 type NonDataLocalVersionAttempt =
 	| { readonly kind: "ok"; readonly st: LocalFileStat; readonly etag: string }
 	| { readonly kind: "missing" }
@@ -141,14 +146,10 @@ function isNonRegularOpenError(error: unknown): boolean {
 	);
 }
 
-async function tryReadNonDataLocalVersionOnce(
-	key: string,
-	path: string,
-	signal?: AbortSignal,
-): Promise<NonDataLocalVersionAttempt> {
+async function tryOpenLocalRegularFileOnce(path: string): Promise<LocalRegularOpenAttempt> {
 	const noFollow = process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
 	const nonBlock = process.platform !== "win32" && typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
-	let handle: Awaited<ReturnType<typeof open>>;
+	let handle: FileHandle;
 	try {
 		handle = await open(path, constants.O_RDONLY | noFollow | nonBlock);
 	} catch (error) {
@@ -164,15 +165,40 @@ async function tryReadNonDataLocalVersionOnce(
 	}
 	try {
 		const opened = await handle.stat({ bigint: true });
-		if (!opened.isFile()) return { kind: "missing" };
+		if (!opened.isFile()) {
+			await handle.close();
+			return { kind: "missing" };
+		}
 		if (process.platform === "win32") {
 			const listed = await lstat(path, { bigint: true }).catch((error: unknown) => {
 				if (isErrno(error, "ENOENT", "ENOTDIR")) return undefined;
 				throw error;
 			});
-			if (listed === undefined || listed.isSymbolicLink() || !listed.isFile()) return { kind: "missing" };
-			if (listed.dev !== opened.dev || listed.ino !== opened.ino) return { kind: "changed" };
+			if (listed === undefined || listed.isSymbolicLink() || !listed.isFile()) {
+				await handle.close();
+				return { kind: "missing" };
+			}
+			if (listed.dev !== opened.dev || listed.ino !== opened.ino) {
+				await handle.close();
+				return { kind: "changed" };
+			}
 		}
+		return { kind: "ok", handle, st: opened };
+	} catch (error) {
+		await handle.close().catch(() => {});
+		throw error;
+	}
+}
+
+async function tryReadNonDataLocalVersionOnce(
+	key: string,
+	path: string,
+	signal?: AbortSignal,
+): Promise<NonDataLocalVersionAttempt> {
+	const openedResult = await tryOpenLocalRegularFileOnce(path);
+	if (openedResult.kind !== "ok") return openedResult;
+	const { handle, st: opened } = openedResult;
+	try {
 		const hash = createHash("sha256");
 		const buffer = Buffer.alloc(VERSION_HASH_READ_BYTES);
 		for (let position = 0; ; ) {
@@ -909,31 +935,34 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		options?.signal?.throwIfAborted();
 		assertObjectSize(options?.sizeBytes, this.url, key);
 		const sourcePath = await this.resolveConfinedPath(key);
-		try {
-			if (!(await stat(sourcePath)).isFile()) return false;
-		} catch (error) {
-			if (isErrno(error, "ENOENT", "ENOTDIR")) return false;
-			throw this.wrapFsError("getToFile", key, error);
-		}
 		// One descriptor for the size check and every byte read, so a file replaced or grown since can't pass as this one.
-		let handle: FileHandle;
+		let opened: { readonly handle: FileHandle; readonly st: LocalFileStat } | undefined;
 		try {
-			handle = await open(sourcePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+			for (let attempt = 0; attempt < 3; attempt += 1) {
+				if (attempt > 0) options?.signal?.throwIfAborted();
+				const attemptResult = await tryOpenLocalRegularFileOnce(sourcePath);
+				if (attemptResult.kind === "ok") {
+					opened = attemptResult;
+					break;
+				}
+				if (attemptResult.kind === "missing") return false;
+			}
 		} catch (error) {
-			if (isErrno(error, "ENOENT", "ENOTDIR")) return false;
+			if (options?.signal?.aborted) throw options.signal.reason;
 			throw this.wrapFsError("getToFile", key, error);
 		}
+		if (opened === undefined) return false;
+		const { handle, st } = opened;
 		try {
-			const st = await handle.stat();
-			if (!st.isFile()) return false;
-			if (options?.sizeBytes !== undefined && st.size !== options.sizeBytes) {
-				throw objectSizeMismatch(this.url, key, options.sizeBytes, st.size);
+			const size = Number(st.size);
+			if (options?.sizeBytes !== undefined && st.size !== BigInt(options.sizeBytes)) {
+				throw objectSizeMismatch(this.url, key, options.sizeBytes, st.size.toString());
 			}
 			const expectedSha256 =
 				options?.expectedSha256 === null ? undefined : (options?.expectedSha256 ?? sha256FromDataObjectKey(key));
-			await writeStreamToFileAtomic(readOpenFileOfSize(handle, st.size, this.url, key, options?.signal), destPath, {
+			await writeStreamToFileAtomic(readOpenFileOfSize(handle, size, this.url, key, options?.signal), destPath, {
 				expectedSha256,
-				expectedSize: st.size,
+				expectedSize: size,
 				storageUrl: this.url,
 				key,
 				signal: options?.signal,
