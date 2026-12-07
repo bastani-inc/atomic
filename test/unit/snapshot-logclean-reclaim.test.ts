@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, test, vi } from "vitest";
+
+const overrides = vi.hoisted(() => ({
+	mountInfo: undefined as string | undefined,
+	backingPath: undefined as string | undefined,
+	backingContent: undefined as string | undefined,
+	lstatUidPath: undefined as string | undefined,
+	lstatUid: undefined as number | undefined,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	const readFile = ((path: Parameters<typeof actual.readFile>[0], ...rest: unknown[]) => {
+		const key = typeof path === "string" ? path : undefined;
+		if (key === "/proc/self/mountinfo" && overrides.mountInfo !== undefined) {
+			return Promise.resolve(overrides.mountInfo);
+		}
+		if (key !== undefined && key === overrides.backingPath && overrides.backingContent !== undefined) {
+			return Promise.resolve(overrides.backingContent);
+		}
+		return (actual.readFile as (...args: unknown[]) => unknown)(path, ...rest);
+	}) as typeof actual.readFile;
+	const lstat = ((path: Parameters<typeof actual.lstat>[0], ...rest: unknown[]) => {
+		const res = (actual.lstat as (...args: unknown[]) => Promise<Awaited<ReturnType<typeof actual.lstat>>>)(
+			path,
+			...rest,
+		);
+		if (typeof path === "string" && path === overrides.lstatUidPath && overrides.lstatUid !== undefined) {
+			const fakeUid = overrides.lstatUid;
+			return res.then((st) =>
+				Object.assign(Object.create(Object.getPrototypeOf(st)), st, {
+					uid: fakeUid,
+					isDirectory: () => st.isDirectory(),
+					isFile: () => st.isFile(),
+					isSymbolicLink: () => st.isSymbolicLink(),
+				}),
+			);
+		}
+		return res;
+	}) as typeof actual.lstat;
+	return { ...actual, readFile, lstat };
+});
+
+import { detachStaleLogReplayCopy } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import { isSnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
+
+const tempDirs: string[] = [];
+const savedPath = process.env.PATH;
+
+afterEach(() => {
+	process.env.PATH = savedPath;
+	overrides.mountInfo = undefined;
+	overrides.backingPath = undefined;
+	overrides.backingContent = undefined;
+	overrides.lstatUidPath = undefined;
+	overrides.lstatUid = undefined;
+	vi.restoreAllMocks();
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeTempDir(prefix: string): string {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+	tempDirs.push(dir);
+	return dir;
+}
+
+function encodeMountInfoPath(path: string): string {
+	return path.replaceAll("\\", "\\134").replaceAll(" ", "\\040").replaceAll("\t", "\\011").replaceAll("\n", "\\012");
+}
+
+function plantImpostor(dir: string, name: string, marker: string): void {
+	const file = join(dir, name);
+	writeFileSync(file, `#!/bin/sh\nprintf '%s\\n' '${name}' >> '${marker}'\nexit 0\n`);
+	chmodSync(file, 0o755);
+}
+
+describe.skipIf(process.platform !== "linux")("reclaiming a stale log-replay copy runs only system programs", () => {
+	function setupStaleMount() {
+		const root = makeTempDir("atomic-logclean-path-");
+		const staging = join(root, ".atomic-logclean-4194399-deadbeef-a");
+		const mnt = join(staging, "mnt");
+		const copy = join(root, ".atomic-checkpoint-4194399-deadbeef-a.img");
+		mkdirSync(mnt, { recursive: true, mode: 0o700 });
+		chmodSync(staging, 0o700);
+		writeFileSync(join(staging, "image"), copy, { mode: 0o600 });
+
+		const earlyBin = makeTempDir("atomic-logclean-early-bin-");
+		const marker = join(root, "impostor-ran");
+		plantImpostor(earlyBin, "sudo", marker);
+		plantImpostor(earlyBin, "umount", marker);
+		process.env.PATH = `${earlyBin}:${savedPath ?? ""}`;
+
+		overrides.mountInfo = `101 25 7:99 / ${encodeMountInfoPath(mnt)} rw,nosuid,nodev,noexec,noatime - xfs /dev/loop99 rw\n`;
+		overrides.backingPath = "/sys/block/loop99/loop/backing_file";
+		overrides.backingContent = `${copy}\n`;
+		return { staging, marker };
+	}
+
+	test("never runs a sudo or umount planted earlier on PATH when unmounting as a regular account", async () => {
+		const { staging, marker } = setupStaleMount();
+		if (process.getuid?.() === 0) {
+			vi.spyOn(process, "getuid").mockReturnValue(1000);
+			overrides.lstatUidPath = staging;
+			overrides.lstatUid = 1000;
+		}
+		const error = await detachStaleLogReplayCopy(staging).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		assert.equal(existsSync(marker), false, "a planted sudo or umount on PATH was executed");
+		assert.ok(isSnapshotError(error), `expected SnapshotError from system umount, got ${String(error)}`);
+	});
+
+	test("never runs an umount planted earlier on PATH when running as root", async () => {
+		const { staging, marker } = setupStaleMount();
+		vi.spyOn(process, "getuid").mockReturnValue(0);
+		overrides.lstatUidPath = staging;
+		overrides.lstatUid = 0;
+		const error = await detachStaleLogReplayCopy(staging).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		assert.equal(existsSync(marker), false, "a planted umount on PATH was executed");
+		assert.ok(isSnapshotError(error), `expected SnapshotError from system umount, got ${String(error)}`);
+	});
+});

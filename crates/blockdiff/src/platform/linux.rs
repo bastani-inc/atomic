@@ -721,6 +721,34 @@ pub fn create_diff_metadata_from_file(
 	)
 }
 
+/// Measures the `.bdiff` [`create_diff_metadata_from_file`] would write for `target` against `base_path`, from the two
+/// files' extent maps alone: nothing is read from either file and nothing is written. Needs Linux XFS (`reflink=1`) or
+/// btrfs, as the metadata-only engine does; holes and a size change count as changed.
+pub fn measure_diff_metadata(
+	target: &mut File,
+	target_label: &Path,
+	is_fd_only: bool,
+	base_path: &Path,
+) -> Result<crate::MeasureResult, BlockdiffError> {
+	let plan = plan_diff_metadata(
+		target,
+		target_label,
+		is_fd_only,
+		Some(base_path),
+		false,
+		None,
+		None,
+		global_probe_cache(),
+	)?;
+	Ok(crate::MeasureResult {
+		target_size: plan.target_size,
+		base_size: plan.base_size,
+		range_count: plan.header.ranges.len(),
+		diff_data_bytes: plan.header.total_diff_bytes()?,
+		shared_extents_found: plan.shared_extents_found,
+	})
+}
+
 #[cfg(test)]
 pub(crate) fn create_diff_metadata_cold_for_test(
 	bdiff_output: &Path,
@@ -745,18 +773,29 @@ pub(crate) fn create_diff_metadata_cold_for_test(
 	)
 }
 
+/// What the metadata-only engine finds for one target against one base, from their extent maps alone: the ranges a
+/// `.bdiff` must carry, before anything is written.
+struct MetadataDiffPlan {
+	target_size: u64,
+	base_size: u64,
+	header: BDiffHeader,
+	shared_extents_found: bool,
+}
+
+/// Plans a metadata-only `.bdiff`: probes the file system, reads both files' FIEMAP maps (with `FIEMAP_FLAG_SYNC`)
+/// and compares physical extents. `output_dir`, when given, is one more place on the same device to run the reflink
+/// probe in.
 #[allow(clippy::too_many_arguments)]
-fn create_diff_metadata_from_file_with_cache(
-	bdiff_output: &Path,
+fn plan_diff_metadata(
 	target: &mut File,
 	target_path: &Path,
 	is_fd_only: bool,
 	base_path: Option<&Path>,
 	require_shared_with_base: bool,
-	verify: bool,
 	max_target_bytes: Option<u64>,
+	output_dir: Option<&Path>,
 	cache: &ProbeCache,
-) -> Result<CreateResult, BlockdiffError> {
+) -> Result<MetadataDiffPlan, BlockdiffError> {
 	let target_meta = target.metadata().map_err(|err| {
 		BlockdiffError::io(format!("Failed to stat '{}'", target_path.display()), err)
 	})?;
@@ -800,13 +839,12 @@ fn create_diff_metadata_from_file_with_cache(
 	};
 	// If the target lives on a read-only mount/directory (or was supplied as an fd only) while the
 	// output or base directory is writable on the same filesystem device, probe there instead.
-	if !matches!(outcome, CowProbeOutcome::Measured(f) if f.rewrite_verified) {
-		let out_dir = crate::atomic_file::parent_dir_of(bdiff_output);
-		if let Ok(out_meta) = std::fs::metadata(out_dir)
-			&& out_meta.dev() == target_meta.dev()
-		{
-			outcome = probe_device_cow_divergence(out_dir, target_meta.dev(), target_fs.magic, cache);
-		}
+	if !matches!(outcome, CowProbeOutcome::Measured(f) if f.rewrite_verified)
+		&& let Some(out_dir) = output_dir
+		&& let Ok(out_meta) = std::fs::metadata(out_dir)
+		&& out_meta.dev() == target_meta.dev()
+	{
+		outcome = probe_device_cow_divergence(out_dir, target_meta.dev(), target_fs.magic, cache);
 	}
 	if !matches!(outcome, CowProbeOutcome::Measured(f) if f.rewrite_verified)
 		&& let Some(bp) = base_path
@@ -878,6 +916,32 @@ fn create_diff_metadata_from_file_with_cache(
 
 	let diff_ranges = diff_ranges(&target_extents, base_extents.as_deref(), target_size, base_size)?;
 	let header = BDiffHeader::new(target_size, base_size, diff_ranges);
+	Ok(MetadataDiffPlan { target_size, base_size, header, shared_extents_found })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_diff_metadata_from_file_with_cache(
+	bdiff_output: &Path,
+	target: &mut File,
+	target_path: &Path,
+	is_fd_only: bool,
+	base_path: Option<&Path>,
+	require_shared_with_base: bool,
+	verify: bool,
+	max_target_bytes: Option<u64>,
+	cache: &ProbeCache,
+) -> Result<CreateResult, BlockdiffError> {
+	let MetadataDiffPlan { target_size, base_size, header, shared_extents_found } =
+		plan_diff_metadata(
+			target,
+			target_path,
+			is_fd_only,
+			base_path,
+			require_shared_with_base,
+			max_target_bytes,
+			Some(crate::atomic_file::parent_dir_of(bdiff_output)),
+			cache,
+		)?;
 	let header_bytes = serialize_header(&header)?;
 	let diff_data_bytes = header.total_diff_bytes()?;
 	let bdiff_file_bytes = (header_bytes.len() as u64)

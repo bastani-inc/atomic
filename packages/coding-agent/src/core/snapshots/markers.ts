@@ -219,6 +219,71 @@ async function ensurePrivateMarkerFolders(stateDir: string): Promise<void> {
 	await assertPrivateMarkerFolders(stateDir);
 }
 
+/** The file in a worktree's state folder that binds its kept checkpoint clones to the head they belong to. */
+export const CHECKPOINT_BINDING_FILENAME = "checkpoint.json";
+
+/**
+ * The checkpoint clones a worktree keeps, and the head of the chain they belong to, copied from one worktree image file.
+ * A save uses them only while all of it still holds. After a save, one clone (the save's own copy) is both.
+ */
+export interface CheckpointCloneBinding {
+	readonly version: 1;
+	readonly chain: string;
+	readonly generation: number;
+	readonly snapshotId: string;
+	readonly manifestSha256: string;
+	/** The worktree image file the clones were copied from, by device and file id: a restore that replaced it ends this. */
+	readonly image: { readonly dev: string; readonly ino: string };
+	/**
+	 * The clone that holds exactly the head's image, byte for byte (a save's own copy, or a wake's copy from before it
+	 * mounted the image): the only image a new layer may be diffed against.
+	 */
+	readonly parent?: string;
+	/** The clone to compare the live image with for "nothing written since": the save's own copy. */
+	readonly idle?: string;
+}
+
+const CHECKPOINT_CLONE_FILE_PATTERN = /^checkpoint-[A-Za-z0-9._-]+\.img$/u;
+
+export async function readCheckpointBinding(stateDir: string): Promise<CheckpointCloneBinding | undefined> {
+	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
+	try {
+		const parsed = JSON.parse(
+			await readFile(join(stateDir, CHECKPOINT_BINDING_FILENAME), "utf8"),
+		) as Partial<CheckpointCloneBinding>;
+		const image = parsed.image as Partial<CheckpointCloneBinding["image"]> | undefined;
+		const cloneName = (name: unknown) =>
+			name === undefined || (typeof name === "string" && CHECKPOINT_CLONE_FILE_PATTERN.test(name));
+		if (
+			parsed.version === 1 &&
+			typeof parsed.chain === "string" &&
+			typeof parsed.generation === "number" &&
+			Number.isSafeInteger(parsed.generation) &&
+			parsed.generation >= 1 &&
+			typeof parsed.snapshotId === "string" &&
+			typeof parsed.manifestSha256 === "string" &&
+			typeof image?.dev === "string" &&
+			typeof image.ino === "string" &&
+			cloneName(parsed.parent) &&
+			cloneName(parsed.idle)
+		) {
+			return parsed as CheckpointCloneBinding;
+		}
+		return undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+export async function writeCheckpointBinding(stateDir: string, binding: CheckpointCloneBinding): Promise<void> {
+	await ensurePrivateMarkerFolders(stateDir);
+	await writeJsonAtomic(join(stateDir, CHECKPOINT_BINDING_FILENAME), binding);
+}
+
+export async function removeCheckpointBinding(stateDir: string): Promise<void> {
+	await unlink(join(stateDir, CHECKPOINT_BINDING_FILENAME)).catch(() => {});
+}
+
 export async function readMountsIndex(imageDir: string): Promise<Record<string, string>> {
 	if (!(await assertPrivateStateFolder(imageDir))) return {};
 	try {
@@ -442,13 +507,21 @@ export async function tempOwnerName(): Promise<string> {
  * when the process that made them ran on this machine in this process ID space and is no longer running. Entries made
  * elsewhere, or named without an owner tag, are never removed: their process can't be judged from here.
  */
+/** What a sweep of temporary entries may do beyond removing them. */
+export interface StaleSweepOptions {
+	/** Leaves a stale entry in place when it answers true, for example while a volume is still mounted in it. */
+	readonly keep?: (path: string) => Promise<boolean>;
+	/**
+	 * Detaches the copy a killed save left mounted in the log-replay folder `staging` (see MOUNT_STAGING_PREFIX), before
+	 * the sweep removes the folder piece by piece.
+	 */
+	readonly reclaimStaleMount?: (staging: string) => Promise<void>;
+}
+
 export async function sweepStalePidTempEntries(
 	dir: string,
 	prefix: string | readonly string[],
-	options: {
-		/** Leaves a stale entry in place when it answers true, for example while a volume is still mounted in it. */
-		readonly keep?: (path: string) => Promise<boolean>;
-	} = {},
+	options: StaleSweepOptions = {},
 ): Promise<void> {
 	const prefixes = typeof prefix === "string" ? [prefix] : prefix;
 	let names: string[];
@@ -468,10 +541,20 @@ export async function sweepStalePidTempEntries(
 		if (isProcessAlive(pid)) continue;
 		if (options.keep !== undefined && (await options.keep(join(dir, name)))) continue;
 		if (matched === MOUNT_STAGING_PREFIX) {
+			const staging = join(dir, name);
+			// Only a real folder of this account that no other account can change is entered: a link, or a folder someone
+			// else could put a link in, would point the steps below at another folder.
+			if (!(await isOwnPrivateFolder(staging))) continue;
 			// A folder a copy was mounted in is only ever removed folder by folder: removing one that still holds a
-			// mount fails instead of reaching into the copy.
-			await rmdir(join(dir, name, "mnt")).catch(() => {});
-			await rmdir(join(dir, name)).catch(() => {});
+			// mount fails instead of reaching into the copy. The copy a killed save left mounted there is detached first.
+			await options.reclaimStaleMount?.(staging).catch(() => {});
+			try {
+				await rmdir(join(staging, "mnt"));
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") continue;
+			}
+			await unlink(logReplayImageRecord(staging)).catch(() => {});
+			await rmdir(staging).catch(() => {});
 			continue;
 		}
 		// Read right before removing: without the list of mounts nothing shows that the entry holds no mounted copy.
@@ -484,7 +567,23 @@ export async function sweepStalePidTempEntries(
 }
 
 /** The prefix of the private folders a save mounts a copy of a worktree image in to replay its log. */
-const MOUNT_STAGING_PREFIX = ".atomic-logclean-";
+export const MOUNT_STAGING_PREFIX = ".atomic-logclean-";
+
+/**
+ * The file in a log-replay folder (see MOUNT_STAGING_PREFIX) that names the copy mounted at its `mnt`, written before
+ * the mount: the only image a later sweep may detach there.
+ */
+export function logReplayImageRecord(staging: string): string {
+	return join(staging, "image");
+}
+
+/** Whether `path` is a real folder (not a link) of this account that no other account can write. */
+async function isOwnPrivateFolder(path: string): Promise<boolean> {
+	const st = await lstat(path).catch(() => undefined);
+	if (st === undefined || st.isSymbolicLink() || !st.isDirectory()) return false;
+	if (process.platform === "win32") return true;
+	return st.uid === process.getuid?.() && (st.mode & 0o022) === 0;
+}
 
 /**
  * The mount points `/proc/self/mountinfo` lists. Throws when it can't be read or lists none (every Linux system has a
@@ -496,11 +595,17 @@ export async function readLinuxMountPoints(): Promise<string[]> {
 		.split("\n")
 		.map((line) => line.split(" ")[4])
 		.filter((field): field is string => field !== undefined && field !== "")
-		.map((field) =>
-			field.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8))),
-		);
+		.map(decodeMountInfoField);
 	if (mountPoints.length === 0) throw new Error("/proc/self/mountinfo lists no mounts");
 	return mountPoints;
+}
+
+/**
+ * A path field of `/proc/self/mountinfo` as the path it names: the kernel writes a space, tab, newline or backslash in
+ * it as a backslash and three octal digits.
+ */
+export function decodeMountInfoField(field: string): string {
+	return field.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 }
 
 const IMAGE_TEMP_PREFIXES = [
@@ -519,9 +624,12 @@ const IMAGE_TEMP_PREFIXES = [
  * mkfs, clean, log-cleaning and file-system-check images, quick-copy probes and half-written markers. Only entries
  * whose process ID is no longer running.
  */
-export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise<void> {
+export async function sweepStaleImageTempFiles(
+	dirs: readonly string[],
+	options: StaleSweepOptions = {},
+): Promise<void> {
 	for (const dir of new Set(dirs)) {
-		await sweepStalePidTempEntries(dir, IMAGE_TEMP_PREFIXES);
+		await sweepStalePidTempEntries(dir, IMAGE_TEMP_PREFIXES, options);
 	}
 }
 
@@ -531,7 +639,7 @@ export async function sweepStaleImageTempFiles(dirs: readonly string[]): Promise
  * worktree is saved again. Covers the image temp files, staged restore images, and the save, restore and fork scratch
  * folders. Only entries whose process ID is no longer running; images a restore moved aside are never touched.
  */
-export async function sweepStaleWorktreeFolders(imageDir: string): Promise<void> {
+export async function sweepStaleWorktreeFolders(imageDir: string, options: StaleSweepOptions = {}): Promise<void> {
 	const root = resolve(imageDir);
 	// Only an image folder no other account can change is swept: in a shared one, a worktree-named link another
 	// account put there would point the sweep at any folder of yours.
@@ -542,23 +650,18 @@ export async function sweepStaleWorktreeFolders(imageDir: string): Promise<void>
 	} catch {
 		return;
 	}
-	await sweepStaleImageTempFiles([root]);
+	await sweepStaleImageTempFiles([root], options);
 	await sweepStalePidTempEntries(join(root, ".atomic-fork-tmp"), "fork-");
 	for (const name of names) {
 		if (!WORKTREE_ID_PATTERN.test(name)) continue;
 		const folder = join(root, name);
-		if (
-			!(await lstat(folder).then(
-				(st) => st.isDirectory(),
-				() => false,
-			))
-		)
-			continue;
-		await sweepStalePidTempEntries(folder, [
-			...IMAGE_TEMP_PREFIXES,
-			".atomic-restore-stage-",
-			".atomic-restore-discard-",
-		]);
+		// Only a worktree folder that is itself private: a link, or a folder another account can write, is never entered.
+		if (!(await assertPrivateStateFolder(folder).catch(() => false))) continue;
+		await sweepStalePidTempEntries(
+			folder,
+			[...IMAGE_TEMP_PREFIXES, ".atomic-restore-stage-", ".atomic-restore-discard-"],
+			options,
+		);
 		await sweepStalePidTempEntries(join(folder, ".atomic-save-tmp"), "save-");
 		await sweepStalePidTempEntries(join(folder, ".atomic-restore-tmp"), "wake-");
 	}

@@ -596,11 +596,8 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 		await mkdir(parentDir, { recursive: true, mode: 0o700 });
 
 		const handle = await open(tmpPath, "wx", 0o600);
-		let closed = false;
-		let bytes = 0;
-		let actualSha256 = "";
 		try {
-			const { createHash } = await import("node:crypto");
+			let bytes = 0;
 			const hash = createHash("sha256");
 			for await (const chunk of iterateSourceChunks(source, STREAM_CHUNK_BYTES, options.signal)) {
 				options.signal?.throwIfAborted();
@@ -614,7 +611,7 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 					bytes += chunk.data.byteLength;
 				}
 			}
-			actualSha256 = hash.digest("hex");
+			const actualSha256 = hash.digest("hex");
 			if (bytes !== options.size) {
 				throw new SnapshotStoreError({
 					code: "corrupt",
@@ -638,15 +635,14 @@ export class LocalSnapshotObjectStore implements SnapshotObjectStore {
 				});
 			}
 			await handle.sync();
-			await handle.close();
-			closed = true;
 		} catch (error) {
-			if (!closed) await handle.close().catch(() => {});
+			await handle.close().catch(() => {});
 			await unlink(tmpPath).catch(() => {});
 			throw error;
 		}
 
 		try {
+			await handle.close();
 			// The upload can take long, so check the path again right before publishing.
 			await this.resolveConfinedPath(key);
 		} catch (error) {

@@ -46,6 +46,7 @@ import {
 	formatHeadAdvancedMessage,
 	loadImageManifest,
 	manifestLayers,
+	manifestTooLargeMessage,
 	mintWorktreeChainId,
 	ownChainInStorage,
 	recordedImagePath,
@@ -58,6 +59,7 @@ import {
 	validateImageManifestV3,
 	validateImageManifestV4,
 } from "./capture.js";
+import { bindStackParentBeforeMount } from "./checkpoint-clone.js";
 import { sha256FileStreaming } from "./compression.js";
 import { checkLeftAttached, detachedImageShowsListing } from "./detached-image.js";
 import {
@@ -74,6 +76,7 @@ import {
 	type BackingFileStatStamp,
 	backingFileUnchanged,
 	defaultMountHelperImagePath,
+	detachStaleLogReplayCopy,
 	imageExtensionForFormat,
 	type MountHelperAttachedDisk,
 	markImageClean,
@@ -130,6 +133,7 @@ import {
 	type BlockdiffManifestLayer,
 	type ForkSnapshotOptions,
 	type ForkSnapshotReport,
+	MAX_MANIFEST_WRITE_BYTES,
 	type RestoreSnapshotOptions,
 	type RollbackSnapshotOptions,
 	SnapshotError,
@@ -1249,9 +1253,11 @@ async function restoreSnapshotAttempt(
 		// restore including one that finds the worktree already current (never sweep `.atomic-restore-prev-*` blindly;
 		// an orphaned backup may hold unsaved local work).
 		await sweepStalePidTempEntries(dirname(targetImagePath), [".atomic-restore-stage-", ".atomic-restore-discard-"]);
-		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir]);
+		await sweepStaleImageTempFiles([dirname(targetImagePath), stateDir], {
+			reclaimStaleMount: detachStaleLogReplayCopy,
+		});
 		await sweepStalePidTempEntries(join(dirname(targetImagePath), ".atomic-restore-tmp"), "wake-");
-		await sweepStaleWorktreeFolders(config.imageDir);
+		await sweepStaleWorktreeFolders(config.imageDir, { reclaimStaleMount: detachStaleLogReplayCopy });
 		await assertNoOtherImageMounted(controller, mountPoint, targetImagePath);
 		let pendingRestoreMarker = await readRestoreMarker(stateDir);
 		let targetImageStat: Awaited<ReturnType<typeof lstat>> | undefined;
@@ -1345,8 +1351,19 @@ async function restoreSnapshotAttempt(
 		// that THIS exact backing image is mounted (or mount it now if unmounted). With a mount helper, only when the file
 		// itself holds the head: the helper may attach a copy and its saves read that copy, so after one the file here
 		// can still hold the generation restored into it. Otherwise the image is built again from storage.
+		const willRebuildWithoutListing =
+			options.force === true &&
+			options.allowOverwrite !== false &&
+			(usesMountHelper || localMarker?.worktreeListingDigest === undefined);
 		const imageHoldsHead = !usesMountHelper || localMarker?.imageGeneration === headState.head.generation;
-		if (!isOlderThanHead && !pendingRestoreMarker && markerMatchesHead && targetImageExists && imageHoldsHead) {
+		if (
+			!isOlderThanHead &&
+			!pendingRestoreMarker &&
+			markerMatchesHead &&
+			targetImageExists &&
+			imageHoldsHead &&
+			!willRebuildWithoutListing
+		) {
 			let confirmedMounted = false;
 			let mountedAgain = false;
 			if (typeof controller.mountedImagePath === "function") {
@@ -1444,21 +1461,36 @@ async function restoreSnapshotAttempt(
 		// No restore marker, in any phase, stands in for this check.
 		if (targetImageExists && options.force !== true) {
 			const ownedByMarker = localMarker !== undefined && resolve(localMarker.imagePath) === resolve(targetImagePath);
+			const usesBuiltInImageCheck =
+				options.mountController === undefined &&
+				options.snapshots?.mountController === undefined &&
+				!config.mountHelper &&
+				(localFormat === "apfs-sparseimage" || localFormat === "vhdx-ntfs");
+			const hasRecordedDeviceInode = (stamp: BackingFileStatStamp | undefined): boolean =>
+				stamp !== undefined &&
+				localMarker?.imageStamp !== undefined &&
+				stamp.dev === localMarker.imageStamp.dev &&
+				stamp.ino === localMarker.imageStamp.ino;
+			let liveStamp: BackingFileStatStamp | undefined;
 			let hasUnsavedLocalEdits = false;
 			if (!ownedByMarker || !localMarker || localMarker.chain !== chain) {
 				hasUnsavedLocalEdits = true;
 			} else {
-				const liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+				liveStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
 				if (liveStamp && localMarker.imageStamp) {
 					hasUnsavedLocalEdits = !backingFileUnchanged(localMarker.imageStamp, liveStamp);
-				} else if (!markerMatchesHead && localMarker.generation > 0) {
-					// Behind-head worktree with no recorded clean stamp: treat conservatively as potentially dirty.
+				} else {
 					hasUnsavedLocalEdits = true;
 				}
-				// The image file also moves when the worktree is only paused, detached and mounted again, so for a
-				// mounted worktree the files decide (see worktree-changes.ts).
+				const identityMatchesForListing =
+					liveStamp !== undefined &&
+					localMarker.imageStamp !== undefined &&
+					(usesBuiltInImageCheck
+						? hasRecordedDeviceInode(liveStamp)
+						: sameBackingFile(localMarker.imageStamp, liveStamp));
 				if (
 					hasUnsavedLocalEdits &&
+					identityMatchesForListing &&
 					(await worktreeMatchesRecordedListing(mountPoint, localMarker.worktreeListingDigest, filesCheck))
 				) {
 					hasUnsavedLocalEdits = false;
@@ -1467,10 +1499,7 @@ async function restoreSnapshotAttempt(
 				// read from a private read-only attach.
 				if (
 					hasUnsavedLocalEdits &&
-					localFormat !== "xfs-raw" &&
-					options.mountController === undefined &&
-					options.snapshots?.mountController === undefined &&
-					!config.mountHelper &&
+					usesBuiltInImageCheck &&
 					!(
 						typeof controller.isMounted === "function" &&
 						(await controller.isMounted(mountPoint, targetImagePath))
@@ -1496,19 +1525,23 @@ async function restoreSnapshotAttempt(
 					ownedByMarker &&
 					localMarker?.chain === chain &&
 					!pendingRestoreMarker &&
+					hasRecordedDeviceInode(liveStamp) &&
 					(typeof controller.mountedImagePath === "function"
 						? (await controller.mountedImagePath(mountPoint)) === undefined
 						: typeof controller.isMounted === "function" && !(await controller.isMounted(mountPoint)))
 				) {
 					await prepareMountFolder(controller, mountPoint);
-					await controller.mount({
-						imagePath: targetImagePath,
-						mountPoint,
-						format: localFormat,
-						...(expectPayload !== undefined ? { expect: expectPayload } : {}),
-						signal: options.signal,
-					});
-					mountedAgain = true;
+					const currentStamp = await readBackingFileStamp(targetImagePath).catch(() => undefined);
+					if (hasRecordedDeviceInode(currentStamp)) {
+						await controller.mount({
+							imagePath: targetImagePath,
+							mountPoint,
+							format: localFormat,
+							...(expectPayload !== undefined ? { expect: expectPayload } : {}),
+							signal: options.signal,
+						});
+						mountedAgain = true;
+					}
 				}
 				const headMoved =
 					localMarker?.chain === chain && localMarker.generation !== headState.head.generation
@@ -1600,6 +1633,45 @@ async function restoreSnapshotAttempt(
 		}
 
 		const restoreTimeIso = new Date().toISOString();
+		// A rollback publishes the older generation's layers as a new head with the chain's latest history, which can come
+		// to more than a reader accepts. Its manifest is built and checked here, before anything is staged or detached: a
+		// head no reader accepts would stop every later save and wake, so such a rollback changes nothing.
+		const rollbackPublish = isOlderThanHead
+			? (() => {
+					const newGen = headState.head.generation + 1;
+					const newSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`rollback\0${restoreTimeIso}\0${manifestToApply.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
+					const keptHistory =
+						config.keepGenerations !== undefined
+							? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
+							: fullHistory;
+					const rollbackManifest = {
+						...withoutLineage(manifestToApply),
+						chain,
+						snapshotId: newSnapshotId,
+						generation: newGen,
+						baseId: manifestToApply.base.baseId,
+						createdAt: restoreTimeIso,
+						rolledBackFromGeneration: targetGenNumber,
+						history: keptHistory,
+						blobs: hasExternalBaseStore ? layerChunkKeys(layers) : manifestToApply.blobs,
+					} as ImageManifest;
+					validateBuiltManifest(rollbackManifest, newSnapshotId);
+					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
+					if (rollbackManifestBytes.byteLength > MAX_MANIFEST_WRITE_BYTES) {
+						throw new SnapshotError({
+							code: "image-too-large",
+							message: manifestTooLargeMessage({
+								manifest: rollbackManifest,
+								bytes: rollbackManifestBytes.byteLength,
+								what: `Rolling back to generation ${targetGenNumber}`,
+								outcome: "the chain and the worktree are unchanged",
+							}),
+							retryable: false,
+						});
+					}
+					return { newGen, newSnapshotId, rollbackManifestBytes };
+				})()
+			: undefined;
 		const targetFinalGeneration = isOlderThanHead ? headState.head.generation + 1 : headState.head.generation;
 
 		let currentPhase: SnapshotRestorePhase = "base-download";
@@ -2020,6 +2092,22 @@ async function restoreSnapshotAttempt(
 				installedStamp: await markImageClean(targetImagePath),
 			};
 			await writeRestoreMarker(stateDir, installedMarker);
+			// The installed image is exactly the head's until the mount writes into it: keep a copy of it as the image the
+			// next save's layer is diffed against (see checkpoint-clone.ts). A rollback has no head for it until it publishes.
+			const linuxCheckpoints = usesBuiltInMount && process.platform === "linux";
+			if (linuxCheckpoints && !isOlderThanHead) {
+				await bindStackParentBeforeMount({
+					stateDir,
+					imagePath: targetImagePath,
+					head: {
+						chain,
+						generation: headState.head.generation,
+						snapshotId: headState.head.snapshotId,
+						manifestSha256: headState.head.manifestSha256,
+					},
+					signal: options.signal,
+				});
+			}
 
 			let finalSnapshotId = headState.head.snapshotId;
 			let finalManifestSha256 = headState.head.manifestSha256;
@@ -2139,26 +2227,7 @@ async function restoreSnapshotAttempt(
 				// publish `G`'s content as new head `head + 1` via `publishSnapshot` + CAS.
 				if (isOlderThanHead) {
 					const storeRef = store!;
-					const newGen = headState.head.generation + 1;
-					const newSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`rollback\0${restoreTimeIso}\0${manifestToApply.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
-					const keptHistory =
-						config.keepGenerations !== undefined
-							? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
-							: fullHistory;
-
-					const rollbackManifest = {
-						...withoutLineage(manifestToApply),
-						chain,
-						snapshotId: newSnapshotId,
-						generation: newGen,
-						baseId: manifestToApply.base.baseId,
-						createdAt: restoreTimeIso,
-						rolledBackFromGeneration: targetGenNumber,
-						history: keptHistory,
-						blobs: hasExternalBaseStore ? layerChunkKeys(layers) : manifestToApply.blobs,
-					} as ImageManifest;
-					validateBuiltManifest(rollbackManifest, newSnapshotId);
-					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
+					const { newGen, newSnapshotId, rollbackManifestBytes } = rollbackPublish!;
 					const rollbackManifestKey = manifestObjectKey(newSnapshotId);
 					const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 					let manifestTimeMs: number | undefined;
@@ -2787,6 +2856,18 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		} as ImageManifest;
 		validateBuiltManifest(forkedManifest, forkedSnapshotId);
 		const forkedManifestBytes = new TextEncoder().encode(JSON.stringify(forkedManifest));
+		if (forkedManifestBytes.byteLength > MAX_MANIFEST_WRITE_BYTES) {
+			throw new SnapshotError({
+				code: "image-too-large",
+				message: manifestTooLargeMessage({
+					manifest: forkedManifest,
+					bytes: forkedManifestBytes.byteLength,
+					what: `Forking generation ${sourceRecord.generation} of chain "${sourceChain}"`,
+					outcome: "nothing was forked",
+				}),
+				retryable: false,
+			});
+		}
 		const forkedManifestKey = manifestObjectKey(forkedSnapshotId);
 		const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 		let manifestTimeMs: number | undefined;

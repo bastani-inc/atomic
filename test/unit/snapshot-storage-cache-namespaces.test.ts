@@ -698,6 +698,96 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 		assert.equal((await first).ok, true);
 	});
 
+	it("releases the in-flight probe slot when an active probe throws so a waiting probe runs and succeeds", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		let releaseFirst: () => void = () => {};
+		const holdFirst = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		let enteredFirst: () => void = () => {};
+		const firstStarted = new Promise<void>((resolve) => {
+			enteredFirst = resolve;
+		});
+		let probeRuns = 0;
+		let urlReads = 0;
+		const flakyUrlStore = forwardingStore(raw, {
+			writeProbe: async (payload, signal) => {
+				probeRuns += 1;
+				if (probeRuns === 1) {
+					enteredFirst();
+					await holdFirst;
+				}
+				await raw.writeProbe(payload, signal);
+			},
+		});
+		Object.defineProperty(flakyUrlStore, "url", {
+			get: () => {
+				urlReads += 1;
+				if (urlReads === 3) throw new Error("unexpected probe error");
+				return raw.url;
+			},
+		});
+
+		const first = probeSnapshotStorage(flakyUrlStore);
+		await firstStarted;
+		const second = probeSnapshotStorage(flakyUrlStore);
+		releaseFirst();
+
+		await assert.rejects(first, /unexpected probe error/u);
+		const secondResult = await second;
+		assert.equal(secondResult.ok, true, secondResult.message);
+		assert.equal(probeRuns, 2);
+	});
+
+	it("keeps a third probe serialized behind the active probe after a waiting second probe cancels", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		let releaseFirst: () => void = () => {};
+		const holdFirst = new Promise<void>((resolve) => {
+			releaseFirst = resolve;
+		});
+		let enteredFirst: () => void = () => {};
+		const firstStarted = new Promise<void>((resolve) => {
+			enteredFirst = resolve;
+		});
+		let active = 0;
+		let maxActive = 0;
+		let runs = 0;
+		const serialized = forwardingStore(raw, {
+			writeProbe: async (payload, signal) => {
+				active += 1;
+				maxActive = Math.max(maxActive, active);
+				runs += 1;
+				try {
+					if (runs === 1) {
+						enteredFirst();
+						await holdFirst;
+					}
+					await raw.writeProbe(payload, signal);
+				} finally {
+					active -= 1;
+				}
+			},
+		});
+
+		const first = probeSnapshotStorage(serialized);
+		await firstStarted;
+		const secondStop = new AbortController();
+		const second = probeSnapshotStorage(serialized, { signal: secondStop.signal });
+		secondStop.abort(new Error("second cancelled"));
+		await assert.rejects(second, /second cancelled/u);
+
+		const third = probeSnapshotStorage(serialized);
+		await Promise.resolve();
+		assert.equal(maxActive, 1);
+
+		releaseFirst();
+		const [firstResult, thirdResult] = await Promise.all([first, third]);
+		assert.equal(firstResult.ok, true, firstResult.message);
+		assert.equal(thirdResult.ok, true, thirdResult.message);
+		assert.equal(maxActive, 1);
+		assert.equal(runs, 2);
+	});
+
 	it("applies the lower cap when two caches with different caps evict at once", async () => {
 		const cacheDir = join(tempDir, "shared-cache");
 		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));

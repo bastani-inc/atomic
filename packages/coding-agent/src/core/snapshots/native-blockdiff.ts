@@ -9,6 +9,8 @@ import type {
 	BlockdiffCapabilities,
 	BlockdiffCreateOptions,
 	BlockdiffCreateResult,
+	BlockdiffMeasureOptions,
+	BlockdiffMeasureResult,
 	BlockdiffSegmentCheckResult,
 	BlockdiffSegmentHashesResult,
 	MountHelperRequestOptions,
@@ -23,6 +25,7 @@ export interface NativeBlockdiffBinding {
 	blockdiffCreate(options: BlockdiffCreateOptions): Promise<BlockdiffCreateResult>;
 	blockdiffApply(options: BlockdiffApplyOptions): Promise<BlockdiffApplyResult>;
 	blockdiffCloneFile(source: string, destination: string): Promise<boolean>;
+	blockdiffMeasure(options: BlockdiffMeasureOptions): Promise<BlockdiffMeasureResult>;
 	blockdiffHashSegments(filePath: string, segmentBytes: number): Promise<BlockdiffSegmentHashesResult>;
 	blockdiffVerifySegmentHashes(
 		filePath: string,
@@ -48,6 +51,7 @@ export function loadNativeBlockdiff(): NativeBlockdiffBinding {
 		typeof binding.blockdiffCreate !== "function" ||
 		typeof binding.blockdiffApply !== "function" ||
 		typeof binding.blockdiffCloneFile !== "function" ||
+		typeof binding.blockdiffMeasure !== "function" ||
 		typeof binding.blockdiffHashSegments !== "function" ||
 		typeof binding.blockdiffVerifySegmentHashes !== "function" ||
 		typeof binding.secretScanFind !== "function" ||

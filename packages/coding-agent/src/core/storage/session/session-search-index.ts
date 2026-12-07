@@ -138,6 +138,21 @@ interface SearchDoc {
 	readonly text: string;
 }
 
+/**
+ * Whether a write may start session's index, which has none, under `options`: with the session's revision, which every
+ * write of the session changes, only while it is still that revision. A generation without a revision isn't taken: the
+ * generation may be one a rewrite of the session already forgot, which another indexer read before the rewrite, and
+ * the text written under it would then be the text from before the rewrite. Without either, the write starts the
+ * index under a generation of its own.
+ */
+function startsIndex(
+	sessionRevision: string | null | undefined,
+	options: SessionSearchExtendOptions | undefined,
+): boolean {
+	if (options?.revision !== undefined) return sessionRevision === options.revision;
+	return options?.generation === undefined;
+}
+
 function newGeneration(): string {
 	const bytes = crypto.getRandomValues(new Uint8Array(16));
 	return `g:${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
@@ -1381,7 +1396,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 					activeGen = row.generation!;
 				} else {
 					if (afterSeq !== 0) return false;
-					if (options?.revision !== undefined && row.session_revision !== options.revision) return false;
+					if (!startsIndex(row.session_revision, options)) return false;
 					activeGen = options?.generation ?? newGeneration();
 					const created = await tx.get<SqliteRow & { sid: number | bigint }>(
 						`INSERT INTO ${this.tables.state} (session_id, format, indexed_seq, revision, entry_id) VALUES (?, ?, 0, ?, '') RETURNING sid`,
@@ -1442,7 +1457,7 @@ export class SqlSessionSearchIndex implements SessionSearchIndex {
 				return { sid: Number(row.sid), generation: row.generation!, wholeSeqs: row.whole_seqs ?? "" };
 			}
 			if (afterSeq !== 0) return undefined;
-			if (options?.revision !== undefined && row.session_revision !== options.revision) return undefined;
+			if (!startsIndex(row.session_revision, options)) return undefined;
 			const generation = options?.generation ?? newGeneration();
 			const created = await tx.get<SqliteRow & { sid: number | bigint }>(
 				`INSERT INTO ${this.tables.state} (session_id, format, indexed_seq, revision, entry_id) VALUES (?, ?, 0, ?, '') RETURNING sid`,

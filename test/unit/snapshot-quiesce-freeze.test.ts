@@ -34,6 +34,7 @@ import { afterEach, describe, test } from "vitest";
 import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
 	createDefaultMountController,
+	detachStaleLogReplayCopy,
 	linuxImageUnchangedSince,
 	linuxMountBlocker,
 	markImageClean,
@@ -704,6 +705,8 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 			const leftover = join(root, `.atomic-logclean-4194399-${tag}-x`);
 			const mountPoint = join(leftover, "mnt");
 			mkdirSync(mountPoint, { recursive: true });
+			// Private, as `mkdtemp` makes it.
+			chmodSync(leftover, 0o700);
 			assert.equal(
 				spawnSync("sudo", ["-n", "mount", "-t", "tmpfs", "-o", "size=1m", "tmpfs", mountPoint]).status,
 				0,
@@ -717,6 +720,53 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 			}
 			await sweepStaleImageTempFiles([root]);
 			assert.equal(existsSync(leftover), false);
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
+		"detaches the copy its folder names, then removes the copy and its folder; a mount of another file stays",
+		async () => {
+			// A folder whose name /proc/self/mountinfo has to escape: a space, a tab and a backslash.
+			const root = join(makeTempDir("atomic-sweep-logclean-", xfsRoot), "images a\tb\\c");
+			mkdirSync(root);
+			const tag = await tempOwnerTag();
+			const controller = createDefaultMountController("linux");
+			const leftovers: string[] = [];
+			/** A log-replay folder a killed save left, with `copy` mounted at its `mnt` and `named` in its record. */
+			const leftBehind = async (suffix: string, named?: string) => {
+				const staging = join(root, `.atomic-logclean-4194399-${tag}-${suffix}`);
+				mkdirSync(join(staging, "mnt"), { recursive: true, mode: 0o700 });
+				chmodSync(staging, 0o700);
+				const copy = join(root, `.atomic-checkpoint-4194399-${tag}-${suffix}.img`);
+				await controller.createImage!({ imagePath: copy, sizeBytes: 512 * 1024 * 1024, format: "xfs-raw" });
+				const options = "loop,nouuid,nosuid,nodev,noexec,noatime";
+				assert.equal(spawnSync("sudo", ["-n", "mount", "-o", options, copy, join(staging, "mnt")]).status, 0);
+				leftovers.push(join(staging, "mnt"));
+				writeFileSync(join(staging, "image"), named ?? copy);
+				return { staging, copy };
+			};
+			const own = await leftBehind("own");
+			// A folder whose record names another file: what is mounted there isn't what it says, so it stays.
+			const other = await leftBehind("other", join(root, "some-other.img"));
+			const earlyBin = makeTempDir("atomic-sweep-early-bin-");
+			const impostorMarker = join(earlyBin, "impostor-ran");
+			for (const tool of ["sudo", "umount"]) {
+				const script = join(earlyBin, tool);
+				writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' '${tool}' >> '${impostorMarker}'\nexit 0\n`);
+				chmodSync(script, 0o755);
+			}
+			const savedPath = process.env.PATH;
+			process.env.PATH = `${earlyBin}:${savedPath ?? ""}`;
+			try {
+				await sweepStaleImageTempFiles([root], { reclaimStaleMount: detachStaleLogReplayCopy });
+				assert.equal(existsSync(impostorMarker), false, "a planted sudo or umount on PATH was executed");
+				assert.equal(existsSync(own.staging), false, "the copy was detached and its folder removed");
+				assert.equal(existsSync(own.copy), false, "the copy was removed");
+				assert.ok(existsSync(join(other.staging, "mnt")), "a mount of another file stays, with its folder");
+			} finally {
+				process.env.PATH = savedPath;
+				for (const mountPoint of leftovers) spawnSync("sudo", ["-n", "umount", mountPoint], { stdio: "ignore" });
+			}
 		},
 	);
 });
