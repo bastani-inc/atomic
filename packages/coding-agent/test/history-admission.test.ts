@@ -248,8 +248,12 @@ describe("history searches the process runs at once", () => {
 	it("routes a search by the paths it resolves: a quoted history URL is a history search, a local file named like one isn't", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "history-admission-"));
 		try {
-			mkdirSync(join(dir, "notes history:"));
-			writeFileSync(join(dir, "notes history:", "entry.txt"), "needle\n");
+			// A folder name with a colon is a valid name everywhere but on Windows.
+			const posix = process.platform !== "win32";
+			if (posix) {
+				mkdirSync(join(dir, "notes history:"));
+				writeFileSync(join(dir, "notes history:", "entry.txt"), "needle\n");
+			}
 			const registry = new HistoryTaskRegistry({ notify: () => {}, automaticBudgetMs: () => 0 });
 			const store = new MemorySessionStore();
 			const router = createHistoryRouter({ cwd: dir, sessionStore: () => store });
@@ -273,9 +277,11 @@ describe("history searches the process runs at once", () => {
 				(joined.details as { historyTask?: unknown } | undefined)?.historyTask,
 				"so does one joined to another path",
 			);
-			const local = await run("notes history://entry.txt");
-			assert.equal((local.details as { historyTask?: unknown } | undefined)?.historyTask, undefined);
-			assert.match(local.content.map((block) => ("text" in block ? block.text : "")).join("\n"), /needle/);
+			if (posix) {
+				const local = await run("notes history://entry.txt");
+				assert.equal((local.details as { historyTask?: unknown } | undefined)?.historyTask, undefined);
+				assert.match(local.content.map((block) => ("text" in block ? block.text : "")).join("\n"), /needle/);
+			}
 			await registry.close();
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
