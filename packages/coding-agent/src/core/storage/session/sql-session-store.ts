@@ -718,8 +718,11 @@ const STATEMENT_BATCH_BYTES = 1024 * 1024;
 
 /** The most sessions whose last written row a store remembers for appends through the append function. */
 const WRITTEN_ROWS = 64;
-/** The most bytes of summary state a store keeps from its writes for later appends (#7111). */
-const WRITTEN_STATE_BYTES = 16 * 1024 * 1024;
+/**
+ * The most bytes of summary state text a store keeps from its writes for later appends (#7111). The parsed states take
+ * several times their text's bytes in memory.
+ */
+const WRITTEN_STATE_BYTES = 8 * 1024 * 1024;
 /** Larger sessions use the existing database indexes rather than retaining their IDs in the writer. */
 const WRITTEN_PARENT_POSITIONS = 16_384;
 
@@ -7444,7 +7447,7 @@ $grant$`);
 		written?: WrittenState,
 	): SqliteStatement {
 		const withState = includeSummaryState || options.epoch !== undefined;
-		const bytes = this.dialect.textByteLength("summary_state");
+		const bytes = this.entryByteLength("summary_state");
 		const state = !withState
 			? ""
 			: written === undefined

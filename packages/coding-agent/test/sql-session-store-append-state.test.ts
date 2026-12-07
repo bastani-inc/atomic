@@ -138,3 +138,141 @@ test("an append after a resume rebuilt the session's resume index in place build
 	assert.deepEqual(after.fields, rebuilt.fields, "the append kept the rebuilt index's records of the subagents");
 	assert.equal(after.epoch, rebuilt.epoch);
 });
+
+test("a store that keeps the state its appends left saves the same state as one that reads it back each time (#7111)", async () => {
+	const at = new Date(0).toISOString();
+	const sessionId = crypto.randomUUID();
+	const owner = crypto.randomUUID();
+	const stores = async () => {
+		const directory = mkdtempSync(join(tmpdir(), "atomic-append-state-differential-"));
+		const database = await openNodeSqliteDatabase(join(directory, "sessions.sqlite"));
+		cleanups.push(async () => {
+			await database.close();
+			rmSync(directory, { recursive: true, force: true });
+		});
+		return { directory, database };
+	};
+	const kept = await stores();
+	const fresh = await stores();
+	const keeping = await SqlSessionStore.open(kept.database);
+	cleanups.push(() => keeping.close());
+	// Entries of every kind an append folds into the saved state: messages, a model change, subagent records that run
+	// and end, completion intents and their acknowledgements, a compaction and a move of the leaf back to an earlier
+	// entry.
+	let last: string | null = null;
+	let next = 0;
+	const ids: string[] = [];
+	const linked = (entry: object, parentId: string | null = last): SessionEntry => {
+		const id = `e${next++}`;
+		ids.push(id);
+		last = id;
+		return { ...entry, id, parentId, timestamp: at } as SessionEntry;
+	};
+	const user = (text: string) =>
+		linked({ type: "message", message: { role: "user", content: [{ type: "text", text }], timestamp: next } });
+	const assistant = (text: string) =>
+		linked({
+			type: "message",
+			message: {
+				role: "assistant",
+				content: [{ type: "text", text }],
+				provider: "faux",
+				model: "faux-1",
+				api: "faux",
+				stopReason: "stop",
+				usage: {
+					input: 1,
+					output: 1,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 2,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				timestamp: next,
+			},
+		});
+	const child = (n: number, state: "running" | "terminal") =>
+		linked({
+			type: "custom",
+			customType: "subagent-child",
+			data: {
+				version: 1,
+				owner: { sessionId: owner },
+				childId: `child-${n}`,
+				runId: `run-${n}`,
+				agent: "worker",
+				cwd: "/repo",
+				index: n,
+				state,
+				...(state === "terminal" ? { taskId: `task-${n}`, terminalStatus: "completed" } : {}),
+			},
+		});
+	const intent = (n: number) =>
+		linked({ type: "custom", customType: "task-completion-intent", data: { completionId: `completion-${n}` } });
+	const ack = (n: number) =>
+		linked({ type: "custom", customType: "task-completion-ack", data: { completionId: `completion-${n}` } });
+	const header = { id: sessionId, cwd: "/repo", version: 4, createdAt: at };
+	const first = [user("start")];
+	await keeping.create(header as never, first);
+	{
+		const store = await SqlSessionStore.open(fresh.database);
+		await store.create(header as never, first);
+		await store.close();
+	}
+	const batches: (() => SessionEntry[])[] = [];
+	for (let n = 0; n < 40; n++) {
+		batches.push(() => [assistant(`reply ${n}`)]);
+		batches.push(() => [child(n, "running")]);
+		batches.push(() => [intent(n), child(n, "terminal")]);
+		if (n % 3 === 0) batches.push(() => [ack(n)]);
+		if (n === 10) batches.push(() => [linked({ type: "model_change", provider: "faux", modelId: "faux-2" })]);
+		if (n === 20)
+			batches.push(() => [
+				linked({ type: "compaction", summary: "earlier work", firstKeptEntryId: ids.at(-4)!, tokensBefore: 1000 }),
+			]);
+		batches.push(() => [user(`message ${n}`)]);
+	}
+	// A move of the leaf back to an earlier entry, from which the conversation goes on: the appends drop the resume
+	// index at the branch, the next resume rebuilds it, and the appends after that keep it again.
+	const branched = batches.length;
+	batches.push(() => {
+		const target = ids.at(-6)!;
+		const move = linked({ type: "custom", customType: "atomic.leaf", data: {} }, target);
+		last = target;
+		return [move];
+	});
+	for (let n = 40; n < 50; n++) {
+		batches.push(() => [assistant(`reply ${n}`)]);
+		batches.push(() => [child(n, "running")]);
+		batches.push(() => [intent(n), child(n, "terminal"), ack(n)]);
+	}
+	const normalized = async (database: SqliteDatabase) => {
+		const { summary_state } = (await database.get(
+			`SELECT summary_state FROM session_sessions WHERE id = ?`,
+			sessionId,
+		)) as { summary_state: string };
+		const { epoch } = JSON.parse(summary_state) as { epoch: string };
+		return summary_state.replaceAll(epoch, "<epoch>");
+	};
+	let seq = 1;
+	for (const [step, batch] of batches.entries()) {
+		const entries = batch();
+		await keeping.append(sessionId, entries, { expectSeq: seq });
+		const store = await SqlSessionStore.open(fresh.database);
+		await store.append(sessionId, entries, { expectSeq: seq });
+		seq += entries.length;
+		if (step === branched + 1) {
+			await keeping.readResume(sessionId);
+			await store.readResume(sessionId);
+		}
+		await store.close();
+		assert.equal(
+			await normalized(kept.database),
+			await normalized(fresh.database),
+			`the saved states after step ${step}`,
+		);
+	}
+	const saved = JSON.parse(await normalized(kept.database)) as { resume?: { seq: number; fields: object } };
+	assert.equal(saved.resume?.seq, seq, "the saved state holds a current resume index");
+	assert.ok(Object.keys(saved.resume.fields).length >= 10, "with the subagents' records");
+}, 60_000);
