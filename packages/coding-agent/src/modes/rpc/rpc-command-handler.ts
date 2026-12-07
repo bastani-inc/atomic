@@ -43,7 +43,7 @@ import {
 import {
 	forkSnapshot,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshots,
 	readChainMarker,
 	resolveEffectiveSnapshotConfig,
 	resolveEffectiveSnapshotsOnRequest,
@@ -1072,7 +1072,7 @@ export function createRpcCommandHandler({
 			case "list_snapshots": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
-					const listed = await listSnapshotGenerations({
+					const listed = await listSnapshots({
 						cwd: runtimeHost.services.cwd,
 						chain: command.chain ?? rpcSnapshotsOverride.chain ?? sdkOptions?.chain ?? session.sessionId,
 						agentDir: runtimeHost.services.agentDir,
@@ -1089,7 +1089,11 @@ export function createRpcCommandHandler({
 					const report = await rollbackSnapshot({
 						cwd: runtimeHost.services.cwd,
 						chain: command.chain ?? rpcSnapshotsOverride.chain ?? sdkOptions?.chain ?? session.sessionId,
-						to: command.to,
+						// The command came over the wire untyped: rollbackSnapshot checks it names one well-typed target.
+						...({
+							generation: command.generation,
+							snapshotId: command.snapshotId,
+						} as import("../../core/snapshots/types.js").SnapshotRollbackTarget),
 						agentDir: runtimeHost.services.agentDir,
 						snapshots: { ...(sdkOptions ?? {}), ...(rpcSnapshotsOverride ?? {}) },
 					});

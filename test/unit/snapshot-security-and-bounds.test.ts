@@ -337,7 +337,7 @@ describe("snapshot security, encryption, bounds, and GC mark hardening", () => {
 				rollbackSnapshot({
 					cwd: join(root, "work-a"),
 					chain: "c1",
-					to: 1,
+					generation: 1,
 					force: true,
 					agentDir,
 					env: {},

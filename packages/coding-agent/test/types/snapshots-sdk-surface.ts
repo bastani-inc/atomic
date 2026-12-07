@@ -12,7 +12,7 @@ import {
 	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshots,
 	prepareSnapshotBase,
 	type RestoreSnapshotOptions,
 	restoreSnapshot,
@@ -33,7 +33,7 @@ import {
 export const publicSnapshotFunctions = [
 	forkSnapshot,
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	prepareSnapshotBase,
 	restoreSnapshot,
 	rollbackSnapshot,

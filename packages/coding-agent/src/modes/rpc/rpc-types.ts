@@ -268,12 +268,11 @@ export type RpcCommand =
 			type: "list_snapshots";
 			chain?: string;
 	  }
-	| {
+	| ({
 			id?: string;
 			type: "rollback_snapshot";
-			to: number | string;
 			chain?: string;
-	  }
+	  } & import("../../core/snapshots/types.js").SnapshotRollbackTarget)
 	| {
 			id?: string;
 			type: "fork_snapshot";

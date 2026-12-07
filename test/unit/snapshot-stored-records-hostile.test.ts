@@ -12,10 +12,7 @@ import {
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { computeBaseId } from "../../packages/coding-agent/src/core/snapshots/base-image.js";
-import {
-	listSnapshotGenerations,
-	loadImageManifestV3,
-} from "../../packages/coding-agent/src/core/snapshots/capture.js";
+import { listSnapshots, loadImageManifestV3 } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import {
 	assertConfinedImagePath,
 	canonicalWorktreePath,
@@ -776,7 +773,7 @@ describe("stored chain heads from storage", () => {
 			const stored = JSON.parse(headText);
 			const problems = headProblems(stored);
 			try {
-				const listed = await listSnapshotGenerations(fixture.options);
+				const listed = await listSnapshots(fixture.options);
 				for (const problem of problems) failures.push({ run, detail: `listed although "${problem}" fails` });
 				if (problems.length === 0) {
 					const manifestMatches =
@@ -829,7 +826,7 @@ describe("stored chain heads from storage", () => {
 			};
 			writeFileSync(join(fixture.storeRoot, "heads", "c1.json"), JSON.stringify(head));
 			try {
-				await listSnapshotGenerations(fixture.options);
+				await listSnapshots(fixture.options);
 				accepted.push(change);
 			} catch (error) {
 				assert.ok(error instanceof SnapshotError && error.code === "corrupt", `${change}: ${describeError(error)}`);

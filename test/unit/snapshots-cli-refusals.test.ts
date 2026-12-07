@@ -65,8 +65,8 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		prepareSnapshotBaseInternal: preparing,
 		ensureSnapshotBase: answer,
 		ensureSnapshotBaseInternal: answer,
-		listSnapshotGenerations: answer,
-		listSnapshotGenerationsInternal: answer,
+		listSnapshots: answer,
+		listSnapshotsInternal: answer,
 		snapshotHeadInternal: answer,
 	};
 });
