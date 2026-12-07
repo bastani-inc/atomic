@@ -31,6 +31,7 @@ import {
 	isSnapshotStoreError,
 	MAX_SNAPSHOT_CHUNK_SIZE_BYTES,
 	manifestObjectKey,
+	objectStored,
 	openSnapshotObjectStore,
 	type PublishSnapshotBlobInput,
 	parseAllowedSettingsSources,
@@ -3369,7 +3370,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				const found = await runBounded(
 					keys,
 					16,
-					async (key) => (await layerStore.head(key, { signal: options.signal })) !== undefined,
+					// One byte read on a pooled connection where storage has one, not a HEAD: a HEAD's connection isn't reused.
+					async (key) => await objectStored(layerStore, key, { signal: options.signal }),
 					options.signal,
 				);
 				if (found.every(Boolean)) {
