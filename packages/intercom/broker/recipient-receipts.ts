@@ -12,7 +12,7 @@ export const UNCERTAIN_RECEIPT_REASON =
 
 /** The sender is told this when the recipient left, to come back or for good, before it confirmed a save. */
 export const RECIPIENT_LEFT_RECEIPT_REASON =
-	"The recipient left before it confirmed that it saved the message, so whether it arrived is uncertain: it may still show it when it is back. Check with the recipient before sending it again, because a new send is a new message.";
+	"The recipient left before it confirmed that it saved the message, so whether it arrived is uncertain. Check with the recipient before sending it again, because a new send is a new message.";
 
 export interface ReceiptSender {
 	readonly socket: net.Socket;
