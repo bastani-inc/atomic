@@ -776,15 +776,21 @@ describe.skipIf(process.platform !== "linux")("flushing a worktree's writes befo
 		const checkpoint = checkpointedWorktree();
 		fakes.respond("sync", { sleepSeconds: 30 });
 		const stop = new AbortController();
-		setTimeout(() => stop.abort(new Error("stopped by the test")), 300);
-		const started = performance.now();
-		const error = await rejection(
+		const stopped = rejection(
 			createDefaultMountController("linux").checkpoint!({ ...checkpoint, signal: stop.signal }),
 		);
+		// The fake records its run before it starts to wait, so the checkpoint is waiting for the flush from here on.
+		await vi.waitFor(() => assert.deepEqual(fakes.callsTo("sync"), [["-f", checkpoint.mountPoint]]), {
+			timeout: 10_000,
+			interval: 20,
+		});
+		const abortedAt = performance.now();
+		stop.abort(new Error("stopped by the test"));
+		const error = await stopped;
 		assert.equal(error.message, "stopped by the test");
 		assert.ok(
-			performance.now() - started < 10_000,
-			`the checkpoint waited ${Math.round(performance.now() - started)} ms`,
+			performance.now() - abortedAt < 10_000,
+			`the checkpoint waited ${Math.round(performance.now() - abortedAt)} ms after the abort`,
 		);
 		assert.deepEqual(fakes.callsTo("fsfreeze"), []);
 	});
