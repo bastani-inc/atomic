@@ -1,3 +1,5 @@
+import * as pathMapping from "./path-mapping.ts";
+
 export {
 	ACTIONS_GITHUB_BASE_URL_ENV,
 	type ActionFetcher,
@@ -136,17 +138,20 @@ export {
 	resumeNotFoundError,
 	withResumeLookupDeadline,
 } from "./not-found.ts";
-export {
-	currentWorktreeRestoreNotices,
-	currentWorktreeRootMappings,
-	mapPathForCwd,
-	mapPathForCwdAsync,
-	mapRestoredPath,
-	mapRestoredPathAsync,
-	type WorktreeRootMapping,
-	withWorktreeRestoreNotices,
-	withWorktreeRootMappings,
-} from "./path-mapping.ts";
+export { currentWorktreeRootMappings, mapRestoredPathAsync, type WorktreeRootMapping } from "./path-mapping.ts";
+
+/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. A host that moves checkouts maps its own paths. */
+export const withWorktreeRootMappings = pathMapping.withWorktreeRootMappings;
+/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0, with `withWorktreeRootMappings`. */
+export const mapPathForCwd = pathMapping.mapPathForCwd;
+/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0, with `withWorktreeRootMappings`. */
+export const mapPathForCwdAsync = pathMapping.mapPathForCwdAsync;
+/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0, with `withWorktreeRootMappings`. */
+export const mapRestoredPath = pathMapping.mapRestoredPath;
+/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. */
+export const currentWorktreeRestoreNotices = pathMapping.currentWorktreeRestoreNotices;
+/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0, with `currentWorktreeRestoreNotices`. */
+export const withWorktreeRestoreNotices = pathMapping.withWorktreeRestoreNotices;
 export {
 	checkResumeStoragePreconditions,
 	type ResumePreflightIo,
