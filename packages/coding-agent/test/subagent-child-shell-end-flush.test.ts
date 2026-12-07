@@ -889,3 +889,377 @@ test("cross-child isolation: a child never waits for or receives another child's
 	assert.ok(performance.now() - startedAt < 2000, "child 2 must not wait on child 1's shell");
 	assert.deepEqual(completionNoticeIds(child2), [], "child 2 must never receive child 1's notice");
 });
+
+test("stalled child card/admission append stops at CHILD_END_HOLD_TIMEOUT_MS without rejoining pending admission", async () => {
+	const root = tempRoot();
+	const parent = await createParent(root);
+	const gatePath = join(root, "stuck-card-go");
+	const intentStarted = Promise.withResolvers<void>();
+	const releaseIntent = Promise.withResolvers<void>();
+	const cardStarted = Promise.withResolvers<void>();
+	const failCardWrite = Promise.withResolvers<void>();
+	const turn2Gate = Promise.withResolvers<void>();
+
+	let turns = 0;
+	const { child, manager } = await createChild(parent, root, [
+		() => {
+			turns++;
+			return fauxAssistantMessage(
+				fauxToolCall(shellTool, {
+					command: waitForFileCommand(gatePath, "STUCK_CARD_RECOVERED"),
+					wait: { kind: "background" },
+					timeout: 20,
+				}),
+				{ stopReason: "toolUse" },
+			);
+		},
+		async () => {
+			turns++;
+			writeFileSync(gatePath, "go");
+			await intentStarted.promise;
+			await turn2Gate.promise;
+			return fauxAssistantMessage("initial answer");
+		},
+		() => {
+			turns++;
+			return fauxAssistantMessage("should not run after hold timeout");
+		},
+	]);
+	// Push gate unblocks after createChild so LIFO afterEach releases them before child.dispose().
+	cleanups.push(() => {
+		vi.useRealTimers();
+		turn2Gate.resolve();
+		releaseIntent.resolve();
+		failCardWrite.resolve();
+	});
+
+	const origAppendEntries = manager.appendCustomEntries.bind(manager);
+	let intentGated = false;
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries, holds) => {
+		if (
+			!intentGated &&
+			entries.some(
+				(e) =>
+					e.customType === "task-completion-intent" &&
+					(e.data as { launcher?: unknown } | undefined)?.launcher === undefined,
+			)
+		) {
+			intentGated = true;
+			intentStarted.resolve();
+			await releaseIntent.promise;
+		}
+		return origAppendEntries(entries, holds);
+	});
+
+	const origAppendMessage = manager.appendCustomMessageEntry.bind(manager);
+	let cardGated = false;
+	vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation(async (...args) => {
+		if (!cardGated && args[0] === TASK_COMPLETION_MESSAGE_TYPE) {
+			cardGated = true;
+			cardStarted.resolve();
+			await failCardWrite.promise;
+			throw new Error("SQLITE_BUSY: card write timed out");
+		}
+		return origAppendMessage(...args);
+	});
+
+	let promptResolved = false;
+	const promptDone = child.prompt("run shell with stalled child card write").then(() => {
+		promptResolved = true;
+	});
+	await intentStarted.promise;
+
+	// Use fake timers once the shell has already exited and entered the outbox; let Turn 2 enter the end hold, then
+	// release the parent intent write so delivery registers in child admission and stalls inside appendCustomMessageEntry.
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	turn2Gate.resolve();
+	await vi.advanceTimersByTimeAsync(20);
+	assert.equal(promptResolved, false, "child must be in the end hold before releasing intent");
+
+	releaseIntent.resolve();
+	await cardStarted.promise;
+
+	await vi.advanceTimersByTimeAsync(CHILD_END_HOLD_TIMEOUT_MS - 100);
+	assert.equal(promptResolved, false, "child must still be waiting just before the hold timeout");
+
+	await vi.advanceTimersByTimeAsync(500);
+	await promptDone;
+	assert.equal(promptResolved, true, "child must exit on timeout even when child admission append is stalled");
+	assert.equal(turns, 2, "timed-out hold must not start another model turn");
+	const internal = child as unknown as import("../src/core/agent-session-methods.ts").AgentSessionInternalSurface;
+	assert.equal(internal._subagentMessageAdmission?.isOpen(), false, "admission seals after hold timeout");
+	vi.useRealTimers();
+
+	// Unblock the stalled card write (rejecting cleanly) and confirm durable recovery on resume.
+	failCardWrite.resolve();
+	const taskId = findBackgroundTaskId(child);
+	await child.closeSessionTasks();
+	await child.dispose();
+
+	await vi.waitFor(() => assert.equal(keptChildNoticeCount(parent.getAgentTaskHost(), manager.getSessionId()), 1), {
+		timeout: 10000,
+	});
+	const { child: resumed } = await createChild(parent, root, [() => fauxAssistantMessage("resumed")], {
+		sessionManager: manager,
+	});
+	await vi.waitFor(() => assert.deepEqual(completionNoticeIds(resumed), [taskId]), { timeout: 10000 });
+	await vi.waitFor(() => assert.ok(acknowledgedTaskIds(resumed).has(taskId)), { timeout: 10000 });
+});
+
+test("stalled child card/admission append on _sealMessageAdmissionIfDrained expires without starting a continuation", async () => {
+	const root = tempRoot();
+	const parent = await createParent(root);
+	const gatePath = join(root, "stuck-drain-card-go");
+	const intentStarted = Promise.withResolvers<void>();
+	const releaseIntent = Promise.withResolvers<void>();
+	const cardStarted = Promise.withResolvers<void>();
+	const failCardWrite = Promise.withResolvers<void>();
+
+	let taskPending = true;
+	let drainedEvents = 0;
+	let turns = 0;
+	const { child, manager } = await createChild(
+		parent,
+		root,
+		[
+			() => {
+				turns++;
+				return fauxAssistantMessage(
+					fauxToolCall(shellTool, {
+						command: waitForFileCommand(gatePath, "STUCK_DRAIN_CARD"),
+						wait: { kind: "background" },
+						timeout: 20,
+					}),
+					{ stopReason: "toolUse" },
+				);
+			},
+			async () => {
+				turns++;
+				writeFileSync(gatePath, "go");
+				await intentStarted.promise;
+				return fauxAssistantMessage("initial final answer");
+			},
+			() => {
+				turns++;
+				return fauxAssistantMessage("should not start continuation after timeout");
+			},
+		],
+		{
+			taskPending: () => taskPending,
+			onTurnDrained: () => {
+				drainedEvents++;
+			},
+		},
+	);
+	cleanups.push(() => {
+		vi.useRealTimers();
+		releaseIntent.resolve();
+		failCardWrite.resolve();
+	});
+
+	const origAppendEntries = manager.appendCustomEntries.bind(manager);
+	let intentGated = false;
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries, holds) => {
+		if (
+			!intentGated &&
+			entries.some(
+				(e) =>
+					e.customType === "task-completion-intent" &&
+					(e.data as { launcher?: unknown } | undefined)?.launcher === undefined,
+			)
+		) {
+			intentGated = true;
+			intentStarted.resolve();
+			await releaseIntent.promise;
+		}
+		return origAppendEntries(entries, holds);
+	});
+
+	const origAppendMessage = manager.appendCustomMessageEntry.bind(manager);
+	let cardGated = false;
+	vi.spyOn(manager, "appendCustomMessageEntry").mockImplementation(async (...args) => {
+		if (!cardGated && args[0] === TASK_COMPLETION_MESSAGE_TYPE) {
+			cardGated = true;
+			cardStarted.resolve();
+			await failCardWrite.promise;
+			throw new Error("SQLITE_BUSY: card write timed out");
+		}
+		return origAppendMessage(...args);
+	});
+
+	await child.prompt("run shell under taskPending");
+	taskPending = false;
+	const drainedBefore = drainedEvents;
+
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	assert.equal(child._sealMessageAdmissionIfDrained(), false, "must begin end hold");
+
+	releaseIntent.resolve();
+	await cardStarted.promise;
+
+	await vi.advanceTimersByTimeAsync(CHILD_END_HOLD_TIMEOUT_MS - 100);
+	assert.equal(child._sealMessageAdmissionIfDrained(), false, "must stay held before timeout");
+
+	await vi.advanceTimersByTimeAsync(500);
+	assert.equal(child._sealMessageAdmissionIfDrained(), true, "must seal admission once hold times out");
+	assert.ok(drainedEvents > drainedBefore, "must notify turnDrained after timed-out hold seals");
+	assert.equal(turns, 2, "must not launch a settling continuation turn on timeout");
+	vi.useRealTimers();
+
+	failCardWrite.resolve();
+});
+
+test("pressing Esc (pauseTurn) mid-hold cancels the hold immediately without sealing admission", async () => {
+	const root = tempRoot();
+	const parent = await createParent(root);
+	const gatePath = join(root, "pause-hold-go");
+	const intentStarted = Promise.withResolvers<void>();
+	const releaseIntent = Promise.withResolvers<void>();
+	const finalTurnStarted = Promise.withResolvers<void>();
+	cleanups.push(() => releaseIntent.resolve());
+
+	let turns = 0;
+	const { child, manager } = await createChild(parent, root, [
+		() => {
+			turns++;
+			return fauxAssistantMessage(
+				fauxToolCall(shellTool, {
+					command: waitForFileCommand(gatePath, "PAUSED_MID_HOLD"),
+					wait: { kind: "background" },
+					timeout: 20,
+				}),
+				{ stopReason: "toolUse" },
+			);
+		},
+		async () => {
+			turns++;
+			writeFileSync(gatePath, "go");
+			await intentStarted.promise;
+			finalTurnStarted.resolve();
+			return fauxAssistantMessage("initial answer");
+		},
+		() => {
+			turns++;
+			return fauxAssistantMessage("turn after pause should not auto-start");
+		},
+	]);
+
+	const origAppend = manager.appendCustomEntries.bind(manager);
+	let gated = false;
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries, holds) => {
+		if (
+			!gated &&
+			entries.some(
+				(e) =>
+					e.customType === "task-completion-intent" &&
+					(e.data as { launcher?: unknown } | undefined)?.launcher === undefined,
+			)
+		) {
+			gated = true;
+			intentStarted.resolve();
+			await releaseIntent.promise;
+		}
+		return origAppend(entries, holds);
+	});
+
+	let promptSettled = false;
+	const promptDone = child.prompt("run shell then pause mid-hold").then(() => {
+		promptSettled = true;
+	});
+	await finalTurnStarted.promise;
+	// Wait briefly for Turn 2 to finish and enter the active end hold while intent write stays gated.
+	await new Promise((resolve) => setTimeout(resolve, 80));
+	assert.equal(promptSettled, false, "child must be actively holding before pauseTurn");
+
+	const pauseAt = performance.now();
+	await child.pauseTurn();
+	await promptDone;
+	assert.ok(performance.now() - pauseAt < 2000, "pauseTurn must cancel the active end hold immediately");
+	assert.equal(promptSettled, true, "original prompt must settle before the gated flush is released");
+	assert.equal(child.turnPaused, true, "child remains paused");
+	assert.equal(turns, 2, "pausing mid-hold must not start another model turn");
+
+	const internal = child as unknown as import("../src/core/agent-session-methods.ts").AgentSessionInternalSurface;
+	assert.equal(internal._subagentMessageAdmission?.isOpen(), true, "Esc pause must keep message admission open");
+
+	// Releasing the gated flush now delivers the durable notice card into the paused child without starting a turn.
+	const taskId = findBackgroundTaskId(child);
+	releaseIntent.resolve();
+	await vi.waitFor(() => assert.deepEqual(completionNoticeIds(child), [taskId]), { timeout: 10000 });
+	await vi.waitFor(() => assert.ok(acknowledgedTaskIds(child).has(taskId)), { timeout: 10000 });
+	assert.equal(turns, 2, "paused child still does not start a turn automatically");
+});
+
+test("pressing Esc (pauseTurn) during _sealMessageAdmissionIfDrained cancels the hold without sealing admission", async () => {
+	const root = tempRoot();
+	const parent = await createParent(root);
+	const gatePath = join(root, "pause-drain-hold-go");
+	const intentStarted = Promise.withResolvers<void>();
+	const releaseIntent = Promise.withResolvers<void>();
+	cleanups.push(() => releaseIntent.resolve());
+
+	let taskPending = true;
+	const drained = Promise.withResolvers<void>();
+	const { child, manager } = await createChild(
+		parent,
+		root,
+		[
+			() =>
+				fauxAssistantMessage(
+					fauxToolCall(shellTool, {
+						command: waitForFileCommand(gatePath, "PAUSED_DRAIN_HOLD"),
+						wait: { kind: "background" },
+						timeout: 20,
+					}),
+					{ stopReason: "toolUse" },
+				),
+			async () => {
+				writeFileSync(gatePath, "go");
+				await intentStarted.promise;
+				return fauxAssistantMessage("initial answer");
+			},
+		],
+		{
+			taskPending: () => taskPending,
+			onTurnDrained: () => {
+				if (!taskPending) drained.resolve();
+			},
+		},
+	);
+
+	const origAppend = manager.appendCustomEntries.bind(manager);
+	let gated = false;
+	vi.spyOn(manager, "appendCustomEntries").mockImplementation(async (entries, holds) => {
+		if (
+			!gated &&
+			entries.some(
+				(e) =>
+					e.customType === "task-completion-intent" &&
+					(e.data as { launcher?: unknown } | undefined)?.launcher === undefined,
+			)
+		) {
+			gated = true;
+			intentStarted.resolve();
+			await releaseIntent.promise;
+		}
+		return origAppend(entries, holds);
+	});
+
+	await child.prompt("run shell under taskPending");
+	taskPending = false;
+	assert.equal(child._sealMessageAdmissionIfDrained(), false, "must start end hold");
+
+	const pauseAt = performance.now();
+	await child.pauseTurn();
+	await drained.promise;
+	assert.ok(performance.now() - pauseAt < 2000, "pauseTurn must cancel the drain hold immediately");
+
+	const internal = child as unknown as import("../src/core/agent-session-methods.ts").AgentSessionInternalSurface;
+	assert.equal(internal._subagentMessageAdmission?.isOpen(), true, "drain hold pause must keep admission open");
+	assert.equal(child._sealMessageAdmissionIfDrained(), true, "drain check sees no active work while paused");
+	assert.equal(
+		internal._subagentMessageAdmission?.isOpen(),
+		true,
+		"polling drain while paused must not seal admission",
+	);
+});

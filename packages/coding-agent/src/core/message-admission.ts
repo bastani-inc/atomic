@@ -126,9 +126,22 @@ export class MessageAdmissionBoundary {
 		return completion;
 	}
 
-	/** Join already-reserved queue commits before a native turn polls its input. */
-	async waitForPendingDeliveries(): Promise<void> {
-		await Promise.allSettled([...this.pending]);
+	/** Join already-reserved queue commits before a native turn polls its input, optionally bounded by `signal`. */
+	async waitForPendingDeliveries(signal?: AbortSignal): Promise<void> {
+		if (this.pending.size === 0 || signal?.aborted) return;
+		const joined = Promise.allSettled([...this.pending]).then(() => {});
+		if (signal === undefined) {
+			await joined;
+			return;
+		}
+		await new Promise<void>((resolve) => {
+			const done = () => {
+				signal.removeEventListener("abort", done);
+				resolve();
+			};
+			signal.addEventListener("abort", done, { once: true });
+			void joined.then(done, done);
+		});
 	}
 
 	hasPendingDeliveries(): boolean {

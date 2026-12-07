@@ -1,5 +1,5 @@
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
-import { hasOpenRun } from "./agent-session-prompt.ts";
+import { cancelActiveChildShellHolds, hasActiveChildShellHold, hasOpenRun } from "./agent-session-prompt.ts";
 import { abortTurnRetries } from "./agent-session-retry.ts";
 import { releaseTurnPause, settleTurnPause } from "./agent-session-turn-pause.ts";
 import type { ClearedQueue, SessionAbortOptions } from "./agent-session-types.js";
@@ -32,6 +32,7 @@ export function composePauseAbortBoundaries(
 
 /** Synchronously hold raw queue entries before pausing and aborting an active turn. */
 export function pauseQueuedMessages(this: AgentSession): void {
+	cancelActiveChildShellHolds(this);
 	if (this._queuedMessagesPaused) return;
 	this._queuedMessagesPaused = true;
 	this._queuedMessagesPauseAbortBoundary = undefined;
@@ -96,6 +97,7 @@ export function abort(this: AgentSession, options?: SessionAbortOptions): Promis
  * retry nothing streams, and the interrupt cancels the retry, as Esc does in the main chat.
  */
 function interruptTurnInternal(this: AgentSession): Promise<void> {
+	cancelActiveChildShellHolds(this);
 	if (!this.isStreaming && !this.isRetrying) return Promise.resolve();
 	this._turnInterruptedByUser = true;
 	this._awaitingMessageAfterInterrupt = false;
@@ -122,8 +124,9 @@ export function interruptTurn(this: AgentSession): Promise<void> {
  * with that message first.
  */
 export function pauseTurn(this: AgentSession): Promise<ClearedQueue> {
-	// A run is open while its turn streams, waits to retry, or settles after it: each would deliver what is queued.
-	const open = this.isStreaming || this.isRetrying || hasOpenRun(this);
+	// A run is open while its turn streams, waits to retry, holds for exited child shells, or settles after it.
+	const open = this.isStreaming || this.isRetrying || hasOpenRun(this) || hasActiveChildShellHold(this);
+	cancelActiveChildShellHolds(this);
 	const holds = !this._queuedMessagesPaused;
 	// The hold comes first, as in the main chat, so a message the ending run would deliver stays queued.
 	if (holds) this.pauseQueuedMessages();
