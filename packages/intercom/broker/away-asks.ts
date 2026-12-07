@@ -6,6 +6,7 @@ import { isMessage, isSessionInfo } from "./client-message-validation.js";
 import type { Message, SessionInfo } from "../types.js";
 import type { SavedHandoff } from "./multinode-router.js";
 import type { PendingQuestion } from "./pending-question-index.js";
+import { type AddedColumn, prepareStoreFiles, type StorePreparationOptions } from "./store-preparation.js";
 
 /**
  * #4996: most asks kept for one away recipient. A further one is refused, and its connected asker told at once; nothing
@@ -25,8 +26,108 @@ export function awayQueueFullReason(recipientName: string): string {
  */
 const AWAY_ASKS_BUSY_TIMEOUT_MS = 200;
 
+/** The same wait while the file is prepared on a thread of its own, where it holds no event loop. */
+const AWAY_ASKS_PREPARE_BUSY_TIMEOUT_MS = 2_000;
+
 /** An away session that has not come back within this long is treated as gone for good: what waits for it is dropped. */
 export const AWAY_ASK_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The tables, as their first version wrote them: each statement leaves a file that already has its table as it is. */
+const AWAY_ASKS_SCHEMA = `
+	CREATE TABLE IF NOT EXISTS away_questions (
+		message_id TEXT NOT NULL,
+		sender_session_id TEXT NOT NULL,
+		target_session_id TEXT NOT NULL,
+		sender_return_address TEXT,
+		kept_at INTEGER NOT NULL,
+		PRIMARY KEY (message_id, sender_session_id, target_session_id)
+	);
+	CREATE TABLE IF NOT EXISTS live_questions (
+		message_id TEXT NOT NULL,
+		sender_session_id TEXT NOT NULL,
+		target_session_id TEXT NOT NULL,
+		sender_return_address TEXT NOT NULL,
+		target_return_address TEXT NOT NULL,
+		broker_instance TEXT NOT NULL,
+		recorded_at INTEGER NOT NULL,
+		PRIMARY KEY (message_id, sender_session_id, target_session_id)
+	);
+	CREATE TABLE IF NOT EXISTS live_held (
+		message_id TEXT PRIMARY KEY,
+		asker_session_id TEXT NOT NULL,
+		asker_return_address TEXT NOT NULL,
+		replier_session_id TEXT NOT NULL,
+		from_json TEXT NOT NULL,
+		message_json TEXT NOT NULL,
+		broker_instance TEXT NOT NULL,
+		held_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS parked_targets (
+		owner_session_id TEXT NOT NULL,
+		child_name TEXT NOT NULL,
+		child_key TEXT NOT NULL,
+		target_session_id TEXT NOT NULL,
+		parked_at INTEGER NOT NULL,
+		PRIMARY KEY (owner_session_id, target_session_id)
+	);
+	CREATE TABLE IF NOT EXISTS released_askers (
+		asker_return_address TEXT PRIMARY KEY,
+		owner_session_id TEXT NOT NULL,
+		child_name TEXT NOT NULL,
+		kept_at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS id_handoffs (
+		identity TEXT PRIMARY KEY,
+		handoff TEXT NOT NULL,
+		session_id TEXT NOT NULL,
+		alias TEXT NOT NULL,
+		alias_token TEXT NOT NULL,
+		recovery TEXT NOT NULL,
+		at INTEGER NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS id_handoff_holder (
+		only INTEGER PRIMARY KEY CHECK (only = 1),
+		holder TEXT NOT NULL
+	);
+	CREATE TABLE IF NOT EXISTS held_messages (
+		message_id TEXT PRIMARY KEY,
+		asker_session_id TEXT NOT NULL,
+		asker_return_address TEXT NOT NULL,
+		replier_session_id TEXT NOT NULL,
+		from_json TEXT NOT NULL,
+		message_json TEXT NOT NULL,
+		held_at INTEGER NOT NULL
+	);
+`;
+
+/**
+ * Columns added later. A file from an older broker gets them; an older broker ignores them. #4829: an ask's recipient's
+ * return address. #4997: whether an ask's peers were both top-level sessions, so it may move brokers.
+ */
+const AWAY_ASKS_ADDED_COLUMNS: readonly AddedColumn[] = [
+	{ table: "away_questions", column: "target_return_address", definition: "TEXT NOT NULL DEFAULT ''" },
+	{ table: "live_questions", column: "movable", definition: "INTEGER NOT NULL DEFAULT 0" },
+	{ table: "away_questions", column: "movable", definition: "INTEGER NOT NULL DEFAULT 0" },
+];
+
+/**
+ * Writes the away-ask store's schema to `path` on a thread of its own, so the broker that then opens it writes nothing
+ * to make it and never waits for the disk while its sessions wait for it.
+ */
+export function prepareAwayAsksFile(path: string, options: StorePreparationOptions = {}): Promise<void> {
+	return prepareStoreFiles(
+		[
+			{
+				path,
+				busyTimeoutMs: AWAY_ASKS_PREPARE_BUSY_TIMEOUT_MS,
+				settings: [],
+				schema: AWAY_ASKS_SCHEMA,
+				addedColumns: AWAY_ASKS_ADDED_COLUMNS,
+			},
+		],
+		options,
+	);
+}
 
 export { HELD_FOR_AWAY_ASKER_TARGET } from "./held-reply-targets.js";
 
@@ -60,88 +161,34 @@ export class AwayAsks {
 		path?: string,
 		private readonly now: () => number = Date.now,
 		private readonly retentionMs: number = AWAY_ASK_RETENTION_MS,
+		/** The file's directory exists already (the broker holds it): it is not made again. */
+		directoryExists = false,
 	) {
-		if (path !== undefined) {
+		if (path !== undefined && !directoryExists) {
 			mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
 		}
 		this.database = new DatabaseSync(path ?? ":memory:");
 		if (path !== undefined && process.platform !== "win32" && existsSync(path)) chmodSync(path, 0o600);
 		if (path !== undefined) this.database.exec(`PRAGMA busy_timeout = ${AWAY_ASKS_BUSY_TIMEOUT_MS}`);
-		this.database.exec(`
-			CREATE TABLE IF NOT EXISTS away_questions (
-				message_id TEXT NOT NULL,
-				sender_session_id TEXT NOT NULL,
-				target_session_id TEXT NOT NULL,
-				sender_return_address TEXT,
-				kept_at INTEGER NOT NULL,
-				PRIMARY KEY (message_id, sender_session_id, target_session_id)
-			);
-			CREATE TABLE IF NOT EXISTS live_questions (
-				message_id TEXT NOT NULL,
-				sender_session_id TEXT NOT NULL,
-				target_session_id TEXT NOT NULL,
-				sender_return_address TEXT NOT NULL,
-				target_return_address TEXT NOT NULL,
-				broker_instance TEXT NOT NULL,
-				recorded_at INTEGER NOT NULL,
-				PRIMARY KEY (message_id, sender_session_id, target_session_id)
-			);
-			CREATE TABLE IF NOT EXISTS live_held (
-				message_id TEXT PRIMARY KEY,
-				asker_session_id TEXT NOT NULL,
-				asker_return_address TEXT NOT NULL,
-				replier_session_id TEXT NOT NULL,
-				from_json TEXT NOT NULL,
-				message_json TEXT NOT NULL,
-				broker_instance TEXT NOT NULL,
-				held_at INTEGER NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS parked_targets (
-				owner_session_id TEXT NOT NULL,
-				child_name TEXT NOT NULL,
-				child_key TEXT NOT NULL,
-				target_session_id TEXT NOT NULL,
-				parked_at INTEGER NOT NULL,
-				PRIMARY KEY (owner_session_id, target_session_id)
-			);
-			CREATE TABLE IF NOT EXISTS released_askers (
-				asker_return_address TEXT PRIMARY KEY,
-				owner_session_id TEXT NOT NULL,
-				child_name TEXT NOT NULL,
-				kept_at INTEGER NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS id_handoffs (
-				identity TEXT PRIMARY KEY,
-				handoff TEXT NOT NULL,
-				session_id TEXT NOT NULL,
-				alias TEXT NOT NULL,
-				alias_token TEXT NOT NULL,
-				recovery TEXT NOT NULL,
-				at INTEGER NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS id_handoff_holder (
-				only INTEGER PRIMARY KEY CHECK (only = 1),
-				holder TEXT NOT NULL
-			);
-			CREATE TABLE IF NOT EXISTS held_messages (
-				message_id TEXT PRIMARY KEY,
-				asker_session_id TEXT NOT NULL,
-				asker_return_address TEXT NOT NULL,
-				replier_session_id TEXT NOT NULL,
-				from_json TEXT NOT NULL,
-				message_json TEXT NOT NULL,
-				held_at INTEGER NOT NULL
-			);
-		`);
-		// #4829: added later. A file from an older broker gets the column; an older broker ignores it.
-		const columns = this.statement("PRAGMA table_info(away_questions)").all();
-		if (!columns.some((column) => column.name === "target_return_address"))
-			this.database.exec("ALTER TABLE away_questions ADD COLUMN target_return_address TEXT NOT NULL DEFAULT ''");
-		// #4997: added later, the same way: whether an ask's peers were both top-level sessions, so it may move brokers.
-		for (const table of ["live_questions", "away_questions"]) {
-			const tableColumns = this.statement(`PRAGMA table_info(${table})`).all();
-			if (!tableColumns.some((column) => column.name === "movable"))
-				this.database.exec(`ALTER TABLE ${table} ADD COLUMN movable INTEGER NOT NULL DEFAULT 0`);
+		// One transaction: a file that lacks the schema gets it with one synced commit, and one that has it (as
+		// `prepareAwayAsksFile` leaves it) is only read.
+		this.database.exec("BEGIN");
+		try {
+			this.database.exec(AWAY_ASKS_SCHEMA);
+			for (const added of AWAY_ASKS_ADDED_COLUMNS) {
+				const columns = this.statement(`PRAGMA table_info(${added.table})`).all();
+				if (!columns.some((column) => column.name === added.column))
+					this.database.exec(`ALTER TABLE ${added.table} ADD COLUMN ${added.column} ${added.definition}`);
+			}
+			this.database.exec("COMMIT");
+		} catch (error) {
+			try {
+				this.database.exec("ROLLBACK");
+			} catch {
+				// SQLite already rolled the transaction back.
+			}
+			this.database.close();
+			throw error;
 		}
 		this.adoptLiveFromPreviousBrokers();
 		this.purge();
