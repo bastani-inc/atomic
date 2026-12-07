@@ -400,8 +400,24 @@ export interface PendingRestoreFiles {
  */
 export async function beginRestoreFiles(options: RestoreFilesOptions): Promise<PendingRestoreFiles> {
 	const started = performance.now();
+	// A generation that can't be one, or one storage doesn't hold, is refused before anything is saved.
+	const generation: unknown = options.generation;
+	if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message: `Restoring files needs \`generation\`, a whole number of 1 or more naming a saved version, not ${JSON.stringify(generation) ?? String(generation)}.`,
+			retryable: false,
+		});
+	}
 	assertInPlaceRestoreAvailable(resolve(options.cwd), options.generation);
 	const { cwd, config, stateDir, chain } = await resolveWorktree(options);
+	await assertGenerationStored({
+		config,
+		chain,
+		generation: options.generation,
+		env: options.env,
+		signal: options.signal,
+	});
 	options.onProgress?.({ phase: "saving-current" });
 	const beforeSave = await readTreeStamps(cwd, { signal: options.signal });
 	const previousGeneration = await options.saveCurrent();

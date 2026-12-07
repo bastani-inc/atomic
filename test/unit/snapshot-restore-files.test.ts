@@ -247,6 +247,7 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 		const wt = await realWorktreeWithTwoVersions(xfsRoot);
 		const shell = shellInside(wt.cwd);
 		writeFileSync(join(wt.cwd, "unsaved.txt"), "edited after the last save\n");
+		let saves = 0;
 		await assert.rejects(
 			restoreFilesInPlace({
 				cwd: wt.cwd,
@@ -254,12 +255,16 @@ describe("restoring an earlier version's files into a worktree that stays mounte
 				snapshots: wt.snapshots,
 				agentDir: wt.agentDir,
 				env: {},
-				saveCurrent: wt.save,
+				saveCurrent: async () => {
+					saves += 1;
+					return await wt.save();
+				},
 				saveResult: wt.save,
 			}),
 			(error: { code?: string }) => error.code === "generation-not-found",
 			"a version that doesn't exist is named first, before the programs in the way",
 		);
+		assert.equal(saves, 0, "a version storage doesn't hold is refused before the current files are saved");
 
 		await assert.rejects(
 			restoreFilesInPlace({
@@ -573,6 +578,31 @@ describe("a copy a killed restore left", () => {
 			);
 		},
 	);
+});
+
+describe("a restore of files asked for a generation that can't be one", () => {
+	test("is refused before anything is saved", async () => {
+		for (const generation of ["abc", 0, -1, 1.5, Number.NaN, null]) {
+			let saves = 0;
+			await assert.rejects(
+				restoreFilesInPlace({
+					cwd: join(tmpdir(), "atomic-restore-files-no-worktree"),
+					generation: generation as never,
+					agentDir: join(tmpdir(), "atomic-restore-files-no-agent"),
+					env: {},
+					saveCurrent: async () => {
+						saves += 1;
+						return 1;
+					},
+					saveResult: async () => 2,
+				}),
+				(error: { code?: string; message?: string }) =>
+					error.code === "invalid-setting" && /a whole number of 1 or more/u.test(error.message ?? ""),
+				String(generation),
+			);
+			assert.equal(saves, 0, String(generation));
+		}
+	});
 });
 
 describe("restoring files in place where it isn't available", () => {

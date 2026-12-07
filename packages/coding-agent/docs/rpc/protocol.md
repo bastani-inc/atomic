@@ -521,6 +521,8 @@ Restore a saved version's files into the session's worktree in place, while it s
 {"type": "restore_files", "generation": 3}
 ```
 
+`generation` is a whole number of 1 or more naming a saved version. Any other value is refused with `invalid-setting`, and a version that snapshot storage doesn't hold is refused with `generation-not-found`; both refusals come before Atomic saves anything.
+
 Response:
 
 ```json
