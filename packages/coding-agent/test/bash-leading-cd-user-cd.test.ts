@@ -80,7 +80,7 @@ function bashTool(cwd = sandbox) {
 		});
 		return `${result.stdout}${result.stderr}`;
 	};
-	return { run, seen, asWritten, dispose: () => files.dispose() };
+	return { run, seen, asWritten, prefix: () => setup?.prefix, dispose: () => files.dispose() };
 }
 
 describe.runIf(process.platform !== "win32")("a leading cd when the startup files define cd", () => {
@@ -190,8 +190,8 @@ describe.runIf(process.platform !== "win32")("a leading cd when the startup file
 		const output = await bash.run("cd sub && pwd");
 
 		assert.equal(output, `${join(sandbox, "sub")}\n`);
-		assert.ok(bash.seen.command.endsWith("\npwd"), bash.seen.command);
-		assert.ok(!bash.seen.command.includes("cd "), bash.seen.command);
+		// The startup files' line, then the command after its cd: nothing goes back to the starting folder.
+		assert.equal(bash.seen.command, `${bash.prefix()}\npwd`);
 		assert.equal(bash.seen.cwd, join(sandbox, "sub"));
 		await bash.dispose();
 	});
