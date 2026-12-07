@@ -1164,7 +1164,8 @@ describe("quiescing an image for a save", () => {
 	});
 
 	test("when the clone fails, a save that may detach saves the detached image, and any other save fails", async () => {
-		const { context, calls } = setup();
+		const { context: elsewhereContext, calls } = setup();
+		const context: SnapshotCheckpointContext = { ...elsewhereContext, format: "apfs-sparseimage" };
 		mkdirSync(context.mountPoint);
 		const cloneFails = {
 			checkpoint: true,
@@ -1220,6 +1221,62 @@ describe("quiescing an image for a save", () => {
 			otherImage.map((c) => c[0]),
 			["checkpoint"],
 		);
+
+		// Another controller's failed copy (other than `no-quick-copy`) fails even a save that may detach.
+		const elsewhere: Call[] = [];
+		await assert.rejects(
+			withQuiescedImage(
+				recorder(elsewhere, cloneFails),
+				elsewhereContext,
+				{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+				async () => "never",
+			),
+			/clone failed/u,
+		);
+		assert.deepEqual(
+			elsewhere.map((c) => c[0]),
+			["checkpoint"],
+		);
+	});
+
+	test("a session-end save that has to detach after a failed clone says why when the detach is refused", async () => {
+		const { context: elsewhereContext } = setup();
+		const context: SnapshotCheckpointContext = { ...elsewhereContext, format: "apfs-sparseimage" };
+		const calls: string[] = [];
+		const controller: SnapshotMountController = {
+			async mount() {
+				calls.push("mount");
+			},
+			async unmount() {
+				calls.push("unmount");
+				throw new SnapshotError({
+					code: "busy",
+					message: "Programs are using the folder: vim (pid 7).",
+					retryable: true,
+				});
+			},
+			async checkpoint() {
+				calls.push("checkpoint");
+				throw new Error("clonefile failed: ENOSPC");
+			},
+		};
+
+		await assert.rejects(
+			withQuiescedImage(
+				controller,
+				context,
+				{ releaseMount: false, keepMountedAfterSave: true, allowDetach: true },
+				async () => 0,
+			),
+			(error: unknown) => {
+				assert.ok(isSnapshotError(error));
+				assert.equal(error.code, "busy");
+				assert.match(error.message, /vim \(pid 7\)/u);
+				assert.match(error.message, /A save without detaching wasn't possible: clonefile failed: ENOSPC/u);
+				return true;
+			},
+		);
+		assert.deepEqual(calls, ["checkpoint", "unmount"]);
 	});
 
 	test.skipIf(!process.env.ATOMIC_BLOCKDIFF_XFS_DIR)(

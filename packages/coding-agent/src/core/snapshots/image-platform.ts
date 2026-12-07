@@ -3405,8 +3405,8 @@ export function isUnnamedHolderRefusal(error: unknown): boolean {
 }
 
 /**
- * `no-quick-copy` refusals of a controller's `checkpoint` after which only a save that may detach the worktree (the one
- * that ends a session) detaches it, as after any other failed checkpoint; a turn-end save fails instead. Other
+ * `no-quick-copy` refusals of the macOS controller's `checkpoint` after which only a save that may detach the worktree
+ * (the one that ends a session) detaches it, as after its other failed clones; a turn-end save fails instead. Other
  * `no-quick-copy` refusals (Windows without a shadow copy, a macOS folder that can't clone) detach as saves did before
  * such checkpoints. One here: a macOS worktree whose record doesn't identify its image.
  */
@@ -4653,8 +4653,9 @@ export interface QuiescedImageOutcome<T> {
  * - A save that keeps the worktree mounted, with the built-in macOS controller's `checkpoint` (a clone, where the
  *   image folder can clone files) or the Windows one's (a shadow copy, where Atomic runs elevated and the Volume Shadow
  *   Copy service is on): diffs that copy and never detaches the worktree. Where the controller can't copy
- *   (`no-quick-copy`), it saves as below. When the copy or its diff fails otherwise, or the macOS worktree's record
- *   doesn't identify its image, a save with `allowDetach` detaches, diffs and mounts again; any other save fails.
+ *   (`no-quick-copy`), it saves as below. With the macOS clone, when the clone or its diff fails otherwise, or the
+ *   worktree's record doesn't identify its image, a save with `allowDetach` detaches, diffs and mounts again; any
+ *   other save fails, as a Windows save does whose shadow copy fails for another reason.
  * - Otherwise (Windows without a shadow copy, macOS without clones): detaches, diffs, and mounts again. A VHDX image
  *   on a volume that block-clones (Windows ReFS, Dev Drive) is cloned right after the detach and mounted again before
  *   the diff, which reads the clone; the clone is deleted when `fn` ends or the mount fails. A clone that fails for any
@@ -4729,18 +4730,25 @@ export async function withQuiescedImage<T>(
 	} else if (typeof controller.checkpoint === "function") {
 		// The controller makes its own copy and pauses nothing here, so a stamp read first may only make a later
 		// restore treat the image as changed. A checkpoint that can't copy here (no-quick-copy) saves by detaching,
-		// unless it is one of `refusalsKeepingTheWorktree`. A save that may detach the worktree (the one that ends a
-		// session) also saves it by detaching when the copy or its diff fails otherwise; any other save fails, and
-		// publishes nothing. A folder that doesn't show the worktree's image is never detached.
+		// unless it is one of `refusalsKeepingTheWorktree`. With the macOS controller's clone, a save that may detach the
+		// worktree (the one that ends a session) also saves it by detaching when the clone, its checks or its diff fail
+		// otherwise, but never a folder that doesn't show the worktree's image. Any other failure fails the save, which
+		// publishes nothing.
 		const cleanImageStamp = await readBackingFileStamp(context.imagePath).catch(() => undefined);
 		let copied = true;
 		const value = await diffCheckpointCopy(controller, context, fn).catch((error: unknown) => {
 			const refusal = error instanceof SnapshotError ? error : undefined;
 			if (refusal?.code !== "no-quick-copy" || refusalsKeepingTheWorktree.has(refusal)) {
-				if (!options.allowDetach || refusal?.code === "not-mounted" || context.signal?.aborted) throw error;
+				const detachInstead =
+					context.format === "apfs-sparseimage" &&
+					options.allowDetach === true &&
+					refusal?.code !== "not-mounted" &&
+					!context.signal?.aborted;
+				if (!detachInstead) throw error;
 			}
 			copied = false;
-			noCopy = refusal;
+			// A refused detach says why the save couldn't copy the image instead.
+			noCopy = toQuiesceError(error);
 			return undefined;
 		});
 		if (copied) return { value: value as T, liveStillMounted: true, ...(cleanImageStamp ? { cleanImageStamp } : {}) };
