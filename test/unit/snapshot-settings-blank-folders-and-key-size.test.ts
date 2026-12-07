@@ -50,7 +50,23 @@ describe("the mount helper's image and slot folders", () => {
 });
 
 describe("a client-side encryption key given as bytes", () => {
-	it("is refused when it isn't 32 bytes, naming snapshots.encryption.key and the layer that set it", () => {
+	it("is accepted as 32 bytes, or as the hex or base64 text of a 32-byte key", () => {
+		const objectLayers = OBJECT_LAYERS.filter((layer) => layer.source !== "global" && layer.source !== "project");
+		const raw = Buffer.alloc(32, 7);
+		const keys = [
+			new Uint8Array(raw),
+			new TextEncoder().encode(raw.toString("base64")),
+			new TextEncoder().encode(` ${raw.toString("hex")}\n`),
+		];
+		for (const layer of objectLayers) {
+			for (const key of keys) {
+				const config = resolveSnapshotStorageConfig(layer.input({ encryption: { mode: "aes-256-gcm", key } }));
+				assert.equal(config.encryption?.mode, "aes-256-gcm", `${layer.source}: ${key.byteLength}-byte key`);
+			}
+		}
+	});
+
+	it("is refused when it is neither 32 bytes nor the text of a 32-byte key, naming snapshots.encryption.key and the layer that set it", () => {
 		const objectLayers = OBJECT_LAYERS.filter((layer) => layer.source !== "global" && layer.source !== "project");
 		for (const layer of objectLayers) {
 			for (const key of [new Uint8Array(16).fill(7), new Uint8Array(33).fill(7), new Uint8Array(0)]) {
