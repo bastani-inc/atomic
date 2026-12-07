@@ -586,7 +586,9 @@ const REQUEST_OVERHEAD_BYTES = 256 * 1024;
 
 /**
  * Bytes the chunks being decoded may hold together: each its zstd window and buffers, as {@link chunkDecodeBytes}
- * counts them. Decoding starts only once a chunk is downloaded, so it has its own budget and doesn't hold back requests.
+ * counts them. Decoding starts only once a chunk is downloaded, under this ceiling of its own rather than the requests'
+ * budget; the chunk keeps its place among the requests until it is decoded and checked, so decodes that wait for room
+ * hold back new downloads.
  */
 const MAX_DECODE_IN_FLIGHT_BYTES = 32 * 1024 * 1024;
 
