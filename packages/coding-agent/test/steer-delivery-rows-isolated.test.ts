@@ -15,6 +15,7 @@ import { bindOwnerTaskStore } from "../src/core/tasks/owner-store.js";
 import type { ExtensionFactory } from "../src/index.js";
 import { AgentViewSwitcher } from "../src/modes/interactive/agent-view/agent-view-switcher.ts";
 import { openRemoteAgentViewPort, type RemoteAgentViewPort } from "../src/modes/interactive/agent-view/remote-port.ts";
+import { SteeringQueueController } from "../src/modes/interactive/steering-queue-controller.ts";
 import { initTheme } from "../src/modes/interactive/theme/theme.ts";
 import { EngineCustomUiService } from "../src/modes/interactive-engine/engine-custom-ui.ts";
 import {
@@ -85,7 +86,11 @@ async function isolatedSubagent(child: Harness) {
 	/** Whether the engine drew the transcript since the microtasks queued by its last draw ran. */
 	let drewThisTurn = false;
 	let port: RemoteAgentViewPort | undefined;
+	/** The engine dies once its answer to a command of this type leaves it: nothing it sends afterwards reaches the host. */
+	let loseAfterAnswerTo: AgentViewRpcCommandBody["type"] | undefined;
+	let engineLost = false;
 	const deliver = (message: InteractiveEngineMessage) => {
+		if (engineLost) return;
 		if (message.type === "engine_agent_view_status") {
 			const rows = [...message.status.queued.steering, ...message.status.queued.followUp].join(",");
 			engineSteps.push(`${drewThisTurn ? "painted, then status" : "status"} ${rows}`);
@@ -133,6 +138,7 @@ async function isolatedSubagent(child: Harness) {
 		getGeneration: () => 1,
 		async requestAgentView<T>(command: AgentViewRpcCommandBody): Promise<T> {
 			const response = await handleAgentViewCommand(command, session);
+			if (command.type === loseAfterAnswerTo) engineLost = true;
 			if (!response.success) throw new Error(response.error);
 			return (response as { data?: unknown }).data as T;
 		},
@@ -171,10 +177,17 @@ async function isolatedSubagent(child: Harness) {
 		};
 	}
 	ui.screen();
+	if (port === undefined) throw new Error("the host shows no subagent");
 	return {
 		ui,
 		states,
 		engineSteps,
+		/** The host's port on the subagent. */
+		port,
+		/** Lose the engine the moment its answer to the next command of `type` leaves it. */
+		loseEngineAfterAnswerTo(type: AgentViewRpcCommandBody["type"]) {
+			loseAfterAnswerTo = type;
+		},
 		dispose: async () => {
 			uninstall();
 			unbind();
@@ -262,6 +275,77 @@ describe("a queued message the isolated engine's subagent takes", () => {
 				"status ",
 				view.engineSteps.join("\n"),
 			);
+
+			toolHold.release.resolve();
+			await turn;
+		} finally {
+			toolHold.release.resolve();
+			await view.dispose();
+			await child.cleanup();
+		}
+	});
+});
+
+describe("a message typed to the isolated engine's subagent while it works", () => {
+	test("comes back when the engine is lost the moment its answer leaves it, before it sends anything else", async () => {
+		const toolHold = createGate();
+		const child = await createHarness({ tools: [holdTool(toolHold)] });
+		child.setResponses(busyTurnResponses());
+		const view = await isolatedSubagent(child);
+		try {
+			const turn = child.session.prompt("first").catch(() => {});
+			await toolHold.entered.promise;
+			await waitFor("the subagent working on the host", () => view.port.status().busy);
+			// The host's prompt while it shows the subagent: one steering controller over the port, as `agentSteering` makes.
+			const steering = new SteeringQueueController(view.port.steering, {
+				held: () => [],
+				takeHeld: () => ({ messages: [], putBack: () => {} }),
+				changed: () => {},
+				requestRender: () => {},
+			});
+
+			view.loseEngineAfterAnswerTo("agent_view_prompt");
+			assert.deepEqual(await steering.submit("typed while it works", "auto"), { kind: "queued" });
+
+			// What the host gives back when the engine is lost (`attachLostAgentQueueNotices`): what the subagent listed, what
+			// it accepted unlisted, and what was still on its way.
+			steering.loseTarget();
+			assert.deepEqual(steering.recoverTarget(), ["typed while it works"]);
+
+			toolHold.release.resolve();
+			await turn;
+		} finally {
+			toolHold.release.resolve();
+			await view.dispose();
+			await child.cleanup();
+		}
+	});
+
+	test("taken back with Alt+Up, is not given back again when the engine is lost the moment that answer leaves it", async () => {
+		const toolHold = createGate();
+		const child = await createHarness({ tools: [holdTool(toolHold)] });
+		child.setResponses(busyTurnResponses());
+		const view = await isolatedSubagent(child);
+		try {
+			const turn = child.session.prompt("first").catch(() => {});
+			await toolHold.entered.promise;
+			await waitFor("the subagent working on the host", () => view.port.status().busy);
+			const steering = new SteeringQueueController(view.port.steering, {
+				held: () => [],
+				takeHeld: () => ({ messages: [], putBack: () => {} }),
+				changed: () => {},
+				requestRender: () => {},
+			});
+			assert.deepEqual(await steering.submit("typed while it works", "auto"), { kind: "queued" });
+			await waitFor("the message listed on the host", () =>
+				view.port.status().queued.steering.includes("typed while it works"),
+			);
+
+			view.loseEngineAfterAnswerTo("agent_view_clear_queue");
+			assert.deepEqual((await steering.restoreAll(() => ""))?.messages, ["typed while it works"]);
+
+			steering.loseTarget();
+			assert.equal(steering.recoverTarget(), undefined);
 
 			toolHold.release.resolve();
 			await turn;
