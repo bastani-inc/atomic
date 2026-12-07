@@ -390,7 +390,7 @@ The following stay as they were:
 
 A trim can't be undone. A `history://` search still finds what each trimmed result kept, but not what was removed.
 
-Trimming works on SQLite session stores. On PostgreSQL, and on JSONL and in-memory storage, the command refuses `--trim-tool-output` with exit code `2` and changes nothing.
+Trimming works on SQLite session stores. On PostgreSQL, and on JSONL and in-memory storage, the command refuses `--trim-tool-output` with exit code `3` and changes nothing.
 
 1. See what it would trim. A dry run changes nothing:
 

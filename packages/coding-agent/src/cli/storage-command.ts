@@ -171,7 +171,7 @@ Options:
   --trim-tool-output <days>
                         cleanup: also shorten tool results older than <days> days to their first and last
                         part; skips sessions in use and anything a live fork reads; can't be undone.
-                        SQLite stores only. Asks first on a terminal; elsewhere it needs --yes
+                        SQLite stores only. Asks first on a terminal; elsewhere it needs --yes.
   --yes                 cleanup --trim-tool-output: trim without asking
   --storage <json>      export, import, index, cleanup: use this storage instead of the one selected
                         here, given in the form of the \`storage\` setting, for example
@@ -370,6 +370,8 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 			throw new StorageCommandError(
 				`Usage: ${APP_NAME} storage cleanup [-n | --dry-run] [--trim-tool-output <days> [--yes]] [--json] [--storage <json> | --storage-file <path>]`,
 			);
+		if (yes && trimToolOutputDays === undefined)
+			throw new StorageCommandError("--yes applies only to --trim-tool-output, which asks before it trims.");
 		return {
 			kind: "cleanup",
 			dryRun,
@@ -1091,7 +1093,7 @@ async function cleanUpSessionStorage(
 		output.diagnostic(
 			`--trim-tool-output works on a SQLite session store; sessions here use ${"load" in selection ? "a session store a program supplies" : describeStorageSelection(selection)}. Nothing changed.`,
 		);
-		return output.finish(STORAGE_CLEANUP_EXIT_CODES.usage, { kind: "usage" });
+		return output.finish(STORAGE_CLEANUP_EXIT_CODES.refused, { kind: "refused" });
 	}
 	if ("load" in selection) {
 		output.report(

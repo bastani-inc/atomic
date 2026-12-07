@@ -258,6 +258,13 @@ describe("atomic storage cleanup --trim-tool-output", () => {
 		assert.match(accepted.out, /^Trimmed 2 tool results older than 90 days in 1 session/m);
 	});
 
+	test("refuses to trim a store that isn't a SQLite file, and changes nothing", async () => {
+		path = ":memory:";
+		const refused = await cleanup(["--trim-tool-output", "90", "--yes"]);
+		assert.equal(refused.code, 3);
+		assert.match(refused.err, /--trim-tool-output works on a SQLite session store; .* Nothing changed\./);
+	});
+
 	test("refuses without --yes where there is no terminal to ask on, and refuses a count of days that isn't whole", async () => {
 		await withStore((store) => saveSession(store, "old"));
 		const refused = await cleanup(["--trim-tool-output", "90"]);
@@ -268,6 +275,9 @@ describe("atomic storage cleanup --trim-tool-output", () => {
 			assert.equal(wrong.code, 2, days);
 			assert.match(wrong.err, /--trim-tool-output needs a whole number of days, 1 or more/);
 		}
+		const stray = await cleanup(["--yes"]);
+		assert.equal(stray.code, 2);
+		assert.match(stray.err, /--yes applies only to --trim-tool-output/);
 		const after = await cleanup(["--trim-tool-output", "90", "--yes", "--json"]);
 		assert.equal((JSON.parse(after.out) as { trimmedToolOutput: { results: number } }).trimmedToolOutput.results, 2);
 	});
