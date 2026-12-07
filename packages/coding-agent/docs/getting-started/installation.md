@@ -205,7 +205,7 @@ Installing with npm, pnpm, or Bun isn't recommended. If you installed Atomic thr
     </Tabs>
   </Step>
   <Step title="Verify the switch">
-    Open a new terminal and confirm that `atomic` resolves to the native launcher (`command -v atomic` on macOS, Linux, and WSL prints `~/.local/bin/atomic`; `Get-Command atomic` in Windows PowerShell prints `%LOCALAPPDATA%\atomic\bin\atomic.cmd`). Then run `atomic --version` and confirm that it prints the installed version number. Your settings and sessions in `~/.atomic/` stay in place.
+    Open a new terminal and confirm that `atomic` resolves to the native launcher—`command -v atomic` on macOS, Linux, and WSL prints `~/.local/bin/atomic` by default, and `(Get-Command atomic).Source` in Windows PowerShell prints `%LOCALAPPDATA%\atomic\bin\atomic.cmd` by default (or the launcher inside your custom `ATOMIC_BIN_DIR` / `ATOMIC_INSTALL_DIR` override). Then run `atomic --version` and confirm that it prints the installed version number. Your settings and sessions in `~/.atomic/` stay in place.
   </Step>
 </Steps>
 
