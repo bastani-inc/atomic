@@ -3267,7 +3267,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// The listing of the worktree the snapshot was taken from, read now that it runs again and recorded
 		// with the generation; it reads only file metadata, so it runs while the diff is split and uploaded.
 		const listingToRecord =
-			fixedAt !== undefined && liveStillMounted && !usesMountHelper && stagedCheckpoint === undefined
+			fixedAt !== undefined && liveStillMounted && !usesMountHelper
 				? readListingToRecord(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
 				: Promise.resolve(undefined);
 		if (releaseMount && "detachedForDiff" in quiescedOutcome && quiescedOutcome.detachedForDiff === true) {
