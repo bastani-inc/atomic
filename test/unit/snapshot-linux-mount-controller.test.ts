@@ -8,21 +8,27 @@ import {
 	mkdtempSync,
 	readdirSync,
 	readFileSync,
+	readlinkSync,
 	realpathSync,
 	rmSync,
 	statfsSync,
 	statSync,
 	symlinkSync,
+	truncateSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
+	assertImageHostRoom,
 	assertNoWorktreeWriteErrorSinceMount,
+	assertSaveRoom,
 	CONTAINER_MOUNT_FIX,
 	linuxMountBlocker,
+	loopBackingFile,
 	persistWorktreeWriteError,
+	withQuiescedImage,
 	worktreeWriteErrorDirs,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
@@ -67,6 +73,12 @@ const host = vi.hoisted(() => ({
 	loops: undefined as Record<string, string> | undefined,
 	/** The file behind every loop device looked up by device number, as if each folder showed the worktree's image. */
 	loopBacking: undefined as string | undefined,
+	/** Folders whose file system reports this much free space. */
+	freeBytes: new Map<string, number>(),
+	/** Folders whose file system reports this much in use. */
+	usedBytes: new Map<string, number>(),
+	/** Files that take this much room on disk. */
+	allocatedBytes: new Map<string, number>(),
 }));
 
 const waits = vi.hoisted(() => ({
@@ -116,9 +128,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		const st = await (actual.lstat as (...args: unknown[]) => Promise<import("node:fs").Stats>)(path, ...rest);
 		const owner = host.owners.get(String(path));
 		const mode = host.notPrivate.has(String(path)) ? { mode: st.mode | 0o077 } : undefined;
-		return owner === undefined && mode === undefined
+		const allocated = host.allocatedBytes.get(String(path));
+		const blocks = allocated === undefined ? undefined : { blocks: allocated / 512 };
+		return owner === undefined && mode === undefined && blocks === undefined
 			? st
-			: Object.assign(Object.create(Object.getPrototypeOf(st)), st, owner, mode);
+			: Object.assign(Object.create(Object.getPrototypeOf(st)), st, owner, mode, blocks);
 	}) as typeof actual.lstat;
 	const readFile = ((path: Parameters<typeof actual.readFile>[0], ...rest: unknown[]) =>
 		host.files.has(String(path))
@@ -132,7 +146,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 				: path === "/proc/self/status"
 					? Promise.resolve(host.status ?? "CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n")
 					: host.loops !== undefined && /^\/sys\/block\/[^/]+\/loop\/backing_file$/u.test(String(path))
-						? backingFile(String(path).split("/")[3]!)
+						? backingFile(String(path).split("/")[3]!).then((text) =>
+								rest[0] === "utf8" ? text : Buffer.from(text),
+							)
 						: path === "/proc/self/mountinfo" && host.mountinfo !== undefined
 							? Promise.resolve(
 									host.mountinfo +
@@ -161,7 +177,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		path === "/sys/block" && host.blockDevices !== undefined
 			? Promise.resolve([...host.blockDevices])
 			: (actual.readdir as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.readdir;
-	return { ...actual, chmod, lstat, readdir, readFile };
+	const statfs = (async (path: Parameters<typeof actual.statfs>[0], ...rest: unknown[]) => {
+		const real = await (actual.statfs as (...args: unknown[]) => Promise<import("node:fs").StatsFs>)(path, ...rest);
+		const free = host.freeBytes.get(String(path));
+		const used = host.usedBytes.get(String(path));
+		const blocks = 1 << 30;
+		return {
+			...real,
+			...(free === undefined ? {} : { bavail: Math.floor(free / Number(real.bsize)) }),
+			...(used === undefined ? {} : { blocks, bfree: blocks - used / Number(real.bsize) }),
+		};
+	}) as typeof actual.statfs;
+	return { ...actual, chmod, lstat, readdir, readFile, statfs };
 });
 
 /** A folder on a file system that makes quick (reflink) copies, as CI's XFS job sets; `undefined` elsewhere. */
@@ -169,7 +196,20 @@ const quickCopyRoot = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
 /** The installed mkfs.xfs, for the one test that needs what it really writes. */
 const realMkfsXfs = ["/usr/sbin/mkfs.xfs", "/sbin/mkfs.xfs", "/usr/bin/mkfs.xfs"].find((path) => existsSync(path));
 
-const TOOLS = ["sudo", "mount", "umount", "chown", "sh", "fuser", "lsof", "mkfs.xfs", "fsfreeze", "xfs_io", "sync"];
+const TOOLS = [
+	"sudo",
+	"mount",
+	"umount",
+	"chown",
+	"sh",
+	"fuser",
+	"lsof",
+	"mkfs.xfs",
+	"fsfreeze",
+	"xfs_io",
+	"sync",
+	"fstrim",
+];
 
 let fakes: FakeCommands;
 const tempDirs: string[] = [];
@@ -204,6 +244,9 @@ afterEach(() => {
 	host.noLoopControl = false;
 	host.blockDevices = undefined;
 	host.loops = undefined;
+	host.freeBytes.clear();
+	host.usedBytes.clear();
+	host.allocatedBytes.clear();
 	for (const holder of holders.splice(0)) holder.kill("SIGKILL");
 	for (const dir of tempDirs.splice(0).reverse()) {
 		try {
@@ -404,6 +447,20 @@ describe.skipIf(process.platform !== "linux")("unmounting a worktree with the bu
 		assert.match(unnamed.message, /Another process \(such as an open shell or running command\)/u);
 	});
 
+	test("names from lsof only a program listed under a process ID of digits alone", async () => {
+		const worktree = mountedWorktree();
+		fakes.respond("umount", { code: 32, stderr: `${BUSY}\n` });
+		fakes.respond("fuser", { code: 1 });
+		fakes.respond("lsof", { stdout: "cbefore-any-pid\np12x\ncafter-12x\npx12\ncafter-x12\np77\ncvim\n" });
+
+		const error = await rejection(createDefaultMountController("linux").unmount(context(worktree)));
+
+		assert.equal(
+			error.message,
+			`Cannot unmount "${worktree.mountPoint}" because it is busy. Active processes holding the mount: vim (pid 77). ${ADVICE}`,
+		);
+	});
+
 	test("refuses as busy, naming nobody, on a system without fuser or lsof", async () => {
 		const worktree = mountedWorktree();
 		fakes.respond("umount", { code: 32, stderr: `${BUSY}\n` });
@@ -567,6 +624,129 @@ describe.skipIf(process.platform !== "linux")("creating a worktree image with th
 		});
 		assert.deepEqual(readdirSync(join(dir, "images")), ["worktree.img"]);
 	});
+
+	test("closes the file it formats", async () => {
+		const dir = makeTempDir();
+		await createDefaultMountController("linux").createImage!({
+			imagePath: join(dir, "worktree.img"),
+			sizeBytes: 4 * 1024 * 1024,
+			format: "xfs-raw",
+		});
+		assert.deepEqual(openFilesIn(dir), []);
+	});
+});
+
+/** The files in `dir` (there now, or removed since) that this process has open. */
+function openFilesIn(dir: string): string[] {
+	return readdirSync("/proc/self/fd").flatMap((fd) => {
+		try {
+			const target = readlinkSync(join("/proc/self/fd", fd));
+			return target.startsWith(`${dir}/`) ? [target] : [];
+		} catch {
+			return [];
+		}
+	});
+}
+
+/** The controller of a fresh copy of the module, which checks this host again instead of using its last answers. */
+async function freshController() {
+	vi.resetModules();
+	const fresh = await import("../../packages/coding-agent/src/core/snapshots/image-platform.ts");
+	return fresh.createDefaultMountController("linux");
+}
+
+describe.skipIf(process.platform !== "linux")("formatting a new image with the mkfs.xfs this host has", () => {
+	/** What xfsprogs before 5.19 is given: it has no `nrext64` option, and its file systems have small extent counters. */
+	const BEFORE_5_19 = [
+		"-f",
+		"-q",
+		"-b",
+		"size=4096",
+		"-s",
+		"size=4096",
+		"-m",
+		"crc=1,finobt=1,reflink=1,rmapbt=0,bigtime=1,inobtcount=1",
+		"-i",
+		"sparse=1",
+		"-l",
+		"internal=1",
+	];
+
+	/** The options a fresh module formats with when `mkfs.xfs -V` prints `version`. */
+	async function formatOptions(version: string): Promise<string[]> {
+		fakes.clearCalls();
+		fakes.queue("mkfs.xfs", [{ stdout: version }]);
+		const dir = makeTempDir();
+		await (await freshController()).createImage!({
+			imagePath: join(dir, "worktree.img"),
+			sizeBytes: 4 * 1024 * 1024,
+			format: "xfs-raw",
+		});
+		const [check, format] = fakes.callsTo("mkfs.xfs");
+		assert.deepEqual(check, ["-V"]);
+		return format!.slice(0, -1);
+	}
+
+	test("before xfsprogs 5.19, leaves out the option it doesn't know, however its version is spaced", async () => {
+		assert.deepEqual(await formatOptions("mkfs.xfs version  5.18.0\n"), BEFORE_5_19);
+	});
+
+	test("from xfsprogs 5.19 on, versions 10 and later too, asks for the small extent counters older kernels read", async () => {
+		for (const version of ["mkfs.xfs version 5.19.0\n", "mkfs.xfs version 10.1.0\n"]) {
+			assert.deepEqual(
+				await formatOptions(version),
+				[
+					"-f",
+					"-q",
+					"-b",
+					"size=4096",
+					"-s",
+					"size=4096",
+					"-m",
+					"crc=1,finobt=1,reflink=1,rmapbt=0,bigtime=1,inobtcount=1",
+					"-i",
+					"sparse=1,nrext64=0",
+					"-l",
+					"internal=1",
+				],
+				version,
+			);
+		}
+	});
+
+	/** Starts making an image in a new folder with a fresh module, and stops it once mkfs.xfs has run `runs` times. */
+	async function stopAfter(runs: number): Promise<{ readonly error: Error; readonly dir: string }> {
+		const dir = makeTempDir();
+		const stop = new AbortController();
+		const making = rejection(
+			(await freshController()).createImage!({
+				imagePath: join(dir, "worktree.img"),
+				sizeBytes: 4 * 1024 * 1024,
+				format: "xfs-raw",
+				signal: stop.signal,
+			}),
+		);
+		await vi.waitFor(() => assert.equal(fakes.callsTo("mkfs.xfs").length, runs), { timeout: 10_000, interval: 20 });
+		stop.abort(new Error("stopped by the test"));
+		return { error: await making, dir };
+	}
+
+	test("a stop while it reads mkfs.xfs's version stops at once, and nothing is formatted", {
+		timeout: 20_000,
+	}, async () => {
+		fakes.queue("mkfs.xfs", [{ sleepSeconds: 30 }]);
+		const { error, dir } = await stopAfter(1);
+		assert.equal(error.message, "stopped by the test");
+		assert.deepEqual(fakes.callsTo("mkfs.xfs"), [["-V"]]);
+		assert.deepEqual(readdirSync(dir), []);
+	});
+
+	test("a stop while mkfs.xfs formats stops it at once, and leaves nothing behind", { timeout: 20_000 }, async () => {
+		fakes.queue("mkfs.xfs", [{ stdout: "mkfs.xfs version 6.5.0\n" }, { sleepSeconds: 30 }]);
+		const { error, dir } = await stopAfter(2);
+		assert.equal(error.message, "stopped by the test");
+		assert.deepEqual(readdirSync(dir), []);
+	});
 });
 
 /**
@@ -637,6 +817,7 @@ describe.skipIf(process.platform !== "linux")("checkpointing a worktree with the
 			const checkpoint = checkpointedWorktree(noQuickCopyRoot);
 			const error = await rejection(createDefaultMountController("linux").checkpoint!(checkpoint));
 			assert.ok(!isSnapshotError(error) || error.code !== "busy", String(error));
+			assert.equal((error as NodeJS.ErrnoException).syscall, "copyfile", "the quick copy's own error");
 			const freezes = fakes.callsTo("fsfreeze").map(([flag]) => flag);
 			assert.deepEqual(freezes, ["--freeze", "--unfreeze"]);
 			assert.deepEqual(fakes.callsTo("mount"), []);
@@ -723,6 +904,107 @@ describe.skipIf(process.platform !== "linux")("checkpointing a worktree with the
 	test("releasing nothing is fine", async () => {
 		await createDefaultMountController("linux").release!({});
 	});
+
+	test("a worktree another save keeps paused is refused as busy, with how to resume it", async () => {
+		const checkpoint = checkpointedWorktree();
+		fakes.respond("fsfreeze", {
+			code: 1,
+			stderr: "fsfreeze: /proc/1/fd/3: freeze failed: Device or resource busy\n",
+		});
+
+		const error = await rejection(createDefaultMountController("linux").freeze!(checkpoint));
+
+		assert.ok(isSnapshotError(error), String(error));
+		assert.equal(error.code, "busy");
+		assert.equal(error.retryable, true);
+		assert.equal(
+			error.message,
+			`The worktree at "${checkpoint.mountPoint}" is already paused, so this save can't pause it: another save may be running, or one stopped while it was paused. If no save is running, run \`sudo fsfreeze --unfreeze ${quoteShellWord(checkpoint.mountPoint)}\` to resume writes, then save again.`,
+		);
+		assert.match(String((error.cause as Error | undefined)?.message), /Device or resource busy/u);
+	});
+
+	test("a pause that fails for another reason reports fsfreeze's words", async () => {
+		const checkpoint = checkpointedWorktree();
+		fakes.respond("fsfreeze", { code: 1, stderr: "fsfreeze: freeze failed: Operation not supported\n" });
+
+		const error = await rejection(createDefaultMountController("linux").freeze!(checkpoint));
+
+		assert.ok(error.message.startsWith(`Failed to freeze "${checkpoint.mountPoint}": `), error.message);
+		assert.match(error.message, /fsfreeze: freeze failed: Operation not supported/u);
+		assert.match(String((error.cause as Error | undefined)?.message), /Operation not supported/u);
+	});
+
+	test("a pause that is stopped while fsfreeze runs reports the stop", { timeout: 20_000 }, async () => {
+		const checkpoint = checkpointedWorktree();
+		fakes.respond("fsfreeze", { sleepSeconds: 30 });
+		const stop = new AbortController();
+		const pausing = rejection(createDefaultMountController("linux").freeze!({ ...checkpoint, signal: stop.signal }));
+		await vi.waitFor(() => assert.equal(fakes.callsTo("fsfreeze").length, 1), { timeout: 10_000, interval: 20 });
+		stop.abort(new Error("stopped by the test"));
+
+		assert.equal((await pausing).message, "stopped by the test");
+	});
+
+	test("resuming a worktree it didn't pause names the folder, and says how when that fails", async () => {
+		const checkpoint = checkpointedWorktree();
+		const controller = createDefaultMountController("linux");
+		await controller.freeze!(checkpoint);
+		await controller.thaw!(checkpoint);
+		fakes.respond("fsfreeze", { code: 1, stderr: "fsfreeze: cannot unfreeze\n" });
+
+		const error = await rejection(controller.thaw!(checkpoint));
+
+		const guardRoot = fakes.callsTo("fsfreeze")[0]![1];
+		assert.deepEqual(fakes.callsTo("fsfreeze"), [
+			["--freeze", guardRoot],
+			["--unfreeze", guardRoot],
+			["--unfreeze", checkpoint.mountPoint],
+			["--unfreeze", checkpoint.mountPoint],
+		]);
+		assert.ok(isSnapshotError(error), String(error));
+		assert.equal(error.code, "io");
+		assert.equal(error.retryable, false);
+		assert.equal(
+			error.message,
+			`The worktree at "${checkpoint.mountPoint}" may still be paused: unfreezing it failed (Failed to unfreeze "${checkpoint.mountPoint}": fsfreeze: cannot unfreeze). Run \`sudo fsfreeze --unfreeze ${checkpoint.mountPoint}\` to resume writes.`,
+		);
+	});
+});
+
+describe.skipIf(process.platform !== "linux")("trimming a worktree before a save that keeps it mounted", () => {
+	const MiB = 1024 * 1024;
+
+	/**
+	 * The fstrim runs of a save that keeps the worktree mounted, where its image takes `imageBytes` on disk and its file
+	 * system uses `usedBytes`. Its folder can't make quick copies, so the save is refused right after it trims.
+	 */
+	async function trimsOfSave(imageBytes: number, usedBytes: number): Promise<string[][]> {
+		fakes.clearCalls();
+		const checkpoint = checkpointedWorktree(noQuickCopyRoot);
+		host.allocatedBytes.set(checkpoint.imagePath, imageBytes);
+		host.usedBytes.set(checkpoint.mountPoint, usedBytes);
+		const error = await rejection(
+			withQuiescedImage(
+				createDefaultMountController("linux"),
+				checkpoint,
+				{ releaseMount: false, keepMountedAfterSave: true },
+				async () => 1,
+			),
+		);
+		assert.equal(error.code, "no-quick-copy", String(error));
+		return fakes.callsTo("fstrim");
+	}
+
+	test.skipIf(noQuickCopyRoot === undefined)(
+		"trims first only when the image takes 256 MiB or more beyond what its file system uses",
+		async () => {
+			assert.deepEqual(await trimsOfSave(300 * MiB + 256 * MiB - 4096, 300 * MiB), [], "less than 256 MiB of waste");
+			const trims = await trimsOfSave(300 * MiB + 256 * MiB, 300 * MiB);
+			assert.equal(trims.length, 1, "256 MiB of waste");
+			assert.match(trims[0]![0]!, /^\/proc\/\d+\/fd\/\d+$/u);
+		},
+	);
 });
 
 describe.skipIf(process.platform !== "linux")("flushing a worktree's writes before a checkpoint", () => {
@@ -756,6 +1038,24 @@ describe.skipIf(process.platform !== "linux")("flushing a worktree's writes befo
 		assert.deepEqual(Object.keys(record).sort(), ["at", "detail", "mountId", "version"]);
 		assert.equal(record.mountId, "377");
 		assert.equal(record.detail, `sync: error syncing '${checkpoint.mountPoint}': Input/output error`);
+	});
+
+	test("a write error on a worktree the mount table doesn't list, or that can't be read, is kept with an unknown mount", async () => {
+		vi.stubEnv("XDG_RUNTIME_DIR", "");
+		for (const unreadable of [false, true]) {
+			const checkpoint = checkpointedWorktree();
+			fakes.respond("sync", { code: 1, stderr: "sync: error syncing: Input/output error\n" });
+			host.notPrivate.add(dirname(worktreeWriteErrorDirs(checkpoint.imagePath)[0]!));
+			host.mountinfo = "21 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n";
+			if (unreadable) host.absent.add("/proc/self/mountinfo");
+
+			const error = await rejection(createDefaultMountController("linux").checkpoint!(checkpoint));
+
+			assert.ok(isSnapshotError(error) && error.code === "corrupt", String(error));
+			const folder = join(dirname(checkpoint.imagePath), ".atomic-write-errors");
+			const record = JSON.parse(readFileSync(join(folder, readdirSync(folder)[0]!), "utf8"));
+			assert.equal(record.mountId, "unknown", `mount table unreadable: ${unreadable}`);
+		}
 	});
 
 	test("records only the first line of what sync printed, past blank lines, on standard error or else standard output", async () => {
@@ -1014,6 +1314,15 @@ describe.skipIf(process.platform !== "linux")("what the Linux controller reads f
 		host.blockDevices = ["loop0"];
 		assert.deepEqual(await controller.attachedDevices!(viaLink), ["/dev/loop0"]);
 	});
+
+	test("finds the image on a loop device with a number of more than one digit", async () => {
+		const dir = makeTempDir();
+		const imagePath = join(dir, "worktree.img");
+		writeFileSync(imagePath, "");
+		host.blockDevices = ["loop12"];
+		host.loops = { loop12: `${imagePath}\n` };
+		assert.deepEqual(await createDefaultMountController("linux").attachedDevices!(imagePath), ["/dev/loop12"]);
+	});
 });
 
 describe.skipIf(process.platform !== "linux")("telling whether this process can mount images", () => {
@@ -1069,6 +1378,101 @@ describe.skipIf(process.platform !== "linux")("keeping a worktree's write errors
 		assert.equal(await persistWorktreeWriteError(join(dir, "worktree.img"), record, dirs), true);
 		assert.equal(statSync(dirs[0]!).mode & 0o777, 0o700);
 		assert.equal(readdirSync(dirs[0]!).length, 1);
+		assert.equal(
+			statSync(join(dirs[0]!, readdirSync(dirs[0]!)[0]!)).mode & 0o777,
+			0o600,
+			"the record is private too",
+		);
+	});
+
+	test("keeps records in shared memory, in the runtime folder when there is one, and beside the image", () => {
+		const uid = String(process.getuid!());
+		vi.stubEnv("XDG_RUNTIME_DIR", "");
+		assert.deepEqual(worktreeWriteErrorDirs("/images/worktree.img"), [
+			`/dev/shm/atomic-${uid}/worktree-write-errors`,
+			"/images/.atomic-write-errors",
+		]);
+		vi.stubEnv("XDG_RUNTIME_DIR", "/run/user/1000");
+		assert.deepEqual(worktreeWriteErrorDirs("/images/worktree.img"), [
+			`/dev/shm/atomic-${uid}/worktree-write-errors`,
+			"/run/user/1000/atomic/worktree-write-errors",
+			"/images/.atomic-write-errors",
+		]);
+	});
+
+	test("a write error refuses the save with how to unmount the worktree and mount it again, on its chain when it has one", async () => {
+		const dir = makeTempDir();
+		const imagePath = join(dir, "worktree.img");
+		const mountPoint = join(dir, "wt");
+		const records = join(dir, "records");
+		const record = {
+			version: 1 as const,
+			mountId: "unknown",
+			at: "2026-12-05T00:00:00Z",
+			detail: "sync: error syncing: Input/output error",
+		};
+		assert.equal(await persistWorktreeWriteError(imagePath, record, [records]), true);
+		const refusal = async (chain?: string) =>
+			await rejection(assertNoWorktreeWriteErrorSinceMount(imagePath, mountPoint, [records], chain));
+		const said = (restore: string) =>
+			`Writes to the worktree at "${mountPoint}" failed (sync: error syncing: Input/output error, 2026-12-05T00:00:00Z), ` +
+			"usually because the disk holding its image was full, so files changed since then may be incomplete. Atomic doesn't " +
+			"save it while this mount is in use. Free up disk space, close programs that use the worktree, and unmount it " +
+			`(\`sudo umount ${mountPoint}\`). Then mount it again with \`${restore} --into ${mountPoint}\` and \`cd ${mountPoint}\` ` +
+			`to save what the disk really holds, or discard the changes since the last save with \`${restore} --force --into ${mountPoint}\`.`;
+
+		const error = await refusal();
+		assert.ok(isSnapshotError(error) && error.code === "corrupt" && !error.retryable, String(error));
+		assert.equal(error.message, said(`cd ${dir} && atomic snapshots restore`));
+		assert.equal((await refusal("wt-chain")).message, said(`cd ${dir} && atomic snapshots restore --chain wt-chain`));
+	});
+
+	test("off Linux, a save isn't refused for a write error kept for the image", async () => {
+		const dir = makeTempDir();
+		const imagePath = join(dir, "worktree.img");
+		const records = join(dir, "records");
+		const record = { version: 1 as const, mountId: "unknown", at: "2026-12-05T00:00:00Z", detail: "EIO" };
+		assert.equal(await persistWorktreeWriteError(imagePath, record, [records]), true);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+		try {
+			await assertNoWorktreeWriteErrorSinceMount(imagePath, join(dir, "wt"), [records]);
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+		}
+		assert.equal(readdirSync(records).length, 1, "the record is left alone");
+	});
+
+	test("keeps no record through a link in place of its folder", async () => {
+		const dir = makeTempDir();
+		const elsewhere = join(dir, "elsewhere");
+		mkdirSync(elsewhere, { mode: 0o700 });
+		mkdirSync(join(dir, "parent"), { mode: 0o700 });
+		symlinkSync(elsewhere, join(dir, "parent", "records"));
+		const record = { version: 1 as const, mountId: "377", at: "2026-12-05T00:00:00Z", detail: "EIO" };
+
+		assert.equal(
+			await persistWorktreeWriteError(join(dir, "worktree.img"), record, [join(dir, "parent", "records")]),
+			false,
+		);
+		assert.deepEqual(readdirSync(elsewhere), []);
+	});
+
+	test("a record that can't be put in place in one folder leaves nothing there, and is kept in the next", async () => {
+		const dir = makeTempDir();
+		const imagePath = join(dir, "worktree.img");
+		const [first, second] = [join(dir, "first"), join(dir, "second")];
+		const record = { version: 1 as const, mountId: "377", at: "2026-12-05T00:00:00Z", detail: "EIO" };
+		assert.equal(await persistWorktreeWriteError(imagePath, record, [first]), true);
+		const name = readdirSync(first)[0]!;
+		// A folder that isn't empty where the record goes, so it can't replace it.
+		rmSync(join(first, name));
+		mkdirSync(join(first, name, "in-the-way"), { recursive: true });
+
+		assert.equal(await persistWorktreeWriteError(imagePath, record, [first, second]), true);
+
+		assert.deepEqual(readdirSync(first), [name]);
+		assert.deepEqual(readdirSync(second), [name]);
 	});
 
 	test("keeps no record where the folder is a file, or belongs to another account", async () => {
@@ -1121,13 +1525,6 @@ describe.skipIf(process.platform !== "linux")("keeping a worktree's write errors
 describe.skipIf(process.platform !== "linux")(
 	"refusing, before anything is made, a host that can't mount images",
 	() => {
-		/** The controller of a fresh copy of the module, which checks this host again instead of using its last answer. */
-		async function freshController() {
-			vi.resetModules();
-			const fresh = await import("../../packages/coding-agent/src/core/snapshots/image-platform.ts");
-			return fresh.createDefaultMountController("linux");
-		}
-
 		async function refusalOfCreate(controller: Awaited<ReturnType<typeof freshController>>): Promise<string> {
 			const dir = makeTempDir();
 			const error = await rejection(
@@ -1182,11 +1579,57 @@ describe.skipIf(process.platform !== "linux")(
 				);
 			});
 		});
+
+		test("a user sudo won't run commands for without a password is refused the same way", async () => {
+			writeFileSync(join(fakes.dir, "sudo"), "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n");
+			assert.equal(
+				await refusalOfCreate(await freshController()),
+				"Linux disk-image mount requires root privileges (or CAP_SYS_ADMIN). Run with sudo, configure snapshots.mountHelper, or supply a custom mountController hook.",
+			);
+		});
+
+		test("as root, mounts without sudo", async () => {
+			vi.spyOn(process, "getuid").mockReturnValue(0);
+			vi.spyOn(process, "getgid").mockReturnValue(0);
+			rmSync(join(fakes.dir, "sudo"));
+			const worktree = mountedWorktree();
+			await withOnlyFakesOnPath(async () => {
+				await (await freshController()).mount(context(worktree));
+			});
+			assert.deepEqual(fakes.callsTo("mount"), [
+				["-o", "loop,nouuid,nosuid,nodev,noatime", worktree.imagePath, worktree.mountPoint],
+			]);
+		});
+
+		test("looks for sudo once, and a sudo installed afterwards is used only once Atomic restarts", async () => {
+			const worktree = mountedWorktree();
+			const controller = await freshController();
+			const fakeSudo = readFileSync(join(fakes.dir, "sudo"));
+			rmSync(join(fakes.dir, "sudo"));
+			await withOnlyFakesOnPath(async () => {
+				const refusal = await rejection(controller.unmount(context(worktree)));
+				assert.equal(refusal.code, "privileges");
+				assert.equal(refusal.retryable, false);
+				assert.equal(
+					refusal.message,
+					`Linux disk-image unmount "${worktree.mountPoint}" requires root privileges (or CAP_SYS_ADMIN). Run with sudo, configure snapshots.mountHelper, or supply a custom mountController hook.`,
+				);
+
+				writeFileSync(join(fakes.dir, "sudo"), fakeSudo, { mode: 0o755 });
+				assert.equal((await rejection(controller.unmount(context(worktree)))).message, refusal.message);
+			});
+			assert.deepEqual(fakes.callsTo("umount"), []);
+		});
 	},
 );
 
 describe.skipIf(process.platform !== "linux")("a loop mount a container's setup refuses", () => {
-	const flags = `${CONTAINER_MOUNT_FIX}`;
+	// The words a person reads to fix the container, written out rather than taken from the code.
+	const flags =
+		"Run the container with --privileged, or with --cap-add SYS_ADMIN --device /dev/loop-control " +
+		"--device /dev/loop0 --device /dev/loop1 --device /dev/loop2 --device /dev/loop3 --device /dev/loop4 " +
+		"--device /dev/loop5 --device /dev/loop6 --device /dev/loop7 --security-opt apparmor=unconfined; " +
+		"or set snapshots.mountHelper to a helper on the host that mounts the images.";
 	const permissionDenied = "mount: /wt: mount failed: Unknown error 5005.";
 
 	async function mountFailure(detail: string): Promise<Error & { code?: string }> {
@@ -1232,9 +1675,137 @@ describe.skipIf(process.platform !== "linux")("a loop mount a container's setup 
 			assert.equal((await mountFailure(permissionDenied)).code, "io", label);
 		}
 	});
+
+	test("a read-only refusal of any loop device is the AppArmor refusal, even where no profile can be read", async () => {
+		vi.stubEnv("container", "docker");
+		host.absent.add("/proc/self/attr/apparmor/current");
+		host.absent.add("/proc/self/attr/current");
+		const readOnly = "mount: /wt: cannot mount /dev/loop12 read-only.";
+		assert.equal(
+			(await mountFailure(readOnly)).message,
+			`This container's AppArmor profile blocks mounts, so mount was refused the worktree image (${readOnly}); Docker's default profile does this even with --cap-add SYS_ADMIN. ${flags}`,
+		);
+	});
+
+	test("quotes the first line of mount's error, without the spaces after it", async () => {
+		vi.stubEnv("container", "docker");
+		const refusal = await mountFailure(
+			"mount: /wt: failed to setup loop device for /images/worktree.img.  \nmount: more about it",
+		);
+		assert.equal(refusal.code, "privileges");
+		assert.ok(
+			refusal.message.includes("(mount: /wt: failed to setup loop device for /images/worktree.img.)"),
+			refusal.message,
+		);
+	});
+
+	test("only mount's own errors are read as a container's refusal: another command's failure is reported as it is", async () => {
+		vi.stubEnv("container", "docker");
+		host.files.set("/proc/self/attr/apparmor/current", "docker-default (enforce)\n");
+		const worktree = mountedWorktree();
+		fakes.respond("umount", { code: 32, stderr: "umount: /wt: not mounted.\n" });
+
+		const error = await rejection(createDefaultMountController("linux").unmount(context(worktree)));
+
+		assert.equal(error.message, `Failed to unmount "${worktree.mountPoint}": umount: /wt: not mounted.`);
+	});
 });
 
 /** `text` with the characters a regular expression gives meaning escaped. */
 function regexpText(text: string): string {
 	return text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 }
+
+describe.skipIf(process.platform !== "linux")("the disk behind an image folder that is itself a file", () => {
+	/** A folder whose file system is loop device 9, backed by `backing` (a file in another temporary folder). */
+	function loopBackedFolder(backing = "disk.img"): { readonly folder: string; readonly backingFile: string } {
+		const folder = makeTempDir();
+		const outside = makeTempDir();
+		const backingFile = join(outside, backing);
+		writeFileSync(backingFile, "");
+		host.mountinfo = `21 1 8:1 / / rw - ext4 /dev/sda1 rw\n500 21 7:9 / ${folder} rw - xfs /dev/loop9 rw\n`;
+		host.loops = { loop9: `${backingFile}\n` };
+		// The disk holding the file has less room than the folder's own file system shows.
+		host.freeBytes.set(outside, 1024 * 1024);
+		return { folder, backingFile };
+	}
+
+	test("is the loop device's backing file, read as text and trimmed, and none for an empty one or another device", async () => {
+		const { folder, backingFile } = loopBackedFolder();
+		assert.equal(await loopBackingFile(join(folder, "images")), backingFile);
+		host.loops = { loop9: "\n" };
+		assert.equal(await loopBackingFile(folder), undefined);
+		host.loops = { loop8: `${backingFile}\n` };
+		assert.equal(await loopBackingFile(folder), undefined);
+	});
+
+	test("refuses an image its disk can't hold, naming that disk and the file the folder is stored in", async () => {
+		const { folder, backingFile } = loopBackedFolder();
+
+		const error = await rejection(assertImageHostRoom(folder, 2 ** 50));
+
+		assert.ok(isSnapshotError(error), String(error));
+		assert.equal(error.code, "image-too-large");
+		assert.equal(error.retryable, false);
+		assert.match(
+			error.message,
+			new RegExp(
+				`^Not enough free disk space for a 1048576 GiB worktree image in "${regexpText(folder)}": that folder is stored in the file "${regexpText(backingFile)}", and the disk holding it \\("${regexpText(dirname(backingFile))}"\\) needs .+ free \\(the image's full size plus 1 GiB spare\\), and .+ is free\\. When that disk fills up, the worktree's writes are lost without an error\\. Free up space on that disk, or set snapshots\\.imageDir to a folder on a disk with room\\.$`,
+				"u",
+			),
+		);
+	});
+
+	test("refuses a save whose writes its disk can't hold, naming that disk and the file", async () => {
+		const { folder, backingFile } = loopBackedFolder();
+		const image = join(folder, "worktree.img");
+		writeFileSync(image, "");
+		truncateSync(image, 2 ** 50);
+
+		const error = await rejection(assertSaveRoom(image, 2 ** 50, "linux"));
+
+		assert.ok(isSnapshotError(error), String(error));
+		assert.equal(error.code, "no-space");
+		assert.equal(error.retryable, false);
+		assert.match(
+			error.message,
+			new RegExp(
+				`^Not enough free disk space to save the worktree image "${regexpText(image)}": its folder is stored in the file "${regexpText(backingFile)}", and a save needs .+ free on the disk holding it \\("${regexpText(dirname(backingFile))}"\\) \\(what it may write, up to the image's used size and snapshots\\.maxDiffBytes, plus 1 GiB spare\\), and .+ is free\\. Nothing was saved\\. When that disk fills up, the worktree's writes are lost without an error\\. Free up space on that disk\\.$`,
+				"u",
+			),
+		);
+	});
+});
+
+describe("the disk an image folder is on", () => {
+	test("refuses an image it can't hold, with what it needs and has", async () => {
+		const folder = makeTempDir();
+
+		const error = await rejection(assertImageHostRoom(folder, 2 ** 50));
+
+		assert.ok(isSnapshotError(error), String(error));
+		assert.equal(error.code, "image-too-large");
+		assert.equal(error.retryable, false);
+		assert.match(
+			error.message,
+			/^Not enough free disk space for a 1048576 GiB worktree image in ".+": it needs .+ free \(the image's full size plus 1 GiB spare\), and .+ is free\. The image takes disk space as the worktree fills, and a full disk stops the worktree's writes\. Free up space on that disk, or set snapshots\.imageDir to a folder on a disk with room\.$/u,
+		);
+	});
+
+	test("refuses, on macOS, a save whose writes it can't hold, before detaching anything", async () => {
+		const folder = makeTempDir();
+		const image = join(folder, "worktree.sparseimage");
+		writeFileSync(image, "");
+		truncateSync(image, 2 ** 50);
+
+		const error = await rejection(assertSaveRoom(image, 2 ** 50, "darwin"));
+
+		assert.ok(isSnapshotError(error), String(error));
+		assert.equal(error.code, "no-space");
+		assert.equal(error.retryable, false);
+		assert.match(
+			error.message,
+			/^Not enough free disk space to save the worktree image ".+": a save needs .+ free in ".+" \(what it may write, up to the image's used size and snapshots\.maxDiffBytes, plus 1 GiB spare\), and .+ is free\. Nothing was saved or detached\. Free up space on that disk, or set snapshots\.imageDir to a folder on a disk with room\.$/u,
+		);
+	});
+});

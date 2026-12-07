@@ -32,6 +32,7 @@ import {
 	noQuickCopyStatusNote,
 	quoteShellWord,
 	sessionProcessIds,
+	volumeMountFolder,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	type BackingFileStatStamp,
@@ -112,6 +113,13 @@ describe("platform image formats", () => {
 			() => createDefaultMountController("aix"),
 			snapshotErrorWith("os-mismatch", 'No disk-image mount controller available for platform "aix".'),
 		);
+		for (const refuse of [() => platformImageFormat("freebsd"), () => createDefaultMountController("aix")]) {
+			assert.throws(
+				refuse,
+				(error) => isSnapshotError(error) && error.retryable === false,
+				"not something to retry",
+			);
+		}
 	});
 
 	test("reports turn-end snapshot support by OS, controller, helper and quick-copy ability", () => {
@@ -264,8 +272,8 @@ describe("running helper commands", () => {
 	test("turns a command that isn't installed into missing-tool, and one that can't start into an io error", async () => {
 		await assert.rejects(
 			runCommandAsync(node, ["-e", ""], { cwd: join(makeTempDir(), "gone") }),
-			snapshotErrorWith("io", /^Failed to execute ".*": /u),
-			"a folder to run in that doesn't exist isn't a missing tool",
+			(error) => snapshotErrorWith("io", /^Failed to execute ".*": /u)(error) && !(error as SnapshotError).retryable,
+			"a folder to run in that doesn't exist isn't a missing tool, and isn't something to retry",
 		);
 		await assert.rejects(
 			runCommandAsync("atomic-command-that-does-not-exist", ["x"]),
@@ -1626,7 +1634,7 @@ describe("letting the shells that started Atomic go when a session's last save d
 
 	test("the processes that started this one come nearest first and never include it", async () => {
 		const ancestors = await ancestorProcessIds();
-		assert.ok(ancestors.length > 0, "a test runner has a parent");
+		assert.ok(ancestors.length >= 2, "a test runner has a parent, and that one has its own");
 		assert.equal(ancestors[0], process.ppid);
 		assert.equal(ancestors.includes(process.pid), false);
 		assert.equal(new Set(ancestors).size, ancestors.length);
@@ -1695,6 +1703,15 @@ describe("letting the shells that started Atomic go when a session's last save d
 			"vim (pid 4100)",
 			"unknown",
 		]);
+		// A program can give itself a name that looks like an entry: only the process ID at the end counts.
+		assert.deepEqual(holdersOutside(["vim (pid 3748) (pid 5000)"], [3748]), ["vim (pid 3748) (pid 5000)"]);
+	});
+});
+
+describe("the folder a volume is mounted at", () => {
+	test("is the root for the root, and none for a path that can't be read", async () => {
+		assert.equal(await volumeMountFolder(join(makeTempDir(), "missing")), undefined);
+		if (process.platform !== "win32") assert.equal(await volumeMountFolder("/"), "/");
 	});
 });
 
@@ -1805,5 +1822,17 @@ describe("quick copy probe", () => {
 			noQuickCopyError(undefined).message,
 			/^Can't save while the worktree is mounted: the folder that holds its disk image can't/u,
 		);
+	});
+
+	test("the status line for a folder without quick copies names its file system only when it is known", () => {
+		const rest =
+			"can't make quick copies, so there are no turn-end saves and a restore copies the whole image: about 51.5 s " +
+			"instead of 2.5 s for a 1 GB worktree with its base cached. Use XFS (reflink=1) or btrfs for snapshots.imageDir: " +
+			"see https://docs.bastani.ai/worktree-snapshots#reflink-folders";
+		assert.equal(
+			noQuickCopyStatusNote({ supported: false, dir: "/img", fsType: "ext4" }),
+			`Image folder: /img (ext4) ${rest}`,
+		);
+		assert.equal(noQuickCopyStatusNote({ supported: false, dir: "/img" }), `Image folder: /img ${rest}`);
 	});
 });

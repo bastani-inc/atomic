@@ -236,6 +236,7 @@ describe("bdiff header parsing", () => {
 				(error) =>
 					isSnapshotError(error) &&
 					error.code === "corrupt" &&
+					error.retryable === false &&
 					error.message === `bdiff "${path}" contains invalid range ${range} for target size ${target}.`,
 				label,
 			);

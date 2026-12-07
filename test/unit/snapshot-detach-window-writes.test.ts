@@ -21,7 +21,11 @@ import {
 	withQuiescedImage,
 	writtenWhileDetachedNotice,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
-import { initSnapshotWorktree, saveSnapshotInternal } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import {
+	initSnapshotWorktree,
+	isSnapshotError,
+	saveSnapshotInternal,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
 import type {
 	SnapshotCheckpointContext,
 	SnapshotMountController,
@@ -384,6 +388,83 @@ describe("files written into a worktree's folder while a save has its image deta
 		assert.deepEqual(readdirSync(`${mountPoint}.under`), [], "nothing under the mount");
 	});
 
+	test.runIf(posix)(
+		"entries are taken out without changing the mode of the folder under the mount, kept in a folder only this user can open, and listed in the same order on every system",
+		async () => {
+			const w = worktree();
+			await w.mount();
+			chmodSync(join(w.root, "covered"), 0o550);
+
+			const outcome = await saveDetaching(w, () => {
+				// Sorted by bytes, as the system lists them, the last two would come the other way round.
+				for (const name of ["m.txt", "a.txt", "\u{1F600}.txt", "\uFF21.txt"]) writeAsRoot(w.mountPoint, name, name);
+			});
+
+			const folder = sideFolderOf(w, outcome.writtenWhileDetached?.keptIn?.folder);
+			assert.deepEqual(outcome.writtenWhileDetached?.keptIn?.entries, [
+				"a.txt",
+				"m.txt",
+				"\u{1F600}.txt",
+				"\uFF21.txt",
+			]);
+			assert.equal(statSync(folder).mode & 0o777, 0o700, "the look's own folder is only this user's too");
+			assert.equal(
+				statSync(join(w.root, "covered")).mode & 0o777,
+				0o550,
+				"the folder under the mount keeps its mode",
+			);
+		},
+	);
+
+	test.runIf(process.platform === "linux" && !asRoot)(
+		"entries written just before the mount that can't be taken out are named in the same order on every system",
+		async () => {
+			const w = worktree({
+				beforeMount: (mount) => {
+					if (mount !== 2) return;
+					writeUnmovable(w.mountPoint, "\uFF21-locked", { readable: true });
+					writeUnmovable(w.mountPoint, "\u{1F600}-locked", { readable: true });
+				},
+			});
+			await w.mount();
+			const outcome = await saveDetaching(w, () => {});
+			assert.deepEqual(outcome.writtenWhileDetached?.leftUnderMount, {
+				folder: w.mountPoint,
+				entries: ["\u{1F600}-locked", "\uFF21-locked"],
+			});
+		},
+	);
+
+	test.runIf(posix)(
+		"a release save whose image can't be flushed after the detach mounts the worktree again and keeps what was written meanwhile",
+		async () => {
+			const w = worktree();
+			await w.mount();
+			const controller: SnapshotMountController = {
+				...w.controller,
+				async unmount(context) {
+					await w.controller.unmount(context);
+					writeAsRoot(w.mountPoint, "stray.txt", "written while detached");
+					rmSync(w.context.imagePath);
+				},
+			};
+
+			const error = await withQuiescedImage(
+				controller,
+				w.context,
+				{ releaseMount: true, keepMountedAfterSave: false },
+				async () => 1,
+			).then(
+				() => assert.fail("the save went through"),
+				(e: unknown) => e as Error,
+			);
+
+			assert.match(error.message, /^Could not flush "/u);
+			assert.match(error.message, /not in the worktree, so saves don't include them: stray\.txt\./u);
+			assert.deepEqual(w.hidden(), [], "nothing under the mount");
+		},
+	);
+
 	test.runIf(process.platform === "linux")(
 		"on Linux, a write that lands just before the image is mounted again is kept too",
 		async () => {
@@ -468,6 +549,71 @@ describe("files written into a worktree's folder while a save has its image deta
 		},
 	);
 
+	describe("a folder Windows won't mount the worktree over", () => {
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		afterEach(() => {
+			Object.defineProperty(process, "platform", platform);
+		});
+
+		/**
+		 * The refusal of a save on Windows whose mount, once the save is done, finds `late` written into the folder and is
+		 * refused; `whileDetached` writes into the folder during the save, what Atomic takes out before mounting.
+		 */
+		async function refusal(late: readonly string[], whileDetached: string[]) {
+			const w = worktree({
+				beforeMount: (mount) => {
+					if (mount !== 2) return;
+					for (const name of late) writeFileSync(join(w.mountPoint, name), "written as the mount began");
+					throw new Error("Add-PartitionAccessPath : The requested access path is already in use.");
+				},
+			});
+			await w.mount();
+			Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+			const error = await saveDetaching(w, () => {
+				for (const name of whileDetached) {
+					if (posix) writeAsRoot(w.mountPoint, name, "written while detached");
+					else writeFileSync(join(w.mountPoint, name), "written while detached");
+				}
+			}).then(
+				() => assert.fail("the save went through"),
+				(e: unknown) => e,
+			);
+			Object.defineProperty(process, "platform", platform);
+			assert.ok(isSnapshotError(error), String(error));
+			assert.equal(error.code, "not-mounted");
+			assert.equal(error.retryable, false);
+			// Its cause is the refusal itself, also not something to retry.
+			const cause = error.cause;
+			assert.ok(isSnapshotError(cause) && cause.code === "not-mounted" && !cause.retryable, String(cause));
+			return { w, message: error.message };
+		}
+
+		const late = ["f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt", "f6.txt", "f7.txt"];
+
+		test("names the first five entries in it and how many more, and where Atomic kept what it took out", async () => {
+			const { w, message } = await refusal(late, ["new.txt"]);
+			const kept = readdirSync(w.root).find((name) => name.startsWith(".wt.written-while-detached-"));
+			assert.ok(kept, "what was written while detached is kept beside the worktree");
+			assert.equal(
+				message,
+				`Nothing was saved. Something wrote into "${w.mountPoint}" while the save had the worktree detached, so Windows won't mount the worktree there. ` +
+					`Atomic kept what it found in "${join(w.root, kept, "1")}"; these are still in "${w.mountPoint}": f1.txt, f2.txt, f3.txt, f4.txt, f5.txt, and 2 more. ` +
+					`Stop the program writing into "${w.mountPoint}", move everything in it aside, then run \`atomic snapshots restore --chain c --into ${w.mountPoint}\`. ` +
+					"The worktree image still holds every change.",
+			);
+		});
+
+		test("names all of five entries, when the save took nothing out", async () => {
+			const { w, message } = await refusal(late.slice(0, 5), []);
+			assert.ok(
+				message.includes(
+					`so Windows won't mount the worktree there. These are in "${w.mountPoint}": f1.txt, f2.txt, f3.txt, f4.txt, f5.txt. Stop the program`,
+				),
+				message,
+			);
+		});
+	});
+
 	test.runIf(process.platform === "linux" && !asRoot)(
 		"on Linux, a save that can't list the folder under the mount says it couldn't check it",
 		async () => {
@@ -495,5 +641,58 @@ describe("files written into a worktree's folder while a save has its image deta
 			async () => 1,
 		);
 		assert.equal(outcome.writtenWhileDetached, undefined);
+	});
+});
+
+describe("the notice about files written while a save had the worktree detached", () => {
+	const first =
+		"Files were written into the worktree's folder while the save had the worktree detached, where mounting it again would have hidden them.";
+
+	test("names the files kept beside the worktree, the first five and how many more, and how to look at them", () => {
+		assert.equal(
+			writtenWhileDetachedNotice(
+				{ keptIn: { folder: "/work/wt.aside", entries: ["a", "b", "c", "d", "e", "f", "g"] } },
+				"linux",
+			),
+			`${first} They are kept in "/work/wt.aside", not in the worktree, so saves don't include them: a, b, c, d, e, and 2 more. Look at them with \`ls -la /work/wt.aside\`, and move what you want to keep into the worktree.`,
+		);
+		assert.ok(
+			writtenWhileDetachedNotice(
+				{ keptIn: { folder: "/work/wt.aside", entries: ["a", "b", "c", "d", "e"] } },
+				"linux",
+			).includes(": a, b, c, d, e. Look at them"),
+		);
+		assert.ok(
+			writtenWhileDetachedNotice({ keptIn: { folder: "C:\\work\\wt.aside", entries: ["a"] } }, "win32").includes(
+				"Look at them with `Get-ChildItem -Force -LiteralPath C:\\work\\wt.aside`,",
+			),
+		);
+	});
+
+	for (const [platform, unmount] of [
+		["linux", " (`sudo umount /work/wt`)"],
+		["darwin", " (`hdiutil detach /work/wt`)"],
+	] as const) {
+		test(`on ${platform}, says how to reach files left under the mount and a folder it couldn't check`, () => {
+			assert.equal(
+				writtenWhileDetachedNotice(
+					{
+						leftUnderMount: { folder: "/work/wt", entries: ["a", "b"] },
+						unchecked: { folder: "/work/wt", reason: "EACCES" },
+					},
+					platform,
+				),
+				`${first} These couldn't be taken out and are hidden under the worktree at "/work/wt": a, b. To reach them, leave the worktree, unmount it${unmount}, move them out of "/work/wt", then mount it again with \`cd /work && atomic snapshots restore --into /work/wt\`. Atomic couldn't check the folder under the worktree at "/work/wt" for files written just before it was mounted again (EACCES). If a program wrote into "/work/wt" during the save, leave the worktree, unmount it${unmount}, look in "/work/wt" and move what you find out of it, then mount it again with \`cd /work && atomic snapshots restore --into /work/wt\`.`,
+			);
+		});
+	}
+
+	test("on Windows, says to unmount the worktree without a command for it", () => {
+		const notice = writtenWhileDetachedNotice(
+			{ leftUnderMount: { folder: "C:\\work\\wt", entries: ["a"] } },
+			"win32",
+		);
+		assert.ok(notice.startsWith(`${first} These couldn't be taken out`), notice);
+		assert.ok(notice.includes("leave the worktree, unmount it, move them out of"), notice);
 	});
 });

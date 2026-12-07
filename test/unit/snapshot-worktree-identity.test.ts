@@ -178,6 +178,49 @@ describe("how a worktree folder's spelling names it", () => {
 		assert.equal(mountHelperSlotIn(undefined, join(slots, "slot-1.root")), undefined);
 	});
 
+	test("Windows' \\\\?\\ prefix, before a drive or a network share, doesn't change which worktree a folder is, on any system", () => {
+		assert.equal(worktreeIdForMountPoint("\\\\?\\C:\\Work\\Tree"), worktreeIdForMountPoint("C:\\Work\\Tree"));
+		assert.equal(
+			worktreeIdForMountPoint("\\\\?\\UNC\\server\\share\\tree"),
+			worktreeIdForMountPoint("\\\\server\\share\\tree"),
+		);
+		assert.notEqual(
+			worktreeIdForMountPoint("\\\\?\\UNC\\server\\share\\tree"),
+			worktreeIdForMountPoint("\\\\?\\UNC\\server\\share\\other"),
+		);
+	});
+
+	describe.skipIf(process.platform === "win32")(
+		"as Windows and macOS spell a folder, seen from another system",
+		() => {
+			const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+			afterEach(() => {
+				Object.defineProperty(process, "platform", platform);
+			});
+			const on = (os: NodeJS.Platform) => Object.defineProperty(process, "platform", { ...platform, value: os });
+
+			test("a folder keeps the worktree ID earlier versions gave it: its path in upper case on Windows, decomposed and in upper case on macOS", () => {
+				on("linux");
+				assert.equal(worktreeIdForMountPoint("/Work/Tree"), "wt-9283b3cc83639a0f339c8be9");
+				on("win32");
+				assert.equal(worktreeIdForMountPoint("/Work/Tree"), "wt-3b0cc157d425f08015470c53");
+				on("darwin");
+				assert.equal(worktreeIdForMountPoint("/Work/Caf\u00e9"), "wt-6426becc757ca98217d622b2");
+			});
+
+			test("on Windows a folder's own name is kept as written, and only the folder above it is resolved", async () => {
+				const real = realpathSync(makeTempDir("atomic-identity-"));
+				mkdirSync(join(real, "target"));
+				// A link where Windows would have a volume mounted: its own name names the worktree, not what it shows.
+				symlinkSync(join(real, "target"), join(real, "link"));
+				on("linux");
+				assert.equal(await canonicalWorktreePath(join(real, "link")), join(real, "target"));
+				on("win32");
+				assert.equal(await canonicalWorktreePath(join(real, "link")), join(real, "link"));
+			});
+		},
+	);
+
 	test.skipIf(process.platform !== "win32")(
 		"on Windows, letter case and the \\\\?\\ prefix don't change which worktree a folder is",
 		async () => {

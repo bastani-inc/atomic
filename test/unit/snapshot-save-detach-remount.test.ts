@@ -8,11 +8,12 @@ import {
 	readdirSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, parse } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	AuthStorage,
@@ -31,6 +32,7 @@ import { registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	commandInFolder,
+	IMAGE_HOST_SPARE_BYTES,
 	probeQuickImageCopy,
 	quoteShellWord,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
@@ -44,6 +46,8 @@ import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/r
  */
 const imageDisk = vi.hoisted(() => ({
 	fullUnder: undefined as string | undefined,
+	/** The free space of the disk under `fullUnder`. */
+	freeBytes: 5 * 1024 * 1024,
 	volumeAt: undefined as string | undefined,
 }));
 
@@ -55,13 +59,31 @@ vi.mock("../../packages/coding-agent/src/utils/interactive-engine-env.ts", async
 	isInteractiveEngineChild: () => engine.child,
 }));
 
+/** When set, every copy deadline the save sets has already passed; `deadlines` records each one asked for. */
+const copyTimer = vi.hoisted(() => ({ expired: false, deadlines: [] as number[] }));
+
+vi.mock("@bastani/atomic-timers", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
+	return {
+		...actual,
+		createTimeoutSignal: (ms: number) => {
+			copyTimer.deadlines.push(ms);
+			if (!copyTimer.expired) return actual.createTimeoutSignal(ms);
+			return {
+				signal: AbortSignal.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")),
+				clear: () => {},
+			};
+		},
+	};
+});
+
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
 	const statfs = (async (...args: Parameters<typeof actual.statfs>) => {
 		const real = await actual.statfs(...args);
 		const full = imageDisk.fullUnder;
 		if (full === undefined || !String(args[0]).startsWith(full)) return real;
-		return { ...real, bavail: Math.floor((5 * 1024 * 1024) / Number(real.bsize)) };
+		return { ...real, bavail: Math.floor(imageDisk.freeBytes / Number(real.bsize)) };
 	}) as typeof actual.statfs;
 	const stat = (async (...args: Parameters<typeof actual.stat>) => {
 		const real = await actual.stat(...args);
@@ -80,7 +102,10 @@ afterEach(() => {
 	engine.child = false;
 	process.chdir(startedIn);
 	imageDisk.fullUnder = undefined;
+	imageDisk.freeBytes = 5 * 1024 * 1024;
 	imageDisk.volumeAt = undefined;
+	copyTimer.expired = false;
+	copyTimer.deadlines = [];
 	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
@@ -103,6 +128,7 @@ function fakeMounts(
 	const mountCheckWaits = { next: undefined as Promise<void> | undefined };
 	/** Called when the next question whether a folder is mounted is asked. */
 	const mountCheckAsked = { next: undefined as (() => void) | undefined };
+	const thawFails = { next: false };
 	const controller: SnapshotMountController = {
 		async createImage({ imagePath, sizeBytes }) {
 			const fd = openSync(imagePath, "w");
@@ -149,6 +175,13 @@ function fakeMounts(
 		},
 		async thaw() {
 			calls.push("thaw");
+			if (thawFails.next) {
+				throw new SnapshotError({
+					code: "io",
+					message: "fsfreeze: cannot unfreeze the worktree",
+					retryable: false,
+				});
+			}
 		},
 	};
 	if (options.noMountQuery) delete controller.isMounted;
@@ -167,7 +200,18 @@ function fakeMounts(
 			rmSync(String(handle), { force: true });
 		};
 	}
-	return { controller, mounted, images, calls, mountFails, busy, unmountWaits, mountCheckWaits, mountCheckAsked };
+	return {
+		controller,
+		mounted,
+		images,
+		calls,
+		mountFails,
+		busy,
+		unmountWaits,
+		mountCheckWaits,
+		mountCheckAsked,
+		thawFails,
+	};
 }
 
 async function worktree(controller: SnapshotMountController, folder = "work") {
@@ -230,7 +274,19 @@ async function worktree(controller: SnapshotMountController, folder = "work") {
 		saveSnapshot({ cwd: folderPath, chain: "doc", reason: "manual", snapshots, agentDir, env: {} });
 	const recordedChain = async () =>
 		(await readChainMarker((await resolveWorktreeStateDir(snapshots.imageDir, cwd)).stateDir))?.chain;
-	return { cwd, edit, save, saveAt, generations, quickCopy, root, recordedChain, snapshots, agentDir };
+	return {
+		cwd,
+		edit,
+		save,
+		saveAt,
+		generations,
+		quickCopy,
+		root,
+		recordedChain,
+		snapshots,
+		agentDir,
+		imagePath: init.imagePath,
+	};
 }
 
 const restoreCommand = (cwd: string) => `\`atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}\``;
@@ -375,6 +431,88 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		assert.deepEqual(await generations(), []);
 	});
 
+	test("copies the image of a worktree programs keep too busy to detach only within 9 seconds of pausing it", async (context) => {
+		const mock = fakeMounts();
+		const { edit, save, quickCopy } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xd1);
+		mock.busy.holders = "bash (4242)";
+
+		const report = await save({ reason: "release", keepMounted: true });
+		assert.equal(report.saved, true, report.saved ? "" : report.error.message);
+		// 10 seconds paused at most, less the second kept to resume the worktree, less what the pause took so far.
+		assert.equal(copyTimer.deadlines.length, 1);
+		assert.ok(copyTimer.deadlines[0]! > 8_000 && copyTimer.deadlines[0]! <= 9_000, String(copyTimer.deadlines[0]));
+	});
+
+	test("a copy that doesn't finish in time saves nothing, resumes the worktree, and says why", async (context) => {
+		const mock = fakeMounts();
+		const { cwd, edit, save, generations, quickCopy } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xd2);
+		mock.busy.holders = "bash (4242)";
+		copyTimer.expired = true;
+		const before = mock.calls.length;
+
+		const report = await save({ reason: "release", keepMounted: true });
+		if (report.saved) throw new Error("saved although the copy didn't finish");
+		assert.equal(report.error.code, "busy");
+		assert.equal(report.error.retryable, true);
+		assert.match(
+			report.error.message,
+			/^Cannot unmount ".+" because it is busy\. Active processes holding the mount: bash \(4242\)\. Saving it without detaching it failed too: copying its .+ image didn't finish within 10 s of pausing the worktree, the longest a save keeps it paused, so the copy was stopped, the worktree resumed, and nothing saved\./u,
+		);
+		assert.equal((report.error.cause as Error | undefined)?.name, "TimeoutError");
+		assert.deepEqual(mock.calls.slice(before), ["unmount", "freeze", "thaw"]);
+		assert.ok(mock.mounted.has(cwd));
+		assert.deepEqual(await generations(), []);
+	});
+
+	test("a worktree that can't be resumed after the copy reports that, not a copy that ran out of time", async (context) => {
+		const mock = fakeMounts();
+		const { edit, save, quickCopy } = await worktree(mock.controller);
+		if (quickCopy) context.skip();
+		edit(8192, 0xd4);
+		mock.busy.holders = "bash (4242)";
+		mock.thawFails.next = true;
+
+		const report = await save({ reason: "release", keepMounted: true });
+		if (report.saved) throw new Error("saved although the worktree couldn't be resumed");
+		assert.equal(report.error.code, "io");
+		assert.equal(report.error.message, "fsfreeze: cannot unfreeze the worktree");
+	});
+
+	for (const [what, short] of [
+		["exactly enough room", 0],
+		["4 KiB too little room", 4096],
+	] as const) {
+		test(`a copy of a busy worktree's image with ${what} beside it ${short ? "is refused" : "goes ahead"}`, async (context) => {
+			const mock = fakeMounts();
+			const { edit, save, quickCopy, root, imagePath } = await worktree(mock.controller);
+			if (quickCopy) context.skip();
+			edit(8192, 0xd3);
+			mock.busy.holders = "bash (4242)";
+			imageDisk.fullUnder = join(root, "images");
+			imageDisk.freeBytes = statSync(imagePath).blocks * 512 + IMAGE_HOST_SPARE_BYTES - short;
+
+			const report = await save({ reason: "release", keepMounted: true });
+			if (short === 0) {
+				assert.equal(report.saved, true, report.saved ? "" : report.error.message);
+				return;
+			}
+			if (report.saved) throw new Error("saved without room for the copy");
+			assert.equal(report.error.code, "busy");
+			assert.match(
+				report.error.message,
+				/ Saving it without detaching it failed too: a copy of its image needs .+ free in the folder that holds its disk image \(.+\), and .+ is free\.$/u,
+			);
+			assert.match(
+				String((report.error.cause as Error | undefined)?.message),
+				/^Cannot unmount ".+" because it is busy\./u,
+			);
+		});
+	}
+
 	test("saves a worktree programs keep too busy to detach by pausing it only while its image is copied", async (context) => {
 		const mock = fakeMounts();
 		const { cwd, edit, save, generations, quickCopy } = await worktree(mock.controller);
@@ -399,14 +537,48 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 		const report = await save({ reason: "manual", keepMounted: true });
 		if (report.saved) throw new Error("saved a worktree that was not mounted");
 		assert.equal(report.error.code, "not-mounted");
+		assert.equal(report.error.retryable, false);
 		assert.match(
 			report.error.message,
-			/^The worktree at ".*my work" isn't mounted: the disk that holds its image ".*worktree\.[a-z]+" is full \(5(?:\.0)? MiB free\), so writes to the worktree failed and /u,
+			/^The worktree at ".*my work" isn't mounted: the disk that holds its image ".*worktree\.[a-z]+" is full \(5(?:\.0)? MiB free\), so writes to the worktree failed and the image was detached\. Free space on /u,
+		);
+		assert.ok(
+			report.error.message.endsWith(". Until then that folder is not your worktree, so nothing there can be saved."),
+			report.error.message,
 		);
 		assert.ok(
 			report.error.message.includes(
 				`then mount the worktree again from outside it with \`atomic snapshots restore --chain doc --into ${quoteShellWord(cwd)}\`.`,
 			),
+			report.error.message,
+		);
+	});
+
+	test("a disk with exactly 256 MiB free doesn't count as full", async () => {
+		const mock = fakeMounts();
+		const { cwd, save, root } = await worktree(mock.controller, "my work");
+		mock.mounted.delete(cwd);
+		imageDisk.fullUnder = join(root, "images");
+		imageDisk.freeBytes = 256 * 1024 * 1024;
+
+		const report = await save({ reason: "manual", keepMounted: true });
+		if (report.saved) throw new Error("saved a worktree that was not mounted");
+		assert.equal(report.error.code, "not-mounted");
+		assert.equal(report.error.retryable, false);
+		assert.doesNotMatch(report.error.message, /is full/u);
+	});
+
+	test("a full disk that is a whole drive is named by its root", async () => {
+		const mock = fakeMounts();
+		const { cwd, save, root } = await worktree(mock.controller, "my work");
+		mock.mounted.delete(cwd);
+		imageDisk.fullUnder = join(root, "images");
+		imageDisk.volumeAt = parse(root).root;
+
+		const report = await save({ reason: "manual", keepMounted: true });
+		if (report.saved) throw new Error("saved a worktree that was not mounted");
+		assert.ok(
+			report.error.message.includes(`Free space on ${parse(root).root}, then mount the worktree again`),
 			report.error.message,
 		);
 	});
@@ -438,6 +610,7 @@ describe("a save that detaches a worktree it keeps mounted", () => {
 			const report = await save({ reason, keepMounted: true });
 			if (report.saved) throw new Error("saved a worktree that was not mounted");
 			assert.equal(report.error.code, "not-mounted");
+			assert.equal(report.error.retryable, false);
 			assert.match(report.error.message, /^The worktree at ".*my work" isn't mounted: a save that released it/u);
 			assert.ok(
 				report.error.message.endsWith(
