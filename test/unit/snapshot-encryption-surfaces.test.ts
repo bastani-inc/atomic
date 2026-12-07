@@ -1,18 +1,23 @@
 import assert from "node:assert/strict";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { AuthStorage, createAgentSession, ModelRuntime } from "@bastani/atomic";
 import { fauxAssistantMessage, fauxToolCall, registerFauxProvider } from "@bastani/atomic-ai/compat";
 import { afterEach, describe, test } from "vitest";
+import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapshots-command.js";
+import { deriveSnapshotEncryptionKeys } from "../../packages/coding-agent/src/core/snapshot-storage/encryption.js";
 import {
 	openSnapshotObjectStore,
 	registerSnapshotObjectStoreProvider,
 	type SnapshotEncryptionOptions,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
+	ensureSnapshotBase,
 	initSnapshotWorktree,
 	prepareSnapshotBase,
+	restoreSnapshot,
 	type SnapshotSdkOptions,
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
@@ -400,5 +405,136 @@ describe("RPC set_snapshots never ignores a field", () => {
 		const state = await handler({ id: "state", type: "get_state" });
 		assert.ok(state?.success && state.command === "get_state", JSON.stringify(state));
 		assert.equal((state.data.snapshots as { on?: boolean } | undefined)?.on, false);
+	});
+});
+
+/** The key ID an `ATENC2` object names, as 16 hex characters: the 8 bytes after its 8-byte magic. */
+function writtenKeyId(bytes: Buffer): string {
+	return bytes.subarray(8, 16).toString("hex");
+}
+
+/** Every object file under `dir`, by path relative to it, with `/` separators. */
+function objectsUnder(dir: string): Map<string, Buffer> {
+	const objects = new Map<string, Buffer>();
+	for (const relative of readdirSync(dir, { recursive: true }).map(String)) {
+		try {
+			objects.set(relative.split("\\").join("/"), readFileSync(join(dir, relative)));
+		} catch {
+			// A folder.
+		}
+	}
+	return objects;
+}
+
+describe("a base store with its own key", () => {
+	test("keeps the base under the base store's key and each save under the storage key, through the SDK and the host commands", async () => {
+		const sandbox = createSnapshotSandbox("atomic-two-keys-");
+		const baseDir = join(sandbox.root, "base-store");
+		mkdirSync(baseDir, { mode: 0o700 });
+		const storageKey = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
+		const baseKey = Uint8Array.from({ length: 32 }, (_, index) => 200 - index);
+		const storageKeyFile = join(sandbox.root, "storage.key");
+		const baseKeyFile = join(sandbox.root, "base.key");
+		writeFileSync(storageKeyFile, Buffer.from(storageKey).toString("base64"), { mode: 0o600 });
+		writeFileSync(baseKeyFile, Buffer.from(baseKey).toString("base64"), { mode: 0o600 });
+		const storageKeyId = Buffer.from(deriveSnapshotEncryptionKeys(storageKey).keyId).toString("hex");
+		const baseKeyId = Buffer.from(deriveSnapshotEncryptionKeys(baseKey).keyId).toString("hex");
+		const mock = createMockMount();
+		const snapshots = {
+			...snapshotSettings(sandbox, mock.controller),
+			baseStorage: pathToFileURL(baseDir).toString(),
+			encryption: { mode: "aes-256-gcm", keyFile: storageKeyFile },
+			baseEncryption: { mode: "aes-256-gcm", keyFile: baseKeyFile },
+		} as SnapshotSdkOptions;
+		const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE_BYTES, ...common });
+		const mount = sandbox.mount("a");
+		const init = await initSnapshotWorktree({ cwd: mount, baseId: prepared.base.baseId, chain: "two", ...common });
+		writeImageBlock(init.imagePath, BLOCK * 3, 0x42);
+		const saved = await saveSnapshot({ cwd: mount, chain: "two", ...common });
+		if (!saved.saved) throw saved.error;
+		// The base, record and chunks alike, is in the base store under its own key; each save, in the storage under
+		// the storage key.
+		const inBases = objectsUnder(baseDir);
+		const inStorage = objectsUnder(sandbox.storeDir);
+		assert.ok(
+			[...inBases.keys()].some((path) => path.startsWith("bases/")),
+			"the base store holds the base record",
+		);
+		assert.equal(
+			[...inStorage.keys()].some((path) => path.startsWith("bases/")),
+			false,
+			"the storage holds no base record",
+		);
+		for (const [path, bytes] of inBases) {
+			if (ENCRYPTED_OBJECT.test(path)) assert.equal(writtenKeyId(bytes), baseKeyId, path);
+		}
+		const encryptedInStorage = [...inStorage].filter(([path]) => ENCRYPTED_OBJECT.test(path));
+		assert.ok(
+			encryptedInStorage.some(([path]) => path.startsWith("manifests/")),
+			"the storage holds the save",
+		);
+		for (const [path, bytes] of encryptedInStorage) assert.equal(writtenKeyId(bytes), storageKeyId, path);
+		// Each is read back with its own key: a wake on another worktree restores the save.
+		const woke = await restoreSnapshot({ cwd: sandbox.mount("b"), chain: "two", ...common });
+		assert.equal(woke.status, "restored");
+		if (woke.status !== "restored") throw new Error("unreachable");
+		assert.equal(woke.generation, saved.generation);
+		// A base store key that isn't the one the base was written with is refused, naming where it came from.
+		await assert.rejects(
+			ensureSnapshotBase({
+				baseId: prepared.base.baseId,
+				...common,
+				snapshots: { ...snapshots, baseEncryption: { mode: "aes-256-gcm", keyFile: storageKeyFile } },
+			}),
+			(error: unknown) =>
+				error instanceof Error &&
+				(error as { code?: string }).code === "invalid-setting" &&
+				error.message.includes(baseKeyId) &&
+				error.message.includes("baseEncryption.keyFile"),
+		);
+		// The host commands: the base store's key file reaches the base store, and a wrong one is refused naming its flag.
+		const host = async (baseKeyFileArg: string) => {
+			const output: string[] = [];
+			const code = await runSnapshotsCommand(
+				[
+					"host",
+					"ensure",
+					prepared.base.baseId,
+					"--storage",
+					sandbox.storeUrl,
+					"--base-storage",
+					pathToFileURL(baseDir).toString(),
+					"--encryption-key-file",
+					storageKeyFile,
+					"--base-encryption-key-file",
+					baseKeyFileArg,
+					"--json",
+				],
+				{
+					cwd: sandbox.root,
+					agentDir: sandbox.agentDir,
+					env: {},
+					stdout: (line) => output.push(line),
+					stderr: (line) => output.push(line),
+				},
+			);
+			return { code, output: output.join("\n") };
+		};
+		const ensured = await host(baseKeyFile);
+		assert.equal(ensured.code, 0, ensured.output);
+		const wrong = await host(storageKeyFile);
+		assert.notEqual(wrong.code, 0);
+		assert.match(wrong.output, /invalid-setting/);
+		assert.match(wrong.output, /--base-encryption-key-file/);
+		// A base key file others can read is refused before anything is read, naming the file and its flag.
+		if (process.platform !== "win32") {
+			const shared = join(sandbox.root, "shared-base.key");
+			writeFileSync(shared, Buffer.from(baseKey).toString("base64"), { mode: 0o644 });
+			const open = await host(shared);
+			assert.notEqual(open.code, 0);
+			assert.ok(open.output.includes(shared), open.output);
+			assert.ok(open.output.includes("given as --base-encryption-key-file, has mode 644"), open.output);
+		}
 	});
 });

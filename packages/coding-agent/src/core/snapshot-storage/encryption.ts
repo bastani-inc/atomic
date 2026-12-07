@@ -291,7 +291,7 @@ async function readKeyFile(path: string, source: SnapshotConfigSource, field: st
 			code: "invalid-setting",
 			source,
 			field,
-			summary: `Snapshot encryption key file "${path}" ${summary}`,
+			summary: `Snapshot encryption key file "${path}", given as ${field}, ${summary}`,
 			hint,
 			...(cause !== undefined ? { cause } : {}),
 		});

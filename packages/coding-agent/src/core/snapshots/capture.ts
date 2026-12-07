@@ -409,6 +409,7 @@ function sdkOptionsToRawInput(sdk: SnapshotSdkOptions | undefined): RawSnapshotS
 		...(sdk.baseCredentialFile !== undefined ? { baseCredentialFile: sdk.baseCredentialFile } : {}),
 		...(sdk.baseCredential !== undefined ? { baseCredential: sdk.baseCredential } : {}),
 		...(sdk.encryption !== undefined ? { encryption: sdk.encryption } : {}),
+		...(sdk.baseEncryption !== undefined ? { baseEncryption: sdk.baseEncryption } : {}),
 		...(sdk.azure !== undefined ? { azure: sdk.azure } : {}),
 		...(sdk.s3 !== undefined ? { s3: sdk.s3 } : {}),
 		...(sdk.gcs !== undefined ? { gcs: sdk.gcs } : {}),
