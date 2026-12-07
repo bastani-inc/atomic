@@ -6,6 +6,7 @@ import type { CustomEntry, ExtensionContext, SessionEntry, SessionStore } from "
 import { afterEach, test, vi } from "vitest";
 import type { VerbatimCompactionDetails } from "../../packages/coding-agent/src/core/compaction/compaction-types.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
+import { TASK_OWNER_IDENTITY } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
 import { formatTaskCompletion } from "../../packages/coding-agent/src/core/tasks/completion.js";
 import type { Sequence, TaskId } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import { terminalChildAskRefusal } from "../../packages/intercom/recipient-purpose.js";
@@ -67,7 +68,7 @@ import * as worktrees from "../../packages/subagents/src/runs/shared/worktree.js
 import * as artifactStorage from "../../packages/subagents/src/shared/artifacts.js";
 import { createForkContextResolver } from "../../packages/subagents/src/shared/fork-context.js";
 import type { RunSyncOptions, TestSessionQueue } from "../../packages/subagents/src/shared/types.js";
-import { collectGarbage } from "../helpers/collect-garbage.js";
+import { collectGarbage, trackCollection } from "../helpers/collect-garbage.js";
 import { makeTempDirectory, removeTempDirectory, sleep } from "../helpers/runtime.js";
 import {
 	agent,
@@ -3792,4 +3793,90 @@ test("a wait by the child id of a reopened child with no attempt here does not f
 		await h.call({ action: "quit", id: other.record.childId });
 		await settled(h, other.taskId);
 	}
+});
+
+test("a wait by the child id of a reopened child does not follow another child's evicted task at its saved task id", async () => {
+	const h = harness();
+	const { record, taskId } = await h.launch("wait-recycled-evicted");
+	await h.call({ action: "quit", id: record.childId });
+	await settled(h, taskId);
+	const prior = await h.waitForLatest(record.childId, (candidate) => candidate.terminalStatus === "quit");
+	await h.closeOwnerAndReopen("session-close");
+	const other = await h.launch("wait-recycled-evicted-other");
+	await h.call({ action: "quit", id: other.record.childId });
+	await settled(h, other.taskId);
+	// Task numbers restart in each process: the quit child's saved task id is the one another child ran as here, which
+	// the task host has since evicted.
+	await h.sessionManager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, { ...prior, taskId: other.taskId });
+	const evicted = {
+		ok: false as const,
+		error: { code: "TaskEvicted" as const, message: `Task ${other.taskId} was evicted` },
+	};
+	const resolveTask = h.host.resolveTask.bind(h.host);
+	vi.spyOn(h.host, "resolveTask").mockImplementation((id) => (id === other.taskId ? evicted : resolveTask(id)));
+
+	const waited = await h.call({ action: "wait", id: record.childId, budgetMs: 0 });
+	assert.equal(waited.isError, true, text(waited));
+	assert.equal(
+		text(waited),
+		`Nothing to wait for: worker (wait-recycled-evicted:0, ${record.intercomTarget}) quit · paused · awaiting resume. Resume it with { action: "resume", id: "wait-recycled-evicted:0", message? }.`,
+	);
+});
+
+test("a wait by child id reports its latest attempt's eviction after the task host evicted every attempt before its record was saved", async () => {
+	const h = harness();
+	const { record, taskId: first } = await h.launch("wait-all-evicted");
+	await h.call({ action: "quit", id: record.childId });
+	await settled(h, first);
+	await h.waitForLatest(record.childId, (candidate) => candidate.terminalStatus === "quit");
+	// Hold the owner's record saves, so the resumed attempt's record still names the first task when it finishes.
+	const writing = Promise.withResolvers<void>();
+	const save = Promise.withResolvers<void>();
+	const sink = createSubagentChildRecordSink(
+		{
+			async appendEntry(type, data) {
+				writing.resolve();
+				await save.promise;
+				await h.sessionManager.appendCustomEntry(type, data);
+			},
+		},
+		h.ctx,
+	);
+	sink.record({ runId: "wait-all-evicted-sibling", index: 0, agent: "worker", state: "running", cwd: h.cwd });
+	await writing.promise;
+	try {
+		const newest = resumedTaskId(await h.call({ action: "resume", id: record.childId, message: "finish at once" }));
+		await settled(h, newest);
+		assert.equal(h.latest(record.childId)?.taskId, first, "its record still names the first task");
+		// Retention then evicts both attempts: the task host keeps no task of the child.
+		const evicted = (id: string) => ({
+			ok: false as const,
+			error: { code: "TaskEvicted" as const, message: `Task ${id} was evicted` },
+		});
+		const gone = new Set<string>([first, newest]);
+		const resolveTask = h.host.resolveTask.bind(h.host);
+		const waitForTask = h.host.waitForTask.bind(h.host);
+		vi.spyOn(h.host, "resolveTask").mockImplementation((id) => (gone.has(id) ? evicted(id) : resolveTask(id)));
+		vi.spyOn(h.host, "waitForTask").mockImplementation((id, ...rest) =>
+			gone.has(id) ? Promise.resolve(evicted(id)) : waitForTask(id, ...rest),
+		);
+
+		const waited = await h.call({ action: "wait", id: record.childId, budgetMs: 0 });
+		assert.equal(waited.isError, true, text(waited));
+		assert.deepEqual(JSON.parse(text(waited)), evicted(newest).error);
+	} finally {
+		save.resolve();
+	}
+});
+
+test("the latest task each child was admitted as goes with its task owner when the owner closes", async () => {
+	const h = harness();
+	const tracked = trackCollection();
+	const { record, taskId } = await h.launch("wait-owner-retired");
+	await h.call({ action: "quit", id: record.childId });
+	await settled(h, taskId);
+	tracked.track(h.host[TASK_OWNER_IDENTITY] as object);
+	await h.closeOwnerAndReopen("session-close");
+	for (let round = 0; round < 20 && tracked.collected() < tracked.created; round++) await collectGarbage();
+	assert.deepEqual(tracked.uncollected(), [], "nothing keeps the closed owner's admissions reachable");
 });

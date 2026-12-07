@@ -1293,7 +1293,7 @@ export async function runAgentTask(input: {
 				taskId: started.value.taskId,
 				intercomTarget: input.options.intercomSessionName,
 			},
-			{ inTaskHost: true },
+			input.host,
 		);
 	if (queuedAtAdmission)
 		queuedChildren.set(started.value.taskId, {
