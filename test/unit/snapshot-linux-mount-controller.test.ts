@@ -54,6 +54,10 @@ import { type FakeCommands, type FakeReply, installFakeCommands } from "../helpe
 const host = vi.hoisted(() => ({
 	/** What /proc/self/mountinfo reads as, when set. */
 	mountinfo: undefined as string | undefined,
+	/** Fail /proc/self/mountinfo reads outside overlayLayerRefusal so assertPrivateStateFolder succeeds on overlayfs runners. */
+	mountinfoProbeFails: false,
+	/** Force statfs to report overlayfs (0x794c7630) so tests exercise the overlayLayerRefusal path locally too. */
+	overlayFsType: false,
 	/** Folders the mount table also lists, as when a fake mount left something mounted there. */
 	extraMountPoints: undefined as (() => readonly string[]) | undefined,
 	/** Folders whose lstat reports this owner instead of their own, as the root folder of a freshly mounted image. */
@@ -148,26 +152,32 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 				)
 			: host.absent.has(String(path))
 				? Promise.reject(Object.assign(new Error(`ENOENT: ${String(path)}`), { code: "ENOENT" }))
-				: path === "/proc/self/status"
-					? Promise.resolve(host.status ?? "CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n")
-					: host.loops !== undefined && /^\/sys\/block\/[^/]+\/loop\/backing_file$/u.test(String(path))
-						? backingFile(String(path).split("/")[3]!).then((text) =>
-								rest[0] === "utf8" ? text : Buffer.from(text),
-							)
-						: path === "/proc/self/mountinfo" && host.mountinfo !== undefined
-							? Promise.resolve(
-									host.mountinfo +
-										(host.extraMountPoints?.() ?? [])
-											.map((folder, index) => `${500 + index} 22 7:9 / ${folder} rw - xfs /dev/loop9 rw\n`)
-											.join(""),
+				: path === "/proc/self/mountinfo" &&
+						host.mountinfoProbeFails &&
+						!(new Error().stack ?? "").includes("overlayLayerRefusal")
+					? Promise.reject(Object.assign(new Error("EACCES: /proc/self/mountinfo"), { code: "EACCES" }))
+					: path === "/proc/self/status"
+						? Promise.resolve(host.status ?? "CapEff:\t000001ffffffffff\nCapBnd:\t000001ffffffffff\n")
+						: host.loops !== undefined && /^\/sys\/block\/[^/]+\/loop\/backing_file$/u.test(String(path))
+							? backingFile(String(path).split("/")[3]!).then((text) =>
+									rest[0] === "utf8" ? text : Buffer.from(text),
 								)
-							: host.loopBacking !== undefined &&
-									/^\/sys\/dev\/block\/\d+:\d+\/loop\/backing_file$/u.test(String(path))
-								? Promise.resolve(`${host.loopBacking}\n`)
-								: (actual.readFile as (...args: unknown[]) => unknown)(
-										path,
-										...rest,
-									)) as typeof actual.readFile;
+							: path === "/proc/self/mountinfo" && host.mountinfo !== undefined
+								? Promise.resolve(
+										host.mountinfo +
+											(host.extraMountPoints?.() ?? [])
+												.map(
+													(folder, index) => `${500 + index} 22 7:9 / ${folder} rw - xfs /dev/loop9 rw\n`,
+												)
+												.join(""),
+									)
+								: host.loopBacking !== undefined &&
+										/^\/sys\/dev\/block\/\d+:\d+\/loop\/backing_file$/u.test(String(path))
+									? Promise.resolve(`${host.loopBacking}\n`)
+									: (actual.readFile as (...args: unknown[]) => unknown)(
+											path,
+											...rest,
+										)) as typeof actual.readFile;
 	const chmod = (async (path: Parameters<typeof actual.chmod>[0], mode: Parameters<typeof actual.chmod>[1]) => {
 		if (host.chmodFails?.test(String(path))) {
 			throw Object.assign(new Error(`EPERM: operation not permitted, chmod '${String(path)}'`), { code: "EPERM" });
@@ -189,6 +199,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		const blocks = 1 << 30;
 		return {
 			...real,
+			...(host.overlayFsType ? { type: 0x794c7630 } : {}),
 			...(free === undefined ? {} : { bavail: Math.floor(free / Number(real.bsize)) }),
 			...(used === undefined ? {} : { blocks, bfree: blocks - used / Number(real.bsize) }),
 		};
@@ -237,6 +248,8 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 	fakes.dispose();
 	host.mountinfo = undefined;
+	host.mountinfoProbeFails = false;
+	host.overlayFsType = false;
 	host.extraMountPoints = undefined;
 	host.owners.clear();
 	host.loopBacking = undefined;
@@ -1895,16 +1908,21 @@ describe.skipIf(process.platform !== "linux")(
 				env: {},
 			};
 
-			// 1. Unreadable /proc/self/mountinfo: must report "unknown" (never "detached") and fail closed in snapshotHead.
-			host.absent.add("/proc/self/mountinfo");
+			// 1. Unreadable /proc/self/mountinfo in the mount probe (including when statfs reports overlayfs and
+			//    assertPrivateStateFolder reads the real mount table): must report "unknown" and fail closed in snapshotHead.
+			host.mountinfoProbeFails = true;
 			try {
-				assert.equal(await builtInWorktreeMountState(wt, controller), "unknown");
-				const unknownHead = await snapshotHead(headOptions);
-				assert.equal(unknownHead.saved, false, "unreadable mountinfo must not trust detached imageStamp");
-				assert.equal(unknownHead.omitted?.[0]?.reason, "unverified", JSON.stringify(unknownHead));
-				assert.deepEqual(unknownHead.changedPaths, []);
+				for (const overlayFsType of [false, true]) {
+					host.overlayFsType = overlayFsType;
+					assert.equal(await builtInWorktreeMountState(wt, controller), "unknown");
+					const unknownHead = await snapshotHead(headOptions);
+					assert.equal(unknownHead.saved, false, "unreadable mountinfo must not trust detached imageStamp");
+					assert.equal(unknownHead.omitted?.[0]?.reason, "unverified", JSON.stringify(unknownHead));
+					assert.deepEqual(unknownHead.changedPaths, []);
+				}
 			} finally {
-				host.absent.delete("/proc/self/mountinfo");
+				host.mountinfoProbeFails = false;
+				host.overlayFsType = false;
 			}
 
 			// 2. Readable /proc/self/mountinfo with no matching mount: confirmed detached preserves clean-stamp head check.
