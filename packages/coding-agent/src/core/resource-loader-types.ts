@@ -117,6 +117,7 @@ export interface DefaultResourceLoaderInheritanceSnapshot {
 	readonly builtinPackagePaths?: readonly PackageSource[];
 	readonly extensionFactories?: readonly InlineExtension[];
 	readonly noExtensions?: boolean;
+	readonly noBuiltinExtensions?: boolean;
 	readonly disabledBuiltinExtensions?: readonly string[];
 	readonly noSkills?: boolean;
 	readonly noPromptTemplates?: boolean;
@@ -140,7 +141,21 @@ export interface DefaultResourceLoaderOptions {
 	additionalThemePaths?: string[];
 	builtinPackagePaths?: PackageSource[];
 	extensionFactories?: InlineExtension[];
+	/**
+	 * Load no extension that the settings, their packages, the extensions folders or legacy configuration provide, and
+	 * pass on none of those packages' MCP servers. Atomic's built-in extensions and `additionalExtensionPaths` still load.
+	 * Mirrors `--no-extensions`.
+	 */
 	noExtensions?: boolean;
+	/**
+	 * Load none of Atomic's optional built-in extensions: the bundled subagents, MCP and web access packages and the
+	 * inline `codemode`, `tool-search` and `llama.cpp` extensions. Intercom is mandatory and still loads. A built-in that
+	 * `additionalExtensionPaths` names as `builtin:<name>` loads too: an inline one from `extensionFactories`, a bundled
+	 * package only when `builtinPackagePaths` includes it (`builtin:<package>` adds no package by itself). Mirrors
+	 * `--no-builtin-extensions`, for what this loader loads. A session that `createAgentSession` opens on this loader still
+	 * gets the shipped packages its `builtins` option selects.
+	 */
+	noBuiltinExtensions?: boolean;
 	disabledBuiltinExtensions?: string[];
 	noSkills?: boolean;
 	noPromptTemplates?: boolean;

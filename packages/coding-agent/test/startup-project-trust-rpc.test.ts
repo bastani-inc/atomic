@@ -452,7 +452,13 @@ test(
 		const install = holdTrustQuestion(client, (r) => r.method === "confirm" && r.title === "Install policy");
 		const installed = holdTrustQuestion(client, (r) => r.method === "confirm" && r.title === "Policy registered");
 		const settingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: true });
-		const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true });
+		const resourceLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager,
+			noExtensions: true,
+			noBuiltinExtensions: true,
+		});
 		await resourceLoader.reload();
 		const harness = await createHarness({
 			cwd,

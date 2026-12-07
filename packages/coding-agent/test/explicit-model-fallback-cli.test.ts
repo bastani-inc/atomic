@@ -160,6 +160,7 @@ async function atomic(args: string[]) {
 			"--session-dir",
 			harness.sessionDir,
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--no-skills",
 			"--no-prompt-templates",
 			"--no-themes",

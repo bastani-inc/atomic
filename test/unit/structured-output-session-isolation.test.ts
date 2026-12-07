@@ -51,6 +51,7 @@ async function createIsolatedSession(
 		settingsManager,
 		builtinPackagePaths: [],
 		noExtensions: true,
+		noBuiltinExtensions: true,
 	});
 	await resourceLoader.reload();
 

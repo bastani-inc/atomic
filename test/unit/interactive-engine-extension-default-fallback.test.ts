@@ -159,6 +159,7 @@ posixTest(
 		const driver = new Driver(
 			[
 				"--no-extensions",
+				"--no-builtin-extensions",
 				"--extension",
 				extension,
 				"--no-skills",
@@ -299,6 +300,7 @@ posixTest(
 				"--session",
 				persisted.getSessionId(),
 				"--no-extensions",
+				"--no-builtin-extensions",
 				"--no-skills",
 				"--no-prompt-templates",
 				"--no-themes",
@@ -400,7 +402,9 @@ async function startupWithExtensionDefault(
 	const driver = new Driver(
 		[
 			...sessionArgs,
-			...(loading === "cli-extension" ? ["--no-extensions", "--extension", extensionPath] : []),
+			...(loading === "cli-extension"
+				? ["--no-extensions", "--no-builtin-extensions", "--extension", extensionPath]
+				: []),
 			...(loading === "project-extension" ? [] : ["--approve"]),
 			"--no-skills",
 			"--no-prompt-templates",

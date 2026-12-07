@@ -47,7 +47,7 @@ async function startupErrorLines(env: Record<string, string>): Promise<string[]>
 		throw new ExitCalled(code);
 	}) as typeof process.exit);
 	await assert.rejects(
-		main(["--no-extensions", "-p", "hello"]),
+		main(["--no-extensions", "--no-builtin-extensions", "-p", "hello"]),
 		(error: Error) => error instanceof ExitCalled && error.code === 1,
 	);
 	return errors.mock.calls.map(([line]) => stripVTControlCharacters(String(line)));

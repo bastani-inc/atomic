@@ -112,7 +112,14 @@ describe("spawned RPC wire emits delta-only message updates", () => {
 					ATOMIC_CODING_AGENT_DIR: agentDir,
 					PI_CODING_AGENT_DIR: "",
 				},
-				args: ["--no-session", "--no-extensions", "--extension", extensionPath, "--no-tools"],
+				args: [
+					"--no-session",
+					"--no-extensions",
+					"--no-builtin-extensions",
+					"--extension",
+					extensionPath,
+					"--no-tools",
+				],
 				requestTimeoutMs: CLI_BOOT_TIMEOUT_MS,
 			});
 

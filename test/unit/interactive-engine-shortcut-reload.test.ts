@@ -210,6 +210,7 @@ class InteractiveModeDriver {
 function fixtureArgs(extension: string): string[] {
 	return [
 		"--no-extensions",
+		"--no-builtin-extensions",
 		"--extension",
 		extension,
 		"--no-skills",

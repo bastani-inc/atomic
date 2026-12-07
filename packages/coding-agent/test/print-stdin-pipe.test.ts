@@ -111,6 +111,7 @@ function startAtomic(args: string[], env: NodeJS.ProcessEnv = {}): Run {
 			cliPath,
 			"--no-session",
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--no-skills",
 			"--no-prompt-templates",
 			"--no-themes",

@@ -51,6 +51,7 @@ test(
 				"--session",
 				manager.getSessionId(),
 				"--no-extensions",
+				"--no-builtin-extensions",
 				"--no-tools",
 			],
 		});

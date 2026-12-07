@@ -38,7 +38,7 @@ try {
 		globalThis[key] = state;
 		const file = join(cwd, "factory.mjs");
 		writeFileSync(file, `export default pi => (${factory.toString()})(pi, globalThis[${JSON.stringify(key)}]);`);
-		const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, noExtensions: true,
+		const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, noBuiltinExtensions: true,
 			...(mode === "drain-path" ? { additionalExtensionPaths: [file] } : { extensionFactories: [(atomic) => factory(atomic, state)] }),
 		});
 		operation = createAgentSession({ ...options, resourceLoader }).then((result) => { session = result.session; }, (error) => error);
@@ -61,7 +61,7 @@ try {
 			async prepareReload() { await this.reload(); throw primary; }
 		}
 		const LoaderClass = reloading || mode === "peer-replay" ? Loader : DefaultResourceLoader;
-		const resourceLoader = new LoaderClass({ cwd, agentDir: cwd, settingsManager, noExtensions: true, extensionFactories: [
+		const resourceLoader = new LoaderClass({ cwd, agentDir: cwd, settingsManager, noExtensions: true, noBuiltinExtensions: true, extensionFactories: [
 			(atomic) => { const id = ++generation; peer = atomic; atomic.events.on("peer", () => { deliveries++; }); atomic.on("session_shutdown", () => { log.push(`peer${id}`); }); },
 			(atomic) => { const id = generation; atomic.on("session_shutdown", async () => { log.push(`held${id}`); if ((!reloading && mode !== "peer-replay") || id > 1) { entered.resolve(); await held.promise; } if (mode === "peer-error") throw cleanup; }); if (mode === "peer-replay" && id > 1) throw primary; },
 		] });
@@ -84,7 +84,7 @@ try {
 		if (mode === "peer-replay") assert.ok(!log.includes("peer1"));
 	} else if (mode.startsWith("subset")) {
 		let selected, omitted, other, unrelatedError, completed = false;
-		const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, extensionFactories: [
+		const resourceLoader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, noBuiltinExtensions: true, extensionFactories: [
 			(atomic) => { selected = atomic; atomic.events.on("selected", async () => { await selectedWork.promise; }); atomic.events.emit("selected", {}); atomic.on("session_start", () => { if (mode === "subset-startup") throw primary; }); },
 			(atomic) => { omitted = atomic; atomic.on("session_shutdown", () => { log.push("peer-shutdown"); for (const timer of live) clearInterval(timer); live.clear(); }); atomic.events.on("omitted", async () => { admitted.resolve(); await held.promise; atomic.events.on("late", () => {}); try { other.events.on("unrelated", () => {}); } catch (error) { unrelatedError = error; } live.add(setInterval(() => {}, 1000)); log.push("acquired"); }); atomic.events.emit("omitted", {}); },
 			(atomic) => { other = atomic; atomic.on("session_shutdown", async () => { log.push("last-shutdown"); entered.resolve(); await cleanupWork.promise; }); },

@@ -331,6 +331,7 @@ test(
 				"--session",
 				"87654321",
 				"--no-extensions",
+				"--no-builtin-extensions",
 				"--no-skills",
 				"--no-prompt-templates",
 				"--no-themes",
@@ -362,7 +363,7 @@ test(
 		const source = await SessionManager.create(cwd, directory, { id: "path-is-not-identity" });
 		const path = source.getSessionFile()!;
 		const result = await runCliProcess(
-			["--session-dir", directory, "--session", path, "--no-extensions", "-p", "unused"],
+			["--session-dir", directory, "--session", path, "--no-extensions", "--no-builtin-extensions", "-p", "unused"],
 			{ cwd, env: { ...process.env, [ENV_AGENT_DIR]: join(cwd, "agent"), FORCE_COLOR: "0" } },
 		);
 		assert.equal(result.timedOut, false);
@@ -389,7 +390,14 @@ test(
 			cwd,
 			cliPath: join(import.meta.dirname, "../src/cli.ts"),
 			env: { [ENV_AGENT_DIR]: join(cwd, "agent"), ATOMIC_OFFLINE: "1" },
-			args: ["--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes"],
+			args: [
+				"--no-session",
+				"--no-extensions",
+				"--no-builtin-extensions",
+				"--no-skills",
+				"--no-prompt-templates",
+				"--no-themes",
+			],
 		});
 		try {
 			await client.start();
@@ -417,7 +425,14 @@ test(
 			cwd,
 			cliPath: join(import.meta.dirname, "../src/cli.ts"),
 			env: { [ENV_AGENT_DIR]: join(cwd, "agent"), ATOMIC_OFFLINE: "1" },
-			args: ["--session-dir", directory, "--import", source.getSessionFile()!, "--no-extensions"],
+			args: [
+				"--session-dir",
+				directory,
+				"--import",
+				source.getSessionFile()!,
+				"--no-extensions",
+				"--no-builtin-extensions",
+			],
 		});
 		try {
 			await client.start();
@@ -449,7 +464,14 @@ test.each([
 			cwd,
 			cliPath: join(import.meta.dirname, "../src/cli.ts"),
 			env,
-			args: ["--session-dir", directory, "--import", source.locationFor(header), "--no-extensions"],
+			args: [
+				"--session-dir",
+				directory,
+				"--import",
+				source.locationFor(header),
+				"--no-extensions",
+				"--no-builtin-extensions",
+			],
 		});
 		try {
 			await client.start();
@@ -461,7 +483,16 @@ test.each([
 			assert.equal(after.sessionId, id);
 			assert.equal(after.sessionLocation, before.sessionLocation);
 			const refused = await runCliProcess(
-				["--mode", "rpc", "--session-dir", directory, "--session", id, "--no-extensions"],
+				[
+					"--mode",
+					"rpc",
+					"--session-dir",
+					directory,
+					"--session",
+					id,
+					"--no-extensions",
+					"--no-builtin-extensions",
+				],
 				{ cwd, env: { ...process.env, ...env } },
 			);
 			assert.equal(refused.code, 75, refused.stderr);
@@ -496,7 +527,14 @@ test(
 			cwd,
 			cliPath: join(import.meta.dirname, "../src/cli.ts"),
 			env: { [ENV_AGENT_DIR]: join(cwd, "agent"), ATOMIC_OFFLINE: "1" },
-			args: ["--session-dir", directory, "--session", local.getSessionId(), "--no-extensions"],
+			args: [
+				"--session-dir",
+				directory,
+				"--session",
+				local.getSessionId(),
+				"--no-extensions",
+				"--no-builtin-extensions",
+			],
 		});
 		try {
 			await client.start();
@@ -523,7 +561,7 @@ test.each(["--session-id", "--fork"])(
 			cwd,
 			cliPath: join(import.meta.dirname, "../src/cli.ts"),
 			env: { [ENV_AGENT_DIR]: join(cwd, "agent"), ATOMIC_OFFLINE: "1" },
-			args: ["--session-dir", directory, flag, source.getSessionId(), "--no-extensions"],
+			args: ["--session-dir", directory, flag, source.getSessionId(), "--no-extensions", "--no-builtin-extensions"],
 		});
 		try {
 			await client.start();
@@ -585,7 +623,15 @@ test(
 			cwd,
 			cliPath: join(import.meta.dirname, "../src/cli.ts"),
 			env: { [ENV_AGENT_DIR]: join(cwd, "agent"), ATOMIC_OFFLINE: "1" },
-			args: ["--session-dir", directory, "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes"],
+			args: [
+				"--session-dir",
+				directory,
+				"--no-extensions",
+				"--no-builtin-extensions",
+				"--no-skills",
+				"--no-prompt-templates",
+				"--no-themes",
+			],
 		});
 		try {
 			await client.start();

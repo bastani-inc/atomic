@@ -24,7 +24,7 @@ The following table lists every built-in tool and its default state:
 | [`ls`](#ls) | Off | Lists directory entries alphabetically. |
 | [`tool_search`](#tool_search) | Off | Activates deferred tools on demand for direct calls. |
 
-Bundled integrations also add [`code_search`](#code_search), web search and fetching, MCP servers, subagents, and Intercom:
+`codemode` and `tool_search` come from built-in extensions: `--no-builtin-extensions` leaves them out, while `--no-extensions` keeps them (see [Resource options](/reference/cli#resource-options)). Bundled integrations also add [`code_search`](#code_search), web search and fetching, MCP servers, subagents, and Intercom:
 
 <Columns cols={2}>
   <Card title="Codemode" href="/codemode">
@@ -60,7 +60,7 @@ The following table shows where to configure active tools:
 
 | Where | How to configure | Reference |
 | --- | --- | --- |
-| CLI (single run) | `--tools`, `--exclude-tools`, `--no-builtin-tools`, `--no-tools` | [CLI tool options](/reference/cli#tool-options) |
+| CLI (single run) | `--tools`, `--exclude-tools`, `--no-builtin-tools`, `--no-tools`; `--no-builtin-extensions` keeps the built-in extensions' tools from registering at all | [CLI tool options](/reference/cli#tool-options) |
 | Settings (persistent) | `defaultTools` in `~/.atomic/agent/settings.json` or trusted `.atomic/settings.json` | [Tool settings](/settings#tools) |
 | SDK (`createAgentSession`) | `tools`, `excludedTools`, `noTools`, `customTools`, and `builtins` (`subagents`, `mcp`, `web-access`, `intercom`) | [SDK tools](/sdk/reference#tools) and [Custom tools](/sdk/reference#custom-tools) |
 | Extensions | Register or override tools with `atomic.registerTool()` and `defineTool()` | [Authoring custom tools](/extensions/authoring#custom-tools) |

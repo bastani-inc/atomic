@@ -23,7 +23,7 @@ async function create(name) {
 	const cwd = join(root, shared ? "shared" : name);
 	mkdirSync(cwd, { recursive: true });
 	let resourceLoader = borrowedLoader ?? new (kind === "subclass" ? HostLoader : DefaultResourceLoader)({
-		cwd, agentDir: join(cwd, "agent"), settingsManager, eventBus, noExtensions: true, noContextFiles: true,
+		cwd, agentDir: join(cwd, "agent"), settingsManager, eventBus, noExtensions: true, noBuiltinExtensions: true, noContextFiles: true,
 		extensionFactories: [(atomic) => { atomic.on("session_start", () => {
 			scopes.push(atomic.lifecycleScope);
 			atomic.events.on("sibling-check", () => { deliveries.push(atomic.lifecycleScope); });

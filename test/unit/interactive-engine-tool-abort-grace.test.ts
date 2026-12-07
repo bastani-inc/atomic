@@ -59,6 +59,7 @@ test(
 				"--no-session",
 				"--approve",
 				"--no-extensions",
+				"--no-builtin-extensions",
 				"--extension",
 				join(moduleDir(import.meta.url), "fixtures", "stuck-tool-extension.ts"),
 				"--no-skills",

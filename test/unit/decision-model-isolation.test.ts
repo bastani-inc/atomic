@@ -232,6 +232,7 @@ for (const scenario of [
 				settingsManager: settings,
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,

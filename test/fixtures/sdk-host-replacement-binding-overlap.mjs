@@ -21,7 +21,7 @@ const active = new Set();
 let factories = 0;
 async function factory({ cwd, agentDir, sessionManager, sessionStartEvent }) {
  const id = ++factories;
- const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noContextFiles: true, extensionFactories: [atomic => {
+ const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noBuiltinExtensions: true, noContextFiles: true, extensionFactories: [atomic => {
   atomic.on("session_before_switch", async () => { if (!nested && ++switches === 1) { preflight.resolve(); await releasePreflight.promise; } });
   atomic.on("session_start", () => { active.add(id); });
   atomic.on("session_shutdown", () => { active.delete(id); });

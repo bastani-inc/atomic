@@ -367,7 +367,9 @@ describe("main with ATOMIC_STARTUP_BENCHMARK outside interactive mode", () => {
 				const exitSpy = vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
 					throw new Error(`process.exit(${code})`);
 				}) as typeof process.exit);
-				await assert.rejects(main(["--no-extensions", ...args]), { message: "process.exit(1)" });
+				await assert.rejects(main(["--no-extensions", "--no-builtin-extensions", ...args]), {
+					message: "process.exit(1)",
+				});
 				assert.deepEqual(exitSpy.mock.calls, [[1]]);
 				assert.equal(isStdoutTakenOver(), false, appMode);
 				const stderr = errorSpy.mock.calls.map(([line]) => String(line));

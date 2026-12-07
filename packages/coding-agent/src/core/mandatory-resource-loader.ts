@@ -1,4 +1,5 @@
-import { getMandatoryBuiltinExtensionPaths } from "./builtin-packages.ts";
+import { isAbsolute, relative, sep } from "node:path";
+import { getMandatoryBuiltinExtensionPaths, getMandatoryBuiltinPackagePaths } from "./builtin-packages.ts";
 import { getExtensionRuntimeEventBus, instantiateExtensions, loadExtensions } from "./extensions/loader.ts";
 import type { Extension, LoadExtensionsResult } from "./extensions/types.ts";
 import { isTrustedMandatoryRuntimeTool, markTrustedMandatoryRuntimeExtension } from "./mandatory-runtime-tools.ts";
@@ -14,6 +15,7 @@ import type { AtomicBuiltin } from "./sdk-types.ts";
 import { sessionLifecycleCreation, sessionLifecycleScopes } from "./session-lifecycle-scope.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { buildSkillCatalog } from "./skill-catalog.ts";
+import { createSourceInfo } from "./source-info.ts";
 
 function hasTrustedIntercom(extension: Extension): boolean {
 	const registration = extension.tools.get("intercom");
@@ -36,7 +38,23 @@ async function restoreMandatoryExtensions(
 		undefined,
 		agentDir,
 	);
-	for (const extension of loaded.extensions) markTrustedMandatoryRuntimeExtension(extension);
+	const roots = getMandatoryBuiltinPackagePaths();
+	for (const extension of loaded.extensions) {
+		const root = roots.find((candidate) => {
+			const child = relative(candidate, extension.path);
+			return child !== "" && child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child);
+		});
+		if (root) {
+			extension.sourceInfo = createSourceInfo(extension.path, {
+				source: root,
+				scope: "temporary",
+				origin: "package",
+				baseDir: root,
+				packageRoot: root,
+			});
+		}
+		markTrustedMandatoryRuntimeExtension(extension);
+	}
 	const restored: LoadExtensionsResult = {
 		...target,
 		extensions: [...target.extensions, ...loaded.extensions],

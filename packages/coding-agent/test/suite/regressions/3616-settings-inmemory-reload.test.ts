@@ -51,6 +51,7 @@ describe("regression #3616: in-memory settings survive reload", () => {
 			agentDir,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			noSkills: true,
 			noPromptTemplates: true,
 			noThemes: true,

@@ -23,6 +23,7 @@ it("reports unhandled MCP servers once per name at startup, reload and later reg
 		agentDir,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		disabledBuiltinExtensions: ["mcp"],
 		extensionFactories: [
 			{
@@ -99,6 +100,7 @@ it("suppresses MCP contribution warnings when an extension subscribes during sta
 		agentDir,
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		disabledBuiltinExtensions: ["mcp"],
 		extensionFactories: [
 			{

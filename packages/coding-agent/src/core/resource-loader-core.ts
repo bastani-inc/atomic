@@ -60,6 +60,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 	private builtinPackagePaths: PackageSource[];
 	private extensionFactories: InlineExtension[];
 	private noExtensions: boolean;
+	private noBuiltinExtensions: boolean;
 	private disabledBuiltinExtensions: Set<string>;
 	private noSkills: boolean;
 	private noPromptTemplates: boolean;
@@ -161,6 +162,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			),
 		});
 		this.noExtensions = options.noExtensions ?? inheritanceSnapshot?.noExtensions ?? false;
+		this.noBuiltinExtensions = options.noBuiltinExtensions ?? inheritanceSnapshot?.noBuiltinExtensions ?? false;
 		this.disabledBuiltinExtensions = new Set(
 			options.disabledBuiltinExtensions ?? inheritanceSnapshot?.disabledBuiltinExtensions,
 		);
@@ -286,6 +288,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			builtinPackagePaths: clonePackageSources(this.builtinPackagePaths),
 			extensionFactories: [...this.extensionFactories],
 			noExtensions: this.noExtensions,
+			noBuiltinExtensions: this.noBuiltinExtensions,
 			disabledBuiltinExtensions: [...this.disabledBuiltinExtensions],
 			noSkills: this.noSkills,
 			noPromptTemplates: this.noPromptTemplates,
@@ -364,6 +367,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 			builtinPackagePaths: clonePackageSources(this.builtinPackagePaths),
 			extensionFactories: [...this.extensionFactories],
 			noExtensions: this.noExtensions,
+			noBuiltinExtensions: this.noBuiltinExtensions,
 			disabledBuiltinExtensions: [...this.disabledBuiltinExtensions],
 			noSkills: this.noSkills,
 			noPromptTemplates: this.noPromptTemplates,
@@ -413,7 +417,7 @@ export class DefaultResourceLoader implements ResourceLoader {
 		if (!builtins) return true;
 		for (const [name, value] of Object.entries(builtins)) {
 			if (value === false && !this.disabledBuiltinExtensions.has(name)) return false;
-			if (value === true && (this.noExtensions || this.disabledBuiltinExtensions.has(name))) return false;
+			if (value === true && (this.noBuiltinExtensions || this.disabledBuiltinExtensions.has(name))) return false;
 		}
 		return true;
 	}

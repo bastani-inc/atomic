@@ -24,6 +24,7 @@ async function startupFailureOf(
 			agentDir: join(cwd, "agent"),
 			settingsManager: SettingsManager.inMemory(),
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			noContextFiles: true,
 			extensionFactories,
 		});

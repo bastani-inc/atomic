@@ -39,7 +39,7 @@ export default function(pi) {
   const contexts = [];
   const calls = [];
   const humanInput = { confirm: async (title, message) => { calls.push([title, message]); return true; }, select: async () => undefined, input: async () => "", editor: async () => "", questionnaire: async () => ({ answers: [], cancelled: true }) };
-  const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, extensionFactories: [atomic => {
+  const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noBuiltinExtensions: true, extensionFactories: [atomic => {
    atomic.on("session_start", async (event, context) => {
     contexts.push(context);
     if (event.reason === "reload") {
@@ -71,7 +71,7 @@ export default function(pi) {
   let shutdowns = 0;
   let emitBus;
   const suspend = async () => { entered.resolve(); await release.promise; active++; };
-  const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, extensionFactories: [atomic => {
+  const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noBuiltinExtensions: true, extensionFactories: [atomic => {
    if (mode === "thinking") atomic.on("thinking_level_select", suspend);
    if (mode === "name") atomic.on("session_info_changed", suspend);
    if (mode === "context") atomic.on("context", suspend);

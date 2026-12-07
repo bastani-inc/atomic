@@ -175,7 +175,7 @@ Atomic auto-discovers extensions from the locations listed in the following tabl
 Extension discovery follows these rules:
 
 - Scanning respects `.gitignore`, `.ignore`, and `.fdignore` inside extension directories, and skips dotfiles, dot-directories, and `node_modules`.
-- Pass `--no-extensions` (`-ne`) to disable auto-discovery. Explicit `-e` paths and the mandatory bundled Intercom extension still load.
+- Pass `--no-extensions` (`-ne`) to load no extension from these locations, the packages and `extensions` entries in `settings.json`, or legacy configuration. Explicit `-e` sources and Atomic's built-in extensions still load. To leave out the optional built-in extensions as well, add `--no-builtin-extensions`; the mandatory Intercom extension loads with either flag.
 - Atomic also discovers extensions and packages inherited from legacy `~/.pi/agent` and `.pi` directories. If an inherited legacy extension registers the same tool, command, prompt, flag, or shortcut name as a bundled Atomic extension, Atomic keeps the bundled registration and skips only the conflicting registration (summarized in yellow on interactive startup). Extensions configured under `.atomic` or passed with `-e` follow normal override rules.
 
 To load extra local paths or remote packages automatically, add them to `settings.json`:
@@ -197,7 +197,12 @@ Relative paths resolve from the directory that holds that `settings.json` (`~/.a
 
 ### Built-in extension resources
 
-Atomic exposes `builtin:llama.cpp` ([llama.cpp](/llama-cpp)), `builtin:codemode` ([Codemode](/codemode)), and `builtin:tool-search` (which registers the [`tool_search`](/tools#tool_search) tool) as built-in extension resources instead of filesystem paths. Turn them on or off interactively in `atomic config`, or disable one in `settings.json`:
+Atomic ships two kinds of built-in extensions:
+
+- **Built-in extension resources:** `builtin:llama.cpp` ([llama.cpp](/llama-cpp)), `builtin:codemode` ([Codemode](/codemode)), and `builtin:tool-search` (which registers the [`tool_search`](/tools#tool_search) tool). They are resources instead of filesystem paths.
+- **Bundled packages:** `subagents`, `mcp`, `web-access`, and the mandatory `intercom`.
+
+`--no-extensions` loads both kinds. `--no-builtin-extensions` loads neither, except Intercom. Turn a built-in extension resource on or off interactively in `atomic config`, or disable one in `settings.json`:
 
 ```json
 { "extensions": ["-builtin:codemode"] }
@@ -205,17 +210,17 @@ Atomic exposes `builtin:llama.cpp` ([llama.cpp](/llama-cpp)), `builtin:codemode`
 
 In global `settings.json`, `extensions` entries follow operator precedence (`!` < `+` < `-`). In a trusted project's `settings.json`, override entries evaluate in array order (last match wins), so `"+builtin:codemode"` re-enables a globally excluded built-in.
 
-To load a built-in explicitly alongside `--no-extensions` (`-ne`), pass it with `-e`:
+To load one built-in extension alongside `--no-builtin-extensions`, pass it with `-e`. `-e builtin:NAME` takes either kind:
 
 ```bash
-atomic --no-extensions -e builtin:codemode --tools read,codemode
+atomic --no-builtin-extensions -e builtin:codemode -e builtin:subagents
 ```
 
-Passing an unrecognized `builtin:<name>` with `-e` stops with `Unknown built-in extension: builtin:<name>`.
+`-e builtin:NAME` also loads a built-in extension resource that the `extensions` setting turns off. It doesn't override `--no-mcp`. An unrecognized name fails to load with `Unknown built-in extension: builtin:NAME`, followed by the names `-e builtin:` takes. Like any extension that fails to load, it ends a print (`-p`) or standalone RPC (`--mode rpc`) run with exit code 1, and the interactive UI lists it under `[Extension issues]` and starts (see [Reload behavior and startup errors](#reload-behavior-and-startup-errors)).
 
 Loading a built-in resource registers its tool. `codemode` is enabled in the default tool list (so a custom `--tools` list must name it), while `tool_search` is opt-in. Both `codemode` and `tool-search` are replaceable: a custom extension that registers the same tool, command, or flag takes over, and Atomic reports the replacement. Disable that extension in `atomic config` to restore the built-in version.
 
-These built-in names don't replace Atomic's bundled MCP, subagent, web-access, or Intercom packages. There are no `builtin:mcp` or `builtin:subagents` aliases; configure those through package settings and [MCP servers](/mcp-servers).
+`atomic config` and the `extensions` setting list only the built-in extension resources. Configure the bundled packages through package settings and [MCP servers](/mcp-servers), and load one for a single run with `-e builtin:subagents`, `-e builtin:mcp`, `-e builtin:web-access`, or `-e builtin:intercom`.
 
 ## Available imports
 
@@ -333,10 +338,11 @@ The following table lists common extension startup and runtime issues and how to
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| Project extension doesn't load | Project isn't trusted yet, or `--no-extensions` (`-ne`) was passed. | Run `/trust` (or start with `--approve`) and `/reload`. |
+| Project extension doesn't load | Project isn't trusted yet, or `--no-extensions` (`-ne`) was passed. | Run `/trust` (or start with `--approve`) and `/reload`, or start without `--no-extensions`. |
+| `subagent`, `codemode`, or `web_search` is missing | `--no-builtin-extensions` was passed, or the `extensions` setting turns the built-in off. | Start without `--no-builtin-extensions`, add `-e builtin:NAME` for the one you need, or enable it in `atomic config`. |
 | Extension shows under `[Extension issues]` on startup | Syntax error, missing dependency, or exception thrown inside the factory function. | Fix the reported file and line, install any missing dependencies in `node_modules`, and run `/reload`. |
 | `setFooter()`, `setHeader()`, or `setEditorComponent()` warns and has no effect | Running in default interactive CLI mode, where extensions run in an isolated worker process. | Use `setStatus()`, `setWidget()`, or `ctx.ui.custom()`, or run an embedded in-process TUI with the SDK. |
-| Interactive crash names an extension | Uncaught error originated in a loaded extension. | Run `atomic config` to disable the extension, or start with `atomic -ne` to confirm the cause. |
+| Interactive crash names an extension | Uncaught error originated in a loaded extension. | Run `atomic config` to disable the extension. To confirm the cause, start with `atomic -ne` for an extension you installed, or `atomic --no-builtin-extensions` for a built-in one. |
 
 ## Next steps
 

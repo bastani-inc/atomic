@@ -40,7 +40,7 @@ try {
     let enter, release;
     const entered = new Promise((resolve) => { enter = resolve; });
     const gate = new Promise((resolve) => { release = resolve; });
-    const loader = new DefaultResourceLoader({ ...options, noExtensions: true, noContextFiles: true,
+    const loader = new DefaultResourceLoader({ ...options, noExtensions: true, noBuiltinExtensions: true, noContextFiles: true,
       extensionFactories: [(atomic) => { atomic.on("input", async () => { enter(); await gate; return { action: "transform", text: "retired" }; }); }] });
     await loader.reload();
     const session = (await createAgentSession({ ...options, resourceLoader: loader })).session;

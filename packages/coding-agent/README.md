@@ -624,7 +624,7 @@ The following flags filter active tools for a run:
 | --- | --- |
 | `--tools <list>`, `-t <list>` | Comma-separated allowlist of tool names or `*` patterns (built-in, extension, custom). Keeps MCP tools unless an entry starts with `mcp__`. Only `+name`/`-name` entries modify the default selection. Intercom follows the allowlist and exclusions. |
 | `--exclude-tools <list>`, `-xt <list>` | Comma-separated denylist of tool names or `*` patterns, including MCP tools and Intercom. |
-| `--no-builtin-tools`, `-nbt` | Disable built-in tools by default while keeping extension and custom tools enabled. |
+| `--no-builtin-tools`, `-nbt` | Disable built-in tools by default while keeping extension and custom tools enabled. It selects tools only; to skip loading the built-in extensions, use `--no-builtin-extensions`. |
 | `--no-tools`, `-nt` | Disable every tool, including Intercom, even when `--tools` is also passed. |
 
 Default built-in tools: `read`, `bash`, `kill`, `edit`, `write`, `find`, `search`, `ask_user_question`, `todo`, `codemode`, plus `powershell` on native Windows when available. See [Built-in tools](docs/tools.md).
@@ -646,8 +646,9 @@ The following flags load or disable extensions, skills, templates, themes, and c
 
 | Option | Description |
 | --- | --- |
-| `-e`, `--extension <source>` | Load an extension from a path, npm, or Git (repeatable). |
-| `--no-extensions`, `-ne` | Disable optional extension discovery (bundled Intercom stays loaded). |
+| `-e`, `--extension <source>` | Load an extension from a path, npm, or Git, or a built-in extension as `builtin:NAME` (repeatable). |
+| `--no-extensions`, `-ne` | Load no extension from settings, packages, extensions folders, or legacy configuration. Built-in extensions and `-e` sources still load. |
+| `--no-builtin-extensions` | Load none of the optional built-in extensions (subagents, MCP, web access, codemode, tool search, llama.cpp). Intercom, which is mandatory, and `-e builtin:NAME` sources still load. |
 | `--no-mcp` | Disable built-in MCP support for this run. |
 | `--skill <path>` | Load a skill (repeatable). |
 | `--no-skills`, `-ns` | Disable skill discovery. |
@@ -658,7 +659,7 @@ The following flags load or disable extensions, skills, templates, themes, and c
 | `--no-themes` | Disable theme discovery. |
 | `--no-context-files`, `-nc` | Disable context-file loading. |
 
-Combine `--no-*` with explicit flags to override `settings.json` (for example, `--no-extensions -e ./my-ext.ts`).
+Combine `--no-*` with explicit flags to override `settings.json` (for example, `--no-extensions -e ./my-ext.ts`). Pass both `--no-extensions` and `--no-builtin-extensions` for a run with only the core tools, Intercom, and your `-e` sources.
 
 ### Other options
 

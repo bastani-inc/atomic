@@ -18,7 +18,16 @@ function spawnRpcChild() {
 	mkdirSync(agentDir, { recursive: true });
 	const child = spawn(
 		bunExecutable(),
-		[cliPath, "--mode", "rpc", "--no-session", "--offline", "--no-extensions", "--no-tools"],
+		[
+			cliPath,
+			"--mode",
+			"rpc",
+			"--no-session",
+			"--offline",
+			"--no-extensions",
+			"--no-builtin-extensions",
+			"--no-tools",
+		],
 		{
 			cwd: root,
 			env: {

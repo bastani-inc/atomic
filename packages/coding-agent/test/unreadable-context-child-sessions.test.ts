@@ -57,6 +57,7 @@ unreadableIt(
 			settingsManager,
 			builtinPackagePaths: [],
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			noSkills: true,
 			noPromptTemplates: true,
 			noThemes: true,

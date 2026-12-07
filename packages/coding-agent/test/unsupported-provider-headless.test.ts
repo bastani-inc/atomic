@@ -89,6 +89,7 @@ function commonArgs(sessionId?: string): string[] {
 	return [
 		...(sessionId ? ["--session", sessionId] : ["--no-session"]),
 		"--no-extensions",
+		"--no-builtin-extensions",
 		"--no-skills",
 		"--no-prompt-templates",
 		"--no-themes",

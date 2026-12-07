@@ -28,16 +28,19 @@ test(
 			options: { url: "http://127.0.0.1:9" },
 			secrets: { authToken: { file: join(root, "missing-token") } },
 		};
-		const result = await runCliProcess(["--session", "recorded-on-node-a", "--no-extensions", "-p", "unused"], {
-			cwd: join(root, "project"),
-			env: {
-				...process.env,
-				[ENV_AGENT_DIR]: join(root, "agent"),
-				[SESSIONS_STORAGE_ENV]: JSON.stringify(selection),
-				FORCE_COLOR: "0",
+		const result = await runCliProcess(
+			["--session", "recorded-on-node-a", "--no-extensions", "--no-builtin-extensions", "-p", "unused"],
+			{
+				cwd: join(root, "project"),
+				env: {
+					...process.env,
+					[ENV_AGENT_DIR]: join(root, "agent"),
+					[SESSIONS_STORAGE_ENV]: JSON.stringify(selection),
+					FORCE_COLOR: "0",
+				},
+				timeoutMs: REAL_CLI_PREFLIGHT_TIMEOUT_MS,
 			},
-			timeoutMs: REAL_CLI_PREFLIGHT_TIMEOUT_MS,
-		});
+		);
 		assert.equal(result.timedOut, false);
 		assert.equal(result.code, 1);
 		const stderr = result.stderr.trim();

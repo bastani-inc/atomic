@@ -24,7 +24,7 @@ Herdr sets the pane environment variables automatically, so you don't need to co
 Keep the following behavior details in mind:
 
 - Status reporting runs only in interactive Atomic sessions; it stays off outside Herdr and in print, JSON, and remote procedure call (RPC) modes.
-- Reporting stays active even when you pass `--no-extensions` (`-ne`); only setting `herdr.enabled: false` turns it off.
+- Reporting stays active even when you pass `--no-extensions` (`-ne`) or `--no-builtin-extensions`; only setting `herdr.enabled: false` turns it off.
 - Inside Herdr panes (`TERM_PROGRAM=herdr`), Atomic automatically enables Kitty inline images and clickable Operating System Command (OSC) 8 hyperlinks.
 
 ## Status indicators

@@ -107,6 +107,7 @@ test(
 		const parsed = parseArgs([
 			"--offline",
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--no-mcp",
 			"--no-skills",
 			"--no-prompt-templates",
@@ -144,6 +145,7 @@ test(
 				settingsManager: SettingsManager.inMemory(),
 				resourceLoaderOptions: {
 					noExtensions: true,
+					noBuiltinExtensions: true,
 					noSkills: true,
 					noPromptTemplates: true,
 					noContextFiles: true,
@@ -212,7 +214,7 @@ test(
 					requestTimeoutMs: COLD_CLI_START_REQUEST_TIMEOUT_MS,
 					runtimeArgs: [
 						...shell.args,
-						`atomic() { exec ${quoteIfNeeded(process.execPath)} --require ${quoteIfNeeded(preload)} ${quoteIfNeeded(cli)} --mode rpc --offline --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files --approve "$@"; }; ${hint}`,
+						`atomic() { exec ${quoteIfNeeded(process.execPath)} --require ${quoteIfNeeded(preload)} ${quoteIfNeeded(cli)} --mode rpc --offline --no-extensions --no-builtin-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files --approve "$@"; }; ${hint}`,
 					],
 					env: { ATOMIC_CODING_AGENT_DIR: agentDir, ANTHROPIC_API_KEY: "test-only-no-requests" },
 				});
@@ -258,7 +260,7 @@ test.runIf(process.platform === "win32")(
 		// `atomic` on cmd.exe's PATH, as a global npm install puts it.
 		writeFileSync(
 			join(bin, "atomic.cmd"),
-			`@"${process.execPath}" --require "${preload}" "${cli}" --mode rpc --offline --no-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files --approve %*\r\n`,
+			`@"${process.execPath}" --require "${preload}" "${cli}" --mode rpc --offline --no-extensions --no-builtin-extensions --no-mcp --no-skills --no-prompt-templates --no-context-files --approve %*\r\n`,
 		);
 		try {
 			for (const [index, id] of ["", "session's ID"].entries()) {

@@ -31,6 +31,7 @@ test("disabled Windows builtin preserves caller extensions and resources on othe
 			agentDir: cwd,
 			settingsManager: SettingsManager.inMemory(),
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			noContextFiles: true,
 			extensionFactories: [() => {}],
 		});

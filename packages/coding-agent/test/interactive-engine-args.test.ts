@@ -28,6 +28,19 @@ for (const disableMcp of [false, true]) {
 }
 
 test.each([
+	[["--no-extensions"]],
+	[["--no-builtin-extensions"]],
+	[["--no-extensions", "--no-builtin-extensions", "-e", "builtin:subagents"]],
+])("interactive engine keeps the extension flags of %j (#7448)", (args) => {
+	const parsed = parseArgs(args);
+	const child = parseArgs(buildInteractiveEngineArgs(parsed, SessionManager.inMemory(), {}));
+	assert.equal(child.noExtensions, args.includes("--no-extensions") || undefined);
+	assert.equal(child.noBuiltinExtensions, args.includes("--no-builtin-extensions") || undefined);
+	assert.deepEqual(child.unknownFlags.size, 0);
+	assert.deepEqual(child.diagnostics, []);
+});
+
+test.each([
 	[["--model", "openai/gpt-5.5:high", "--fallback-models", "anthropic/claude-opus-4-8:high"]],
 	[["--no-fallback"]],
 ])("interactive engine keeps the run's fallback chain from %j (#4223)", (args) => {

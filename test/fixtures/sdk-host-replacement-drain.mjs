@@ -21,7 +21,7 @@ async function pause() { entered.resolve(); await release.promise; }
 async function factory({ cwd, agentDir, sessionManager, sessionStartEvent }) {
  const id = ++factories;
  if (id === 2 && phase === "factory") await pause();
- const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noContextFiles: true, extensionFactories: [atomic => {
+ const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noBuiltinExtensions: true, noContextFiles: true, extensionFactories: [atomic => {
   atomic.on("session_before_switch", async () => { if (phase === "preflight") await pause(); });
   atomic.on("session_before_fork", async () => { if (phase === "preflight") await pause(); });
   atomic.on("session_start", async () => { active.add(id); if (id === 2 && phase === "startup") { await pause(); if (failure === "rollback") throw new Error("startup failed"); } });
