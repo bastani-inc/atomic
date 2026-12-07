@@ -576,6 +576,71 @@ describe("waking a macOS worktree back in place", () => {
 	);
 });
 
+describe("restoring over a worktree whose image is detached", () => {
+	test.skipIf(process.platform !== "darwin" && !isElevatedWindows())(
+		"restores in place where the detached image is untouched since its save, and refuses where its files changed since",
+		async () => {
+			const root = makeTempDir("atomic-detached-guard-");
+			const repo = makeRepo(root, ["package.json"]);
+			const snapshots = snapshotSettings(root);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const prepared = await prepareSnapshotBase({ repoUrl: repo.url, snapshots, agentDir, env: repo.env });
+			const worktreeA = join(root, "a");
+			const init = await initSnapshotWorktree({
+				cwd: worktreeA,
+				baseId: prepared.base.baseId,
+				snapshots,
+				agentDir,
+				env: repo.env,
+			});
+			unmountLater(init.imagePath, worktreeA);
+			// Saved as a session that ends saves it, which detaches its image.
+			const release = (cwd: string) =>
+				saveSnapshot({ cwd, chain: init.chain, reason: "release", snapshots, agentDir, env: {} });
+			/** Another worktree, restored fresh from the head, writes `contents` and saves a newer generation. */
+			const newerFrom = async (name: string, contents: string) => {
+				const worktree = join(root, name);
+				const woke = await restoreSnapshot({ cwd: worktree, chain: init.chain, snapshots, agentDir, env: {} });
+				assert.equal(woke.status, "restored", JSON.stringify(woke));
+				if (woke.status === "restored") unmountLater(woke.imagePath, worktree);
+				writeFileSync(join(worktree, "package.json"), contents);
+				const saved = await release(worktree);
+				assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+			};
+			writeFileSync(join(worktreeA, "package.json"), '{ "from": "a" }\n');
+			const first = await release(worktreeA);
+			assert.equal(first.saved, true, first.saved ? "" : first.error.message);
+			await newerFrom("b", '{ "from": "b" }\n');
+
+			// A's image is detached and untouched since its save: its files, read from a read-only attach, show the
+			// listing it recorded, so the restore takes it as having no unsaved changes and restores in place.
+			const back = await restoreSnapshot({ cwd: worktreeA, chain: init.chain, snapshots, agentDir, env: {} });
+			assert.equal(back.status, "restored", JSON.stringify(back));
+			assert.equal(readFileSync(join(worktreeA, "package.json"), "utf8"), '{ "from": "b" }\n');
+
+			// An edit nothing saved, then A's image detached: its files no longer show the listing it recorded.
+			writeFileSync(join(worktreeA, "package.json"), '{ "unsaved": "a" }\n');
+			await createDefaultMountController().unmount({
+				imagePath: back.status === "restored" ? back.imagePath : init.imagePath,
+				mountPoint: worktreeA,
+				format: platformImageFormat(),
+			});
+			await newerFrom("c", '{ "from": "c" }\n');
+			await assert.rejects(
+				restoreSnapshot({ cwd: worktreeA, chain: init.chain, snapshots, agentDir, env: {} }),
+				(error: unknown) =>
+					error instanceof SnapshotError &&
+					error.code === "chain-conflict" &&
+					error.message.includes("with its unsaved changes; nothing was restored"),
+			);
+			// It is the worktree again, with the edit, so a fork onto a new chain can save it.
+			assert.equal(readFileSync(join(worktreeA, "package.json"), "utf8"), '{ "unsaved": "a" }\n');
+		},
+		300_000,
+	);
+});
+
 describe("a macOS restore that fails after mounting", () => {
 	test.skipIf(process.platform !== "darwin")(
 		"puts the previous image back, mounts it again and counts it clean, when the restored image is untouched",
