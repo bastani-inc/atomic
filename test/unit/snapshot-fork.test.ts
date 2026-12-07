@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, cpSync, existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
@@ -227,6 +227,43 @@ describe("forking a stored generation", () => {
 		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
 		assert.equal(woke.baseCacheHit, false);
 		assert.deepEqual(readImageSlice(woke.imagePath, BLOCK * 4), Buffer.alloc(BLOCK, 0xa2));
+	});
+
+	test("refuses to copy a source object whose bytes no longer match its address, and publishes nothing", async () => {
+		const env = await twoGenerations();
+		const manifest = JSON.parse(
+			readFileSync(join(env.sandbox.storeDir, "manifests", `${env.gen2.snapshotId}.json`), "utf8"),
+		) as { diff: { chunks: { dataKey: string }[] } };
+		const chunk = join(env.sandbox.storeDir, ...manifest.diff.chunks[0]!.dataKey.split("/"));
+		const bytes = readFileSync(chunk);
+		bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 0xff;
+		writeFileSync(chunk, bytes);
+		const otherDir = join(env.sandbox.root, "damaged-copy-store");
+		const other = { ...env.snapshots, storage: pathToFileURL(otherDir).toString() };
+
+		await assert.rejects(
+			forkSnapshot({
+				fromChain: SOURCE,
+				chain: "damaged",
+				fromSnapshots: env.snapshots,
+				snapshots: other,
+				agentDir: env.sandbox.agentDir,
+				env: {},
+			}),
+			(error) =>
+				(error as { code?: unknown }).code === "corrupt" &&
+				String((error as Error).message).startsWith(
+					`Checksum mismatch reading snapshot object "${manifest.diff.chunks[0]!.dataKey}"`,
+				),
+		);
+		const listed = await listSnapshotGenerations({
+			cwd: env.mountA,
+			chain: "damaged",
+			snapshots: other,
+			agentDir: env.sandbox.agentDir,
+			env: {},
+		});
+		assert.deepEqual(listed.generations, []);
 	});
 
 	test("re-uses objects already in the target store and reports a missing source object", async () => {
