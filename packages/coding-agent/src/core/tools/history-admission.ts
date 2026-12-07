@@ -75,12 +75,24 @@ export function admitHistorySearch(signal: AbortSignal): Promise<() => void> {
 export const HISTORY_SEARCHES_ENDING_AT_MOST = HISTORY_SEARCHES_AT_ONCE;
 let ending = 0;
 
+/** How a search that gave its place back while still running far past its time limit ends, for its caller. */
+export class HistorySearchOverdueError extends Error {
+	constructor(holdMs: number) {
+		super(
+			`History search stopped: it was still running ${Math.round(holdMs / 1_000)} seconds after it started, past its time limit. Search again, or a narrower range.`,
+		);
+		this.name = "HistorySearchOverdueError";
+	}
+}
+
 /**
  * Runs `run` as a history search: once {@link admitHistorySearch} admits it, giving its place back when it ends,
  * however it ends. It also gives its place back as soon as `signal` aborts or `holdMs` after it started, whether or not
  * it has ended then, while fewer than {@link HISTORY_SEARCHES_ENDING_AT_MOST} such searches are still ending: a search
- * stuck waiting on a store that stopped answering then holds up no search behind it. A search stopped as its place
- * came, before it could start, doesn't start.
+ * stuck waiting on a store that stopped answering then holds up no search behind it. Such a search ends for its caller
+ * then, with `signal`'s reason or a {@link HistorySearchOverdueError}, and what it finds later is dropped; it counts
+ * among the searches still ending until it really ends. A search stopped as its place came, before it could start,
+ * doesn't start.
  */
 export async function runAsHistorySearch<T>(
 	signal: AbortSignal | undefined,
@@ -89,23 +101,29 @@ export async function runAsHistorySearch<T>(
 ): Promise<T> {
 	const stop = signal ?? new AbortController().signal;
 	const release = await admitHistorySearch(stop);
-	let endingEarly = false;
-	const giveBackEarly = () => {
-		if (endingEarly || ending >= HISTORY_SEARCHES_ENDING_AT_MOST) return;
-		endingEarly = true;
-		ending++;
-		release();
-	};
-	stop.addEventListener("abort", giveBackEarly, { once: true });
-	const overdue = setTimeout(giveBackEarly, holdMs);
-	overdue.unref?.();
-	try {
-		stop.throwIfAborted();
-		return await run();
-	} finally {
-		clearTimeout(overdue);
-		stop.removeEventListener("abort", giveBackEarly);
-		if (endingEarly) ending--;
-		release();
-	}
+	return await new Promise<T>((resolve, reject) => {
+		let endingEarly = false;
+		const giveBackEarly = (reason: unknown) => {
+			if (endingEarly || ending >= HISTORY_SEARCHES_ENDING_AT_MOST) return;
+			endingEarly = true;
+			ending++;
+			release();
+			reject(reason);
+		};
+		const onAbort = () => giveBackEarly(stop.reason ?? new Error("Operation aborted"));
+		stop.addEventListener("abort", onAbort, { once: true });
+		const overdue = setTimeout(() => giveBackEarly(new HistorySearchOverdueError(holdMs)), holdMs);
+		overdue.unref?.();
+		const ran = (async () => {
+			stop.throwIfAborted();
+			return await run();
+		})();
+		// A search that already ended for its caller drops what it finds; otherwise its result or failure is the caller's.
+		ran.then(resolve, reject).finally(() => {
+			clearTimeout(overdue);
+			stop.removeEventListener("abort", onAbort);
+			if (endingEarly) ending--;
+			release();
+		});
+	});
 }

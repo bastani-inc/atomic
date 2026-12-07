@@ -36,9 +36,15 @@ function harness() {
 	let running = 0;
 	let mostRunning = 0;
 	const registries: HistoryTaskRegistry[] = [];
+	const notices: string[] = [];
 	const registryFor = (index: number) => {
 		const at = Math.floor(index / MAX_ACTIVE_HISTORY_TASKS);
-		registries[at] ??= new HistoryTaskRegistry({ notify: () => {}, automaticBudgetMs: () => 0 });
+		registries[at] ??= new HistoryTaskRegistry({
+			notify: (message) => {
+				notices.push(message.content);
+			},
+			automaticBudgetMs: () => 0,
+		});
 		return registries[at]!;
 	};
 	let calls = 0;
@@ -81,9 +87,9 @@ function harness() {
 				}),
 		});
 		taskId = (result.details as { historyTask: { taskId: string } }).historyTask.taskId;
-		return { stop };
+		return { stop, wait: () => registry.wait(taskId, 0, undefined) };
 	};
-	return { started, call, mostRunning: () => mostRunning };
+	return { started, call, notices, mostRunning: () => mostRunning };
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -314,6 +320,30 @@ describe("history searches the process runs at once", () => {
 			await registry.close();
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("ends a search for its caller when it gives its place back, and drops what it finds later", async () => {
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const { started, call, notices } = harness();
+			const overdue = await call("stuck-overdue");
+			const stopped = await call("stuck-stopped");
+			await vi.advanceTimersByTimeAsync(20);
+			assert.match(await stopped.stop(), /was stopped/);
+			await vi.advanceTimersByTimeAsync(BACKGROUND_HISTORY_TIME_MS + 10_000);
+			assert.equal(notices.length, 1, notices.join("\n---\n"));
+			assert.match(notices[0]!, /still running 130 seconds after it started/);
+			// Both finish late, with results their callers never see.
+			for (const each of started) each.finish();
+			await vi.advanceTimersByTimeAsync(100);
+			assert.equal(notices.length, 1, "no late notice");
+			const overdueText = JSON.stringify((await overdue.wait()).content);
+			assert.match(overdueText, /still running 130 seconds/);
+			assert.doesNotMatch(overdueText, /"text":"stuck-overdue"/);
+			assert.match(JSON.stringify((await stopped.wait()).content), /stopped/);
+		} finally {
+			vi.useRealTimers();
 		}
 	});
 
