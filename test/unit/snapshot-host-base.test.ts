@@ -390,29 +390,34 @@ describe("publishing a base with a secret scan", () => {
 			...(values !== undefined ? { secretValues: values.map((value) => Buffer.from(value)) } : {}),
 		});
 
-	test("refuses a listed value in the image's last bytes with secret-in-diff, and stores nothing", async () => {
-		const sandbox = createSnapshotSandbox("atomic-host-base-");
-		const image = writeBuilderImage(sandbox);
-		writeAt(image.path, IMAGE_BYTES - TOKEN.length, TOKEN);
-		const store = await openStore(sandbox);
+	// A base is published only from the descriptor a POSIX mount helper hands over: a Windows helper answers with a path,
+	// which the publish refuses, and the native scanner reads a Windows HANDLE there, not a Node file descriptor.
+	test.skipIf(process.platform === "win32")(
+		"refuses a listed value in the image's last bytes with secret-in-diff, and stores nothing",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-base-");
+			const image = writeBuilderImage(sandbox);
+			writeAt(image.path, IMAGE_BYTES - TOKEN.length, TOKEN);
+			const store = await openStore(sandbox);
 
-		const refused = await publish(store, sandbox, image.path, ["unrelated-value", TOKEN]).then(
-			() => undefined,
-			(error: unknown) => error,
-		);
+			const refused = await publish(store, sandbox, image.path, ["unrelated-value", TOKEN]).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
 
-		assert.ok(isSnapshotError(refused), String(refused));
-		assert.equal(refused.code, "secret-in-diff");
-		assert.equal(
-			refused.message,
-			`The publish found listed secret value #2 (UTF-8) at byte ${IMAGE_BYTES - TOKEN.length} of the base image, so ` +
-				"nothing was published or recorded. Overwrite the value where it is, in the file that holds it, in the " +
-				"machine that built the base: deleting the file leaves its bytes in the image's free space, where the next " +
-				"scan finds them again. Or trim the image's free space there (for example `fstrim -a`). Then take a new " +
-				"checkpoint and publish it with the same scan.",
-		);
-		assert.deepEqual(filesUnder(sandbox.storeDir), []);
-	});
+			assert.ok(isSnapshotError(refused), String(refused));
+			assert.equal(refused.code, "secret-in-diff");
+			assert.equal(
+				refused.message,
+				`The publish found listed secret value #2 (UTF-8) at byte ${IMAGE_BYTES - TOKEN.length} of the base image, so ` +
+					"nothing was published or recorded. Overwrite the value where it is, in the file that holds it, in the " +
+					"machine that built the base: deleting the file leaves its bytes in the image's free space, where the next " +
+					"scan finds them again. Or trim the image's free space there (for example `fstrim -a`). Then take a new " +
+					"checkpoint and publish it with the same scan.",
+			);
+			assert.deepEqual(filesUnder(sandbox.storeDir), []);
+		},
+	);
 
 	// Publishing a whole base, and a file's mode, need POSIX file semantics.
 	test.skipIf(process.platform === "win32")(
