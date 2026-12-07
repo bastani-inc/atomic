@@ -5822,6 +5822,26 @@ async function macOsUnreadableRoot(root: string): Promise<MacOsUnreadableRoot | 
 	}
 }
 
+/**
+ * Whether the process `hdiutil info` lists as serving a mounted disk image has ended. Then the volume stopped
+ * responding, though macOS may still list it as mounted and its folder may read as empty without an error (as on Intel
+ * Macs after the image's hdid helper was killed). Undefined while it runs, or when no process is listed.
+ */
+function macOsImageServerGone(processId: number | undefined): MacOsUnreadableRoot | undefined {
+	if (processId === undefined || !Number.isSafeInteger(processId) || processId <= 0) return undefined;
+	try {
+		process.kill(processId, 0);
+		return undefined;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code !== "ESRCH") return undefined;
+		return {
+			code: "ESRCH",
+			message: `the program serving it (process ${processId}) has stopped`,
+			stoppedResponding: true,
+		};
+	}
+}
+
 /** Whether a folder's mode and owner let this account list it. */
 function modeLetsThisAccountList(st: { readonly mode: number; readonly uid: number; readonly gid: number }): boolean {
 	const uid = process.getuid?.();
@@ -5844,7 +5864,7 @@ function macOsUnreadableError(
 	return new SnapshotError({
 		code: "io",
 		message: shows.stoppedResponding
-			? `The worktree's disk image stopped responding: macOS still lists "${shows.volume}" as mounted at "${mountPoint}", but its files can't be read (${shows.code}). ` +
+			? `The worktree's disk image stopped responding: macOS still lists "${shows.volume}" as mounted at "${mountPoint}", but ${shows.code === "ESRCH" ? shows.message : `its files can't be read (${shows.code})`}. ` +
 				`Atomic left it as it is. Detach it with \`hdiutil detach -force ${shows.disk}\`, then run ` +
 				`\`atomic snapshots restore --into ${quoteShellWord(mountPoint)}\`, which mounts the worktree again with the changes it hasn't saved.`
 			: `Atomic can't read the worktree folder "${mountPoint}" (${shows.message}), so it left the worktree as it is.`,
@@ -5865,6 +5885,8 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 			let currentImagePath: string | undefined;
 			// The first device of an image's block is its whole disk; detaching it detaches the image.
 			let blockDisk: string | undefined;
+			// The process `hdiutil info` lists as serving the image of the current block, when it lists one.
+			let blockProcess: number | undefined;
 			for (const line of info.stdout.split("\n")) {
 				if (line.startsWith("image-path")) {
 					const colon = line.indexOf(":");
@@ -5877,6 +5899,12 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 				if (line.startsWith("===")) {
 					currentImagePath = undefined;
 					blockDisk = undefined;
+					blockProcess = undefined;
+					continue;
+				}
+				const processId = /^process ID\s*:\s*(\d+)\s*$/u.exec(line)?.[1];
+				if (processId !== undefined) {
+					blockProcess = Number(processId);
 					continue;
 				}
 				const cols = line.split("\t");
@@ -5886,7 +5914,7 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 				if (mp && mp === target && currentImagePath) {
 					const image = currentImagePath;
 					const volume = await realpath(image).catch(() => resolve(image));
-					const unreadable = await macOsUnreadableRoot(target);
+					const unreadable = macOsImageServerGone(blockProcess) ?? (await macOsUnreadableRoot(target));
 					return unreadable
 						? { kind: "unreadable", volume, disk: blockDisk ?? cols[0]!.trim(), ...unreadable }
 						: { kind: "volume", volume };

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -879,16 +880,19 @@ posixDescribe("the working folder of Atomic around a macOS detach", () => {
 
 posixDescribe("what the built-in macOS controller says is mounted", () => {
 	/** `hdiutil info` as macOS prints it: a header, then one block per attached image. */
-	function hdiutilInfo(images: readonly { readonly path: string; readonly mountPoint?: string }[]): string {
+	function hdiutilInfo(
+		images: readonly { readonly path: string; readonly mountPoint?: string; readonly processId?: number }[],
+	): string {
 		const header = "framework       : 671.100.4\ndriver          : 671.100.4\n";
 		const blocks = images.map(
-			({ path, mountPoint }, i) =>
+			({ path, mountPoint, processId }, i) =>
 				"================================================\n" +
 				`image-path      : ${path}\n` +
 				`image-alias     : ${path}\n` +
 				"shadow-path     : <none>\n" +
 				"image-type      : sparse disk image\n" +
 				"writeable       : TRUE\n" +
+				(processId !== undefined ? `process ID      : ${processId}\nframework name  : DiskImages\n` : "") +
 				`/dev/disk${4 + 2 * i}\tGUID_partition_scheme\t\n` +
 				`/dev/disk${4 + 2 * i}s1\tApple_APFS\t\n` +
 				`/dev/disk${5 + 2 * i}\tEF57347C-0000-11AA-AA11-0030654\t\n` +
@@ -1199,6 +1203,35 @@ posixDescribe("what the built-in macOS controller says is mounted", () => {
 		assert.equal(saved.message, stoppedResponding("EACCES"));
 		assert.deepEqual(calls, []);
 		assert.ok(!fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
+	});
+
+	test("a worktree whose image's serving process has ended is reported as stopped responding, though its folder reads as empty", async () => {
+		const { image, folder, ctx } = worktree();
+		const darwin = createDefaultMountController("darwin");
+		const ended = spawnSync(process.execPath, ["-e", ""]);
+		assert.equal(ended.status, 0);
+		const gone = ended.pid!;
+		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder, processId: gone }]) });
+		const expected =
+			`The worktree's disk image stopped responding: macOS still lists "${image}" as mounted at "${folder}", but the program serving it (process ${gone}) has stopped. ` +
+			"Atomic left it as it is. Detach it with `hdiutil detach -force /dev/disk4`, then run " +
+			`\`atomic snapshots restore --into ${quoteShellWord(folder)}\`, which mounts the worktree again with the changes it hasn't saved.`;
+		for (const check of [
+			() => darwin.mountedImagePath!(folder),
+			() => darwin.isMounted!(folder),
+			() => darwin.verifyMountIdentity!(ctx),
+		]) {
+			const error = await rejection(check());
+			assert.ok(isSnapshotError(error));
+			assert.equal(error.code, "io");
+			assert.equal(error.retryable, false);
+			assert.equal(error.message, expected);
+		}
+		assert.ok(!fakes.callsTo("hdiutil").some(([op]) => op === "detach"));
+
+		// While that process runs, the worktree is mounted as before.
+		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: folder, processId: process.pid }]) });
+		assert.equal(await darwin.mountedImagePath!(folder), realpathSync(image));
 	});
 
 	test.skipIf(process.getuid?.() === 0)(
