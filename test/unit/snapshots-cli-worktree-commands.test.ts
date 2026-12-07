@@ -27,7 +27,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		initSnapshotWorktreeInternal: stub("init"),
 		saveSnapshotInternal: stub("save"),
 		snapshotHeadInternal: stub("head"),
-		listSnapshotGenerationsInternal: stub("list"),
+		listSnapshotsInternal: stub("list"),
 		rollbackSnapshotInternal: stub("rollback"),
 	};
 });
@@ -844,7 +844,7 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 			assert.deepEqual(result, { code: 0, out: ["rolled back chain c1 -> generation 2 (s2 in 1.5 s)"], err: [] });
 			assert.deepEqual(withoutFunctions(callsTo("rollback")[0]!), {
 				cwd,
-				to: 2,
+				generation: 2,
 				into: "/srv/into",
 				imagePath: "/img/wt.img",
 				expect: { slot: "s1" },
@@ -871,7 +871,7 @@ describe("atomic snapshots worktree commands: what they pass and what they print
 			await run(["rollback", "--snapshot", "s2", "--no-snapshots"]);
 			assert.deepEqual(withoutFunctions(callsTo("rollback")[1]!), {
 				cwd,
-				to: "s2",
+				snapshotId: "s2",
 				into: undefined,
 				imagePath: undefined,
 				expect: undefined,
