@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -101,11 +101,18 @@ test(
 			assert.equal(diagnostic.activity?.kind, "tool.execute");
 			assert.equal(diagnostic.activity?.name, "busy_loop");
 			assert.match(diagnostic.message, /Engine callback tool\.execute busy_loop has not yielded/);
-			assert.notEqual(
-				Number(readFileSync(pidFile, "utf8")),
-				process.pid,
-				"tool callback ran in the TUI host process",
-			);
+			// The engine announces the tool's execute callback just before it calls it (runCallback), so a stall of the
+			// watchdog's 250 ms between that announcement and the callback's first line is reported against the tool too.
+			// The callback writes its pid first thing: wait for it rather than assume it ran before the report.
+			const pidDeadline = performance.now() + REAL_ENGINE_ISOLATION_TEST_TIMEOUT_MS / 2;
+			const readToolPid = () => (existsSync(pidFile) ? readFileSync(pidFile, "utf8") : "");
+			let toolPid = readToolPid();
+			while (toolPid === "") {
+				assert.ok(performance.now() < pidDeadline, "the blocking tool never wrote its pid");
+				await sleep(20);
+				toolPid = readToolPid();
+			}
+			assert.notEqual(Number(toolPid), process.pid, "tool callback ran in the TUI host process");
 			const inputAtDiagnostic = inputTicks;
 			const rendersAtDiagnostic = renderTicks;
 			await sleep(150);
