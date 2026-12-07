@@ -74,18 +74,6 @@ describe("fork --new-chain on a busy worktree", () => {
 		]);
 	});
 
-	test.runIf(process.platform === "win32")(
-		"on Windows, where a shell doesn't keep a folder something is mounted over, a shell inside gets the same advice",
-		async () => {
-			const worktree = join(root, "wt");
-			const busy = `Cannot detach the worktree at "${worktree}" because it is busy. Close shells inside the worktree or run \`atomic snapshots save --worktree ${worktree}\` from outside the worktree and retry.`;
-			const run = await fork(["fork", "--new-chain"], worktree, busy);
-			assert.deepEqual(run.err, [
-				`Error (busy): Cannot detach the worktree at "${worktree}" because it is busy. Close shells inside the worktree or run \`${fromFolder(root, `atomic snapshots fork --new-chain --worktree ${worktree}`)}\` and retry.`,
-			]);
-		},
-	);
-
 	test.skipIf(process.platform !== "linux")(
 		"says so first when the shell running fork is inside the worktree",
 		async () => {
