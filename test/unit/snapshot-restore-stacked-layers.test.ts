@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { blockdiffCreate } from "@bastani/atomic-natives";
 import { afterEach, describe, test, vi } from "vitest";
 import {
@@ -11,6 +11,7 @@ import {
 	sha256Bytes,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import { splitBdiffIntoAlignedChunks } from "../../packages/coding-agent/src/core/snapshots/bdiff-chunks.js";
+import { resolveEffectiveSnapshotConfig } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import {
 	forkSnapshot,
 	initSnapshotWorktree,
@@ -19,6 +20,7 @@ import {
 	saveSnapshot,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { loadNativeBlockdiff } from "../../packages/coding-agent/src/core/snapshots/native-blockdiff.js";
+import { stageGenerationImage } from "../../packages/coding-agent/src/core/snapshots/restore.js";
 import { spawnSyncCollect } from "../helpers/runtime.js";
 import {
 	BLOCK,
@@ -603,6 +605,33 @@ describe("restoring a generation stacked from layers", () => {
 				label,
 			);
 			assert.deepEqual(stagedLeftovers(sandbox.imageDir), [], `${label}: nothing staged is left`);
+		}
+	});
+
+	test("a restore of files stages each generation byte for byte, through stacks and a restart from the base", async () => {
+		const chain = await stackedChain();
+		const { sandbox, snapshots } = chain;
+		const config = await resolveEffectiveSnapshotConfig({
+			cwd: sandbox.root,
+			agentDir: sandbox.agentDir,
+			env: {},
+			sdk: snapshots,
+			requireStorageWhenEnabled: false,
+		});
+		for (const generation of [1, 2, 3, 4, 5]) {
+			const stagingDir = join(sandbox.root, `files-${generation}`);
+			mkdirSync(stagingDir, { mode: 0o700 });
+			const staged = await stageGenerationImage({ config, chain: STACK, generation, stagingDir });
+			assert.equal(staged.generation, generation);
+			assert.ok(
+				readFileSync(staged.imagePath).equals(readFileSync(chain.images[generation - 1]!)),
+				`generation ${generation}`,
+			);
+			assert.deepEqual(
+				readdirSync(stagingDir),
+				[basename(staged.imagePath)],
+				`generation ${generation}: only the image`,
+			);
 		}
 	});
 });

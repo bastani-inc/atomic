@@ -3536,7 +3536,7 @@ async function findStoredGeneration(
 		});
 	}
 	assertValidChainHead(headState.head, chain);
-	const headManifest = await loadImageManifestV3(
+	const headManifest = await loadImageManifest(
 		store,
 		headState.head.snapshotId,
 		headState.head.manifestSha256,
@@ -3549,7 +3549,7 @@ async function findStoredGeneration(
 	const manifest =
 		record.snapshotId === headManifest.snapshotId
 			? headManifest
-			: await loadImageManifestV3(store, record.snapshotId, record.manifestSha256, signal, {
+			: await loadImageManifest(store, record.snapshotId, record.manifestSha256, signal, {
 					chain,
 					generation: record.generation,
 				});
@@ -3601,10 +3601,14 @@ export async function stageGenerationImage(options: {
 				retryable: false,
 			});
 		}
-		if (manifest.diff.diffDataBytes > config.maxDiffBytes || manifest.diff.storedBytes > config.maxDiffBytes) {
+		// The version's image is its base with these diffs applied in order, as a restore rebuilds it.
+		const layers = manifestLayers(manifest);
+		const layersDiffBytes = layers.reduce((sum, layer) => sum + layer.diffDataBytes, 0);
+		const layersStoredBytes = layers.reduce((sum, layer) => sum + layer.storedBytes, 0);
+		if (layersDiffBytes > config.maxDiffBytes || layersStoredBytes > config.maxDiffBytes) {
 			throw new SnapshotError({
 				code: "image-too-large",
-				message: `Version ${record.generation} needs ${manifest.diff.diffDataBytes} diff bytes, more than snapshots.maxDiffBytes (${config.maxDiffBytes}). Raise snapshots.maxDiffBytes to restore it.`,
+				message: `Version ${record.generation} needs ${layersDiffBytes} diff bytes, more than snapshots.maxDiffBytes (${config.maxDiffBytes}). Raise snapshots.maxDiffBytes to restore it.`,
 				retryable: false,
 			});
 		}
@@ -3614,25 +3618,35 @@ export async function stageGenerationImage(options: {
 			{ ...manifest.base, imageFormat: manifest.imageFormat },
 			{ baseCacheDir: config.baseCacheDir, onProgress: options.onProgress, signal },
 		);
-		const bdiffPath = join(options.stagingDir, "generation.bdiff");
-		await reassembleBdiffFromChunks(store, {
-			targetSize: manifest.imageBytes,
-			baseSize: manifest.base.imageBytes,
-			chunkSizeBytes: manifest.diff.chunkSizeBytes,
-			chunks: manifest.diff.chunks,
-			outBdiffPath: bdiffPath,
-			maxDiffBytes: config.maxDiffBytes,
-			concurrency: 16,
+		// Every layer is fetched and checked before any is applied.
+		const layerBdiffPaths: string[] = [];
+		for (const [index, layer] of layers.entries()) {
+			const outBdiffPath = join(options.stagingDir, `layer-${index + 1}.bdiff`);
+			await reassembleBdiffFromChunks(store, {
+				targetSize: layer.imageBytes,
+				baseSize: index === 0 ? manifest.base.imageBytes : layers[index - 1]!.imageBytes,
+				chunkSizeBytes: layer.chunkSizeBytes,
+				chunks: layer.chunks,
+				outBdiffPath,
+				maxDiffBytes: config.maxDiffBytes,
+				concurrency: 16,
+				signal,
+			});
+			layerBdiffPaths.push(outBdiffPath);
+		}
+		const imagePath = join(options.stagingDir, `generation${imageExtensionForFormat(localFormat)}`);
+		const applied = await applyLayersToStagedImage({
+			baseFile: ensuredBase.filePath,
+			layerBdiffPaths,
+			stagedImagePath: imagePath,
+			scratchDir: options.stagingDir,
+			// The caller made the staging folder private to this account, so no one else can rename or link files in it.
+			inPlace: true,
+			verify: Boolean(manifest.diff.targetRawSha256),
+			onLayerApplied: () => {},
 			signal,
 		});
-		const imagePath = join(options.stagingDir, `generation${imageExtensionForFormat(localFormat)}`);
-		const applied = await loadNativeBlockdiff().blockdiffApply({
-			bdiffInput: bdiffPath,
-			targetFile: imagePath,
-			baseFile: ensuredBase.filePath,
-			verify: Boolean(manifest.diff.targetRawSha256),
-		});
-		await rm(bdiffPath, { force: true });
+		for (const path of layerBdiffPaths) await rm(path, { force: true });
 		if (manifest.diff.targetRawSha256 && applied.targetSha256 !== manifest.diff.targetRawSha256) {
 			throw new SnapshotError({
 				code: "corrupt",
