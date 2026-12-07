@@ -168,6 +168,11 @@ export interface SnapshotObjectStore {
 	/** True when configured with a host-supplied, prefix-scoped credential (auto-collect defaults off). */
 	readonly usesHostCredential?: boolean;
 	/**
+	 * For a separate base store opened without a key of its own, with the storage's key or with none: the setting that
+	 * gives it one. A refusal of an object it can't read names it, rather than only the storage key's settings.
+	 */
+	readonly ownKeySetting?: string;
+	/**
 	 * Where this store keeps data objects, for collection to list: `data/keyed/` under client-side encryption, which
 	 * stores each data object under a keyed name. Absent means `data/sha256/`.
 	 */
@@ -423,11 +428,6 @@ export interface SnapshotKeySettingNames {
 	readonly keyFile: string;
 	/** The key bytes' setting, such as `encryption.key`. */
 	readonly key: string;
-	/**
-	 * For a base store opened with the storage's key because none of its own was given: the settings that give it one.
-	 * A refusal of an object written under another key names them.
-	 */
-	readonly own?: { readonly keyFile: string; readonly key: string };
 }
 
 export interface OpenSnapshotObjectStoreOptions {
@@ -448,6 +448,11 @@ export interface OpenSnapshotObjectStoreOptions {
 	readonly encryption?: SnapshotEncryptionOptions;
 	/** The settings `encryption`'s key came from, as messages name them; Atomic's settings by default. */
 	readonly encryptionKeyNames?: SnapshotKeySettingNames;
+	/**
+	 * For a separate base store opened without a key of its own, with the storage's key or with none: the settings that
+	 * give it one. A refusal of a base the store can't read with the key it has, or without a key, names them.
+	 */
+	readonly ownKeyNames?: { readonly keyFile: string; readonly key: string };
 	/**
 	 * The URL of a store under another key that this store must not be: the storage, for a base store with its own key.
 	 * A local folder opens only once both folders exist and are different directories.

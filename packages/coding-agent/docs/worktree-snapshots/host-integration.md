@@ -259,7 +259,7 @@ Replace `BASE_URL` with the base store's URL, and `CHAIN_ID`, `HELPER_SLOT_DIR` 
 
 Pass keys one way only: a command given either flag and `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY` refuses with `invalid-setting`, naming both. `--base-encryption-key-file` without `--base-storage` refuses too, because prepared bases are then in the storage, under its key. Through the SDK, `encryption.keyFile` and `baseEncryption` follow the same rules.
 
-A base key that isn't the one the base store's bases were written with refuses with `invalid-setting`, naming both key IDs and `--base-encryption-key-file`. Leaving out `--base-encryption-key-file` for a base store that has a key of its own refuses the same way, since the base store then uses the `--encryption-key-file` key. A restore that downloads the base refuses before anything is mounted.
+A base key that isn't the one the base store's bases were written with refuses with `invalid-setting`, naming both key IDs and `--base-encryption-key-file`. Leaving out `--base-encryption-key-file` for a base store that has a key of its own also refuses with `invalid-setting` naming that flag, since the base store then uses the `--encryption-key-file` key, or no key when the storage isn't encrypted. A restore that downloads the base refuses before anything is mounted.
 
 ### Mount helper slots
 

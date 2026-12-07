@@ -360,12 +360,14 @@ function supplyTheKey(keySetting: string | undefined, ownKeySetting?: string): s
 
 /**
  * What to say when bytes that client-side encryption wrote are read from a store opened without it: a setting to
- * change, not damage. Names the key ID they were written with, when they say one. None when the bytes aren't
- * encrypted.
+ * change, not damage. Names the key ID they were written with, when they say one. A separate base store names
+ * `ownKeySetting`, the setting that gives it its own key: the storage's settings would encrypt the storage too. None
+ * when the bytes aren't encrypted.
  */
 export function readWithoutKeyRefusal(
 	raw: Uint8Array,
 	storageUrl: string,
+	ownKeySetting?: string,
 ): { readonly summary: string; readonly hint: string } | undefined {
 	const current = startsWithBytes(raw, ENVELOPE_MAGIC);
 	if (!current && !startsWithBytes(raw, EARLIER_ENVELOPE_MAGIC)) return undefined;
@@ -374,6 +376,14 @@ export function readWithoutKeyRefusal(
 		current && raw.byteLength >= idStart + KEY_ID_BYTES
 			? Buffer.from(raw.subarray(idStart, idStart + KEY_ID_BYTES)).toString("hex")
 			: undefined;
+	if (ownKeySetting !== undefined) {
+		return {
+			summary:
+				`Base store ${storageUrl} is encrypted with client-side encryption` +
+				`${keyId === undefined ? "" : ` (key ID ${keyId})`}, but no key was given for it`,
+			hint: `${supplyTheKey(ownKeySetting)}.`,
+		};
+	}
 	return {
 		summary:
 			`Snapshot storage ${storageUrl} is encrypted with client-side encryption` +
@@ -559,7 +569,7 @@ export class EncryptedSnapshotObjectStore implements SnapshotObjectStore {
 
 	/** The setting this store's key came from, as a refusal names it. */
 	private readonly keySetting: string | undefined;
-	private readonly ownKeySetting: string | undefined;
+	readonly ownKeySetting: string | undefined;
 
 	constructor(
 		inner: SnapshotObjectStore,

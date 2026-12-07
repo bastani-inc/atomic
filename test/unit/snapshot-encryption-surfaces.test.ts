@@ -571,4 +571,91 @@ describe("a base store with its own key", () => {
 			assert.ok(open.output.includes("given as --base-encryption-key-file, has mode 644"), open.output);
 		}
 	});
+
+	test("asks for the base store's key, never the storage's, when only the base store is encrypted and its key is left out", async () => {
+		const sandbox = createSnapshotSandbox("atomic-base-key-only-");
+		const baseDir = join(sandbox.root, "base-store");
+		mkdirSync(baseDir, { mode: 0o700 });
+		const baseKeyFile = join(sandbox.root, "base.key");
+		writeFileSync(baseKeyFile, Buffer.from(KEY).toString("base64"), { mode: 0o600 });
+		const mock = createMockMount();
+		const withoutKeys = {
+			...snapshotSettings(sandbox, mock.controller),
+			baseStorage: pathToFileURL(baseDir).toString(),
+		} as SnapshotSdkOptions;
+		const withBaseKey = {
+			...withoutKeys,
+			baseEncryption: { mode: "aes-256-gcm", keyFile: baseKeyFile },
+		} as SnapshotSdkOptions;
+		const common = { agentDir: sandbox.agentDir, env: {} };
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE_BYTES, snapshots: withBaseKey, ...common });
+		const mount = sandbox.mount("a");
+		const init = await initSnapshotWorktree({
+			cwd: mount,
+			baseId: prepared.base.baseId,
+			chain: "base-only",
+			snapshots: withBaseKey,
+			...common,
+		});
+		writeImageBlock(init.imagePath, BLOCK * 3, 0x42);
+		const saved = await saveSnapshot({ cwd: mount, chain: "base-only", snapshots: withBaseKey, ...common });
+		if (!saved.saved) throw saved.error;
+		// Turning on the storage's encryption would encrypt the storage, which is meant to be unencrypted: the refusal
+		// names only the base store's key.
+		const namesOnlyTheBaseKey = (message: string, setting: string) => {
+			assert.ok(message.includes(setting), message);
+			assert.ok(message.includes(pathToFileURL(baseDir).toString()), message);
+			assert.equal(message.includes("ATOMIC_SNAPSHOTS_ENCRYPTION_KEY"), false, message);
+			assert.equal(message.includes("snapshots.encryption"), false, message);
+		};
+		const woke = await restoreSnapshot({
+			cwd: sandbox.mount("b"),
+			chain: "base-only",
+			snapshots: { ...withoutKeys, baseCacheDir: join(sandbox.root, "fresh-bases") },
+			...common,
+		});
+		assert.equal(woke.status, "conversation-only");
+		if (woke.status !== "conversation-only") throw new Error("unreachable");
+		assert.equal(woke.error?.code, "invalid-setting", woke.message);
+		namesOnlyTheBaseKey(woke.message, "baseEncryption.keyFile");
+		await assert.rejects(
+			ensureSnapshotBase({ baseId: prepared.base.baseId, snapshots: withoutKeys, ...common }),
+			(error: unknown) => {
+				assert.ok(error instanceof Error);
+				assert.equal((error as { code?: string }).code, "invalid-setting");
+				namesOnlyTheBaseKey(error.message, "baseEncryption.keyFile");
+				return true;
+			},
+		);
+		const host = async (...keyFlags: string[]) => {
+			const output: string[] = [];
+			const code = await runSnapshotsCommand(
+				[
+					"host",
+					"ensure",
+					prepared.base.baseId,
+					"--storage",
+					sandbox.storeUrl,
+					"--base-storage",
+					pathToFileURL(baseDir).toString(),
+					...keyFlags,
+					"--json",
+				],
+				{
+					cwd: sandbox.root,
+					agentDir: join(sandbox.root, "host-agent"),
+					env: {},
+					stdout: (line) => output.push(line),
+					stderr: (line) => output.push(line),
+				},
+			);
+			return { code, output: output.join("\n") };
+		};
+		const refused = await host();
+		assert.notEqual(refused.code, 0);
+		assert.match(refused.output, /invalid-setting/);
+		namesOnlyTheBaseKey(refused.output, "--base-encryption-key-file");
+		const ensured = await host("--base-encryption-key-file", baseKeyFile);
+		assert.equal(ensured.code, 0, ensured.output);
+	});
 });

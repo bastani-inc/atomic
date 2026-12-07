@@ -579,7 +579,7 @@ async function readBaseRefFromStore(
 		throw error;
 	}
 	if (!raw) return undefined;
-	const withoutKey = readWithoutKeyRefusal(raw, store.url);
+	const withoutKey = readWithoutKeyRefusal(raw, store.url, store.ownKeySetting);
 	if (withoutKey !== undefined) {
 		throw new SnapshotError({
 			code: "invalid-setting",

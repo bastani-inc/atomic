@@ -73,12 +73,13 @@ function keySetting(options: OpenSnapshotObjectStoreOptions): { source: Snapshot
 }
 
 /**
- * For a base store opened with the storage's key from the SDK or a flag: the setting that gives it its own key, in the
- * form the storage's key was given. None for a key from the environment, which can't be given beside a base store key.
+ * For a separate base store opened without a key of its own: the setting that gives it one. With the storage's key,
+ * the form that key was given in. None for the environment's key, which can't be given beside a base store key.
  */
-function ownKeySetting(options: OpenSnapshotObjectStoreOptions): string | undefined {
-	const own = options.encryptionKeyNames?.own;
+function ownKeySetting(options: OpenSnapshotObjectStoreOptions, keyed: boolean): string | undefined {
+	const own = options.ownKeyNames;
 	if (own === undefined) return undefined;
+	if (!keyed) return own.keyFile;
 	if (options.encryption?.key !== undefined) return own.key;
 	if (options.encryption?.keyFile === undefined || (options.env ?? process.env)[SNAPSHOT_ENCRYPTION_KEY_ENV]?.trim()) {
 		return undefined;
@@ -159,8 +160,12 @@ export async function openSnapshotObjectStore(options: OpenSnapshotObjectStoreOp
 			encryptionKey,
 			options.cacheDir,
 			options.encryptionKeyNames === undefined ? undefined : keySetting(options).field,
-			ownKeySetting(options),
+			ownKeySetting(options, true),
 		);
+	} else {
+		const own = ownKeySetting(options, false);
+		// A store without a key reads what client-side encryption wrote as bytes; its readers refuse them, naming this.
+		if (own !== undefined) Object.defineProperty(store, "ownKeySetting", { value: own, enumerable: true });
 	}
 
 	if (options.cacheDir !== undefined && options.cacheDir.trim() !== "") {

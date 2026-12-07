@@ -1126,32 +1126,41 @@ export function toOpenSnapshotBaseStoreOptions(
 			: config.encryption !== undefined
 				? {
 						encryption: config.encryption,
-						...(config.encryptionKeyNames !== undefined
-							? { encryptionKeyNames: storageKeyNamesForBaseStore(config, config.encryptionKeyNames) }
-							: {}),
+						...(config.encryptionKeyNames !== undefined ? { encryptionKeyNames: config.encryptionKeyNames } : {}),
 					}
 				: {}),
+		...(config.baseEncryption === undefined ? ownKeyNamesForBaseStore(config) : {}),
 		tuning: config.tuning,
 		...(env !== undefined ? { env } : {}),
 	};
 }
 
 /**
- * The storage key's settings, for a base store opened with that key as none of its own was given. A key from the SDK or
- * a flag adds the setting of the same kind that gives the base store its own key, so a refusal of a base written under
- * another key can name it. A base store that is the storage itself takes no key of its own, so it gets none.
+ * The settings that give a separate base store its own key, for one opened without it, so a refusal of a base it can't
+ * read names them. Only the SDK and host flags give one. Opened with the storage's key, the base store gets the kind
+ * that key came from, and none for a key from the environment or a settings file: that key's settings stay the fix.
+ * Opened without a key, the storage's settings would encrypt the storage too, so it always gets them: the kind its URL
+ * came from, or both. A base store that is the storage itself takes no key of its own.
  */
-function storageKeyNamesForBaseStore(
-	config: ResolvedSnapshotStorageConfig,
-	names: SnapshotKeySettingNames,
-): SnapshotKeySettingNames {
-	if ((names.source !== "cli" && names.source !== "sdk") || config.storage === undefined || !config.baseStorage) {
-		return names;
-	}
+function ownKeyNamesForBaseStore(config: ResolvedSnapshotStorageConfig): {
+	readonly ownKeyNames?: { readonly keyFile: string; readonly key: string };
+} {
+	if (!config.baseStorage) return {};
 	const location = (url: string) => snapshotStoreLocation(parseSnapshotStorageUrl(url, "sdk", "snapshots.storage"));
-	if (location(config.baseStorage) === location(config.storage)) return names;
-	const own = keyNames(names.source, "baseEncryption").baseEncryptionKeyNames!;
-	return { ...names, own: { keyFile: own.keyFile, key: own.key } };
+	if (config.storage !== undefined && location(config.baseStorage) === location(config.storage)) return {};
+	const keyed = config.encryption?.mode === "aes-256-gcm";
+	const source = keyed ? config.encryptionKeyNames?.source : config.baseStorageSource;
+	if (source === "cli" || source === "sdk") {
+		const { keyFile, key } = keyNames(source, "baseEncryption").baseEncryptionKeyNames!;
+		return { ownKeyNames: { keyFile, key } };
+	}
+	if (keyed) return {};
+	return {
+		ownKeyNames: {
+			keyFile: "--base-encryption-key-file or the SDK's baseEncryption.keyFile",
+			key: "the SDK's baseEncryption.key",
+		},
+	};
 }
 
 /** Formats a human-readable provenance label for `atomic snapshots status`. */
