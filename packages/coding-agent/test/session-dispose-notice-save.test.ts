@@ -136,6 +136,10 @@ async function stoppedDuringRetry(hold: () => Promise<void>) {
 		settingsManager: SettingsManager.inMemory({
 			retry: { enabled: true, maxRetries: 3, baseDelayMs: 60_000, maxAgentDelayMs: 600_000 },
 			compaction: { enabled: false },
+			// The session runs no command. With the startup files on, a turn that outlasts the preload delay, as on a
+			// loaded machine, starts loading them, and their load is then a shutdown step still running when the bound
+			// passes.
+			loadShellStartupFiles: false,
 		}),
 		sessionManager: manager,
 		resourceLoader: createTestResourceLoader(),
