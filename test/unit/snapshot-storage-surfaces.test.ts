@@ -142,15 +142,28 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		const args = parseArgs(["--snapshots"]);
 		assert.equal(args.snapshotsEnabled, true);
 		assert.deepEqual(args.diagnostics, []);
-		for (const flag of [
-			"--snapshots-storage",
-			"--snapshots-credential-file",
-			"--snapshots-base-storage",
-			"--snapshots-base-credential-file",
-			"--snapshots-chain",
+		for (const [flag, variable] of [
+			["--snapshots-storage", "ATOMIC_SNAPSHOTS_STORAGE"],
+			["--snapshots-credential-file", "ATOMIC_SNAPSHOTS_CREDENTIAL_FILE"],
+			["--snapshots-base-storage", "ATOMIC_SNAPSHOTS_BASE_STORAGE"],
+			["--snapshots-base-credential-file", "ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE"],
+			["--snapshots-chain", "ATOMIC_SNAPSHOTS_CHAIN"],
 		]) {
-			const parsed = parseArgs([flag, "value"]);
-			assert.ok(parsed.unknownFlags.has(flag.slice(2)), `${flag} is not an atomic flag`);
+			// The value these flags took (often a file path) is never read as a prompt or an @file attachment.
+			for (const args of [
+				[flag, "@secret.json", "hello"],
+				[`${flag}=@secret.json`, "hello"],
+			]) {
+				const parsed = parseArgs(args);
+				assert.deepEqual(parsed.fileArgs, [], args.join(" "));
+				assert.deepEqual(parsed.messages, ["hello"], args.join(" "));
+				assert.ok(!parsed.unknownFlags.has(flag.slice(2)), args.join(" "));
+				assert.deepEqual(
+					parsed.diagnostics.map((d) => [d.type, d.message]),
+					[["error", `Unknown option: ${flag}. To set it for one run, set ${variable} instead.`]],
+					args.join(" "),
+				);
+			}
 		}
 
 		const disabled = parseArgs(["--no-snapshots"]);
