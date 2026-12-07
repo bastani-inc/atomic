@@ -51,11 +51,6 @@ class FaultingCountingStore extends MemorySessionStore {
 	}
 }
 
-const isPreRequestEntry = (entry: SessionEntry): boolean =>
-	(entry.type === "message" && entry.message.role === "system") ||
-	(entry.type === "custom" && entry.customType === TOOL_DEACTIVATION_ENTRY_TYPE) ||
-	(entry.type === "custom_message" && entry.customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE);
-
 const stripped = (entries: readonly SessionEntry[]) =>
 	JSON.parse(JSON.stringify(entries.map(({ timestamp: _t, ...rest }) => rest)));
 
@@ -71,26 +66,31 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 	it("writes staged system and deactivation entries with the following user message in one store append", async () => {
 		const store = new FaultingCountingStore();
 		const manager = await SessionManager.create(store, "/project");
-		const hold = manager.holdTurnWrites(isPreRequestEntry);
+		const hold = manager.holdTurnWrites();
 
 		let deactivationCommitted = false;
-		const sysId = await hold.withCallbacks({}, () =>
-			manager.appendMessage({ role: "system", content: "prompt update", timestamp: 1 }),
+		const stagedSys = await hold.stageSystemMessage(
+			{ role: "system", content: "prompt update", timestamp: 1 },
+			undefined,
+			{},
 		);
-		await hold.withCallbacks(
+		const stagedDeact = await hold.stageCustomEntry(
+			TOOL_DEACTIVATION_ENTRY_TYPE,
+			{ tools: ["bash"] },
 			{
 				onCommit: () => {
 					deactivationCommitted = true;
 				},
 			},
-			() => manager.appendCustomEntry(TOOL_DEACTIVATION_ENTRY_TYPE, { tools: ["bash"] }),
 		);
 
+		assert.equal(stagedSys.staged, true);
+		assert.equal(stagedDeact.staged, true);
 		assert.equal(store.appends.length, 0, "staged entries stay buffered until a flushing append or flush");
 		assert.equal(deactivationCommitted, false, "commit callback waits for the store write");
 		assert.equal(manager.getLeafId() !== null, true);
-		assert.equal(manager.getEntry(sysId)?.type, "message");
-		assert.equal(manager.getEntrySeq(sysId), 1);
+		assert.equal(manager.getEntry(stagedSys.entryId)?.type, "message");
+		assert.equal(manager.getLastSeq(), 0, "durable lastSeq does not advance before store commit");
 
 		const userId = await manager.appendMessage({ role: "user", content: "run task", timestamp: 2 });
 		assert.equal(deactivationCommitted, true, "commit callback ran once the combined write succeeded");
@@ -113,8 +113,8 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		const store = new FaultingCountingStore();
 		const manager = await SessionManager.create(store, "/project");
 		const firstId = await manager.appendMessage({ role: "user", content: "before crash", timestamp: 1 });
-		manager.holdTurnWrites(isPreRequestEntry);
-		await manager.appendMessage({ role: "system", content: "unflushed update", timestamp: 2 });
+		const hold = manager.holdTurnWrites();
+		await hold.stageSystemMessage({ role: "system", content: "unflushed update", timestamp: 2 }, undefined, {});
 
 		const reopened = await SessionManager.open(store, manager.getSessionId(), "/project");
 		assert.equal(reopened.getEntries().length, 1);
@@ -125,16 +125,17 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		const store = new FaultingCountingStore();
 		const manager = await SessionManager.create(store, "/project");
 		const baseId = await manager.appendMessage({ role: "user", content: "earlier", timestamp: 1 });
-		const hold = manager.holdTurnWrites(isPreRequestEntry);
+		const hold = manager.holdTurnWrites();
 
 		let rolledBackError: unknown;
-		const sysId = await hold.withCallbacks(
+		const { entryId: sysId } = await hold.stageSystemMessage(
+			{ role: "system", content: "prompt update", timestamp: 2 },
+			undefined,
 			{
 				onRollback: (error) => {
 					rolledBackError = error;
 				},
 			},
-			() => manager.appendMessage({ role: "system", content: "prompt update", timestamp: 2 }),
 		);
 		assert.equal(manager.getEntry(sysId)?.type, "message");
 
@@ -162,11 +163,13 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		const store = new FaultingCountingStore();
 		const manager = await SessionManager.create(store, "/project");
 		await manager.appendMessage({ role: "user", content: "earlier", timestamp: 1 });
-		const hold = manager.holdTurnWrites(isPreRequestEntry);
+		const hold = manager.holdTurnWrites();
 
 		let committed = 0;
 		let rolledBack = 0;
-		const sysId = await hold.withCallbacks(
+		const { entryId: sysId } = await hold.stageSystemMessage(
+			{ role: "system", content: "prompt update", timestamp: 2 },
+			undefined,
 			{
 				onCommit: () => {
 					committed += 1;
@@ -175,7 +178,6 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 					rolledBack += 1;
 				},
 			},
-			() => manager.appendMessage({ role: "system", content: "prompt update", timestamp: 2 }),
 		);
 
 		store.commitThenThrowNext = new StorageTransientError("connection dropped after commit", {
@@ -199,9 +201,13 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		const store = new FaultingCountingStore();
 		const manager = await SessionManager.create(store, "/project");
 		const firstId = await manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
-		const hold = manager.holdTurnWrites(isPreRequestEntry);
+		const hold = manager.holdTurnWrites();
 
-		const sysId = await manager.appendMessage({ role: "system", content: "update before branch", timestamp: 2 });
+		const { entryId: sysId } = await hold.stageSystemMessage(
+			{ role: "system", content: "update before branch", timestamp: 2 },
+			undefined,
+			{},
+		);
 		assert.equal(store.appends.length, 1);
 
 		await manager.branch(firstId);
@@ -211,7 +217,98 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		await hold.flush();
 	});
 
-	it("commits the prompt system update and user message in one store write before public message_end:user and provider request", async () => {
+	it("commits direct appends with matching custom types before resolving or emitting entry_appended even while a turn hold is open", async () => {
+		const store = new FaultingCountingStore();
+		const sessionManager = await SessionManager.create(store, "/project");
+
+		// Direct SessionManager appends never stage, even if their shape matches internal pre-request types.
+		const hold = sessionManager.holdTurnWrites();
+		const directDeactId = await sessionManager.appendCustomEntry(TOOL_DEACTIVATION_ENTRY_TYPE, { tools: ["read"] });
+		assert.equal(
+			store.appends.some((call) => call.ids.includes(directDeactId)),
+			true,
+			"direct appendCustomEntry commits before resolving even with a matching customType",
+		);
+		const directReconId = await sessionManager.appendCustomMessageEntry(
+			PROTECTED_RECONCILIATION_CUSTOM_TYPE,
+			"direct custom message",
+			false,
+		);
+		assert.equal(
+			store.appends.some((call) => call.ids.includes(directReconId)),
+			true,
+			"direct appendCustomMessageEntry commits before resolving even with a matching customType",
+		);
+		const directSystemId = await sessionManager.appendMessage({
+			role: "system",
+			content: "direct sys",
+			timestamp: 1,
+		});
+		assert.equal(
+			store.appends.some((call) => call.ids.includes(directSystemId)),
+			true,
+			"direct appendMessage(system) commits before resolving",
+		);
+		await hold.flush();
+
+		// Extension atomic.appendEntry with matching customType inside an active turn commits before returning and before entry_appended fires.
+		let extensionAckWasDurable = false;
+		let entryAppendedWasDurable = false;
+		const harness = await createHarness({
+			sessionManager,
+			extensionFactories: [
+				(atomic) => {
+					atomic.on("message_start", async (event) => {
+						if (event.message.role !== "user") return;
+						await atomic.appendEntry(TOOL_DEACTIVATION_ENTRY_TYPE, { fromExtension: true });
+						const lastId = sessionManager.getLeafId();
+						extensionAckWasDurable = lastId !== null && store.appends.some((call) => call.ids.includes(lastId));
+					});
+				},
+			],
+		});
+		harnesses.push(harness);
+		harness.session.subscribe((event) => {
+			if (event.type === "entry_appended" && event.entry.type === "custom") {
+				entryAppendedWasDurable = store.appends.some((call) => call.ids.includes(event.entry.id));
+			}
+		});
+		harness.setResponses([fauxAssistantMessage("ok")]);
+
+		await harness.session.prompt("extension direct append");
+
+		assert.equal(
+			extensionAckWasDurable,
+			true,
+			"extension appendEntry with matching customType is stored before its promise resolves",
+		);
+		assert.equal(
+			entryAppendedWasDurable,
+			true,
+			"extension entry_appended fires only after the entry is committed in the store",
+		);
+
+		// Visible-card admission while a turn hold is open commits before sendCustomMessage resolves.
+		const holdForCard = sessionManager.holdTurnWrites();
+		let cardCommittedBeforeReturn = false;
+		await harness.session.sendCustomMessage(
+			{ customType: "visible-card", content: "durable card", display: true },
+			{ deliverAs: "steer", triggerTurn: false, persistWhenStreaming: true },
+		);
+		const cardEntries = sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom_message" && entry.customType === "visible-card");
+		cardCommittedBeforeReturn =
+			cardEntries.length === 1 && store.appends.some((call) => call.ids.includes(cardEntries[0]!.id));
+		await holdForCard.flush();
+		assert.equal(
+			cardCommittedBeforeReturn,
+			true,
+			"visible-card admission commits to store before resolving even while a turn hold is open",
+		);
+	});
+
+	it("commits the prompt system update and user message in one store write before public message_end events, receipts, and provider request", async () => {
 		const store = new FaultingCountingStore();
 		const sessionManager = await SessionManager.create(store, "/project");
 		const harness = await createHarness({
@@ -227,18 +324,27 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 
 		const observed: string[] = [];
 		let savesBeforeRequest = -1;
-		let userSavedAtPublicEnd = false;
-		let systemSavedAtPublicEnd = false;
+		let systemReceiptAtPublicEnd: { readonly entryId: string; readonly seq: number } | undefined;
+		let systemDurableAtPublicEnd = false;
+		let systemLastSeqAtPublicEnd = -1;
+		let userReceiptAtPublicEnd: { readonly entryId: string; readonly seq: number } | undefined;
+		let userDurableAtPublicEnd = false;
 
 		harness.session.subscribe((event) => {
 			if (event.type === "message_start" || event.type === "message_end") {
 				observed.push(`${event.type}:${event.message.role}`);
+				if (event.type === "message_end" && event.message.role === "system") {
+					systemReceiptAtPublicEnd = harness.session.entryReceipt(event.message);
+					systemLastSeqAtPublicEnd = sessionManager.getLastSeq();
+					systemDurableAtPublicEnd =
+						systemReceiptAtPublicEnd !== undefined &&
+						store.appends.some((call) => call.ids.includes(systemReceiptAtPublicEnd!.entryId));
+				}
 				if (event.type === "message_end" && event.message.role === "user") {
-					const storedEntries = store.appends.flatMap((call) => call.types);
-					systemSavedAtPublicEnd = storedEntries.filter((type) => type === "message").length >= 2;
-					const receipt = harness.session.entryReceipt(event.message);
-					userSavedAtPublicEnd =
-						receipt !== undefined && store.appends.some((call) => call.ids.includes(receipt.entryId));
+					userReceiptAtPublicEnd = harness.session.entryReceipt(event.message);
+					userDurableAtPublicEnd =
+						userReceiptAtPublicEnd !== undefined &&
+						store.appends.some((call) => call.ids.includes(userReceiptAtPublicEnd!.entryId));
 				}
 			}
 		});
@@ -254,8 +360,18 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		await harness.session.prompt("hello");
 
 		assert.equal(savesBeforeRequest, 1, "system update and user message share one store write before the request");
-		assert.equal(systemSavedAtPublicEnd, true, "system update is committed before public message_end:user");
-		assert.equal(userSavedAtPublicEnd, true, "user message is durably committed before public message_end:user");
+		assert.ok(systemReceiptAtPublicEnd, "public message_end:system carries a save receipt");
+		assert.equal(
+			systemDurableAtPublicEnd,
+			true,
+			"system update is durably stored before public message_end:system and its entryReceipt",
+		);
+		assert.ok(
+			systemLastSeqAtPublicEnd >= systemReceiptAtPublicEnd.seq,
+			"durable lastSeq has reached the system receipt sequence at public message_end:system",
+		);
+		assert.ok(userReceiptAtPublicEnd, "public message_end:user carries a save receipt");
+		assert.equal(userDurableAtPublicEnd, true, "user message is durably committed before public message_end:user");
 		assert.deepEqual(observed.slice(0, 4), [
 			"message_start:system",
 			"message_end:system",
@@ -266,7 +382,58 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		assert.deepEqual(stripped(reopened.getEntries()), stripped(sessionManager.getEntries()));
 	});
 
-	it("batches a burst of consumed hidden protected reconciliations into one store write before the next provider request", async () => {
+	it("withholds public message_end and entryReceipt for both system and user messages when the combined prompt write fails with ENOSPC", async () => {
+		const store = new FaultingCountingStore();
+		const sessionManager = await SessionManager.create(store, "/project");
+		const harness = await createHarness({ sessionManager });
+		harnesses.push(harness);
+
+		const publicEnds: string[] = [];
+		const advertisedReceipts: Array<{ role: string; receipt: ReturnType<typeof harness.session.entryReceipt> }> = [];
+		let systemMessageRef: object | undefined;
+
+		harness.session.subscribe((event) => {
+			if (event.type === "message_start" && event.message.role === "system") {
+				systemMessageRef = event.message;
+				advertisedReceipts.push({ role: "start:system", receipt: harness.session.entryReceipt(event.message) });
+			}
+			if (event.type === "message_end") {
+				publicEnds.push(event.message.role);
+				advertisedReceipts.push({
+					role: `end:${event.message.role}`,
+					receipt: harness.session.entryReceipt(event.message),
+				});
+			}
+		});
+
+		store.failNext = Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+		harness.setResponses([fauxAssistantMessage("must not run")]);
+		await harness.session.prompt("disk full prompt");
+
+		assert.equal(harness.faux.state.callCount, 0, "provider request must not run after ENOSPC");
+		assert.deepEqual(publicEnds, [], "neither system nor user emits public message_end when the batch fails");
+		assert.ok(
+			advertisedReceipts.every((item) => item.receipt === undefined),
+			"no entryReceipt is ever exposed for uncommitted staged entries",
+		);
+		assert.ok(systemMessageRef, "system message started");
+		assert.equal(
+			harness.session.entryReceipt(systemMessageRef),
+			undefined,
+			"system message has no receipt after failed batch rollback",
+		);
+		assert.equal(sessionManager.getEntries().length, 0, "live session rolled back cleanly");
+		const reopened = await SessionManager.open(store, sessionManager.getSessionId(), "/project");
+		assert.equal(reopened.getEntries().length, 0, "reopened store has no uncommitted entries");
+
+		// A later prompt after the disk condition clears saves and succeeds cleanly.
+		harness.setResponses([fauxAssistantMessage("recovered")]);
+		await harness.session.prompt("recovered prompt");
+		assert.equal(harness.faux.state.callCount, 1);
+		assert.deepEqual(publicEnds.slice(0, 2), ["system", "user"]);
+	});
+
+	it("batches a burst of consumed hidden protected reconciliations into one store write and publishes their message_end events only after commit", async () => {
 		const store = new FaultingCountingStore();
 		const sessionManager = await SessionManager.create(store, "/project");
 		const harness = await createHarness({ sessionManager });
@@ -275,6 +442,23 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		const BURST = 8;
 		let reconWritesBeforeSecondRequest = -1;
 		let maxReconsInOneWrite = 0;
+		const reconPublicEndDurability: boolean[] = [];
+
+		harness.session.subscribe((event) => {
+			if (
+				event.type === "message_end" &&
+				event.message.role === "custom" &&
+				event.message.customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE
+			) {
+				const committedRecons = store.appends.flatMap((call) =>
+					call.ids.filter((id) => {
+						const entry = sessionManager.getEntry(id);
+						return entry?.type === "custom_message" && entry.customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE;
+					}),
+				);
+				reconPublicEndDurability.push(committedRecons.length === BURST);
+			}
+		});
 
 		harness.setResponses([
 			async () => {
@@ -312,6 +496,15 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 			"all consumed hidden reconciliations in the turn commit in one store write",
 		);
 		assert.equal(maxReconsInOneWrite, BURST, "the single store write contains every reconciliation in the burst");
+		assert.equal(
+			reconPublicEndDurability.length,
+			BURST,
+			"each committed reconciliation publishes public message_end",
+		);
+		assert.ok(
+			reconPublicEndDurability.every(Boolean),
+			"every reconciliation public message_end fires strictly after the batch commits",
+		);
 
 		const reopened = await SessionManager.open(store, sessionManager.getSessionId(), "/project");
 		const reconciled = reopened
@@ -346,7 +539,7 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		);
 	});
 
-	it("rolls back all staged hidden reconciliations and sends no provider request when a peer conflicts before flush", async () => {
+	it("rolls back all staged hidden reconciliations, suppresses their public message_end, and sends no provider request when a peer conflicts before flush", async () => {
 		const store = new FaultingCountingStore();
 		const sessionManager = await SessionManager.create(store, "/project");
 		let peerWrote = false;
@@ -370,6 +563,17 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		});
 		harnesses.push(harness);
 
+		let publicReconEnds = 0;
+		harness.session.subscribe((event) => {
+			if (
+				event.type === "message_end" &&
+				event.message.role === "custom" &&
+				event.message.customType === PROTECTED_RECONCILIATION_CUSTOM_TYPE
+			) {
+				publicReconEnds += 1;
+			}
+		});
+
 		const BURST = 5;
 		harness.setResponses([
 			async () => {
@@ -391,6 +595,7 @@ describe("SessionManager.holdTurnWrites and pre-request batching (#7133)", () =>
 		await harness.session.prompt("start");
 
 		assert.equal(harness.faux.state.callCount, 1, "no second request after reconciliation batch conflict");
+		assert.equal(publicReconEnds, 0, "uncommitted reconciliations never emit public message_end");
 		assert.ok(harness.session.getPersistenceFailure(), "reconciliation batch failure is recorded");
 		const inMemoryRecons = sessionManager
 			.getEntries()

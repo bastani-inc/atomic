@@ -36,11 +36,12 @@ import { disposeShellStartupFiles } from "./agent-session-shell-startup.ts";
 import { recordExplicitToolDeactivations, recordToolOrigins } from "./agent-session-state.ts";
 import {
 	consumeQueuedPreRequestMessage,
+	deferTurnPublicNotification,
 	ensureTurnWriteHoldForBurst,
 	flushTurnWriteHold,
 	noteQueuedPreRequestMessage,
 	openTurnWriteHold,
-	runTurnStaged,
+	stageTurnSystemMessage,
 } from "./agent-session-turn-writes.ts";
 import {
 	type AgentSessionEvent,
@@ -422,6 +423,18 @@ function answersUnsavedCall(session: AgentSession, result: ToolResultMessage): b
 	return false;
 }
 
+function emitDeferredPublicEvent(session: AgentSession, event: AgentSessionEvent): void {
+	try {
+		session._emit(event);
+	} catch (error) {
+		if (session._disposed) {
+			const failures = shutdownEventFailures.get(session) ?? [];
+			failures.push(error instanceof Error ? error : new Error(String(error)));
+			shutdownEventFailures.set(session, failures);
+		}
+	}
+}
+
 export async function _processAgentEvent(
 	this: AgentSession,
 	event: AgentEvent,
@@ -440,6 +453,8 @@ export async function _processAgentEvent(
 			: false;
 	if (event.type === "turn_start") {
 		openTurnWriteHold(this);
+	} else if (event.type === "turn_end" || event.type === "agent_end") {
+		await flushTurnWriteHold(this);
 	} else if (protectedMessage !== undefined || (event.type === "message_end" && event.message.role === "system")) {
 		ensureTurnWriteHoldForBurst(this, hasMoreQueuedPreRequest);
 	}
@@ -464,6 +479,8 @@ export async function _processAgentEvent(
 
 	this._applyInterruptAbortMessage(event);
 
+	let deferredPublicStart = false;
+	let deferredPublicEnd = false;
 	try {
 		await this._emitExtensionEvent(event);
 		if (event.type === "agent_start") this._undeliveredAgentStarts -= 1;
@@ -472,19 +489,32 @@ export async function _processAgentEvent(
 			carryDroppedQueuedMessages(event, retrying);
 			this._emit(retrying);
 		} else if (event.type !== "message_end" && !repeatsShownInput(this, event)) {
-			// A queued message leaves the queue its chat shows as its own row reaches the listeners.
-			endQueuedMessageDelivery(this, delivery);
-			this._emit(event);
+			const emitStart = () => {
+				// A queued message leaves the queue its chat shows as its own row reaches the listeners.
+				endQueuedMessageDelivery(this, delivery);
+				if (!repeatsShownInput(this, event)) emitDeferredPublicEvent(this, event);
+			};
+			if (deferTurnPublicNotification(this, { onCommit: emitStart, onRollback: emitStart })) {
+				deferredPublicStart = true;
+			} else {
+				// A queued message leaves the queue its chat shows as its own row reaches the listeners.
+				endQueuedMessageDelivery(this, delivery);
+				this._emit(event);
+			}
 		}
 	} finally {
 		// Its message_start never reaches the listeners: a hook failed, or the session already shows the input (#5135).
-		endQueuedMessageDelivery(this, delivery);
+		if (!deferredPublicStart) endQueuedMessageDelivery(this, delivery);
 		// Agent-core has consumed this protected input already. Its durability
 		// boundary cannot be skipped by a fallible extension or session listener.
 		if (protectedMessage !== undefined) {
 			try {
-				await persistProtectedStreamingCustomMessage(this, protectedMessage);
+				const outcome = await persistProtectedStreamingCustomMessage(this, protectedMessage, () => {
+					if (!repeatsShownInput(this, event)) emitDeferredPublicEvent(this, event);
+				});
+				if (outcome === "staged") deferredPublicEnd = true;
 			} catch (error) {
+				deferredPublicEnd = true;
 				markProtectedStreamingCustomMessagePersistenceFailed(this, protectedMessage);
 				// #4254: its durable card keeps it recoverable, but the run stops like on any unsaved message.
 				recordPersistenceFailure(this, protectedMessage, error);
@@ -493,11 +523,8 @@ export async function _processAgentEvent(
 		}
 	}
 	if (event.type === "turn_end") {
-		await flushTurnWriteHold(this);
 		this._lastAssistantToolResults = event.toolResults;
 		await this._flushPendingCustomMessages(true);
-	} else if (event.type === "agent_end") {
-		await flushTurnWriteHold(this);
 	}
 
 	// Handle session persistence
@@ -530,27 +557,28 @@ export async function _processAgentEvent(
 				// message object, which a message_end hook's replacement keeps.
 				const queuedMessageId = queuedMessageReceiptId(event.message);
 				const messageToSave = event.message;
-				let rolledBack = false;
 				if (messageToSave.role === "system") {
-					entryId = await runTurnStaged(
+					const stagedSystem = await stageTurnSystemMessage(
 						this,
-						() =>
-							this.sessionManager.appendMessage(
-								messageToSave,
-								queuedMessageId === undefined ? undefined : { queuedMessageId },
-							),
+						messageToSave,
+						queuedMessageId === undefined ? undefined : { queuedMessageId },
 						{
+							onCommit: (id) => {
+								this._entryIdsByMessage.set(messageToSave, id);
+								noteMessageSaved(this, messageToSave);
+								if (!repeatsShownInput(this, event)) emitDeferredPublicEvent(this, event);
+							},
 							onRollback: (error) => {
-								rolledBack = true;
 								this._entryIdsByMessage.delete(messageToSave);
 								recordPersistenceFailure(this, messageToSave, error);
 							},
 						},
 					);
-					if (rolledBack) {
-						entryId = undefined;
+					await recordExplicitToolDeactivations(this, messageToSave);
+					if (stagedSystem.staged) {
+						deferredPublicEnd = true;
 					} else {
-						await recordExplicitToolDeactivations(this, messageToSave);
+						entryId = stagedSystem.entryId;
 					}
 				} else {
 					entryId = await this.sessionManager.appendMessage(
@@ -558,10 +586,7 @@ export async function _processAgentEvent(
 						queuedMessageId === undefined ? undefined : { queuedMessageId },
 					);
 				}
-				if (
-					!rolledBack &&
-					(messageToSave.role === "system" || messageToSave.role === "user" || messageToSave.role === "assistant")
-				) {
+				if (messageToSave.role === "system" || messageToSave.role === "user" || messageToSave.role === "assistant") {
 					await recordToolOrigins(this, messageToSave.role === "system" ? messageToSave : undefined);
 				}
 			}
@@ -584,7 +609,7 @@ export async function _processAgentEvent(
 			const pendingIndex = this._pendingNextTurnMessages.indexOf(event.message);
 			if (pendingIndex >= 0) this._pendingNextTurnMessages.splice(pendingIndex, 1);
 		}
-		if (!repeatsShownInput(this, event)) this._emit(event);
+		if (!deferredPublicEnd && !repeatsShownInput(this, event)) this._emit(event);
 		// Other message types (bashExecution, branchSummary) are persisted elsewhere
 
 		// Track assistant message for auto-compaction (checked on agent_end)

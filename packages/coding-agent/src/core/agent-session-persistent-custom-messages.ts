@@ -1,7 +1,7 @@
 import { waitsOnDetachedResults } from "./agent-session-detached-tools.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
 import { noteMessageSaved, recordPersistenceFailure } from "./agent-session-persistence-failures.ts";
-import { runTurnStaged } from "./agent-session-turn-writes.ts";
+import { flushTurnWriteHold, stageTurnCustomMessageEntry } from "./agent-session-turn-writes.ts";
 import type { DrainedAgentQueues } from "./agent-session-types.js";
 import { customMessageExcludesContext } from "./agent-session-types.js";
 import type { PendingRecoveryDelivery } from "./extensions/index.js";
@@ -674,30 +674,31 @@ export function isProtectedStreamingCustomMessage(session: AgentSession, message
 export async function persistProtectedStreamingCustomMessage(
 	session: AgentSession,
 	message: CustomMessage,
-): Promise<boolean> {
+	onStagedCommit?: () => void,
+): Promise<"skipped" | "committed" | "staged"> {
 	const pending = protectedMessages(session);
 	const index = pending.findIndex((entry) => entry.message === message);
-	if (index === -1) return false;
+	if (index === -1) return "skipped";
 	const entry = pending[index];
 	const admitted = message as StageAdmittedCustomMessage;
-	if (entry.phase !== "consumed-unpersisted" && entry.phase !== "persistence-failed") return true;
-	await runTurnStaged(
+	if (entry.phase !== "consumed-unpersisted" && entry.phase !== "persistence-failed") return "skipped";
+	const retire = () => {
+		const list = protectedMessages(session);
+		const pos = list.findIndex((candidate) => candidate.message === message);
+		if (pos !== -1) list.splice(pos, 1);
+	};
+	const result = await stageTurnCustomMessageEntry(
 		session,
-		() =>
-			session.sessionManager.appendCustomMessageEntry(
-				message.customType,
-				message.content,
-				message.display,
-				message.details,
-				customMessageExcludesContext(message),
-				undefined,
-				admitted.stageAdmissionKey,
-			),
+		message.customType,
+		message.content,
+		message.display,
+		message.details,
+		customMessageExcludesContext(message),
+		admitted.stageAdmissionKey,
 		{
 			onCommit: () => {
-				const list = protectedMessages(session);
-				const pos = list.findIndex((candidate) => candidate.message === message);
-				if (pos !== -1) list.splice(pos, 1);
+				retire();
+				onStagedCommit?.();
 			},
 			onRollback: (error) => {
 				markProtectedStreamingCustomMessagePersistenceFailed(session, message);
@@ -705,7 +706,9 @@ export async function persistProtectedStreamingCustomMessage(
 			},
 		},
 	);
-	return true;
+	if (result.staged) return "staged";
+	retire();
+	return "committed";
 }
 
 /** Retry only hidden reconciliation persistence; never queue another alias. */
@@ -733,6 +736,7 @@ function refusedByConflictHalt(session: AgentSession, error: unknown): boolean {
 
 /** Flush consumed reconciliations before session state can be discarded. */
 export async function flushConsumedProtectedStreamingCustomMessages(session: AgentSession): Promise<void> {
+	await flushTurnWriteHold(session);
 	const toFlush = protectedMessages(session).filter((entry) => entry.phase !== "queued");
 	if (toFlush.length === 0) return;
 	if (toFlush.length === 1) {

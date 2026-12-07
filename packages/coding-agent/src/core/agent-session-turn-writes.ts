@@ -1,21 +1,16 @@
+import type { ImageContent, SystemMessage, TextContent } from "@bastani/atomic-ai/compat";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
-import type { TurnWriteCallbacks, TurnWriteHold } from "./session-manager-core.ts";
-import type { SessionEntry } from "./session-manager-types.ts";
-import { TOOL_DEACTIVATION_ENTRY_TYPE } from "./tool-deactivation.ts";
-
-const PROTECTED_RECONCILIATION_TYPE = "atomic:protected-streaming-reconciliation";
+import type {
+	StagedTurnAppendResult,
+	TurnNotificationCallbacks,
+	TurnWriteCallbacks,
+	TurnWriteHold,
+} from "./session-manager-core.ts";
+import type { SessionJsonValue } from "./storage/session/errors.js";
 
 const activeTurnHolds = new WeakMap<AgentSession, TurnWriteHold>();
 const flushingTurnHolds = new WeakMap<AgentSession, Promise<void>>();
 const queuedPreRequestMessages = new WeakMap<AgentSession, number>();
-
-function isPreRequestTurnEntry(entry: SessionEntry): boolean {
-	return (
-		(entry.type === "message" && entry.message.role === "system") ||
-		(entry.type === "custom" && entry.customType === TOOL_DEACTIVATION_ENTRY_TYPE) ||
-		(entry.type === "custom_message" && entry.customType === PROTECTED_RECONCILIATION_TYPE)
-	);
-}
 
 export function noteQueuedPreRequestMessage(session: AgentSession): void {
 	queuedPreRequestMessages.set(session, (queuedPreRequestMessages.get(session) ?? 0) + 1);
@@ -33,11 +28,15 @@ export function openTurnWriteHold(session: AgentSession): void {
 	if (activeTurnHolds.has(session)) return;
 	const manager = session.sessionManager;
 	if (typeof manager?.holdTurnWrites !== "function") return;
-	activeTurnHolds.set(session, manager.holdTurnWrites(isPreRequestTurnEntry));
+	activeTurnHolds.set(session, manager.holdTurnWrites());
 }
 
 export function ensureTurnWriteHoldForBurst(session: AgentSession, hasMoreQueued: boolean): void {
 	if (hasMoreQueued) openTurnWriteHold(session);
+}
+
+export function deferTurnPublicNotification(session: AgentSession, callbacks: TurnNotificationCallbacks): boolean {
+	return activeTurnHolds.get(session)?.deferNotification(callbacks) ?? false;
 }
 
 export async function flushTurnWriteHold(session: AgentSession): Promise<void> {
@@ -64,15 +63,60 @@ export async function flushTurnWriteHold(session: AgentSession): Promise<void> {
 	}
 }
 
-export function runTurnStaged<T>(
+export async function stageTurnSystemMessage(
 	session: AgentSession,
-	append: () => Promise<T>,
+	message: SystemMessage,
+	options: { readonly queuedMessageId?: string } | undefined,
 	callbacks: TurnWriteCallbacks,
-): Promise<T> {
+): Promise<StagedTurnAppendResult> {
 	const hold = activeTurnHolds.get(session);
-	if (hold !== undefined) return hold.withCallbacks(callbacks, append);
-	return append().then((value) => {
-		callbacks.onCommit?.();
-		return value;
-	});
+	if (hold !== undefined) return hold.stageSystemMessage(message, options, callbacks);
+	return { entryId: await session.sessionManager.appendMessage(message, options), staged: false };
+}
+
+export async function stageTurnCustomEntry<T = SessionJsonValue>(
+	session: AgentSession,
+	customType: string,
+	data: T | undefined,
+	callbacks: TurnWriteCallbacks,
+): Promise<StagedTurnAppendResult> {
+	const hold = activeTurnHolds.get(session);
+	if (hold !== undefined) return hold.stageCustomEntry(customType, data, callbacks);
+	return { entryId: await session.sessionManager.appendCustomEntry(customType, data), staged: false };
+}
+
+export async function stageTurnCustomMessageEntry<T = SessionJsonValue>(
+	session: AgentSession,
+	customType: string,
+	content: string | (TextContent | ImageContent)[],
+	display: boolean,
+	details: T | undefined,
+	excludeFromContext: boolean | undefined,
+	stageAdmissionKey: string | undefined,
+	callbacks: TurnWriteCallbacks,
+): Promise<StagedTurnAppendResult> {
+	const hold = activeTurnHolds.get(session);
+	if (hold !== undefined) {
+		return hold.stageCustomMessageEntry(
+			customType,
+			content,
+			display,
+			details,
+			excludeFromContext,
+			stageAdmissionKey,
+			callbacks,
+		);
+	}
+	return {
+		entryId: await session.sessionManager.appendCustomMessageEntry(
+			customType,
+			content,
+			display,
+			details,
+			excludeFromContext,
+			undefined,
+			stageAdmissionKey,
+		),
+		staged: false,
+	};
 }
