@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -16,6 +16,7 @@ import { queryIntercomBroker } from "../../packages/intercom/broker/control.js";
 import {
 	ENDED_QUEUE_OPEN_WAIT_ENV,
 	ENDED_QUEUE_OPEN_WAIT_MS,
+	ENDED_QUEUE_TOTAL_WAIT_ENV,
 } from "../../packages/intercom/broker/durable-ended-queue.js";
 import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
 import { getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
@@ -168,9 +169,14 @@ export class Host {
 	async startSlowly(opening: SharedOpening = { afterMs: SLOW_SHARED_OPEN_MS }): Promise<void> {
 		const gate = this.openGate;
 		assert.ok(gate !== undefined, "a host started slowly has an open gate");
+		rmSync(`${gate}.waiting`, { force: true });
 		writeFileSync(gate, opening === "after a failed attempt" ? "fail" : "closed");
-		// These starts are about the broker's own wait for its store.
-		const started = this.start({ [ENDED_QUEUE_OPEN_WAIT_ENV]: String(ENDED_QUEUE_OPEN_WAIT_MS) });
+		// These starts are about the broker's own wait for its store. A `{ afterMs }` start proves the broker waits past
+		// `ENDED_QUEUE_OPEN_WAIT_MS` while routing opens, without racing cold source-mode startup against the 5 s total cap.
+		const started = this.start({
+			[ENDED_QUEUE_OPEN_WAIT_ENV]: String(ENDED_QUEUE_OPEN_WAIT_MS),
+			...(typeof opening === "object" ? { [ENDED_QUEUE_TOTAL_WAIT_ENV]: String(STORE_OPEN_WAIT_MS) } : {}),
+		});
 		const socketPath = getBrokerSocketPath(process.platform, this.agentDir);
 		if (opening === "after a failed attempt")
 			await vi.waitFor(
@@ -189,7 +195,13 @@ export class Host {
 				interval: 10,
 			});
 			if (opening === "once it answered a registration") await registerOnce(socketPath);
-			else await sleep(opening.afterMs);
+			else {
+				await vi.waitFor(() => assert.equal(existsSync(`${gate}.waiting`), true, "adapter reached open gate"), {
+					timeout: BROKER_START_WAIT_MS,
+					interval: 10,
+				});
+				await sleep(opening.afterMs);
+			}
 		}
 		writeFileSync(gate, "open");
 		await started;

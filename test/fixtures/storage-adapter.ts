@@ -330,10 +330,15 @@ function withIdClaimStall(database: SqliteDatabase, gate: string): SqliteDatabas
  * opening fails; `open`, it proceeds.
  */
 async function passStorageOpenGate(gate: string): Promise<void> {
+	let noted = false;
 	for (;;) {
 		const state = await readFile(gate, "utf8").catch(() => "");
 		if (state === "open") return;
 		if (state === "fail") throw new Error("injected storage opening failure");
+		if (!noted) {
+			noted = true;
+			writeFileSync(`${gate}.waiting`, "1");
+		}
 		await new Promise<void>((resolveWait) => setTimeout(resolveWait, 20));
 	}
 }

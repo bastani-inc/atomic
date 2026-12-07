@@ -793,7 +793,6 @@ export async function openSqlEndedChildQueueStore(
 		// a file from before was converted: it cannot be set below the file's size then.
 		const pageSize = Math.max(512, await pragmaOf(database, "page_size"));
 		await database.exec(`PRAGMA max_page_count = ${Math.ceil(ENDED_QUEUE_FILE_BYTES_MAX / pageSize)}`);
-		compactSoon();
 	}
 	// Every row of the store, read whole a page at a time, for a recount: its key, the size it recorded when it was
 	// written (its sender and its message as written), and whether an earlier keeper wrote it. One statement a page,
@@ -876,6 +875,7 @@ export async function openSqlEndedChildQueueStore(
 		takingOver = false;
 		ledger.releaseEarlier();
 		if (loadCounted && !closing) finishCounting();
+		if (!closing) compactSoon();
 	};
 	let recounting: Promise<void> | undefined;
 	let recountAgain = false;

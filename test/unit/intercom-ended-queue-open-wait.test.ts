@@ -6,7 +6,9 @@ import {
 	type DurableEndedQueueHost,
 	ENDED_QUEUE_OPEN_WAIT_ENV,
 	ENDED_QUEUE_OPEN_WAIT_MS,
+	ENDED_QUEUE_TOTAL_WAIT_ENV,
 	ENDED_QUEUE_TOTAL_WAIT_MS,
+	endedQueueTotalWaitMs,
 } from "../../packages/intercom/broker/durable-ended-queue.js";
 import { EndedChildWakeBudget } from "../../packages/intercom/broker/ended-child-wakes.js";
 import {
@@ -230,4 +232,89 @@ test("a store that opens while the broker writes the marker that gives it up is 
 	assert.equal(closed, true, "the store that opened too late is closed");
 	assert.equal(queue.durable, false);
 	assert.notEqual(queue.storeId, "late-store");
+});
+
+test("untilCounted waits up to a configured open wait before giving up on initial row counting", async () => {
+	const openWaitMs = 4 * ENDED_QUEUE_OPEN_WAIT_MS;
+	const previous = process.env[ENDED_QUEUE_OPEN_WAIT_ENV];
+	process.env[ENDED_QUEUE_OPEN_WAIT_ENV] = String(openWaitMs);
+	cleanups.push(() => {
+		if (previous === undefined) delete process.env[ENDED_QUEUE_OPEN_WAIT_ENV];
+		else process.env[ENDED_QUEUE_OPEN_WAIT_ENV] = previous;
+	});
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	cleanups.push(() => {
+		vi.useRealTimers();
+	});
+	let finishCount!: () => void;
+	const counted = new Promise<void>((resolve) => {
+		finishCount = resolve;
+	});
+	const store = {
+		id: "counting-store",
+		targets: async () => [],
+		load: async () => ({ rows: [], budget: [] }),
+		whenCounted: () => counted,
+		close: async () => {},
+	} as unknown as EndedChildQueueStore;
+	const { queue } = queueWith({
+		storeCodeLoaded: () => Promise.resolve(),
+		openStore: async () => store,
+	});
+	await queue.decide(() => {});
+
+	let waited = false;
+	const waiting = queue.untilCounted().then(() => {
+		waited = true;
+	});
+	// Must still wait past the 2 s default when ENDED_QUEUE_OPEN_WAIT_ENV is set higher.
+	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_OPEN_WAIT_MS + 1_000);
+	assert.equal(waited, false, "untilCounted must honor ENDED_QUEUE_OPEN_WAIT_ENV instead of hardcoding 2 s");
+
+	finishCount();
+	await waiting;
+	assert.equal(waited, true);
+});
+
+test("ENDED_QUEUE_TOTAL_WAIT_ENV extends the routing wait without extending openWaitMs once routing settles, and invalid values fall back to default", async () => {
+	for (const bad of ["", "   ", "0", "-10", "abc", "1.5", String(Number.MAX_SAFE_INTEGER)]) {
+		assert.equal(endedQueueTotalWaitMs({ [ENDED_QUEUE_TOTAL_WAIT_ENV]: bad }), ENDED_QUEUE_TOTAL_WAIT_MS);
+	}
+	const totalWaitMs = 4 * ENDED_QUEUE_TOTAL_WAIT_MS;
+	const previous = process.env[ENDED_QUEUE_TOTAL_WAIT_ENV];
+	process.env[ENDED_QUEUE_TOTAL_WAIT_ENV] = String(totalWaitMs);
+	cleanups.push(() => {
+		if (previous === undefined) delete process.env[ENDED_QUEUE_TOTAL_WAIT_ENV];
+		else process.env[ENDED_QUEUE_TOTAL_WAIT_ENV] = previous;
+	});
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+	cleanups.push(() => {
+		vi.useRealTimers();
+	});
+	let settleRouting!: () => void;
+	const routing = new Promise<void>((resolve) => {
+		settleRouting = resolve;
+	});
+	const { queue, outcome } = queueWith({
+		routingStarted: () => routing,
+		openStore: async () => new Promise<never>(() => {}),
+	});
+	let decided = false;
+	void queue
+		.decide(() => {})
+		.then(() => {
+			decided = true;
+		});
+
+	// Waits past default ENDED_QUEUE_TOTAL_WAIT_MS while routing is still starting.
+	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_TOTAL_WAIT_MS + 1_000);
+	assert.equal(decided, false, "routing wait respects ENDED_QUEUE_TOTAL_WAIT_ENV");
+
+	// Once routing settles, openWaitMs (2 s) still governs openStore().
+	settleRouting();
+	await vi.advanceTimersByTimeAsync(ENDED_QUEUE_OPEN_WAIT_MS - 1);
+	assert.equal(decided, false, "openStore gets the full openWaitMs after routing settles");
+	await vi.advanceTimersByTimeAsync(1);
+	assert.equal(decided, true, "retires right at openWaitMs once routing has settled");
+	assert.equal(outcome.retired, true);
 });
