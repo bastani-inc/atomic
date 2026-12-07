@@ -345,7 +345,9 @@ async function spawnFailure(
 /**
  * Runs `command` with `args` and collects its output. A command named without a folder is the program of that name in
  * an absolute folder on PATH, found before it starts (`findProgram`): never one in the folder it runs in or the one
- * Atomic runs in, and on Windows PowerShell is Windows' own. One that isn't there fails with `missing-tool`.
+ * Atomic runs in, and on Windows PowerShell is Windows' own. One that isn't there fails with `missing-tool`. Once
+ * `signal` aborts, the command is stopped, and the call rejects as soon as the command's own process has exited: a
+ * process it started, or one holding a descriptor it passed on, may keep its output open, and is not waited for.
  */
 export async function runCommandAsync(
 	command: string,
@@ -378,8 +380,19 @@ export async function runCommandAsync(
 		child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
 		child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
 
+		// Stopped, the command is done once the process this started has exited: a process it started in turn, or one
+		// it handed its output to, may still hold that output open, and waiting for the output to close would wait for
+		// that process too. Only the command's own process is waited for, never those.
+		let exited = false;
+		const settleStopped = (): void => {
+			options.signal?.removeEventListener("abort", onAbort);
+			child.stdout?.destroy();
+			child.stderr?.destroy();
+			rejectPromise(options.signal?.reason ?? new Error("Aborted"));
+		};
 		const onAbort = (): void => {
-			child.kill("SIGTERM");
+			if (exited) settleStopped();
+			else child.kill("SIGTERM");
 		};
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 
@@ -389,14 +402,9 @@ export async function runCommandAsync(
 			options.signal?.removeEventListener("abort", onAbort);
 			void spawnFailure(command, err, options.cwd).then(rejectPromise);
 		});
-		// Stopped, the command is done once it has exited: a process it started may still hold its output open, and
-		// waiting for that output to close would wait for that process too.
 		child.once("exit", () => {
-			if (failedToRun || !options.signal?.aborted) return;
-			options.signal.removeEventListener("abort", onAbort);
-			child.stdout?.destroy();
-			child.stderr?.destroy();
-			rejectPromise(options.signal.reason ?? new Error("Aborted"));
+			exited = true;
+			if (!failedToRun && options.signal?.aborted) settleStopped();
 		});
 		child.once("close", (code) => {
 			options.signal?.removeEventListener("abort", onAbort);
