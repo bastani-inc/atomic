@@ -55,6 +55,7 @@ import {
 } from "./capture.js";
 import { sha256FdStreaming } from "./compression.js";
 import { assertExpectedSnapshotBase, assertGenerationOption, assertMountHelperRecord } from "./host-guards.js";
+import { readListingBeforeMount, recordsListing } from "./image-listing.js";
 import {
 	assertImageHostRoom,
 	assertMountHelperTarget,
@@ -108,7 +109,7 @@ import {
 	type SnapshotSdkOptions,
 	toSnapshotError,
 } from "./types.js";
-import { readClock, readListingToRecord } from "./worktree-changes.js";
+import { type RecordedListing, readClock, readListingToRecord } from "./worktree-changes.js";
 
 /** Options every host base operation takes: the snapshot settings layers it resolves its configuration from. */
 export interface SnapshotHostOptions {
@@ -972,6 +973,9 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 	const explicitController = options.mountController ?? options.snapshots?.mountController;
 	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
 	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
+	// Atomic's own controller: only its images get the chain's disk identity and, on macOS and Windows, a listing read
+	// from the image before the mount.
+	const builtInController = explicitController === undefined && !config.mountHelper;
 	if (options.imagePath !== undefined && !usesMountHelper) {
 		await assertWorktreeImagePathOption(config.imageDir, options.imagePath, explicitController === undefined);
 	}
@@ -1186,7 +1190,7 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		await chmod(stagedImagePath, process.platform === "win32" ? 0o666 : 0o600);
 		// Only images Atomic's own controller attaches get the chain's disk identity: a host's controller or mount helper
 		// owns its image bytes.
-		if (explicitController === undefined && !config.mountHelper) {
+		if (builtInController) {
 			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain, signal: options.signal });
 		}
 		// The folder Atomic mounts itself, checked again now that the downloads are done: nothing mounted on it and no
@@ -1204,8 +1208,43 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 		}
 		stagedImagePath = undefined;
 
-		// 5. Attached as a new worktree at generation 0, against the record the host names for it.
-		const mountedAt = await readClock();
+		// 5. Attached as a new worktree at generation 0, against the record the host names for it. With Atomic's own mount
+		// on macOS and Windows, the listing recorded is the image's as it is before the mount, which nothing writes (see
+		// image-listing.ts). Otherwise (Linux, or a host's controller) it is read from the worktree once the mount has fixed
+		// its content; a helper's slot is the helper's, so the host never walks it and keeps no listing of it.
+		const readsImage = builtInController && recordsListing(format);
+		let listingBeforeMount: RecordedListing | undefined;
+		if (readsImage) {
+			try {
+				listingBeforeMount = await readListingBeforeMount(imagePath, format, options.signal);
+			} catch (readError) {
+				// The read-only check of the image may still hold it.
+				throw unattachedForkError(readError, imagePath, true);
+			}
+			// The read can take a while: the folder is checked again, so the mount still hides nothing.
+			try {
+				if (typeof controller.isMounted === "function" && (await controller.isMounted(mountPoint))) {
+					throw new SnapshotError({
+						code: "chain-conflict",
+						message: `Something was mounted at "${mountPoint}" while the fork read its image: unmount it, or fork into another folder.`,
+						retryable: false,
+					});
+				}
+				await assertMountPointEmptyBeforeFreshMount(mountPoint, { surface: "cli", withoutForce: true });
+			} catch (changed) {
+				const cause = toSnapshotError(changed);
+				throw new SnapshotError({
+					code: cause.code,
+					message:
+						`${cause.message} This fork didn't mount its image: Atomic left it at "${imagePath}" and wrote no record ` +
+						"of the worktree. Check that nothing else holds it before you delete it and fork again, or fork to " +
+						"another image path.",
+					retryable: false,
+					cause: changed,
+				});
+			}
+		}
+		const mountedAt = readsImage || usesMountHelper ? undefined : await readClock();
 		try {
 			await controller.mount({
 				imagePath,
@@ -1220,10 +1259,10 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 			throw unattachedForkError(mountError, imagePath, !(usesMountHelper && isMountHelperRefusal(mountError)));
 		}
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
-		// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
-		const recordedListing = usesMountHelper
-			? undefined
-			: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
+		const recordedListing =
+			mountedAt === undefined
+				? listingBeforeMount
+				: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
 		// `host init`'s record on the forked generation's base: generation 0, with no copy of a save to stack on and no
 		// save of another image still pending.
 		await removeCheckpointBinding(stateDir);
