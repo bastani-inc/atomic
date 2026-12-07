@@ -628,20 +628,22 @@ export function createRpcCommandHandler({
 					// Once a quit has started, it alone decides whether the engine gets back in and its hooks all run.
 					if (quitStarted) return false;
 					// A save that didn't detach the worktree left it as it was: the engine only has to get back in, unless a
-					// snapshot command of its own left it unmounted.
-					// A quit that starts while it checks the mount decides instead: the engine then leaves the folder again.
+					// snapshot command of its own left it unmounted. Getting back in, all shutdown hooks running again and git
+					// watching starting again are one step, which a quit that started while it checked the mount prevents: the
+					// engine then leaves the folder again.
 					const where = await returnToWorktreeFolder({
 						checkMount: command.detached !== false || unmountedWithGitWatchingPaused !== undefined,
-						stillWanted: () => !quitStarted,
+						commitBack: () => {
+							if (quitStarted) return false;
+							releaseQuitShutdownHooks(session.extensionRunner);
+							gitWatchingAwayForQuit = false;
+							// What a snapshot command left unmounted is mounted now: the engine checked the mount to get back in.
+							unmountedWithGitWatchingPaused = undefined;
+							resumeGitWatchingIfFree();
+							return true;
+						},
 					});
-					// Only back in the mounted worktree do all shutdown hooks run again, and does git watching start again.
-					if (where !== "back") return false;
-					releaseQuitShutdownHooks(session.extensionRunner);
-					gitWatchingAwayForQuit = false;
-					// What a snapshot command left unmounted is mounted now: the engine checked the mount to get back in.
-					unmountedWithGitWatchingPaused = undefined;
-					resumeGitWatchingIfFree();
-					return true;
+					return where === "back";
 				});
 				return createRpcSuccessResponse(id, command.type, { returned });
 			}

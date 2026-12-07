@@ -20,6 +20,8 @@ const state = vi.hoisted(() => ({
 	mountedImage: undefined as string | undefined,
 	/** While set, the next question what is mounted waits for it before it answers. */
 	mountCheckWaits: undefined as Promise<void> | undefined,
+	/** Called when the next question what is mounted is asked. */
+	onMountCheck: undefined as (() => void) | undefined,
 }));
 
 vi.mock("../../packages/coding-agent/src/utils/interactive-engine-env.ts", async (importOriginal) => ({
@@ -59,6 +61,7 @@ afterEach(async () => {
 	state.marker = undefined;
 	state.mountedImage = undefined;
 	state.mountCheckWaits = undefined;
+	state.onMountCheck = undefined;
 });
 
 function tempDir(prefix: string): string {
@@ -224,6 +227,9 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 			...(mounts === "controller"
 				? {
 						mountedImagePath: async (mountPoint: string) => {
+							const asked = state.onMountCheck;
+							state.onMountCheck = undefined;
+							asked?.();
 							const wait = state.mountCheckWaits;
 							state.mountCheckWaits = undefined;
 							if (wait !== undefined) await wait;
@@ -492,8 +498,11 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		state.mountCheckWaits = new Promise<void>((resolve) => {
 			answer = resolve;
 		});
+		const asked = new Promise<void>((resolve) => {
+			state.onMountCheck = resolve;
+		});
 		const back = handle({ id: "r", type: "return_to_worktree_folder" });
-		await new Promise((resolve) => setTimeout(resolve, 50));
+		await asked;
 
 		// The quit finds the step back under way, so the engine stays out and only Atomic's own hooks run.
 		await quit();
@@ -548,12 +557,19 @@ describe("the RPC commands that step the engine out of the worktree and back", (
 		state.mountCheckWaits = new Promise<void>((resolve) => {
 			answer = resolve;
 		});
+		const asked = new Promise<void>((resolve) => {
+			state.onMountCheck = resolve;
+		});
 		const back = handle({ id: "r1", type: "return_to_worktree_folder" });
-		await new Promise((resolve) => setTimeout(resolve, 50));
+		await asked;
 
-		// The host steps the engine out again while the step back still waits for the mount.
+		// The host steps the engine out again while the step back still waits for the mount: the step out waits too.
 		const leftAgain = handle({ id: "l2", type: "leave_worktree_folder" });
-		await new Promise((resolve) => setTimeout(resolve, 50));
+		const leftFirst = await Promise.race([
+			leftAgain.then(() => true),
+			new Promise((resolve) => setTimeout(() => resolve(false), 200)),
+		]);
+		assert.equal(leftFirst, false, "the step out waited for the step back");
 		answer();
 
 		assert.deepEqual(dataOf(await back), { returned: true });

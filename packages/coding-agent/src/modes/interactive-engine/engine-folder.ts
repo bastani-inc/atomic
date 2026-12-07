@@ -54,8 +54,11 @@ export function leaveWorktreeFolder(worktree: SessionWorktreeFolder | undefined)
  */
 export async function returnToWorktreeFolder(options: {
 	readonly checkMount: boolean;
-	/** Asked once the mount is checked: whether to stay in, or leave again for the folder that holds the worktree. */
-	readonly stillWanted?: () => boolean;
+	/**
+	 * Called once this process is seen back in the worktree, in the same step as it settles there: `false` leaves again
+	 * for the folder that holds the worktree. What it starts again, it starts with nothing in between.
+	 */
+	readonly commitBack?: () => boolean;
 }): Promise<"back" | "outside" | "never-left"> {
 	const left = away;
 	if (left === undefined) return "never-left";
@@ -69,7 +72,7 @@ export async function returnToWorktreeFolder(options: {
 		const inWorktree =
 			isSameOrInside(left.worktree.folder, process.cwd()) &&
 			(!options.checkMount || (await showsWorktreeImageSoon(left.worktree)));
-		if (inWorktree && (options.stillWanted?.() ?? true)) {
+		if (inWorktree && (options.commitBack?.() ?? true)) {
 			away = undefined;
 			return "back";
 		}
