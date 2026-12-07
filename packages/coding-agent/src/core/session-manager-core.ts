@@ -52,7 +52,6 @@ import {
 } from "./session-manager-history.ts";
 import { listProjectSessions } from "./session-manager-list.ts";
 import { getDefaultSessionDirPath, getLegacySessionDirFor, getLegacySessionDirPath } from "./session-manager-paths.ts";
-import { openStoredSession, setStoredSessionOpener } from "./session-manager-stored-open.ts";
 import type {
 	BranchSummaryEntry,
 	ContextEditEntry,
@@ -3636,7 +3635,22 @@ export class SessionManager {
 		if (typeof pathOrStore !== "string") {
 			const store = pathOrStore;
 			const sessionId = directoryOrId!;
-			return openInProcess(store, sessionId, () => openStoredSession(store, sessionId, cwdOverride, options));
+			return openInProcess(store, sessionId, async () => {
+				const opened = await readStoredSession(store, sessionId, options);
+				const header = openedHeader(opened);
+				if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
+				const manager = new SessionManager(
+					store,
+					cwdOverride ?? header.cwd,
+					store instanceof JsonlSessionStore ? store.descriptor.location : "",
+				);
+				manager.restoreOpened(
+					opened,
+					store instanceof JsonlSessionStore ? await store.findFile(sessionId) : undefined,
+				);
+				if (manager.sessionFile) manager.sessionDir = dirname(manager.sessionFile);
+				return manager;
+			});
 		}
 		const path = resolvePath(pathOrStore);
 		const directory = directoryOrId ?? dirname(path);
@@ -3644,25 +3658,6 @@ export class SessionManager {
 		const manager = new SessionManager(store, cwdOverride ?? openedHeader(opened).cwd, directory);
 		manager.restoreOpened(opened, path);
 		return manager;
-	}
-
-	static {
-		setStoredSessionOpener(async (store, sessionId, cwdOverride, options) => {
-			const opened = await readStoredSession(store, sessionId, options);
-			const header = openedHeader(opened);
-			if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
-			const manager = new SessionManager(
-				store,
-				cwdOverride ?? header.cwd,
-				store instanceof JsonlSessionStore ? store.descriptor.location : "",
-			);
-			manager.restoreOpened(
-				opened,
-				store instanceof JsonlSessionStore ? await store.findFile(sessionId) : undefined,
-			);
-			if (manager.sessionFile) manager.sessionDir = dirname(manager.sessionFile);
-			return manager;
-		});
 	}
 
 	static async continueRecent(

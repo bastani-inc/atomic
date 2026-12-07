@@ -4,11 +4,14 @@
  * such a write is in progress reads the session after it.
  */
 
+import { asyncScope } from "./async-scope.ts";
 import type { SessionStore } from "./storage/session/types.js";
 
 const opened = new Map<string, WeakRef<object>[]>();
 const opening = new Map<string, Set<Promise<unknown>>>();
 const writing = new Map<string, Promise<unknown>>();
+/** The sessions the current async context writes to on its own ({@link writeInProcess}'s `alone`). */
+const writingAlone = asyncScope<ReadonlySet<string>>();
 /** Forgets a manager once it is collected, so a session opened once and never again leaves nothing behind. */
 const collected = new FinalizationRegistry<{ readonly id: string; readonly manager: WeakRef<object> }>(
 	({ id, manager }) => {
@@ -24,13 +27,18 @@ function key(store: SessionStore, sessionId: string): string {
 	return `${adapter}\0${location}\0${prefix ?? ""}\0${sessionId}`;
 }
 
-/** Opens `sessionId` of `store` with `open`, after a write {@link writeInProcess} has in progress on it. */
+/**
+ * Opens `sessionId` of `store` with `open`, after a write {@link writeInProcess} has in progress on it. The write that
+ * has the session on its own opens it for itself: that open neither waits for the write nor counts as a manager of the
+ * session, as the write closes it again.
+ */
 export async function openInProcess<T extends object>(
 	store: SessionStore,
 	sessionId: string,
 	open: () => Promise<T>,
 ): Promise<T> {
 	const id = key(store, sessionId);
+	if (writingAlone.getStore()?.has(id)) return open();
 	const done = (async () => {
 		await writing.get(id)?.catch(() => {});
 		return open();
@@ -74,8 +82,8 @@ function held(id: string): WeakRef<object>[] {
 
 /**
  * Writes to `sessionId` of `store` once no manager of this process is being opened on it and no other such write runs:
- * through the manager last opened on it while one is held (`through`), or else on its own (`alone`). A manager opened
- * meanwhile reads the session after the write.
+ * through the manager last opened on it while one is held (`through`), or else on its own (`alone`), which opens the
+ * session itself with `SessionManager.open`. A manager opened meanwhile reads the session after the write.
  */
 export async function writeInProcess<M extends object, T>(
 	store: SessionStore,
@@ -96,7 +104,10 @@ export async function writeInProcess<M extends object, T>(
 			continue;
 		}
 		const manager = held(id).at(-1)?.deref() as M | undefined;
-		const run = manager === undefined ? alone() : through(manager);
+		const run =
+			manager === undefined
+				? writingAlone.run(new Set([...(writingAlone.getStore() ?? []), id]), alone)
+				: through(manager);
 		writing.set(id, run);
 		try {
 			return await run;

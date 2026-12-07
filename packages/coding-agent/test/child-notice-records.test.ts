@@ -130,3 +130,48 @@ function collectGarbage(): void {
 		v8.setFlagsFromString("--no-expose-gc");
 	}
 }
+
+test("a record for a session no manager of this process holds is written by opening it with SessionManager.open, and an open meanwhile waits for the record", async () => {
+	const { inProcessSessionCount } = await import("../src/core/session-in-process-writers.ts");
+	const root = tempRoot();
+	const before = inProcessSessionCount();
+	// A session file of its own: unlike an in-memory session, writing it first takes its claim, so the write already
+	// holds the session when it opens it.
+	const [store, id] = await (async () => {
+		const creator = await SessionManager.create(root, join(root, "sessions"));
+		return [creator.getSessionStore(), creator.getSessionId()] as const;
+	})();
+	await vi.waitFor(
+		async () => {
+			collectGarbage();
+			await new Promise((resolve) => setTimeout(resolve, 10));
+			assert.ok(inProcessSessionCount() <= before, "the manager that created the session is still held");
+		},
+		{ timeout: 10_000, interval: 50 },
+	);
+	const append = store.append.bind(store);
+	const writing = gate();
+	store.append = async (...args) => {
+		if (args[1].some((entry) => entry.type === "custom" && entry.customType === "task-completion-intent"))
+			await writing.hold();
+		return append(...args);
+	};
+	// The write opens the session through SessionManager.open, which every release has: a process an in-place update
+	// caught, still running an earlier session manager, writes the record the same way.
+	const opens = vi.spyOn(SessionManager, "open");
+	try {
+		const write = childSessionNoticeRecords(store, id, { agentDir: root }).appendCustomEntries([intent]);
+		await writing.entered;
+		assert.ok(
+			opens.mock.calls.some(([from, sessionId]) => from === store && sessionId === id),
+			"the write opened the session with SessionManager.open",
+		);
+		const opening = SessionManager.open(store, id, root, { history: "full" });
+		assert.equal(await settled(opening), false, "another open waits for the record");
+		writing.release();
+		await write;
+		assert.equal(intents((await opening).getEntries()), 1);
+	} finally {
+		opens.mockRestore();
+	}
+});
