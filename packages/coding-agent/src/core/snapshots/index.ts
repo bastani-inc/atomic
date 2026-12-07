@@ -221,6 +221,7 @@ export {
 	type SnapshotHeadReport,
 	type SnapshotHeadSummary,
 	type SnapshotImageDiskSpace,
+	type SnapshotMemoryImageReport,
 	type SnapshotMountContext,
 	type SnapshotMountController,
 	type SnapshotNotPreserved,

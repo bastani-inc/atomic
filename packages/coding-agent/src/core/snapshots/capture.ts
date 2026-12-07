@@ -73,11 +73,13 @@ import {
 	assignWorktreeImageIdentity,
 	backingFileUnchanged,
 	cloneImageReflinkOrCopy,
+	closeMountHelperDescriptor,
 	defaultMountHelperImagePath,
 	fdatasyncFile,
 	formatBytesHuman,
 	imageExtensionForFormat,
 	linuxImageUnchangedSince,
+	type MountHelperMemoryFile,
 	measureImageHostSpace,
 	mountFolderKindRefusal,
 	mountHelperFoldersOf,
@@ -113,6 +115,16 @@ import {
 	writeChainMarker,
 	writePendingSaveMarker,
 } from "./markers.js";
+import {
+	assertMemorySnapshotId,
+	diskEncryptionKeyOf,
+	loadMemoryImageKeys,
+	MEMORY_SNAPSHOT_ID_PATTERN,
+	type MemoryImageKeys,
+	type MemoryImageReport,
+	newMemorySnapshotId,
+	saveMemoryImage,
+} from "./memory-image.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
 import { ensurePrivateStateFolder } from "./private-state.js";
 import { lockWorktree, lockWorktreeIfSetUp, publishNewFile, type RestoreSlotLock } from "./restore-slot.js";
@@ -179,6 +191,7 @@ const ALLOWED_MANIFEST_V3_KEYS = new Set<string>([
 	"forkedFrom",
 	"history",
 	"blobs",
+	"memory",
 ]);
 
 export function assertValidSnapshotId(snapshotId: string): string {
@@ -572,6 +585,13 @@ export interface InternalSaveSnapshotOptions extends SaveSnapshotOptions {
 	readonly cli?: SnapshotSdkOptions;
 	readonly rpc?: SnapshotSdkOptions;
 	readonly onBeforeManifestPut?: () => Promise<void> | void;
+	/**
+	 * A sleep save (a host save with `--sleep`): the mount helper's checkpoint is asked for the virtual
+	 * machine's memory as it sleeps, and the memory files it hands over are saved as memory image `snapshotId` (a new
+	 * random ID when absent), encrypted under the key in `keyFile`. The image is uploaded after the diff and before any
+	 * disk object, and the generation's manifest names it; a failure publishes nothing. Needs a mount helper.
+	 */
+	readonly memory?: { readonly keyFile: string; readonly snapshotId?: string };
 }
 
 export interface InternalSnapshotHeadOptions extends SnapshotHeadOptions {
@@ -991,6 +1011,18 @@ export function validateImageManifestV3(
 				failCorrupt(`history manifestKey "${String(h.manifestKey)}" does not match snapshotId "${h.snapshotId}"`);
 			}
 			prevHistGen = h.generation;
+		}
+	}
+	if (manifest.memory !== undefined) {
+		const memory = manifest.memory as unknown;
+		if (
+			typeof memory !== "object" ||
+			memory === null ||
+			Object.keys(memory).sort().join(",") !== "keyId,snapshotId" ||
+			!MEMORY_SNAPSHOT_ID_PATTERN.test(String((memory as { snapshotId?: unknown }).snapshotId)) ||
+			!/^[0-9a-f]{16}$/u.test(String((memory as { keyId?: unknown }).keyId))
+		) {
+			failCorrupt("memory must name a memory image ID and a key ID");
 		}
 	}
 	return manifest;
@@ -2083,6 +2115,37 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			};
 		}
 	}
+	let memoryToSave: { readonly keys: MemoryImageKeys; readonly snapshotId: string } | undefined;
+	/** The memory files the sleep checkpoint handed over: this save closes them when it ends. */
+	let memoryFiles: readonly MountHelperMemoryFile[] | undefined;
+	if (options.memory !== undefined) {
+		try {
+			if (config.mountHelper === undefined || (options.mountController ?? options.snapshots?.mountController)) {
+				throw new SnapshotError({
+					code: "invalid-setting",
+					message:
+						"A sleep save takes the virtual machine's memory from the mount helper's checkpoint: set --mount-helper (snapshots.mountHelper).",
+					retryable: false,
+				});
+			}
+			const snapshotId = options.memory.snapshotId ?? newMemorySnapshotId();
+			assertMemorySnapshotId(snapshotId);
+			memoryToSave = {
+				keys: await loadMemoryImageKeys(options.memory.keyFile, {
+					diskKey: await diskEncryptionKeyOf(config, options.env),
+					env: options.env ?? process.env,
+				}),
+				snapshotId,
+			};
+		} catch (error) {
+			return {
+				saved: false,
+				omitted: [],
+				error: toSnapshotError(error),
+				ms: Math.round(performance.now() - started),
+			};
+		}
+	}
 	/** Refuses before any upload when a listed value overlaps a range the save would upload. */
 	const scanChangedRanges = async (source: SecretScanSource, bdiffPath: string): Promise<void> => {
 		if (secretValues.length === 0) return;
@@ -2113,6 +2176,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		mountHelper: config.mountHelper,
 		mountHelperImageDir: config.mountHelperImageDir,
 		mountHelperSlotDir: config.mountHelperSlotDir,
+		...(memoryToSave !== undefined
+			? {
+					sleepCheckpoint: (files: readonly MountHelperMemoryFile[]) => {
+						memoryFiles = files;
+					},
+				}
+			: {}),
 	});
 	const hasExplicitCheckpointHost = Boolean(
 		config.mountHelper || options.mountController?.checkpoint || options.snapshots?.mountController?.checkpoint,
@@ -2527,6 +2597,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		if (
 			headState &&
 			headManifest &&
+			memoryToSave === undefined &&
 			!hasExplicitCheckpointHost &&
 			!releaseMount &&
 			localMarker !== undefined &&
@@ -2755,11 +2826,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// Unchanged fast-path: identical raw .bdiff + identical base against the current head manifest.
 		// Revalidate that the live store head still matches generation G, return G's committed attestation,
 		// and detach only after verifying durability. A checkpoint the host attested never takes this exit:
-		// it publishes G+1 below, reusing every chunk, so each attested checkpoint has its own generation.
+		// it publishes G+1 below, reusing every chunk, so each attested checkpoint has its own generation. Nor does a save
+		// with a memory image: the image belongs to the generation it is saved with.
 		if (
 			headState &&
 			headManifest &&
 			attestation === undefined &&
+			memoryToSave === undefined &&
 			headManifest.base.rawSha256 === baseRef.rawSha256 &&
 			headManifest.diff.rawBdiffSha256 === rawBdiffSha256
 		) {
@@ -3051,8 +3124,32 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			engine: created.engine,
 			...(keptHistory.length > 0 ? { history: keptHistory } : {}),
 			blobs: manifestBlobs,
+			...(memoryToSave !== undefined
+				? { memory: { snapshotId: memoryToSave.snapshotId, keyId: memoryToSave.keys.keyId } }
+				: {}),
 		};
 		validateImageManifestV3(manifest, snapshotId);
+		// The memory image goes up before any disk object of this save, and is complete before the head can move.
+		if (memoryToSave !== undefined && memoryFiles === undefined) {
+			throw new SnapshotError({
+				code: "io",
+				message:
+					"The save didn't go through the mount helper's checkpoint, so it has no memory files; nothing was published.",
+				retryable: false,
+			});
+		}
+		const memoryReport: MemoryImageReport | undefined =
+			memoryToSave === undefined
+				? undefined
+				: await saveMemoryImage({
+						store: storeRef,
+						files: memoryFiles!,
+						keys: memoryToSave.keys,
+						snapshotId: memoryToSave.snapshotId,
+						binding: { chain, generation: nextGenNumber, diskSnapshotId: snapshotId },
+						tempDir,
+						...(options.signal ? { signal: options.signal } : {}),
+					});
 		const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest));
 		const expectedManifestSha256 = sha256Bytes(manifestBytes);
 		// Record pending save intent BEFORE head CAS so a crash or lost reply after CAS succeeds
@@ -3259,6 +3356,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			totalBytes: created.targetSize,
 			unchanged: false,
 			...(attestation !== undefined ? { attestation } : {}),
+			...(memoryReport !== undefined ? { memory: memoryReport } : {}),
 			omitted: [],
 			notPreserved: [],
 			...(forcedWhileInUse.length > 0 ? { forcedWhileInUse } : {}),
@@ -3282,6 +3380,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			ms: Math.round(performance.now() - started),
 		};
 	} finally {
+		for (const file of memoryFiles ?? []) closeMountHelperDescriptor(file.fd);
 		if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
 		if (baseStore && baseStore !== store) await baseStore.close().catch(() => {});
 		if (store) await store.close().catch(() => {});

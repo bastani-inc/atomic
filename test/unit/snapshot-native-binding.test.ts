@@ -21,6 +21,7 @@ const BLOCKDIFF_FUNCTIONS = [
 	"secretScanFind",
 	"mountHelperRequest",
 	"closeNativeFd",
+	"fileSystemTypeOfFd",
 ] as const;
 
 function completeBinding(): Record<string, unknown> {
