@@ -655,7 +655,18 @@ describe("automatic subagent admission without fixed default cap", () => {
 		cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
 		setSharedSubagentSlotPoolForTests({ activeLimit: 3, startLimit: 1 });
 
-		const { ctx } = makeHostContext(cwd, "owner-wake-start");
+		const store = new MemorySessionStore();
+		const parent = await SessionManager.create(store, cwd);
+		const ownerSessionId = parent.getSessionId();
+		const { host } = makeHostContext(cwd, ownerSessionId);
+		const ctx = {
+			cwd,
+			sessionManager: parent,
+			model: { provider: "openai", id: "gpt-5" },
+			thinkingLevel: "medium",
+			modelRegistry: { getAvailable: () => [{ provider: "openai", id: "gpt-5" }] },
+			getAgentTaskHost: () => host,
+		} as unknown as ExtensionContext;
 		const gate = Promise.withResolvers<void>();
 		const started: string[] = [];
 		const allStarted = Promise.withResolvers<void>();
@@ -689,29 +700,24 @@ describe("automatic subagent admission without fixed default cap", () => {
 			return wait;
 		};
 
-		const entries = ctx.sessionManager.getEntries() as unknown[];
 		for (let i = 0; i < 3; i++) {
-			entries.push({
-				type: "custom",
-				id: `wake-rec-${i}`,
-				parentId: i === 0 ? null : `wake-rec-${i - 1}`,
-				timestamp: new Date().toISOString(),
-				customType: "subagent-child",
-				data: {
-					version: 1 as const,
-					childId: `wake-run:${i}`,
-					runId: "wake-run",
-					index: i,
-					agent: "worker",
-					state: "terminal" as const,
-					terminalStatus: "released",
-					cwd,
-					owner: { kind: "session" as const, sessionId: "owner-wake-start" },
-					task: `wake-${i}`,
-					title: `wake-${i}`,
-					launch: { task: `wake-${i}` },
-					inherited: {},
-				},
+			const childSession = await SessionManager.create(store, cwd);
+			await childSession.appendMessage({ role: "user", content: `wake-${i}`, timestamp: Date.now() });
+			await parent.appendCustomEntry("subagent-child", {
+				version: 1 as const,
+				childId: `wake-run:${i}`,
+				runId: "wake-run",
+				index: i,
+				agent: "worker",
+				state: "terminal" as const,
+				terminalStatus: "released",
+				cwd,
+				childSessionId: childSession.getSessionId(),
+				owner: { kind: "session" as const, sessionId: ownerSessionId },
+				task: `wake-${i}`,
+				title: `wake-${i}`,
+				launch: { task: `wake-${i}` },
+				inherited: {},
 			});
 		}
 
@@ -767,6 +773,50 @@ describe("automatic subagent admission without fixed default cap", () => {
 			/Too many parallel tasks in a single call/,
 		);
 
+		// A huge explicit parallel.maxTasks quota STILL cannot disable the engine's single-call expansion guard
+		const hugeConfiguredQuota = normalizeRepeatedParallelCounts(
+			{ tasks: [{ agent: "worker", task: "x", count: MAX_EXPANDED_TASKS_PER_CALL + 1 }] },
+			1_000_000,
+		);
+		assert.equal(hugeConfiguredQuota.error?.isError, true);
+		assert.match(
+			hugeConfiguredQuota.error?.content[0]?.type === "text" ? hugeConfiguredQuota.error.content[0].text : "",
+			/Too many parallel tasks in a single call/,
+		);
+
+		// Distinct named worktrees above MAX_EAGER_WORKTREE_TASKS reject before checkout creation,
+		// while many tasks sharing one named worktree remain allowed.
+		const manyDistinctNamed = normalizeRepeatedParallelCounts(
+			{
+				tasks: Array.from({ length: MAX_EAGER_WORKTREE_TASKS + 1 }, (_, i) => ({
+					agent: "worker",
+					task: `wt-${i}`,
+					worktree: { branch: `branch-${i}` },
+				})),
+			},
+			Number.POSITIVE_INFINITY,
+			"/tmp",
+		);
+		assert.equal(manyDistinctNamed.error?.isError, true);
+		assert.match(
+			manyDistinctNamed.error?.content[0]?.type === "text" ? manyDistinctNamed.error.content[0].text : "",
+			/Too many distinct named worktrees in a single call/,
+		);
+
+		const sharedNamed = normalizeRepeatedParallelCounts(
+			{
+				worktree: { branch: "shared-wt" },
+				tasks: Array.from({ length: MAX_EAGER_WORKTREE_TASKS + 20 }, (_, i) => ({
+					agent: "worker",
+					task: `shared-${i}`,
+				})),
+			},
+			Number.POSITIVE_INFINITY,
+			"/tmp",
+		);
+		assert.equal(sharedNamed.error, undefined);
+		assert.equal(sharedNamed.params?.tasks?.length, MAX_EAGER_WORKTREE_TASKS + 20);
+
 		// Safe integer overflow check
 		const overflow = normalizeRepeatedParallelCounts(
 			{
@@ -804,7 +854,7 @@ describe("automatic subagent admission without fixed default cap", () => {
 			{ toolCallId: "tc-huge", state: {}, invalidate: () => {} } as never,
 		);
 		const lines = rendered.render(120);
-		assert.ok(lines.length < 200, `bounded render lines (${lines.length}) for 100M count`);
+		assert.ok(lines.length < 1000, `bounded render lines (${lines.length}) for 100M count`);
 		assert.ok(
 			lines.some((line) => line.includes("100000000 total")),
 			"summary mentions total count",
@@ -882,6 +932,47 @@ describe("automatic subagent admission without fixed default cap", () => {
 		assert.equal(rejected.isError, true);
 		assert.match(
 			rejected.content[0]?.type === "text" ? rejected.content[0].text : "",
+			/Too many parallel tasks in a single call/,
+		);
+
+		// 65 distinct named worktrees on a non-git directory reject BEFORE prepareNamedWorktrees runs.
+		const rejectedDistinctNamed = await executor.execute(
+			"call-prealloc-distinct-named",
+			{
+				tasks: Array.from({ length: MAX_EAGER_WORKTREE_TASKS + 1 }, (_, i) => ({
+					agent: "worker",
+					task: `named-${i}`,
+					worktree: { branch: `wt-distinct-${i}` },
+				})),
+			},
+			new AbortController().signal,
+			undefined,
+			ctx,
+		);
+		assert.equal(rejectedDistinctNamed.isError, true);
+		assert.match(
+			rejectedDistinctNamed.content[0]?.type === "text" ? rejectedDistinctNamed.content[0].text : "",
+			/Too many distinct named worktrees in a single call/,
+		);
+
+		// Explicit parallel.maxTasks above MAX_EXPANDED_TASKS_PER_CALL still cannot bypass the engine's single-call guard.
+		const highQuotaExecutor = makeExecutor({
+			cwd,
+			parallel: { maxTasks: 1_000_000 },
+			runSync: async (_c, _a, agent, task) => makeOkResult(agent, task),
+		});
+		const rejectedHighQuota = await highQuotaExecutor.execute(
+			"call-prealloc-high-quota",
+			{
+				tasks: [{ agent: "worker", task: "bomb", count: MAX_EXPANDED_TASKS_PER_CALL + 1 }],
+			},
+			new AbortController().signal,
+			undefined,
+			ctx,
+		);
+		assert.equal(rejectedHighQuota.isError, true);
+		assert.match(
+			rejectedHighQuota.content[0]?.type === "text" ? rejectedHighQuota.content[0].text : "",
 			/Too many parallel tasks in a single call/,
 		);
 

@@ -1,5 +1,6 @@
 import type { AgentConfig } from "../../agents/agents.js";
 import type { Details, SubagentToolResult } from "../../shared/types.js";
+import { resolveRequestedCwd } from "./subagent-executor-cwd.js";
 import { BURST_TASK_INPUT_INDEX, type SubagentParamsLike, type TaskParam } from "./subagent-executor-types.js";
 
 export function validateExecutionInput(
@@ -123,12 +124,14 @@ export function countExpandedParallelTasks(tasks: TaskParam[]): { total?: number
 }
 
 /**
- * Validates parallel task counts and pre-admission bounds (`parallel.maxTasks`, single-call expansion guard,
- * and eager `worktree: true` checkout bound) without materializing expanded task objects or creating worktrees.
+ * Validates parallel task counts and pre-admission bounds (`parallel.maxTasks`, independent single-call
+ * expansion guard, and eager `worktree: true` / distinct named-worktree checkout bounds) without
+ * materializing expanded task objects or creating worktrees.
  */
 export function checkParallelTaskCountLimit(
 	params: SubagentParamsLike,
 	maxParallelTasks: number = Number.POSITIVE_INFINITY,
+	runtimeCwd?: string,
 ): SubagentToolResult | undefined {
 	if (!params.tasks) return undefined;
 	const counted = countExpandedParallelTasks(params.tasks);
@@ -146,12 +149,12 @@ export function checkParallelTaskCountLimit(
 			details: { mode: "parallel" as const, results: [] },
 		};
 	}
-	if (!Number.isFinite(maxParallelTasks) && total > MAX_EXPANDED_TASKS_PER_CALL) {
+	if (total > MAX_EXPANDED_TASKS_PER_CALL) {
 		return {
 			content: [
 				{
 					type: "text",
-					text: `Too many parallel tasks in a single call (${total} after count expansion). Split swarms above ${MAX_EXPANDED_TASKS_PER_CALL} tasks across multiple parallel calls (or configure parallel.maxTasks in ~/.atomic/agent/extensions/subagent/config.json).`,
+					text: `Too many parallel tasks in a single call (${total} after count expansion). Split swarms above ${MAX_EXPANDED_TASKS_PER_CALL} tasks across multiple parallel calls.`,
 				},
 			],
 			isError: true,
@@ -170,18 +173,40 @@ export function checkParallelTaskCountLimit(
 			details: { mode: "parallel" as const, results: [] },
 		};
 	}
+	const topLevelNamed = typeof params.worktree === "object" && params.worktree !== null ? params.worktree : undefined;
+	const callCwd = params.cwd ?? runtimeCwd ?? "";
+	const distinctNamedWorktrees = new Set<string>();
+	for (const task of params.tasks) {
+		const request = task.worktree ?? topLevelNamed;
+		if (!request) continue;
+		const taskCwd = callCwd ? resolveRequestedCwd(callCwd, task.cwd) : (task.cwd ?? "");
+		distinctNamedWorktrees.add(`${taskCwd}\0${request.branch}\0${request.path ?? ""}`);
+		if (distinctNamedWorktrees.size > MAX_EAGER_WORKTREE_TASKS) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Too many distinct named worktrees in a single call (more than ${MAX_EAGER_WORKTREE_TASKS}). Reuse a shared named worktree or split across multiple calls.`,
+					},
+				],
+				isError: true,
+				details: { mode: "parallel" as const, results: [] },
+			};
+		}
+	}
 	return undefined;
 }
 
 export function normalizeRepeatedParallelCounts(
 	params: SubagentParamsLike,
 	maxParallelTasks: number = Number.POSITIVE_INFINITY,
+	runtimeCwd?: string,
 ): {
 	params?: SubagentParamsLike;
 	error?: SubagentToolResult;
 } {
 	if (!params.tasks) return { params };
-	const limitError = checkParallelTaskCountLimit(params, maxParallelTasks);
+	const limitError = checkParallelTaskCountLimit(params, maxParallelTasks, runtimeCwd);
 	if (limitError) return { error: limitError };
 	const expanded: TaskParam[] = [];
 	for (const task of params.tasks) {

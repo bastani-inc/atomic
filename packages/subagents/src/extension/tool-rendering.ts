@@ -410,7 +410,7 @@ export function formatAgentBlockArgs(agent: string | undefined, task: string | u
 }
 
 /** Maximum per-task cards expanded in one tool-call or tool-result UI block; larger batches summarize the tail. */
-const MAX_RENDERED_PARALLEL_TASKS = 50;
+const MAX_RENDERED_PARALLEL_TASKS = 200;
 
 function expandParallelTasksBounded(
 	args: SubagentParamsLike | undefined,

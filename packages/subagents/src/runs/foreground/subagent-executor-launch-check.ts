@@ -36,6 +36,7 @@ export async function launchSetupError(
 	const normalized = normalizeRepeatedParallelCounts(
 		launchParams,
 		resolveTopLevelParallelMaxTasks(deps.config.parallel?.maxTasks),
+		ctx.cwd,
 	);
 	if (normalized.error) return normalized.error;
 	const launch = normalized.params!;

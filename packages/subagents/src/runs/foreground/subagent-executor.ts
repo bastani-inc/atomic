@@ -463,6 +463,7 @@ export function createSubagentExecutor(rawDeps: ExecutorDeps): {
 		const preAdmissionLimitError = checkParallelTaskCountLimit(
 			paramsWithResolvedCwd,
 			resolveTopLevelParallelMaxTasks(deps.config.parallel?.maxTasks),
+			ctx.cwd,
 		);
 		if (preAdmissionLimitError) return preAdmissionLimitError;
 

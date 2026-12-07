@@ -154,16 +154,21 @@ export async function prepareNamedWorktrees(
 			};
 		const { worktree: _topLevel, ...rest } = params;
 		const preparedTasks: TaskParam[] = [];
+		const ensured = new Map<string, NamedWorktree>();
 		for (const task of tasks) {
 			const request = task.worktree ?? topLevel;
-			preparedTasks.push(
-				request
-					? withNamedWorktree(
-							task,
-							await ensureNamedWorktree(resolveRequestedCwd(callCwd, task.cwd), request, options),
-						)
-					: task,
-			);
+			if (!request) {
+				preparedTasks.push(task);
+				continue;
+			}
+			const taskCwd = resolveRequestedCwd(callCwd, task.cwd);
+			const key = `${taskCwd}\0${request.branch}\0${request.base ?? ""}\0${request.path ?? ""}`;
+			let worktree = ensured.get(key);
+			if (!worktree) {
+				worktree = await ensureNamedWorktree(taskCwd, request, options);
+				ensured.set(key, worktree);
+			}
+			preparedTasks.push(withNamedWorktree(task, worktree));
 		}
 		return {
 			params: {
