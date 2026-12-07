@@ -52,7 +52,10 @@ export function realPathSync(path: string): string {
 		const file = join(realpathSync.native(dirname(pending)), name);
 		if (!lstatSync(file).isSymbolicLink()) return file;
 		if (hop === MAX_SYMLINK_HOPS) throw tooManySymlinks(path);
-		pending = linkTarget(file, readlinkSync(file));
+		const target = readlinkSync(file);
+		// A target that isn't a plain entry is left to the system, which refuses one naming a file as a folder.
+		if (plainLastName(target) === undefined) return realpathSync.native(file);
+		pending = linkTarget(file, target);
 	}
 }
 
@@ -66,6 +69,8 @@ export async function realPathAsync(path: string): Promise<string> {
 		const file = join(await realpath(dirname(pending)), name);
 		if (!(await lstat(file)).isSymbolicLink()) return file;
 		if (hop === MAX_SYMLINK_HOPS) throw tooManySymlinks(path);
-		pending = linkTarget(file, await readlink(file));
+		const target = await readlink(file);
+		if (plainLastName(target) === undefined) return realpath(file);
+		pending = linkTarget(file, target);
 	}
 }
