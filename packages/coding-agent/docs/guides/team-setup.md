@@ -25,7 +25,7 @@ atomic storage status
 
 The first line names the profile, for example `Profile: team (sessions on this machine; Intercom on the shared database)`. When Atomic can work out the Intercom group that sessions started in the current folder join, an `Intercom group:` line names it. The storage report for sessions and Intercom follows.
 
-For scripts, run `atomic storage status --json`. Its `profile` field is `{ profile, sessions, intercom }`, or `null` with the reason in `profileError` when the configuration is invalid, and `projectGroup` names the Intercom group. The command exits `1` if the `storage` selection is invalid, the adapter fails to load, or the database doesn't answer.
+For scripts, run `atomic storage status --json`. Its `profile` field is `{ profile, sessions, intercom }`, or `null` with the reason in `profileError` when a `storage` selection is invalid, and `projectGroup` names the Intercom group. The command exits `1` if the `storage` selection is invalid, the adapter fails to load, or the database doesn't answer. If a settings file can't be read or parsed, it prints that error instead of a report and exits `1`.
 
 ## Join a team
 
