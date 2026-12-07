@@ -291,6 +291,78 @@ describe("a restore interrupted part way never overwrites what it didn't make", 
 		assert.equal(await readRestoreMarker(env.stateDir), undefined);
 	});
 
+	/** Leaves worktree B as a restore that crashed right after moving its image aside, the marker given `fields`. */
+	async function crashAfterMoveAside(
+		env: Awaited<ReturnType<typeof behindHeadWorktree>>,
+		fields: { readonly originalClean?: boolean } = {},
+	): Promise<Buffer> {
+		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+		const original = readFileSync(env.imageB);
+		const originalStamp = await readBackingFileStamp(env.imageB);
+		const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
+		renameSync(env.imageB, backup);
+		await writeRestoreMarker(env.stateDir, {
+			version: 2,
+			chain: CHAIN,
+			snapshotId: "snap-crashed",
+			generation: 2,
+			targetImagePath: env.imageB,
+			backupImagePath: backup,
+			phase: "swapping",
+			originalStamp,
+			originalClean: fields.originalClean ?? true,
+			startedAt: new Date().toISOString(),
+		});
+		// The worktree's record keeps no listing of its files, so only its record of the image can count it as saved.
+		const marker = JSON.parse(readFileSync(join(env.stateDir, "chain.json"), "utf8")) as Record<string, unknown>;
+		delete marker.worktreeListingDigest;
+		writeFileSync(join(env.stateDir, "chain.json"), JSON.stringify(marker));
+		return original;
+	}
+
+	test("an original that wasn't saved clean is put back, and the retry refuses to replace it", async () => {
+		const env = await behindHeadWorktree();
+		const original = await crashAfterMoveAside(env, { originalClean: false });
+		const recorded = readFileSync(join(env.stateDir, "chain.json"));
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
+		);
+		assert.deepEqual(readFileSync(env.imageB), original);
+		assert.deepEqual(backupsBeside(env.imageB), []);
+		assert.deepEqual(readFileSync(join(env.stateDir, "chain.json")), recorded);
+	});
+
+	test("an original put back into an image the worktree's record doesn't name leaves that record as it is", async () => {
+		const env = await behindHeadWorktree();
+		await crashAfterMoveAside(env);
+		const marker = JSON.parse(readFileSync(join(env.stateDir, "chain.json"), "utf8")) as { imagePath: string };
+		writeFileSync(
+			join(env.stateDir, "chain.json"),
+			JSON.stringify({ ...marker, imagePath: join(env.root, "another.img") }),
+		);
+		const recorded = readFileSync(join(env.stateDir, "chain.json"));
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, imagePath: env.imageB, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
+		);
+		assert.deepEqual(readFileSync(join(env.stateDir, "chain.json")), recorded);
+	});
+
+	test("an original put back for a worktree with no record of its own is kept, and the retry refuses to replace it", async () => {
+		const env = await behindHeadWorktree();
+		const original = await crashAfterMoveAside(env);
+		rmSync(join(env.stateDir, "chain.json"));
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) => error instanceof SnapshotError && error.code === "chain-conflict" && error.retryable === false,
+		);
+		assert.deepEqual(readFileSync(env.imageB), original);
+	});
+
 	test("an image aside that changed since it was moved is neither moved nor deleted", async () => {
 		const env = await behindHeadWorktree();
 		await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
