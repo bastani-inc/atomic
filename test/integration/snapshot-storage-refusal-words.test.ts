@@ -171,6 +171,21 @@ describe("a list the service answers as not found, without saying the bucket is 
 		assert.equal(refusal.summary, "S3 snapshot object not found while listing s3://worded-bucket/prefix");
 	});
 
+	test("Azure Blob Storage says nothing was found while it was listing", async () => {
+		const store = await azure(
+			await serverAnswering((_req, res) => {
+				res.writeHead(404, { "content-type": "application/xml", "x-ms-error-code": "ResourceNotFound" });
+				res.end('<?xml version="1.0" encoding="utf-8"?><Error><Code>ResourceNotFound</Code></Error>');
+			}),
+		);
+		const refusal = await storeErrorOf(() => store.listPage("manifests/"));
+		assert.equal(refusal.code, "not-found");
+		assert.equal(
+			refusal.summary,
+			"Azure snapshot object not found while listing az://devstoreaccount1/snapshots/prefix",
+		);
+	});
+
 	test("Google Cloud Storage says the object or bucket wasn't found while it was listing", async () => {
 		const store = await gcs(
 			await serverAnswering((_req, res) => {
@@ -210,6 +225,21 @@ describe("requests the service keeps rate-limiting", () => {
 		assert.equal(
 			uncoded.summary,
 			'S3 throttled requests while reading "manifests/a.json" under s3://worded-bucket/prefix (429)',
+		);
+	});
+
+	test("Azure Blob Storage says it throttled the read, naming the object and the HTTP status", async () => {
+		const store = await azure(
+			await serverAnswering((_req, res) => {
+				res.writeHead(429, { "content-type": "application/xml", "x-ms-error-code": "TooManyRequests" });
+				res.end('<?xml version="1.0" encoding="utf-8"?><Error><Code>TooManyRequests</Code></Error>');
+			}),
+		);
+		const refusal = await storeErrorOf(() => store.get("manifests/a.json"));
+		assert.equal(refusal.code, "throttled");
+		assert.equal(
+			refusal.summary,
+			'Azure Blob Storage throttled requests while reading "manifests/a.json" under az://devstoreaccount1/snapshots/prefix (HTTP 429)',
 		);
 	});
 
