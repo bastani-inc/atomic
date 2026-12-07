@@ -1748,7 +1748,8 @@ export class GcsSnapshotObjectStore implements SnapshotObjectStore {
 								key,
 								"GET",
 								this.objectJsonUrl(fullName, query),
-								(res, bodySignal) => readRangePart(res, { start, endInclusive }, this.url, key, bodySignal),
+								(res, bodySignal) =>
+									readRangePart(res, { start, endInclusive }, raw.size, this.url, key, bodySignal),
 								{
 									headers: { range: `bytes=${start}-${endInclusive}` },
 									signal: reqSignal,

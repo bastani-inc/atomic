@@ -503,15 +503,27 @@ export async function readExactSize(
 }
 
 /**
- * Refuses a response whose `Content-Length` isn't `expectedSize`, cancelling its body before any of it is read. A
- * response without one is left to the read, which stops at `expectedSize`.
+ * Refuses an answer to a read of a whole object that is only part of one (HTTP 206), or whose `Content-Length` isn't
+ * `expectedSize`, cancelling its body before any of it is read. An answer without a `Content-Length` is left to the
+ * read, which stops at `expectedSize`.
  */
 export function assertResponseSize(
-	res: { readonly headers: Headers; readonly body: ReadableStream<Uint8Array> | null },
+	res: { readonly status: number; readonly headers: Headers; readonly body: ReadableStream<Uint8Array> | null },
 	expectedSize: number | undefined,
 	storageUrl: string,
 	key: string,
 ): void {
+	if (res.status === 206) {
+		void res.body?.cancel().catch(() => {});
+		throw new SnapshotStoreError({
+			code: "corrupt",
+			storageUrl,
+			key,
+			summary: `A read of the whole snapshot object "${key}" got only part of it (HTTP 206)`,
+			hint: "The response was discarded. A proxy may be adding a Range header.",
+			retryable: false,
+		});
+	}
 	if (expectedSize === undefined) return;
 	const contentLength = res.headers.get("content-length");
 	if (contentLength === null || Number(contentLength) === expectedSize) return;
@@ -1183,6 +1195,8 @@ export function checkRangedResponse(
 	range: { readonly start: number; readonly endInclusive: number },
 	storageUrl: string,
 	key: string,
+	/** The object's size: a 206 must name it as the total, not another or `*`. */
+	objectSize?: number,
 ): number | undefined {
 	const requested = `bytes ${range.start}-${range.endInclusive}`;
 	const refuse = (got: string, hint: string): never => {
@@ -1215,7 +1229,8 @@ export function checkRangedResponse(
 		const end = Number(match[2]);
 		const size = match[3] === "*" ? undefined : Number(match[3]);
 		const lastByte = size === undefined ? range.endInclusive : Math.min(range.endInclusive, size - 1);
-		if (start === range.start && end === lastByte && start <= end) return end - start + 1;
+		const sameObject = objectSize === undefined || size === objectSize;
+		if (start === range.start && end === lastByte && start <= end && sameObject) return end - start + 1;
 	}
 	const got =
 		res.status !== 206
@@ -1224,7 +1239,9 @@ export function checkRangedResponse(
 				? "a partial response without Content-Range"
 				: match === null
 					? "a partial response with an unreadable Content-Range"
-					: "a partial response for other bytes";
+					: objectSize !== undefined && match[3] !== String(objectSize)
+						? `a partial response of an object of ${match[3]} bytes, not ${objectSize}`
+						: "a partial response for other bytes";
 	return refuse(got, "The response was discarded. A proxy may be rewriting Range or Content-Range headers.");
 }
 
@@ -1236,6 +1253,7 @@ export function checkRangedResponse(
 export async function readRangePart(
 	res: { readonly status: number; readonly headers: Headers; readonly body: ReadableStream<Uint8Array> | null },
 	range: { readonly start: number; readonly endInclusive: number },
+	objectSize: number,
 	storageUrl: string,
 	key: string,
 	signal?: AbortSignal,
@@ -1244,7 +1262,20 @@ export async function readRangePart(
 		void res.body?.cancel().catch(() => {});
 		return { status: 200, bytes: new Uint8Array(0) };
 	}
-	const expected = checkRangedResponse(res, range, storageUrl, key);
+	const expected = checkRangedResponse(res, range, storageUrl, key, objectSize);
+	const contentLength = res.headers.get("content-length");
+	if (contentLength !== null && Number(contentLength) !== expected) {
+		void res.body?.cancel().catch(() => {});
+		throw new SnapshotStoreError({
+			code: "corrupt",
+			storageUrl,
+			key,
+			operation: "get",
+			summary: `Ranged read of "${key}" for bytes ${range.start}-${range.endInclusive} announced ${contentLength} bytes (expected ${expected})`,
+			hint: "The response was discarded. Retry the read.",
+			retryable: true,
+		});
+	}
 	return { status: res.status, bytes: await readRangedBody(res.body, expected, range, storageUrl, key, signal) };
 }
 

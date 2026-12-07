@@ -193,8 +193,9 @@ export async function readErrorResponseText(res: Response, signal?: AbortSignal)
 		for (;;) {
 			const { done, value } = await reader.read();
 			if (done) break;
-			parts.push(value);
-			total += value.byteLength;
+			const kept = value.subarray(0, MAX_ERROR_BODY_BYTES - total);
+			parts.push(kept);
+			total += kept.byteLength;
 			// An error's code is in its first few hundred bytes: the rest of a longer body is never downloaded.
 			if (total >= MAX_ERROR_BODY_BYTES) {
 				await reader.cancel().catch(() => {});
@@ -207,7 +208,7 @@ export async function readErrorResponseText(res: Response, signal?: AbortSignal)
 	} finally {
 		reader.releaseLock();
 	}
-	return new TextDecoder().decode(Buffer.concat(parts).subarray(0, MAX_ERROR_BODY_BYTES));
+	return new TextDecoder().decode(Buffer.concat(parts));
 }
 
 /**

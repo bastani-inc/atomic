@@ -370,6 +370,8 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 	private async readKept(path: string, key: string, sizeBytes: number): Promise<Buffer> {
 		const handle = await open(path, "r");
 		try {
+			const kept = (await handle.stat()).size;
+			if (kept !== sizeBytes) throw objectSizeMismatch(this.url, key, sizeBytes, kept);
 			return await readExactSize(handle, sizeBytes, this.url, key);
 		} finally {
 			await handle.close();

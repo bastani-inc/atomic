@@ -2029,7 +2029,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 								this.blobUrl(blobName),
 								async (res, bodySignal) => {
 									noteRangeEtag(res.headers.get("etag"));
-									return readRangePart(res, { start, endInclusive }, this.url, key, bodySignal);
+									return readRangePart(res, { start, endInclusive }, raw.size, this.url, key, bodySignal);
 								},
 								{
 									headers: {

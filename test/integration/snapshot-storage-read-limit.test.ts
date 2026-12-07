@@ -27,10 +27,20 @@ afterEach(async () => {
  * How the server lies about the one object it holds: `head` reports it larger, `content-length` sends it with a larger
  * Content-Length and that many bytes, and `endless` sends it without a Content-Length and never stops after it. Ranged
  * GETs get the same answer as whole ones, except under `range-endless`, which answers one with the right
- * Content-Range and then never stops, and `range-ignored`, which answers it with the whole object. `error-endless`
- * answers every GET with an error whose body never ends.
+ * Content-Range and then never stops, `range-ignored`, which answers it with the whole object, and `range-total`,
+ * which answers it with the right bytes of a longer object. `partial` answers a GET without a range with the object's
+ * bytes as part of a longer one (HTTP 206). `error-endless` answers every GET with an error whose body never ends.
  */
-type Lie = "none" | "head" | "content-length" | "endless" | "range-endless" | "range-ignored" | "error-endless";
+type Lie =
+	| "none"
+	| "head"
+	| "content-length"
+	| "endless"
+	| "range-endless"
+	| "range-ignored"
+	| "range-total"
+	| "partial"
+	| "error-endless";
 
 async function objectServer(
 	body: Buffer,
@@ -79,6 +89,26 @@ async function objectServer(
 			res.writeHead(206, { etag: '"v1"', "content-range": `bytes ${start}-${end}/${body.length}` });
 			res.write(body.subarray(start, end + 1));
 			endless(res);
+			return;
+		}
+		if (range !== null && current === "range-total") {
+			const start = Number(range[1]);
+			const end = Math.min(Number(range[2]), body.length - 1);
+			res.writeHead(206, {
+				etag: '"v1"',
+				"content-length": String(end - start + 1),
+				"content-range": `bytes ${start}-${end}/${body.length + 100}`,
+			});
+			res.end(body.subarray(start, end + 1));
+			return;
+		}
+		if (range === null && current === "partial") {
+			res.writeHead(206, {
+				etag: '"v1"',
+				"content-length": String(body.length),
+				"content-range": `bytes 0-${body.length - 1}/${body.length + 100}`,
+			});
+			res.end(body);
 			return;
 		}
 		if (current === "range-ignored") {
@@ -240,6 +270,23 @@ describe("a read that names the object's size", () => {
 		assert.deepEqual(await readdir(dir), [], "no file is left behind");
 	});
 
+	test("Azure Blob Storage: a download in ranges refuses parts of an object of another size", async () => {
+		const dir = await mkdtemp(join(tmpdir(), "atomic-read-limit-"));
+		closers.push(() => rm(dir, { recursive: true, force: true }));
+		const server = await objectServer(body, "range-total");
+		const store = await services[1]!.open(server.url, true);
+		closers.push(() => store.close());
+
+		await assert.rejects(
+			store.getToFile(key, join(dir, "object"), { expectedSha256: sha, sizeBytes: body.length }),
+			(error: unknown) =>
+				error instanceof SnapshotStoreError &&
+				error.code === "corrupt" &&
+				error.message.includes(`a partial response of an object of ${body.length + 100} bytes, not ${body.length}`),
+		);
+		assert.deepEqual(await readdir(dir), [], "no file is left behind");
+	});
+
 	test("Azure Blob Storage: a download in ranges the service answers whole reads the object in one streamed GET", async () => {
 		const dir = await mkdtemp(join(tmpdir(), "atomic-read-limit-"));
 		closers.push(() => rm(dir, { recursive: true, force: true }));
@@ -263,6 +310,14 @@ describe("a read that names the object's size", () => {
 
 			await assert.rejects(store.getToFile(key, dest, { expectedSha256: sha, sizeBytes: body.length }));
 			await assert.rejects(store.get(key, { expectedSha256: sha, sizeBytes: body.length }));
+			assert.deepEqual(await readdir(dir), [], "no file is left behind");
+
+			// The object's bytes as the start of a longer object pass its size and checksum, but aren't the whole object.
+			server.setLie("partial");
+			const isPartial = (error: unknown) =>
+				error instanceof SnapshotStoreError && error.code === "corrupt" && error.message.includes("(HTTP 206)");
+			await assert.rejects(store.getToFile(key, dest, { expectedSha256: sha, sizeBytes: body.length }), isPartial);
+			await assert.rejects(store.get(key, { expectedSha256: sha }), isPartial);
 			assert.deepEqual(await readdir(dir), [], "no file is left behind");
 
 			server.setLie("endless");

@@ -3182,7 +3182,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 							};
 							const consume = async (res: Response, bodySignal: AbortSignal) => {
 								if (res.headers.get("etag") !== raw.etag) rangesFromHeadVersion = false;
-								return readRangePart(res, { start, endInclusive }, this.url, key, bodySignal);
+								return readRangePart(res, { start, endInclusive }, raw.size, this.url, key, bodySignal);
 							};
 							return presign !== undefined
 								? this.sendPresignedRequestWithBody(
