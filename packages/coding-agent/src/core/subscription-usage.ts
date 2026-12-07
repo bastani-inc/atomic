@@ -555,8 +555,11 @@ async function resolveAccountUsage(
 	let fetched: { observedAt: number; result: UsageFetchResult } | undefined;
 	let pinnedObservationId = credential?.usageObservationId;
 
-	const bindingStillValid = async (expectedKind: UsageProvider): Promise<{ valid: boolean; refused: boolean }> => {
-		const latest = await runtime[readSubscriptionUsageContext](provider, contextSignal);
+	const bindingStillValid = async (
+		expectedKind: UsageProvider,
+		signal: AbortSignal = contextSignal,
+	): Promise<{ valid: boolean; refused: boolean }> => {
+		const latest = await runtime[readSubscriptionUsageContext](provider, signal);
 		const pinnedInitial =
 			credential && pinnedObservationId && !credential.usageObservationId
 				? { ...credential, usageObservationId: pinnedObservationId }
@@ -814,34 +817,41 @@ async function resolveAccountUsage(
 			const remainingMs = Number.isFinite(liveDeadline)
 				? Math.max(0, Math.floor(liveDeadline - performance.now()))
 				: persistWaitMs;
-			const persistBudget = Math.min(persistWaitMs, remainingMs);
-			let persisted = false;
-			if (store && requestPersistable && result.status === "ready" && hasFigures(result) && persistBudget > 0) {
-				const check = await bindingStillValid(fetchKind);
-				if (check.valid) {
-					const { status: _status, ...details } = result;
-					persisted =
-						(await attempt(
-							async (storeSignal) => {
-								const key = await runtime[readUsageAccountKey](provider, fetchKind, storeSignal, writeMatch);
-								if (!key) return false;
-								await store.write(key, { observedAt, details });
-								return true;
-							},
-							persistBudget,
-							options.signal,
-						)) === true;
-					options.signal?.throwIfAborted();
-				}
-			}
-			if (cachedEntry) {
-				if (persisted) cachedEntry.persisted = true;
-			} else {
-				const postCheck = await bindingStillValid(fetchKind);
-				if (postCheck.valid) {
-					for (const [id, entry] of cache) if (observedAt - entry.observedAt >= RETAIN_CACHE_MS) cache.delete(id);
-					cache.set(cacheKey, { observedAt, result, persisted });
-				}
+			const postBudget = Math.min(persistWaitMs, remainingMs);
+			if (postBudget > 0) {
+				await attempt(
+					async (postSignal) => {
+						let persisted = false;
+						if (store && requestPersistable && result.status === "ready" && hasFigures(result)) {
+							const check = await bindingStillValid(fetchKind, postSignal);
+							if (check.valid) {
+								const { status: _status, ...details } = result;
+								try {
+									const key = await runtime[readUsageAccountKey](provider, fetchKind, postSignal, writeMatch);
+									if (key) {
+										await store.write(key, { observedAt, details });
+										persisted = true;
+									}
+								} catch {
+									postSignal.throwIfAborted();
+								}
+							}
+						}
+						if (cachedEntry) {
+							if (persisted) cachedEntry.persisted = true;
+						} else {
+							const postCheck = await bindingStillValid(fetchKind, postSignal);
+							if (postCheck.valid) {
+								for (const [id, entry] of cache)
+									if (observedAt - entry.observedAt >= RETAIN_CACHE_MS) cache.delete(id);
+								cache.set(cacheKey, { observedAt, result, persisted });
+							}
+						}
+					},
+					postBudget,
+					options.signal,
+				);
+				options.signal?.throwIfAborted();
 			}
 		}
 	}

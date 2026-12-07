@@ -1238,3 +1238,94 @@ test("best-effort persistence after a slow live fetch never turns completed prov
 		await f.close();
 	}
 });
+
+test("slow or failing optional post-fetch binding checks stay within the remaining live deadline (#6849)", async () => {
+	const f = await fixture();
+	const { credentials, runtime } = await f.openRuntime();
+	vi.stubEnv("ATOMIC_OFFLINE", "0");
+	await credentials.modify(
+		"anthropic",
+		async (current) => current && { ...current, usageObservationId: randomUUID() },
+	);
+	const originalReadRaw = credentials.readRawAsync.bind(credentials);
+	let fetchReturned = false;
+	let heldOptional = false;
+	const optionalCheckEntered = Promise.withResolvers<void>();
+	const releaseOptionalCheck = Promise.withResolvers<void>();
+	const readRawSpy = vi.spyOn(credentials, "readRawAsync").mockImplementation(async (provider, options) => {
+		if (fetchReturned && !heldOptional) {
+			heldOptional = true;
+			optionalCheckEntered.resolve();
+			await new Promise<void>((resolve, reject) => {
+				releaseOptionalCheck.promise.then(resolve, reject);
+				options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+			});
+		}
+		return originalReadRaw(provider, options);
+	});
+	const fetchEntered = Promise.withResolvers<void>();
+	const slowFetch = Object.assign(async (input: unknown, init?: RequestInit) => {
+		if (!String(input).endsWith("/api/oauth/usage")) return new Response(null, { status: 404 });
+		fetchEntered.resolve();
+		await new Promise<void>((resolve, reject) => {
+			const timer = setTimeout(resolve, 4_500);
+			init?.signal?.addEventListener(
+				"abort",
+				() => {
+					clearTimeout(timer);
+					reject(init.signal?.reason);
+				},
+				{ once: true },
+			);
+		});
+		fetchReturned = true;
+		return Response.json({ seven_day: { utilization: 55, resets_at: null } });
+	}, fetch);
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+	try {
+		const call = loadAccountUsage(runtime, "anthropic", undefined, { maxAgeMs: 0, fetch: slowFetch });
+		await fetchEntered.promise;
+		await vi.advanceTimersByTimeAsync(4_500);
+		await optionalCheckEntered.promise;
+		// Only 500 ms remain of the default 5 s budget: advancing 500 ms must finish the call without waiting for releaseOptionalCheck.
+		let settled = false;
+		const tracked = call.finally(() => {
+			settled = true;
+		});
+		await vi.advanceTimersByTimeAsync(500);
+		// Let the final required bindingStillValid (real fs read) settle without advancing more time.
+		for (let i = 0; !settled && i < 20; i++) await new Promise((resolve) => setImmediate(resolve));
+		assert.equal(settled, true, "optional post-fetch binding check exceeded the remaining live deadline");
+		const usage = await tracked;
+		assert.equal(usage.status, "ready", JSON.stringify(usage));
+		assert.equal(usage.source, "live");
+		assert.equal(usage.windows[0]?.usedPercent, 55);
+
+		// A rejecting optional post-fetch binding check also never fails the completed live result when final validation holds.
+		vi.useRealTimers();
+		fetchReturned = false;
+		let rejectedOptional = false;
+		readRawSpy.mockImplementation(async (provider, options) => {
+			if (fetchReturned && !rejectedOptional) {
+				rejectedOptional = true;
+				throw new Error("transient auth read failure");
+			}
+			return originalReadRaw(provider, options);
+		});
+		const fastFetch = Object.assign(async (input: unknown) => {
+			if (!String(input).endsWith("/api/oauth/usage")) return new Response(null, { status: 404 });
+			fetchReturned = true;
+			return Response.json({ seven_day: { utilization: 61, resets_at: null } });
+		}, fetch);
+		const afterError = await loadAccountUsage(runtime, "anthropic", undefined, { maxAgeMs: 0, fetch: fastFetch });
+		assert.equal(afterError.status, "ready", JSON.stringify(afterError));
+		assert.equal(afterError.source, "live");
+		assert.equal(afterError.windows[0]?.usedPercent, 61);
+	} finally {
+		releaseOptionalCheck.resolve();
+		vi.useRealTimers();
+		vi.unstubAllEnvs();
+		readRawSpy.mockRestore();
+		await f.close();
+	}
+});
