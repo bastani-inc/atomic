@@ -420,10 +420,11 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 
 		const result = runWith(setup, 'run a; echo "status $?"; run a; echo "status $?"');
 
-		assert.match(
-			result.output,
-			/^status 1\nstatus 127\n\/bin\/bash: line \d+: __atomic_load_functions: command not found\n$/,
-		);
+		// The stub that calls the gone loader is in the replay file, which bash's message names.
+		const replay = setup?.prefix?.match(/'([^']+)'/)?.[1];
+		assert.ok(replay !== undefined, setup?.prefix);
+		assert.match(result.output, /^status 1\nstatus 127\n.+: line \d+: __atomic_load_functions: command not found\n$/);
+		assert.ok(result.output.includes(`\n${replay}: line `), result.output);
 		await files.dispose();
 	});
 
@@ -441,38 +442,32 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 
 			assert.match(
 				result.output,
-				/^status 1\nstatus 127\n\/bin\/bash: line \d+: __atomic_load_functions: command not found\n$/,
+				/^status 1\nstatus 127\n.+: line \d+: __atomic_load_functions: command not found\n$/,
 			);
 			await files.dispose();
 		},
 	);
 
-	test("an error inside a function of the startup files begins as the command's own errors do, naming no private file", async () => {
-		// nvm's README recipe for `cd`: every failing `cd` in a command runs the user's function.
+	test("startup files' own shopt, unset and . functions don't stop their definitions from loading or print into commands", async () => {
 		bashrc(
 			[
-				'cdnvm() { builtin cd "$@" || return $?; }',
-				"alias cd=cdnvm",
-				"_open_helper() { builtin cd /nonexistent-from-helper; }",
-				`open() { "_$\{1}_helper"; }`,
+				"shopt -s nullglob",
+				"shopt() { echo USER-SHOPT; }",
+				"unset() { echo USER-UNSET; }",
+				".() { echo USER-DOT; }",
+				"alias hi='echo hi'",
+				'_h_helper() { echo "deferred ran"; }',
+				'run() { "_$1_helper"; }',
 				"",
 			].join("\n"),
 		);
 		const files = startupFiles();
 		const setup = await files.prepare("bash", undefined);
 
-		const result = runWith(setup, "cd /nonexistent-dir; open open; builtin cd /nonexistent-plain");
+		const result = runWith(setup, "hi; run h");
 
-		assert.equal(
-			result.output.replace(/ line \d+:/g, " line N:"),
-			[
-				"/bin/bash: line N: cd: /nonexistent-dir: No such file or directory",
-				"/bin/bash: line N: cd: /nonexistent-from-helper: No such file or directory",
-				"/bin/bash: line N: cd: /nonexistent-plain: No such file or directory",
-				"",
-			].join("\n"),
-		);
-		assert.ok(!result.output.includes(sessionTemp), result.output);
+		assert.equal(setup?.notice, undefined);
+		assert.equal(result.output, "hi\ndeferred ran\n");
 		await files.dispose();
 	});
 

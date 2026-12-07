@@ -3,7 +3,7 @@
  *
  * Atomic runs each command in a new non-interactive shell (`bash -c`, `powershell -NoProfile -Command`), which reads
  * none of the user's startup files. Once per session, on the first command, the user's own shell reads them
- * (`bash -i -l`, `zsh -i -l`, or PowerShell's profiles) and records what they define. Each later command reads a
+ * (`bash -i -l`, `zsh -i -l`, or PowerShell's profiles) and records what they define. Each later command sources a
  * replay of that record, which takes a few milliseconds, and gets the recorded PATH merged into its environment.
  *
  * A load that fails (a startup file that hangs past the time limit, exits, or defines something the command's shell
@@ -41,7 +41,6 @@ import {
 } from "./definitions.ts";
 import { aliasForDisplay, explainMissingCommands } from "./hint.ts";
 import {
-	bashEvalFile,
 	bashUntraced,
 	deferredBashFunctions,
 	isPromptingAlias,
@@ -242,21 +241,18 @@ async function writePrivateFile(dir: string, name: string, content: string): Pro
 	return path;
 }
 
-/** The line a command runs first to load the replay at `file`. */
+/** The line a command runs first to load the replay at `file`. bash reads it untraced (see {@link bashUntraced}). */
 export function replayPrefix(runner: CommandShell, file: string): string {
 	if (runner === "powershell")
 		return `try { . ([ScriptBlock]::Create([System.IO.File]::ReadAllText(${powerShellQuote(file)}))) } catch { }`;
-	if (runner === "bash") return bashUntraced(`{ ${bashEvalFile(bashPath(file))}; } 2>/dev/null`);
+	if (runner === "bash") return bashUntraced(`\\builtin . ${posixQuote(bashPath(file))} 2>/dev/null`);
 	return `. ${posixQuote(file)} 2>/dev/null`;
 }
 
 const BEGIN_MARK = "__atomic_replay_begin__";
 const END_MARK = "__atomic_replay_end__";
 
-/**
- * Whether loading `file` as a command does, in the shell that will load it, prints nothing and leaves the shell
- * running.
- */
+/** Whether sourcing `file` as a command does, in the shell that will source it, prints nothing and leaves it running. */
 async function replaysCleanly(
 	runner: CommandShell,
 	runnerPath: string,
@@ -276,9 +272,11 @@ async function replaysCleanly(
 			Buffer.from(script, "utf16le").toString("base64"),
 		];
 	} else {
-		const load =
-			runner === "bash" ? bashUntraced(`{ ${bashEvalFile(bashPath(file))}; } 2>&1`) : `. ${posixQuote(file)} 2>&1`;
-		const script = `\\builtin printf '%s\\n' ${BEGIN_MARK}\n${load}\n\\builtin printf '%s\\n' ${END_MARK}`;
+		const source =
+			runner === "bash"
+				? bashUntraced(`\\builtin . ${posixQuote(bashPath(file))} 2>&1`)
+				: `. ${posixQuote(file)} 2>&1`;
+		const script = `\\builtin printf '%s\\n' ${BEGIN_MARK}\n${source}\n\\builtin printf '%s\\n' ${END_MARK}`;
 		args = options.noStartupFiles ? ["-f", "-c", script] : ["-c", script];
 	}
 	const result = await runShell(runnerPath, args, options);

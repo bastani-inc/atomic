@@ -1,5 +1,5 @@
 /**
- * Turn captured shell definitions into the file read before each command, and merge the captured PATH.
+ * Turn captured shell definitions into the file sourced before each command, and merge the captured PATH.
  *
  * The rendered file only defines things: options, disabled builtins, functions and aliases (and zsh's `fpath`). It
  * assigns no environment variable, so a command's own variables, Atomic's included, are never changed by it. PATH is
@@ -69,33 +69,23 @@ const POWERSHELL_FUNCTION_NAME = /^[A-Za-z_][A-Za-z0-9_.-]*$/;
 export interface BashReplayOptions {
 	/**
 	 * Define each function in its own `eval` and silence each line, so one definition the running shell cannot parse
-	 * leaves the rest in place. Slower to read; used when the plain file does not read back cleanly.
+	 * leaves the rest in place. Slower to source; used when the plain file does not source cleanly.
 	 */
 	readonly isolate: boolean;
 	/** For definitions captured from zsh: the zsh that runs a zsh function, and its replay file. */
 	readonly zsh?: { readonly shell: string; readonly replayFile: string };
-	/** The file of the deferred functions (see {@link deferredBashFunctions}), read on the first call of one. */
+	/** The file of the deferred functions (see {@link deferredBashFunctions}), sourced on the first call of one. */
 	readonly deferredFunctionsFile?: string;
-}
-
-/**
- * The bash command that runs what `file` holds: `eval` of its text, where `.` would source it. bash names the file a
- * function came from at the start of every error that function raises in a non-interactive shell, so functions read with
- * `.` would name Atomic's private copy (`/tmp/atomic-1000/…/shell-startup.sh-…: line 6998: cd: …`). Read at a
- * command's top level they name none, and their errors begin as the command's own do (`bash: line 7: cd: …`). The
- * deferred loader reads its file with `eval` too.
- */
-export function bashEvalFile(file: string): string {
-	return `builtin eval "$(< ${posixQuote(file)})"`;
 }
 
 /**
  * `body` run with bash's xtrace off, then on again if it was. A command's shell traces from its first line when its
  * environment asks for it (`SHELLOPTS=xtrace`), and `BASH_XTRACEFD` can send the trace past the stderr that the loads
- * silence. A traced load would print the whole replay, its aliases and function bodies included
- * (`+ builtin eval $'…'`). Only the `builtin set +x` that turns tracing off is traced. `body` runs only once `$-` shows
- * tracing off: a `set` or `builtin` function, or a disabled `set`, can leave it on, and then nothing is read. `body`
- * defines the startup files' functions, `unset` or `set` among them, so what runs after it goes through `\builtin`.
+ * silence. A traced load would print the replay's aliases and options (`++ alias 'gs=git status'`), and with an isolated
+ * replay every function body too. Only the `builtin set +x` that turns tracing off is traced. `body` runs only once `$-`
+ * shows tracing off: a `set` or `builtin` function, or a disabled `set`, can leave it on, and then nothing is read.
+ * `body` defines the startup files' functions, `unset` or `set` among them, so what runs after it goes through
+ * `\builtin`.
  */
 export function bashUntraced(body: string): string {
 	return `case $- in *x*) \\builtin set +x; __atomic_trace=x ;; *) __atomic_trace= ;; esac; case $- in *x*) ;; *) ${body} ;; esac; case $__atomic_trace in x) \\builtin unset __atomic_trace; \\builtin set -x ;; *) \\builtin unset __atomic_trace ;; esac`;
@@ -489,7 +479,7 @@ function deferredLoaderName(definitions: ShellDefinitions): string {
 }
 
 /**
- * The file a command reads when it first calls a deferred function: their definitions, read with extglob on as the
+ * The file a command sources when it first calls a deferred function: their definitions, read with extglob on as the
  * other functions are, which replace the stubs. It runs after the startup files' functions and aliases are defined, so
  * its own commands go through `\builtin`.
  */
@@ -502,7 +492,7 @@ export function renderDeferredBashFunctions(definitions: ShellDefinitions, optio
 	].join("\n");
 }
 
-/** The file bash reads before each command, with {@link bashEvalFile}. */
+/** The file bash sources before each command. */
 export function renderBashReplay(definitions: ShellDefinitions, options: BashReplayOptions): string {
 	const lines = ["unalias -a", "shopt -s expand_aliases"];
 	if (definitions.family === "bash") {
@@ -519,17 +509,14 @@ export function renderBashReplay(definitions: ShellDefinitions, options: BashRep
 						definitionLine(`${fn.name}() { ${loader} && ${fn.name} \${1+"$@"}; }`, options.isolate)
 					: definitionLine(fn.definition, options.isolate),
 			);
-		// The loader runs once and removes itself: a stub its file does not replace then fails instead of calling itself. It
-		// fails when its file can't be read, as `.` would (`eval` of nothing succeeds), and reads the file once, so a file
-		// removed in between can't turn into an empty success. It reads untraced, as the replay is, and not at all while
-		// tracing stays on (see {@link bashUntraced}). Startup files can define `unset`, `local` or `set` functions, so it
-		// calls those through `builtin`; its once-only guard and its status come from assignments and `[[ ]]`, which no
-		// function can replace.
+		// The loader runs once and removes itself: a stub its file does not replace then fails, instead of calling itself.
+		// It reads untraced, as the replay is, and not at all while tracing stays on (see {@link bashUntraced}). Startup
+		// files can define `.`, `unset`, `local` or `set` functions, so it calls those through `builtin`; its once-only
+		// guard and its status come from an assignment and `[[ ]]`, which no function can replace.
 		if (file !== undefined && deferred.size > 0) {
 			const ran = `${loader}_ran`;
-			const read = `{ __atomic_functions=$(< ${posixQuote(file)}) && builtin eval "$__atomic_functions"; } 2>/dev/null; __atomic_status=$?`;
 			lines.push(
-				`${loader}() { [[ -z $\{${ran}-} ]] && { ${ran}=1; builtin unset -f ${loader}; builtin local __atomic_functions __atomic_trace __atomic_status; __atomic_trace=; __atomic_status=1; case $- in *x*) builtin set +x; __atomic_trace=x ;; esac; case $- in *x*) ;; *) ${read} ;; esac; [[ $__atomic_trace != x ]] || builtin set -x; [[ $__atomic_status == 0 ]]; }; }`,
+				`${loader}() { [[ -z $\{${ran}-} ]] && { ${ran}=1; builtin unset -f ${loader}; builtin local __atomic_trace __atomic_status; __atomic_trace=; __atomic_status=1; case $- in *x*) builtin set +x; __atomic_trace=x ;; esac; case $- in *x*) ;; *) builtin . ${posixQuote(file)} 2>/dev/null; __atomic_status=$? ;; esac; [[ $__atomic_trace != x ]] || builtin set -x; [[ $__atomic_status == 0 ]]; }; }`,
 			);
 		}
 		// The startup files' functions are defined from here on, so Atomic's own commands go through `\builtin`.
