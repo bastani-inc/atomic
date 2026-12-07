@@ -7,7 +7,6 @@ import { promisify } from "node:util";
 import {
 	type AgentTaskHost,
 	continueSessionWhereItWorked,
-	currentWorktreeRootMappings,
 	type DetachedToolResult,
 	type ExtensionAPI,
 	type ExtensionContext,
@@ -16,16 +15,15 @@ import {
 	isRetryableStorageError,
 	isStaleExtensionContextError,
 	type LatestBranchSetting,
-	mapRestoredPathAsync,
 	reportDebugAsync,
 	type SessionEntry,
 	type SessionManager,
 	SettingsManager,
 	savedProjectTrustAsync,
 	sessionResumeOptions,
-	type WorktreeRootMapping,
 } from "@bastani/atomic";
 import { setLongTimeout } from "@bastani/atomic-timers";
+import type { WorktreeRootMapping } from "../../../../coding-agent/src/core/resume/path-mapping.ts";
 import type { ModelSingleResponse } from "../../../../coding-agent/src/core/tasks/contracts.js";
 import { resolveExecutionAgentScope } from "../../agents/agent-scope.js";
 import type { AgentConfig, AgentScope, AgentSource } from "../../agents/agent-types.js";
@@ -75,7 +73,7 @@ import {
 } from "./subagent-child-card-state.js";
 import { type ChildTargetHold, childHoldKey, holdChildTargets, takeEarlyChildHold } from "./subagent-child-hold.js";
 import { describeLostSubagentChild } from "./subagent-child-lost.js";
-import { type ChildOwnerAPI, subagentChildOwnerOperations } from "./subagent-child-owner.js";
+import { type ChildOwnerAPI, restoredPathOf, subagentChildOwnerOperations } from "./subagent-child-owner.js";
 import {
 	bindSubagentChildHeldToolResults,
 	clearSubagentChildHeldNotices,
@@ -1058,8 +1056,8 @@ async function relaunchChild(
 		record.childSessionId === undefined && record.childSessionFile === undefined ? record.launch : undefined;
 	// Where the child worked, after the restores of the session it belongs to: on another machine its own directory may
 	// be gone, and the worktree that was restored for that directory is where it continues.
-	const scope = currentWorktreeRootMappings();
-	let cwd = await mapRestoredPathAsync(record.cwd, scope);
+	const restored = restoredPathOf(deps.pi);
+	let cwd = await restored(record.cwd);
 	let cwdVerdict: CwdVerdict;
 	let sessionManager: SessionManager | undefined;
 	/** The child's session as it was saved, before restoring it changes anything: where a recorded pause is checked. */
@@ -1086,7 +1084,7 @@ async function relaunchChild(
 		if ("reason" in reopened) return unrestorable(reopened.reason);
 		savedBranch = reopened.sessionManager.getBranch();
 		sessionManager = await continueChildWhereItWorked(ctx, cwd, reopened.sessionManager);
-		cwd = await mapRestoredPathAsync(sessionManager.getCwd(), scope);
+		cwd = await restored(sessionManager.getCwd());
 		cwdVerdict = await checkLaunchCwd(cwd);
 		if (cwdVerdict.state === "missing") return unrestorable(`its working directory no longer exists: ${cwd}`);
 		const previousIntercomId = readPreviousIntercomId(sessionManager);
