@@ -53,6 +53,7 @@ import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { processStartTokenAsync } from "../process-start-token.js";
 import { findPrivilegedProgram, findProgram, missingToolsError } from "./host-tools.js";
 import {
+	decodeMountInfoField,
 	isPathConfinedUnder,
 	logReplayImageRecord,
 	MOUNT_HELPER_ID,
@@ -1532,7 +1533,11 @@ export async function detachStaleLogReplayCopy(staging: string): Promise<void> {
 			if (sep < 0) return undefined;
 			const left = line.slice(0, sep).split(" ");
 			const [fsType, source] = line.slice(sep + 3).split(" ");
-			return { mountPoint: left[4]?.replace(/\\040/gu, " "), fsType, source: source ?? "" };
+			return {
+				mountPoint: left[4] === undefined ? undefined : decodeMountInfoField(left[4]),
+				fsType,
+				source: source === undefined ? "" : decodeMountInfoField(source),
+			};
 		})
 		.filter((mount) => mount?.mountPoint === folder);
 	if (mounts.length !== 1) return;

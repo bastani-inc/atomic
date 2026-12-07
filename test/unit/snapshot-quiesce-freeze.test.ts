@@ -726,7 +726,9 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 	test.skipIf(!canMountXfs)(
 		"detaches the copy its folder names, then removes the copy and its folder; a mount of another file stays",
 		async () => {
-			const root = makeTempDir("atomic-sweep-logclean-", xfsRoot);
+			// A folder whose name /proc/self/mountinfo has to escape: a space, a tab and a backslash.
+			const root = join(makeTempDir("atomic-sweep-logclean-", xfsRoot), "images a\tb\\c");
+			mkdirSync(root);
 			const tag = await tempOwnerTag();
 			const controller = createDefaultMountController("linux");
 			const leftovers: string[] = [];

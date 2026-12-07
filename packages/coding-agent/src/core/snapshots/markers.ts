@@ -530,11 +530,17 @@ export async function readLinuxMountPoints(): Promise<string[]> {
 		.split("\n")
 		.map((line) => line.split(" ")[4])
 		.filter((field): field is string => field !== undefined && field !== "")
-		.map((field) =>
-			field.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8))),
-		);
+		.map(decodeMountInfoField);
 	if (mountPoints.length === 0) throw new Error("/proc/self/mountinfo lists no mounts");
 	return mountPoints;
+}
+
+/**
+ * A path field of `/proc/self/mountinfo` as the path it names: the kernel writes a space, tab, newline or backslash in
+ * it as a backslash and three octal digits.
+ */
+export function decodeMountInfoField(field: string): string {
+	return field.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
 }
 
 const IMAGE_TEMP_PREFIXES = [
