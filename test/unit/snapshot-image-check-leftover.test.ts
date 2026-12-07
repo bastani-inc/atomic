@@ -551,12 +551,15 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 					"",
 				].join("\n"),
 			);
-			// PowerShell that is still loading its modules: it says it is ready only once the gate opens.
+			const ended = join(image.root, "stand-in-ended");
+			// PowerShell that is still loading its modules: it says it is ready only once the gate opens, then reads its
+			// input and notes how it ended. (Atomic may be gone by then: the ready line then goes nowhere.)
 			const loading = {
 				"powershell.exe": [
+					"trap '' PIPE",
 					`while [ ! -e "${gate}" ]; do sleep 0.1; done`,
 					"echo ATOMIC_CHECK_READY",
-					"IFS= read -r line",
+					`if IFS= read -r line; then echo "read a line" >> "${ended}"; else echo "read the end of its input" >> "${ended}"; fi`,
 					"exit 0",
 				].join("\n"),
 			};
@@ -573,9 +576,17 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 				});
 			} finally {
 				writeFileSync(gate, "");
+				// The stand-in ends once it has read its input, before this test's folder goes.
+				const deadline = Date.now() + 10_000;
+				while (!existsSync(ended) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
 			}
 
 			assert.equal(exited, 0, "the process that ended its unused session exits without waiting for PowerShell");
+			assert.equal(
+				readFileSync(ended, "utf8").trim(),
+				"read the end of its input",
+				"and the session attached nothing",
+			);
 		},
 		30_000,
 	);
