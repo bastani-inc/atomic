@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, test } from "vitest";
 import type { SqliteDatabase } from "../../packages/coding-agent/src/core/storage/database.js";
@@ -132,7 +132,7 @@ test.runIf(posixLocks)(
 						undefined,
 						{} as never,
 					),
-					/(?:alias\.sqlite|shared-memory\.bin|alias\.zip) belongs to the SQLite database .*store\.sqlite that this Atomic process has open/,
+					/(?:alias\.sqlite|shared-memory\.bin|alias\.zip) is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open, .*`sqlite3 -readonly '.*store\.sqlite'` in bash/,
 					path,
 				);
 			assert.equal(writeWaitsForLock(join(dir, "store.sqlite")), true);
@@ -155,7 +155,7 @@ test.runIf(posixLocks)(
 				undefined,
 				{} as never,
 			),
-			/renamed\.bin belongs to the SQLite database .*store\.sqlite that this Atomic process has open/,
+			/renamed\.bin is the file of a SQLite database that this Atomic process has open, .*`sqlite3 -readonly '.*renamed\.bin'` in bash/,
 		);
 		const output = text(
 			await createGrepToolDefinition(dir).execute(
@@ -167,6 +167,84 @@ test.runIf(posixLocks)(
 			),
 		);
 		assert.equal(output, "No matches found");
+		writeFileSync(join(dir, "store.sqlite"), "another file at the store's old name\n");
+		const refusal = await createReadToolDefinition(dir)
+			.execute("open-store-renamed-shm", { path: "store.sqlite-shm" }, undefined, undefined, {} as never)
+			.then(
+				() => assert.fail("reading the -shm was not refused"),
+				(error: Error) => error.message,
+			);
+		assert.match(
+			refusal,
+			/store\.sqlite-shm is the -shm file of a SQLite database that this Atomic process has open/,
+		);
+		assert.doesNotMatch(refusal, /store\.sqlite[^-]/);
+	},
+);
+
+/** Whether this process holds a POSIX lock on the file at `path`, as Linux lists locks in /proc/locks. */
+function holdsLockOn(path: string): boolean {
+	const inode = statSync(path, { bigint: true }).ino.toString();
+	return readFileSync("/proc/locks", "utf8")
+		.split("\n")
+		.some((line) => {
+			const fields = line.trim().split(/\s+/);
+			const file = fields.findIndex((field) => /^[0-9a-f]+:[0-9a-f]+:\d+$/.test(field));
+			return file > 0 && fields[file - 1] === String(process.pid) && fields[file]?.split(":")[2] === inode;
+		});
+}
+
+test.runIf(posixLocks)(
+	"a -shm the store opens after it registered stays protected under a new name, and a file put at its old name is not taken for it (#7493)",
+	async () => {
+		const { dir } = await folderWithOpenStore();
+		renameSync(join(dir, "store.sqlite-shm"), join(dir, "moved.bin"));
+		writeFileSync(join(dir, "store.sqlite-shm"), "a file put in its place\n");
+		const lockedBefore = process.platform === "linux" && holdsLockOn(join(dir, "moved.bin"));
+		await assert.rejects(
+			createReadToolDefinition(dir).execute(
+				"open-store-moved",
+				{ path: "moved.bin" },
+				undefined,
+				undefined,
+				{} as never,
+			),
+			/moved\.bin is open in this Atomic process/,
+		);
+		await assert.rejects(
+			createWriteToolDefinition(dir).execute(
+				"open-store-moved-write",
+				{ path: "moved.bin", content: "overwritten" },
+				undefined,
+				undefined,
+				{} as never,
+			),
+			/moved\.bin is open in this Atomic process/,
+		);
+		const replacement = text(
+			await createReadToolDefinition(dir).execute(
+				"open-store-replacement",
+				{ path: "store.sqlite-shm" },
+				undefined,
+				undefined,
+				{} as never,
+			),
+		);
+		assert.match(replacement, /a file put in its place/);
+		const output = text(
+			await createGrepToolDefinition(dir).execute(
+				"open-store-moved-grep",
+				{ pattern: "needle", path: dir },
+				undefined,
+				undefined,
+				{} as never,
+			),
+		);
+		assert.match(output, /notes\.txt:1: a needle in the notes/);
+		if (process.platform === "linux") {
+			assert.equal(lockedBefore, true);
+			assert.equal(holdsLockOn(join(dir, "moved.bin")), true);
+		}
 	},
 );
 
@@ -184,7 +262,7 @@ test.runIf(posixLocks)(
 					undefined,
 					{} as never,
 				),
-				/store\.sqlite-shm belongs to the SQLite database .*store\.sqlite that this Atomic process has open/,
+				/store\.sqlite-shm is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open/,
 			);
 			assert.equal(writeWaitsForLock(join(dir, "store.sqlite")), true);
 		});
@@ -205,7 +283,7 @@ test.runIf(posixLocks)(
 				undefined,
 				{} as never,
 			),
-			/store\.sqlite-shm belongs to the SQLite database .*store\.sqlite that this Atomic process has open/,
+			/store\.sqlite-shm is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open/,
 		);
 		await assert.rejects(
 			createEditToolDefinition(dir).execute(
@@ -215,7 +293,7 @@ test.runIf(posixLocks)(
 				undefined,
 				{} as never,
 			),
-			/store\.sqlite-shm belongs to the SQLite database .*store\.sqlite that this Atomic process has open/,
+			/store\.sqlite-shm is the -shm file of the SQLite database .*store\.sqlite that this Atomic process has open/,
 		);
 		assert.deepEqual(readFileSync(shm), before);
 	},
