@@ -63,7 +63,7 @@ Commands:
   remove <server>         Remove a server from mcp.json
   list                    Show state, tools, and errors (exits 1 on failure)
   login <server>          Sign in through the browser
-  logout <server>         Delete stored OAuth credentials, then revoke the sign-in at the server if it offers that
+  logout <server>         Delete stored OAuth credentials, then try to revoke the grant at its authorization server
 
 Options for add, remove, login, and logout:
   -l, --local             Use ${CONFIG_DIR_NAME}/mcp.json in the current project instead of the global file

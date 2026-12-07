@@ -7,8 +7,8 @@ import { runAuthCommand } from "../src/cli/auth-cli.ts";
 import { runBlueprintCommand } from "../src/cli/blueprint-command.ts";
 import { runIntercomCommand } from "../src/cli/intercom-command.ts";
 import { runStorageCommand } from "../src/cli/storage-command.ts";
-import { USAGE_COMMAND_HELP, USAGE_COMMAND_USAGE } from "../src/cli/usage-help.ts";
 import { runMcpCommand } from "../src/extensions/mcp/cli.ts";
+import { main } from "../src/main.ts";
 import { handleConfigCommand } from "../src/package-manager-cli.ts";
 import {
 	handlePackageCommandParseOutcome,
@@ -254,11 +254,64 @@ describe("CLI subcommand and sub-subcommand --help / -h sweep", () => {
 		assert.equal(stderr.join(""), "");
 	});
 
-	test("usage --help includes synopsis, options, examples, and exit codes", () => {
-		assert.match(USAGE_COMMAND_USAGE, /^Usage: \S+ usage \[--json\] \[--offline\]\n$/);
-		for (const expected of ["Usage:", "Options:", "--json", "--offline", "-h, --help", "Examples:", "Exit codes:"]) {
-			assert.ok(USAGE_COMMAND_HELP.includes(expected), `usage --help missing ${expected}`);
+	test("usage --help / -h prints full help to stdout (exit 0) and invalid flag prints short usage to stderr (exit 2)", async () => {
+		class ExitSignal extends Error {
+			readonly code: number | string | null | undefined;
+			constructor(code: number | string | null | undefined) {
+				super(`exit ${String(code)}`);
+				this.code = code;
+			}
 		}
+		const capture = (stream: NodeJS.WriteStream) => {
+			const chunks: string[] = [];
+			vi.spyOn(stream, "write").mockImplementation(((
+				chunk: string | Uint8Array,
+				encodingOrDone?: BufferEncoding | ((error?: Error | null) => void),
+				done?: (error?: Error | null) => void,
+			) => {
+				chunks.push(String(chunk));
+				(typeof encodingOrDone === "function" ? encodingOrDone : done)?.();
+				return true;
+			}) as typeof stream.write);
+			return () => chunks.join("");
+		};
+		const runUsage = async (argv: string[]) => {
+			process.exitCode = undefined;
+			vi.restoreAllMocks();
+			const stdout = capture(process.stdout);
+			const stderr = capture(process.stderr);
+			vi.spyOn(process, "exit").mockImplementation(((code?: number | string | null) => {
+				throw new ExitSignal(code);
+			}) as typeof process.exit);
+			const exit = await main(argv).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			assert.ok(exit instanceof ExitSignal, `main(${JSON.stringify(argv)}) did not exit: ${String(exit)}`);
+			return { code: exit.code, stdout: stdout(), stderr: stderr() };
+		};
+
+		for (const flag of ["--help", "-h"]) {
+			const res = await runUsage(["usage", flag]);
+			assert.equal(res.code, 0, flag);
+			assert.equal(res.stderr, "", flag);
+			for (const expected of [
+				"Usage:",
+				"Options:",
+				"--json",
+				"--offline",
+				"-h, --help",
+				"Examples:",
+				"Exit codes:",
+			]) {
+				assert.ok(res.stdout.includes(expected), `usage ${flag} missing ${expected}`);
+			}
+		}
+
+		const bad = await runUsage(["usage", "--bogus"]);
+		assert.equal(bad.code, 2);
+		assert.equal(bad.stdout, "");
+		assert.match(bad.stderr, /^Usage: \S+ usage \[--json\] \[--offline\]\n$/);
 	});
 
 	test("package commands list per-command exit codes, -h/--help, and realistic examples", async () => {
@@ -308,7 +361,10 @@ describe("CLI subcommand and sub-subcommand --help / -h sweep", () => {
 		assert.ok(text.includes("Examples:"), "storage --help missing Examples:");
 		assert.ok(text.includes("Exit codes:"), "storage --help missing Exit codes:");
 		const usageFlags = [...new Set([...usageBlock.matchAll(/--[a-z][a-z0-9-]*/gu)].map((match) => match[0]))].sort();
-		const missing = usageFlags.filter((flag) => !optionsBlock.includes(flag));
+		const optionFlags = new Set(
+			[...optionsBlock.matchAll(/^ {2}(?:-[a-z], )?(--[a-z][a-z0-9-]*)\b/gmu)].map((match) => match[1]!),
+		);
+		const missing = usageFlags.filter((flag) => !optionFlags.has(flag));
 		assert.deepEqual(missing, [], `storage --help Options missing flags from Usage: ${missing.join(", ")}`);
 	});
 
