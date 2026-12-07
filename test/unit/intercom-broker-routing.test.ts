@@ -30,7 +30,9 @@ const { queryBrokerRouting } = await import("../../packages/intercom/broker/brok
 /** #6980: a status request is answered within the broker start-up budget, which defaults to this. */
 const { BROKER_READY_TIMEOUT_MS } = await import("../../packages/intercom/broker/startup-timeout.js");
 const { BROKER_SPAWN_LOCK_MAX_AGE_MS } = await import("../../packages/intercom/broker/spawn.js");
-const { BROKER_RETIRING_MARKER_MAX_AGE_MS } = await import("../../packages/intercom/broker/retiring-broker-check.js");
+const { BROKER_RETIRING_MARKER_MAX_AGE_MS, BROKER_RETIRING_MARKER_MAX_FUTURE_SKEW_MS } = await import(
+	"../../packages/intercom/broker/retiring-broker-check.js"
+);
 const { processStart } = await import("../../packages/intercom/broker/stale-lock-file.js");
 const { isIntercomRoutingTimeoutError, isIntercomRoutingUnavailableError } = await import("@bastani/atomic");
 const { getBrokerPidPath, getBrokerRetiringPath, getBrokerSocketPath, getBrokerSpawnLockPath, getIntercomDirPath } =
@@ -278,12 +280,18 @@ test("a status request dropped while the live broker has marked itself retiring 
 	assert.equal(isIntercomRoutingUnavailableError(error), false);
 });
 
-test("a stale or mismatched retiring marker does not mask an answering broker that drops broker_status as unsupported", async () => {
+test("a stale, far-future, malformed, or mismatched retiring marker does not mask an answering broker that drops broker_status as unsupported", async () => {
+	const now = Date.now();
 	for (const marker of [
-		`${process.pid + 1}\n${Date.now()}\n`,
-		`${process.pid}\n${Date.now() - BROKER_RETIRING_MARKER_MAX_AGE_MS - 1_000}\n`,
+		`${process.pid + 1}\n${now}\n`,
+		`${process.pid} \n${now}\n`,
+		`${process.pid}\n${now}\nextra\n`,
+		`${process.pid}\n${now - BROKER_RETIRING_MARKER_MAX_AGE_MS - 1_000}\n`,
+		`${process.pid}\n${now + BROKER_RETIRING_MARKER_MAX_FUTURE_SKEW_MS + 1_000}\n`,
+		`${process.pid}\n${Number.MAX_SAFE_INTEGER}\n`,
+		`${process.pid} unrecognized-token\n${now}\n`,
 		...(process.platform === "linux" || process.platform === "win32" || process.platform === "darwin"
-			? [`${process.pid} 1\n${Date.now()}\n`]
+			? [`${process.pid} 1\n${now}\n`]
 			: []),
 	]) {
 		const dir = createTempAgentDir();

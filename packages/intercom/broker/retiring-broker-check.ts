@@ -1,4 +1,5 @@
-import { readFile, stat } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { type FileHandle, open, readFile, stat } from "node:fs/promises";
 import { nativeProcessCreationTime, readProcessStartToken, wroteFileAt } from "./broker-process.js";
 import { isProcessAlive } from "./broker-stop.js";
 import { getBrokerPidPath, getBrokerRetiringPath, getBrokerSpawnLockPath } from "./paths.js";
@@ -11,6 +12,10 @@ import { processCreationTimeOf, recognisedProcessStart } from "./start-announcem
 const SPAWN_LOCK_MAX_AGE_MS = 60_000;
 /** Covers the broker's 2 s drain + 2 s exit lock bound with margin before an orphaned marker ages out. */
 export const BROKER_RETIRING_MARKER_MAX_AGE_MS = 10_000;
+/** Bounded future skew tolerated for minor backward wall-clock steps while rejecting far-future timestamps. */
+export const BROKER_RETIRING_MARKER_MAX_FUTURE_SKEW_MS = 5_000;
+/** Upper bound on a valid two-line `broker.retiring` file (`<pid>[ <start>]\n<ms>\n`). */
+const MAX_RETIRING_MARKER_BYTES = 512;
 
 /** Windows file times count 100 ns intervals from 1601-01-01 UTC; Node stat times count from 1970-01-01 UTC. */
 const WINDOWS_EPOCH_OFFSET_TICKS = 116_444_736_000_000_000n;
@@ -32,11 +37,43 @@ function parseLeadingPositivePid(line: string): number | undefined {
 	return parsePositivePid(space === -1 ? line : line.slice(0, space));
 }
 
-function parsePositiveTimestampMs(value: string): number | undefined {
-	const trimmed = value.trim();
-	if (!/^[1-9]\d*$/u.test(trimmed)) return undefined;
-	const ms = Number(trimmed);
+function parseStrictPositivePid(value: string): number | undefined {
+	if (!/^[1-9]\d*$/u.test(value)) return undefined;
+	const pid = Number(value);
+	return isValidPositivePid(pid) ? pid : undefined;
+}
+
+function parseStrictPositiveTimestampMs(value: string): number | undefined {
+	if (!/^[1-9]\d*$/u.test(value)) return undefined;
+	const ms = Number(value);
 	return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
+}
+
+/**
+ * Read a small regular file on one descriptor without following symlinks on POSIX. Unreadable, empty,
+ * non-regular, or oversized files return `undefined` rather than stalling or becoming positive evidence.
+ */
+async function readSmallRegularFileUtf8(path: string, maxBytes: number): Promise<string | undefined> {
+	const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+	let handle: FileHandle | undefined;
+	try {
+		handle = await open(path, flags);
+		const info = await handle.stat();
+		if (!info.isFile() || info.size <= 0 || info.size > maxBytes) return undefined;
+		const buffer = Buffer.alloc(maxBytes + 1);
+		let offset = 0;
+		while (offset < buffer.length) {
+			const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+			if (bytesRead === 0) break;
+			offset += bytesRead;
+		}
+		if (offset === 0 || offset > maxBytes) return undefined;
+		return buffer.subarray(0, offset).toString("utf8");
+	} catch {
+		return undefined;
+	} finally {
+		await handle?.close().catch(() => {});
+	}
 }
 
 function windowsCreationNs(created: string): bigint {
@@ -157,9 +194,11 @@ async function isSpawnLockLiveAsync(
 }
 
 /**
- * True when `broker.retiring` names the currently live `runningBrokerPid` (matching its process start token when
- * recorded) and has not aged out. Any missing, corrupt, directory, stale, or mismatched marker returns `false` so
- * an answering unsupported broker is never livelocked.
+ * True when `broker.retiring` is a small regular file with the exact two-line shape (`<pid>[ <start>]\n<ms>\n`)
+ * naming the currently live `runningBrokerPid`, with any supplied process start token recognized and verified against
+ * the live process, and with timestamp within `[now - MAX_AGE, now + MAX_FUTURE_SKEW]`. Any unreadable, malformed,
+ * extra-line, stale, far-future, or mismatched marker returns `false` so an answering unsupported broker is never
+ * livelocked.
  */
 async function isRetiringMarkerLiveAsync(
 	agentDir: string,
@@ -167,28 +206,26 @@ async function isRetiringMarkerLiveAsync(
 	nowMs: number = Date.now(),
 ): Promise<boolean> {
 	if (runningBrokerPid === undefined) return false;
-	const markerPath = getBrokerRetiringPath(agentDir);
-	let written: string;
-	try {
-		written = await readFile(markerPath, "utf8");
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		return code === "EBUSY";
-	}
-	const content = completeLines(written);
-	if (content === undefined) return false;
-	const [pidLine = "", markedAtLine = ""] = content.split("\n");
-	const pid = parseLeadingPositivePid(pidLine);
+	const written = await readSmallRegularFileUtf8(getBrokerRetiringPath(agentDir), MAX_RETIRING_MARKER_BYTES);
+	if (written === undefined || !written.endsWith("\n") || written.includes("\r")) return false;
+	const lines = written.slice(0, -1).split("\n");
+	if (lines.length !== 2) return false;
+	const [pidLine = "", markedAtLine = ""] = lines;
+	const parts = pidLine.split(" ");
+	if (parts.length !== 1 && parts.length !== 2) return false;
+	const pid = parseStrictPositivePid(parts[0] ?? "");
 	if (pid === undefined || pid !== runningBrokerPid) return false;
-	const markedAt = parsePositiveTimestampMs(markedAtLine);
+	const markedAt = parseStrictPositiveTimestampMs(markedAtLine);
 	if (markedAt === undefined) return false;
 	if (nowMs - markedAt > BROKER_RETIRING_MARKER_MAX_AGE_MS) return false;
-	const space = pidLine.indexOf(" ");
-	if (space === -1) return true;
-	const recorded = recognisedProcessStart(pidLine.slice(space + 1));
-	if (recorded === undefined || recorded === "") return true;
+	if (markedAt - nowMs > BROKER_RETIRING_MARKER_MAX_FUTURE_SKEW_MS) return false;
+	if (parts.length === 1) return true;
+	const token = parts[1] ?? "";
+	if (token === "" || /\s/u.test(token)) return false;
+	const recorded = recognisedProcessStart(token);
+	if (recorded === undefined || recorded === "") return false;
 	const current = await processStartAsync(pid);
-	return current === undefined || current === recorded;
+	return current !== undefined && current === recorded;
 }
 
 /**
