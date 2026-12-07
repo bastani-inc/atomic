@@ -171,7 +171,7 @@ It works on Linux only, and only on ext4, XFS, btrfs, or tmpfs, for the output f
 
 `host restore` restores into an existing chain only. To start a new chain from a stored generation, run `atomic snapshots fork --from-chain CHAIN_ID`.
 
-A host re-restoring the head into a worktree it already holds passes `--force` (`force: true` in the SDK). Atomic can't confirm that worktree's files when a mount helper mounted it (see [Mount helper slots](#mount-helper-slots)), or when an SDK `mountController` did and Atomic has no record of its files, so without `--force` the restore refuses with `chain-conflict` and changes nothing. A session opening there keeps the worktree as it is.
+A host re-restoring the head into a worktree it already holds passes `--force` (`force: true` in the SDK). Atomic can't confirm that worktree's files when a mount helper mounted it (see [Mount helper slots](#mount-helper-slots)) or an SDK `mountController` did: it records no list of the files in either. A save reads a host's image's bytes, never its files, and a list read from the live mount after the save could include a write the saved image doesn't hold, which a later check would then take as saved. So without `--force`, a restore or rollback over such a worktree refuses with `chain-conflict` and changes nothing (with an SDK `mountController`, while it reports the worktree mounted or can't say). A session opening there keeps the worktree as it is.
 
 A usage mistake exits `2`. With `--json-events` alone it prints one line on stderr, with `--json` alone a JSON error on stdout, and with both one `{"type":"result","error":{"code":"usage",...}}` line on stdout.
 
