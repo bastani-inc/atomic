@@ -338,7 +338,7 @@ Use a cancellation response to dismiss a standard dialog (`select`, `confirm`, `
 
 Standard dialogs resolve to `undefined` (for `select`, `input`, and `editor`), `false` (for `confirm`), or `{ answers: [], cancelled: true }` (for `questionnaire`). Don't use `cancelled: true` to cancel `oauth_prompt` or `oauth_manual_code`; send `cancel_login_provider` instead.
 
-## Troubleshooting
+## Troubleshoot RPC extension UI {#troubleshooting}
 
 Use the following table to resolve common extension UI issues over RPC:
 

@@ -400,7 +400,7 @@ Pass an `AbortSignal` (such as `AbortSignal.timeout(ms)`) to cancel sooner. Canc
 
 `generateStructuredOutput()` sets no default output token cap. Pass optional `maxTokens` as a positive safe integer up to `2,147,483,647` to cap output below the model's limit. Provider errors report static reasons without raw response bodies or credentials. Classifier failures and chat provider errors advance to the next fallback candidate; ordinary chat text without a valid tool call gets up to three repair attempts before advancing.
 
-## Troubleshooting
+## Troubleshoot structured decisions {#troubleshooting}
 
 Use the following table to resolve common decision errors:
 
