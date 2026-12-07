@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 // helper equivalents, and the async ones that do exist would not make the
 // descriptor plumbing any safer.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
 	appendFileSync,
@@ -47,11 +48,14 @@ import {
 	readBrokerStartAnnouncement,
 	retractBrokerStartAnnouncement,
 } from "../../packages/intercom/broker/start-announcement.js";
+import { BROKER_READY_TIMEOUT_MS } from "../../packages/intercom/broker/startup-timeout.js";
 import { stopDetachedBroker } from "../helpers/detached-broker.js";
 import { keepProcessPidByStartTime, keptExitedPid } from "../helpers/exited-process.js";
 import {
 	currentProcessStart,
+	isGone,
 	READS_PROCESS_STARTS,
+	type RecordedProcess,
 	recordProcess,
 	signalRecordedProcess,
 } from "../helpers/recorded-process.js";
@@ -90,8 +94,8 @@ interface ConsoleLike {
 /** Real child process plus a real TypeScript runner; far above the observed ~100 ms startup. */
 const REAL_BROKER_STARTUP_TIMEOUT_MS = 30_000;
 
-/** Generous ceiling for one real broker startup. Measured at ~100 ms on an idle dev machine. */
-const BROKER_STARTUP_BUDGET_MS = 8_000;
+/** Match the product's measured cold-cache broker startup budget on loaded hosts (startup-timeout.ts). */
+const BROKER_STARTUP_BUDGET_MS = BROKER_READY_TIMEOUT_MS;
 
 /**
  * How long a broker that crashes at start-up may take to be reported, on every platform: half the default start-up
@@ -1278,26 +1282,28 @@ describe("physical broker log cap", () => {
 				// so probing "<agentDir>/intercom/broker.sock" can never connect and
 				// the probe reports unreachable no matter how healthy the broker is.
 				const socketPath = getBrokerSocketPath(process.platform, probeAgentDir);
-				const deadline = Date.now() + 10_000;
-				let reachable = false;
-				while (Date.now() < deadline && !reachable) {
-					reachable = await connectable(socketPath);
-					if (!reachable) await new Promise((resolve) => setTimeout(resolve, 20));
-					if (!reachable && child.exitCode !== null) break;
+				try {
+					const deadline = Date.now() + BROKER_READY_TIMEOUT_MS;
+					let reachable = false;
+					while (Date.now() < deadline && !reachable) {
+						reachable = await connectable(socketPath);
+						if (!reachable) await new Promise((resolve) => setTimeout(resolve, 20));
+						if (!reachable && child.exitCode !== null) break;
+					}
+					assert.equal(reachable, probe.expectReachable);
+
+					const size = statSync(capLogPath).size;
+					assert.ok(size > 0, "the probe wrote nothing, so the cap was not exercised");
+					assert.ok(
+						size <= BROKER_LOG_MAX_BYTES,
+						`log grew to ${size} bytes after ${attemptedBytes} were attempted, cap is ${BROKER_LOG_MAX_BYTES}`,
+					);
+				} finally {
+					// Through the handle: once the probe has exited, its pid may name another process.
+					child.kill("SIGTERM");
 				}
-				assert.equal(reachable, probe.expectReachable);
-
-				const size = statSync(capLogPath).size;
-				assert.ok(size > 0, "the probe wrote nothing, so the cap was not exercised");
-				assert.ok(
-					size <= BROKER_LOG_MAX_BYTES,
-					`log grew to ${size} bytes after ${attemptedBytes} were attempted, cap is ${BROKER_LOG_MAX_BYTES}`,
-				);
-
-				// Through the handle: once the probe has exited, its pid may name another process.
-				child.kill("SIGTERM");
 			},
-			REAL_BROKER_STARTUP_TIMEOUT_MS,
+			BROKER_READY_TIMEOUT_MS + 15_000,
 		);
 	}
 });
@@ -1320,26 +1326,32 @@ describe("a broker that is slow to start", () => {
 		"is waited for past the former five-second budget by default",
 		async () => {
 			const socketPath = pathsModule.getBrokerSocketPath();
-			const pidPath = join(pathsModule.getIntercomDirPath(), "slow-broker.pid");
+			const runTag = randomUUID().slice(0, 8);
+			const pidPath = join(pathsModule.getIntercomDirPath(), `slow-broker-${runTag}.pid`);
+			const stopPath = join(pathsModule.getIntercomDirPath(), `slow-broker-${runTag}.stop`);
+			const donePath = join(pathsModule.getIntercomDirPath(), `slow-broker-${runTag}.done`);
 			// A stand-in that listens late, as the real broker does after transpiling its modules, and keeps no state
 			// the spawn logic could mistake for a crash. Written without `<`, `>`, `&` or `|` so every launcher passes it on.
 			const script = [
-				'const net = require("node:net"); const fs = require("node:fs");',
+				'const net = require("node:net"); const fs = require("node:fs"); let server;',
+				`function stop() { if (server) { try { server.close(); } catch {} } try { fs.writeFileSync(${JSON.stringify(donePath)}, "done"); } catch {} process.exit(0); }`,
+				"process.on('SIGTERM', stop);",
 				`fs.writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));`,
+				`setInterval(function () { if (fs.existsSync(${JSON.stringify(stopPath)})) stop(); }, 50);`,
 				"setTimeout(function () {",
-				"  const server = net.createServer(function (socket) { socket.on('error', function () {}); });",
+				`  if (fs.existsSync(${JSON.stringify(stopPath)})) stop();`,
+				"  server = net.createServer(function (socket) { socket.on('error', function () {}); });",
 				`  server.listen(${JSON.stringify(socketPath)});`,
-				"  process.on('SIGTERM', function () { server.close(); process.exit(0); });",
 				`}, ${SLOW_LISTEN_DELAY_MS});`,
-				"setInterval(function () {}, 1000);",
 			].join(" ");
+			let standIn: RecordedProcess | undefined;
 			const started = Date.now();
 			const starting = spawnModule.spawnBrokerIfNeeded(process.execPath, ["-e", script]);
 			starting.catch(() => {});
-			// #6125: recorded as soon as it records its pid, while it waits to listen.
-			await eventually(() => existsSync(pidPath), REAL_BROKER_STARTUP_TIMEOUT_MS);
-			const standIn = await recordProcess(Number.parseInt(readFileSync(pidPath, "utf8"), 10));
 			try {
+				// #6125: recorded as soon as it records its pid, while it waits to listen.
+				await eventually(() => existsSync(pidPath), REAL_BROKER_STARTUP_TIMEOUT_MS);
+				standIn = await recordProcess(Number.parseInt(readFileSync(pidPath, "utf8"), 10));
 				await starting;
 
 				assert.ok(
@@ -1348,10 +1360,25 @@ describe("a broker that is slow to start", () => {
 				);
 				assert.equal(await connectable(socketPath), true);
 			} finally {
-				await signalRecordedProcess(standIn, "SIGTERM");
-				for (let attempt = 0; attempt < 100 && (await connectable(socketPath)); attempt++) {
+				// Keep the unique stop sentinel armed on disk until the stand-in confirms exit (or is observed gone),
+				// so a delayed child that has not bound yet never races past cleanup into the next test.
+				writeFileSync(stopPath, "stop");
+				if (standIn !== undefined) await signalRecordedProcess(standIn, "SIGTERM");
+				let stopped = false;
+				for (let attempt = 0; attempt < 100; attempt++) {
+					const exited = existsSync(donePath) || (standIn !== undefined && (await isGone(standIn)));
+					if (exited && !(await connectable(socketPath))) {
+						stopped = true;
+						break;
+					}
 					await new Promise((resolve) => setTimeout(resolve, 50));
 				}
+				assert.equal(stopped, true, "stand-in did not exit cleanly after cleanup");
+				assert.equal(await connectable(socketPath), false, "stand-in listener stayed reachable after cleanup");
+				removePathSync(stopPath, { force: true });
+				removePathSync(donePath, { force: true });
+				removePathSync(pidPath, { force: true });
+				if (process.platform !== "win32") removePathSync(socketPath, { force: true });
 			}
 		},
 		SLOW_LISTEN_DELAY_MS + REAL_BROKER_STARTUP_TIMEOUT_MS,
@@ -1376,6 +1403,6 @@ describe("real broker startup", () => {
 			// eslint-disable-next-line no-console -- the measurement is the point of this test.
 			console.log(`[broker startup] ${elapsedMs.toFixed(1)} ms (budget ${BROKER_STARTUP_BUDGET_MS} ms)`);
 		},
-		REAL_BROKER_STARTUP_TIMEOUT_MS,
+		BROKER_READY_TIMEOUT_MS + 15_000,
 	);
 });
