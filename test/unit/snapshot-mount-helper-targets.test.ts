@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, fstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -25,6 +25,53 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+const UNIX_SOCKET_PATH_MAX = 103;
+const SOCKET_DIR_PREFIX = "ah-";
+
+/**
+ * Creates a private temporary folder registered for cleanup whose canonical `<dir>/<socketName>` path stays within
+ * macOS's 104-byte `sockaddr_un.sun_path` limit (103 UTF-8 bytes plus NUL). Falls back to `/tmp` on Unix when `tmpdir()`
+ * is too deep to fit.
+ */
+function makeSocketDir(socketName = "h.sock"): { readonly dir: string; readonly socket: string } {
+	if (process.platform === "win32") {
+		const dir = mkdtempSync(join(tmpdir(), SOCKET_DIR_PREFIX));
+		dirs.push(dir);
+		return { dir, socket: join(dir, socketName) };
+	}
+	const canonicalTmp = realpathSync(tmpdir());
+	const base =
+		Buffer.byteLength(join(canonicalTmp, `${SOCKET_DIR_PREFIX}XXXXXX`, socketName), "utf8") <= UNIX_SOCKET_PATH_MAX
+			? canonicalTmp
+			: "/tmp";
+	const dir = realpathSync(mkdtempSync(join(base, SOCKET_DIR_PREFIX)));
+	dirs.push(dir);
+	chmodSync(dir, 0o700);
+	const socket = join(dir, socketName);
+	assert.ok(
+		Buffer.byteLength(socket, "utf8") <= UNIX_SOCKET_PATH_MAX,
+		`Unix socket path exceeds ${UNIX_SOCKET_PATH_MAX} bytes (${Buffer.byteLength(socket, "utf8")}): ${socket}`,
+	);
+	return { dir, socket };
+}
+
+/** Listens on a Unix socket and rejects immediately on bind errors instead of leaving the test hanging. */
+async function listenUnixSocket(server: Server, socketPath: string): Promise<void> {
+	await new Promise<void>((resolveListening, rejectListening) => {
+		const onError = (error: Error) => {
+			server.off("listening", onListening);
+			rejectListening(error);
+		};
+		const onListening = () => {
+			server.off("error", onError);
+			resolveListening();
+		};
+		server.once("error", onError);
+		server.once("listening", onListening);
+		server.listen(socketPath);
+	});
+}
 
 const folders = { imageDir: "/srv/helper/images", slotDir: "/srv/helper/slots" };
 
@@ -151,8 +198,7 @@ describe("descriptors and clones a mount helper hands over", () => {
 	test.skipIf(process.platform === "win32")(
 		"releasing a checkpoint closes its descriptor before the helper deletes the clone",
 		async () => {
-			const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-helper-release-fd-")));
-			dirs.push(root);
+			const { dir: root } = makeSocketDir("helper.sock");
 			const images = join(root, "images");
 			const slots = join(root, "slots");
 			mkdirSync(images);
@@ -192,9 +238,7 @@ describe("descriptors and clones a mount helper hands over", () => {
 	test.skipIf(process.platform === "win32")(
 		"a checkpoint answered without a descriptor gives the clone back and saves nothing",
 		async () => {
-			const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-helper-no-fd-")));
-			dirs.push(dir);
-			const socket = join(dir, "helper.sock");
+			const { dir, socket } = makeSocketDir();
 			const requests: Record<string, unknown>[] = [];
 			const server = createServer((connection) => {
 				connection.once("data", (line) => {
@@ -203,7 +247,7 @@ describe("descriptors and clones a mount helper hands over", () => {
 					connection.end(`${JSON.stringify({ ok: true, op: request.op, handle: "clone-1" })}\n`);
 				});
 			});
-			await new Promise<void>((resolve) => server.listen(socket, resolve));
+			await listenUnixSocket(server, socket);
 			cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
 			const controller = createSocketMountController(socket, { imageDir: dir, slotDir: dir });
 
@@ -263,8 +307,7 @@ describe("descriptors and clones a mount helper hands over", () => {
 	test.skipIf(process.platform === "win32")(
 		"closes a clone's descriptor the helper handed over, and a clone released twice counts as released the second time",
 		async () => {
-			const root = realpathSync(mkdtempSync(join(tmpdir(), "atomic-helper-fd-")));
-			dirs.push(root);
+			const { dir: root } = makeSocketDir("helper.sock");
 			const images = join(root, "images");
 			const slots = join(root, "slots");
 			mkdirSync(images);
@@ -297,9 +340,7 @@ describe("descriptors and clones a mount helper hands over", () => {
 	);
 
 	test("a release the helper couldn't be asked fails, rather than counting as released", async () => {
-		const dir = mkdtempSync(join(tmpdir(), "atomic-helper-release-"));
-		dirs.push(dir);
-		const socket = join(dir, "no-helper.sock");
+		const { socket } = makeSocketDir("no-helper.sock");
 
 		const error = await releaseMountHelperCheckpoint(socket, "handle-1").then(
 			() => undefined,
@@ -314,11 +355,9 @@ describe("descriptors and clones a mount helper hands over", () => {
 	test.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 		"a helper this account may not connect to is a privileges refusal",
 		async () => {
-			const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-helper-denied-")));
-			dirs.push(dir);
-			const socket = join(dir, "helper.sock");
+			const { socket } = makeSocketDir();
 			const server = createServer((connection) => connection.end());
-			await new Promise<void>((resolve) => server.listen(socket, resolve));
+			await listenUnixSocket(server, socket);
 			cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
 			chmodSync(socket, 0o000);
 
@@ -339,13 +378,11 @@ describe("descriptors and clones a mount helper hands over", () => {
 	test.skipIf(process.platform === "win32")(
 		"a helper that answers with something other than JSON is refused as corrupt",
 		async () => {
-			const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-helper-garbled-")));
-			dirs.push(dir);
-			const socket = join(dir, "helper.sock");
+			const { socket } = makeSocketDir();
 			const server = createServer((connection) => {
 				connection.once("data", () => connection.end("not json\n"));
 			});
-			await new Promise<void>((resolve) => server.listen(socket, resolve));
+			await listenUnixSocket(server, socket);
 			cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
 			const error = await releaseMountHelperCheckpoint(socket, "handle-1").then(
@@ -362,9 +399,7 @@ describe("descriptors and clones a mount helper hands over", () => {
 	test.skipIf(process.platform === "win32")(
 		"refuses checkpoint and open answers that carry neither a file descriptor nor a clonePath, naming the operation",
 		async () => {
-			const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-helper-no-source-")));
-			dirs.push(dir);
-			const socket = join(dir, "helper.sock");
+			const { dir, socket } = makeSocketDir();
 			const server = createServer((connection) => {
 				connection.once("data", (line) => {
 					const request = JSON.parse(String(line)) as Record<string, unknown>;
@@ -374,7 +409,7 @@ describe("descriptors and clones a mount helper hands over", () => {
 					}, 250);
 				});
 			});
-			await new Promise<void>((resolve) => server.listen(socket, resolve));
+			await listenUnixSocket(server, socket);
 			cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
 			const ckptErr = await checkpointMountHelperImage(
@@ -410,9 +445,7 @@ describe("descriptors and clones a mount helper hands over", () => {
 	test.skipIf(process.platform === "win32")(
 		"on Windows, socket checkpoint accepts a clonePath without an fd, omits absent optional fields, and refuses when both are missing",
 		async () => {
-			const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-helper-win-ckpt-")));
-			dirs.push(dir);
-			const socket = join(dir, "helper.sock");
+			const { dir, socket } = makeSocketDir();
 			const replies = [
 				{ ok: true, op: "checkpoint", clonePath: join(dir, "clone.vhdx") },
 				{ ok: true, op: "checkpoint", handle: "h1" },
@@ -422,7 +455,7 @@ describe("descriptors and clones a mount helper hands over", () => {
 					connection.end(`${JSON.stringify(replies.shift())}\n`);
 				});
 			});
-			await new Promise<void>((resolve) => server.listen(socket, resolve));
+			await listenUnixSocket(server, socket);
 			cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
 
 			const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform");
@@ -463,10 +496,8 @@ describe("descriptors and clones a mount helper hands over", () => {
 		"a silent release helper times out under the 5-second release budget rather than waiting a minute",
 		{ timeout: 15_000 },
 		async () => {
-			const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-helper-release-timeout-")));
-			dirs.push(dir);
-			const socket = join(dir, "helper.sock");
-			const openConnections = new Set<import("node:net").Socket>();
+			const { socket } = makeSocketDir();
+			const openConnections = new Set<Socket>();
 			let receivedOp: string | undefined;
 			const server = createServer((connection) => {
 				openConnections.add(connection);
@@ -475,7 +506,7 @@ describe("descriptors and clones a mount helper hands over", () => {
 					receivedOp = (JSON.parse(String(chunk)) as { op?: string }).op;
 				});
 			});
-			await new Promise<void>((resolve) => server.listen(socket, resolve));
+			await listenUnixSocket(server, socket);
 			cleanups.push(async () => {
 				for (const conn of openConnections) conn.destroy();
 				await new Promise<void>((resolve) => server.close(() => resolve()));
