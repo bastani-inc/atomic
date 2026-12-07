@@ -5,14 +5,17 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readdirSync,
+	realpathSync,
+	rmdirSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	truncateSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, describe, it } from "vitest";
+import { basename, delimiter, join } from "node:path";
+import { afterEach, describe, it, vi } from "vitest";
 import {
 	CONTAINER_MOUNT_FIX,
 	createDefaultMountController,
@@ -22,6 +25,8 @@ import {
 import { tempOwnerName } from "../../packages/coding-agent/src/core/snapshots/markers.ts";
 import { checkSnapshotMounting } from "../../packages/coding-agent/src/core/snapshots/mount-check.ts";
 import { SnapshotError, type SnapshotMountController } from "../../packages/coding-agent/src/core/snapshots/types.ts";
+import { quoteShellWord } from "../../packages/coding-agent/src/utils/shell-word.ts";
+import { windowsPowerShellEnvironment } from "../../packages/coding-agent/src/utils/windows-powershell.ts";
 
 type Step = "createImage" | "mount" | "unmount";
 
@@ -125,11 +130,23 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 	it("reports ok only after it made, mounted and detached a test image, and leaves nothing behind", async () => {
 		const dir = imageDir();
 		const { controller, steps, mounted } = recordingController();
-		const result = await checkSnapshotMounting({ imageDir: dir, mountController: controller });
+		let deviceReads = 0;
+		const counted: SnapshotMountController = {
+			...controller,
+			async attachedDevices(imagePath) {
+				deviceReads += 1;
+				return controller.attachedDevices!(imagePath);
+			},
+		};
+		const started = performance.now();
+		const result = await checkSnapshotMounting({ imageDir: dir, mountController: counted });
+		const elapsed = performance.now() - started;
 		assert.deepEqual(steps, ["createImage", "mount", "unmount"]);
 		assert.equal(result.ok, true);
 		assert.equal(result.message, `Made, mounted and detached a test disk image in "${dir}".`);
 		assert.equal(result.code, undefined);
+		assert.ok(result.ms >= 0 && result.ms <= Math.ceil(elapsed), `took ${result.ms} ms of the ${elapsed} ms it ran`);
+		assert.equal(deviceReads, 1, "no device lingered, so it didn't wait for one");
 		assert.equal(mounted.size, 0);
 		assert.deepEqual(leftovers(dir), []);
 		assert.equal((statSync(dir).mode & 0o777).toString(8), "700", "the image folder it made is private");
@@ -227,10 +244,16 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 		assert.deepEqual(leftovers(dir), []);
 	});
 
-	it("leaves an image that is attached with an empty folder, and gives the command that detaches the device", async () => {
+	it("leaves an image that is attached with an empty folder, and gives the command that detaches its devices", async () => {
 		const dir = imageDir();
 		const { controller, attached } = recordingController({ attachWithoutFolder: true, detachByFolderOnly: true });
-		const result = await checkSnapshotMounting({ imageDir: dir, mountController: controller });
+		const twoDevices: SnapshotMountController = {
+			...controller,
+			async attachedDevices(imagePath) {
+				return attached.has(imagePath) ? ["/dev/loop9", "/dev/loop10"] : [];
+			},
+		};
+		const result = await checkSnapshotMounting({ imageDir: dir, mountController: twoDevices });
 		assert.equal(result.ok, false);
 		assert.equal(attached.size, 1);
 		assert.equal(leftovers(dir).length, 1);
@@ -239,11 +262,14 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 			readdirSync(folder).some((name) => name.startsWith("test.")),
 			"the attached image file is still there",
 		);
-		const detach = process.platform === "darwin" ? "hdiutil detach /dev/loop9" : "(sudo )?losetup -d /dev/loop9";
+		const detach =
+			process.platform === "darwin"
+				? "hdiutil detach /dev/loop9 && hdiutil detach /dev/loop10"
+				: "(sudo )?losetup -d /dev/loop9 /dev/loop10";
 		assert.match(
 			result.message,
 			new RegExp(
-				`^Atomic can't mount worktree images here: mount was refused\\. The test image is still attached as /dev/loop9, so Atomic left "${escapeRegExp(folder)}" as it is\\. Detach it with \`${detach}\`; the next check removes the folder\\.$`,
+				`^Atomic can't mount worktree images here: mount was refused\\. The test image is still attached as /dev/loop9, /dev/loop10, so Atomic left "${escapeRegExp(folder)}" as it is\\. Detach it with \`${detach}\`; the next check removes the folder\\.$`,
 				"u",
 			),
 		);
@@ -386,6 +412,13 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 		attached.add(attachedImage);
 		const result = await checkSnapshotMounting({ imageDir: dir, mountController: controller });
 		assert.equal(result.ok, true);
+		const kept =
+			"A test image an earlier check left is still (?:mounted at|attached as) [^`]+`[^`]+`; the next check removes the folder\\.";
+		assert.match(
+			result.message,
+			new RegExp(`^Made, mounted and detached a test disk image in "${escapeRegExp(dir)}"\\. ${kept} ${kept}$`, "u"),
+			"each folder it kept, said once, one space apart",
+		);
 		assert.equal(existsSync(dead), false);
 		assert.equal(existsSync(live), true);
 		assert.ok(
@@ -431,6 +464,267 @@ describe.skipIf(process.platform === "win32")("checking that this machine can mo
 		);
 		assert.equal(existsSync(dir), false, "nothing is made");
 	});
+
+	it("checks a mount controller it is given even when a mount helper is set: the controller mounts", async () => {
+		const dir = imageDir();
+		const { controller, steps } = recordingController();
+		const result = await checkSnapshotMounting({
+			imageDir: dir,
+			mountHelper: "/run/atomic-mount.sock",
+			mountController: controller,
+		});
+		assert.equal(result.ok, true, result.message);
+		assert.deepEqual(steps, ["createImage", "mount", "unmount"]);
+	});
+
+	it("reports a mount controller that can't make disk images, and makes nothing", async () => {
+		const dir = imageDir();
+		const result = await checkSnapshotMounting({
+			imageDir: dir,
+			mountController: { async mount() {}, async unmount() {} },
+		});
+		assert.equal(result.ok, false);
+		assert.equal(result.code, "io");
+		assert.equal(
+			result.message,
+			"Atomic can't mount worktree images here: The mount controller can't make disk images, so Atomic can't test mounting.",
+		);
+		assert.equal(existsSync(dir), false, "nothing is made");
+	});
+
+	it("counts a mount folder that shows another device, or one it can't read, as mounted, whatever the controller says", async () => {
+		for (const shows of ["another device", "a folder it can't read"] as const) {
+			const dir = imageDir();
+			const steps: string[] = [];
+			const controller: SnapshotMountController = {
+				async createImage({ imagePath }) {
+					writeFileSync(imagePath, "image");
+				},
+				async mount({ mountPoint }) {
+					steps.push("mount");
+					// What stat sees at a folder a volume is mounted at, or at a folder it can't read (a link to itself).
+					rmdirSync(mountPoint);
+					symlinkSync(shows === "another device" ? "/dev" : mountPoint, mountPoint);
+				},
+				async unmount() {
+					steps.push("unmount");
+				},
+				async isMounted() {
+					return false;
+				},
+				async attachedDevices() {
+					return [];
+				},
+			};
+			const result = await checkSnapshotMounting({ imageDir: dir, mountController: controller });
+			assert.equal(result.ok, false, shows);
+			assert.equal(result.code, "io", shows);
+			assert.deepEqual(steps, ["mount", "unmount", "unmount"], `${shows}: detached once more before it gave up`);
+			assert.equal(leftovers(dir).length, 1, shows);
+			const folder = join(dir, leftovers(dir)[0]!);
+			assert.match(
+				result.message,
+				new RegExp(
+					`^Atomic can't detach worktree images here: the test image stayed in use after it was detached\\. The test image is still mounted at "${escapeRegExp(join(folder, "mnt"))}", so Atomic left "${escapeRegExp(folder)}" as it is\\. `,
+					"u",
+				),
+				shows,
+			);
+		}
+	});
+
+	it("when the controller can't say whether the folder shows a volume, counts a folder still there as mounted, and one the detach took away as not", async () => {
+		const stillThere = recordingController();
+		const unsure: SnapshotMountController = {
+			...stillThere.controller,
+			async isMounted() {
+				throw new Error("can't read the mount table");
+			},
+		};
+		const dir = imageDir();
+		const kept = await checkSnapshotMounting({ imageDir: dir, mountController: unsure });
+		assert.equal(kept.ok, false);
+		assert.deepEqual(stillThere.steps, ["createImage", "mount", "unmount", "unmount"]);
+		assert.equal(leftovers(dir).length, 1);
+		assert.match(
+			kept.message,
+			/^Atomic can't detach worktree images here: the test image stayed in use after it was detached\. The test image is still mounted at /u,
+		);
+
+		const takenAway = recordingController();
+		const removesFolder: SnapshotMountController = {
+			...takenAway.controller,
+			isMounted: unsure.isMounted,
+			async unmount(options) {
+				await takenAway.controller.unmount(options);
+				rmdirSync(options.mountPoint);
+			},
+		};
+		const otherDir = imageDir();
+		const removed = await checkSnapshotMounting({ imageDir: otherDir, mountController: removesFolder });
+		assert.equal(removed.ok, true, removed.message);
+		assert.deepEqual(leftovers(otherDir), []);
+	});
+
+	it("a failure before the mount reads nothing back and leaves nothing, even with a controller that can't list devices", async () => {
+		const dir = imageDir();
+		const { controller, steps } = recordingController({ failAt: "createImage", devicesUnknown: true });
+		const result = await checkSnapshotMounting({ imageDir: dir, mountController: controller });
+		assert.equal(result.ok, false);
+		assert.equal(result.message, "Atomic can't mount worktree images here: createImage was refused.");
+		assert.deepEqual(steps, ["createImage"], "nothing to detach");
+		assert.deepEqual(leftovers(dir), []);
+	});
+
+	it("without a list of the devices an image is attached as, takes only a detach that succeeded as proof it isn't", async () => {
+		const withoutList = (options: Parameters<typeof recordingController>[0]) => {
+			const recorded = recordingController(options);
+			const { attachedDevices: _unused, ...controller } = recorded.controller;
+			return { ...recorded, controller };
+		};
+
+		const checked = withoutList({});
+		const okDir = imageDir();
+		const ok = await checkSnapshotMounting({ imageDir: okDir, mountController: checked.controller });
+		assert.equal(ok.ok, true, ok.message);
+		assert.deepEqual(checked.steps, ["createImage", "mount", "unmount"], "its own detach succeeded");
+		assert.deepEqual(leftovers(okDir), []);
+
+		const refusedMount = withoutList({ failAt: "mount" });
+		const refusedDir = imageDir();
+		const refused = await checkSnapshotMounting({ imageDir: refusedDir, mountController: refusedMount.controller });
+		assert.equal(refused.message, "Atomic can't mount worktree images here: mount was refused.");
+		assert.deepEqual(
+			refusedMount.steps,
+			["createImage", "mount", "unmount"],
+			"detached to be sure after the refusal",
+		);
+		assert.deepEqual(leftovers(refusedDir), []);
+
+		const stuck = withoutList({ attachWithoutFolder: true, failAt: "unmount" });
+		const stuckDir = imageDir();
+		const kept = await checkSnapshotMounting({ imageDir: stuckDir, mountController: stuck.controller });
+		assert.equal(stuck.attached.size, 1);
+		assert.equal(leftovers(stuckDir).length, 1, "a refused detach proves nothing");
+		assert.match(
+			kept.message,
+			/^Atomic can't mount worktree images here: mount was refused\. The test image may still be attached \(Atomic couldn't tell\), so Atomic left /u,
+		);
+	});
+
+	it("puts what an earlier check left after the failure, one space apart", async () => {
+		const dir = imageDir();
+		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const tag = (await tempOwnerName()).split("-")[1];
+		const earlier = join(dir, `.atomic-mount-check-999999995-${tag}-pqr`);
+		mkdirSync(join(earlier, "mnt"), { recursive: true });
+		const { controller, mounted } = recordingController({ failAt: "mount" });
+		mounted.add(join(earlier, "mnt"));
+		const result = await checkSnapshotMounting({ imageDir: dir, mountController: controller });
+		assert.match(
+			result.message,
+			new RegExp(
+				`^Atomic can't mount worktree images here: mount was refused\\. A test image an earlier check left is still mounted at "${escapeRegExp(join(earlier, "mnt"))}", so Atomic left "${escapeRegExp(earlier)}" as it is\\. Detach it with \`${detachPattern(join(earlier, "mnt"))}\`; the next check removes the folder\\.$`,
+				"u",
+			),
+		);
+	});
+
+	it.skipIf(process.platform !== "linux")(
+		"words the detach command with sudo only when it doesn't run as root",
+		async () => {
+			for (const [uid, sudo] of [
+				[1000, "sudo "],
+				[0, ""],
+			] as const) {
+				const dir = imageDir();
+				const { controller } = recordingController({ failAt: "unmount", refusedDetaches: 2 });
+				let asUid: { mockRestore(): void } | undefined;
+				const result = await checkSnapshotMounting({
+					imageDir: dir,
+					mountController: {
+						...controller,
+						async unmount(options) {
+							// The folders are checked as this process's own account; only the words of the command change.
+							asUid ??= vi.spyOn(process, "getuid").mockReturnValue(uid);
+							await controller.unmount(options);
+						},
+					},
+				}).finally(() => asUid?.mockRestore());
+				const mountPoint = join(dir, leftovers(dir)[0]!, "mnt");
+				assert.ok(
+					result.message.includes(`Detach it with \`${sudo}umount ${quoteShellWord(mountPoint)}\`;`),
+					`uid ${uid}: ${result.message}`,
+				);
+			}
+		},
+	);
+
+	it.skipIf(process.platform !== "linux")(
+		"without a mount controller, names the Linux image tools it lacks before it makes anything",
+		async () => {
+			const dir = imageDir();
+			const noTools = mkdtempSync(join(tmpdir(), "atomic-no-tools-"));
+			dirs.push(noTools);
+			const path = process.env.PATH;
+			process.env.PATH = noTools;
+			try {
+				const result = await checkSnapshotMounting({ imageDir: dir });
+				assert.equal(result.ok, false);
+				assert.equal(result.code, "missing-tool");
+				assert.match(result.message, /^Atomic needs `mkfs\.xfs` \(from the xfsprogs package\)/u);
+				assert.equal(existsSync(dir), false, "nothing is made");
+			} finally {
+				process.env.PATH = path;
+			}
+		},
+	);
+
+	it.skipIf(process.platform !== "linux")(
+		"uses a mount controller it is given as it is, without asking for the Linux image tools",
+		async () => {
+			const noTools = mkdtempSync(join(tmpdir(), "atomic-no-tools-"));
+			dirs.push(noTools);
+			const { controller, steps } = recordingController();
+			const path = process.env.PATH;
+			process.env.PATH = noTools;
+			try {
+				const result = await checkSnapshotMounting({ imageDir: imageDir(), mountController: controller });
+				assert.equal(result.ok, true, result.message);
+				assert.deepEqual(steps, ["createImage", "mount", "unmount"]);
+			} finally {
+				process.env.PATH = path;
+			}
+		},
+	);
+
+	it.skipIf(process.platform === "linux")(
+		"outside Linux, adds no container's mount flags to a mount command's error",
+		async () => {
+			const saved = process.env.container;
+			process.env.container = "docker";
+			try {
+				const result = await checkSnapshotMounting({
+					imageDir: imageDir(),
+					mountController: {
+						async createImage() {
+							throw new SnapshotError({
+								code: "io",
+								message: "Failed to mount: no such device.",
+								retryable: false,
+							});
+						},
+						async mount() {},
+						async unmount() {},
+					},
+				});
+				assert.equal(result.message, "Atomic can't mount worktree images here: Failed to mount: no such device.");
+			} finally {
+				if (saved === undefined) delete process.env.container;
+				else process.env.container = saved;
+			}
+		},
+	);
 });
 
 /** Runs a command as root: directly when this process is root, else through `sudo -n`. */
@@ -473,4 +767,183 @@ describe.skipIf(!canAttachLoop)("the Linux controller lists the loop devices an 
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+});
+
+const hasMkfsXfs = (process.env.PATH ?? "")
+	.split(delimiter)
+	.some((folder) => folder !== "" && existsSync(join(folder, "mkfs.xfs")));
+
+describe.skipIf(!canAttachLoop || !hasMkfsXfs)("checking mounting with Atomic's own Linux controller", () => {
+	it("makes, mounts and detaches an XFS test image, and leaves nothing behind", async () => {
+		const root = mkdtempSync(join(tmpdir(), "atomic-mount-check-linux-"));
+		try {
+			const dir = join(root, "images");
+			const result = await checkSnapshotMounting({ imageDir: dir });
+			assert.equal(result.ok, true, result.message);
+			assert.equal(result.message, `Made, mounted and detached a test disk image in "${dir}".`);
+			assert.deepEqual(readdirSync(dir), []);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	}, 120_000);
+});
+
+/** The folder a killed check left in `dir`, named as `tempOwnerName` names this machine's folders. */
+async function earlierCheckFolder(dir: string, name: string, options: { readonly mountFolder: boolean }) {
+	const tag = (await tempOwnerName()).split("-")[1];
+	const folder = join(dir, `.atomic-mount-check-999999990-${tag}-${name}`);
+	mkdirSync(options.mountFolder ? join(folder, "mnt") : folder, { recursive: true });
+	return { folder, imagePath: join(folder, "test.vhdx"), mountPoint: join(folder, "mnt") };
+}
+
+/** What the check says about a folder an earlier check left, on Windows. */
+function leftOnWindows(folder: string, where: string, fix: string): string {
+	return `A test image an earlier check left ${where}, so Atomic left "${folder}" as it is. ${fix}; the next check removes the folder.`;
+}
+
+const dismountCommand = (imagePath: string) =>
+	`Detach it with \`Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}\``;
+
+const findAndDismountCommand = (imagePath: string) =>
+	`Check with \`Get-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}\` and detach it with \`Dismount-DiskImage -ImagePath ${quoteShellWord(imagePath, "win32")}\``;
+
+describe.skipIf(process.platform !== "win32")("checking mounting on Windows", () => {
+	const roots: string[] = [];
+	afterEach(() => {
+		while (roots.length > 0) rmSync(roots.pop()!, { recursive: true, force: true });
+	});
+	function imageDir(): string {
+		const root = realpathSync.native(mkdtempSync(join(tmpdir(), "atomic-mount-check-win-")));
+		roots.push(root);
+		const dir = join(root, "images");
+		mkdirSync(dir);
+		return dir;
+	}
+
+	it("asks a mount controller it is given, not Windows's own disk tools, whether the test image is still attached", async () => {
+		const dir = imageDir();
+		const { controller, steps } = recordingController();
+		const result = await checkSnapshotMounting({ imageDir: dir, mountController: controller });
+		assert.equal(result.ok, true, result.message);
+		assert.deepEqual(steps, ["createImage", "mount", "unmount"]);
+		assert.deepEqual(readdirSync(dir), []);
+	});
+
+	it("keeps an earlier check's folder when PowerShell can't say whether its image is in use", async () => {
+		const dir = imageDir();
+		const withFolder = await earlierCheckFolder(dir, "a", { mountFolder: true });
+		const withoutFolder = await earlierCheckFolder(dir, "b", { mountFolder: false });
+		const noPowerShell = mkdtempSync(join(tmpdir(), "atomic-no-powershell-"));
+		roots.push(noPowerShell);
+		const path = process.env.PATH;
+		process.env.PATH = noPowerShell;
+		let message: string;
+		try {
+			message = (await checkSnapshotMounting({ imageDir: dir })).message;
+		} finally {
+			process.env.PATH = path;
+		}
+		assert.ok(
+			message.includes(
+				leftOnWindows(
+					withFolder.folder,
+					`is still mounted at "${withFolder.mountPoint}"`,
+					dismountCommand(withFolder.imagePath),
+				),
+			),
+			`a folder that may show a volume: ${message}`,
+		);
+		assert.ok(
+			message.includes(
+				leftOnWindows(
+					withoutFolder.folder,
+					"may still be attached (Atomic couldn't tell)",
+					findAndDismountCommand(withoutFolder.imagePath),
+				),
+			),
+			`no folder to show one, and an image that may be attached: ${message}`,
+		);
+		assert.ok(existsSync(withFolder.folder) && existsSync(withoutFolder.folder));
+	});
+});
+
+const isElevatedWindows = (): boolean =>
+	process.platform === "win32" && spawnSync("net", ["session"], { stdio: "ignore" }).status === 0;
+
+/** Runs PowerShell with `$env:ATOMIC_TEST_IMAGE` set to `imagePath`. */
+function powershellOnImage(command: string, imagePath: string) {
+	return spawnSync("powershell.exe", ["-NoProfile", "-Command", command], {
+		encoding: "utf8",
+		env: windowsPowerShellEnvironment({ ...process.env, ATOMIC_TEST_IMAGE: imagePath }),
+	});
+}
+
+describe.skipIf(!isElevatedWindows())("checking mounting on Windows with Atomic's own controller", () => {
+	const roots: string[] = [];
+	const attachedImages: string[] = [];
+	afterEach(() => {
+		for (const imagePath of attachedImages.splice(0))
+			powershellOnImage("Dismount-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE | Out-Null", imagePath);
+		while (roots.length > 0) rmSync(roots.pop()!, { recursive: true, force: true });
+	});
+
+	it("checks with a VHDX, and keeps an earlier check's folder while its image is mounted, attached or unreadable", async () => {
+		const root = realpathSync.native(mkdtempSync(join(tmpdir(), "atomic-mount-check-win-")));
+		roots.push(root);
+		const dir = join(root, "images");
+		mkdirSync(dir);
+		const controller = createDefaultMountController("win32");
+		const format = "vhdx-ntfs" as const;
+		const sizeBytes = 512 * 1024 * 1024;
+		// Mounted at its folder.
+		const mounted = await earlierCheckFolder(dir, "a", { mountFolder: true });
+		await controller.createImage!({ imagePath: mounted.imagePath, sizeBytes, format });
+		attachedImages.push(mounted.imagePath);
+		await controller.mount({ imagePath: mounted.imagePath, mountPoint: mounted.mountPoint, format });
+		// Attached, with no folder showing it.
+		const attached = await earlierCheckFolder(dir, "b", { mountFolder: true });
+		await controller.createImage!({ imagePath: attached.imagePath, sizeBytes, format });
+		attachedImages.push(attached.imagePath);
+		const attach = powershellOnImage(
+			"Mount-DiskImage -ImagePath $env:ATOMIC_TEST_IMAGE -NoDriveLetter | Out-Null",
+			attached.imagePath,
+		);
+		assert.equal(attach.status, 0, attach.stderr);
+		// A file Windows can't read as a disk image.
+		const unreadable = await earlierCheckFolder(dir, "c", { mountFolder: true });
+		writeFileSync(unreadable.imagePath, "not a disk image");
+		// Nothing left in it, not even its mount folder.
+		const empty = await earlierCheckFolder(dir, "d", { mountFolder: false });
+
+		const result = await checkSnapshotMounting({ imageDir: dir });
+
+		assert.equal(
+			result.message,
+			[
+				`Made, mounted and detached a test disk image in "${dir}".`,
+				leftOnWindows(
+					mounted.folder,
+					`is still mounted at "${mounted.mountPoint}"`,
+					dismountCommand(mounted.imagePath),
+				),
+				leftOnWindows(
+					attached.folder,
+					`is still attached as ${attached.imagePath}`,
+					dismountCommand(attached.imagePath),
+				),
+				leftOnWindows(
+					unreadable.folder,
+					"may still be attached (Atomic couldn't tell)",
+					findAndDismountCommand(unreadable.imagePath),
+				),
+			].join(" "),
+		);
+		assert.equal(result.ok, true);
+		assert.deepEqual(
+			readdirSync(dir).sort(),
+			[mounted.folder, attached.folder, unreadable.folder].map((folder) => basename(folder)),
+			"the empty folder and the check's own are removed",
+		);
+		assert.equal(existsSync(empty.folder), false);
+	}, 600_000);
 });
