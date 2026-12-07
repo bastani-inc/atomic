@@ -297,8 +297,8 @@ const ASKING_COMMANDS = new Set(["rm", "cp", "mv", "ln"]);
 const COMMAND_PREFIX_WORD = /^(?:[A-Za-z_][A-Za-z0-9_]*=.*|command|builtin|exec|nocorrect|noglob|-|sudo|doas|env)$/;
 
 /**
- * The commands of `value` as the shell reads them, each as its words: split at `;`, `&`, `|` and newlines and at blanks
- * outside quotes, with quotes and backslashes removed as the shell removes them. Inside single quotes a backslash stays;
+ * The commands of `value` as the shell reads them, each as its words: split at `;`, `&`, `|` and newlines (not the `&`
+ * or `|` of a redirection) and at blanks outside quotes, with quotes and backslashes removed as the shell removes them. Inside single quotes a backslash stays;
  * inside double quotes it escapes only `$`, `` ` ``, `"`, `\` and a newline.
  */
 function shellCommandWords(value: string): string[][] {
@@ -328,6 +328,9 @@ function shellCommandWords(value: string): string[][] {
 		} else if (char === "\\" && next !== undefined) {
 			if (next !== "\n") word = (word ?? "") + next;
 			at++;
+		} else if ((char === "&" || char === "|") && (/[<>]$/.test(word ?? "") || (char === "&" && next === ">"))) {
+			// Part of a redirection (`2>&1`, `>&file`, `&>file`, `>|file`), not a command separator.
+			word = (word ?? "") + char;
 		} else if (char === ";" || char === "&" || char === "|" || char === "\n") {
 			endWord();
 			if (words.length > 0) commands.push(words);

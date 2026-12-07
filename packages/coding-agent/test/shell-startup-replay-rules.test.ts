@@ -120,6 +120,10 @@ describe("an alias that would make a command wait for an answer", () => {
 		String.raw`rm '\-\-' -i`,
 		'A="x y" rm -i',
 		'echo "a;b" && rm -i',
+		"rm 2>&1 -i scratch",
+		"rm &>/dev/null -i",
+		"rm >|out -i",
+		"echo a & rm -i",
 		"sudo rm -i",
 		"doas mv -i",
 		"env rm -i",
@@ -160,6 +164,8 @@ describe("an alias that would make a command wait for an answer", () => {
 		String.raw`printf '%s\n' 'Example; r"m" -i'`,
 		"echo 'a && rm -i'",
 		String.raw`echo a\; rm -i`,
+		"echo >&rm -i",
+		"echo 2>&1 rm -i",
 	];
 
 	test("is one whose command is rm, cp, mv or ln with -i, -I or --interactive, or read", () => {
