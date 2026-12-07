@@ -92,6 +92,12 @@ Options:
   --heap-history FILE  JSON lines of earlier nightly runs' D4 growth. Once it holds 7, D4 also fails when this
                     run grows faster than the larger of 150% of the last 7's median and that median plus
                     0.5 MB/min; a run at that limit passes. A run whose D4 passes adds its line
+  --block-ms N      Atomic logs each event-loop stall of this many ms or more to event-loop-blocks.jsonl, 10-1000
+                    (default 50, as the nightly runs)
+  --stacks          Atomic also samples its stacks with its CPU profiler, every 2 ms, which slows it a little, and
+                    logs each stall's busiest sampled frames as hotFrames; a stall with few samples lists few or
+                    none. Each process's start line says stacks "profiler", or "unavailable" when its runtime has
+                    no profiler (default off, as the nightly runs)
   --seed N          Seed for the imported history and the model's choices, 0-2147483647 (default 1)
   --keep            Keep the run's temporary folder (the Atomic home and the imported sessions)
   -h, --help        Show this help
@@ -104,6 +110,8 @@ interface Options {
 	readonly minutes: number;
 	readonly contextWindow: number;
 	readonly heapHistory: string | undefined;
+	readonly blockMs: number;
+	readonly stacks: boolean;
 	readonly seed: number;
 	readonly keep: boolean;
 }
@@ -114,14 +122,25 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 	if (argv.includes("-h") || argv.includes("--help")) return "help";
 	const values = new Map<string, string>();
 	let keep = false;
+	let stacks = false;
 	for (let index = 0; index < argv.length; index++) {
 		const arg = argv[index] ?? "";
-		if (arg === "--keep") {
-			keep = true;
+		if (arg === "--keep" || arg === "--stacks") {
+			if (arg === "--keep") keep = true;
+			else stacks = true;
 			continue;
 		}
-		if (!["--bin", "--out", "--children", "--minutes", "--context-window", "--heap-history", "--seed"].includes(arg))
-			throw new UsageError(`Unknown argument: ${arg}`);
+		const valued = [
+			"--bin",
+			"--out",
+			"--children",
+			"--minutes",
+			"--context-window",
+			"--heap-history",
+			"--block-ms",
+			"--seed",
+		];
+		if (!valued.includes(arg)) throw new UsageError(`Unknown argument: ${arg}`);
 		const value = argv[index + 1];
 		if (value === undefined || value.startsWith("--")) throw new UsageError(`${arg} needs a value`);
 		values.set(arg.slice(2), value);
@@ -145,6 +164,8 @@ function parseOptions(argv: readonly string[]): Options | "help" {
 		minutes: integer("minutes", 10, 6, 120),
 		contextWindow: integer("context-window", 65_536, 32_768, 10_000_000),
 		heapHistory: values.has("heap-history") ? resolve(values.get("heap-history") as string) : undefined,
+		blockMs: integer("block-ms", 50, 10, 1000),
+		stacks,
 		seed: integer("seed", 1, 0, 2 ** 31 - 1),
 		keep,
 	};
@@ -432,8 +453,8 @@ const pty = startPty({
 		...atomicEnv,
 		SMOKE_PROBE_FILE: join(out, "probe.jsonl"),
 		// Each Atomic process writes a "start" record here: the engine check counts the engine's.
-		ATOMIC_EVENT_LOOP_BLOCK_MS: "50",
-		ATOMIC_EVENT_LOOP_BLOCK_STACKS: "0",
+		ATOMIC_EVENT_LOOP_BLOCK_MS: String(options.blockMs),
+		ATOMIC_EVENT_LOOP_BLOCK_STACKS: options.stacks ? "1" : "0",
 		ATOMIC_EVENT_LOOP_BLOCK_LOG: join(out, "event-loop-blocks.jsonl"),
 		TERM: "xterm-256color",
 		COLORTERM: "truecolor",

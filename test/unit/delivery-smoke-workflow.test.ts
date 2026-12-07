@@ -8,7 +8,7 @@ import { parse } from "yaml";
 const ROOT = join(import.meta.dirname, "..", "..");
 
 /** Runs delivery-smoke.yml's "Check the dispatch inputs" step with bash, as the job does, for these inputs. */
-function checkInputs(release: string): { status: number | null; output: string } {
+function checkInputs(release: string, inputs: Record<string, string> = {}): { status: number | null; output: string } {
 	const workflow = parse(readFileSync(join(ROOT, ".github/workflows/delivery-smoke.yml"), "utf8")) as {
 		jobs: { smoke: { steps: { name?: string; run?: string }[] } };
 	};
@@ -16,7 +16,15 @@ function checkInputs(release: string): { status: number | null; output: string }
 	assert.ok(step?.run, "delivery-smoke.yml has a step that checks the dispatch inputs");
 	const result = spawnSync("bash", ["-c", step.run], {
 		encoding: "utf8",
-		env: { ...process.env, RELEASE: release, CHILDREN: "20", MINUTES: "10", CONTEXT_WINDOW: "65536" },
+		env: {
+			...process.env,
+			RELEASE: release,
+			CHILDREN: "20",
+			MINUTES: "10",
+			CONTEXT_WINDOW: "65536",
+			BLOCK_MS: "50",
+			...inputs,
+		},
 	});
 	return { status: result.status, output: `${result.stdout}${result.stderr}` };
 }
@@ -29,4 +37,47 @@ test("a dispatch takes a published release by its tag, which has no leading v", 
 	assert.match(prefixed.output, /release tags have no leading v: use release=0\.11\.0/);
 
 	for (const release of ["latest", "0.11", "0.11.0; rm -rf /"]) assert.equal(checkInputs(release).status, 1, release);
+});
+
+test("a dispatch takes Atomic's event-loop stall threshold from 10 to 1000 ms", () => {
+	for (const blockMs of ["10", "50", "1000"]) assert.equal(checkInputs("", { BLOCK_MS: blockMs }).status, 0, blockMs);
+	for (const blockMs of ["9", "1001", "0", "5.5", "50; rm -rf /"]) {
+		const refused = checkInputs("", { BLOCK_MS: blockMs });
+		assert.equal(refused.status, 1, blockMs);
+		assert.match(refused.output, /block_ms must be a whole number from 10 to 1000/);
+	}
+});
+
+test("the smoke takes --block-ms from 10 to 1000 and --stacks, and refuses anything else before it starts", () => {
+	const smoke = (...args: string[]) =>
+		spawnSync("bun", ["run", join(ROOT, "scripts/perf/delivery-smoke/smoke.ts"), ...args], { encoding: "utf8" });
+	const help = smoke("--help");
+	assert.equal(help.status, 0);
+	assert.match(help.stdout, /--block-ms N/);
+	assert.match(help.stdout, /--stacks/);
+	for (const blockMs of ["9", "1001"]) {
+		const refused = smoke("--bin", "atomic", "--out", "out", "--block-ms", blockMs);
+		assert.equal(refused.status, 2, blockMs);
+		assert.match(refused.stderr, new RegExp(`--block-ms needs a whole number from 10 to 1000, not ${blockMs}`));
+	}
+	const extra = smoke("--bin", "atomic", "--out", "out", "--stacks", "yes");
+	assert.equal(extra.status, 2, "--stacks takes no value");
+	assert.match(extra.stderr, /Unknown argument: yes/);
+});
+
+test("a dispatch refuses numbers that bash arithmetic would wrap or read as octal, for every numeric input", () => {
+	const wrapsTo50 = "18446744073709551666"; // 2^64 + 50
+	const cases: [string, string][] = [
+		["CHILDREN", "children must be a whole number from 1 to 200"],
+		["MINUTES", "minutes must be a whole number from 6 to 120"],
+		["CONTEXT_WINDOW", "context_window must be a whole number from 32768 to 10000000"],
+		["BLOCK_MS", "block_ms must be a whole number from 10 to 1000"],
+	];
+	for (const [input, message] of cases) {
+		for (const value of [wrapsTo50, "0050", "-50"]) {
+			const refused = checkInputs("", { [input]: value });
+			assert.equal(refused.status, 1, `${input}=${value}`);
+			assert.match(refused.output, new RegExp(message), `${input}=${value}`);
+		}
+	}
 });
