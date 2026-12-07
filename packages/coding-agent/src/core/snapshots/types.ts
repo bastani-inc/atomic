@@ -745,6 +745,14 @@ export type SnapshotSaveReport =
 			 */
 			readonly lowDiskSpace?: SnapshotImageDiskSpace;
 			/**
+			 * Present when Atomic kept no copy of this save to diff the next save against, because the disk under the
+			 * worktree's image folder hadn't room for it on top of what the image may still take (`neededBytes`): the next
+			 * save stores the whole worktree again as a diff against the base. `copyBytes` is the room keeping the copy
+			 * needed: the size of a new copy, or, for the copy kept since the last save, the bytes this save changed. Only
+			 * where the image folder can't clone files.
+			 */
+			readonly noRoomForCheckpointCopy?: SnapshotImageDiskSpace & { readonly copyBytes: number };
+			/**
 			 * Present when something was written into the worktree's folder while this save had the image detached.
 			 * Mounting the image again would have hidden it, so it was kept in a new folder next to the worktree (or,
 			 * when it couldn't be taken out, is named as hidden under the mount); saves don't include it.
