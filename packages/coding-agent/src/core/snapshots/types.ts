@@ -9,6 +9,7 @@ import {
 	type GcsSnapshotStorageOptions,
 	isSnapshotConfigError,
 	isSnapshotStoreError,
+	MAX_SNAPSHOT_CHUNK_SIZE_BYTES,
 	type S3SnapshotStorageOptions,
 	type SnapshotCredential,
 	type SnapshotCredentialProvider,
@@ -705,6 +706,13 @@ export const MAX_MANIFEST_WRITE_BYTES = MAX_MANIFEST_JSON_BYTES - 64 * 1024;
  * 3.9, 13.6 and 36 s at depths 1, 2, 4 and 8).
  */
 export const MAX_STACK_LAYERS_WRITTEN = 4;
+
+/**
+ * Chunk size of a stacked save's own layer: the largest a reader accepts. A wake requests every chunk of every layer,
+ * and scattered writes touch nearly every bucket of the image, so 8 MiB buckets made a layer thousands of small
+ * requests. One diff against the base keeps snapshots.chunkSizeBytes, whose chunks later generations reuse.
+ */
+export const LAYER_CHUNK_SIZE_BYTES = MAX_SNAPSHOT_CHUNK_SIZE_BYTES;
 
 /**
  * How many times the bytes of one diff against the base a generation's layers may hold; a save past it writes one diff

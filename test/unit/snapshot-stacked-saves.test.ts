@@ -305,6 +305,11 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 			assert.equal(manifest.version, 4, `save ${index + 2} stacks on the head`);
 			const layers = manifestLayers(manifest);
 			assert.equal(layers.length, index + 2);
+			assert.deepEqual(
+				layers.map((layer) => layer.chunkSizeBytes),
+				layers.map((_, i) => (i === 0 ? 8 : 64) * 1024 * 1024),
+				"8 MiB chunks for the one diff against the base, 64 MiB for each layer on it",
+			);
 			assert.deepEqual(layers.at(-1)!.against, {
 				generation: layers.at(-2)!.generation,
 				snapshotId: layers.at(-2)!.snapshotId,
@@ -628,7 +633,16 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
 		assert.equal(layers.length, 2, "one layer for the scattered writes");
 		assert.ok(layers[1]!.rangeCount >= 8000, `${layers[1]!.rangeCount} ranges`);
+		// The one diff against the base keeps 8 MiB chunks; the layer is stored in 64 MiB ones, at most one for each
+		// 64 MiB of the 512 MiB image, so a wake makes a few large requests instead of one per 8 MiB it touches.
+		assert.equal(layers[0]!.chunkSizeBytes, 8 * 1024 * 1024);
+		assert.equal(layers[1]!.chunkSizeBytes, 64 * 1024 * 1024);
+		assert.ok(layers[1]!.chunks.length <= 8, `${layers[1]!.chunks.length} chunks`);
 		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
+		const woken = t.mount("wt-woken");
+		const woke = await restoreSnapshot({ cwd: woken, chain: "scattered", ...t.a.common });
+		assert.equal(woke.status, "restored", JSON.stringify(woke));
+		assert.ok(readFileSync(join(woken, "table.db")).equals(readFileSync(file)), "the wake restores the file");
 	}, 180_000);
 
 	test("a stacked save checks the layers under it once per grace period, and stores one diff when one is gone", async () => {

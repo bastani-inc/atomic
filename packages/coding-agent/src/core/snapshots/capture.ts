@@ -162,6 +162,7 @@ import {
 	type EnsureSnapshotBaseOptions,
 	type InitSnapshotWorktreeOptions,
 	isSnapshotError,
+	LAYER_CHUNK_SIZE_BYTES,
 	type ListSnapshotsOptions,
 	MAX_MANIFEST_JSON_BYTES,
 	MAX_MANIFEST_WRITE_BYTES,
@@ -3394,7 +3395,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 									created.rangeCount,
 									created.diffDataBytes,
 									created.targetSize,
-									config.chunkSizeBytes,
+									LAYER_CHUNK_SIZE_BYTES,
 								) <=
 							MAX_MANIFEST_WRITE_BYTES;
 						if (
@@ -3433,7 +3434,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							delta.rangeCount,
 							delta.diffDataBytes,
 							delta.targetSize,
-							config.chunkSizeBytes,
+							LAYER_CHUNK_SIZE_BYTES,
 						) <=
 						MAX_MANIFEST_WRITE_BYTES;
 				if (
@@ -3870,13 +3871,15 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			}
 		}
 
-		// Split `.bdiff` into fixed logical-bucket chunks (reusing unchanged chunks from the head's layers).
+		// Split `.bdiff` into fixed logical-bucket chunks (reusing unchanged chunks from the head's layers): a layer in
+		// LAYER_CHUNK_SIZE_BYTES ones, one diff against the base in snapshots.chunkSizeBytes ones.
+		const ownChunkSizeBytes = stacked ? LAYER_CHUNK_SIZE_BYTES : config.chunkSizeBytes;
 		const split = await splitBdiffIntoAlignedChunks(rawBdiffPath, {
 			tempDir,
-			chunkSizeBytes: config.chunkSizeBytes,
+			chunkSizeBytes: ownChunkSizeBytes,
 			compression: config.compression,
 			previousChunks: headLayers.flatMap((layer) =>
-				layer.chunkSizeBytes === config.chunkSizeBytes ? layer.chunks : [],
+				layer.chunkSizeBytes === ownChunkSizeBytes ? layer.chunks : [],
 			),
 			concurrency: 16,
 			signal: options.signal,
@@ -3994,7 +3997,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							size: item.chunk.dataBytes,
 							stampMs: meta?.lastModified ? meta.lastModified.getTime() : undefined,
 							rebuildPath: () =>
-								materializeSingleChunkFromBdiff(rawBdiffPath, item.chunk, config.chunkSizeBytes, tempDir!),
+								materializeSingleChunkFromBdiff(rawBdiffPath, item.chunk, ownChunkSizeBytes, tempDir!),
 						});
 						return;
 					}
@@ -4003,7 +4006,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					const rebuiltPath = await materializeSingleChunkFromBdiff(
 						rawBdiffPath,
 						item.chunk,
-						config.chunkSizeBytes,
+						ownChunkSizeBytes,
 						tempDir!,
 					);
 					const rebuiltDigest = await sha256FileStreaming(rebuiltPath, options.signal);
@@ -4051,7 +4054,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			});
 		}
 		const ownDiff = {
-			chunkSizeBytes: config.chunkSizeBytes,
+			chunkSizeBytes: ownChunkSizeBytes,
 			chunks: finalChunks,
 			rangeCount: split.totalRangeCount,
 			diffDataBytes: split.totalDiffDataBytes,
