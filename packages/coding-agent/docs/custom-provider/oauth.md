@@ -204,7 +204,7 @@ Atomic also recognizes rejected sign-ins thrown as ordinary errors (or wrapped i
 - Errors with `status`, `statusCode`, `response.status`, or `response.statusCode` equal to `401`.
 - Error messages containing one of the rejected-login codes.
 
-Other failures (`HTTP 5xx`, network errors, or OAuth errors like `invalid_client`, `invalid_request`, or `server_error`) report `OAuth refresh failed for PROVIDER_ID: MESSAGE` without prompting you to sign in again.
+Other failures (`HTTP 5xx`, network errors, or OAuth errors like `invalid_client`, `invalid_request`, or `server_error`) report `OAuth refresh failed for PROVIDER_ID` (with the underlying error on `cause`) without prompting you to sign in again.
 
 ## Dynamic model catalog refresh
 
