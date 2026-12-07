@@ -53,6 +53,7 @@ import type { ChatTranscriptEntryLike } from "./chat-transcript.js";
 import { FooterComponent, UsageMeterComponent } from "./footer.ts";
 import { keptTaskId } from "./kept-task.ts";
 import { clickableKeyTextHint } from "./nav-keys.ts";
+import { type NoticeGroupRole, noticeGroupRoleKey } from "./notice-group-tracker.ts";
 import { disposeRenderer } from "./renderer-disposal.js";
 import { retrySecondsLeft, retryWaitMessage } from "./retry-status-line.ts";
 import { taskDisplayText } from "./task-row.js";
@@ -83,9 +84,29 @@ export function renderChatSessionBody<TExtraEntry extends ChatTranscriptEntryLik
 	// Ctrl+O sets every block, including those a click expanded or collapsed. A view that takes Ctrl+O itself drops
 	// the clicks' choices on each press; a setting changed elsewhere drops them once it is seen to change.
 	const toolsExpanded = state.getChatRenderSettings?.()?.toolOutputExpanded === true;
+	state.liveChat.setNoticeDefaultExpanded(toolsExpanded);
 	if (state.expandedOverridesFor !== toolsExpanded) {
+		const hadPrevious = state.expandedOverridesFor !== undefined;
 		state.expandedOverridesFor = toolsExpanded;
 		dropExpandedOverrides(state);
+		if (hadPrevious) {
+			const seenGroups = new Set<object>();
+			for (const entry of state.transcript) {
+				if (
+					isChatMessageEntry(entry) &&
+					entry.kind === "custom" &&
+					entry.noticeGroupRole &&
+					entry.noticeGroupRole.kind !== "standalone" &&
+					!seenGroups.has(entry.noticeGroupRole.group)
+				) {
+					const { group } = entry.noticeGroupRole;
+					seenGroups.add(group);
+					group.groupExpanded = toolsExpanded;
+					if (!toolsExpanded) group.collapseEpoch += 1;
+					group.version += 1;
+				}
+			}
+		}
 	}
 	if (state.transcript.length > 0) {
 		components.push(state.transcriptComponent);
@@ -683,10 +704,17 @@ export function redrawKeptChatSessionEntry<TExtraEntry extends ChatTranscriptEnt
 	if (!isChatMessageEntry(entry)) return;
 	const row = component as Partial<{
 		setExpanded(expanded: boolean): void;
+		applyInitialExpanded(expanded: boolean): void;
+		setNoticeGroupRole(role: NoticeGroupRole): void;
 		setShowImages(show: boolean): void;
 		setImageWidthCells(width: number): void;
 		setOutputPad(outputPad: number): void;
 	}>;
+	if (entry.kind === "custom" && entry.noticeGroupRole) {
+		row.setNoticeGroupRole?.(entry.noticeGroupRole);
+		row.applyInitialExpanded?.(drawnExpanded(state, entry));
+		return;
+	}
 	row.setExpanded?.(drawnExpanded(state, entry));
 	if (entry.kind !== "tool") return;
 	const options = chatMessageRenderOptions(state, false);
@@ -710,7 +738,13 @@ export function transcriptCacheKey<TExtraEntry extends ChatTranscriptEntryLike>(
 	const message = isChatMessageEntry(entry) ? entry : undefined;
 	const streaming =
 		message !== undefined && state.liveChat.isStreamingAssistantEntry(message) && isChatSessionStreaming(state);
-	if (!streaming && (message === undefined || (message.kind !== "bashExecution" && message.kind !== "tool"))) {
+	if (
+		!streaming &&
+		(message === undefined ||
+			(message.kind !== "bashExecution" &&
+				message.kind !== "tool" &&
+				!(message.kind === "custom" && message.noticeGroupRole && message.noticeGroupRole.kind !== "standalone")))
+	) {
 		return replacedEntryKey(state, revision, message?.kind === "task" ? message : undefined);
 	}
 	return [
@@ -719,6 +753,10 @@ export function transcriptCacheKey<TExtraEntry extends ChatTranscriptEntryLike>(
 		streaming,
 		streaming && state.bodyViewport.getScrollFromBottom() === 0,
 		...(message === undefined ? [] : inPlaceKeyParts(message)),
+		message?.kind === "custom" &&
+			message.noticeGroupRole !== undefined &&
+			message.noticeGroupRole.kind !== "standalone" &&
+			drawnExpanded(state, entry),
 		message?.kind === "tool" && drawnApart(state, message),
 		message?.kind === "tool" && keptTaskActionOf(state, message),
 		...(message?.kind === "tool" ? imageHoldKeyParts(syncToolImageHold(state, message)) : []),
@@ -911,6 +949,9 @@ function chatRenderSettingsCacheKey<TExtraEntry extends ChatTranscriptEntryLike>
 
 /** The fields of an entry it updates in place: a local shell entry's output, a tool entry's start and group. */
 function inPlaceKeyParts(entry: ChatMessageEntry): readonly unknown[] {
+	if (entry.kind === "custom") {
+		return entry.noticeGroupRole ? [noticeGroupRoleKey(entry.noticeGroupRole)] : [];
+	}
 	if (entry.kind === "tool") {
 		return [
 			entry.argsComplete === true,

@@ -7,6 +7,12 @@ import { savedReadLines } from "../../core/storage/session/saved-read-summary.js
 import type { TaskId } from "../../core/tasks/contracts.js";
 import { reopenedCompletionName } from "../../core/tasks/reopened-completion.js";
 import { type KeptTaskAction, keptTaskId } from "../interactive/components/kept-task.ts";
+import {
+	isNoticeMemberExpanded,
+	type NoticeGroupRole,
+	renderNoticeGroupMemberRow,
+	renderNoticeGroupSummaryRow,
+} from "../interactive/components/notice-group-tracker.ts";
 import type { ToolGroupRole } from "../interactive/components/tool-block.ts";
 import type { ToolExecutionComponent } from "../interactive/components/tool-execution.ts";
 import {
@@ -16,7 +22,7 @@ import {
 	toolGroupRoleKey,
 } from "../interactive/components/tool-group-tracker.ts";
 import { registerImageHold, ToolImageHold } from "../interactive/components/tool-image-hold.ts";
-import { type RowRange, rowsFrom, sameRows } from "../interactive/components/transcript-block-clicks.ts";
+import { blockRows, type RowRange, rowsFrom, sameRows } from "../interactive/components/transcript-block-clicks.ts";
 import type { IsolatedInteractiveRuntime } from "./isolated-runtime.js";
 import type { InteractiveEngineCommand, InteractiveEngineMessage, JsonObject, JsonValue } from "./protocol.ts";
 import { RemoteFrameWidthClamp } from "./remote-frame-clamp.ts";
@@ -357,7 +363,12 @@ abstract class RemoteRenderer implements Component {
  * otherwise keeps its renderer alive in the engine for the rest of the session.
  */
 export function disposeRemoteRenderers(components: readonly Component[]): void {
-	for (const component of components) if (component instanceof RemoteRenderer) component.dispose();
+	for (const component of components) {
+		if (component instanceof RemoteRenderer) component.dispose();
+		else if ("disposeRemoteChildren" in component && typeof component.disposeRemoteChildren === "function") {
+			(component as { disposeRemoteChildren: () => void }).disposeRemoteChildren();
+		}
+	}
 }
 
 export class RemoteToolExecutionComponent extends RemoteRenderer {
@@ -568,27 +579,198 @@ export class RemoteCustomMessageComponent extends RemoteRenderer {
 	private readonly reopenedStopName?: string;
 	private contentDigest: string | undefined;
 	private outputPad: number;
+	private noticeGroupRole: NoticeGroupRole = { kind: "standalone" };
+	private memberExpanded = false;
+	private memberExpandedEpoch = 0;
+
 	constructor(
 		message: CustomMessage<unknown>,
 		runtime: IsolatedInteractiveRuntime,
 		requestRender: () => void,
 		outputPad = 1,
+		noticeGroupRole?: NoticeGroupRole,
 	) {
 		super(runtime, requestRender);
 		this.message = message;
 		this.reopenedStopName = reopenedCompletionName(message, isProxy);
 		this.outputPad = outputPad;
+		if (noticeGroupRole) this.noticeGroupRole = noticeGroupRole;
 	}
 
-	/**
-	 * A message expands on a click, as Ctrl+O expands it: the engine draws its card, and a card with nothing more to
-	 * show stays as it is.
-	 */
-	readonly expandsOnClick = true;
-	/** Every row of the card: the engine draws it after the blank row it leads with. */
+	get expandsOnClick(): boolean {
+		if (this.noticeGroupRole.kind === "hidden") return this.noticeGroupRole.group.groupExpanded;
+		return true;
+	}
+
+	getNoticeGroupRole(): NoticeGroupRole {
+		return this.noticeGroupRole;
+	}
+
+	setNoticeGroupRole(role: NoticeGroupRole): void {
+		const sameGroup =
+			this.noticeGroupRole.kind !== "standalone" &&
+			role.kind !== "standalone" &&
+			this.noticeGroupRole.group === role.group;
+		this.noticeGroupRole = role;
+		if (sameGroup) {
+			this.changed();
+			return;
+		}
+		if (role.kind !== "standalone") {
+			if (!role.group.groupExpanded) {
+				this.memberExpanded = false;
+			} else {
+				this.memberExpanded = this.expanded;
+				this.memberExpandedEpoch = role.group.collapseEpoch;
+			}
+		}
+		this.changed();
+	}
+
+	override isExpanded(): boolean {
+		if (this.noticeGroupRole.kind === "head") return this.noticeGroupRole.group.groupExpanded;
+		if (this.noticeGroupRole.kind === "hidden") {
+			return isNoticeMemberExpanded(this.noticeGroupRole, this.memberExpanded, this.memberExpandedEpoch);
+		}
+		return super.isExpanded();
+	}
+
+	applyInitialExpanded(expanded: boolean): void {
+		const role = this.noticeGroupRole;
+		if (role.kind === "standalone") {
+			super.setExpanded(expanded);
+			return;
+		}
+		const allowExpand = expanded && role.group.groupExpanded;
+		this.memberExpanded = allowExpand;
+		this.memberExpandedEpoch = role.group.collapseEpoch;
+		super.setExpanded(allowExpand);
+	}
+
+	override setExpanded(expanded: boolean): void {
+		const role = this.noticeGroupRole;
+		if (role.kind === "head") {
+			role.group.groupExpanded = expanded;
+			if (!expanded) role.group.collapseEpoch += 1;
+			role.group.version += 1;
+			this.memberExpanded = expanded;
+			this.memberExpandedEpoch = role.group.collapseEpoch;
+			super.setExpanded(expanded);
+			return;
+		}
+		if (role.kind === "hidden") {
+			const allowExpand = expanded && role.group.groupExpanded;
+			this.memberExpanded = allowExpand;
+			this.memberExpandedEpoch = role.group.collapseEpoch;
+			super.setExpanded(allowExpand);
+			return;
+		}
+		super.setExpanded(expanded);
+	}
+
 	clickArea(width: number): RowRange | undefined {
+		const role = this.noticeGroupRole;
+		if (role.kind === "head") return rowsFrom(1, this.render(width).length);
+		if (role.kind === "hidden") return rowsFrom(0, this.render(width).length);
 		return rowsFrom(1, this.render(width).length);
 	}
+
+	prepareRowClick(row: number, width: number): (() => boolean | undefined) | null | undefined {
+		const role = this.noticeGroupRole;
+		if (role.kind === "standalone") return undefined;
+		const landedVersion = role.group.version;
+		const landedExpanded = role.group.groupExpanded;
+		return () => {
+			if (this.noticeGroupRole !== role) return undefined;
+			if (role.group.version !== landedVersion || role.group.groupExpanded !== landedExpanded) return undefined;
+			return this.toggleClickAtRow(row, width);
+		};
+	}
+
+	toggleClickAtRow(row: number, _width: number): boolean | undefined {
+		const role = this.noticeGroupRole;
+		if (role.kind === "standalone") return undefined;
+		if (role.kind === "head") {
+			if (!role.group.groupExpanded) {
+				role.group.groupExpanded = true;
+				role.group.version += 1;
+				this.changed();
+				return true;
+			}
+			if (row <= 1) {
+				role.group.groupExpanded = false;
+				role.group.collapseEpoch += 1;
+				role.group.version += 1;
+				this.memberExpanded = false;
+				this.changed();
+				return false;
+			}
+			const next = !isNoticeMemberExpanded(role, this.memberExpanded, this.memberExpandedEpoch);
+			this.memberExpanded = next;
+			this.memberExpandedEpoch = role.group.collapseEpoch;
+			super.setExpanded(next);
+			return next;
+		}
+		if (!role.group.groupExpanded) return undefined;
+		const next = !isNoticeMemberExpanded(role, this.memberExpanded, this.memberExpandedEpoch);
+		this.memberExpanded = next;
+		this.memberExpandedEpoch = role.group.collapseEpoch;
+		super.setExpanded(next);
+		return next;
+	}
+
+	override render(width: number): string[] {
+		const role = this.noticeGroupRole;
+		if (role.kind === "standalone") return super.render(width);
+		if (role.kind === "hidden") {
+			if (!role.group.groupExpanded) return [];
+			if (!isNoticeMemberExpanded(role, this.memberExpanded, this.memberExpandedEpoch)) {
+				return blockRows(renderNoticeGroupMemberRow(role.member, width, this.outputPad, false));
+			}
+			const body = this.stripLeadingBlank(super.render(width));
+			return body.length > 0
+				? body
+				: blockRows(renderNoticeGroupMemberRow(role.member, width, this.outputPad, false));
+		}
+		if (!role.group.groupExpanded) {
+			return blockRows(["", ...renderNoticeGroupSummaryRow(role.group, width, this.outputPad, false)]);
+		}
+		const header = ["", ...renderNoticeGroupSummaryRow(role.group, width, this.outputPad, true)];
+		if (!isNoticeMemberExpanded(role, this.memberExpanded, this.memberExpandedEpoch)) {
+			return blockRows([...header, ...renderNoticeGroupMemberRow(role.member, width, this.outputPad, true)]);
+		}
+		const body = this.stripLeadingBlank(super.render(width));
+		return body.length > 0
+			? [...blockRows(header), ...body]
+			: blockRows([...header, ...renderNoticeGroupMemberRow(role.member, width, this.outputPad, true)]);
+	}
+
+	override renderOffscreen(width: number): string[] | undefined {
+		const role = this.noticeGroupRole;
+		if (role.kind === "standalone") return super.renderOffscreen(width);
+		if (role.kind === "hidden") {
+			if (!role.group.groupExpanded) return [];
+			if (!isNoticeMemberExpanded(role, this.memberExpanded, this.memberExpandedEpoch)) {
+				return blockRows(renderNoticeGroupMemberRow(role.member, width, this.outputPad, false));
+			}
+			const body = super.renderOffscreen(width);
+			return body === undefined ? undefined : this.stripLeadingBlank(body);
+		}
+		if (!role.group.groupExpanded) {
+			return blockRows(["", ...renderNoticeGroupSummaryRow(role.group, width, this.outputPad, false)]);
+		}
+		const header = ["", ...renderNoticeGroupSummaryRow(role.group, width, this.outputPad, true)];
+		if (!isNoticeMemberExpanded(role, this.memberExpanded, this.memberExpandedEpoch)) {
+			return blockRows([...header, ...renderNoticeGroupMemberRow(role.member, width, this.outputPad, true)]);
+		}
+		const body = super.renderOffscreen(width);
+		return body === undefined ? undefined : [...blockRows(header), ...this.stripLeadingBlank(body)];
+	}
+
+	private stripLeadingBlank(lines: string[]): string[] {
+		return lines.length > 0 && lines[0] === "" ? lines.slice(1) : lines;
+	}
+
 	setOutputPad(outputPad: number): void {
 		this.outputPad = outputPad;
 		this.changed();

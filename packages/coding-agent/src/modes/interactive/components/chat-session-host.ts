@@ -46,6 +46,7 @@ import {
 	dropExpandedOverrides,
 	entryExpands,
 	entryIsExpanded,
+	expandedOverride,
 	redrawKeptChatSessionEntry,
 	renderChatSessionBody,
 	renderChatSessionEditor,
@@ -98,7 +99,7 @@ import { TaskInspector } from "./task-inspector.js";
 import { renderTaskFooter } from "./task-list.js";
 import { pagedNotices } from "./task-transcript-notices.ts";
 import type { TaskTranscriptEnvironment } from "./task-transcript-page.ts";
-import { isClickedGroup } from "./transcript-block-clicks.ts";
+import { isClickedGroup, offerBlockRendererClick } from "./transcript-block-clicks.ts";
 import { type AgentTokenMeterSnapshot, type MeteredRunMessage, runInProgress } from "./working-run-meter.ts";
 
 export interface SavedPageHandle {
@@ -907,6 +908,14 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 		if (hit === undefined || hit.component !== state.transcriptComponent) return undefined;
 		const clicked = state.transcriptComponent.clickedEntries(hit.width, hit.row);
 		if (clicked === undefined) return undefined;
+		const offered = offerBlockRendererClick(
+			clicked.targetBlock,
+			hit.width,
+			clicked.bodyRow,
+			clicked.bodyHeight,
+			event,
+		);
+		if (offered) return offered;
 		// The entries are drawn again with the click's expansion.
 		const expandEntries = (entries: readonly ChatSessionHostEntry<TExtraEntry>[], expand: boolean) => {
 			for (const entry of entries) {
@@ -924,6 +933,64 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 		// fold or show.
 		const generation = state.expansionGeneration;
 		const target = transcriptEntryName(state, clicked.target);
+		const clickedBodyRow = clicked.bodyRow;
+		const headEntryNameOfGroup = (groupObj: object): string | undefined => {
+			for (const item of state.transcript) {
+				if (
+					isChatMessageEntry(item) &&
+					item.kind === "custom" &&
+					item.noticeGroupRole?.kind === "head" &&
+					item.noticeGroupRole.group === groupObj
+				) {
+					return transcriptEntryName(state, item);
+				}
+			}
+			return undefined;
+		};
+		const initialNoticeAction =
+			isChatMessageEntry(clicked.target) &&
+			clicked.target.kind === "custom" &&
+			clicked.target.noticeGroupRole &&
+			clicked.target.noticeGroupRole.kind !== "standalone"
+				? (() => {
+						const role = clicked.target.noticeGroupRole;
+						const { group } = role;
+						const headEntryName = headEntryNameOfGroup(group);
+						if (role.kind === "head") {
+							if (!group.groupExpanded) {
+								return {
+									kind: "expand-group" as const,
+									group,
+									roleKind: role.kind,
+									headEntryName,
+									collapseEpoch: group.collapseEpoch,
+								};
+							}
+							if (clickedBodyRow <= 1) {
+								return {
+									kind: "collapse-group" as const,
+									group,
+									roleKind: role.kind,
+									headEntryName,
+									collapseEpoch: group.collapseEpoch,
+								};
+							}
+						}
+						if (!group.groupExpanded) return null;
+						const sawExpanded =
+							expandedOverride(state, clicked.target) ??
+							state.getChatRenderSettings?.()?.toolOutputExpanded === true;
+						return {
+							kind: "toggle-member" as const,
+							group,
+							roleKind: role.kind,
+							headEntryName,
+							collapseEpoch: group.collapseEpoch,
+							sawExpanded,
+						};
+					})()
+				: undefined;
+		if (initialNoticeAction === null) return undefined;
 		return {
 			handled: true,
 			whenSingleClick: () => {
@@ -936,6 +1003,68 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 					return;
 				const entry = state.transcript.find((item) => transcriptEntryName(state, item) === target);
 				if (!entry) return;
+				if (initialNoticeAction !== undefined) {
+					if (
+						!isChatMessageEntry(entry) ||
+						entry.kind !== "custom" ||
+						!entry.noticeGroupRole ||
+						entry.noticeGroupRole.kind === "standalone"
+					)
+						return;
+					const role = entry.noticeGroupRole;
+					const { group } = role;
+					if (
+						group !== initialNoticeAction.group ||
+						role.kind !== initialNoticeAction.roleKind ||
+						group.collapseEpoch !== initialNoticeAction.collapseEpoch ||
+						headEntryNameOfGroup(group) !== initialNoticeAction.headEntryName
+					)
+						return;
+					if (initialNoticeAction.kind === "expand-group") {
+						if (group.groupExpanded) return;
+						group.groupExpanded = true;
+						group.version += 1;
+						const first = state.bodyViewport.firstVisibleRow();
+						if (state.bodyViewport.getScrollFromBottom() === 0 && first !== undefined) {
+							state.bodyViewport.scrollTo(first);
+						}
+						state.requestRender?.();
+						return;
+					}
+					if (initialNoticeAction.kind === "collapse-group") {
+						if (!group.groupExpanded) return;
+						group.groupExpanded = false;
+						group.collapseEpoch += 1;
+						group.version += 1;
+						for (const candidate of state.transcript) {
+							if (
+								isChatMessageEntry(candidate) &&
+								candidate.kind === "custom" &&
+								candidate.noticeGroupRole &&
+								candidate.noticeGroupRole.kind !== "standalone" &&
+								candidate.noticeGroupRole.group === group
+							) {
+								setExpandedOverride(state, candidate, false);
+								state.entryRevisions.set(candidate, (state.entryRevisions.get(candidate) ?? 0) + 1);
+							}
+						}
+						state.requestRender?.();
+						return;
+					}
+					if (!group.groupExpanded) return;
+					const currentExpanded =
+						expandedOverride(state, entry) ?? state.getChatRenderSettings?.()?.toolOutputExpanded === true;
+					if (currentExpanded !== initialNoticeAction.sawExpanded) return;
+					expandEntries([entry], !currentExpanded);
+					return;
+				}
+				if (
+					isChatMessageEntry(entry) &&
+					entry.kind === "custom" &&
+					entry.noticeGroupRole &&
+					entry.noticeGroupRole.kind !== "standalone"
+				)
+					return;
 				const width = state.bodyViewport.paintedContentWidth;
 				const group = state.transcriptComponent.currentClickGroup(width, entry);
 				const head = group?.entries[0];
@@ -952,6 +1081,23 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 	 */
 	toolOutputToggled(): void {
 		dropExpandedOverrides(this.state);
+		const expanded = this.state.getChatRenderSettings?.()?.toolOutputExpanded === true;
+		const seenGroups = new Set<object>();
+		for (const entry of this.state.transcript) {
+			if (
+				isChatMessageEntry(entry) &&
+				entry.kind === "custom" &&
+				entry.noticeGroupRole &&
+				entry.noticeGroupRole.kind !== "standalone" &&
+				!seenGroups.has(entry.noticeGroupRole.group)
+			) {
+				const { group } = entry.noticeGroupRole;
+				seenGroups.add(group);
+				group.groupExpanded = expanded;
+				if (!expanded) group.collapseEpoch += 1;
+				group.version += 1;
+			}
+		}
 		this.taskInspector?.toolOutputToggled();
 		this.invalidate();
 	}

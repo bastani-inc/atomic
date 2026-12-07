@@ -1,0 +1,3 @@
+### Changed
+
+- Consecutive routine background notices in the interactive terminal (completed tasks, subagent wakes and new-attempt notices, informational Intercom messages, and healthy task heartbeats) now fold into one collapsible summary line with per-kind counts and the latest headline, updated in place as more arrive and preserved on session reopen. Click the summary line to list each notice in arrival order and click any item for its full body, or press `Ctrl+O` (`app.tools.expand`) to toggle full expansion. Failed tasks, questions expecting a reply, delivery errors, interrupts, and needs-attention alerts stay visible as standalone blocks and break the group.

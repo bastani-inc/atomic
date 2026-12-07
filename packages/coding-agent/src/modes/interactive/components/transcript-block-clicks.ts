@@ -22,6 +22,26 @@ interface RendererClickTarget {
 	firstRow: number;
 }
 let rendererTargets: WeakMap<Component, RendererClickTarget> | undefined;
+export function offerBlockRendererClick(
+	block: ClickExpandableBlock,
+	width: number,
+	row: number,
+	height: number,
+	event: TuiMouseEvent,
+): ContainerMouseResult {
+	const nestedTarget = block.rendererClickTargetAtRow?.(row, width, height);
+	if (nestedTarget === null) return undefined;
+	const target = rendererTargets?.get(nestedTarget ? nestedTarget.component : block);
+	const targetRow = nestedTarget ? nestedTarget.row : row;
+	const targetHeight = nestedTarget ? nestedTarget.height : height;
+	if (!target || targetRow < target.firstRow) return undefined;
+	return target.container.handleMouse({
+		...event,
+		y: targetRow - target.top,
+		height: targetHeight - target.top,
+	});
+}
+
 export function setRendererClickTarget(block: Component, target?: RendererClickTarget): void {
 	if (target) {
 		rendererTargets ??= new WeakMap();
@@ -62,6 +82,12 @@ export interface ClickExpandableBlock extends Component {
 	 * to the expansion it had. Blocks drawn in place omit it: they are drawn in both states at once instead.
 	 */
 	expandByClick?(expanded: boolean, changed: () => void, width: number, signal?: AbortSignal): void;
+	prepareRowClick?(row: number, width: number): (() => boolean | undefined) | null | undefined;
+	rendererClickTargetAtRow?(
+		row: number,
+		width: number,
+		height: number,
+	): { readonly component: Component; readonly row: number; readonly height: number } | null | undefined;
 }
 
 export function isClickExpandableBlock(component: Component | undefined): component is ClickExpandableBlock {
@@ -234,39 +260,77 @@ export function observeClickExpansion(block: Component, observer: (expanded: boo
  * The blocks a click on row `row` of `container`, drawn at `width`, expands or collapses: among its children or, for a
  * child that is a plain container of blocks, among that child's children.
  */
+interface ResolvedClickUnit {
+	readonly blocks: () => readonly ClickExpandableBlock[] | undefined;
+	readonly rowAction?: () => boolean | undefined;
+}
+
+function isResolvedClickUnit(value: ResolvedClickUnit | ContainerMouseResult): value is ResolvedClickUnit {
+	return value !== undefined && "blocks" in value && typeof value.blocks === "function";
+}
+
 function clickUnitAt(
 	container: Container,
 	width: number,
 	row: number,
 	event: TuiMouseEvent,
 	offer?: (container: Container, event: TuiMouseEvent) => ContainerMouseResult,
-): (() => readonly ClickExpandableBlock[] | undefined) | ContainerMouseResult {
+): ResolvedClickUnit | ContainerMouseResult {
 	const hit = container.childAtRow(width, row);
 	if (!hit || !container.children.includes(hit.component)) return undefined;
 	if (isClickExpandableBlock(hit.component)) {
 		let area: RowRange | undefined;
-		const target = offer && rendererTargets?.get(hit.component);
-		if (offer && target && hit.row >= target.firstRow) {
-			// Tool headers were always measured before dispatch; message and entry controls saw the existing layout.
-			if (target.top > 0) {
+		const nestedTarget = offer ? hit.component.rendererClickTargetAtRow?.(hit.row, width, hit.height) : undefined;
+		const target =
+			offer && nestedTarget !== null
+				? rendererTargets?.get(nestedTarget ? nestedTarget.component : hit.component)
+				: undefined;
+		const targetRow = nestedTarget ? nestedTarget.row : hit.row;
+		const targetHeight = nestedTarget ? nestedTarget.height : hit.height;
+		if (offer && target && targetRow >= target.firstRow) {
+			if (!nestedTarget && target.top > 0) {
 				area = hit.component.clickArea(width);
 				if (!area || hit.row < area.start || hit.row >= area.end) return undefined;
 			}
 			const result = offer(target.container, {
 				...event,
-				y: hit.row - target.top,
-				height: hit.height - target.top,
+				y: targetRow - target.top,
+				height: targetHeight - target.top,
 			});
 			if (result) return result;
 		}
 		area ??= hit.component.clickArea(width);
 		if (!area || hit.row < area.start || hit.row >= area.end) return undefined;
-		return () => clickUnit(container.children, container.children.indexOf(hit.component));
+		const clickedComponent = hit.component;
+		const clickedRow = hit.row;
+		const prepared = clickedComponent.prepareRowClick?.(clickedRow, width);
+		if (prepared === null) return undefined;
+		return {
+			blocks: () => clickUnit(container.children, container.children.indexOf(clickedComponent)),
+			...(prepared !== undefined
+				? {
+						rowAction: () => {
+							if (!container.children.includes(clickedComponent)) return undefined;
+							const result = prepared();
+							if (result !== undefined) clickExpansionObservers.get(clickedComponent)?.(result);
+							return result;
+						},
+					}
+				: {}),
+		};
 	}
 	const nested = hit.component as Container;
 	if (!nested.children || !nested.childAtRow) return undefined;
 	const unit = clickUnitAt(nested, width, hit.row, event, offer);
-	return typeof unit === "function" ? () => (container.children.includes(nested) ? unit() : undefined) : unit;
+	if (!isResolvedClickUnit(unit)) return unit;
+	return {
+		blocks: () => (container.children.includes(nested) ? unit.blocks() : undefined),
+		...(unit.rowAction !== undefined
+			? {
+					rowAction: () => (container.children.includes(nested) ? unit.rowAction?.() : undefined),
+				}
+			: {}),
+	};
 }
 
 // A global expansion supersedes only transcript toggles, not other controls' single-click actions.
@@ -302,15 +366,20 @@ export function handleTranscriptBlockClick(
 	if (signal.aborted) return undefined;
 	// The click names its blocks where it lands; it toggles them once it settles, so each single click toggles once.
 	const unit = clickUnitAt(container, event.width, event.y, event, offerRendererClick);
-	if (typeof unit !== "function") return unit;
+	if (!isResolvedClickUnit(unit)) return unit;
 	return {
 		handled: true,
 		whenSingleClick: () => {
 			if (signal.aborted) return;
-			const blocks = unit();
+			if (unit.rowAction !== undefined) {
+				const toggled = unit.rowAction();
+				if (toggled !== undefined) onToggled?.(toggled);
+				return;
+			}
 			const width = currentWidth();
-			if (blocks && width !== undefined)
-				toggleClickedBlocks(blocks, width, (expanded) => onToggled?.(expanded), signal);
+			if (width === undefined) return;
+			const blocks = unit.blocks();
+			if (blocks) toggleClickedBlocks(blocks, width, (expanded) => onToggled?.(expanded), signal);
 		},
 		target: {
 			component: owner,

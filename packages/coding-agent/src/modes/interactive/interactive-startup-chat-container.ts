@@ -4,6 +4,7 @@ import type { MessageRenderer } from "../../core/extensions/types.ts";
 import { markLifecycleTiming } from "../../core/lifecycle-timings.ts";
 import { disposeRemoteRenderers } from "../interactive-engine/remote-renderer.ts";
 import { CustomMessageComponent } from "./components/custom-message.ts";
+import { NoticeGroupComponent } from "./components/notice-group-component.ts";
 import { type ContainerMouseResult, handleTranscriptBlockClick } from "./components/transcript-block-clicks.ts";
 import type { Component, Container } from "./interactive-mode-deps.ts";
 
@@ -68,6 +69,7 @@ export class StartupChatContainer extends WindowedContainer {
 	private renderedWidth?: number;
 	private counted: { children: Component[]; length: number; count: number } | undefined;
 	private readonly customMessagesByType = new Map<string, Set<CustomMessageComponent>>();
+	private readonly noticeGroups = new Set<NoticeGroupComponent>();
 	private readonly isCounted: (child: Component) => boolean;
 	private readonly transcriptView: () => ScrollView | undefined;
 
@@ -118,6 +120,10 @@ export class StartupChatContainer extends WindowedContainer {
 	}
 
 	private indexCustomMessage(component: Component): void {
+		if (component instanceof NoticeGroupComponent) {
+			this.noticeGroups.add(component);
+			return;
+		}
 		if (!(component instanceof CustomMessageComponent)) return;
 		let bucket = this.customMessagesByType.get(component.customType);
 		if (!bucket) {
@@ -128,6 +134,10 @@ export class StartupChatContainer extends WindowedContainer {
 	}
 
 	private unindexCustomMessage(component: Component): void {
+		if (component instanceof NoticeGroupComponent) {
+			this.noticeGroups.delete(component);
+			return;
+		}
 		if (!(component instanceof CustomMessageComponent)) return;
 		const bucket = this.customMessagesByType.get(component.customType);
 		if (!bucket) return;
@@ -139,7 +149,7 @@ export class StartupChatContainer extends WindowedContainer {
 		types: ReadonlySet<string>,
 		getRenderer: (customType: string) => MessageRenderer | undefined,
 	): boolean {
-		if (types.size === 0 || this.customMessagesByType.size === 0) return false;
+		if (types.size === 0 || (this.customMessagesByType.size === 0 && this.noticeGroups.size === 0)) return false;
 		let changed = false;
 		for (const customType of types) {
 			const bucket = this.customMessagesByType.get(customType);
@@ -149,7 +159,24 @@ export class StartupChatContainer extends WindowedContainer {
 				if (component.setCustomRenderer(renderer)) changed = true;
 			}
 		}
+		for (const group of this.noticeGroups) {
+			if (group.refreshCustomMessageRenderers(types, getRenderer)) changed = true;
+		}
 		return changed;
+	}
+
+	replaceChild(previous: Component, next: Component): boolean {
+		const index = this.children.lastIndexOf(previous);
+		if (index === -1) return false;
+		const counted = this.current();
+		this.children[index] = next;
+		this.unindexCustomMessage(previous);
+		this.indexCustomMessage(next);
+		if (counted) {
+			const delta = (this.isCounted(next) ? 1 : 0) - (this.isCounted(previous) ? 1 : 0);
+			this.recount(counted, delta);
+		}
+		return true;
 	}
 
 	override addChild(component: Component): void {
@@ -212,6 +239,7 @@ export class StartupChatContainer extends WindowedContainer {
 		this.cancelChatRecordPaint();
 		disposeRemoteRenderers(this.children);
 		this.customMessagesByType.clear();
+		this.noticeGroups.clear();
 		super.clear();
 		this.counted = { children: this.children, length: 0, count: 0 };
 	}

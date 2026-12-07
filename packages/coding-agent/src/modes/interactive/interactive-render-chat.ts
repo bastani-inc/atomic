@@ -64,6 +64,14 @@ import { CustomEntryComponent } from "./components/custom-entry.ts";
 import type { NewMessageCounter } from "./components/jump-to-latest.ts";
 import { createMarkdownTransform } from "./components/markdown-transform.ts";
 import { createMermaidMarkdownTransformer } from "./components/mermaid.ts";
+import { NoticeGroupComponent } from "./components/notice-group-component.ts";
+import {
+	classifyBurstNotice,
+	type NoticeGroupMemberSummary,
+	type NoticeGroupRole,
+	type NoticeGroupState,
+	NoticeGroupTracker,
+} from "./components/notice-group-tracker.ts";
 import { ThemedText } from "./components/themed-text.js";
 import type { ToolGroupRole } from "./components/tool-block.ts";
 import {
@@ -301,6 +309,102 @@ function hasRowsSinceLastMember(
 	return true;
 }
 
+interface MainNoticeGrouping {
+	readonly tracker: NoticeGroupTracker;
+	lastChild: Component | undefined;
+	pendingFirst: { readonly component: Component; readonly summary: NoticeGroupMemberSummary } | undefined;
+	activeGroupComponent: NoticeGroupComponent | undefined;
+}
+
+const mainNoticeGroupings = new WeakMap<InteractiveModeBase, MainNoticeGrouping>();
+const mountedNoticeGroups = new WeakMap<NoticeGroupState, NoticeGroupComponent>();
+
+function mainNoticeGrouping(mode: InteractiveModeBase): MainNoticeGrouping {
+	let grouping = mainNoticeGroupings.get(mode);
+	if (grouping === undefined) {
+		grouping = {
+			tracker: new NoticeGroupTracker({ getDefaultExpanded: () => mode.toolOutputExpanded }),
+			lastChild: undefined,
+			pendingFirst: undefined,
+			activeGroupComponent: undefined,
+		};
+		mainNoticeGroupings.set(mode, grouping);
+	}
+	return grouping;
+}
+
+export function resetMainNoticeGroup(mode: InteractiveModeBase): void {
+	const grouping = mainNoticeGrouping(mode);
+	grouping.tracker.reset();
+	grouping.tracker.setDefaultExpanded(mode.toolOutputExpanded);
+	grouping.lastChild = undefined;
+	grouping.pendingFirst = undefined;
+	grouping.activeGroupComponent = undefined;
+}
+
+export function setMainNoticeDefaultExpanded(mode: InteractiveModeBase, expanded: boolean): void {
+	mainNoticeGrouping(mode).tracker.setDefaultExpanded(expanded);
+}
+
+function tailChildBeforeAnchor(
+	container: Component & { children: Component[] },
+	streamingAnchor: Component | undefined,
+): Component | undefined {
+	const children = container.children;
+	if (children.length === 0) return undefined;
+	if (streamingAnchor !== undefined) {
+		const anchorIndex = children.lastIndexOf(streamingAnchor);
+		if (anchorIndex >= 0) return anchorIndex > 0 ? children[anchorIndex - 1] : undefined;
+	}
+	return children[children.length - 1];
+}
+
+function replaceChildInContainer(container: Container, previous: Component, next: Component): boolean {
+	if (container instanceof StartupChatContainer) return container.replaceChild(previous, next);
+	const index = container.children.lastIndexOf(previous);
+	if (index === -1) return false;
+	container.children[index] = next;
+	return true;
+}
+
+function mountGroupedNoticeEntry(
+	mode: InteractiveModeBase,
+	entry: Extract<ChatMessageEntry, { kind: "custom" }>,
+	prepend = false,
+): Component | undefined {
+	const role = entry.noticeGroupRole;
+	if (!role || role.kind === "standalone") return undefined;
+	const inner = renderChatMessageEntry({ ...entry, noticeGroupRole: undefined }, mode.chatMessageRenderOptions());
+	let groupComp = mountedNoticeGroups.get(role.group);
+	if (!groupComp) {
+		groupComp = new NoticeGroupComponent(
+			role.group,
+			[],
+			mode.outputPad,
+			() => mode.ui.requestRender(),
+			mode.toolOutputExpanded,
+		);
+		mountedNoticeGroups.set(role.group, groupComp);
+	}
+	if (prepend) groupComp.prependMember(inner, role.member);
+	else groupComp.appendMember(inner, role.member);
+	if (role.kind === "head") {
+		carryRowSource(entry, groupComp);
+		messageComponents.add(groupComp);
+		addChatTranscriptEntry(mode.chatContainer, groupComp, entry.role);
+	}
+	return groupComp;
+}
+
+function isHiddenNoticeStep(step: TranscriptStep | undefined): boolean {
+	return (
+		step !== undefined &&
+		step.kind === "entry" &&
+		step.entry.kind === "custom" &&
+		step.entry.noticeGroupRole?.kind === "hidden"
+	);
+}
+
 export function breakMainToolGroup(mode: InteractiveModeBase): void {
 	const grouping = mainToolGrouping(mode);
 	grouping.tracker.break();
@@ -365,6 +469,7 @@ function renderGroupedChatEntries(
 	onEntry: (entry: ChatMessageEntry, component: Component) => void,
 ): void {
 	const grouping = mainToolGrouping(mode);
+	const noticeGrouping = mainNoticeGrouping(mode);
 	for (const entry of entries) {
 		if (entry.kind === "tool" && entry.isPartial !== false) {
 			const startedAt = grouping.starts.get(entry.toolCallId);
@@ -377,10 +482,31 @@ function renderGroupedChatEntries(
 		if (entry.kind === "assistant")
 			grouping.carriedBreak = assistantCallBreaks(entry.message.content, grouping.carriedBreak).trailing;
 		else if (entry.kind !== "tool") grouping.carriedBreak = false;
-		const component = mode.addRenderedChatEntry(entry);
+		const groupedNotice = entry.kind === "custom" ? mountGroupedNoticeEntry(mode, entry) : undefined;
+		const component = groupedNotice ?? mode.addRenderedChatEntry(entry);
 		if (entry.kind === "tool" && isGroupedToolComponent(component)) {
 			grouping.tracker.bind(entry.toolCallId, groupedRowSink(component, entry), component);
 			grouping.lastMember = component;
+		}
+		if (groupedNotice instanceof NoticeGroupComponent) {
+			noticeGrouping.activeGroupComponent = groupedNotice;
+			noticeGrouping.pendingFirst = undefined;
+			noticeGrouping.lastChild = groupedNotice;
+		} else if (entry.kind === "custom") {
+			const classification = classifyBurstNotice(entry.message);
+			if (classification.kind === "groupable") {
+				noticeGrouping.pendingFirst = { component, summary: classification.summary };
+				noticeGrouping.activeGroupComponent = undefined;
+				noticeGrouping.lastChild = component;
+			} else {
+				noticeGrouping.pendingFirst = undefined;
+				noticeGrouping.activeGroupComponent = undefined;
+				noticeGrouping.lastChild = undefined;
+			}
+		} else {
+			noticeGrouping.pendingFirst = undefined;
+			noticeGrouping.activeGroupComponent = undefined;
+			noticeGrouping.lastChild = undefined;
 		}
 		onEntry(entry, component);
 	}
@@ -1190,10 +1316,70 @@ InteractiveModeBase.prototype.addMessageToChat = function (
 									requestRender: () => this.ui.requestRender(),
 								},
 							);
-				component.setExpanded(this.toolOutputExpanded);
-				messageComponents.add(component);
-				noteRowSource(component, { message, part: 0 });
-				this.chatContainer.addChild(component);
+				const grouping = mainNoticeGrouping(this);
+				const prev = tailChildBeforeAnchor(this.chatContainer, this.streamingComponent);
+				if (grouping.lastChild !== undefined && prev !== grouping.lastChild) {
+					grouping.tracker.break();
+					grouping.pendingFirst = undefined;
+					grouping.activeGroupComponent = undefined;
+					grouping.lastChild = undefined;
+				}
+				grouping.tracker.setDefaultExpanded(this.toolOutputExpanded);
+				const assigned: { role: NoticeGroupRole } = { role: { kind: "standalone" } };
+				const classification = grouping.tracker.append(
+					message,
+					(role) => {
+						assigned.role = role;
+					},
+					component,
+				);
+				const assignedRole = assigned.role;
+				if (assignedRole.kind === "hidden") {
+					if (grouping.activeGroupComponent && grouping.activeGroupComponent.group === assignedRole.group) {
+						grouping.activeGroupComponent.appendMember(component, assignedRole.member);
+					} else if (grouping.pendingFirst) {
+						const first = grouping.pendingFirst;
+						const groupComp = new NoticeGroupComponent(
+							assignedRole.group,
+							[
+								{ component: first.component, summary: first.summary },
+								{ component, summary: assignedRole.member },
+							],
+							this.outputPad,
+							() => this.ui.requestRender(),
+							this.toolOutputExpanded,
+						);
+						mountedNoticeGroups.set(assignedRole.group, groupComp);
+						messageComponents.add(groupComp);
+						noteRowSource(groupComp, { message, part: 0 });
+						if (!replaceChildInContainer(this.chatContainer, first.component, groupComp)) {
+							this.chatContainer.addChild(groupComp);
+						}
+						grouping.activeGroupComponent = groupComp;
+						grouping.pendingFirst = undefined;
+						grouping.lastChild = groupComp;
+					} else {
+						component.setExpanded(this.toolOutputExpanded);
+						messageComponents.add(component);
+						noteRowSource(component, { message, part: 0 });
+						this.chatContainer.addChild(component);
+						grouping.lastChild = component;
+					}
+				} else {
+					component.setExpanded(this.toolOutputExpanded);
+					messageComponents.add(component);
+					noteRowSource(component, { message, part: 0 });
+					this.chatContainer.addChild(component);
+					if (classification.kind === "groupable") {
+						grouping.pendingFirst = { component, summary: classification.summary };
+						grouping.activeGroupComponent = undefined;
+						grouping.lastChild = component;
+					} else {
+						grouping.pendingFirst = undefined;
+						grouping.activeGroupComponent = undefined;
+						grouping.lastChild = undefined;
+					}
+				}
 			}
 			break;
 		}
@@ -1303,7 +1489,11 @@ InteractiveModeBase.prototype.renderSessionContext = function (
 
 	const grouping = mainToolGrouping(this);
 	resetMainToolGroup(this);
-	const entries = chatEntriesFromAgentMessages(sessionContext.messages, undefined, { tracker: grouping.tracker });
+	resetMainNoticeGroup(this);
+	const entries = chatEntriesFromAgentMessages(sessionContext.messages, undefined, {
+		tracker: grouping.tracker,
+		noticeTracker: mainNoticeGrouping(this).tracker,
+	});
 	renderGroupedChatEntries(this, entries, (entry, component) => {
 		if (entry.kind === "tool" && entry.isPartial !== false && component instanceof ToolExecutionComponent) {
 			this.pendingTools.set(entry.toolCallId, component);
@@ -1522,7 +1712,14 @@ function planTranscript(
 					carriedBreak: false,
 				}
 			: mainToolGrouping(mode));
-	if (!options.saved && !options.localGrouping) resetMainToolGroup(mode);
+	if (!options.saved && !options.localGrouping) {
+		resetMainToolGroup(mode);
+		resetMainNoticeGroup(mode);
+	}
+	const noticeTracker =
+		options.saved || options.localGrouping
+			? new NoticeGroupTracker({ defaultExpanded: mode.toolOutputExpanded })
+			: mainNoticeGrouping(mode).tracker;
 	let messageBuffer: AgentMessage[] = [];
 	const sources = layout ? ([] as string[]) : undefined;
 	const messageMeta = new Map<AgentMessage, PersistedMessageMeta>();
@@ -1562,6 +1759,7 @@ function planTranscript(
 		let source = 0;
 		const entries = chatEntriesFromAgentMessages(messageBuffer, messageMeta, {
 			tracker: grouping.tracker,
+			noticeTracker,
 			...(saved && messageSeq
 				? {
 						onSourceRow: (e: ChatMessageEntry, message: AgentMessage, block: number) =>
@@ -1606,6 +1804,7 @@ function planTranscript(
 			const seq = options.saved ? options.saved.seqs.get(entry) : mode.sessionManager?.getEntrySeq?.(entry.id);
 			if (seq !== undefined) noteSavedSeq(entry, seq);
 			flushMessages();
+			noticeTracker.break();
 			if (options.saved) options.saved.owners.set(entry, `${options.saved.seqs.get(entry)}:entry`);
 			steps.push({ kind: "custom", entry });
 			layout?.bind(entry.id, entry);
@@ -1640,6 +1839,7 @@ function planTranscript(
 			messageBuffer.push(...messages);
 			if ((entry.type === "compaction" || entry.type === "branch_summary") && entry.usage) {
 				flushMessages();
+				noticeTracker.break();
 				const suppressedLiveBoundary =
 					entry.type === "compaction" &&
 					options.suppressCompactionBoundary !== undefined &&
@@ -1686,7 +1886,13 @@ function adoptStep(mode: InteractiveModeBase, step: TranscriptStep): Component |
 	return component;
 }
 
-function addTranscriptStep(mode: InteractiveModeBase, step: TranscriptStep, latest = true, saved = false): void {
+function addTranscriptStep(
+	mode: InteractiveModeBase,
+	step: TranscriptStep,
+	latest = true,
+	saved = false,
+	prepend = false,
+): void {
 	const adopted = saved ? undefined : adoptStep(mode, step);
 	if (step.kind === "custom") {
 		if (!adopted) {
@@ -1704,11 +1910,36 @@ function addTranscriptStep(mode: InteractiveModeBase, step: TranscriptStep, late
 	const { entry } = step;
 	const kept = saved || adopted ? undefined : storedWidget(mode, widgetKey(entry));
 	if (kept) addChatTranscriptEntry(mode.chatContainer, kept, entry.role);
-	const component = adopted ?? kept ?? mode.addRenderedChatEntry(entry);
+	const groupedNotice =
+		!adopted && !kept && entry.kind === "custom" ? mountGroupedNoticeEntry(mode, entry, prepend) : undefined;
+	const component = adopted ?? kept ?? groupedNotice ?? mode.addRenderedChatEntry(entry);
 	if (!saved && entry.kind === "tool" && isGroupedToolComponent(component)) {
 		const grouping = mainToolGrouping(mode);
 		grouping.tracker.bind(entry.toolCallId, groupedRowSink(component, entry), component);
 		if (latest) grouping.lastMember = component;
+	}
+	if (!saved && latest) {
+		const noticeGrouping = mainNoticeGrouping(mode);
+		if (groupedNotice instanceof NoticeGroupComponent) {
+			noticeGrouping.activeGroupComponent = groupedNotice;
+			noticeGrouping.pendingFirst = undefined;
+			noticeGrouping.lastChild = groupedNotice;
+		} else if (entry.kind === "custom") {
+			const classification = classifyBurstNotice(entry.message);
+			if (classification.kind === "groupable") {
+				noticeGrouping.pendingFirst = { component, summary: classification.summary };
+				noticeGrouping.activeGroupComponent = undefined;
+				noticeGrouping.lastChild = component;
+			} else {
+				noticeGrouping.pendingFirst = undefined;
+				noticeGrouping.activeGroupComponent = undefined;
+				noticeGrouping.lastChild = undefined;
+			}
+		} else {
+			noticeGrouping.pendingFirst = undefined;
+			noticeGrouping.activeGroupComponent = undefined;
+			noticeGrouping.lastChild = undefined;
+		}
 	}
 	if (entry.kind === "assistant" && !adopted) addServiceTierWarnings(mode, entry.message);
 	if (step.notices && !adopted) paintReplyNotices(mode, step.notices);
@@ -1938,7 +2169,7 @@ function buildHistoryInSlices(
 				}
 				scratch.children = [preceding];
 				const step = pendingSteps[--remaining]!;
-				addTranscriptStep(mode, step, false);
+				addTranscriptStep(mode, step, false, false, true);
 				layout?.deref()?.paint(step.kind === "cost" ? step : step.entry, scratch, 1);
 				built.push(scratch.children.slice(1));
 				steps++;
@@ -2035,6 +2266,7 @@ InteractiveModeBase.prototype.renderSessionEntries = function (
 	if (mount && layout) retainChatRecords(mount, () => layout?.anchors() ?? []);
 	const initialTailSteps = parked?.keys.size ? PARKED_TAIL_STEPS : TAIL_STEPS;
 	let tailStart = this.ui.mode === "fullscreen" ? Math.max(0, steps.length - initialTailSteps) : 0;
+	while (tailStart > 0 && isHiddenNoticeStep(steps[tailStart])) tailStart -= 1;
 	if (parked?.keys.size) {
 		// The reader's kept rows are drawn now, in place, so the first frame shows them where they were.
 		const adopted = steps.findIndex((step) => {
@@ -2138,6 +2370,7 @@ function showNativeHistoryHint(mode: InteractiveModeBase): void {
 
 export function clearChatForRerender(mode: InteractiveModeBase): void {
 	releaseSavedChatHistory(mode);
+	resetMainNoticeGroup(mode);
 	const renderer = mode.ui as AltScreenMessageCounterHost;
 	if (mode.chatContainer.children.length > 0) {
 		renderer.newMessages?.observe(renderer.isFollowingOutput !== false, countChatMessages(mode.chatContainer));
