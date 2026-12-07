@@ -2133,12 +2133,16 @@ while True:
 		writeFileSync(join(deadTmp, "orphan.bdiff"), "stale");
 		writeFileSync(join(liveTmp, "active.bdiff"), "live");
 
-		// 1. snapshotHead recognizes the pending-save head, repairs chain.json, and reports saved:true!
+		// 1. snapshotHead recognizes the pending-save head and reports saved:true, without writing either marker: only a
+		// save or restore, which holds the worktree's lock, makes the pending marker the chain marker.
+		const chainBefore = readFileSync(join(stateDir, "chain.json"), "utf8");
+		const pendingBefore = readFileSync(join(stateDir, "pending-save.json"), "utf8");
 		const st = await snapshotHead({ cwd: mountA, chain: "crash-chain", snapshots, agentDir, env: {} });
 		assert.equal(st.saved, true);
 		if (!st.saved) throw new Error("unreachable");
 		assert.equal(st.generation, 1);
-		assert.equal(existsSync(join(stateDir, "pending-save.json")), false);
+		assert.equal(readFileSync(join(stateDir, "chain.json"), "utf8"), chainBefore);
+		assert.equal(readFileSync(join(stateDir, "pending-save.json"), "utf8"), pendingBefore);
 
 		// 2. Editing the worktree makes snapshotHead report saved:false before the next save!
 		writeImageBlock(initA.imagePath, 4096 * 3, 0x32);
@@ -2155,6 +2159,7 @@ while True:
 		assert.equal(saved2.saved, true);
 		if (!saved2.saved) throw new Error("unreachable");
 		assert.equal(saved2.generation, 2);
+		assert.equal(existsSync(join(stateDir, "pending-save.json")), false, "the save adopted the pending marker");
 		assert.equal(existsSync(deadTmp), false, "dead-PID stale temp dir must be swept");
 		assert.equal(existsSync(liveTmp), true, "live-PID temp dir must not be removed");
 

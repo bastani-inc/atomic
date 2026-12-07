@@ -100,6 +100,10 @@ const psMock = vi.hoisted(() => ({
 				unmountCalls: number;
 				onMounted?: (ctx: SnapshotMountContext) => void;
 				readOnlyAttachError?: (imagePath: string, folder: string) => Error;
+				/** Set once the restore mounted the image. */
+				mounted?: boolean;
+				/** What the read-only check before the mount shows: the files of the image the restore placed. */
+				placedImageFiles?: string;
 		  }
 		| undefined,
 	win32Receipts: new WeakMap<SnapshotMountContext, WindowsMountAttemptDelta>(),
@@ -129,8 +133,16 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 			expectedFile?: Parameters<typeof actual.attachImageReadOnly>[4],
 			windowsSession?: Parameters<typeof actual.attachImageReadOnly>[5],
 		) => {
-			if (psMock.win32Restore?.readOnlyAttachError !== undefined) {
-				throw psMock.win32Restore.readOnlyAttachError(imagePath, folder);
+			const sim = psMock.win32Restore;
+			if (sim !== undefined) {
+				// The stand-in images hold no file system, and a read-only check never reaches Windows (where it would find
+				// none and refuse). Before the mount it shows the placed image's files where a case names them, which the
+				// restore records, and reads nothing otherwise; the check a case makes fail is the one after the mount.
+				if (sim.mounted !== true && sim.placedImageFiles !== undefined) {
+					return { root: sim.placedImageFiles, detach: async () => {} };
+				}
+				if (sim.readOnlyAttachError === undefined) throw new Error("the stand-in image holds no file system");
+				throw sim.readOnlyAttachError(imagePath, folder);
 			}
 			return await actual.attachImageReadOnly(imagePath, format, folder, signal, expectedFile, windowsSession);
 		}) as typeof actual.attachImageReadOnly,
@@ -166,6 +178,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 						mkdirSync(mountContext.mountPoint, { recursive: true });
 						// Only count unmount calls AFTER mount runs (restore calls pre-install unmount before mount).
 						sim.unmountCalls = 0;
+						sim.mounted = true;
 						const stdout = sim.mountStdout(mountContext);
 						const delta = actual.parseWindowsMountAttemptDelta(stdout);
 						if (delta === undefined) {
@@ -1454,6 +1467,8 @@ describe("Windows leftover attached chain-image reclaim", () => {
 		psMock.win32Restore = {
 			mountStdout: () => ownedReceiptLine,
 			unmountCalls: 0,
+			// The empty folder the worktree mounts at, older than the restore: the restore records its listing.
+			placedImageFiles: wtF,
 			onMounted: (ctx) => {
 				writeFileSync(ctx.imagePath, Buffer.alloc(4096, 5));
 				truncateSync(ctx.imagePath, imageSizeBytes);

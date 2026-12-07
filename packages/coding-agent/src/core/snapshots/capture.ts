@@ -90,6 +90,7 @@ import {
 	assertMountHelperRecord,
 } from "./host-guards.js";
 import { LINUX_IMAGE_TOOLS, missingTools, missingToolsError } from "./host-tools.js";
+import { readListingBeforeMount, recordsListing, savedContentListing } from "./image-listing.js";
 import {
 	assertImageHostRoom,
 	assertMountHelperTarget,
@@ -134,11 +135,14 @@ import {
 } from "./image-platform.js";
 import {
 	assertConfinedImagePath,
+	chainMarkerPath,
 	clearPendingSaveMarker,
 	isPathConfinedUnder,
+	listingMarkerFields,
 	readChainMarker,
 	readPendingSaveMarker,
 	readRestoreMarker,
+	recordedListingOf,
 	registerMountBinding,
 	resolveWorktreeStateDir,
 	sweepStaleImageTempFiles,
@@ -209,9 +213,11 @@ import {
 	verifyAndCleanWindowsAttachedAccessPaths,
 } from "./windows-leftover-reclaim.js";
 import {
+	type RecordedListing,
 	readClock,
 	readListingAt,
 	readListingToRecord,
+	recordableListing,
 	waitOutChangeTimeMargin,
 	worktreeMatchesRecordedListing,
 } from "./worktree-changes.js";
@@ -2302,26 +2308,80 @@ export async function initSnapshotWorktreeInternal(
 		// The chain's disk identity goes into a staged copy, so the worktree's image path only ever holds a whole image.
 		const stagedImagePath = join(dirname(imagePath), `.atomic-clone-${await tempOwnerName()}-${randomUUID()}.tmp`);
 		const cloned = await cloneImageReflinkOrCopy(ensured.filePath, stagedImagePath, { mode: 0o600 });
+		// Only images Atomic's own controller attaches get the chain's disk identity and a recorded listing: a host's
+		// controller or mount helper owns its image bytes.
+		const builtInController =
+			(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper;
+		const initMarker: WorktreeChainMarker = {
+			version: 2,
+			worktreeId,
+			chain,
+			...(config.storage ? { storageUrl: config.storage } : {}),
+			generation: 0,
+			snapshotId: "",
+			manifestSha256: "",
+			baseId: base.baseId,
+			baseRawSha256: base.rawSha256,
+			imagePath,
+			mountPoint,
+			imageFormat: format,
+			imageBytes: base.imageBytes,
+			updatedAt: new Date().toISOString(),
+		};
+		// Before the image path holds the fresh copy, nothing may still describe the image it replaces: the chain marker,
+		// or a pending marker of a save that stopped before recording its generation. Otherwise an init that stops after
+		// the copy is in place (a failed mount, a crash) would leave a later save adopting that generation for the copy.
+		// The chain marker goes first: while the pending marker still names a listing, replacing the chain marker keeps
+		// it, so the pending marker can be put back whole if the copy never takes the image path. Until the pending marker
+		// is cleared, the image is still the one it describes.
+		const supersedeMarkers = async (): Promise<void> => {
+			await writeChainMarker(stateDir, initMarker);
+			await clearPendingSaveMarker(stateDir);
+		};
 		try {
-			// Only images Atomic's own controller attaches get the chain's disk identity: a host's controller or mount
-			// helper owns its image bytes.
-			const builtInController =
-				(options.mountController ?? options.snapshots?.mountController) === undefined && !config.mountHelper;
 			if (builtInController) {
 				await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format, chain, signal: options.signal });
 			}
 			// The image path never has another image replaced by surprise: one there (an earlier init, or a file that
 			// appeared meanwhile) is kept unless the caller forces a fresh copy of the base.
 			if (options.force === true) {
-				await renameNewFile(stagedImagePath, imagePath, options.signal);
+				const previousChain = await readChainMarker(stateDir).catch(() => undefined);
+				const previousPending = await readPendingSaveMarker(stateDir).catch(() => undefined);
+				await supersedeMarkers();
+				try {
+					await renameNewFile(stagedImagePath, imagePath, options.signal);
+				} catch (error) {
+					// While the copy is still at its staged name, the image path still holds the image it would have replaced,
+					// so that image's markers go back: its chain marker without its listing (the listing it named may be gone),
+					// and the pending marker a later save may still adopt.
+					if ((await lstat(stagedImagePath).catch(() => undefined))?.isFile() === true) {
+						// The pending marker goes back first, so replacing the chain marker keeps the listing it names.
+						if (previousPending !== undefined) {
+							await writePendingSaveMarker(stateDir, previousPending).catch(() => {});
+						}
+						if (previousChain !== undefined) {
+							const {
+								worktreeListingDigest: _digest,
+								worktreeListingFixedAt: _fixedAt,
+								...withoutListing
+							} = previousChain;
+							await writeChainMarker(stateDir, withoutListing).catch(() => {});
+						} else {
+							await unlink(chainMarkerPath(stateDir)).catch(() => {});
+						}
+					}
+					throw error;
+				}
 			} else if (
-				!(await publishNewFile(
+				await publishNewFile(
 					stagedImagePath,
 					imagePath,
 					options.signal,
 					snapshotOptionWords(callerSurface(options)).force,
-				))
+				)
 			) {
+				await supersedeMarkers();
+			} else {
 				throw new SnapshotError({
 					code: "chain-conflict",
 					message:
@@ -2336,7 +2396,14 @@ export async function initSnapshotWorktreeInternal(
 			throw error;
 		}
 		if (!usesMountHelper) await prepareMountFolder(controller, mountPoint);
-		const mountedAt = await readClock();
+		// With Atomic's own mount on macOS and Windows, the listing of the image as it is before the mount, which nothing
+		// writes (see image-listing.ts). Otherwise (Linux, or a host's controller) the listing is read from the worktree
+		// once the mount has fixed its content.
+		const readsSavedImage = builtInController && recordsListing(format);
+		const listingBeforeMount = readsSavedImage
+			? await readListingBeforeMount(imagePath, format, options.signal)
+			: undefined;
+		const mountedAt = readsSavedImage ? undefined : await readClock();
 		const initMountCtx: Parameters<typeof controller.mount>[0] = {
 			imagePath,
 			mountPoint,
@@ -2363,26 +2430,14 @@ export async function initSnapshotWorktreeInternal(
 		}
 		const imageStamp = await readBackingFileStamp(imagePath).catch(() => undefined);
 		// A helper's slot is the helper's: the host never walks it, so it keeps no listing of it.
-		const worktreeListingDigest = usesMountHelper
-			? undefined
-			: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
-
+		const mountedListing =
+			mountedAt === undefined || usesMountHelper
+				? listingBeforeMount
+				: await readListingToRecord(mountPoint, mountedAt, { signal: options.signal }).catch(() => undefined);
 		await writeChainMarker(stateDir, {
-			version: 2,
-			worktreeId,
-			chain,
-			...(config.storage ? { storageUrl: config.storage } : {}),
-			generation: 0,
-			snapshotId: "",
-			manifestSha256: "",
-			baseId: base.baseId,
-			baseRawSha256: base.rawSha256,
-			imagePath,
-			mountPoint,
-			imageFormat: format,
-			imageBytes: base.imageBytes,
+			...initMarker,
 			...(imageStamp ? { imageStamp } : {}),
-			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			...listingMarkerFields(mountedListing),
 			imageGeneration: 0,
 			updatedAt: new Date().toISOString(),
 		});
@@ -2535,7 +2590,8 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 			}
 			if (hasIsMounted) {
 				if (mounted === true) {
-					return (await worktreeMatchesRecordedListing(mountPoint, marker.worktreeListingDigest, {
+					return (await worktreeMatchesRecordedListing(mountPoint, recordedListingOf(marker), {
+						isMounted: controller.isMounted!.bind(controller),
 						signal: options.signal,
 					}))
 						? "unchanged"
@@ -2557,7 +2613,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 				}
 				return "changed";
 			}
-			return (await worktreeMatchesRecordedListing(mountPoint, marker.worktreeListingDigest, {
+			return (await worktreeMatchesRecordedListing(mountPoint, recordedListingOf(marker), {
 				signal: options.signal,
 			}))
 				? "unchanged"
@@ -2648,9 +2704,8 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 				pendingSave.snapshotId === headState.head.snapshotId &&
 				pendingSave.manifestSha256 === headState.head.manifestSha256
 			) {
-				// Crash recovery: our previous save's head CAS succeeded before chain.json was updated.
-				await writeChainMarker(stateDir, pendingSave).catch(() => {});
-				await clearPendingSaveMarker(stateDir).catch(() => {});
+				// Our previous save's head swap succeeded before chain.json was updated. The report goes by the pending
+				// marker; the next save or restore, which holds the worktree's lock, makes it the chain marker.
 				effectiveMarker = pendingSave;
 			}
 			const matchesHead =
@@ -3367,7 +3422,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				(usesBuiltInMount &&
 					marker.imageStamp !== undefined &&
 					(await linuxImageUnchangedSince(idleContext, marker.imageStamp))) ||
-				(await worktreeMatchesRecordedListing(mountPoint, marker.worktreeListingDigest, {
+				(await worktreeMatchesRecordedListing(mountPoint, recordedListingOf(marker), {
 					...(typeof controller.isMounted === "function"
 						? { isMounted: controller.isMounted.bind(controller) }
 						: {}),
@@ -3436,24 +3491,22 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// Atomic neither attaches it nor stops the host's writers, so such a release saves in full.
 		const checksIdleRelease =
 			releaseMount && usesBuiltInMount && (format === "apfs-sparseimage" || format === "vhdx-ntfs");
-		const idleCandidate =
+		const idleRecorded =
 			checksIdleRelease &&
 			headState &&
 			headManifest &&
 			!hasExplicitCheckpointHost &&
 			localMarker !== undefined &&
-			localMarker.worktreeListingDigest !== undefined &&
 			localMarker.chain === chain &&
 			localMarker.generation === headState.head.generation &&
 			localMarker.snapshotId === headState.head.snapshotId &&
 			resolve(localMarker.imagePath) === imagePath &&
 			headManifest.base.rawSha256 === baseRef.rawSha256
-				? {
-						digest: localMarker.worktreeListingDigest,
-						marker: localMarker,
-						head: headState.head,
-						manifest: headManifest,
-					}
+				? recordedListingOf(localMarker)
+				: undefined;
+		const idleCandidate =
+			idleRecorded !== undefined && localMarker !== undefined && headState && headManifest
+				? { recorded: idleRecorded, marker: localMarker, head: headState.head, manifest: headManifest }
 				: undefined;
 		// On Windows, PowerShell and its Storage module load while the release reads the files and detaches the worktree.
 		if (idleCandidate !== undefined && format === "vhdx-ntfs") {
@@ -3709,9 +3762,9 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				!config.mountHelper &&
 				!(typeof controller.isMounted === "function" ? await controller.isMounted(mountPoint) : false),
 		);
-		// The moment this save fixes the worktree's content, read before the pause or detach, so a write that
-		// races it only ever makes the next save run in full. Waiting out the margin first keeps every write
-		// the caller made before this save older than that moment.
+		// The moment this save fixes the worktree's content, read before the pause or detach: a listing holding an entry
+		// changed near it is not recorded (see recordableListing). Waiting out the margin first keeps every write the
+		// caller made before this save older than that moment.
 		let fixedAt: Awaited<ReturnType<typeof readClock>> | undefined;
 		if (!preMountedRawOnly) {
 			await waitOutChangeTimeMargin(started);
@@ -3729,7 +3782,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				? await readListingAt(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
 				: undefined;
 		const idleRelease =
-			idleCandidate !== undefined && listing?.digest === idleCandidate.digest
+			idleCandidate !== undefined && listing?.digest === idleCandidate.recorded.digest
 				? { ...idleCandidate, file: await readBackingFileStamp(imagePath).catch(() => undefined) }
 				: undefined;
 		if (idleRelease === undefined) {
@@ -3738,7 +3791,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		}
 		// A release whose files show nothing changed records the listing already recorded: the files the check below
 		// confirms, or, when a write lands first, a listing the next save finds stale and so runs in full.
-		const listingBeforeDetach = idleRelease !== undefined ? idleRelease.digest : listing?.toRecord;
+		const listingBeforeDetach = idleRelease !== undefined ? idleRelease.recorded : listing?.toRecord;
 		const headStore = store;
 		/** Whether the chain head is still the generation the release started from, and its base is still stored. */
 		const headAndBaseCurrent = async (head: NonNullable<typeof idleRelease>["head"]): Promise<boolean> => {
@@ -3831,6 +3884,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						strictCheckpoint: hasExplicitCheckpointHost,
 						allowDetach: options.reason === "release",
 						...(options.onDetached ? { onDetached: options.onDetached } : {}),
+						// The saved content's listing, read from the detached image, which nothing writes. Only macOS and
+						// Windows images Atomic mounts itself: a host's controller or mount helper owns its image, and Linux
+						// records no listing, so there the next save takes the full path.
+						...(usesBuiltInMount && recordsListing(format)
+							? { listingOf: savedContentListing(format, options.signal) }
+							: {}),
 						...(verifyWindowsRemountAccessPaths ? { afterMount: verifyWindowsRemountAccessPaths } : {}),
 					},
 					async (target) => {
@@ -3848,7 +3907,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 								shown = await detachedImageShowsListing(
 									imagePath,
 									format,
-									idleRelease.digest,
+									idleRelease.recorded,
 									idleRelease.file,
 									options.signal,
 									windowsCheck,
@@ -3983,13 +4042,27 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// pending save below.
 		const cleanImageStamp = quiescedOutcome.cleanImageStamp;
 		const liveStillMounted = quiescedOutcome.liveStillMounted;
-		// The listing of the worktree the snapshot was taken from, read now that it runs again and recorded
-		// with the generation; it reads only file metadata, so it runs while the diff is split and uploaded. A
-		// release that left it detached records the listing read before the detach.
-		const listingToRecord =
-			fixedAt !== undefined && liveStillMounted && !usesMountHelper
-				? readListingToRecord(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
-				: Promise.resolve(liveStillMounted ? undefined : listingBeforeDetach);
+		// The listing recorded with the generation. With Atomic's own mount on macOS and Windows, a save that detached the
+		// worktree to diff it and mounted it again records the listing of the content it saved, read from the detached
+		// image, which nothing writes (see withQuiescedImage). Otherwise (Linux, a host's controller, or a macOS or Windows
+		// save that diffed a copy of the image while the worktree was mounted: macOS's APFS clone of the mounted image,
+		// Windows' shadow copy of the drive holding the image, or a block clone of the detached image on ReFS or a Dev
+		// Drive, none of which a read of the worktree's files can attach beside it) the listing of the worktree the
+		// snapshot was taken from, read now that it runs again: recorded only
+		// when no entry in it changed since just before `fixedAt`, so it holds nothing written after the copy. It reads
+		// only file metadata, so it runs while the diff is split and uploaded. A release that left the worktree detached
+		// records the listing read just before the detach (see above).
+		const listingRead = "listing" in quiescedOutcome ? quiescedOutcome.listing : undefined;
+		const copiedWhileMounted = "checkpointCopy" in quiescedOutcome && quiescedOutcome.checkpointCopy === true;
+		const listingToRecord: Promise<RecordedListing | undefined> = !liveStillMounted
+			? Promise.resolve(listingBeforeDetach)
+			: fixedAt === undefined
+				? Promise.resolve(undefined)
+				: listingRead !== undefined
+					? recordableListing(listingRead, fixedAt).catch(() => undefined)
+					: (!(usesBuiltInMount && recordsListing(format)) || copiedWhileMounted) && !usesMountHelper
+						? readListingToRecord(mountPoint, fixedAt, { signal: options.signal }).catch(() => undefined)
+						: Promise.resolve(undefined);
 		// A mount helper's copy is read through its descriptor, which has no folder to probe for shared extents: changes
 		// are found by reading the image, which is the expected way here, not a fallback from a folder's limits.
 		const fallbackReason =
@@ -4080,12 +4153,15 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					});
 			if (baseAlive) {
 				if (localMarker) {
-					const worktreeListingDigest = await listingToRecord;
-					const { worktreeListingDigest: _previousListing, ...markerFields } = localMarker;
+					const {
+						worktreeListingDigest: _previousDigest,
+						worktreeListingFixedAt: _previousFixedAt,
+						...markerFields
+					} = localMarker;
 					await writeChainMarker(stateDir, {
 						...markerFields,
 						...(quiescedOutcome.cleanImageStamp ? { imageStamp: quiescedOutcome.cleanImageStamp } : {}),
-						...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+						...listingMarkerFields(await listingToRecord),
 						savedWhileMounted: liveStillMounted && !releaseMount,
 					});
 				}
@@ -4430,7 +4506,6 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		const expectedManifestSha256 = sha256Bytes(manifestBytes);
 		// Record pending save intent BEFORE head CAS so a crash or lost reply after CAS succeeds
 		// is recognized as this worktree's own write and repairs chain.json idempotently on restart.
-		const worktreeListingDigest = await listingToRecord;
 		await writePendingSaveMarker(stateDir, {
 			version: 2,
 			worktreeId,
@@ -4448,7 +4523,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			engine: created.engine,
 			lastRawBdiffSha256: rawBdiffSha256,
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
-			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			...listingMarkerFields(await listingToRecord),
 			...imageGenerationAfterSave(nextGenNumber),
 			savedWhileMounted: liveStillMounted && !releaseMount,
 			updatedAt: createdAt,
@@ -4600,7 +4675,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			engine: created.engine,
 			lastRawBdiffSha256: rawBdiffSha256,
 			...(cleanImageStamp ? { imageStamp: cleanImageStamp } : {}),
-			...(worktreeListingDigest ? { worktreeListingDigest } : {}),
+			...listingMarkerFields(await listingToRecord),
 			...imageGenerationAfterSave(nextGeneration),
 			savedWhileMounted: liveStillMounted && !releaseMount,
 			updatedAt: createdAt,

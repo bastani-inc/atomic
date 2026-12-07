@@ -113,6 +113,20 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 	};
 });
 
+// The stand-in images here hold no file system: on Windows, the read-only check of a restored image before its mount
+// finds no listing to record, as for an image Windows can't read.
+vi.mock("../../packages/coding-agent/src/core/snapshots/detached-image.js", async (importOriginal) => {
+	const actual =
+		await importOriginal<typeof import("../../packages/coding-agent/src/core/snapshots/detached-image.js")>();
+	return {
+		...actual,
+		readDetachedImageListing: (async (...args: Parameters<typeof actual.readDetachedImageListing>) =>
+			mockState.win32Mode
+				? undefined
+				: await actual.readDetachedImageListing(...args)) as typeof actual.readDetachedImageListing,
+	};
+});
+
 const elevatedWindows = process.platform === "win32" && spawnSync("net", ["session"], { stdio: "ignore" }).status === 0;
 const tempDirs: string[] = [];
 const cleanups: (() => Promise<void> | void)[] = [];

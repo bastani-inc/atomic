@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { afterEach, describe, test, vi } from "vitest";
 import {
 	CHANGE_TIME_MARGIN_MS,
+	readClock,
 	readWorktreeListing,
 	readWorktreeListingInProcess,
 	waitOutChangeTimeMargin,
@@ -88,6 +89,9 @@ describe("whether a worktree still has its recorded listing", () => {
 	test("is no for a worktree with no recorded listing, even where the worktree can't be read", async () => {
 		const missing = join(worktree(), "not-mounted");
 		assert.equal(await worktreeMatchesRecordedListing(missing, undefined), false);
-		assert.equal(await worktreeMatchesRecordedListing(missing, "not a digest"), false);
+		assert.equal(
+			await worktreeMatchesRecordedListing(missing, { digest: "not a digest", fixedAt: await readClock() }),
+			false,
+		);
 	});
 });

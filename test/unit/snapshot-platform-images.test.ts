@@ -41,6 +41,7 @@ import {
 	attachedDiskImages,
 	attachImageReadOnly,
 	type BuiltInCheckpointContext,
+	checkWindowsImageAttachmentState,
 	cloneImageReflinkOrCopy,
 	detachCopyCommand,
 	detachLeftoverReadOnlyCopy,
@@ -84,6 +85,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/worktree-changes.js", as
 	};
 });
 
+import { readListingBeforeMount } from "../../packages/coding-agent/src/core/snapshots/image-listing.js";
 import { chainVhdxIdentity, readVhdxIdentity } from "../../packages/coding-agent/src/core/snapshots/vhdx-identity.js";
 
 /**
@@ -1238,9 +1240,10 @@ describe("detaching a macOS worktree image", () => {
 				imageFormat: "apfs-sparseimage" as const,
 				imageBytes: 1024,
 				imageStamp,
-				worktreeListingDigest: "d".repeat(64),
 				updatedAt: new Date().toISOString(),
 			};
+			// The listing recorded for the image; the comparison itself is replaced below.
+			const recorded = { digest: "d".repeat(64), fixedAt: { wallMs: Date.now(), monotonicMs: 0, bootId: "test" } };
 			const cases = [
 				{ name: "attached and detached", attach: "exit 0", detach: "exit 0", calls: ["detach"], untouched: true },
 				{
@@ -1277,7 +1280,7 @@ describe("detaching a macOS worktree image", () => {
 						const checked = detachedImageShowsListing(
 							imagePath,
 							"apfs-sparseimage",
-							marker.worktreeListingDigest,
+							recorded,
 							marker.imageStamp,
 							undefined,
 						);
@@ -1315,7 +1318,7 @@ describe("detaching a macOS worktree image", () => {
 					await detachedImageShowsListing(
 						imagePath,
 						"apfs-sparseimage",
-						marker.worktreeListingDigest,
+						recorded,
 						{ ...marker.imageStamp, ino: String(BigInt(marker.imageStamp.ino) + 1n) },
 						undefined,
 					),
@@ -1332,13 +1335,7 @@ describe("detaching a macOS worktree image", () => {
 				{ hdiutil: `[ "$*" = info ] && exit 0; echo "$*" >> "${calls}"; exit 0` },
 				async () => {
 					await assert.rejects(
-						detachedImageShowsListing(
-							imagePath,
-							"apfs-sparseimage",
-							marker.worktreeListingDigest,
-							marker.imageStamp,
-							stopped.signal,
-						),
+						detachedImageShowsListing(imagePath, "apfs-sparseimage", recorded, marker.imageStamp, stopped.signal),
 						/caller stopped/u,
 					);
 				},
@@ -1356,13 +1353,7 @@ describe("detaching a macOS worktree image", () => {
 				async () => {
 					setTimeout(() => midway.abort(new Error("caller stopped midway")), 300);
 					await assert.rejects(
-						detachedImageShowsListing(
-							imagePath,
-							"apfs-sparseimage",
-							marker.worktreeListingDigest,
-							marker.imageStamp,
-							midway.signal,
-						),
+						detachedImageShowsListing(imagePath, "apfs-sparseimage", recorded, marker.imageStamp, midway.signal),
 						/caller stopped midway/u,
 					);
 				},
@@ -1375,16 +1366,32 @@ describe("detaching a macOS worktree image", () => {
 			// Only Linux attaches a Linux image (read-only loop mount, tested on real images in the loopback XFS job).
 			if (process.platform !== "linux") {
 				assert.equal(
-					await detachedImageShowsListing(
-						imagePath,
-						"xfs-raw",
-						marker.worktreeListingDigest,
-						marker.imageStamp,
-						undefined,
-					),
+					await detachedImageShowsListing(imagePath, "xfs-raw", recorded, marker.imageStamp, undefined),
 					undefined,
 				);
 			}
+		},
+	);
+
+	test.skipIf(process.platform === "win32")(
+		"a wake reads its image's files attached read-only before the mount, and stops when the detach isn't confirmed",
+		async () => {
+			const root = makeTempDir("atomic-macos-before-mount-");
+			const imagePath = join(root, "images", "worktree.sparseimage");
+			mkdirSync(join(root, "images"));
+			writeFileSync(imagePath, "image");
+			const read = (detach: string) =>
+				withFakeTools(root, { hdiutil: `if [ "$1" = detach ]; then ${detach}; fi; exit 0` }, async () => {
+					await readListingBeforeMount(imagePath, "apfs-sparseimage");
+				});
+			await read("exit 0");
+			assert.deepEqual(readdirSync(join(root, "images")), ["worktree.sparseimage"]);
+			await assert.rejects(read("exit 7"), /couldn't detach it again/u);
+			assert.equal(
+				readdirSync(join(root, "images")).filter((name) => name.startsWith(".atomic-image-check-")).length,
+				1,
+				"the folder it may still be attached at stays",
+			);
 		},
 	);
 
@@ -1683,6 +1690,107 @@ describe("worktree images on Windows", () => {
 	);
 
 	test.skipIf(!isElevatedWindows())(
+		"whether an image is attached anywhere is asked of Windows' own PowerShell, never a powershell.exe on PATH",
+		{ timeout: 300_000 },
+		async () => {
+			const root = makeTempDir("atomic-windows-attached-probe-");
+			const snapshots = snapshotSettings(root);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const env = {};
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes: snapshots.imageSizeBytes,
+				envHash: "sha256:attached-probe-windows-test",
+				snapshots,
+				agentDir,
+				env,
+			});
+			const worktree = join(root, "worktree");
+			const init = await initSnapshotWorktree({
+				cwd: worktree,
+				baseId: prepared.base.baseId,
+				chain: "doc",
+				snapshots,
+				agentDir,
+				env,
+			});
+			unmountLater(init.imagePath, worktree);
+			// A powershell.exe first on PATH that isn't PowerShell: it refuses PowerShell's options, so its answer is never
+			// that the image is attached or detached.
+			const bin = join(root, "bin");
+			mkdirSync(bin);
+			copyFileSync(
+				join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"),
+				join(bin, "powershell.exe"),
+			);
+			const asked = async (): Promise<"detached" | "attached" | "unknown"> => {
+				const previousPath = process.env.PATH;
+				process.env.PATH = `${bin}${delimiter}${previousPath ?? ""}`;
+				try {
+					return await checkWindowsImageAttachmentState(init.imagePath);
+				} finally {
+					process.env.PATH = previousPath;
+				}
+			};
+
+			assert.equal(await asked(), "attached", "the worktree's image is attached at its folder");
+			const released = await saveSnapshot({
+				cwd: worktree,
+				chain: "doc",
+				reason: "release",
+				snapshots,
+				agentDir,
+				env,
+			});
+			assert.equal(released.saved, true, released.saved ? "" : released.error.message);
+			assert.equal(await asked(), "detached", "the release detached it");
+		},
+	);
+
+	test.skipIf(!isElevatedWindows())(
+		"a file deleted at the top of a mounted worktree after a save fixed its content keeps the walked listing out",
+		{ timeout: 300_000 },
+		async () => {
+			const { readClock, readWorktreeListing, recordableListing } = await import(
+				"../../packages/coding-agent/src/core/snapshots/worktree-changes.js"
+			);
+			const root = makeTempDir("atomic-windows-top-delete-");
+			const snapshots = snapshotSettings(root);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const env = {};
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes: snapshots.imageSizeBytes,
+				envHash: "sha256:top-delete-windows-test",
+				snapshots,
+				agentDir,
+				env,
+			});
+			const worktree = join(root, "worktree");
+			const init = await initSnapshotWorktree({
+				cwd: worktree,
+				baseId: prepared.base.baseId,
+				chain: "doc",
+				snapshots,
+				agentDir,
+				env,
+			});
+			unmountLater(init.imagePath, worktree);
+			writeFileSync(join(worktree, "top.txt"), "top");
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			// The moment a save fixes the worktree's content, then a deletion at the volume's top folder, which the worktree
+			// folder shows: only that folder's own times can show it.
+			const fixedAt = await readClock();
+			await new Promise((resolve) => setTimeout(resolve, 500));
+			rmSync(join(worktree, "top.txt"));
+
+			const walked = await readWorktreeListing(worktree);
+
+			assert.equal(await recordableListing(walked, fixedAt), undefined);
+		},
+	);
+
+	test.skipIf(!isElevatedWindows())(
 		"a release of a worktree nobody changed since its last save detaches it and makes no new generation",
 		{ timeout: REAL_IMAGE_TEST_TIMEOUT_MS },
 		async () => {
@@ -1708,6 +1816,12 @@ describe("worktree images on Windows", () => {
 				env,
 			});
 			unmountLater(init.imagePath, worktree);
+			// The new image's volume holds no file yet, so its top folder has no entry at all, not even `.` or `..`: init still
+			// records the listing it read before the mount.
+			const initMarker = await readChainMarker(
+				(await resolveWorktreeStateDir(snapshots.imageDir, worktree)).stateDir,
+			);
+			assert.match(String(initMarker?.worktreeListingDigest), /^[0-9a-f]{64}$/u);
 			const release = (keepMounted?: true) =>
 				saveSnapshot({ cwd: worktree, chain: "doc", reason: "release", keepMounted, snapshots, agentDir, env });
 			const attached = () =>

@@ -25,8 +25,10 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/worktree-changes.js", as
 });
 
 const { detachedImageShowsListing } = await import("../../packages/coding-agent/src/core/snapshots/detached-image.js");
+type RecordedListing = import("../../packages/coding-agent/src/core/snapshots/worktree-changes.js").RecordedListing;
 
-const DIGEST = "d".repeat(64);
+/** The listing a save recorded; whether the attached volume shows it is `listing.matches`. */
+const RECORDED: RecordedListing = { digest: "d".repeat(64), fixedAt: { wallMs: 0, monotonicMs: 0, bootId: "boot" } };
 const roots: string[] = [];
 let previousEnv: Readonly<Record<string, string | undefined>> | undefined;
 
@@ -112,12 +114,12 @@ async function image(
 }
 
 const check = (at: Image, expectedFile: Pick<BackingFileStatStamp, "dev" | "ino"> | undefined = at.stamp) =>
-	detachedImageShowsListing(at.path, "apfs-sparseimage", DIGEST, expectedFile, undefined);
+	detachedImageShowsListing(at.path, "apfs-sparseimage", RECORDED, expectedFile, undefined);
 
 describe.skipIf(process.platform === "win32")("whether a detached image shows its recorded listing", () => {
 	test("a Windows image is checked through its own read-only attach, as a macOS one is", async () => {
 		const at = await image("powershell.exe");
-		assert.deepEqual(await detachedImageShowsListing(at.path, "vhdx-ntfs", DIGEST, at.stamp, undefined), at.stamp);
+		assert.deepEqual(await detachedImageShowsListing(at.path, "vhdx-ntfs", RECORDED, at.stamp, undefined), at.stamp);
 		assert.equal(at.calls().length, 1, "one PowerShell session attached and detached the image");
 	});
 
@@ -128,7 +130,7 @@ describe.skipIf(process.platform === "win32")("whether a detached image shows it
 			undefined,
 		);
 		assert.equal(
-			await detachedImageShowsListing(at.path, "apfs-sparseimage", DIGEST, undefined, undefined),
+			await detachedImageShowsListing(at.path, "apfs-sparseimage", RECORDED, undefined, undefined),
 			undefined,
 		);
 		assert.deepEqual(at.calls(), []);
@@ -153,10 +155,12 @@ describe.skipIf(process.platform === "win32")("whether a detached image shows it
 		// The detach says it is done but leaves a file behind, so the folder is no empty, unmounted folder.
 		const at = await image("hdiutil", { detach: 'touch "$folder/left-behind"' });
 		assert.equal(await check(at), undefined);
-		// The check's own folder beside the image, left behind with the file in it.
+		// The check's own folder beside the image, left behind with the folder the volume was attached at, which still
+		// holds the file.
 		const folder = at.folder();
-		assert.equal(dirname(folder), at.root);
-		assert.match(basename(folder), /^\.atomic-image-check-/u);
+		assert.equal(basename(folder), "mnt");
+		assert.equal(dirname(dirname(folder)), at.root);
+		assert.match(basename(dirname(folder)), /^\.atomic-image-check-/u);
 	});
 
 	test("is no when the image file was written, replaced or removed while it was checked", async () => {

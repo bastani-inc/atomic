@@ -16,6 +16,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import type { BackingFileStatStamp } from "./image-platform.js";
 import { assertPrivateStateFolder, ensurePrivateStateFolder } from "./private-state.js";
 import { type BlockdiffActiveEngine, SnapshotError, type WorktreeImageFormat } from "./types.js";
+import { type ClockReading, isClockReading, type RecordedListing } from "./worktree-changes.js";
 
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 const WORKTREE_ID_PATTERN = /^wt-[0-9a-f]{24}$/u;
@@ -87,10 +88,14 @@ export interface WorktreeChainMarker {
 	readonly lastRawBdiffSha256?: string;
 	readonly imageStamp?: BackingFileStatStamp;
 	/**
-	 * Digest of the mounted worktree's listing while it held exactly this generation's content (see
-	 * worktree-changes.ts). Absent when Atomic could not be sure of that.
+	 * Digest of the listing of exactly this generation's content (see worktree-changes.ts: with Atomic's own mount on
+	 * macOS and Windows read from the image attached read-only, otherwise from the mounted worktree right after the
+	 * content was fixed), with the
+	 * moment that content was fixed in `worktreeListingFixedAt`. Absent when Atomic could not be sure of that, for a
+	 * mount helper's slot.
 	 */
 	readonly worktreeListingDigest?: string;
+	readonly worktreeListingFixedAt?: ClockReading;
 	/**
 	 * The generation the image file itself holds: set when Atomic wrote it (init and restore) or diffed it in place (a
 	 * save without a mount helper). A save through a mount helper reads the helper's copy, which may live elsewhere,
@@ -460,6 +465,27 @@ export async function readChainMarker(stateDir: string): Promise<WorktreeChainMa
 		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
 		throw error;
 	}
+}
+
+/** The chain marker fields that record `recorded`, the listing of the generation the marker names. */
+export function listingMarkerFields(
+	recorded: RecordedListing | undefined,
+): Pick<WorktreeChainMarker, "worktreeListingDigest" | "worktreeListingFixedAt"> {
+	return recorded === undefined
+		? {}
+		: { worktreeListingDigest: recorded.digest, worktreeListingFixedAt: recorded.fixedAt };
+}
+
+/**
+ * The listing recorded for the generation `marker` names, which a check compares the mounted worktree with.
+ * `undefined` when there is none or its fields aren't well formed, so the check keeps its stricter rule.
+ */
+export function recordedListingOf(marker: WorktreeChainMarker | undefined): RecordedListing | undefined {
+	const digest: unknown = marker?.worktreeListingDigest;
+	const fixedAt: unknown = marker?.worktreeListingFixedAt;
+	return typeof digest === "string" && SHA256_HEX_PATTERN.test(digest) && isClockReading(fixedAt)
+		? { digest, fixedAt }
+		: undefined;
 }
 
 /** The largest chain record {@link readChainMarkerNoFollow} reads. */

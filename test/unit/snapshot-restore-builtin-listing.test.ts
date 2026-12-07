@@ -38,12 +38,12 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/worktree-changes.js", as
 		...real,
 		worktreeMatchesRecordedListing: (
 			mountPoint: string,
-			recordedDigest: string | undefined,
+			recorded: Parameters<typeof real.worktreeMatchesRecordedListing>[1],
 			options?: Parameters<typeof real.worktreeMatchesRecordedListing>[2],
 		) =>
 			hooks.sourceMountDir !== undefined && mountPoint.includes(".atomic-image-check-")
-				? real.worktreeMatchesRecordedListing(hooks.sourceMountDir, recordedDigest, options)
-				: real.worktreeMatchesRecordedListing(mountPoint, recordedDigest, options),
+				? real.worktreeMatchesRecordedListing(hooks.sourceMountDir, recorded, options)
+				: real.worktreeMatchesRecordedListing(mountPoint, recorded, options),
 	};
 });
 

@@ -39,6 +39,7 @@ import {
 	isPathConfinedUnder,
 	pendingSaveMarkerPath,
 	readPendingSaveMarker,
+	recordedListingOf,
 	sweepStalePidTempEntries,
 	tempOwnerTag,
 	writePendingSaveMarker,
@@ -267,6 +268,28 @@ describe("worktree chain marker", () => {
 		rmSync(chainMarkerPath(stateDir));
 		mkdirSync(chainMarkerPath(stateDir));
 		await assert.rejects(readChainMarker(stateDir), (error: NodeJS.ErrnoException) => error.code === "EISDIR");
+	});
+});
+
+describe("the listing a chain marker records", () => {
+	const fixedAt = { wallMs: 1_800_000_000_000, monotonicMs: 1000, bootId: "boot-a" };
+	const recorded = { digest: "e".repeat(64), fixedAt };
+
+	test("is the digest and moment a save recorded, and unknown when either is missing or not well formed", () => {
+		const marker = chainMarker({ worktreeListingDigest: recorded.digest, worktreeListingFixedAt: fixedAt });
+		assert.deepEqual(recordedListingOf(marker), recorded);
+		const unknown: Partial<Record<string, unknown>>[] = [
+			{ worktreeListingDigest: recorded.digest },
+			{ worktreeListingDigest: recorded.digest, worktreeListingFixedAt: null },
+			{ worktreeListingDigest: recorded.digest, worktreeListingFixedAt: { ...fixedAt, wallMs: "now" } },
+			{ worktreeListingDigest: "E".repeat(64), worktreeListingFixedAt: fixedAt },
+			{ worktreeListingDigest: 7, worktreeListingFixedAt: fixedAt },
+		];
+		for (const fields of unknown) {
+			const variant = { ...chainMarker(), ...fields } as unknown as WorktreeChainMarker;
+			assert.equal(recordedListingOf(variant), undefined, JSON.stringify(fields));
+		}
+		assert.equal(recordedListingOf(undefined), undefined);
 	});
 });
 

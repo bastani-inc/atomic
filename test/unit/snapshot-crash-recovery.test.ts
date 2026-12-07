@@ -2,7 +2,23 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
+
+/** While set, moving init's fresh copy into a worktree image's place fails as if the folder refused it. */
+const installFault = vi.hoisted(() => ({ refuse: false }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	const rename = (async (from: Parameters<typeof actual.rename>[0], to: Parameters<typeof actual.rename>[1]) => {
+		// Only the move of the staged copy (".atomic-clone-*.tmp") to the image path, not the copy's own staging.
+		if (installFault.refuse && String(from).includes(".atomic-clone-") && !String(to).endsWith(".tmp")) {
+			throw Object.assign(new Error(`EACCES: permission denied, rename '${String(from)}'`), { code: "EACCES" });
+		}
+		return await actual.rename(from, to);
+	}) as typeof actual.rename;
+	return { ...actual, rename, default: { ...actual, rename } };
+});
+
 import { quoteShellWord, readBackingFileStamp } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	imageExtensionForFormat,
@@ -72,8 +88,8 @@ function readJson(path: string): Record<string, unknown> {
 }
 
 describe("a save that committed but did not record it locally", () => {
-	async function crashedAfterCommit() {
-		const env = await savedChain();
+	async function crashedAfterCommit(mockOptions: MockMountOptions = {}) {
+		const env = await savedChain(mockOptions);
 		const stateDir = await stateDirOf(env.sandbox, env.mountA);
 		const before = readFileSync(join(stateDir, "chain.json"));
 		writeImageBlock(env.imageA, BLOCK * 6, 0xbb);
@@ -97,15 +113,84 @@ describe("a save that committed but did not record it locally", () => {
 		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
 	});
 
-	test("is adopted when the state is read", async () => {
+	test("is dropped by an init --force that replaces the worktree's image, so no later save adopts it", async () => {
+		const env = await crashedAfterCommit();
+		await initSnapshotWorktree({
+			cwd: env.mountA,
+			baseId: env.prepared.base.baseId,
+			chain: CHAIN,
+			force: true,
+			...env.common,
+		});
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 0);
+	});
+
+	test("is dropped before init --force puts a fresh image in place, so an init that fails after it never lets a save publish that image", async () => {
+		let failing = false;
+		const env = await crashedAfterCommit({
+			failMount: () => (failing ? new Error("the host couldn't mount it") : undefined),
+		});
+		failing = true;
+		await assert.rejects(
+			initSnapshotWorktree({
+				cwd: env.mountA,
+				baseId: env.prepared.base.baseId,
+				chain: CHAIN,
+				force: true,
+				...env.common,
+			}),
+			/couldn't mount/u,
+		);
+		failing = false;
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 0);
+
+		// The save that follows refuses rather than adopt generation 2 for the fresh copy and publish it as generation 3.
+		const after = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(after.saved, false);
+		const head = await listSnapshots({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(head.head?.generation, 2);
+	});
+
+	test("stays for the next save when init --force can't put its fresh image in place", async () => {
+		const env = await crashedAfterCommit();
+		const image = readFileSync(env.imageA);
+		installFault.refuse = true;
+		try {
+			await assert.rejects(
+				initSnapshotWorktree({
+					cwd: env.mountA,
+					baseId: env.prepared.base.baseId,
+					chain: CHAIN,
+					force: true,
+					...env.common,
+				}),
+				/EACCES/u,
+			);
+		} finally {
+			installFault.refuse = false;
+		}
+		assert.deepEqual(readFileSync(env.imageA), image);
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), true);
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 1);
+		const again = await saveSnapshot({ cwd: env.mountA, chain: CHAIN, ...env.common });
+		assert.equal(again.saved, true, again.saved ? "" : again.error.message);
+		if (!again.saved) throw new Error("unreachable");
+		assert.equal(again.generation, 2);
+		assert.equal(again.snapshotId, env.gen2.snapshotId);
+	});
+
+	test("is reported when the state is read, which changes neither marker", async () => {
 		const env = await crashedAfterCommit();
 		const state = await snapshotHead({ cwd: env.mountA, chain: CHAIN, ...env.common });
 		assert.equal(state.saved, true);
 		if (!state.saved) throw new Error("unreachable");
 		assert.equal(state.generation, 2);
 		assert.equal(state.snapshotId, env.gen2.snapshotId);
-		assert.equal((await readChainMarker(env.stateDir))?.generation, 2);
-		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), false);
+		// Reading the state holds no lock of the worktree: the next save or restore adopts it.
+		assert.equal((await readChainMarker(env.stateDir))?.generation, 1);
+		assert.equal(existsSync(pendingSaveMarkerPath(env.stateDir)), true);
 	});
 
 	test("is adopted by a restore, which then finds the worktree current", async () => {

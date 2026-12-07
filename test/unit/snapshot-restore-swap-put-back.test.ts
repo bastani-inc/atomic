@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
 	copyFileSync,
@@ -9,6 +10,7 @@ import {
 	readFileSync,
 	renameSync,
 	rmSync,
+	utimesSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,8 +25,10 @@ const race: {
 	/** Runs right after restore moves the worktree image aside. */
 	afterMoveAside?: (from: string, to: string) => void;
 	beforeChainMarkerWrite?: () => void;
-	/** Runs right after restore deletes the file at `path`. */
-	afterUnlinkOf?: { readonly path: string; readonly run: () => void };
+	/** Runs right after restore deletes the file at `path`, or moves it to another name (`to`). */
+	afterUnlinkOf?: { readonly path: string; readonly run: (to?: string) => void };
+	/** Makes restore's next move back of a file whose name starts with this fail, as the file system refusing it. */
+	failMoveBackFrom?: string;
 	/** Answers restore's next look at `path` (after `skip` more) with an error of this code, after `run`. */
 	failLstatOf?: { readonly path: string; readonly code: string; readonly run: () => void; skip?: number };
 } = {};
@@ -58,6 +62,11 @@ vi.mock("node:fs/promises", async (original) => {
 				race.afterMoveAside = undefined;
 				after(from, to);
 			}
+			const removed = race.afterUnlinkOf;
+			if (removed && String(from) === removed.path) {
+				race.afterUnlinkOf = undefined;
+				removed.run(String(to));
+			}
 		},
 		async lstat(path: string, options?: Parameters<typeof fs.lstat>[1]) {
 			const failing = race.failLstatOf;
@@ -77,6 +86,21 @@ vi.mock("node:fs/promises", async (original) => {
 				race.afterUnlinkOf = undefined;
 				hook.run();
 			}
+		},
+	};
+});
+vi.mock("../../packages/coding-agent/src/core/snapshots/restore-slot.js", async (original) => {
+	const real = await original<typeof import("../../packages/coding-agent/src/core/snapshots/restore-slot.js")>();
+	return {
+		...real,
+		async moveNoReplace(from: string, to: string) {
+			const failing = race.failMoveBackFrom;
+			if (failing && basename(String(from)).startsWith(failing)) {
+				race.failMoveBackFrom = undefined;
+				// A folder that isn't there: the file system refuses the move, and the move reports it as it reports any.
+				return await real.moveNoReplace(from, join(String(to), "missing", "image"));
+			}
+			return await real.moveNoReplace(from, to);
 		},
 	};
 });
@@ -106,6 +130,7 @@ const tempDirs: string[] = [];
 afterEach(() => {
 	race.beforeInstallLink = undefined;
 	race.failLstatOf = undefined;
+	race.failMoveBackFrom = undefined;
 	race.afterMoveAside = undefined;
 	race.beforeMoveAside = undefined;
 	race.afterUnlinkOf = undefined;
@@ -152,6 +177,29 @@ function replaceWithOtherFile(path: string, fill: number): Buffer {
 	writeFileSync(temp, bytes);
 	renameSync(temp, path);
 	return bytes;
+}
+
+/** A restore into worktree B that crashed right after placing its replacement image, before mounting it. */
+async function interruptedRestore(env: Awaited<ReturnType<typeof behindHeadWorktree>>) {
+	await env.mount.controller.unmount({ imagePath: env.imageB, mountPoint: env.workB, format: "xfs-raw" });
+	const originalStamp = await readBackingFileStamp(env.imageB);
+	const backup = join(dirname(env.imageB), `.atomic-restore-prev-1-${randomUUID()}${extname(env.imageB)}`);
+	renameSync(env.imageB, backup);
+	copyFileSync(backup, env.imageB);
+	await writeRestoreMarker(env.stateDir, {
+		version: 2,
+		chain: CHAIN,
+		snapshotId: "snap-crashed",
+		generation: 2,
+		targetImagePath: env.imageB,
+		backupImagePath: backup,
+		phase: "installed",
+		originalStamp,
+		originalClean: true,
+		installedStamp: await markImageClean(env.imageB),
+		startedAt: new Date().toISOString(),
+	});
+	return { backup };
 }
 
 /** Worktree B, restored at generation 1 and mounted, while the chain's head is at generation 2. */
@@ -267,7 +315,7 @@ describe("a restore that must put the worktree's image back only puts back and m
 			startedAt: new Date().toISOString(),
 		});
 		const previous = readFileSync(backup);
-		// Another program puts a file at the image path as soon as the retry deletes its own replacement there.
+		// Another program puts a file at the image path as soon as the retry removes its own replacement from there.
 		race.afterUnlinkOf = { path: env.imageB, run: () => writeFileSync(env.imageB, "another program's file\n") };
 
 		await assert.rejects(
@@ -283,6 +331,91 @@ describe("a restore that must put the worktree's image back only puts back and m
 		assert.equal(readFileSync(env.imageB, "utf8"), "another program's file\n");
 		assert.ok(existsSync(backup));
 		assert.deepEqual(readFileSync(backup), previous);
+	});
+
+	test("a retry stopped right after it moved its own replacement away from the image path keeps it for good", async () => {
+		const env = await behindHeadWorktree();
+		await interruptedRestore(env);
+		const placed = readFileSync(env.imageB);
+		const folder = dirname(env.imageB);
+		const before = new Set(readdirSync(folder));
+		// The retry stops right after the move, as if killed there.
+		race.afterUnlinkOf = {
+			path: env.imageB,
+			run: () => {
+				throw new Error("stopped right after the move");
+			},
+		};
+		await assert.rejects(restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }));
+		// The one new name beside the image: the replacement, moved away to be deleted.
+		const moved = readdirSync(folder).filter((name) => name.endsWith(extname(env.imageB)) && !before.has(name));
+		assert.equal(moved.length, 1, moved.join(", "));
+		// As a killed process leaves it: a process ID in its name is one that has exited.
+		const exited = spawnSync(process.execPath, ["-e", "0"]).pid;
+		const leftover = join(folder, moved[0]!.replace(/-\d+-([0-9a-f]+)-/u, `-${exited}-$1-`));
+		renameSync(join(folder, moved[0]!), leftover);
+
+		// The next restore sweeps what dead processes left, and puts the previous image back.
+		await restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }).catch(() => undefined);
+
+		assert.ok(existsSync(leftover), "the image moved away before it was proven disposable is kept");
+		assert.deepEqual(readFileSync(leftover), placed);
+	});
+
+	test("a forced retry whose moved-away replacement changed, while another file took the image path, stops and names both", async () => {
+		const env = await behindHeadWorktree();
+		const { backup } = await interruptedRestore(env);
+		const previous = readFileSync(backup);
+		let movedTo = "";
+		race.afterUnlinkOf = {
+			path: env.imageB,
+			run: (to) => {
+				movedTo = to ?? "";
+				// Written to after the move, through a handle still open, and another program saves a file at the path.
+				utimesSync(movedTo, new Date(), new Date(Date.now() + 60_000));
+				writeFileSync(env.imageB, "another program's file\n");
+			},
+		};
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message.includes(`the image moved aside is at "${movedTo}"`),
+		);
+		assert.equal(readFileSync(env.imageB, "utf8"), "another program's file\n");
+		assert.ok(existsSync(movedTo), "the image moved aside stays");
+		assert.deepEqual(readFileSync(backup), previous, "and so does the previous image");
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
+	});
+
+	test("a forced retry whose moved-away replacement changed and can't be moved back stops and says where it is kept", async () => {
+		const env = await behindHeadWorktree();
+		const { backup } = await interruptedRestore(env);
+		let movedTo = "";
+		race.afterUnlinkOf = {
+			path: env.imageB,
+			run: (to) => {
+				movedTo = to ?? "";
+				// Written to after the move, through a handle still open.
+				utimesSync(movedTo, new Date(), new Date(Date.now() + 60_000));
+			},
+		};
+		race.failMoveBackFrom = ".atomic-restore-hold-";
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, force: true, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message.includes("Atomic couldn't move it back safely (") &&
+				error.message.includes(`It is kept at "${movedTo}"`) &&
+				!error.message.includes("--force"),
+		);
+		assert.ok(existsSync(movedTo), "the image moved aside stays");
+		assert.ok(existsSync(backup), "and so does the previous image");
+		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
 	});
 
 	test("a file that took the moved-aside image's name is neither put in its place nor mounted", async () => {
