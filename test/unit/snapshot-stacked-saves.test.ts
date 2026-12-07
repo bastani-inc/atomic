@@ -18,7 +18,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+	forkSnapshot,
 	initSnapshotWorktree,
+	isSnapshotError,
 	prepareSnapshotBase,
 	restoreSnapshot,
 	saveSnapshot,
@@ -489,6 +491,39 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		manifestWriteLimit.bytes = undefined;
 		const saved = await t.a.save(wt, "refused");
 		assert.equal(saved.generation, first.generation + 1);
+	}, 180_000);
+
+	test("a rollback or fork whose manifest would be bigger than a save writes is refused, and the chain stays", async () => {
+		const t = await setUp("atomic-stack-manifest-rollback-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "back");
+		writeFileSync(join(wt, "a.txt"), "first\n");
+		const first = await t.a.save(wt, "back");
+		writeFileSync(join(wt, "a.txt"), "second\n");
+		const second = await t.a.save(wt, "back");
+		manifestWriteLimit.bytes = 1024;
+		const rolledBack = await restoreSnapshot({
+			cwd: wt,
+			chain: "back",
+			generation: first.generation,
+			...t.a.common,
+		});
+		assert.ok(rolledBack.status === "conversation-only" && rolledBack.why === "error", JSON.stringify(rolledBack));
+		assert.equal(rolledBack.error?.code, "image-too-large");
+		assert.match(rolledBack.message, /^Rolling back to generation 1 would record .*so the chain is unchanged/u);
+		assert.equal((await t.store.getHead("back"))?.head.snapshotId, second.snapshotId);
+		assert.equal(readFileSync(join(wt, "a.txt"), "utf8"), "second\n", "the worktree keeps its files");
+		const forked = await forkSnapshot({
+			fromChain: "back",
+			generation: second.generation,
+			chain: "back-fork",
+			into: t.mount("wt-fork"),
+			...t.a.common,
+		}).catch((error: unknown) => error);
+		assert.ok(isSnapshotError(forked), JSON.stringify(forked));
+		assert.equal(forked.code, "image-too-large");
+		assert.match(forked.message, /so nothing was forked/u);
+		assert.equal(await t.store.getHead("back-fork"), undefined);
 	}, 180_000);
 
 	test("a kept copy bound to another snapshot of the head's generation is never stacked on", async () => {

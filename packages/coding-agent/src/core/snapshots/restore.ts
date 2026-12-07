@@ -47,6 +47,7 @@ import {
 	formatHeadAdvancedMessage,
 	loadImageManifest,
 	manifestLayers,
+	manifestTooLargeMessage,
 	mintWorktreeChainId,
 	ownChainInStorage,
 	recordedImagePath,
@@ -132,6 +133,7 @@ import {
 	type BlockdiffManifestLayer,
 	type ForkSnapshotOptions,
 	type ForkSnapshotReport,
+	MAX_MANIFEST_WRITE_BYTES,
 	type RestoreSnapshotOptions,
 	type RollbackSnapshotOptions,
 	SnapshotError,
@@ -2212,6 +2214,20 @@ async function restoreSnapshotAttempt(
 					} as ImageManifest;
 					validateBuiltManifest(rollbackManifest, newSnapshotId);
 					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
+					// An older generation's layers with the chain's latest history can come to more than a reader accepts; a
+					// head no reader accepts would stop every later save and wake, so nothing is published with one.
+					if (rollbackManifestBytes.byteLength > MAX_MANIFEST_WRITE_BYTES) {
+						throw new SnapshotError({
+							code: "image-too-large",
+							message: manifestTooLargeMessage({
+								manifest: rollbackManifest,
+								bytes: rollbackManifestBytes.byteLength,
+								what: `Rolling back to generation ${targetGenNumber}`,
+								outcome: "the chain is unchanged",
+							}),
+							retryable: false,
+						});
+					}
 					const rollbackManifestKey = manifestObjectKey(newSnapshotId);
 					const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 					let manifestTimeMs: number | undefined;
@@ -2823,6 +2839,18 @@ export async function forkSnapshotInternal(options: InternalForkSnapshotOptions)
 		} as ImageManifest;
 		validateBuiltManifest(forkedManifest, forkedSnapshotId);
 		const forkedManifestBytes = new TextEncoder().encode(JSON.stringify(forkedManifest));
+		if (forkedManifestBytes.byteLength > MAX_MANIFEST_WRITE_BYTES) {
+			throw new SnapshotError({
+				code: "image-too-large",
+				message: manifestTooLargeMessage({
+					manifest: forkedManifest,
+					bytes: forkedManifestBytes.byteLength,
+					what: `Forking generation ${sourceRecord.generation} of chain "${sourceChain}"`,
+					outcome: "nothing was forked",
+				}),
+				retryable: false,
+			});
+		}
 		const forkedManifestKey = manifestObjectKey(forkedSnapshotId);
 		const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 		let manifestTimeMs: number | undefined;

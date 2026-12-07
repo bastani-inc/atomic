@@ -1353,6 +1353,36 @@ function sameChunks(a: readonly BlockdiffManifestChunk[], b: readonly BlockdiffM
 }
 
 /**
+ * Why a manifest is more than a save, rollback or fork writes (MAX_MANIFEST_WRITE_BYTES), and what helps: mostly the
+ * list of the chain's earlier generations it carries, or the places its own diff changed (`changedPlaces`, when a save
+ * wrote that diff). `what` names the operation; `outcome` says what it left unchanged.
+ */
+export function manifestTooLargeMessage(options: {
+	readonly manifest: { readonly history?: readonly unknown[] };
+	readonly bytes: number;
+	readonly changedPlaces?: number;
+	readonly what: string;
+	readonly outcome: string;
+}): string {
+	const history = options.manifest.history ?? [];
+	const historyBytes = Buffer.byteLength(JSON.stringify(history));
+	const tooMuch = `${options.what} would record ${formatBytesHuman(options.bytes)}, more than any build reads as one generation`;
+	if (options.changedPlaces === undefined && history.length === 0) return `${tooMuch}, so ${options.outcome}.`;
+	if (options.changedPlaces === undefined || historyBytes * 2 > options.bytes) {
+		return (
+			`${tooMuch}, mostly the list of the chain's ${history.length} earlier generations, so ${options.outcome}. Keep fewer ` +
+			"generations with snapshots.keepGenerations, or save the worktree as a new chain (`atomic snapshots save " +
+			"--new-chain`), then try again."
+		);
+	}
+	return (
+		`${options.what} changed the worktree image in ${options.changedPlaces} separate places, more than one save can ` +
+		`record, so ${options.outcome}. Files rewritten in many small places at once (a large database or cache, for ` +
+		"example) cause it: delete them or write them again in one piece, then save again."
+	);
+}
+
+/**
  * At most how many bytes a stacked manifest grows by when a layer of `rangeCount` ranges holding `dataBytes` is added:
  * every range entry and chunk record twice (in the layer and in the manifest's own `diff`), every chunk's key in
  * `blobs`, and the generation's history record. A range splits once per bucket it crosses, and a layer has at most
@@ -3723,10 +3753,13 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			}
 			throw new SnapshotError({
 				code: "image-too-large",
-				message:
-					`This save changed the worktree image in ${ownDiff.rangeCount} separate places, more than one save can record, ` +
-					"so nothing was saved, and the last saved generation is unchanged. Files rewritten in many small places at once " +
-					"(a large database or cache, for example) cause it: delete them or write them again in one piece, then save again.",
+				message: manifestTooLargeMessage({
+					manifest,
+					bytes: manifestBytes.byteLength,
+					changedPlaces: ownDiff.rangeCount,
+					what: "This save",
+					outcome: "nothing was saved, and the last saved generation is unchanged",
+				}),
 				retryable: false,
 			});
 		}
