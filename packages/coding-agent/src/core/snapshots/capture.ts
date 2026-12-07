@@ -2688,9 +2688,7 @@ export async function snapshotHeadInternal(options: InternalSnapshotHeadOptions)
 								? mountUnknown
 								: gen0State === "no-baseline"
 									? noMountedBaseline
-									: gen0State === "unmounted-after-mounted-save"
-										? unmountedSinceSave
-										: undefined;
+									: undefined;
 						return {
 							saved: false,
 							snapshotId: null,
