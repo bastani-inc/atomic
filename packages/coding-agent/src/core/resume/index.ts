@@ -142,15 +142,15 @@ export { currentWorktreeRootMappings, mapRestoredPathAsync, type WorktreeRootMap
 
 /** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. A host that moves checkouts maps its own paths. */
 export const withWorktreeRootMappings = pathMapping.withWorktreeRootMappings;
-/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0, with `withWorktreeRootMappings`. */
+/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. */
 export const mapPathForCwd = pathMapping.mapPathForCwd;
-/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0, with `withWorktreeRootMappings`. */
+/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. */
 export const mapPathForCwdAsync = pathMapping.mapPathForCwdAsync;
-/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0, with `withWorktreeRootMappings`. */
+/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. */
 export const mapRestoredPath = pathMapping.mapRestoredPath;
 /** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. */
 export const currentWorktreeRestoreNotices = pathMapping.currentWorktreeRestoreNotices;
-/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0, with `currentWorktreeRestoreNotices`. */
+/** @deprecated Leaves the `@bastani/atomic` root in 0.12.0. */
 export const withWorktreeRestoreNotices = pathMapping.withWorktreeRestoreNotices;
 export {
 	checkResumeStoragePreconditions,
