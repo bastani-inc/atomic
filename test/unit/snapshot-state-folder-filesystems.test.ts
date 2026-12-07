@@ -23,6 +23,7 @@ import {
 	type WorktreeChainMarker,
 	worktreeStateDir,
 	writeChainMarker,
+	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
 import { hasCommand, localGroups } from "../helpers/local-groups.js";
@@ -42,6 +43,8 @@ const missingOnce = vi.hoisted(() => new Set<string>());
  * meanwhile: another path, or an error code it fails with.
  */
 const realpathOnce = vi.hoisted(() => new Map<string, { readonly path: string } | { readonly code: string }>());
+/** What the next readlink of a link gives instead of its target, as if another process changed the link meanwhile. */
+const readlinkOnce = vi.hoisted(() => new Map<string, string>());
 /** What /proc/self/mountinfo reads as, when set, and a folder every path under which reports overlayfs. */
 const mountInfo = vi.hoisted(() => ({
 	text: undefined as string | undefined,
@@ -60,6 +63,17 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 			}
 			return actual.lstat(path, options);
 		}) as typeof actual.lstat,
+		readlink: (async (
+			path: Parameters<typeof actual.readlink>[0],
+			options?: Parameters<typeof actual.readlink>[1],
+		) => {
+			const once = readlinkOnce.get(String(path));
+			if (once !== undefined) {
+				readlinkOnce.delete(String(path));
+				return once;
+			}
+			return actual.readlink(path, options);
+		}) as typeof actual.readlink,
 		realpath: (async (
 			path: Parameters<typeof actual.realpath>[0],
 			options?: Parameters<typeof actual.realpath>[1],
@@ -105,6 +119,7 @@ afterEach(() => {
 	fileSystemTypes.clear();
 	missingOnce.clear();
 	realpathOnce.clear();
+	readlinkOnce.clear();
 	mountInfo.text = undefined;
 	mountInfo.overlayUnder = undefined;
 	for (const mount of mounts.splice(0)) execFileSync("hdiutil", ["detach", mount, "-force"], { stdio: "ignore" });
@@ -867,7 +882,15 @@ test.skipIf(process.platform === "win32")(
 		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
 		await writeChainMarker(stateDir, marker(imageDir));
 		await registerMountBinding(imageDir, join(imageDir, "mnt"), WORKTREE_ID);
+		await writeRestoreMarker(stateDir, {
+			version: 2,
+			chain: "c1",
+			snapshotId: "snap-1",
+			generation: 1,
+			startedAt: "2026-12-05T12:00:00.000Z",
+		});
 		assert.equal((await readChainMarker(stateDir))?.chain, "c1");
+		assert.equal((await readRestoreMarker(stateDir))?.snapshotId, "snap-1");
 		missingOnce.add(stateDir);
 		assert.equal(await readChainMarker(stateDir), undefined);
 		missingOnce.add(stateDir);
@@ -919,6 +942,23 @@ describe.skipIf(process.platform === "win32")("folders on the way that change wh
 			message.includes(
 				`Atomic couldn't check who can change the folder "${join(base, "a")}" above it (EACCES), so another account`,
 			),
+			message,
+		);
+	});
+
+	test("a link changed to lead through more links than the system follows is refused once Atomic has followed 40", async () => {
+		const base = realpathSync(tempRoot());
+		symlinkSync(".", join(base, "a"));
+		const imageDir = join(base, "a", "images");
+		const stateDir = worktreeStateDir(imageDir, WORKTREE_ID);
+		await writeChainMarker(stateDir, marker(imageDir));
+		// After Atomic resolved the path, base/a is changed to lead through 40 more links, each of them back to base.
+		const names = [...Array.from({ length: 39 }, (_, index) => `n${index + 1}`), "x"];
+		for (const name of names) symlinkSync(".", join(base, name));
+		readlinkOnce.set(join(base, "a"), names.join("/"));
+		const message = await refusalMessage(readChainMarker(stateDir));
+		assert.ok(
+			message.includes(`Atomic couldn't check who can change the folder "${join(base, ...names)}" above it (ELOOP)`),
 			message,
 		);
 	});
