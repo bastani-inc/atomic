@@ -3,6 +3,7 @@ import { lstat, realpath, stat } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ENV_AGENT_DIR, ENV_SESSION_DIR, getAgentDir, getEnvValue, getUserConfigDirs } from "../config.js";
+import { posixQuote, powerShellQuote } from "../core/shell-startup/definitions.ts";
 
 /** The operating system errors that mean Atomic may not write where it keeps its state. */
 const REFUSALS: Readonly<Record<string, string>> = {
@@ -158,15 +159,6 @@ function moveAdvice(roots: readonly StateRoot[], where: string): string {
 	return names.length === 1
 		? `set ${names[0]} to ${where}`
 		: `set ${names.join(" or ")}, whichever chose this path, to ${where}; it is inside a folder each of them chooses`;
-}
-
-function posixQuote(text: string): string {
-	return `'${text.replaceAll("'", "'\\''")}'`;
-}
-
-/** PowerShell's literal quoting: nothing in single quotes is expanded, and a quote is written twice. */
-function powerShellQuote(text: string): string {
-	return `'${text.replaceAll("'", "''")}'`;
 }
 
 /** A command that lets the account running Atomic write in `entry` itself, a file or folder it may already change. */

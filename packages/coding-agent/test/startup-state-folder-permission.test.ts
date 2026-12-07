@@ -275,6 +275,40 @@ describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
 	},
 );
 
+// Windows file modes don't refuse, so the refusal is made up; the folder, its real location and the command are real.
+describe.runIf(process.platform === "win32")("a startup on Windows that can't write in its state folder", () => {
+	let home: string;
+
+	beforeEach(() => {
+		// A typographic apostrophe, which PowerShell also reads as a single quote.
+		home = mkdtempSync(join(tmpdir(), "atomic home it\u2019s "));
+		vi.stubEnv("USERPROFILE", home);
+		mkdirSync(join(home, ".atomic", "agent"), { recursive: true });
+	});
+
+	afterEach(() => {
+		vi.unstubAllEnvs();
+		rmSync(home, { recursive: true, force: true });
+	});
+
+	it("prints a PowerShell command that quotes the folder literally and runs", async () => {
+		const settings = join(home, ".atomic", "agent", "settings.json");
+		const refusal = Object.assign(new Error(`EPERM: operation not permitted, open '${settings}'`), {
+			code: "EPERM",
+			syscall: "open",
+			path: settings,
+		});
+
+		const { printed, code } = await startupFailure(refusal);
+
+		assert.equal(code, 1);
+		const command = /To fix it, run in PowerShell: (.+)$/m.exec(printed.join("\n"))?.[1];
+		assert.ok(command, printed.join("\n"));
+		assert.ok(command.includes("it\u2019\u2019s"), command);
+		execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command]);
+	});
+});
+
 describe("a startup on a read-only file system", () => {
 	afterEach(() => {
 		vi.unstubAllEnvs();
