@@ -166,6 +166,61 @@ function booleanDriver(database: SqliteDatabase): SqliteDatabase {
 	});
 }
 
+/**
+ * `database`, whose first statement in a transaction that `matches` waits on a writer's lock another connection takes
+ * on `table` just before it is sent, and releases once the statement has failed waiting: a lock held for a moment.
+ */
+function lockedOnce(
+	database: SqliteDatabase,
+	url: string,
+	table: string,
+	matches: (sql: string) => boolean,
+): { database: SqliteDatabase; waited(): boolean; end(): Promise<void> } {
+	const holder = new pg.Client({ connectionString: url });
+	let connected: Promise<unknown> | undefined;
+	let state: "armed" | "waiting" | "done" = "armed";
+	const executor = <E extends SqliteExecutor>(target: E): E =>
+		new Proxy(target, {
+			get(object, key, receiver) {
+				const value = Reflect.get(object, key, receiver);
+				if (key === "exec" || key === "run" || key === "get" || key === "all")
+					return async (sql: string, ...params: unknown[]) => {
+						const send = () => (value as (...args: unknown[]) => Promise<unknown>).call(object, sql, ...params);
+						if (state !== "armed" || !matches(sql)) return send();
+						state = "waiting";
+						const schema = await (object as SqliteExecutor).get<{ schema: string }>(
+							"SELECT current_schema() AS schema",
+						);
+						connected ??= holder.connect();
+						await connected;
+						await holder.query("BEGIN");
+						await holder.query(`LOCK TABLE ${schema?.schema}.${table} IN ROW EXCLUSIVE MODE`);
+						try {
+							return await send();
+						} finally {
+							state = "done";
+							await holder.query("COMMIT");
+						}
+					};
+				if (key === "transaction")
+					return (body: (tx: SqliteExecutor) => Promise<unknown>, ...rest: unknown[]) =>
+						(value as (...args: unknown[]) => unknown).call(
+							object,
+							(tx: SqliteExecutor) => body(executor(tx)),
+							...rest,
+						);
+				return typeof value === "function" ? value.bind(object) : value;
+			},
+		});
+	return {
+		database: executor(database),
+		waited: () => state === "done",
+		end: async () => {
+			if (connected !== undefined) await holder.end();
+		},
+	};
+}
+
 /** A store opened as a role that may read and write the tables, but owns none of them. */
 async function withNonOwner<T>(scope: PostgresScope, body: (database: SqliteDatabase) => Promise<T>): Promise<T> {
 	const role = `atomic_writer_${randomBytes(4).toString("hex")}`;
@@ -443,6 +498,95 @@ describe.skipIf(postgresSkipReason !== undefined)("the session links' anchored i
 				await holder.query("ROLLBACK");
 				await holder.end();
 			}
+		});
+	}, 60_000);
+
+	test("a store sets the links schema up, and drops an earlier release's fork trigger, beside another store's write", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const other = await scope.open();
+			const holdOtherWrite = async (body: () => Promise<void>) => {
+				let release!: () => void;
+				const released = new Promise<void>((resolve) => {
+					release = resolve;
+				});
+				let holding!: () => void;
+				const held = new Promise<void>((resolve) => {
+					holding = resolve;
+				});
+				// Another store's write, which holds its own domain's lock until it commits.
+				const write = other.transaction(
+					async (transaction) => {
+						await transaction.get("SELECT 1 AS one");
+						holding();
+						await released;
+					},
+					{ concurrency: { kind: "serial", domain: "another_store_table" } },
+				);
+				await held;
+				try {
+					await body();
+				} finally {
+					release();
+					await write;
+				}
+			};
+			await holdOtherWrite(async () => saveSession(await scope.open({ statementTimeoutMs: 2_000 })));
+			const database = await scope.open();
+			assert.deepEqual(await indexes(database), HOT);
+			await database.exec(
+				"CREATE FUNCTION fork_links_v1() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+			);
+			await database.exec(
+				"CREATE TRIGGER session_entries_fork_links_v1 AFTER INSERT ON session_entries FOR EACH ROW EXECUTE FUNCTION fork_links_v1()",
+			);
+			await holdOtherWrite(async () => saveSession(await scope.open({ statementTimeoutMs: 2_000 })));
+			const triggers = await database.all<{ name: string }>(
+				"SELECT tgname AS name FROM pg_trigger WHERE tgname = 'session_entries_fork_links_v1'",
+			);
+			assert.deepEqual(triggers, []);
+		});
+	}, 60_000);
+
+	test("setting the links schema up, or dropping an earlier release's fork trigger, waits out a writer's lock held past its lock wait by trying again", async () => {
+		await withPostgresDatabase(async (scope) => {
+			const url = new URL(scope.url);
+			if (postgresTestPassword !== undefined) url.password = postgresTestPassword;
+			const creating = lockedOnce(
+				await scope.open({ statementTimeoutMs: 500 }),
+				url.href,
+				"session_entries",
+				(sql) => sql.includes("TRIGGER session_entries_snapshot_links "),
+			);
+			try {
+				await saveSession(creating.database);
+				assert.ok(creating.waited(), "setting the schema up waited on the lock");
+			} finally {
+				await creating.end();
+			}
+			const database = await scope.open();
+			assert.deepEqual(await indexes(database), HOT);
+			await database.exec(
+				"CREATE FUNCTION fork_links_v1() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+			);
+			await database.exec(
+				"CREATE TRIGGER session_entries_fork_links_v1 AFTER INSERT ON session_entries FOR EACH ROW EXECUTE FUNCTION fork_links_v1()",
+			);
+			const dropping = lockedOnce(
+				await scope.open({ statementTimeoutMs: 500 }),
+				url.href,
+				"session_entries",
+				(sql) => sql.includes("session_entries_fork_links_v1"),
+			);
+			try {
+				await saveSession(dropping.database);
+				assert.ok(dropping.waited(), "dropping the trigger waited on the lock");
+			} finally {
+				await dropping.end();
+			}
+			assert.deepEqual(
+				await database.all("SELECT tgname FROM pg_trigger WHERE tgname = 'session_entries_fork_links_v1'"),
+				[],
+			);
 		});
 	}, 60_000);
 
