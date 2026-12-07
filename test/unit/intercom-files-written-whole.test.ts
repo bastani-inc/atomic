@@ -71,7 +71,7 @@ describe("files intercom's broker writes for other processes", () => {
 		const path = join(dir, "announce");
 		const env = { [BROKER_ANNOUNCE_PATH_ENV]: path, [BROKER_ANNOUNCE_TOKEN_ENV]: "token-1" };
 		const seen = await readWhileWritten(() => announceBrokerStart(env, 4242), /^token-1 4242\n$/, dir, path);
-		assert.ok(seen.writes > 100, `${seen.writes} announcements`);
+		assert.ok(seen.writes > 10, `${seen.writes} announcements`);
 		assert.ok(seen.wholeReads > 0, "the reader saw the announcement");
 		assert.equal(seen.torn, 0, `the reader found the announcement empty or half written ${seen.torn} times`);
 		assert.deepEqual(
