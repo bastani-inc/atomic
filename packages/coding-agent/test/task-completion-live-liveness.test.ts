@@ -839,4 +839,54 @@ describe("task completion live liveness", () => {
 		assert.ok(after.indexOf(`custom:${TASK_COMPLETION_MESSAGE_TYPE}`) > call + 3, "the notice follows the answer");
 		assert.equal(after.at(-1), "assistant");
 	});
+
+	test("a completion recorded and flushed during resumeDetachedTurn handback waits until after the resumed assistant answer", async () => {
+		const ci = waitTool();
+		const harness = await createHarness({ customTools: [ci.definition] });
+		harnesses.push(harness);
+		harness.session.getAgentTaskHost();
+		const internal = harness.session as unknown as AgentSessionInternalSurface;
+		const outbox = internal._taskCompletionOutbox!;
+		harness.session.setToolDetachment({ afterMs: 0 });
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("wait_for_ci", { run: "7" }, { id: "ci-1" })], { stopReason: "toolUse" }),
+		]);
+		await harness.session.prompt("watch ci");
+		const [detached] = harness.session.takeDetachedToolCalls();
+		assert.ok(detached !== undefined, "the ci call detached");
+
+		const projection = () =>
+			harness.sessionManager
+				.buildSessionProjection()
+				.messages.map((message) =>
+					message.role === "custom" ? `custom:${message.customType}` : `${message.role}`,
+				);
+		const continued = internal._continueAgentAfterCompactionCheck.bind(internal);
+		let duringHandbackFlush: Promise<void> | undefined;
+		let rolesBeforeAssistant: string[] = [];
+		internal._continueAgentAfterCompactionCheck = async () => {
+			await duringHandbackFlush;
+			rolesBeforeAssistant = projection();
+			return continued();
+		};
+
+		harness.setResponses([fauxAssistantMessage("ci passed")]);
+		ci.finish(0, "passed");
+		await harness.session.resumeDetachedTurn([await detached.result], () => {
+			assert.equal(harness.session.isWaitingOnDetachedResults(), false);
+			outbox.record(OWNER, receipt(78), "agent");
+			duringHandbackFlush = outbox.flush();
+		});
+
+		assert.equal(
+			rolesBeforeAssistant.includes(`custom:${TASK_COMPLETION_MESSAGE_TYPE}`),
+			false,
+			"task-initiated flush during handback must not admit before the resumed assistant answer",
+		);
+		const after = projection();
+		assert.ok(
+			after.indexOf(`custom:${TASK_COMPLETION_MESSAGE_TYPE}`) > after.lastIndexOf("assistant"),
+			"held completion drains after the resumed assistant answer",
+		);
+	});
 });
