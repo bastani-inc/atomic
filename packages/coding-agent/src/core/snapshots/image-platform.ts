@@ -2337,8 +2337,9 @@ export async function loopBackingFile(dir: string): Promise<string | undefined> 
 /**
  * What holds `dir` (see `loopBackingFile`): `{ file }` when its file system is the loop file `file`, `{}` when it isn't
  * on a loop device (or not on Linux), and undefined when that can't be told: no mount in the mount table holds it, or
- * the mount table or the loop device's backing file can't be read. A mount is on a loop device when its source is one
- * (`/dev/loopN`, which btrfs shows though its device number is its own) or when its device number is one.
+ * the mount table or the loop device's backing file can't be read. A mount is on a loop device, or a partition of one,
+ * when its source names one (`/dev/loopN` or `/dev/loopNpM`, which btrfs shows though its device number is its own),
+ * when its device number is a loop device's (major 7), or when the device behind its number is one.
  */
 async function readLoopBacking(dir: string): Promise<{ readonly file?: string } | undefined> {
 	if (process.platform !== "linux") return {};
@@ -2357,19 +2358,29 @@ async function readLoopBacking(dir: string): Promise<{ readonly file?: string } 
 			holder = { mountPoint, device: fields[2] ?? "", source: line.slice(separator + 3).split(" ")[1] ?? "" };
 		}
 		if (holder === undefined) return undefined;
-		const loop = holder.source.match(/^\/dev\/(loop\d+)$/u);
-		const backingPath = loop
-			? `/sys/block/${loop[1]}/loop/backing_file`
-			: /^\d+:\d+$/u.test(holder.device)
-				? `/sys/dev/block/${holder.device}/loop/backing_file`
-				: undefined;
-		if (backingPath === undefined) return undefined;
-		const backing = await readFile(backingPath, "utf8").catch((error: unknown) => {
-			// A device number with no loop entry is a device of another kind.
-			if (!loop && (error as NodeJS.ErrnoException).code === "ENOENT") return null;
-			throw error;
-		});
-		if (backing === null) return {};
+		const named = holder.source.match(/^\/dev\/(loop\d+)(?:p\d+)?$/u);
+		let backing: string | null;
+		if (named) {
+			backing = await readFile(`/sys/block/${named[1]}/loop/backing_file`, "utf8");
+		} else {
+			const device = holder.device.match(/^(\d+):\d+$/u);
+			if (!device) return undefined;
+			const isLoop = device[1] === LOOP_MAJOR;
+			// A device's own loop entry, or for a partition its disk's; a device with neither isn't a loop device.
+			const entries = [
+				`/sys/dev/block/${holder.device}/loop/backing_file`,
+				`/sys/dev/block/${holder.device}/../loop/backing_file`,
+			];
+			backing = null;
+			for (const entry of entries) {
+				backing = await readFile(entry, "utf8").catch((error: unknown) => {
+					if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+					throw error;
+				});
+				if (backing !== null) break;
+			}
+			if (backing === null) return isLoop ? undefined : {};
+		}
 		return backing.trim().length > 0 ? { file: backing.trim() } : undefined;
 	} catch {
 		return undefined;
@@ -2513,6 +2524,9 @@ export async function mergedDiffRoom(scratchDir: string, measuredWrites: number)
 	const room = Math.min(measuredWrites, freeBytes - IMAGE_HOST_SPARE_BYTES);
 	return room > 0 ? room : undefined;
 }
+
+/** The major device number of Linux loop devices. */
+const LOOP_MAJOR = "7";
 
 /** Most file systems kept in files inside each other that `mergedDiffRoom` follows before it gives up. */
 const MAX_LOOP_HOPS = 8;

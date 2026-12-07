@@ -221,8 +221,15 @@ describe.runIf(process.platform === "linux")("room checks for an image folder st
 		stub.backing.delete("/sys/block/loop5/loop/backing_file");
 		stub.backing.set("/sys/dev/block/7:9/loop/backing_file", join(outer, "disk.xfs"));
 		assert.equal(await mergedDiffRoom(folder, measured), 5 * 1024 * 1024, "by device number");
+		// A loop device's number with no backing file to read is unknown, not a device of another kind.
+		stub.backing.delete("/sys/dev/block/7:9/loop/backing_file");
+		assert.equal(await mergedDiffRoom(folder, measured), undefined, "a loop device with no backing file");
+		// A partition of a loop device, named by its source.
+		stub.mountInfo = stub.mountInfo.replace("7:9 / ", "259:3 / ").replace("/dev/mapper/disk", "/dev/loop5p1");
+		stub.backing.set("/sys/block/loop5/loop/backing_file", join(outer, "disk.xfs"));
+		assert.equal(await mergedDiffRoom(folder, measured), 5 * 1024 * 1024, "a loop device's partition");
 		// A loop file kept inside the file system it holds makes no progress.
-		stub.backing.set("/sys/dev/block/7:9/loop/backing_file", join(disk, "disk.xfs"));
+		stub.backing.set("/sys/block/loop5/loop/backing_file", join(disk, "disk.xfs"));
 		assert.equal(await mergedDiffRoom(folder, measured), undefined, "a loop that goes nowhere");
 	});
 });
