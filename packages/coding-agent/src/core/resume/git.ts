@@ -217,6 +217,8 @@ async function taskkillTree(pid: number, deadline: number, isAlive: () => boolea
 		commandPath: taskkillPath,
 		preferCommandDir: true,
 		timeoutMs: budgetMs,
+		// The kill runs only until `deadline`.
+		hardDeadline: true,
 	});
 	// Re-check liveness after awaiting safe cwd resolution: a child that exited meanwhile may have had its PID reused.
 	if (!isAlive()) return [];

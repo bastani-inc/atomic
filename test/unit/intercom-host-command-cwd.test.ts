@@ -612,6 +612,28 @@ describe("intercom systemSources().run() Windows cwd selection", () => {
 		assert.equal(call.options.cwd, "C:\\Windows");
 	});
 
+	test("a caller with an outer deadline still gets no answer past its budget when the event loop runs late", async () => {
+		setWindowsEnv({
+			cwd: "\\\\hung-server\\share\\project",
+			systemRoot: "C:\\Windows",
+			dirs: ["\\\\hung-server\\share\\project", "C:\\Windows"],
+			realpathHangs: ["\\\\hung-server\\share\\project"],
+		});
+		const { resolveSafeWindowsWorkingDirectoryAsync } = await import("../../packages/intercom/broker/windows-cwd.js");
+		setTimeout(() => {
+			const until = Date.now() + 200;
+			while (Date.now() < until) {}
+		}, 20);
+		assert.equal(
+			await resolveSafeWindowsWorkingDirectoryAsync({
+				commandPath: "C:\\Tools\\node.exe",
+				timeoutMs: 150,
+				hardDeadline: true,
+			}),
+			undefined,
+		);
+	});
+
 	test("leaves cwd unset on POSIX platforms", async () => {
 		Object.defineProperty(process, "platform", { configurable: true, value: "linux" });
 		const call = await runHostCommand("/usr/bin/env");

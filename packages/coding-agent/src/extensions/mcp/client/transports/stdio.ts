@@ -611,6 +611,8 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 			windowsKillCwd.pending = resolveSafeWindowsWorkingDirectoryAsync({
 				...options,
 				timeoutMs: budgetMs,
+				// The close waits for the kill only `closeTimeoutMs`.
+				hardDeadline: true,
 				signal: closeAbort.signal,
 			})
 				.then((confirmed) => confirmed ?? unconfirmed(), unconfirmed)

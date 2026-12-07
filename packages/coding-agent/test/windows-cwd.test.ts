@@ -362,6 +362,22 @@ describe("windows-cwd helper", () => {
 		assert.equal(await resolveSafeWindowsWorkingDirectoryAsync({ timeoutMs: 80 }), "C:\\Windows");
 	});
 
+	test("a caller with an outer deadline still gets no answer past its budget when the event loop runs late", async () => {
+		const { resolveSafeWindowsWorkingDirectoryAsync } = await import("../src/utils/windows-cwd.js");
+
+		setupWin({
+			cwd: "\\\\hung-server\\share\\project",
+			systemRoot: "C:\\Windows",
+			dirs: ["\\\\hung-server\\share\\project", "C:\\Windows"],
+			realpathHangs: ["\\\\hung-server\\share\\project"],
+		});
+		setTimeout(() => {
+			const until = Date.now() + 200;
+			while (Date.now() < until) {}
+		}, 20);
+		assert.equal(await resolveSafeWindowsWorkingDirectoryAsync({ timeoutMs: 80, hardDeadline: true }), undefined);
+	});
+
 	test("synchronous kill lexical selector avoids unverified TMP, external junctions on C:, and non-C: hardcoded C:\\Windows", async () => {
 		const { resolveSafeWindowsKillCwdLexical } = await import("../src/utils/windows-cwd.js");
 

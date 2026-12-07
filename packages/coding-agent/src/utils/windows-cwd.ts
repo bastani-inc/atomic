@@ -36,6 +36,12 @@ export interface SafeWindowsWorkingDirectoryOptions {
 	readonly preferCommandDir?: boolean;
 	/** Maximum time in milliseconds spent on async `stat`/`realpath`/`lstat` probes. Default: 100 ms. */
 	readonly timeoutMs?: number;
+	/**
+	 * Never wait past `timeoutMs` from the call, even when this process's own event loop ran late. A caller that must act
+	 * within an outer deadline (a stop or kill command) sets it. Without it, the candidate folders keep the rest of the
+	 * budget from when their checks start.
+	 */
+	readonly hardDeadline?: boolean;
 	/** Optional abort signal to cancel pending timeout timers immediately when the caller no longer needs the result. */
 	readonly signal?: AbortSignal;
 }
@@ -520,8 +526,11 @@ export async function resolveSafeWindowsWorkingDirectoryAsync(
 	const candidates = buildCandidates(protectedDirs, options.commandPath, options.preferCommandDir === true);
 	// The candidates keep the rest of the budget from when their checks start. A busy event loop that ran the protected
 	// folders' timer late spent that time itself, not in the file system: it must not leave no time to check a local
-	// folder, or the command would start in the folder that was too slow to check.
-	const overallDeadline = Math.max(startedAt + totalMs, Date.now() + totalMs - protectedBudgetMs);
+	// folder, or the command would start in the folder that was too slow to check. A caller with an outer deadline keeps
+	// the budget measured from the call.
+	const overallDeadline = options.hardDeadline
+		? startedAt + totalMs
+		: Math.max(startedAt + totalMs, Date.now() + totalMs - protectedBudgetMs);
 	let longOutsideFallback: string | undefined;
 	let shortFallback: string | undefined;
 	let anyFallback: string | undefined;
