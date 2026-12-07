@@ -73,6 +73,41 @@ describe("the command that installs a missing package", () => {
 		assert.equal(linuxInstallCommand(["xfsprogs"], release("gentoo"), false), undefined);
 		assert.equal(linuxInstallCommand(["xfsprogs"], undefined, false), undefined);
 	});
+
+	it("knows each distribution by its own ID, with no ID_LIKE to fall back on", () => {
+		for (const [id, command] of [
+			["debian", "apt-get update && apt-get install -y xfsprogs"],
+			["ubuntu", "apt-get update && apt-get install -y xfsprogs"],
+			["fedora", "dnf install -y xfsprogs"],
+			["rhel", "dnf install -y xfsprogs"],
+			["centos", "dnf install -y xfsprogs"],
+			["rocky", "dnf install -y xfsprogs"],
+			["almalinux", "dnf install -y xfsprogs"],
+			["ol", "dnf install -y xfsprogs"],
+			["amzn", "dnf install -y xfsprogs"],
+			["alpine", "apk add xfsprogs"],
+			["arch", "pacman -S --needed --noconfirm xfsprogs"],
+			["opensuse", "zypper install -y xfsprogs"],
+			["opensuse-leap", "zypper install -y xfsprogs"],
+			["opensuse-tumbleweed", "zypper install -y xfsprogs"],
+			["sles", "zypper install -y xfsprogs"],
+			["suse", "zypper install -y xfsprogs"],
+		] as const) {
+			assert.equal(linuxInstallCommand(["xfsprogs"], release(id), true), command, id);
+		}
+	});
+
+	it("uses yum only on Amazon Linux 2 itself, not on a distribution like it", () => {
+		// elementary OS names only ubuntu in ID_LIKE.
+		assert.equal(
+			linuxInstallCommand(["xfsprogs"], release("elementary", ["ubuntu"]), false),
+			"sudo apt-get update && sudo apt-get install -y xfsprogs",
+		);
+		assert.equal(
+			linuxInstallCommand(["xfsprogs"], release("amzn-like", ["amzn"], "2"), false),
+			"sudo dnf install -y xfsprogs",
+		);
+	});
 });
 
 describe.skipIf(process.platform === "win32")("a program that snapshots need and that isn't installed", () => {
@@ -122,6 +157,24 @@ describe.skipIf(process.platform === "win32")("a program that snapshots need and
 		);
 	});
 
+	it("names three or more programs as a list, each by its file name, and keeps the error that showed it missing", async () => {
+		const cause = new Error("spawn /usr/sbin/mkfs.xfs ENOENT");
+		const error = await missingToolsError(["/usr/sbin/mkfs.xfs", "git", "/usr/bin/mount"], cause);
+		refusal(
+			error,
+			"Atomic needs `mkfs.xfs` (from the xfsprogs package) to make worktree disk images, `git` (from the git package) to check out the repository into a base image, and `mount` (from the util-linux package) to mount worktree images, and they aren't installed or on PATH. ",
+		);
+		assert.equal(error.cause, cause);
+		assert.equal(Object.hasOwn(await missingToolsError(["git"]), "cause"), false);
+	});
+
+	it("gives no install command when it has no package for one of the programs", async () => {
+		assert.equal(
+			(await missingToolsError(["mkfs.xfs", "no-such-tool-for-atomic"])).message,
+			"Atomic needs `mkfs.xfs` (from the xfsprogs package) to make worktree disk images and `no-such-tool-for-atomic` for worktree snapshots, and they aren't installed or on PATH. Install them, or add the folder that holds them to PATH, then run the command again.",
+		);
+	});
+
 	it("names a program it has no package for, and says to install it or put it on PATH", async () => {
 		await assert.rejects(
 			runCommandAsync("no-such-tool-for-atomic", [], { env: { PATH: emptyFolder() } }),
@@ -147,6 +200,12 @@ describe.skipIf(process.platform === "win32")("a program that snapshots need and
 			"xfs_repair",
 			"git",
 		]);
+	});
+
+	it("doesn't take a folder named like a program for the program", async () => {
+		const bin = emptyFolder();
+		mkdirSync(join(bin, "mkfs.xfs"), { mode: 0o755 });
+		assert.deepEqual(await missingTools(["mkfs.xfs"], { PATH: bin }), ["mkfs.xfs"]);
 	});
 });
 
