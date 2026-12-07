@@ -6,22 +6,28 @@ import { openNodeSqliteDatabase } from "../../packages/coding-agent/src/core/sto
 import { createReadToolDefinition } from "../../packages/coding-agent/src/core/tools/read.js";
 import { makeTempDirectory, removeTempDirectory } from "../helpers/runtime.js";
 
-/** How the process's descriptor folder answers: as the system does, or with a failure on listing it or on each entry. */
+/** How the process's descriptors answer: as the system does, or with a failure on listing them or on reading each one. */
 const descriptors = vi.hoisted(() => ({ fail: "none" as "none" | "list" | "entry" }));
 const FOLDER = process.platform === "linux" ? "/proc/self/fd" : "/dev/fd";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:fs/promises")>();
-	const denied = () => Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" });
 	const readdir = ((path: unknown, ...rest: unknown[]) =>
 		descriptors.fail === "list" && path === FOLDER
-			? Promise.reject(denied())
+			? Promise.reject(Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }))
 			: (actual.readdir as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.readdir;
-	const stat = ((path: unknown, ...rest: unknown[]) =>
-		descriptors.fail === "entry" && typeof path === "string" && path.startsWith(`${FOLDER}/`)
-			? Promise.reject(denied())
-			: (actual.stat as (...args: unknown[]) => unknown)(path, ...rest)) as typeof actual.stat;
-	return { ...actual, readdir, stat, default: { ...actual, readdir, stat } };
+	return { ...actual, readdir, default: { ...actual, readdir } };
+});
+
+vi.mock("node:fs", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs")>();
+	const fstat = ((fd: number, ...rest: unknown[]) => {
+		const callback = rest.at(-1) as (error: NodeJS.ErrnoException | null) => void;
+		if (descriptors.fail === "entry")
+			queueMicrotask(() => callback(Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" })));
+		else (actual.fstat as (...args: unknown[]) => void)(fd, ...rest);
+	}) as typeof actual.fstat;
+	return { ...actual, fstat, default: { ...actual, fstat } };
 });
 
 const cleanups: (() => Promise<void> | void)[] = [];

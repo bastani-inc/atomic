@@ -1,4 +1,5 @@
-import { readdir, stat } from "node:fs/promises";
+import { type BigIntStats, fstat } from "node:fs";
+import { readdir } from "node:fs/promises";
 
 /** The database files this process's SQLite connections hold open, as they opened them, with how many hold each. */
 interface Registry {
@@ -38,10 +39,17 @@ export function openDatabasePaths(): readonly string[] {
 	return [...registry.databases.keys()];
 }
 
+/** `fstat` of descriptor `fd`, which reads its open file and opens nothing. */
+function fstatOf(fd: number): Promise<BigIntStats> {
+	return new Promise((resolve, reject) => {
+		fstat(fd, { bigint: true }, (error, stats) => (error === null ? resolve(stats) : reject(error)));
+	});
+}
+
 /**
- * The files this process holds open, as `device:inode` in decimal, each read with `stat` on one of the process's
- * descriptors (`/proc/self/fd` on Linux, `/dev/fd` elsewhere), which opens nothing. The files SQLite holds are among
- * them under whatever name, since SQLite keeps its descriptors of them open while the connection is. Undefined when the
+ * The files this process holds open, as `device:inode` in decimal, each read with `fstat` on one of the descriptors
+ * `/proc/self/fd` (Linux) or `/dev/fd` (elsewhere) lists, which opens nothing. The files SQLite holds are among them
+ * under whatever name, since SQLite keeps its descriptors of them open while the connection is. Undefined when the
  * descriptors can't be listed, one of them can't be read for a reason other than its closing, or one is a file with no
  * inode, which no identity can name.
  */
@@ -54,13 +62,16 @@ export async function processOpenFiles(): Promise<ReadonlySet<string> | undefine
 		return undefined;
 	}
 	const files = await Promise.all(
-		descriptors.map((descriptor) =>
-			stat(`${directory}/${descriptor}`, { bigint: true }).catch((error: NodeJS.ErrnoException) =>
-				// A descriptor closed since the listing, or one that names no file (macOS's kqueue), holds no file; any
-				// other failure leaves the list incomplete.
-				error.code === "ENOENT" || error.code === "EBADF" ? null : undefined,
+		descriptors
+			.filter((descriptor) => /^\d+$/.test(descriptor))
+			.map((descriptor) =>
+				// `fstat` on the descriptor's number reads its open file on every platform; a `stat` of `/dev/fd/N` did not
+				// report the store's files on macOS. A descriptor closed since the listing holds no file; any other failure
+				// leaves the list incomplete.
+				fstatOf(Number(descriptor)).catch((error: NodeJS.ErrnoException) =>
+					error.code === "EBADF" ? null : undefined,
+				),
 			),
-		),
 	);
 	const open = new Set<string>();
 	for (const file of files) {
