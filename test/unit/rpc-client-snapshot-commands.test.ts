@@ -54,17 +54,17 @@ describe("the RPC client's snapshot methods send each option the caller gave, an
 		]);
 	});
 
-	test("listSnapshotGenerations and rollbackSnapshot send the chain only when one is given", async () => {
+	test("listSnapshots and rollbackSnapshot send the chain only when one is given", async () => {
 		const client = new RecordingRpcClient();
-		await client.listSnapshotGenerations();
-		await client.listSnapshotGenerations({ chain: "c2" });
-		await client.rollbackSnapshot({ to: 3 });
-		await client.rollbackSnapshot({ to: "snap-1", chain: "c2" });
+		await client.listSnapshots();
+		await client.listSnapshots({ chain: "c2" });
+		await client.rollbackSnapshot({ generation: 3 });
+		await client.rollbackSnapshot({ snapshotId: "snap-1", chain: "c2" });
 		assert.deepEqual(client.sent, [
 			{ type: "list_snapshots" },
 			{ type: "list_snapshots", chain: "c2" },
-			{ type: "rollback_snapshot", to: 3 },
-			{ type: "rollback_snapshot", to: "snap-1", chain: "c2" },
+			{ type: "rollback_snapshot", generation: 3 },
+			{ type: "rollback_snapshot", snapshotId: "snap-1", chain: "c2" },
 		]);
 	});
 
@@ -93,7 +93,7 @@ describe("the RPC client's snapshot methods send each option the caller gave, an
 
 	test("each method returns what the RPC response carries", async () => {
 		const client = new RecordingRpcClient();
-		assert.deepEqual(await client.listSnapshotGenerations({ chain: "c3" }), {
+		assert.deepEqual(await client.listSnapshots({ chain: "c3" }), {
 			sent: { type: "list_snapshots", chain: "c3" },
 		});
 		assert.deepEqual(await client.forkSnapshot({ newChain: true }), {

@@ -7,7 +7,7 @@ import { afterEach, describe, test } from "vitest";
 import {
 	forkSnapshot,
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	prepareSnapshotBase,
 	restoreSnapshot,
 	rollbackSnapshot,
@@ -101,14 +101,14 @@ describe("rolling back or forking to a generation the chain does not have", () =
 			const saved = await saveSnapshot({ ...a, chain: "c1" });
 			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
 		}
-		const listed = await listSnapshotGenerations({ ...machineIn(root, store, "b"), chain: "c1" });
+		const listed = await listSnapshots({ ...machineIn(root, store, "b"), chain: "c1" });
 		assert.deepEqual(
 			listed.generations.map((g) => g.generation),
 			[3, 4],
 		);
 
 		const refusals = [
-			() => rollbackSnapshot({ ...machineIn(root, store, "c"), chain: "c1", to: 1 }),
+			() => rollbackSnapshot({ ...machineIn(root, store, "c"), chain: "c1", generation: 1 }),
 			() => forkSnapshot({ ...machineIn(root, store, "d"), fromChain: "c1", generation: 2, chain: "c2" }),
 		];
 		for (const [index, run] of refusals.entries()) {
@@ -123,11 +123,11 @@ describe("rolling back or forking to a generation the chain does not have", () =
 			});
 		}
 
-		const kept = await rollbackSnapshot({ ...machineIn(root, store, "e"), chain: "c1", to: 3 });
+		const kept = await rollbackSnapshot({ ...machineIn(root, store, "e"), chain: "c1", generation: 3 });
 		assert.equal(kept.status, "restored", JSON.stringify(kept));
 
 		const missing = [
-			() => rollbackSnapshot({ ...machineIn(root, store, "f"), chain: "c1", to: 9 }),
+			() => rollbackSnapshot({ ...machineIn(root, store, "f"), chain: "c1", generation: 9 }),
 			() => forkSnapshot({ ...machineIn(root, store, "g"), fromChain: "c1", generation: 9, chain: "c3" }),
 		];
 		for (const run of missing) {
@@ -158,7 +158,7 @@ describe("a generation of a chain that has no snapshots", () => {
 				'Snapshot "snap-missing"',
 				() => restoreSnapshot({ ...machineIn(root, store, "b"), chain: "empty", snapshotId: "snap-missing" }),
 			],
-			["Generation 99", () => rollbackSnapshot({ ...machineIn(root, store, "c"), chain: "empty", to: 99 })],
+			["Generation 99", () => rollbackSnapshot({ ...machineIn(root, store, "c"), chain: "empty", generation: 99 })],
 			[
 				"Generation 99",
 				() => forkSnapshot({ ...machineIn(root, store, "d"), fromChain: "empty", generation: 99, chain: "c2" }),

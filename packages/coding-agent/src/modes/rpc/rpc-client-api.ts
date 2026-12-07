@@ -285,7 +285,7 @@ export abstract class RpcClientApi {
 			}),
 		);
 	}
-	async listSnapshotGenerations(options: { readonly chain?: string } = {}): Promise<{
+	async listSnapshots(options: { readonly chain?: string } = {}): Promise<{
 		readonly chain: string;
 		readonly head?: import("../../core/snapshots/types.js").SnapshotHeadSummary;
 		readonly generations: readonly import("../../core/snapshots/types.js").SnapshotGenerationRecord[];
@@ -297,14 +297,17 @@ export abstract class RpcClientApi {
 			}),
 		);
 	}
-	async rollbackSnapshot(options: {
-		readonly to: number | string;
-		readonly chain?: string;
-	}): Promise<import("../../core/snapshots/types.js").SnapshotRestoreReport> {
+	async rollbackSnapshot(
+		options: { readonly chain?: string } & import("../../core/snapshots/types.js").SnapshotRollbackTarget,
+	): Promise<import("../../core/snapshots/types.js").SnapshotRestoreReport> {
 		return this.data(
 			await this.request({
 				type: "rollback_snapshot",
-				to: options.to,
+				// Each given field goes as given: the RPC process refuses a target that isn't exactly one well-typed one.
+				...({
+					...(options.generation === undefined ? {} : { generation: options.generation }),
+					...(options.snapshotId === undefined ? {} : { snapshotId: options.snapshotId }),
+				} as import("../../core/snapshots/types.js").SnapshotRollbackTarget),
 				...(options.chain === undefined ? {} : { chain: options.chain }),
 			}),
 		);

@@ -196,10 +196,32 @@ describe("atomic snapshots host: the flags a host passes", () => {
 		]);
 		assert.notEqual(result.code, 2, result.stderr);
 		const options = calls.rollback[0] as Record<string, unknown>;
-		assert.equal(options.to, 2);
+		assert.equal(options.generation, 2);
+		assert.equal(options.snapshotId, undefined);
 		assert.equal(options.headMustBe, 5);
 		assert.equal(options.expectGeneration, 2);
 		assert.deepEqual(options.cli, { chain: "c1", storage: "file:///tmp/store" });
+	});
+
+	it("rollback, host or not, refuses --generation with --snapshot instead of picking one", async () => {
+		const both = ["rollback", "--chain", "c1", "--generation", "2", "--snapshot", "snap-1"];
+		const stderr: string[] = [];
+		const plainCode = await runSnapshotsCommand(both, {
+			cwd: tempDir,
+			agentDir: join(tempDir, "agent"),
+			env: {},
+			stdout: () => {},
+			stderr: (line) => stderr.push(line),
+		});
+		const host = await run(both);
+		for (const [code, text] of [
+			[plainCode, stderr.join("\n")],
+			[host.code, host.stderr],
+		] as const) {
+			assert.equal(code, 2, text);
+			assert.match(text, /takes --generation <n> or --snapshot <id>, not both/u);
+		}
+		assert.equal(calls.rollback.length, 0);
 	});
 
 	it("init takes the host's flags as command-line settings", async () => {

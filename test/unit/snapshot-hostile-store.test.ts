@@ -26,7 +26,7 @@ import {
 	ensureSnapshotBase,
 	forkSnapshot,
 	initSnapshotWorktree,
-	listSnapshotGenerations,
+	listSnapshots,
 	prepareSnapshotBase,
 	restoreSnapshot,
 	rollbackSnapshot,
@@ -278,7 +278,7 @@ async function runOperation(c: HostileCase, op: Operation, overrides: Record<str
 		case "restore":
 			return restoreSnapshot(options);
 		case "rollback":
-			return rollbackSnapshot({ ...options, to: 1 });
+			return rollbackSnapshot({ ...options, generation: 1 });
 		case "fork":
 			return forkSnapshot({
 				...options,
@@ -289,7 +289,7 @@ async function runOperation(c: HostileCase, op: Operation, overrides: Record<str
 				generation: 1,
 			});
 		case "list":
-			return listSnapshotGenerations(options);
+			return listSnapshots(options);
 		default:
 			return snapshotStatus({ cwd: options.cwd, snapshots: options.snapshots, agentDir: options.agentDir, env: {} });
 	}

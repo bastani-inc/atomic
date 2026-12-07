@@ -25,7 +25,7 @@ import {
 	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
-	listSnapshotGenerations,
+	listSnapshots,
 	restoreSnapshot,
 	rollbackSnapshot,
 	SnapshotError,
@@ -1032,8 +1032,8 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 			await rawStoreA.close();
 		}
 
-		// `listSnapshotGenerations` and CLI `atomic snapshots list --json` return [gen 1, gen 2].
-		const listed = await listSnapshotGenerations({
+		// `listSnapshots` and CLI `atomic snapshots list --json` return [gen 1, gen 2].
+		const listed = await listSnapshots({
 			cwd: mountA,
 			chain: "rb-chain",
 			snapshots: snapshotsA,
@@ -1066,7 +1066,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		const rolledBack = await rollbackSnapshot({
 			cwd: mountA,
 			chain: "rb-chain",
-			to: 1,
+			generation: 1,
 			snapshots: snapshotsA,
 			agentDir,
 			env: {},
@@ -1084,7 +1084,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		const rolledForward = await rollbackSnapshot({
 			cwd: mountA,
 			chain: "rb-chain",
-			to: 2,
+			generation: 2,
 			snapshots: snapshotsA,
 			agentDir,
 			env: {},
@@ -1138,7 +1138,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		);
 
 		// Source chain "rb-chain" is completely untouched (still at gen 4).
-		const afterForkList = await listSnapshotGenerations({
+		const afterForkList = await listSnapshots({
 			cwd: mountA,
 			chain: "rb-chain",
 			snapshots: snapshotsA,
@@ -1248,8 +1248,8 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 		if (!gen2.saved) throw new Error("unreachable");
 		assert.equal(gen2.generation, 2);
 
-		// `listSnapshotGenerations` and `snapshotHead` expose `head.attestation` BEFORE wake!
-		const listed = await listSnapshotGenerations({
+		// `listSnapshots` and `snapshotHead` expose `head.attestation` BEFORE wake!
+		const listed = await listSnapshots({
 			cwd: mountA,
 			chain: "attested-chain",
 			snapshots,
@@ -1352,7 +1352,7 @@ describe("Disk-image worktree snapshots (Manifest v3, base cache, fencing, os-mi
 			(err: unknown) => isSnapshotError(err) && err.code === "corrupt",
 		);
 		rejectMount = false;
-		const listAfterMountFail = await listSnapshotGenerations({
+		const listAfterMountFail = await listSnapshots({
 			cwd: mountB,
 			chain: "adopt-chain",
 			snapshots: snapshotsKeepAll,

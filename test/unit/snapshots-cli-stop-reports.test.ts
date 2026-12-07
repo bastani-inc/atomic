@@ -27,7 +27,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		...actual,
 		fetchSnapshotBase: step("fetch"),
 		initSnapshotWorktreeInternal: step("init"),
-		listSnapshotGenerationsInternal: step("list"),
+		listSnapshotsInternal: step("list"),
 		snapshotHeadInternal: step("head"),
 		prepareSnapshotBaseInternal: step("prepare"),
 		ensureSnapshotBaseInternal: step("ensure"),
