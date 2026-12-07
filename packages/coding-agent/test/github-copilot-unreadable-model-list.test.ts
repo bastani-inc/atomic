@@ -332,12 +332,15 @@ describe("a GitHub Copilot account model list Atomic can't fetch", () => {
 		try {
 			stubNetwork({ chat: modelNotSupported });
 
-			await assert.rejects(created.prompt("hello"), (error: unknown) => {
+			const notOffered = (error: unknown): boolean => {
 				assert.equal((error as { code?: unknown }).code, "model_not_in_account_list");
 				assertMentions((error as Error).message, [unlisted, "/model", ...ACCOUNT_IDS]);
 				return true;
-			});
+			};
+			await assert.rejects(created.prompt("hello"), notOffered);
 			assert.deepEqual(modelRuntime[accountModelListProblems](), []);
+			// The next message on the same model stops the same way, though the list needs no reading again.
+			await assert.rejects(created.prompt("hello again"), notOffered);
 			assert.deepEqual(chatRequests, []);
 		} finally {
 			await created.dispose();

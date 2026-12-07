@@ -1,4 +1,4 @@
-import { clampThinkingLevel } from "@bastani/atomic-ai/compat";
+import { type Api, clampThinkingLevel, type Model } from "@bastani/atomic-ai/compat";
 import { raceWithAbortSignal } from "../utils/abort.js";
 import { accountModelListProblems, notInAccountModelList, retryAccountModelLists } from "./account-model-list.ts";
 import type { AgentSessionInternalSurface as AgentSession } from "./agent-session-methods.ts";
@@ -17,10 +17,34 @@ import { isUnknownModel } from "./unknown-model.ts";
  * turn on the model and thinking level a new session would start on, once the list reads. A turn on a model the list,
  * once read, doesn't offer stops with an error naming models it does offer, before the provider would refuse it.
  */
+/**
+ * The model a session's turn was stopped on because the account's list, read again, didn't offer it: later turns on the
+ * same model stop the same way while the list still leaves it out, though nothing needs reading again.
+ */
+const refusedModels = new WeakMap<object, Model<Api>>();
+
+/** The error that stops a turn on `model` when its provider's list reads and doesn't offer it, or undefined. */
+function notOffered(runtime: AgentSession["_modelRuntime"], model: Model<Api>): Error | undefined {
+	const provider = model.provider;
+	const stillUnread = (runtime[accountModelListProblems]?.() ?? []).some((problem) => problem.provider === provider);
+	const offered = runtime.getAvailableSnapshot().filter((candidate) => candidate.provider === provider);
+	if (stillUnread || offered.some((candidate) => candidate.id === model.id)) return undefined;
+	return notInAccountModelList(
+		provider,
+		model.id,
+		offered.map((candidate) => candidate.id),
+	);
+}
+
 export async function readAccountModelListsAgain(session: AgentSession): Promise<void> {
 	const runtime = session._modelRuntime;
 	const model = session.model;
 	const noModel = model === undefined || isUnknownModel(model);
+	if (!noModel && refusedModels.get(session) === model) {
+		const refused = notOffered(runtime, model);
+		if (refused) throw refused;
+		refusedModels.delete(session);
+	}
 	const signal = AbortSignal.any([
 		sessionLifetime(session),
 		AbortSignal.timeout(INTERACTIVE_MODEL_REFRESH_TIMEOUT_MS),
@@ -38,17 +62,10 @@ export async function readAccountModelListsAgain(session: AgentSession): Promise
 	if (!readAgain || signal.aborted || session.model !== model) return;
 	if (!noModel) {
 		// A list that now reads, and doesn't offer the model the session is on, would only have the provider refuse it.
-		const provider = model.provider;
-		const stillUnread = (runtime[accountModelListProblems]?.() ?? []).some(
-			(problem) => problem.provider === provider,
-		);
-		const offered = runtime.getAvailableSnapshot().filter((candidate) => candidate.provider === provider);
-		if (!stillUnread && !offered.some((candidate) => candidate.id === model.id)) {
-			throw notInAccountModelList(
-				provider,
-				model.id,
-				offered.map((candidate) => candidate.id),
-			);
+		const refused = notOffered(runtime, model);
+		if (refused) {
+			refusedModels.set(session, model);
+			throw refused;
 		}
 		return;
 	}
