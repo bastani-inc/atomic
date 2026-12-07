@@ -181,10 +181,6 @@ export type RpcCommand =
 	| { id?: string; type: "open_task_inspector"; taskId?: string; waitedShellOf?: string }
 	| { id?: string; type: "stop_all_background" }
 	| { id?: string; type: "set_stop_all_notice"; text?: string }
-	/** Internal: the terminal UI's engine steps out of its session's worktree for the session's last save, and back. */
-	| { id?: string; type: "leave_worktree_folder" }
-	/** `detached`: whether the save detached the worktree, so the engine checks it is mounted again before going back. */
-	| { id?: string; type: "return_to_worktree_folder"; detached?: boolean }
 	| { id?: string; type: "open_agent_panel" }
 	// A subagent shown on the interactive host's main screen
 	| AgentViewRpcCommand
@@ -518,6 +514,17 @@ export interface RpcLogoutProviderResult {
 // RPC Responses (stdout)
 // ============================================================================
 
+/**
+ * Every RPC command, plus those only the terminal UI's engine sends to the RPC process it runs a session in. The engine's
+ * commands are not part of the RPC protocol: the package doesn't export this type, and no other client needs them.
+ */
+export type EngineRpcCommand =
+	| RpcCommand
+	/** The engine steps out of its session's worktree for the session's last save, and back. */
+	| { id?: string; type: "leave_worktree_folder" }
+	/** `detached`: whether the save detached the worktree, so the engine checks it is mounted again before going back. */
+	| { id?: string; type: "return_to_worktree_folder"; detached?: boolean };
+
 export interface RpcPersistedModelDefaults {
 	provider: string;
 	modelId: string;
@@ -556,8 +563,6 @@ export type RpcResponse =
 	| { id?: string; type: "response"; command: "open_agent_panel"; success: true }
 	| AgentViewRpcResponse
 	| { id?: string; type: "response"; command: "set_stop_all_notice"; success: true }
-	| { id?: string; type: "response"; command: "leave_worktree_folder"; success: true; data: { left: boolean } }
-	| { id?: string; type: "response"; command: "return_to_worktree_folder"; success: true; data: { returned: boolean } }
 	| {
 			id?: string;
 			type: "response";
@@ -848,6 +853,18 @@ export type RpcResponse =
 			success: false;
 			error: string;
 	  } & RpcErrorDetails);
+
+/** Every RPC response, plus the answers to {@link EngineRpcCommand}'s engine-only commands. */
+export type EngineRpcResponse =
+	| RpcResponse
+	| { id?: string; type: "response"; command: "leave_worktree_folder"; success: true; data: { left: boolean } }
+	| {
+			id?: string;
+			type: "response";
+			command: "return_to_worktree_folder";
+			success: true;
+			data: { returned: boolean };
+	  };
 
 /** Typed failure details an error response may carry, rehydrated by the RPC client. */
 export type RpcErrorDetails =

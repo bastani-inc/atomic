@@ -27,14 +27,15 @@ import {
 } from "../../src/modes/interactive-engine/protocol.ts";
 import type { JsonAgentSessionEvent } from "../../src/modes/json-event.ts";
 import { toJsonEvent } from "../../src/modes/json-event.ts";
-import { RpcClientApi, type RpcCommandBody } from "../../src/modes/rpc/rpc-client-api.ts";
+import { type EngineRpcCommandBody, RpcClientApi } from "../../src/modes/rpc/rpc-client-api.ts";
 import { createRpcCommandHandler } from "../../src/modes/rpc/rpc-command-handler.ts";
 import { assertRpcSuccess } from "../../src/modes/rpc/rpc-error-decoding.ts";
 import { createRpcExtensionUIContext, type RpcPendingExtensionRequests } from "../../src/modes/rpc/rpc-extension-ui.ts";
 import { createRpcErrorResponse } from "../../src/modes/rpc/rpc-responses.ts";
 import { asAcceptedRequestFailure, rpcTransportError } from "../../src/modes/rpc/rpc-transport-error.ts";
 import type {
-	RpcCommand,
+	EngineRpcCommand,
+	EngineRpcResponse,
 	RpcExtensionUIRequest,
 	RpcExtensionUIResponse,
 	RpcResponse,
@@ -129,11 +130,11 @@ class InProcessEngineClient extends RpcClientApi {
 		(change: QueuedDeliveryChange, event: JsonAgentSessionEvent) => void
 	>();
 	private nextId = 0;
-	private readonly toEngine: LaggedPipe<RpcCommand>;
+	private readonly toEngine: LaggedPipe<EngineRpcCommand>;
 	private readonly toHost: LaggedPipe<HostRecord>;
 	private readonly toEngineUi: LaggedPipe<string>;
 	private engineUi: ((line: string) => void) | undefined;
-	private readonly failures = new Map<RpcCommand["type"], { message: string; cause?: unknown }>();
+	private readonly failures = new Map<EngineRpcCommand["type"], { message: string; cause?: unknown }>();
 	private generation = 1;
 	/** Set from a crash until the replacement starts: the lost engine's output never reaches the host. */
 	private lost = false;
@@ -141,8 +142,8 @@ class InProcessEngineClient extends RpcClientApi {
 	private readonly engineMessageListeners = new Set<(message: InteractiveEngineMessage) => void>();
 	private readonly extensionUiListeners = new Set<(request: RpcExtensionUIRequest) => void>();
 	private answerExtensionUi: ((response: RpcExtensionUIResponse) => void) | undefined;
-	readonly commandsReceived: RpcCommand[] = [];
-	private handle: (command: RpcCommand) => Promise<RpcResponse | undefined> = async () => undefined;
+	readonly commandsReceived: EngineRpcCommand[] = [];
+	private handle: (command: EngineRpcCommand) => Promise<EngineRpcResponse | undefined> = async () => undefined;
 
 	constructor(delays: { toEngineMs: () => number; toHostMs: () => number }) {
 		super();
@@ -170,7 +171,7 @@ class InProcessEngineClient extends RpcClientApi {
 	 * Make the engine answer every command of this type with an error, or stop doing so when no message is given. The
 	 * response is built as the engine builds it for `cause`, so a typed cause keeps its error code.
 	 */
-	failCommand(type: RpcCommand["type"], message: string | undefined, cause?: unknown): void {
+	failCommand(type: EngineRpcCommand["type"], message: string | undefined, cause?: unknown): void {
 		if (message === undefined) this.failures.delete(type);
 		else this.failures.set(type, { message, cause });
 	}
@@ -185,7 +186,7 @@ class InProcessEngineClient extends RpcClientApi {
 		return this.toHost.release();
 	}
 
-	attachEngine(handle: (command: RpcCommand) => Promise<RpcResponse | undefined>): void {
+	attachEngine(handle: (command: EngineRpcCommand) => Promise<EngineRpcResponse | undefined>): void {
 		this.handle = handle;
 	}
 
@@ -230,12 +231,12 @@ class InProcessEngineClient extends RpcClientApi {
 		for (const listener of [...this.listeners]) listener(record);
 	}
 
-	protected request(command: RpcCommandBody): Promise<RpcResponse> {
+	protected request(command: EngineRpcCommandBody): Promise<RpcResponse> {
 		const id = `req-${++this.nextId}`;
 		if (this.lost) return Promise.reject(rpcTransportError("Agent process exited"));
 		return new Promise<RpcResponse>((resolve, reject) => {
 			this.pending.set(id, { resolve, reject });
-			this.toEngine.write({ ...command, id } as RpcCommand);
+			this.toEngine.write({ ...command, id } as EngineRpcCommand);
 		});
 	}
 
@@ -288,7 +289,7 @@ class InProcessEngineClient extends RpcClientApi {
 		return (response as Extract<RpcResponse, { success: true; data: unknown }>).data as T;
 	}
 
-	async requestInternal<T>(command: RpcCommandBody): Promise<T> {
+	async requestInternal<T>(command: EngineRpcCommandBody): Promise<T> {
 		return this.data<T>(await this.request(command));
 	}
 
@@ -366,7 +367,7 @@ export interface EngineHostPair {
 	/** Wait until nothing is in flight between host and engine and both sides have handled it. */
 	drain: () => Promise<void>;
 	/** Make the engine answer every command of this type with an error, or stop doing so when no message is given. */
-	failCommand: (type: RpcCommand["type"], message: string | undefined, cause?: unknown) => void;
+	failCommand: (type: EngineRpcCommand["type"], message: string | undefined, cause?: unknown) => void;
 	/**
 	 * The engine process dies mid-work: its queue and the turn it was running go with it, nothing it had not sent reaches
 	 * the host, and the host replaces it. The replacement serves the same session.
@@ -377,7 +378,7 @@ export interface EngineHostPair {
 	/** The engine's generation ends as a deliberate stop or replacement ends it. */
 	endGeneration: (options: { expected: boolean }) => void;
 	/** The commands the engine received from the host, in order. */
-	commandsReceived: readonly RpcCommand[];
+	commandsReceived: readonly EngineRpcCommand[];
 	/**
 	 * Hold the first record bound for the host that `matches` accepts, and every later one, so the host lags the engine
 	 * from that record on. `releaseHostTraffic()` then hands them over in one pass, as one read of the engine's output.
