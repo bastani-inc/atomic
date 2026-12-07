@@ -405,17 +405,23 @@ export function sessionEntryLinks(prefix: string, dialect: StorageDialect, forkS
 			executor,
 			rows.flatMap(({ id }) => allRowwise.map((sql) => ({ sql, params: [id] }))),
 		);
-		await relinkReaders(executor, sessionId, Number(first.seq));
+		await relinkReaders(executor, sessionId, Number(first.seq), seq);
 	};
 
-	const relinkReaders = async (executor: SqliteExecutor, sessionId: string, fromSeq: number): Promise<void> => {
+	const relinkReaders = async (
+		executor: SqliteExecutor,
+		sessionId: string,
+		fromSeq: number,
+		throughSeq?: number,
+	): Promise<void> => {
 		const readers = await executor.all<SqliteRow & { session_id: string; first: number }>(
 			`SELECT seg.session_id, min(seg.base_seq + 1 + CASE WHEN seg.from_seq < ? THEN ? - seg.from_seq ELSE 0 END) AS first
-			FROM ${forkSegments} AS seg WHERE seg.source_id = ? AND seg.to_seq >= ? GROUP BY seg.session_id ORDER BY seg.session_id`,
+			FROM ${forkSegments} AS seg WHERE seg.source_id = ? AND seg.to_seq >= ?${throughSeq === undefined ? "" : " AND seg.from_seq <= ?"} GROUP BY seg.session_id ORDER BY seg.session_id`,
 			fromSeq,
 			fromSeq,
 			sessionId,
 			fromSeq,
+			...(throughSeq === undefined ? [] : [throughSeq]),
 		);
 		for (const reader of readers) {
 			const hasLinked = await executor.get(

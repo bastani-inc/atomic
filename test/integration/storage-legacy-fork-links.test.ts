@@ -143,11 +143,12 @@ function chain(tag: string, count: number, after: SessionEntry | null): SessionE
 }
 
 /**
- * A session of six rows, whose rows an older build stored without links from `unlinkedFrom` through `unlinkedTo`, and a
- * fork that reads its first five rows through a segment and stores a row under the first unlinked one. Another fork,
+ * A session of six rows, whose rows an older build stored without links from `unlinkedFrom` through `unlinkedTo`; a
+ * fork that reads its first five rows through a segment and stores a row under the first unlinked one; and an older
+ * writer's fork that reads only its last row, storing two rows of its own around it that name neither. Another fork,
  * which an older writer leaves with segments for the first `legacyShares` rows and two rows it stores itself, is
  * written last: checking its links finds a stored row broken, links it again, and links the rows its segments read
- * first. Linking those rows links each fork reading them again. Resolves with the session's last linked seq.
+ * first. Linking those rows links again each fork reading them, and only those.
  */
 async function forksOfUnlinkedRows(
 	database: SqliteDatabase,
@@ -188,12 +189,23 @@ async function forksOfUnlinkedRows(
 		await store.append("reader", [messageEntry("reader", rootEntries[unlinkedFrom - 1]!.id)], {
 			expectSeq: reader.lastSeq,
 		});
+		const before6 = messageEntry("tail", null);
+		await seedLegacyHistory(
+			database,
+			prefix,
+			store,
+			"tail",
+			[before6, rootEntries[5]!, messageEntry("tail", before6.id)],
+			{
+				donor: "root",
+			},
+		);
 		const shared = rootEntries.slice(0, legacyShares);
 		const linked = messageEntry("legacy", rootEntries[1]!.id);
 		const unlinked = messageEntry("legacy", shared.at(-1)!.id);
 		await seedLegacyHistory(database, prefix, store, "legacy", [...shared, linked, unlinked], { donor: "root" });
 		await assertLinkedAsSaved(database, prefix, store, "root", rootLinkedThrough);
-		for (const id of ["reader", "legacy"]) await assertLinkedAsSaved(database, prefix, store, id);
+		for (const id of ["reader", "tail", "legacy"]) await assertLinkedAsSaved(database, prefix, store, id);
 	} finally {
 		await store.close();
 	}
