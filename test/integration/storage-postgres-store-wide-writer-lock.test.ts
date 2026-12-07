@@ -20,8 +20,8 @@ import {
 const STORE_SCHEMA = "atomic";
 const STORE_WIDE_LOCK =
 	"hashtextextended((CASE WHEN current_schema() = 'public' THEN '' ELSE current_schema() || ':' END) || 'atomic', 0)";
-/** How long a write that waits is watched still waiting. */
-const STILL_WAITING_MS = 500;
+/** How long PostgreSQL is watched for the detach to start waiting on the lock. */
+const WAIT_SEEN_WITHIN_MS = 15_000;
 
 const header = (id: string) => ({ id, version: 4 as const, cwd: "/work", createdAt: "2026-11-25T00:00:00.000Z" });
 
@@ -63,20 +63,19 @@ function client(scope: PostgresScope): pg.Client {
 	return new pg.Client({ connectionString: url.href });
 }
 
-/** Whether `promise` settles within `ms`. */
-async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	const settled = await Promise.race([
-		promise.then(
-			() => true,
-			() => true,
-		),
-		new Promise<false>((resolve) => {
-			timer = setTimeout(() => resolve(false), ms);
-		}),
-	]);
-	clearTimeout(timer);
-	return settled;
+/** Whether some transaction waits for the advisory lock `key`, polled until `ms` passes. */
+async function advisoryLockAwaited(observer: pg.Client, key: string, ms: number): Promise<boolean> {
+	const deadline = Date.now() + ms;
+	for (;;) {
+		// A bigint advisory key shows in pg_locks as its high half (classid) and low half (objid), with objsubid 1.
+		const { rows } = await observer.query<{ waiting: string }>(
+			"SELECT count(*) AS waiting FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = $1::bigint",
+			[key],
+		);
+		if (Number(rows[0]?.waiting) > 0) return true;
+		if (Date.now() >= deadline) return false;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
 }
 
 describe.skipIf(postgresSkipReason !== undefined)("a write to the whole PostgreSQL session store", () => {
@@ -84,22 +83,37 @@ describe.skipIf(postgresSkipReason !== undefined)("a write to the whole PostgreS
 		await withPostgresDatabase(async (scope) => {
 			const store = await SqlSessionStore.open(await scope.open());
 			const holder = client(scope);
+			const observer = client(scope);
 			await holder.connect();
+			await observer.connect();
 			try {
 				await parentWithForks(store);
 				await holder.query("BEGIN");
 				// The store's transactions run in its schema, which the lock key names.
 				await holder.query(`SET LOCAL search_path TO "${STORE_SCHEMA}"`);
-				await holder.query(`SELECT pg_advisory_xact_lock_shared(${STORE_WIDE_LOCK})`);
+				const { rows } = await holder.query<{ key: string }>(
+					`SELECT ${STORE_WIDE_LOCK}::text AS key, pg_advisory_xact_lock_shared(${STORE_WIDE_LOCK})`,
+				);
+				const key = rows[0]!.key;
 
-				const detaching = store.detachForks("p");
-				assert.equal(await settlesWithin(detaching, STILL_WAITING_MS), false, "the detach waits for the writer");
+				let settled = false;
+				const detaching = store.detachForks("p").finally(() => {
+					settled = true;
+				});
+				detaching.catch(() => {});
+				assert.equal(
+					await advisoryLockAwaited(observer, key, WAIT_SEEN_WITHIN_MS),
+					true,
+					"PostgreSQL never had the detach waiting for the store-wide lock",
+				);
+				assert.equal(settled, false, "the detach finished while the writer held its share of the store");
 				await holder.query("COMMIT");
 				const report = await detaching;
 				assert.deepEqual([...report.detached, ...report.reparented].sort(), ["f1", "f2"]);
 			} finally {
 				await holder.query("ROLLBACK").catch(() => {});
 				await holder.end();
+				await observer.end();
 				await store.close().catch(() => {});
 			}
 		});
