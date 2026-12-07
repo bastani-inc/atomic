@@ -591,7 +591,7 @@ function pagesOf<Row extends { readonly size: number | bigint | null }>(rows: re
 }
 
 /** An entry's JSON as its entries row stores it, and the UTF-8 chunks of a long one. */
-function storedEntry(entry: SessionEntry, json: string): { readonly json: string; readonly chunks: Uint8Array[] } {
+export function storedEntry(entry: SessionEntry, json: string): { readonly json: string; readonly chunks: Uint8Array[] } {
 	// Every UTF-16 code unit is at most three bytes of UTF-8, so a short entry needs no encoding to be measured.
 	if (json.length * 3 <= SESSION_ENTRY_CHUNK_BYTES) return { json, chunks: [] };
 	const bytes = Buffer.from(json, "utf8");

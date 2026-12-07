@@ -44,6 +44,7 @@ import type {
 	PostgresCleanup,
 	RewriteDuration,
 	SqliteCleanup,
+	StorageCleanupStep,
 	StorageCleanupStepReport,
 } from "../core/storage/storage-cleanup.js";
 import {
@@ -89,7 +90,8 @@ const HELP = `Usage:
                               [--storage <json> | --storage-file <path>]
   ${APP_NAME} storage import <dir> [--sessions] [--storage <json> | --storage-file <path>]
   ${INDEX_USAGE}
-  ${APP_NAME} storage cleanup [-n | --dry-run] [--json] [--storage <json> | --storage-file <path>]
+  ${APP_NAME} storage cleanup [-n | --dry-run] [--trim-tool-output <days> [--yes]] [--json]
+                              [--storage <json> | --storage-file <path>]
 
 Commands:
   status   Show the storage layout in effect (individual, team, ci, or custom), the Intercom group
@@ -166,6 +168,11 @@ Options:
   --since <time>        export: only sessions modified at or after <time>, a date such as
                         2026-11-01 or a date and time such as 2026-11-01T09:30:00Z
   -n, --dry-run         cleanup: say what it would do and how much it would free; change nothing
+  --trim-tool-output <days>
+                        cleanup: also shorten tool results older than <days> days to their first and last
+                        part; skips sessions in use and anything a live fork reads; can't be undone.
+                        SQLite stores only. Asks first on a terminal; elsewhere it needs --yes
+  --yes                 cleanup --trim-tool-output: trim without asking
   --storage <json>      export, import, index, cleanup: use this storage instead of the one selected
                         here, given in the form of the \`storage\` setting, for example
                         {"path":"/path/to/journal.sqlite"} or an adapter with its options and secrets.
@@ -205,7 +212,15 @@ export type StorageCommand =
 	  } & NamedStorage)
 	| ({ readonly kind: "import"; readonly directory: string } & NamedStorage)
 	| ({ readonly kind: "index"; readonly action: "build" | "status"; readonly json: boolean } & NamedStorage)
-	| ({ readonly kind: "cleanup"; readonly dryRun: boolean; readonly json: boolean } & NamedStorage);
+	| ({
+			readonly kind: "cleanup";
+			readonly dryRun: boolean;
+			readonly json: boolean;
+			/** `--trim-tool-output <days>`: also trim tool results older than this many days. */
+			readonly trimToolOutputDays?: number;
+			/** `--yes`: trim without asking. */
+			readonly yes: boolean;
+	  } & NamedStorage);
 
 /** The storage an export reads or an import writes, named with `--storage` or `--storage-file` instead of selected. */
 export interface NamedStorage {
@@ -227,8 +242,23 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 	const values = new Map<string, string>();
 	let json = false;
 	let dryRun = false;
+	let yes = false;
+	let trimToolOutputDays: number | undefined;
 	for (let index = 0; index < rest.length; index++) {
 		const arg = rest[index]!;
+		if (command === "cleanup" && arg === "--yes") {
+			yes = true;
+			continue;
+		}
+		if (command === "cleanup" && arg === "--trim-tool-output") {
+			const value = rest[++index];
+			if (value === undefined || !/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value)))
+				throw new StorageCommandError(
+					`--trim-tool-output needs a whole number of days, 1 or more, such as "--trim-tool-output 90".`,
+				);
+			trimToolOutputDays = Number(value);
+			continue;
+		}
 		if ((command === "status" || command === "index" || command === "cleanup") && arg === "--json") {
 			json = true;
 			continue;
@@ -338,9 +368,16 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 	if (command === "cleanup") {
 		if (positional.length > 0)
 			throw new StorageCommandError(
-				`Usage: ${APP_NAME} storage cleanup [-n | --dry-run] [--json] [--storage <json> | --storage-file <path>]`,
+				`Usage: ${APP_NAME} storage cleanup [-n | --dry-run] [--trim-tool-output <days> [--yes]] [--json] [--storage <json> | --storage-file <path>]`,
 			);
-		return { kind: "cleanup", dryRun, json, ...named };
+		return {
+			kind: "cleanup",
+			dryRun,
+			json,
+			yes,
+			...(trimToolOutputDays === undefined ? {} : { trimToolOutputDays }),
+			...named,
+		};
 	}
 	throw new StorageCommandError(`Unknown storage command "${command}".\n${HELP_HINT}`);
 }
@@ -402,6 +439,11 @@ export interface StorageCommandOptions {
 	readonly loadControl?: () => Promise<IntercomBrokerControl>;
 	/** `migrate`: defaults to the bundled Intercom package's broker state opener. */
 	readonly loadBrokerState?: () => Promise<BrokerStateModule>;
+	/**
+	 * `cleanup --trim-tool-output`: asks a yes-or-no question before trimming, which can't be undone. Default: asks on
+	 * the terminal when stdin and stdout are both terminals; otherwise there is nobody to ask and it needs --yes.
+	 */
+	readonly confirm?: (question: string) => Promise<boolean>;
 }
 
 const errorText = describeStorageError;
@@ -903,10 +945,42 @@ function shortfallAdvice(shortfall: readonly DiskNeed[]): string {
 }
 
 function stepLines(steps: readonly StorageCleanupStepReport[], dryRun: boolean): string[] {
-	return steps.map(
-		(step) =>
-			`${dryRun ? "Would remove" : "Removed"} ${step.count.toLocaleString("en-US")} ${step.label}${step.bytes === undefined ? "" : ` (about ${readableBytes(step.bytes)})`}.`,
+	return steps.map((step) =>
+		step.key === "trimmedToolOutput"
+			? trimLine(step, dryRun)
+			: `${dryRun ? "Would remove" : "Removed"} ${step.count.toLocaleString("en-US")} ${step.label}${step.bytes === undefined ? "" : ` (about ${readableBytes(step.bytes)})`}.`,
 	);
+}
+
+/** What `--trim-tool-output` trimmed, or would trim, as the cleanup's report says it. */
+function trimLine(step: StorageCleanupStepReport, dryRun: boolean): string {
+	const count = (value: number, one: string, many: string) =>
+		`${value.toLocaleString("en-US")} ${value === 1 ? one : many}`;
+	const sessions = step.sessions ?? 0;
+	const inUse = step.inUse ?? 0;
+	const trimmed =
+		step.count === 0
+			? `${dryRun ? "Would trim" : "Trimmed"} no ${step.label}: none is long enough to trim.`
+			: `${dryRun ? "Would trim" : "Trimmed"} ${count(step.count, "tool result", "tool results")}${step.label.replace(/^tool results/, "")} in ${count(sessions, "session", "sessions")} to their first and last part (about ${readableBytes(step.bytes ?? 0)}).`;
+	return inUse === 0
+		? trimmed
+		: `${trimmed} ${dryRun ? "It would skip" : "Skipped"} ${count(inUse, "session", "sessions")} in use.`;
+}
+
+/** The JSON `--trim-tool-output` adds to the cleanup's report: see the `storage cleanup` docs. */
+function trimmedToolOutputJson(
+	steps: readonly StorageCleanupStepReport[],
+): { readonly trimmedToolOutput: Readonly<Record<string, number>> } | Record<string, never> {
+	const step = steps.find((each) => each.key === "trimmedToolOutput");
+	if (step === undefined) return {};
+	return {
+		trimmedToolOutput: {
+			sessions: step.sessions ?? 0,
+			results: step.count,
+			bytesFreed: step.bytes ?? 0,
+			sessionsInUse: step.inUse ?? 0,
+		},
+	};
 }
 
 /** `value` as one POSIX shell word: single-quoted, each single quote written as '\''. */
@@ -1011,6 +1085,14 @@ async function cleanUpSessionStorage(
 		}).getSettings();
 		selection = selectSessionStorageWithSettings(options.cwd, { agentDir: options.agentDir, settings });
 	}
+	const trimDays = command.trimToolOutputDays;
+	const sqlite = !("load" in selection) && selection.kind === "sqlite" && selection.path !== ":memory:";
+	if (trimDays !== undefined && !sqlite) {
+		output.diagnostic(
+			`--trim-tool-output works on a SQLite session store; sessions here use ${"load" in selection ? "a session store a program supplies" : describeStorageSelection(selection)}. Nothing changed.`,
+		);
+		return output.finish(STORAGE_CLEANUP_EXIT_CODES.usage, { kind: "usage" });
+	}
 	if ("load" in selection) {
 		output.report(
 			"Sessions here use a session store a program supplies; there is nothing for Atomic to clean up in it.",
@@ -1025,13 +1107,55 @@ async function cleanUpSessionStorage(
 		return output.finish(STORAGE_CLEANUP_EXIT_CODES.done, { storage, kind: "nothing" });
 	}
 	const path = resolve(options.cwd, selection.path);
-	const { cleanUpSqliteStore } = await import("../core/storage/storage-cleanup.js");
+	const { cleanUpSqliteStore, STORAGE_CLEANUP_STEPS } = await import("../core/storage/storage-cleanup.js");
+	let steps: readonly StorageCleanupStep[] | undefined;
+	if (trimDays !== undefined) {
+		const { toolOutputTrimStep } = await import("../core/storage/session/tool-output-trim-step.js");
+		const trim = toolOutputTrimStep(trimDays);
+		steps = [...STORAGE_CLEANUP_STEPS, trim];
+		if (!command.dryRun && !command.yes) {
+			const confirm =
+				options.confirm ??
+				(process.stdin.isTTY && process.stdout.isTTY && !command.json
+					? async (question: string) => (await import("./snapshots-command.js")).confirmOnTerminal(question)
+					: undefined);
+			if (confirm === undefined) {
+				output.diagnostic(
+					`"${APP_NAME} storage cleanup --trim-tool-output" can't be undone and there is no terminal to confirm it on: run it with --dry-run to see what it trims, then with --yes. Nothing changed.`,
+				);
+				return output.finish(STORAGE_CLEANUP_EXIT_CODES.usage, { kind: "usage" });
+			}
+			const planned = await cleanUpSqliteStore(path, {
+				dryRun: true,
+				steps: [trim],
+				...(selection.prefix === undefined ? {} : { prefix: selection.prefix }),
+			});
+			const [report] = planned.steps;
+			if (report === undefined || report.count === 0) {
+				output.report(
+					`No tool result older than ${trimDays} ${trimDays === 1 ? "day" : "days"} is long enough to trim.`,
+				);
+				steps = undefined;
+			} else {
+				output.report(trimLine(report, true));
+				if (
+					!(await confirm(
+						`Trim ${report.count.toLocaleString("en-US")} tool ${report.count === 1 ? "result" : "results"}? This can't be undone.`,
+					))
+				) {
+					output.diagnostic("Nothing changed.");
+					return output.finish(STORAGE_CLEANUP_EXIT_CODES.failed, { kind: "declined" });
+				}
+			}
+		}
+	}
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 	let lastProgress = Date.now();
 	let result: Awaited<ReturnType<typeof cleanUpSqliteStore>>;
 	try {
 		result = await cleanUpSqliteStore(path, {
 			dryRun: command.dryRun,
+			...(steps === undefined ? {} : { steps }),
 			...(selection.prefix === undefined ? {} : { prefix: selection.prefix }),
 			onRewrite: (rewrite) => {
 				output.diagnostic(rewriteStartMessage(path, rewrite));
@@ -1074,7 +1198,7 @@ export function describeSqliteCleanup(
 ): CleanupReport {
 	const report = stepLines(result.steps, dryRun);
 	const diagnostics: string[] = [];
-	const json = { storage, location: path, ...result };
+	const json = { storage, location: path, ...result, ...trimmedToolOutputJson(result.steps) };
 	const notCleaned = `${path} was not cleaned up, and nothing changed`;
 	const refused = (line: string): CleanupReport => ({
 		report,
