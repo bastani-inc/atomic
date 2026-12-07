@@ -30,6 +30,7 @@ import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
 import {
+	clockSkewError,
 	describeSnapshotStorageOperation,
 	isS3StorageFullAnswer,
 	knownRejectionCode,
@@ -1225,6 +1226,18 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 				hint: `Configure AWS credentials (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY, AWS_PROFILE in ~/.aws/credentials, IAM role, or IMDS). See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 				retryable: false,
 				cause: error,
+			});
+		}
+		// S3 refuses a request signed more than 15 minutes off its own clock, whatever the credentials allow.
+		if (code === "RequestTimeTooSkewed") {
+			return clockSkewError({
+				service: "S3",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				errorCode: code,
+				doing,
 			});
 		}
 		const hostExpired = this.hostCredentials !== undefined && isExpiredAuthS3Error(error, this.hostCredentials);

@@ -574,6 +574,22 @@ describe("snapshot storage error classification", () => {
 					{ code: "access-denied", summary: `S3 access denied while reading ${s3Target} (AccessDenied)` },
 				],
 				[
+					"a request signed too far from the server's clock",
+					s3Answer(403, "RequestTimeTooSkewed"),
+					{
+						code: "request-rejected",
+						retryable: false,
+						statusCode: 403,
+						summary: `S3 refused the request while reading ${s3Target} because this machine's clock is too far from the storage server's (RequestTimeTooSkewed)`,
+						hint: "Set this machine's clock right or turn on its time sync (NTP), then run the command again.",
+						cause: {
+							message: "S3 answered HTTP 403 RequestTimeTooSkewed",
+							statusCode: 403,
+							errorCode: "RequestTimeTooSkewed",
+						},
+					},
+				],
+				[
 					"a failed precondition",
 					s3Answer(412, "PreconditionFailed"),
 					{
@@ -1349,6 +1365,22 @@ describe("snapshot storage error classification", () => {
 						statusCode: 403,
 						summary: `Azure rejected the host-supplied SAS as invalid while reading ${target}`,
 						hint: "The SAS signature or fields are wrong, so refreshing the same SAS won't help; mint a new SAS for this prefix.",
+						cause: {
+							message: "Azure Blob Storage answered HTTP 403 AuthenticationFailed",
+							statusCode: 403,
+							errorCode: "AuthenticationFailed",
+						},
+					},
+				],
+				[
+					"a request dated too far from the server's clock",
+					answer(403, "AuthenticationFailed", "Request date header too old: 'Mon, 07 Dec 2026 12:00:00 GMT'"),
+					{
+						code: "request-rejected",
+						retryable: false,
+						statusCode: 403,
+						summary: `Azure Blob Storage refused the request while reading ${target} because this machine's clock is too far from the storage server's (AuthenticationFailed)`,
+						hint: "Set this machine's clock right or turn on its time sync (NTP), then run the command again.",
 						cause: {
 							message: "Azure Blob Storage answered HTTP 403 AuthenticationFailed",
 							statusCode: 403,

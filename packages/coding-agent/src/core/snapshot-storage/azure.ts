@@ -35,6 +35,7 @@ import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
 import {
+	clockSkewError,
 	describeSnapshotStorageOperation,
 	knownRejectionCode,
 	refusalCause,
@@ -328,6 +329,11 @@ function isExplicitlyExpiredAzureError(error: unknown): boolean {
 		msg.includes("not valid before") ||
 		msg.includes("not valid in the specified time frame")
 	);
+}
+
+/** Azure's answer to a request whose date is too far from the server's clock ("Request date header too old"). */
+function isClockSkewAzureError(error: unknown): boolean {
+	return azureAnswerText(error as AzureHttpError).includes("request date header too old");
 }
 
 /** Azure's answer to a SAS whose signature or fields are wrong, as opposed to an expired one. */
@@ -795,6 +801,18 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		const code = httpErr?.errorCode ?? "";
 		const rawMsg = error instanceof Error ? error.message : String(error);
 
+		// Azure refuses a request whose x-ms-date is too far from its own clock, whatever the credentials allow.
+		if (status === 403 && code === "AuthenticationFailed" && isClockSkewAzureError(error)) {
+			return clockSkewError({
+				service: "Azure Blob Storage",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				errorCode: code,
+				doing,
+			});
+		}
 		if (this.hostCredentials !== undefined && isInvalidSasAzureError(error)) {
 			return new SnapshotStoreError({
 				code: "credentials-invalid",

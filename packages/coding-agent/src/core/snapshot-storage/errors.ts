@@ -57,6 +57,7 @@ const S3_STORAGE_FULL_CODES: ReadonlySet<string> = new Set([
  */
 const KNOWN_REJECTION_CODES: ReadonlySet<string> = new Set([
 	"AuthenticationFailed",
+	"RequestTimeTooSkewed",
 	"AuthorizationFailure",
 	"AuthorizationPermissionMismatch",
 	"ContainerNotFound",
@@ -100,6 +101,34 @@ export function isS3StorageFullAnswer(statusCode: number | undefined, errorCode:
 /** The service error code to show in a refusal message, or undefined when it isn't a known one. */
 export function knownRejectionCode(code: string | undefined): string | undefined {
 	return code !== undefined && KNOWN_REJECTION_CODES.has(code) ? code : undefined;
+}
+
+/**
+ * The error for a request the storage refused because this machine's clock is too far from the storage server's, so
+ * the request's signed time is outside what the server accepts. No retry helps until the clock is right.
+ */
+export function clockSkewError(init: {
+	readonly service: string;
+	readonly storageUrl: string;
+	readonly key: string | undefined;
+	readonly operation: string;
+	readonly statusCode: number | undefined;
+	readonly errorCode: string;
+	readonly doing: string;
+}): SnapshotStoreError {
+	return new SnapshotStoreError({
+		code: "request-rejected",
+		storageUrl: init.storageUrl,
+		key: init.key,
+		operation: init.operation,
+		statusCode: init.statusCode,
+		summary:
+			`${init.service} refused the request while ${init.doing} because this machine's clock is too far from the ` +
+			`storage server's (${init.errorCode})`,
+		hint: "Set this machine's clock right or turn on its time sync (NTP), then run the command again.",
+		retryable: false,
+		cause: refusalCause(init.service, init.statusCode, init.errorCode),
+	});
 }
 
 /**
