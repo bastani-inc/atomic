@@ -8,14 +8,19 @@ import type { ExecResult } from "../src/core/exec.ts";
 
 /** Directories whose file system never answers, as a network share that stopped responding. */
 const held = vi.hoisted(() => new Set<string>());
+/** What was asked of a directory that never answers, or of a file in it. */
+const askedHeld = vi.hoisted(() => [] as string[]);
 /** Directories where a file's status comes only after this many milliseconds, as on a slow network share. */
 const slow = vi.hoisted(() => new Map<string, number>());
 
 vi.mock("node:fs/promises", async (importOriginal) => {
 	const actual = await importOriginal<typeof FsPromises>();
 	const { dirname } = await import("node:path");
-	const answer = <T>(path: unknown, read: () => Promise<T>): Promise<T> =>
-		held.has(String(path)) || held.has(dirname(String(path))) ? new Promise<T>(() => {}) : read();
+	const answer = <T>(path: unknown, read: () => Promise<T>): Promise<T> => {
+		if (!held.has(String(path)) && !held.has(dirname(String(path)))) return read();
+		askedHeld.push(String(path));
+		return new Promise<T>(() => {});
+	};
 	const stat = ((path: string, options?: { bigint?: boolean }) =>
 		answer(path, () => {
 			const delay = slow.get(dirname(path));
@@ -62,6 +67,7 @@ beforeEach(() => {
 afterEach(() => {
 	spawnSetup.ms = 0;
 	held.clear();
+	askedHeld.length = 0;
 	slow.clear();
 	vi.unstubAllEnvs();
 	rmSync(root, { recursive: true, force: true });
@@ -82,6 +88,11 @@ function execOnWindows(...call: Parameters<typeof execCommand>): Promise<ExecRes
 const SLOW_START_MS = 2_000;
 /** The command's timeout there: ample for a command that answers after 100 ms once it runs. */
 const START_TIMEOUT_MS = 1_500;
+/**
+ * The command's timeout in the no-lookup test: only a stop for a command that waits on the PATH folder, which never
+ * answers. Whether the command looked anything up is told by what that folder was asked, not by how long it took.
+ */
+const NO_LOOKUP_TIMEOUT_MS = 10_000;
 /** How long the PATH directory takes to answer while the caller changes its arguments. */
 const SLOW_ARGUMENTS_LOOKUP_MS = 200;
 /** How long the PATH directory takes to answer in the timeout budget test. */
@@ -153,9 +164,10 @@ describe("a pi.exec command whose working folder holds nothing a start could run
 		// A busy machine: the working folder answers each question about a file after 100 ms.
 		slow.set(root, 100);
 
-		const result = await execOnWindows("atomic-test-program", [], root, { timeout: 50 });
+		const result = await execOnWindows("atomic-test-program", [], root, { timeout: NO_LOOKUP_TIMEOUT_MS });
 
 		// The held PATH directory was never searched: the start found nothing and failed as a missing program does.
+		assert.deepEqual(askedHeld, []);
 		assert.deepEqual([result.killed, result.code], [false, 1]);
 	});
 });
