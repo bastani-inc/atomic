@@ -78,51 +78,80 @@ describe("validate-docs-links", () => {
 		assert.equal(result.findings[0]?.target, "guides/unlisted");
 	});
 
-	it("reports docs.json redirects targeting missing or hidden pages", () => {
+	it("reports docs.json redirects targeting missing, hidden, traversal, or .md-suffixed paths", () => {
 		const { repoRoot, docsDir } = createFixture({
 			"docs.json": JSON.stringify(
 				{
-					navigation: { tabs: [{ tab: "Learn", groups: [{ group: "Start", pages: ["index"] }] }] },
+					navigation: { tabs: [{ tab: "Learn", groups: [{ group: "Start", pages: ["index", "storage"] }] }] },
 					redirects: [
 						{ source: "/legacy", destination: "/removed-page" },
 						{ source: "/internal", destination: "/.agents/context/DESIGN" },
+						{ source: "/traversal", destination: "/guides/../storage" },
+						{ source: "/with-ext", destination: "/storage.md" },
 					],
 				},
 				null,
 				2,
 			),
 			"index.md": "# Home\n",
+			"storage.md": "# Storage\n",
 			".agents/context/DESIGN.md": "# Internal\n",
 		});
 
 		const result = validateDocsLinks(docsDir, repoRoot);
-		assert.equal(result.findings.length, 2);
+		assert.equal(result.findings.length, 4);
 		assert.deepEqual(
 			result.findings.map((finding) => [finding.kind, finding.target]),
 			[
 				["missing-redirect-target", "/removed-page"],
 				["missing-redirect-target", "/.agents/context/DESIGN"],
+				["missing-redirect-target", "/guides/../storage"],
+				["bad-extension", "/storage.md"],
 			],
 		);
 	});
 
-	it("reports a docs.json redirect targeting a missing anchor on an existing page (ignoring nested fenced blocks)", () => {
+	it("reports a docs.json redirect targeting a missing anchor (ignoring fenced blocks, inline code, and data-id attributes)", () => {
 		const { repoRoot, docsDir } = createFixture({
 			"docs.json": JSON.stringify(
 				{
 					navigation: { tabs: [{ tab: "Learn", groups: [{ group: "Start", pages: ["index", "storage"] }] }] },
-					redirects: [{ source: "/old-anchor", destination: "/storage#does-not-exist" }],
+					redirects: [
+						{ source: "/old-anchor", destination: "/storage#does-not-exist" },
+						{ source: "/code-anchor", destination: "/storage#only-code" },
+						{ source: "/data-id-anchor", destination: "/storage#metadata" },
+					],
 				},
 				null,
 				2,
 			),
 			"index.md": "# Home\n",
-			"storage.md": "# Storage\n\n````markdown\n```text\nexample\n```\n## Does not exist\n````\n",
+			"storage.md": [
+				"# Storage",
+				"",
+				'Inline example: `<span id="only-code" />`',
+				"",
+				'<div data-id="metadata" />',
+				"",
+				"````markdown",
+				"```text",
+				"example",
+				"```",
+				"## Does not exist",
+				"````",
+				"",
+			].join("\n"),
 		});
 
 		const result = validateDocsLinks(docsDir, repoRoot);
-		assert.equal(result.findings.length, 1);
-		assert.equal(result.findings[0]?.kind, "missing-redirect-anchor");
-		assert.equal(result.findings[0]?.target, "/storage#does-not-exist");
+		assert.equal(result.findings.length, 3);
+		assert.deepEqual(
+			result.findings.map((finding) => [finding.kind, finding.target]),
+			[
+				["missing-redirect-anchor", "/storage#does-not-exist"],
+				["missing-redirect-anchor", "/storage#only-code"],
+				["missing-redirect-anchor", "/storage#metadata"],
+			],
+		);
 	});
 });

@@ -143,8 +143,10 @@ function anchorsInFile(file: string): Set<string> {
 			ids.add(headingSlug(heading[1]!, false));
 			if (heading[2]) ids.add(heading[2]);
 		}
-		for (const match of line.matchAll(/<(?:div|a|span)\b[^>]*\bid="([^"]+)"/g)) {
-			ids.add(match[1]!);
+		const lineWithoutInlineCode = stripInlineCode(line);
+		for (const tag of lineWithoutInlineCode.matchAll(/<(?:div|a|span)\s[^>]*>/g)) {
+			const idMatch = /\sid="([^"]+)"/.exec(tag[0]);
+			if (idMatch) ids.add(idMatch[1]!);
 		}
 	}
 
@@ -224,16 +226,21 @@ function suggestionForMissing(
 function stripInlineCode(line: string): string {
 	let output = "";
 	let i = 0;
-	let inCode = false;
+	let openTicks = 0;
 	while (i < line.length) {
 		if (line[i] === "`") {
 			const start = i;
 			while (i < line.length && line[i] === "`") i++;
-			output += " ".repeat(i - start);
-			inCode = !inCode;
+			const runLen = i - start;
+			output += " ".repeat(runLen);
+			if (openTicks === 0) {
+				openTicks = runLen;
+			} else if (runLen === openTicks) {
+				openTicks = 0;
+			}
 			continue;
 		}
-		output += inCode ? " " : line[i];
+		output += openTicks > 0 ? " " : line[i];
 		i++;
 	}
 	return output;
@@ -343,7 +350,29 @@ function validateRedirects(
 		if (rawPath.includes(":") || rawPath.includes("*")) continue;
 
 		const trimmed = rawPath.replace(/^\/+/, "").replace(/\/+$/, "");
-		const normalized = path.posix.normalize(trimmed).replace(markdownPageExtensionPattern, "");
+		if (markdownPageExtensionPattern.test(trimmed)) {
+			pushFinding(
+				findings,
+				"bad-extension",
+				rel(repoRoot, docsJsonPath),
+				lineForDestination(docsJsonText, destination),
+				destination,
+				`remove the .md/.mdx extension from the redirect destination in docs.json`,
+			);
+			continue;
+		}
+		if (trimmed.split("/").includes("..")) {
+			pushFinding(
+				findings,
+				"missing-redirect-target",
+				rel(repoRoot, docsJsonPath),
+				lineForDestination(docsJsonText, destination),
+				destination,
+				`update redirect destination in docs.json to an existing docs page without ".." segments`,
+			);
+			continue;
+		}
+		const normalized = path.posix.normalize(trimmed);
 		const candidateSlug = normalized === "" || normalized === "." ? "index" : normalized;
 
 		const resolvedSlug =
