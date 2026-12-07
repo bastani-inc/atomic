@@ -59,6 +59,7 @@ import {
 } from "./retry.js";
 import {
 	assertObjectSize,
+	assertReportedSize,
 	assertResponseSize,
 	boundedTransferConcurrency,
 	checkRangedResponse,
@@ -77,6 +78,7 @@ import {
 	readRangedBody,
 	readRangePart,
 	readsWholeInOneGet,
+	reportedByteCount,
 	type SourceChunk,
 	sha256Bytes,
 	storedByFirstByte,
@@ -156,6 +158,8 @@ interface S3HttpError extends Error {
 
 interface S3RawObjectMeta {
 	readonly size: number;
+	/** The size exactly as the service reported it: NaN when it reported none, or something that isn't a byte count. */
+	readonly reportedSize: number;
 	readonly lastModified: Date;
 	readonly etag?: string;
 	readonly metadataSha256?: string;
@@ -2986,6 +2990,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 						}).catch((error: unknown) => this.explainHeadRefusal(key, fullKey, error, signal));
 			return {
 				size: Number(res.headers.get("content-length") ?? 0),
+				reportedSize: reportedByteCount(res.headers.get("content-length")),
 				lastModified: parseHttpDate(res.headers.get("last-modified") ?? undefined) ?? new Date(0),
 				etag: res.headers.get("etag") ?? undefined,
 				metadataSha256: res.headers.get("x-amz-meta-sha256") ?? undefined,
@@ -3156,6 +3161,7 @@ export class S3SnapshotObjectStore implements SnapshotObjectStore {
 		if (!readsWholeInOneGet(options?.sizeBytes, this.tuning.multipartThresholdBytes, concurrency)) {
 			raw = await this.headRaw(key, options?.signal);
 			if (raw === undefined) return false;
+			assertReportedSize(raw.reportedSize, this.url, key);
 			if (options?.sizeBytes !== undefined && raw.size !== options.sizeBytes) {
 				throw objectSizeMismatch(this.url, key, options.sizeBytes, raw.size);
 			}

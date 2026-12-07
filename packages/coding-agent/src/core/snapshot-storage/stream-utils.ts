@@ -467,6 +467,35 @@ export function assertObjectSize(sizeBytes: number | undefined, storageUrl: stri
 	});
 }
 
+/**
+ * Refuses a size the storage service reported for an object that isn't a whole, non-negative number of bytes
+ * JavaScript can count exactly, before anything is planned from it.
+ */
+export function assertReportedSize(size: number, storageUrl: string, key: string): void {
+	if (Number.isSafeInteger(size) && size >= 0) return;
+	throw new SnapshotStoreError({
+		code: "corrupt",
+		storageUrl,
+		key,
+		summary: Number.isNaN(size)
+			? `Snapshot storage didn't report a valid size for "${key}" (a whole number of bytes), so Atomic didn't download it`
+			: `Snapshot storage reported a size of ${size} bytes for "${key}", which isn't a whole number of bytes`,
+		hint: "Nothing was downloaded. Check the storage service, or a proxy in front of it, for a damaged answer.",
+		retryable: false,
+	});
+}
+
+/**
+ * A byte count as a storage service reported it, in a header or as a JSON string of decimal digits (or a JSON whole
+ * number). Anything else, or nothing, is NaN, never a number JavaScript would make of it, such as 1 for `true`, 0 for
+ * `""` or 4 for `"0x4"`.
+ */
+export function reportedByteCount(value: unknown): number {
+	if (typeof value === "string" && /^\d+$/u.test(value)) return Number(value);
+	if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return value;
+	return Number.NaN;
+}
+
 /** The refusal of an object whose size isn't the one its manifest records. */
 export function objectSizeMismatch(
 	storageUrl: string,
@@ -1058,6 +1087,7 @@ export async function downloadRangesToFileAtomic(options: {
 }): Promise<{ readonly bytes: number }> {
 	assertExpectedSha256(options);
 	const { destPath, totalSize, rangeBytes, expectedSha256, storageUrl, key, signal, fetchRange } = options;
+	assertReportedSize(totalSize, storageUrl, key);
 	const abortedError = () =>
 		new SnapshotStoreError({
 			code: "aborted",
@@ -1077,12 +1107,14 @@ export async function downloadRangesToFileAtomic(options: {
 	await mkdir(dir, { recursive: true });
 	const tmpPath = join(dir, `.atomic-tmp-${randomUUID()}`);
 
-	const ranges: { readonly start: number; readonly endInclusive: number }[] = [];
-	for (let start = 0; start < totalSize; start += rangeBytes) {
-		ranges.push({ start, endInclusive: Math.min(start + rangeBytes - 1, totalSize - 1) });
-	}
+	// Each worker works out its next range from its index, so nothing is held per range of the object.
+	const rangeCount = Math.ceil(totalSize / rangeBytes);
+	const rangeAt = (index: number) => {
+		const start = index * rangeBytes;
+		return { start, endInclusive: Math.min(start + rangeBytes - 1, totalSize - 1) };
+	};
 
-	const workerCount = Math.min(boundedTransferConcurrency(options.concurrency, rangeBytes), ranges.length);
+	const workerCount = Math.min(boundedTransferConcurrency(options.concurrency, rangeBytes), rangeCount);
 	const handle = await open(tmpPath, "wx+", 0o600);
 	let closed = false;
 	const abort = new AbortController();
@@ -1101,8 +1133,8 @@ export async function downloadRangesToFileAtomic(options: {
 			while (!hasError) {
 				if (abort.signal.aborted) return;
 				const idx = nextIndex++;
-				if (idx >= ranges.length) return;
-				const range = ranges[idx]!;
+				if (idx >= rangeCount) return;
+				const range = rangeAt(idx);
 				const expectedLen = range.endInclusive - range.start + 1;
 				try {
 					const { bytes, status } = await fetchRange(range.start, range.endInclusive, abort.signal);
