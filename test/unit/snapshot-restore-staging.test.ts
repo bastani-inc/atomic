@@ -563,6 +563,24 @@ describe("a worktree with unsaved changes is mounted again before a restore refu
 	});
 });
 
+describe("a forced restore of a released worktree at the head", () => {
+	test("mounts its image over files written into its folder since, and restores the head over them", async () => {
+		const env = await savedChain();
+		const mountB = env.sandbox.mount("b");
+		await mountFolderOlderThanRestore(mountB);
+		const woke = await restoreSnapshot({ cwd: mountB, chain: CHAIN, ...env.common });
+		if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+		// Released at the head: the image is detached, and a program then writes into the bare folder.
+		env.mock.mounted.delete(mountB);
+		writeFileSync(join(mountB, "late.txt"), "written after the release");
+
+		const forced = await restoreSnapshot({ cwd: mountB, chain: CHAIN, force: true, ...env.common });
+
+		assert.equal(forced.status, "restored", forced.status === "conversation-only" ? forced.message : "");
+		assert.equal(env.mock.mounted.has(mountB), true);
+	});
+});
+
 describe("a restore of a newer generation into a released worktree", () => {
 	test("refuses files written into its folder since it was released, saying so, and mounts nothing", async () => {
 		const env = await savedChain();
