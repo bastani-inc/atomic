@@ -9,11 +9,13 @@ import {
 	agentWakeDispatcher,
 	currentWorktreeRootMappings,
 	type DetachedToolResult,
+	type ExtensionAPI,
 	type ExtensionContext,
 	type WorktreeRootMapping,
 	withWorktreeRootMappings,
 } from "@bastani/atomic";
 import { afterEach, test, vi } from "vitest";
+import { installBuiltinRestoredPath } from "../../packages/coding-agent/src/core/extensions/builtin-subagent-restored-path.js";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { SessionSpillError } from "../../packages/coding-agent/src/core/storage/errors.js";
 import { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/agent-adapter.js";
@@ -1779,6 +1781,19 @@ test("a woken child whose record holds something other than a list of restores i
 
 	assert.deepEqual(h.runs.at(-1)?.scope, []);
 	assert.deepEqual(notices, []);
+});
+
+test("a woken child continues in the worktree the session it wakes in restored its directory into", async () => {
+	const h = harness();
+	const record = await releasedChild(h, "wake-in-restores");
+	const restoredDir = makeTempDirectory("subagent-wake-restored-");
+	cleanups.push(() => removeTempDirectory(restoredDir));
+	// As Atomic gives the shipped extension how to read the restores the current work runs in.
+	installBuiltinRestoredPath(h.deps.pi as unknown as ExtensionAPI);
+
+	await withWorktreeRootMappings([restoreOf(h.cwd, restoredDir)], () => restored(h, record.childId, MESSAGE_WAKE));
+
+	assert.equal(h.runs.at(-1)?.options.cwd, restoredDir);
 });
 
 test("a child launched inside restores runs inside them and records none of them", async () => {
