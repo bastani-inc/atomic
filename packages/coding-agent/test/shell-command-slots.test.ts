@@ -714,3 +714,26 @@ test.runIf(posix)("a queued command's notice times its run, not its wait in the 
 		await run.close();
 	}
 });
+
+test.runIf(posix)(
+	"a queued command without a terminal reads the end of its input when it starts, and takes no input",
+	async () => {
+		const run = harness({ maxShellCommands: 1 });
+		try {
+			const first = await run.launch("first");
+			const started = await run.supervisor.startCommandTask(
+				run.host.ownerBinding.owner,
+				{ kind: "command", command: `cat; touch '${join(run.dir, "read")}'`, terminal: { kind: "pipe" } },
+				crypto.randomUUID() as OperationId,
+			);
+			assert.ok(started.ok);
+			assert.ok(run.supervisor.commandSlotPlace(started.value), "it waits for a slot");
+			const input = run.supervisor.taskStdin(started.value);
+			assert.equal(input.ok ? "open" : input.error.code, "StdinClosed", "nothing can type into it");
+			await run.stop(first);
+			assert.ok(await until(() => run.ran("read")), "cat got the end of its input once the command started");
+		} finally {
+			await run.close();
+		}
+	},
+);
