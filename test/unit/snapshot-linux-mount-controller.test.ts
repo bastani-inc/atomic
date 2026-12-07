@@ -248,8 +248,8 @@ async function rejection(promise: Promise<unknown>): Promise<Error & { code?: st
 }
 
 const BUSY = "umount: target is busy.";
-const ADVICE =
-	"Change directory outside the worktree (or pass --worktree <dir>), close running processes inside it, and retry.";
+/** The controller's own advice: an SDK or RPC caller can't pass a CLI flag, so `--worktree` is the CLI's to add. */
+const ADVICE = "Change directory outside the worktree, close running processes inside it, and retry.";
 
 /** Runs `body` with only the fake commands and the few tools they need on PATH: no system `fuser` or `lsof`. */
 async function withOnlyFakesOnPath(body: () => Promise<void>): Promise<void> {
