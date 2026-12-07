@@ -7,6 +7,7 @@ import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapsho
 import {
 	checkpointSnapshotBase,
 	detachSnapshotImage,
+	forkSnapshot,
 	initSnapshotWorktree,
 	isSnapshotError,
 	publishSnapshotBaseFromHandle,
@@ -300,6 +301,49 @@ describe.skipIf(process.platform === "win32")("a worktree in the mount helper's 
 		);
 		assert.deepEqual(readdirSync(host.common.snapshots.mountHelperImageDir).sort(), imagesBefore);
 		assert.deepEqual(host.helper.requests, []);
+	});
+
+	test("with a record, a restore refuses a chain the helper doesn't accept before making an image; without one, any chain restores", async () => {
+		const host = await hostWithHelper();
+		await initSnapshotWorktree({
+			cwd: host.slot("planner-1"),
+			baseId: host.prepared.base.baseId,
+			chain: "chain-a",
+			...host.common,
+		});
+		writeImageBlock(host.image("planner-1"), BLOCK * 4, 0xaa);
+		const saved = await saveSnapshotInternal({ cwd: host.slot("planner-1"), ...host.common });
+		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		const forked = await forkSnapshot({ fromChain: "chain-a", chain: "Upper_Chain", ...host.common });
+		assert.equal(forked.chain, "Upper_Chain");
+		const imagesBefore = readdirSync(host.common.snapshots.mountHelperImageDir).sort();
+		host.helper.clear();
+
+		const refused = await restoreSnapshotInternal({
+			cwd: host.slot("planner-2"),
+			chain: "Upper_Chain",
+			expect: RECORD,
+			expectGeneration: 1,
+			...host.common,
+		});
+		assert.equal(refused.status, "conversation-only");
+		if (refused.status !== "conversation-only") throw new Error("unreachable");
+		assert.equal(refused.error?.code, "invalid-setting");
+		assert.equal(
+			refused.message,
+			'The mount helper keeps the chain with the image, and "Upper_Chain" isn\'t a chain it accepts: use lowercase ' +
+				"letters, digits and dashes, at most 63, not starting with a dash.",
+		);
+		assert.deepEqual(readdirSync(host.common.snapshots.mountHelperImageDir).sort(), imagesBefore);
+		assert.deepEqual(host.helper.requests, []);
+
+		const restored = await restoreSnapshotInternal({
+			cwd: host.slot("planner-3"),
+			chain: "Upper_Chain",
+			...host.common,
+		});
+		assert.equal(restored.status, "restored", restored.status === "conversation-only" ? restored.message : "");
+		assert.deepEqual(host.helper.requests.at(-1), { op: "attach", imageId: "planner-3", slot: "planner-3" });
 	});
 
 	test("restore attaches the generation the record names, with the chain, into another slot", async () => {
