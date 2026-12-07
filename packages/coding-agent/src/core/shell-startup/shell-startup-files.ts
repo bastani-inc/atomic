@@ -181,6 +181,8 @@ async function runShell(shell: string, args: readonly string[], options: RunOpti
 			...(options.signal === undefined ? {} : { signal: options.signal }),
 		});
 	} catch {
+		// Cancelled while the shell started: nothing ran.
+		if (options.signal?.aborted) return { ...notRun, timedOut: false, aborted: true };
 		throw new ShellStartupError(`${executableName(shell)} couldn't be started`);
 	}
 	const { child } = process_;

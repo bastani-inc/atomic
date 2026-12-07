@@ -317,6 +317,14 @@ fn start_on(
 			"a detached process starts with startHostProcess".to_string(),
 		));
 	}
+	// Cancelled while it waited on the pool: nothing has started. On Windows the start checks again before the process
+	// runs its first instruction.
+	if cancelled() {
+		return Err(napi::Error::new(
+			"ECANCELED".to_string(),
+			"the start was cancelled before the process ran".to_string(),
+		));
+	}
 	#[cfg(windows)]
 	return platform::start(options, on_event, off_thread, cancelled);
 	#[cfg(target_os = "linux")]

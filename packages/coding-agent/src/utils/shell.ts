@@ -695,6 +695,8 @@ export async function spawnShellProcess(
 			},
 		};
 	}
+	// Aborted while a contained start was tried: start nothing else.
+	options.signal?.throwIfAborted();
 	const child = spawn(shell, [...args], {
 		cwd: options.cwd,
 		detached: process.platform !== "win32",

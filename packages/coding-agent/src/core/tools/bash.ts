@@ -294,7 +294,10 @@ export function createLocalBashOperations(options?: {
 					stdin: commandFromStdin ? "pipe" : "ignore",
 					...(signal === undefined ? {} : { signal }),
 				},
-			);
+			).catch((error: unknown) => {
+				if (signal?.aborted) throw new Error("aborted");
+				throw error;
+			});
 			const { child } = shellProcess;
 			// Cancelled while the shell started: it never gets the command.
 			if (signal?.aborted) {

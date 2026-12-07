@@ -349,20 +349,23 @@ describe("a host process started in a job of its own", () => {
 	);
 
 	test.runIf(process.platform === "win32")(
-		"a start cancelled before the process ran fails with ECANCELED, and the program never runs",
+		"a start cancelled before the process ran rejects with the cancel's reason, and the program never runs",
 		async () => {
 			const directory = realpathSync.native(mkdtempSync(join(tmpdir(), "atomic-contained-")));
 			try {
 				const marker = join(directory, "ran");
 				const cancel = new AbortController();
-				cancel.abort();
-				const child = await contained(
+				const reason = new Error("cancelled before the start");
+				cancel.abort(reason);
+				const outcome = await spawnContainedProcess(
 					node,
 					["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker],
 					{ signal: cancel.signal },
+				).then(
+					() => "started",
+					(error: unknown) => error,
 				);
-				const { events } = await ended(child);
-				assert.deepEqual(events, ["error ECANCELED", "close"]);
+				assert.equal(outcome, reason);
 				await sleep(500);
 				assert.equal(existsSync(marker), false, "the cancelled program ran");
 			} finally {

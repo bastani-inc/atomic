@@ -42,7 +42,7 @@ export interface HostSpawnOptions {
 	readonly endWithParent?: boolean;
 	/**
 	 * For {@link spawnContainedProcess}: once it aborts, a start that has not let the process run yet ends it, and the
-	 * child reports `ECANCELED` as a failed start.
+	 * start rejects with the signal's reason; a start the signal had aborted before it began is never made.
 	 */
 	readonly signal?: AbortSignal;
 }
@@ -239,6 +239,7 @@ export async function spawnContainedProcess(
 		// Without the process its streams are inherited from, the start can't run off this thread: start it again here,
 		// where no other start runs, with streams of its own, since some of the first attempt's may have connected.
 		if (child !== "no-host") return child;
+		options.signal?.throwIfAborted();
 	}
 	const child = await startContainedOnce(file, args, options, start);
 	return child === "no-host" ? undefined : child;
@@ -284,11 +285,9 @@ async function startContainedOnce(
 		const code = started.code;
 		if (code === "ENOHOST") return "no-host";
 		if (code === "ENOSYS" || code === "ENOTSUP") return undefined;
-		// Cancelled before it ran: a failed start the caller sees as its child's error.
-		if (code === "ECANCELED") {
-			child.failedStart(spawnError(code, file, args), piped);
-			return child;
-		}
+		// Cancelled before it ran: nothing ran, and the start rejects as an aborted call does.
+		if (code === "ECANCELED")
+			throw options.signal?.reason ?? new DOMException("This operation was aborted", "AbortError");
 		if (!ASYNC_SPAWN_ERRORS.has(code)) {
 			// As `child_process.spawn` throws one: without the program's name.
 			const error: NodeJS.ErrnoException = new Error(`spawn ${code}`);
