@@ -27,55 +27,117 @@ export interface StoreFilePreparation {
 const PREPARATION_SOURCE = `
 const builtin = typeof require === "function" ? require : (id) => process.getBuiltinModule(id);
 const { workerData, parentPort } = builtin("node:worker_threads");
-const { chmodSync, statSync } = builtin("node:fs");
+const { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, statSync, unlinkSync } = builtin("node:fs");
 process.emitWarning = () => {};
 const { DatabaseSync } = builtin("node:sqlite");
-// Checked right before each step that can create or write a file in the directory, by the identity directory-hold.ts
-// gives the directory the broker holds: a directory made again at its path gets nothing.
+const FENCE = "its Intercom directory is no longer this broker's";
+// The directory the broker holds, by the identity directory-hold.ts gives it: checked right before each step that can
+// create or write a file in it, and again right after, with the file the step used.
 const directory = workerData.directory;
-const stillHeld = () => {
-  if (directory === undefined) return;
-  let identity;
+const held = () => {
+  if (directory === undefined) return true;
   try {
     const stats = statSync(directory.path, { bigint: true });
-    if (stats.isDirectory())
-      identity = process.platform === "win32"
-        ? stats.dev + ":" + stats.ino + ":" + stats.birthtimeNs
-        : stats.dev + ":" + stats.ino;
-  } catch {}
-  if (identity !== directory.identity) throw new Error("its Intercom directory is no longer this broker's");
+    if (!stats.isDirectory()) return false;
+    const identity = process.platform === "win32"
+      ? stats.dev + ":" + stats.ino + ":" + stats.birthtimeNs
+      : stats.dev + ":" + stats.ino;
+    return identity === directory.identity;
+  } catch {
+    return false;
+  }
+};
+// What is at path now: a regular file's device and inode, or nothing.
+const fileAt = (path) => {
+  try {
+    const stats = lstatSync(path, { bigint: true });
+    return stats.isFile() ? stats.dev + ":" + stats.ino : undefined;
+  } catch {
+    return undefined;
+  }
+};
+// A test stops the thread at a named step, until it says to go on.
+const pause = (step) => {
+  const at = workerData.pauseAt;
+  if (at === undefined || at.step !== step) return;
+  Atomics.store(at.signal, 0, 1);
+  Atomics.notify(at.signal, 0);
+  Atomics.wait(at.signal, 0, 1);
 };
 try {
   if (workerData.delayMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, workerData.delayMs);
   for (const file of workerData.files) {
-    stillHeld();
-    const database = new DatabaseSync(file.path);
+    if (!held()) throw new Error(FENCE);
+    pause("create");
+    // Opened, or made, here first: the file this thread holds is what the checks below compare the path with. Made
+    // exclusively, so the thread knows whether this step made it.
+    let created = true;
+    let fd;
     try {
-      stillHeld();
-      if (process.platform !== "win32") chmodSync(file.path, 0o600);
-      database.exec("PRAGMA busy_timeout = " + file.busyTimeoutMs);
-      for (const setting of file.settings) {
-        stillHeld();
-        database.exec(setting);
+      fd = openSync(file.path, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL, 0o600);
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      created = false;
+      fd = openSync(file.path, constants.O_RDWR);
+    }
+    let own;
+    try {
+      const stats = fstatSync(fd, { bigint: true });
+      own = stats.dev + ":" + stats.ino;
+    } catch (error) {
+      closeSync(fd);
+      throw error;
+    }
+    // The directory is still the one held, and the file at the path is still this thread's.
+    const landed = () => held() && fileAt(file.path) === own;
+    let database;
+    let open = true;
+    // Each closed once: a number closed twice could by then name a file another thread of the broker opened.
+    const close = () => {
+      try { database?.close(); } catch {}
+      database = undefined;
+      if (open) {
+        open = false;
+        try { closeSync(fd); } catch {}
       }
+    };
+    try {
+      if (!landed()) throw new Error(FENCE);
+      database = new DatabaseSync(file.path);
+      if (!landed()) throw new Error(FENCE);
+      if (process.platform !== "win32") fchmodSync(fd, 0o600);
+      database.exec("PRAGMA busy_timeout = " + file.busyTimeoutMs);
+      const step = (statement) => {
+        if (!landed()) throw new Error(FENCE);
+        database.exec(statement);
+        if (!landed()) throw new Error(FENCE);
+      };
+      for (const setting of file.settings) step(setting);
       database.exec("BEGIN");
       try {
-        stillHeld();
-        database.exec(file.schema);
+        step(file.schema);
         for (const added of file.addedColumns ?? []) {
           const columns = database.prepare("PRAGMA table_info(" + added.table + ")").all();
-          stillHeld();
           if (!columns.some((column) => column.name === added.column))
-            database.exec("ALTER TABLE " + added.table + " ADD COLUMN " + added.column + " " + added.definition);
+            step("ALTER TABLE " + added.table + " ADD COLUMN " + added.column + " " + added.definition);
         }
-        stillHeld();
+        if (!landed()) throw new Error(FENCE);
         database.exec("COMMIT");
+        pause("committed");
+        if (!landed()) throw new Error(FENCE);
       } catch (error) {
         try { database.exec("ROLLBACK"); } catch {}
         throw error;
       }
+    } catch (error) {
+      // A file this step made that ended up outside the held directory is removed, while the path still names it.
+      close();
+      if (error instanceof Error && error.message === FENCE && created && fileAt(file.path) === own) {
+        try { unlinkSync(file.path); } catch {}
+      }
+      throw error;
     } finally {
-      database.close();
+      close();
     }
   }
   parentPort.postMessage({ ok: true });
@@ -100,6 +162,11 @@ export interface StorePreparationOptions {
 	readonly waitMs?: number;
 	/** The directory the broker holds, the files' own: nothing is opened or written once another is at its path. */
 	readonly directory?: { readonly path: string; readonly identity: string };
+	/**
+	 * Tests only: the thread stops at `step` ("create", right before it opens or makes a file; "committed", right after
+	 * its schema committed), sets `signal[0]` to 1, and goes on once the test sets it to 2 and notifies.
+	 */
+	readonly pauseAt?: { readonly step: "create" | "committed"; readonly signal: Int32Array };
 }
 
 /**
@@ -109,7 +176,7 @@ export interface StorePreparationOptions {
  */
 export function prepareStoreFiles(
 	files: readonly StoreFilePreparation[],
-	{ delayMs = 0, waitMs = STORE_PREPARATION_WAIT_MS, directory }: StorePreparationOptions = {},
+	{ delayMs = 0, waitMs = STORE_PREPARATION_WAIT_MS, directory, pauseAt }: StorePreparationOptions = {},
 ): Promise<void> {
 	return new Promise((resolve, reject) => {
 		let settled = false;
@@ -121,7 +188,7 @@ export function prepareStoreFiles(
 				// the source a module. Under Node's permission model a worker is restricted only by the flags it starts with,
 				// so there it keeps them.
 				execArgv: process.permission === undefined ? [] : undefined,
-				workerData: { files, delayMs, directory },
+				workerData: { files, delayMs, directory, pauseAt },
 			});
 		} catch (error) {
 			reject(error);
