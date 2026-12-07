@@ -23,6 +23,7 @@ import type { SessionStore } from "../src/core/storage/session/types.js";
 import type { OperationId } from "../src/core/tasks/contracts.js";
 import type { TaskSupervisor } from "../src/core/tasks/supervisor.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
+import { shellGate } from "./helpers/shell-gate.js";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.js";
 
 const NO_BUILTINS = { subagents: false, mcp: false, "web-access": false, intercom: false } as const;
@@ -142,7 +143,8 @@ async function open(root: string, options: CreateAgentSessionOptions = {}): Prom
 }
 
 const nodePath = process.execPath.replaceAll("\\", "/");
-const holdCommand = `"${nodePath}" -e "process.stdin.once('data',function(){process.exit(0)})"`;
+/** Runs until it is stopped, holding its process permit. */
+const holdCommand = `"${nodePath}" -e "setTimeout(function(){},600000)"`;
 
 test("a session holds one session permit from creation until confirmed disposal (#3869)", async () => {
 	const admission = new FakeAdmission();
@@ -481,8 +483,9 @@ test("a background command keeps its process permit until native cleanup reaps i
 	const session = await open(tempRoot(), { resourceAdmission: admission });
 	const bash = session.agent.state.tools.find((item) => item.name === "bash")!;
 
+	const gate = shellGate("bash", "exit 0");
 	const launched = await bash.execute("launch", {
-		command: `${holdCommand}; exit 0`,
+		command: gate.command,
 		wait: { kind: "background" },
 		timeout: 30,
 	});
@@ -490,16 +493,7 @@ test("a background command keeps its process permit until native cleanup reaps i
 	assert.equal(observation?.kind, "yielded");
 	assert.equal(admission.held.process, 1, "yielding the observation wait keeps the process permit");
 
-	const host = session.getAgentTaskHost();
-	const task = host.resolveTask(observation.taskId);
-	assert.ok(task.ok);
-	const { supervisor } = host.ownerBinding;
-	const input = supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	await supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-		kind: "bytes",
-		bytes: Buffer.from("go\n"),
-	});
+	gate.open();
 
 	await vi.waitFor(() => assert.equal(admission.held.process, 0), { timeout: 10000 });
 	assert.deepEqual(

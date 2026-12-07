@@ -5,6 +5,7 @@ import type { AgentSession } from "../src/core/agent-session.js";
 import { TASK_COMPLETION_MESSAGE_TYPE } from "../src/core/tasks/completion.js";
 import type { OperationId, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
+import { type ShellGate, shellGate } from "./helpers/shell-gate.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 
 const harnesses: Harness[] = [];
@@ -17,10 +18,8 @@ afterEach(async () => {
 });
 
 const shellName = process.platform === "win32" ? "powershell" : "bash";
-const waitingCommand =
-	process.platform === "win32"
-		? "$value = [Console]::ReadLine(); Write-Output 'shell done'"
-		: "read value; printf 'shell done'";
+/** Each shell's gate, by its task ID: `finish` opens it. */
+const gates = new Map<TaskId, ShellGate>();
 
 async function chat(): Promise<Harness> {
 	const harness = await createHarness();
@@ -31,28 +30,25 @@ async function chat(): Promise<Harness> {
 async function startBackground(session: AgentSession): Promise<TaskId> {
 	const shell = session.agent.state.tools.find((tool) => tool.name === shellName);
 	assert.ok(shell, `${shellName} is registered`);
+	const gate = shellGate(
+		shellName,
+		process.platform === "win32" ? "Write-Output 'shell done'" : "printf 'shell done'",
+	);
 	const result = await shell.execute("launch", {
-		command: waitingCommand,
+		command: gate.command,
 		wait: { kind: "background" },
 		timeout: 30,
 	});
 	const observation = (result.details as BashToolDetails).observation;
 	assert.equal(observation?.kind, "yielded");
+	gates.set(observation.taskId, gate);
 	return observation.taskId;
 }
 
-async function finish(session: AgentSession, id: TaskId): Promise<void> {
-	const host = session.getAgentTaskHost();
-	const task = host.resolveTask(id);
-	assert.ok(task.ok);
-	const { supervisor } = host.ownerBinding;
-	const input = supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	const written = await supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-		kind: "bytes",
-		bytes: Buffer.from("go\n"),
-	});
-	assert.ok(written.ok);
+function finish(id: TaskId): void {
+	const gate = gates.get(id);
+	assert.ok(gate, `${id} was started with a gate`);
+	gate.open();
 }
 
 function noticeEntries(harness: Harness) {
@@ -194,9 +190,9 @@ test("notices that arrive while the chat works are read within its turn, with no
 
 	const turn = harness.session.prompt("do something long");
 	await answering.promise;
-	await finish(harness.session, ids[0]!);
+	finish(ids[0]!);
 	await vi.waitFor(() => assert.equal(acknowledged(harness), 1), { timeout: 15000 });
-	await finish(harness.session, ids[1]!);
+	finish(ids[1]!);
 	await vi.waitFor(() => assert.equal(acknowledged(harness), 2), { timeout: 15000 });
 	answer.resolve();
 	await turn;

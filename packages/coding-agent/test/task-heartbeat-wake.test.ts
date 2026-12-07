@@ -4,13 +4,16 @@ import { Type } from "typebox";
 import { afterEach, test, vi } from "vitest";
 import type { AgentSession } from "../src/core/agent-session.js";
 import type { ToolDefinition } from "../src/core/extensions/index.js";
-import type { OperationId, TaskId } from "../src/core/tasks/contracts.js";
+import type { TaskId } from "../src/core/tasks/contracts.js";
 import type { BashToolDetails } from "../src/core/tools/bash.js";
+import { type ShellGate, shellGate } from "./helpers/shell-gate.js";
 import { createHarness, type Harness } from "./suite/harness.js";
 
 const MINUTE = 60_000;
 const HEARTBEAT = "♥ Task heartbeat";
 const harnesses: Harness[] = [];
+/** Each shell's gate, by its task ID: `release` opens it. */
+const gates = new Map<TaskId, ShellGate>();
 
 afterEach(async () => {
 	vi.useRealTimers();
@@ -51,25 +54,25 @@ function bash(session: AgentSession) {
 	return registered;
 }
 
-async function launch(session: AgentSession, command = "read value"): Promise<TaskId> {
-	const result = await bash(session).execute("launch", { command, wait: { kind: "background" }, timeout: 600 });
+async function launch(session: AgentSession, before = ""): Promise<TaskId> {
+	const gate = shellGate("bash");
+	const result = await bash(session).execute("launch", {
+		command: `${before}${gate.command}`,
+		wait: { kind: "background" },
+		timeout: 600,
+	});
 	const observation = (result.details as BashToolDetails).observation;
 	assert.equal(observation?.kind, "yielded");
+	gates.set(observation.taskId, gate);
 	return observation.taskId;
 }
 
+/** Lets the shell end, and waits for it to. */
 async function release(session: AgentSession, taskId: TaskId): Promise<void> {
-	const host = session.getAgentTaskHost();
-	const task = host.resolveTask(taskId);
-	assert.ok(task.ok);
-	const { supervisor } = host.ownerBinding;
-	const input = supervisor.taskStdin(task.value);
-	assert.ok(input.ok);
-	await supervisor.writeTaskInput(input.value, crypto.randomUUID() as OperationId, {
-		kind: "bytes",
-		bytes: Buffer.from("done\n"),
-	});
-	await host.waitForTask(taskId);
+	const gate = gates.get(taskId);
+	assert.ok(gate, `${taskId} was launched with a gate`);
+	gate.open();
+	await session.getAgentTaskHost().waitForTask(taskId);
 }
 
 function contextText(context: Context): string {
@@ -205,8 +208,8 @@ test.runIf(process.platform !== "win32")(
 	async () => {
 		const harness = await sessionHarness();
 		const { session } = harness;
-		const first = await launch(session, "echo one; read value");
-		const second = await launch(session, "echo two; read value");
+		const first = await launch(session, "echo one; ");
+		const second = await launch(session, "echo two; ");
 		await interrupt(harness, "text");
 		const before = turnStarts(harness);
 		const seen = answerHeartbeats(harness, 3);

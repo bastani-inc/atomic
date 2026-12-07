@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { test, vi } from "vitest";
 import { waitingUntilSettled } from "../src/core/agent-session-tasks.js";
-import type { OperationId, TaskId, WaitId, WaitOutcome, YieldReason } from "../src/core/tasks/contracts.js";
+import type { TaskId, WaitId, WaitOutcome, YieldReason } from "../src/core/tasks/contracts.js";
 import { createBashToolDefinition } from "../src/core/tools/bash.js";
 import type { SupervisedCommandOwner } from "../src/core/tools/bash-pty-native.js";
+import { shellGate } from "./helpers/shell-gate.js";
 import { createHarness } from "./suite/harness.js";
 
 vi.mock("../src/utils/shell.js", async (importOriginal) => {
@@ -13,9 +14,9 @@ vi.mock("../src/utils/shell.js", async (importOriginal) => {
 });
 
 const launchShell = process.platform === "win32" ? "powershell" : "bash";
-const blockedCommand = {
-	powershell: "$value = [Console]::ReadLine(); Write-Output 'tests passed'; exit 7",
-	bash: "read value; printf 'tests passed'; exit 7",
+const afterGate = {
+	powershell: "Write-Output 'tests passed'; exit 7",
+	bash: "printf 'tests passed'; exit 7",
 };
 
 function yielded(reason: YieldReason): WaitOutcome {
@@ -86,8 +87,9 @@ test("a model's shell wait detaches under a release policy and its result arrive
 	try {
 		const shell = session.agent.state.tools.find((item) => item.name === launchShell);
 		assert.ok(shell);
+		const gate = shellGate(launchShell, afterGate[launchShell]);
 		const launched = await shell.execute("launch", {
-			command: blockedCommand[launchShell],
+			command: gate.command,
 			wait: { kind: "background" },
 			timeout: 20,
 		});
@@ -104,20 +106,7 @@ test("a model's shell wait detaches under a release policy and its result arrive
 		const [detached] = session.takeDetachedToolCalls();
 		assert.equal(detached?.toolCallId, "w-1");
 
-		const host = session.getAgentTaskHost();
-		const task = host.resolveTask(taskId);
-		assert.ok(task.ok);
-		const input = host.ownerBinding.supervisor.taskStdin(task.value);
-		assert.ok(input.ok);
-		const written = await host.ownerBinding.supervisor.writeTaskInput(
-			input.value,
-			crypto.randomUUID() as OperationId,
-			{
-				kind: "bytes",
-				bytes: Buffer.from("ready\n"),
-			},
-		);
-		assert.ok(written.ok);
+		gate.open();
 		const result = await detached.result;
 
 		assert.equal(result.isError, false);

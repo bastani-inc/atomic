@@ -199,7 +199,6 @@ describe("shell task results are friendly (#3828)", () => {
 						"⧗ still running · showing output so far",
 						"compiling",
 					]);
-					await release(owner, id);
 				} finally {
 					await owner.close("session-close");
 				}
@@ -277,7 +276,6 @@ describe("shell task results are friendly (#3828)", () => {
 					const lines = row(tool, args, outcome);
 					assert.equal(lines[1], "✗ failed · could not execute shell");
 					for (const line of lines) assert.doesNotMatch(line, FORBIDDEN_IN_UI);
-					await release(owner, id);
 				} finally {
 					await owner.close("session-close");
 				}

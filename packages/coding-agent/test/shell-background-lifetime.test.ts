@@ -29,7 +29,7 @@ test.runIf(process.platform !== "win32")(
 			supervisor.taskRecords(lease, new Set([id])).find((task) => task.ref.taskId === id)?.execution;
 		try {
 			// A dev server: it never exits by itself.
-			const launched = await bash.execute("dev-server", { command: "read value", wait: { kind: "background" } });
+			const launched = await bash.execute("dev-server", { command: "sleep 3600", wait: { kind: "background" } });
 			const id = launched.details?.observation?.taskId;
 			assert.ok(id);
 			// The command asks the supervisor for no deadline at all, so nothing stops it on a timer.
