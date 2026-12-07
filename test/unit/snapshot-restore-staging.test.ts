@@ -236,6 +236,30 @@ describe("restore stages and verifies before replacing the worktree image", () =
 		assert.ok(existsSync(initB.imagePath));
 	});
 
+	test("does not mount a previous image again after a failed restore when the controller can't tell it was mounted", async () => {
+		const env = await savedChain({ withoutIsMounted: true });
+		const mountB = env.sandbox.mount("b");
+		const initB = await initSnapshotWorktree({
+			cwd: mountB,
+			baseId: env.prepared.base.baseId,
+			chain: CHAIN,
+			...env.common,
+		});
+		const before = imageIdentity(initB.imagePath);
+		env.failNext.add(mountB);
+		const callsBefore = env.mock.calls.length;
+
+		const result = await restoreSnapshot({ cwd: mountB, chain: CHAIN, force: true, ...env.common });
+
+		assert.equal(result.status, "conversation-only");
+		assert.deepEqual(imageIdentity(initB.imagePath), before);
+		assert.deepEqual(env.mock.calls.slice(callsBefore), [
+			`unmount:${mountB}`,
+			`mount:${mountB}`,
+			`unmount:${mountB}`,
+		]);
+	});
+
 	test("leaves an unfinished-restore marker that blocks saving when a first restore cannot be mounted", async () => {
 		const env = await savedChain();
 		const mountC = env.sandbox.mount("c");

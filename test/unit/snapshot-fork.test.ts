@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { chmodSync, cpSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test } from "vitest";
 import {
@@ -484,5 +484,79 @@ describe("forking local worktree edits", () => {
 			forkSnapshot({ newChain: true, cwd: env.mountA, chain: "blocked", ...env.common }),
 			(error) => isSnapshotError(error) && error.code === "restore-incomplete",
 		);
+	});
+});
+
+describe("the image path a fork is given", () => {
+	/** The refusal of an image path outside the image folder, as init, restore and fork give it. */
+	const outsideRefusal = (outside: string, imageDir: string) =>
+		`The image path "${outside}" is outside snapshots.imageDir (${imageDir}), where Atomic keeps worktree images. ` +
+		`Choose a path in ${imageDir}, leave --image (imagePath) out to use the default one there, or set ` +
+		`snapshots.imageDir to ${dirname(outside)}.`;
+
+	test("is checked before the chain is published when the fork restores into the folder it runs in", async () => {
+		const env = await twoGenerations();
+		const outside = join(env.sandbox.root, "outside", "wt.img");
+		await assert.rejects(
+			forkSnapshot({
+				fromChain: SOURCE,
+				chain: "c-here",
+				cwd: env.sandbox.mount("d"),
+				imagePath: outside,
+				...env.common,
+			}),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "invalid-setting" &&
+				error.message === outsideRefusal(outside, env.sandbox.imageDir),
+		);
+		assert.equal((await listSnapshots({ cwd: env.mountA, chain: "c-here", ...env.common })).head, undefined);
+	});
+
+	test("is checked before the chain is published with a host's controller, even with a mount helper set", async () => {
+		const env = await twoGenerations();
+		const outside = join(env.sandbox.root, "outside", "wt.img");
+		const withHelper = {
+			...env.common,
+			snapshots: { ...env.snapshots, mountHelper: join(env.sandbox.root, "no-such-helper.sock") },
+		};
+		await assert.rejects(
+			forkSnapshot({
+				fromChain: SOURCE,
+				chain: "c-hosted",
+				into: env.sandbox.mount("e"),
+				imagePath: outside,
+				...withHelper,
+			}),
+			(error) =>
+				isSnapshotError(error) &&
+				error.code === "invalid-setting" &&
+				error.message === outsideRefusal(outside, env.sandbox.imageDir),
+		);
+		assert.equal((await listSnapshots({ cwd: env.mountA, chain: "c-hosted", ...env.common })).head, undefined);
+	});
+
+	test("may have any extension with a host's controller, which decides how its images are named", async () => {
+		const env = await twoGenerations();
+		const named = join(env.sandbox.imageDir, "wt.bin");
+		const forked = await forkSnapshot({
+			fromChain: SOURCE,
+			chain: "c-named",
+			into: env.sandbox.mount("f"),
+			imagePath: named,
+			...env.common,
+		});
+		assert.equal(forked.restored?.status, "restored", JSON.stringify(forked.restored));
+		if (forked.restored?.status !== "restored") return;
+		assert.equal(forked.restored.imagePath, named);
+	});
+
+	test("isn't checked or used by a fork that restores nowhere", async () => {
+		const env = await twoGenerations();
+		const outside = join(env.sandbox.root, "outside", "wt.img");
+		const forked = await forkSnapshot({ fromChain: SOURCE, chain: "c-nowhere", imagePath: outside, ...env.common });
+		assert.equal(forked.restored, undefined);
+		assert.equal(existsSync(outside), false);
+		assert.equal((await listSnapshots({ cwd: env.mountA, chain: "c-nowhere", ...env.common })).head?.generation, 1);
 	});
 });
