@@ -665,7 +665,7 @@ atomic.registerTool({
 
 - `args`: Current tool call arguments.
 - `state`: Shared row-local state across `renderCall` and `renderResult`.
-- `lastComponent`: Previously returned component for that slot, if any. Read it during the call: once the call returns, the context no longer holds it, so a component you return can keep `context` without keeping every component drawn before it.
+- `lastComponent`: Previously returned component for that slot, if any. Read it during the call: after the call returns, the context no longer holds it, so a component you return can keep `context` without keeping every component drawn before it.
 - `invalidate()`: Requests a rerender of this tool row.
 - `toolCallId`, `cwd`, `executionStarted`, `argsComplete`, `isPartial`, `expanded`, `showImages`, and `isError`.
 - `durationMs`: Recorded execution time of the final result (`undefined` while running, when skipped, or on older saved results).
@@ -758,7 +758,7 @@ If a slot renderer is omitted or throws:
 - `renderCall`: Shows the tool name.
 - `renderResult`: Shows raw text from `content`.
 
-## Troubleshooting
+## Troubleshoot extension authoring {#troubleshooting}
 
 The following table lists common extension authoring mistakes and how to fix them:
 

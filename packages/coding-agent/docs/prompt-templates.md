@@ -133,19 +133,19 @@ Atomic loads prompt templates from the following sources:
 - **Project** (requires [project trust](/security#project-trust)): `.atomic/prompts/*.md`.
 - **Packages:** `prompts/` directories or `atomic.prompts` entries in `package.json`.
 - **Settings:** The `prompts` array in global or project `settings.json` ([Resource settings](/settings#resources)), accepting files, directories, and filter patterns (`!glob`, `+path`, and `-path` with `~` expansion; see [Package filtering](/packages/reference#package-filtering)).
-- **CLI:** `--prompt-template <path>` (repeatable; accepts a `.md` file or a directory and still loads with `--no-prompt-templates` / `-np`; see [CLI resource options](/reference/cli#resource-options)).
+- **CLI:** `--prompt-template TEMPLATE_PATH` (repeatable; accepts a `.md` file or a directory and still loads with `--no-prompt-templates` / `-np`; see [CLI resource options](/reference/cli#resource-options)).
 
 Discovery and precedence follow these rules:
 
 - Auto-discovery in `~/.atomic/agent/prompts/` and `.atomic/prompts/` is non-recursive and skips dotfiles, `node_modules`, broken symlinks, and files matched by `.gitignore`, `.ignore`, or `.fdignore` inside `prompts/`. Atomic follows direct symlinks to `.md` files.
-- Explicit `--prompt-template <dir>` paths read all `.md` files in that directory without applying dotfile or `.gitignore` filters. Atomic ignores a non-`.md` file path passed to `--prompt-template` silently.
+- Explicit `--prompt-template TEMPLATE_DIR` paths read all `.md` files in that directory without applying dotfile or `.gitignore` filters. Atomic ignores a non-`.md` file path passed to `--prompt-template` silently.
 - Built-in [slash commands](/slash-commands) and extension slash commands always take precedence over prompt templates with the same name. Among templates themselves, `-e` packages win first, then project overrides global, both override configured and bundled packages, and explicit `--prompt-template` paths apply last (see [Resource precedence order](/packages/reference#resource-precedence-order)).
 
 <Note>
 Legacy `.pi` paths (`~/.pi/agent/prompts/*.md`, `.pi/prompts/*.md`, and `pi.prompts` in `package.json`) continue to load alongside `.atomic` paths. If an inherited legacy `.pi` template collides with a bundled template, the bundled template wins.
 </Note>
 
-## Troubleshooting
+## Troubleshoot prompt templates {#troubleshooting}
 
 The following table lists common prompt template issues and how to fix them:
 
