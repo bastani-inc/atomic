@@ -33,12 +33,31 @@ const state = processState[RESUME_STATE] ?? newResumeState();
 processState[RESUME_STATE] = state;
 const { dispatchers, waiters, untaken, active, pendingStops, relaunches, checking, admissions } = state;
 
-// The task each child was last admitted as, by wake key: kept by the process, like `admissions`, after the task host lets
-// the task go. One short entry per child this process admitted.
-const LATEST_ADMISSIONS = Symbol.for("@bastani/subagents/latest-admissions@1");
-const latestState = globalThis as { [LATEST_ADMISSIONS]?: Map<string, string> };
-const latestAdmissions = latestState[LATEST_ADMISSIONS] ?? new Map<string, string>();
-latestState[LATEST_ADMISSIONS] = latestAdmissions;
+/** The latest task one child was admitted as by a task host: every admission of the child there holds it. */
+interface LatestAttempt {
+	taskId: string;
+}
+
+// Each task host admission holds its child's latest attempt, which so lasts while the host keeps the lease of any task of
+// the child, as `admissions` does: through a reload and the eviction of the newest task, and not after the host lets them
+// go with its owner. The index, by wake key, only finds it for the child's next admission, and forgets it once nothing
+// holds it.
+function newAttemptState() {
+	const byKey = new Map<string, WeakRef<LatestAttempt>>();
+	return {
+		held: new WeakMap<AdmittedSubagentChild, LatestAttempt>(),
+		byKey,
+		forget: new FinalizationRegistry<{ readonly key: string; readonly ref: WeakRef<LatestAttempt> }>(
+			({ key, ref }) => {
+				if (byKey.get(key) === ref) byKey.delete(key);
+			},
+		),
+	};
+}
+const ATTEMPT_STATE = Symbol.for("@bastani/subagents/latest-attempts@1");
+const attemptState = globalThis as { [ATTEMPT_STATE]?: ReturnType<typeof newAttemptState> };
+const attempts = attemptState[ATTEMPT_STATE] ?? newAttemptState();
+attemptState[ATTEMPT_STATE] = attempts;
 
 export function bindResumeDispatcher(owner: string, dispatcher: AgentWakeDispatcher): () => void {
 	const binding = { dispatcher };
@@ -235,12 +254,19 @@ export function admittedSubagentChild(handle: object, ownerSessionId: string): A
 	return child?.ownerSessionId === ownerSessionId ? child : undefined;
 }
 
-/** Admission makes a new task addressable, before its record save or Intercom registration. */
-export function recordSubagentAdmission(handle: object, child: AdmittedSubagentChild): void {
+/**
+ * Admission makes a new task addressable, before its record save or Intercom registration. A task host's admission is also
+ * its child's latest attempt there (see {@link latestSubagentAttempt}); an ownerless launch has no task host to keep one.
+ */
+export function recordSubagentAdmission(
+	handle: object,
+	child: AdmittedSubagentChild,
+	{ inTaskHost = false }: { readonly inTaskHost?: boolean } = {},
+): void {
 	admissions.set(handle, child);
 	const { childId, taskId } = child;
 	const key = subagentWakeKey(child.ownerSessionId, childId);
-	latestAdmissions.set(key, taskId);
+	if (inTaskHost) noteLatestAttempt(key, child);
 	for (const running of checking.get(key) ?? []) running(taskId);
 	for (const [id, queuedOn] of untaken) {
 		if (queuedOn !== key) continue;
@@ -252,12 +278,23 @@ export function recordSubagentAdmission(handle: object, child: AdmittedSubagentC
 	}
 }
 
+function noteLatestAttempt(key: string, child: AdmittedSubagentChild): void {
+	let latest = attempts.byKey.get(key)?.deref();
+	if (latest === undefined) {
+		latest = { taskId: child.taskId };
+		const ref = new WeakRef(latest);
+		attempts.byKey.set(key, ref);
+		attempts.forget.register(latest, { key, ref });
+	} else latest.taskId = child.taskId;
+	attempts.held.set(child, latest);
+}
+
 /**
- * The task this process last admitted `childId` of `ownerSessionId` as, also once its task host evicted it. Task ids do
- * not repeat within a process, so a task host that has or had this id admitted it as this child.
+ * The latest task the child of `admitted`, a task host's admission, was admitted as: `admitted`'s own task, or a later
+ * attempt, also once the host evicted it. Undefined for an ownerless admission.
  */
-export function latestSubagentAdmission(ownerSessionId: string, childId: string): string | undefined {
-	return latestAdmissions.get(subagentWakeKey(ownerSessionId, childId));
+export function latestSubagentAttempt(admitted: AdmittedSubagentChild): { readonly taskId: string } | undefined {
+	return attempts.held.get(admitted);
 }
 
 export function settleResumeWake(id: string, outcome: SubagentChildRestoreOutcome): void {
