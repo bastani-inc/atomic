@@ -494,6 +494,23 @@ describe("the image path a fork is given", () => {
 		`Choose a path in ${imageDir}, leave --image (imagePath) out to use the default one there, or set ` +
 		`snapshots.imageDir to ${dirname(outside)}.`;
 
+	test("comes second to a missing target storage, which is refused first", async () => {
+		const env = await twoGenerations();
+		const outside = join(env.sandbox.root, "outside", "wt.img");
+		await assert.rejects(
+			forkSnapshot({
+				fromChain: SOURCE,
+				fromSnapshots: env.snapshots,
+				chain: "c-no-storage",
+				into: env.sandbox.mount("g"),
+				imagePath: outside,
+				...env.common,
+				snapshots: { ...env.snapshots, storage: undefined },
+			}),
+			(error) => isSnapshotError(error) && error.code === "no-storage",
+		);
+	});
+
 	test("is checked before the chain is published when the fork restores into the folder it runs in", async () => {
 		const env = await twoGenerations();
 		const outside = join(env.sandbox.root, "outside", "wt.img");
