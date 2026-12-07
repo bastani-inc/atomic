@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { BigIntStats } from "node:fs";
 import { open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { renameReplacingAsync } from "../rename-retry.js";
+import { renameReplacingAsync } from "../rename-retry.ts";
 import { isLegacySnapshotEntry, LEGACY_SNAPSHOT_ENTRY_TYPE, tombstoneLegacyEntry } from "./legacy-cleanup.js";
 
 export interface LegacyJsonlSweepResult {
