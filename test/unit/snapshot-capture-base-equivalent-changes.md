@@ -152,3 +152,9 @@ test in `snapshot-base-remote-check.test.ts`, `snapshot-base-cache-edges.test.ts
 - `saveSnapshotInternal`: reading the head after a refused head swap without the caller's `signal` only differs for a
   save cancelled in the instant between the refusal and the read. The save fails either way, and the only other effect is
   whether its save-in-progress record is kept, which the next save checks against the head before it uses it.
+- `saveSnapshotInternal`: reporting `writtenWhileDetached` when the key is there but holds nothing can't change the
+  report, because the detach adds that key only when something was written.
+- `saveSnapshotInternal`: the fallback that asks storage for the stored manifest's time, used when the write that stored
+  it came back without the store's time, can't be reached. The local store always gives its time, and the S3, Azure and
+  GCS stores take it from the answer's `Date` header, or the last one they saw, which every HTTP server with a clock
+  sends (RFC 9110, section 6.6.1).
