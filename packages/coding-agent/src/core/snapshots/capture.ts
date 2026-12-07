@@ -3191,7 +3191,8 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				// against the parent by whichever engine the files allow. A full diff isn't measured there (that would read
 				// the whole image again), so the stack's first layer, the full diff when the stack began, stands in for it:
 				// the stack's raw bytes stay within MAX_STACK_BYTES_PER_FULL_DIFF times that layer's. The stack must also fit
-				// in snapshots.maxDiffBytes, raw and stored (the new layer counted raw), as restore checks.
+				// in snapshots.maxDiffBytes, raw and stored (the new layer counted raw), as restore checks, and its manifest
+				// must stay within what a save writes.
 				if (!measurable) {
 					const created = await native
 						.blockdiffCreate({
@@ -3207,10 +3208,21 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 							headLayers.reduce((sum, layer) => sum + layer.diffDataBytes, 0) + created.diffDataBytes;
 						const stackStoredBytes =
 							headLayers.reduce((sum, layer) => sum + layer.storedBytes, 0) + created.diffDataBytes;
+						// As below, the head's manifest grown by what this layer can add must stay within what a save writes.
+						const manifestFits =
+							Buffer.byteLength(JSON.stringify(headManifest)) +
+								stackedManifestGrowthBound(
+									created.rangeCount,
+									created.diffDataBytes,
+									created.targetSize,
+									config.chunkSizeBytes,
+								) <=
+							MAX_MANIFEST_WRITE_BYTES;
 						if (
 							stackBytes <= MAX_STACK_BYTES_PER_FULL_DIFF * (headLayers[0]?.diffDataBytes ?? 0) &&
 							stackBytes <= config.maxDiffBytes &&
-							stackStoredBytes <= config.maxDiffBytes
+							stackStoredBytes <= config.maxDiffBytes &&
+							manifestFits
 						) {
 							return { created, stacked: true };
 						}
