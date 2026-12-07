@@ -23,7 +23,6 @@ import {
 	CONTAINER_MOUNT_FIX,
 	linuxMountBlocker,
 	persistWorktreeWriteError,
-	remountLinuxReadOnly,
 	worktreeWriteErrorDirs,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
 import {
@@ -426,7 +425,7 @@ describe.skipIf(process.platform !== "linux")("mounting a worktree with the buil
 		await createDefaultMountController("linux").mount(context(worktree));
 
 		assert.deepEqual(fakes.calls(), [
-			["mount", "-o", "loop,nouuid,nosuid,nodev,noatime", worktree.imagePath, worktree.mountPoint],
+			["mount", "-w", "-o", "loop,nouuid,nosuid,nodev,noatime", worktree.imagePath, worktree.mountPoint],
 			[
 				"sh",
 				"-c",
@@ -471,7 +470,7 @@ describe.skipIf(process.platform !== "linux")("mounting a worktree with the buil
 
 		assert.deepEqual(fakes.callsTo("chown"), []);
 		assert.deepEqual(fakes.callsTo("mount"), [
-			["-o", "loop,nouuid,nosuid,nodev,noatime", worktree.imagePath, worktree.mountPoint],
+			["-w", "-o", "loop,nouuid,nosuid,nodev,noatime", worktree.imagePath, worktree.mountPoint],
 		]);
 	});
 
@@ -873,10 +872,6 @@ describe.skipIf(process.platform !== "linux")("what the Linux controller reads f
 		]);
 		await controller.unmount(context(worktree));
 		assert.deepEqual(fakes.callsTo("umount"), [[mountPoint]]);
-
-		writeFileSync(worktree.imagePath, "");
-		host.loops = { loop9: `${worktree.imagePath}\n` };
-		assert.equal(await remountLinuxReadOnly(mountPoint, worktree.imagePath), true);
 	});
 
 	test("a mount point that is gone from the disk is still found in the mount table under the path it was given as", async () => {
@@ -889,8 +884,6 @@ describe.skipIf(process.platform !== "linux")("what the Linux controller reads f
 			`377 22 7:7 / ${mountPoint} rw,noatime shared:300 - xfs /dev/loop9 rw,nouuid`,
 			"",
 		].join("\n");
-		host.loops = { loop9: `${imagePath}\n` };
-		assert.equal(await remountLinuxReadOnly(mountPoint, imagePath), true);
 		// A write error from an earlier mount (999) no longer counts once the current mount (377) is known.
 		const records = join(dir, "records");
 		const earlier = { version: 1 as const, mountId: "999", at: "2026-12-05T00:00:00Z", detail: "EIO" };
@@ -969,34 +962,6 @@ describe.skipIf(process.platform !== "linux")("what the Linux controller reads f
 		host.loops = { loop0: `${viaLink}\n` };
 		host.blockDevices = ["loop0"];
 		assert.deepEqual(await controller.attachedDevices!(viaLink), ["/dev/loop0"]);
-	});
-
-	test("makes the worktree read-only only when its image is the one mounted there, and says so", async () => {
-		const worktree = mountedWorktree("/dev/loop6");
-		writeFileSync(worktree.imagePath, "");
-		host.loops = { loop6: `${worktree.imagePath}\n` };
-		assert.equal(await remountLinuxReadOnly(worktree.mountPoint, worktree.imagePath), true);
-		assert.deepEqual(fakes.callsTo("mount"), [["-o", "remount,ro", worktree.mountPoint]]);
-
-		fakes.clearCalls();
-		fakes.respond("mount", { code: 32, stderr: "mount: /wt: mount point is busy.\n" });
-		assert.equal(await remountLinuxReadOnly(worktree.mountPoint, worktree.imagePath), false, "a refused remount");
-
-		fakes.clearCalls();
-		host.loops = { loop6: `${join(dirname(worktree.imagePath), "other.img")}\n` };
-		assert.equal(await remountLinuxReadOnly(worktree.mountPoint, worktree.imagePath), false, "another image");
-		host.loops = {};
-		assert.equal(await remountLinuxReadOnly(worktree.mountPoint, worktree.imagePath), false, "no backing file");
-		host.loops = { loop6: `${worktree.imagePath}\n` };
-		host.mountinfo = host.mountinfo!.replace("/dev/loop6", "/dev/loop6p2");
-		assert.equal(await remountLinuxReadOnly(worktree.mountPoint, worktree.imagePath), false, "a partition");
-		host.mountinfo = host.mountinfo.replace("/dev/loop6p2", "/srv/dev/loop6");
-		assert.equal(
-			await remountLinuxReadOnly(worktree.mountPoint, worktree.imagePath),
-			false,
-			"a source that only ends like a loop device",
-		);
-		assert.deepEqual(fakes.callsTo("mount"), []);
 	});
 });
 

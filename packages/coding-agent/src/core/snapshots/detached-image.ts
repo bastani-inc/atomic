@@ -24,8 +24,8 @@ import { worktreeMatchesRecordedListing } from "./worktree-changes.js";
 /**
  * The stamp of the detached image at `imagePath` when its files show it is untouched although its stamp moved
  * (detaching rewrites the image's own bookkeeping): attached read-only at a private folder, it shows exactly the
- * listing `expectedDigest`, it is the file `expectedFile` names (same device and inode), the attach left it
- * unchanged, and the detach is confirmed. `undefined` whenever that can't be
+ * listing `expectedDigest`, it is the file `expectedFile` names (same device and inode; on Linux the attach itself is
+ * bound to that file), the attach left it unchanged, and the detach is confirmed. `undefined` whenever that can't be
  * shown, so the caller keeps its stricter rule. Rejects with `ReadOnlyCheckLeftAttached` (`busy`, naming the folder
  * and the command that detaches it) when the check attached the image, or may have, and couldn't detach it again, and
  * with `ImageAttachedElsewhere` (`busy`) when another program has the image attached: the caller must not go on as if
@@ -85,7 +85,9 @@ async function checkDetachedImage(
 		shown = false;
 	} finally {
 		// A folder something of this check is still attached at stays; one that shows nothing goes.
-		if (!cleanedUp && !(leftAttached instanceof ReadOnlyCheckLeftAttached)) await rmdir(folder).catch(() => {});
+		if (!cleanedUp && !(leftAttached instanceof ReadOnlyCheckLeftAttached && leftAttached.state !== "loop")) {
+			await rmdir(folder).catch(() => {});
+		}
 	}
 	if (leftAttached !== undefined) throw leftAttached;
 	signal?.throwIfAborted();

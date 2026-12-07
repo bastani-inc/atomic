@@ -137,7 +137,7 @@ export function windowsPowerShell(env: NodeJS.ProcessEnv = process.env): string 
  * The folders where the administrator keeps the programs root runs: sudo's usual `secure_path`, and the ones NixOS
  * keeps its system programs and its sudo in. Only root can change them.
  */
-const LINUX_SYSTEM_FOLDERS = [
+export const LINUX_SYSTEM_FOLDERS: readonly string[] = [
 	"/usr/local/sbin",
 	"/usr/local/bin",
 	"/usr/sbin",
