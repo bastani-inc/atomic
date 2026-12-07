@@ -1436,7 +1436,9 @@ for (const [providerId, error] of result.errors) {
 }
 ```
 
-Use `models.refresh({ providers: ["openrouter"] })` to refresh selected providers, `allowNetwork: false` to restore persisted catalogs offline, or `force: true` to bypass freshness checks. Only the newest refresh of a provider publishes its list. A newer refresh, `setProvider()`, or `deleteProvider()` replaces an older refresh that hasn't finished. When both read the network (and the newer one is forced if the older one was), the older call reports the newer refresh's result for that provider. Otherwise, a cache-only call included, `result.errors` has a `ModelsError` with code `"superseded"` for that provider at once: refresh again to read its list. Providers always receive a concrete `signal` and must honor it. Handwritten `Provider` implementations whose catalog endpoint needs no credentials can set `refreshModelsAuth: "configured"` (skipping OAuth refresh) instead of the default `"credential"`, and publish updates through `context.publish({ persist?, update? })`.
+Use `models.refresh({ providers: ["openrouter"] })` to refresh selected providers, `allowNetwork: false` to restore persisted catalogs offline, or `force: true` to bypass freshness checks. Only the newest refresh of a provider publishes its list; a newer refresh, `setProvider()`, or `deleteProvider()` supersedes an in-flight refresh.
+
+When both calls read the network (and the newer one is forced if the older one was), the older call reports the newer refresh's result for that provider. Otherwise (including cache-only calls), `result.errors` records a `ModelsError` with code `"superseded"` immediately—refresh again to read the updated list. Providers always receive a concrete `signal` and must honor it; custom `Provider` implementations whose catalog needs no credentials can set `refreshModelsAuth: "configured"` (skipping OAuth refresh instead of the default `"credential"`) and publish through `context.publish({ persist?, update? })`.
 
 ### Configure model thinking maps and compatibility
 
@@ -2069,7 +2071,7 @@ The following table maps legacy global calls to the `Models` API:
 
 Image models live on regular providers (`createProvider({ models, images })`), typed as `ImageModel` and `ImageApi` with `type: "image"`. Use `builtinModels()`, `models.getModelOfType("image", ...)`, and `createProvider({ models, images })` instead of the removed `ImagesModels` and `ImagesProvider` helpers (`createImagesModels()`, `createImagesProvider()`, `openrouterImagesProvider()`, `builtinImagesModels()`).
 
-## Troubleshooting
+## Troubleshoot `@bastani/atomic-ai` {#troubleshooting}
 
 The following table covers common runtime, auth, and bundling issues:
 

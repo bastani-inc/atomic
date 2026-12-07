@@ -255,7 +255,7 @@ When Pass 2 and Pass 3 differ, Pass 2 wins (for example, `null` for a required `
 
 `@bastani/atomic-schema` doesn't support `$vocabulary` meta-schema switches, optional `contentMediaType` and `contentEncoding` assertions, or draft 2019-09's `$recursiveRef`.
 
-## Troubleshooting
+## Troubleshoot `@bastani/atomic-schema` {#troubleshooting}
 
 The following table covers common validation and compilation issues:
 

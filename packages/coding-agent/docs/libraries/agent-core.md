@@ -417,7 +417,9 @@ agent.clearFollowUpQueue();
 agent.clearAllQueues();
 ```
 
-In one-at-a-time mode, a queue delivers one message per turn. To have several messages you queue together delivered in one turn, give them the same batch with `queuedMessageBatch`. It returns an object for a message, or `undefined` for none, and messages belong to the same batch when it returns the same object for them. A one-at-a-time queue then delivers the message at its head together with the queued messages right after it from the same batch. It applies to both the steering and the follow-up queue. `"all"` mode already delivers everything queued, and messages without a batch are delivered one at a time. Messages that `prioritizeQueuedMessage` moves first are never delivered together with messages that it doesn't move. The following example queues two notes for one turn:
+In one-at-a-time mode, a queue delivers one message per turn. To deliver several queued messages together in one turn, assign them the same batch token through `queuedMessageBatch` (returning a shared object for messages in one batch, or `undefined` for none).
+
+A one-at-a-time steering or follow-up queue then delivers the head message alongside consecutive queued messages sharing its batch token. `"all"` mode already delivers every queued message, unbatched messages still deliver one at a time, and messages moved forward by `prioritizeQueuedMessage` never batch with unprioritized messages. The following example queues two notes for one turn:
 
 ```typescript
 const batches = new WeakMap<object, object>();
@@ -664,7 +666,7 @@ for await (const event of agentLoopContinue(
 
 Low-level streams are observational: they preserve event order without waiting for async consumer work before later producer phases continue. Use `Agent` when async event listeners must finish before tool preflight or run settlement.
 
-## Troubleshooting
+## Troubleshoot `@bastani/atomic-agent-core` {#troubleshooting}
 
 The following table maps common runtime errors to their cause and fix:
 

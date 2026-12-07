@@ -484,7 +484,7 @@ The following table lists the TypeScript inference utility types exported from `
 | `ExactTelemetryAttributes` | Rejects keys outside an expected attribute set. |
 </Accordion>
 
-## Troubleshooting
+## Troubleshoot `@bastani/atomic-telemetry` {#troubleshooting}
 
 The following table covers common instrumentation issues:
 

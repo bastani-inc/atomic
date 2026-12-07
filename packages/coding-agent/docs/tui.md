@@ -791,7 +791,7 @@ For `buildInputLabel()` and `applyInputLabelToEditorTopRule()`, see [Input label
 - **Prefer built-in components:** `Selector`, `SelectList`, `SettingsList`, and `BorderedLoader` cover most interactive UI cases.
 </Tip>
 
-## Troubleshooting
+## Troubleshoot TUI rendering {#troubleshooting}
 
 Use the following table to resolve common TUI component issues:
 

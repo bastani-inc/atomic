@@ -150,7 +150,7 @@ interface Usage {
 
 The `StopReason` union in `@bastani/atomic-ai` is `"pending" | "stop" | "length" | "toolUse" | "error" | "aborted" | "deferred"`. Terminal events replace `"pending"` before the assistant message is saved, so `"pending"` doesn't appear in session JSONL.
 
-System messages record prompt and tool changes in chronological order. Later `content` appends instructions, `sections` patches named sections (`null` deletes a section), and `toolsAdded` or `toolsRemoved` updates tool availability. Resume and branch selection replay that branch's state. Compaction entries may carry a `systemMessage` checkpoint replayed before the boundary message; system instructions are never sent to a compactor model. Older sessions record a declaration on their next request rather than on open, and forced per-run prompts aren't written to the transcript.
+System messages record prompt and tool changes in chronological order. Later `content` appends instructions, `sections` patches named sections (`null` deletes a section), and `toolsAdded` or `toolsRemoved` updates tool availability. Resume and branch selection replay that branch's state. Compaction entries can carry a `systemMessage` checkpoint replayed before the boundary message; system instructions are never sent to a compactor model. Older sessions record a declaration on their next request rather than on open, and forced per-run prompts aren't written to the transcript.
 
 If a process stops after writing a `toolUse` assistant message but before appending every matching `toolResult`, Atomic leaves the append-only history unchanged. Reopening the session synthesizes an interrupted error result for each unanswered call in derived context before rendering, compaction, or the next provider request. That error states that execution was interrupted and its result is unavailable without claiming the tool had no side effects. Derived context also drops orphaned and duplicate tool results, while the original JSONL remains the persisted record.
 
@@ -507,7 +507,7 @@ Append-only edit of one earlier context-producing entry. It changes only future 
 }
 ```
 
-Targets may be user, assistant, tool-result, or custom-message entries. `replacement: null` omits the target from model context, while a non-null `replacement` replaces only its content (string replacements for assistant and tool-result entries normalize to one text block). When several edits target the same entry on a branch, the latest edit wins. Edits are branch-relative, so navigating before the edit restores the original contribution.
+Targets can be user, assistant, tool-result, or custom-message entries. `replacement: null` omits the target from model context, while a non-null `replacement` replaces only its content (string replacements for assistant and tool-result entries normalize to one text block). When several edits target the same entry on a branch, the latest edit wins. Edits are branch-relative, so navigating before the edit restores the original contribution.
 
 Atomic writes `context_edit` entries when omitting failed attempts from model context, such as provider retries, model fallbacks, overflow or length recoveries, and interrupted empty replies. Extensions can append them from `turn_end` and `agent_before_settle`.
 
@@ -732,9 +732,9 @@ It returns model-visible messages paired with their source entries (`entries[].s
 
 ## Legacy and retired entry types
 
-Older session files may contain archival fields and entry types that Atomic parses for export and audit without reapplying to active context:
+Older session files might contain archival fields and entry types that Atomic parses for export and audit without reapplying to active context:
 
-- **`ContextCompactionEntry` (`type: "context_compaction"`).** Earlier versions stored logical entry and content-block deletions in `context_compaction` records (`deletedTargets`, `protectedEntryIds`, `stats`). Atomic never writes or applies them, so content they previously hid may reappear on resume until compaction writes an active boundary.
+- **`ContextCompactionEntry` (`type: "context_compaction"`).** Earlier versions stored logical entry and content-block deletions in `context_compaction` records (`deletedTargets`, `protectedEntryIds`, `stats`). Atomic never writes or applies them, so content they previously hid might reappear on resume until compaction writes an active boundary.
 - **Non-verbatim `compaction` entries and `compactionSummary` messages.** Older `compaction` entries without `details.strategy: "verbatim-lines"`, legacy `compactionSummary` messages, and `custom` entries with `customType: "atomic:background-compaction-result"` remain parseable but are inert in active context.
 - **Legacy `workflow` header metadata.** Older workflow-stage sessions carried `workflow` (`runId`, `stageId`, `stageName`) on `SessionHeader`. Atomic doesn't write `workflow` metadata and preserves existing fields read-only during export and import.
 
