@@ -1684,24 +1684,34 @@ describe("the history search indexer", () => {
 			written++;
 		};
 		let saving = true;
+		let saveFailure: unknown;
 		let saver: Promise<void> | undefined;
 		try {
 			await save();
 			// A save every 50 ms on its own loop, so polling coverage never leaves a 1-second gap without one.
 			saver = (async () => {
-				while (saving) {
-					await sleep(50);
-					if (!saving) break;
-					await save();
+				try {
+					while (saving) {
+						await sleep(50);
+						if (!saving) break;
+						await save();
+					}
+				} catch (error) {
+					saveFailure = error;
 				}
 			})();
 			assert.equal(indexing.prioritize("asked"), true);
 			const started = performance.now();
 			while ((await coverageOf(store, "asked"))!.indexedSeq < 600) {
+				if (saveFailure !== undefined) throw saveFailure;
 				assert.ok(performance.now() - started < 30_000, "the asked-for session was indexed while saves went on");
 				await sleep(50);
 			}
+			if (saveFailure !== undefined) throw saveFailure;
 			assert.equal((await coverageOf(store, "older"))!.indexedSeq, 0, "the older session still waits for a pause");
+			saving = false;
+			await saver;
+			if (saveFailure !== undefined) throw saveFailure;
 		} finally {
 			saving = false;
 			await saver;
@@ -1727,6 +1737,7 @@ describe("the history search indexer", () => {
 				written++;
 			};
 			let saving = true;
+			let saveFailure: unknown;
 			let saver: Promise<void> | undefined;
 			try {
 				if (otherDatabase) other = await SqlSessionStore.open(otherDatabase);
@@ -1735,34 +1746,44 @@ describe("the history search indexer", () => {
 				// Keep saving every 50 ms on its own loop through the pause, request, and coverage check so a slow
 				// read on a loaded runner never opens a 1-second quiet window for the older session.
 				saver = (async () => {
-					while (saving) {
-						await sleep(50);
-						if (!saving) break;
-						await save();
+					try {
+						while (saving) {
+							await sleep(50);
+							if (!saving) break;
+							await save();
+						}
+					} catch (error) {
+						saveFailure = error;
 					}
 				})();
 				const started = performance.now();
 				while ((await historyBackfillState(store)) !== "paused") {
+					if (saveFailure !== undefined) throw saveFailure;
 					assert.ok(performance.now() - started < 30_000, "the catch-up paused");
 					await sleep(50);
 				}
+				if (saveFailure !== undefined) throw saveFailure;
 				if (from === "this process") assert.equal(indexing.prioritize("asked"), true);
 				else await other!.searchIndex!.requestIndexing!("asked", 60 * 60_000);
 				const asked = performance.now();
 				while ((await coverageOf(store, "asked"))!.indexedSeq < 600) {
+					if (saveFailure !== undefined) throw saveFailure;
 					assert.ok(performance.now() - asked < 20_000, "the asked-for session was indexed while saves went on");
 					await sleep(50);
 				}
+				if (saveFailure !== undefined) throw saveFailure;
 				assert.equal(
 					(await coverageOf(store, "older"))!.indexedSeq,
 					0,
 					"the older session still waits for a pause",
 				);
+				saving = false;
+				await saver;
+				if (saveFailure !== undefined) throw saveFailure;
 			} finally {
 				saving = false;
 				await saver;
-				await indexing?.stop();
-				await other?.close();
+				await Promise.allSettled([indexing?.stop(), other?.close()]);
 				await otherDatabase?.close();
 			}
 		});
