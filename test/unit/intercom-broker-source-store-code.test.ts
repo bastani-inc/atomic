@@ -1,20 +1,26 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, test, vi } from "vitest";
 import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
-import { getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
+import {
+	getBrokerPidPath,
+	getBrokerSocketPath,
+	getBrokerSocketReplacementLockPath,
+} from "../../packages/intercom/broker/paths.js";
 import { getJitiCliPath } from "../../packages/intercom/broker/spawn.js";
 import { IntercomBrokerFixture } from "../helpers/intercom-broker-fixture.js";
 
 /**
  * A broker run from source loads the code of its durable wake queue's store through the TypeScript loader. On a busy
  * Windows machine reading that one file has taken 3 s, with the broker's event loop blocked meanwhile, so a
- * registration that loaded it waited past its bounds. Run from source, the broker loads it before it answers.
+ * registration that loaded it waited past its bounds. Run from source, the broker loads it before it answers, and
+ * before it takes the socket lock or writes its pid file: a broker stopped during that load leaves the next one the
+ * record of the broker before it, not of one that never listened.
  */
 
 /** A broker start from source and one registration: far above a healthy run (1-3 s). */
@@ -42,6 +48,7 @@ function slowStoreRead(root: string, log: string): string {
 const read = fs.readFileSync;
 fs.readFileSync = function (path, ...rest) {
 	if (String(path).endsWith("sql-ended-child-queue-store.ts")) {
+		fs.appendFileSync(${JSON.stringify(log)}, "reading\\n");
 		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${READ_DELAY_MS});
 		fs.appendFileSync(${JSON.stringify(log)}, "read\\n");
 	}
@@ -103,6 +110,17 @@ test(
 			},
 		);
 		fixture.trackBroker(broker);
+		// While it reads the store's code, it holds nothing a broker starting next would take as this one's.
+		await vi.waitFor(() => assert.equal(readFileSync(log, "utf8"), "reading\n"), {
+			timeout: BROKER_WAIT_MS,
+			interval: 5,
+		});
+		assert.equal(existsSync(getBrokerPidPath(agentDir)), false, "no pid file is written before the read");
+		assert.equal(
+			existsSync(getBrokerSocketReplacementLockPath(agentDir)),
+			false,
+			"the socket lock is not taken before the read",
+		);
 		const socketPath = getBrokerSocketPath(process.platform, agentDir);
 		const socket = await vi.waitFor(
 			async () => {
@@ -114,7 +132,7 @@ test(
 		fixture.onCleanup(() => {
 			socket.destroy();
 		});
-		assert.equal(readFileSync(log, "utf8"), "read\n", "the broker read the store's code before it answered");
+		assert.equal(readFileSync(log, "utf8"), "reading\nread\n", "the broker read the store's code before it answered");
 
 		const received = frames(socket);
 		const now = Date.now();
@@ -139,7 +157,7 @@ test(
 			registeredMs < READ_DELAY_MS,
 			`registered ${Math.round(registeredMs)} ms after it was sent: it waited for the store's code to be read`,
 		);
-		assert.equal(readFileSync(log, "utf8"), "read\n", "the store's code was read once");
+		assert.equal(readFileSync(log, "utf8"), "reading\nread\n", "the store's code was read once");
 	},
 	SCENARIO_TIMEOUT_MS,
 );

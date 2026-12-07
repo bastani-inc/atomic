@@ -756,6 +756,12 @@ class IntercomBroker {
    * it (#4409). Brokers start one at a time under the socket lock, so one that yields never claims the pid file.
    */
   async start(): Promise<void> {
+    // Run from source, the store's code loads through the TypeScript loader, which blocks this broker while it reads and
+    // compiles it: on a busy machine for seconds, past the bounds of a request waiting on it. So it is loaded before the
+    // broker answers, and before it takes the socket lock or writes its pid file, so the seconds it can take never leave a
+    // broker that holds them without listening. The prebuilt broker carries that code in its one file, and loads it when
+    // a store first opens.
+    if (RUN_FROM_SOURCE && this.sharedStorageSetting === undefined) await loadEndedChildQueueStore().catch(() => {});
     let startupLock: SocketReplacementLock;
     try {
       startupLock = await acquireSocketReplacementLock(SOCKET_REPLACEMENT_LOCK_PATH, {
@@ -784,10 +790,6 @@ class IntercomBroker {
     };
     writeFileSync(PID_PATH, pidPublication(process.pid, this.startIdentity));
     this.recordSocketPath();
-    // Run from source, the store's code loads through the TypeScript loader, which blocks this broker while it reads and
-    // compiles it: on a busy machine for seconds, past the bounds of a request waiting on it. So it is loaded before the
-    // broker answers. The prebuilt broker carries that code in its one file, and loads it when a store first opens.
-    if (RUN_FROM_SOURCE && this.sharedStorageSetting === undefined) await loadEndedChildQueueStore().catch(() => {});
     this.listen(1);
     if (this.sharedStorageSetting !== undefined) this.startMultiNode(this.sharedStorageSetting);
     else console.error(`Intercom multi-node routing is off: ${NO_SHARED_STORAGE_REASON}`);
