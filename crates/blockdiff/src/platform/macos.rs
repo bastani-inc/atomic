@@ -289,6 +289,7 @@ pub fn create_diff_metadata(
 }
 
 /// Same as [`create_diff_metadata`], on an already-open `target` that is never reopened by path.
+#[allow(clippy::too_many_arguments)]
 pub fn create_diff_metadata_from_file(
 	bdiff_output: &Path,
 	target: &mut File,
