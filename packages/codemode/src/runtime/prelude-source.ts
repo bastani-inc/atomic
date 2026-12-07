@@ -238,9 +238,16 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 					return Reflect.get(object, property, receiver);
 				}
 				const wanted = comparable(property);
-				const direct = directOnly.find((name) => name === property || comparable(name) === wanted);
-				if (direct !== undefined) throw new TypeErrorCtor(direct + " can't be called from a script; call it directly as a tool.");
 				const exact = names.filter((name) => comparable(name) === wanted);
+				// A direct-only tool is named for this read only when its name is the one read, or the only one it can mean:
+				// a callable tool it may mean is suggested instead, and an alias of several direct-only tools names none.
+				const directAliases = directOnly.filter((name) => comparable(name) === wanted);
+				const direct = directOnly.includes(property)
+					? property
+					: exact.length === 0 && directAliases.length === 1
+						? directAliases[0]
+						: undefined;
+				if (direct !== undefined) throw new TypeErrorCtor(direct + " can't be called from a script; call it directly as a tool.");
 				const close = exact.length > 0 ? exact : names.filter((name) => wanted && (comparable(name).includes(wanted) || wanted.includes(comparable(name))));
 				let message = label + "." + property + " does not exist.";
 				if (close.length > 0) message += " Did you mean " + close.slice(0, 5).map((name) => label + "." + name).join(", ") + "?";
