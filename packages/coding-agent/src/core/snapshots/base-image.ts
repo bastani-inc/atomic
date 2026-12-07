@@ -1491,32 +1491,38 @@ export async function publishSnapshotBaseFromDescriptor(
 	if ((before.mode & 0o170000) !== 0o100000) {
 		throw corruptBase(`The descriptor fd:${options.fd} is not a regular file, so it cannot be a base image.`);
 	}
+	if (BigInt(before.size) > BigInt(MAX_BASE_IMAGE_BYTES)) {
+		throw new SnapshotError({
+			code: "image-too-large",
+			message: `The base image is ${before.size} bytes; prepared bases can be at most 1 TiB (${MAX_BASE_IMAGE_BYTES} bytes).`,
+			retryable: false,
+		});
+	}
+	const changedWhileRead = () =>
+		new SnapshotError({
+			code: "changed-during-save",
+			message: `The base image behind fd:${options.fd} changed while it was read, so no base was published.`,
+			retryable: true,
+		});
+	const assertUnchanged = async () => {
+		if (!backingFileUnchanged(before, await readFdStatStamp(options.fd))) throw changedWhileRead();
+	};
 	await mkdir(options.tempDir, { recursive: true });
 	const workDir = await mkdtemp(join(options.tempDir, `base-publish-${process.pid}-`));
 	try {
-		const rawHash = await sha256FdStreaming(options.fd, options.signal);
-		if (rawHash.size > MAX_BASE_IMAGE_BYTES) {
-			throw new SnapshotError({
-				code: "image-too-large",
-				message: `The base image is ${rawHash.size} bytes; prepared bases can be at most 1 TiB (${MAX_BASE_IMAGE_BYTES} bytes).`,
-				retryable: false,
-			});
-		}
+		// Reads at most one byte past the limit: an image that grew past it since its size was checked changed while it was
+		// read, and is refused before it is packed or uploaded, as is one that changed in any other way.
+		const rawHash = await sha256FdStreaming(options.fd, options.signal, { limitBytes: MAX_BASE_IMAGE_BYTES });
+		if (rawHash.size > MAX_BASE_IMAGE_BYTES) throw changedWhileRead();
+		await assertUnchanged();
 		const baseId = computeBaseId(format, rawHash.sha256);
 		const image = { source: { fd: options.fd }, rawSha256: rawHash.sha256, imageBytes: rawHash.size, format };
-		const assertUnchanged = async () => {
-			if (!backingFileUnchanged(before, await readFdStatStamp(options.fd))) {
-				throw new SnapshotError({
-					code: "changed-during-save",
-					message: `The base image behind fd:${options.fd} changed while it was read, so no base was published.`,
-					retryable: true,
-				});
-			}
-		};
 
 		const existing = await readBaseRefFromStore(store, baseId, options.signal);
+		// Checked again right before the image is packed, since the lookup above waited on storage.
+		await assertUnchanged();
 		if (existing !== undefined) {
-			const base = await reusePublishedBase(store, existing, image, workDir, options.signal);
+			const base = await reusePublishedBase(store, existing, image, workDir, options.signal, assertUnchanged);
 			await assertUnchanged();
 			return { base, reused: true };
 		}
@@ -1558,7 +1564,10 @@ export async function publishSnapshotBaseFromDescriptor(
 			// Another machine published the same image first; its record differs only in createdAt and host fields.
 			const winner = await readBaseRefFromStore(store, baseId, options.signal);
 			if (winner === undefined) throw error;
-			return { base: await reusePublishedBase(store, winner, image, workDir, options.signal), reused: true };
+			return {
+				base: await reusePublishedBase(store, winner, image, workDir, options.signal, assertUnchanged),
+				reused: true,
+			};
 		}
 		return { base, reused: false };
 	} finally {
@@ -1603,6 +1612,8 @@ async function reusePublishedBase(
 	},
 	workDir: string,
 	signal: AbortSignal | undefined,
+	/** Checks the image is unchanged right before it is packed again and right before that pack is uploaded. */
+	assertUnchanged?: () => Promise<void>,
 ): Promise<BlockdiffImageBaseRef> {
 	const key = baseMetadataObjectKey(existing.baseId);
 	if (
@@ -1618,12 +1629,14 @@ async function reusePublishedBase(
 	if (await store.touch(existing.compactKey, { expectedSha256: existing.compactSha256, signal })) {
 		return existing;
 	}
+	await assertUnchanged?.();
 	const rebuilt = await buildCompactBaseBlob(
 		image.source,
 		workDir,
 		existing.compactEncoding === "bdiff+zstd" ? "zstd" : "none",
 		signal,
 	);
+	await assertUnchanged?.();
 	if (rebuilt.compactKey !== existing.compactKey) {
 		throw new SnapshotError({
 			code: "base-unavailable",

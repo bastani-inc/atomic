@@ -74,4 +74,21 @@ describe("hashing an open descriptor", () => {
 		assert.deepEqual(await sha256FileStreaming(path), expected);
 		assert.deepEqual(await sha256FdStreaming(fd), expected);
 	});
+
+	test("with a limit, reads one byte past it at most, and all of a file that fits", async () => {
+		const dir = makeTempDir();
+		const path = join(dir, "data.bin");
+		const data = Buffer.alloc(3 * MiB + 7, 0x3c);
+		writeFileSync(path, data);
+		const fd = openSync(path, "r");
+		openFds.push(fd);
+
+		assert.deepEqual(await sha256FdStreaming(fd, undefined, { limitBytes: MiB }), {
+			size: MiB + 1,
+			sha256: sha256(data.subarray(0, MiB + 1)),
+		});
+		const whole = { size: data.byteLength, sha256: sha256(data) };
+		assert.deepEqual(await sha256FdStreaming(fd, undefined, { limitBytes: data.byteLength }), whole);
+		assert.deepEqual(await sha256FdStreaming(fd, undefined, { limitBytes: data.byteLength - 1 }), whole);
+	});
 });
