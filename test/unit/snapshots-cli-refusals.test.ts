@@ -289,6 +289,42 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		});
 	});
 
+	it("a restore of a chain with no snapshots gives the list command without storage options it never used", async () => {
+		const typed = [
+			"restore",
+			"--json",
+			"--chain",
+			"c9",
+			"--storage",
+			"s3://team-bucket/snaps",
+			"--credential-file",
+			"c.json",
+		];
+		const list = async (args: readonly string[], env: NodeJS.ProcessEnv) => {
+			restore.outcome = { status: "none", chain: "c9", storage: "s3://active/snaps" };
+			const stdout: string[] = [];
+			const code = await runSnapshotsCommand(args, {
+				cwd: tempDir,
+				agentDir: join(tempDir, "agent"),
+				env,
+				stdout: (line) => stdout.push(line),
+				stderr: () => {},
+			});
+			assert.equal(code, 1);
+			return (JSON.parse(stdout.join("\n")) as { error: { message: string } }).error.message;
+		};
+		// With the command line left out of the settings sources, the restore read neither option.
+		const envOnly = await list(typed, { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env" });
+		assert.ok(envOnly.includes("(`atomic snapshots list --chain c9`)"), envOnly);
+		// A storage URL the settings resolver can't read has no canonical form, so the list leaves it out.
+		const withCredentials = await list(
+			["restore", "--json", "--chain", "c9", "--storage", "https://user:topsecret@example.com/store?sig=LEAKME"],
+			{},
+		);
+		assert.ok(withCredentials.includes("(`atomic snapshots list --chain c9`)"), withCredentials);
+		assert.doesNotMatch(withCredentials, /topsecret|LEAKME/u);
+	});
+
 	it("a rollback to the generation the worktree holds, refused for unsaved edits, gives that rollback with --force", async () => {
 		const worktree = join(tempDir, "wt");
 		restore.outcome = new SnapshotError({
@@ -460,6 +496,10 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		);
 		assert.ok(
 			stderr.join("\n").includes(`atomic snapshots fork --new-chain --worktree ${folder}\` to keep`),
+			stderr.join("\n"),
+		);
+		assert.ok(
+			stderr.join("\n").includes(`\`atomic snapshots restore --chain a --into ${folder} --force\` to discard`),
 			stderr.join("\n"),
 		);
 	});
@@ -1248,6 +1288,40 @@ describe("atomic snapshots restore and rollback refusals", () => {
 		restore.forkOutcomes = [{ ...halfForked, restored: { status: "restored" } }];
 		const placed = await run(["fork", "--from-chain", "c1", "--generation", "1", "--into", into]);
 		assert.equal(placed.code, 0, placed.stderr);
+
+		// The command that mounts the new chain names a typed storage URL only in its canonical form.
+		for (const [storage, shown] of [
+			["s3://team-bucket/snaps", "--storage s3://team-bucket/snaps"],
+			["https://user:topsecret@example.com/store?sig=LEAKME", undefined],
+		] as const) {
+			for (const json of [false, true]) {
+				restore.forkOutcomes = [halfForked];
+				const typed = ["fork", "--from-chain", "c1", "--generation", "1", "--into", into, "--storage", storage];
+				const result = await run(json ? [...typed, "--json"] : typed);
+				assert.equal(result.code, 1);
+				const printed = `${result.stdout}\n${result.stderr}`;
+				assert.doesNotMatch(printed, /topsecret|LEAKME/u);
+				assert.ok(printed.includes("atomic snapshots restore --snapshots --chain c2 --into "), printed);
+				if (shown !== undefined) assert.ok(printed.includes(shown), printed);
+				else assert.doesNotMatch(printed, /--storage/u);
+			}
+		}
+		// With the command line left out of the settings sources, the fork used no typed storage or credential file.
+		restore.forkOutcomes = [halfForked];
+		const stderr: string[] = [];
+		const typed = ["fork", "--from-chain", "c1", "--generation", "1", "--into", into];
+		const envOnly = await runSnapshotsCommand(
+			[...typed, "--storage", "s3://team-bucket/snaps", "--credential-file", "c.json"],
+			{
+				cwd: tempDir,
+				agentDir: join(tempDir, "agent"),
+				env: { ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env" },
+				stdout: () => {},
+				stderr: (line) => stderr.push(line),
+			},
+		);
+		assert.equal(envOnly, 1);
+		assert.doesNotMatch(stderr.join("\n"), /--storage|--credential-file/u);
 	});
 
 	it("a fork refused over unsaved edits in its folder gives the full restore command without the SDK's option", async () => {

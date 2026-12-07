@@ -1138,7 +1138,10 @@ function commandLineText(
 		const forced = typedArgs.includes("--force") ? typedArgs : [...typedArgs, "--force"];
 		const rerun = [
 			`${APP_NAME} snapshots`,
-			...withSuggestedStorageUrls(forced.filter((arg) => arg !== "--json")).map((arg) => quoteShellWord(arg)),
+			...suggestedArgs(
+				forced.filter((arg) => arg !== "--json"),
+				env,
+			).map((arg) => quoteShellWord(arg)),
 		];
 		// A callback keeps `$` sequences in the suggested command literal.
 		const suggested = `\`${rerun.join(" ")}\``;
@@ -1199,16 +1202,43 @@ function suggestedStorageUrl(option: string, value: string): string | undefined 
 	}
 }
 
-/** `args` as a command a message suggests may give them: each storage URL in its canonical form, or left out. */
-function withSuggestedStorageUrls(args: readonly string[]): string[] {
+/** The options that set a snapshot setting from the command line, each with whether it takes a value. */
+const CLI_SETTING_OPTIONS: ReadonlyMap<string, boolean> = new Map([
+	["--snapshots", false],
+	["--no-snapshots", false],
+	["--storage", true],
+	["--credential-file", true],
+	["--base-storage", true],
+	["--base-credential-file", true],
+	["--encryption-key-file", true],
+	["--base-encryption-key-file", true],
+	["--mount-helper", true],
+	["--mount-helper-image-dir", true],
+	["--mount-helper-slot-dir", true],
+]);
+
+/**
+ * `args`, typed on the command line, as a command a message suggests may give them: without the setting options when
+ * `ATOMIC_SNAPSHOTS_SETTINGS_SOURCES` leaves the command line out (`env`), since the command never used them, and with
+ * each storage URL in its canonical form, or left out when it has none. Every other word stays.
+ */
+function suggestedArgs(args: readonly string[], env: NodeJS.ProcessEnv | undefined): string[] {
+	const used = typedOptionsUsed(env);
 	const shown: string[] = [];
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i]!;
-		if ((arg === "--storage" || arg === "--base-storage") && args[i + 1] !== undefined) {
-			const url = suggestedStorageUrl(arg, args[i + 1]!);
+		const takesValue = CLI_SETTING_OPTIONS.get(arg);
+		if (takesValue === undefined) {
+			shown.push(arg);
+			continue;
+		}
+		const value = takesValue ? args[i + 1] : undefined;
+		if (takesValue) i += 1;
+		if (!used) continue;
+		if (arg === "--storage" || arg === "--base-storage") {
+			const url = value === undefined ? undefined : suggestedStorageUrl(arg, value);
 			if (url !== undefined) shown.push(arg, url);
-			i += 1;
-		} else shown.push(arg);
+		} else shown.push(arg, ...(value !== undefined ? [value] : []));
 	}
 	return shown;
 }
@@ -1521,9 +1551,14 @@ async function runSnapshotsSubcommand(
 			forked.chain,
 			"--into",
 			worktree,
-			...(mountOptions.storage !== undefined ? ["--storage", mountOptions.storage] : []),
-			...(mountOptions.baseStorage !== undefined ? ["--base-storage", mountOptions.baseStorage] : []),
-			...paths,
+			...suggestedArgs(
+				[
+					...(mountOptions.storage !== undefined ? ["--storage", mountOptions.storage] : []),
+					...(mountOptions.baseStorage !== undefined ? ["--base-storage", mountOptions.baseStorage] : []),
+					...paths,
+				],
+				context.env,
+			),
 			...(mountOptions.verifyBase === true ? ["--verify-base"] : []),
 		];
 		const mount = commandInFolder(
@@ -2757,7 +2792,7 @@ async function runSnapshotsSubcommand(
 					...saved,
 					error: new SnapshotError({
 						code: "busy",
-						message: `${saved.error.message} Your shell is inside the worktree; to save it from outside instead, run \`${commandFromOutside(named("save"), args, "--worktree", shellInside, ranIn)}\`.`,
+						message: `${saved.error.message} Your shell is inside the worktree; to save it from outside instead, run \`${commandFromOutside(named("save"), suggestedArgs(args, context.env), "--worktree", shellInside, ranIn)}\`.`,
 						retryable: saved.error.retryable,
 						cause: saved.error,
 					}),
@@ -3136,7 +3171,7 @@ async function runSnapshotsSubcommand(
 			return reportFailure(
 				shellInsideWorktreeError(
 					named("rollback"),
-					intoDir === undefined ? args : withoutFlag(args, "--into"),
+					suggestedArgs(intoDir === undefined ? args : withoutFlag(args, "--into"), context.env),
 					intoDir === undefined ? "--worktree" : "--into",
 					rollbackTarget,
 					ranIn,
@@ -3334,7 +3369,10 @@ async function runSnapshotsSubcommand(
 			);
 		} catch (error) {
 			if (newChainFlag && isSnapshotError(error) && error.code === "busy") {
-				return reportFailure(forkBusyError(error, args, intoDir ?? context.cwd, ranIn), asJson);
+				return reportFailure(
+					forkBusyError(error, suggestedArgs(args, context.env), intoDir ?? context.cwd, ranIn),
+					asJson,
+				);
 			}
 			return reportFailure(error, asJson);
 		}
@@ -3517,7 +3555,13 @@ async function runSnapshotsSubcommand(
 		const restoreTarget = resolve(intoDir ?? context.cwd);
 		if (mountCoversShell(restoreTarget) !== undefined && (await isMountPoint(restoreTarget))) {
 			return reportFailure(
-				shellInsideWorktreeError(named("restore"), withoutFlag(args, "--into"), "--into", restoreTarget, ranIn),
+				shellInsideWorktreeError(
+					named("restore"),
+					suggestedArgs(withoutFlag(args, "--into"), context.env),
+					"--into",
+					restoreTarget,
+					ranIn,
+				),
 				asJson,
 			);
 		}
@@ -3593,10 +3637,13 @@ async function runSnapshotsSubcommand(
 			// The storage options the restore was given, so the command reads the same storage.
 			const list = [
 				`${APP_NAME} snapshots list --chain ${quoteShellWord(chain)}`,
-				...withSuggestedStorageUrls(storageOverride !== undefined ? ["--storage", storageOverride] : []).map(
-					(word) => quoteShellWord(word),
-				),
-				...(credFileOverride !== undefined ? [`--credential-file ${quoteShellWord(credFileOverride)}`] : []),
+				...suggestedArgs(
+					[
+						...(storageOverride !== undefined ? ["--storage", storageOverride] : []),
+						...(credFileOverride !== undefined ? ["--credential-file", credFileOverride] : []),
+					],
+					context.env,
+				).map((word) => quoteShellWord(word)),
 			].join(" ");
 			return reportFailure(
 				new SnapshotError({
@@ -3784,8 +3831,13 @@ async function runSnapshotsSubcommand(
 		// Suggested commands keep the storage, credential file and worktree this run used.
 		const targetArgs = [
 			...(worktreeDir !== undefined ? ["--worktree", quoteShellWord(worktreeDir)] : []),
-			...(storageOverride !== undefined ? ["--storage", quoteShellWord(storageOverride)] : []),
-			...(credFileOverride !== undefined ? ["--credential-file", quoteShellWord(credFileOverride)] : []),
+			...suggestedArgs(
+				[
+					...(storageOverride !== undefined ? ["--storage", storageOverride] : []),
+					...(credFileOverride !== undefined ? ["--credential-file", credFileOverride] : []),
+				],
+				context.env,
+			).map((word) => quoteShellWord(word)),
 		].join(" ");
 		const withTarget = (command: string) => (targetArgs === "" ? command : `${command} ${targetArgs}`);
 		/** The report of a removal stopped before it deleted anything: the stop, saying that nothing was removed. */
