@@ -521,3 +521,62 @@ test("retrying a single or parallel child start renews its starting hold for the
 		);
 	}
 });
+
+test("a wait takes the child's Intercom name, as status and resume do, and waits for the task it runs", async () => {
+	const parent = launcher();
+	const launch = await parent.call({ agent: "worker", task: "work", wait: { kind: "background" }, artifacts: false });
+	await parent.launched;
+	const { observation, intercomTarget } = JSON.parse(text(launch)) as {
+		observation: { taskId: string };
+		intercomTarget: string;
+	};
+
+	const running = await parent.call({ action: "wait", id: intercomTarget, budgetMs: 0 });
+	assert.notEqual(running.isError, true, text(running));
+	assert.match(text(running), new RegExp(`"kind":"yielded","taskId":"${observation.taskId}"`));
+
+	parent.firstTurn.resolve();
+	parent.finish.resolve();
+	const settled = await parent.call({ action: "wait", id: intercomTarget });
+	assert.notEqual(settled.isError, true, text(settled));
+	assert.match(text(settled), new RegExp(`"kind":"settled","taskId":"${observation.taskId}"`));
+});
+
+test("a wait takes the child id too, and an id that names no task or child says which ids a wait takes", async () => {
+	const parent = launcher();
+	const launch = await parent.call({ agent: "worker", task: "work", wait: { kind: "background" }, artifacts: false });
+	await parent.launched;
+	const { observation, intercomTarget } = JSON.parse(text(launch)) as {
+		observation: { taskId: string };
+		intercomTarget: string;
+	};
+	const childId = `${/-([0-9a-f]{8})-1$/.exec(intercomTarget)?.[1]}:0`;
+	const byChildId = await parent.call({ action: "wait", id: childId, budgetMs: 0 });
+	assert.notEqual(byChildId.isError, true, text(byChildId));
+	assert.match(text(byChildId), new RegExp(`"kind":"yielded","taskId":"${observation.taskId}"`));
+
+	for (const id of ["subagent-reviewer-00000000-1", "task-9-9-9"]) {
+		const unknown = await parent.call({ action: "wait", id, budgetMs: 0 });
+		assert.equal(unknown.isError, true);
+		const expected = `No task or subagent "${id}" in this session. A wait takes the task id a launch or resume returned (it starts with task-), a child id <runId>:<index>, a subagent's Intercom name, or the run id of a run that launched one subagent; subagent({ action: "status" }) lists this session's subagents.`;
+		assert.equal(text(unknown), expected);
+		assert.equal(unknown.details?.taskError, expected, "the tool block shows the same words");
+	}
+});
+
+test("a wait by a run that launched several children names their child ids instead of guessing one", async () => {
+	const parent = launcher();
+	const launch = await parent.call({
+		tasks: [
+			{ agent: "worker", task: "first" },
+			{ agent: "worker", task: "second" },
+		],
+		wait: { kind: "background" },
+		artifacts: false,
+	});
+	const { slots } = JSON.parse(text(launch)) as { slots: Array<{ outcome: { intercomTarget: string } }> };
+	const runId = /-([0-9a-f]{8})-1$/.exec(slots[0]!.outcome.intercomTarget)?.[1];
+	const result = await parent.call({ action: "wait", id: runId, budgetMs: 0 });
+	assert.equal(result.isError, true);
+	assert.equal(text(result), `Run ${runId} launched 2 children; target one by its child id: ${runId}:0, ${runId}:1.`);
+});

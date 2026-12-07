@@ -4,6 +4,7 @@ import { TaskCleanupError, type TaskCleanupPhase } from "./cleanup-error.js";
 import type * as C from "./contracts.js";
 import { trackAdmittedAgentTask } from "./execution-scope.js";
 import { defaultTaskHeartbeatMs, type TaskHeartbeatDelivery, TaskHeartbeatMonitor } from "./heartbeat.js";
+import { bindTaskOwnerView, closeTaskOwnerIdentity, openTaskOwnerIdentity } from "./owner-identity.ts";
 import { cancelPausedOwnerTasks } from "./pause.js";
 import {
 	automaticWaitBudgetMs,
@@ -139,6 +140,7 @@ export class AgentTaskHost {
 
 	constructor(binding: AgentTaskHostBinding) {
 		this.binding = binding;
+		openTaskOwnerIdentity(this);
 		// The native host keeps this binding as long as the owner lives; the heartbeat belongs to whichever session
 		// binds the owner, so it reaches the monitor only through `updateBinding`.
 		const { heartbeat: _heartbeat, ...hostBinding } = binding;
@@ -359,6 +361,7 @@ export class AgentTaskHost {
 	}
 
 	close(cause: C.OwnerCloseCause) {
+		closeTaskOwnerIdentity(this);
 		this.heartbeats.dispose();
 		return this.supervisor.closeTaskOwner(this.owner, cause);
 	}
@@ -453,6 +456,7 @@ export class AgentTaskHost {
 			pauseTasks: checkedAsync(() => host.pauseTasks()),
 			resumeTasks: checked(() => host.resumeTasks()),
 		};
+		bindTaskOwnerView(view, host);
 		return {
 			host: view as unknown as AgentTaskHost,
 			retire: () => {
