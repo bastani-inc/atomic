@@ -207,26 +207,38 @@ describe("a read that names the object's size", () => {
 	test("the object cache never hands a read that names a size the download of one that doesn't", async () => {
 		const { dir, store, bytes, sha, key, out } = await storedObject();
 		const asked: (number | undefined)[] = [];
-		let release = () => {};
-		const held = new Promise<void>((resolve) => {
-			release = resolve;
-		});
+		const arrived = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		const release = Promise.withResolvers<void>();
 		const gated: SnapshotObjectStore = Object.assign(Object.create(store) as SnapshotObjectStore, {
 			getToFile: async (...args: Parameters<SnapshotObjectStore["getToFile"]>) => {
 				asked.push(args[2]?.sizeBytes);
-				await held;
+				arrived[asked.length - 1]?.resolve();
+				await release.promise;
 				return store.getToFile(...args);
 			},
 		});
 		const cached = new CachedSnapshotObjectStore(gated, { cacheDir: join(dir, "cache"), cacheMaxBytes: 1024 * 1024 });
-		const unsized = cached.get(key, { expectedSha256: sha });
-		await new Promise((resolve) => setTimeout(resolve, 20));
-		const sized = cached.getToFile(key, join(out, "object"), { expectedSha256: sha, sizeBytes: bytes.length });
-		await new Promise((resolve) => setTimeout(resolve, 20));
-		release();
-		assert.deepEqual(await unsized, new Uint8Array(bytes));
-		assert.equal(await sized, true);
-		assert.deepEqual(asked, [undefined, bytes.length], "the sized read started its own download, held to its size");
-		assert.deepEqual(await readFile(join(out, "object")), bytes);
+		try {
+			const unsized = cached.get(key, { expectedSha256: sha });
+			await arrived[0]!.promise;
+			const sized = cached.getToFile(key, join(out, "object"), { expectedSha256: sha, sizeBytes: bytes.length });
+			// Joining the first download would never reach the store: wait for the second, a while at most.
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const second = await Promise.race([
+				arrived[1]!.promise.then(() => "arrived"),
+				new Promise((resolve) => {
+					timer = setTimeout(() => resolve("timed out"), 10_000);
+				}),
+			]);
+			clearTimeout(timer);
+			assert.equal(second, "arrived", "the sized read started its own download");
+			release.resolve();
+			assert.deepEqual(await unsized, new Uint8Array(bytes));
+			assert.equal(await sized, true);
+			assert.deepEqual(asked, [undefined, bytes.length], "the second download is held to the read's size");
+			assert.deepEqual(await readFile(join(out, "object")), bytes);
+		} finally {
+			release.resolve();
+		}
 	});
 });
