@@ -2095,6 +2095,16 @@ class IntercomBroker {
       route,
     };
     this.releasedReplyAcks.set(message.id, pending);
+    // The replier's call waits for the owner's confirmation, up to RECIPIENT_RECEIPT_TIMEOUT_MS plus the client's
+    // HELD_SEND_GRACE_MS, rather than its own shorter deadline: a broker that answers within that grace (a busy machine)
+    // still settles the call. One slower than that still loses the answer to the call's timer.
+    if (!synthetic)
+      writeMessageIfOpen(socket, {
+        type: "send_held",
+        messageId: message.id,
+        ...(attemptId === undefined ? {} : { attemptId }),
+        timeoutMs: RECIPIENT_RECEIPT_TIMEOUT_MS,
+      });
     const written =
       owner !== undefined &&
       writeMessageIfOpen(owner.socket, {
