@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 
 const FIXED_UUID = "00000000-0000-0000-0000-000000000001";
-let afterStatHook: ((path: string) => Promise<void>) | undefined;
+let afterStatHook: { readonly path: string; readonly run: () => Promise<void> } | undefined;
 
 vi.mock("node:crypto", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("node:crypto")>();
@@ -22,18 +22,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 		...actual,
 		open: async (...args: Parameters<typeof actual.open>) => {
 			const handle = await actual.open(...args);
-			if (afterStatHook === undefined) return handle;
 			const filePath = String(args[0]);
+			if (afterStatHook === undefined || filePath !== afterStatHook.path) return handle;
 			const originalStat = handle.stat.bind(handle);
 			return new Proxy(handle, {
 				get(target, prop, receiver) {
 					if (prop === "stat") {
 						return async (...statArgs: Parameters<typeof originalStat>) => {
 							const info = await originalStat(...statArgs);
-							if (afterStatHook !== undefined) {
+							if (afterStatHook !== undefined && filePath === afterStatHook.path) {
 								const hook = afterStatHook;
 								afterStatHook = undefined;
-								await hook(filePath);
+								await hook.run();
 							}
 							return info;
 						};
@@ -52,7 +52,8 @@ describe("SnapshotVerifiedMemo exclusive temp file acquisition and bounded reads
 	let tempDir: string;
 
 	beforeEach(async () => {
-		tempDir = await mkdtemp(join(tmpdir(), "atomic-verified-memo-excl-"));
+		// boundCacheRoot resolves cacheDir via realpath (on macOS tmpdir() goes through /var -> /private/var).
+		tempDir = await realpath(await mkdtemp(join(tmpdir(), "atomic-verified-memo-excl-")));
 		afterStatHook = undefined;
 	});
 
@@ -114,11 +115,15 @@ describe("SnapshotVerifiedMemo exclusive temp file acquisition and bounded reads
 
 		// Small file at handle.stat that grows past 64 KiB before handle.read is rejected as a cache miss.
 		await writeFile(target, baseJson, { mode: 0o600 });
-		afterStatHook = async (filePath) => {
-			if (filePath === target) {
+		let grewAfterStat = false;
+		afterStatHook = {
+			path: target,
+			run: async () => {
+				grewAfterStat = true;
 				await appendFile(target, " ".repeat(70 * 1024));
-			}
+			},
 		};
 		assert.equal(await new SnapshotVerifiedMemo(location, cacheDir).has(key, sha, 1, '"etag-bound"'), false);
+		assert.equal(grewAfterStat, true);
 	});
 });
