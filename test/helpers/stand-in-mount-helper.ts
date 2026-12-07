@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -13,7 +14,10 @@ export interface StandInMountHelper {
 	readonly ops: string[];
 	/** Forgets the requests received so far. */
 	clear(): void;
-	/** Has every later `op` request refused with `{ ok: false, code, message }`, as a helper refuses it. */
+	/**
+	 * Has every later `op` request refused with `{ ok: false, code, message }`, as a helper refuses it. `{attachment}` in
+	 * either stands for the request's attachment token, as a helper that echoes it would send.
+	 */
 	refuse(op: string, code: string, message: string): void;
 	/**
 	 * Has every later `op` request answered with a line that isn't JSON, as when an answer is lost or garbled: the
@@ -53,6 +57,15 @@ export interface StandInMountHelperOptions {
 	 * or, as the pool's helper does, when `<images>/<imageId>.memory/` holds the three memory files (default `false`).
 	 */
 	readonly diskMemory?: boolean;
+	/**
+	 * Whether `attach-disk` answers without an attachment token and a virtual machine's disk detaches by its ID alone, as
+	 * helpers did before attachment tokens (default `false`). Otherwise, as the pool's helper does, each `attach-disk`
+	 * answers a fresh token (`"attachment"`, 32 lowercase hex characters), and a detach of that disk must send it: a
+	 * missing or different token is refused `other-owner`, one that isn't 32 lowercase hex `malformed`, and a token for
+	 * an image with no disk `not-attached`; and `attach-disk` of an image already attached, as a disk or a slot, is
+	 * refused `attached`, keeping that attach and its token.
+	 */
+	readonly legacyDisks?: boolean;
 	/**
 	 * How a checkpoint asked for a sleeping machine's memory (`"sleep": true`) answers. As the pool's helper does, it
 	 * hands over the clone's descriptor and three memory files it makes (`memory-ranges`, 16 MiB with 64 KiB of 0x5a at
@@ -95,9 +108,9 @@ export async function startStandInMountHelper(options: StandInMountHelperOptions
 }
 
 const PYTHON_HELPER = String.raw`
-import array, base64, json, os, shutil, socket, sys
+import array, base64, json, os, re, secrets, shutil, socket, sys
 
-sock_path, log_path, images, slots, make_slots, attest, root, copy_attach, disk_memory, sleep_answer, extra_fd, memory_root = sys.argv[1:13]
+sock_path, log_path, images, slots, make_slots, attest, root, copy_attach, disk_memory, sleep_answer, extra_fd, memory_root, legacy_disks = sys.argv[1:14]
 # What refuse() asked the helper to refuse: op -> {code, message}, next to the request log.
 refusals_path = log_path[: -len("-requests.jsonl")] + "-refusals.json"
 if os.path.exists(sock_path):
@@ -107,6 +120,7 @@ srv.bind(sock_path)
 srv.listen(16)
 clones = {}
 attached = set()
+disks = {}
 count = 0
 sys.stdout.write("READY\n")
 sys.stdout.flush()
@@ -156,7 +170,8 @@ while True:
         if op in refusals and refusals[op].get("garble"):
             conn.sendall(b"{garbled\n")
         elif op in refusals:
-            answer(conn, {"ok": False, "code": refusals[op]["code"], "message": refusals[op]["message"]})
+            echo = lambda text: text.replace("{attachment}", str(req.get("attachment", "")))
+            answer(conn, {"ok": False, "code": echo(refusals[op]["code"]), "message": echo(refusals[op]["message"])})
         elif op == "attach":
             if make_slots == "1":
                 os.makedirs(os.path.join(slots, req["slot"] + ".root"), exist_ok=True)
@@ -175,11 +190,17 @@ while True:
                 answer(conn, {"ok": False, "code": "malformed", "message": "attach-disk takes exactly imageId, generation and record"})
             elif not os.path.exists(os.path.join(images, req["imageId"] + ".img")):
                 answer(conn, {"ok": False, "code": "not-found", "message": "no such image"})
+            elif legacy_disks != "1" and req["imageId"] in attached:
+                # As the pool's helper does: a held disk or slot keeps its attach, and no new token is given.
+                answer(conn, {"ok": False, "code": "attached", "message": "The image %s is attached." % req["imageId"]})
             else:
                 attached.add(req["imageId"])
                 memory_dir = os.path.join(images, req["imageId"] + ".memory")
                 placed = all(os.path.isfile(os.path.join(memory_dir, name)) for name in ("memory-ranges", "state.json", "config.json"))
-                answer(conn, {"ok": True, "op": "attach-disk", "memory": disk_memory == "1" or placed})
+                body = {"ok": True, "op": "attach-disk", "memory": disk_memory == "1" or placed}
+                if legacy_disks != "1":
+                    disks[req["imageId"]] = body["attachment"] = secrets.token_hex(16)
+                answer(conn, body)
         elif op == "checkpoint":
             image = os.path.join(images, req["imageId"] + ".img")
             if copy_attach == "1" and req["imageId"] in attached:
@@ -237,6 +258,19 @@ while True:
                 os.chmod(kept[0], 0o600)
                 os.unlink(kept[0])
                 answer(conn, {"ok": True, "op": "release"})
+        elif op == "detach" and ("attachment" in req or req.get("imageId") in disks):
+            # A virtual machine's disk detaches only with the token of the attach that holds it.
+            token = req.get("attachment")
+            if "attachment" in req and not (isinstance(token, str) and re.fullmatch("[0-9a-f]{32}", token)):
+                answer(conn, {"ok": False, "code": "malformed", "message": "attachment must be 32 lowercase hex characters"})
+            elif req.get("imageId") not in disks:
+                answer(conn, {"ok": False, "code": "not-attached", "message": "The image %s has no disk." % req.get("imageId")})
+            elif token != disks[req["imageId"]]:
+                answer(conn, {"ok": False, "code": "other-owner", "message": "The disk %s is held by another attach." % req.get("imageId")})
+            else:
+                del disks[req["imageId"]]
+                attached.discard(req["imageId"])
+                answer(conn, {"ok": True, "op": "detach"})
         elif op == "detach":
             # As a real helper does, a detach of an image it hasn't attached answers not-attached.
             if req.get("imageId") in attached:
@@ -273,6 +307,7 @@ async function startSocketHelper(options: StandInMountHelperOptions, name: strin
 			options.sleepAnswer ?? "ok",
 			options.extraDescriptor === true ? "1" : "0",
 			options.memoryFiles ?? options.root,
+			options.legacyDisks === true ? "1" : "0",
 		],
 		{ stdio: ["ignore", "pipe", "pipe"] },
 	);
@@ -334,6 +369,7 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 	const received: Record<string, unknown>[] = [];
 	const clones = new Map<string, string>();
 	const attached = new Set<string>();
+	const disks = new Map<string, string>();
 	const refusals = new Map<string, { readonly code: string; readonly message: string }>();
 	const garbled = new Set<string>();
 	let count = 0;
@@ -353,14 +389,40 @@ async function startPipeHelper(options: StandInMountHelperOptions, name: string)
 				return;
 			}
 			if (refused !== undefined) {
-				response = { ok: false, ...refused };
+				const echo = (text: string) => text.replaceAll("{attachment}", String(request.attachment ?? ""));
+				response = { ok: false, code: echo(refused.code), message: echo(refused.message) };
 			} else if (request.op === "attach") {
 				if (options.makeSlots !== false)
 					mkdirSync(join(options.slots, `${request.slot}.root`), { recursive: true });
 				attached.add(request.imageId!);
+			} else if (request.op === "attach-disk" && options.legacyDisks !== true && attached.has(request.imageId!)) {
+				// As the pool's helper does: a held disk or slot keeps its attach, and no new token is given.
+				response = { ok: false, code: "attached", message: `The image ${request.imageId} is attached.` };
 			} else if (request.op === "attach-disk") {
 				attached.add(request.imageId!);
 				response = { ok: true, op: "attach-disk", memory: options.diskMemory === true };
+				if (options.legacyDisks !== true) {
+					const attachment = randomBytes(16).toString("hex");
+					disks.set(request.imageId!, attachment);
+					response = { ...response, attachment };
+				}
+			} else if (request.op === "detach" && ("attachment" in request || disks.has(request.imageId!))) {
+				// A virtual machine's disk detaches only with the token of the attach that holds it.
+				const token: unknown = request.attachment;
+				if ("attachment" in request && !(typeof token === "string" && /^[0-9a-f]{32}$/u.test(token))) {
+					response = { ok: false, code: "malformed", message: "attachment must be 32 lowercase hex characters" };
+				} else if (!disks.has(request.imageId!)) {
+					response = { ok: false, code: "not-attached", message: `The image ${request.imageId} has no disk.` };
+				} else if (token !== disks.get(request.imageId!)) {
+					response = {
+						ok: false,
+						code: "other-owner",
+						message: `The disk ${request.imageId} is held by another attach.`,
+					};
+				} else {
+					disks.delete(request.imageId!);
+					attached.delete(request.imageId!);
+				}
 			} else if (request.op === "detach") {
 				// As a real helper does, a detach of an image it hasn't attached answers not-attached.
 				if (!attached.delete(request.imageId!)) {

@@ -864,6 +864,8 @@ interface HelperWireResponse {
 	readonly mounted?: boolean;
 	/** `attach-disk`: whether the helper verified a memory snapshot for the disk it attached. */
 	readonly memory?: unknown;
+	/** `attach-disk`: the token a later detach of that disk must send. */
+	readonly attachment?: unknown;
 }
 
 /** The form of a mount helper's refusal code that a `SnapshotError` keeps as `helperCode`. */
@@ -1151,6 +1153,11 @@ export interface MountHelperControllerOptions {
 	 */
 	readonly attachDisk?: (answer: MountHelperAttachedDisk) => void;
 	/**
+	 * With `attachDisk`: where Atomic keeps the token the helper gives for each disk it attaches. The controller's own
+	 * detach of such a disk sends it.
+	 */
+	readonly diskAttachments?: MountHelperDiskAttachments;
+	/**
 	 * Ask each checkpoint for the virtual machine's memory as it sleeps (`"sleep": true`), and hand its memory files
 	 * here. Only an answer whose attestation marks the checkpoint as the last before the machine sleeps
 	 * (`terminal: true`) and that carries exactly the three memory files is accepted.
@@ -1296,22 +1303,28 @@ export async function releaseMountHelperCheckpoint(
 }
 
 /**
- * Asks the helper to detach one image: `{op:"detach", imageId}`. Returns whether it was already detached: an image the
- * helper reports as not attached (or doesn't know) has nothing to detach, so that counts as done, not as a failure.
+ * Asks the helper to detach one image: `{op:"detach", imageId}`, and for a virtual machine's disk the token the helper
+ * gave when it attached it, `attachment`. Returns whether it was already detached: an image the helper reports as not
+ * attached (or doesn't know) has nothing to detach, so that counts as done, not as a failure.
  */
 export async function detachMountHelperImage(
 	socketPath: string,
 	folders: MountHelperFolders,
 	imagePath: string,
 	signal?: AbortSignal,
+	attachment?: string,
 ): Promise<{ readonly alreadyDetached: boolean }> {
 	const imageId = mountHelperImageId(imagePath, folders);
 	try {
-		await mountHelperCall(socketPath, { op: "detach", imageId }, signal);
+		await mountHelperCall(
+			socketPath,
+			{ op: "detach", imageId, ...(attachment !== undefined ? { attachment } : {}) },
+			signal,
+		);
 		return { alreadyDetached: false };
 	} catch (error) {
 		if (error instanceof SnapshotError && error.code === "not-mounted") return { alreadyDetached: true };
-		throw error;
+		throw attachment !== undefined ? withoutReplyText(error, imageId) : error;
 	}
 }
 
@@ -1322,6 +1335,66 @@ export interface MountHelperAttachedDisk {
 	 * running programs from it rather than booting the disk (the helper's `"memory"` answer).
 	 */
 	readonly resumesFromMemory: boolean;
+}
+
+/** What a mount helper answered to `attach-disk`, with the token only the helper and Atomic's record of it hold. */
+export interface MountHelperDiskAttach extends MountHelperAttachedDisk {
+	/**
+	 * The token the helper gave for this attach (its `"attachment"`, 32 lowercase hex characters): a later detach of the
+	 * disk must send it. A helper without attachment tokens gives none. It is never printed or logged.
+	 */
+	readonly attachment?: string;
+}
+
+/** What a mount helper's attachment token looks like. */
+const ATTACHMENT_PATTERN = /^[0-9a-f]{32}$/u;
+
+/** The codes a mount helper refuses a detach with that Atomic knows: only these are kept from a detach's answer. */
+const DETACH_HELPER_CODES: ReadonlySet<string> = new Set([
+	"other-owner",
+	"not-attached",
+	"not-mounted",
+	"not-found",
+	"malformed",
+	"busy",
+	"attached",
+	"privileges",
+	"permission-denied",
+	"access-denied",
+]);
+
+/**
+ * The error of a detach that carried the attachment token of the disk `imageId`, without anything the helper sent back
+ * in words: its message, its code, or a cause from reading its answer could echo the token. Atomic's code for it, the
+ * helper's code when it is one Atomic knows, and whether it was the helper's own refusal stay as they were.
+ */
+function withoutReplyText(error: unknown, imageId: string): SnapshotError {
+	const known = toSnapshotError(error);
+	const helperCode =
+		known.helperCode !== undefined && DETACH_HELPER_CODES.has(known.helperCode) ? known.helperCode : undefined;
+	const safe = new SnapshotError({
+		code: known.code,
+		message:
+			`The detach of "${imageId}" through the mount helper failed${helperCode !== undefined ? ` (${helperCode})` : ""}. ` +
+			"What the helper sent back isn't shown, since the request carried the disk's attachment token.",
+		retryable: known.retryable,
+		...(helperCode !== undefined ? { helperCode } : {}),
+	});
+	if (isMountHelperRefusal(error)) mountHelperRefusals.add(safe);
+	return safe;
+}
+
+/**
+ * Where Atomic keeps the token a mount helper gives for each virtual machine's disk it attaches (`attach-disk`): a later
+ * detach of that disk must send it, and only Atomic's own record holds it.
+ */
+export interface MountHelperDiskAttachments {
+	/** Keeps `attachment` for the disk `imageId`. The attach counts as done only once it is kept. */
+	readonly keep: (imageId: string, attachment: string) => Promise<void>;
+	/** The token kept for the disk `imageId`, if any. */
+	readonly find: (imageId: string) => Promise<string | undefined>;
+	/** Forgets the token of the disk `imageId` once the helper has let the disk go. */
+	readonly forget: (imageId: string) => Promise<void>;
 }
 
 /**
@@ -1338,7 +1411,7 @@ export async function attachMountHelperDisk(
 		readonly generation?: number;
 		readonly signal?: AbortSignal;
 	},
-): Promise<MountHelperAttachedDisk> {
+): Promise<MountHelperDiskAttach> {
 	if (target.expect === undefined || target.generation === undefined) {
 		throw new SnapshotError({
 			code: "invalid-setting",
@@ -1362,7 +1435,20 @@ export async function attachMountHelperDisk(
 			retryable: false,
 		});
 	}
-	return { resumesFromMemory: data.memory };
+	if (
+		data.attachment !== undefined &&
+		(typeof data.attachment !== "string" || !ATTACHMENT_PATTERN.test(data.attachment))
+	) {
+		throw new SnapshotError({
+			code: "io",
+			message: `Mount helper "${socketPath}" answered attach-disk with an attachment token that isn't 32 lowercase hex characters, so Atomic can't detach that disk later.`,
+			retryable: false,
+		});
+	}
+	return {
+		resumesFromMemory: data.memory,
+		...(data.attachment !== undefined ? { attachment: data.attachment } : {}),
+	};
 }
 
 /**
@@ -1379,12 +1465,43 @@ export function createSocketMountController(
 	folders: MountHelperFolders = {},
 	options: MountHelperControllerOptions = {},
 ): SnapshotMountController {
+	// The tokens of the disks this controller attached, until each is detached.
+	const attachments = new Map<string, string>();
 	return {
 		async mount({ imagePath, mountPoint, expect, generation, chain, signal }) {
 			if (options.attachDisk !== undefined) {
-				options.attachDisk(
-					await attachMountHelperDisk(socketPath, folders, { imagePath, expect, generation, signal }),
-				);
+				const answer = await attachMountHelperDisk(socketPath, folders, { imagePath, expect, generation, signal });
+				if (answer.attachment !== undefined) {
+					const imageId = mountHelperImageId(imagePath, folders);
+					try {
+						await options.diskAttachments?.keep(imageId, answer.attachment);
+					} catch (error) {
+						// A disk whose token Atomic can't keep, Atomic could never detach again: it lets it go now. Once the helper
+						// has, the attach came to nothing, as if the helper had refused it.
+						// Not under the caller's signal, which may be what stopped the restore: the helper's own time limit bounds it.
+						const detached = await detachMountHelperImage(
+							socketPath,
+							folders,
+							imagePath,
+							undefined,
+							answer.attachment,
+						).then(
+							() => true,
+							() => false,
+						);
+						if (!detached) throw error;
+						const undone = new SnapshotError({
+							code: toSnapshotError(error).code,
+							message: `Atomic couldn't keep the token of the disk the mount helper attached, so it detached the disk again: ${toSnapshotError(error).message}`,
+							retryable: false,
+							cause: error,
+						});
+						mountHelperRefusals.add(undone);
+						throw undone;
+					}
+					attachments.set(imageId, answer.attachment);
+				}
+				options.attachDisk({ resumesFromMemory: answer.resumesFromMemory });
 				return;
 			}
 			const imageId = mountHelperImageId(imagePath, folders);
@@ -1412,7 +1529,16 @@ export function createSocketMountController(
 
 		async unmount({ imagePath, signal }) {
 			// A restore into a slot this machine never attached detaches first; an image that isn't attached is done.
-			await detachMountHelperImage(socketPath, folders, imagePath, signal);
+			if (options.attachDisk === undefined) {
+				await detachMountHelperImage(socketPath, folders, imagePath, signal);
+				return;
+			}
+			// A virtual machine's disk is detached with the token of the attach that holds it, when Atomic has one.
+			const imageId = mountHelperImageId(imagePath, folders);
+			const attachment = attachments.get(imageId) ?? (await options.diskAttachments?.find(imageId));
+			await detachMountHelperImage(socketPath, folders, imagePath, signal, attachment);
+			attachments.delete(imageId);
+			if (attachment !== undefined) await options.diskAttachments?.forget(imageId);
 		},
 
 		async checkpoint({ imagePath, chain, generation, baseId, turn, helperBaseId, signal }) {
@@ -6685,6 +6811,8 @@ export function resolveMountController(options: {
 	readonly mountHelperSlotDir?: string;
 	/** With a mount helper: attach images as virtual machines' disks (see `MountHelperControllerOptions`). */
 	readonly attachDisk?: (answer: MountHelperAttachedDisk) => void;
+	/** With `attachDisk`: where the disks' attachment tokens are kept (see `MountHelperControllerOptions`). */
+	readonly diskAttachments?: MountHelperDiskAttachments;
 	/** With a mount helper: ask its checkpoints for a sleeping machine's memory (see `MountHelperControllerOptions`). */
 	readonly sleepCheckpoint?: (files: readonly MountHelperMemoryFile[]) => void;
 	readonly os?: NodeJS.Platform;
@@ -6693,6 +6821,7 @@ export function resolveMountController(options: {
 	if (options.mountHelper) {
 		return createSocketMountController(options.mountHelper, mountHelperFoldersOf(options), {
 			...(options.attachDisk !== undefined ? { attachDisk: options.attachDisk } : {}),
+			...(options.diskAttachments !== undefined ? { diskAttachments: options.diskAttachments } : {}),
 			...(options.sleepCheckpoint !== undefined ? { sleepCheckpoint: options.sleepCheckpoint } : {}),
 		});
 	}

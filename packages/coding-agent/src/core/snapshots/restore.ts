@@ -19,7 +19,7 @@
 
 import { randomUUID } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, unlink } from "node:fs/promises";
-import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { snapshotOptionWords } from "../snapshot-storage/errors.js";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
@@ -85,6 +85,7 @@ import {
 	imageExtensionForFormat,
 	isMountHelperRefusal,
 	type MountHelperAttachedDisk,
+	type MountHelperDiskAttachments,
 	markImageClean,
 	mountHelperFoldersOf,
 	mountHelperImageId,
@@ -99,10 +100,14 @@ import {
 	canonicalWorktreePath,
 	clearPendingSaveMarker,
 	clearRestoreMarker,
+	diskStateDir,
+	mountHelperSocketAsReached,
 	readChainMarker,
+	readDiskAttachment,
 	readPendingSaveMarker,
 	readRestoreMarker,
 	registerMountBinding,
+	removeDiskAttachment,
 	resolveWorktreeStateDir,
 	restoreMarkerPath,
 	sweepStaleImageTempFiles,
@@ -113,6 +118,7 @@ import {
 	type WorktreeRestoreMarker,
 	worktreeIdForMountPoint,
 	writeChainMarker,
+	writeDiskAttachment,
 	writeRestoreMarker,
 } from "./markers.js";
 import {
@@ -902,6 +908,33 @@ function recordedMountHelper(marker: WorktreeRestoreMarker): MountHelperRoute | 
 }
 
 /**
+ * Keeps the token a mount helper gives for each virtual machine's disk this restore attaches in Atomic's record of that
+ * disk, under `imageDir`, with the helper `route` that gave it. A token is only ever sent back to that same helper.
+ */
+function diskAttachmentsKeptIn(imageDir: string, route: MountHelperRoute): MountHelperDiskAttachments {
+	return {
+		keep: (imageId, attachment) =>
+			writeDiskAttachment(diskStateDir(imageDir, imageId), { version: 1, imageId, attachment, mountHelper: route }),
+		find: async (imageId) => {
+			const record = await readDiskAttachment(diskStateDir(imageDir, imageId));
+			if (record === undefined) return undefined;
+			// A record of another disk, or from another helper, is no "no record": nothing is detached by name instead.
+			if (record.imageId !== imageId || record.mountHelper.socket !== route.socket) {
+				throw new SnapshotError({
+					code: "corrupt",
+					message:
+						`Atomic's record of the disk "${imageId}" names the image ID "${record.imageId}" and the mount helper at ` +
+						`"${record.mountHelper.socket}", not this restore's "${route.socket}", so Atomic detaches nothing.`,
+					retryable: false,
+				});
+			}
+			return record.attachment;
+		},
+		forget: (imageId) => removeDiskAttachment(diskStateDir(imageDir, imageId)),
+	};
+}
+
+/**
  * What a restore through a mount helper left for the host to settle when the helper may hold the image it placed: the
  * image, the previous one beside it, the memory folder it wrote, its record, and the helper it went through.
  */
@@ -1211,12 +1244,26 @@ async function restoreSnapshotAttempt(
 	if (options.imagePath !== undefined && (explicitController !== undefined || config.mountHelper === undefined)) {
 		await assertWorktreeImagePathOption(config.imageDir, options.imagePath, explicitController === undefined);
 	}
+	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
+	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
+	// The helper this restore goes through, as its records name it: a later restore's advice must name this one.
+	const mountHelperRoute: MountHelperRoute | undefined =
+		usesMountHelper && config.mountHelper !== undefined
+			? {
+					socket: mountHelperSocketAsReached(config.mountHelper),
+					...(config.mountHelperImageDir !== undefined ? { imageDir: config.mountHelperImageDir } : {}),
+				}
+			: undefined;
 	const resolvedController = resolveMountController({
 		mountController: explicitController,
-		mountHelper: config.mountHelper,
+		// The socket as its records name it, so the helper asked is the one recorded even if the working folder changes.
+		mountHelper: mountHelperRoute?.socket ?? config.mountHelper,
 		mountHelperImageDir: config.mountHelperImageDir,
 		mountHelperSlotDir: config.mountHelperSlotDir,
 		...(attachedDisk !== undefined ? { attachDisk: attachedDisk.onAnswer } : {}),
+		...(attachedDisk !== undefined && mountHelperRoute !== undefined
+			? { diskAttachments: diskAttachmentsKeptIn(config.imageDir, mountHelperRoute) }
+			: {}),
 	});
 	// Every attach of the disk is noted before it is asked for, and every detach once it is done (see
 	// `AttachedDiskAttempt`).
@@ -1234,20 +1281,6 @@ async function restoreSnapshotAttempt(
 						return outcome;
 					},
 				});
-	// The host's mount helper owns its slot folder: Atomic never makes, lists or resolves it.
-	const usesMountHelper = explicitController === undefined && config.mountHelper !== undefined;
-	// The helper this restore goes through, as its record names it: a later restore's advice must name this one. A
-	// relative socket path is connected to from the process's working folder, so the record puts that folder in front of
-	// it as it is: normalizing `..` away could name another socket past a symbolic link.
-	const mountHelperRoute: MountHelperRoute | undefined =
-		usesMountHelper && config.mountHelper !== undefined
-			? {
-					socket: isAbsolute(config.mountHelper)
-						? config.mountHelper
-						: `${process.cwd()}${sep}${config.mountHelper}`,
-					...(config.mountHelperImageDir !== undefined ? { imageDir: config.mountHelperImageDir } : {}),
-				}
-			: undefined;
 	const expectPayload = parseExpectOption(options.expect, options.env);
 	try {
 		assertGenerationOption("headMustBe", options.headMustBe);
@@ -1678,7 +1711,9 @@ async function restoreSnapshotAttempt(
 					installedStamp !== undefined &&
 					backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 				if (ownReplacement && installedStamp !== undefined) {
-					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after.
+					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after. A
+					// virtual machine's disk never gets here: the branch above refuses any interrupted restore that placed an
+					// image when this restore or the interrupted one attaches a disk, so this never detaches one by name.
 					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
 					ownReplacement = backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 				}

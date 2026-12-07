@@ -63,7 +63,7 @@ export function restoreWorktreeLockPath(stateDir: string): string {
 }
 
 /** What holds a worktree's lock. */
-export type WorktreeOperation = "init" | "save" | "restore";
+export type WorktreeOperation = "init" | "save" | "restore" | "detach";
 
 /** The file beside the lock of the worktree whose markers live in `stateDir` that names the process holding it. */
 export function worktreeLockHolderPath(stateDir: string): string {
@@ -104,7 +104,10 @@ async function runningHolder(stateDir: string): Promise<WorktreeLockHolder | und
 			typeof holder.host !== "string" ||
 			!Number.isSafeInteger(holder.pid) ||
 			(holder.started !== undefined && typeof holder.started !== "string") ||
-			(holder.operation !== "init" && holder.operation !== "save" && holder.operation !== "restore")
+			(holder.operation !== "init" &&
+				holder.operation !== "save" &&
+				holder.operation !== "restore" &&
+				holder.operation !== "detach")
 		) {
 			return undefined;
 		}

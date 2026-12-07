@@ -1,0 +1,3 @@
+### Added
+
+- `host restore --attach-disk` keeps the attachment token that a mount helper gives for each virtual machine's disk it attaches, in Atomic's private record of the disk. `host detach` sends that token, and only to the helper that gave it, so the helper can tell a detach from the attach that holds the disk from one that doesn't. A restore's own detach of a disk it attached sends the token too. When Atomic can't keep a token, it detaches the disk again and the restore goes back as after a refusal. The token never appears in a report or message. Helpers that give no tokens work as before.

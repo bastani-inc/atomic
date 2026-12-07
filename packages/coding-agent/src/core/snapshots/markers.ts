@@ -158,7 +158,13 @@ async function writeJsonAtomic(filePath: string, payload: unknown): Promise<void
 		throw error;
 	}
 	await handle.close();
-	await rename(tmp, filePath);
+	try {
+		await rename(tmp, filePath);
+	} catch (error) {
+		// What didn't take its place goes: it may hold a secret, such as a disk's attachment token.
+		await unlink(tmp).catch(() => {});
+		throw error;
+	}
 }
 
 function withoutWindowsDevicePrefix(path: string): string {
@@ -776,4 +782,91 @@ export async function clearRestoreMarker(stateDir: string): Promise<void> {
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
 	}
+}
+
+/** The file in a virtual machine disk's state folder that holds the mount helper's token for the attach that holds it. */
+export const DISK_ATTACHMENT_FILENAME = "disk-attachment.json";
+
+/**
+ * Atomic's record of a virtual machine's disk a mount helper attached for it (`attach-disk`): the token the helper gave,
+ * which a detach of that disk must send, and the helper that gave it. It is kept private and never printed.
+ */
+export interface DiskAttachmentRecord {
+	readonly version: 1;
+	readonly imageId: string;
+	readonly attachment: string;
+	/** The helper that attached the disk, its socket as the restore reached it, and its images folder. */
+	readonly mountHelper: { readonly socket: string; readonly imageDir?: string };
+}
+
+/**
+ * The state folder of the virtual machine's disk `imageId`: the one of the helper slot of the same name, as a disk
+ * restore (`--attach-disk`) and `host save --worktree <slotDir>/<imageId>.root` use.
+ */
+export function diskStateDir(imageDir: string, imageId: string): string {
+	return worktreeStateDir(imageDir, worktreeIdForHelperSlot(imageId));
+}
+
+export function diskAttachmentPath(stateDir: string): string {
+	return join(stateDir, DISK_ATTACHMENT_FILENAME);
+}
+
+/**
+ * Atomic's record of the attach of the disk whose state folder is `stateDir`, `undefined` when there is none. One that
+ * can't be read is refused, so that nothing goes on as if Atomic held no token.
+ */
+export async function readDiskAttachment(stateDir: string): Promise<DiskAttachmentRecord | undefined> {
+	if (!(await assertPrivateMarkerFolders(stateDir))) return undefined;
+	let raw: string;
+	try {
+		raw = await readFile(diskAttachmentPath(stateDir), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+		throw error;
+	}
+	let parsed: Partial<DiskAttachmentRecord> | undefined;
+	try {
+		parsed = JSON.parse(raw) as Partial<DiskAttachmentRecord>;
+	} catch {
+		parsed = undefined;
+	}
+	const helper = parsed?.mountHelper as { readonly socket?: unknown; readonly imageDir?: unknown } | undefined;
+	if (
+		parsed?.version === 1 &&
+		typeof parsed.imageId === "string" &&
+		typeof parsed.attachment === "string" &&
+		/^[0-9a-f]{32}$/u.test(parsed.attachment) &&
+		typeof helper?.socket === "string" &&
+		helper.socket !== "" &&
+		(helper.imageDir === undefined || typeof helper.imageDir === "string")
+	) {
+		return parsed as DiskAttachmentRecord;
+	}
+	throw new SnapshotError({
+		code: "corrupt",
+		message: `Atomic's record of the disk the mount helper attached, "${diskAttachmentPath(stateDir)}", can't be read, so Atomic doesn't know the token that detaches it.`,
+		retryable: false,
+	});
+}
+
+export async function writeDiskAttachment(stateDir: string, record: DiskAttachmentRecord): Promise<void> {
+	await ensurePrivateMarkerFolders(stateDir);
+	await writeJsonAtomic(diskAttachmentPath(stateDir), record);
+}
+
+export async function removeDiskAttachment(stateDir: string): Promise<void> {
+	try {
+		await unlink(diskAttachmentPath(stateDir));
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
+	}
+}
+
+/**
+ * A mount helper's socket as a request from this process reaches it: an absolute path as it is, and a relative one with
+ * the process's working folder in front, as written. Normalizing `..` away could name another socket past a symbolic
+ * link.
+ */
+export function mountHelperSocketAsReached(socket: string): string {
+	return isAbsolute(socket) ? socket : `${process.cwd()}${sep}${socket}`;
 }
