@@ -173,7 +173,7 @@ Working subagents act on incoming `send` and `ask` messages in their active sess
 | `delivery` | When a working subagent receives it | Use it for |
 | --- | --- | --- |
 | `"steer"` (default) | After its current tool calls finish, without cancelling current work. | Ordinary coordination, findings, and updates. |
-| `"followUp"` | After the subagent finishes and stops. | Low-priority notes or follow-up tasks. |
+| `"followUp"` | After the subagent finishes and stops, or, while other messages keep it working, after three turns they started. | Low-priority notes or follow-up tasks. |
 | `"interrupt"` | Immediately; cancels the current model call or cancellable tool call, then runs the message next. | Urgent corrections or stop orders. |
 
 Any sender can set `delivery` per `send` or `ask` call, and an idle recipient starts a turn under any mode. For example, `intercom({ action: "send", to: "worker", message: "Stop; the spec changed", delivery: "interrupt" })` cancels the worker's active cancellable tool call. Tools that ignore cancellation finish first, and completed side effects aren't undone.
