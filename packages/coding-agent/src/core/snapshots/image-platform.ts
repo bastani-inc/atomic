@@ -2638,25 +2638,57 @@ async function loopBackingFileOfDevice(dev: bigint): Promise<string | undefined>
 	return backing.trim() === "" ? undefined : backing.trim();
 }
 
+/** Parses a single `losetup --list --noheadings --raw --output BACK-MAJ:MIN,BACK-INO` row with horizontal whitespace only. */
+function parseLoopBackingInode(
+	stdout: string,
+): { readonly major: bigint; readonly minor: bigint; readonly ino: bigint } | undefined {
+	const line = stdout.endsWith("\r\n") ? stdout.slice(0, -2) : stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
+	const match = /^(\d+):(\d+)[ \t]+(\d+)$/u.exec(line);
+	if (match === null) return undefined;
+	const major = BigInt(match[1]!);
+	const minor = BigInt(match[2]!);
+	const ino = BigInt(match[3]!);
+	if ((major === 0n && minor === 0n) || ino === 0n) return undefined;
+	return { major, minor, ino };
+}
+
+/**
+ * Resolves `/dev/loopN` for block device number `device`, returning it only when `device` has Linux loop major `7` and
+ * `lstat("/dev/loopN")` confirms a non-symlink block device whose `rdev` matches `device`.
+ */
+async function verifiedLinuxLoopDevPath(device: bigint): Promise<string | undefined> {
+	const { major, minor } = deviceNumbers(device);
+	if (String(major) !== LOOP_MAJOR) return undefined;
+	const sysBlock = await realpath(`/sys/dev/block/${major}:${minor}`).catch(() => undefined);
+	if (sysBlock === undefined) return undefined;
+	const loopName = basename(sysBlock);
+	if (!/^loop\d+$/u.test(loopName)) return undefined;
+	const devPath = `/dev/${loopName}`;
+	const devStat = await lstat(devPath, { bigint: true }).catch(() => undefined);
+	if (devStat === undefined || !devStat.isBlockDevice()) return undefined;
+	const devNums = deviceNumbers(devStat.rdev);
+	if (devNums.major !== major || devNums.minor !== minor) return undefined;
+	return devPath;
+}
+
 /** Verifies in the kernel via system `losetup` that loop block device `loopDev` backs `expected` `(dev, ino)`. */
 async function loopDeviceBacksInode(loopDev: bigint, expected: FileIdentity, signal?: AbortSignal): Promise<boolean> {
-	const { major, minor } = deviceNumbers(loopDev);
-	if (String(major) !== LOOP_MAJOR) return false;
-	const sysBlock = await realpath(`/sys/dev/block/${major}:${minor}`).catch(() => undefined);
-	if (sysBlock === undefined) return false;
-	const loopName = basename(sysBlock);
-	if (!/^loop\d+$/u.test(loopName)) return false;
+	const devPath = await verifiedLinuxLoopDevPath(loopDev);
+	if (devPath === undefined) return false;
 	const listed = await runLinuxSystemTool(
 		"losetup",
-		["--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO", `/dev/${loopName}`],
-		`verify backing file of "/dev/${loopName}"`,
+		["--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO", devPath],
+		`verify backing file of "${devPath}"`,
 		signal,
 	).catch((error) => {
 		if (signal?.aborted) throw error;
 		return undefined;
 	});
 	if (listed === undefined) return false;
-	return listed.stdout.trim() === `${linuxDeviceNumber(expected.dev.toString())} ${expected.ino}`;
+	const parsed = parseLoopBackingInode(listed.stdout);
+	if (parsed === undefined) return false;
+	const expectedNums = deviceNumbers(expected.dev);
+	return parsed.major === expectedNums.major && parsed.minor === expectedNums.minor && parsed.ino === expected.ino;
 }
 
 /**
@@ -3067,15 +3099,18 @@ async function flushLinuxWorktreeBeforeDetach(
 	controller: SnapshotMountController,
 	context: SnapshotCheckpointContext,
 ): Promise<FlushedLinuxWorktree> {
-	// Only the worktree's own image: through its root, opened and verified here, never another file system that is (or
-	// becomes) mounted at the folder, as a trim does.
-	const root = await openWorktreeImageRoot(context.mountPoint, context.imagePath).catch(() => undefined);
-	const identity =
-		root &&
-		(await Promise.all([root.stat({ bigint: true }), stat(context.imagePath, { bigint: true })]).catch(
-			() => undefined,
-		));
-	if (root === undefined || identity === undefined) {
+	const image = await lstat(context.imagePath, { bigint: true }).catch(() => undefined);
+	// Only the worktree's own regular image file: open its root and verify in the kernel via `losetup` that its loop
+	// device backs this exact `(dev, ino)` while the root descriptor pins the mount, so any post-unmount check rests on
+	// a verified original binding rather than a path-only lookup.
+	const root =
+		image === undefined || !image.isFile()
+			? undefined
+			: await openWorktreeImageRoot(context.mountPoint, context.imagePath, {
+					expectBacking: { dev: image.dev, ino: image.ino },
+				}).catch(() => undefined);
+	const shown = root === undefined ? undefined : await root.stat({ bigint: true }).catch(() => undefined);
+	if (root === undefined || image === undefined || shown === undefined) {
 		await root?.close().catch(() => {});
 		throw new SnapshotError({
 			code: "io",
@@ -3085,7 +3120,6 @@ async function flushLinuxWorktreeBeforeDetach(
 			retryable: true,
 		});
 	}
-	const [shown, image] = identity;
 	const { major, minor } = deviceNumbers(shown.dev);
 	const rawOffset = await readFile(`/sys/dev/block/${major}:${minor}/loop/offset`, "utf8").catch(() => undefined);
 	const offsetText = rawOffset?.trim();
@@ -3160,46 +3194,54 @@ async function readLinuxLoopSysfsRecord(record: string, name: string): Promise<S
 }
 
 /**
- * Asks the kernel (via system `losetup` after checking that `/dev/loopN` is a non-symlink block device whose `rdev`
- * matches `device`) whether `device` still backs `image` (`(dev, ino)` and, when recorded, `offset`). Returns `"same"`
- * when it still backs `image`, `"other"` when it holds a valid non-zero backing identity distinct from `image`
- * (proving `device` already cleared `image`), and `undefined` when the device cannot be verified or `losetup` returns
- * blank, zeroed, malformed, or failed output.
+ * Asks the kernel (via system `losetup` after verifying that `/dev/loopN` is a non-symlink block device whose `rdev`
+ * matches `device`) whether `device` or any other loop device still backs `image`'s `(dev, ino)` at any offset.
+ * - Returns `"same"` when any loop device holds `image`'s `(dev, ino)` (regardless of offset).
+ * - Returns `"other"` only when `device` itself holds a valid non-zero `(dev, ino)` distinct from `image`, no listed
+ *   loop device holds `image`'s `(dev, ino)`, and every in-use loop device in `/sys/block` is described by that
+ *   listing (proving no loop device holds `image`).
+ * - Returns `undefined` when `/dev/loopN` cannot be verified, `losetup` fails, `device` has blank/zeroed/malformed
+ *   output, or an in-use `/sys/block/loop*` device is undescribed or transiently unreadable.
  */
 async function linuxLoopDeviceBinding(
 	device: bigint,
-	image: { readonly dev: bigint; readonly ino: bigint; readonly offset?: bigint },
+	image: { readonly dev: bigint; readonly ino: bigint },
 ): Promise<"same" | "other" | undefined> {
-	const { major, minor } = deviceNumbers(device);
-	if (String(major) !== LOOP_MAJOR) return undefined;
-	const sysBlock = await realpath(`/sys/dev/block/${major}:${minor}`).catch(() => undefined);
-	if (sysBlock === undefined) return undefined;
-	const loopName = basename(sysBlock);
-	if (!/^loop\d+$/u.test(loopName)) return undefined;
-	const devPath = `/dev/${loopName}`;
-	const devStat = await lstat(devPath, { bigint: true }).catch(() => undefined);
-	if (devStat === undefined || !devStat.isBlockDevice()) return undefined;
-	const devNums = deviceNumbers(devStat.rdev);
-	if (devNums.major !== major || devNums.minor !== minor) return undefined;
+	const devPath = await verifiedLinuxLoopDevPath(device);
+	if (devPath === undefined) return undefined;
 	const listed = await runLinuxSystemTool(
 		"losetup",
-		["--list", "--noheadings", "--raw", "--output", "BACK-MAJ:MIN,BACK-INO,OFFSET", devPath],
+		["--list", "--noheadings", "--raw", "--output", "NAME,BACK-MAJ:MIN,BACK-INO"],
 		`read backing identity of "${devPath}"`,
 	).catch(() => undefined);
 	if (listed === undefined) return undefined;
-	const match = /^(\d+:\d+)\s+(\d+)\s+(\d+)$/u.exec(listed.stdout.trim());
-	if (match === null) return undefined;
-	const [, backMajMin, backIno, backOffset] = match;
-	if (backMajMin === "0:0" || backIno === "0") return undefined;
 	const imageNums = deviceNumbers(image.dev);
-	const expectedMajMin = `${imageNums.major}:${imageNums.minor}`;
-	const expectedIno = image.ino.toString();
-	if (
-		backMajMin === expectedMajMin &&
-		backIno === expectedIno &&
-		(image.offset === undefined || BigInt(backOffset!) === image.offset)
-	) {
-		return "same";
+	const described = new Set<string>();
+	let deviceReboundToOther = false;
+	for (const rawLine of listed.stdout.split(/\r?\n/u)) {
+		if (rawLine === "") continue;
+		const match = /^(\/dev\/loop\d+)[ \t]+(\d+):(\d+)[ \t]+(\d+)$/u.exec(rawLine);
+		if (match === null) continue;
+		const name = match[1]!;
+		const backMajor = BigInt(match[2]!);
+		const backMinor = BigInt(match[3]!);
+		const backIno = BigInt(match[4]!);
+		if ((backMajor === 0n && backMinor === 0n) || backIno === 0n) continue;
+		if (backMajor === imageNums.major && backMinor === imageNums.minor && backIno === image.ino) {
+			return "same";
+		}
+		described.add(basename(name));
+		if (name === devPath) deviceReboundToOther = true;
+	}
+	if (!deviceReboundToOther) return undefined;
+	const blockDevices = await readdir("/sys/block").catch(() => undefined);
+	if (blockDevices === undefined) return undefined;
+	for (const entry of blockDevices) {
+		if (!/^loop\d+$/u.test(entry) || described.has(entry)) continue;
+		const backing = await readFile(`/sys/block/${entry}/loop/backing_file`, "utf8").catch((error: unknown) =>
+			errorCodeOf(error) === "ENOENT" ? "" : undefined,
+		);
+		if (backing === undefined || backing.trim() !== "") return undefined;
 	}
 	return "other";
 }
@@ -3213,10 +3255,11 @@ async function linuxLoopDeviceBinding(
  * Concurrent teardown/reattach races (`ENODEV`/`ENXIO` while kernfs removes or populates `loop/`, or `backing_file`
  * missing while `size` is transiently non-zero) are retried within `LINUX_LOOP_LET_GO_WAIT_MS`. When another process
  * reuses the freed loop device for a different image before sysfs is observed unbound, `stat(backing_file)` serves
- * only as a hint that the device may have changed; kernel-verified `losetup` (`BACK-MAJ:MIN`, `BACK-INO`, `OFFSET`)
- * on the verified block device `/dev/loopN` is required to confirm that `device` now holds a different backing file
- * (returning `true`) or still holds `image` despite a rename, unlink, or path swap (returning `false` at deadline).
- * Blank, zeroed, malformed, or inaccessible records fail closed as `undefined`.
+ * only as a hint that the device may have changed; kernel-verified `losetup` (`NAME`, `BACK-MAJ:MIN`, `BACK-INO`) on
+ * the verified block device `/dev/loopN` plus a complete `/sys/block` scan are required to confirm that `device` now
+ * holds a different backing inode and no loop device holds `image`'s `(dev, ino)` at any offset (returning `true`).
+ * A matching `(dev, ino)` at any offset — including a renamed, unlinked, or path-swapped image — returns `false` at
+ * deadline; blank, zeroed, malformed, undescribed, or inaccessible records fail closed as `undefined`.
  */
 export async function linuxLoopDeviceLetGo(
 	device: bigint,
@@ -9873,8 +9916,32 @@ async function detachForDiff(
 	// From here on the worktree is detached: a failure mounts it again, or says that it couldn't.
 	let cleanImageStamp: BackingFileStatStamp;
 	try {
+		if (flushed !== undefined) {
+			const current = await lstat(context.imagePath, { bigint: true });
+			if (current.dev !== flushed.image.dev || current.ino !== flushed.image.ino) {
+				throw new SnapshotError({
+					code: "io",
+					message:
+						`The worktree image "${context.imagePath}" changed while detaching "${context.mountPoint}". ` +
+						"Nothing was saved. Run the command again.",
+					retryable: true,
+				});
+			}
+		}
 		await fdatasyncFile(context.imagePath);
 		cleanImageStamp = await markImageClean(context.imagePath);
+		if (
+			flushed !== undefined &&
+			(cleanImageStamp.dev !== flushed.image.dev.toString() || cleanImageStamp.ino !== flushed.image.ino.toString())
+		) {
+			throw new SnapshotError({
+				code: "io",
+				message:
+					`The worktree image "${context.imagePath}" changed while detaching "${context.mountPoint}". ` +
+					"Nothing was saved. Run the command again.",
+				retryable: true,
+			});
+		}
 	} catch (error) {
 		if (!wasMounted) throw toQuiesceError(error);
 		throw await remountAfterFailedRelease(controller, context, toQuiesceError(error), {

@@ -167,6 +167,7 @@ function setupValidLoopNode(dev = LOOP_DEV, loopName = "loop3") {
 	const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
 	state.realpathMap.set(`/sys/dev/block/${major}:${minor}`, `/sys/devices/virtual/block/${loopName}`);
 	state.lstatMap.set(`/dev/${loopName}`, { isBlockDevice: true, rdev: dev });
+	state.readdirMap.set("/sys/block", [loopName]);
 }
 
 describe.runIf(process.platform === "linux")("Linux loop-device release confirmation", () => {
@@ -221,7 +222,7 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		]);
 		state.readQueue.set(SIZE_PATH, ["655360\n", "655360\n"]);
 		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
-		state.losetupDefault = { exitCode: 0, stdout: "9:0 2002 0\n" };
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n" };
 
 		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), true);
 		assert.equal(state.sleepCalls.length, 2);
@@ -231,33 +232,47 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 	test("confirms immediately on the first poll when another process reuses the freed loop device", async () => {
 		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
 		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
-		state.losetupDefault = { exitCode: 0, stdout: "9:0 2002 0\n" };
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n" };
 
 		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), true);
 		assert.equal(state.sleepCalls.length, 0, "does not stall for 10 seconds");
 		assert.equal(state.losetupCalls.length, 1);
 	});
 
-	test("distinguishes loop bindings on the same file when a different offset was recorded", async () => {
+	test("treats the same backing (dev, ino) as still held regardless of offset or another loop device holding it", async () => {
+		// Same (dev, ino) on /dev/loop3 even when offset was recorded and path no longer stats to image: STILL held!
 		state.readDefault.set(BACKING_PATH, `${IMAGE_FILE}\n`);
-		// Force stat mismatch (e.g. another path or deleted name) so losetup inspects kernel (dev, ino, offset).
 		state.statMap.set(IMAGE_FILE, errnoError("ENOENT", IMAGE_FILE));
-		state.losetupDefault = { exitCode: 0, stdout: "9:0 1001 4096\n" };
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 1001\n" };
 
 		assert.equal(
-			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO, offset: 0n } as Parameters<
-				typeof linuxLoopDeviceLetGo
-			>[1]),
-			true,
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO, offset: 0n }),
+			false,
+			"same inode is always held regardless of offset",
 		);
-		assert.equal(state.sleepCalls.length, 0);
+		assert.ok(state.nowMs >= 11_000);
+
+		// /dev/loop3 was rebound to another image, BUT /dev/loop9 still holds our (dev, ino): STILL held!
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
+		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n/dev/loop9 9:0 1001\n" };
+
+		assert.equal(
+			await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO, offset: 0n }),
+			false,
+			"a second loop device holding the same inode keeps the image held",
+		);
+		assert.ok(state.nowMs >= 11_000);
 	});
 
 	test("never trusts a sysfs path mismatch when the kernel still holds our image (renamed, unlinked, or replaced)", async () => {
 		state.readDefault.set(BACKING_PATH, `${IMAGE_FILE}\n`);
-		// Someone replaced the file at IMAGE_FILE with a different inode while the loop device still holds IMAGE_INO.
 		state.statMap.set(IMAGE_FILE, { dev: IMAGE_DEV, ino: 9999n });
-		state.losetupDefault = { exitCode: 0, stdout: "9:0 1001 0\n" };
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 1001\n" };
 
 		const result = await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO });
 		assert.equal(result, false, "classified as held, never detached");
@@ -297,16 +312,18 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 		assert.ok(state.nowMs >= 11_000);
 	});
 
-	test("fails closed on blank, zeroed, malformed, or failing losetup output and on remapped /dev/loopN", async () => {
+	test("fails closed on blank, zeroed, newline-split, undescribed, or failing losetup output and on remapped /dev/loopN", async () => {
 		state.readDefault.set(BACKING_PATH, `${OTHER_FILE}\n`);
 		state.statMap.set(OTHER_FILE, { dev: IMAGE_DEV, ino: 2002n });
 
 		for (const reply of [
 			{ exitCode: 0, stdout: " \n" },
-			{ exitCode: 0, stdout: "0:0 0 0\n" },
-			{ exitCode: 0, stdout: "9:0 0 0\n" },
-			{ exitCode: 0, stdout: "9:0 2002 0\n9:0 3003 0\n" },
-			{ exitCode: 1, stdout: "9:0 2002 0\n", stderr: "losetup: failed\n" },
+			{ exitCode: 0, stdout: "/dev/loop3   \n" },
+			{ exitCode: 0, stdout: "/dev/loop3 0:0 0\n" },
+			{ exitCode: 0, stdout: "/dev/loop3 00:00 000\n" },
+			{ exitCode: 0, stdout: "/dev/loop3 9:0 0\n" },
+			{ exitCode: 0, stdout: "/dev/loop3 9:0\n2002\n" },
+			{ exitCode: 1, stdout: "/dev/loop3 9:0 2002\n", stderr: "losetup: failed\n" },
 		]) {
 			state.nowMs = 1_000;
 			state.sleepCalls = [];
@@ -319,6 +336,16 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			);
 		}
 
+		// Undescribed in-use loop device in /sys/block (e.g. hidden container device) must fail closed.
+		state.nowMs = 1_000;
+		state.sleepCalls = [];
+		state.losetupCalls = [];
+		state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n" };
+		state.readdirMap.set("/sys/block", ["loop3", "loop9"]);
+		state.readDefault.set("/sys/block/loop9/loop/backing_file", "/host/hidden.img\n");
+		assert.equal(await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }), undefined);
+		state.readdirMap.set("/sys/block", ["loop3"]);
+
 		// Container-remapped /dev/loop3 (wrong rdev), non-block device (symlink), and non-loop major must never invoke losetup.
 		for (const badNode of [
 			{ label: "wrong-rdev", isBlockDevice: true, rdev: makeDev(7n, 9n) },
@@ -327,7 +354,7 @@ describe.runIf(process.platform === "linux")("Linux loop-device release confirma
 			state.nowMs = 1_000;
 			state.sleepCalls = [];
 			state.losetupCalls = [];
-			state.losetupDefault = { exitCode: 0, stdout: "9:0 2002 0\n" };
+			state.losetupDefault = { exitCode: 0, stdout: "/dev/loop3 9:0 2002\n" };
 			state.lstatMap.set("/dev/loop3", badNode);
 			assert.equal(
 				await linuxLoopDeviceLetGo(LOOP_DEV, { dev: IMAGE_DEV, ino: IMAGE_INO }),
