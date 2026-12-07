@@ -558,3 +558,75 @@ test(
 	},
 	REAL_BROKER_TEST_TIMEOUT_MS,
 );
+
+test(
+	"20 messages sent to an ended subagent coalesce into <= 2 wakes with all 20 delivered in exact FIFO order and 0 refusals",
+	async () => {
+		const { owner, childName } = await endedChild("burst20");
+		const sender = await connect("burst20-sender");
+
+		// First 10 messages arrive while the child is ended: 1 wake, all 10 queued in FIFO order.
+		for (let i = 1; i <= 10; i++) {
+			const sent = await sender.client.send(childName, { text: `msg-${i}`, wakeEndedRecipient: true });
+			assert.equal(sent.queued, true, `msg-${i}: ${sent.reason}`);
+			assert.equal(sent.target, RESUMING_RECIPIENT_TARGET);
+		}
+		await vi.waitFor(() => assert.equal(owner.wakes.length, 1), WAIT);
+		assert.equal(owner.client.answerEndedChildWake(childName, owner.wakes[0]!.wakeId, true), true);
+
+		const turn1 = await resume(owner.client, childName);
+		await vi.waitFor(() => assert.equal(turn1.received.length, 10), WAIT);
+
+		// Remaining 10 messages arrive while Turn 1 is live: delivered directly in order without another wake.
+		for (let i = 11; i <= 20; i++) {
+			const sent = await sender.client.send(childName, { text: `msg-${i}`, wakeEndedRecipient: true });
+			assert.equal(sent.delivered, true, `msg-${i}: ${sent.reason}`);
+		}
+		await vi.waitFor(() => assert.equal(turn1.received.length, 20), WAIT);
+		await sleep(SETTLE_MS);
+		assert.ok(owner.wakes.length <= 2, `expected <= 2 wakes, got ${owner.wakes.length}`);
+		assert.deepEqual(
+			turn1.received.map(({ message }) => message.content.text),
+			Array.from({ length: 20 }, (_, i) => `msg-${i + 1}`),
+			"all 20 messages delivered once in exact FIFO order",
+		);
+	},
+	REAL_BROKER_TEST_TIMEOUT_MS,
+);
+
+test(
+	"a child crashing mid-wake before registering triggers a fresh wake and redelivers all queued messages once in FIFO order",
+	async () => {
+		const { owner, childName } = await endedChild("crash-mid-wake");
+		const sender = await connect("crash-mid-wake-sender");
+
+		for (let i = 1; i <= 5; i++) {
+			const sent = await sender.client.send(childName, { text: `m${i}`, wakeEndedRecipient: true });
+			assert.equal(sent.queued, true, `m${i}: ${sent.reason}`);
+			assert.equal(sent.target, RESUMING_RECIPIENT_TARGET);
+		}
+		await vi.waitFor(() => assert.equal(owner.wakes.length, 1), WAIT);
+		const firstWake = owner.wakes[0]!;
+		assert.equal(owner.client.answerEndedChildWake(childName, firstWake.wakeId, true), true);
+
+		// Resumed child crashes before registering; owner reports it ended as failed with wake.
+		await owner.client.markEndedChildren([
+			{ childName, childId: "crash-mid-wake:0", outcome: "failed", aliases: [], messages: "wake" },
+		]);
+		await vi.waitFor(() => assert.equal(owner.wakes.length, 2), WAIT);
+		const secondWake = owner.wakes[1]!;
+		assert.notEqual(secondWake.wakeId, firstWake.wakeId);
+		assert.equal(owner.client.answerEndedChildWake(childName, secondWake.wakeId, true), true);
+
+		const recovered = await resume(owner.client, childName);
+		await vi.waitFor(() => assert.equal(recovered.received.length, 5), WAIT);
+		await sleep(SETTLE_MS);
+		assert.deepEqual(
+			recovered.received.map(({ message }) => message.content.text),
+			["m1", "m2", "m3", "m4", "m5"],
+			"each queued message delivered exactly once in FIFO order after mid-wake crash",
+		);
+		assert.equal((await owner.client.brokerStatus())?.heldSends, 0);
+	},
+	REAL_BROKER_TEST_TIMEOUT_MS,
+);

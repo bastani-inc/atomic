@@ -506,3 +506,49 @@ test(
 	},
 	RESTART_TEST_TIMEOUT_MS,
 );
+
+test(
+	"a broker killed mid-wake after the owner accepted the wake redelivers every queued message once in order when the owner reconnects",
+	async () => {
+		const host = new Host();
+		await host.start();
+		const ownerBefore = await owner(host, "accepted-crash");
+		const childName = "worker-accepted-crash-1";
+		await endedChild(host, ownerBefore, childName, "completed");
+		const memory = new EndedQueueMemory();
+		const senderBefore = await connect(host, "accepted-crash-sender", { memory });
+
+		for (let i = 1; i <= 5; i++) {
+			const queued = await senderBefore.client.send(childName, { text: `m${i}`, wakeEndedRecipient: true });
+			assert.equal(queued.queued, true, queued.reason);
+			assert.equal(queued.target, RESUMING_RECIPIENT_TARGET);
+		}
+		await vi.waitFor(() => assert.equal(ownerBefore.wakes.length, 1), WAIT);
+		assert.equal(ownerBefore.client.answerEndedChildWake(childName, ownerBefore.wakes[0]!.wakeId, true), true);
+		await sleep(SETTLE_MS);
+
+		// Crash the broker (and drop the owner) after the wake was accepted, before the child ever registered.
+		await host.kill();
+
+		await host.start();
+		const ownerAfter = await owner(host, "accepted-crash", ownerBefore);
+		const senderAfter = await again(host, "accepted-crash-sender", senderBefore, { memory });
+		// Restarted owner reports the child ended again (the pre-crash child attempt never ran).
+		await markEnded(ownerAfter, childName, "completed");
+		await vi.waitFor(() => assert.equal(ownerAfter.wakes.length, 1), WAIT);
+		assert.notEqual(ownerAfter.wakes[0]!.wakeId, ownerBefore.wakes[0]!.wakeId);
+		assert.equal(ownerAfter.client.answerEndedChildWake(childName, ownerAfter.wakes[0]!.wakeId, true), true);
+
+		const childAfter = await resume(host, ownerAfter, childName);
+		await vi.waitFor(() => assert.equal(childAfter.received.length, 5), WAIT);
+		await sleep(SETTLE_MS);
+		assert.deepEqual(texts(childAfter), ["m1", "m2", "m3", "m4", "m5"]);
+		assert.deepEqual(senderAfter.lost, []);
+		assert.deepEqual(
+			senderAfter.received.filter(({ message }) => message.replyError !== undefined),
+			[],
+		);
+		assert.equal((await senderAfter.client.brokerStatus())?.queuedBytes, 0);
+	},
+	RESTART_TEST_TIMEOUT_MS,
+);

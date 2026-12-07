@@ -63,6 +63,10 @@ export class EndedChildQueueFullError extends Error {
 export const ENDED_CHILD_WAKE_WINDOW_MS = 10 * 60_000;
 /** The most times one child is woken by messages within {@link ENDED_CHILD_WAKE_WINDOW_MS}. */
 export const ENDED_CHILD_WAKES_PER_WINDOW = 6;
+/** The short burst window the wake bounds pace wakes within before coalescing defers. */
+const ENDED_CHILD_WAKE_BURST_WINDOW_MS = 60_000;
+/** The most immediate wakes per child within {@link ENDED_CHILD_WAKE_BURST_WINDOW_MS} before coalescing defers. */
+const ENDED_CHILD_WAKES_PER_BURST_WINDOW = 2;
 /**
  * The longest chain of wakes: a child woken by a message from a session that a wake itself started (within the
  * window) is one wake further down the chain. Two agents waking each other in turn reach it after this many wakes.
@@ -140,7 +144,7 @@ export function sendWakesEndedRecipient(clientMessage: Readonly<Record<string, u
 }
 
 export type WakeBudgetVerdict =
-	| { readonly ok: true; readonly depth: number }
+	| { readonly ok: true; readonly depth: number; readonly deferMs?: number }
 	| { readonly ok: false; readonly why: string };
 
 /**
@@ -179,6 +183,8 @@ export class EndedChildWakeBudget {
 		private readonly perWindow = ENDED_CHILD_WAKES_PER_WINDOW,
 		private readonly chainMax = ENDED_CHILD_WAKE_CHAIN_MAX,
 		private readonly wallNow: () => number = Date.now,
+		private readonly burstWindowMs = Math.min(ENDED_CHILD_WAKE_BURST_WINDOW_MS, windowMs),
+		private readonly perBurstWindow = Math.min(ENDED_CHILD_WAKES_PER_BURST_WINDOW, perWindow),
 	) {}
 
 	/**
@@ -208,21 +214,34 @@ export class EndedChildWakeBudget {
 		}
 	}
 
-	/** Whether `childKey` may be woken by a message from the session `senderKey` names (a subagent), and how deep. */
+	/**
+	 * Whether `childKey` may be woken by a message from `senderKey` now or after coalescing deferral, and how deep.
+	 * Anti-loop chain depth fails closed; rolling rate limits coalesce by returning `deferMs` instead of refusing.
+	 */
 	check(childKey: string, senderKey: string | undefined): WakeBudgetVerdict {
 		const now = this.now();
-		const recent = this.recentWakes(childKey, now);
-		if (recent.length >= this.perWindow)
-			return {
-				ok: false,
-				why: `it was already woken by messages ${recent.length} times in the last ${minutes(this.windowMs)}; try again later`,
-			};
 		const depth = this.depthOf(senderKey, now) + 1;
 		if (depth > this.chainMax)
 			return {
 				ok: false,
 				why: `the message came from a chain of ${depth - 1} subagents each woken by the one before, and wakes stop at ${this.chainMax} in a row so agents cannot wake each other without end`,
 			};
+		const recent = this.recentWakes(childKey, now);
+		let deferUntil = 0;
+		if (recent.length >= this.perWindow) {
+			const blocking = recent[recent.length - this.perWindow]!;
+			deferUntil = Math.max(deferUntil, blocking + this.windowMs);
+		}
+		if (this.burstWindowMs > 0 && this.perBurstWindow > 0) {
+			const recentBurst = recent.filter((at) => now - at < this.burstWindowMs);
+			if (recentBurst.length >= this.perBurstWindow) {
+				const blocking = recentBurst[recentBurst.length - this.perBurstWindow]!;
+				deferUntil = Math.max(deferUntil, blocking + this.burstWindowMs);
+			}
+		}
+		if (deferUntil > now) {
+			return { ok: true, depth, deferMs: Math.max(1, Math.ceil(deferUntil - now)) };
+		}
 		return { ok: true, depth };
 	}
 
@@ -275,9 +294,4 @@ export class EndedChildWakeBudget {
 	private trim<Value>(map: Map<string, Value>): void {
 		while (map.size > WAKE_BUDGET_KEYS_MAX) map.delete(map.keys().next().value as string);
 	}
-}
-
-function minutes(ms: number): string {
-	const whole = Math.round(ms / 60_000);
-	return whole === 1 ? "minute" : `${whole} minutes`;
 }

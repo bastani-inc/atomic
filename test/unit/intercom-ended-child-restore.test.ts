@@ -13,6 +13,7 @@ import {
 	ENDED_CHILD_WAKES_PER_WINDOW,
 	EndedChildWakeBudget,
 	type EndedChildWakeFailure,
+	type EndedChildWakeRequest,
 	isHeldWhilePaused,
 	PAUSED_RECIPIENT_TARGET,
 	RESUMING_RECIPIENT_TARGET,
@@ -73,7 +74,11 @@ function restoredQueue(
 	};
 }
 
-function children(ownerLive: () => boolean = () => true, budget = new EndedChildWakeBudget()) {
+function children(
+	ownerLive: () => boolean = () => true,
+	budget = new EndedChildWakeBudget(),
+	onWake?: (wake: EndedChildWakeRequest) => void,
+) {
 	const failed: EndedChildWakeFailure[] = [];
 	const journal = { away: [] as Array<number | undefined>, wakes: [] as unknown[] };
 	const departed = new DepartedChildren(() => {}, undefined, undefined, undefined, {
@@ -81,6 +86,7 @@ function children(ownerLive: () => boolean = () => true, budget = new EndedChild
 		budget,
 		ownerLive,
 		ownerHost: () => HOST,
+		...(onWake === undefined ? {} : { wake: onWake }),
 		journal: {
 			queued: () => undefined,
 			wake: (_departure: JournalDeparture, wake) => journal.wakes.push(wake),
@@ -126,9 +132,11 @@ test("a restored queue wakes its finished subagent only once its owner reports i
 		["m1", "m2"],
 	);
 	assert.deepEqual(failed, []);
-	// The wake counted against the bounds.
+	// The wake counted against the bounds (deferring once full, never refusing).
 	for (let index = 1; index < ENDED_CHILD_WAKES_PER_WINDOW; index++) budget.commit(`${OWNER}\0${CHILD}`);
-	assert.equal(budget.check(`${OWNER}\0${CHILD}`, undefined).ok, false);
+	const deferred = budget.check(`${OWNER}\0${CHILD}`, undefined);
+	assert.equal(deferred.ok, true);
+	assert.ok(deferred.ok && (deferred.deferMs ?? 0) > 0);
 });
 
 test("a restored queue of a paused subagent is never woken, whatever its owner reports, until it is continued", () => {
@@ -243,10 +251,16 @@ test("the wake bounds count again what an earlier broker counted, as long as it 
 		})),
 		{ childKey: "chain", kind: "awake", at: wall - 1_000, depth: 3 },
 	]);
-	assert.equal(budget.check(key, undefined).ok, false, "as many wakes in the window as before the restart");
+	const deferred = budget.check(key, undefined);
+	assert.equal(deferred.ok, true, "rate bounds defer rather than refuse after restart");
+	assert.equal(deferred.ok ? deferred.deferMs : undefined, ENDED_CHILD_WAKE_WINDOW_MS / 2);
 	assert.equal((budget.check("other", "chain") as { depth: number }).depth, 4, "the chain goes on where it was");
 	now += ENDED_CHILD_WAKE_WINDOW_MS / 2;
-	assert.equal(budget.check(key, undefined).ok, true, "and they leave the window when they would have");
+	assert.deepEqual(
+		budget.check(key, undefined),
+		{ ok: true, depth: 1 },
+		"and they leave the window when they would have",
+	);
 });
 
 test("after the wall clock stepped back, a wake counts as just now, and is forgotten one window later", () => {
@@ -269,11 +283,15 @@ test("after the wall clock stepped back, a wake counts as just now, and is forgo
 			depth: 1,
 		})),
 	);
-	assert.equal(budget.check(key, undefined).ok, false);
+	const atStart = budget.check(key, undefined);
+	assert.equal(atStart.ok, true);
+	assert.equal(atStart.ok ? atStart.deferMs : undefined, ENDED_CHILD_WAKE_WINDOW_MS);
 	now += ENDED_CHILD_WAKE_WINDOW_MS - 1;
-	assert.equal(budget.check(key, undefined).ok, false);
+	const almostDone = budget.check(key, undefined);
+	assert.equal(almostDone.ok, true);
+	assert.equal(almostDone.ok ? almostDone.deferMs : undefined, 1);
 	now += 1;
-	assert.equal(budget.check(key, undefined).ok, true, "never stricter for longer than a window");
+	assert.deepEqual(budget.check(key, undefined), { ok: true, depth: 1 }, "never stricter for longer than a window");
 });
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -335,4 +353,97 @@ test("the 7 days count only while the launching session is away without a break;
 	);
 	vi.advanceTimersByTime(ENDED_CHILD_OWNER_AWAY_MAX_MS);
 	assert.equal(failed.length, 1, "once");
+});
+
+test("a restored queue whose wake window is already full defers one coalesced wake instead of failing the queue", () => {
+	vi.useFakeTimers();
+	const woken: EndedChildWakeRequest[] = [];
+	const budget = new EndedChildWakeBudget(() => Date.now());
+	const key = `${OWNER}\0${CHILD}`;
+	for (let i = 0; i < ENDED_CHILD_WAKES_PER_WINDOW; i++) budget.commit(key);
+	const { departed, failed } = children(
+		() => true,
+		budget,
+		(wake) => woken.push(wake),
+	);
+
+	departed.restore([restoredQueue("wake", ["m1", "m2", "m3"])], () => OWNER);
+	const marked = mark(departed, "completed");
+	assert.equal(marked.wakes.length, 0, "deferred while window is full");
+	assert.equal(failed.length, 0, "restored messages are never dropped for hitting the wake rate bound");
+	assert.equal(departed.sizes().timers, 1);
+
+	vi.advanceTimersByTime(ENDED_CHILD_WAKE_WINDOW_MS);
+	assert.equal(woken.length, 1);
+	assert.equal(departed.answerWake(OWNER, CHILD, woken[0]!.wakeId, true), true);
+	assert.deepEqual(
+		departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
+		["m1", "m2", "m3"],
+	);
+	assert.equal(failed.length, 0);
+	assert.equal(departed.sizes().timers, 0);
+});
+
+test("a restored accepted wake re-wakes when a restarted owner reports the child ended again", () => {
+	vi.useFakeTimers();
+	const budget = new EndedChildWakeBudget(() => Date.now());
+	const { departed, failed } = children(() => true, budget);
+
+	departed.restore(
+		[
+			restoredQueue("wake", ["m1", "m2"], {
+				wake: { id: "pre-crash-wake", depth: 1, acceptedAt: Date.now() - 1_000 },
+			}),
+		],
+		() => OWNER,
+	);
+	const marked = mark(departed, "completed");
+	assert.equal(marked.wakes.length, 1, "restarted owner reporting child ended triggers a fresh wake");
+	assert.notEqual(marked.wakes[0]!.wakeId, "pre-crash-wake");
+	assert.equal(departed.answerWake(OWNER, CHILD, marked.wakes[0]!.wakeId, true), true);
+	assert.deepEqual(
+		departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
+		["m1", "m2"],
+	);
+	assert.equal(failed.length, 0);
+	assert.equal(departed.sizes().timers, 0);
+});
+
+test("when a restarted owner reports the child ended before restore finishes, a restored accepted wake still re-wakes immediately", () => {
+	vi.useFakeTimers();
+	const budget = new EndedChildWakeBudget(() => Date.now());
+	const { departed, failed } = children(() => true, budget);
+
+	// Owner connects and marks child ended before store.load() finishes calling restore().
+	assert.equal(mark(departed, "completed").wakes.length, 0);
+	const wakes = departed.restore(
+		[
+			restoredQueue("wake", ["m1", "m2"], {
+				wake: { id: "pre-crash-wake", depth: 1, acceptedAt: Date.now() - 1_000 },
+			}),
+		],
+		() => OWNER,
+	);
+	assert.equal(wakes.length, 1, "restore starts a fresh wake instead of keeping the dead pre-crash accepted wake");
+	assert.notEqual(wakes[0]!.wakeId, "pre-crash-wake");
+	assert.equal(departed.answerWake(OWNER, CHILD, wakes[0]!.wakeId, true), true);
+	assert.deepEqual(
+		departed.registered(CHILD, new Set(["default"]), OWNER).map((h) => h.messageId),
+		["m1", "m2"],
+	);
+	assert.equal(failed.length, 0);
+	assert.equal(departed.sizes().timers, 0);
+
+	// If the owner instead reported the child cancelled before restore finished, restored messages fail immediately.
+	const cancelled = children(() => true, new EndedChildWakeBudget(() => Date.now()));
+	mark(cancelled.departed, "cancelled");
+	assert.deepEqual(
+		cancelled.departed.restore(
+			[restoredQueue("wake", ["m3"], { wake: { id: "pre-crash-wake", depth: 1, acceptedAt: Date.now() - 1_000 } })],
+			() => OWNER,
+		),
+		[],
+	);
+	assert.equal(cancelled.failed.length, 1);
+	assert.match(cancelled.failed[0]!.reason, /recipient_cancelled/);
 });

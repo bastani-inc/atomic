@@ -134,6 +134,8 @@ export interface WakeSender extends HoldSender {
 export interface DepartedChildrenWakeHooks {
 	/** Queued messages that will not reach their child: each sender is told why. */
 	readonly failed: (failures: readonly EndedChildWakeFailure[]) => void;
+	/** A deferred coalesced wake became due: ask the launching session to resume its child now. */
+	readonly wake?: (request: EndedChildWakeRequest) => void;
 	readonly budget?: EndedChildWakeBudget;
 	/** Whether the owner session is connected here, so it can be asked to wake its child. */
 	readonly ownerLive: (ownerSessionId: string) => boolean;
@@ -306,6 +308,8 @@ interface Departure {
 	wake?: PendingWake;
 	/** #5999: when the messages queued for the child fail if it has not registered by then. */
 	queueTimer?: ReturnType<typeof setTimeout>;
+	/** Single timer firing when a rate-paced deferred coalesced wake becomes due. */
+	deferredWakeTimer?: ReturnType<typeof setTimeout>;
 	/** Durable wake queue: its owner's host session, as its rows are keyed by. */
 	ownerHost?: string;
 	/**
@@ -468,16 +472,27 @@ export class DepartedChildren {
 			else if (departure.queued.length > 0) {
 				// Durable wake queue: what its owner does with the child now decides, also for what waited from before
 				// (restored, or kept while the owner was away): a paused child's messages follow what continues it, and a
-				// child that finished gets one wake for them, within the wake bounds, unless one is pending already.
+				// child that finished gets one wake for them, coalesced within the wake bounds, unless one is pending already.
 				const messages = departure.verdict.messages;
 				for (const held of departure.queued) markQueuedForWake(held, messages);
 				if (restored !== undefined && restored.messages !== messages) this.journalAll(departure);
-				if (messages === "wake" && departure.wake === undefined) {
-					const first = this.firstWaker(departure);
-					const started = first === undefined ? undefined : this.startWake(departure, first.sender, first.held);
-					if (started?.ok === false)
-						this.failQueued(departure, () => notResumedReason(departure.childName, started.why));
-					else if (started !== undefined) wakes.push(started.wake);
+				if (messages === "hold") {
+					this.disarmDeferredWake(departure);
+				} else if (messages === "wake") {
+					// If an earlier accepted wake never produced a registration (the child crashed mid-wake before registering,
+					// or the owner restarted after a crash), clear the stale wake and schedule a fresh coalesced wake.
+					if (departure.wake !== undefined && departure.wake.accepted) {
+						departure.wake = undefined;
+						this.disarmQueueTimer(departure);
+						this.wakes?.journal?.wake(this.journalDeparture(departure), undefined);
+					}
+					if (departure.wake === undefined && departure.deferredWakeTimer === undefined) {
+						const first = this.firstWaker(departure);
+						const started = first === undefined ? undefined : this.startWake(departure, first.sender, first.held);
+						if (started?.kind === "refused")
+							this.failQueued(departure, () => notResumedReason(departure.childName, started.why));
+						else if (started?.kind === "wake") wakes.push(started.wake);
+					}
 				}
 			}
 			const waiting = departure.held.splice(0);
@@ -603,6 +618,13 @@ export class DepartedChildren {
 			(departure.verdict?.kind === "ended" && departure.verdict.messages !== undefined) ||
 			(departure.verdict === undefined && departure.restored !== undefined);
 		if (restoring && resumable) {
+			if (departure.deferredWakeTimer !== undefined) {
+				this.disarmDeferredWake(departure);
+				const messages = departure.verdict?.kind === "ended" ? departure.verdict.messages : departure.restored?.messages;
+				if (departure.queued.length > 0 && departure.queueTimer === undefined && messages === "wake") {
+					this.armQueueTimer(departure, ENDED_CHILD_WAKE_START_MAX_MS, "it did not start in time");
+				}
+			}
 			const held = departure.held.splice(0);
 			this.heldTotal -= held.length;
 			return held;
@@ -633,6 +655,7 @@ export class DepartedChildren {
 					departure.wake = undefined;
 					this.disarmQueueTimer(departure);
 				}
+				this.disarmDeferredWake(departure);
 				this.leaveAway(departure, Date.now());
 				away.push(departure);
 				continue;
@@ -671,6 +694,7 @@ export class DepartedChildren {
 				const kept = this.takeQueued(departure);
 				if (kept.length > 0 && known.verdict?.kind === "ended" && known.verdict.messages !== undefined) {
 					known.queued.unshift(...kept);
+					for (const held of kept) this.queuedIds.set(held.messageId, known);
 					const bytes = kept.reduce((sum, held) => sum + queuedMessageBytes(held), 0);
 					known.queuedBytes += bytes;
 					this.queuedBytesTotal += bytes;
@@ -787,18 +811,26 @@ export class DepartedChildren {
 		}
 		let wake: EndedChildWakeRequest | undefined;
 		// A child stopped on purpose is not woken: the message waits for its owner to continue it. Nor is one whose owner is
-		// away, or has not reported it since a restart: its owner is asked once it is back and has.
-		if (messages === "wake" && verdict !== undefined && ownerHere && departure.wake === undefined && !ownerHolds) {
+		// away, or has not reported it since a restart: its owner is asked once it is back and has. While a wake is pending
+		// or deferred under rate pacing, arriving messages join the same FIFO queue without starting a second wake.
+		if (
+			messages === "wake" &&
+			verdict !== undefined &&
+			ownerHere &&
+			departure.wake === undefined &&
+			departure.deferredWakeTimer === undefined &&
+			!ownerHolds
+		) {
 			const started = this.startWake(departure, sender, held);
-			if (!started.ok) {
+			if (started.kind === "refused") {
 				const error = this.errorFor(departure, ended, target);
 				return { kind: "refused", error, reason: `${error.message} It was not resumed for this message: ${started.why}.` };
 			}
-			wake = started.wake;
+			if (started.kind === "wake") wake = started.wake;
 		}
 		// A paused child's messages wait, with no time limit, for its owner to continue it. Those of a child its owner is
-		// already starting again wait for that start, within its bound; those of an owner that is away, for it.
-		if (messages === "wake" && ownerHere && departure.queueTimer === undefined)
+		// already starting again wait for that start, within its bound; deferred messages wait for their coalesced wake timer.
+		if (messages === "wake" && ownerHere && departure.queueTimer === undefined && departure.deferredWakeTimer === undefined)
 			this.armQueueTimer(departure, ENDED_CHILD_WAKE_START_MAX_MS, "it did not start in time");
 		this.enqueue(departure, held, sender, messages);
 		// The store may have no room left for it after all (its file's backstop): its sender is told as for a full queue.
@@ -833,16 +865,25 @@ export class DepartedChildren {
 	}
 
 	/**
-	 * Ask the owner to resume the child for its queue, within the wake bounds; the answer timer starts. Also used again
-	 * for a queue that waited for its owner to be back, or was restored: that wake counts against the bounds again.
+	 * Ask the owner to resume the child for its queue, or defer and coalesce when a rolling wake window is full;
+	 * anti-loop chain depth still fails closed. Also used again for a queue that waited for its owner to be back, or was
+	 * restored: that wake counts against the bounds again.
 	 */
 	private startWake(
 		departure: Departure,
 		sender: WakeSender,
 		held: HeldSend,
-	): { readonly ok: true; readonly wake: EndedChildWakeRequest } | { readonly ok: false; readonly why: string } {
+	):
+		| { readonly kind: "wake"; readonly wake: EndedChildWakeRequest }
+		| { readonly kind: "deferred"; readonly deferMs: number }
+		| { readonly kind: "refused"; readonly why: string } {
 		const budget = this.wakes?.budget?.check(departure.key, sender.wakeKey) ?? { ok: true as const, depth: 1 };
-		if (!budget.ok) return budget;
+		if (!budget.ok) return { kind: "refused", why: budget.why };
+		if (budget.deferMs !== undefined && budget.deferMs > 0) {
+			this.armDeferredWake(departure, budget.deferMs);
+			return { kind: "deferred", deferMs: budget.deferMs };
+		}
+		this.disarmDeferredWake(departure);
 		this.wakes?.budget?.commit(departure.key, budget.depth);
 		const id = randomUUID();
 		departure.wake = { id, depth: budget.depth, accepted: false };
@@ -852,7 +893,7 @@ export class DepartedChildren {
 		const content = (held.clientMessage.message as Message | undefined)?.content;
 		const messageText = typeof content?.text === "string" ? extractProjectedDisplayText(content) : undefined;
 		return {
-			ok: true,
+			kind: "wake",
 			wake: {
 				ownerSessionId: departure.ownerSessionId,
 				childName: departure.childName,
@@ -863,6 +904,40 @@ export class DepartedChildren {
 				...(messageText === undefined ? {} : { messageText }),
 			},
 		};
+	}
+
+	private armDeferredWake(departure: Departure, ms: number): void {
+		this.disarmDeferredWake(departure);
+		const delay = Math.min(Math.max(1, ms), MAX_TIMER_MS);
+		const timer = setTimeout(() => {
+			if (departure.deferredWakeTimer !== timer) return;
+			departure.deferredWakeTimer = undefined;
+			this.liveTimers -= 1;
+			this.fireDeferredWake(departure);
+		}, delay);
+		timer.unref();
+		this.liveTimers += 1;
+		departure.deferredWakeTimer = timer;
+	}
+
+	private disarmDeferredWake(departure: Departure): void {
+		if (departure.deferredWakeTimer === undefined) return;
+		clearTimeout(departure.deferredWakeTimer);
+		this.liveTimers -= 1;
+		departure.deferredWakeTimer = undefined;
+	}
+
+	private fireDeferredWake(departure: Departure): void {
+		if (this.byKey.get(departure.key) !== departure) return;
+		if (departure.queued.length === 0 || departure.wake !== undefined) return;
+		if (departure.verdict?.kind !== "ended" || departure.verdict.messages !== "wake") return;
+		if (this.orphans.has(departure) || !this.wakes?.ownerLive(departure.ownerSessionId)) return;
+		const first = this.firstWaker(departure);
+		if (first === undefined) return;
+		const started = this.startWake(departure, first.sender, first.held);
+		if (started.kind === "wake") this.wakes?.wake?.(started.wake);
+		else if (started.kind === "refused")
+			this.failQueued(departure, () => notResumedReason(departure.childName, started.why));
 	}
 
 	/**
@@ -903,9 +978,12 @@ export class DepartedChildren {
 			if (live !== undefined && live !== restored.ownerSessionId)
 				this.wakes.journal?.rekeyOwner(this.journalDeparture({ ...departure, ownerSessionId: restored.ownerSessionId }), live);
 			const accepted = restored.wake?.acceptedAt;
+			const liveVerdict = live !== undefined && departure.verdict?.kind === "ended" ? departure.verdict : undefined;
 			// A resume its owner had accepted is waited for, within what is left of its start bound, unless every message
-			// was already handed over: nothing then waits on that start.
+			// was already handed over or the live owner already reported the child ended (meaning that pre-crash attempt
+			// is no longer running).
 			if (
+				liveVerdict === undefined &&
 				departure.wake === undefined &&
 				restored.wake !== undefined &&
 				accepted !== undefined &&
@@ -922,11 +1000,17 @@ export class DepartedChildren {
 				this.orphans.set(departure, restored.ownerHost);
 				this.leaveAway(departure, Math.min(restored.awaySince ?? now, now), now);
 				this.wakes.journal?.ownerAway([this.journalDeparture(departure)], departure.awaySince);
-			} else if (departure.verdict?.kind === "ended" && departure.verdict.messages === "wake" && departure.wake === undefined) {
+			} else if (liveVerdict !== undefined && liveVerdict.messages === undefined) {
+				this.failQueued(departure, (target) => this.errorFor(departure, liveVerdict, target).message);
+			} else if (
+				liveVerdict?.messages === "wake" &&
+				departure.wake === undefined &&
+				departure.deferredWakeTimer === undefined
+			) {
 				const first = this.firstWaker(departure);
 				const started = first === undefined ? undefined : this.startWake(departure, first.sender, first.held);
-				if (started?.ok === false) this.failQueued(departure, () => notResumedReason(departure.childName, started.why));
-				else if (started !== undefined) wakes.push(started.wake);
+				if (started?.kind === "refused") this.failQueued(departure, () => notResumedReason(departure.childName, started.why));
+				else if (started?.kind === "wake") wakes.push(started.wake);
 			}
 		}
 		this.dispatchEvicted(this.trimOrphans());
@@ -976,6 +1060,7 @@ export class DepartedChildren {
 		this.unqueueCounted(departure, held);
 		if (departure.queued.length === 0) {
 			this.disarmQueueTimer(departure);
+			this.disarmDeferredWake(departure);
 			departure.wake = undefined;
 		}
 		return true;
@@ -1086,6 +1171,7 @@ export class DepartedChildren {
 	/** End the departure's wake and take its queued messages, in order, for delivery or failure. */
 	private takeQueued(departure: Departure): HeldSend[] {
 		this.disarmQueueTimer(departure);
+		this.disarmDeferredWake(departure);
 		departure.wake = undefined;
 		const queued = departure.queued.splice(0);
 		this.heldTotal -= queued.length;
@@ -1213,6 +1299,7 @@ export class DepartedChildren {
 			notResumedReason(departure.childName, "Intercom stopped keeping it to resume before it was back"),
 		);
 		this.disarm(departure);
+		this.disarmDeferredWake(departure);
 		this.disarmAway(departure);
 		this.orphans.delete(departure);
 		this.byKey.delete(departure.key);
