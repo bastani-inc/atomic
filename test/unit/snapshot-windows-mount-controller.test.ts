@@ -21,6 +21,7 @@ import {
 	attachImageReadOnly,
 	diskpartCanName,
 	NewImageLeftAttached,
+	readWindowsAttachment,
 	windowsUnnamedHolderRetryWait,
 	windowsUnnamedHolderTryFits,
 } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
@@ -716,6 +717,25 @@ controllerTest("mounting a worktree image with the built-in Windows controller",
 		);
 	});
 
+	test("a folder path Windows won't add fails the mount with what PowerShell said, and leaves the image detached", async () => {
+		const w = world();
+		const own = await readVhdxIdentity(w.image);
+		w.standIn.update((model) => {
+			knowImage(model, w.image, dataGuid(own));
+			model.fail["Add-PartitionAccessPath"] = "The parameter is incorrect.";
+		});
+
+		const failed = await rejection(
+			w.controller.mount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" }),
+		);
+
+		assert.ok(isSnapshotError(failed));
+		assert.equal(failed.code, "io");
+		assert.ok(failed.message.startsWith(`Failed to mount VHDX "${w.image}" at "${w.mountPoint}": `), failed.message);
+		assert.ok(failed.message.endsWith("The parameter is incorrect."), failed.message);
+		assert.deepEqual(w.standIn.read().attached, []);
+	});
+
 	test("reports an attach Windows refuses with what PowerShell said, and missing privileges only outside an elevated shell", async () => {
 		const w = world();
 		const own = await readVhdxIdentity(w.image);
@@ -1055,12 +1075,12 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.equal(scriptsRun(w, "AtomicWorktreeVolume"), 1, "one detach");
 	});
 
-	test("says nothing was saved when another program opens the image file during the detach, and names it", async () => {
+	test("says nothing was saved when other programs open the image file during the detach, and names them", async () => {
 		const w = await attached((model) => {
 			model.fail["Dismount-DiskImage"] =
 				"The process cannot access the file because it is being used by another process.";
 			model.failId["Dismount-DiskImage"] = "HRESULT 0x80070020";
-			model.holders = ["9\tbackup.exe"];
+			model.holders = ["9\tbackup.exe", "12\tsync.exe"];
 		});
 
 		const error = await rejection(
@@ -1072,9 +1092,31 @@ controllerTest("detaching a worktree image with the built-in Windows controller"
 		assert.equal(error.retryable, true);
 		assert.equal(
 			error.message,
-			`Nothing was saved: Windows couldn't finish detaching the worktree at "${w.mountPoint}", because another program (backup.exe (pid 9)) opened its image "${w.image}" meanwhile. ` +
+			`Nothing was saved: Windows couldn't finish detaching the worktree at "${w.mountPoint}", because another program (backup.exe (pid 9), sync.exe (pid 12)) opened its image "${w.image}" meanwhile. ` +
 				"Close that program, such as a backup or sync tool, then save again.",
 		);
+	});
+
+	test("locks each volume of an image that has two before it detaches the image", async () => {
+		const w = await attached((model) => {
+			model.disks
+				.find((disk) => disk.Number === 3)!
+				.partitions.push({
+					PartitionNumber: 3,
+					Guid: "{P3B}",
+					Type: "Basic",
+					Size: 1_073_741_824,
+					AccessPaths: [OTHER_VOLUME],
+				});
+		});
+
+		await w.controller.unmount({ imagePath: w.image, mountPoint: w.mountPoint, format: "vhdx-ntfs" });
+
+		assert.deepEqual(w.standIn.callsTo("AtomicWorktreeVolume.LockAndDismount"), [
+			[LOCKED],
+			[OTHER_VOLUME.slice(0, -1)],
+		]);
+		assert.deepEqual(w.standIn.read().attached, []);
 	});
 
 	test("reports any other failed detach with what PowerShell said", async () => {
@@ -1329,6 +1371,32 @@ controllerTest("what the built-in Windows controller says is mounted and attache
 			`The folder "${w.mountPoint}" shows another disk's volume (${w.image}), not this worktree's image "${other}". ` +
 				`Atomic didn't attach or save anything there. Check that volume for edits made in the folder, then remove the mount point in an administrator shell (mountvol "${w.mountPoint}\\" /D) and try again.`,
 		);
+	});
+
+	test("answers both questions in one run, and leaves the one Windows can't answer unanswered", async () => {
+		const w = world();
+		w.standIn.update((model) => knowImage(model, w.image, "{P3}", { folder: w.mountPoint }));
+		assert.deepEqual(await readWindowsAttachment(w.image, `${w.mountPoint}\\\\`), {
+			folderMounted: true,
+			devices: [w.image],
+		});
+
+		w.standIn.update((model) => {
+			model.fail["Get-Partition"] = "The service is unavailable.";
+		});
+		assert.deepEqual(await readWindowsAttachment(w.image, w.mountPoint), {
+			folderMounted: undefined,
+			devices: [w.image],
+		});
+
+		w.standIn.update((model) => {
+			delete model.fail["Get-Partition"];
+			model.fail["Get-DiskImage"] = "The virtual disk service is stopping.";
+		});
+		assert.deepEqual(await readWindowsAttachment(w.image, w.mountPoint), {
+			folderMounted: true,
+			devices: undefined,
+		});
 	});
 
 	test("reports a volume check that fails with what PowerShell said", async () => {

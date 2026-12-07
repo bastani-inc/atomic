@@ -143,6 +143,16 @@ describe.runIf(process.platform === "linux")("room checks for an image folder st
 		}
 	});
 
+	test("a disk holding the loop file that can't be measured leaves the folder's own room", async () => {
+		const { folder, disk } = loopBackedFolder({ folderFree: 40 * GiB, diskFree: GiB });
+		stub.unmeasurable.add(disk);
+		assert.deepEqual(await measureImageHostSpace(folder, 8 * GiB), {
+			dir: folder,
+			freeBytes: 40 * GiB,
+			neededBytes: 9 * GiB,
+		});
+	});
+
 	test("the loop device whose sysfs entry can't be read counts as not loop-backed", async () => {
 		const { folder } = loopBackedFolder({ folderFree: 40 * GiB, diskFree: GiB });
 		stub.backing.clear();
@@ -266,5 +276,23 @@ describe.runIf(process.platform === "linux")("room checks for an image folder st
 		// A loop file kept inside the file system it holds makes no progress.
 		stub.backing.set("/sys/block/loop5/loop/backing_file", join(disk, "disk.xfs"));
 		assert.equal(await mergedDiffRoom(folder, measured), undefined, "a loop that goes nowhere");
+	});
+});
+
+describe("the notice about a disk running out of room for a worktree image", () => {
+	const MiB = 1024 * 1024;
+
+	test("names the disk holding the image, and gives sizes that would read alike in MiB", () => {
+		assert.equal(
+			lowDiskSpaceNotice({ dir: "/images", freeBytes: 2 * GiB, neededBytes: 8 * GiB }),
+			"The disk holding the worktree image (/images) has 2 GiB free, less than the 8 GiB the image may still take. " +
+				"If that disk fills up, the worktree's writes fail and Atomic stops saving it. Free up space on that disk.",
+		);
+		// 1 GiB free of 1064 MiB needed would read "1 GiB" free of "1.0 GiB".
+		assert.equal(
+			lowDiskSpaceNotice({ dir: "/images", freeBytes: GiB, neededBytes: GiB + 40 * MiB }),
+			"The disk holding the worktree image (/images) has 1024 MiB free, less than the 1064 MiB the image may still take. " +
+				"If that disk fills up, the worktree's writes fail and Atomic stops saving it. Free up space on that disk.",
+		);
 	});
 });

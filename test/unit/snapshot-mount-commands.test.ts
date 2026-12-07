@@ -859,6 +859,9 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 			// A question PowerShell couldn't answer prints nothing: can't tell.
 			["image:detached\r\n", { folderMounted: undefined, devices: [] }],
 			["", { folderMounted: undefined, devices: undefined }],
+			// Lines ended by a line feed alone, and answers with spaces around them, read the same.
+			["folder:mounted\nimage:attached\n", { folderMounted: true, devices: [imagePath] }],
+			["  folder:empty \t\r\n image:detached  \r\n", { folderMounted: false, devices: [] }],
 		];
 		for (const [stdout, expected] of verdicts) {
 			clearCalls();

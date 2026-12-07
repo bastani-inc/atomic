@@ -80,6 +80,21 @@ describe("VHDX disk identity", () => {
 		assert.match(a.partitionGuid(1), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
 	});
 
+	test("a chain's images keep the identity earlier versions gave them", () => {
+		const a = chainVhdxIdentity("chain-a");
+		// What images of chain-a carry since chain identities began; a different value would make Windows see them as
+		// other disks.
+		assert.deepEqual(
+			[a.diskGuid, a.virtualDiskId, a.partitionGuid(0), a.partitionGuid(1)],
+			[
+				"149bf5a6-2a82-481b-b5cc-757da734ae0d",
+				"9f036735-0ddb-4a49-b276-b0b1fa04c467",
+				"8eb9949c-0a76-4157-80f1-9a6336d1a508",
+				"e3f49fd1-13fb-4eda-9927-d4f763046e8f",
+			],
+		);
+	});
+
 	test("gives a clone of a base its chain's identity, and both GPT copies stay valid", async () => {
 		const image = buildVhdx();
 		const target = chainVhdxIdentity("chain-a");

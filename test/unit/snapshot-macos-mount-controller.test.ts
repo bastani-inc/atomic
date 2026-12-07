@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
 	chmodSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -12,7 +13,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
 	attachImageReadOnly,
@@ -405,6 +406,28 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 		fakes.respond("lsof", { code: 1 });
 
 		assert.equal(await createDefaultMountController("darwin").unmount({ ...context(dir), force: true }), undefined);
+	});
+
+	test("with force, reports nothing forced on a Mac without lsof", async () => {
+		const dir = makeTempDir();
+		fakes.queue("hdiutil", [{ code: 16, stderr: BUSY }, { code: 0 }]);
+		rmSync(join(fakes.dir, "lsof"));
+		// Only the fakes and the few tools they need on PATH: no system lsof.
+		const tools = makeTempDir();
+		for (const tool of ["dirname", "basename", "cat", "ls", "sort", "head", "rm", "sleep"]) {
+			const found = ["/usr/bin", "/bin"].map((folder) => join(folder, tool)).find((path) => existsSync(path));
+			if (found !== undefined) symlinkSync(found, join(tools, tool));
+		}
+		const savedPath = process.env.PATH;
+		process.env.PATH = `${fakes.dir}${delimiter}${tools}`;
+		try {
+			assert.equal(
+				await createDefaultMountController("darwin").unmount({ ...context(dir), force: true }),
+				undefined,
+			);
+		} finally {
+			process.env.PATH = savedPath;
+		}
 	});
 
 	test("with force, a detach that still fails busy is reported after one try", async () => {

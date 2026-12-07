@@ -15,10 +15,11 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import {
 	compressFileZstd,
 	DEFAULT_ZSTD_LEVEL,
@@ -218,6 +219,36 @@ describe("zstd file compression", () => {
 		assert.deepEqual(readFileSync(back), raw);
 		assert.deepEqual(leftoverTemps(join(dir, "out", "deeper")), []);
 		assert.deepEqual(leftoverTemps(join(dir, "back")), []);
+	});
+
+	test("writes the whole compressed file when the system writes only part of what it is given each time", async () => {
+		const dir = makeTempDir();
+		const raw = sampleText(40000);
+		const src = join(dir, "raw.bin");
+		writeFileSync(src, raw);
+		const probe = await open(src, "r");
+		const fileHandle = Object.getPrototypeOf(probe) as { write: (...args: unknown[]) => Promise<unknown> };
+		await probe.close();
+		const write = fileHandle.write;
+		const partial = vi.spyOn(fileHandle, "write").mockImplementation(function (this: unknown, ...args: unknown[]) {
+			const [buffer, offset, length, ...rest] = args;
+			if (!Buffer.isBuffer(buffer) || typeof length !== "number") return write.apply(this, args);
+			return write.call(this, buffer, offset, Math.max(1, Math.floor(length / 2)), ...rest);
+		});
+		let compressed: { readonly size: number; readonly sha256: string };
+		let writes: number;
+		try {
+			compressed = await compressFileZstd(src, join(dir, "raw.zst"));
+			writes = partial.mock.calls.length;
+		} finally {
+			partial.mockRestore();
+		}
+
+		assert.ok(writes > 1, "the file was written in parts");
+		const zstBytes = readFileSync(join(dir, "raw.zst"));
+		assert.deepEqual(compressed, { size: zstBytes.byteLength, sha256: sha256(zstBytes) });
+		await decompressFileZstd(join(dir, "raw.zst"), join(dir, "back.bin"), { maxOutputBytes: raw.byteLength });
+		assert.deepEqual(readFileSync(join(dir, "back.bin")), raw);
 	});
 
 	test.skipIf(process.platform === "win32")(

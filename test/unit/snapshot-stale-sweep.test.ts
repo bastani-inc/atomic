@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
@@ -16,6 +17,7 @@ import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import {
 	sweepStaleImageTempFiles,
+	sweepStalePidTempEntries,
 	sweepStaleWorktreeFolders,
 	tempOwnerTag,
 } from "../../packages/coding-agent/src/core/snapshots/markers.js";
@@ -150,5 +152,24 @@ describe.skipIf(process.platform === "win32")("sweeping stale temporary files in
 		assert.ok(existsSync(join(outside, "mnt")), "a folder behind a linked log-replay folder was removed");
 		assert.ok(existsSync(join(outside, "image")));
 		assert.deepEqual(reclaimed, []);
+	});
+
+	test("removes only entries named for a process of this machine that ended, never a running one's", async () => {
+		const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-sweep-")));
+		tempDirs.push(dir);
+		const tag = await tempOwnerTag();
+		const running = spawn("sleep", ["60"], { stdio: "ignore" });
+		try {
+			await new Promise((started) => running.once("spawn", started));
+			// Process IDs no live process has: the sweep judges an entry only by the ID right after the prefix.
+			const kept = [`.atomic-x-${running.pid}-${tag}-running`, `.atomic-x-part4194001-${tag}-not-an-id`];
+			for (const name of [...kept, `.atomic-x-4194001-${tag}-ended`]) writeFileSync(join(dir, name), "");
+
+			await sweepStalePidTempEntries(dir, ".atomic-x-");
+
+			assert.deepEqual(readdirSync(dir).sort(), [...kept].sort());
+		} finally {
+			running.kill();
+		}
 	});
 });
