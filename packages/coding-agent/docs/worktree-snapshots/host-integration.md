@@ -133,7 +133,7 @@ A relative `--expect` file, `--scan-secrets-file`, `--mount-helper-image-dir`, o
 
 ### Fetch a base for the helper
 
-`host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` writes a base read-only (`0444`) at `PATH`. It does so only when the base's record names exactly that ID and those SHA-256s (otherwise `wrong-base`) and the downloaded image hashes to them.
+`host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` writes a base read-only (`0444`) at `PATH`. It does so only when the base's record names exactly that ID and those SHA-256s (otherwise `wrong-base`) and the downloaded image hashes to them. It never writes over anything at `PATH`: another file, a file it can't read, or a link there is refused with `path-collision`, and a part of `PATH`'s folder that is a file is refused with `invalid-setting`.
 
 It checks a copy in a private folder through one descriptor, then links that file into place. It never replaces an existing file or follows a link. It resolves links in `PATH` first, makes missing folders `0755` (less what your umask removes), and prints where it placed the file.
 

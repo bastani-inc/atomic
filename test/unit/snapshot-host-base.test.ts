@@ -416,6 +416,126 @@ describe("fetching the base a host expects", () => {
 			assert.equal(statSync(output).nlink, 1);
 		},
 	);
+
+	/** `atomic snapshots host fetch` for `base` into `output`, with the sandbox's storage: its exit code and stderr. */
+	async function hostFetch(sandbox: SnapshotSandbox, base: { baseId: string; rawSha256: string }, output: string) {
+		const err: string[] = [];
+		const code = await runSnapshotsCommand(
+			[
+				"host",
+				"fetch",
+				base.baseId,
+				"--expect-raw-sha256",
+				base.rawSha256,
+				"--output",
+				output,
+				"--storage",
+				sandbox.storeUrl,
+			],
+			{
+				cwd: sandbox.root,
+				agentDir: sandbox.agentDir,
+				env: { ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: sandbox.baseCacheDir },
+				stdout: () => {},
+				stderr: (line) => err.push(line),
+			},
+		);
+		return { code, err };
+	}
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"refuses an output whose folder is a file, or sits under one, naming that file, from the SDK and the command line",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const expected = { baseId: base.baseId, rawSha256: base.rawSha256 };
+			const root = realpathSync(sandbox.root);
+			const plain = join(root, "plain");
+			writeFileSync(plain, "a file");
+			const refusal = (placedIn: string) =>
+				`"${plain}" is not a folder, so Atomic can't place a fetched base in "${placedIn}" and vouch for it. Use a folder that only you (or root) can change.`;
+			for (const [output, placedIn] of [
+				[join(plain, "b.img"), plain],
+				[join(plain, "sub", "b.img"), join(plain, "sub")],
+			] as const) {
+				await assert.rejects(
+					fetchSnapshotBase({ ...settings(sandbox), output, expected }),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "invalid-setting" &&
+						error.retryable === false &&
+						error.message === refusal(placedIn),
+					output,
+				);
+				assert.deepEqual(await hostFetch(sandbox, base, output), {
+					code: 1,
+					err: [`Error (invalid-setting): ${refusal(placedIn)}`],
+				});
+			}
+			assert.equal(readFileSync(plain, "utf8"), "a file");
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase || runsAsRoot)(
+		"refuses what is at the output when it can't read it, saying it can't check it, and leaves it there",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const expected = { baseId: base.baseId, rawSha256: base.rawSha256 };
+			const out = join(realpathSync(sandbox.root), "out");
+			mkdirSync(out, { mode: 0o755 });
+			chmodSync(out, 0o755);
+			const unreadable = join(out, "b.img");
+			writeFileSync(unreadable, "someone's file");
+			chmodSync(unreadable, 0o000);
+			const linked = join(out, "linked.img");
+			symlinkSync(join(out, "elsewhere.img"), linked);
+			const refusal = (output: string) =>
+				`"${output}" already exists, and Atomic can't read it to check whether it's a read-only copy of base "${base.baseId}"; Atomic never overwrites it. Move it away, or choose another output path.`;
+			for (const output of [unreadable, linked]) {
+				await assert.rejects(
+					fetchSnapshotBase({ ...settings(sandbox), output, expected }),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "path-collision" &&
+						error.retryable === false &&
+						error.message === refusal(output),
+					output,
+				);
+				assert.deepEqual(await hostFetch(sandbox, base, output), {
+					code: 1,
+					err: [`Error (path-collision): ${refusal(output)}`],
+				});
+			}
+			chmodSync(unreadable, 0o600);
+			assert.equal(readFileSync(unreadable, "utf8"), "someone's file");
+			assert.equal(lstatSync(linked).isSymbolicLink(), true);
+			assert.deepEqual(readdirSync(out).sort(), ["b.img", "linked.img"]);
+		},
+	);
+
+	test.skipIf(!canPlaceFetchedBase || runsAsRoot)(
+		"reports any other error on the way to the output folder as it is",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base } = await published(sandbox);
+			const locked = join(realpathSync(sandbox.root), "locked");
+			mkdirSync(locked);
+			chmodSync(locked, 0o000);
+			try {
+				await assert.rejects(
+					fetchSnapshotBase({
+						...settings(sandbox),
+						output: join(locked, "sub", "b.img"),
+						expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+					}),
+					(error) => !isSnapshotError(error) && (error as NodeJS.ErrnoException).code === "EACCES",
+				);
+			} finally {
+				chmodSync(locked, 0o755);
+			}
+		},
+	);
 });
 
 interface HelperRequest {

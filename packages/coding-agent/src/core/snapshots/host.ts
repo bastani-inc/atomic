@@ -9,7 +9,19 @@
  */
 
 import { constants as fsConstants } from "node:fs";
-import { copyFile, type FileHandle, link, lstat, mkdir, mkdtemp, open, realpath, rm, statfs } from "node:fs/promises";
+import {
+	copyFile,
+	type FileHandle,
+	link,
+	lstat,
+	mkdir,
+	mkdtemp,
+	open,
+	realpath,
+	rm,
+	stat,
+	statfs,
+} from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
 	openSnapshotObjectStore,
@@ -300,6 +312,17 @@ function notThisBase(output: string, base: Pick<BlockdiffImageBaseRef, "baseId">
 	});
 }
 
+/** The refusal for something at `output` that Atomic can't open to check: a file it may not read, or a link. */
+function unreadableOutput(output: string, base: Pick<BlockdiffImageBaseRef, "baseId">): SnapshotError {
+	return new SnapshotError({
+		code: "path-collision",
+		message:
+			`"${output}" already exists, and Atomic can't read it to check whether it's a read-only copy of base ` +
+			`"${base.baseId}"; Atomic never overwrites it. Move it away, or choose another output path.`,
+		retryable: false,
+	});
+}
+
 function unsafeFetchFolder(
 	folder: string,
 	reason: string,
@@ -372,7 +395,10 @@ async function ownerOnlyOutputPath(output: string): Promise<string> {
 		try {
 			real = await realpath(existing);
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT" || dirname(existing) === existing) throw error;
+			const code = (error as NodeJS.ErrnoException).code;
+			// A file where a folder of the path should be is refused the way an output inside that file is.
+			if (code === "ENOTDIR") throw (await notAFolderOnTheWay(existing, dirname(output))) ?? error;
+			if (code !== "ENOENT" || dirname(existing) === existing) throw error;
 			missing.unshift(basename(existing));
 			existing = dirname(existing);
 		}
@@ -398,6 +424,22 @@ async function ownerOnlyOutputPath(output: string): Promise<string> {
 		assertOnlyOwnerRenamesIn(folder, await lstat(folder), uid, folder);
 	}
 	return join(folder, basename(output));
+}
+
+/**
+ * The refusal for a path one of whose parts is a file, not a folder: names the nearest such part above `path`, or
+ * `undefined` when there is none to name (then the error that led here is the one to report).
+ */
+async function notAFolderOnTheWay(path: string, placedIn: string): Promise<SnapshotError | undefined> {
+	for (let above = dirname(path); ; above = dirname(above)) {
+		const st = await stat(above).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOTDIR" || error.code === "ENOENT") return undefined;
+			throw error;
+		});
+		if (st !== undefined)
+			return st.isDirectory() ? undefined : unsafeFetchFolder(placedIn, `"${above}" is not a folder`);
+		if (dirname(above) === above) return undefined;
+	}
 }
 
 /** Refuses unless `path` still names the file Atomic checked: the same device and inode, not a link to it. */
@@ -433,7 +475,8 @@ async function holdsExactReadOnlyBase(
 	} catch (error) {
 		const code = (error as NodeJS.ErrnoException).code;
 		if (code === "ENOENT") return false;
-		if (code === "ELOOP") throw notThisBase(output, base);
+		// Something is there that Atomic may not read, or a link it doesn't follow: it can't be checked, and it stays.
+		if (code === "ELOOP" || code === "EACCES" || code === "EPERM") throw unreadableOutput(output, base);
 		throw error;
 	}
 	try {
