@@ -3,10 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Credential } from "@bastani/atomic-ai";
+import { clampThinkingLevel } from "@bastani/atomic-ai/compat";
 import { GITHUB_COPILOT_MODELS } from "@bastani/atomic-ai/providers/github-copilot.models";
 import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { accountModelListError, accountModelListProblems } from "../src/core/account-model-list.js";
 import { AuthStorage } from "../src/core/auth-storage.js";
+import { ModelConfig } from "../src/core/model-config.js";
 import { findInitialModel } from "../src/core/model-resolver.js";
 import { ModelRuntime } from "../src/core/model-runtime.js";
 import { createAgentSession } from "../src/core/sdk.js";
@@ -104,7 +106,11 @@ async function refreshed(credential: Credential, saving?: () => Error): Promise<
 	return modelRuntime;
 }
 
-async function session(modelRuntime: ModelRuntime, model = undefined as ReturnType<ModelRuntime["getModel"]>) {
+async function session(
+	modelRuntime: ModelRuntime,
+	model = undefined as ReturnType<ModelRuntime["getModel"]>,
+	settings: Parameters<typeof SettingsManager.inMemory>[0] = {},
+) {
 	const cwd = join(agentDir, "project");
 	mkdirSync(cwd, { recursive: true });
 	return createAgentSession({
@@ -113,7 +119,7 @@ async function session(modelRuntime: ModelRuntime, model = undefined as ReturnTy
 		modelRuntime,
 		...(model ? { model } : {}),
 		sessionManager: SessionManager.inMemory(cwd),
-		settingsManager: SettingsManager.inMemory({}),
+		settingsManager: SettingsManager.inMemory(settings),
 		builtins: NO_BUILTINS,
 	});
 }
@@ -134,9 +140,9 @@ function assertMentions(message: string | undefined, texts: readonly string[]): 
 /** The error names the provider, the folder, the OS error and what to change, and never calls it a sign-in problem. */
 const SAVE_CAUSE_AND_FIX = [PROVIDER, "C:\\Users\\pool\\.local", "EPERM", "ATOMIC_CODING_AGENT_DIR"];
 const FETCH_CAUSE_AND_FIX = [
-	"couldn't fetch your GitHub Copilot model list (HTTP 503)",
+	"couldn't read your GitHub Copilot model list (HTTP 503)",
+	"retries on your next message",
 	"/model",
-	"try again in a minute",
 ];
 
 const unreadableList = (error: unknown): boolean => {
@@ -149,7 +155,7 @@ const unfetchedList = (error: unknown): boolean => {
 	assert.equal((error as { code?: unknown }).code, "account_model_list_unfetched");
 	assert.equal(
 		(error as Error).message,
-		"Atomic couldn't fetch your GitHub Copilot model list (HTTP 503). Choose a model with /model, or try again in a minute.",
+		"Atomic couldn't read your GitHub Copilot model list (HTTP 503); it retries on your next message. To continue now, choose a model with /model.",
 	);
 	return true;
 };
@@ -290,6 +296,74 @@ describe("a GitHub Copilot account model list Atomic can't fetch", () => {
 		assert.equal(chatRequests.length > 0, true);
 		assert.equal(result.stopReason, "error");
 		assertMentions(result.errorMessage, [CATALOG_MODEL_ID, ...FETCH_CAUSE_AND_FIX]);
+	});
+
+	it("reads the list again on the next message, and runs that turn on a model the list contains once it reads", async () => {
+		stubNetwork({ list: unavailable });
+		const modelRuntime = await refreshed(KEY);
+		const { session: created } = await session(modelRuntime, undefined, { defaultThinkingLevel: "low" });
+		try {
+			await assert.rejects(created.prompt("hello"), unfetchedList);
+			assert.deepEqual(chatRequests, []);
+
+			// Copilot answers again: the next message reads the list, and nothing kept the failure. (The model call
+			// itself is refused at once, so the turn ends without retries.)
+			stubNetwork({ chat: modelNotSupported });
+			await created.prompt("hello again");
+
+			assert.deepEqual(modelRuntime[accountModelListProblems](), []);
+			const model = created.model;
+			assert.ok(model && ACCOUNT_IDS.includes(model.id), `ran on ${model?.id}`);
+			assert.ok(chatRequests.length > 0, "the turn never reached the model");
+			// The configured default level, as a new session on this model starts at, not Atomic's built-in one.
+			assert.notEqual(clampThinkingLevel(model, "low"), clampThinkingLevel(model, "medium"));
+			assert.equal(created.thinkingLevel, clampThinkingLevel(model, "low"));
+		} finally {
+			await created.dispose();
+		}
+	});
+
+	it("stops a turn on a model the list, read again, doesn't offer, and names models it does offer", async () => {
+		// A fresh interactive start picks a built-in default before any read; the read then fails, and later answers.
+		const unlisted = Object.keys(GITHUB_COPILOT_MODELS).find((id) => !ACCOUNT_IDS.includes(id)) ?? "";
+		stubNetwork({ list: unavailable });
+		const modelRuntime = await refreshed(KEY);
+		const { session: created } = await session(modelRuntime, modelRuntime.getModel(PROVIDER, unlisted));
+		try {
+			stubNetwork({ chat: modelNotSupported });
+
+			const notOffered = (error: unknown): boolean => {
+				assert.equal((error as { code?: unknown }).code, "model_not_in_account_list");
+				assertMentions((error as Error).message, [unlisted, "/model", ...ACCOUNT_IDS]);
+				return true;
+			};
+			await assert.rejects(created.prompt("hello"), notOffered);
+			assert.deepEqual(modelRuntime[accountModelListProblems](), []);
+			// The next message on the same model stops the same way, though the list needs no reading again.
+			await assert.rejects(created.prompt("hello again"), notOffered);
+			assert.deepEqual(chatRequests, []);
+		} finally {
+			await created.dispose();
+		}
+	});
+
+	it("stops waiting for the read once the session closes, even while the read loads its configuration", async () => {
+		stubNetwork({ list: unavailable });
+		const modelRuntime = await refreshed(KEY);
+		const { session: created } = await session(modelRuntime);
+		const loading = vi.spyOn(ModelConfig, "load").mockImplementation(() => new Promise(() => {}));
+
+		const turn = created.prompt("hello").then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		await vi.waitFor(() => assert.ok(loading.mock.calls.length > 0, "the turn never read the list again"), {
+			timeout: 10_000,
+		});
+		await created.dispose();
+
+		assert.equal(((await turn) as { code?: unknown } | undefined)?.code, "SessionClosed");
+		assert.ok(isUnknownModel(created.model), `started on ${created.model?.provider}/${created.model?.id}`);
 	});
 });
 
