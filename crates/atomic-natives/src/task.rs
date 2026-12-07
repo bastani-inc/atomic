@@ -168,6 +168,11 @@ impl CancelToken {
 	pub fn aborted(&self) -> bool {
 		self.heartbeat().is_err()
 	}
+
+	/// Whether the caller's signal aborted, leaving the deadline out: a result that is ready is not given up for time.
+	pub fn abort_requested(&self) -> bool {
+		self.aborted.load(Ordering::SeqCst)
+	}
 }
 
 pub struct Blocking<T>
@@ -207,6 +212,12 @@ where
 	}
 
 	fn resolve(&mut self, _env: napi::Env, output: Self::Output) -> Result<Self::JsValue> {
+		// The caller's abort reached the call on this thread before its result did: the call is cancelled, as it is when the
+		// work sees the abort itself. Work that ends between two of its checks (a small search ends after its first) would
+		// otherwise answer a caller that had already given up on it.
+		if self.cancel_token.abort_requested() {
+			return Err(Error::from_reason("Operation aborted"));
+		}
 		Ok(output)
 	}
 

@@ -61,6 +61,15 @@ for (const [name, call] of Object.entries(calls)) {
 		for (let index = 0; index < 5; index++) await call(controller.signal);
 		assert.deepEqual(getEventListeners(controller.signal, "abort"), [own]);
 	});
+
+	test(`a native ${name} aborted before its result reaches the caller is cancelled, even when its work already ended`, async () => {
+		const controller = new AbortController();
+		const pending = call(controller.signal);
+		// This thread waits while the scan of 400 small files ends on its own thread, past its last check of the signal.
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+		controller.abort();
+		await assert.rejects(pending, /Operation aborted/);
+	});
 }
 
 test("a signal-like object that is not an AbortSignal but dispatches abort still cancels a native grep", async () => {
