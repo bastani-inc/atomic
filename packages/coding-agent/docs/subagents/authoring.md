@@ -21,9 +21,9 @@ The following table lists each scope and its search paths in increasing preceden
 
 | Scope | Locations (increasing precedence) |
 | --- | --- |
-| Package | `agents` field in an installed package, qualified as `<namespace>.<name>` (see [Package subagents](/packages/authoring#subagents)) |
+| Package | `agents` field in an installed package, qualified as `NAMESPACE.AGENT_NAME` (see [Package subagents](/packages/authoring#subagents)) |
 | Built-in | Bundled with Atomic |
-| User | `~/.pi/agent/agents/**/*.md` (omitted when `ATOMIC_CODING_AGENT_DIR` or legacy `PI_CODING_AGENT_DIR` is set), then `~/.agents/**/*.md`, then `~/.atomic/agent/agents/**/*.md` (or `<ATOMIC_CODING_AGENT_DIR>/agents/**/*.md`) |
+| User | `~/.pi/agent/agents/**/*.md` (omitted when `ATOMIC_CODING_AGENT_DIR` or legacy `PI_CODING_AGENT_DIR` is set), then `~/.agents/**/*.md`, then `~/.atomic/agent/agents/**/*.md` (or `ATOMIC_CODING_AGENT_DIR/agents/**/*.md`) |
 | Project (trusted only) | Nearest ancestor project root: `.agents/**/*.md`, then `.pi/agents/**/*.md`, then `.atomic/agents/**/*.md` |
 
 ## Create a custom agent file
@@ -60,7 +60,7 @@ A custom subagent is a Markdown file with YAML frontmatter and a self-contained 
     Cite each actionable issue with file:line evidence and the observed failure or risk.
 
     ## Output and stop rule
-    Return only issues worth fixing now. Stop when the relevant diff and affected call paths have been inspected, or name the evidence you could not access.
+    Return only issues worth fixing now. Stop when the relevant diff and affected call paths have been inspected, or name the evidence you couldn't access.
     ```
   </Step>
   <Step title="Reload and verify">
@@ -76,18 +76,18 @@ The following table lists every supported YAML frontmatter field:
 | --- | --- | --- | --- | --- |
 | `name` | Yes | Plain string | None | Agent identifier. Files missing `name` (or setting it to a YAML list) are skipped. Sanitized to `[a-z0-9-]` when created with the `subagent` tool. Package agent names can't contain `.`. |
 | `description` | Yes | Plain string | None | Short summary shown in `/agents` and `subagent({ action: "list" })`. Files missing `description` (or setting it to a YAML list) are skipped. |
-| `package` | No | Namespace string (`a-z`, `0-9`, `-`, `.`) | None | Optional namespace for user or project agents. Runtime name becomes `<package>.<name>` to override an installed package agent. Invalid values silently skip the file with no diagnostic. Ignored inside installed packages where the manifest sets the namespace. |
-| `model` | No | `"auto"`, `provider/id`, `provider/id:effort`, or bare `id` | Inherit | Selects the primary model. `"auto"` uses your default model (`/model`) or the launching session's model. Omitting both `model` and `fallbackModels` inherits the launching session's model and thinking level. Effort suffixes are case-insensitive. |
-| `fallbackModels` | No | Comma-separated string or YAML list | None | Ordered fallback models tried on retryable provider errors, with optional `:effort` suffixes (for example `[openai/gpt-5:medium, anthropic/claude-haiku-4-5:off]`). |
-| `tools` | No | Comma-separated string or YAML list | Inherit | Restricts the subagent to named tools. Supports built-in tools plus `mcp:<server>` and `mcp:<server>/<tool>`. Omitting `tools` inherits tools from the launching session. |
+| `package` | No | Namespace string (`a-z`, `0-9`, `-`, `.`) | None | Optional namespace for user or project agents. Runtime name becomes `PACKAGE.AGENT_NAME` to override an installed package agent. Invalid values silently skip the file with no diagnostic. Ignored inside installed packages where the manifest sets the namespace. |
+| `model` | No | `"auto"`, `PROVIDER/MODEL`, `PROVIDER/MODEL:EFFORT`, or bare `MODEL` | Inherit | Selects the primary model. `"auto"` uses your default model (`/model`) or the launching session's model. Omitting both `model` and `fallbackModels` inherits the launching session's model and thinking level. Effort suffixes are case-insensitive. |
+| `fallbackModels` | No | Comma-separated string or YAML list | None | Ordered fallback models tried on retryable provider errors, with optional `:EFFORT` suffixes (for example `[openai/gpt-5:medium, anthropic/claude-haiku-4-5:off]`). |
+| `tools` | No | Comma-separated string or YAML list | Inherit | Restricts the subagent to named tools. Supports built-in tools plus `mcp:SERVER` and `mcp:SERVER/TOOL`. Omitting `tools` inherits tools from the launching session. |
 | `defaultContext` | No | `"fresh"` or `"fork"` | `"fresh"` | Controls whether the subagent starts clean or forks the main conversation when `context` is omitted at launch. |
 | `systemPromptMode` | No | `"replace"` or `"append"` | `"replace"` | Controls whether the Markdown body replaces or appends to the base system prompt. |
 | `inheritProjectContext` | No | Boolean | `false` | Includes `AGENTS.md` project context files in a `fresh` subagent. Has no effect on `fork`. |
 | `inheritSkills` | No | Boolean | `false` | Includes active skills from the launching session in a `fresh` subagent. Has no effect on `fork`. |
-| `skills` (or `skill`) | No | Comma-separated string or YAML list | None | Injects named skills into the subagent. If both `skill` and `skills` appear, `skill` wins. The bundled `subagent` skill (`subagent` / `subagent@qualifier`) is blocked from subagent injection and reported as missing. |
+| `skills` (or `skill`) | No | Comma-separated string or YAML list | None | Injects named skills into the subagent. If both `skill` and `skills` appear, `skill` wins. The bundled `subagent` skill (`subagent` / `subagent@QUALIFIER`) is blocked from subagent injection and reported as missing. |
 | `extensions` | No | Comma-separated string or YAML list | Inherit | Restricts loaded extensions by name. Setting `extensions:` (empty / YAML `null`), `extensions: ""`, or `extensions: []` disables all extensions; omit the key to inherit parent extensions. |
 | `output` | No | File path string | None | Default output file path for results, resolved relative to the subagent's `cwd`. |
-| `defaultReads` | No | Comma-separated string or YAML list | None | Prepends `[Read from: <abs-path>, ...]` (resolved relative to child `cwd`) to the task prompt so the subagent reads those files with its own tools—never inlines file contents. Applies in parallel `tasks[]` runs (unless overridden by `reads: false` or an array); ignored in single-agent mode (pass `reads` on the call instead). |
+| `defaultReads` | No | Comma-separated string or YAML list | None | Prepends `[Read from: ABS_PATH, ...]` (resolved relative to child `cwd`) to the task prompt so the subagent reads those files with its own tools—never inlines file contents. Applies in parallel `tasks[]` runs (unless overridden by `reads: false` or an array); ignored in single-agent mode (pass `reads` on the call instead). |
 | `defaultProgress` | No | Boolean | `false` | Enables isolated run-scoped `progress.md` tracking in an isolated artifacts directory. Suppressed automatically when the prompt includes read-only phrasing (`review-only`, `no edits`, `do not edit`, `leave files unchanged`) unless `progress: true` is passed at launch. |
 
 ### Deprecated and compatibility fields
@@ -117,7 +117,7 @@ Atomic parses frontmatter with a strict YAML parser:
 Use the `tools` field to limit which built-in and Model Context Protocol (MCP) tools a subagent can invoke:
 
 - **Built-in tools.** List tool names such as `read`, `search`, `find`, `ls`, `edit`, `write`, `bash`, `todo`, `web_search`, `fetch_content`, or `intercom`.
-- **MCP tools.** Use `mcp:<server>` to allow every tool on an MCP server, or `mcp:<server>/<tool>` to allow a single tool.
+- **MCP tools.** Use `mcp:SERVER` to allow every tool on an MCP server, or `mcp:SERVER/TOOL` to allow a single tool.
 - **Parent restrictions still apply.** An agent's `tools` list can narrow what the subagent can use, never re-enable tools or packages excluded by the launching session.
 - **Automatic Intercom tools.** By default (`intercomBridge.mode: "always"` in `config.json`), Atomic automatically adds `intercom` and `contact_supervisor` to every subagent whose launching session has Intercom active, even if the agent's `tools` list omits them.
 
@@ -203,11 +203,11 @@ The following configuration pins `worker` to a specific model with fresh context
 
 Precedence and validation work as follows:
 
-- **Project overrides replace user overrides.** Defining `subagents.agentOverrides.<name>` in trusted project `.atomic/settings.json` replaces the entire user override object for that agent instead of merging individual fields.
-- **`disableBuiltins` precedence.** Setting `disableBuiltins: true` in user settings disables bundled agents except any agent that also has a user-level `agentOverrides.<name>` entry (which re-enables that agent unless it sets `disabled: true`). Setting `disableBuiltins: true` in trusted project settings disables all bundled agents and suppresses all user-level `agentOverrides` unless overridden again in project `agentOverrides`.
+- **Project overrides replace user overrides.** Defining `subagents.agentOverrides.AGENT_NAME` in trusted project `.atomic/settings.json` replaces the entire user override object for that agent instead of merging individual fields.
+- **`disableBuiltins` precedence.** Setting `disableBuiltins: true` in user settings disables bundled agents except any agent that also has a user-level `agentOverrides.AGENT_NAME` entry (which re-enables that agent unless it sets `disabled: true`). Setting `disableBuiltins: true` in trusted project settings disables all bundled agents and suppresses all user-level `agentOverrides` unless overridden again in project `agentOverrides`.
 - **Strict validation.** Unlike `config.json` (which drops invalid fields), invalid field types in `subagents.disableBuiltins` or `subagents.agentOverrides` throw an error when loading settings.
 
-`subagents.agentOverrides.<name>` supports 12 fields:
+`subagents.agentOverrides.AGENT_NAME` supports 12 fields:
 
 - `model`: `string`, or `false` to clear a built-in's `model: "auto"` so it inherits the launching session's model and thinking level.
 - `fallbackModels`: `string[]`, or `false` to clear.
@@ -220,7 +220,7 @@ Precedence and validation work as follows:
 - `disabled`: `boolean`.
 - `systemPrompt`: `string`.
 - `skills`: `string[]`, or `false` to clear.
-- `tools`: `string[]` supporting `mcp:<server>` and `mcp:<server>/<tool>`, or `false` to clear.
+- `tools`: `string[]` supporting `mcp:SERVER` and `mcp:SERVER/TOOL`, or `false` to clear.
 
 ## Write effective agent prompts
 
