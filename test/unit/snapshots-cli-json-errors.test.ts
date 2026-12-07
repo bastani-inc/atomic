@@ -13,18 +13,32 @@ afterEach(() => {
 
 const DOCS = join(import.meta.dirname, "../../packages/coding-agent/docs");
 
+/** The codes a Markdown table in `doc` lists in its first column, between the headings `from` and `to`. */
+function tableCodes(doc: string, from: string, to: string): string[] {
+	const text = readFileSync(join(DOCS, doc), "utf8");
+	const table = text.slice(text.indexOf(from), text.indexOf(to, text.indexOf(from)));
+	return [...table.matchAll(/^\| `([a-z-]+)` \|/gmu)].map((match) => match[1]!);
+}
+
 /**
- * The codes the docs give an error: every `SnapshotError` code the reference's table lists, and the CLI's own `usage`
- * and `error`, which the CLI reference names.
+ * The codes the docs give an error: every `SnapshotError` code the reference's table lists, every storage error code
+ * the storage guide's table lists, and the CLI's own `usage` and `error`, which the CLI reference names.
  */
 function documentedCodes(): ReadonlySet<string> {
-	const reference = readFileSync(join(DOCS, "worktree-snapshots/reference.md"), "utf8");
-	const table = reference.slice(reference.indexOf("## `SnapshotError` codes"), reference.indexOf("## Storage layout"));
-	const codes = [...table.matchAll(/^\| `([a-z-]+)` \|/gmu)].map((match) => match[1]!);
+	const codes = tableCodes("worktree-snapshots/reference.md", "## `SnapshotError` codes", "## Storage layout");
 	assert.ok(codes.length > 30, "the reference lists the SnapshotError codes");
+	const storageCodes = tableCodes(
+		"worktree-snapshots/cloud-storage.md",
+		"## Troubleshoot storage errors",
+		"## What's next",
+	);
+	assert.ok(
+		storageCodes.includes("conditional-delete-unsupported"),
+		"the storage guide lists the storage error codes",
+	);
 	const cli = readFileSync(join(DOCS, "reference/cli.md"), "utf8");
 	for (const own of ["usage", "error"]) assert.ok(cli.includes(`\`${own}\` for`), `the CLI reference names ${own}`);
-	return new Set([...codes, "usage", "error"]);
+	return new Set([...codes, ...storageCodes, "usage", "error"]);
 }
 
 /** A machine with an empty store, set only by environment variables and flags, as a host runs commands. */

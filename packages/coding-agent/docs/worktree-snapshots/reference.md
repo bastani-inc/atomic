@@ -282,7 +282,7 @@ The following table lists every `SnapshotError` code:
 
 | `code` | `retryable` | Meaning |
 | --- | --- | --- |
-| `snapshots-off` | `false` | A save was requested while snapshots are off. |
+| `snapshots-off` | `false` | A save was requested while snapshots are off. `atomic snapshots restore` and `rollback` report it too, with `--json`, when snapshots are off. |
 | `no-storage` | `false` | Snapshots are requested on, but `snapshots.storage` is unset on every layer. |
 | `bad-storage-url` | `false` | `snapshots.storage` or `snapshots.baseStorage` failed to parse or uses an unsupported scheme (such as `postgres://` or `sqlite://`). |
 | `credential-in-config` | `false` | A credential, SAS query string, or credential file key was placed in `settings.json` or a storage URL. |
