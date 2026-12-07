@@ -7,10 +7,12 @@ import {
 	docsRoot,
 	findMissingOrEmptyUpdateArtifacts,
 	groupedTasks,
+	mintlifyNodeProblem,
 	nextDocsValidationPhase,
 	releaseDocsUpdateTaskKey,
 	requireNonBaseBranch,
 	requireResearchArtifactPath,
+	runCommandResult,
 	runDocsChecks,
 	runGit,
 	verifyReleaseDocsPr,
@@ -56,6 +58,10 @@ function run(args: string[]) {
 		return { status: "passed", reports: artifacts.length };
 	}
 	if (command === "docs-check" && !rest.length) {
+		// Mintlify runs on the Node on PATH; one it refuses is a setup error to fix, not a docs failure to repair.
+		const node = runCommandResult("node", ["--version"]);
+		const nodeProblem = mintlifyNodeProblem(node.ok ? node.output : "");
+		if (nodeProblem) throw new Error(nodeProblem);
 		const { ok, markdown } = runDocsChecks();
 		if (nextDocsValidationPhase(ok) === "repair_then_revalidate") throw new ReleaseBlocked(markdown);
 		return { status: "passed", summary: markdown };

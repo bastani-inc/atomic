@@ -382,10 +382,29 @@ export const mergeStaleDocTasksByOwnerDocs = (tasks: readonly StaleDocTask[]): S
 
 export type DocsCheck = { label: string; command: string; args: string[]; cwd: string };
 
+/** The Node versions Mintlify runs on for the docs check; CI's "Node.js 24 for Mintlify" step installs the same range. */
+export const MINTLIFY_NODE_RANGE = ">=24.20.0 <25";
+
+/** Why the Node on PATH, which reports `version` (such as `v24.22.0`), can't run Mintlify, or undefined when it can. */
+export const mintlifyNodeProblem = (version: string): string | undefined => {
+	const [, floor = "", ceiling = ""] = /^>=(\d+\.\d+\.\d+) <(\d+)$/.exec(MINTLIFY_NODE_RANGE) ?? [];
+	const parts = (text: string) => text.split(".").map(Number);
+	const found = /^v?(\d+\.\d+\.\d+)$/.exec(version.trim())?.[1];
+	if (found !== undefined) {
+		const [major = 0, minor = 0, patch = 0] = parts(found);
+		const [floorMajor = 0, floorMinor = 0, floorPatch = 0] = parts(floor);
+		const atLeast =
+			major !== floorMajor ? major > floorMajor : minor !== floorMinor ? minor > floorMinor : patch >= floorPatch;
+		if (atLeast && major < Number(ceiling)) return undefined;
+	}
+	return `Mintlify runs on Node ${MINTLIFY_NODE_RANGE}, as CI's static-checks runs it, but \`node\` on PATH is ${found === undefined ? "missing or unreadable" : `v${found}`}. Put Node 24 first on PATH, for example with \`mise exec node@24 -- bun run scripts/release/release-docs.ts docs-check\`, and run the check again.`;
+};
+
 /**
  * The docs checks a release runs, with Mintlify run as CI's static-checks runs it: the same pinned version, its
  * dependencies held to the same minimum release age, plain `bunx` (with `--bun`, Bun reports itself as a Node version
- * Mintlify refuses), from the docs folder. test/ci/ci-workflow-contracts.test.ts keeps them the same.
+ * Mintlify refuses), from the docs folder, on a Node in MINTLIFY_NODE_RANGE. test/ci/ci-workflow-contracts.test.ts
+ * keeps them the same.
  */
 export const docsChecks = (): DocsCheck[] => {
 	const mintlify = ["--minimum-release-age=172800", "mintlify@4.2.731"];

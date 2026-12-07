@@ -11,6 +11,7 @@ import {
 	extractJsonArray,
 	findMissingOrEmptyUpdateArtifacts,
 	mergeStaleDocTasksByOwnerDocs,
+	mintlifyNodeProblem,
 	nextDocsValidationPhase,
 	releaseDocsUpdateTaskKey,
 	requireNonBaseBranch,
@@ -401,6 +402,24 @@ describe("release-docs validation flow", () => {
 
 	test("repairs and revalidates when initial deterministic validation fails", () => {
 		assert.equal(nextDocsValidationPhase(false), "repair_then_revalidate");
+	});
+
+	test("runs Mintlify only on a Node 24 that CI's range allows, and names the fix otherwise", () => {
+		for (const version of ["v24.20.0", "v24.22.0\n", "24.99.1"]) {
+			assert.equal(mintlifyNodeProblem(version), undefined, version);
+		}
+		for (const version of ["v24.19.9", "v25.0.0", "v26.3.0", "v22.23.3", "", "node: not found"]) {
+			assert.match(
+				mintlifyNodeProblem(version) ?? "",
+				/^Mintlify runs on Node >=24\.20\.0 <25, as CI's static-checks runs it, but `node` on PATH is /u,
+				version,
+			);
+		}
+		assert.match(
+			mintlifyNodeProblem("v26.3.0") ?? "",
+			/is v26\.3\.0\. Put Node 24 first on PATH, for example with `mise exec node@24 -- bun run scripts\/release\/release-docs\.ts docs-check`/u,
+		);
+		assert.match(mintlifyNodeProblem("") ?? "", /is missing or unreadable\./u);
 	});
 });
 
