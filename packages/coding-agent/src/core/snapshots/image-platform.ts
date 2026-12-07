@@ -4367,13 +4367,32 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 	);
 	if (image === null) return false;
 	if (image === undefined) return true;
+	const identity = `${linuxDeviceNumber(image.dev.toString())} ${image.ino}`;
+	// losetup can leave out a device it can't open (one a container wasn't given). A loop device sysfs shows in use that
+	// losetup didn't describe may read this image: the path sysfs gives can't rule that out (it can name another file
+	// now, or a deleted name of this one), so it counts. One set up between losetup's listing and sysfs's look is left
+	// out of that reading only, and the next listing says what it reads: the devices are read again, up to five times,
+	// and only a reading that leaves no device in use undescribed says the image isn't attached.
+	for (let reading = 0; reading < 5; reading += 1) {
+		const found = await loopDevicesNotDescribed(identity);
+		if (found === true) return true;
+		if (found.size === 0) return false;
+	}
+	return true;
+}
+
+/**
+ * One reading of the loop devices: `true` when losetup lists one whose backing file has `identity` (its device and
+ * inode, as losetup writes them) or the devices can't be read; otherwise the loop devices sysfs shows in use that
+ * losetup didn't describe.
+ */
+async function loopDevicesNotDescribed(identity: string): Promise<true | Set<string>> {
 	const listed = await runLinuxSystemTool(
 		"losetup",
 		["--list", "--noheadings", "--raw", "--output", "NAME,BACK-MAJ:MIN,BACK-INO"],
 		"list the loop devices",
 	).catch(() => undefined);
 	if (listed === undefined) return true;
-	const identity = `${linuxDeviceNumber(image.dev.toString())} ${image.ino}`;
 	const described = new Set<string>();
 	for (const line of listed.stdout.split("\n")) {
 		const [name = "", ...backing] = line.trim().split(/\s+/u);
@@ -4381,20 +4400,19 @@ export async function imageMayBeAttached(imagePath: string): Promise<boolean> {
 		if (backing.join(" ") === identity) return true;
 		if (backing.length === 2) described.add(basename(name));
 	}
-	// losetup can leave out a device it can't open (one a container wasn't given). A loop device sysfs shows in use that
-	// losetup didn't describe may read this image: the path sysfs gives can't rule that out (it can name another file
-	// now, or a deleted name of this one), so it counts.
 	const devices = await readdir("/sys/block").catch(() => undefined);
 	if (devices === undefined) return true;
+	const undescribed = new Set<string>();
 	for (const device of devices) {
 		if (!/^loop\d+$/u.test(device) || described.has(device)) continue;
 		const backing = await readFile(`/sys/block/${device}/loop/backing_file`, "utf8").catch(
 			(error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? "" : undefined),
 		);
+		if (backing === undefined) return true;
 		// A device not in use has no backing file.
-		if (backing === undefined || backing.trim() !== "") return true;
+		if (backing.trim() !== "") undescribed.add(device);
 	}
-	return false;
+	return undescribed;
 }
 
 /** Whether `value` is a dictionary `parsePlistXml` read: the only value it gives without a prototype. */
