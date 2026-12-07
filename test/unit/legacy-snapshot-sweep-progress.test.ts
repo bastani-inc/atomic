@@ -517,7 +517,6 @@ describe("background removal of snapshot data from older versions", () => {
 				await insertMessageEntry(db, id, 1);
 				await insertMessageEntry(db, id, 2);
 			}
-			await insertLegacyBlob(db, blobHash(1), Math.floor(Date.now() / 1000));
 			const pass = (maxScanPages: number) =>
 				sweepLegacySnapshotsBackgroundInSql(createLegacySqlSweepAdapter(db), {
 					graceSeconds: 1,
@@ -525,8 +524,10 @@ describe("background removal of snapshot data from older versions", () => {
 					maxScanPages,
 				});
 
-			// A whole walk over three passes, the later two more than three seconds after the blob was stored.
+			// A whole walk over three passes: the blob is stored after its first page, and the later two passes run more
+			// than three seconds after that.
 			assert.equal((await pass(1)).scannedRows, 2);
+			await insertLegacyBlob(db, blobHash(1), Math.floor(Date.now() / 1000));
 			await sleep(3_100);
 			assert.equal((await pass(1)).scannedRows, 2);
 			assert.equal((await pass(1)).deletedBlobs, 0);

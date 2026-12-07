@@ -463,6 +463,10 @@ describe("the background clearing of a JSONL store's old snapshot entries", () =
 			}
 		});
 
+		test("a file that is gone has no token, so nothing is recorded of it", async () => {
+			assert.equal(await jsonlFileToken(join(folder(), "gone.jsonl")), undefined);
+		});
+
 		test("keeps no first look at a file once it holds no old entry", async () => {
 			const directory = folder();
 			const store = await open(directory);
