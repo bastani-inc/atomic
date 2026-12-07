@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { blockdiffCreate } from "@bastani/atomic-natives";
 import { afterEach, describe, test, vi } from "vitest";
@@ -31,13 +31,16 @@ import {
 	snapshotSettings,
 	writeImageBlock,
 } from "../helpers/snapshot-image-fixtures.js";
+import { startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
 type Json = Record<string, unknown>;
 
 const stores: SnapshotObjectStore[] = [];
+const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
 	vi.restoreAllMocks();
+	while (cleanups.length > 0) await cleanups.pop()!();
 	while (stores.length > 0) await stores.pop()!.close();
 	removeSnapshotSandboxes();
 });
@@ -291,6 +294,53 @@ describe("restoring a generation stacked from layers", () => {
 			["layer-1.bdiff"],
 		);
 	});
+
+	test.skipIf(process.platform !== "linux")(
+		"in a mount helper's images folder, which other programs may write, each later layer goes into a new file",
+		async () => {
+			const chain = await stackedChain();
+			const { sandbox } = chain;
+			const images = join(sandbox.root, "helper-images");
+			const slots = join(sandbox.root, "slots");
+			mkdirSync(images, { recursive: true });
+			mkdirSync(slots, { recursive: true });
+			const helper = await startStandInMountHelper({
+				root: sandbox.root,
+				images,
+				slots,
+				onCleanup: (cleanup) => cleanups.push(cleanup),
+			});
+			const { mountController: _ownController, ...settings } = chain.snapshots;
+			const native = loadNativeBlockdiff();
+			const apply = native.blockdiffApply.bind(native);
+			const layerApplies: string[] = [];
+			// Report every apply as sharing blocks, so the only reason to copy is the folder.
+			vi.spyOn(native, "blockdiffApply").mockImplementation(async (options) => {
+				if (/layer-\d+\.bdiff$/u.test(options.bdiffInput)) layerApplies.push(options.bdiffInput);
+				return { ...(await apply(options)), usedReflink: true };
+			});
+			const head = await restoreSnapshot({
+				cwd: join(slots, "stacked.root"),
+				chain: STACK,
+				imagePath: join(images, "stacked.img"),
+				snapshots: {
+					...settings,
+					mountHelper: helper.path,
+					mountHelperImageDir: images,
+					mountHelperSlotDir: slots,
+				},
+				agentDir: sandbox.agentDir,
+				env: {},
+			});
+			assert.ok(head.status === "restored", JSON.stringify(head));
+			assert.ok(readFileSync(join(images, "stacked.img")).equals(readFileSync(chain.images[4]!)));
+			// Generation 5 stacks three layers: every one goes through a native apply into a file of its own.
+			assert.deepEqual(
+				layerApplies.map((path) => path.split(/[\\/]/u).at(-1)),
+				["layer-1.bdiff", "layer-2.bdiff", "layer-3.bdiff"],
+			);
+		},
+	);
 
 	test("a rollback to a stacked generation restores it and publishes its layers as the new head", async () => {
 		const chain = await stackedChain();

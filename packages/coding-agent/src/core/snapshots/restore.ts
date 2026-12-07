@@ -20,7 +20,7 @@
 import { randomUUID } from "node:crypto";
 import { chmod, link, lstat, mkdir, mkdtemp, rename, rm, rmdir, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import {
 	DEFAULT_SNAPSHOT_GRACE_SECONDS,
 	ENV_SNAPSHOTS_EXPECT,
@@ -258,19 +258,26 @@ function layerChunkKeys(layers: readonly BlockdiffManifestLayer[]): string[] {
 /**
  * Builds `stagedImagePath` from the base and a generation's layers, reassembled at `layerBdiffPaths`, applied in order.
  * The first layer starts from a copy of the base, which shares the base's blocks where the file system can (reflink,
- * block clone). Each later layer is written into the staged image in place, so it costs only its own ranges, never a
- * copy of the whole image. Only the staged image is written, so a stop partway changes nothing that is in use.
+ * block clone). With `inPlace`, each later layer is written into that very staged file, so it costs only its own
+ * ranges: only for a staging folder no other account can rename or link files in, Atomic's private image folder.
+ * Without it (a mount helper's images folder, whose other writers Atomic doesn't know), each later layer is applied
+ * into a new file in the restore's own temporary folder, which then replaces the staged image, so no write ever goes
+ * through a file someone else could have put at that name. Only staged and temporary files are written, so a stop
+ * partway changes nothing that is in use.
  */
 async function applyLayersToStagedImage(options: {
 	readonly baseFile: string;
 	readonly layerBdiffPaths: readonly string[];
 	readonly stagedImagePath: string;
+	readonly scratchDir: string;
+	readonly inPlace: boolean;
 	readonly verify: boolean;
 	readonly onLayerApplied: (index: number) => void;
 	readonly signal?: AbortSignal;
 }): Promise<{ readonly targetSize: number; readonly usedReflink: boolean; readonly targetSha256?: string }> {
+	const native = loadNativeBlockdiff();
 	const lastIndex = options.layerBdiffPaths.length - 1;
-	const first = await loadNativeBlockdiff().blockdiffApply({
+	const first = await native.blockdiffApply({
 		bdiffInput: options.layerBdiffPaths[0]!,
 		targetFile: options.stagedImagePath,
 		baseFile: options.baseFile,
@@ -278,23 +285,44 @@ async function applyLayersToStagedImage(options: {
 	});
 	options.onLayerApplied(0);
 	if (lastIndex === 0) return first;
-	// Cached bases are stored read-only (0444): the staged copy must be writable to take later layers.
-	await chmod(options.stagedImagePath, process.platform === "win32" ? 0o666 : 0o600);
-	let targetSize = first.targetSize;
+	let made: { readonly dev: bigint; readonly ino: bigint } | undefined;
+	if (options.inPlace) {
+		// Cached bases are stored read-only (0444): the staged copy must be writable to take later layers.
+		await chmod(options.stagedImagePath, process.platform === "win32" ? 0o666 : 0o600);
+		// Every later layer writes into the very file the first one made, and only while it has no other name.
+		made = await lstat(options.stagedImagePath, { bigint: true });
+	}
+	let result: { targetSize: number; usedReflink: boolean; targetSha256?: string } = first;
 	for (let index = 1; index <= lastIndex; index += 1) {
 		options.signal?.throwIfAborted();
-		targetSize = (
-			await applyBdiffInPlace(options.stagedImagePath, options.layerBdiffPaths[index]!, { signal: options.signal })
-		).targetSize;
+		const bdiffInput = options.layerBdiffPaths[index]!;
+		if (made !== undefined) {
+			const step = await applyBdiffInPlace(options.stagedImagePath, bdiffInput, {
+				signal: options.signal,
+				expectFile: { dev: made.dev, ino: made.ino },
+			});
+			result = { targetSize: step.targetSize, usedReflink: first.usedReflink };
+		} else {
+			const next = join(options.scratchDir, `layer-${index + 1}${extname(options.stagedImagePath)}`);
+			const step = await native.blockdiffApply({
+				bdiffInput,
+				targetFile: next,
+				baseFile: options.stagedImagePath,
+				verify: options.verify && index === lastIndex,
+			});
+			await rename(next, options.stagedImagePath);
+			result = {
+				targetSize: step.targetSize,
+				usedReflink: result.usedReflink && step.usedReflink,
+				targetSha256: step.targetSha256,
+			};
+		}
 		options.onLayerApplied(index);
 	}
-	return {
-		targetSize,
-		usedReflink: first.usedReflink,
-		...(options.verify
-			? { targetSha256: (await sha256FileStreaming(options.stagedImagePath, options.signal)).sha256 }
-			: {}),
-	};
+	if (options.verify && result.targetSha256 === undefined) {
+		result = { ...result, targetSha256: (await sha256FileStreaming(options.stagedImagePath, options.signal)).sha256 };
+	}
+	return result;
 }
 
 function findGenerationRecord(
@@ -1796,6 +1824,9 @@ async function restoreSnapshotAttempt(
 			baseFile: ensuredBase.filePath,
 			layerBdiffPaths,
 			stagedImagePath,
+			scratchDir: tempDir,
+			// A mount helper's images folder is the host's: other accounts may rename or link files in it.
+			inPlace: !usesMountHelper,
 			verify: Boolean(manifestToApply.diff.targetRawSha256),
 			onLayerApplied: (index) => {
 				appliedDiffBytes += layers[index]!.diffDataBytes;
