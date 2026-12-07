@@ -20,6 +20,8 @@ import { afterEach, describe, test, vi } from "vitest";
 const race: {
 	beforeInstallLink?: (src: string, dest: string) => void;
 	beforeMoveAside?: (from: string, to: string) => void;
+	/** Runs right after restore moves the worktree image aside. */
+	afterMoveAside?: (from: string, to: string) => void;
 	beforeChainMarkerWrite?: () => void;
 	/** Runs right after restore deletes the file at `path`. */
 	afterUnlinkOf?: { readonly path: string; readonly run: () => void };
@@ -48,7 +50,12 @@ vi.mock("node:fs/promises", async (original) => {
 				race.beforeChainMarkerWrite = undefined;
 				markerHook();
 			}
-			return await fs.rename(from, to);
+			await fs.rename(from, to);
+			const after = race.afterMoveAside;
+			if (after && basename(String(to)).startsWith(".atomic-restore-prev-")) {
+				race.afterMoveAside = undefined;
+				after(from, to);
+			}
 		},
 		async unlink(path: string) {
 			await fs.unlink(path);
@@ -85,6 +92,7 @@ const tempDirs: string[] = [];
 
 afterEach(() => {
 	race.beforeInstallLink = undefined;
+	race.afterMoveAside = undefined;
 	race.beforeMoveAside = undefined;
 	race.afterUnlinkOf = undefined;
 	race.beforeChainMarkerWrite = undefined;
@@ -283,6 +291,32 @@ describe("a restore that must put the worktree's image back only puts back and m
 		assert.deepEqual(readFileSync(backup), otherBytes);
 		assert.equal(env.mount.mounted.has(resolve(env.workB)), false);
 		assert.equal((await readRestoreMarker(env.stateDir))?.backupImagePath, backup);
+	});
+
+	test("a different file moved aside that can't go back, because yet another took its place, is kept and both are named", async () => {
+		const env = await behindHeadWorktree();
+		race.beforeMoveAside = (from) => {
+			replaceWithOtherFile(from, 0x6b);
+		};
+		let aside = "";
+		race.afterMoveAside = (from, to) => {
+			aside = to;
+			writeFileSync(from, "a third program's file");
+		};
+
+		await assert.rejects(
+			restoreSnapshot({ cwd: env.workB, chain: CHAIN, ...env.common }),
+			(error) =>
+				error instanceof SnapshotError &&
+				error.code === "chain-conflict" &&
+				error.message ===
+					`A different file appeared at "${env.imageB}" while the restore moved it aside, and the image it moved aside ` +
+						`to "${aside}" couldn't be put back safely: that name no longer holds the file the restore moved there, or a ` +
+						`file took its place at "${env.imageB}". Nothing was mounted or deleted. Check the files at both names: keep ` +
+						`the one that holds your work at "${env.imageB}", then retry.`,
+		);
+		assert.equal(readFileSync(env.imageB, "utf8"), "a third program's file");
+		assert.ok(readFileSync(aside).equals(Buffer.alloc(IMAGE_BYTES, 0x6b)), "the file moved aside stays there");
 	});
 
 	test("a different file found at the image path as it is moved aside goes back, unmounted", async () => {
