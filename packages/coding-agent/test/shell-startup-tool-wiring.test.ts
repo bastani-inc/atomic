@@ -75,6 +75,36 @@ describe("the bash tool and what the startup files give a command", () => {
 			(error: Error) => error.message === "Command aborted\n\nNote: example",
 		);
 		await assert.rejects(cancelledDuringLoad(), (error: Error) => error.message === "Command aborted");
+		const controller = new AbortController();
+		const withoutStartupFiles = createBashToolDefinition(cwd, {
+			shellStartup: async () => {
+				controller.abort();
+				return undefined;
+			},
+		}).execute("cancelled", { command: "echo never" }, controller.signal);
+		await assert.rejects(withoutStartupFiles, (error: Error) => error.message === "Command aborted");
+	});
+
+	test("a task shows the command as written, without the lines Atomic put before it", async () => {
+		const seen: Array<{ command: string; description?: string; commandStart?: number }> = [];
+		await createBashToolDefinition(cwd, {
+			operations: {
+				exec: async (command, _cwd, options) => {
+					seen.push({ command, description: options.description, commandStart: options.commandStart });
+					return { exitCode: 0 };
+				},
+			},
+			commandPrefix: "PREFIX_B",
+			shellStartup: async () => loaded({ prefix: "PREFIX_A" }),
+		}).execute("described", { command: "echo hi" });
+
+		assert.deepEqual(seen, [
+			{
+				command: "PREFIX_A\nPREFIX_B\necho hi",
+				description: "echo hi",
+				commandStart: "PREFIX_A\nPREFIX_B\n".length,
+			},
+		]);
 	});
 
 	test.skipIf(process.platform === "win32")("the note about the startup files ends the result", async () => {

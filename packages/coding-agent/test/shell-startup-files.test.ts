@@ -1051,8 +1051,14 @@ describe.runIf(process.platform !== "win32")("bash startup files", () => {
 		const files = startupFiles();
 		try {
 			const pending = files.prepare("bash", undefined);
-			await vi.waitFor(() => assert.ok(existsSync(join(home, "rc-pid"))), { timeout: 5000, interval: 20 });
-			const pid = Number(readFileSync(join(home, "rc-pid"), "utf8"));
+			const pid = await vi.waitFor(
+				() => {
+					const written = Number(readFileSync(join(home, "rc-pid"), "utf8"));
+					assert.ok(Number.isInteger(written) && written > 0);
+					return written;
+				},
+				{ timeout: 5000, interval: 20 },
+			);
 
 			const closing = Date.now();
 			await files.dispose();
