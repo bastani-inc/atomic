@@ -69,6 +69,7 @@ import {
 	WORKTREE_NOT_SET_UP,
 	writtenWhileDetachedNotice,
 } from "../core/snapshots/index.js";
+import { MEMORY_SNAPSHOT_ID_PATTERN } from "../core/snapshots/memory-image.js";
 import { checkSnapshotMounting, type SnapshotMountCheck } from "../core/snapshots/mount-check.js";
 import {
 	type ExpectedSnapshotBase,
@@ -197,8 +198,8 @@ const HOST_HELP = `Usage:
   ${APP_NAME} snapshots host verify [--all] [--json]
   ${APP_NAME} snapshots host detach --image <path> [--mount-helper <socket>] [--mount-helper-image-dir <dir>] [--json]
   ${APP_NAME} snapshots host init --base <baseId> [--worktree <dir>] [--chain <chain-id>] [--image <path>] [--force] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
-  ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--scan-secrets-file <path>] [--json] [--json-events]
-  ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir> | --attach-disk] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
+  ${APP_NAME} snapshots host save [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--new-chain] [--force] [--base <baseId>] [--image <path>] [--base-image <path>] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--turn <id>] [--helper-base-id <id>] [--head-must-be <n>] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--scan-secrets-file <path>] [--sleep --memory-encryption-key-file <path> [--memory-snapshot <id>]] [--json] [--json-events]
+  ${APP_NAME} snapshots host restore [--snapshots | --no-snapshots] [--chain <chain-id>] [--generation <n> | --snapshot <id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n> [--skip-unacknowledged]] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir> | --attach-disk] [--image <path>] [--verify-base] [--memory-into <dir> --memory-encryption-key-file <path> [--memory-snapshot <id>]] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
   ${APP_NAME} snapshots host rollback (--generation <n> | --snapshot <id>) [--worktree <dir>] [--snapshots | --no-snapshots] [--chain <chain-id>] [--force] [--expect <file|json>] [--expect-generation <n>] [--head-must-be <n>] [--expect-base <baseId> --expect-raw-sha256 <hex> [--expect-compact-sha256 <hex>]] [--mount-helper <path>] [--mount-helper-image-dir <dir>] [--mount-helper-slot-dir <dir>] [--into <dir>] [--image <path>] [--verify-base] [--storage <url>] [--base-storage <url>] [--credential-file <path>] [--base-credential-file <path>] [--encryption-key-file <path>] [--base-encryption-key-file <path>] [--json]
 
 Commands for a program that runs worktrees for others (a pool host), usually with a mount helper:
@@ -226,6 +227,8 @@ Examples:
   $ ${APP_NAME} snapshots host save --worktree <slot dir>/<slot>.root --turn <id> --head-must-be 0 --scan-secrets-file scan.json --json --json-events
   Restore a chain whose storage and base store are encrypted with separate keys, each in a 0600 file:
   $ ${APP_NAME} snapshots host restore --chain <chain-id> --into <slot dir>/<slot>.root --base-storage <url> --encryption-key-file storage.key --base-encryption-key-file base.key --json
+  Wake a virtual machine: write its memory image where the helper starts it from, then attach its disk:
+  $ ${APP_NAME} snapshots host restore --chain <chain-id> --attach-disk --image <image dir>/<imageId>.img --expect record.json --expect-generation <n> --memory-into <image dir>/<imageId>.memory --memory-encryption-key-file memory.key --json
 
 Host options (only these commands take them; the same commands without \`host\` refuse them):
   --mount-helper-image-dir <dir>  The mount helper's images folder: an image is <dir>/<imageId>.img. The helper is sent
@@ -243,12 +246,14 @@ Host options (only these commands take them; the same commands without \`host\` 
                         is exactly this one.
   --skip-unacknowledged  (restore, with --head-must-be) Restore an older --generation over that newer head: its
                         files become the next generation. Without it, restore refuses rather than replace the head.
-  --scan-secrets-file <path>  (save) A file listing values that must never be uploaded: JSON {"values": ["..."]};
-                        each value at least 8 bytes in every form scanned. On Linux and macOS it must be a regular
-                        file with mode 0600, owned by you, and not a link; on Windows only that it is a regular file
-                        is checked. Before uploading, save reads every changed part of the image and refuses with
-                        secret-in-diff if a listed value appears in UTF-8, UTF-16LE or UTF-16BE, as hex, or as
-                        base64 or base64url of any of those three; it never prints a value.
+  --scan-secrets-file <path>  (save) A file listing values that must never be uploaded in the disk's changes: JSON
+                        {"values": ["..."]}; each value at least 8 bytes in every form scanned. On Linux and macOS it
+                        must be a regular file with mode 0600, owned by you, and not a link; on Windows only that it is
+                        a regular file is checked. Before uploading, save reads every changed part of the disk image
+                        and refuses with secret-in-diff if a listed value appears in UTF-8, UTF-16LE or UTF-16BE, as
+                        hex, or as base64 or base64url of any of those three; it never prints a value. It scans the
+                        disk only: with --sleep, the machine's memory, which can hold these values, is uploaded
+                        unscanned, encrypted under the memory key.
   --json-events         (save) Print JSON lines: one {"type":"event","event":"checkpoint-captured",...} as soon as the
                         copy being saved exists, then one {"type":"result",...} with the report.
   --attach-disk         (restore, with a mount helper) Build the disk --image names in the helper's images folder,
@@ -256,7 +261,21 @@ Host options (only these commands take them; the same commands without \`host\` 
                         no --into, and --expect is required. Atomic keeps its record of the disk as the slot named
                         by the image ID, so save it with --worktree <slot dir>/<imageId>.root. The report's
                         "attachedDisk" says whether the machine resumes from a memory snapshot the helper also
-                        verified ("resumesFromMemory").
+                        verified ("resumesFromMemory"). With --memory-into, Atomic writes the memory image before it
+                        builds the disk, so the helper finds it when it attaches the disk.
+  --sleep               (save, Linux, with a mount helper) The virtual machine is going to sleep: ask the helper's
+                        checkpoint for its memory too, and save the three memory files the helper hands over as the
+                        memory image of the generation this save publishes, encrypted under
+                        --memory-encryption-key-file. Only the helper's last checkpoint before the machine sleeps
+                        is saved. The image is uploaded before the head moves; if it fails, nothing is published.
+                        The report's "memory" names its ID and key ID.
+  --memory-into <dir>   (restore) Write the memory image the restored generation names into <dir>, a new folder
+                        (mode 0700, files 0600), checked whole before the disk is touched. A generation without one,
+                        or with another than --memory-snapshot, refuses with memory-missing and changes nothing.
+  --memory-encryption-key-file <path>  (with --sleep or --memory-into) The memory image's own 32-byte key, read
+                        like the other key files; it can't be the storage's key.
+  --memory-snapshot <id>  (with --sleep) The image's ID, mem- and 32 hex digits; a new random one without it. (With
+                        --memory-into) The ID the restored generation must name.
   --encryption-key-file <path>  (publish, fetch, ensure, seed, init, save, restore, rollback) Encrypt and decrypt
                         snapshot storage with the 32-byte key in this file (client-side "aes-256-gcm").
   --base-encryption-key-file <path>  (the same commands, with a base store: --base-storage, another store than
@@ -365,6 +384,49 @@ function encryptionKeyFileLayer(
 	};
 }
 
+/**
+ * The memory image options of `host save` (`--sleep`) or `host restore` (`--memory-into <dir>`), refused unless the
+ * option and the key come together: a memory image is always encrypted under a key of its own.
+ */
+function memoryImageFlags(
+	command: string,
+	trigger: { readonly flag: "--sleep" | "--memory-into"; readonly given: boolean },
+	keyFile: string | undefined,
+	snapshotId: string | undefined,
+): { readonly keyFile: string; readonly snapshotId?: string } | undefined {
+	if (!trigger.given && keyFile === undefined && snapshotId === undefined) return undefined;
+	if (!trigger.given) {
+		const given = keyFile !== undefined ? "--memory-encryption-key-file" : "--memory-snapshot";
+		throw new SnapshotsUsageError(`${given} needs ${trigger.flag} on "${command}"`);
+	}
+	if (keyFile === undefined) {
+		throw new SnapshotsUsageError(
+			`${trigger.flag} needs --memory-encryption-key-file on "${command}": a memory image is always encrypted under a key of its own`,
+		);
+	}
+	if (snapshotId !== undefined && !MEMORY_SNAPSHOT_ID_PATTERN.test(snapshotId)) {
+		throw new SnapshotsUsageError(
+			`--memory-snapshot "${snapshotId}" isn't a memory image ID: it must be "mem-" and 32 lowercase hexadecimal digits`,
+		);
+	}
+	return { keyFile, ...(snapshotId !== undefined ? { snapshotId } : {}) };
+}
+
+/** The line a host save or restore prints about its memory image. */
+function memoryImageText(
+	done: "saved" | "restored",
+	memory: {
+		readonly snapshotId: string;
+		readonly keyId: string;
+		readonly storedBytes: number;
+		readonly files: readonly unknown[];
+	},
+	into?: string,
+): string {
+	const where = into !== undefined ? ` into ${into}` : "";
+	return `${done} memory image ${memory.snapshotId}${where} (${memory.files.length} files, ${formatBytesHuman(memory.storedBytes)} stored, key ID ${memory.keyId})`;
+}
+
 /** The commands that take the host options under `snapshots host`, and refuse them without it. */
 const HOST_OPTION_COMMANDS: ReadonlySet<string> = new Set(["init", "save", "restore", "rollback"]);
 
@@ -400,6 +462,10 @@ const HOST_ONLY_FLAGS: ReadonlySet<string> = new Set([
 	"--mount-helper-image-dir",
 	"--mount-helper-slot-dir",
 	"--attach-disk",
+	"--sleep",
+	"--memory-into",
+	"--memory-encryption-key-file",
+	"--memory-snapshot",
 ]);
 
 function stoppedError(signal: StopSignal): SnapshotError {
@@ -682,6 +748,8 @@ const PATH_VALUED_OPTIONS: ReadonlySet<string> = new Set([
 	"--scan-secrets-file",
 	"--encryption-key-file",
 	"--base-encryption-key-file",
+	"--memory-into",
+	"--memory-encryption-key-file",
 ]);
 
 /** A path option's value given in full from `ranIn`; `--expect` only when it names a file there, as it is read. */
@@ -2215,11 +2283,21 @@ async function runSnapshotsSubcommand(
 		let helperBaseId: string | undefined;
 		let headMustBe: number | undefined;
 		let onOverride: boolean | undefined;
+		let sleep = false;
+		let memoryKeyFile: string | undefined;
+		let memorySnapshot: string | undefined;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
 			else if (arg === "--json-events") jsonEvents = true;
-			else if (arg === "--snapshots") onOverride = true;
+			else if (arg === "--sleep") sleep = true;
+			else if (arg === "--memory-encryption-key-file") {
+				memoryKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--memory-snapshot") {
+				memorySnapshot = parseFlagValue(args, i, arg);
+				i += 1;
+			} else if (arg === "--snapshots") onOverride = true;
 			else if (arg === "--no-snapshots") onOverride = false;
 			else if (arg === "--head-must-be") {
 				headMustBe = parseCountValue(args, i, arg);
@@ -2282,6 +2360,7 @@ async function runSnapshotsSubcommand(
 			}
 		}
 
+		const memory = memoryImageFlags(named("save"), { flag: "--sleep", given: sleep }, memoryKeyFile, memorySnapshot);
 		if (force) {
 			errOut(
 				"--force detaches the worktree even if programs are using it; those programs lose their open files and fail their writes.",
@@ -2301,6 +2380,14 @@ async function runSnapshotsSubcommand(
 			env: context.env,
 			signal: context.signal,
 			...(scanSecretsFile !== undefined ? { scanSecretsFile } : {}),
+			...(memory !== undefined
+				? {
+						memory: {
+							keyFile: memory.keyFile,
+							...(memory.snapshotId !== undefined ? { snapshotId: memory.snapshotId } : {}),
+						},
+					}
+				: {}),
 			...(jsonEvents
 				? {
 						onEvent: (event: SnapshotSaveEvent) =>
@@ -2372,6 +2459,7 @@ async function runSnapshotsSubcommand(
 			out(
 				`saved ${report.snapshotId} on chain ${report.chain} generation ${report.generation}${engineNote}, ${formatBytesHuman(report.uploadedBytes)} uploaded; restore elsewhere with: ${APP_NAME} snapshots restore --chain ${report.chain} --into <empty-folder>`,
 			);
+			if (report.memory !== undefined) out(memoryImageText("saved", report.memory));
 			if (report.forcedWhileInUse?.length) {
 				errOut(
 					`--force detached the worktree while these programs used it; they lost their open files: ${report.forcedWhileInUse.join(", ")}.`,
@@ -2883,6 +2971,9 @@ async function runSnapshotsSubcommand(
 		let attachDisk = false;
 		let encryptionKeyFile: string | undefined;
 		let baseEncryptionKeyFile: string | undefined;
+		let memoryInto: string | undefined;
+		let memoryKeyFile: string | undefined;
+		let memorySnapshot: string | undefined;
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if ((arg === "--from-chain" || arg === "--new-chain") && context.hostVerb !== undefined) {
@@ -2945,6 +3036,15 @@ async function runSnapshotsSubcommand(
 				i += 1;
 			} else if (arg === "--base-encryption-key-file") {
 				baseEncryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--memory-into") {
+				memoryInto = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--memory-encryption-key-file") {
+				memoryKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
+				i += 1;
+			} else if (arg === "--memory-snapshot") {
+				memorySnapshot = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--head-must-be") {
 				headMustBe = parseCountValue(args, i, arg);
@@ -3043,6 +3143,12 @@ async function runSnapshotsSubcommand(
 				);
 			}
 		}
+		const memory = memoryImageFlags(
+			named("restore"),
+			{ flag: "--memory-into", given: memoryInto !== undefined },
+			memoryKeyFile,
+			memorySnapshot,
+		);
 		const report = await restoreSnapshotInternal({
 			cwd: context.cwd,
 			generation: generationNum,
@@ -3062,6 +3168,15 @@ async function runSnapshotsSubcommand(
 			...(skipUnacknowledged ? { skipUnacknowledged } : {}),
 			...(expectGeneration !== undefined ? { expectGeneration } : {}),
 			...(expectBase !== undefined ? { expectBase } : {}),
+			...(memory !== undefined
+				? {
+						memory: {
+							into: memoryInto!,
+							keyFile: memory.keyFile,
+							...(memory.snapshotId !== undefined ? { snapshotId: memory.snapshotId } : {}),
+						},
+					}
+				: {}),
 			cli: {
 				...(onOverride !== undefined ? { on: onOverride } : {}),
 				...(chainOverride !== undefined ? { chain: chainOverride } : {}),
@@ -3121,6 +3236,7 @@ async function runSnapshotsSubcommand(
 				out(
 					`Restored ${report.snapshotId} (chain ${report.chain}, generation ${report.generation}${skippedNote}, base ${report.baseId}) in ${formatDuration(report.ms)}: ${copied} and applied ${formatBytesHuman(report.bytes)} of changes.`,
 				);
+				if (report.memory !== undefined) out(memoryImageText("restored", report.memory, memoryInto));
 				if (report.attachedDisk !== undefined) {
 					out(attachedDiskText(imagePath, report.attachedDisk));
 					return 0;
@@ -3134,6 +3250,7 @@ async function runSnapshotsSubcommand(
 				return 0;
 			}
 			case "current": {
+				if (report.memory !== undefined) out(memoryImageText("restored", report.memory, memoryInto));
 				if (report.mountedAgain === undefined) {
 					out(`current ${report.snapshotId} (generation ${report.generation}, base ${report.baseId})`);
 					if (report.attachedDisk !== undefined) out(attachedDiskText(imagePath, report.attachedDisk));

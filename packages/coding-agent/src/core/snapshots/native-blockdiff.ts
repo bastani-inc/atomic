@@ -34,6 +34,7 @@ export interface NativeBlockdiffBinding {
 	secretScanFind(options: SecretScanOptions): Promise<SecretScanMatch | undefined | null>;
 	mountHelperRequest(options: MountHelperRequestOptions): Promise<MountHelperResponse>;
 	closeNativeFd(fd: number): void;
+	fileSystemTypeOfFd(fd: number): number;
 }
 
 const NATIVE_PACKAGE = "@bastani/atomic-natives";
@@ -51,7 +52,8 @@ export function loadNativeBlockdiff(): NativeBlockdiffBinding {
 		typeof binding.blockdiffVerifySegmentHashes !== "function" ||
 		typeof binding.secretScanFind !== "function" ||
 		typeof binding.mountHelperRequest !== "function" ||
-		typeof binding.closeNativeFd !== "function"
+		typeof binding.closeNativeFd !== "function" ||
+		typeof binding.fileSystemTypeOfFd !== "function"
 	) {
 		throw new Error("Atomic's native module does not export blockdiff bindings. Rebuild or reinstall Atomic.");
 	}

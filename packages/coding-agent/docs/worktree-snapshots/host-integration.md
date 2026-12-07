@@ -106,8 +106,8 @@ atomic snapshots host seed FILE_OR_BASE_ID [--storage URL] [--base-storage URL] 
 atomic snapshots host verify [--all] [--json]
 atomic snapshots host detach --image PATH [--mount-helper PATH] [--mount-helper-image-dir DIR] [--json]
 atomic snapshots host init --base BASE_ID [--worktree DIR] [--chain CHAIN_ID] [--image PATH] [--force] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
-atomic snapshots host save [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--new-chain] [--force] [--base BASE_ID] [--image PATH] [--base-image PATH] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--turn TURN_ID] [--helper-base-id HELPER_BASE_ID] [--head-must-be N] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--scan-secrets-file PATH] [--json] [--json-events]
-atomic snapshots host restore [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--generation N | --snapshot SNAPSHOT_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N [--skip-unacknowledged]] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR | --attach-disk] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
+atomic snapshots host save [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--new-chain] [--force] [--base BASE_ID] [--image PATH] [--base-image PATH] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--turn TURN_ID] [--helper-base-id HELPER_BASE_ID] [--head-must-be N] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--scan-secrets-file PATH] [--sleep --memory-encryption-key-file PATH [--memory-snapshot ID]] [--json] [--json-events]
+atomic snapshots host restore [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--generation N | --snapshot SNAPSHOT_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N [--skip-unacknowledged]] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR | --attach-disk] [--image PATH] [--verify-base] [--memory-into DIR --memory-encryption-key-file PATH [--memory-snapshot ID]] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
 atomic snapshots host rollback (--generation N | --snapshot SNAPSHOT_ID) [--worktree DIR] [--snapshots | --no-snapshots] [--chain CHAIN_ID] [--force] [--expect FILE_OR_JSON] [--expect-generation N] [--head-must-be N] [--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]] [--mount-helper PATH] [--mount-helper-image-dir DIR] [--mount-helper-slot-dir DIR] [--into DIR] [--image PATH] [--verify-base] [--storage URL] [--base-storage URL] [--credential-file PATH] [--base-credential-file PATH] [--encryption-key-file PATH] [--base-encryption-key-file PATH] [--json]
 ```
 
@@ -119,6 +119,7 @@ The placeholders not named in the steps above mean the following:
 - `FILE_OR_BASE_ID`: an image file to package as a base, or the ID of a base in storage.
 - `FILE_OR_JSON`: a file holding the helper's record, or the record itself.
 - `SNAPSHOT_ID`: the ID of one saved generation, as `atomic snapshots list --chain CHAIN_ID` shows it.
+- `ID`: a memory image ID (`--memory-snapshot`), `mem-` and 32 lowercase hexadecimal digits.
 - `N`: a generation number. `HEX`: a SHA-256 in hex. `PATH`, `DIR`, and `URL`: a file, a folder, and a storage URL.
 
 A relative `--expect` file, `--scan-secrets-file`, `--encryption-key-file`, `--base-encryption-key-file`, `--mount-helper-image-dir`, or `--mount-helper-slot-dir` is read from the folder you run the command in, even with `--worktree`, never from the worktree.
@@ -165,10 +166,12 @@ It works on Linux only, and only on ext4, XFS, btrfs, or tmpfs, for the output f
 | `--expect-generation N` | `init`, `restore`, `rollback` | The generation the record names. Any other generation refuses with `chain-conflict` before anything is mounted. `init` accepts only `0`. |
 | `--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]` | `init`, `restore`, `rollback` | Refuses with `wrong-base` before any image is made unless the base (for `restore` and `rollback`, the base of the generation restored) is exactly this one. |
 | `--turn TURN_ID`, `--helper-base-id HELPER_BASE_ID` | `save` | Go into the helper's `checkpoint`: your host's ID for the turn, and the base ID the helper knows the worktree's base by. |
-| `--scan-secrets-file PATH` | `save` | Refuses with `secret-in-diff` before any upload when a listed value appears in a changed part of the image, in any of the encodings in [Scan a save for secrets](#scan-a-save-for-secrets). See [Scan a save for secrets](#scan-a-save-for-secrets). |
+| `--scan-secrets-file PATH` | `save` | Refuses with `secret-in-diff` before any upload when a listed value appears in a changed part of the disk image, in any of the encodings in [Scan a save for secrets](#scan-a-save-for-secrets). It doesn't scan a sleep save's memory image. See [Scan a save for secrets](#scan-a-save-for-secrets). |
 | `--attach-disk` | `restore` | With a mount helper: builds the disk `--image` names and has the helper attach it to a virtual machine instead of mounting a slot. See [Attach a virtual machine's disk](#attach-a-virtual-machines-disk). |
 | `--encryption-key-file PATH` | `init`, `save`, `restore`, `rollback`, and `publish`, `fetch`, `ensure`, `seed` | Encrypts and decrypts with the 32-byte key in `PATH` (client-side `aes-256-gcm`). See [Pass encryption keys in files](#pass-encryption-keys-in-files). |
 | `--base-encryption-key-file PATH` | the same, with `--base-storage` | Encrypts and decrypts the base store's prepared bases with the base store's own 32-byte key in `PATH`; without it they use the `--encryption-key-file` key. See [Pass encryption keys in files](#pass-encryption-keys-in-files). |
+| `--sleep`, `--memory-encryption-key-file PATH`, `--memory-snapshot ID` | `save` (Linux, with a mount helper) | For a virtual machine that goes to sleep: also saves the memory files the helper's checkpoint hands over, as the memory image of the generation the save publishes. See [Save and restore a memory image](#save-and-restore-a-memory-image). |
+| `--memory-into DIR`, `--memory-encryption-key-file PATH`, `--memory-snapshot ID` | `restore` (Linux) | Writes the memory image the restored generation names into the new folder `DIR` before the restore touches the disk. See [Save and restore a memory image](#save-and-restore-a-memory-image). |
 | `--json-events` | `save` | Prints one `{"type":"event","event":"checkpoint-captured",...}` line once the copy being saved exists, then one `{"type":"result",...}` line, which is always the last. |
 | `--mount-helper-image-dir DIR`, `--mount-helper-slot-dir DIR` | `init`, `save`, `restore`, `rollback` | The helper's folders. See [Mount helper slots](#mount-helper-slots). |
 
@@ -196,6 +199,8 @@ Deleting the file that holds the value doesn't clear it: the file's bytes stay i
 
 A save with `--scan-secrets-file` that would also upload a new base refuses with `invalid-setting`, because the scan reads only what changed against the base.
 
+The scan reads the disk only. A sleep save (`--sleep`, see [Save and restore a memory image](#save-and-restore-a-memory-image)) also uploads the machine's memory, which Atomic doesn't scan and which can hold any of the listed values, since a running program may have them in memory. Atomic stores the memory image encrypted under its own key, so keep that key as safe as the values themselves.
+
 ### Attach a virtual machine's disk
 
 If your host runs worktrees in virtual machines, restore a generation into a virtual machine's disk image, which the mount helper attaches to the machine, instead of into a slot's folder. You need a mount helper that answers `attach-disk`, its images and slots folders, and the signed record it checks for the generation.
@@ -217,6 +222,7 @@ What the restore does:
 - Atomic keeps its record of the disk (its chain and generation) as the helper slot named by the image ID, without making or reading that slot's folder, so it needs `--mount-helper-slot-dir`. Atomic reads the settings once, where the command runs, and never from that slot's folder, so the helper it checks before anything happens is the one it asks to attach the disk.
 - To save the disk later, run `atomic snapshots host save --worktree HELPER_SLOT_DIR/IMAGE_ID.root --image HELPER_IMAGE_DIR/IMAGE_ID.img`.
 - The report (`--json`) carries `attachedDisk: { resumesFromMemory }`: whether the helper also verified a memory snapshot of the virtual machine, so it resumes its running programs rather than booting the disk.
+- With `--memory-into`, Atomic writes the memory image the generation names before it builds the disk, so a helper that starts the machine from that folder finds it when it attaches the disk. See [Save and restore a memory image](#save-and-restore-a-memory-image).
 
 ### Pass encryption keys in files
 
@@ -261,6 +267,81 @@ Pass keys one way only: a command given either flag and `ATOMIC_SNAPSHOTS_ENCRYP
 
 A base key that isn't the one the base store's bases were written with refuses with `invalid-setting`, naming both key IDs and `--base-encryption-key-file`. Leaving out `--base-encryption-key-file` for a base store that has a key of its own also refuses with `invalid-setting` naming that flag, since the base store then uses the `--encryption-key-file` key, or no key when the storage isn't encrypted. A restore that downloads the base refuses before anything is mounted.
 
+### Save and restore a memory image
+
+If your host runs worktrees in virtual machines, save a machine's memory with its disk as the machine goes to sleep, so the wake resumes its running programs. You need a Linux host, a mount helper that answers a sleep checkpoint, and a file holding the memory image's own key (see [Pass encryption keys in files](#pass-encryption-keys-in-files)). Without memory images, a wake boots the disk.
+
+1. As the machine goes to sleep, save the generation with `--sleep`:
+
+   ```bash
+   atomic snapshots host save --worktree HELPER_SLOT_DIR/SLOT.root --turn TURN_ID --head-must-be GENERATION --sleep --memory-encryption-key-file MEMORY_KEY_FILE --memory-snapshot MEMORY_ID --json
+   ```
+
+   Confirm that the output has `"saved": true` and `memory.snapshotId` equal to `MEMORY_ID`. Keep the output's `generation` (`SAVED_GENERATION` below) with `memory.snapshotId` and `memory.keyId`.
+
+2. At the wake, restore that generation against your host's signed record of it, and write its memory image into a new folder:
+
+   ```bash
+   atomic snapshots host restore --chain CHAIN_ID --into HELPER_SLOT_DIR/SLOT.root --expect SAVED_RECORD_FILE --expect-generation SAVED_GENERATION --memory-into MEMORY_DIR --memory-encryption-key-file MEMORY_KEY_FILE --memory-snapshot MEMORY_ID --json
+   ```
+
+   Confirm that the output has `"status": "restored"`, or `"status": "current"` when the slot already held that generation, with the same `memory.snapshotId`, and that `MEMORY_DIR` holds `memory-ranges`, `state.json`, and `config.json`.
+
+   If your mount helper attaches the disk to the virtual machine instead of mounting a slot (see [Attach a virtual machine's disk](#attach-a-virtual-machines-disk)), wake it with `--attach-disk` and `--image` instead of `--into`:
+
+   ```bash
+   atomic snapshots host restore --chain CHAIN_ID --attach-disk --image HELPER_IMAGE_DIR/IMAGE_ID.img --expect SAVED_RECORD_FILE --expect-generation SAVED_GENERATION --memory-into HELPER_IMAGE_DIR/IMAGE_ID.memory --memory-encryption-key-file MEMORY_KEY_FILE --memory-snapshot MEMORY_ID --json
+   ```
+
+   Atomic writes the memory image before it builds the disk, so the helper finds it when it attaches the disk. Confirm that the output has `"status": "restored"` or `"status": "current"`, the same `memory.snapshotId`, and `attachedDisk.resumesFromMemory` set to `true`. `IMAGE_ID` is the name your helper gave the virtual machine's disk image.
+
+Replace the following:
+
+- `GENERATION`: the chain head your host last saw, before the save.
+- `SAVED_GENERATION`: the `generation` the save in step 1 reported, one more than `GENERATION`.
+- `SAVED_RECORD_FILE`: a file holding the signed record your helper checks for `SAVED_GENERATION`.
+- `MEMORY_KEY_FILE`: the file holding the memory image's key.
+- `MEMORY_ID`: the image's ID, `mem-` and 32 lowercase hexadecimal digits. Leave `--memory-snapshot` out of the save to get a random one.
+- `MEMORY_DIR`: a folder that doesn't exist yet, in a folder that does. For a mount helper that starts the machine from `HELPER_IMAGE_DIR/IMAGE_ID.memory/`, use that folder.
+- The other placeholders: as in [Run the host steps from the CLI](#run-the-host-steps-from-the-cli).
+
+**What a sleep save checks:**
+
+- `--sleep` asks the mount helper's checkpoint for the machine's memory (`"sleep": true`). It needs a mount helper, and Atomic saves memory images on Linux only.
+- The helper's answer must carry exactly three memory files after the disk's copy, as read-only descriptors: `memory-ranges`, `state.json`, and `config.json`. Atomic refuses an answer with more descriptors than that and closes every descriptor. When the answer names its copy's handle, Atomic also asks the helper to release that copy.
+- The attestation in the answer must mark the checkpoint as the machine's last before it sleeps (`terminal: true` in its payload), so Atomic saves only that checkpoint's memory. It must also give each file's length (`memory`, `state`, and `config`, each `{ digest, bytes }`). Atomic reads the mark and the lengths from the attestation's payload, doesn't check its signature, and stores the attestation unchanged with the generation.
+- Before it reads a memory file, Atomic checks that the file is a regular file, has the length the attestation gives, and is on `tmpfs`, ext4, or XFS. Those file systems report which parts of a file hold data, so Atomic reads a memory file only where it holds data, and never its holes. It reads each file only through its descriptor, with positioned reads, and never by path. Anything else refuses with `io`, and the save publishes nothing.
+- Atomic uploads the image after the diff and before any disk object of the save. If the upload fails, the save fails and publishes nothing. A save with a memory image always publishes a new generation, even when the worktree didn't change.
+- `--scan-secrets-file` scans the disk only: Atomic doesn't scan the memory image, and a running machine's memory can hold any value the list names (see [Scan a save for secrets](#scan-a-save-for-secrets)).
+- The report (`--json`, and the result line with `--json-events`) carries `memory: { snapshotId, keyId, storedBytes, files: [{ name, bytes }] }`, and the generation's manifest names the image (`memory: { snapshotId, keyId }`). `keyId` identifies the key; Atomic never prints the key itself.
+
+**What a restore with `--memory-into` checks:**
+
+- The restore reads the image the restored generation names and checks every object of it before it touches the disk. Atomic restores memory images on Linux only.
+- The folder `MEMORY_DIR` goes in must exist and be one no other account can change or swap out, checked as the snapshot state folders are. Otherwise the restore refuses with `state-folder-not-private`.
+- The restore makes `MEMORY_DIR` with mode `0700`, and refuses one that exists. It creates each file through the folder it made, never through its path, with mode `0600`, at its exact length, and with its holes left as holes. If `MEMORY_DIR` names another folder by the end, the restore removes what it wrote and refuses with `io`.
+- The restore refuses, and changes nothing on the disk, in these cases:
+  - `memory-missing`: the generation names no memory image, or another one than `--memory-snapshot`, or the image was dropped.
+  - `invalid-setting`: the key isn't the one the generation names for the image. The message names both key IDs.
+  - `corrupt`: an object is missing or altered, was moved from another name, or was saved with another generation than the one restored.
+
+  Restore again without the memory options to boot the disk alone.
+- If the restore moves on to a newer generation because the objects of the one it started with were removed, it keeps the memory it already wrote only for the same image, under the same key, for the same chain, generation, and disk snapshot. Otherwise it removes that memory and writes the image the newer generation names.
+- If the restore of the disk fails after the memory image was written, the restore removes the memory folder, but only while its path still names the folder the restore made.
+- A rollback or fork makes a generation that names no memory image: an image belongs to the generation it was saved with.
+
+**The key:** `--memory-encryption-key-file` holds the image's own 32-byte key, and Atomic reads it like the other key files (see [Pass encryption keys in files](#pass-encryption-keys-in-files)). It can't be the storage's key, and a command refuses it next to `ATOMIC_SNAPSHOTS_ENCRYPTION_KEY`. Atomic encrypts each object with AES-256-GCM under a key derived from it with HKDF-SHA256 (label "atomic memory image contents v1"), with a fresh random nonce. The object's authenticated data binds the key ID (label "atomic memory image key id v1", 8 bytes), the object's full name, and the SHA-256 of its contents, so no one can read an object under another key or move it to another name. Only the image's encrypted manifest keeps the SHA-256 of its contents.
+
+**In storage:** an image is `memory/MEMORY_ID/manifest.json` and `memory/MEMORY_ID/chunks/000000`, `000001`, and so on, next to the disk chain. The chunks hold each file's data, compressed and encrypted, 8 MiB each before compression. A save writes nothing else, an image shares nothing with another image or with the disk chain, and `atomic snapshots collect` never reads or deletes it. To drop an image, delete every object whose name starts with `memory/MEMORY_ID/` (with the slash): that removes all of it and nothing else. Removing a chain doesn't remove its generations' memory images either: delete their prefixes the same way.
+
+What these rules guarantee:
+
+- A memory image's bytes come only from the descriptors of the helper's last checkpoint before the machine sleeps.
+- A memory image's objects can be read only with the key it was saved with.
+- Deleting `memory/MEMORY_ID/` removes every object of that image and no object of any other image or of the disk chain.
+- A restore writes a memory image only for the generation it restores, only after every object of it checked out, and before anything of the disk changes.
+- A save whose memory image can't be stored moves no chain head.
+
 ### Mount helper slots
 
 `--mount-helper-image-dir DIR` and `--mount-helper-slot-dir DIR` (or `snapshots.mountHelperImageDir` and `snapshots.mountHelperSlotDir`) name the helper's folders. With a mount helper:
@@ -288,6 +369,7 @@ The following table maps each host command to the TypeScript SDK function that d
 | Detach one image through the mount helper | `host detach --image PATH --mount-helper PATH` | None (CLI) | None (CLI) |
 | Keep, publish, or release a mount helper's copy of a base | `host checkpoint\|publish\|release` | None (CLI) | None (CLI) |
 | Fetch the base a host expects | `host fetch BASE_ID --expect-raw-sha256 HEX --output PATH` | None (CLI) | None (CLI) |
+| Save or restore a virtual machine's memory with a generation | `host save --sleep`, `host restore --memory-into DIR` | None (CLI) | None (CLI) |
 | Start, save, restore, or roll back with host checks | `host init\|save\|restore\|rollback` | `initSnapshotWorktree`, `restoreSnapshot`, and `rollbackSnapshot` with `expect`, `expectGeneration`, `headMustBe`, and `expectBase`; `saveSnapshot` with `headMustBe`, `scanSecretsFile`, and `onEvent` | None (CLI) |
 
 ## Run the host steps from the SDK
