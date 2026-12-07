@@ -738,7 +738,7 @@ You can test cloud snapshot storage locally without a cloud account by running A
     unzip awscliv2.zip && sudo ./aws/install
     ```
 
-    On Linux you can run the AWS CLI from its container image instead of installing it: replace the `aws s3 mb` line below with:
+    On Linux you can run the AWS CLI from its container image instead of installing it: replace the `aws s3 mb` line in the following block with:
 
     ```bash
     docker run --rm --network host -e AWS_ACCESS_KEY_ID=minioadmin -e AWS_SECRET_ACCESS_KEY=minioadmin \
