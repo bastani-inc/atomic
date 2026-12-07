@@ -8,15 +8,15 @@ import { runSnapshotsCommand } from "../../packages/coding-agent/src/cli/snapsho
 const CLI_DOCS = join(import.meta.dirname, "../../packages/coding-agent/docs/reference/cli.md");
 const HOST_DOCS = join(import.meta.dirname, "../../packages/coding-agent/docs/worktree-snapshots/host-integration.md");
 
-/** The `--snapshots-<name>` spellings `atomic` sessions use, and the option each one stands for. */
-const ALIASES: Readonly<Record<string, string>> = {
-	"--snapshots-storage": "--storage",
-	"--snapshots-base-storage": "--base-storage",
-	"--snapshots-chain": "--chain",
-	"--snapshots-credential-file": "--credential-file",
-	"--snapshots-base-credential-file": "--base-credential-file",
-	"--snapshots-mount-helper": "--mount-helper",
-};
+/** Second spellings of `atomic snapshots` options that the commands refuse: each option has one name. */
+const SECOND_SPELLINGS: readonly string[] = [
+	"--snapshots-storage",
+	"--snapshots-base-storage",
+	"--snapshots-chain",
+	"--snapshots-credential-file",
+	"--snapshots-base-credential-file",
+	"--snapshots-mount-helper",
+];
 
 /** The words before the first option of a usage line, and the positional argument a test passes there. */
 const POSITIONAL: Readonly<Record<string, readonly string[]>> = {
@@ -108,18 +108,16 @@ describe.each(SURFACES)("$name --help, the parser and its reference page agree",
 		}
 	});
 
-	it("each command accepts exactly the options its --help line lists, and their --snapshots-<name> spellings", async () => {
+	it("each command accepts exactly the options its --help line lists, and refuses a second --snapshots-<name> spelling", async () => {
 		const everyOption = new Map<string, boolean>();
 		for (const line of help.values())
 			for (const [option, takesValue] of line.options) everyOption.set(option, takesValue);
-		for (const [alias, option] of Object.entries(ALIASES)) everyOption.set(alias, everyOption.get(option)!);
+		for (const spelling of SECOND_SPELLINGS) everyOption.set(spelling, true);
 
 		for (const [command, line] of help) {
 			const prefix = [...surface.words, ...command.split(" "), ...(POSITIONAL[command] ?? [])];
 			for (const [option, takesValue] of everyOption) {
-				// `remove` is newer than the --snapshots-<name> spellings, which are on their way out: it takes only the plain names.
-				const listed =
-					line.options.get(option) ?? (command === "remove" ? undefined : line.options.get(ALIASES[option] ?? ""));
+				const listed = line.options.get(option);
 				const args = [
 					...prefix,
 					option,
@@ -136,16 +134,14 @@ describe.each(SURFACES)("$name --help, the parser and its reference page agree",
 		}
 	});
 
-	it("--help names every exit status, and the user help the --snapshots-<name> spellings", async () => {
+	it("--help names every exit status, and no second --snapshots-<name> spelling", async () => {
 		const text = (await run([...surface.words, "--help"])).stdout;
+		for (const spelling of SECOND_SPELLINGS) assert.ok(!text.includes(spelling), spelling);
+		assert.doesNotMatch(text, /--snapshots-<name>/u);
 		if (surface.words.length > 0) {
 			assert.match(text, /Exit status: 0 done, 1 failed, 2 usage mistake/u);
 			return;
 		}
-		for (const alias of Object.keys(ALIASES)) {
-			assert.ok(text.includes(alias.replace("--snapshots-", "--")), alias);
-		}
-		assert.match(text, /--snapshots-<name>/u);
 		assert.match(text, /\nExit codes:\n {2}0 {2}Done, a dry run included\.\n {2}1 {2}Failed/u);
 		assert.match(text, /\n {2}2 {2}Usage mistake[^\n]*\n {2}3 {2}collect deleted nothing/u);
 	});

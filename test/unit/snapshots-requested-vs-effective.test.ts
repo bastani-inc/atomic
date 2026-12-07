@@ -1021,7 +1021,7 @@ describe("opening and restoring when the storage or the local image says no", ()
 		const ws = newWorkspace("atomic-restore-credentials-");
 		const missing = join(ws.root, "missing-credential.json");
 		const env = { ATOMIC_SNAPSHOTS: "1" };
-		for (const flag of ["--credential-file", "--snapshots-credential-file"]) {
+		for (const flag of ["--credential-file"]) {
 			const text = await cli(
 				ws,
 				["restore", "--chain", "c1", "--storage", "az://acct/container/prefix", flag, missing],

@@ -3,7 +3,7 @@
  *
  * Supports two host-controlled delivery channels:
  * - A JSON credential file rewritten atomically by the host (`ATOMIC_SNAPSHOTS_CREDENTIAL_FILE`
- *   or `--snapshots-credential-file`). Every request checks the file with one `stat`: a replaced file
+ *   or `--credential-file` on an `atomic snapshots` command). Every request checks the file with one `stat`: a replaced file
  *   is read again at once. The file is also re-read within 5 minutes of `expiresAt` and once after an
  *   expired/invalid 401/403 response. Requests already sent keep the credential they started with.
  *   - Missing file (`ENOENT`) -> `credentials-missing` on the next request (non-retryable; host withdrew access).
@@ -472,7 +472,7 @@ export class HostCredentialManager {
 				code: "credentials-missing",
 				storageUrl: this.storageUrl,
 				summary: "No host snapshot credential source is configured",
-				hint: "Set ATOMIC_SNAPSHOTS_CREDENTIAL_FILE / --snapshots-credential-file or provide a credential callback.",
+				hint: "Set ATOMIC_SNAPSHOTS_CREDENTIAL_FILE (or --credential-file on an atomic snapshots command) or provide a credential callback.",
 				retryable: false,
 			});
 		}

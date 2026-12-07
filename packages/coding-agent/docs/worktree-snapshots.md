@@ -90,8 +90,7 @@ In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure sto
     3. Optional: Override settings for one run without editing `settings.json`, or turn snapshots off later:
 
        ```bash
-       atomic --snapshots \
-         --snapshots-storage s3://BUCKET_NAME/atomic-snapshots
+       ATOMIC_SNAPSHOTS_STORAGE=s3://BUCKET_NAME/atomic-snapshots atomic --snapshots
        atomic --no-snapshots
        atomic snapshots off
        ```
@@ -147,7 +146,7 @@ In the following copy-paste examples, replace `ACCOUNT_NAME` with your Azure sto
   </Tab>
 </Tabs>
 
-To share read-only prepared bases across many workspaces or tenants, point `snapshots.baseStorage` (`ATOMIC_SNAPSHOTS_BASE_STORAGE` or `--snapshots-base-storage`) at a shared read-only base store so each per-session prefix stores only diffs.
+To share read-only prepared bases across many workspaces or tenants, point `snapshots.baseStorage` (`ATOMIC_SNAPSHOTS_BASE_STORAGE`, or `--base-storage` on an `atomic snapshots` command) at a shared read-only base store so each per-session prefix stores only diffs.
 
 ## Save, restore, roll back, and fork
 

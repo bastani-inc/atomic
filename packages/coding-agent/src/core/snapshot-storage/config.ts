@@ -373,7 +373,7 @@ function assertNoInlineSecretsInSettingsLayer(
 				summary: `Credentials or credential file paths ("snapshots.${key}") must not be stored in settings.json`,
 				hint:
 					"Use your cloud's standard credential chain (DefaultAzureCredential, AWS credentials/profile/IMDS, or Google ADC), " +
-					`or pass host-rotated credentials via ATOMIC_SNAPSHOTS_CREDENTIAL_FILE / --snapshots-credential-file. See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
+					`or pass host-rotated credentials via ATOMIC_SNAPSHOTS_CREDENTIAL_FILE (or --credential-file on an atomic snapshots command). See ${SNAPSHOT_CLOUD_STORAGE_DOCS_URL}`,
 			});
 		}
 	}

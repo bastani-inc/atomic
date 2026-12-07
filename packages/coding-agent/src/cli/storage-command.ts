@@ -222,19 +222,6 @@ export function parseStorageCommand(args: readonly string[]): StorageCommand {
 	if (command === undefined || command === "help" || args.includes("--help") || args.includes("-h")) {
 		return { kind: "help" };
 	}
-	if (command === "move-snapshot-chunks") {
-		throw new StorageCommandError(
-			`"${APP_NAME} storage move-snapshot-chunks" was removed in 0.11.0: worktree snapshots are no longer kept in the session database, and the snapshot data an older Atomic left there is cleared automatically. To keep worktree snapshots, set snapshot storage with "${APP_NAME} snapshots on --storage <url>".`,
-		);
-	}
-	if (
-		command === "migrate" &&
-		rest.some((arg) => arg === "--snapshot-cleanup" || arg.startsWith("--snapshot-cleanup="))
-	) {
-		throw new StorageCommandError(
-			`"--snapshot-cleanup" was removed in 0.11.0: the snapshot data an older Atomic left in the database is cleared automatically after a session's first prompt, so there is nothing to turn on. Run "${APP_NAME} storage migrate" without it.`,
-		);
-	}
 	const positional: string[] = [];
 	const values = new Map<string, string>();
 	let json = false;

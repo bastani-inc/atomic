@@ -42,19 +42,6 @@ export function buildInteractiveEngineArgs(
 		args.push(flag, flag === "--storage-file" ? resolvePath(value) : value);
 	}
 	if (parsed.snapshotsEnabled !== undefined) args.push(parsed.snapshotsEnabled ? "--snapshots" : "--no-snapshots");
-	appendValue(args, "--snapshots-storage", parsed.snapshotsStorage);
-	appendValue(
-		args,
-		"--snapshots-credential-file",
-		parsed.snapshotsCredentialFile === undefined ? undefined : resolvePath(parsed.snapshotsCredentialFile),
-	);
-	appendValue(args, "--snapshots-base-storage", parsed.snapshotsBaseStorage);
-	appendValue(
-		args,
-		"--snapshots-base-credential-file",
-		parsed.snapshotsBaseCredentialFile === undefined ? undefined : resolvePath(parsed.snapshotsBaseCredentialFile),
-	);
-	appendValue(args, "--snapshots-chain", parsed.snapshotsChain);
 	appendValue(args, "--provider", parsed.provider);
 	appendValue(args, "--model", parsed.model);
 	appendValue(args, "--thinking", parsed.thinking);

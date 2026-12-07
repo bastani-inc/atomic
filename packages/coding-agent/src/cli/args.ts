@@ -54,11 +54,6 @@ export interface Args {
 	sessionPrefix?: string;
 	storage?: StorageFlagArgument;
 	snapshotsEnabled?: boolean;
-	snapshotsStorage?: string;
-	snapshotsCredentialFile?: string;
-	snapshotsBaseStorage?: string;
-	snapshotsBaseCredentialFile?: string;
-	snapshotsChain?: string;
 	models?: string[];
 	/** `--fallback-models`: the only models this run may fall back to, in order. */
 	fallbackModels?: string[];
@@ -126,6 +121,18 @@ export function argumentStarts(args: string[]): number[] {
 	}
 	return starts;
 }
+
+/**
+ * Per-run snapshot flags that `atomic` no longer takes, and the variable that sets the same thing for one run. They took
+ * a value, often a file path, so the value after one is refused with the flag, never read as a prompt or an `@file`.
+ */
+const SNAPSHOT_VALUE_FLAGS_FOR_VARIABLES: ReadonlyMap<string, string> = new Map([
+	["--snapshots-storage", "ATOMIC_SNAPSHOTS_STORAGE"],
+	["--snapshots-credential-file", "ATOMIC_SNAPSHOTS_CREDENTIAL_FILE"],
+	["--snapshots-base-storage", "ATOMIC_SNAPSHOTS_BASE_STORAGE"],
+	["--snapshots-base-credential-file", "ATOMIC_SNAPSHOTS_BASE_CREDENTIAL_FILE"],
+	["--snapshots-chain", "ATOMIC_SNAPSHOTS_CHAIN"],
+]);
 
 function parseArgumentList(args: string[], starts: number[]): Args {
 	const result: Args = {
@@ -219,51 +226,14 @@ function parseArgumentList(args: string[], starts: number[]): Args {
 			result.snapshotsEnabled = true;
 		} else if (arg === "--no-snapshots") {
 			result.snapshotsEnabled = false;
-		} else if (arg === "--snapshots-storage") {
-			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
-				result.diagnostics.push({
-					type: "error",
-					message: "--snapshots-storage requires a storage URL (az://, s3://, gs://, or file://)",
-				});
-				continue;
-			}
-			result.snapshotsStorage = args[++i];
-		} else if (arg === "--snapshots-credential-file") {
-			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
-				result.diagnostics.push({
-					type: "error",
-					message: "--snapshots-credential-file requires a path to a JSON credential file",
-				});
-				continue;
-			}
-			result.snapshotsCredentialFile = args[++i];
-		} else if (arg === "--snapshots-base-storage") {
-			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
-				result.diagnostics.push({
-					type: "error",
-					message: "--snapshots-base-storage requires a storage URL (az://, s3://, gs://, or file://)",
-				});
-				continue;
-			}
-			result.snapshotsBaseStorage = args[++i];
-		} else if (arg === "--snapshots-base-credential-file") {
-			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
-				result.diagnostics.push({
-					type: "error",
-					message: "--snapshots-base-credential-file requires a path to a JSON credential file",
-				});
-				continue;
-			}
-			result.snapshotsBaseCredentialFile = args[++i];
-		} else if (arg === "--snapshots-chain") {
-			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
-				result.diagnostics.push({
-					type: "error",
-					message: "--snapshots-chain requires a chain identifier",
-				});
-				continue;
-			}
-			result.snapshotsChain = args[++i];
+		} else if (SNAPSHOT_VALUE_FLAGS_FOR_VARIABLES.has(arg.split("=", 1)[0]!)) {
+			const flag = arg.split("=", 1)[0]!;
+			const next = args[i + 1];
+			if (!arg.includes("=") && next !== undefined && !next.startsWith("-")) i++;
+			result.diagnostics.push({
+				type: "error",
+				message: `Unknown option: ${flag}. To set it for one run, set ${SNAPSHOT_VALUE_FLAGS_FOR_VARIABLES.get(flag)} instead.`,
+			});
 		} else if (arg === "--models" && i + 1 < args.length) {
 			result.models = args[++i]
 				.split(",")
@@ -487,13 +457,6 @@ ${chalk.bold("Options:")}
   --storage-file <path>          Read the --storage selection from a JSON file
   --snapshots                    Turn worktree snapshots on for this run (nothing is saved without snapshot storage)
   --no-snapshots                 Turn worktree snapshots off for this run
-  --snapshots-storage <url>      Snapshot storage URL (az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, file://)
-  --snapshots-credential-file <path>
-                                 Host-rotated JSON credential file for prefix-scoped snapshot storage access
-  --snapshots-base-storage <url> Separate snapshot storage URL for shared prepared bases
-  --snapshots-base-credential-file <path>
-                                 Credential file for --snapshots-base-storage
-  --snapshots-chain <chain-id>   Snapshot chain ID for worktrees shared across multiple sessions
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for ctrl+p cycling
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching
