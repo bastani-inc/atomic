@@ -33,6 +33,8 @@ import {
 	type SnapshotObjectStore,
 } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
+	baseCacheDirForStore,
+	cachedBaseImagePath,
 	checkpointSnapshotBase,
 	fetchSnapshotBase,
 	isSnapshotError,
@@ -952,6 +954,48 @@ describe("fetching the base a host expects", () => {
 		servers.push(server);
 		await new Promise<void>((resolve) => server.listen(path, () => resolve()));
 	}
+
+	test.skipIf(!canPlaceFetchedBase)(
+		"refuses an output in the base cache folder, by its path or through a link, before it downloads anything",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-host-fetch-");
+			const { base, store } = await published(sandbox);
+			const cache = realpathSync(sandbox.root);
+			const baseCacheDir = join(cache, "base-cache");
+			mkdirSync(baseCacheDir, { mode: 0o700 });
+			const fetchInto = (output: string) =>
+				fetchSnapshotBase({
+					snapshots: { storage: sandbox.storeUrl, baseCacheDir },
+					agentDir: sandbox.agentDir,
+					env: {},
+					output,
+					expected: { baseId: base.baseId, rawSha256: base.rawSha256 },
+				});
+			// The very file the base cache keeps this base in, and a folder outside that links into the cache.
+			const ownCacheFile = cachedBaseImagePath(
+				baseCacheDirForStore(baseCacheDir, store.url),
+				base.rawSha256,
+				base.imageFormat,
+			);
+			const alias = join(cache, "alias");
+			symlinkSync(baseCacheDir, alias);
+			for (const [output, placed] of [
+				[ownCacheFile, ownCacheFile],
+				[join(alias, "b.img"), join(baseCacheDir, "b.img")],
+			]) {
+				await assert.rejects(
+					fetchInto(output),
+					(error) =>
+						isSnapshotError(error) &&
+						error.code === "invalid-setting" &&
+						error.retryable === false &&
+						error.message ===
+							`"${placed}" is in the base cache folder "${baseCacheDir}", where Atomic keeps and replaces its own copies of bases, so Atomic won't place a fetched base there. Choose an output outside it.`,
+				);
+			}
+			assert.deepEqual(readdirSync(baseCacheDir), []);
+		},
+	);
 
 	test.skipIf(!canPlaceFetchedBase)(
 		"a socket at the output, there from the start or put there while a fetch downloads, is refused and kept",

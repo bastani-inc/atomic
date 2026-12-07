@@ -22,7 +22,7 @@ import {
 	stat,
 	statfs,
 } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
 	openSnapshotObjectStore,
 	type ResolvedSnapshotStorageConfig,
@@ -291,6 +291,7 @@ export async function fetchSnapshotBase(
 }> {
 	const config = await hostConfig(options);
 	const output = resolve(options.output);
+	refuseOutputInBaseCache(output, resolve(config.baseCacheDir));
 	const store = await openBaseStore(config, options.env);
 	try {
 		const base = await loadBaseRefFromStore(store, options.expected.baseId, options.signal);
@@ -304,6 +305,12 @@ export async function fetchSnapshotBase(
 			});
 		}
 		const placed = await ownerOnlyOutputPath(output);
+		// The folders of `output` are real now, so a link among them can't hide that it leads into the base cache.
+		const realBaseCacheDir = await realpath(config.baseCacheDir).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return undefined;
+			throw error;
+		});
+		if (realBaseCacheDir !== undefined) refuseOutputInBaseCache(placed, realBaseCacheDir);
 		if (await holdsExactReadOnlyBase(placed, base, options.signal)) {
 			return { base, path: placed, cacheHit: true, alreadyPresent: true };
 		}
@@ -318,6 +325,22 @@ export async function fetchSnapshotBase(
 	} finally {
 		await store.close();
 	}
+}
+
+/**
+ * Refuses an output in the base cache folder. Atomic writes and replaces its own copies of bases there, so it couldn't
+ * vouch that a base it placed there is the file it checked, or that it wrote over nothing.
+ */
+function refuseOutputInBaseCache(output: string, baseCacheDir: string): void {
+	const inside = relative(baseCacheDir, output);
+	if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return;
+	throw new SnapshotError({
+		code: "invalid-setting",
+		message:
+			`"${output}" is in the base cache folder "${baseCacheDir}", where Atomic keeps and replaces its own copies of ` +
+			"bases, so Atomic won't place a fetched base there. Choose an output outside it.",
+		retryable: false,
+	});
 }
 
 function notThisBase(output: string, base: Pick<BlockdiffImageBaseRef, "baseId">): SnapshotError {
