@@ -30,8 +30,11 @@ type StoredEntry = ReturnType<typeof storedEntry>;
 interface TrimPlace {
 	readonly tables: Tables;
 	readonly dialect: StorageDialect;
-	readonly forks: boolean;
-	readonly markers: boolean;
+	/**
+	 * The revision each session should hold for a confirmed trim to go on in it: the preview's, then each one this trim
+	 * wrote, also when it trimmed a session whose entries the session's fork reads. Empty without a preview.
+	 */
+	readonly expected: Map<string, string>;
 	/** The table of the history search index's coverage: the index exists once it does. */
 	readonly searchState: string;
 	readonly prefix: string;
@@ -87,8 +90,9 @@ export function toolOutputTrimStep(
 		const place: TrimPlace = {
 			tables,
 			dialect: dialectOf(database),
-			forks: await tableExists(database, tables.forkSegments),
-			markers: await tableExists(database, tables.open),
+			expected: new Map(
+				[...(options.only ?? new Map<string, { revision: string }>())].map(([id, { revision }]) => [id, revision]),
+			),
 			searchState: searchTables.state,
 			prefix: context.prefix,
 			searchIndex: undefined,
@@ -139,8 +143,10 @@ async function tableExists(executor: SqliteExecutor, table: string): Promise<boo
  * table of open sessions can't tell, so every session in it counts as in use.
  */
 async function readInUse(tx: SqliteExecutor, place: TrimPlace, sessionId: string): Promise<boolean> {
-	const { tables, forks } = place;
-	if (!place.markers) return true;
+	const { tables } = place;
+	// Read in the transaction: a store's open can add these tables, and a fork, at any time.
+	if (!(await tableExists(tx, tables.open))) return true;
+	const forks = await tableExists(tx, tables.forkSegments);
 	const readers = forks
 		? `SELECT ? AS id UNION SELECT session_id FROM ${tables.forkSegments} WHERE source_id = ?`
 		: "SELECT ? AS id";
@@ -199,30 +205,32 @@ async function trimSession(
 	let afterSeq = 0;
 	let results = 0;
 	let bytesFreed = 0;
-	// The revision the session should hold: the preview's, then the one each batch of this trim gave it.
-	let expected = only?.revision;
 	for (;;) {
 		await openSearchIndexIfMade(database, place);
 		const done = await database.transaction(async (tx) => {
 			if (await readInUse(tx, place, sessionId)) return "in use" as const;
 			// An index made since the check above needs opening first: this batch waits for it.
 			if (place.searchIndex === undefined && (await tableExists(tx, place.searchState))) return "index" as const;
-			return await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, true, only, undefined, expected);
+			return await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, true, only, undefined);
 		});
 		if (done === "in use") return { results, bytesFreed, inUse: true };
 		if (done === "index") continue;
 		results += done.results;
 		bytesFreed += done.bytesFreed;
-		if (done.revision !== undefined) expected = done.revision;
 		if (done.throughSeq === undefined) return { results, bytesFreed, inUse: false };
 		afterSeq = done.throughSeq;
 	}
 }
 
-/** Opens the store's history search index, if it has one now and the step hasn't opened it yet. */
+/**
+ * Opens the store's history search index, if it has one now and the step hasn't opened it yet. An index that exists but
+ * can't be opened stops the trim: trimming without dropping it would leave it wrong.
+ */
 async function openSearchIndexIfMade(database: SqliteDatabase, place: TrimPlace): Promise<void> {
 	if (place.searchIndex !== undefined || !(await tableExists(database, place.searchState))) return;
 	place.searchIndex = await SqlSessionSearchIndex.open(database, place.tables, place.prefix);
+	if (place.searchIndex === undefined)
+		throw new Error("This store's history search index can't be opened, so nothing more was trimmed.");
 }
 
 /** The bytes `stored` takes in the entries and entry chunks tables. */
@@ -244,7 +252,6 @@ async function trimBatch(
 	write: boolean,
 	only: { readonly revision: string; readonly seqs: ReadonlySet<number> } | undefined,
 	counted: { revision: string; readonly seqs: Set<number> } | undefined,
-	expected?: string,
 ): Promise<{
 	readonly results: number;
 	readonly bytesFreed: number;
@@ -257,7 +264,7 @@ async function trimBatch(
 	const revision = (
 		await tx.get<SqliteRow & { revision: string }>(`SELECT revision FROM ${tables.sessions} WHERE id = ?`, sessionId)
 	)?.revision;
-	if (revision === undefined || (expected !== undefined && revision !== expected))
+	if (revision === undefined || (only !== undefined && revision !== place.expected.get(sessionId)))
 		return { results: 0, bytesFreed: 0 };
 	if (counted !== undefined) counted.revision = revision;
 	// An inline entry that can't hold a text long enough to trim, or isn't a tool result, is never read: its UTF-8 bytes
@@ -306,7 +313,7 @@ async function trimBatch(
 	// write gives it: an indexer that read their entries before this trim names the old revision when it writes, and is
 	// refused. Their history search index goes too, in the same transaction, so searches read them until the catch-up
 	// indexes them again, and find what they now hold.
-	const readers = place.forks
+	const readers = (await tableExists(tx, tables.forkSegments))
 		? await tx.all<SqliteRow & { session_id: string }>(
 				`SELECT DISTINCT session_id FROM ${tables.forkSegments} WHERE source_id = ? AND session_id <> ?`,
 				sessionId,
@@ -316,11 +323,13 @@ async function trimBatch(
 	const written = newRevision();
 	for (const id of [sessionId, ...readers.map((row) => row.session_id)]) {
 		await place.searchIndex?.forget(tx, id);
-		await tx.run(
-			`UPDATE ${tables.sessions} SET revision = ? WHERE id = ?`,
-			id === sessionId ? written : newRevision(),
-			id,
-		);
+		const next = id === sessionId ? written : newRevision();
+		const before = (
+			await tx.get<SqliteRow & { revision: string }>(`SELECT revision FROM ${tables.sessions} WHERE id = ?`, id)
+		)?.revision;
+		await tx.run(`UPDATE ${tables.sessions} SET revision = ? WHERE id = ?`, next, id);
+		// A session this trim expected to find as it was: it still is, but for this write.
+		if (before !== undefined && place.expected.get(id) === before) place.expected.set(id, next);
 	}
 	return {
 		results,

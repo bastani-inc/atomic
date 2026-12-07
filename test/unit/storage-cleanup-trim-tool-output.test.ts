@@ -356,6 +356,26 @@ describe("atomic storage cleanup --trim-tool-output", () => {
 		});
 	});
 
+	test("trims a fork's own results it showed, after trimming the session whose entries the fork shares", async () => {
+		await withStore(async (store) => {
+			await saveSession(store, "parent");
+			const head = await store.readEntrySizes("parent", 1, 0);
+			await store.createFork(
+				{ id: "zfork", version: 4, createdAt: OLD, cwd: "/repo" },
+				completeSessionForkStream("parent", head.epoch, 5),
+				{ store, sessionId: "parent", epoch: head.epoch, hashes: [], receipts: new Map() },
+			);
+			await store.append("zfork", [toolResult("zfork-own", "parent-recent", OLD, output(60_000))], { expectSeq: 5 });
+		});
+		const result = await cleanup(["--trim-tool-output", "90", "--json"], async () => true);
+		assert.equal(result.code, 0, result.err);
+		assert.deepEqual(result.asked, ["Trim 3 tool results? This can't be undone."]);
+		assert.equal((JSON.parse(result.out) as { trimmedToolOutput: { results: number } }).trimmedToolOutput.results, 3);
+		await withStore(async (store) => {
+			assert.match(textOf((await store.load("zfork")).entries.find((entry) => entry.id === "zfork-own")!), NOTE);
+		});
+	});
+
 	test("leaves a fork that shares a trimmed session's entries finding the trimmed text too", async () => {
 		await withStore(async (store) => {
 			await saveSession(store, "parent");
