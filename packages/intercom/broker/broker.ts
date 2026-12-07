@@ -96,6 +96,7 @@ import {
   type RestoredEndedQueues,
   shouldHoldSendForEndedQueueRestore,
 } from "./durable-ended-queue.js";
+import type * as OpenBrokerStateModule from "./open-broker-state.js";
 import type * as EndedChildQueueStoreModule from "./sql-ended-child-queue-store.js";
 import type { EndedChildQueueStore } from "./sql-ended-child-queue-store.js";
 import { ReturnPaths } from "./return-paths.js";
@@ -385,6 +386,9 @@ function holdSenderOf(from: ConnectedSession, answersAsk?: true): HoldSender {
 
 let endedChildQueueStoreModule: Promise<typeof EndedChildQueueStoreModule> | undefined;
 
+/** Whether this broker runs from its TypeScript source, not the prebuilt `broker.bundle.mjs` an install runs. */
+const RUN_FROM_SOURCE = import.meta.url.endsWith(".ts");
+
 /**
  * #5999 durable wake queue: the store's code, loaded when a session first registers or as a broker warms it, once; a
  * load that failed is tried again.
@@ -395,6 +399,11 @@ function loadEndedChildQueueStore(): Promise<typeof EndedChildQueueStoreModule> 
     throw error;
   });
   return endedChildQueueStoreModule;
+}
+
+/** Multi-node: the shared database's stores' code, loaded as routing starts, or as a broker from source starts. */
+function loadOpenBrokerState(): Promise<typeof OpenBrokerStateModule> {
+  return import("./open-broker-state.js");
 }
 
 class IntercomBroker {
@@ -753,6 +762,16 @@ class IntercomBroker {
    * it (#4409). Brokers start one at a time under the socket lock, so one that yields never claims the pid file.
    */
   async start(): Promise<void> {
+    // Run from source, the stores' code loads through the TypeScript loader, which blocks this broker while it reads and
+    // compiles it: on a busy machine for seconds, past the bounds of a request waiting on it. So the code this broker
+    // serves with (the local wake queue's, or the shared database's) is loaded before it answers, and before it takes the
+    // socket lock or writes its pid file, so the seconds it can take never leave a broker that holds them without
+    // listening. The prebuilt broker carries that code in its one file, and loads it when a store first opens.
+    if (RUN_FROM_SOURCE) {
+      await (this.sharedStorageSetting === undefined ? loadEndedChildQueueStore() : loadOpenBrokerState()).catch(
+        () => {},
+      );
+    }
     let startupLock: SocketReplacementLock;
     try {
       startupLock = await acquireSocketReplacementLock(SOCKET_REPLACEMENT_LOCK_PATH, {
@@ -2554,7 +2573,7 @@ class IntercomBroker {
     };
     void (async () => {
       const startup = await resolveMultiNodeStartup(setting, dirname(INTERCOM_DIR), async () => {
-        const loaded = await import("./open-broker-state.js");
+        const loaded = await loadOpenBrokerState();
         type Source = Parameters<typeof loaded.openIntercomBrokerState>[0];
         const opener: BrokerStateOpener<Source> = {
           resolveBrokerStateSource: (value, agentDir) =>

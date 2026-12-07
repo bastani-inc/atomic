@@ -15,8 +15,10 @@
  * jiti's cache lives in the temporary directory, so a cold cache is the first start after a reboot or on a
  * throwaway CI machine. The previous 5 s covered only a warm cache on a busy host, so a loaded or freshly started
  * machine failed Intercom start-up with a broker that was still starting. 30 s covers a cold cache at 17 processes
- * per core. A broker that exits ends the wait at once (except behind the Windows launcher, which hides its pid), so a
- * long budget delays only the report of a broker that stays alive without listening.
+ * per core. From source the broker also loads its wake queue's store code before it answers, which took 3 s on a busy
+ * Windows CI machine and adds nothing measurable on an idle Linux one. A broker that exits ends the wait at once
+ * (except behind the Windows launcher, which hides its pid), so a long budget delays only the report of a broker that
+ * stays alive without listening.
  */
 export const BROKER_READY_TIMEOUT_MS = 30_000;
 
