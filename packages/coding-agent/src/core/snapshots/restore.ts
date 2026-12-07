@@ -504,17 +504,20 @@ export function unconfirmedWorktreeError(
 		readonly snapshotId?: string;
 		readonly overRpc?: boolean;
 	},
-	/** Whether the worktree detached would let the restore go ahead: its host's controller keeps it mounted. */
-	whileMounted = false,
+	/**
+	 * For a worktree a host's controller mounted: whether the controller says it is mounted, which a detach would
+	 * change, or can't say, which a detach wouldn't.
+	 */
+	hostMount?: "mounted" | "unknown",
 ): SnapshotError {
 	const refused = `"${mountPoint}" holds a worktree of chain "${chain}" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ${why} Nothing was restored.`;
-	if (asked.overRpc === true && whileMounted) {
-		const again = asked.rollback === true ? "rollback_snapshot" : "fork_snapshot";
+	// An RPC rollback takes no force. Once its host's controller reports the worktree detached, Atomic rolls back into it.
+	if (asked.overRpc === true && asked.rollback === true && hostMount === "mounted") {
 		return new SnapshotError({
 			code: "chain-conflict",
 			message:
-				`${refused} Its host's controller keeps it mounted, and Atomic restores into it once it is detached: send ` +
-				`\`save_snapshot\` with \`"reason": "release"\`, which saves its changes and detaches it, then send \`${again}\` again.`,
+				`${refused} Its host's controller keeps it mounted, and Atomic rolls back into it once it is detached: send ` +
+				`\`save_snapshot\` with \`"reason": "release"\`, which saves any changes and detaches it, then send \`rollback_snapshot\` again.`,
 			retryable: false,
 		});
 	}
@@ -533,11 +536,15 @@ export function unconfirmedWorktreeError(
 		...folder,
 		"--force",
 	].join(" ");
+	// A controller that can't say whether it has the worktree mounted never lets an unforced rollback in, and RPC takes
+	// no force: the forced rollback is the CLI's.
+	const discard =
+		asked.overRpc === true && asked.rollback === true
+			? `run \`${forced}\` from a shell`
+			: `run \`${forced}\` (force: true)`;
 	return new SnapshotError({
 		code: "chain-conflict",
-		message:
-			`${refused} ` +
-			`To keep any changes, save the worktree first; to discard them and restore generation ${generation}, run \`${forced}\` (force: true).`,
+		message: `${refused} To keep any changes, save the worktree first; to discard them and restore generation ${generation}, ${discard}.`,
 		retryable: false,
 	});
 }
@@ -1321,7 +1328,7 @@ async function restoreSnapshotAttempt(
 					targetGenNumber,
 					"Atomic has no record of its files to compare with.",
 					options,
-					true,
+					live === true ? "mounted" : "unknown",
 				);
 			}
 		}

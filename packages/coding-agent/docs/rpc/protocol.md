@@ -431,17 +431,19 @@ Supported options and response:
 - `chain` (optional string): chain identifier (defaults to the active session chain).
 - Returns `data` matching `SnapshotRestoreReport`.
 
-RPC rollback takes no `force`. In a worktree that a host's mount controller keeps mounted, Atomic keeps no record of the worktree's files, so it can't tell whether there are unsaved changes. The rollback then refuses with `chain-conflict` and changes nothing. To roll back, release the worktree first:
+RPC rollback takes no `force`. Atomic keeps a record of a worktree's files to tell unsaved changes from none. In a worktree that a host's mount controller keeps mounted, without that record, the rollback refuses with `chain-conflict` and changes nothing. When the host's controller says the worktree is mounted, release the worktree first:
 
-1. Send `save_snapshot` with `"reason": "release"`. It saves the worktree's changes as a new generation and detaches the worktree.
+1. Send `save_snapshot` with `"reason": "release"`. It saves any changes and detaches the worktree.
 2. Send `rollback_snapshot` again. It mounts the worktree on the generation you asked for.
+
+For example, to roll back to generation 1, send these two requests:
 
 ```json
 { "type": "save_snapshot", "reason": "release" }
 { "type": "rollback_snapshot", "to": 1 }
 ```
 
-A `fork_snapshot` that names `newChain` and restores into the worktree refuses the same way. Release the worktree the same way, then send `fork_snapshot` again.
+When the controller can't say what it has mounted, releasing doesn't help. The refusal then names the forced CLI rollback to run from a shell, `atomic snapshots rollback --generation GENERATION --worktree WORKTREE_DIR --force`, where `GENERATION` is the generation to roll back to and `WORKTREE_DIR` is the worktree's folder. The forced rollback discards changes no save holds.
 
 #### fork_snapshot
 

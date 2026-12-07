@@ -35,8 +35,11 @@ import {
 	initSnapshotWorktree,
 	listSnapshots,
 	prepareSnapshotBase,
+	readChainMarker,
+	resolveWorktreeStateDir,
 	SNAPSHOT_POINTER_CUSTOM_TYPE,
 	type SnapshotMountController,
+	writeChainMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import { createRpcCommandHandler } from "../../packages/coding-agent/src/modes/rpc/rpc-command-handler.js";
 import { startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
@@ -1208,45 +1211,61 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 			assert.equal(report.chain, "chain-of-the-worktree");
 		},
 	);
+	/**
+	 * A worktree a host's controller mounted, on chain-of-the-worktree with two generations, whose record keeps no
+	 * listing of its files, as when Atomic couldn't read them: Atomic can't tell its unsaved changes from none.
+	 */
+	async function hostMountedWorktreeWithoutListing(prefix: string, controller: SnapshotMountController) {
+		const ws = newWorkspace(prefix);
+		const snapshots = {
+			on: true,
+			storage: ws.storageUrl,
+			imageDir: join(ws.root, "images"),
+			baseCacheDir: join(ws.root, "bases"),
+			imageSizeBytes: IMAGE_BYTES,
+			mountController: controller,
+		} as unknown as SnapshotSdkOptions;
+		const prepared = await prepareSnapshotBase({
+			imageSizeBytes: IMAGE_BYTES,
+			snapshots,
+			agentDir: ws.agentDir,
+			env: {},
+		});
+		const init = await initSnapshotWorktree({
+			cwd: ws.cwd,
+			baseId: prepared.base.baseId,
+			chain: "chain-of-the-worktree",
+			snapshots,
+			agentDir: ws.agentDir,
+			env: {},
+		});
+		for (const fill of [0x41, 0x42]) {
+			writeImageBlock(init.imagePath, 4096 * 2, fill);
+			const saved = await saveSnapshot({ cwd: ws.cwd, snapshots, agentDir: ws.agentDir, env: {} });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		}
+		const { session } = await openSession(ws, snapshots);
+		const { stateDir } = await resolveWorktreeStateDir(join(ws.root, "images"), ws.cwd);
+		const marker = await readChainMarker(stateDir);
+		assert.ok(marker !== undefined);
+		const { worktreeListingDigest: _listing, ...withoutListing } = marker;
+		await writeChainMarker(stateDir, withoutListing);
+		return { ws, handler: rpcHandlerFor(ws, session) };
+	}
+
 	test.skipIf(process.platform === "win32")(
 		"an RPC rollback into a worktree its host keeps mounted says to release it with save_snapshot first, and then works",
 		async () => {
-			const ws = newWorkspace("atomic-rpc-rollback-host-mounted-");
-			const snapshots = {
-				on: true,
-				storage: ws.storageUrl,
-				imageDir: join(ws.root, "images"),
-				baseCacheDir: join(ws.root, "bases"),
-				imageSizeBytes: IMAGE_BYTES,
-				mountController: inProcessMountController(),
-			} as unknown as SnapshotSdkOptions;
-			const prepared = await prepareSnapshotBase({
-				imageSizeBytes: IMAGE_BYTES,
-				snapshots,
-				agentDir: ws.agentDir,
-				env: {},
-			});
-			const init = await initSnapshotWorktree({
-				cwd: ws.cwd,
-				baseId: prepared.base.baseId,
-				chain: "chain-of-the-worktree",
-				snapshots,
-				agentDir: ws.agentDir,
-				env: {},
-			});
-			for (const fill of [0x41, 0x42]) {
-				writeImageBlock(init.imagePath, 4096 * 2, fill);
-				const saved = await saveSnapshot({ cwd: ws.cwd, snapshots, agentDir: ws.agentDir, env: {} });
-				assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
-			}
-			const { session } = await openSession(ws, snapshots);
-			const handler = rpcHandlerFor(ws, session);
+			const { handler } = await hostMountedWorktreeWithoutListing(
+				"atomic-rpc-rollback-host-mounted-",
+				inProcessMountController(),
+			);
 
 			const refused = await handler({ id: "r1", type: "rollback_snapshot", to: 1 } as never);
 			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
 			assert.ok(
 				refused.error.includes(
-					'send `save_snapshot` with `"reason": "release"`, which saves its changes and detaches it, then send `rollback_snapshot` again.',
+					'send `save_snapshot` with `"reason": "release"`, which saves any changes and detaches it, then send `rollback_snapshot` again.',
 				),
 				refused.error,
 			);
@@ -1258,6 +1277,27 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 			const rolledBack = await handler({ id: "r2", type: "rollback_snapshot", to: 1 } as never);
 			assert.ok(rolledBack?.success && rolledBack.command === "rollback_snapshot", JSON.stringify(rolledBack));
 			assert.equal((rolledBack.data as { status: string }).status, "restored");
+		},
+	);
+	test.skipIf(process.platform === "win32")(
+		"an RPC rollback into a worktree whose host's controller can't say what it has mounted gives the forced CLI rollback, not a release",
+		async () => {
+			const { isMounted: _isMounted, ...cannotSay } = inProcessMountController();
+			const { ws, handler } = await hostMountedWorktreeWithoutListing(
+				"atomic-rpc-rollback-host-unknown-",
+				cannotSay,
+			);
+
+			const refused = await handler({ id: "r1", type: "rollback_snapshot", to: 1 } as never);
+
+			assert.ok(refused !== undefined && !refused.success, JSON.stringify(refused));
+			assert.ok(!refused.error.includes("release"), refused.error);
+			assert.ok(
+				refused.error.includes(
+					`run \`atomic snapshots rollback --generation 1 --worktree ${ws.cwd} --force\` from a shell.`,
+				),
+				refused.error,
+			);
 		},
 	);
 	test.skipIf(process.platform === "win32")(
