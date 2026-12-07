@@ -96,4 +96,37 @@ describe("fork --new-chain on a busy worktree", () => {
 			]);
 		},
 	);
+
+	test("keeps unclosed save --force sentence intact and handles repeated sentence prefixes in linear time", async () => {
+		const worktree = join(root, "wt");
+		const unclosedSentence = "Busy. To detach anyway, run `atomic snapshots save --force`: no trailing dot";
+		assert.deepEqual((await fork(["fork", "--new-chain", "--worktree", worktree], root, unclosedSentence)).err, [
+			`Error (busy): ${unclosedSentence}`,
+		]);
+
+		const repeatedSentence = "To detach anyway, run `atomic snapshots save --force`: ".repeat(10_000);
+		const start = performance.now();
+		const res = await fork(["fork", "--new-chain", "--worktree", worktree], root, repeatedSentence);
+		const elapsedMs = performance.now() - start;
+		assert.deepEqual(res.err, [`Error (busy): ${repeatedSentence}`]);
+		assert.ok(elapsedMs < 250, `Expected linear-time rewrite for sentence prefix, took ${elapsedMs.toFixed(1)} ms`);
+	});
+
+	test("keeps unclosed save --force parenthetical intact and handles repeated parenthetical prefixes in linear time", async () => {
+		const worktree = join(root, "wt");
+		const unclosedParen = "Busy; to detach anyway, run `atomic snapshots save --force` (no closing paren";
+		assert.deepEqual((await fork(["fork", "--new-chain", "--worktree", worktree], root, unclosedParen)).err, [
+			`Error (busy): ${unclosedParen}`,
+		]);
+
+		const repeatedParen = "; to detach anyway, run `atomic snapshots save --force` (".repeat(10_000);
+		const start = performance.now();
+		const res = await fork(["fork", "--new-chain", "--worktree", worktree], root, repeatedParen);
+		const elapsedMs = performance.now() - start;
+		assert.deepEqual(res.err, [`Error (busy): ${repeatedParen}`]);
+		assert.ok(
+			elapsedMs < 250,
+			`Expected linear-time rewrite for parenthetical prefix, took ${elapsedMs.toFixed(1)} ms`,
+		);
+	});
 });

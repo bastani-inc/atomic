@@ -212,7 +212,14 @@ const IN_PLACE_BUFFER_BYTES = 1024 * 1024;
 export async function applyBdiffInPlace(
 	filePath: string,
 	bdiffPath: string,
-	options: { readonly signal?: AbortSignal } = {},
+	options: {
+		readonly signal?: AbortSignal;
+		/**
+		 * The file the caller made at `filePath`: the descriptor this opens must be that very file, with no other name,
+		 * so a write never lands in a file someone else linked or renamed there.
+		 */
+		readonly expectFile?: { readonly dev: bigint; readonly ino: bigint };
+	} = {},
 ): Promise<InPlaceBdiffApply> {
 	options.signal?.throwIfAborted();
 	const diff = await open(bdiffPath, "r");
@@ -234,6 +241,17 @@ export async function applyBdiffInPlace(
 			const [opened, named] = await Promise.all([target.stat({ bigint: true }), lstat(filePath, { bigint: true })]);
 			if (!opened.isFile() || !named.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) {
 				throw notRegular();
+			}
+			const expected = options.expectFile;
+			if (
+				expected !== undefined &&
+				(opened.dev !== expected.dev || opened.ino !== expected.ino || opened.nlink !== 1n)
+			) {
+				throw new SnapshotError({
+					code: "corrupt",
+					message: `"${filePath}" is no longer the file this restore made there, or has another name too; nothing was written.`,
+					retryable: false,
+				});
 			}
 			if (opened.size !== BigInt(header.baseSize)) {
 				throw new SnapshotError({

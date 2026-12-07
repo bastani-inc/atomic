@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
 	chmod,
+	lstat,
 	mkdir,
 	mkdtemp,
 	readdir,
@@ -670,6 +672,95 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 		await symlink(elsewhere, memoFile, "file");
 		assert.equal(await new SnapshotVerifiedMemo("location-1", cacheDir).has("data/one", sha, 1, '"etag-1"'), false);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"never follows a symlink swapped into place during verified-object memo lookup, refuses FIFOs and oversized files, and replaces symlinks without modifying their targets",
+		async () => {
+			const cacheDir = join(tempDir, "memo-race");
+			const forgedSha = "d".repeat(64);
+			const benignSha = "e".repeat(64);
+			await new SnapshotVerifiedMemo("location-1", cacheDir).record("data/race", forgedSha, 1, '"etag-race"');
+			const [memoFile] = await listFilesRecursive(join(cacheDir, "verified-memo"));
+			assert.ok(memoFile !== undefined);
+			const forgedPath = join(tempDir, "forged-target.json");
+			const benignPath = join(tempDir, "benign-record.json");
+			await writeFile(forgedPath, await readFile(memoFile));
+			await new SnapshotVerifiedMemo("location-1", cacheDir).record("data/race", benignSha, 1, '"etag-other"');
+			await writeFile(benignPath, await readFile(memoFile));
+
+			const linkScratch = `${memoFile}.swap-link`;
+			const fileScratch = `${memoFile}.swap-file`;
+			let flipping = true;
+			const flipper = (async () => {
+				let turn = 0;
+				while (flipping) {
+					turn += 1;
+					try {
+						if (turn % 2 === 0) {
+							await rm(linkScratch, { force: true });
+							await symlink(forgedPath, linkScratch, "file");
+							await rename(linkScratch, memoFile);
+						} else {
+							await writeFile(fileScratch, await readFile(benignPath));
+							await rename(fileScratch, memoFile);
+						}
+					} catch {
+						// Ignore transient cleanup errors while racing.
+					}
+					await new Promise((resolve) => setImmediate(resolve));
+				}
+			})();
+			try {
+				for (let i = 0; i < 150; i += 1) {
+					const hit = await new SnapshotVerifiedMemo("location-1", cacheDir).has(
+						"data/race",
+						forgedSha,
+						1,
+						'"etag-race"',
+					);
+					assert.equal(hit, false, `memo followed swapped symlink on iteration ${i}`);
+				}
+			} finally {
+				flipping = false;
+				await flipper;
+				await rm(linkScratch, { force: true });
+				await rm(fileScratch, { force: true });
+			}
+
+			// Named pipe (FIFO) does not block and returns false.
+			await rm(memoFile, { force: true });
+			execFileSync("mkfifo", [memoFile]);
+			assert.equal(
+				await new SnapshotVerifiedMemo("location-1", cacheDir).has("data/race", forgedSha, 1, '"etag-race"'),
+				false,
+			);
+
+			// Oversized memo file (> 64 KiB) is refused.
+			await rm(memoFile, { force: true });
+			await writeFile(memoFile, " ".repeat(70 * 1024));
+			assert.equal(
+				await new SnapshotVerifiedMemo("location-1", cacheDir).has("data/race", forgedSha, 1, '"etag-race"'),
+				false,
+			);
+
+			// Recording over a symlink at the target replaces the symlink without modifying its target.
+			const victim = join(tempDir, "victim.json");
+			await writeFile(victim, "untouched");
+			await rm(memoFile, { force: true });
+			await symlink(victim, memoFile, "file");
+			await new SnapshotVerifiedMemo("location-1", cacheDir).record("data/race", benignSha, 1, '"etag-new"');
+			assert.equal(await readFile(victim, "utf8"), "untouched");
+			const st = await lstat(memoFile);
+			assert.equal(st.isSymbolicLink(), false);
+			assert.equal(st.isFile(), true);
+			assert.equal(st.mode & 0o077, 0);
+			const entries = await readdir(join(cacheDir, "verified-memo"));
+			assert.equal(
+				entries.some((entry) => entry.endsWith(".tmp")),
+				false,
+			);
+		},
+	);
 
 	it("lets a probe waiting behind another probe of the same storage cancel on its own", async () => {
 		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));

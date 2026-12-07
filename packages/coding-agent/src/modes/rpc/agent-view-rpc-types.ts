@@ -63,6 +63,14 @@ export interface AgentViewOpenData {
 	readonly status: AgentViewStatus;
 }
 
+/**
+ * With the answer to a take-back (Alt+Up, Esc): the view's status as the engine read it as it answered, after the
+ * messages left the queue. The host takes it as the view's status in the answer's place among the engine's messages.
+ */
+export interface TakenBackStatus {
+	readonly status?: AgentViewStatus;
+}
+
 export type AgentViewRpcResponse =
 	| { id?: string; type: "response"; command: "agent_view_open"; success: true; data: AgentViewOpenData }
 	| { id?: string; type: "response"; command: "agent_view_close"; success: true }
@@ -74,13 +82,19 @@ export type AgentViewRpcResponse =
 			data: { disposition?: PromptDisposition };
 	  }
 	| { id?: string; type: "response"; command: "agent_view_resume"; success: true }
-	| { id?: string; type: "response"; command: "agent_view_clear_queue"; success: true; data: ClearedQueue }
+	| {
+			id?: string;
+			type: "response";
+			command: "agent_view_clear_queue";
+			success: true;
+			data: ClearedQueue & TakenBackStatus;
+	  }
 	| {
 			id?: string;
 			type: "response";
 			command: "agent_view_pause";
 			success: true;
-			data: TaskViewResult<PausedTaskMessages>;
+			data: TaskViewResult<PausedTaskMessages> & TakenBackStatus;
 	  }
 	| {
 			id?: string;

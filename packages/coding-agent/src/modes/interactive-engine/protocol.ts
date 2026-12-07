@@ -1454,7 +1454,7 @@ const AGENT_VIEW_STATES: ReadonlySet<string> = new Set<AgentViewState>([
 ]);
 
 /** `value` as a viewed subagent's status, or undefined when it is not one. */
-function parseAgentViewStatus(value: JsonValue | undefined): AgentViewStatus | undefined {
+export function parseAgentViewStatus(value: JsonValue | undefined): AgentViewStatus | undefined {
 	if (value === undefined || !isJsonObject(value)) return undefined;
 	const queued = value.queued;
 	const valid =

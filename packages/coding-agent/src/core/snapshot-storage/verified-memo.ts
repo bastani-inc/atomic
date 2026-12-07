@@ -14,11 +14,13 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { boundCacheRoot } from "./cache-root.js";
 
 const MAX_MEMORY_ENTRIES = 4096;
+const MAX_MEMO_FILE_BYTES = 64 * 1024;
 
 interface VerifiedMemoRecord {
 	readonly version: 2;
@@ -113,10 +115,25 @@ export class SnapshotVerifiedMemo {
 		const memoDir = await this.memoDir();
 		if (memoDir === undefined) return false;
 		const path = join(memoDir, memoFileName(this.location, key));
+		const noFollow =
+			process.platform !== "win32" && typeof constants.O_NOFOLLOW === "number" ? constants.O_NOFOLLOW : 0;
+		const nonBlock =
+			process.platform !== "win32" && typeof constants.O_NONBLOCK === "number" ? constants.O_NONBLOCK : 0;
+		let handle: Awaited<ReturnType<typeof open>>;
 		try {
-			// A link or other non-regular entry is never read: only a record this memo wrote can skip verification.
-			if (!(await lstat(path)).isFile()) return false;
-			const raw = await readFile(path, "utf8");
+			handle = await open(path, constants.O_RDONLY | noFollow | nonBlock);
+		} catch {
+			return false;
+		}
+		try {
+			const opened = await handle.stat({ bigint: true });
+			if (!opened.isFile() || opened.size > BigInt(MAX_MEMO_FILE_BYTES)) return false;
+			if (process.platform === "win32") {
+				const listed = await lstat(path, { bigint: true });
+				if (listed.isSymbolicLink() || !listed.isFile() || listed.dev !== opened.dev || listed.ino !== opened.ino)
+					return false;
+			}
+			const raw = await handle.readFile({ encoding: "utf8" });
 			const parsed = JSON.parse(raw) as Partial<VerifiedMemoRecord>;
 			if (
 				parsed.version === 2 &&
@@ -141,6 +158,8 @@ export class SnapshotVerifiedMemo {
 			}
 		} catch {
 			// Missing or unreadable memo file falls back safely to full read-back verification.
+		} finally {
+			await handle.close();
 		}
 		return false;
 	}
@@ -163,10 +182,20 @@ export class SnapshotVerifiedMemo {
 		if (memoDir === undefined) return;
 		const target = join(memoDir, memoFileName(this.location, key));
 		const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+		let handle: Awaited<ReturnType<typeof open>>;
 		try {
-			await writeFile(tmp, JSON.stringify(rec), { mode: 0o600 });
+			handle = await open(tmp, "wx", 0o600);
+		} catch {
+			return;
+		}
+		let closed = false;
+		try {
+			await handle.writeFile(JSON.stringify(rec), "utf8");
+			await handle.close();
+			closed = true;
 			await rename(tmp, target);
 		} catch {
+			if (!closed) await handle.close().catch(() => {});
 			await unlink(tmp).catch(() => {});
 		}
 	}

@@ -674,15 +674,20 @@ describe.skipIf(process.platform === "win32")("Windows mount controller scripts"
 		const controller = createDefaultMountController("win32");
 		const imagePath = join(dir, "it's", "image.vhdx");
 
-		await controller.createImage!({ imagePath, sizeBytes: 100 * 1024 * 1024 + 1, format: "vhdx-ntfs" });
+		// The stand-in PowerShell answers without making the image, so putting it in place fails; the script is what counts.
+		const noImage = /Could not move the new image/u;
+		await assert.rejects(
+			controller.createImage!({ imagePath, sizeBytes: 100 * 1024 * 1024 + 1, format: "vhdx-ntfs" }),
+			noImage,
+		);
 		const script = lastScript();
 		assert.ok(existsSync(dirname(imagePath)));
 		assert.ok(script.includes(`$img = '${imagePath.replace(/'/gu, "''")}'`), script);
 		assert.ok(script.includes(" maximum=101 type=expandable"), script);
-		assert.ok(script.includes("format fs=ntfs quick label=AtomicWorktree"), script);
+		assert.ok(script.includes("Format-Volume -FileSystem NTFS -NewFileSystemLabel AtomicWorktree"), script);
 		assert.ok(script.startsWith("$ErrorActionPreference = 'Stop'"), script);
 
-		await controller.createImage!({ imagePath, sizeBytes: 1024, format: "vhdx-ntfs" });
+		await assert.rejects(controller.createImage!({ imagePath, sizeBytes: 1024, format: "vhdx-ntfs" }), noImage);
 		assert.ok(lastScript().includes(" maximum=16 type=expandable"));
 	});
 

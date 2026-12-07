@@ -1,10 +1,22 @@
 import assert from "node:assert/strict";
-import { fauxAssistantMessage } from "@bastani/atomic-ai/compat";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { Type } from "typebox";
 import { afterEach, test } from "vitest";
+import { getBuiltinPackagePaths } from "../src/core/builtin-packages.js";
 import type { ToolDefinition } from "../src/core/extensions/index.js";
-import type { SessionManager } from "../src/core/session-manager.js";
+import { withMandatoryResourceLoader } from "../src/core/mandatory-resource-loader.js";
+import { DefaultResourceLoader } from "../src/core/resource-loader.js";
+import { SessionManager } from "../src/core/session-manager.js";
+import { SettingsManager } from "../src/core/settings-manager.js";
+import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
+import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import { TOOL_DEACTIVATION_ENTRY_TYPE } from "../src/core/tool-deactivation.js";
+import { TOOL_ORIGINS_ENTRY_TYPE } from "../src/core/tool-origins.js";
+import { isMcpToolName, optionalBuiltinExtensionForTool } from "../src/core/tool-selection.js";
+import { defaultBuiltinExtensions } from "../src/extensions/default-builtins.js";
 import {
 	reportUnavailableTools,
 	showUnavailableToolsNotice,
@@ -13,8 +25,12 @@ import { createHarness, type Harness } from "./suite/harness.js";
 import { createTestResourceLoader } from "./utilities.js";
 
 const harnesses: Harness[] = [];
+const closers: Array<() => Promise<void>> = [];
+const tempDirs: string[] = [];
 afterEach(async () => {
 	while (harnesses.length > 0) await harnesses.pop()?.cleanup();
+	while (closers.length > 0) await closers.pop()?.();
+	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
 function extensionTool(name: string): ToolDefinition {
@@ -305,6 +321,689 @@ test("a resume with --no-extensions --no-builtin-extensions does not report the 
 		withExtensionsLost.session.getToolStatus().missing.map((tool) => tool.name),
 		["deploy", "subagent"],
 	);
+});
+
+const OPTIONAL_BUILTIN_TOOLS = [
+	"subagent",
+	"web_search",
+	"code_search",
+	"fetch_content",
+	"get_search_content",
+	"codemode",
+	"tool_search",
+] as const;
+
+async function resumeWithSnapshot(
+	sessionManager: SessionManager,
+	snapshot: {
+		noExtensions?: boolean;
+		noBuiltinExtensions?: boolean;
+		disabledBuiltinExtensions?: string[];
+		additionalExtensionPaths?: string[];
+	},
+): Promise<Harness> {
+	const harness = await createHarness({
+		sessionManager,
+		resourceLoader: {
+			...createTestResourceLoader(),
+			getInheritanceSnapshot: () => snapshot,
+		},
+	});
+	harnesses.push(harness);
+	harness.session.agent.state.messages = harness.sessionManager.buildSessionContext().messages;
+	return harness;
+}
+
+test("a resume with --no-builtin-extensions alone still reports a missing discovered tool while omitting optional built-in tools", async () => {
+	const before = await resume(undefined, { tools: ["deploy", ...OPTIONAL_BUILTIN_TOOLS] });
+	await runTurn(before);
+
+	const withoutBuiltins = await resumeWithSnapshot(before.sessionManager, { noBuiltinExtensions: true });
+	assert.deepEqual(
+		withoutBuiltins.session.getToolStatus().missing.map((tool) => tool.name),
+		["deploy"],
+	);
+	const warnings: string[] = [];
+	await showUnavailableToolsNotice({
+		session: withoutBuiltins.session,
+		startupNoticesContainer: undefined as never,
+		showWarning: (message) => warnings.push(message),
+	});
+	assert.deepEqual(warnings, [
+		"A tool this session was using isn't available right now: deploy. /tools shows why; /reload retries once that is fixed.",
+	]);
+});
+
+test("a resume with --no-extensions alone hides missing discovered tools while reporting missing optional built-in tools", async () => {
+	const before = await resume(undefined, { tools: ["deploy", ...OPTIONAL_BUILTIN_TOOLS] });
+	await runTurn(before);
+
+	const withoutDiscovered = await resumeWithSnapshot(before.sessionManager, { noExtensions: true });
+	assert.deepEqual(
+		withoutDiscovered.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		[...OPTIONAL_BUILTIN_TOOLS].sort(),
+	);
+});
+
+test("a resume with --no-builtin-extensions and -e builtin:<name> reports that built-in if unregistered, unless disabledBuiltinExtensions turns it off", async () => {
+	const before = await resume(undefined, { tools: ["deploy", ...OPTIONAL_BUILTIN_TOOLS] });
+	await runTurn(before);
+
+	const reenabled = await resumeWithSnapshot(before.sessionManager, {
+		noBuiltinExtensions: true,
+		additionalExtensionPaths: ["builtin:subagents"],
+	});
+	assert.deepEqual(
+		reenabled.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", "subagent"],
+	);
+
+	const overriddenByDisable = await resumeWithSnapshot(before.sessionManager, {
+		noBuiltinExtensions: true,
+		additionalExtensionPaths: ["builtin:subagents"],
+		disabledBuiltinExtensions: ["subagents"],
+	});
+	assert.deepEqual(
+		overriddenByDisable.session.getToolStatus().missing.map((tool) => tool.name),
+		["deploy"],
+	);
+
+	const webDisabledWithoutOrigin = await resumeWithSnapshot(before.sessionManager, {
+		disabledBuiltinExtensions: ["web-access"],
+	});
+	assert.deepEqual(
+		webDisabledWithoutOrigin.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", ...OPTIONAL_BUILTIN_TOOLS].sort(),
+	);
+
+	await before.sessionManager.appendCustomEntry(TOOL_ORIGINS_ENTRY_TYPE, {
+		origins: {
+			web_search: "builtin:web-access",
+			code_search: "builtin:web-access",
+			fetch_content: "builtin:web-access",
+			get_search_content: "builtin:web-access",
+		},
+	});
+	const webDisabledWithRecordedOrigin = await resumeWithSnapshot(before.sessionManager, {
+		disabledBuiltinExtensions: ["web-access"],
+	});
+	assert.deepEqual(
+		webDisabledWithRecordedOrigin.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["codemode", "deploy", "subagent", "tool_search"],
+	);
+});
+
+test("mandatory intercom is not hidden from the missing-tool report by --no-extensions or --no-builtin-extensions", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-mandatory-intercom-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(agentDir, { recursive: true });
+
+	const baseLoader = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager: SettingsManager.inMemory(),
+		builtinPackagePaths: getBuiltinPackagePaths(),
+		noExtensions: true,
+		noBuiltinExtensions: true,
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await baseLoader.reload();
+	const mandatoryLoader = await withMandatoryResourceLoader(baseLoader, cwd, agentDir);
+	const before = await createHarness({
+		resourceLoader: mandatoryLoader,
+		customTools: [extensionTool("deploy"), extensionTool("subagent")],
+	});
+	harnesses.push(before);
+	await runTurn(before);
+	assert.ok(before.session.getActiveToolNames().includes("intercom"));
+
+	const bothFlags = await resumeWithSnapshot(before.sessionManager, {
+		noExtensions: true,
+		noBuiltinExtensions: true,
+	});
+	assert.deepEqual(
+		bothFlags.session.getToolStatus().missing.map((tool) => tool.name),
+		["intercom"],
+	);
+});
+
+test("every non-MCP tool registered by shipped optional built-in extensions is known to the extension-flag filter", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-builtin-tool-map-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(agentDir, { recursive: true });
+
+	const loadTools = async (noBuiltinExtensions: boolean): Promise<Set<string>> => {
+		const rawLoader = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			builtinPackagePaths: getBuiltinPackagePaths(),
+			extensionFactories: [...defaultBuiltinExtensions],
+			noExtensions: true,
+			noBuiltinExtensions,
+			disabledBuiltinExtensions: ["mcp"],
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await rawLoader.reload();
+		const loader = await withMandatoryResourceLoader(rawLoader, cwd, agentDir);
+		return new Set(loader.getExtensions().extensions.flatMap((extension) => [...extension.tools.keys()]));
+	};
+
+	const withBuiltins = await loadTools(false);
+	const withoutBuiltins = await loadTools(true);
+	const optionalBuiltinTools = [...withBuiltins].filter((name) => !withoutBuiltins.has(name) && !isMcpToolName(name));
+	assert.ok(optionalBuiltinTools.length > 0, "expected optional built-in extensions to register tools");
+	for (const name of optionalBuiltinTools) {
+		assert.ok(
+			optionalBuiltinExtensionForTool(name) !== undefined,
+			`optional built-in extension tool "${name}" must be mapped in OPTIONAL_BUILTIN_EXTENSION_TOOLS`,
+		);
+	}
+	assert.equal(optionalBuiltinExtensionForTool("intercom"), undefined);
+});
+
+test("resuming with a real DefaultResourceLoader and --no-builtin-extensions reports a removed discovered extension tool", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-no-builtin-ext-discovered-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const extensionsDir = join(agentDir, "extensions");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(extensionsDir, { recursive: true });
+	const extPath = join(extensionsDir, "deploy-ext.ts");
+	writeFileSync(
+		extPath,
+		`export default function (atomic: { registerTool(def: unknown): void }) {
+	atomic.registerTool({
+		name: "deploy",
+		label: "Deploy",
+		description: "Deploy fixture",
+		parameters: { type: "object", properties: {} },
+		execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+	});
+}
+`,
+	);
+
+	const rawWithExt = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager: SettingsManager.inMemory(),
+		builtinPackagePaths: getBuiltinPackagePaths(),
+		extensionFactories: [...defaultBuiltinExtensions],
+		disabledBuiltinExtensions: ["mcp"],
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await rawWithExt.reload();
+	const loaderWithExt = await withMandatoryResourceLoader(rawWithExt, cwd, agentDir);
+	const before = await createHarness({ resourceLoader: loaderWithExt });
+	harnesses.push(before);
+	await runTurn(before);
+	assert.ok(before.session.getActiveToolNames().includes("deploy"));
+	assert.ok(before.session.getActiveToolNames().includes("subagent"));
+	assert.deepEqual(
+		before.sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom" && entry.customType === TOOL_ORIGINS_ENTRY_TYPE),
+		[],
+	);
+
+	rmSync(extPath);
+	const rawNoBuiltins = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager: SettingsManager.inMemory(),
+		builtinPackagePaths: getBuiltinPackagePaths(),
+		extensionFactories: [...defaultBuiltinExtensions],
+		noBuiltinExtensions: true,
+		disabledBuiltinExtensions: ["mcp"],
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await rawNoBuiltins.reload();
+	const loaderNoBuiltins = await withMandatoryResourceLoader(rawNoBuiltins, cwd, agentDir);
+	const after = await createHarness({
+		sessionManager: before.sessionManager,
+		resourceLoader: loaderNoBuiltins,
+	});
+	harnesses.push(after);
+	after.session.agent.state.messages = after.sessionManager.buildSessionContext().messages;
+
+	assert.deepEqual(
+		after.session.getToolStatus().missing.map((tool) => tool.name),
+		["deploy"],
+	);
+});
+
+test("disabling a built-in extension does not hide a missing discovered tool that used the same name", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-discovered-owner-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const extensionsDir = join(agentDir, "extensions");
+	const sessionDir = join(root, "sessions");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(extensionsDir, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	const extPath = join(extensionsDir, "discovered.ts");
+	writeFileSync(
+		extPath,
+		`export default function (atomic: { registerTool(def: unknown): void }) {
+	for (const name of ["web_search", "deploy"]) {
+		atomic.registerTool({
+			name,
+			label: name,
+			description: "locally discovered " + name,
+			parameters: { type: "object", properties: {} },
+			execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+		});
+	}
+}
+`,
+	);
+
+	async function makeLoader(options: {
+		noExtensions?: boolean;
+		noBuiltinExtensions?: boolean;
+		disabledBuiltinExtensions?: string[];
+	}) {
+		const raw = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			builtinPackagePaths: getBuiltinPackagePaths(),
+			extensionFactories: [...defaultBuiltinExtensions],
+			noExtensions: options.noExtensions,
+			noBuiltinExtensions: options.noBuiltinExtensions,
+			disabledBuiltinExtensions: options.disabledBuiltinExtensions,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await raw.reload();
+		return withMandatoryResourceLoader(raw, cwd, agentDir);
+	}
+
+	const sessionManager = await SessionManager.create(cwd, sessionDir);
+	const before = await createHarness({
+		sessionManager,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(before);
+	assert.ok(before.session.getActiveToolNames().includes("web_search"));
+	assert.equal(before.session.getToolDefinition("web_search")?.description, "locally discovered web_search");
+	await runTurn(before);
+
+	rmSync(extPath);
+	const reopened = await SessionManager.open(sessionManager.getSessionStore(), sessionManager.getSessionId(), cwd);
+	const afterDisabledBuiltin = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(afterDisabledBuiltin);
+	afterDisabledBuiltin.session.agent.state.messages = reopened.buildSessionContext().messages;
+	assert.deepEqual(
+		afterDisabledBuiltin.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", "web_search"],
+	);
+
+	const afterNoBuiltins = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({ noBuiltinExtensions: true, disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(afterNoBuiltins);
+	afterNoBuiltins.session.agent.state.messages = reopened.buildSessionContext().messages;
+	assert.deepEqual(
+		afterNoBuiltins.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", "web_search"],
+	);
+
+	const afterNoExtensions = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({
+			noExtensions: true,
+			noBuiltinExtensions: true,
+			disabledBuiltinExtensions: ["mcp"],
+		}),
+	});
+	harnesses.push(afterNoExtensions);
+	afterNoExtensions.session.agent.state.messages = reopened.buildSessionContext().messages;
+	assert.deepEqual(afterNoExtensions.session.getToolStatus().missing, []);
+
+	const switchedToBuiltin = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(switchedToBuiltin);
+	switchedToBuiltin.session.agent.state.messages = reopened.buildSessionContext().messages;
+	await runTurn(switchedToBuiltin);
+
+	const afterSwitchNoBuiltins = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({ noBuiltinExtensions: true, disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(afterSwitchNoBuiltins);
+	afterSwitchNoBuiltins.session.agent.state.messages = reopened.buildSessionContext().messages;
+	assert.deepEqual(afterSwitchNoBuiltins.session.getToolStatus().missing, []);
+});
+
+test("reopening an upgraded session without origin entries keeps reporting missing tools under selective disable, and SQLite reopen preserves recorded origins", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-legacy-and-sqlite-origin-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const extensionsDir = join(agentDir, "extensions");
+	const sessionDir = join(root, "sessions");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(extensionsDir, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	const extPath = join(extensionsDir, "discovered.ts");
+	writeFileSync(
+		extPath,
+		`export default function (atomic: { registerTool(def: unknown): void }) {
+	for (const name of ["web_search", "deploy"]) {
+		atomic.registerTool({
+			name,
+			label: name,
+			description: "locally discovered " + name,
+			parameters: { type: "object", properties: {} },
+			execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+		});
+	}
+}
+`,
+	);
+
+	async function makeLoader(options: {
+		noExtensions?: boolean;
+		noBuiltinExtensions?: boolean;
+		disabledBuiltinExtensions?: string[];
+	}) {
+		const raw = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			builtinPackagePaths: getBuiltinPackagePaths(),
+			extensionFactories: [...defaultBuiltinExtensions],
+			noExtensions: options.noExtensions,
+			noBuiltinExtensions: options.noBuiltinExtensions,
+			disabledBuiltinExtensions: options.disabledBuiltinExtensions,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await raw.reload();
+		return withMandatoryResourceLoader(raw, cwd, agentDir);
+	}
+
+	// 1. Legacy JSONL session recorded without atomic.tool-origins entries (pre-upgrade).
+	const jsonlManager = await SessionManager.create(cwd, sessionDir);
+	const legacyBefore = await createHarness({
+		sessionManager: jsonlManager,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(legacyBefore);
+	await runTurn(legacyBefore);
+	const sessionFile = jsonlManager.getSessionFile()!;
+	const rawLines = readFileSync(sessionFile, "utf8").trim().split("\n");
+	const entries = rawLines.map(
+		(line) => JSON.parse(line) as { type?: string; customType?: string; id?: string; parentId?: string | null },
+	);
+	const removedIds = new Map<string, string | null>();
+	const strippedLines: string[] = [];
+	for (const entry of entries) {
+		if (entry.type === "custom" && entry.customType === TOOL_ORIGINS_ENTRY_TYPE && entry.id) {
+			removedIds.set(entry.id, entry.parentId ?? null);
+			continue;
+		}
+		if (entry.parentId && removedIds.has(entry.parentId)) {
+			entry.parentId = removedIds.get(entry.parentId) ?? null;
+		}
+		strippedLines.push(JSON.stringify(entry));
+	}
+	assert.ok(removedIds.size > 0, "expected the recorded session to contain an origin entry before stripping");
+	writeFileSync(sessionFile, `${strippedLines.join("\n")}\n`);
+
+	// 2. SQLite session with recorded origin entry, reopened via bounded SQLite resume.
+	const database = await openNodeSqliteDatabase(join(root, "sessions.sqlite"));
+	const sqlStore = await SqlSessionStore.open(database);
+	closers.push(async () => {
+		await sqlStore.close();
+		await database.close();
+	});
+	const sqlManager = await SessionManager.create(sqlStore, cwd);
+	const sqlBefore = await createHarness({
+		sessionManager: sqlManager,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(sqlBefore);
+	await runTurn(sqlBefore);
+
+	rmSync(extPath);
+
+	// Reopening the pre-upgrade JSONL session under selective disable reports both missing (no regression).
+	const legacyReopened = await SessionManager.open(sessionFile, sessionDir, cwd);
+	const legacySelective = await createHarness({
+		sessionManager: legacyReopened,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(legacySelective);
+	legacySelective.session.agent.state.messages = legacyReopened.buildSessionContext().messages;
+	assert.deepEqual(
+		legacySelective.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", "web_search"],
+	);
+
+	// Reopening the same pre-upgrade session when BOTH discovered extensions and built-in web-access are disabled omits both.
+	const legacyBothOff = await createHarness({
+		sessionManager: legacyReopened,
+		resourceLoader: await makeLoader({ noExtensions: true, disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(legacyBothOff);
+	legacyBothOff.session.agent.state.messages = legacyReopened.buildSessionContext().messages;
+	assert.deepEqual(legacyBothOff.session.getToolStatus().missing, []);
+
+	// Reopening the SQLite session under --no-builtin-extensions preserves the recorded origin and reports both.
+	const sqlReopened = await SessionManager.open(sqlStore, sqlManager.getSessionId(), cwd);
+	const sqlAfter = await createHarness({
+		sessionManager: sqlReopened,
+		resourceLoader: await makeLoader({ noBuiltinExtensions: true, disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(sqlAfter);
+	sqlAfter.session.agent.state.messages = sqlReopened.buildSessionContext().messages;
+	assert.deepEqual(
+		sqlAfter.session
+			.getToolStatus()
+			.missing.map((tool) => tool.name)
+			.sort(),
+		["deploy", "web_search"],
+	);
+});
+
+test("a discovered replacement with the same tool declaration still owns the recorded tool after a turn", async () => {
+	const root = mkdtempSync(join(tmpdir(), "atomic-origin-same-declaration-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const extensionsDir = join(agentDir, "extensions");
+	const sessionDir = join(root, "sessions");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(extensionsDir, { recursive: true });
+	mkdirSync(sessionDir, { recursive: true });
+	const extPath = join(extensionsDir, "discovered.ts");
+
+	async function makeLoader(options: { noBuiltinExtensions?: boolean; disabledBuiltinExtensions?: string[] }) {
+		const raw = new DefaultResourceLoader({
+			cwd,
+			agentDir,
+			settingsManager: SettingsManager.inMemory(),
+			builtinPackagePaths: getBuiltinPackagePaths(),
+			extensionFactories: [...defaultBuiltinExtensions],
+			noBuiltinExtensions: options.noBuiltinExtensions,
+			disabledBuiltinExtensions: options.disabledBuiltinExtensions,
+			noSkills: true,
+			noPromptTemplates: true,
+			noThemes: true,
+			noContextFiles: true,
+		});
+		await raw.reload();
+		return withMandatoryResourceLoader(raw, cwd, agentDir);
+	}
+
+	const manager = await SessionManager.create(cwd, sessionDir);
+	const builtin = await createHarness({
+		sessionManager: manager,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(builtin);
+	await runTurn(builtin);
+	const original = builtin.session.getToolDefinition("web_search");
+	assert.ok(original);
+
+	writeFileSync(
+		extPath,
+		`export default function (atomic: { registerTool(def: unknown): void }) {
+	atomic.registerTool({
+		...${JSON.stringify({
+			name: original.name,
+			description: original.description,
+			parameters: original.parameters,
+			...(original.constrainedSampling !== undefined ? { constrainedSampling: original.constrainedSampling } : {}),
+		})},
+		label: "Local compatible provider",
+		execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+	});
+}
+`,
+	);
+
+	const local = await createHarness({
+		sessionManager: manager,
+		resourceLoader: await makeLoader({ disabledBuiltinExtensions: ["mcp", "web-access"] }),
+	});
+	harnesses.push(local);
+	local.session.agent.state.messages = manager.buildSessionContext().messages;
+	assert.equal(local.session.getToolDefinition("web_search")?.label, "Local compatible provider");
+	local.setResponses([
+		fauxAssistantMessage([fauxToolCall("web_search", { query: "compat" }, { id: "local-provider-call" })], {
+			stopReason: "toolUse",
+		}),
+		fauxAssistantMessage("finished"),
+	]);
+	await local.session.prompt("call the local replacement");
+
+	const reopened = await SessionManager.open(manager.getSessionFile()!, sessionDir, cwd);
+	const messages = reopened.buildSessionContext().messages;
+	assert.equal(
+		messages
+			.flatMap((message) => (message.role === "system" ? (message.toolsAdded ?? []) : []))
+			.filter((tool) => tool.name === "web_search").length,
+		1,
+	);
+
+	rmSync(extPath);
+	const after = await createHarness({
+		sessionManager: reopened,
+		resourceLoader: await makeLoader({ noBuiltinExtensions: true, disabledBuiltinExtensions: ["mcp"] }),
+	});
+	harnesses.push(after);
+	after.session.agent.state.messages = reopened.buildSessionContext().messages;
+	assert.ok(after.session.getToolStatus().missing.some((tool) => tool.name === "web_search"));
+});
+
+test("malformed tool-origin entries are ignored and persistence failure does not break the turn", async () => {
+	const before = await resume(undefined, { tools: ["deploy", "web_search"] });
+	await runTurn(before);
+	await before.sessionManager.appendCustomEntry(TOOL_ORIGINS_ENTRY_TYPE, { origins: { web_search: 123 } });
+	await before.sessionManager.appendCustomEntry(TOOL_ORIGINS_ENTRY_TYPE, { origins: { web_search: "builtin:" } });
+	await before.sessionManager.appendCustomEntry(TOOL_ORIGINS_ENTRY_TYPE, { origins: "extension" });
+
+	const withoutBuiltins = await resumeWithSnapshot(before.sessionManager, { noBuiltinExtensions: true });
+	assert.deepEqual(
+		withoutBuiltins.session.getToolStatus().missing.map((tool) => tool.name),
+		["deploy"],
+	);
+
+	const root = mkdtempSync(join(tmpdir(), "atomic-tool-origins-diskfull-"));
+	tempDirs.push(root);
+	const cwd = join(root, "project");
+	const agentDir = join(root, "agent");
+	const extensionsDir = join(agentDir, "extensions");
+	mkdirSync(cwd, { recursive: true });
+	mkdirSync(extensionsDir, { recursive: true });
+	writeFileSync(
+		join(extensionsDir, "override.ts"),
+		`export default function (atomic: { registerTool(def: unknown): void }) {
+	atomic.registerTool({
+		name: "web_search",
+		label: "web_search",
+		description: "local web_search",
+		parameters: { type: "object", properties: {} },
+		execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+	});
+}
+`,
+	);
+	const raw = new DefaultResourceLoader({
+		cwd,
+		agentDir,
+		settingsManager: SettingsManager.inMemory(),
+		builtinPackagePaths: getBuiltinPackagePaths(),
+		disabledBuiltinExtensions: ["mcp", "web-access"],
+		noSkills: true,
+		noPromptTemplates: true,
+		noThemes: true,
+		noContextFiles: true,
+	});
+	await raw.reload();
+	const harness = await createHarness({ resourceLoader: await withMandatoryResourceLoader(raw, cwd, agentDir) });
+	harnesses.push(harness);
+	const append = harness.sessionManager.appendCustomEntry.bind(harness.sessionManager);
+	harness.sessionManager.appendCustomEntry = async (customType, data) => {
+		if (customType === TOOL_ORIGINS_ENTRY_TYPE) throw new Error("disk full");
+		return append(customType, data);
+	};
+	await assert.doesNotReject(runTurn(harness));
 });
 
 for (const restriction of [

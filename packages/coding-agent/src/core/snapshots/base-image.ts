@@ -38,6 +38,7 @@ import {
 	cloneImageReflinkOrCopy,
 	createDefaultMountController,
 	fdatasyncFile,
+	holdsKeptNewImage,
 	imageExtensionForFormat,
 	platformImageFormat,
 	prepareMountFolder,
@@ -270,7 +271,8 @@ async function sweepDeadBaseCacheTemps(baseCacheDir: string, cacheDir: string): 
 		}
 	}
 	for (const prefix of ["base-dl-", "base-build-"]) {
-		await sweepStalePidTempEntries(join(baseCacheDir, ".tmp"), prefix);
+		// A build folder holding a new image a stopped creation kept is left for the person the error named it to.
+		await sweepStalePidTempEntries(join(baseCacheDir, ".tmp"), prefix, { keep: holdsKeptNewImage });
 	}
 }
 
@@ -1338,7 +1340,7 @@ export async function buildAndUploadSnapshotBase(
 			...(replaced !== undefined ? { replacedBaseId: replaced } : {}),
 		};
 	} finally {
-		await rm(workDir, { recursive: true, force: true }).catch(() => {});
+		if (!(await holdsKeptNewImage(workDir))) await rm(workDir, { recursive: true, force: true }).catch(() => {});
 	}
 }
 

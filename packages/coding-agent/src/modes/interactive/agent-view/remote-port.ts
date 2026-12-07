@@ -130,6 +130,7 @@ export class RemoteAgentViewPort implements AgentViewPort {
 			viewId: data.viewId,
 			status: () => this.status(),
 			onStatus: (listener) => this.subscribe(listener),
+			adoptStatus: (status) => this.setStatus(status),
 		});
 		this.steering = this.steeringPort.steering;
 		this.unsubscribe.push(

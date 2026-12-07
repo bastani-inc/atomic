@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, open, readdir } from "node:fs/promises";
+import { open, readdir } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTaskHost } from "./agent-adapter.js";
@@ -45,12 +45,52 @@ export async function commandOutputExcerpt(
 	return { text: COMMAND_OUTPUT_UNAVAILABLE, omissions: [] };
 }
 
+const SPOOL_SUFFIX_PATTERN = /^\d+-[0-9a-f]+$/u;
+
+async function readOwnedSpoolTail(
+	path: string,
+	owner: number,
+	noFollow: number,
+	nonBlock: number,
+): Promise<CommandOutputExcerpt | undefined> {
+	let file: Awaited<ReturnType<typeof open>>;
+	try {
+		file = await open(path, constants.O_RDONLY | noFollow | nonBlock, 0o600);
+	} catch {
+		return undefined;
+	}
+	try {
+		const opened = await file.stat();
+		if (!opened.isFile() || opened.uid !== owner || (opened.mode & 0o077) !== 0) return undefined;
+		const { size } = opened;
+		if (size <= 0) return undefined;
+		const start = Math.max(0, size - COMMAND_DETAIL_TAIL_BYTES);
+		const length = size - start;
+		const bytes = Buffer.alloc(length);
+		let totalRead = 0;
+		while (totalRead < length) {
+			const { bytesRead } = await file.read(bytes, totalRead, length - totalRead, start + totalRead);
+			if (bytesRead === 0) break;
+			totalRead += bytesRead;
+		}
+		let skip = 0;
+		// A tail that starts inside a character starts after it.
+		while (start > 0 && skip < Math.min(3, totalRead) && (bytes[skip]! & 0xc0) === 0x80) skip++;
+		const text = bytes.toString("utf8", skip, totalRead);
+		if (!text.trim()) return undefined;
+		const omitted = start > 0 ? "[Earlier output omitted]\n" : "";
+		return { text: omitted + text, omissions: omitted ? [{ start: 0, end: omitted.length }] : [] };
+	} finally {
+		await file.close();
+	}
+}
+
 /**
  * The end of the output a background command wrote before a restart interrupted it, read from the output file its
  * process left behind on this host; undefined when there is none, as when it never started or its file was cleaned up.
- * The temporary directory is shared: only a regular file this user owns, opened without following a link, is read, so
- * a link, a pipe or another user's file put in its place is never followed, waited on or shown. Where file owners cannot
- * be read, as on Windows, no output is shown.
+ * The temporary directory is shared: each matching candidate is opened directly without following links or blocking on
+ * pipes, and only a private (0600) regular file this user owns is read through that open handle. Where file owners or
+ * no-follow/non-blocking opens are unavailable, as on Windows, no output is shown.
  */
 export async function interruptedCommandOutput(
 	envelope: TaskCompletionEnvelope,
@@ -58,33 +98,24 @@ export async function interruptedCommandOutput(
 	const launcher = envelope.launcher;
 	if (envelope.interruptedByRestart !== true || launcher === undefined || launcher.host !== hostname())
 		return undefined;
+	const owner = process.geteuid?.() ?? process.getuid?.();
+	const noFollow = constants.O_NOFOLLOW;
+	const nonBlock = constants.O_NONBLOCK;
+	if (owner === undefined || typeof noFollow !== "number" || typeof nonBlock !== "number") return undefined;
+	if (!Number.isSafeInteger(launcher.pid) || launcher.pid < 0) return undefined;
+	if (envelope.taskId.includes("/") || envelope.taskId.includes("\\") || envelope.taskId.includes("\0"))
+		return undefined;
 	try {
 		const directory = tmpdir();
 		const prefix = `atomic-command-${launcher.pid}-${envelope.taskId}.`;
-		const name = (await readdir(directory)).find((candidate) => candidate.startsWith(prefix));
-		if (name === undefined) return undefined;
-		const path = join(directory, name);
-		const listed = await lstat(path);
-		const owner = process.getuid?.();
-		if (owner === undefined || !listed.isFile() || listed.uid !== owner) return undefined;
-		const file = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
-		try {
-			const opened = await file.stat();
-			if (!opened.isFile() || opened.dev !== listed.dev || opened.ino !== listed.ino) return undefined;
-			const { size } = opened;
-			const start = Math.max(0, size - COMMAND_DETAIL_TAIL_BYTES);
-			const bytes = Buffer.alloc(size - start);
-			const { bytesRead } = await file.read(bytes, 0, bytes.length, start);
-			let skip = 0;
-			// A tail that starts inside a character starts after it.
-			while (start > 0 && skip < Math.min(3, bytesRead) && (bytes[skip]! & 0xc0) === 0x80) skip++;
-			const text = bytes.toString("utf8", skip, bytesRead);
-			if (!text.trim()) return undefined;
-			const omitted = start > 0 ? "[Earlier output omitted]\n" : "";
-			return { text: omitted + text, omissions: omitted ? [{ start: 0, end: omitted.length }] : [] };
-		} finally {
-			await file.close();
+		const candidates = (await readdir(directory)).filter(
+			(candidate) => candidate.startsWith(prefix) && SPOOL_SUFFIX_PATTERN.test(candidate.slice(prefix.length)),
+		);
+		for (const name of candidates) {
+			const excerpt = await readOwnedSpoolTail(join(directory, name), owner, noFollow, nonBlock);
+			if (excerpt !== undefined) return excerpt;
 		}
+		return undefined;
 	} catch {
 		// A missing output never drops the notice.
 		return undefined;

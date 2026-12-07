@@ -240,11 +240,12 @@ async function posixFolderRefusal(path: string, st: Stats): Promise<SnapshotErro
 /** Adds `start` and every folder above it to `folders` (folder -> lstat); one that can't be looked at refuses `path`. */
 async function addFolderAndAbove(path: string, folders: Map<string, Stats>, start: string): Promise<void> {
 	for (let folder = start; ; folder = dirname(folder)) {
-		if (!folders.has(folder)) {
+		const check = extendedVolumeRoot(folder);
+		if (!folders.has(check)) {
 			try {
-				folders.set(folder, await lstat(folder));
+				folders.set(check, await lstat(check));
 			} catch (error) {
-				throw cannotCheck(path, folder, error);
+				throw cannotCheck(path, check, error);
 			}
 		}
 		if (dirname(folder) === folder) break;
@@ -291,6 +292,17 @@ async function addFoldersBehindLinks(path: string, folders: Map<string, Stats>):
 }
 
 /**
+ * On Windows, libuv's `lstat` fails with `EISDIR` on an extended-length volume root (`\\?\X:\`), whereas `X:\` names
+ * the same root directory and works for `lstat`, `realpath`, file-system checks, and ACL reads. Only an extended-length
+ * volume root is mapped; every path below it keeps its prefix unchanged.
+ */
+function extendedVolumeRoot(folder: string): string {
+	if (process.platform !== "win32") return folder;
+	const root = /^\\\\\?\\([A-Za-z]:\\)$/u.exec(folder);
+	return root === null ? folder : root[1]!;
+}
+
+/**
  * Refuses a state folder that another account could swap out by renaming or replacing a folder above it, as OpenSSH
  * checks the folders above a key file: every folder on the way to it, as written and as resolved. With `creating`,
  * the folders nearest `path` may not exist yet (they are the ones about to be created); any other folder that can't
@@ -306,12 +318,13 @@ async function assertFoldersAboveKeepPath(path: string, creating: boolean): Prom
 	const folders = new Map<string, Stats>();
 	let nearest: string | undefined;
 	for (let folder = dirname(path); ; folder = dirname(folder)) {
+		const check = extendedVolumeRoot(folder);
 		try {
-			folders.set(folder, await lstat(folder));
-			nearest ??= folder;
+			folders.set(check, await lstat(check));
+			nearest ??= check;
 		} catch (error) {
 			if (!(creating && nearest === undefined && errorCode(error) === "ENOENT"))
-				throw cannotCheck(path, folder, error);
+				throw cannotCheck(path, check, error);
 		}
 		if (dirname(folder) === folder) break;
 	}

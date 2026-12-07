@@ -385,7 +385,25 @@ export interface KittyImagePlacement {
 	replacementLine: string;
 }
 
-const KITTY_COMMAND = /\x1b_G([^;]*);/;
+interface KittyCommandHeader {
+	readonly index: number;
+	readonly payloadStart: number;
+	readonly controls: string;
+}
+
+function parseKittyCommandHeader(line: string): KittyCommandHeader | undefined {
+	const index = line.indexOf(KITTY_PREFIX);
+	if (index === -1) return undefined;
+	const controlsStart = index + KITTY_PREFIX.length;
+	const semicolon = line.indexOf(";", controlsStart);
+	if (semicolon === -1) return undefined;
+	return {
+		index,
+		payloadStart: semicolon + 1,
+		controls: line.slice(controlsStart, semicolon),
+	};
+}
+
 const PNG_HEADER_BASE64_LENGTH = 32;
 const kittyImageMetadata = new Map<number, RegisteredKittyImageMetadata>();
 let kittyTransmissionGeneration = 0;
@@ -417,9 +435,9 @@ export function registerKittyImageLines(lines: readonly string[]): void {
 }
 
 function registerKittyImageLine(line: string): void {
-	const command = KITTY_COMMAND.exec(line);
+	const command = parseKittyCommandHeader(line);
 	if (!command) return;
-	const controls = command[1];
+	const { controls } = command;
 	const rows = getExplicitKittyImageRows(controls);
 	if (rows === undefined) return;
 	maxKittyImageRows = Math.max(maxKittyImageRows, rows);
@@ -439,7 +457,7 @@ function registerKittyImageLine(line: string): void {
 		return;
 	}
 	const payloadDigest = createHash("sha256")
-		.update(line.slice(command.index + command[0].length, transmissionEnd))
+		.update(line.slice(command.payloadStart, transmissionEnd))
 		.digest("base64");
 	const registered = kittyImageMetadata.get(imageId);
 	const transmissionGeneration =
@@ -490,11 +508,10 @@ function readKittyImageRows(controls: string): number | undefined {
 	return rows;
 }
 
-function readTransmittedKittyImagePixels(line: string, command: RegExpExecArray): ImageDimensions | null {
-	const controls = command[1];
+function readTransmittedKittyImagePixels(line: string, command: KittyCommandHeader): ImageDimensions | null {
+	const { controls } = command;
 	if (getKittyControlNumber(controls, "f") === 100) {
-		const payloadStart = command.index + command[0].length;
-		return getPngDimensions(line.slice(payloadStart, payloadStart + PNG_HEADER_BASE64_LENGTH));
+		return getPngDimensions(line.slice(command.payloadStart, command.payloadStart + PNG_HEADER_BASE64_LENGTH));
 	}
 	const widthPx = getKittyControlNumber(controls, "s");
 	const heightPx = getKittyControlNumber(controls, "v");
@@ -506,10 +523,10 @@ function readTransmittedKittyImagePixels(line: string, command: RegExpExecArray)
  * so a line rendered in another process or module instance is measured like one rendered here. Registered metadata
  * covers lines that carry no transmission.
  */
-function readKittyImagePixels(line: string, command: RegExpExecArray): ImageDimensions | undefined {
+function readKittyImagePixels(line: string, command: KittyCommandHeader): ImageDimensions | undefined {
 	const transmitted = readTransmittedKittyImagePixels(line, command);
 	if (transmitted && transmitted.widthPx > 0 && transmitted.heightPx > 0) return transmitted;
-	return getRegisteredKittyImageMetadataFromControls(command[1]);
+	return getRegisteredKittyImageMetadataFromControls(command.controls);
 }
 
 const KITTY_PLACEMENT_CONTROL_KEYS = new Set([
@@ -534,7 +551,7 @@ const KITTY_PLACEMENT_CONTROL_KEYS = new Set([
 
 /** Read the number of rows covered by an image placement without scanning its payload. */
 export function getKittyImagePlacementRows(line: string): number | undefined {
-	const controls = KITTY_COMMAND.exec(line)?.[1];
+	const controls = parseKittyCommandHeader(line)?.controls;
 	return controls === undefined ? undefined : readKittyImageRows(controls);
 }
 
@@ -579,9 +596,9 @@ export function withoutImages(line: string): string {
 	return line.replace(IMAGE_COMMANDS, "");
 }
 
-function findKittyTransmissionEnd(line: string, command: RegExpExecArray): number | undefined {
+function findKittyTransmissionEnd(line: string, command: KittyCommandHeader): number | undefined {
 	let commandStart = command.index;
-	let commandControls = command[1];
+	let commandControls = command.controls;
 	while (true) {
 		const terminator = line.indexOf("\x1b\\", commandStart + KITTY_PREFIX.length);
 		if (terminator === -1) return undefined;
@@ -597,25 +614,25 @@ function findKittyTransmissionEnd(line: string, command: RegExpExecArray): numbe
 
 /** Build a placement-only command for an image line emitted by {@link renderImage}. */
 export function getKittyImagePlacement(line: string): KittyImagePlacement | undefined {
-	const match = KITTY_COMMAND.exec(line);
-	if (!match) return undefined;
-	const metadata = getRegisteredKittyImageMetadataFromControls(match[1]);
+	const command = parseKittyCommandHeader(line);
+	if (!command) return undefined;
+	const metadata = getRegisteredKittyImageMetadataFromControls(command.controls);
 	if (!metadata) return undefined;
-	const transmissionEnd = findKittyTransmissionEnd(line, match);
+	const transmissionEnd = findKittyTransmissionEnd(line, command);
 	if (transmissionEnd === undefined) return undefined;
 
-	const controls = match[1]
+	const controls = command.controls
 		.split(",")
 		.filter((control) => KITTY_PLACEMENT_CONTROL_KEYS.has(control.split("=", 1)[0] ?? ""));
 	const sequence = `\x1b_Ga=p,q=2,${controls.join(",")}\x1b\\`;
 	return {
 		imageId: metadata.imageId,
 		transmissionGeneration: metadata.transmissionGeneration,
-		transmissionBytes: transmissionEnd - match.index,
+		transmissionBytes: transmissionEnd - command.index,
 		estimatedDecodedBytes: metadata.widthPx * metadata.heightPx * 4,
-		rows: getKittyImageRowsFromControls(match[1], metadata.rows),
+		rows: getKittyImageRowsFromControls(command.controls, metadata.rows),
 		sequence,
-		replacementLine: `${line.slice(0, match.index)}${sequence}${line.slice(transmissionEnd)}`,
+		replacementLine: `${line.slice(0, command.index)}${sequence}${line.slice(transmissionEnd)}`,
 	};
 }
 
@@ -625,12 +642,12 @@ export function getKittyImagePlacement(line: string): KittyImagePlacement | unde
  * placement never covers more than `visibleRows` rows.
  */
 export function cropKittyImageLine(line: string, hiddenRows: number, visibleRows: number): string {
-	const command = KITTY_COMMAND.exec(line);
-	const rows = command ? readKittyImageRows(command[1]) : undefined;
+	const command = parseKittyCommandHeader(line);
+	const rows = command ? readKittyImageRows(command.controls) : undefined;
 	if (!command || rows === undefined || hiddenRows < 0 || hiddenRows >= rows || visibleRows <= 0) return line;
 	const croppedRows = Math.min(visibleRows, rows - hiddenRows);
 	if (hiddenRows === 0 && croppedRows === rows) return line;
-	const controls = command[1].split(",").filter((control) => !/^[yhr]=/.test(control));
+	const controls = command.controls.split(",").filter((control) => !/^[yhr]=/.test(control));
 	const pixels = readKittyImagePixels(line, command);
 	if (pixels) {
 		const sourceY = Math.floor((pixels.heightPx * hiddenRows) / rows);
@@ -639,7 +656,7 @@ export function cropKittyImageLine(line: string, hiddenRows: number, visibleRows
 		controls.push(`y=${sourceY}`, `h=${sourceHeight}`);
 	}
 	controls.push(`r=${croppedRows}`);
-	return `${line.slice(0, command.index)}\x1b_G${controls.join(",")};${line.slice(command.index + command[0].length)}`;
+	return `${line.slice(0, command.index)}\x1b_G${controls.join(",")};${line.slice(command.payloadStart)}`;
 }
 
 function chooseLessDistortedCellCount(upperCount: number, idealCount: number): number {

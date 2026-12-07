@@ -123,4 +123,28 @@ describe("git trusts a restored snapshot worktree for the session's own commands
 			assert.equal(trusted.status, 0, `${label}: ${trusted.stderr}`);
 		}
 	});
+
+	test("handles root, empty, drive, and repeated trailing separators consistently", () => {
+		const normalized = (worktree: string) => withSnapshotWorktreeTrustedByGit({}, worktree).GIT_CONFIG_VALUE_0;
+		assert.equal(normalized(""), "");
+		assert.equal(normalized("/"), "/");
+		assert.equal(normalized("///"), "/");
+		assert.equal(normalized("\\\\\\"), "/");
+		assert.equal(normalized("C:\\"), "C:");
+		assert.equal(normalized("C:\\wt\\c3\\\\"), "C:/wt/c3");
+		assert.equal(normalized("/wt/😀///"), "/wt/😀");
+	});
+
+	test("normalizes paths with long internal slash runs in linear time", () => {
+		const forward = `a${"/".repeat(80_000)}b`;
+		const backward = `a${"\\".repeat(80_000)}b`;
+		const start = performance.now();
+		const resForward = withSnapshotWorktreeTrustedByGit({}, forward);
+		const resBackward = withSnapshotWorktreeTrustedByGit({}, backward);
+		const elapsedMs = performance.now() - start;
+
+		assert.equal(resForward.GIT_CONFIG_VALUE_0, forward);
+		assert.equal(resBackward.GIT_CONFIG_VALUE_0, forward);
+		assert.ok(elapsedMs < 250, `Expected linear-time normalization, took ${elapsedMs.toFixed(1)} ms`);
+	});
 });
