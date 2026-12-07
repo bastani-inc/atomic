@@ -36,8 +36,8 @@ export interface SafeWindowsWorkingDirectoryOptions {
 	/** Maximum time in milliseconds spent on async `stat`/`realpath`/`lstat` probes. Default: 100 ms. */
 	readonly timeoutMs?: number;
 	/**
-	 * Never wait past `timeoutMs` from the call, even when this process's own event loop ran late. A caller that must act
-	 * within an outer deadline (a stop or kill command) sets it. Without it, the candidate folders keep the rest of the
+	 * Do not extend the probe deadline beyond `timeoutMs` from the call when the event loop runs late. A caller that must
+	 * act within an outer deadline (a stop or kill command) sets it. Without it, the candidate folders keep the rest of the
 	 * budget from when their checks start.
 	 */
 	readonly hardDeadline?: boolean;

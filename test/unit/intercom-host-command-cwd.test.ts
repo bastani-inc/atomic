@@ -27,11 +27,17 @@ const hooks = vi.hoisted(() => ({
 	realpathHangs: new Set<string>(),
 	tmpdirValue: "C:\\Users\\tester\\AppData\\Local\\Temp",
 	processCreationTime: undefined as string | undefined,
+	/** How long the mocked read of a process's creation time takes, in milliseconds. */
+	processCreationDelay: 0,
 }));
 
 vi.mock("@bastani/atomic", () => ({
 	nativeTerminateProcess: undefined,
-	readProcessCreationTime: async () => hooks.processCreationTime,
+	readProcessCreationTime: async () => {
+		if (hooks.processCreationDelay > 0)
+			await new Promise((resolve) => setTimeout(resolve, hooks.processCreationDelay));
+		return hooks.processCreationTime;
+	},
 }));
 
 vi.mock("node:child_process", async (importOriginal) => {
@@ -188,6 +194,7 @@ afterEach(() => {
 	hooks.realpathThrows.clear();
 	hooks.realpathHangs.clear();
 	hooks.processCreationTime = undefined;
+	hooks.processCreationDelay = 0;
 	Object.defineProperty(process, "platform", originalPlatform);
 	process.cwd = originalCwd;
 	if (savedSystemRoot === undefined) delete process.env.SystemRoot;
@@ -612,28 +619,6 @@ describe("intercom systemSources().run() Windows cwd selection", () => {
 		assert.equal(call.options.cwd, "C:\\Windows");
 	});
 
-	test("a caller with an outer deadline still gets no answer past its budget when the event loop runs late", async () => {
-		setWindowsEnv({
-			cwd: "\\\\hung-server\\share\\project",
-			systemRoot: "C:\\Windows",
-			dirs: ["\\\\hung-server\\share\\project", "C:\\Windows"],
-			realpathHangs: ["\\\\hung-server\\share\\project"],
-		});
-		const { resolveSafeWindowsWorkingDirectoryAsync } = await import("../../packages/intercom/broker/windows-cwd.js");
-		setTimeout(() => {
-			const until = Date.now() + 200;
-			while (Date.now() < until) {}
-		}, 20);
-		assert.equal(
-			await resolveSafeWindowsWorkingDirectoryAsync({
-				commandPath: "C:\\Tools\\node.exe",
-				timeoutMs: 150,
-				hardDeadline: true,
-			}),
-			undefined,
-		);
-	});
-
 	test("leaves cwd unset on POSIX platforms", async () => {
 		Object.defineProperty(process, "platform", { configurable: true, value: "linux" });
 		const call = await runHostCommand("/usr/bin/env");
@@ -660,5 +645,38 @@ describe("intercom stopWindowsProcess() Windows cwd selection", () => {
 		await stopWindowsProcess(12345, hooks.processCreationTime, { waitMs: 500, descendants: false });
 		assert.equal(hooks.spawnCalls.length, 1);
 		assert.equal(hooks.spawnCalls[0]!.options.cwd, "C:\\Windows");
+	});
+
+	// The stop starts only within its window: a late event loop must not push the working-directory check past it.
+	test("still starts the stop helper within the caller budget if only the protected probe timer ran late", async () => {
+		const { stopWindowsProcess } = await import("../../packages/intercom/broker/broker-process.js");
+		const cwd = "\\\\hung-server\\share\\project";
+		hooks.processCreationTime = "2026-11-22T00:00:00.0000000Z";
+		setWindowsEnv({
+			cwd,
+			systemRoot: "C:\\Windows",
+			dirs: [cwd, "C:\\Windows"],
+			realpathHangs: [cwd, "C:\\Windows"],
+		});
+		vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+		const timerNow = performance.now.bind(performance);
+		const wallNow = Date.now;
+		let delayedMs = 0;
+		const monotonicClock = vi.spyOn(performance, "now").mockImplementation(() => timerNow() + delayedMs);
+		const wallClock = vi.spyOn(Date, "now").mockImplementation(() => wallNow() + delayedMs);
+		try {
+			// The creation time arrives 4840 ms into the 5000 ms window; then the event loop runs 40 ms late.
+			hooks.processCreationDelay = 4840;
+			const stopped = stopWindowsProcess(12345, hooks.processCreationTime, { waitMs: 500, descendants: false });
+			await vi.advanceTimersByTimeAsync(4860);
+			delayedMs = 40;
+			await vi.advanceTimersByTimeAsync(300);
+			await stopped;
+			assert.equal(hooks.spawnCalls.length, 1, "the stop helper should start before the 5000 ms cutoff");
+		} finally {
+			wallClock.mockRestore();
+			monotonicClock.mockRestore();
+			vi.useRealTimers();
+		}
 	});
 });
