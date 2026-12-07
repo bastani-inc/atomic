@@ -49,11 +49,12 @@ import {
 	copyFolderFileName,
 	readCheckpointBinding,
 	removeCheckpointBinding,
+	retryWindowsSharingError,
 	tempOwnerName,
 	writeCheckpointBinding,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
-import type { SnapshotImageDiskSpace, WorktreeImageFormat } from "./types.js";
+import { isSnapshotError, type SnapshotImageDiskSpace, type WorktreeImageFormat } from "./types.js";
 
 /** The head a binding names. */
 export interface CheckpointHead {
@@ -126,25 +127,37 @@ async function readRegularFileIdentityOnHandle(
 	filePath: string,
 	options: { readonly requireSingleLink?: boolean } = {},
 ): Promise<KeptCopyIdentity | undefined> {
-	let handle: FileHandle | undefined;
 	try {
-		handle = await open(filePath, openReadOnlyRegularFlags());
-		const [opened, named] = await Promise.all([handle.stat({ bigint: true }), lstat(filePath, { bigint: true })]);
-		if (!opened.isFile() || !named.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) {
-			return undefined;
-		}
-		if (options.requireSingleLink && opened.nlink !== 1n) return undefined;
-		return {
-			dev: opened.dev,
-			ino: opened.ino,
-			size: opened.size,
-			mtimeNs: opened.mtimeNs,
-			ctimeNs: opened.ctimeNs,
-		};
-	} catch {
+		return await retryWindowsSharingError(
+			async () => {
+				let handle: FileHandle | undefined;
+				try {
+					handle = await open(filePath, openReadOnlyRegularFlags());
+					const [opened, named] = await Promise.all([
+						handle.stat({ bigint: true }),
+						lstat(filePath, { bigint: true }),
+					]);
+					if (!opened.isFile() || !named.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) {
+						return undefined;
+					}
+					if (options.requireSingleLink && opened.nlink !== 1n) return undefined;
+					return {
+						dev: opened.dev,
+						ino: opened.ino,
+						size: opened.size,
+						mtimeNs: opened.mtimeNs,
+						ctimeNs: opened.ctimeNs,
+					};
+				} finally {
+					await handle?.close().catch(() => {});
+				}
+			},
+			filePath,
+			"verify",
+		);
+	} catch (error) {
+		if (isSnapshotError(error)) throw error;
 		return undefined;
-	} finally {
-		await handle?.close();
 	}
 }
 
@@ -177,29 +190,40 @@ export async function captureStagedCheckpointWitness(
 	stagedPath: string,
 	options: { readonly requireSingleLink?: boolean } = {},
 ): Promise<StagedCheckpoint | undefined> {
-	let handle: FileHandle | undefined;
 	try {
-		handle = await open(stagedPath, openReadOnlyRegularFlags());
-		const [opened, named] = await Promise.all([handle.stat({ bigint: true }), lstat(stagedPath, { bigint: true })]);
-		if (!opened.isFile() || !named.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) {
-			return undefined;
-		}
-		if (options.requireSingleLink && opened.nlink !== 1n) return undefined;
-		return {
-			path: stagedPath,
-			witness: {
-				dev: opened.dev,
-				ino: opened.ino,
-				size: opened.size,
-				mtimeNs: opened.mtimeNs,
-				mode: Number(opened.mode & 0o7777n),
-				...(options.requireSingleLink ? { ctimeNs: opened.ctimeNs } : {}),
+		return await retryWindowsSharingError(
+			async () => {
+				let handle: FileHandle | undefined;
+				try {
+					handle = await open(stagedPath, openReadOnlyRegularFlags());
+					const [opened, named] = await Promise.all([
+						handle.stat({ bigint: true }),
+						lstat(stagedPath, { bigint: true }),
+					]);
+					if (!opened.isFile() || !named.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) {
+						return undefined;
+					}
+					if (options.requireSingleLink && opened.nlink !== 1n) return undefined;
+					return {
+						path: stagedPath,
+						witness: {
+							dev: opened.dev,
+							ino: opened.ino,
+							size: opened.size,
+							mtimeNs: opened.mtimeNs,
+							mode: Number(opened.mode & 0o7777n),
+							...(options.requireSingleLink ? { ctimeNs: opened.ctimeNs } : {}),
+						},
+					};
+				} finally {
+					await handle?.close().catch(() => {});
+				}
 			},
-		};
+			stagedPath,
+			"verify",
+		);
 	} catch {
 		return undefined;
-	} finally {
-		await handle?.close().catch(() => {});
 	}
 }
 
@@ -210,35 +234,50 @@ export async function captureStagedCheckpointWitness(
  * the staged file and returns undefined.
  */
 export async function sealStagedCheckpoint(staged: StagedCheckpoint): Promise<StagedCheckpoint | undefined> {
-	let handle: FileHandle | undefined;
 	try {
-		handle = await open(staged.path, openReadOnlyRegularFlags());
-		const [opened, named] = await Promise.all([handle.stat({ bigint: true }), lstat(staged.path, { bigint: true })]);
-		if (
-			!opened.isFile() ||
-			!named.isFile() ||
-			opened.dev !== named.dev ||
-			opened.ino !== named.ino ||
-			opened.nlink !== 1n ||
-			opened.dev !== staged.witness.dev ||
-			opened.ino !== staged.witness.ino ||
-			opened.size !== staged.witness.size ||
-			opened.mtimeNs !== staged.witness.mtimeNs ||
-			Number(opened.mode & 0o7777n) !== staged.witness.mode ||
-			(staged.witness.ctimeNs !== undefined && opened.ctimeNs !== staged.witness.ctimeNs)
-		) {
+		const sealed = await retryWindowsSharingError(
+			async () => {
+				let handle: FileHandle | undefined;
+				try {
+					handle = await open(staged.path, openReadOnlyRegularFlags());
+					const [opened, named] = await Promise.all([
+						handle.stat({ bigint: true }),
+						lstat(staged.path, { bigint: true }),
+					]);
+					if (
+						!opened.isFile() ||
+						!named.isFile() ||
+						opened.dev !== named.dev ||
+						opened.ino !== named.ino ||
+						opened.nlink !== 1n ||
+						opened.dev !== staged.witness.dev ||
+						opened.ino !== staged.witness.ino ||
+						opened.size !== staged.witness.size ||
+						opened.mtimeNs !== staged.witness.mtimeNs ||
+						Number(opened.mode & 0o7777n) !== staged.witness.mode ||
+						(staged.witness.ctimeNs !== undefined && opened.ctimeNs !== staged.witness.ctimeNs)
+					) {
+						return undefined;
+					}
+					return {
+						path: staged.path,
+						witness: { ...staged.witness, ctimeNs: opened.ctimeNs },
+					};
+				} finally {
+					await handle?.close().catch(() => {});
+				}
+			},
+			staged.path,
+			"seal",
+		);
+		if (sealed === undefined) {
 			await discardCheckpointClone(staged.path);
 			return undefined;
 		}
-		return {
-			path: staged.path,
-			witness: { ...staged.witness, ctimeNs: opened.ctimeNs },
-		};
+		return sealed;
 	} catch {
 		await discardCheckpointClone(staged.path);
 		return undefined;
-	} finally {
-		await handle?.close().catch(() => {});
 	}
 }
 
@@ -264,8 +303,13 @@ function headFields(head: CheckpointHead): CheckpointHead {
 
 /** The device and file id of the worktree image file, or undefined when it can't be read. */
 async function imageIdentity(imagePath: string): Promise<CheckpointCloneBinding["image"] | undefined> {
-	const st = await stat(imagePath, { bigint: true }).catch(() => undefined);
-	return st?.isFile() ? { dev: String(st.dev), ino: String(st.ino) } : undefined;
+	try {
+		const st = await retryWindowsSharingError(() => stat(imagePath, { bigint: true }), imagePath, "inspect");
+		return st.isFile() ? { dev: String(st.dev), ino: String(st.ino) } : undefined;
+	} catch (error) {
+		if (isSnapshotError(error)) throw error;
+		return undefined;
+	}
 }
 
 /** The binding, when it names exactly `head` and was made from the image file at `imagePath` as it is now. */
@@ -486,42 +530,66 @@ export async function keepCheckpointClone(
 		await forgetCheckpointClones(stateDir);
 		return;
 	}
-	const image = await imageIdentity(imagePath);
+	let image: CheckpointCloneBinding["image"] | undefined;
+	try {
+		image = await imageIdentity(imagePath);
+	} catch (error) {
+		await discardCheckpointClone(staged.path);
+		await forgetCheckpointClones(stateDir);
+		throw error;
+	}
 	if (image === undefined) {
 		await discardCheckpointClone(staged.path);
 		await forgetCheckpointClones(stateDir);
 		return;
 	}
-	let handle: FileHandle | undefined;
 	let parentId: KeptCopyIdentity | undefined;
 	try {
-		handle = await open(staged.path, openReadOnlyRegularFlags());
-		const [opened, named] = await Promise.all([handle.stat({ bigint: true }), lstat(staged.path, { bigint: true })]);
-		if (
-			opened.isFile() &&
-			named.isFile() &&
-			opened.dev === named.dev &&
-			opened.ino === named.ino &&
-			opened.nlink === 1n &&
-			opened.dev === staged.witness.dev &&
-			opened.ino === staged.witness.ino &&
-			opened.size === staged.witness.size &&
-			opened.mtimeNs === staged.witness.mtimeNs &&
-			Number(opened.mode & 0o7777n) === staged.witness.mode &&
-			(staged.witness.ctimeNs === undefined || opened.ctimeNs === staged.witness.ctimeNs)
-		) {
-			parentId = {
-				dev: opened.dev,
-				ino: opened.ino,
-				size: opened.size,
-				mtimeNs: opened.mtimeNs,
-				ctimeNs: opened.ctimeNs,
-			};
+		parentId = await retryWindowsSharingError(
+			async () => {
+				let handle: FileHandle | undefined;
+				try {
+					handle = await open(staged.path, openReadOnlyRegularFlags());
+					const [opened, named] = await Promise.all([
+						handle.stat({ bigint: true }),
+						lstat(staged.path, { bigint: true }),
+					]);
+					if (
+						opened.isFile() &&
+						named.isFile() &&
+						opened.dev === named.dev &&
+						opened.ino === named.ino &&
+						opened.nlink === 1n &&
+						opened.dev === staged.witness.dev &&
+						opened.ino === staged.witness.ino &&
+						opened.size === staged.witness.size &&
+						opened.mtimeNs === staged.witness.mtimeNs &&
+						Number(opened.mode & 0o7777n) === staged.witness.mode &&
+						(staged.witness.ctimeNs === undefined || opened.ctimeNs === staged.witness.ctimeNs)
+					) {
+						return {
+							dev: opened.dev,
+							ino: opened.ino,
+							size: opened.size,
+							mtimeNs: opened.mtimeNs,
+							ctimeNs: opened.ctimeNs,
+						};
+					}
+					return undefined;
+				} finally {
+					await handle?.close().catch(() => {});
+				}
+			},
+			staged.path,
+			"verify",
+		);
+	} catch (error) {
+		if (isSnapshotError(error)) {
+			await discardCheckpointClone(staged.path);
+			await forgetCheckpointClones(stateDir);
+			throw error;
 		}
-	} catch {
 		parentId = undefined;
-	} finally {
-		await handle?.close().catch(() => {});
 	}
 	if (parentId === undefined) {
 		await discardCheckpointClone(staged.path);
@@ -592,7 +660,12 @@ export async function advanceKeptCopy(options: {
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { kept: false };
 	}
 	try {
-		const image = await stat(options.imagePath, { bigint: true });
+		const image = await retryWindowsSharingError(
+			() => stat(options.imagePath, { bigint: true }),
+			options.imagePath,
+			"inspect",
+			options.signal,
+		);
 		if (!image.isFile()) throw new Error("the image isn't a regular file");
 		const header = await readBdiffHeader(options.bdiffPath);
 		const copyBytes = options.parent !== undefined ? header.totalDiffBytes : header.targetSize;
@@ -630,42 +703,58 @@ export async function advanceKeptCopy(options: {
 			});
 			// Verify on the opened handle that the file just written is a private single-link regular file (never a link),
 			// then make it writable so a later save can bring it up to date in place.
-			const copy = await open(copyPath, openReadOnlyRegularFlags());
-			try {
-				const [opened, named] = await Promise.all([copy.stat({ bigint: true }), lstat(copyPath, { bigint: true })]);
-				if (
-					!opened.isFile() ||
-					!named.isFile() ||
-					opened.dev !== named.dev ||
-					opened.ino !== named.ino ||
-					opened.nlink !== 1n
-				) {
-					throw new Error("the copy isn't a private single-link regular file");
-				}
-				await copy.chmod(0o600);
-				// Re-stat after chmod so ctimeNs reflects the final file metadata recorded in parentStamp.
-				const afterChmod = await copy.stat({ bigint: true });
-				if (
-					!afterChmod.isFile() ||
-					afterChmod.dev !== opened.dev ||
-					afterChmod.ino !== opened.ino ||
-					afterChmod.nlink !== 1n
-				) {
-					throw new Error("the copy changed while setting permissions");
-				}
-				writtenIdentity = {
-					dev: afterChmod.dev,
-					ino: afterChmod.ino,
-					size: afterChmod.size,
-					mtimeNs: afterChmod.mtimeNs,
-					ctimeNs: afterChmod.ctimeNs,
-				};
-			} finally {
-				await copy.close();
-			}
+			writtenIdentity = await retryWindowsSharingError(
+				async () => {
+					const copy = await open(copyPath, openReadOnlyRegularFlags());
+					try {
+						const [opened, named] = await Promise.all([
+							copy.stat({ bigint: true }),
+							lstat(copyPath, { bigint: true }),
+						]);
+						if (
+							!opened.isFile() ||
+							!named.isFile() ||
+							opened.dev !== named.dev ||
+							opened.ino !== named.ino ||
+							opened.nlink !== 1n
+						) {
+							throw new Error("the copy isn't a private single-link regular file");
+						}
+						await copy.chmod(0o600);
+						// Re-stat after chmod so ctimeNs reflects the final file metadata recorded in parentStamp.
+						const afterChmod = await copy.stat({ bigint: true });
+						if (
+							!afterChmod.isFile() ||
+							afterChmod.dev !== opened.dev ||
+							afterChmod.ino !== opened.ino ||
+							afterChmod.nlink !== 1n
+						) {
+							throw new Error("the copy changed while setting permissions");
+						}
+						return {
+							dev: afterChmod.dev,
+							ino: afterChmod.ino,
+							size: afterChmod.size,
+							mtimeNs: afterChmod.mtimeNs,
+							ctimeNs: afterChmod.ctimeNs,
+						};
+					} finally {
+						await copy.close().catch(() => {});
+					}
+				},
+				copyPath,
+				"verify",
+				options.signal,
+			);
 		}
 		options.signal?.throwIfAborted();
-		const boundTarget = await lstat(join(stateDir, file), { bigint: true });
+		const boundPath = join(stateDir, file);
+		const boundTarget = await retryWindowsSharingError(
+			() => lstat(boundPath, { bigint: true }),
+			boundPath,
+			"verify",
+			options.signal,
+		);
 		if (
 			!boundTarget.isFile() ||
 			boundTarget.dev !== writtenIdentity.dev ||
