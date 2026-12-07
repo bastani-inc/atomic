@@ -109,6 +109,7 @@ import {
 	fdatasyncFile,
 	formatBytesHuman,
 	getWindowsMountReceipt,
+	hostImageDigest,
 	imageExtensionForFormat,
 	isBuiltInWindowsController,
 	linuxImageUnchangedSince,
@@ -3883,6 +3884,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						keepMountedAfterSave,
 						strictCheckpoint: hasExplicitCheckpointHost,
 						allowDetach: options.reason === "release",
+						...(usesBuiltInMount
+							? {}
+							: {
+									hostDigestOnDetach: () =>
+										hostImageDigest(controller, { imagePath, mountPoint, signal: options.signal }),
+								}),
 						...(options.onDetached ? { onDetached: options.onDetached } : {}),
 						// The saved content's listing, read from the detached image, which nothing writes. Only macOS and
 						// Windows images Atomic mounts itself: a host's controller or mount helper owns its image, and Linux
@@ -4042,6 +4049,10 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 		// pending save below.
 		const cleanImageStamp = quiescedOutcome.cleanImageStamp;
 		const liveStillMounted = quiescedOutcome.liveStillMounted;
+		// For an image a host owns that this save detached to diff: the host's content digest of the bytes the save
+		// stored, taken while detached right before the diff read them. Nothing is recorded when the save diffed a copy
+		// while the image stayed mounted: writes can land between the copy and a later detach.
+		const detachedDigest = "detachedDigest" in quiescedOutcome ? quiescedOutcome.detachedDigest : undefined;
 		// The listing recorded with the generation. With Atomic's own mount on macOS and Windows, a save that detached the
 		// worktree to diff it and mounted it again records the listing of the content it saved, read from the detached
 		// image, which nothing writes (see withQuiescedImage). Otherwise (Linux, a host's controller, or a macOS or Windows
@@ -4156,6 +4167,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					const {
 						worktreeListingDigest: _previousDigest,
 						worktreeListingFixedAt: _previousFixedAt,
+						imageDigest: _previousImageDigest,
 						...markerFields
 					} = localMarker;
 					await writeChainMarker(stateDir, {
@@ -4163,6 +4175,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 						...(quiescedOutcome.cleanImageStamp ? { imageStamp: quiescedOutcome.cleanImageStamp } : {}),
 						...listingMarkerFields(await listingToRecord),
 						savedWhileMounted: liveStillMounted && !releaseMount,
+						...(detachedDigest !== undefined ? { imageDigest: detachedDigest } : {}),
 					});
 				}
 				const detached =
@@ -4526,6 +4539,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			...listingMarkerFields(await listingToRecord),
 			...imageGenerationAfterSave(nextGenNumber),
 			savedWhileMounted: liveStillMounted && !releaseMount,
+			...(detachedDigest !== undefined ? { imageDigest: detachedDigest } : {}),
 			updatedAt: createdAt,
 		});
 
@@ -4678,6 +4692,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			...listingMarkerFields(await listingToRecord),
 			...imageGenerationAfterSave(nextGeneration),
 			savedWhileMounted: liveStillMounted && !releaseMount,
+			...(detachedDigest !== undefined ? { imageDigest: detachedDigest } : {}),
 			updatedAt: createdAt,
 		});
 		await clearPendingSaveMarker(stateDir);

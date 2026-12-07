@@ -18,7 +18,11 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
-import { withQuiescedImage } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
+import {
+	ImageAttachedElsewhere,
+	ReadOnlyCheckLeftAttached,
+	withQuiescedImage,
+} from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	type SnapshotCheckpointContext,
 	SnapshotError,
@@ -48,11 +52,11 @@ const imageInUse = () =>
 
 /**
  * A worktree whose controller can only detach it, like Windows'. Its unmount fails: `after` the folder stopped showing
- * the image (Windows detached it, then something opened the image), or `before` (still mounted). `isMounted` answers,
- * or throws when it can't tell; `mount` can fail. Each step is recorded.
+ * the image (Windows detached it, then something opened the image), or `before` (still mounted); or `never`.
+ * `isMounted` answers, or throws when it can't tell; `mount` can fail. Each step is recorded.
  */
 function worktree(options: {
-	readonly unmountFails: "after" | "before";
+	readonly unmountFails: "after" | "before" | "never";
 	readonly canTell?: boolean;
 	readonly mountFails?: boolean;
 }) {
@@ -85,12 +89,12 @@ function worktree(options: {
 		},
 		async unmount() {
 			steps.push("detach");
-			if (options.unmountFails === "after") {
+			if (options.unmountFails !== "before") {
 				renameSync(mountPoint, top);
 				renameSync(covered, mountPoint);
 				mounted = false;
 			}
-			throw imageInUse();
+			if (options.unmountFails !== "never") throw imageInUse();
 		},
 		async isMounted() {
 			if (options.canTell === false && !mounted) throw new Error("Windows couldn't tell");
@@ -463,6 +467,48 @@ describe("a release save whose diff fails after the detach", () => {
 				);
 				assert.equal(error.cause, conflictCause);
 			}
+		});
+	}
+});
+
+describe("a save whose read of the detached image may have left it attached", () => {
+	for (const [name, makeError] of [
+		[
+			"ReadOnlyCheckLeftAttached",
+			(imagePath: string, folder: string) =>
+				new ReadOnlyCheckLeftAttached(imagePath, "vhdx-ntfs", folder, new Error("Dismount-DiskImage failed")),
+		],
+		["ImageAttachedElsewhere", (imagePath: string) => new ImageAttachedElsewhere(imagePath, "vhdx-ntfs")],
+	] as const) {
+		test(`${name}: leaves the worktree detached and says how to mount it again`, async () => {
+			const w = worktree({ unmountFails: "never" });
+			const attached = makeError(
+				w.context.imagePath,
+				join(w.context.mountPoint, "..", ".atomic-image-check-1", "mnt"),
+			);
+			const listingOf = {
+				async detached() {
+					w.steps.push("listing");
+					throw attached;
+				},
+			};
+
+			await assert.rejects(
+				withQuiescedImage(w.controller, w.context, { ...keepMounted, listingOf }, w.diff),
+				(error: unknown) => {
+					assert.ok(error instanceof SnapshotError, String(error));
+					assert.equal(error.code, "busy");
+					assert.equal(error.retryable, false);
+					assert.equal(error.cause, attached);
+					assert.match(
+						error.message,
+						/The worktree stays detached; once the image is detached, mount it again with `atomic snapshots restore --chain c --into /u,
+					);
+					return true;
+				},
+			);
+			assert.deepEqual(w.steps, ["detach", "diff", "listing"]);
+			assert.equal(w.isMounted(), false);
 		});
 	}
 });

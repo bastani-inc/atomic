@@ -36,23 +36,33 @@ cache="${ATOMIC_SQLITE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/atomic-sqlite}
 archive="$cache/$(basename -- "$url")"
 mkdir -p "$cache"
 checksum() { shasum -a 256 "$1" | cut -d ' ' -f 1; }
+
+part=""
+work=""
+out_part=""
+cleanup() {
+    [[ -n "$part" ]] && rm -f "$part"
+    [[ -n "$out_part" ]] && rm -f "$out_part"
+    [[ -n "$work" ]] && rm -rf "$work"
+}
+trap cleanup EXIT
+
 if [[ ! -f "$archive" || "$(checksum "$archive")" != "$sha256" ]]; then
     echo "==> Downloading SQLite $version"
     # A download file of its own, so builds that run at once, as test files do, never move each other's.
     part="$(mktemp "$archive.part.XXXXXX")"
-    trap 'rm -f "$part"' EXIT
-    curl -fsSL --retry 3 "$url" -o "$part"
+    curl --fail --location --silent --show-error --retry 5 --retry-all-errors \
+        --connect-timeout 20 --max-time 300 "$url" -o "$part"
     actual="$(checksum "$part")"
     if [[ "$actual" != "$sha256" ]]; then
         echo "SHA-256 mismatch for $url: expected $sha256, got $actual" >&2
         exit 1
     fi
     mv -f "$part" "$archive"
-    trap - EXIT
+    part=""
 fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/atomic-sqlite.XXXXXX")"
-trap 'rm -rf "$work"' EXIT
 unzip -q "$archive" -d "$work"
 source_dir="$work/$(basename -- "$url" .zip)"
 
@@ -76,4 +86,7 @@ clang -dynamiclib -arch "$clang_arch" -O2 -mmacosx-version-min=13.0 \
     -DSQLITE_ENABLE_RTREE \
     -DSQLITE_ENABLE_SESSION \
     "$source_dir/sqlite3.c" -o "$work/libsqlite3.dylib"
-mv "$work/libsqlite3.dylib" "$output"
+out_part="$(mktemp "$output.part.XXXXXX")"
+cp "$work/libsqlite3.dylib" "$out_part"
+mv -f "$out_part" "$output"
+out_part=""

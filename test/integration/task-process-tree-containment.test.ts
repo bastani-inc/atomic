@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { test } from "vitest";
 import type { CommandIntent, OperationId, Result } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import { type TaskLease, TaskSupervisor } from "../../packages/coding-agent/src/core/tasks/supervisor.js";
+import { isProcessGroupAlive, signalProcessGroup } from "../../packages/coding-agent/src/utils/process-group-signal.js";
 import { isGone, type RecordedProcess, recordProcess, signalRecordedProcess } from "../helpers/recorded-process.js";
 import { fileExists, readText, sleep } from "../helpers/runtime.js";
 
@@ -26,12 +27,7 @@ const delegatedCgroup = (() => {
 	}
 })();
 function groupAlive(group: number) {
-	try {
-		process.kill(-group, 0);
-		return true;
-	} catch {
-		return false;
-	}
+	return isProcessGroupAlive(group);
 }
 
 function value<T, E>(result: Result<T, E>): T {
@@ -261,7 +257,7 @@ test.runIf(python).each(hoppers)(
 				assert.equal(groupAlive(group), false, "cleanup reported reaped while the hopper lives");
 			assert.equal(groupAlive(group), false, `the hopper outlived cleanup (${cleanup})`);
 		} finally {
-			if (group && groupAlive(group)) process.kill(-group, "SIGKILL");
+			if (group && groupAlive(group)) signalProcessGroup(group, "SIGKILL");
 			await supervisor.closeTaskOwner(owner, "session-close");
 			await rm(directory, { recursive: true, force: true });
 		}
@@ -292,7 +288,7 @@ test.runIf(python && delegatedCgroup)(
 			assert.equal(groupAlive(group), false, "the hopper outlived the host");
 		} finally {
 			host.kill("SIGKILL");
-			if (group && groupAlive(group)) process.kill(-group, "SIGKILL");
+			if (group && groupAlive(group)) signalProcessGroup(group, "SIGKILL");
 			await rm(directory, { recursive: true, force: true });
 		}
 	},

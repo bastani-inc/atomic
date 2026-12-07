@@ -17,7 +17,7 @@ The following table maps each SQLite storage setting to its file path:
 | Default (nothing set) | `~/.atomic/workflows/journal.sqlite` |
 | `sessions.storage` set to `{}` | `~/.atomic/workflows/journal.sqlite` (keeps sessions local even when top-level `storage` is shared) |
 | Top-level `storage` set to `{}` | `~/.atomic/storage.sqlite` |
-| `{ "path": "<file>" }` in `storage` or `sessions.storage` | `<file>` (relative paths resolve against the [storage home](/storage#storage-home)) |
+| `{ "path": "DB_PATH" }` in `storage` or `sessions.storage` | `DB_PATH` (relative paths resolve against the [storage home](/storage#storage-home)) |
 
 With a custom agent directory (`ATOMIC_CODING_AGENT_DIR`), paths resolve under that directory's [storage home](/storage#storage-home) instead of `~/.atomic`.
 
@@ -37,25 +37,25 @@ To store a single project's sessions in its own SQLite file, add this to the pro
 
 ### Sidecar files and runtime behavior
 
-Atomic automatically enables SQLite WAL mode, full disk syncs on commit (`synchronous=FULL`), and foreign keys. It creates new database files in SQLite's incremental auto-vacuum mode, so `atomic storage cleanup` can return their free space to the disk while sessions keep them open; see [Return free space to the disk](/storage#return-free-space-to-the-disk). Alongside `<file>.sqlite`, Atomic and SQLite create several coordination files in the same directory:
+Atomic automatically enables SQLite WAL mode, full disk syncs on commit (`synchronous=FULL`), and foreign keys. It creates new database files in SQLite's incremental auto-vacuum mode, so `atomic storage cleanup` can return their free space to the disk while sessions keep them open; see [Return free space to the disk](/storage#return-free-space-to-the-disk). Alongside `DB_PATH`, Atomic and SQLite create several coordination files in the same directory:
 
 | Sidecar | Purpose |
 | --- | --- |
-| `<file>-wal`, `<file>-shm` | SQLite write-ahead log and shared-memory index while the database is open. |
-| `<file>-open.lock` | Advisory lock file coordinating initial database opens across processes. |
-| `<file>-writers/`, `<file>-wakes/`, `<file>-holders/` | Cross-process writer queue directories that serialize write transactions in arrival order, wake waiting writers promptly, and identify the lock holder if a write times out. |
+| `DB_PATH-wal`, `DB_PATH-shm` | SQLite write-ahead log and shared-memory index while the database is open. |
+| `DB_PATH-open.lock` | Advisory lock file coordinating initial database opens across processes. |
+| `DB_PATH-writers/`, `DB_PATH-wakes/`, `DB_PATH-holders/` | Cross-process writer queue directories that serialize write transactions in arrival order, wake waiting writers promptly, and identify the lock holder if a write times out. |
 
-Atomic uses the SQLite library bundled with its runtime: package-manager installs use Node.js's built-in SQLite, while macOS standalone releases ship a matching SQLite build so they do not depend on the older system SQLite on macOS. Run `atomic storage status` to inspect the active version on its `library:` line.
+Atomic uses the SQLite library bundled with its runtime: package-manager installs use Node.js's built-in SQLite, while macOS standalone releases ship a matching SQLite build so they don't depend on the older system SQLite on macOS. Run `atomic storage status` to inspect the active version on its `library:` line.
 
 <Warning>
-- **Keep SQLite files on a local disk.** Never place a SQLite database or its sidecar directories on a network drive (NFS/SMB) or cloud-synced folder—file locks do not coordinate safely across hosts. Use [PostgreSQL](/storage/postgres) to share sessions across machines.
-- **Keep queue directories writable.** Every user or process that writes to the database must have read/write access to `<file>-writers/`, `<file>-wakes/`, and `<file>-holders/`.
+- **Keep SQLite files on a local disk.** Never place a SQLite database or its sidecar directories on a network drive (NFS/SMB) or cloud-synced folder—file locks don't coordinate safely across hosts. Use [PostgreSQL](/storage/postgres) to share sessions across machines.
+- **Keep queue directories writable.** Every user or process that writes to the database must have read/write access to `DB_PATH-writers/`, `DB_PATH-wakes/`, and `DB_PATH-holders/`.
 - **Never delete `-wal` after a crash.** Reopen the database with Atomic or SQLite so WAL recovery completes safely.
 </Warning>
 
 ## Many concurrent agents {#tuning-for-many-concurrent-agents}
 
-A SQLite file allows one writer at a time, and there are no concurrency settings to tune in `settings.json`. When multiple agents on the same machine write concurrently, Atomic queues their write transactions first-come-first-served across all processes. Reads run on a separate connection so they do not wait behind writes.
+A SQLite file allows one writer at a time, and there are no concurrency settings to tune in `settings.json`. When multiple agents on the same machine write concurrently, Atomic queues their write transactions first-come-first-served across all processes. Reads run on a separate connection so they don't wait behind writes.
 
 When multiple agents open a brand-new SQLite file simultaneously, one creates each table while the others wait without piling up on the write lock.
 
@@ -106,19 +106,19 @@ try {
 
 Handle behavior:
 
-- File-backed handles execute statements off the main event-loop thread so lock waits and disk syncs do not block your application.
+- File-backed handles execute statements off the main event-loop thread so lock waits and disk syncs don't block your app.
 - Each connection caches up to 256 prepared statements.
 - `openReader()` opens a dedicated read-only connection that sees the latest commit without waiting behind writes. Closing the main handle closes its readers.
 - The SQLite session store opens one reader per store and runs `history://` page reads and search index queries on it, so history searches don't queue ahead of appends. A page read still sees every write that the store started for that session before the read.
 - All file handles targeting the same database on the machine share the same first-come-first-served writer queue.
 
-`wrapNodeSqliteDatabase(connection)` adapts an existing Node.js `DatabaseSync` instance. It runs on the calling thread, does not cache prepared statements, and leaves your underlying connection open on `close()`. Do not interleave raw `DatabaseSync` calls with wrapper calls.
+`wrapNodeSqliteDatabase(connection)` adapts an existing Node.js `DatabaseSync` instance. It runs on the calling thread, doesn't cache prepared statements, and leaves your underlying connection open on `close()`. Don't interleave raw `DatabaseSync` calls with wrapper calls.
 
 ### Diagnostics
 
 - `getWriterQueueStats(database)` reports the fraction of the last 10 seconds that a writer held the lock, queued writer count, wait latency (`p50WaitMs`, `p95WaitMs`), and `commitsPerSecond`.
 - `getWriterQueueDegradation(database)` returns any `StorageWriterQueueDegradedError` warnings observed on the handle (also logged when [debug mode](/development#debugging) is enabled).
-- Both functions throw `StorageUnsupportedOperationError` on handles that are not local SQLite handles.
+- Both functions throw `StorageUnsupportedOperationError` on handles that aren't local SQLite handles.
 
 ### Path helpers
 

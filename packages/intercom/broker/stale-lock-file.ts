@@ -25,6 +25,7 @@ import {
 } from "node:fs/promises";
 import { hostname } from "os";
 import { basename, dirname, join } from "path";
+import { isValidPositivePid } from "./process-group-signal.js";
 import { renameWithRetry, renameWithRetryAsync } from "./rename-retry.js";
 import { processCreationTimeOf, recognisedProcessStart } from "./start-announcement.js";
 
@@ -347,6 +348,7 @@ async function putBackAsync(parked: string, path: string, moved: string | undefi
 }
 
 function isProcessAlive(pid: number): boolean {
+  if (!isValidPositivePid(pid)) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -357,8 +359,10 @@ function isProcessAlive(pid: number): boolean {
 
 /** The pid a lock or token holding `${pid}\n` records, or undefined when it records none. */
 export function pidOf(content: string | undefined): number | undefined {
-  const pid = Number.parseInt(content ?? "", 10);
-  return Number.isFinite(pid) ? pid : undefined;
+  const first = (content ?? "").trimStart().split(/\s/u, 1)[0] ?? "";
+  if (!/^[1-9]\d*$/u.test(first)) return undefined;
+  const pid = Number(first);
+  return isValidPositivePid(pid) ? pid : undefined;
 }
 
 /**

@@ -294,5 +294,11 @@ describe("the notice about a disk running out of room for a worktree image", () 
 			"The disk holding the worktree image (/images) has 1024 MiB free, less than the 1064 MiB the image may still take. " +
 				"If that disk fills up, the worktree's writes fail and Atomic stops saving it. Free up space on that disk.",
 		);
+		// 4 KiB short of 2 GiB free rounds to "2.0 GiB", which would read as the "2 GiB" needed.
+		assert.equal(
+			lowDiskSpaceNotice({ dir: "/images", freeBytes: 2 * GiB - 4096, neededBytes: 2 * GiB }),
+			"The disk holding the worktree image (/images) has 2047 MiB free, less than the 2048 MiB the image may still take. " +
+				"If that disk fills up, the worktree's writes fail and Atomic stops saving it. Free up space on that disk.",
+		);
 	});
 });

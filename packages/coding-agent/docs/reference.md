@@ -30,8 +30,9 @@ The following pages specify provider resolution, model configuration, sessions a
 - [`models.json` field reference](/models-configuration): provider, model, override, and compatibility fields, including [remote compaction models](/models#remote-compaction-models).
 - [Session format](/session-format): JSON Lines (JSONL) format, entry types, and the `SessionManager` API.
 - [Compaction reference](/compaction/reference): parameters, compactor HTTP contract, saved boundaries, hooks, exports, branch summary format, settings, and historical formats.
-- [Worktree snapshots reference](/worktree-snapshots/reference): CLI/SDK/RPC mapping, SDK snapshot and base functions, mount-helper protocol, `SnapshotError` codes, Manifest v3 storage layout, and garbage collection.
-- [Storage](/storage): session storage selection, shared databases across machines, `atomic storage` commands, session export and import, and storage errors; see adapter details on [SQLite](/storage/sqlite), [JSONL](/storage/jsonl), [PostgreSQL](/storage/postgres), [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres), [PgBouncer](/storage/postgres/pgbouncer), [server tuning](/storage/postgres/tuning), [custom adapters](/storage/custom-adapters), and [SDK session storage](/sdk/storage).
+- [Worktree snapshots reference](/worktree-snapshots/reference): CLI/SDK/RPC mapping, SDK snapshot and base functions, mount-helper protocol, `SnapshotError` codes, Manifest v3 and v4 storage layout, and garbage collection.
+- [Worktree snapshots host integration](/worktree-snapshots/host-integration): `atomic snapshots host` commands, host SDK functions, sleep-and-wake state, and custom mount controllers.
+- [Storage](/storage): session storage selection, shared databases across machines, `atomic storage` commands, [session export and import](/storage/export-import), and [storage errors](/storage/errors); see adapter details on [SQLite](/storage/sqlite), [JSONL](/storage/jsonl), [PostgreSQL](/storage/postgres), [`@bastani/atomic-storage-postgres`](/libraries/storage-postgres), [PgBouncer](/storage/postgres/pgbouncer), [server tuning](/storage/postgres/tuning), [custom adapters](/storage/custom-adapters), and [SDK session storage](/sdk/storage).
 - [Environment blueprints](/guides/resume-on-any-machine#set-the-environment-up-with-a-blueprint): `.atomic/blueprint.yaml` and `atomic blueprint cache-key`.
 
 ## Customization reference
@@ -54,6 +55,7 @@ The following pages document programmatic interfaces for embedding and extending
 - [SDK API reference](/sdk/reference): options, loaders, return values, run modes, and exports.
 - [SDK session storage](/sdk/storage): `sessionStore`, `storage`, `resolveSessionStore()`, `StorageProvider`, and `createAgentSessionRuntime()` session storage wiring.
 - [Structured decisions](/sdk/structured-decisions): `decide()`, structured output tools, and provider limits.
+- [Stream from a web server](/sdk/web-server): run Atomic sessions behind an HTTP endpoint and stream newline-delimited JSON to a browser.
 - [RPC protocol](/rpc/protocol) and [RPC extension UI](/rpc/extension-ui): remote procedure call (RPC) commands, events, UI dialogs, types, and errors.
 - [JSON event stream](/json): `--mode json` event output.
 - [TUI API reference](/tui/reference): terminal user interface (TUI) component, focusable, input, and rendering interfaces.

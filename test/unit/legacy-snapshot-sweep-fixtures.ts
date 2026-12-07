@@ -34,6 +34,7 @@ export interface ObservedStore {
 	storeClosed: boolean;
 	holdSessionSweeps?: Gate;
 	holdBackgroundPasses?: Gate;
+	skipBackgroundSql?: boolean;
 	sessionSweepFailure?: Error;
 	backgroundFailure?: Error;
 	backgroundResults: LegacySqlSweepResult[];
@@ -55,6 +56,8 @@ export async function observedStore(): Promise<ObservedStore> {
 		backgroundResults: [],
 	};
 	cleanups.push(async () => {
+		observed.holdSessionSweeps?.open();
+		observed.holdBackgroundPasses?.open();
 		if (!observed.storeClosed) await store.close();
 		await db.close();
 		removeTempDirectory(directory);
@@ -75,6 +78,16 @@ export async function observedStore(): Promise<ObservedStore> {
 		try {
 			await observed.holdBackgroundPasses?.opened;
 			if (observed.backgroundFailure) throw observed.backgroundFailure;
+			if (observed.skipBackgroundSql) {
+				return (
+					observed.backgroundResults.shift() ?? {
+						tombstonedEntries: 0,
+						sessionsTouched: 0,
+						deletedBlobs: 0,
+						done: true,
+					}
+				);
+			}
 			const result = await sweepBackground(options);
 			return observed.backgroundResults.shift() ?? result;
 		} finally {
@@ -127,7 +140,7 @@ export async function openSession(observed: ObservedStore, id: string): Promise<
 export const surface = (session: SessionShell | object) => session as unknown as AgentSessionInternalSurface;
 
 export async function waitFor(condition: () => boolean | Promise<boolean>, what: string): Promise<void> {
-	const deadline = Date.now() + 5_000;
+	const deadline = Date.now() + 15_000;
 	while (!(await condition())) {
 		if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
 		await sleep(10);

@@ -9,13 +9,14 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
 import {
 	databaseRealPath,
 	databaseRealPathSync,
 } from "../../packages/coding-agent/src/core/storage/database-real-path.js";
+import { MACOS_SQLITE_BUILD_TIMEOUT_MS, prepareBundledMacosSqlite } from "../helpers/macos-sqlite.js";
 import {
 	bunExecutable,
 	decodeStream,
@@ -25,16 +26,12 @@ import {
 	removeTempDirectory,
 	type SpawnedProcess,
 	spawnProcess,
-	spawnSyncCollect,
 } from "../helpers/runtime.js";
 
 const fixture = join(moduleDir(import.meta.url), "../fixtures/sqlite-store-open-child.ts");
-const repoRoot = resolve(import.meta.dirname, "../..");
 const directories: string[] = [];
 const running: SpawnedProcess[] = [];
 
-/** Downloading SQLite on a cold cache and compiling it, under CI load. */
-const LIBRARY_BUILD_TIMEOUT_MS = 300_000;
 /**
  * On macOS the binary loads the SQLite it ships in `lib/libsqlite3.dylib` (`useBundledSqlite`), not the system's, and
  * its locks behave differently: the children load the same library, built as the release builds it, from this
@@ -45,17 +42,8 @@ let binaryDir: string | undefined;
 beforeAll(() => {
 	if (process.platform !== "darwin") return;
 	binaryDir = makeTempDirectory("atomic-store-open-sqlite-");
-	const built = spawnSyncCollect(
-		[
-			"bash",
-			join(repoRoot, "scripts/build-macos-sqlite.sh"),
-			process.arch === "arm64" ? "arm64" : "x64",
-			join(binaryDir, "lib", "libsqlite3.dylib"),
-		],
-		{ cwd: repoRoot, timeout: LIBRARY_BUILD_TIMEOUT_MS },
-	);
-	assert.equal(built.exitCode, 0, built.stderr.toString());
-}, LIBRARY_BUILD_TIMEOUT_MS);
+	prepareBundledMacosSqlite(join(binaryDir, "lib", "libsqlite3.dylib"));
+}, MACOS_SQLITE_BUILD_TIMEOUT_MS);
 
 afterAll(() => {
 	if (binaryDir !== undefined) removeTempDirectory(binaryDir);

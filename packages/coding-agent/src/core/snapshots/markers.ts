@@ -88,11 +88,15 @@ export interface WorktreeChainMarker {
 	readonly lastRawBdiffSha256?: string;
 	readonly imageStamp?: BackingFileStatStamp;
 	/**
+	 * The content digest the host's mount controller or mount helper gave for the image right after a save left it
+	 * detached (see SnapshotMountController.imageDigest). Only for an image a host owns.
+	 */
+	readonly imageDigest?: string;
+	/**
 	 * Digest of the listing of exactly this generation's content (see worktree-changes.ts: with Atomic's own mount on
 	 * macOS and Windows read from the image attached read-only, otherwise from the mounted worktree right after the
-	 * content was fixed), with the
-	 * moment that content was fixed in `worktreeListingFixedAt`. Absent when Atomic could not be sure of that, for a
-	 * mount helper's slot.
+	 * content was fixed), with the moment that content was fixed in `worktreeListingFixedAt`. Absent when Atomic could
+	 * not be sure of that, for a mount helper's slot.
 	 */
 	readonly worktreeListingDigest?: string;
 	readonly worktreeListingFixedAt?: ClockReading;
@@ -131,8 +135,14 @@ export interface WorktreeRestoreMarker {
 	readonly originalStamp?: BackingFileStatStamp;
 	/** Whether that image matched the worktree's last clean save when it was moved aside. */
 	readonly originalClean?: boolean;
+	/** For an image a host owns: the content digest its host gave for that image right before it was moved aside. */
+	readonly originalDigest?: string;
+	/** `true` when this restore was invoked with `force: true` (explicitly authorizing discarding `backupImagePath`). */
+	readonly forced?: true;
 	/** The restored image right after it was put in place, marked clean before anything mounted it. */
 	readonly installedStamp?: BackingFileStatStamp;
+	/** For an image a host owns: the content digest its host gave for the restored image before anything mounted it. */
+	readonly installedDigest?: string;
 	/**
 	 * `true` when this restore attaches the image as a virtual machine's disk (`attach-disk`): a mount helper may hold
 	 * the disk it placed, so no later restore at this path detaches or deletes it on its own.
@@ -148,6 +158,12 @@ export interface WorktreeRestoreMarker {
 	 * move: a later restore names that file instead of going on without it.
 	 */
 	readonly keptImagePath?: string;
+	/**
+	 * Private `.atomic-restore-hold-` holding path recorded before moving `backupImagePath` there for disposal:
+	 * if a stop or failure leaves the file at this holding path, retry identifies it for inspection without
+	 * moving or deleting it automatically.
+	 */
+	readonly holdBackupPath?: string;
 	readonly startedAt: string;
 }
 

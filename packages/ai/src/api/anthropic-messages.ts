@@ -1,5 +1,8 @@
 import Anthropic, { type ClientOptions, type Middleware } from "@anthropic-ai/sdk";
 import type {
+	BetaRequestToolAdditionBlock,
+	BetaRequestToolRemovalBlock,
+	BetaTextBlockParam,
 	BetaTool,
 	BetaCacheControlEphemeral as CacheControlEphemeral,
 	BetaContentBlockParam as ContentBlockParam,
@@ -511,10 +514,8 @@ function isAnthropicApiHost(baseUrl: string): boolean {
  * Atomic still builds the full request; `prepareThreadRequest()` compares it with the previous
  * request of the session and sends only the new part when nothing earlier changed.
  */
-type ThreadParam = { type: "create" } | { type: "continue"; previous_message_id: string };
-
-/** The pinned SDK types do not include the `thread` request field yet. */
-type ThreadedParams = MessageCreateParamsStreaming & { thread?: ThreadParam };
+type AnthropicRequestParams = MessageCreateParamsStreaming & { temperature?: number };
+type ThreadedParams = AnthropicRequestParams;
 
 interface ThreadEntry {
 	/** Number of messages in the last full request as sent plus the converted reply. */
@@ -841,6 +842,49 @@ function hasHeader(headers: ProviderHeaders | undefined, name: string): boolean 
 	return false;
 }
 
+function hasExplicitHeader(sources: readonly unknown[], name: string): boolean {
+	const expected = name.toLowerCase();
+	let explicit: string | null | undefined;
+	for (const source of sources) {
+		if (!source) continue;
+		if (source instanceof Headers) {
+			const value = source.get(expected);
+			if (value !== null) explicit = value;
+			continue;
+		}
+		if (Array.isArray(source)) {
+			for (const entry of source) {
+				if (Array.isArray(entry) && typeof entry[0] === "string" && entry[0].toLowerCase() === expected) {
+					const val = entry[1];
+					if (val === null || typeof val === "string") explicit = val;
+				}
+			}
+			continue;
+		}
+		if (typeof source === "object") {
+			const nullable = source as { values?: unknown; nulls?: unknown };
+			if (nullable.values instanceof Headers && nullable.nulls instanceof Set) {
+				if (nullable.nulls.has(expected)) {
+					explicit = null;
+				} else {
+					const value = nullable.values.get(expected);
+					if (value !== null) explicit = value;
+				}
+				continue;
+			}
+			for (const [key, value] of Object.entries(source as Record<string, unknown>)) {
+				if (key.toLowerCase() !== expected) continue;
+				if (value === null || typeof value === "string") explicit = value;
+				else if (Array.isArray(value)) {
+					const last = value.findLast((item) => item === null || typeof item === "string");
+					if (last === null || typeof last === "string") explicit = last;
+				}
+			}
+		}
+	}
+	return explicit === null || (typeof explicit === "string" && explicit.trim().length > 0);
+}
+
 function hasRequestAuth(apiKey: string | undefined, headers: ProviderHeaders | undefined): boolean {
 	return (
 		!!apiKey ||
@@ -870,12 +914,26 @@ class AtomicAnthropic extends Anthropic {
 			return next(request);
 		};
 		super({
+			// Keep SDK tracing, trace-header propagation, and ambient OTEL env reading off unless explicitly enabled.
+			openTelemetry: { propagation: false, traces: false },
 			...options,
 			// Only this client's own requests can be refused a certificate (#6114).
 			fetch: transportFetch(admission?.fetch ?? options.fetch, true),
 			middleware: admission ? [tokenAdmission, ...(options.middleware ?? [])] : options.middleware,
 		});
 		this.admission = admission;
+	}
+
+	protected override async apiKeyAuth(
+		opts: Parameters<Anthropic["apiKeyAuth"]>[0],
+	): ReturnType<Anthropic["apiKeyAuth"]> {
+		if (this.apiKey == null) return undefined;
+		const headers = await super.apiKeyAuth(opts);
+		if (!headers) return headers;
+		// Preserve x-api-key for plain API keys so Anthropic-compatible gateways that require x-api-key keep working.
+		headers.values.delete("authorization");
+		headers.values.set("x-api-key", this.apiKey);
+		return headers;
 	}
 
 	protected override authHeaders(...args: Parameters<Anthropic["authHeaders"]>): ReturnType<Anthropic["authHeaders"]> {
@@ -1014,7 +1072,9 @@ async function* iterateAnthropicEvents(
 	for await (const sse of iterateSseMessages(response.body, signal)) {
 		if (sse.event === "error") {
 			const body = parseStreamedErrorBody(sse.data);
-			throw new Anthropic.APIError(undefined, body, sse.data, response.headers, streamedErrorType(body));
+			const error = new Anthropic.APIError(undefined, body, sse.data, response.headers, streamedErrorType(body));
+			error.message = sse.data;
+			throw error;
 		}
 
 		if (sse.event === "ping") {
@@ -1143,6 +1203,11 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				client = created.client;
 				isOAuth = created.isOAuthToken;
 			}
+			const clientDefaultHeaders = (client as { _options?: { defaultHeaders?: unknown } })._options?.defaultHeaders;
+			const hasExplicitAnthropicVersion = hasExplicitHeader(
+				options?.client ? [clientDefaultHeaders] : [clientDefaultHeaders, model.headers, options?.headers],
+				"anthropic-version",
+			);
 			const requestOptions = {
 				...sdkTimerBackstop(options?.timeoutMs),
 				signal: streamDeadline.signal,
@@ -1153,9 +1218,20 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				retryProviderRequest(
 					() => {
 						streamAttempt.begin();
-						const transport = serializedBody
-							? { ...requestOptions, middleware: [serializedBody] }
-							: requestOptions;
+						// API version 2026-10-21 rejects sampling parameters (temperature/top_p/top_k) with 400.
+						// Requests that send one keep 2023-06-01 unless the caller pinned anthropic-version.
+						const sampling = body as { temperature?: unknown; top_p?: unknown; top_k?: unknown };
+						const hasSamplingParam =
+							sampling.temperature !== undefined || sampling.top_p !== undefined || sampling.top_k !== undefined;
+						const versionHeaders =
+							hasSamplingParam && !hasExplicitAnthropicVersion
+								? { "anthropic-version": "2023-06-01" }
+								: undefined;
+						const transport = {
+							...requestOptions,
+							...(versionHeaders ? { headers: versionHeaders } : {}),
+							...(serializedBody ? { middleware: [serializedBody] } : {}),
+						};
 						serializedBody = undefined;
 						return client.beta.messages.create({ ...body, stream: true }, transport).asResponse();
 					},
@@ -1169,7 +1245,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				);
 			let disablePreferredStrictTools = strictToolLimitsExceeded(options?.sessionId, context.messages);
 			let response: Response;
-			let params: MessageCreateParamsStreaming;
+			let params: AnthropicRequestParams;
 			// The thread request that produced the response; undefined when no `thread` was sent.
 			let thread: PreparedThreadRequest | undefined;
 			for (;;) {
@@ -1183,7 +1259,7 @@ export const stream: StreamFunction<"anthropic-messages", AnthropicOptions> = (
 				if (params.thinking?.type === "enabled") output.thinkingBudgetTokens = params.thinking.budget_tokens;
 				const nextParams = await options?.onPayload?.(params, model);
 				serializedBody = takeAnthropicSerializedBody(params);
-				if (nextParams !== undefined) params = nextParams as MessageCreateParamsStreaming;
+				if (nextParams !== undefined) params = nextParams as AnthropicRequestParams;
 				assertPayloadPreservesFastRoute(model, params);
 				const prepared =
 					threadSessionId !== undefined && options?.disableContinuation !== true
@@ -1818,7 +1894,7 @@ function buildParams(
 	options: AnthropicOptions | undefined,
 	{ disablePreferredStrictTools, messageThreads }: BuildParamsFlags,
 ): {
-	params: MessageCreateParamsStreaming;
+	params: AnthropicRequestParams;
 	hasPreferredStrictTools: boolean;
 	/** Effort of the final effort marker, recorded on the reply so later requests can replay it. */
 	providerThinkingLevel: AnthropicEffort | undefined;
@@ -1875,7 +1951,7 @@ function buildParams(
 		thinkingBudget,
 	);
 	const activeEffort = options?.effort ?? thinkingOffFallback?.effort ?? "high";
-	const params: MessageCreateParamsStreaming = {
+	const params: AnthropicRequestParams = {
 		model: upstreamModelId(model),
 		messages: (effortMessages
 			? insertThinkingLevelMessages(converted, activeEffort)
@@ -2142,7 +2218,7 @@ function convertMessages(
 			// Later system messages only reach this point when the model accepts them natively;
 			// otherwise the transcript was collapsed into the leading message before conversion.
 			const text = renderSystemMessageUpdate(msg);
-			const blocks: ContentBlockParam[] = [];
+			const blocks: Array<BetaTextBlockParam | BetaRequestToolAdditionBlock | BetaRequestToolRemovalBlock> = [];
 			if (text.length > 0) blocks.push({ type: "text", text: sanitizeSurrogates(text) });
 			if (convertToolDefinitions) {
 				const added = msg.toolsAdded ?? [];
@@ -2321,7 +2397,7 @@ interface CacheCut {
 }
 
 function blockCount(message: MessageParam): number {
-	return typeof message.content === "string" ? 1 : message.content.length;
+	return message.content === undefined ? 0 : typeof message.content === "string" ? 1 : message.content.length;
 }
 
 /** Whether `cut` ends before `other` does. */
@@ -2351,7 +2427,7 @@ function positionsBetween(
 ): number {
 	// Positions of blocks `start` to `end` of `message`, counted until `counted` and they reach the lookback.
 	const positionsOf = (message: MessageParam, start: number, end: number, counted: number): number => {
-		if (!countsToolRuns || typeof message.content === "string") return end - start;
+		if (!countsToolRuns || message.content === undefined || typeof message.content === "string") return end - start;
 		let positions = 0;
 		for (let index = start; index < end && counted + positions < CACHE_LOOKBACK_POSITIONS; index++) {
 			const type = message.content[index]!.type;
@@ -2385,6 +2461,7 @@ function addCacheControlAtCut(
 ): { cache_control?: CacheControlEphemeral | null } | undefined {
 	const { message, blocks } = cut;
 	if (message === lastMessage && blocks === blockCount(message)) return undefined;
+	if (message.content === undefined) return undefined;
 	if (typeof message.content === "string" || blocks === message.content.length) {
 		return addCacheControl(message, cacheControl);
 	}
@@ -2438,6 +2515,7 @@ function addCacheControl(
 	cacheControl: CacheControlEphemeral,
 ): { cache_control?: CacheControlEphemeral | null } | undefined {
 	if (message.role !== "user" && message.role !== "system") return undefined;
+	if (message.content === undefined) return undefined;
 	if (typeof message.content === "string") {
 		const block = { type: "text" as const, text: message.content, cache_control: cacheControl };
 		message.content = [block];

@@ -1,6 +1,7 @@
 import { IntercomBrokerStopTimeoutError } from "@bastani/atomic";
 import { type BrokerProcess, laterProcessProbe } from "./broker-process.js";
 import { BROKER_CONTROL_TIMEOUT_MS, controlRequest } from "./control-request.js";
+import { isValidPositivePid } from "./process-group-signal.js";
 
 /** How long a stop waits for the broker to exit after its shutdown request; its multi-node close is bounded at 2 s. */
 export const BROKER_STOP_TIMEOUT_MS = 10_000;
@@ -18,6 +19,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 export function isProcessAlive(pid: number): boolean {
+	if (!isValidPositivePid(pid)) return false;
 	try {
 		process.kill(pid, 0);
 		return true;

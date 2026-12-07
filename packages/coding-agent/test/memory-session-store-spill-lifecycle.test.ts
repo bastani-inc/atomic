@@ -625,6 +625,27 @@ describe("spill failures are typed and never lose history (#4502)", () => {
 		assert.equal(spillFileSizes().length, 1);
 	});
 
+	test("a release whose store directory creation meets ENOTDIR as another store's close removes the process directory still moves its history to its file", async () => {
+		const store = newStore();
+		await created(store, "s", entries("e", 3));
+		// Node's recursive mkdir reports that removal as ENOTDIR when it lands after the mkdir found the process directory
+		// there (EEXIST) and before it checked that it is a directory.
+		let raced = false;
+		mkdir.mockImplementation(async (...args: Parameters<typeof actual.mkdir>) => {
+			if (!raced && /^[0-9a-f]{12}$/.test(basename(String(args[0])))) {
+				raced = true;
+				throw Object.assign(new Error(`ENOTDIR: not a directory, mkdir '${String(args[0])}'`), {
+					code: "ENOTDIR",
+				});
+			}
+			return actual.mkdir(...args);
+		});
+		await store.releaseSession("s");
+		assert.equal(raced, true);
+		assert.deepEqual(store.spillDegradation(), [], "the release moved the history to its file");
+		assert.equal(spillFileSizes().length, 1);
+	});
+
 	test("a listing that meets a read failure that passes fails with it, so it can be tried again", async () => {
 		const store = newStore();
 		await created(store, "s", entries("e", 3));

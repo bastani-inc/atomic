@@ -5,6 +5,7 @@ import { markEventLoopShutdown } from "../../core/event-loop-monitor.ts";
 import { quitAsInteractiveApp } from "../../core/interactive-quit.js";
 import { killSupervisedProcessTrees } from "../../core/tasks/supervisor.js";
 import { exitWithStatus } from "../../utils/process-exit-status.js";
+import { suspendCurrentProcessGroup } from "../../utils/process-group-signal.js";
 import { isModuleLoadFailure, UpdatedInstallError, updatedInstallError } from "../../utils/updated-install.ts";
 import { CONSOLE_CLOSED_EXIT_CODE, CONSOLE_CLOSED_SHUTDOWN_MS } from "../../utils/windows-console-close.js";
 import {
@@ -642,8 +643,8 @@ InteractiveModeBase.prototype.handleCtrlZ = function (this: InteractiveModeBase)
 		// Stop the TUI (restore terminal to normal mode)
 		this.ui.stop();
 
-		// Send SIGTSTP to process group (pid=0 means all processes in group)
-		process.kill(0, "SIGTSTP");
+		// Send SIGTSTP to the foreground job-control process group.
+		suspendCurrentProcessGroup();
 	} catch (error) {
 		clearInterval(suspendKeepAlive);
 		process.removeListener("SIGINT", ignoreSigint);

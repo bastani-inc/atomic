@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
@@ -22,6 +22,7 @@ import {
 	spawnContainedProcess,
 	spawnHostProcess,
 } from "../src/utils/host-spawn.ts";
+import { signalProcessGroup } from "../src/utils/process-group-signal.js";
 
 const node = process.execPath;
 
@@ -202,7 +203,7 @@ describe.each(BACKENDS)("host processes started through %s", (backend) => {
 			const grandchild = await new Promise<number>((resolve) =>
 				child.stdout?.once("data", (chunk: Buffer) => resolve(Number(chunk.toString("utf8")))),
 			);
-			process.kill(-child.pid!, "SIGKILL");
+			assert.equal(signalProcessGroup(child.pid, "SIGKILL"), "signalled");
 			assert.equal((await result).signal, "SIGKILL");
 			await waitGone(grandchild);
 			assert.equal(running(grandchild), false, "the child the process started was in its group");
@@ -241,7 +242,7 @@ test.skipIf(process.platform !== "linux")(
 			);
 			await exited;
 			assert.equal(running(child.pid!), true, "the exited process is not reaped while its output is still open");
-			process.kill(-child.pid!, "SIGKILL");
+			assert.equal(signalProcessGroup(child.pid, "SIGKILL"), "signalled");
 			await closed;
 			await waitGone(grandchild);
 			assert.equal(running(grandchild), false);
@@ -319,6 +320,87 @@ describe("a host process started in a job of its own", () => {
 		vi.stubEnv(HOST_SPAWN_ENV, "child-process");
 		assert.equal(await spawnContainedProcess(node, ["-e", ""]), undefined);
 	});
+
+	test.runIf(process.platform === "win32")(
+		"a process child_process starts while contained processes start never holds their output open",
+		async () => {
+			// Ordinary children start while the contained ones start, and run for longer than the test waits: one that
+			// inherited a contained process's output would keep it open, so its close would come late. Stop spawning
+			// once the contained starts finish and bound the count so parallel tests on the same machine are not
+			// starved of CPU.
+			const ordinary: ReturnType<typeof spawn>[] = [];
+			const spawner = setInterval(() => {
+				if (ordinary.length >= 24) {
+					clearInterval(spawner);
+					return;
+				}
+				ordinary.push(spawn(node, ["-e", "setTimeout(() => {}, 20000)"], { stdio: "ignore", windowsHide: true }));
+			}, 10);
+			try {
+				const children = await Promise.all(
+					Array.from({ length: 16 }, () =>
+						contained(node, ["-e", "process.stdout.write('done')"], { stdio: ["ignore", "pipe", "pipe"] }),
+					),
+				);
+				clearInterval(spawner);
+				const closed = Promise.all(children.map((child) => ended(child)));
+				const outcome = await Promise.race([closed, sleep(CLOSE_TIMEOUT_MS).then(() => "late" as const)]);
+				assert.notEqual(outcome, "late", "a contained process's output stayed open after it exited");
+				if (outcome !== "late") for (const { stdout } of outcome) assert.equal(stdout, "done");
+			} finally {
+				clearInterval(spawner);
+				const exited = ordinary.map((child) => {
+					const done =
+						child.exitCode !== null || child.signalCode !== null
+							? Promise.resolve()
+							: new Promise<void>((resolve) => child.once("exit", () => resolve()));
+					child.kill();
+					return done;
+				});
+				await Promise.race([Promise.all(exited), sleep(2000)]);
+			}
+		},
+		60_000,
+	);
+
+	test.runIf(process.platform === "win32")(
+		"a start cancelled before the process ran rejects with the cancel's reason, and the program never runs",
+		async () => {
+			const directory = realpathSync.native(mkdtempSync(join(tmpdir(), "atomic-contained-")));
+			try {
+				const marker = join(directory, "ran");
+				const cancel = new AbortController();
+				const reason = new Error("cancelled before the start");
+				cancel.abort(reason);
+				const outcome = await spawnContainedProcess(
+					node,
+					["-e", "require('node:fs').writeFileSync(process.argv[1], 'ran')", marker],
+					{ signal: cancel.signal },
+				).then(
+					() => "started",
+					(error: unknown) => error,
+				);
+				assert.equal(outcome, reason);
+				await sleep(500);
+				assert.equal(existsSync(marker), false, "the cancelled program ran");
+			} finally {
+				rmSync(directory, { recursive: true, force: true });
+			}
+		},
+	);
+
+	test.runIf(process.platform === "win32")(
+		"processes that write nothing and exit at once all close, whenever their empty streams end",
+		async () => {
+			const children = await Promise.all(
+				Array.from({ length: 24 }, () => contained(node, ["-e", ""], { stdio: ["ignore", "pipe", "pipe"] })),
+			);
+			const closed = Promise.all(children.map((child) => ended(child)));
+			const outcome = await Promise.race([closed, sleep(CLOSE_TIMEOUT_MS).then(() => "late" as const)]);
+			assert.notEqual(outcome, "late", "a process that exited never closed");
+		},
+		60_000,
+	);
 
 	test.runIf(process.platform === "win32")(
 		"endTree ends what the process started, also once the process itself exited",

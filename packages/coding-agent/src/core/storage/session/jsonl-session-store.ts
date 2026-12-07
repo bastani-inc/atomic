@@ -36,7 +36,10 @@ import {
 	sweepLegacySessionInJsonl,
 	writeLegacyJsonlSweepMarker,
 } from "../../snapshots/legacy-cleanup-jsonl.js";
-import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-stores.js";
+import {
+	cancelStoreBackgroundLegacySweep,
+	currentLegacyBackgroundSweepSignal,
+} from "../../snapshots/legacy-sweep-stores.js";
 import { learnCreationTime } from "../creation-time.js";
 import { syncDirectory, syncFile, syncPath } from "../file-sync.js";
 import { branchStatePages } from "./branch-state-pages.js";
@@ -1040,6 +1043,18 @@ export const withForkFileWindow = Symbol("forkFileWindow");
 /** Used only by the owner of a view opened at an explicit file path, not by ordinary directory listings. */
 export const bindSessionFile = Symbol("bindSessionFile");
 
+/** Short-lived internal stores that read a file without taking its lock to write a `.idx` sidecar. */
+const nonPersistingIndexStores = new WeakSet<JsonlSessionStore>();
+
+/**
+ * Prevent `store` from writing `.idx` sidecar files when indexing a session on read, for short-lived lookup readers
+ * that must answer within a tight deadline without waiting on file locks or disk writes.
+ * @internal
+ */
+export function disableJsonlIndexPersistence(store: JsonlSessionStore): void {
+	nonPersistingIndexStores.add(store);
+}
+
 export class JsonlSessionStore implements SessionStore {
 	private selectedFile?: { id: string; path: string };
 
@@ -1167,6 +1182,10 @@ export class JsonlSessionStore implements SessionStore {
 		registerForkScope(this, () => ({ kind: "jsonl", directory: this.directory, exact: this.exactDirectory }));
 		this.lockFs = lockFs;
 		markPreferResumableSupported(this);
+	}
+
+	private persistsIndexes(): boolean {
+		return !nonPersistingIndexStores.has(this);
 	}
 
 	/**
@@ -2633,7 +2652,8 @@ export class JsonlSessionStore implements SessionStore {
 		);
 	}
 	async sweepLegacyBackground(options: LegacyBackgroundSweepOptions = {}): Promise<LegacySqlSweepResult> {
-		if (this.closed) return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
+		const signal = currentLegacyBackgroundSweepSignal();
+		if (this.closed || signal?.aborted) return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
 		if (loadNativeSessionLocks() === null) {
 			return {
 				tombstonedEntries: 0,
@@ -2702,7 +2722,7 @@ export class JsonlSessionStore implements SessionStore {
 			if (folderNow !== undefined && before.ctimeNs < folderNow - 2_000_000_000n) clean.set(key, stamp);
 		};
 		for (const path of allPaths) {
-			if (this.closed) {
+			if (this.closed || signal?.aborted) {
 				complete = false;
 				break;
 			}
@@ -2769,6 +2789,7 @@ export class JsonlSessionStore implements SessionStore {
 					return swept;
 				},
 				{ kind: "stripes", stripes: sortedStripesForPaths([path]), create: false },
+				signal,
 			).catch(() => undefined);
 			if (res === undefined) {
 				// The rewrite failed, as when the file can't be read: it is left for a later pass.
@@ -2790,9 +2811,10 @@ export class JsonlSessionStore implements SessionStore {
 			for (const key of [...looks.keys()]) if (!visited.has(key)) looks.delete(key);
 			for (const key of [...clean.keys()]) if (!visited.has(key)) clean.delete(key);
 		}
-		const done = complete && !this.closed && tombstonedEntries === 0 && !unverified;
+		const stopped = this.closed || signal?.aborted === true;
+		const done = complete && !stopped && tombstonedEntries === 0 && !unverified;
 		const next = { clean: Object.fromEntries(clean), looks: Object.fromEntries(looks) };
-		if (!this.closed && JSON.stringify(next) !== JSON.stringify(marker)) {
+		if (!stopped && JSON.stringify(next) !== JSON.stringify(marker)) {
 			await writeLegacyJsonlSweepMarker(this.directory, next);
 		}
 		return { tombstonedEntries, sessionsTouched, deletedBlobs: 0, scannedRows: scannedFiles, done };
@@ -2956,6 +2978,7 @@ export class JsonlSessionStore implements SessionStore {
 		}
 		const { path, header, stats } = located;
 		const { jsonl } = await this.indexFor(path, header, stats);
+		if (!this.persistsIndexes()) this.indexes.set(path, jsonl);
 		// Indexing reads the file and writes none of it: the stat taken to find it is still the file's.
 		const prior = this.fileStates.get(path);
 		await this.remember(
@@ -3005,7 +3028,7 @@ export class JsonlSessionStore implements SessionStore {
 			jsonl.torn ? jsonl.size : undefined,
 			stats,
 		);
-		if (needsPersist) await this.persistSidecarUnderLock(path, jsonl, stats);
+		if (needsPersist && this.persistsIndexes()) await this.persistSidecarUnderLock(path, jsonl, stats);
 	}
 
 	private async persistSidecarUnderLock(path: string, jsonl: JsonlIndex, stats: BigIntStats): Promise<void> {
@@ -3034,7 +3057,8 @@ export class JsonlSessionStore implements SessionStore {
 		stats: BigIntStats,
 		options?: { readonly handle?: FileHandle; readonly persist?: boolean },
 	): Promise<{ readonly jsonl: JsonlIndex; readonly needsPersist: boolean }> {
-		const persist = options?.persist !== false;
+		const reportTorn = options?.persist !== false;
+		const persist = this.persistsIndexes() && reportTorn;
 		const identity = `${stats.dev}:${stats.ino}`;
 		const headerStamp = JSON.stringify(header);
 		const epoch = fileEpochOf(stats, headerStamp);
@@ -3077,7 +3101,7 @@ export class JsonlSessionStore implements SessionStore {
 				return { jsonl: cached, needsPersist: false };
 			}
 			if (fileSize > cached.size && (await checkCached())) {
-				const grown = await this.catchUp(path, cached, stats, handle, persist);
+				const grown = await this.catchUp(path, cached, stats, handle, reportTorn);
 				if (grown !== undefined) {
 					if (!persist) return { jsonl: grown, needsPersist: true };
 					return { jsonl: await this.keepIndex(path, grown, { handle, writable }), needsPersist: false };
@@ -3091,7 +3115,7 @@ export class JsonlSessionStore implements SessionStore {
 				stats,
 				options?.handle ? { handle: options.handle } : undefined,
 				undefined,
-				false,
+				reportTorn,
 			);
 			return { jsonl: built, needsPersist: true };
 		}
@@ -3771,8 +3795,9 @@ export class JsonlSessionStore implements SessionStore {
 	close(): Promise<void> {
 		if (this.closed) return Promise.reject(new StoreClosedError(this.descriptor));
 		this.closed = true;
-		cancelStoreBackgroundLegacySweep(this);
+		const stopSweep = cancelStoreBackgroundLegacySweep(this);
 		return this.queue.then(async () => {
+			await stopSweep;
 			for (const path of [...this.keptFiles.keys()]) await this.closeKept(path);
 		});
 	}

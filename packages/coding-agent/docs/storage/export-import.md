@@ -6,11 +6,14 @@ description: "Copy Atomic sessions between stores, machines, and CI runs with at
 
 Use this guide if you move Atomic sessions from one store to another, copy them to another machine, or keep them between CI runs. By the end of this page, you can export sessions to portable JSONL files, import them into a supported target store, choose which store each command reads or writes, and redact an export before you share it. To choose a store in the first place, see [Storage](/storage).
 
-`atomic storage export <dir>` writes sessions to portable JSONL files (one per session), and `atomic storage import <dir>` loads them into a target store. Both commands take a folder and an optional store selection:
+`atomic storage export EXPORT_DIR` writes sessions to portable JSONL files (one per session), and `atomic storage import EXPORT_DIR` loads them into a target store. Both commands take a folder and an optional store selection:
 
 ```bash
-atomic storage export <dir> [--limit <n>] [--since <time>] [--storage <json> | --storage-file <path>]
-atomic storage import <dir> [--storage <json> | --storage-file <path>]
+atomic storage export EXPORT_DIR \
+  [--limit COUNT] [--since TIMESTAMP] \
+  [--storage STORAGE_JSON | --storage-file STORAGE_FILE]
+atomic storage import EXPORT_DIR \
+  [--storage STORAGE_JSON | --storage-file STORAGE_FILE]
 ```
 
 Both commands also accept an optional `--sessions` compatibility flag, which does nothing, because sessions are all they transfer.
@@ -22,11 +25,11 @@ Each exported file is a complete, standalone copy of one session—including eve
 An export folder holds one file per session:
 
 ```text
-<dir>/
-  sessions/<encodedSessionId>.jsonl   one session per file
+EXPORT_DIR/
+  sessions/ENCODED_SESSION_ID.jsonl   one session per file
 ```
 
-Session IDs are URL-encoded (`encodeURIComponent(id)`) in filenames so IDs containing special characters stay portable. Import reads only `*.jsonl` files in `<dir>/sessions` and ignores everything else (including temporary files from an interrupted export). If `<dir>/sessions` does not exist, import adds nothing.
+Session IDs are URL-encoded (`encodeURIComponent(id)`) in filenames so IDs containing special characters stay portable. Import reads only `*.jsonl` files in `EXPORT_DIR/sessions` and ignores everything else (including temporary files from an interrupted export). If `EXPORT_DIR/sessions` doesn't exist, import adds nothing.
 
 ## Export sessions
 
@@ -36,10 +39,10 @@ The following options limit which sessions it writes:
 
 | Option | Effect |
 | --- | --- |
-| `--limit <n>` | Export only the `n` most recently modified sessions (`n >= 1`). |
-| `--since <time>` | Export only sessions modified at or after `<time>`. A bare date like `2026-11-01` means midnight UTC; a date-time without a zone (`2026-11-01T09:30:00`) uses local time. Add `Z` or an offset (`2026-11-01T09:30:00Z`) to be explicit. |
+| `--limit COUNT` | Export only the `COUNT` most recently modified sessions (`COUNT >= 1`). |
+| `--since TIMESTAMP` | Export only sessions modified at or after `TIMESTAMP`. A bare date like `2026-11-01` means midnight UTC; a date-time without a zone (`2026-11-01T09:30:00`) uses local time. Add `Z` or an offset (`2026-11-01T09:30:00Z`) to be explicit. |
 
-Export writes each file to a temporary path and atomically renames it when complete. Unchanged files are skipped, and existing files in `<dir>` are never deleted—prune old exports yourself.
+Export writes each file to a temporary path and atomically renames it when complete. Unchanged files are skipped, and existing files in `EXPORT_DIR` are never deleted—prune old exports yourself.
 
 ## Import sessions
 
@@ -51,13 +54,13 @@ Import matches each file to a session by session ID, then does the following:
 - Sessions present with fewer entries receive the newer entries.
 - Sessions already up to date are skipped.
 
-Importing the same directory twice is safe and idempotent. If a write fails partway through, import exits `1` and lists which sessions succeeded and which did not (`StorageImportIncompleteError` in the SDK); re-run the same command to finish. Imported sessions work immediately with `--session`, `/resume`, and `history://sessions`.
+Importing the same directory twice is safe and idempotent. If a write fails partway through, import exits `1` and lists which sessions succeeded and which didn't (`StorageImportIncompleteError` in the SDK); rerun the same command to finish. Imported sessions work immediately with `--session`, `/resume`, and `history://sessions`.
 
 ## Choose the store to export from or import into
 
 By default, both commands use the store selected in the current directory. They refuse when that store is a shared database or in-memory store (machines on a shared database already see its sessions).
 
-To export from or import into a specific store—including a shared PostgreSQL database—pass `--storage <json>` or `--storage-file <path>`:
+To export from or import into a specific store—including a shared PostgreSQL database—pass `--storage STORAGE_JSON` or `--storage-file STORAGE_FILE`:
 
 - A relative `path` in `--storage` / `--storage-file` resolves against the **current directory**, not the storage home. Make relative SQLite paths from `settings.json` absolute first. A relative `secrets.file` still resolves against the storage home so `atomic storage join`'s password file works as-is.
 - JSONL `{ "dir": "..." }` and empty `{}` selections are refused with `--storage` / `--storage-file`. (To export from a JSONL directory selected with `--session-dir`, set `ATOMIC_SESSIONS_STORAGE` instead; see [Move to SQLite or PostgreSQL](/storage/jsonl#move-to-sqlite-or-postgresql).)
@@ -89,7 +92,7 @@ Confirm that `atomic storage status` names the PostgreSQL store and that `atomic
 
 ## Export file format and redaction
 
-Export files use session format version 4, the same format as JSONL directories and `atomic --import <file>`. Line 1 is the session header, and each later line is an entry, in the order it was appended. For example:
+Export files use session format version 4, the same format as JSONL directories and `atomic --import EXPORT_FILE`. Line 1 is the session header, and each later line is an entry, in the order it was appended. For example:
 
 ```json
 {"type":"session","version":4,"id":"...","createdAt":"2026-11-12T09:30:00.000Z","cwd":"/repo"}
@@ -118,7 +121,7 @@ mkdir -p "$STATE_DIR" && atomic storage import "$STATE_DIR"
 atomic storage export "$STATE_DIR"
 ```
 
-Use `--since` or `--limit` to bound cache size, and resume an imported session with `atomic --session <id>`.
+Use `--since` or `--limit` to bound cache size, and resume an imported session with `atomic --session SESSION_ID`.
 
 ## What's next
 

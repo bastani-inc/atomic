@@ -84,7 +84,7 @@ vi.mock("child_process", async () => {
 		mocks.spawnSyncOptions.push({ command, options });
 		const probe = mocks.probes.get(command);
 		if (probe !== undefined && args[0] === "--version")
-			return { pid: 1, output: [], stdout: probe.stdout, stderr: "", status: probe.status, signal: null };
+			return { pid: 9_999_999, output: [], stdout: probe.stdout, stderr: "", status: probe.status, signal: null };
 		return actual.spawnSync(command, [...args], options) as SpawnSyncReturns<string>;
 	};
 	const execFile = (

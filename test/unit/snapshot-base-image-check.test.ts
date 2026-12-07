@@ -39,6 +39,8 @@ import {
 } from "../helpers/snapshot-image-fixtures.js";
 
 const GIB = 2 ** 30;
+/** Budget for tests that allocate, write, and hash a dense 1 GiB+ base image on Windows NTFS. */
+const LARGE_BASE_IMAGE_TEST_TIMEOUT_MS = 180_000;
 const stores: SnapshotObjectStore[] = [];
 
 afterEach(async () => {
@@ -99,37 +101,44 @@ async function storeTornRecord(sandbox: SnapshotSandbox, store: SnapshotObjectSt
 }
 
 describe("a base image larger than 1 GiB is checked one GiB per thread", () => {
-	test("its record holds one SHA-256 state per whole GiB, and a cold wake admits the image only from them", async () => {
-		const sandbox = createSnapshotSandbox("atomic-base-segments-");
-		const mock = createMockMount();
-		const imageSizeBytes = GIB + 4 * 1024 * 1024;
-		const prepared = await prepareSnapshotBase({
-			imageSizeBytes,
-			snapshots: snapshotSettings(sandbox, mock.controller, { imageSizeBytes }),
-			agentDir: sandbox.agentDir,
-			env: {},
-		});
-		const base = prepared.base;
-		assert.equal(base.imageBytes, imageSizeBytes);
-		assert.equal(base.rawSha256SegmentStates?.length, 1);
-		assert.match(base.rawSha256SegmentStates[0]!, /^[0-9a-f]{64}$/);
+	test(
+		"its record holds one SHA-256 state per whole GiB, and a cold wake admits the image only from them",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-base-segments-");
+			const mock = createMockMount();
+			const imageSizeBytes = GIB + 4 * 1024 * 1024;
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes,
+				snapshots: snapshotSettings(sandbox, mock.controller, { imageSizeBytes }),
+				agentDir: sandbox.agentDir,
+				env: {},
+			});
+			const base = prepared.base;
+			assert.equal(base.imageBytes, imageSizeBytes);
+			assert.equal(base.rawSha256SegmentStates?.length, 1);
+			assert.match(base.rawSha256SegmentStates[0]!, /^[0-9a-f]{64}$/);
 
-		const store = await openStore(sandbox);
-		const coldCache = join(sandbox.root, "cold-bases");
-		const scoped = baseCacheDirForStore(coldCache, store.url);
+			const store = await openStore(sandbox);
+			const coldCache = join(sandbox.root, "cold-bases");
+			const scoped = baseCacheDirForStore(coldCache, store.url);
 
-		const flipped = base.rawSha256SegmentStates[0]!.startsWith("0") ? "1" : "0";
-		const wrongState = { ...base, rawSha256SegmentStates: [`${flipped}${base.rawSha256SegmentStates[0]!.slice(1)}`] };
-		await assert.rejects(
-			ensureLocalBaseImage(store, wrongState, { baseCacheDir: coldCache }),
-			isCorrupt(/is not the image /),
-		);
-		assert.deepEqual(cacheEntries(scoped), []);
+			const flipped = base.rawSha256SegmentStates[0]!.startsWith("0") ? "1" : "0";
+			const wrongState = {
+				...base,
+				rawSha256SegmentStates: [`${flipped}${base.rawSha256SegmentStates[0]!.slice(1)}`],
+			};
+			await assert.rejects(
+				ensureLocalBaseImage(store, wrongState, { baseCacheDir: coldCache }),
+				isCorrupt(/is not the image /),
+			);
+			assert.deepEqual(cacheEntries(scoped), []);
 
-		const woken = await ensureLocalBaseImage(store, base, { baseCacheDir: coldCache });
-		assert.equal(woken.cacheHit, false);
-		assert.equal(await fileSha256(woken.filePath), base.rawSha256);
-	}, 180_000);
+			const woken = await ensureLocalBaseImage(store, base, { baseCacheDir: coldCache });
+			assert.equal(woken.cacheHit, false);
+			assert.equal(await fileSha256(woken.filePath), base.rawSha256);
+		},
+		LARGE_BASE_IMAGE_TEST_TIMEOUT_MS,
+	);
 });
 
 describe("a cold wake admits a base image only when every byte hashes to its recorded SHA-256", () => {
@@ -272,29 +281,33 @@ describe("a cold wake admits a base image only when every byte hashes to its rec
 		assert.equal(await fileSha256(fromRecord.localBasePath), prepared.base.rawSha256);
 	});
 
-	test("a save of a worktree on such a base records the base's segment states in its manifest", async () => {
-		const sandbox = createSnapshotSandbox("atomic-base-segments-");
-		const mock = createMockMount();
-		const imageSizeBytes = GIB + 4 * 1024 * 1024;
-		const snapshots = snapshotSettings(sandbox, mock.controller, { imageSizeBytes });
-		const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
-		const prepared = await prepareSnapshotBase({ imageSizeBytes, ...common });
-		const mount = sandbox.mount("a");
-		const init = await initSnapshotWorktree({
-			cwd: mount,
-			baseId: prepared.base.baseId,
-			chain: "segments",
-			...common,
-		});
-		writeImageBlock(init.imagePath, 4096 * 4, 0xaa);
-		const saved = await saveSnapshot({ cwd: mount, chain: "segments", ...common });
-		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
-		const manifest = JSON.parse(
-			readFileSync(join(sandbox.storeDir, "manifests", `${saved.snapshotId}.json`), "utf8"),
-		) as { base: { rawSha256SegmentStates?: string[] } };
-		assert.equal(manifest.base.rawSha256SegmentStates?.length, 1);
-		assert.deepEqual(manifest.base.rawSha256SegmentStates, prepared.base.rawSha256SegmentStates);
-	});
+	test(
+		"a save of a worktree on such a base records the base's segment states in its manifest",
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-base-segments-");
+			const mock = createMockMount();
+			const imageSizeBytes = GIB + 4 * 1024 * 1024;
+			const snapshots = snapshotSettings(sandbox, mock.controller, { imageSizeBytes });
+			const common = { snapshots, agentDir: sandbox.agentDir, env: {} };
+			const prepared = await prepareSnapshotBase({ imageSizeBytes, ...common });
+			const mount = sandbox.mount("a");
+			const init = await initSnapshotWorktree({
+				cwd: mount,
+				baseId: prepared.base.baseId,
+				chain: "segments",
+				...common,
+			});
+			writeImageBlock(init.imagePath, 4096 * 4, 0xaa);
+			const saved = await saveSnapshot({ cwd: mount, chain: "segments", ...common });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+			const manifest = JSON.parse(
+				readFileSync(join(sandbox.storeDir, "manifests", `${saved.snapshotId}.json`), "utf8"),
+			) as { base: { rawSha256SegmentStates?: string[] } };
+			assert.equal(manifest.base.rawSha256SegmentStates?.length, 1);
+			assert.deepEqual(manifest.base.rawSha256SegmentStates, prepared.base.rawSha256SegmentStates);
+		},
+		LARGE_BASE_IMAGE_TEST_TIMEOUT_MS,
+	);
 
 	test("a record with segment states that don't fit its size is refused before anything is downloaded", async () => {
 		const sandbox = createSnapshotSandbox("atomic-base-states-");

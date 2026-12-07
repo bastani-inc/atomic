@@ -27,7 +27,7 @@ import type {
 	SessionStore,
 } from "./storage/session/types.js";
 import { sharedClockNow } from "./storage/shared-clock.ts";
-import { writeFileWhole } from "./write-file-whole.ts";
+import { removeStagedWritesSync, writeFileWhole } from "./write-file-whole.ts";
 
 /** How often a held marker's heartbeat is refreshed. */
 const HEARTBEAT_MS = 15_000;
@@ -104,7 +104,9 @@ class FileOpenMarkers implements SessionOpenMarkerStore {
 		const path = join(directory, `${token}.json`);
 		return this.inOrder(path, async () => {
 			try {
-				await rm(path);
+				await rm(path, { force: true });
+			} catch {}
+			try {
 				await rmdir(directory);
 			} catch {}
 		});
@@ -112,11 +114,16 @@ class FileOpenMarkers implements SessionOpenMarkerStore {
 
 	removeSync(sessionId: string, token: string): void {
 		const directory = this.directory(sessionId);
+		const path = join(directory, `${token}.json`);
+		// Remove registered staged files before the marker path so a racing rename cannot leave the marker behind.
+		removeStagedWritesSync(path);
 		try {
-			rmSync(join(directory, `${token}.json`));
+			rmSync(path, { force: true });
+		} catch {}
+		try {
 			rmdirSync(directory);
 		} catch {
-			// Another process's marker may remain in the directory, or it is gone already.
+			// Another process's marker or another file may remain in the directory, or it is gone already.
 		}
 	}
 
@@ -179,8 +186,30 @@ interface HeldMarker {
 
 /** Markers this process holds, by store and then session id. */
 const held = new Map<SessionOpenMarkerStore, Map<string, HeldMarker>>();
+/** File-backed markers whose `release()` left `held` and whose async removal has not yet settled. */
+const releasing = new Map<FileOpenMarkers, Map<string, number>>();
 let heldCount = 0;
 let heartbeat: ReturnType<typeof setInterval> | undefined;
+
+function trackReleasing(markers: FileOpenMarkers, sessionId: string): void {
+	let sessions = releasing.get(markers);
+	if (sessions === undefined) {
+		sessions = new Map();
+		releasing.set(markers, sessions);
+	}
+	sessions.set(sessionId, (sessions.get(sessionId) ?? 0) + 1);
+}
+
+function untrackReleasing(markers: FileOpenMarkers, sessionId: string): void {
+	const sessions = releasing.get(markers);
+	if (sessions === undefined) return;
+	const next = (sessions.get(sessionId) ?? 1) - 1;
+	if (next > 0) sessions.set(sessionId, next);
+	else {
+		sessions.delete(sessionId);
+		if (sessions.size === 0) releasing.delete(markers);
+	}
+}
 
 function ownMarker(): SessionOpenMarker {
 	// Published releases >= 0.11.0 carry reader fencing by version; source-checkout dev builds (0.0.0) stamp explicit
@@ -244,9 +273,14 @@ function registerHeldMarker(
 			clearInterval(heartbeat);
 			heartbeat = undefined;
 		}
-		await releasingClaim;
-		if (held.get(markers)?.has(sessionId)) return;
-		await markers.remove(sessionId, ownToken()).catch(() => {});
+		if (markers instanceof FileOpenMarkers) trackReleasing(markers, sessionId);
+		try {
+			await releasingClaim;
+			if (held.get(markers)?.has(sessionId)) return;
+			await markers.remove(sessionId, ownToken()).catch(() => {});
+		} finally {
+			if (markers instanceof FileOpenMarkers) untrackReleasing(markers, sessionId);
+		}
 	};
 	return { marker: holding, release, reused };
 }
@@ -266,6 +300,11 @@ process.on("exit", () => {
 	for (const sessions of held.values()) {
 		for (const marker of sessions.values()) {
 			if (marker.markers instanceof FileOpenMarkers) marker.markers.removeSync(marker.sessionId, ownToken());
+		}
+	}
+	for (const [markers, sessions] of releasing) {
+		for (const sessionId of sessions.keys()) {
+			if (!held.get(markers)?.has(sessionId)) markers.removeSync(sessionId, ownToken());
 		}
 	}
 });

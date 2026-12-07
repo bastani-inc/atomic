@@ -17,6 +17,7 @@ import { type HostChildProcess, spawnContainedProcess } from "./host-spawn.ts";
 import { resolutionBaseUrl } from "./module-require.js";
 import { pathExists as shellPathExistsAsync } from "./path-exists.ts";
 import { getHomeDir } from "./paths.ts";
+import { isSafeExternalProcessGroupId, signalProcessGroup } from "./process-group-signal.js";
 import { getGitShellEnvironment, getGitShellEnvironmentAsync } from "./tools-manager.ts";
 import {
 	DEFAULT_WINDOWS_CWD_TIMEOUT_MS,
@@ -390,7 +391,11 @@ const { tmpdir } = builtin("node:os");
 const { join, win32 } = builtin("node:path");
 const tracked = new Map();
 parentPort.on("message", ({ action, pid, created }) => {
-  if (action === "track") tracked.set(pid, { exited: false, created });
+  if (action === "track") {
+    if (Number.isInteger(pid) && pid > 1 && pid <= 0x7fffffff && pid !== process.pid) {
+      tracked.set(pid, { exited: false, created });
+    }
+  }
   else if (action === "exited") { const e = tracked.get(pid); if (e) e.exited = true; }
   else tracked.delete(pid);
 });
@@ -513,6 +518,7 @@ function fallbackTaskkillSelf() {
   exitHost();
 }
 function killTracked(pid, entry, native) {
+  if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff || pid === process.pid) return;
   if (process.platform === "win32") {
     if (entry.exited) return;
     // Only terminate a tracked Windows child when its creation time was captured and verified atomically
@@ -546,10 +552,15 @@ function killSelf(native) {
     fallbackTaskkillSelf();
     return;
   }
-  try { process.kill(-process.pid, "SIGKILL"); }
-  catch { try { process.kill(process.pid, "SIGKILL"); } catch {} }
+  if (Number.isInteger(process.pid) && process.pid > 1 && process.pid <= 0x7fffffff) {
+    try { process.kill(-process.pid, "SIGKILL"); }
+    catch { try { process.kill(process.pid, "SIGKILL"); } catch {} }
+  } else {
+    exitHost();
+  }
 }
 function isParentAlive(native) {
+  if (!Number.isInteger(workerData.parentPid) || workerData.parentPid < 1 || workerData.parentPid > 0x7fffffff) return false;
   if (process.platform === "win32" && native && typeof native.processCreationTime === "function") {
     if (workerData.parentCreated === null) return false;
     if (typeof workerData.parentCreated === "string") {
@@ -619,6 +630,7 @@ function captureWindowsCreationTime(pid: number): string | null | undefined {
 }
 
 export function trackDetachedChildPid(pid: number): void {
+	if (!isSafeExternalProcessGroupId(pid)) return;
 	const created = captureWindowsCreationTime(pid);
 	trackedDetachedChildPids.set(pid, { exited: false, created });
 	detachedChildGuardian?.postMessage({ action: "track", pid, created });
@@ -627,7 +639,7 @@ export function trackDetachedChildPid(pid: number): void {
 /** Tracks `child` with its live handle so shutdown can stop it on Windows without bare-PID kills. */
 export function trackDetachedChildProcess(child: ChildProcess): void {
 	const pid = child.pid;
-	if (pid === undefined) return;
+	if (!isSafeExternalProcessGroupId(pid)) return;
 	const exited = child.exitCode !== null || child.signalCode !== null;
 	const created = exited ? null : captureWindowsCreationTime(pid);
 	trackedDetachedChildPids.set(pid, { exited, child, created });
@@ -672,10 +684,15 @@ export interface ShellProcess {
 export async function spawnShellProcess(
 	shell: string,
 	args: readonly string[],
-	options: { cwd: string; env: NodeJS.ProcessEnv; stdin: "pipe" | "ignore" },
+	options: { cwd: string; env: NodeJS.ProcessEnv; stdin: "pipe" | "ignore"; signal?: AbortSignal },
 ): Promise<ShellProcess> {
 	const stdio = [options.stdin, "pipe", "pipe"] as const;
-	const contained = await spawnContainedProcess(shell, args, { cwd: options.cwd, env: options.env, stdio });
+	const contained = await spawnContainedProcess(shell, args, {
+		cwd: options.cwd,
+		env: options.env,
+		stdio,
+		...(options.signal === undefined ? {} : { signal: options.signal }),
+	});
 	if (contained !== undefined) {
 		const endTree = () => {
 			contained.endTree();
@@ -690,6 +707,8 @@ export async function spawnShellProcess(
 			},
 		};
 	}
+	// Aborted while a contained start was tried: start nothing else.
+	options.signal?.throwIfAborted();
 	const child = spawn(shell, [...args], {
 		cwd: options.cwd,
 		detached: process.platform !== "win32",
@@ -749,7 +768,7 @@ export function killTrackedDetachedChildren(spare?: ReadonlySet<number>): void {
 			}
 		} else if (process.platform !== "win32") {
 			try {
-				process.kill(-pid, "SIGKILL");
+				signalProcessGroup(pid, "SIGKILL");
 			} catch {}
 		}
 		detachedChildGuardian?.postMessage({ action: "untrack", pid });
@@ -776,6 +795,7 @@ export function killChildProcessTree(
 		if (process.platform !== "win32") child.kill("SIGKILL");
 		return;
 	}
+	if (!isSafeExternalProcessGroupId(pid)) return;
 	if (process.platform === "win32") {
 		if (exited || child.exitCode !== null || child.signalCode !== null) return;
 		const hold = holdDescendantsStatus(pid);
@@ -810,7 +830,7 @@ export function killChildProcessTree(
 	}
 	if (exited) {
 		try {
-			process.kill(-pid, "SIGKILL");
+			signalProcessGroup(pid, "SIGKILL");
 		} catch {
 			// No process is left in its group.
 		}
@@ -884,6 +904,7 @@ function taskkillTree(pid: number, settled?: () => void, shouldProceed?: () => b
  * Kill a process and all its children (cross-platform)
  */
 export function killProcessTree(pid: number): void {
+	if (!isSafeExternalProcessGroupId(pid)) return;
 	if (process.platform === "win32") {
 		const hold = holdDescendantsStatus(pid);
 		if (hold.kind === "held") {
@@ -901,16 +922,19 @@ export function killProcessTree(pid: number): void {
 			// Linux holds tasklist_lock across group signalling; child exit notification needs
 			// its write lock, so the shell is signalled before observing the killed child's exit.
 			try {
-				process.kill(-pid, "SIGSTOP");
+				signalProcessGroup(pid, "SIGSTOP");
 			} catch {
 				// A failed stop must not prevent the kill attempt or its single-process fallback.
 			}
 		}
 		// Use SIGKILL on Unix/Linux/Mac
+		let groupSignalled = false;
 		try {
-			process.kill(-pid, "SIGKILL");
+			groupSignalled = signalProcessGroup(pid, "SIGKILL") === "signalled";
 		} catch {
-			// Fallback to killing just the child if process group kill fails
+			// Fall back to killing just the child if process group kill fails.
+		}
+		if (!groupSignalled) {
 			try {
 				process.kill(pid, "SIGKILL");
 			} catch {

@@ -1,6 +1,7 @@
 import { writeSync } from "node:fs";
 import { markEventLoopShutdown } from "../../core/event-loop-monitor.ts";
 import { flushLifecycleTraceAtQuit } from "../../core/lifecycle-timings.ts";
+import { signalOwnLedProcessGroup } from "../../utils/process-group-signal.js";
 import { parseEngineExplicitQuitCommand, serializeInteractiveEngineMessage } from "./protocol.ts";
 
 /**
@@ -57,8 +58,7 @@ export function reportShutdownCompleteAtExit(): void {
 /** Whether this process leads a process group: one with its own process ID, which only it can have created. */
 function leadsProcessGroup(): boolean {
 	try {
-		process.kill(-process.pid, 0);
-		return true;
+		return signalOwnLedProcessGroup(0) === "signalled";
 	} catch {
 		return false;
 	}
@@ -67,7 +67,7 @@ function leadsProcessGroup(): boolean {
 /** End this process's group, this process with it. */
 function endOwnProcessGroup(): void {
 	try {
-		process.kill(-process.pid, "SIGKILL");
+		signalOwnLedProcessGroup("SIGKILL");
 	} catch {
 		// Nothing to end.
 	}

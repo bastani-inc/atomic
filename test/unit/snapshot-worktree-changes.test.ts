@@ -187,6 +187,13 @@ describe("what counts as a change to a mounted worktree", () => {
 		assert.equal(await worktreeMatchesRecordedListing(root, linux, { os: "linux" }), false);
 	});
 
+	test("a worktree whose folder can't be read doesn't match the listing recorded for it", async () => {
+		const root = makeWorktree();
+		const recorded = await settledListing(root);
+		rmSync(root, { recursive: true, force: true });
+		assert.equal(await worktreeMatchesRecordedListing(root, recorded), false);
+	});
+
 	test("a listing is recorded only when every entry is older than the fixed content by the margin", async () => {
 		const root = makeWorktree();
 		await sleep(SETTLE_MS);
@@ -212,6 +219,19 @@ describe("what counts as a change to a mounted worktree", () => {
 				`write ${write}`,
 			);
 		}
+	});
+
+	test("the clock a listing is fixed on is the system's monotonic clock, counting milliseconds", async () => {
+		const started = performance.now();
+		const first = await readClock();
+		await sleep(50);
+		const second = await readClock();
+		const elapsed = performance.now() - started;
+		// Read through Atomic's native module, so every process of this boot reads it alike.
+		assert.doesNotMatch(first.bootId, /\/process-/u);
+		assert.ok(first.monotonicMs > 0, `${first.monotonicMs}`);
+		const counted = second.monotonicMs - first.monotonicMs;
+		assert.ok(counted >= 45 && counted <= elapsed + 5, `${counted} ms counted, ${elapsed} ms elapsed`);
 	});
 
 	test("a listing is not recorded when the wall clock moved back after the content was fixed", async () => {

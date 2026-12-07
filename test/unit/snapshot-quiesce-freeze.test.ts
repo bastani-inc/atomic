@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
@@ -12,14 +13,18 @@ import {
 	openSync,
 	readdirSync,
 	readFileSync,
+	realpathSync,
+	renameSync,
 	rmSync,
 	statfsSync,
 	statSync,
+	truncateSync,
+	utimesSync,
 	writeFileSync,
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	initSnapshotWorktree,
@@ -33,6 +38,11 @@ import {
 import { afterEach, describe, test } from "vitest";
 import { openSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/index.js";
 import {
+	detachedLinuxImageUnchangedAfterUnmount,
+	mountedImageUnchangedSinceCheckpoint,
+} from "../../packages/coding-agent/src/core/snapshots/checkpoint-clone.js";
+import { LINUX_SYSTEM_FOLDERS } from "../../packages/coding-agent/src/core/snapshots/host-tools.js";
+import {
 	createDefaultMountController,
 	detachStaleLogReplayCopy,
 	linuxImageUnchangedSince,
@@ -42,15 +52,112 @@ import {
 import {
 	isSnapshotError,
 	readBackingFileStamp,
+	readChainMarker,
+	readRestoreMarker,
+	resolveWorktreeStateDir,
+	restoreSnapshotInternal,
 	turnEndSnapshotSupport,
 	withQuiescedImage,
+	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
-import { sweepStaleImageTempFiles, tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import {
+	CHECKPOINT_BINDING_FILENAME,
+	decodeMountInfoField,
+	recordedListingOf,
+	sweepStaleImageTempFiles,
+	tempOwnerTag,
+} from "../../packages/coding-agent/src/core/snapshots/markers.js";
+
+/** Absolute path to a trusted system binary resolved once at load, independent of test-modified PATH. */
+function systemTool(name: string): string {
+	for (const folder of LINUX_SYSTEM_FOLDERS) {
+		const candidate = join(folder, name);
+		if (existsSync(candidate)) return candidate;
+	}
+	return `/usr/bin/${name}`;
+}
+
+const SYSTEM_SUDO = systemTool("sudo");
+const SYSTEM_MOUNT = systemTool("mount");
+const SYSTEM_UMOUNT = systemTool("umount");
+const SYSTEM_MKFS_EXT4 = systemTool("mkfs.ext4");
+
+function runSystemMountSync(args: readonly string[]) {
+	return process.getuid?.() === 0
+		? spawnSync(SYSTEM_MOUNT, args)
+		: spawnSync(SYSTEM_SUDO, ["-n", SYSTEM_MOUNT, ...args]);
+}
+
+function runSystemUnmountSync(mountPoint: string): void {
+	if (process.getuid?.() === 0) {
+		spawnSync(SYSTEM_UMOUNT, [mountPoint], { stdio: "ignore" });
+	} else {
+		spawnSync(SYSTEM_SUDO, ["-n", SYSTEM_UMOUNT, mountPoint], { stdio: "ignore" });
+	}
+}
+
+/** Decoded mount points from `/proc/self/mountinfo`, or `undefined` when it cannot be read. */
+function linuxMountPointsSync(): string[] | undefined {
+	try {
+		const text = readFileSync("/proc/self/mountinfo", "utf8");
+		const points: string[] = [];
+		for (const line of text.split("\n")) {
+			const marker = line.indexOf(" - ");
+			if (marker < 0) continue;
+			const field = line.slice(0, marker).split(" ")[4];
+			if (field !== undefined) points.push(decodeMountInfoField(field));
+		}
+		return points;
+	} catch {
+		return undefined;
+	}
+}
+
+function isMountedSync(target: string): boolean {
+	const points = linuxMountPointsSync();
+	if (points === undefined) throw new Error("could not read /proc/self/mountinfo");
+	let real: string;
+	try {
+		real = realpathSync(target);
+	} catch {
+		real = resolve(target);
+	}
+	return points.includes(real);
+}
+
+/**
+ * True when any mount point is at or under canonical `dir`, or when `/proc/self/mountinfo` or `dir` cannot be checked:
+ * `afterEach` retains the fixture instead of recursively removing into a live mount.
+ */
+function hasNestedMountOrUnreadableSync(dir: string): boolean {
+	if (process.platform !== "linux") return false;
+	let real: string;
+	try {
+		real = realpathSync(dir);
+	} catch (error) {
+		return (error as NodeJS.ErrnoException)?.code !== "ENOENT";
+	}
+	const points = linuxMountPointsSync();
+	if (points === undefined) return true;
+	return points.some((mp) => mp === real || mp.startsWith(`${real}${sep}`));
+}
 
 const tempDirs: string[] = [];
+const activeMounts: string[] = [];
+
+/** Registers a mount point before its first possible attach so teardown always unmounts it first. */
+function registerMount(mountPoint: string): string {
+	activeMounts.push(mountPoint);
+	return mountPoint;
+}
 
 afterEach(() => {
-	while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+	while (activeMounts.length > 0) runSystemUnmountSync(activeMounts.pop()!);
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop()!;
+		if (hasNestedMountOrUnreadableSync(dir)) continue;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 function makeTempDir(prefix: string, baseDir = tmpdir()): string {
@@ -713,20 +820,17 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 			const root = makeTempDir("atomic-sweep-mounted-", xfsRoot);
 			const tag = await tempOwnerTag();
 			const leftover = join(root, `.atomic-logclean-4194399-${tag}-x`);
-			const mountPoint = join(leftover, "mnt");
+			const mountPoint = registerMount(join(leftover, "mnt"));
 			mkdirSync(mountPoint, { recursive: true });
 			// Private, as `mkdtemp` makes it.
 			chmodSync(leftover, 0o700);
-			assert.equal(
-				spawnSync("sudo", ["-n", "mount", "-t", "tmpfs", "-o", "size=1m", "tmpfs", mountPoint]).status,
-				0,
-			);
 			try {
+				assert.equal(runSystemMountSync(["-t", "tmpfs", "-o", "size=1m", "tmpfs", mountPoint]).status, 0);
 				writeFileSync(join(mountPoint, "inside-the-copy"), "x");
 				await sweepStaleImageTempFiles([root]);
 				assert.ok(existsSync(join(mountPoint, "inside-the-copy")), "nothing inside the mounted copy is removed");
 			} finally {
-				spawnSync("sudo", ["-n", "umount", mountPoint]);
+				runSystemUnmountSync(mountPoint);
 			}
 			await sweepStaleImageTempFiles([root]);
 			assert.equal(existsSync(leftover), false);
@@ -734,7 +838,7 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 	);
 
 	test.skipIf(!canMountXfs)(
-		"detaches the copy its folder names, then removes the copy and its folder; a mount of another file stays",
+		"detaches the copy its folder names, then removes the copy and its folder; a mount of another file or file system stays",
 		async () => {
 			// A folder whose name /proc/self/mountinfo has to escape: a space, a tab and a backslash.
 			const root = join(makeTempDir("atomic-sweep-logclean-", xfsRoot), "images a\tb\\c");
@@ -742,40 +846,60 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 			const tag = await tempOwnerTag();
 			const controller = createDefaultMountController("linux");
 			const leftovers: string[] = [];
+			const savedPath = process.env.PATH;
 			/** A log-replay folder a killed save left, with `copy` mounted at its `mnt` and `named` in its record. */
 			const leftBehind = async (suffix: string, named?: string) => {
 				const staging = join(root, `.atomic-logclean-4194399-${tag}-${suffix}`);
-				mkdirSync(join(staging, "mnt"), { recursive: true, mode: 0o700 });
+				const mnt = registerMount(join(staging, "mnt"));
+				leftovers.push(mnt);
+				mkdirSync(mnt, { recursive: true, mode: 0o700 });
 				chmodSync(staging, 0o700);
 				const copy = join(root, `.atomic-checkpoint-4194399-${tag}-${suffix}.img`);
 				await controller.createImage!({ imagePath: copy, sizeBytes: 512 * 1024 * 1024, format: "xfs-raw" });
 				const options = "loop,nouuid,nosuid,nodev,noexec,noatime";
-				assert.equal(spawnSync("sudo", ["-n", "mount", "-o", options, copy, join(staging, "mnt")]).status, 0);
-				leftovers.push(join(staging, "mnt"));
+				assert.equal(runSystemMountSync(["-o", options, copy, mnt]).status, 0);
 				writeFileSync(join(staging, "image"), named ?? copy);
-				return { staging, copy };
+				return { staging, copy, mnt };
 			};
-			const own = await leftBehind("own");
-			// A folder whose record names another file: what is mounted there isn't what it says, so it stays.
-			const other = await leftBehind("other", join(root, "some-other.img"));
-			const earlyBin = makeTempDir("atomic-sweep-early-bin-");
-			const impostorMarker = join(earlyBin, "impostor-ran");
-			for (const tool of ["sudo", "umount"]) {
-				const script = join(earlyBin, tool);
-				writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' '${tool}' >> '${impostorMarker}'\nexit 0\n`);
-				chmodSync(script, 0o755);
-			}
-			const savedPath = process.env.PATH;
-			process.env.PATH = `${earlyBin}:${savedPath ?? ""}`;
 			try {
+				const own = await leftBehind("own");
+				// A folder whose record names another file: what is mounted there isn't what it says, so it stays.
+				const other = await leftBehind("other", join(root, "some-other.img"));
+				// Its own copy, but holding another file system than a worktree image's.
+				const otherFsStaging = join(root, `.atomic-logclean-4194399-${tag}-ext4`);
+				const otherFsMnt = registerMount(join(otherFsStaging, "mnt"));
+				leftovers.push(otherFsMnt);
+				mkdirSync(otherFsMnt, { recursive: true, mode: 0o700 });
+				chmodSync(otherFsStaging, 0o700);
+				const ext4 = join(root, `.atomic-checkpoint-4194399-${tag}-ext4.img`);
+				writeFileSync(ext4, "");
+				truncateSync(ext4, 64 * 1024 * 1024);
+				assert.equal(spawnSync(SYSTEM_MKFS_EXT4, ["-q", "-F", ext4]).status, 0);
+				assert.equal(runSystemMountSync(["-o", "loop,nosuid,nodev,noexec,noatime", ext4, otherFsMnt]).status, 0);
+				writeFileSync(join(otherFsStaging, "image"), ext4);
+
+				const earlyBin = makeTempDir("atomic-sweep-early-bin-");
+				const impostorMarker = join(earlyBin, "impostor-ran");
+				for (const tool of ["sudo", "umount"]) {
+					const script = join(earlyBin, tool);
+					writeFileSync(
+						script,
+						'#!/bin/sh\ndir=$(dirname -- "$0")\nprintf \'%s\\n\' "$(basename -- "$0")" >> "$dir/impostor-ran"\nexit 0\n',
+					);
+					chmodSync(script, 0o755);
+				}
+				process.env.PATH = `${earlyBin}:${savedPath ?? ""}`;
+
 				await sweepStaleImageTempFiles([root], { reclaimStaleMount: detachStaleLogReplayCopy });
 				assert.equal(existsSync(impostorMarker), false, "a planted sudo or umount on PATH was executed");
-				assert.equal(existsSync(own.staging), false, "the copy was detached and its folder removed");
+				assert.equal(isMountedSync(own.mnt), false, "the copy was detached");
+				assert.equal(existsSync(own.staging), false, "the folder was removed");
 				assert.equal(existsSync(own.copy), false, "the copy was removed");
-				assert.ok(existsSync(join(other.staging, "mnt")), "a mount of another file stays, with its folder");
+				assert.equal(isMountedSync(other.mnt), true, "a mount of another file stays mounted");
+				assert.equal(isMountedSync(otherFsMnt), true, "a copy holding another file system stays mounted");
 			} finally {
 				process.env.PATH = savedPath;
-				for (const mountPoint of leftovers) spawnSync("sudo", ["-n", "umount", mountPoint], { stdio: "ignore" });
+				for (const mountPoint of [...leftovers].reverse()) runSystemUnmountSync(mountPoint);
 			}
 		},
 	);
@@ -1160,7 +1284,7 @@ describe("what counts as a change on a real XFS mount", () => {
 		const root = makeTempDir(prefix, xfsRoot);
 		const agentDir = join(root, "agent");
 		mkdirSync(agentDir, { recursive: true });
-		const mountA = join(root, "mnt-a");
+		const mountA = registerMount(join(root, "mnt-a"));
 		const snapshots = {
 			on: true,
 			storage: pathToFileURL(join(root, "store")).toString(),
@@ -1187,10 +1311,22 @@ describe("what counts as a change on a real XFS mount", () => {
 			saveSnapshot({ cwd, chain: "xfs", reason: "turn-end", snapshots, agentDir, env: {} });
 		const mounts = [mountA];
 		const unmountAll = (): void => {
-			for (const mount of mounts) spawnSync("sudo", ["-n", "umount", mount], { stdio: "ignore" });
+			for (const mount of mounts) runSystemUnmountSync(mount);
 		};
 		return { root, agentDir, mountA, snapshots, save, mounts, unmountAll };
 	}
+
+	test.skipIf(!canMountXfs)("init with Atomic's own mount records the listing of the base it set up", async () => {
+		const wt = await xfsWorktree("atomic-init-listing-xfs-");
+		try {
+			const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir, wt.mountA);
+			const marker = await readChainMarker(stateDir);
+			const listing = recordedListingOf(marker);
+			assert.match(listing?.digest ?? "", /^[0-9a-f]{64}$/u, "init recorded no listing a check can use");
+		} finally {
+			wt.unmountAll();
+		}
+	});
 
 	test.skipIf(!canMountXfs)("a save right after a wake on another folder is unchanged", async () => {
 		const wt = await xfsWorktree("atomic-wake-xfs-");
@@ -1283,4 +1419,685 @@ describe("what counts as a change on a real XFS mount", () => {
 			}
 		},
 	);
+
+	test.skipIf(!canMountXfs)(
+		"save, then restore over an unchanged mounted XFS worktree replaces without --force, and refuses if checkpoint binding names the store head instead of the worktree's marker",
+		async () => {
+			const wt = await xfsWorktree("atomic-xfs-clean-replace-");
+			try {
+				writeFileSync(join(wt.mountA, "work.txt"), "first\n");
+				const gen1 = await wt.save();
+				if (!gen1.saved) throw new Error(gen1.error.message);
+
+				const mountB = join(wt.root, "mnt-b");
+				wt.mounts.push(mountB);
+				const wokeB = await restoreSnapshot({
+					cwd: mountB,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				});
+				assert.equal(wokeB.status, "restored");
+				writeFileSync(join(mountB, "work.txt"), "second\n");
+				const gen2 = await wt.save(mountB);
+				if (!gen2.saved) throw new Error(gen2.error.message);
+
+				// First check the binding guard: if A's checkpoint binding names the store head (gen 2) instead of A's own
+				// local marker (gen 1), restore must refuse as "can't tell", never trusting a store-head binding.
+				const { stateDir: stateA } = await resolveWorktreeStateDir(wt.snapshots.imageDir, wt.mountA);
+				const bindingPath = join(stateA, CHECKPOINT_BINDING_FILENAME);
+				const originalBinding = readFileSync(bindingPath, "utf8");
+				const parsedBinding = JSON.parse(originalBinding) as Record<string, unknown>;
+				writeFileSync(
+					bindingPath,
+					JSON.stringify({ ...parsedBinding, generation: gen2.generation, snapshotId: gen2.snapshotId }),
+				);
+				const wrongBinding = await restoreSnapshot({
+					cwd: wt.mountA,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				}).catch((error: unknown) => error);
+				assert.ok(isSnapshotError(wrongBinding) && wrongBinding.code === "chain-conflict", String(wrongBinding));
+				assert.match(wrongBinding.message, /can't tell whether it has unsaved changes/u);
+				assert.equal(readFileSync(join(wt.mountA, "work.txt"), "utf8"), "first\n");
+
+				// Restoring the real binding (bound to A's gen 1): unchanged mounted worktree replaces without --force.
+				writeFileSync(bindingPath, originalBinding);
+				const replaced = await restoreSnapshot({
+					cwd: wt.mountA,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				});
+				assert.equal(replaced.status, "restored");
+				if (replaced.status !== "restored") throw new Error("unreachable");
+				assert.equal(replaced.generation, gen2.generation);
+				assert.equal(readFileSync(join(wt.mountA, "work.txt"), "utf8"), "second\n");
+			} finally {
+				wt.unmountAll();
+			}
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
+		"save, write one file, then restore refuses without --force even when the image's times match the recorded stamp",
+		async () => {
+			const wt = await xfsWorktree("atomic-xfs-dirty-refuse-");
+			try {
+				writeFileSync(join(wt.mountA, "work.txt"), "first\n");
+				const gen1 = await wt.save();
+				if (!gen1.saved) throw new Error(gen1.error.message);
+
+				const mountB = join(wt.root, "mnt-b");
+				wt.mounts.push(mountB);
+				assert.equal(
+					(
+						await restoreSnapshot({
+							cwd: mountB,
+							chain: "xfs",
+							snapshots: wt.snapshots,
+							agentDir: wt.agentDir,
+							env: {},
+						})
+					).status,
+					"restored",
+				);
+				writeFileSync(join(mountB, "work.txt"), "second\n");
+				const gen2 = await wt.save(mountB);
+				if (!gen2.saved) throw new Error(gen2.error.message);
+
+				// Write one file to A and make chain.json's imageStamp match the live file (clock-back collision).
+				writeFileSync(join(wt.mountA, "unsaved.txt"), "keep-me\n");
+				const { stateDir: stateA } = await resolveWorktreeStateDir(wt.snapshots.imageDir, wt.mountA);
+				const markerPath = join(stateA, "chain.json");
+				const marker = JSON.parse(readFileSync(markerPath, "utf8")) as Record<string, unknown>;
+				marker.imageStamp = await readBackingFileStamp(String(marker.imagePath));
+				writeFileSync(markerPath, JSON.stringify(marker));
+
+				const refused = await restoreSnapshot({
+					cwd: wt.mountA,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				}).catch((error: unknown) => error);
+				assert.ok(isSnapshotError(refused) && refused.code === "chain-conflict", String(refused));
+				assert.match(refused.message, /has unsaved changes/u);
+				assert.equal(readFileSync(join(wt.mountA, "unsaved.txt"), "utf8"), "keep-me\n");
+				assert.equal(readFileSync(join(wt.mountA, "work.txt"), "utf8"), "first\n");
+			} finally {
+				wt.unmountAll();
+			}
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
+		"wake with its checkpoint binding missing refuses as can't tell without --force and replaces with --force",
+		async () => {
+			const wt = await xfsWorktree("atomic-xfs-wake-cant-tell-");
+			try {
+				writeFileSync(join(wt.mountA, "work.txt"), "first\n");
+				const gen1 = await wt.save();
+				if (!gen1.saved) throw new Error(gen1.error.message);
+
+				// Wake B at gen 1, then remove its checkpoint binding so no verified reference exists.
+				const mountB = join(wt.root, "mnt-b");
+				wt.mounts.push(mountB);
+				const wokeB = await restoreSnapshot({
+					cwd: mountB,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				});
+				assert.equal(wokeB.status, "restored");
+				const { stateDir: stateB } = await resolveWorktreeStateDir(wt.snapshots.imageDir, mountB);
+				rmSync(join(stateB, "checkpoint.json"), { force: true });
+
+				// A advances chain to gen 2.
+				writeFileSync(join(wt.mountA, "work.txt"), "second\n");
+				const gen2 = await wt.save();
+				if (!gen2.saved) throw new Error(gen2.error.message);
+
+				// Restoring B without --force must refuse with "can't tell".
+				const refused = await restoreSnapshot({
+					cwd: mountB,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				}).catch((error: unknown) => error);
+				assert.ok(isSnapshotError(refused) && refused.code === "chain-conflict", String(refused));
+				assert.match(refused.message, /can't tell whether it has unsaved changes/u);
+				assert.match(refused.message, /verified checkpoint copy/u);
+				assert.equal(readFileSync(join(mountB, "work.txt"), "utf8"), "first\n");
+
+				// With --force it replaces cleanly.
+				const forced = await restoreSnapshot({
+					cwd: mountB,
+					chain: "xfs",
+					force: true,
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				});
+				assert.equal(forced.status, "restored");
+				assert.equal(readFileSync(join(mountB, "work.txt"), "utf8"), "second\n");
+			} finally {
+				wt.unmountAll();
+			}
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
+		"on an image folder without reflink, restore refuses as can't tell without --force",
+		async () => {
+			const nonReflinkBase = [tmpdir(), "/dev/shm"].find((dir) => existsSync(dir) && !canReflinkIn(dir));
+			if (nonReflinkBase === undefined) return;
+			const root = makeTempDir("atomic-noreflink-cant-tell-", nonReflinkBase);
+			const agentDir = join(root, "agent");
+			mkdirSync(agentDir, { recursive: true });
+			const mountA = join(root, "mnt-a");
+			const mountB = join(root, "mnt-b");
+			const snapshots = {
+				on: true,
+				storage: pathToFileURL(join(root, "store")).toString(),
+				baseCacheDir: join(root, "bases"),
+				imageDir: join(root, "images"),
+				imageSizeBytes: 512 * 1024 * 1024,
+			};
+			try {
+				const prepared = await prepareSnapshotBase({
+					imageSizeBytes: snapshots.imageSizeBytes,
+					setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				await initSnapshotWorktree({
+					cwd: mountA,
+					baseId: prepared.base.baseId,
+					chain: "nr",
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				writeFileSync(join(mountA, "work.txt"), "first\n");
+				const gen1 = await saveSnapshot({
+					cwd: mountA,
+					chain: "nr",
+					reason: "release",
+					keepMounted: true,
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				assert.equal(gen1.saved, true, gen1.saved ? "" : gen1.error.message);
+
+				assert.equal(
+					(await restoreSnapshot({ cwd: mountB, chain: "nr", snapshots, agentDir, env: {} })).status,
+					"restored",
+				);
+				writeFileSync(join(mountB, "work.txt"), "second\n");
+				const gen2 = await saveSnapshot({
+					cwd: mountB,
+					chain: "nr",
+					reason: "release",
+					keepMounted: true,
+					snapshots,
+					agentDir,
+					env: {},
+				});
+				assert.equal(gen2.saved, true, gen2.saved ? "" : gen2.error.message);
+
+				const refused = await restoreSnapshot({ cwd: mountA, chain: "nr", snapshots, agentDir, env: {} }).catch(
+					(error: unknown) => error,
+				);
+				assert.ok(isSnapshotError(refused) && refused.code === "chain-conflict", String(refused));
+				assert.match(refused.message, /can't tell whether it has unsaved changes/u);
+				assert.equal(readFileSync(join(mountA, "work.txt"), "utf8"), "first\n");
+			} finally {
+				spawnSync("sudo", ["-n", "umount", mountB], { stdio: "ignore" });
+				spawnSync("sudo", ["-n", "umount", mountA], { stdio: "ignore" });
+			}
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
+		"a write into the mounted XFS worktree during restore staging makes the pre-unmount re-check refuse, leave it mounted, and keep the file",
+		async () => {
+			const wt = await xfsWorktree("atomic-xfs-staging-write-");
+			try {
+				writeFileSync(join(wt.mountA, "work.txt"), "first\n");
+				const gen1 = await wt.save();
+				if (!gen1.saved) throw new Error(gen1.error.message);
+
+				const mountB = join(wt.root, "mnt-b");
+				wt.mounts.push(mountB);
+				assert.equal(
+					(
+						await restoreSnapshot({
+							cwd: mountB,
+							chain: "xfs",
+							snapshots: wt.snapshots,
+							agentDir: wt.agentDir,
+							env: {},
+						})
+					).status,
+					"restored",
+				);
+				writeFileSync(join(mountB, "work.txt"), "second\n");
+				const gen2 = await wt.save(mountB);
+				if (!gen2.saved) throw new Error(gen2.error.message);
+
+				const refused = await restoreSnapshotInternal({
+					cwd: wt.mountA,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+					onAfterMarkerWritten: () => {
+						writeFileSync(join(wt.mountA, "during-staging.txt"), "written-during-staging\n");
+					},
+				}).catch((error: unknown) => error);
+				assert.ok(isSnapshotError(refused) && refused.code === "chain-conflict", String(refused));
+				assert.match(refused.message, /changed during restore staging/u);
+				assert.equal(
+					readFileSync("/proc/mounts", "utf8")
+						.split("\n")
+						.some((line) => line.split(" ")[1] === wt.mountA),
+					true,
+					"worktree A must stay mounted",
+				);
+				assert.equal(readFileSync(join(wt.mountA, "during-staging.txt"), "utf8"), "written-during-staging\n");
+				assert.equal(readFileSync(join(wt.mountA, "work.txt"), "utf8"), "first\n");
+				const { stateDir: stateA } = await resolveWorktreeStateDir(wt.snapshots.imageDir, wt.mountA);
+				assert.equal(await readRestoreMarker(stateA), undefined);
+			} finally {
+				wt.unmountAll();
+			}
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
+		"when a Linux rollback's head CAS fails after mounting the restored image, both images and restore.json stay and are named",
+		async () => {
+			const wt = await xfsWorktree("atomic-xfs-rollback-cas-fail-");
+			try {
+				writeFileSync(join(wt.mountA, "work.txt"), "first\n");
+				const gen1 = await wt.save();
+				if (!gen1.saved) throw new Error(gen1.error.message);
+				writeFileSync(join(wt.mountA, "work.txt"), "second\n");
+				const gen2 = await wt.save();
+				if (!gen2.saved) throw new Error(gen2.error.message);
+
+				const { stateDir: stateA } = await resolveWorktreeStateDir(wt.snapshots.imageDir, wt.mountA);
+				const markerA = JSON.parse(readFileSync(join(stateA, "chain.json"), "utf8")) as { imagePath: string };
+				const headFile = join(wt.root, "store", "heads", "xfs.json");
+
+				const refused = await restoreSnapshotInternal({
+					cwd: wt.mountA,
+					chain: "xfs",
+					rollback: true,
+					generation: gen1.generation,
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+					onAfterMarkerWritten: () => {
+						// Advance the stored head concurrently after Step 1 read gen 2 so Step 5's CAS fails after mounting.
+						const currentHead = JSON.parse(readFileSync(headFile, "utf8")) as Record<string, unknown>;
+						writeFileSync(headFile, JSON.stringify({ ...currentHead, generation: gen2.generation + 1 }));
+					},
+				}).catch((error: unknown) => error);
+				assert.ok(isSnapshotError(refused) && refused.code === "chain-conflict", String(refused));
+				assert.match(
+					refused.message,
+					new RegExp(
+						`The restored image stays at "${markerA.imagePath.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&")}"`,
+						"u",
+					),
+				);
+				assert.match(refused.message, /your previous image is kept at "[^"]+\.atomic-restore-prev-/u);
+				assert.match(refused.message, /Keep the one you want at "[^"]+", delete the other, then retry\./u);
+				const restoreMarker = await readRestoreMarker(stateA);
+				assert.ok(restoreMarker?.backupImagePath, "restore.json must remain naming the backup");
+				assert.ok(existsSync(markerA.imagePath), "restored image stays on disk");
+				assert.ok(existsSync(restoreMarker.backupImagePath), "previous image stays on disk");
+			} finally {
+				wt.unmountAll();
+			}
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
+		"post-unmount Linux content check accepts a clean unmount, rejects a 1-byte write before unmount or dirty XFS log, and mounted check requires verified root mount",
+		async () => {
+			const wt = await xfsWorktree("atomic-xfs-post-detach-proof-");
+			const otherDir = join(wt.root, "not-mounted");
+			mkdirSync(otherDir, { recursive: true });
+			try {
+				writeFileSync(join(wt.mountA, "work.txt"), "hello world\n");
+				const gen1 = await wt.save();
+				if (!gen1.saved) throw new Error(gen1.error.message);
+				const { stateDir: stateA } = await resolveWorktreeStateDir(wt.snapshots.imageDir, wt.mountA);
+				const marker1 = JSON.parse(readFileSync(join(stateA, "chain.json"), "utf8")) as {
+					chain: string;
+					generation: number;
+					snapshotId: string;
+					manifestSha256: string;
+					imagePath: string;
+					imageStamp: { dev: string; ino: string; size: string; mode: number };
+				};
+				const head1 = {
+					chain: marker1.chain,
+					generation: marker1.generation,
+					snapshotId: marker1.snapshotId,
+					manifestSha256: marker1.manifestSha256,
+				};
+
+				// Mounted check refuses an unmounted/foreign folder (verified root descriptor binding).
+				assert.equal(
+					await mountedImageUnchangedSinceCheckpoint({
+						stateDir: stateA,
+						imagePath: marker1.imagePath,
+						mountPoint: otherDir,
+						format: "xfs-raw",
+						head: head1,
+					}),
+					undefined,
+				);
+
+				// Read-only operations + clean unmount -> accepted post-detach!
+				assert.equal(readFileSync(join(wt.mountA, "work.txt"), "utf8"), "hello world\n");
+				const controller = createDefaultMountController();
+				await controller.unmount({ imagePath: marker1.imagePath, mountPoint: wt.mountA, format: "xfs-raw" });
+				const cleanProof = await detachedLinuxImageUnchangedAfterUnmount({
+					stateDir: stateA,
+					imagePath: marker1.imagePath,
+					marker: head1,
+					expectedStamp: marker1.imageStamp,
+				});
+				assert.ok(cleanProof !== undefined, "clean unmount must be proven unchanged");
+
+				// Remount, save again, then make a sneaky same-size 1-byte write with restored mtime right before unmount.
+				await controller.mount({ imagePath: marker1.imagePath, mountPoint: wt.mountA, format: "xfs-raw" });
+				writeFileSync(join(wt.mountA, "work.txt"), "hello world\n");
+				const gen2 = await wt.save();
+				if (!gen2.saved) throw new Error(gen2.error.message);
+				const marker2 = JSON.parse(readFileSync(join(stateA, "chain.json"), "utf8")) as typeof marker1;
+				const head2 = {
+					chain: marker2.chain,
+					generation: marker2.generation,
+					snapshotId: marker2.snapshotId,
+					manifestSha256: marker2.manifestSha256,
+				};
+				const origStat = statSync(join(wt.mountA, "work.txt"));
+				writeFileSync(join(wt.mountA, "work.txt"), "Hello world\n");
+				utimesSync(join(wt.mountA, "work.txt"), origStat.atime, origStat.mtime);
+				await controller.unmount({ imagePath: marker2.imagePath, mountPoint: wt.mountA, format: "xfs-raw" });
+				assert.equal(
+					await detachedLinuxImageUnchangedAfterUnmount({
+						stateDir: stateA,
+						imagePath: marker2.imagePath,
+						marker: head2,
+						expectedStamp: marker2.imageStamp,
+					}),
+					undefined,
+					"1-byte write before unmount must fail post-detach verification even with restored mtime",
+				);
+
+				// Remount, save again, write a file, force XFS shutdown before unmount (dirty journal) -> rejected!
+				await controller.mount({ imagePath: marker2.imagePath, mountPoint: wt.mountA, format: "xfs-raw" });
+				const gen3 = await wt.save();
+				if (!gen3.saved) throw new Error(gen3.error.message);
+				const marker3 = JSON.parse(readFileSync(join(stateA, "chain.json"), "utf8")) as typeof marker1;
+				const head3 = {
+					chain: marker3.chain,
+					generation: marker3.generation,
+					snapshotId: marker3.snapshotId,
+					manifestSha256: marker3.manifestSha256,
+				};
+				writeFileSync(join(wt.mountA, "dirty.txt"), "unflushed\n");
+				spawnSync("sudo", ["-n", "xfs_io", "-x", "-c", "shutdown -f", wt.mountA], { stdio: "ignore" });
+				await controller.unmount({ imagePath: marker3.imagePath, mountPoint: wt.mountA, format: "xfs-raw" });
+				assert.equal(
+					await detachedLinuxImageUnchangedAfterUnmount({
+						stateDir: stateA,
+						imagePath: marker3.imagePath,
+						marker: head3,
+						expectedStamp: marker3.imageStamp,
+					}),
+					undefined,
+					"dirty/shutdown XFS log must fail post-detach verification",
+				);
+			} finally {
+				wt.unmountAll();
+			}
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
+		"a detached release-saved XFS worktree replaces without --force when unchanged, and refuses with remount when edited even with matching times",
+		async () => {
+			const wt = await xfsWorktree("atomic-noclobber-xfs-");
+			const editedAt = join(wt.root, "edit-mnt");
+			try {
+				writeFileSync(join(wt.mountA, "work.txt"), "first\n");
+				const released = await saveSnapshot({
+					cwd: wt.mountA,
+					chain: "xfs",
+					reason: "release",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				});
+				assert.equal(released.saved, true, released.saved ? "" : released.error.message);
+
+				const mountB = join(wt.root, "mnt-b");
+				wt.mounts.push(mountB);
+				assert.equal(
+					(
+						await restoreSnapshot({
+							cwd: mountB,
+							chain: "xfs",
+							snapshots: wt.snapshots,
+							agentDir: wt.agentDir,
+							env: {},
+						})
+					).status,
+					"restored",
+				);
+				writeFileSync(join(mountB, "second.txt"), "second\n");
+				const second = await wt.save(mountB);
+				if (!second.saved) throw new Error(second.error.message);
+
+				// First: unchanged detached worktree A replaces without --force (then release again for the dirty edit check).
+				const cleanReplaced = await restoreSnapshot({
+					cwd: wt.mountA,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				});
+				assert.equal(cleanReplaced.status, "restored");
+				assert.equal(readFileSync(join(wt.mountA, "second.txt"), "utf8"), "second\n");
+
+				// Now release A at gen 2, restore B to the new head and advance it, then edit A's detached image with a
+				// clock-back matching stamp.
+				const released2 = await saveSnapshot({
+					cwd: wt.mountA,
+					chain: "xfs",
+					reason: "release",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				});
+				assert.equal(released2.saved, true, released2.saved ? "" : released2.error.message);
+				assert.equal(
+					(
+						await restoreSnapshot({
+							cwd: mountB,
+							chain: "xfs",
+							force: true,
+							snapshots: wt.snapshots,
+							agentDir: wt.agentDir,
+							env: {},
+						})
+					).status,
+					"restored",
+				);
+				writeFileSync(join(mountB, "third.txt"), "third\n");
+				const third = await wt.save(mountB);
+				if (!third.saved) throw new Error(third.error.message);
+
+				const { stateDir: stateA } = await resolveWorktreeStateDir(wt.snapshots.imageDir, wt.mountA);
+				const marker = JSON.parse(readFileSync(join(stateA, "chain.json"), "utf8"));
+				mkdirSync(editedAt);
+				assert.equal(spawnSync("sudo", ["-n", "mount", "-o", "loop,nouuid", marker.imagePath, editedAt]).status, 0);
+				spawnSync("sudo", ["-n", "sh", "-c", `printf unsaved > '${join(editedAt, "work.txt")}'`]);
+				assert.equal(spawnSync("sudo", ["-n", "umount", editedAt]).status, 0);
+				marker.imageStamp = await readBackingFileStamp(marker.imagePath);
+				writeFileSync(join(stateA, "chain.json"), JSON.stringify(marker));
+
+				const over = await restoreSnapshot({
+					cwd: wt.mountA,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				}).catch((error: unknown) => error);
+				assert.ok(isSnapshotError(over), `the edited image was replaced: ${JSON.stringify(over)}`);
+				assert.equal(over.code, "chain-conflict");
+				// The refusal mounted the worktree again from its image, edit included.
+				assert.equal(readFileSync(join(wt.mountA, "work.txt"), "utf8"), "unsaved");
+			} finally {
+				spawnSync("sudo", ["-n", "umount", editedAt], { stdio: "ignore" });
+				wt.unmountAll();
+			}
+		},
+	);
+
+	test.skipIf(!canMountXfs)(
+		"a restore that crashed after placing its image never deletes that image for its times when it was edited since",
+		async () => {
+			const wt = await xfsWorktree("atomic-crashed-install-xfs-");
+			const editAt = join(wt.root, "edit-mnt");
+			try {
+				writeFileSync(join(wt.mountA, "work.txt"), "first\n");
+				const first = await wt.save();
+				if (!first.saved) throw new Error(first.error.message);
+				const mountB = join(wt.root, "mnt-b");
+				wt.mounts.push(mountB);
+				const woke = await restoreSnapshot({
+					cwd: mountB,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				});
+				if (woke.status !== "restored") throw new Error(`unexpected ${woke.status}`);
+				writeFileSync(join(wt.mountA, "work.txt"), "second\n");
+				const second = await wt.save();
+				if (!second.saved) throw new Error(second.error.message);
+
+				// B as a restore left it that crashed right after it placed its replacement image, which was then mounted and
+				// edited, its times ending up where the restore recorded them (a clock set back to the exact tick).
+				assert.equal(spawnSync("sudo", ["-n", "umount", mountB]).status, 0);
+				const { stateDir } = await resolveWorktreeStateDir(wt.snapshots.imageDir, mountB);
+				const backup = join(dirname(woke.imagePath), `.atomic-restore-prev-1-${randomUUID()}.img`);
+				renameSync(woke.imagePath, backup);
+				copyFileSync(backup, woke.imagePath, fsConstants.COPYFILE_FICLONE_FORCE);
+				mkdirSync(editAt);
+				assert.equal(spawnSync("sudo", ["-n", "mount", "-o", "loop,nouuid", woke.imagePath, editAt]).status, 0);
+				spawnSync("sudo", ["-n", "sh", "-c", `printf unsaved > '${join(editAt, "work.txt")}'`]);
+				assert.equal(spawnSync("sudo", ["-n", "umount", editAt]).status, 0);
+				await writeRestoreMarker(stateDir, {
+					version: 2,
+					chain: "xfs",
+					snapshotId: "snap-crashed",
+					generation: second.generation,
+					targetImagePath: woke.imagePath,
+					backupImagePath: backup,
+					phase: "installed",
+					originalStamp: await readBackingFileStamp(backup),
+					originalClean: true,
+					installedStamp: await readBackingFileStamp(woke.imagePath),
+					startedAt: new Date().toISOString(),
+				});
+
+				const retried = await restoreSnapshot({
+					cwd: mountB,
+					chain: "xfs",
+					snapshots: wt.snapshots,
+					agentDir: wt.agentDir,
+					env: {},
+				}).catch((error: unknown) => error);
+				assert.ok(isSnapshotError(retried) && retried.code === "chain-conflict", JSON.stringify(retried));
+				assert.ok(existsSync(backup), "the previous image stays");
+				assert.equal(spawnSync("sudo", ["-n", "mount", "-o", "loop,ro,nouuid", woke.imagePath, editAt]).status, 0);
+				try {
+					assert.equal(readFileSync(join(editAt, "work.txt"), "utf8"), "unsaved");
+				} finally {
+					spawnSync("sudo", ["-n", "umount", editAt]);
+				}
+			} finally {
+				spawnSync("sudo", ["-n", "umount", editAt], { stdio: "ignore" });
+				wt.unmountAll();
+			}
+		},
+	);
+});
+
+describe("a save that detaches the worktree where the folder can't make a quick copy", () => {
+	test.skipIf(!canMountXfs || plainFolder === undefined)("records a usable listing with the generation", async () => {
+		const root = makeTempDir("atomic-detach-listing-", plainFolder);
+		const agentDir = join(root, "agent");
+		mkdirSync(agentDir, { recursive: true });
+		const mountA = registerMount(join(root, "mnt-a"));
+		const snapshots = {
+			on: true,
+			storage: pathToFileURL(join(root, "store")).toString(),
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			imageSizeBytes: 512 * 1024 * 1024,
+		};
+		try {
+			const prepared = await prepareSnapshotBase({
+				imageSizeBytes: snapshots.imageSizeBytes,
+				setup: (mp) => writeFileSync(join(mp, "README.md"), "base\n"),
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			await initSnapshotWorktree({
+				cwd: mountA,
+				baseId: prepared.base.baseId,
+				chain: "detach",
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			writeFileSync(join(mountA, "work.txt"), "first\n");
+			const saved = await saveSnapshot({
+				cwd: mountA,
+				chain: "detach",
+				reason: "release",
+				keepMounted: true,
+				snapshots,
+				agentDir,
+				env: {},
+			});
+			assert.equal(saved.saved, true, saved.saved ? "" : saved.error.message);
+			const { stateDir } = await resolveWorktreeStateDir(snapshots.imageDir, mountA);
+			const marker = await readChainMarker(stateDir);
+			const listing = recordedListingOf(marker);
+			assert.match(listing?.digest ?? "", /^[0-9a-f]{64}$/u);
+		} finally {
+			runSystemUnmountSync(mountA);
+		}
+	});
 });

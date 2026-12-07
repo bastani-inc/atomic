@@ -28,7 +28,7 @@ Replace the following:
 On a fresh install (when using the default `~/.atomic/agent/` directory before `settings.json` exists), interactive mode opens a two-step **First-Time Setup** screen before the editor:
 
 1. **Pick a theme:** Choose **Dark**, **Light**, or **System** (matching your terminal colors). Atomic pre-selects the option matching your detected terminal appearance and updates the theme live as you move through the list.
-2. **Choose an analytics preference:** Select **Share anonymous usage data** or **Don't share**. Atomic stores your choice and a random local tracking ID in `~/.atomic/agent/settings.json`. Atomic does not transmit analytics data, and you can change this setting anytime in `/settings`.
+2. **Choose an analytics preference:** Select **Share anonymous usage data** or **Don't share**. Atomic stores your choice and a random local tracking ID in `~/.atomic/agent/settings.json`. Atomic doesn't transmit analytics data, and you can change this setting anytime in `/settings`.
 
 Use `↑` and `↓` (or `j` and `k`) to move between choices, `Enter` to continue or finish, and `Esc` or `Ctrl+C` to skip setup without writing `settings.json`.
 
@@ -80,7 +80,7 @@ After delegating, monitor or return to saved work with these commands:
 
 ### Top skills to invoke directly {#top-skills-to-invoke-directly}
 
-Skills are reusable procedures that you run with `/skill:<name>`. The following bundled skills cover common engineering tasks:
+Skills are reusable procedures that you run with `/skill:SKILL_NAME` (replacing `SKILL_NAME` with the skill's name). The following bundled skills cover common engineering tasks:
 
 | Skill | When to use | Example |
 | --- | --- | --- |

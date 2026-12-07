@@ -13,6 +13,7 @@ import {
 	helperLaunchAsync,
 	missingHelperOptions,
 } from "../../../../utils/helper-command.ts";
+import { isSafeExternalProcessGroupId, signalProcessGroup } from "../../../../utils/process-group-signal.js";
 import {
 	DEFAULT_WINDOWS_CWD_TIMEOUT_MS,
 	resolveSafeWindowsKillCwdLexical,
@@ -127,6 +128,10 @@ function killProcessTree(
 	windowsTree?: WindowsTreeStopState,
 ): Promise<void> | undefined {
 	const pid = child.pid;
+	if (pid !== undefined && !isSafeExternalProcessGroupId(pid)) {
+		if (process.platform === "win32") onSettled?.();
+		return undefined;
+	}
 	if (process.platform === "win32" && pid !== undefined) {
 		const live = child.exitCode === null && child.signalCode === null;
 		let hold: processTreeContainment.ProcessDescendantsHold = { kind: "unavailable" };
@@ -162,10 +167,10 @@ function killProcessTree(
 		return spawnWindowsTaskkill(child, pid, signal, windowsKillCwd?.value, onSettled);
 	}
 	if (USE_PROCESS_GROUPS && pid !== undefined) {
+		if (!isSafeExternalProcessGroupId(pid)) return undefined;
 		try {
 			// Negative pid: the whole group, so wrappers like `npx` or `uvx` do not leave the server behind.
-			process.kill(-pid, signal);
-			return undefined;
+			if (signalProcessGroup(pid, signal) === "signalled") return undefined;
 		} catch {
 			// The group is gone or was never created; fall back to the direct child.
 		}
@@ -182,7 +187,7 @@ function installExitHook(): void {
 	process.once("exit", () => {
 		for (const pid of liveProcessGroups) {
 			try {
-				process.kill(-pid, "SIGTERM");
+				signalProcessGroup(pid, "SIGTERM");
 			} catch {}
 		}
 	});
@@ -504,7 +509,7 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 		if (process.platform === "win32" && pid !== undefined) {
 			this.processTree = processTreeContainment.containProcessTreeAllowingBreakaway?.(pid);
 		}
-		if (USE_PROCESS_GROUPS && pid !== undefined) {
+		if (USE_PROCESS_GROUPS && isSafeExternalProcessGroupId(pid)) {
 			installExitHook();
 			liveProcessGroups.add(pid);
 			// Not on "exit": children of the server can outlive it while still holding its pipes.

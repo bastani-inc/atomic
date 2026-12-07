@@ -1004,6 +1004,37 @@ describe.skipIf(process.platform !== "linux")("trimming a worktree before a save
 			assert.match(trims[0]![0]!, /^\/proc\/\d+\/fd\/\d+$/u);
 		},
 	);
+
+	test("a worktree whose controller can't pause it is trimmed once before it is detached, whether or not the save may detach", async () => {
+		for (const allowDetach of [true, false]) {
+			fakes.clearCalls();
+			const checkpoint = checkpointedWorktree();
+			const linux = createDefaultMountController("linux");
+			// Only what detaches and mounts the worktree: no pause, and no copy of its own.
+			let mounted = true;
+			const controller = {
+				async mount(context: Parameters<typeof linux.mount>[0]) {
+					await linux.mount(context);
+					mounted = true;
+				},
+				async unmount(context: Parameters<typeof linux.unmount>[0]) {
+					await linux.unmount(context);
+					mounted = false;
+				},
+				isMounted: async () => mounted,
+			};
+
+			const outcome = await withQuiescedImage(
+				controller,
+				checkpoint,
+				{ releaseMount: false, keepMountedAfterSave: true, allowDetach },
+				async () => 1,
+			);
+
+			assert.equal(outcome.value, 1, `allowDetach: ${allowDetach}`);
+			assert.equal(fakes.callsTo("fstrim").length, 1, `allowDetach: ${allowDetach}`);
+		}
+	});
 });
 
 describe.skipIf(process.platform !== "linux")("flushing a worktree's writes before a checkpoint", () => {

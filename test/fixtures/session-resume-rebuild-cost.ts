@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync } from "node:fs";
 import { cpuUsage, resourceUsage } from "node:process";
 import type {
 	SqliteDatabase,
@@ -48,6 +49,51 @@ function countingReadBytes(database: SqliteDatabase): { database: SqliteDatabase
 	return { database: wrap(database), readBytes: () => readBytes };
 }
 
+function readLinuxVmHwmKiB(): number | undefined {
+	const match = /^VmHWM:\s+(\d+)\s+kB$/m.exec(readFileSync("/proc/self/status", "utf8"));
+	return match === null ? undefined : Number(match[1]);
+}
+
+type PeakMeasurement = {
+	readonly source: "vmhwm" | "maxrss";
+	readonly finish: () => number;
+};
+
+/**
+ * Measures this process's own peak resident memory growth for the operation.
+ *
+ * On Linux, `resourceUsage().maxRSS` inherits the parent's high-water RSS across `vfork()`/`execve()` and retains
+ * startup/transpiler spikes above the post-GC baseline, which can under-report or zero out the child's peak.
+ * Resetting `/proc/self/clear_refs` (mode 5) and reading `/proc/self/status` `VmHWM` isolates this process's own
+ * address space from both. Falls back to `resourceUsage().maxRSS` off Linux or when `/proc/self` is unavailable.
+ */
+function startPeakBytesMeasurement(): PeakMeasurement {
+	if (process.platform === "linux") {
+		let beforeKiB: number | undefined;
+		try {
+			writeFileSync("/proc/self/clear_refs", "5\n");
+			beforeKiB = readLinuxVmHwmKiB();
+		} catch {
+			beforeKiB = undefined;
+		}
+		if (beforeKiB !== undefined) {
+			return {
+				source: "vmhwm",
+				finish: () => {
+					const afterKiB = readLinuxVmHwmKiB();
+					if (afterKiB === undefined) throw new Error("Could not read VmHWM from /proc/self/status");
+					return Math.max(0, afterKiB - beforeKiB) * 1024;
+				},
+			};
+		}
+	}
+	const beforeKiB = resourceUsage().maxRSS;
+	return {
+		source: "maxrss",
+		finish: () => Math.max(0, resourceUsage().maxRSS - beforeKiB) * 1024,
+	};
+}
+
 const opened = await openNodeSqliteDatabase(path!);
 const { database: db, readBytes } = countingReadBytes(opened);
 try {
@@ -57,7 +103,7 @@ try {
 	// modes, so its thread and cache count against neither the rebuild nor the projection (#6560).
 	await store.load("absent").catch(() => undefined);
 	globalThis.gc?.();
-	const before = resourceUsage();
+	const peak = startPeakBytesMeasurement();
 	const bytesBefore = readBytes();
 	const start = cpuUsage();
 	let toolCalls: number;
@@ -89,7 +135,8 @@ try {
 	const cpu = cpuUsage(start);
 	console.log(JSON.stringify({
 		micros: cpu.system + cpu.user,
-		peakBytes: (resourceUsage().maxRSS - before.maxRSS) * 1024,
+		peakBytes: peak.finish(),
+		peakSource: peak.source,
 		readBytes: operationReadBytes,
 		toolCalls,
 	}));

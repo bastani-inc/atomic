@@ -4,7 +4,8 @@
  * the generation the receipt names, read whole after the receipt's anchor.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync } from "node:fs";
+import * as nodeFs from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -16,7 +17,11 @@ import {
 } from "../src/core/queued-message-receipts.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
-import { JsonlSessionStore } from "../src/core/storage/session/jsonl-session-store.js";
+import {
+	bindSessionFile,
+	disableJsonlIndexPersistence,
+	JsonlSessionStore,
+} from "../src/core/storage/session/jsonl-session-store.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import type { SessionStore } from "../src/core/storage/session/types.js";
 
@@ -152,4 +157,103 @@ test("a session kept in its own file, as a subagent's is, is read from that file
 		absent: [],
 	});
 	assert.equal(existsSync(dirname(gone)), false);
+});
+
+test("reading a subagent's file for the lost engine's messages writes nothing next to it, so it never waits for the file's lock", async () => {
+	const store = await storeOf("jsonl");
+	const writer = await SessionManager.create(store, tmpdir());
+	const anchor = await lostEngineSession(writer);
+	const file = writer.getSessionFile();
+	assert.ok(file);
+	// As after a lost engine: the index next to the file no longer covers it, so a read builds the index again.
+	rmSync(`${file}.idx`, { force: true });
+
+	assert.deepEqual(
+		await findQueuedMessagesInFile(file, writer.getSessionId(), { ids: ["saved", "never saved"], ...anchor }),
+		{
+			saved: ["saved"],
+			absent: ["never saved"],
+		},
+	);
+	// Writing that index takes the file's lock, which the subagent's restore may hold, past the time the host waits.
+	assert.equal(existsSync(`${file}.idx`), false);
+});
+
+test("reading a subagent's file with a stale sidecar leaves the sidecar untouched and still finds newer messages", async () => {
+	const store = await storeOf("jsonl");
+	const writer = await SessionManager.create(store, tmpdir());
+	await writer.appendMessage(user("before"));
+	const file = writer.getSessionFile();
+	assert.ok(file);
+	// Populate an initial sidecar through a fresh persisting reader.
+	const seeder = await JsonlSessionStore.open(dirname(file), { exactDirectory: true, scanExisting: false });
+	closers.push(() => seeder.close());
+	seeder[bindSessionFile](writer.getSessionId(), file);
+	await findQueuedMessagesInStore(seeder, writer.getSessionId(), {
+		ids: ["seed"],
+		after: 0,
+		epoch: writer.getHistoryEpoch(),
+	});
+	assert.equal(existsSync(`${file}.idx`), true);
+	const staleSidecar = readFileSync(`${file}.idx`);
+
+	const anchor = { after: writer.getLastSeq(), epoch: writer.getHistoryEpoch() };
+	await writer.appendMessage(user("arrived later"), { queuedMessageId: "saved" });
+	// Restore the pre-append sidecar as if the lost engine appended after its last sidecar write.
+	writeFileSync(`${file}.idx`, staleSidecar);
+
+	assert.deepEqual(
+		await findQueuedMessagesInFile(file, writer.getSessionId(), { ids: ["saved", "never saved"], ...anchor }),
+		{
+			saved: ["saved"],
+			absent: ["never saved"],
+		},
+	);
+	assert.deepEqual(readFileSync(`${file}.idx`), staleSidecar);
+});
+
+test("a non-persisting JSONL store writes no sidecar even when an unlocked read falls back to locked reading", async () => {
+	const store = await storeOf("jsonl");
+	const writer = await SessionManager.create(store, tmpdir());
+	const anchor = await lostEngineSession(writer);
+	const file = writer.getSessionFile();
+	assert.ok(file);
+	rmSync(`${file}.idx`, { force: true });
+
+	// Force readUnlocked's validation to report a directory lock once so readRange takes the locked fallback path.
+	let sawLockProbe = false;
+	const lockFs = {
+		mkdir: nodeFs.mkdir,
+		rmdir: nodeFs.rmdir,
+		utimes: nodeFs.utimes,
+		realpath: nodeFs.realpath,
+		stat: ((path: nodeFs.PathLike, ...rest: unknown[]) => {
+			const callback = rest[rest.length - 1] as (error: NodeJS.ErrnoException | null, stats: nodeFs.Stats) => void;
+			if (!sawLockProbe && String(path).endsWith(".session.lock")) {
+				sawLockProbe = true;
+				callback(null, {} as nodeFs.Stats);
+				return;
+			}
+			return (nodeFs.stat as (...args: unknown[]) => unknown)(path, ...rest);
+		}) as typeof nodeFs.stat,
+	};
+	const reader = await JsonlSessionStore.open(dirname(file), {
+		exactDirectory: true,
+		scanExisting: false,
+		createDirectory: false,
+		lockFs,
+	});
+	disableJsonlIndexPersistence(reader);
+	closers.push(() => reader.close());
+	reader[bindSessionFile](writer.getSessionId(), file);
+
+	assert.deepEqual(
+		await findQueuedMessagesInStore(reader, writer.getSessionId(), { ids: ["saved", "never saved"], ...anchor }),
+		{
+			saved: ["saved"],
+			absent: ["never saved"],
+		},
+	);
+	assert.equal(sawLockProbe, true, "expected the test to exercise readUnlocked's locked fallback");
+	assert.equal(existsSync(`${file}.idx`), false);
 });

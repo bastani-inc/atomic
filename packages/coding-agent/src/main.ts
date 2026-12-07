@@ -1649,6 +1649,7 @@ export async function main(argv: string[], options?: MainOptions) {
 	if (appMode !== "interactive" || hasRuntimeErrors) reportStartupDiagnostics(startupDiagnostics);
 	if (hasRuntimeErrors) {
 		startupEarlyInputCapture?.consume();
+		await runtime.dispose().catch(() => {});
 		process.exit(1);
 	}
 	time("createAgentSession");
@@ -1656,6 +1657,7 @@ export async function main(argv: string[], options?: MainOptions) {
 	if (appMode !== "interactive" && !session.model && !(engineEnv.child === "1" && services.completeStartup)) {
 		console.error(chalk.red(formatNoModelsAvailableMessage()));
 		startupEarlyInputCapture?.consume();
+		await runtime.dispose().catch(() => {});
 		process.exit(1);
 	}
 

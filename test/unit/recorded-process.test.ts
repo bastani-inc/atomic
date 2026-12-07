@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { test } from "vitest";
+import { test, vi } from "vitest";
 import {
 	isGone,
 	READS_PROCESS_STARTS,
@@ -78,3 +78,41 @@ readsStartsTest(
 		}
 	},
 );
+
+test("pids <= 1, > int32 max, non-integer pids, and self pid are refused before process.kill is ever called", async () => {
+	// Never pass through to real process.kill: a regression must fail the assertion without sending a real OS signal.
+	const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+	try {
+		for (const pid of [
+			0,
+			1,
+			-1,
+			-42,
+			1.5,
+			Number.NaN,
+			Number.POSITIVE_INFINITY,
+			0x80000000,
+			0xffffffff,
+			0x100000000,
+			0x100000001,
+		]) {
+			const recorded = await recordProcess(pid);
+			assert.deepEqual(recorded, { pid, started: undefined });
+			const fake = { pid, started: "fake-start" };
+			assert.equal(await stillRuns(fake), false, `stillRuns(${pid})`);
+			assert.equal(await signalRecordedProcess(fake, "SIGKILL", { group: false }), false, `signal(${pid})`);
+			assert.equal(await signalRecordedProcess(fake, "SIGKILL", { group: true }), false, `signal group(${pid})`);
+			assert.equal(await isGone(fake), false, `isGone(${pid})`);
+		}
+		const self = await recordProcess(process.pid);
+		assert.equal(await signalRecordedProcess(self, "SIGKILL", { group: false }), false, "refuses to signal self");
+		assert.equal(
+			await signalRecordedProcess(self, "SIGKILL", { group: true }),
+			false,
+			"refuses to signal self group",
+		);
+		assert.deepEqual(killSpy.mock.calls, [], "process.kill must never be called for invalid pids or self signalling");
+	} finally {
+		killSpy.mockRestore();
+	}
+});

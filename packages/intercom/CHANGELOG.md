@@ -4,6 +4,12 @@ All notable changes to Atomic's Intercom extension, `@bastani/intercom`, are doc
 
 ## [Unreleased]
 
+### Fixed
+
+- The broker writes `broker.pid`, its start announcement, and the record and marker of the store it keeps for subagents that ended under a name of their own and renames each into place, so another process reading one at that moment finds the old file or the new one, never an empty or half-written file. On Windows, when another program keeps a file open past the rename's retries, the file is written in place as before.
+- A broker on a busy disk no longer stops answering every session each time it saves delivery records. It used to sync `delivered-messages.sqlite` on its own thread once for every moment it handled sends, so under disk load each sync held every request for as long as the disk took. The sync now runs on a separate thread. Each message still waits until its record is synced before it is forwarded or answered `delivered`. In a test of 20 sends spread over a second, the broker's own thread made 2 synced writes instead of 42. If a sync fails, the broker treats the records as unreliable. It refuses to forward or confirm anything from them rather than answer from a record that may not be on the disk.
+- The broker's lock owner checks read `/proc` without Node's UTF-8 fast path, which Node 24.21 to 24.23 can crash on when a read comes back short ([#7878](https://github.com/bastani-inc/atomic/pull/7878))
+
 ## [0.11.0] - 2026-12-07
 
 ### Breaking Changes

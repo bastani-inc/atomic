@@ -2,20 +2,21 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, it, vi } from "vitest";
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
-import { historySearchPlaces, runAsHistorySearch } from "../src/core/tools/history-admission.js";
-import { createHistoryRouter } from "../src/core/tools/history-protocol.js";
-import { historyCallBound, historyTaskDeadline } from "../src/core/tools/history-session.js";
-import {
-	BACKGROUND_HISTORY_TIME_MS,
-	type HistoryTaskKind,
-	HistoryTaskRegistry,
-	MAX_ACTIVE_HISTORY_TASKS,
-} from "../src/core/tools/history-tasks.js";
+import type { HistoryTaskKind } from "../src/core/tools/history-tasks.js";
 import type { InternalResourceContext } from "../src/core/tools/resource-selectors.js";
-import { createSearchToolDefinition } from "../src/core/tools/search.js";
 import { BASE, header, PROJECT, random, randomSession } from "./history-indexer-stores.js";
+
+let historySearchPlaces!: typeof import("../src/core/tools/history-admission.js").historySearchPlaces;
+let runAsHistorySearch!: typeof import("../src/core/tools/history-admission.js").runAsHistorySearch;
+let createHistoryRouter!: typeof import("../src/core/tools/history-protocol.js").createHistoryRouter;
+let historyCallBound!: typeof import("../src/core/tools/history-session.js").historyCallBound;
+let historyTaskDeadline!: typeof import("../src/core/tools/history-session.js").historyTaskDeadline;
+let BACKGROUND_HISTORY_TIME_MS!: number;
+let HistoryTaskRegistry!: typeof import("../src/core/tools/history-tasks.js").HistoryTaskRegistry;
+let MAX_ACTIVE_HISTORY_TASKS!: number;
+const cleanups: (() => void)[] = [];
 
 interface Started {
 	readonly name: string;
@@ -34,10 +35,15 @@ interface Started {
  */
 function harness() {
 	const started: Started[] = [];
+	const open = new Set<Started>();
 	let running = 0;
 	let mostRunning = 0;
-	const registries: HistoryTaskRegistry[] = [];
+	const registries: InstanceType<typeof HistoryTaskRegistry>[] = [];
 	const notices: string[] = [];
+	cleanups.push(() => {
+		for (const each of [...open]) each.finish();
+		for (const registry of registries) void registry.close();
+	});
 	const registryFor = (index: number) => {
 		const at = Math.floor(index / MAX_ACTIVE_HISTORY_TASKS);
 		registries[at] ??= new HistoryTaskRegistry({
@@ -64,22 +70,31 @@ function harness() {
 					running++;
 					mostRunning = Math.max(mostRunning, running);
 					const deadline = historyTaskDeadline.getStore() ?? Number.POSITIVE_INFINITY;
-					started.push({
+					let settled = false;
+					const entry: Started = {
 						name,
 						limitLeftMs: deadline - performance.now(),
 						finish: (failure) => {
+							if (settled) return;
+							settled = true;
+							open.delete(entry);
 							running--;
 							if (failure) reject(failure);
 							else resolve({ content: [{ type: "text", text: name }], details: undefined });
 						},
 						onAbort: (listener) => signal?.addEventListener("abort", listener, { once: true }),
 						stopSelf: () => stop(),
-					});
+					};
+					open.add(entry);
+					started.push(entry);
 					// A call named "stuck…" doesn't end when it is stopped, as one waiting on a store that stopped answering.
 					if (!name.startsWith("stuck"))
 						signal?.addEventListener(
 							"abort",
 							() => {
+								if (settled) return;
+								settled = true;
+								open.delete(entry);
 								running--;
 								reject(signal.reason);
 							},
@@ -96,6 +111,21 @@ function harness() {
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
 describe("history searches the process runs at once", () => {
+	// Fresh admission state per test: fake-timer tests feed 2-minute durations into the process's adaptive limit,
+	// which would otherwise shrink the limit mid-way through a later test.
+	beforeEach(async () => {
+		vi.resetModules();
+		({ historySearchPlaces, runAsHistorySearch } = await import("../src/core/tools/history-admission.js"));
+		({ createHistoryRouter } = await import("../src/core/tools/history-protocol.js"));
+		({ historyCallBound, historyTaskDeadline } = await import("../src/core/tools/history-session.js"));
+		({ BACKGROUND_HISTORY_TIME_MS, HistoryTaskRegistry, MAX_ACTIVE_HISTORY_TASKS } = await import(
+			"../src/core/tools/history-tasks.js"
+		));
+	});
+
+	afterEach(() => {
+		while (cleanups.length > 0) cleanups.pop()!();
+	});
 	it("starts at most the process's limit, then the rest in the order they came as earlier ones end", async () => {
 		const { started, call, mostRunning } = harness();
 		const places = historySearchPlaces();
@@ -349,6 +379,7 @@ describe("history searches the process runs at once", () => {
 			const store = new MemorySessionStore();
 			const router = createHistoryRouter({ cwd: dir, sessionStore: () => store });
 			const ctx = { internalResourceRouter: router, cwd: dir } as InternalResourceContext;
+			const { createSearchToolDefinition } = await import("../src/core/tools/search.js");
 			const search = createSearchToolDefinition(dir, { historyTasks: () => registry });
 			const run = (paths: string) =>
 				search.execute(
@@ -429,6 +460,7 @@ describe("history searches the process runs at once", () => {
 		const { started, call } = harness();
 		const places = historySearchPlaces();
 		for (let index = 0; index < places; index++) await call(`s${index}`);
+		await settle();
 		let ran = false;
 		let leftMs = Number.POSITIVE_INFINITY;
 		const late = runAsHistorySearch(undefined, 50, async () => {

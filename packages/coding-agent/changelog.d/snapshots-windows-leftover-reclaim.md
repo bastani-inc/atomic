@@ -1,4 +1,0 @@
-### Fixed
-
-- On Windows, `atomic snapshots restore` and `atomic snapshots init` detect a worktree image left attached with no access path (for example after an interrupted release detach), reclaim it only when it is Atomic's own recorded worktree image with no active lock or open volume handles, and refuse before touching the target folder otherwise.
-- On Windows, after attaching a worktree image, `atomic snapshots restore` and `atomic snapshots init` verify the volume's access paths so a dangling mount point from another detached worktree of the same chain cannot stay bound to the new image: confirmed dangling Atomic mount points for the chain are removed and confirmed gone, while on any unknown extra path Atomic leaves that path alone, refuses naming it, and only attempts to detach an attachment it can prove this attempt created. Dangling volume mount points at the target folder itself are also cleared before attaching.

@@ -1676,25 +1676,45 @@ describe("the history search indexer", () => {
 		await store.create(header("older", BASE), randomSession(next, "older", 600, BASE));
 		await store.create(header("busy", BASE), randomSession(next, "busy", 2, BASE));
 		const indexing = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
+		let written = 2;
+		const save = async () => {
+			await store.append("busy", randomSession(next, `busy-${written}`, 1, BASE + written * 1000), {
+				expectSeq: written,
+			});
+			written++;
+		};
+		let saving = true;
+		let saveFailure: unknown;
+		let saver: Promise<void> | undefined;
 		try {
-			let written = 2;
-			const save = async () => {
-				await store.append("busy", randomSession(next, `busy-${written}`, 1, BASE + written * 1000), {
-					expectSeq: written,
-				});
-				written++;
-			};
 			await save();
+			// A save every 50 ms on its own loop, so polling coverage never leaves a 1-second gap without one.
+			saver = (async () => {
+				try {
+					while (saving) {
+						await sleep(50);
+						if (!saving) break;
+						await save();
+					}
+				} catch (error) {
+					saveFailure = error;
+				}
+			})();
 			assert.equal(indexing.prioritize("asked"), true);
 			const started = performance.now();
-			// A save every 200 ms, as a session running many subagents saves: the catch-up of older sessions waits.
 			while ((await coverageOf(store, "asked"))!.indexedSeq < 600) {
+				if (saveFailure !== undefined) throw saveFailure;
 				assert.ok(performance.now() - started < 30_000, "the asked-for session was indexed while saves went on");
-				await save();
-				await sleep(200);
+				await sleep(50);
 			}
+			if (saveFailure !== undefined) throw saveFailure;
 			assert.equal((await coverageOf(store, "older"))!.indexedSeq, 0, "the older session still waits for a pause");
+			saving = false;
+			await saver;
+			if (saveFailure !== undefined) throw saveFailure;
 		} finally {
+			saving = false;
+			await saver;
 			await indexing.stop();
 		}
 	});
@@ -1705,41 +1725,66 @@ describe("the history search indexer", () => {
 			await store.create(header("older", BASE), randomSession(next, "older", 2_000, BASE));
 			await store.create(header("asked", BASE), randomSession(next, "asked", 600, BASE));
 			await store.create(header("busy", BASE), randomSession(next, "busy", 2, BASE));
-			const indexing = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
-			const otherDatabase = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
-			const other = await SqlSessionStore.open(otherDatabase);
+			const otherDatabase =
+				from === "another process" ? await openNodeSqliteDatabase(join(dir, "sessions.sqlite")) : undefined;
+			let other: SqlSessionStore | undefined;
+			let indexing: ReturnType<typeof startHistoryIndexing>;
+			let written = 2;
+			const save = async () => {
+				await store.append("busy", randomSession(next, `busy-${written}`, 1, BASE + written * 1000), {
+					expectSeq: written,
+				});
+				written++;
+			};
+			let saving = true;
+			let saveFailure: unknown;
+			let saver: Promise<void> | undefined;
 			try {
-				let written = 2;
-				const save = async () => {
-					await store.append("busy", randomSession(next, `busy-${written}`, 1, BASE + written * 1000), {
-						expectSeq: written,
-					});
-					written++;
-				};
+				if (otherDatabase) other = await SqlSessionStore.open(otherDatabase);
+				indexing = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
+				await save();
+				// Keep saving every 50 ms on its own loop through the pause, request, and coverage check so a slow
+				// read on a loaded runner never opens a 1-second quiet window for the older session.
+				saver = (async () => {
+					try {
+						while (saving) {
+							await sleep(50);
+							if (!saving) break;
+							await save();
+						}
+					} catch (error) {
+						saveFailure = error;
+					}
+				})();
 				const started = performance.now();
-				// A save every 200 ms, as a session running many subagents saves, until the catch-up says it is paused.
 				while ((await historyBackfillState(store)) !== "paused") {
+					if (saveFailure !== undefined) throw saveFailure;
 					assert.ok(performance.now() - started < 30_000, "the catch-up paused");
-					await save();
-					await sleep(200);
+					await sleep(50);
 				}
+				if (saveFailure !== undefined) throw saveFailure;
 				if (from === "this process") assert.equal(indexing.prioritize("asked"), true);
-				else await other.searchIndex!.requestIndexing!("asked", 60 * 60_000);
+				else await other!.searchIndex!.requestIndexing!("asked", 60 * 60_000);
 				const asked = performance.now();
 				while ((await coverageOf(store, "asked"))!.indexedSeq < 600) {
+					if (saveFailure !== undefined) throw saveFailure;
 					assert.ok(performance.now() - asked < 20_000, "the asked-for session was indexed while saves went on");
-					await save();
-					await sleep(200);
+					await sleep(50);
 				}
+				if (saveFailure !== undefined) throw saveFailure;
 				assert.equal(
 					(await coverageOf(store, "older"))!.indexedSeq,
 					0,
 					"the older session still waits for a pause",
 				);
+				saving = false;
+				await saver;
+				if (saveFailure !== undefined) throw saveFailure;
 			} finally {
-				await indexing.stop();
-				await other.close();
-				await otherDatabase.close();
+				saving = false;
+				await saver;
+				await Promise.allSettled([indexing?.stop(), other?.close()]);
+				await otherDatabase?.close();
 			}
 		});
 
@@ -1920,55 +1965,77 @@ describe("the history search indexer", () => {
 
 	it("doesn't rest after a write while 32 or more sessions wait for their turn, and rests once fewer do", async () => {
 		const next = random(89);
-		const index = store.searchIndex!;
-		// Each write of text takes at least WRITE_MS, as on a store busy with other writes.
-		const WRITE_MS = 100;
-		const writes: { start: number; end: number }[] = [];
-		const slowed: SessionStore = new Proxy(store, {
-			get(target, key) {
-				if (key === "searchIndex")
-					return new Proxy(index, {
-						get(inner, name) {
-							if (name === "extend")
-								return async (...args: Parameters<SessionSearchIndex["extend"]>) => {
-									const start = performance.now();
-									await sleep(WRITE_MS);
-									const written = await inner.extend(...args);
-									if (args[4].length > 0) writes.push({ start, end: performance.now() });
-									return written;
-								};
-							const value = Reflect.get(inner, name, inner);
-							return typeof value === "function" ? value.bind(inner) : value;
-						},
-					});
-				const value = Reflect.get(target, key, target);
-				return typeof value === "function" ? value.bind(target) : value;
-			},
-		});
-		const indexing = startHistoryIndexing(slowed)!;
+		// In-memory store, so disk flushes don't add latency into the measured gaps between index writes.
+		const memory = await openNodeSqliteDatabase(":memory:");
+		const fast = await SqlSessionStore.open(memory);
 		try {
-			// 40 sessions saved at once, as many subagents starting together: each waits for its first turn.
-			await Promise.all(
-				Array.from({ length: 40 }, (_, number) =>
-					store.create(header(`many-${number}`, BASE), randomSession(next, `many-${number}`, 3, BASE)),
-				),
-			);
-			const started = performance.now();
-			while (writes.length < 10) {
-				assert.ok(performance.now() - started < 30_000, `${writes.length} writes of text`);
-				await sleep(20);
+			const index = fast.searchIndex!;
+			// Each write of text takes at least WRITE_MS, as on a store busy with other writes. Only non-empty text
+			// writes sleep: the empty start-generation write doesn't trigger `afterWrite` pacing and would otherwise
+			// inflate the gap measured between text writes.
+			const WRITE_MS = 100;
+			const writes: { start: number; end: number }[] = [];
+			let releaseFirstTurn!: () => void;
+			const allCreated = new Promise<void>((resolve) => {
+				releaseFirstTurn = resolve;
+			});
+			const slowed: SessionStore = new Proxy(fast, {
+				get(target, key) {
+					if (key === "searchIndex")
+						return new Proxy(index, {
+							get(inner, name) {
+								if (name === "coverage")
+									return async (...args: Parameters<SessionSearchIndex["coverage"]>) => {
+										await allCreated;
+										return inner.coverage(...args);
+									};
+								if (name === "extend")
+									return async (...args: Parameters<SessionSearchIndex["extend"]>) => {
+										if (args[4].length === 0) return inner.extend(...args);
+										const start = performance.now();
+										await sleep(WRITE_MS);
+										const written = await inner.extend(...args);
+										writes.push({ start, end: performance.now() });
+										return written;
+									};
+								const value = Reflect.get(inner, name, inner);
+								return typeof value === "function" ? value.bind(inner) : value;
+							},
+						});
+					const value = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			const indexing = startHistoryIndexing(slowed)!;
+			try {
+				// 40 sessions saved at once, as many subagents starting together: each waits for its first turn.
+				await Promise.all(
+					Array.from({ length: 40 }, (_, number) =>
+						fast.create(header(`many-${number}`, BASE), randomSession(next, `many-${number}`, 3, BASE)),
+					),
+				);
+				releaseFirstTurn();
+				const started = performance.now();
+				while (writes.length < 10) {
+					assert.ok(performance.now() - started < 30_000, `${writes.length} writes of text`);
+					await sleep(20);
+				}
+			} finally {
+				releaseFirstTurn();
+				await indexing.stop();
 			}
+			const gaps = writes.slice(1).map((write, at) => write.start - writes[at]!.end);
+			// The first eight turns leave 39 down to 32 sessions waiting: no rest. The ninth leaves 31: it rests.
+			for (const [at, gap] of gaps.slice(0, 8).entries())
+				assert.ok(
+					gap < 3 * WRITE_MS,
+					`no rest after write ${at + 1}, with 32 or more sessions waiting: ${Math.round(gap)} ms`,
+				);
+			assert.ok(gaps[8]! >= 5 * WRITE_MS, `a rest after write 9, with 31 waiting: ${Math.round(gaps[8]!)} ms`);
 		} finally {
-			await indexing.stop();
+			await fast.close();
+			await memory.close();
 		}
-		const gaps = writes.slice(1).map((write, at) => write.start - writes[at]!.end);
-		// The first eight turns leave 39 down to 32 sessions waiting: no rest. The ninth leaves 31: it rests.
-		for (const [at, gap] of gaps.slice(0, 7).entries())
-			assert.ok(
-				gap < 3 * WRITE_MS,
-				`no rest after write ${at + 1}, with 32 or more sessions waiting: ${Math.round(gap)} ms`,
-			);
-		assert.ok(gaps[8]! >= 5 * WRITE_MS, `a rest after write 9, with 31 waiting: ${Math.round(gaps[8]!)} ms`);
 	}, 60_000);
 
 	it("indexes again from the start after the text format changes", async () => {

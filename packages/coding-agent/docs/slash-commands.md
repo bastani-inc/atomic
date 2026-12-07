@@ -143,7 +143,7 @@ The following table shows how slash commands behave while you view a subagent:
 **Dedicated subagent chat views inside `/tasks`:** In a standalone subagent chat page opened inside `/tasks`, `/tasks`, `/copy`, and `/hotkeys` run locally for that subagent, other built-ins show `/<name> is not available in a subagent chat` without reaching the subagent, and skills, templates, extension commands, and ordinary text go directly to the subagent.
 </Note>
 
-## Troubleshooting
+## Troubleshoot slash commands {#troubleshooting}
 
 Use the following checks if a slash command doesn't behave as expected:
 

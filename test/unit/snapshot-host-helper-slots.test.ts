@@ -1,5 +1,15 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+	copyFileSync,
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	readlinkSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:net";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -13,12 +23,14 @@ import {
 	publishSnapshotBaseFromHandle,
 	quoteShellWord,
 	readChainMarker,
+	readRestoreMarker,
 	releaseSnapshotBaseCheckpoint,
 	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
 	type SnapshotError,
 	saveSnapshotInternal,
 	snapshotHead,
+	writeRestoreMarker,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
 import {
 	BLOCK,
@@ -416,14 +428,81 @@ describe.skipIf(process.platform === "win32")("a helper that attaches a private 
 			...host.common,
 		});
 		assert.equal(report.status, "restored", report.status === "conversation-only" ? report.message : "");
-		// The helper attaches what was saved, not the image the slot had before.
-		assert.deepEqual(host.helper.ops.slice(requestsBefore), ["detach", "attach"]);
+		// The helper attaches what was saved, not the image the slot had before (with no leading attach).
+		assert.deepEqual(host.helper.ops.slice(requestsBefore), ["detach", "image-digest", "attach"]);
 		assert.equal(readFileSync(host.image("planner-1"))[BLOCK * 4], 0xaa);
 		assert.equal(readFileSync(host.attachedCopy("planner-1"))[BLOCK * 4], 0xaa);
 	});
 });
 
 describe.skipIf(process.platform === "win32")("a restore into a slot Atomic set a worktree up in", () => {
+	test("refuses without --force when the first restore into it stopped after placing its image, before recording the worktree", async () => {
+		const host = await hostWithHelper({ copyAttach: true });
+		const slotA = host.slot("planner-1");
+		await initSnapshotWorktree({ cwd: slotA, baseId: host.prepared.base.baseId, chain: "chain-a", ...host.common });
+		writeImageBlock(host.attachedCopy("planner-1"), BLOCK * 4, 0xaa);
+		const saved = await saveSnapshotInternal({ cwd: slotA, ...host.common });
+		assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		if (!saved.saved) throw new Error("unreachable");
+
+		// A first restore into slot B placed generation 1's image, recorded that in its restore marker and had the helper
+		// attach it, then stopped before it recorded the worktree: no chain marker. The helper's copy holds an edit no save
+		// holds, while the image file and its digest are exactly as placed.
+		const slotB = host.slot("planner-2");
+		const imageB = host.image("planner-2");
+		copyFileSync(host.image("planner-1"), imageB);
+		writeImageBlock(imageB, BLOCK * 4, 0xaa);
+		copyFileSync(imageB, host.attachedCopy("planner-2"));
+		writeImageBlock(host.attachedCopy("planner-2"), BLOCK * 6, 0xcc);
+		const { stateDir } = await resolveWorktreeStateDir(host.sandbox.imageDir, slotB, host.common.snapshots);
+		await writeRestoreMarker(stateDir, {
+			version: 2,
+			chain: "chain-a",
+			snapshotId: saved.snapshotId,
+			generation: saved.generation,
+			targetImagePath: imageB,
+			phase: "installed",
+			installedDigest: createHash("sha256").update(readFileSync(imageB)).digest("hex"),
+			startedAt: new Date().toISOString(),
+		});
+		assert.equal(await readChainMarker(stateDir), undefined);
+		const requestsBefore = host.helper.requests.length;
+
+		const refused = await refusal(() => restoreSnapshotInternal({ cwd: slotB, chain: "chain-a", ...host.common }));
+		assert.equal(refused.code, "chain-conflict");
+		assert.match(refused.message, /it keeps no record of the files in a mount helper's slot/u);
+		assert.equal(host.helper.requests.length, requestsBefore, "the helper was asked for nothing");
+		assert.ok(existsSync(imageB), "the placed image is still there");
+		assert.equal(readFileSync(host.attachedCopy("planner-2"))[BLOCK * 6], 0xcc);
+
+		// Naming another image for the slot changes nothing: the slot is what was set up.
+		const markerBefore = await readRestoreMarker(stateDir);
+		const otherImage = await refusal(() =>
+			restoreSnapshotInternal({ cwd: slotB, chain: "chain-a", imagePath: host.image("planner-3"), ...host.common }),
+		);
+		assert.equal(otherImage.code, "chain-conflict");
+		assert.match(otherImage.message, /it keeps no record of the files in a mount helper's slot/u);
+		assert.deepEqual(await readRestoreMarker(stateDir), markerBefore);
+		assert.equal(host.helper.requests.length, requestsBefore, "the helper was asked for nothing");
+		assert.ok(existsSync(imageB));
+		assert.equal(existsSync(host.image("planner-3")), false);
+		assert.equal(readFileSync(host.attachedCopy("planner-2"))[BLOCK * 6], 0xcc);
+
+		// Opening a session there keeps the worktree as it is; --force restores it.
+		const opened = await restoreSnapshotInternal({
+			cwd: slotB,
+			chain: "chain-a",
+			allowOverwrite: false,
+			...host.common,
+		});
+		assert.equal(opened.status, "conversation-only");
+		if (opened.status !== "conversation-only") throw new Error("unreachable");
+		assert.equal(opened.why, "kept");
+		assert.equal(host.helper.requests.length, requestsBefore);
+		const forced = await restoreSnapshotInternal({ cwd: slotB, chain: "chain-a", force: true, ...host.common });
+		assert.equal(forced.status, "restored", forced.status === "conversation-only" ? forced.message : "");
+	});
+
 	test("refuses without --force before asking the helper anything, so edits in the helper's copy survive", async () => {
 		const host = await hostWithHelper({ copyAttach: true });
 		const slot = host.slot("planner-1");
@@ -441,7 +520,8 @@ describe.skipIf(process.platform === "win32")("a restore into a slot Atomic set 
 			refused.message,
 			`"${slot}" holds a worktree of chain "chain-a" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
 				"it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image. Nothing was restored. " +
-				`To keep any changes, save the worktree first; to discard them and restore generation 1, run \`atomic snapshots restore --into ${quoteShellWord(slot)} --force\` (force: true).`,
+				`To keep any changes, save them first (\`atomic snapshots save --worktree ${quoteShellWord(slot)}\`, or \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(slot)}\` when the chain's head has moved on); ` +
+				`then, or right away to discard them, restore generation 1 with \`atomic snapshots restore --into ${quoteShellWord(slot)} --force\` (force: true).`,
 		);
 		assert.equal(host.helper.requests.length, requestsBefore);
 		assert.equal(readFileSync(host.attachedCopy("planner-1"))[BLOCK * 5], 0xbb);
@@ -608,7 +688,8 @@ describe.skipIf(process.platform === "win32")("what the host keeps away from the
 			refused.message,
 			`"${host.slot("planner-2")}" holds a worktree of chain "chain-a" that Atomic set up, and Atomic can't tell whether it has unsaved changes: ` +
 				"it keeps no record of the files in a mount helper's slot, and the helper may keep them in a copy of the image. Nothing was restored. " +
-				`To keep any changes, save the worktree first; to discard them and restore generation 1, run \`atomic snapshots restore --into ${quoteShellWord(host.slot("planner-2"))} --force\` (force: true).`,
+				`To keep any changes, save them first (\`atomic snapshots save --worktree ${quoteShellWord(host.slot("planner-2"))}\`, or \`atomic snapshots fork --new-chain --worktree ${quoteShellWord(host.slot("planner-2"))}\` when the chain's head has moved on); ` +
+				`then, or right away to discard them, restore generation 1 with \`atomic snapshots restore --into ${quoteShellWord(host.slot("planner-2"))} --force\` (force: true).`,
 		);
 		// Refused before the helper was asked for anything.
 		assert.equal(host.helper.requests.length, requestsBefore);
@@ -656,7 +737,7 @@ describe.skipIf(process.platform === "win32")("what the host keeps away from the
 			...host.common,
 		});
 		assert.equal(forced.status, "restored", forced.status === "conversation-only" ? forced.message : "");
-		assert.deepEqual(host.helper.ops.slice(requestsBefore), ["detach", "attach"]);
+		assert.deepEqual(host.helper.ops.slice(requestsBefore), ["detach", "image-digest", "attach"]);
 		assert.deepEqual(host.helper.requests.at(-1), { op: "attach", imageId: "planner-2", slot: "planner-2" });
 		assert.equal(existsSync(host.slot("planner-2")), false);
 	});

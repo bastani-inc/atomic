@@ -1,14 +1,12 @@
 /**
  * Restores with Atomic's built-in Linux mount controller, on a loopback XFS folder (`ATOMIC_BLOCKDIFF_XFS_DIR`) with
- * passwordless sudo, as the blockdiff-xfs CI lane runs them. Unmounting an XFS worktree writes to its image, so the
- * image's stamp alone can't say the worktree is untouched there; the files can, read on a private read-only mount of
- * the unmounted image:
- * - a restore that fails after mounting puts the previous image back and counts it clean again, because its files
- *   showed it untouched when it was unmounted;
+ * passwordless sudo, as the blockdiff-xfs CI lane runs them. Built-in Linux compares the worktree image against its
+ * checkpoint copy before unmounting rather than trusting file timestamps or a Linux file listing:
+ * - a restore that fails after mounting keeps both the newly mounted image and the previous image on disk with
+ *   `restore.json` naming both (never trusting a Linux file listing to unlink the newly mounted image);
  * - a restore that fails after mounting and can't detach the restored worktree, because a file in it is held open,
  *   leaves that worktree writable, with the restored generation in it and its record kept for a later run;
- * - a restore through a mount controller the caller passes that fails after mounting keeps the restored image, since
- *   only an image Atomic's own mount attaches is checked on a read-only mount for its files to decide;
+ * - a restore through a mount controller the caller passes that fails after mounting keeps the restored image;
  * - a worktree that already holds the head and recorded no listing to compare its files with is left as it is: an
  *   explicit restore without force answers that it is current;
  * - a restore of a newer generation into a worktree with unsaved changes refuses them as a chain conflict, also when
@@ -106,7 +104,7 @@ async function mountedWorktree(name: string) {
 describe.runIf(runsHere)("a restore with the built-in Linux mount controller", () => {
 	// A head folder nothing can write makes the publish fail, which needs a user other than root.
 	test.skipIf(asRoot)(
-		"that fails after mounting puts the previous image back and counts it clean when its files were untouched",
+		"that fails after mounting keeps both images and restore.json on Linux without trusting a file listing",
 		async () => {
 			const at = await mountedWorktree("rollback");
 			writeFileSync(join(at.worktree, "package.json"), '{ "generation": 1 }\n');
@@ -114,13 +112,15 @@ describe.runIf(runsHere)("a restore with the built-in Linux mount controller", (
 			writeFileSync(join(at.worktree, "package.json"), '{ "generation": 2 }\n');
 			await at.save();
 			const before = await readChainMarker(at.stateDir);
+			assert.ok(before !== undefined);
 
 			// Rolling back to generation 1 publishes it as generation 3 after mounting it; a head folder nothing can write
 			// makes that publish fail after the mount succeeded.
 			const heads = join(at.root, "store", "heads");
 			let lockedHeads = false;
+			let outcome: { readonly status: string; readonly error?: unknown };
 			try {
-				const outcome = await restoreSnapshot({
+				outcome = await restoreSnapshot({
 					cwd: at.worktree,
 					chain: at.chain,
 					generation: 1,
@@ -139,12 +139,21 @@ describe.runIf(runsHere)("a restore with the built-in Linux mount controller", (
 				chmodSync(heads, 0o755);
 			}
 			assert.equal(lockedHeads, true);
-			assert.equal(readFileSync(join(at.worktree, "package.json"), "utf8"), '{ "generation": 2 }\n');
-			assert.equal(await readRestoreMarker(at.stateDir), undefined);
+			// Built-in Linux has no idle checkpoint clone for the newly mounted image and never trusts a Linux listing:
+			// both images and restore.json stay on disk and are named in the error.
+			const record = await readRestoreMarker(at.stateDir);
+			assert.ok(record?.backupImagePath !== undefined, "restore.json keeps naming the previous image");
+			assert.ok(existsSync(before.imagePath), "the restored image stays at the target path");
+			assert.ok(existsSync(record.backupImagePath), "the previous image stays aside");
+			const message = outcome.error instanceof Error ? outcome.error.message : String(outcome.error ?? "");
+			assert.ok(message.includes(`The restored image stays at "${before.imagePath}"`), message);
+			assert.ok(message.includes(`your previous image is kept at "${record.backupImagePath}"`), message);
+			assert.ok(
+				message.includes(`Keep the one you want at "${before.imagePath}", delete the other, then retry.`),
+				message,
+			);
 			const after = await readChainMarker(at.stateDir);
 			assert.equal(after?.generation, 2);
-			// Unmounting rewrote the image, so only its files, read on a read-only mount of it, showed it clean.
-			assert.notDeepEqual(after?.imageStamp, before?.imageStamp, "the image put back is marked clean again");
 		},
 		300_000,
 	);
@@ -296,25 +305,37 @@ describe.runIf(runsHere)("a restore with the built-in Linux mount controller", (
 		300_000,
 	);
 
-	test("into a worktree that holds the head and recorded no listing answers that it is current", async () => {
+	test("into a worktree that holds the head with no listing uses the checkpoint proof and refuses over unsaved edits without --force", async () => {
 		const at = await mountedWorktree("no-listing");
 		writeFileSync(join(at.worktree, "package.json"), '{ "saved": true }\n');
 		await at.save();
-		// As an earlier build left it: a marker of the head without the worktree's listing.
+		// A marker of the head without the worktree's listing (as after a walk-free Linux wake):
+		// built-in Linux uses the checkpoint copy, returning `current` only while unchanged and refusing once edited.
 		const marker = await readChainMarker(at.stateDir);
-		assert.ok(marker?.worktreeListingDigest !== undefined);
+		assert.ok(marker !== undefined);
 		const { worktreeListingDigest: _listing, ...withoutListing } = marker;
 		await writeChainMarker(at.stateDir, withoutListing);
-		writeFileSync(join(at.worktree, "package.json"), '{ "saved": true, "edited": true }\n');
 
-		const outcome = await restoreSnapshot({
+		const clean = await restoreSnapshot({
 			cwd: at.worktree,
 			chain: at.chain,
 			snapshots: at.snapshots,
 			agentDir: at.agentDir,
 			env: {},
 		});
-		assert.equal(outcome.status, "current", JSON.stringify(outcome));
+		assert.equal(clean.status, "current", JSON.stringify(clean));
+
+		writeFileSync(join(at.worktree, "package.json"), '{ "saved": true, "edited": true }\n');
+		await assert.rejects(
+			restoreSnapshot({
+				cwd: at.worktree,
+				chain: at.chain,
+				snapshots: at.snapshots,
+				agentDir: at.agentDir,
+				env: {},
+			}),
+			(err) => err instanceof Error && /unsaved changes/u.test(err.message),
+		);
 		assert.equal(readFileSync(join(at.worktree, "package.json"), "utf8"), '{ "saved": true, "edited": true }\n');
 	}, 300_000);
 });

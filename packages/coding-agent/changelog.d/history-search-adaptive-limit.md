@@ -1,3 +1,0 @@
-### Changed
-
-- With about 200 subagents searching session history at once, a search no longer waits many minutes for its turn. A history search's 2-minute limit now starts when it's called, so the wait for a place among the searches an Atomic process runs at once counts toward it. A search that doesn't get a place within its 2 minutes reads nothing from history and returns its `continue with` URL, as any search out of time does. An Atomic process also adjusts how many history searches it runs at once to how long they take: 16 at first, up to 64 while they take about as long as usual, and down to 4 as they take longer.

@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterAll, afterEach, beforeAll, test } from "vitest";
 import { sqliteSelectorForPath } from "../../packages/coding-agent/src/core/tools/resource-selectors.js";
+import { MACOS_SQLITE_BUILD_TIMEOUT_MS, prepareBundledMacosSqlite } from "../helpers/macos-sqlite.js";
 import {
 	bunExecutable,
 	decodeStream,
@@ -13,16 +14,12 @@ import {
 	removeTempDirectory,
 	type SpawnedProcess,
 	spawnProcess,
-	spawnSyncCollect,
 } from "../helpers/runtime.js";
 
 const fixture = join(moduleDir(import.meta.url), "../fixtures/sqlite-selector-lock-child.ts");
-const repoRoot = resolve(import.meta.dirname, "../..");
 const directories: string[] = [];
 const running: SpawnedProcess[] = [];
 
-/** Downloading SQLite on a cold cache and compiling it, under CI load. */
-const LIBRARY_BUILD_TIMEOUT_MS = 300_000;
 /**
  * On macOS the binary loads the SQLite it ships in `lib/libsqlite3.dylib` (`useBundledSqlite`), whose locks end when
  * the process closes any descriptor of the file, as stock SQLite's do everywhere; the system's keeps them. The child
@@ -34,22 +31,8 @@ let binaryDir: string | undefined;
 beforeAll(() => {
 	if (process.platform !== "darwin") return;
 	binaryDir = makeTempDirectory("atomic-selector-lock-sqlite-");
-	const built = spawnSyncCollect(
-		[
-			"bash",
-			join(repoRoot, "scripts/build-macos-sqlite.sh"),
-			process.arch === "arm64" ? "arm64" : "x64",
-			join(binaryDir, "lib", "libsqlite3.dylib"),
-		],
-		{
-			cwd: repoRoot,
-			timeout: LIBRARY_BUILD_TIMEOUT_MS,
-			// A download of its own: another test file builds the library at the same moment, into the shared cache.
-			env: { ...process.env, ATOMIC_SQLITE_CACHE_DIR: join(binaryDir, "cache") },
-		},
-	);
-	assert.equal(built.exitCode, 0, built.stderr.toString());
-}, LIBRARY_BUILD_TIMEOUT_MS);
+	prepareBundledMacosSqlite(join(binaryDir, "lib", "libsqlite3.dylib"));
+}, MACOS_SQLITE_BUILD_TIMEOUT_MS);
 
 afterAll(() => {
 	if (binaryDir !== undefined) removeTempDirectory(binaryDir);

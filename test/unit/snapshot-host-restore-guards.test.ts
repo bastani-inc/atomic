@@ -8,6 +8,7 @@ import {
 	isSnapshotError,
 	listSnapshots,
 	quoteShellWord,
+	resolveWorktreeStateDir,
 	restoreSnapshotInternal,
 	rollbackSnapshot,
 	type SnapshotError,
@@ -18,6 +19,7 @@ import {
 	createMockMount,
 	createSnapshotSandbox,
 	prepareTestBase,
+	recordImageDigestOf,
 	removeSnapshotSandboxes,
 	snapshotSettings,
 	writeImageBlock,
@@ -235,6 +237,7 @@ describe("restore with --expect-generation", () => {
 		assert.deepEqual(env.mock.calls.slice(callsBefore), []);
 		assert.equal((await head(env)).head?.generation, 2);
 
+		recordImageDigestOf((await resolveWorktreeStateDir(env.common.snapshots.imageDir, env.mountA)).stateDir);
 		const report = await rollbackSnapshot({
 			cwd: env.mountA,
 			chain: CHAIN,
@@ -306,6 +309,7 @@ describe("a restore asked to bring back only the head", () => {
 describe("rollback with --head-must-be", () => {
 	test("publishes an older generation without --skip-unacknowledged when the head is the expected one", async () => {
 		const env = await twoGenerations();
+		recordImageDigestOf((await resolveWorktreeStateDir(env.common.snapshots.imageDir, env.mountA)).stateDir);
 		const report = await rollbackSnapshot({
 			cwd: env.mountA,
 			chain: CHAIN,

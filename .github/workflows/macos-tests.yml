@@ -127,6 +127,34 @@ jobs:
           mkdir -p "$RUNNER_TEMP/atomic-test-bin"
           ln -s "$(brew --prefix coreutils)/bin/gtimeout" "$RUNNER_TEMP/atomic-test-bin/timeout"
           echo "$RUNNER_TEMP/atomic-test-bin" >> "$GITHUB_PATH"
+      - name: Restore the pinned SQLite amalgamation archive
+        if: >-
+          inputs.project == 'unit' && (
+            contains(inputs.tests, 'test/unit/storage-node-sqlite-concurrent-open.test.ts') ||
+            contains(inputs.tests, 'test/unit/macos-bundled-sqlite.test.ts') ||
+            contains(inputs.tests, 'test/unit/read-sqlite-selector-store-lock.test.ts')
+          )
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sqlite-archive
+          key: atomic-sqlite-archive-v1-${{ hashFiles('scripts/bundled-sqlite.json') }}
+      - name: Build bundled macOS SQLite library for unit tests
+        if: >-
+          inputs.project == 'unit' && (
+            contains(inputs.tests, 'test/unit/storage-node-sqlite-concurrent-open.test.ts') ||
+            contains(inputs.tests, 'test/unit/macos-bundled-sqlite.test.ts') ||
+            contains(inputs.tests, 'test/unit/read-sqlite-selector-store-lock.test.ts')
+          )
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sqlite_dir="$RUNNER_TEMP/macos-sqlite"
+          dylib="$sqlite_dir/libsqlite3.darwin-arm64.dylib"
+          mkdir -p "$sqlite_dir"
+          ATOMIC_SQLITE_CACHE_DIR="$RUNNER_TEMP/sqlite-archive" ./scripts/build-macos-sqlite.sh arm64 "$dylib"
+          test -s "$dylib"
+          echo "ATOMIC_MACOS_SQLITE_DIR=$sqlite_dir" >> "$GITHUB_ENV"
       - name: Run the requested tests
         env:
           TESTS: ${{ inputs.tests }}

@@ -109,9 +109,12 @@ function encodeMountInfoPath(path: string): string {
 	return path.replaceAll("\\", "\\134").replaceAll(" ", "\\040").replaceAll("\t", "\\011").replaceAll("\n", "\\012");
 }
 
-function plantImpostor(dir: string, name: string, marker: string): void {
+function plantImpostor(dir: string, name: string): void {
 	const file = join(dir, name);
-	writeFileSync(file, `#!/bin/sh\nprintf '%s\\n' '${name}' >> '${marker}'\nexit 0\n`);
+	writeFileSync(
+		file,
+		'#!/bin/sh\ndir=$(dirname -- "$0")\nprintf \'%s\\n\' "$(basename -- "$0")" >> "$dir/impostor-ran"\nexit 0\n',
+	);
 	chmodSync(file, 0o755);
 }
 
@@ -126,9 +129,9 @@ describe.skipIf(process.platform !== "linux")("reclaiming a stale log-replay cop
 		writeFileSync(join(staging, "image"), copy, { mode: 0o600 });
 
 		const earlyBin = makeTempDir("atomic-logclean-early-bin-");
-		const marker = join(root, "impostor-ran");
-		plantImpostor(earlyBin, "sudo", marker);
-		plantImpostor(earlyBin, "umount", marker);
+		const marker = join(earlyBin, "impostor-ran");
+		plantImpostor(earlyBin, "sudo");
+		plantImpostor(earlyBin, "umount");
 		process.env.PATH = `${earlyBin}:${savedPath ?? ""}`;
 
 		overrides.mountInfo = `101 25 7:99 / ${encodeMountInfoPath(mnt)} rw,nosuid,nodev,noexec,noatime - xfs /dev/loop99 rw\n`;

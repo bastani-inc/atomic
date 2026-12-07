@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import {
 	chmodSync,
 	closeSync,
@@ -209,7 +210,7 @@ function rpcHandlerFor(ws: Workspace, session: AgentSession) {
 	});
 }
 
-function inProcessMountController(): SnapshotMountController {
+function inProcessMountController(options: { readonly checkpoint?: boolean } = {}): SnapshotMountController {
 	const mounted = new Set<string>();
 	let clones = 0;
 	return {
@@ -229,17 +230,26 @@ function inProcessMountController(): SnapshotMountController {
 		async unmount({ mountPoint }) {
 			mounted.delete(mountPoint);
 		},
-		async checkpoint({ imagePath }) {
-			clones += 1;
-			const clonePath = `${imagePath}.checkpoint-${clones}`;
-			copyFileSync(imagePath, clonePath);
-			return { clonePath, handle: clonePath };
-		},
-		async release({ handle }) {
-			rmSync(String(handle), { force: true });
-		},
+		...(options.checkpoint === false
+			? {}
+			: {
+					async checkpoint({ imagePath }: { readonly imagePath: string }) {
+						clones += 1;
+						const clonePath = `${imagePath}.checkpoint-${clones}`;
+						copyFileSync(imagePath, clonePath);
+						return { clonePath, handle: clonePath };
+					},
+					async release({ handle }: { readonly handle: unknown }) {
+						rmSync(String(handle), { force: true });
+					},
+				}),
 		async isMounted(mountPoint) {
 			return mounted.has(mountPoint);
+		},
+		async imageDigest({ imagePath, mountPoint }) {
+			return mounted.has(mountPoint)
+				? undefined
+				: createHash("sha256").update(readFileSync(imagePath)).digest("hex");
 		},
 	};
 }
@@ -1215,7 +1225,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 				imageDir: join(ws.root, "images"),
 				baseCacheDir: join(ws.root, "bases"),
 				imageSizeBytes: IMAGE_BYTES,
-				mountController: inProcessMountController(),
+				mountController: inProcessMountController({ checkpoint: false }),
 			} as unknown as SnapshotSdkOptions;
 			const prepared = await prepareSnapshotBase({
 				imageSizeBytes: IMAGE_BYTES,
@@ -1233,6 +1243,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 			});
 			for (const fill of [0x41, 0x42]) {
 				writeImageBlock(init.imagePath, 4096 * 2, fill);
+				writeFileSync(join(ws.cwd, `edit-${fill}.txt`), `${fill}\n`);
 				const saved = await saveSnapshot({ cwd: ws.cwd, snapshots, agentDir: ws.agentDir, env: {} });
 				assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
 			}
@@ -1253,9 +1264,12 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 				[1, 2],
 			);
 
-			// The host has detached the worktree, as on sleep. Atomic keeps no record of the files of a worktree a host's
-			// controller mounted, so a rollback into it while it is mounted would refuse without force.
-			await snapshots.mountController?.unmount({ imagePath: init.imagePath, mountPoint: ws.cwd } as never);
+			// The host has released the worktree, as on sleep. Atomic keeps no record of the files of a worktree a host's
+			// controller mounted, so a rollback into it while it is mounted would refuse without force; a release save
+			// detaches it and records its detached content digest.
+			const released = await handler({ id: "rel", type: "save_snapshot", reason: "release" } as never);
+			assert.ok(released?.success, JSON.stringify(released));
+			for (const name of readdirSync(ws.cwd)) rmSync(join(ws.cwd, name), { recursive: true, force: true });
 			const rolledBack = await handler({ id: "r", type: "rollback_snapshot", generation: 1 } as never);
 			assert.ok(rolledBack?.success && rolledBack.command === "rollback_snapshot", JSON.stringify(rolledBack));
 			const report = rolledBack.data as { status: string; chain?: string };
@@ -1315,7 +1329,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 		async () => {
 			const { handler } = await hostMountedWorktreeWithoutListing(
 				"atomic-rpc-rollback-host-mounted-",
-				inProcessMountController(),
+				inProcessMountController({ checkpoint: false }),
 			);
 
 			const refused = await handler({ id: "r1", type: "rollback_snapshot", generation: 1 } as never);

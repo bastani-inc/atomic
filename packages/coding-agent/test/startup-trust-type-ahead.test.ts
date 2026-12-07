@@ -73,7 +73,7 @@ class FakeStdin {
 }
 
 const fakeProcess = {
-	pid: 1,
+	pid: 9_999_999,
 	platform: "linux" as NodeJS.Platform,
 	on() {},
 	off() {},

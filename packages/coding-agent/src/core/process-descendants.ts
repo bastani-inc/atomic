@@ -6,6 +6,7 @@
 import { execFile, spawnSync } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
+import { isSafeExternalProcessGroupId } from "../utils/process-group-signal.js";
 import { readTextFileSync } from "../utils/read-text-file.ts";
 import { removeAtomicCredentials } from "./atomic-credential-variables.ts";
 
@@ -238,6 +239,7 @@ function descendantsInTable(root: number, processes: Map<number, ProcessRow>): I
 }
 
 function signal(pid: number, signal: NodeJS.Signals): void {
+	if (!isSafeExternalProcessGroupId(pid)) return;
 	try {
 		process.kill(pid, signal);
 	} catch {

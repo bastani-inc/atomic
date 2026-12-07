@@ -175,6 +175,10 @@ export function createLocalPowerShellOperations(binding?: {
 				cwd,
 				env: withoutAtomicCredentials(createChildProcessEnvironment(undefined, launch?.env ?? shellEnv)),
 				stdin: "pipe",
+				...(options.signal === undefined ? {} : { signal: options.signal }),
+			}).catch((error: unknown) => {
+				if (options.signal?.aborted) throw new Error("aborted");
+				throw error;
 			});
 			const { child } = shellProcess;
 			let timedOut = false;

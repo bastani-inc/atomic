@@ -313,7 +313,7 @@ describe.skipIf(memoryFilesRoot === undefined)("a host sleep save and a wake wit
 			outcome instanceof Error || (outcome as { status?: string }).status === "conversation-only",
 			String(outcome),
 		);
-		assert.deepEqual(host.helper.ops, ["attach-disk"]);
+		assert.deepEqual(host.helper.ops, ["image-digest", "attach-disk"]);
 		assert.equal(readFileSync(join(into, "state.json"), "utf8"), '{"cpus":2}');
 	});
 

@@ -298,6 +298,28 @@ jobs:
             exit 1
           fi
           echo "$PWD/pwsh" >> "$GITHUB_PATH"
+      # The macOS unit tests exercise the pinned SQLite library the macOS binary ships. Restore the pinned source
+      # amalgamation archive (verified against scripts/bundled-sqlite.json's SHA-256 on every run) and compile the
+      # dylib once into ATOMIC_MACOS_SQLITE_DIR before Unit tests run, so tests never hit www.sqlite.org or compile
+      # SQLite three times in parallel.
+      - name: Restore the pinned SQLite amalgamation archive
+        if: matrix.binary_platform == 'darwin-arm64'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/sqlite-archive
+          key: atomic-sqlite-archive-v1-${{ hashFiles('scripts/bundled-sqlite.json') }}
+      - name: Build bundled macOS SQLite library for unit tests
+        if: matrix.binary_platform == 'darwin-arm64'
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          sqlite_dir="$RUNNER_TEMP/macos-sqlite"
+          dylib="$sqlite_dir/libsqlite3.darwin-arm64.dylib"
+          mkdir -p "$sqlite_dir"
+          ATOMIC_SQLITE_CACHE_DIR="$RUNNER_TEMP/sqlite-archive" ./scripts/build-macos-sqlite.sh arm64 "$dylib"
+          test -s "$dylib"
+          echo "ATOMIC_MACOS_SQLITE_DIR=$sqlite_dir" >> "$GITHUB_ENV"
       - name: Rust blockdiff tests (macOS / Windows)
         if: matrix.binary_platform != 'linux-x64'
         run: cargo test --locked -p blockdiff --lib -- --nocapture
@@ -1421,7 +1443,7 @@ jobs:
         run: npm run build
       - name: Node, quick-copy and disk-image snapshot tests on loopback XFS
         run: |
-          npm run test:unit -- test/unit/blockdiff-native.test.ts test/unit/snapshot-quiesce-freeze.test.ts test/unit/snapshot-stacked-saves.test.ts test/unit/snapshot-release-holders.test.ts test/unit/snapshot-oneshot-cli.test.ts test/unit/worktree-snapshots-blockdiff.test.ts test/unit/snapshot-host-disk-space.test.ts test/unit/snapshot-image-platform.test.ts test/unit/snapshot-linux-mount-controller.test.ts test/unit/snapshot-linux-restore-fence.test.ts test/unit/snapshot-restore-steps-linux.test.ts test/unit/snapshot-image-check-linux.test.ts test/unit/snapshot-idle-release.test.ts test/unit/snapshot-restore-files.test.ts test/unit/snapshot-restore-files-session.test.ts
+          npm run test:unit -- test/unit/blockdiff-native.test.ts test/unit/snapshot-quiesce-freeze.test.ts test/unit/snapshot-stacked-saves.test.ts test/unit/snapshot-release-holders.test.ts test/unit/snapshot-oneshot-cli.test.ts test/unit/worktree-snapshots-blockdiff.test.ts test/unit/snapshot-host-disk-space.test.ts test/unit/snapshot-image-platform.test.ts test/unit/snapshot-linux-mount-controller.test.ts test/unit/snapshot-linux-restore-fence.test.ts test/unit/snapshot-linux-wake-skip-walk.test.ts test/unit/snapshot-restore-steps-linux.test.ts test/unit/snapshot-image-check-linux.test.ts test/unit/snapshot-idle-release.test.ts test/unit/snapshot-restore-files.test.ts test/unit/snapshot-restore-files-session.test.ts
       - name: Unmount loopback XFS
         if: always()
         shell: bash
