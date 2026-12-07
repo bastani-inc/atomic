@@ -17,6 +17,7 @@ import {
 	SessionAppendRecovery,
 } from "./session-append-recovery.js";
 import { SessionHistoryIndex } from "./session-history-index.ts";
+import { noteOpenedInProcess, openInProcess, SessionMovedError } from "./session-in-process-writers.ts";
 import { appendFailureWroteNothing } from "./session-manager-append-errors.ts";
 import { createBranchedSessionState } from "./session-manager-archive.ts";
 import { classifiedWorkflowMetadata } from "./session-manager-classification.ts";
@@ -2422,11 +2423,16 @@ export class SessionManager {
 	/**
 	 * @internal Append `entries` as custom entries along the leaf, in order, in one store write: the session holds all of
 	 * them or none. Returns their ids. A caller with many small entries pays one write, not one per entry (#7111).
+	 * `holds`, when given, tells whether this manager still holds the session the entries are for, asked once the
+	 * mutations queued before the append ran, as a change of session among them: when it does not, nothing is written
+	 * and the append rejects with a `SessionMovedError`.
 	 */
 	appendCustomEntries(
 		entries: readonly { readonly customType: string; readonly data?: unknown }[],
+		holds?: () => boolean,
 	): Promise<string[]> {
 		return this.runAppend(async () => {
+			if (holds !== undefined && !holds()) throw new SessionMovedError();
 			if (entries.length === 0) return [];
 			const prepared: SessionEntry[] = [];
 			const ids = new Set<string>();
@@ -3608,6 +3614,7 @@ export class SessionManager {
 				manager.sessionDir = dirname(manager.sessionFile);
 			}
 			await manager.initialize();
+			noteOpenedInProcess(manager);
 			return manager;
 		});
 	}
@@ -3631,20 +3638,24 @@ export class SessionManager {
 		options?: SessionOpenOptions,
 	): Promise<SessionManager> {
 		if (typeof pathOrStore !== "string") {
-			const opened = await readStoredSession(pathOrStore, directoryOrId!, options);
-			const header = openedHeader(opened);
-			if (header.id !== directoryOrId) throw new SessionIdMismatchError(directoryOrId!, header.id);
-			const manager = new SessionManager(
-				pathOrStore,
-				cwdOverride ?? header.cwd,
-				pathOrStore instanceof JsonlSessionStore ? pathOrStore.descriptor.location : "",
-			);
-			manager.restoreOpened(
-				opened,
-				pathOrStore instanceof JsonlSessionStore ? await pathOrStore.findFile(directoryOrId!) : undefined,
-			);
-			if (manager.sessionFile) manager.sessionDir = dirname(manager.sessionFile);
-			return manager;
+			const store = pathOrStore;
+			const sessionId = directoryOrId!;
+			return openInProcess(store, sessionId, async () => {
+				const opened = await readStoredSession(store, sessionId, options);
+				const header = openedHeader(opened);
+				if (header.id !== sessionId) throw new SessionIdMismatchError(sessionId, header.id);
+				const manager = new SessionManager(
+					store,
+					cwdOverride ?? header.cwd,
+					store instanceof JsonlSessionStore ? store.descriptor.location : "",
+				);
+				manager.restoreOpened(
+					opened,
+					store instanceof JsonlSessionStore ? await store.findFile(sessionId) : undefined,
+				);
+				if (manager.sessionFile) manager.sessionDir = dirname(manager.sessionFile);
+				return manager;
+			});
 		}
 		const path = resolvePath(pathOrStore);
 		const directory = directoryOrId ?? dirname(path);
