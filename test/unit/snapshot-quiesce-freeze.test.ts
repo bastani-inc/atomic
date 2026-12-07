@@ -882,7 +882,10 @@ describe("cleaning up after a save that was killed while a copy was mounted", ()
 				const impostorMarker = join(earlyBin, "impostor-ran");
 				for (const tool of ["sudo", "umount"]) {
 					const script = join(earlyBin, tool);
-					writeFileSync(script, `#!/bin/sh\nprintf '%s\\n' '${tool}' >> '${impostorMarker}'\nexit 0\n`);
+					writeFileSync(
+						script,
+						'#!/bin/sh\ndir=$(dirname -- "$0")\nprintf \'%s\\n\' "$(basename -- "$0")" >> "$dir/impostor-ran"\nexit 0\n',
+					);
 					chmodSync(script, 0o755);
 				}
 				process.env.PATH = `${earlyBin}:${savedPath ?? ""}`;
