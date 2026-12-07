@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
 import { createDefaultMountController } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
@@ -90,6 +90,26 @@ function makeSourceRepo(): SourceRepo {
 	git(work, env, ["push", "-q", "origin", "feature"]);
 	git(bare, env, ["symbolic-ref", "HEAD", "refs/heads/main"]);
 	return { root, env, bare, url: pathToFileURL(bare).href, firstCommit };
+}
+
+/**
+ * `env` with a `git` first on PATH that deletes `ref` from the `bare` repository before it fetches, the way a push
+ * between listing the remote and fetching it would, then runs this host's git. The paths reach it as variables.
+ */
+function withPushBeforeFetch(env: NodeJS.ProcessEnv, bare: string, ref: string): NodeJS.ProcessEnv {
+	const folder = makeTempDir("atomic-git-push-between-");
+	writeFileSync(
+		join(folder, "git"),
+		'#!/bin/sh\nfor arg in "$@"; do\n\tif [ "$arg" = fetch ]; then\n\t\t"$STAND_IN_GIT" --git-dir="$STAND_IN_BARE" update-ref -d "$STAND_IN_REF" || exit 1\n\t\tbreak\n\tfi\ndone\nexec "$STAND_IN_GIT" "$@"\n',
+		{ mode: 0o755 },
+	);
+	return {
+		...env,
+		PATH: `${folder}${delimiter}${env.PATH}`,
+		STAND_IN_GIT: spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim(),
+		STAND_IN_BARE: bare,
+		STAND_IN_REF: ref,
+	};
 }
 
 /** A bare repository whose one commit holds exactly `files`, written with plumbing so any host can hold it. */
@@ -252,6 +272,33 @@ describe("which commit a base checkout picks", () => {
 		assert.equal(repoState(dir, source.env).branch, "<exit 1>");
 		assert.equal(readFileSync(join(dir, "README.md"), "utf8"), "one\n");
 	});
+
+	// `git ls-remote` and `git fetch` talk to the remote twice, and a push between them can delete the branch the first
+	// named as the default. The branch here is named like another commit, which only HEAD's own line may be read as.
+	// The push is a shell script standing in for git on PATH, which Windows wouldn't run.
+	test.skipIf(process.platform === "win32")(
+		"a default branch deleted between listing the remote and fetching it: the commit HEAD named is checked out detached",
+		async () => {
+			const source = makeSourceRepo();
+			const head = git(source.bare, source.env, ["rev-parse", "main"]);
+			const defaultBranch = `refs/heads/${source.firstCommit}`;
+			git(source.bare, source.env, ["update-ref", defaultBranch, head]);
+			git(source.bare, source.env, ["symbolic-ref", "HEAD", defaultBranch]);
+			const dir = emptyMountedVolume();
+
+			const result = await checkoutBaseRepository({
+				dir,
+				repoUrl: source.url,
+				originUrl: source.url,
+				env: withPushBeforeFetch(source.env, source.bare, defaultBranch),
+			});
+
+			assert.deepEqual(result, { head, branch: undefined });
+			const state = repoState(dir, source.env);
+			assert.deepEqual([state.head, state.branch, state.originHead], [head, "<exit 1>", "<exit 128>"]);
+			assert.equal(readFileSync(join(dir, "README.md"), "utf8"), "two\n");
+		},
+	);
 
 	test("an empty remote leaves an empty repository and no commit", async () => {
 		const root = makeTempDir("atomic-checkout-empty-");
