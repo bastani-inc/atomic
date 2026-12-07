@@ -176,6 +176,22 @@ describe("the end of the Windows session", () => {
 		assert.deepEqual(exits, [SESSION_ENDED_EXIT_CODE]);
 	});
 
+	test.each([-2_000, Number.NaN])(
+		"clamps %s endedMsAgo to zero so the bound stays at CONSOLE_CLOSED_SHUTDOWN_MS",
+		async (badAgo) => {
+			createWindowsHost(() => new Promise<void>(() => {}));
+			const bound = WINDOWS_SESSION_END_WAIT_MS - OWN_EXIT_MS;
+
+			sessionEnds(badAgo);
+			await settle();
+			await vi.advanceTimersByTimeAsync(bound - 1);
+			assert.deepEqual(exits, []);
+
+			await assert.rejects(vi.advanceTimersByTimeAsync(1), ProcessExit);
+			assert.deepEqual(exits, [SESSION_ENDED_EXIT_CODE]);
+		},
+	);
+
 	test("a session end during a quit lets the quit finish and exits with STATUS_CONTROL_C_EXIT", async () => {
 		const disposed = Promise.withResolvers<void>();
 		const context = createWindowsHost(() => disposed.promise);
