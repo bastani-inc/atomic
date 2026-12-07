@@ -63,6 +63,10 @@ export class EndedChildQueueFullError extends Error {
 export const ENDED_CHILD_WAKE_WINDOW_MS = 10 * 60_000;
 /** The most times one child is woken by messages within {@link ENDED_CHILD_WAKE_WINDOW_MS}. */
 export const ENDED_CHILD_WAKES_PER_WINDOW = 6;
+/** The short burst window the wake bounds pace wakes within before coalescing defers. */
+const ENDED_CHILD_WAKE_BURST_WINDOW_MS = 60_000;
+/** The most immediate wakes per child within {@link ENDED_CHILD_WAKE_BURST_WINDOW_MS} before coalescing defers. */
+const ENDED_CHILD_WAKES_PER_BURST_WINDOW = 2;
 /**
  * The longest chain of wakes: a child woken by a message from a session that a wake itself started (within the
  * window) is one wake further down the chain. Two agents waking each other in turn reach it after this many wakes.
@@ -102,6 +106,8 @@ const queuedForWake = new WeakSet<HeldSend>();
 const heldWhilePaused = new WeakSet<HeldSend>();
 
 const maybeDelivered = new WeakSet<HeldSend>();
+const wakeChains = new WeakMap<HeldSend, WakeChainEvidence>();
+const missingWakeChain = new WeakSet<HeldSend>();
 
 /**
  * Durable wake queue: a queued message an earlier broker had already handed to its subagent, which did not confirm it
@@ -114,6 +120,29 @@ export function markMaybeDelivered(held: HeldSend): void {
 
 export function isMaybeDelivered(held: HeldSend): boolean {
 	return maybeDelivered.has(held);
+}
+
+/** Attach broker-derived admission-time wake chain evidence to a queued send. */
+export function setWakeChain(held: HeldSend, chain: WakeChainEvidence): void {
+	missingWakeChain.delete(held);
+	wakeChains.set(held, chain);
+}
+
+export function wakeChainOf(held: HeldSend): WakeChainEvidence | undefined {
+	return wakeChains.get(held);
+}
+
+/**
+ * Mark a restored queued send that lacks valid broker-derived chain evidence: it stays queued for owner-authorized
+ * child registration, never substitutes the sender's current depth, and never originates an automatic wake.
+ */
+export function markMissingWakeChain(held: HeldSend): void {
+	wakeChains.delete(held);
+	missingWakeChain.add(held);
+}
+
+export function isMissingWakeChain(held: HeldSend): boolean {
+	return missingWakeChain.has(held);
 }
 
 /** Whether this held send was answered `queued` and waits for its child to be resumed, rather than holding its sender. */
@@ -140,8 +169,22 @@ export function sendWakesEndedRecipient(clientMessage: Readonly<Record<string, u
 }
 
 export type WakeBudgetVerdict =
-	| { readonly ok: true; readonly depth: number }
+	| { readonly ok: true; readonly depth: number; readonly deferMs?: number }
 	| { readonly ok: false; readonly why: string };
+
+/** Chain evidence captured when a message is admitted, independent of later runs of the same logical sender. */
+export interface WakeChainEvidence {
+	readonly depth: number;
+	/** Monotonic timestamp (`now()`) when the sender's wake chain window expires; absent for depth 1. */
+	readonly expiresAt?: number;
+}
+
+/** Broker-derived wake chain evidence persisted alongside a queued message so broker restarts preserve it. */
+export interface PersistedWakeChainEvidence {
+	readonly depth: number;
+	/** Wall-clock milliseconds (`Date.now()`) when the sender's wake chain window expires; absent for depth 1. */
+	readonly expiresAtWall?: number;
+}
 
 /**
  * Durable wake queue: where the wake bounds write what they count, so a restart does not reset them. Times are wall
@@ -179,6 +222,8 @@ export class EndedChildWakeBudget {
 		private readonly perWindow = ENDED_CHILD_WAKES_PER_WINDOW,
 		private readonly chainMax = ENDED_CHILD_WAKE_CHAIN_MAX,
 		private readonly wallNow: () => number = Date.now,
+		private readonly burstWindowMs = Math.min(ENDED_CHILD_WAKE_BURST_WINDOW_MS, windowMs),
+		private readonly perBurstWindow = Math.min(ENDED_CHILD_WAKES_PER_BURST_WINDOW, perWindow),
 	) {}
 
 	/**
@@ -208,22 +253,55 @@ export class EndedChildWakeBudget {
 		}
 	}
 
-	/** Whether `childKey` may be woken by a message from the session `senderKey` names (a subagent), and how deep. */
-	check(childKey: string, senderKey: string | undefined): WakeBudgetVerdict {
+	/** Capture `senderKey`'s wake chain evidence at admission time so later runs of that logical sender cannot change it. */
+	captureChain(senderKey: string | undefined): WakeChainEvidence {
 		const now = this.now();
-		const recent = this.recentWakes(childKey, now);
-		if (recent.length >= this.perWindow)
-			return {
-				ok: false,
-				why: `it was already woken by messages ${recent.length} times in the last ${minutes(this.windowMs)}; try again later`,
-			};
-		const depth = this.depthOf(senderKey, now) + 1;
+		if (senderKey === undefined) return { depth: 1 };
+		const awake = this.awake.get(senderKey);
+		if (awake === undefined) return { depth: 1 };
+		if (now - awake.at > this.windowMs) {
+			this.awake.delete(senderKey);
+			return { depth: 1 };
+		}
+		return { depth: awake.depth + 1, expiresAt: awake.at + this.windowMs };
+	}
+
+	/** Convert captured monotonic chain evidence into wall-clock form for durable storage across broker restarts. */
+	persistChain(chain: WakeChainEvidence): PersistedWakeChainEvidence {
+		if (chain.depth <= 1 || chain.expiresAt === undefined) return { depth: 1 };
+		const remaining = Math.max(0, chain.expiresAt - this.now());
+		if (remaining === 0) return { depth: 1 };
+		return { depth: chain.depth, expiresAtWall: Math.round(this.wallNow() + Math.min(remaining, this.windowMs)) };
+	}
+
+	/**
+	 * Translate persisted wall-clock chain evidence safely onto this process's monotonic clock. A backwards wall-clock
+	 * step is clamped to at most one wake window so the chain never stays active longer than a window.
+	 */
+	restoreChain(persisted: PersistedWakeChainEvidence): WakeChainEvidence {
+		if (!Number.isSafeInteger(persisted.depth) || persisted.depth <= 1 || persisted.expiresAtWall === undefined)
+			return { depth: 1 };
+		if (!Number.isFinite(persisted.expiresAtWall)) return { depth: 1 };
+		const remaining = persisted.expiresAtWall - this.wallNow();
+		if (remaining <= 0) return { depth: 1 };
+		return { depth: persisted.depth, expiresAt: this.now() + Math.min(remaining, this.windowMs) };
+	}
+
+	/**
+	 * Whether `childKey` may be woken now or after coalescing deferral, and how deep.
+	 * Accepts either a live `senderKey` or previously captured {@link WakeChainEvidence}.
+	 * Anti-loop chain depth fails closed; rolling rate limits coalesce by returning `deferMs` instead of refusing.
+	 */
+	check(childKey: string, sender: string | WakeChainEvidence | undefined): WakeBudgetVerdict {
+		const now = this.now();
+		const depth = this.resolveDepth(sender, now);
 		if (depth > this.chainMax)
 			return {
 				ok: false,
 				why: `the message came from a chain of ${depth - 1} subagents each woken by the one before, and wakes stop at ${this.chainMax} in a row so agents cannot wake each other without end`,
 			};
-		return { ok: true, depth };
+		const deferMs = this.rateDeferMs(childKey, now);
+		return deferMs === undefined ? { ok: true, depth } : { ok: true, depth, deferMs };
 	}
 
 	/** Count a wake of `childKey`, `depth` down its chain. */
@@ -255,6 +333,30 @@ export class EndedChildWakeBudget {
 		return { wakes: this.wakes.size, awake: this.awake.size };
 	}
 
+	private resolveDepth(sender: string | WakeChainEvidence | undefined, now: number): number {
+		if (sender === undefined) return 1;
+		if (typeof sender === "string") return this.depthOf(sender, now) + 1;
+		if (sender.expiresAt !== undefined && now > sender.expiresAt) return 1;
+		return sender.depth;
+	}
+
+	private rateDeferMs(childKey: string, now: number): number | undefined {
+		const recent = this.recentWakes(childKey, now);
+		let deferUntil = 0;
+		if (recent.length >= this.perWindow) {
+			const blocking = recent[recent.length - this.perWindow]!;
+			deferUntil = Math.max(deferUntil, blocking + this.windowMs);
+		}
+		if (this.burstWindowMs > 0 && this.perBurstWindow > 0) {
+			const recentBurst = recent.filter((at) => now - at < this.burstWindowMs);
+			if (recentBurst.length >= this.perBurstWindow) {
+				const blocking = recentBurst[recentBurst.length - this.perBurstWindow]!;
+				deferUntil = Math.max(deferUntil, blocking + this.burstWindowMs);
+			}
+		}
+		return deferUntil > now ? Math.max(1, Math.ceil(deferUntil - now)) : undefined;
+	}
+
 	private depthOf(senderKey: string | undefined, now: number): number {
 		if (senderKey === undefined) return 0;
 		const awake = this.awake.get(senderKey);
@@ -275,9 +377,4 @@ export class EndedChildWakeBudget {
 	private trim<Value>(map: Map<string, Value>): void {
 		while (map.size > WAKE_BUDGET_KEYS_MAX) map.delete(map.keys().next().value as string);
 	}
-}
-
-function minutes(ms: number): string {
-	const whole = Math.round(ms / 60_000);
-	return whole === 1 ? "minute" : `${whole} minutes`;
 }

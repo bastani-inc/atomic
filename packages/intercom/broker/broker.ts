@@ -678,6 +678,7 @@ class IntercomBroker {
     {
       // #5999: a subagent that ended but can be resumed is woken for a message through its owner, within these bounds.
       failed: (failures) => this.failQueuedForWake(failures),
+      wake: (request) => this.wakeEndedChildOwner(request),
       budget: this.wakeBudget,
       ownerLive: (ownerSessionId) => this.sessions.has(ownerSessionId),
       ownerHost: (ownerSessionId) => this.sessions.get(ownerSessionId)?.registrationReturnAddress,

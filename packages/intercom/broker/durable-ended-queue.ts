@@ -11,7 +11,14 @@ import {
 	type RestoredEndedQueue,
 	type WakeSender,
 } from "./departed-children.js";
-import { type EndedChildMessages, type EndedChildWakeBudget, markMaybeDelivered } from "./ended-child-wakes.js";
+import {
+	type EndedChildMessages,
+	type EndedChildWakeBudget,
+	markMaybeDelivered,
+	type PersistedWakeChainEvidence,
+	type WakeChainEvidence,
+	wakeChainOf,
+} from "./ended-child-wakes.js";
 import { reachesSession } from "./group-membership.js";
 import { PRESENCE_REGISTRATION_BOUND_MS } from "./multinode-router.js";
 import type { SubagentEndedOutcome } from "./recipient-gone-errors.js";
@@ -106,6 +113,8 @@ interface SenderSnapshot {
 	readonly acknowledgesReceipt?: true;
 	readonly hostedBy?: string;
 	readonly reach?: BrokerConnectedSession["reach"];
+	/** Broker-derived admission-time wake chain evidence; stripped from the live restored session object. */
+	readonly wakeChain?: PersistedWakeChainEvidence;
 }
 
 export interface DurableEndedQueueHost {
@@ -134,7 +143,7 @@ export interface DurableEndedQueueHost {
 	readonly log: (text: string) => void;
 }
 
-function snapshotOf(sender: BrokerConnectedSession): SenderSnapshot {
+function snapshotOf(sender: BrokerConnectedSession, wakeChain?: PersistedWakeChainEvidence): SenderSnapshot {
 	// Its presence status is free text a session sets and no delivery reads: kept, it would count toward every message.
 	const { status: _status, ...info } = sender.info;
 	return {
@@ -147,7 +156,20 @@ function snapshotOf(sender: BrokerConnectedSession): SenderSnapshot {
 		...(sender.acknowledgesReceipt === true ? { acknowledgesReceipt: true as const } : {}),
 		...(sender.hostedBy === undefined ? {} : { hostedBy: sender.hostedBy }),
 		...(sender.reach === undefined ? {} : { reach: sender.reach }),
+		...(wakeChain === undefined ? {} : { wakeChain }),
 	};
+}
+
+function parsePersistedWakeChain(value: unknown): PersistedWakeChainEvidence | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const raw = value as Record<string, unknown>;
+	if (!Object.prototype.hasOwnProperty.call(raw, "depth")) return undefined;
+	const depth = raw.depth;
+	if (typeof depth !== "number" || !Number.isSafeInteger(depth) || depth < 1) return undefined;
+	const hasExpiry = Object.prototype.hasOwnProperty.call(raw, "expiresAtWall") && raw.expiresAtWall !== undefined;
+	if (depth === 1) return hasExpiry ? undefined : { depth: 1 };
+	if (!hasExpiry || typeof raw.expiresAtWall !== "number" || !Number.isFinite(raw.expiresAtWall)) return undefined;
+	return { depth, expiresAtWall: raw.expiresAtWall };
 }
 
 /** The socket of a send a restarted broker took up again: its sender's connection is gone; nothing is written to it. */
@@ -617,13 +639,18 @@ export class DurableEndedQueue {
 
 	private readonly stored = new WeakMap<HeldSend, StoredForm>();
 
+	private persistedWakeChainOf(held: HeldSend): PersistedWakeChainEvidence | undefined {
+		const chain = wakeChainOf(held);
+		return chain === undefined ? undefined : this.host.budget.persistChain(chain);
+	}
+
 	private storedForm(held: HeldSend): StoredForm | undefined {
 		const known = this.stored.get(held);
 		if (known !== undefined) return known;
 		const sender = this.senderOf(held);
 		if (sender === undefined) return undefined;
 		const requestJson = JSON.stringify(held.clientMessage);
-		const senderJson = JSON.stringify(snapshotOf(sender));
+		const senderJson = JSON.stringify(snapshotOf(sender, this.persistedWakeChainOf(held)));
 		const form = { requestJson, senderJson, bytes: Buffer.byteLength(requestJson) + Buffer.byteLength(senderJson) };
 		this.stored.set(held, form);
 		return form;
@@ -637,7 +664,7 @@ export class DurableEndedQueue {
 			...(departure.ownerHost === undefined ? {} : { ownerHost: departure.ownerHost }),
 			childKey: departure.childKey,
 			child: departure.child,
-			sender: snapshotOf(sender) as unknown as Record<string, unknown>,
+			sender: snapshotOf(sender, this.persistedWakeChainOf(held)) as unknown as Record<string, unknown>,
 			request: held.clientMessage as Record<string, unknown>,
 			...(form === undefined ? {} : { requestJson: form.requestJson, senderJson: form.senderJson }),
 			bytes: form?.bytes ?? intercomMessageBytes((held.clientMessage.message as Message).content),
@@ -719,13 +746,15 @@ export class DurableEndedQueue {
 	} {
 		const queues = new Map<
 			string,
-			RestoredEndedQueue & { sends: Array<{ held: HeldSend; sender: WakeSender; bytes: number }> }
+			RestoredEndedQueue & {
+				sends: Array<{ held: HeldSend; sender: WakeSender; bytes: number; chain: WakeChainEvidence | "missing" }>;
+			}
 		>();
 		const delivered: Array<{ readonly held: HeldSend; readonly sender: BrokerConnectedSession }> = [];
 		const ownerless: Array<{ readonly held: HeldSend; readonly childName: string }> = [];
 		const add = (rows: readonly EndedQueueRow[]): void => {
 			for (const row of rows) {
-				const sender = restoredSender(row);
+				const { session: sender, wakeChain } = restoredSender(row);
 				const held = restoredHeld(row, sender);
 				if (row.failed !== undefined) {
 					this.keepRestoredFailure(held, row);
@@ -744,7 +773,9 @@ export class DurableEndedQueue {
 				const key = JSON.stringify([row.ownerHost, row.childKey]);
 				const queue = queues.get(key);
 				const sends = queue?.sends ?? [];
-				sends.push({ held, sender: wakeSenderOfSnapshot(sender), bytes: row.bytes });
+				const chain: WakeChainEvidence | "missing" =
+					wakeChain === undefined ? "missing" : this.host.budget.restoreChain(wakeChain);
+				sends.push({ held, sender: wakeSenderOfSnapshot(sender), bytes: row.bytes, chain });
 				// The latest row says how the departure stood last.
 				queues.set(key, {
 					ownerSessionId: row.ownerSessionId,
@@ -797,11 +828,17 @@ function departureKeyOf(departure: JournalDeparture) {
 	};
 }
 
-function restoredSender(row: EndedQueueRow): BrokerConnectedSession {
-	const snapshot = row.sender as unknown as SenderSnapshot;
+function restoredSender(row: EndedQueueRow): {
+	readonly session: BrokerConnectedSession;
+	readonly wakeChain: PersistedWakeChainEvidence | undefined;
+} {
+	const { wakeChain: rawWakeChain, ...snapshot } = row.sender as unknown as SenderSnapshot;
 	const socket = restoredSendSocket();
 	restoredSockets.add(socket);
-	return { ...snapshot, socket, info: { ...snapshot.info } };
+	return {
+		session: { ...snapshot, socket, info: { ...snapshot.info } },
+		wakeChain: parsePersistedWakeChain(rawWakeChain),
+	};
 }
 
 function restoredHeld(row: EndedQueueRow, sender: BrokerConnectedSession): HeldSend {
