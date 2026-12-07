@@ -115,6 +115,7 @@ import { defaultSessionDatabasePathAsync } from "./storage/file-identity.js";
 import { validateProcessStorageAsync } from "./storage/process-selection.js";
 import { selectStorageAsync } from "./storage/selection.js";
 import { MemorySessionStore } from "./storage/session/memory-session-store.js";
+import { admitSessionManagerOpen } from "./storage/session/session-open-fence.js";
 import type { SessionStore } from "./storage/session/types.js";
 import { setUsageObservationStore, usageObservationStore } from "./storage/session/usage-observations.js";
 import { migrateDecisionModelSettings } from "./structured-output/resolver.js";
@@ -316,6 +317,7 @@ function createScopedSession(
 					throw factoryRollbackError(error, failures);
 				} finally {
 					await acquisition.releaseClaim?.();
+					await acquisition.releaseOpenMarker?.();
 				}
 			},
 		);
@@ -349,6 +351,7 @@ interface SessionAcquisition {
 	store?: SessionStore;
 	release?: () => Promise<void>;
 	releaseClaim?: () => Promise<void>;
+	releaseOpenMarker?: () => Promise<void>;
 	/** The supplied session as its resume opened it, holding the pooled worktrees it continues in (#4748). */
 	resumed?: SessionManager;
 }
@@ -439,6 +442,11 @@ async function constructAgentSession(
 		if (!(store instanceof MemorySessionStore))
 			acquisition.releaseClaim = await acquireLiveSessionClaim(id, { agentDir });
 		sessionManager = await SessionManager.create(store, cwd, { id });
+	}
+	if (sessionManager.isPersisted()) {
+		// Commit and await the open marker before inspecting history or constructing AgentSession; reloads if a
+		// concurrent trim changed the session's revision since it was opened.
+		acquisition.releaseOpenMarker = await admitSessionManagerOpen(sessionManager, agentDir);
 	}
 	const sessionMemoryLookup = prepareSessionMemoryGuideline();
 	setUsageObservationStore(modelRuntime, usageObservationStore(sessionManager.getSessionStore()));

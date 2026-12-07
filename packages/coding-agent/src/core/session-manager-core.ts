@@ -86,6 +86,7 @@ import {
 	generateId,
 	validateSessionFileEntries,
 } from "./session-manager-validation.ts";
+import * as sessionOpenMarkers from "./session-open-markers.js";
 import { assertSessionNotOpenElsewhere, holdSessionOpenMarker } from "./session-open-markers.js";
 import { listSessionStore } from "./session-store-list.js";
 import {
@@ -146,6 +147,7 @@ import {
 	type SessionParentRepair,
 	warnDamagedHistoryLinks,
 } from "./storage/session/parent-links.js";
+import { ADMIT_SESSION_MANAGER_OPEN, sqlSessionStoreOpenInfo } from "./storage/session/session-open-fence.js";
 import {
 	addEntryToHistoryTotals,
 	EMPTY_SESSION_HISTORY_TOTALS,
@@ -329,7 +331,26 @@ type SelectedWindow = SessionResume & {
 	readonly archiveOnlyEpoch?: true;
 	readonly childArchive?: ChildCatalog;
 };
-type OpenedSession = { readonly resume: SelectedWindow } | { readonly snapshot: SessionSnapshot };
+type OpenedSession = ({ readonly resume: SelectedWindow } | { readonly snapshot: SessionSnapshot }) & {
+	readonly revision?: string;
+	readonly openOptions?: SessionOpenOptions;
+};
+interface OpenedSessionFence {
+	readonly revision: string;
+	readonly openOptions?: SessionOpenOptions;
+	reload(): Promise<void>;
+}
+const openedSessionFences = new WeakMap<SessionManager, OpenedSessionFence>();
+
+/** Acquires and awaits the open marker when this build's `session-open-markers` module provides it (safe across in-place updates). */
+function acquireOpenMarkerIfAvailable(
+	sessionId: string,
+	options: { readonly store?: SessionStore; readonly agentDir?: string },
+): Promise<() => Promise<void>> {
+	const acquire = (sessionOpenMarkers as Partial<Pick<typeof sessionOpenMarkers, "acquireSessionOpenMarker">>)
+		.acquireSessionOpenMarker;
+	return acquire === undefined ? Promise.resolve(async () => {}) : acquire(sessionId, options);
+}
 interface SessionOpenHold {
 	count: number;
 	marker?: { readonly sessionId: string; readonly store: SessionStore; readonly release: () => Promise<void> };
@@ -360,7 +381,7 @@ async function readStoredSession(
 	store: SessionStore,
 	sessionId: string,
 	options: { readonly history?: "tail"; readonly leafId?: string } | undefined,
-): Promise<{ resume: SelectedWindow }>;
+): Promise<{ resume: SelectedWindow; readonly revision?: string; readonly openOptions?: SessionOpenOptions }>;
 async function readStoredSession(
 	store: SessionStore,
 	sessionId: string,
@@ -371,25 +392,45 @@ async function readStoredSession(
 	sessionId: string,
 	options: SessionOpenOptions | undefined,
 ): Promise<OpenedSession> {
-	// Kept for older SDK callers until the remaining built-in consumers have migrated to archive pages.
-	if (options?.history === "full") return { snapshot: await store.load(sessionId) };
-	if (!store.readResume || !store.readRange)
+	const info = sqlSessionStoreOpenInfo(store);
+	const read = async (): Promise<OpenedSession> => {
+		// Kept for older SDK callers until the remaining built-in consumers have migrated to archive pages.
+		const result: OpenedSession =
+			options?.history === "full"
+				? { snapshot: await store.load(sessionId) }
+				: !store.readResume || !store.readRange
+					? {
+							resume: await (await import("./storage/session/snapshot-history.js")).snapshotWindow(
+								store,
+								sessionId,
+								options?.leafId,
+								undefined,
+								undefined,
+								isProxy,
+							),
+						}
+					: {
+							resume: await withPriorAnswer(
+								store,
+								await store.readResume(sessionId, options?.leafId, { deferChildRecords: true }),
+							),
+						};
+		const revision = info === undefined ? undefined : await info.readRevision(sessionId);
 		return {
-			resume: await (await import("./storage/session/snapshot-history.js")).snapshotWindow(
-				store,
-				sessionId,
-				options?.leafId,
-				undefined,
-				undefined,
-				isProxy,
-			),
+			...result,
+			...(revision === undefined ? {} : { revision }),
+			...(options === undefined ? {} : { openOptions: options }),
 		};
-	return {
-		resume: await withPriorAnswer(
-			store,
-			await store.readResume(sessionId, options?.leafId, { deferChildRecords: true }),
-		),
 	};
+	if (store.openMarkers === undefined || info?.isReadOnly === true) return read();
+	// Fence the read against concurrent tool-output trims: the open marker commits before any entry is read (waiting
+	// for an active trim batch on this session or any sharing parent to finish) and blocks new trims while reading.
+	const release = await acquireOpenMarkerIfAvailable(sessionId, { store });
+	try {
+		return await read();
+	} finally {
+		await release();
+	}
 }
 
 async function openSessionFileWindow(path: string, cwd: string | undefined, options?: SessionOpenOptions) {
@@ -796,6 +837,19 @@ export class SessionManager {
 	}
 
 	private restoreOpened(opened: OpenedSession, location?: string): void {
+		if (opened.revision !== undefined) {
+			const openOptions = opened.openOptions;
+			openedSessionFences.set(this, {
+				revision: opened.revision,
+				...(openOptions === undefined ? {} : { openOptions }),
+				reload: async () => {
+					const fresh = await readStoredSession(this.store, this.sessionId, openOptions);
+					this.restoreOpened(fresh, this.sessionFile);
+				},
+			});
+		} else {
+			openedSessionFences.delete(this);
+		}
 		if ("snapshot" in opened) {
 			this.restore(opened.snapshot, location);
 			return;
@@ -1332,6 +1386,30 @@ export class SessionManager {
 
 	getOmittedHistoryTotals(): SessionHistoryTotals | undefined {
 		return this.omittedTotals;
+	}
+
+	/**
+	 * @internal Admits a persisted `SessionManager` for live execution (commits and awaits its open marker before the
+	 * session becomes usable, fails closed on marker write error, and reloads if a trim changed its revision since open).
+	 */
+	async [ADMIT_SESSION_MANAGER_OPEN](agentDir = getAgentDir()): Promise<() => Promise<void>> {
+		if (!this.isPersisted()) return async () => {};
+		const store = this.store;
+		const info = sqlSessionStoreOpenInfo(store);
+		if (store.openMarkers === undefined || info?.isReadOnly === true) return async () => {};
+		const sessionId = this.sessionId;
+		const release = await acquireOpenMarkerIfAvailable(sessionId, { store, agentDir });
+		try {
+			const fence = openedSessionFences.get(this);
+			if (fence !== undefined && info !== undefined) {
+				const currentRevision = await info.readRevision(sessionId);
+				if (currentRevision !== undefined && currentRevision !== fence.revision) await fence.reload();
+			}
+			return release;
+		} catch (error) {
+			await release();
+			throw error;
+		}
 	}
 
 	/**
