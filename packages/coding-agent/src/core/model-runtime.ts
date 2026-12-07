@@ -1739,7 +1739,18 @@ export class ModelRuntime implements Models {
 	private remainingProviderIds(requested: readonly string[] | undefined, excluded: ReadonlySet<string>): string[] {
 		const ids = requested
 			? [...new Set(requested)]
-			: [...new Set([...this.providerIds(), ...this.models.getProviders().map((provider) => provider.id)])];
+			: [
+					...new Set([
+						...this.providerIds(),
+						...this.models.getProviders().map((provider) => provider.id),
+						...this.snapshot.configuredProviders,
+						...this.snapshot.auth.keys(),
+						...this.snapshot.storedProviders,
+						...this.snapshot.storedCredentialTypes.keys(),
+						...this.compositionErrors.keys(),
+						...this.fastModelVariantDiagnostics.keys(),
+					]),
+				];
 		const remaining = ids.filter((id) => !excluded.has(id));
 		return [
 			...remaining.filter((id) => this.extensionProviders.get(id)?.aliasOf === undefined),
@@ -1814,9 +1825,18 @@ export class ModelRuntime implements Models {
 		if (listReadStarted !== undefined) this.recordAccountListReads(listReadStarted, refreshOptions.providers, result);
 		const errors = new Map(result.errors);
 		this.updateModelSnapshot();
-		if (options.providers) {
+		const availabilityProviders =
+			options.providers ??
+			(() => {
+				if (!discardIfSuperseded) return undefined;
+				const lateExcluded = this.providersSupersededSince(sequence);
+				return lateExcluded && lateExcluded.size > 0
+					? this.remainingProviderIds(undefined, lateExcluded)
+					: undefined;
+			})();
+		if (availabilityProviders) {
 			await Promise.all(
-				[...new Set(options.providers)].map(async (providerId) => {
+				[...new Set(availabilityProviders)].map(async (providerId) => {
 					if (
 						discardIfSuperseded &&
 						(sequence < this.fullRefreshSequence || (this.scopedRefreshSequence.get(providerId) ?? 0) > sequence)

@@ -376,3 +376,53 @@ test("a delayed registration pass does not downgrade models.json after a newer s
 		rmSync(dir, { recursive: true, force: true });
 	}
 });
+
+test("unregistering a configured provider clears its configured auth across a partial pass while preserving any stored credential", async () => {
+	const credentials = AuthStorage.inMemory({ "removed-stored": { type: "api_key", key: "kept-stored-key" } });
+	const runtime = await ModelRuntime.create({ credentials, modelsPath: null, refreshOnCreate: false });
+	runtime.registerProvider("removed-inline", { apiKey: "inline-key", refreshModels: async () => [] });
+	runtime.registerProvider("removed-stored", {
+		api: "openai-completions",
+		baseUrl: "https://stored.example.test/v1",
+		models: [{ id: "m1", name: "m1" }],
+		refreshModels: async () => [],
+	});
+	await runtime.whenRegistrationRefreshesSettled();
+	expect(runtime.hasConfiguredAuth("removed-inline")).toBe(true);
+	expect(runtime.hasConfiguredAuth("removed-stored")).toBe(true);
+	expect(runtime.getStoredCredentialType("removed-stored")).toBe("api_key");
+
+	const config = await ModelConfig.load(undefined);
+	const firstLoad = deferred<ModelConfig>();
+	const original = ModelConfig.load;
+	let calls = 0;
+	vi.spyOn(ModelConfig, "load").mockImplementation((path) => {
+		calls += 1;
+		return calls === 1 ? firstLoad.promise : original(path);
+	});
+	let retainedRefreshes = 0;
+	try {
+		runtime.registerProvider("retained", {
+			apiKey: "retained-key",
+			refreshModels: async () => {
+				retainedRefreshes += 1;
+				return [];
+			},
+		});
+		runtime.unregisterProvider("removed-inline");
+		runtime.unregisterProvider("removed-stored");
+
+		await runtime.refresh({ providers: ["unrelated"], allowNetwork: false });
+		firstLoad.resolve(config);
+		await runtime.whenRegistrationRefreshesSettled();
+
+		expect(runtime.getProvider("removed-inline")).toBeUndefined();
+		expect(runtime.getProvider("removed-stored")).toBeUndefined();
+		expect(runtime.hasConfiguredAuth("removed-inline")).toBe(false);
+		expect(runtime.hasConfiguredAuth("removed-stored")).toBe(false);
+		expect(runtime.getStoredCredentialType("removed-stored")).toBe("api_key");
+		expect(retainedRefreshes).toBe(1);
+	} finally {
+		firstLoad.resolve(config);
+	}
+});
