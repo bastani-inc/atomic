@@ -135,12 +135,6 @@ export type TaskTranscriptSource = Pick<SessionManager, "getSessionId" | "getEnt
 	 * shown if its saved session disappears. Its history read later may hold what a later run of the same session wrote.
 	 */
 	getFallbackEntries?: TaskTranscriptSource["getEntries"];
-	/**
-	 * The last entry the task's own run wrote, once that run has ended. A later run of the same session writes after it,
-	 * so what a view shows of this task's own history, its completion card and its detail, stops there; `loadHistory`
-	 * already ends there. A session that no longer holds the entry is read to its end. Absent while the run goes on.
-	 */
-	readonly ownThroughId?: string;
 
 	/** Cursor leading from the live context to its preceding saved branch. */
 	getEarlierCursor?(): string | undefined;

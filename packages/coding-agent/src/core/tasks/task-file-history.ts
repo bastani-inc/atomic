@@ -13,7 +13,7 @@ import {
 export interface FileTaskPage {
 	items: (
 		| { seq: number; entry: SessionEntry }
-		| { seq: number; bytes: number; detail?: { role: string; inheritedEnd: boolean; endsRun: boolean } }
+		| { seq: number; bytes: number; detail?: { role: string; inheritedEnd: boolean } }
 	)[];
 	adjacent: { current: string; older?: string; newer?: string };
 	nextCursor?: string;
@@ -160,7 +160,7 @@ async function filePage(
 	cursor?: string,
 	signal?: AbortSignal,
 	initialBackward = true,
-	detail?: { throughId?: string; runEnd?: string },
+	detail?: { throughId?: string },
 	metadataOnly = false,
 	expectedGeneration?: string,
 	entries = LIMIT,
@@ -263,7 +263,6 @@ async function filePage(
 						item.detail = await chunkedTaskDetailFields(
 							() => lines.chunks(span.start, span.end),
 							detail.throughId,
-							detail.runEnd,
 						);
 					}
 					items.push(item);
@@ -331,7 +330,7 @@ export async function* taskFilePages(
 		expectedGeneration?: string;
 		signal?: AbortSignal;
 		direction?: "forward" | "backward";
-		detail?: { throughId?: string; runEnd?: string };
+		detail?: { throughId?: string };
 		/** At most this many entries per page, never more than a page holds. */
 		limit?: number;
 		/** Also return the file's header and identity with each page. */
@@ -446,73 +445,51 @@ export async function taskFileUnavailable(path: string, error: unknown): Promise
 	return `History unavailable: ${error instanceof Error ? error.message : String(error ?? "its session could not be read")}`;
 }
 
-/**
- * A detail card needs the first prompt and last response, not the intervening conversation: the task's own, after
- * `throughId`, the last inherited entry, and through `runEnd`, the last entry its run wrote. A session that no longer
- * holds `runEnd` is read to its end.
- */
+/** A detail card needs the first prompt and last response, not the intervening conversation. */
 export async function taskFileDetail(
 	path: string,
 	id: string,
 	throughId: string | undefined,
-	runEnd: string | undefined,
 	text: (message: Extract<SessionEntry, { type: "message" }>["message"]) => string | undefined,
 	signal?: AbortSignal,
 ): Promise<{ prompt?: string; output?: string }> {
-	type Item = FileTaskPage["items"][number];
 	const stamp = async () => {
 		const s = await stat(path, { bigint: true });
 		return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
 	};
-	const inherited = (item: Item) =>
-		throughId !== undefined && ("entry" in item ? item.entry.id === throughId : item.detail?.inheritedEnd === true);
-	const ends = (item: Item, end: string | undefined) =>
-		end !== undefined && ("entry" in item ? item.entry.id === end : item.detail?.endsRun === true);
-	const role = (item: Item) =>
-		"entry" in item ? (item.entry.type === "message" ? item.entry.message.role : undefined) : item.detail?.role;
-	const value = (item: Item) =>
-		"entry" in item
-			? item.entry.type === "message"
-				? text(item.entry.message)
-				: undefined
-			: `Saved file entry at byte ${item.seq} is ${item.bytes} bytes. Open its session history or export the session for the original bytes.`;
 	for (let attempt = 0; attempt < 3; attempt++) {
 		signal?.throwIfAborted();
 		const observed = await stamp();
 		let prompt: string | undefined, output: string | undefined;
-		let own = throughId === undefined;
-		firstPrompt: for await (const page of taskFilePages(path, id, {
-			direction: "forward",
-			signal,
-			detail: { throughId, runEnd },
-		})) {
-			for (const item of page.items) {
-				if (inherited(item)) own = true;
-				else if (own && role(item) === "user") {
-					prompt = value(item);
-					break firstPrompt;
-				}
-				if (ends(item, runEnd)) break firstPrompt;
-			}
-		}
-		// The answer is read back from the run's end; from the session's end when the session no longer holds it.
-		for (const end of runEnd === undefined ? [undefined] : [runEnd, undefined]) {
-			let inRun = end === undefined;
-			lastAnswer: for await (const page of taskFilePages(path, id, {
-				direction: "backward",
-				signal,
-				detail: { throughId, runEnd: end },
-			})) {
-				for (const item of [...page.items].reverse()) {
-					if (ends(item, end)) inRun = true;
-					if (inherited(item)) break lastAnswer;
-					if (inRun && role(item) === "assistant") {
-						output = value(item);
-						break lastAnswer;
+		for (const direction of ["forward", "backward"] as const) {
+			const forward = direction === "forward";
+			let own = !throughId || !forward;
+			read: for await (const page of taskFilePages(path, id, { direction, signal, detail: { throughId } })) {
+				for (const item of forward ? page.items : [...page.items].reverse()) {
+					if (throughId && ("entry" in item ? item.entry.id === throughId : item.detail?.inheritedEnd)) {
+						if (!forward) break read;
+						own = true;
+						continue;
 					}
+					if (!own) continue;
+					const role =
+						"entry" in item
+							? item.entry.type === "message"
+								? item.entry.message.role
+								: undefined
+							: item.detail?.role;
+					if (role !== (forward ? "user" : "assistant")) continue;
+					const value =
+						"entry" in item
+							? item.entry.type === "message"
+								? text(item.entry.message)
+								: undefined
+							: `Saved file entry at byte ${item.seq} is ${item.bytes} bytes. Open its session history or export the session for the original bytes.`;
+					if (forward) prompt = value;
+					else output = value;
+					break read;
 				}
 			}
-			if (inRun) break;
 		}
 		if ((await stamp()) === observed)
 			return { ...(prompt === undefined ? {} : { prompt }), ...(output === undefined ? {} : { output }) };

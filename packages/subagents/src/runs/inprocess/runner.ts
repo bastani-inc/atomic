@@ -1442,15 +1442,6 @@ function unsavedAnswerEntry(manager: SessionManager, answer: AssistantMessage): 
 }
 
 /**
- * `entries` through the last entry a run wrote: a later run of the same session writes after it. All of them when the
- * session no longer holds that entry.
- */
-function throughRunEnd(entries: SessionEntry[], runEnd: string | undefined): SessionEntry[] {
-	const at = runEnd === undefined ? -1 : entries.findIndex((entry) => entry.id === runEnd);
-	return at < 0 ? entries : entries.slice(0, at + 1);
-}
-
-/**
  * `entries` with the unsaved final answer after them, unless their last message already is that answer: the write
  * that reported failing landed after all (#5210).
  */
@@ -1478,7 +1469,6 @@ function settledTranscript(
 	// #5210: a final answer its session could not save is still shown, after what it saved, unless the session holds it.
 	const kept = withUnsavedAnswer(promptAndAnswer(manager, inherited), unsaved);
 	const last = kept.at(-1);
-	const ownThroughId = manager.getEntries().at(-1)?.id;
 	// A child's own session file is read through a store opened for the read, so a finished child keeps no store of its
 	// own in memory; a session in a shared store, as a forked or resumed child's, is read from that store.
 	const store =
@@ -1495,13 +1485,12 @@ function settledTranscript(
 			: sessionFile !== undefined
 				? await readSessionFileEntries(sessionFile, sessionId)
 				: [...(fallbackEntries ?? [])];
-		return withUnsavedAnswer(throughRunEnd(entries, ownThroughId), unsaved);
+		return withUnsavedAnswer(entries, unsaved);
 	};
 	const source: TranscriptSource = {
 		getSessionId: () => sessionId,
 		...(sessionFile === undefined ? {} : { getSessionFile: () => sessionFile }),
 		getEntries: () => [],
-		...(ownThroughId === undefined ? {} : { ownThroughId }),
 		...(store !== undefined
 			? {
 					readHistory: (options) => readSessionHistory(store, sessionId, options),
@@ -1629,8 +1618,7 @@ function releasedIntercomId(manager: SessionManager): { intercomId: string } | R
  * What a released child keeps for task inspection: its session id and commands, and the text of the answer of the run
  * that released it, as its notice shows it ({@link releasedAnswer}). Its history is in its session store, which a task
  * view reads when asked, the same way it reads a finished child's, without reopening the session: reading it never
- * wakes the child. Read after the child wakes, its session also holds what its next run wrote; this run's own history
- * stops at the last entry it wrote.
+ * wakes the child. Read after the child wakes, that history also holds what its next run wrote.
  */
 function releasedTranscript(
 	manager: SessionManager,
@@ -1640,7 +1628,6 @@ function releasedTranscript(
 	const sessionId = manager.getSessionId();
 	const sessionFile = manager.getSessionFile();
 	const answer = releasedAnswer(manager, inherited);
-	const ownThroughId = manager.getEntries().at(-1)?.id;
 	const store =
 		sessionFile === undefined && typeof manager.getSessionStore === "function"
 			? manager.getSessionStore()
@@ -1649,7 +1636,6 @@ function releasedTranscript(
 		getSessionId: () => sessionId,
 		...(sessionFile === undefined ? {} : { getSessionFile: () => sessionFile }),
 		getEntries: () => [],
-		...(ownThroughId === undefined ? {} : { ownThroughId }),
 		getFallbackEntries: () => (answer === undefined ? [] : [answer]),
 		...(store !== undefined
 			? {
@@ -1663,12 +1649,9 @@ function releasedTranscript(
 					loadHistory: async () => {
 						try {
 							return {
-								entries: throughRunEnd(
-									store
-										? [...(await store.load(sessionId)).entries]
-										: await readSessionFileEntries(sessionFile as string, sessionId),
-									ownThroughId,
-								),
+								entries: store
+									? [...(await store.load(sessionId)).entries]
+									: await readSessionFileEntries(sessionFile as string, sessionId),
 							};
 						} catch (error) {
 							const message = error instanceof Error ? error.message : String(error);

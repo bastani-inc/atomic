@@ -233,48 +233,17 @@ function cardUnsaved(unsaved: Entry | undefined): Extract<Entry, { type: "messag
 
 /**
  * Read the history once, forward, a page at a time; a second time only when a call's results all came before it. An
- * oversized entry is read field by field. `unsaved` follows the history unless its last message is that answer. Both
- * reads stop at `runEnd`, the last entry the task's run wrote: a later run of the same session wrote what follows.
+ * oversized entry is read field by field. `unsaved` follows the history unless its last message is that answer.
  */
 async function projectSavedHistory(
 	items: Items,
 	throughId: string | undefined,
-	runEnd: string | undefined,
 	unsavedEntry: Entry | undefined,
 	signal: AbortSignal | undefined,
 ): Promise<TaskCompletionHistory> {
 	const unsaved = cardUnsaved(unsavedEntry);
 	const fold = new CompletionFold(throughId);
 	let last: Item | undefined;
-	const endsRun = async (item: Item): Promise<boolean> => {
-		if (runEnd === undefined) return false;
-		if ("entry" in item) return item.entry.id === runEnd;
-		const { chunkedEntryHasId } = await import("../storage/session/chunked-resume-projection.js");
-		return chunkedEntryHasId(item.chunks(), runEnd);
-	};
-	const foldSaved = async (item: { readonly chunks: Chunks }): Promise<void> => {
-		const fields = await oversized();
-		const header = await fields.savedEntryHeader(item.chunks(), throughId, ORPHAN_ID_LIMIT);
-		if (unsaved && header.type === "message") last = item;
-		if (header.boundary) {
-			fold.boundary();
-			return;
-		}
-		if (!fold.own || header.type !== "message") return;
-		if (header.role === "user") {
-			if (fold.prompt) return;
-			const text = await fields.savedUserText(item.chunks());
-			if (text !== undefined) fold.userText(text);
-		} else if (header.role === "assistant") {
-			// A long answer or its thinking without a call is passed over without tokenizing it.
-			if (!(await fields.savedRowMayHold(item.chunks(), "toolCall"))) return;
-			for (const call of await fields.savedToolCalls(item.chunks())) fold.call(call.id, call.name, call.arguments);
-		} else if (header.role === "toolResult") {
-			if (header.longToolCallId) fold.longResultId();
-			else if (header.toolCallId !== undefined && fold.wants(header.toolCallId))
-				fold.results.set(header.toolCallId, savedResult(await fields.savedToolResult(item.chunks())));
-		}
-	};
 	for await (const item of items()) {
 		signal?.throwIfAborted();
 		if ("entry" in item) {
@@ -282,8 +251,29 @@ async function projectSavedHistory(
 			if (unsaved && entry.type === "message") last = item;
 			if (fold.isBoundary(entry)) fold.boundary();
 			else if (fold.own && entry.type === "message") fold.message(entry.message);
-		} else await foldSaved(item);
-		if (await endsRun(item)) break;
+			continue;
+		}
+		const fields = await oversized();
+		const header = await fields.savedEntryHeader(item.chunks(), throughId, ORPHAN_ID_LIMIT);
+		if (unsaved && header.type === "message") last = item;
+		if (header.boundary) {
+			fold.boundary();
+			continue;
+		}
+		if (!fold.own || header.type !== "message") continue;
+		if (header.role === "user") {
+			if (fold.prompt) continue;
+			const text = await fields.savedUserText(item.chunks());
+			if (text !== undefined) fold.userText(text);
+		} else if (header.role === "assistant") {
+			// A long answer or its thinking without a call is passed over without tokenizing it.
+			if (!(await fields.savedRowMayHold(item.chunks(), "toolCall"))) continue;
+			for (const call of await fields.savedToolCalls(item.chunks())) fold.call(call.id, call.name, call.arguments);
+		} else if (header.role === "toolResult") {
+			if (header.longToolCallId) fold.longResultId();
+			else if (header.toolCallId !== undefined && fold.wants(header.toolCallId))
+				fold.results.set(header.toolCallId, savedResult(await fields.savedToolResult(item.chunks())));
+		}
 	}
 	signal?.throwIfAborted();
 	const appended =
@@ -314,22 +304,21 @@ async function projectSavedHistory(
 					const { message } = entry;
 					if (typeof message.toolCallId === "string") keep(message.toolCallId, message);
 				}
-			} else {
-				const fields = await oversized();
-				const header = await fields.savedEntryHeader(item.chunks(), throughId, idLimit);
-				if (header.boundary) {
-					own = true;
-					found.clear();
-				} else if (
-					own &&
-					header.type === "message" &&
-					header.role === "toolResult" &&
-					header.toolCallId !== undefined &&
-					unresolved.has(header.toolCallId)
-				)
-					found.set(header.toolCallId, savedResult(await fields.savedToolResult(item.chunks())));
+				continue;
 			}
-			if (await endsRun(item)) break;
+			const fields = await oversized();
+			const header = await fields.savedEntryHeader(item.chunks(), throughId, idLimit);
+			if (header.boundary) {
+				own = true;
+				found.clear();
+			} else if (
+				own &&
+				header.type === "message" &&
+				header.role === "toolResult" &&
+				header.toolCallId !== undefined &&
+				unresolved.has(header.toolCallId)
+			)
+				found.set(header.toolCallId, savedResult(await fields.savedToolResult(item.chunks())));
 		}
 		if (appended && unsaved.message.role === "toolResult" && typeof unsaved.message.toolCallId === "string")
 			keep(unsaved.message.toolCallId, unsaved.message);
@@ -382,11 +371,10 @@ function fileItems(file: FileArchive, signal: AbortSignal | undefined): Items {
 }
 
 /**
- * What an expanded completion card shows of a task's own history: what its run wrote, after the history it inherited
- * and through its last entry, never what a later run of the same session wrote. A saved history is read a page at a
- * time and only the card's prompt, calls and their last results are kept; when it cannot be read, the card shows what
- * the task kept of its own prompt and answer and why. A history held in memory, or by a source that can only read it
- * whole, is projected from that.
+ * What an expanded completion card shows of a task's own history. A saved history is read a page at a time and only
+ * the card's prompt, calls and their last results are kept; when it cannot be read, the card shows what the task kept
+ * of its own prompt and answer and why. A history held in memory, or by a source that can only read it whole, is
+ * projected from that.
  */
 export async function readTaskCompletionHistory(
 	task: TaskLease,
@@ -407,13 +395,7 @@ export async function readTaskCompletionHistory(
 		return history === undefined ? undefined : projectTaskCompletionEntries(history.entries, history.unavailable);
 	}
 	try {
-		return await projectSavedHistory(
-			items,
-			inheritedThroughId,
-			session.ownThroughId,
-			taskTranscriptUnsavedAnswer(session),
-			signal,
-		);
+		return await projectSavedHistory(items, inheritedThroughId, taskTranscriptUnsavedAnswer(session), signal);
 	} catch (error) {
 		if (signal?.aborted) throw error;
 		const reason = file
