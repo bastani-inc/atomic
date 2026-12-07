@@ -564,8 +564,8 @@ export function unconfirmedWorktreeError(
 	const overRpc = asked.overRpc === true && asked.rollback === true;
 	if (overRpc) {
 		// A fork onto a new chain saves the worktree as it is whatever chain the session saves to and wherever its head is,
-		// in the session's storage, which must hold the worktree's base. A storage address with a secret in it is never
-		// printed: the message then says where it goes.
+		// to the session's storage, and needs the worktree's base there or in the base storage. The worktree's record says
+		// only where it last saved. A storage address with a secret in it is never printed: the message says where it goes.
 		const fork = `\`fork_snapshot\` with \`"newChain": true\``;
 		const worktreeStorage = host?.worktreeStorage;
 		const worktreeStorageShown =
@@ -573,9 +573,10 @@ export function unconfirmedWorktreeError(
 		const keepChanges =
 			worktreeStorage === undefined
 				? `${refused} To keep any changes, send ${fork} first, which saves them on a new chain`
-				: `${refused} It was saved to other snapshot storage than this session uses, and only that storage has its base. ` +
+				: `${refused} It last saved to other snapshot storage than this session uses, where a fork from this session may not find its base. ` +
 					`To keep any changes, first send \`set_snapshots\` with \`"storage": ${worktreeStorageShown ? JSON.stringify(worktreeStorage) : '"WORKTREE_STORAGE_URL"'}\` ` +
-					`${worktreeStorageShown ? "" : "(the storage the worktree was saved to) "}and then ${fork}, which saves them on a new chain there`;
+					`${worktreeStorageShown ? "" : "(the storage the worktree last saved to) "}and the credential and base storage it saved with, ` +
+					`then send ${fork}, which saves them on a new chain there, and check that it saved`;
 		// RPC takes no force. Without the very snapshot to name, no shell command is given: one built from the shell's own
 		// settings could reach another snapshot.
 		if (host?.targetSnapshotId === undefined) {

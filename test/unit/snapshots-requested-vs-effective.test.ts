@@ -1381,7 +1381,7 @@ describe("RPC snapshot commands in a snapshot worktree", () => {
 			assert.ok(!refused.error.includes("release"), refused.error);
 			assert.ok(
 				refused.error.includes(
-					`To keep any changes, first send \`set_snapshots\` with \`"storage": ${JSON.stringify(ws.storageUrl)}\` and then \`fork_snapshot\` with \`"newChain": true\`, which saves them on a new chain there;`,
+					`To keep any changes, first send \`set_snapshots\` with \`"storage": ${JSON.stringify(ws.storageUrl)}\` and the credential and base storage it saved with, then send \`fork_snapshot\` with \`"newChain": true\`, which saves them on a new chain there, and check that it saved;`,
 				),
 				refused.error,
 			);
