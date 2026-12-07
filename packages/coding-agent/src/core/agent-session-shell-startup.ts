@@ -51,9 +51,12 @@ const outsideAnySession = AsyncLocalStorage.snapshot();
 
 /**
  * As a model turn starts: once it has run for {@link SHELL_STARTUP_PRELOAD_DELAY_MS}, start loading the startup files
- * for the session's shell tools in the background, so its first command waits only for what is left. The turn's end
+ * for the session's bash tool in the background, so its first command waits only for what is left. The turn's end
  * and the session's close cancel it ({@link cancelShellStartupPreload}); a later turn tries again. The timer holds the
  * session weakly and never keeps the process alive. Never throws.
+ *
+ * PowerShell's profiles load with the first powershell command instead: on Windows, starting PowerShell can hold the
+ * thread that starts it for a second when an antivirus checks the new process, which would stop the answer that long.
  */
 export function preloadShellStartupFiles(session: AgentSession): void {
 	if (preloadTimers.has(session)) return;
@@ -65,10 +68,8 @@ export function preloadShellStartupFiles(session: AgentSession): void {
 			preloadTimers.delete(live);
 			try {
 				if (live._disposed || !live.isStreaming) return;
-				const tools = new Set(live.agent.state.tools.map((tool) => tool.name));
-				const shellPath = live.settingsManager.getShellPath();
-				for (const tool of ["bash", "powershell"] as const)
-					if (tools.has(tool)) startupFilesOf(live).preload(tool, shellPath);
+				if (live.agent.state.tools.some((tool) => tool.name === "bash"))
+					startupFilesOf(live).preload("bash", live.settingsManager.getShellPath());
 			} catch {
 				// Loading early only saves time; the first command loads the files as it always could.
 			}
