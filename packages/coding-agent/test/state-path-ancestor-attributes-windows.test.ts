@@ -8,6 +8,7 @@ import {
 	realpathSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -146,6 +147,30 @@ describe.skipIf(process.platform !== "win32")("auth.json named by its Windows sh
 
 		await new FileAuthStorageBackend(short, [short]).withLockAsync(async () => {
 			held = { walk: existsSync(walkLock), long: existsSync(longLock) };
+			return { result: undefined };
+		});
+
+		assert.deepEqual(held, { walk: true, long: false });
+	});
+
+	it("through a link to its short name, is locked under the name the walk gives the link's target", async (context) => {
+		const authPath = join(root, "account-credentials.json");
+		writeFileSync(authPath, "{}");
+		const short = shortPath(authPath);
+		if (basename(short).toLowerCase() === basename(authPath).toLowerCase())
+			context.skip("this volume gives the file no short name");
+		const alias = join(root, "alias.json");
+		try {
+			symlinkSync(short, alias, "file");
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+			context.skip("this account may not create symbolic links");
+		}
+		const walkLock = `${realpathSync(alias)}.lock`;
+		let held: { walk: boolean; long: boolean } | undefined;
+
+		await new FileAuthStorageBackend(alias, [alias]).withLockAsync(async () => {
+			held = { walk: existsSync(walkLock), long: existsSync(`${authPath}.lock`) };
 			return { result: undefined };
 		});
 
