@@ -4,7 +4,7 @@
  * the generation the receipt names, read whole after the receipt's anchor.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, test } from "vitest";
@@ -152,4 +152,24 @@ test("a session kept in its own file, as a subagent's is, is read from that file
 		absent: [],
 	});
 	assert.equal(existsSync(dirname(gone)), false);
+});
+
+test("reading a subagent's file for the lost engine's messages writes nothing next to it, so it never waits for the file's lock", async () => {
+	const store = await storeOf("jsonl");
+	const writer = await SessionManager.create(store, tmpdir());
+	const anchor = await lostEngineSession(writer);
+	const file = writer.getSessionFile();
+	assert.ok(file);
+	// As after a lost engine: the index next to the file no longer covers it, so a read builds the index again.
+	rmSync(`${file}.idx`, { force: true });
+
+	assert.deepEqual(
+		await findQueuedMessagesInFile(file, writer.getSessionId(), { ids: ["saved", "never saved"], ...anchor }),
+		{
+			saved: ["saved"],
+			absent: ["never saved"],
+		},
+	);
+	// Writing that index takes the file's lock, which the subagent's restore may hold, past the time the host waits.
+	assert.equal(existsSync(`${file}.idx`), false);
 });
