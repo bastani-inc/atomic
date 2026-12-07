@@ -1,14 +1,16 @@
 import { readFile, stat } from "node:fs/promises";
 import { nativeProcessCreationTime, readProcessStartToken, wroteFileAt } from "./broker-process.js";
 import { isProcessAlive } from "./broker-stop.js";
-import { getBrokerPidPath, getBrokerSpawnLockPath } from "./paths.js";
+import { getBrokerPidPath, getBrokerRetiringPath, getBrokerSpawnLockPath } from "./paths.js";
 import { isValidPositivePid } from "./process-group-signal.js";
 import { isSocketAnswering } from "./socket-liveness.js";
-import { completeLines, writerStateAsync } from "./stale-lock-file.js";
+import { completeLines, processStartAsync, writerStateAsync } from "./stale-lock-file.js";
 import { processCreationTimeOf, recognisedProcessStart } from "./start-announcement.js";
 
 /** Matches `BROKER_SPAWN_LOCK_MAX_AGE_MS` in `spawn.ts` without pulling the spawner into routing/client checks. */
 const SPAWN_LOCK_MAX_AGE_MS = 60_000;
+/** Covers the broker's 2 s drain + 2 s exit lock bound with margin before an orphaned marker ages out. */
+export const BROKER_RETIRING_MARKER_MAX_AGE_MS = 10_000;
 
 /** Windows file times count 100 ns intervals from 1601-01-01 UTC; Node stat times count from 1970-01-01 UTC. */
 const WINDOWS_EPOCH_OFFSET_TICKS = 116_444_736_000_000_000n;
@@ -28,6 +30,13 @@ function parsePositivePid(value: string): number | undefined {
 function parseLeadingPositivePid(line: string): number | undefined {
 	const space = line.indexOf(" ");
 	return parsePositivePid(space === -1 ? line : line.slice(0, space));
+}
+
+function parsePositiveTimestampMs(value: string): number | undefined {
+	const trimmed = value.trim();
+	if (!/^[1-9]\d*$/u.test(trimmed)) return undefined;
+	const ms = Number(trimmed);
+	return Number.isSafeInteger(ms) && ms > 0 ? ms : undefined;
 }
 
 function windowsCreationNs(created: string): bigint {
@@ -148,13 +157,49 @@ async function isSpawnLockLiveAsync(
 }
 
 /**
+ * True when `broker.retiring` names the currently live `runningBrokerPid` (matching its process start token when
+ * recorded) and has not aged out. Any missing, corrupt, directory, stale, or mismatched marker returns `false` so
+ * an answering unsupported broker is never livelocked.
+ */
+async function isRetiringMarkerLiveAsync(
+	agentDir: string,
+	runningBrokerPid: number | undefined,
+	nowMs: number = Date.now(),
+): Promise<boolean> {
+	if (runningBrokerPid === undefined) return false;
+	const markerPath = getBrokerRetiringPath(agentDir);
+	let written: string;
+	try {
+		written = await readFile(markerPath, "utf8");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		return code === "EBUSY";
+	}
+	const content = completeLines(written);
+	if (content === undefined) return false;
+	const [pidLine = "", markedAtLine = ""] = content.split("\n");
+	const pid = parseLeadingPositivePid(pidLine);
+	if (pid === undefined || pid !== runningBrokerPid) return false;
+	const markedAt = parsePositiveTimestampMs(markedAtLine);
+	if (markedAt === undefined) return false;
+	if (nowMs - markedAt > BROKER_RETIRING_MARKER_MAX_AGE_MS) return false;
+	const space = pidLine.indexOf(" ");
+	if (space === -1) return true;
+	const recorded = recognisedProcessStart(pidLine.slice(space + 1));
+	if (recorded === undefined || recorded === "") return true;
+	const current = await processStartAsync(pid);
+	return current === undefined || current === recorded;
+}
+
+/**
  * Shared retiring-broker classifier for connections that closed unanswered (`broker_status` in
  * `broker-routing.ts` / `control.ts` and `register` / `register_verified` in `client.ts`).
  *
  * Returns `true` when the broker retired, crashed, or was replaced while the request was in flight:
  * - nothing answers on `socketPath` anymore, or (when tied to an agent directory):
  * - `broker.pid` changed, was unlinked, or was created across the request,
- * - `broker.pid` names a process known to be gone (exited, or recycled on Windows), or
+ * - `broker.pid` names a process known to be gone (exited, or recycled on Windows),
+ * - `broker.retiring` names the live broker process while it drains shutdown, or
  * - a live (non-stale) `broker.spawn.lock` is held for a transition in progress.
  *
  * Returns `false` for an answering, unchanged live broker (including explicit custom sockets with
@@ -176,5 +221,10 @@ export async function isUnansweredCloseFromRetiringBroker(
 	if (!answering || !sameBrokerPidStat(statBefore, statAfter)) return true;
 	const pidCheck = await inspectBrokerPidAsync(agentDir, statAfter);
 	if (pidCheck.status === "dead") return true;
-	return isSpawnLockLiveAsync(agentDir, pidCheck.status === "alive" ? pidCheck.pid : undefined);
+	const runningPid = pidCheck.status === "alive" ? pidCheck.pid : undefined;
+	const [retiringMarker, spawnLock] = await Promise.all([
+		isRetiringMarkerLiveAsync(agentDir, runningPid),
+		isSpawnLockLiveAsync(agentDir, runningPid),
+	]);
+	return retiringMarker || spawnLock;
 }

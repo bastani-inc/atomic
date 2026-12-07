@@ -754,7 +754,11 @@ export class IntercomClient extends EventEmitter {
           if (attemptState.registerWritten || !isBacklogRefusal(error) || retry >= BROKER_BACKLOG_RETRIES) {
             const classified = await classifyRegistrationFailure(error, socketPath, agentDir, pidBefore);
             if (attempt.signal.aborted) throw connectAborted();
-            if (expectedRouting?.verify === true && classified instanceof ConnectionClosedBeforeRegistrationError) {
+            if (
+              expectedRouting?.verify === true &&
+              attemptState.registerWritten &&
+              classified instanceof ConnectionClosedBeforeRegistrationError
+            ) {
               throw new IntercomRoutingUnavailableError("unsupported", "register");
             }
             throw classified;

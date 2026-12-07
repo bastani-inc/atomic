@@ -30,10 +30,11 @@ const { queryBrokerRouting } = await import("../../packages/intercom/broker/brok
 /** #6980: a status request is answered within the broker start-up budget, which defaults to this. */
 const { BROKER_READY_TIMEOUT_MS } = await import("../../packages/intercom/broker/startup-timeout.js");
 const { BROKER_SPAWN_LOCK_MAX_AGE_MS } = await import("../../packages/intercom/broker/spawn.js");
+const { BROKER_RETIRING_MARKER_MAX_AGE_MS } = await import("../../packages/intercom/broker/retiring-broker-check.js");
+const { processStart } = await import("../../packages/intercom/broker/stale-lock-file.js");
 const { isIntercomRoutingTimeoutError, isIntercomRoutingUnavailableError } = await import("@bastani/atomic");
-const { getBrokerPidPath, getBrokerSocketPath, getBrokerSpawnLockPath, getIntercomDirPath } = await import(
-	"../../packages/intercom/broker/paths.js"
-);
+const { getBrokerPidPath, getBrokerRetiringPath, getBrokerSocketPath, getBrokerSpawnLockPath, getIntercomDirPath } =
+	await import("../../packages/intercom/broker/paths.js");
 const { IntercomBrokerRetiringError, isIntercomBrokerRetiring } = await import(
 	"../../packages/intercom/recoverable-disconnect.js"
 );
@@ -261,6 +262,39 @@ test("a corrupt, non-positive, or directory broker.pid or directory spawn lock d
 	control.socketAnswering = true;
 	const lockDirError = await queryBrokerRouting(dirWithLockDir).catch((caught: unknown) => caught);
 	assert.ok(isIntercomRoutingUnavailableError(lockDirError), String(lockDirError));
+});
+
+test("a status request dropped while the live broker has marked itself retiring is retiring even if its socket still answers", async () => {
+	const dir = createTempAgentDir();
+	writeFileSync(getBrokerPidPath(dir), String(process.pid));
+	const start = processStart(process.pid);
+	const pidLine = start ? `${process.pid} ${start}` : String(process.pid);
+	writeFileSync(getBrokerRetiringPath(dir), `${pidLine}\n${Date.now()}\n`);
+	control.reply = { connected: true };
+	control.socketAnswering = true;
+	const error = await queryBrokerRouting(dir).catch((caught: unknown) => caught);
+	assert.ok(error instanceof IntercomBrokerRetiringError, String(error));
+	assert.equal(isIntercomBrokerRetiring(error), true);
+	assert.equal(isIntercomRoutingUnavailableError(error), false);
+});
+
+test("a stale or mismatched retiring marker does not mask an answering broker that drops broker_status as unsupported", async () => {
+	for (const marker of [
+		`${process.pid + 1}\n${Date.now()}\n`,
+		`${process.pid}\n${Date.now() - BROKER_RETIRING_MARKER_MAX_AGE_MS - 1_000}\n`,
+		...(process.platform === "linux" || process.platform === "win32" || process.platform === "darwin"
+			? [`${process.pid} 1\n${Date.now()}\n`]
+			: []),
+	]) {
+		const dir = createTempAgentDir();
+		writeFileSync(getBrokerPidPath(dir), String(process.pid));
+		writeFileSync(getBrokerRetiringPath(dir), marker);
+		control.reply = { connected: true };
+		control.socketAnswering = true;
+		const error = await queryBrokerRouting(dir).catch((caught: unknown) => caught);
+		assert.ok(isIntercomRoutingUnavailableError(error), `${JSON.stringify(marker)}: ${String(error)}`);
+		assert.deepEqual([error.reason, error.phase], ["unsupported", "broker_status"]);
+	}
 });
 
 test("a slow-start spawn lock handed off to the same live answering broker does not mask unsupported (#4538)", async () => {

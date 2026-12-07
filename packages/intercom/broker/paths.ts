@@ -74,6 +74,10 @@ export function getBrokerPidPath(agentDir: string = getAgentDir()): string {
   return join(getIntercomDirPath(agentDir), "broker.pid");
 }
 
+export function getBrokerRetiringPath(agentDir: string = getAgentDir()): string {
+  return join(getIntercomDirPath(agentDir), "broker.retiring");
+}
+
 export function getBrokerSpawnLockPath(agentDir: string = getAgentDir()): string {
   return join(getIntercomDirPath(agentDir), "broker.spawn.lock");
 }

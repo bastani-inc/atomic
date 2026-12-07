@@ -16,7 +16,11 @@ const SESSIONS_HELD_ON_THE_RETIRING_BROKER = 4;
 let harness: TwoBrokerHarness;
 
 beforeAll(async () => {
-	harness = await TwoBrokerHarness.start({ databaseCallDelayMs: DATABASE_CALL_DELAY_MS, parkableRegistrations: true });
+	harness = await TwoBrokerHarness.start({
+		databaseCallDelayMs: DATABASE_CALL_DELAY_MS,
+		parkableRegistrations: true,
+		stallableIdClaims: true,
+	});
 }, REAL_BROKERS_HOOK_TIMEOUT_MS);
 afterAll(() => harness?.cleanup(), REAL_BROKERS_HOOK_TIMEOUT_MS);
 
@@ -101,3 +105,40 @@ test("a registration still waiting for its shared-store write is refused as reti
 	const registered = await harness.connect("a", unique("after-pending"), { group });
 	assert.equal(registered.disconnected, false);
 });
+
+test("a settling registration whose id claim went unanswered is refused as retiring when its broker shuts down", async () => {
+	assert.equal(harness.multiNodeRouting, true);
+	const group = unique("settling");
+	const name = unique("settling-registration");
+	const returnAddress = randomUUID();
+	const preferredSessionId = randomUUID();
+
+	// Stall the id claim past SESSION_ID_CLAIM_BOUND_MS (2.5 s) so it returns unanswered and enters
+	// settlingRegistrations (not in sessions), then delay its reclaim binding write by 4 s so shutdown()
+	// lands while the socket is still settling.
+	harness.stallIdClaim(returnAddress, 3_000, undefined, 4_000, "fresh binding");
+	const registering = harness.connect("a", name, { group, returnAddress, preferredSessionId }).then(
+		() => undefined,
+		(error: unknown) => error,
+	);
+	await vi.waitFor(() => assert.equal(harness.idClaimStalled(returnAddress), true), {
+		timeout: 10_000,
+		interval: 20,
+	});
+	// Wait past the 3 s stall so the 2.5 s claim timer has fired and entered settlingRegistrations + 4 s reclaim delay.
+	await new Promise((resolveDelay) => setTimeout(resolveDelay, 3_300));
+	await harness.requestShutdown("a");
+	const failure = await registering;
+
+	assert.ok(failure instanceof Error, "the settling registration was accepted by a broker that is closing");
+	assert.equal(failure.name, "IntercomBrokerRetiringError", String(failure));
+	assert.equal((failure as { intercomRecoverableDisconnect?: boolean }).intercomRecoverableDisconnect, true);
+	assert.match(failure.message, /broker is retiring/u);
+	// The refusal came directly from shutdown(), before process exit.
+	assert.equal(harness.isBrokerRunning("a"), true);
+
+	await harness.stopBroker("a", "SIGKILL").catch(() => undefined);
+	await harness.startBroker("a");
+	const registered = await harness.connect("a", unique("after-settling"), { group });
+	assert.equal(registered.disconnected, false);
+}, 60_000);
