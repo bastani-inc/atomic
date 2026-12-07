@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ToolDefinition } from "@bastani/atomic";
@@ -28,6 +28,10 @@ export async function liveChildEnvironment(cleanups: Array<() => void>, liveOpti
 	const root = mkdtempSync(join(tmpdir(), "atomic-inprocess-release-"));
 	const agentDir = join(root, "agent");
 	mkdirSync(agentDir, { recursive: true });
+	// The children never need the user's shell startup files. Loaded, a child whose turn runs past 250 ms starts reading
+	// them in the background, and a read other sessions may share keeps a timer for 30 seconds: whether a count of the
+	// released children's timers sees one then depends on how fast this machine is.
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ loadShellStartupFiles: false }));
 	linkSharedTranspileCache(agentDir);
 	const names = getEnvNames(ENV_AGENT_DIR);
 	const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]));
