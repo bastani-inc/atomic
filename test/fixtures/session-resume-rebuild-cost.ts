@@ -62,7 +62,12 @@ function readLinuxVmHwmKiB(): number | undefined {
  * Resetting `/proc/self/clear_refs` (mode 5) and reading `/proc/self/status` `VmHWM` isolates this process's own
  * address space from both. Falls back to `resourceUsage().maxRSS` off Linux or when `/proc/self` is unavailable.
  */
-function startPeakBytesMeasurement(): () => number {
+type PeakMeasurement = {
+	readonly source: "vmhwm" | "maxrss";
+	readonly finish: () => number;
+};
+
+function startPeakBytesMeasurement(): PeakMeasurement {
 	if (process.platform === "linux") {
 		let beforeKiB: number | undefined;
 		try {
@@ -72,15 +77,21 @@ function startPeakBytesMeasurement(): () => number {
 			beforeKiB = undefined;
 		}
 		if (beforeKiB !== undefined) {
-			return () => {
-				const afterKiB = readLinuxVmHwmKiB();
-				if (afterKiB === undefined) throw new Error("Could not read VmHWM from /proc/self/status");
-				return Math.max(0, afterKiB - beforeKiB) * 1024;
+			return {
+				source: "vmhwm",
+				finish: () => {
+					const afterKiB = readLinuxVmHwmKiB();
+					if (afterKiB === undefined) throw new Error("Could not read VmHWM from /proc/self/status");
+					return Math.max(0, afterKiB - beforeKiB) * 1024;
+				},
 			};
 		}
 	}
 	const beforeKiB = resourceUsage().maxRSS;
-	return () => Math.max(0, resourceUsage().maxRSS - beforeKiB) * 1024;
+	return {
+		source: "maxrss",
+		finish: () => Math.max(0, resourceUsage().maxRSS - beforeKiB) * 1024,
+	};
 }
 
 const opened = await openNodeSqliteDatabase(path!);
@@ -92,7 +103,7 @@ try {
 	// modes, so its thread and cache count against neither the rebuild nor the projection (#6560).
 	await store.load("absent").catch(() => undefined);
 	globalThis.gc?.();
-	const finishPeakBytes = startPeakBytesMeasurement();
+	const peak = startPeakBytesMeasurement();
 	const bytesBefore = readBytes();
 	const start = cpuUsage();
 	let toolCalls: number;
@@ -124,7 +135,8 @@ try {
 	const cpu = cpuUsage(start);
 	console.log(JSON.stringify({
 		micros: cpu.system + cpu.user,
-		peakBytes: finishPeakBytes(),
+		peakBytes: peak.finish(),
+		peakSource: peak.source,
 		readBytes: operationReadBytes,
 		toolCalls,
 	}));

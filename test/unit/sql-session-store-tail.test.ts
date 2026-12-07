@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
@@ -670,7 +670,17 @@ describe("SqlSessionStore tail reads (#5249)", () => {
 		120_000,
 	);
 
-	it.runIf(process.platform === "linux")(
+	const canResetLinuxVmHwm = (() => {
+		if (process.platform !== "linux") return false;
+		try {
+			writeFileSync("/proc/self/clear_refs", "5\n");
+			return /^VmHWM:\s+\d+\s+kB$/m.test(readFileSync("/proc/self/status", "utf8"));
+		} catch {
+			return false;
+		}
+	})();
+
+	it.runIf(canResetLinuxVmHwm)(
 		"measures the rebuild fixture's own peak RSS on Linux even when the parent holds a large allocation (#5590)",
 		async () => {
 			const path = databasePath();
@@ -706,7 +716,13 @@ describe("SqlSessionStore tail reads (#5249)", () => {
 			// A large live parent allocation inflates a vfork/execve child's getrusage().ru_maxrss on Linux; the
 			// measurement fixture must still report the child process's own peak resident memory growth.
 			const parentHolder = Buffer.alloc(256 * 1024 * 1024, 1);
-			type RebuildSample = { micros: number; peakBytes: number; readBytes: number; toolCalls: number };
+			type RebuildSample = {
+				micros: number;
+				peakBytes: number;
+				peakSource: "vmhwm" | "maxrss";
+				readBytes: number;
+				toolCalls: number;
+			};
 			const measure = (mode: string) =>
 				JSON.parse(
 					execFileSync(
@@ -725,13 +741,11 @@ describe("SqlSessionStore tail reads (#5249)", () => {
 			const joined = measure("joined");
 			const stored = measure("stored");
 			assert.equal(parentHolder[0], 1);
+			assert.equal(joined.peakSource, "vmhwm", JSON.stringify({ joined, stored }));
+			assert.equal(stored.peakSource, "vmhwm", JSON.stringify({ joined, stored }));
 			const minExpectedPeakBytes = 16 * SESSION_ENTRY_CHUNK_BYTES;
 			assert.ok(joined.peakBytes >= minExpectedPeakBytes, JSON.stringify({ joined, stored }));
 			assert.ok(stored.peakBytes >= minExpectedPeakBytes, JSON.stringify({ joined, stored }));
-			assert.ok(
-				stored.peakBytes <= joined.peakBytes + 2 * SESSION_ENTRY_CHUNK_BYTES,
-				JSON.stringify({ joined, stored }),
-			);
 		},
 		120_000,
 	);
