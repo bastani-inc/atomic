@@ -457,3 +457,19 @@ describe("one message per cause between the session-end save and turn-end saves"
 		assert.ok(sessionEnd !== undefined && !("notice" in sessionEnd), "the session-end event carries no notice");
 	});
 });
+
+describe("a turn whose own entries couldn't be saved", () => {
+	test("saves no snapshot", async () => {
+		const { session, turn } = await openSession({ persisted: true });
+		const append = session.sessionManager.appendMessage.bind(session.sessionManager);
+		vi.spyOn(session.sessionManager, "appendMessage").mockImplementation(async (message, ...rest) => {
+			if (message.role === "assistant") throw new Error("ENOSPC: no space left on device, write");
+			return append(message, ...rest);
+		});
+		stand.outcomes = [saved(1), saved(2)];
+
+		await turn("one").catch(() => {});
+
+		assert.equal(stand.saves.length, 0);
+	});
+});

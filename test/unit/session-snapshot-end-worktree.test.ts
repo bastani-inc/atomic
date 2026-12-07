@@ -33,6 +33,8 @@ const stand = vi.hoisted(() => ({
 	saves: [] as Record<string, unknown>[],
 	/** The processes that run this session, or a failure to list them. */
 	processIds: [] as number[] | Error,
+	/** Runs while the stand-in save has the worktree detached. */
+	duringSave: undefined as (() => void) | undefined,
 }));
 
 vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (importOriginal) => {
@@ -56,6 +58,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/index.js", async (import
 		saveSnapshotInternal: async (options: Record<string, unknown> & { readonly onDetached?: () => void }) => {
 			stand.saves.push(options);
 			if (stand.detaches) options.onDetached?.();
+			stand.duringSave?.();
 			return stand.outcomes.shift();
 		},
 	};
@@ -84,6 +87,7 @@ afterEach(async () => {
 	stand.outcomes = [];
 	stand.saves = [];
 	stand.processIds = [];
+	stand.duringSave = undefined;
 });
 
 function makeTempDir(prefix: string): string {
@@ -491,5 +495,49 @@ describe("the line saying which shutdown hooks a quit skipped", () => {
 		assert.equal(shown.length, 1);
 		assert.match(shown[0]?.[0] ?? "", /^Skipped the shutdown hooks of extensions you added \(<inline:2>\)/u);
 		assert.equal(shown[0]?.[1], "warning");
+	});
+});
+
+describe("getting back into the worktree after a save that detached it", () => {
+	const original = process.cwd();
+
+	test("when the folder Atomic was in is gone after the save, it can't confirm the worktree is back", async () => {
+		const { session } = await openWorktreeSession({
+			controller: {
+				mount: async () => assert.fail("the saves are stand-ins"),
+				unmount: async () => assert.fail("the saves are stand-ins"),
+				mountedImagePath: async () => stand.marker?.imagePath as string,
+			},
+		});
+		const before = makeTempDir("atomic-end-folder-before-");
+		process.chdir(before);
+		cleanups.push(() => process.chdir(original));
+		stand.detaches = true;
+		stand.duringSave = () => rmSync(before, { recursive: true, force: true });
+		stand.outcomes = [saved(10)];
+
+		const ended = await saveSnapshotAtSessionEnd(session);
+
+		assert.equal(ended?.report.saved, true);
+		assert.match(ended?.shutdownHooksSkipped ?? "", /it skipped the shutdown hooks of extensions you added/u);
+	});
+
+	test("a worktree image that can't be checked counts as not mounted", async () => {
+		const { session } = await openWorktreeSession({
+			controller: {
+				mount: async () => assert.fail("the saves are stand-ins"),
+				unmount: async () => assert.fail("the saves are stand-ins"),
+				mountedImagePath: async () => stand.marker?.imagePath as string,
+			},
+		});
+		// A marker naming an image outside the image folder is no image of this worktree: checking it fails.
+		stand.marker = { chain: "c", snapshotId: "s1", imagePath: join(tmpdir(), "elsewhere", "worktree.img") };
+		stand.detaches = true;
+		stand.outcomes = [saved(11)];
+
+		const ended = await saveSnapshotAtSessionEnd(session);
+
+		assert.equal(ended?.report.saved, true);
+		assert.match(ended?.shutdownHooksSkipped ?? "", /it skipped the shutdown hooks of extensions you added/u);
 	});
 });
