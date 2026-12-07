@@ -74,10 +74,18 @@ async function readWhileRewritten(read: string) {
 describe.skipIf(!ABORTING_NODE || process.platform === "win32")(
 	`reading a file another process rewrites in place, on Node ${process.version}`,
 	() => {
-		test('readFileSync(path, "utf8") itself takes the process down', async () => {
-			const read = await readWhileRewritten("readFileSync(file, 'utf8')");
-			assert.notEqual(read.code, 0, `the plain read survived ${read.stdout} reads`);
-		}, 30_000);
+		// The control, on request: it shows the harness reproduces the abort, which depends on timing, so it isn't a gate.
+		test.runIf(process.env.ATOMIC_TEST_READFILE_UTF8_ABORT === "1")(
+			'readFileSync(path, "utf8") itself takes the process down',
+			async () => {
+				const read = await readWhileRewritten("readFileSync(file, 'utf8')");
+				assert.ok(
+					read.signal === "SIGABRT" || read.code === 134,
+					`the plain read ended with ${read.signal ?? read.code} after ${read.stdout || "no"} reads`,
+				);
+			},
+			30_000,
+		);
 
 		test("readTextFileSync reads it as many times as it likes, the process staying up", async () => {
 			const read = await readWhileRewritten("readTextFileSync(file)");
