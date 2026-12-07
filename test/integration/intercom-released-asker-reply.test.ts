@@ -18,7 +18,9 @@ const { getBrokerSocketPath } = await import("../../packages/intercom/broker/pat
 const { getJitiCliPath } = await import("../../packages/intercom/broker/spawn.js");
 const { IntercomClient } = await import("../../packages/intercom/broker/client.js");
 const { createMessageReader } = await import("../../packages/intercom/broker/framing.js");
-const { RECIPIENT_RECEIPT_TIMEOUT_MS } = await import("../../packages/intercom/retry-policy.js");
+const { RECIPIENT_RECEIPT_TIMEOUT_MS, SEND_RESPONSE_TIMEOUT_MS } = await import(
+	"../../packages/intercom/retry-policy.js"
+);
 
 type Client = InstanceType<typeof IntercomClient>;
 type Message = import("../../packages/intercom/types.js").Message;
@@ -501,6 +503,51 @@ test(
 		released.call.abort();
 	},
 	REAL_BROKER_TEST_TIMEOUT_MS,
+);
+
+// Windows can't stop a process and let it go on later.
+test.skipIf(process.platform === "win32")(
+	"a reply whose owner never confirms it is answered uncertain even when the broker is held up past the call's own deadline (#4326)",
+	async () => {
+		let replierClient: Client | undefined;
+		const released = await releaseAsker(
+			"held-up-broker",
+			peerAsk("replier-held-up-broker"),
+			async () => {
+				const made = await peerReplier("replier-held-up-broker")();
+				replierClient = made.client;
+				return made;
+			},
+			"reserve-first",
+		);
+		assert.ok(replierClient);
+		const brokerPid = broker?.pid;
+		assert.ok(brokerPid !== undefined);
+		const handed: ReleasedChildReply[] = [];
+		released.owner.on("released_child_reply", (notice: ReleasedChildReply) => handed.push(notice));
+		const sent = performance.now();
+		const reply = replierClient.send(released.childSessionId, {
+			text: "never confirmed",
+			replyTo: released.questionId,
+			requirePendingReply: true,
+			expectedRecipientId: released.childSessionId,
+		});
+		await vi.waitFor(() => assert.equal(handed.length, 1), WAIT);
+		// A busy machine holds the broker up from before the owner's confirmation wait ends until after the call's own
+		// deadline: the broker's "uncertain" comes only then.
+		await sleep(Math.max(0, RECIPIENT_RECEIPT_TIMEOUT_MS - 2_000 - (performance.now() - sent)));
+		process.kill(brokerPid, "SIGSTOP");
+		try {
+			await sleep(Math.max(0, SEND_RESPONSE_TIMEOUT_MS + 1_000 - (performance.now() - sent)));
+		} finally {
+			process.kill(brokerPid, "SIGCONT");
+		}
+		const result = await reply;
+		assert.equal(result.delivered, false);
+		assert.match(result.reason ?? "", /uncertain/);
+		released.call.abort();
+	},
+	STALLED_OWNER_TEST_TIMEOUT_MS,
 );
 
 test(
