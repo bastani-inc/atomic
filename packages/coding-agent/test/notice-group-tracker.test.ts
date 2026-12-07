@@ -461,6 +461,51 @@ describe("classifyBurstNotice", () => {
 
 		assert.equal(getterInvoked, false, "classifier must never invoke untrusted getters or proxy traps");
 
+		const revokedTasks = Proxy.revocable([], {});
+		revokedTasks.revoke();
+		assert.equal(
+			classifyBurstNotice({
+				role: "custom",
+				customType: "task-heartbeat",
+				content: "hb",
+				display: true,
+				details: { scheduledAt: 1, tasks: revokedTasks.proxy, more: [], moreCount: 0 },
+				timestamp: 1011,
+			}).kind,
+			"attention",
+			"revoked proxy tasks array must fail closed without throwing",
+		);
+
+		const revokedAttempts = Proxy.revocable([], {});
+		revokedAttempts.revoke();
+		assert.equal(
+			classifyBurstNotice({
+				role: "custom",
+				customType: "subagent-attempt",
+				content: "attempt",
+				display: true,
+				details: { attempts: revokedAttempts.proxy },
+				timestamp: 1011,
+			}).kind,
+			"attention",
+			"revoked proxy attempts array must fail closed without throwing",
+		);
+
+		const revokedContent = Proxy.revocable([], {});
+		revokedContent.revoke();
+		assert.equal(
+			classifyBurstNotice({
+				role: "custom",
+				customType: "intercom_subagent_wake",
+				content: revokedContent.proxy as unknown as string,
+				display: true,
+				details: { childName: "subagent-scout-12345678-1", from: { id: "s1", name: "peer" } },
+				timestamp: 1011,
+			}).kind,
+			"groupable",
+			"revoked proxy content array must not throw during wake text extraction",
+		);
+
 		assert.equal(
 			classifyBurstNotice(intercomMessage({ replyTo: "ask-1", replyError: "" })).kind,
 			"attention",

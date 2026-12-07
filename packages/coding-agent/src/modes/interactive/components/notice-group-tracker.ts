@@ -73,7 +73,7 @@ function readOwnData(record: Record<string, unknown>, key: string): OwnDataResul
 }
 
 function readOwnArrayElements(value: unknown): OwnArrayResult {
-	if (!Array.isArray(value) || isProxy(value)) return { ok: false };
+	if (isProxy(value) || !Array.isArray(value)) return { ok: false };
 	if (Object.getPrototypeOf(value) !== Array.prototype) return { ok: false };
 	const lengthDesc = Object.getOwnPropertyDescriptor(value, "length");
 	if (!lengthDesc || !Object.hasOwn(lengthDesc, "value") || typeof lengthDesc.value !== "number") {
