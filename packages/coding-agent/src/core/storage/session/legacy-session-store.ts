@@ -2,7 +2,7 @@ import { access, stat } from "node:fs/promises";
 import { isProxy } from "node:util/types";
 import { createSessionCwdMatcherAsync } from "../../../utils/canonical-path.ts";
 import type { SessionEntry } from "../../session-manager-types.ts";
-import { cancelStoreBackgroundLegacySweep } from "../../snapshots/legacy-sweep-stores.js";
+import { cancelStoreBackgroundLegacySweep, linkLegacySweepOuterStore } from "../../snapshots/legacy-sweep-stores.js";
 import type { SqliteDatabase } from "../database.js";
 import { openNodeSqliteDatabase } from "../node-sqlite.js";
 import { SessionConflictError, SessionExistsError, SessionNotFoundError } from "./errors.js";
@@ -128,7 +128,10 @@ export class LegacySessionStore implements BuiltInSessionStore {
 				}
 				return inner.sweepLegacySession!(id);
 			};
-		if (inner.sweepLegacyBackground) this.sweepLegacyBackground = (options) => inner.sweepLegacyBackground!(options);
+		if (inner.sweepLegacyBackground) {
+			linkLegacySweepOuterStore(inner, this);
+			this.sweepLegacyBackground = (options) => inner.sweepLegacyBackground!(options);
+		}
 		if (inner.readTreeOutline)
 			this.readTreeOutline = async (id, from, to, epoch) =>
 				(await this.readStore(id)).readTreeOutline!(id, from, to, epoch);

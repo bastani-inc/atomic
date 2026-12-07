@@ -38,7 +38,7 @@ import {
 } from "../../snapshots/legacy-cleanup-jsonl.js";
 import {
 	cancelStoreBackgroundLegacySweep,
-	currentLegacyBackgroundSweepSignal,
+	storeBackgroundLegacySweepSignal,
 } from "../../snapshots/legacy-sweep-stores.js";
 import { learnCreationTime } from "../creation-time.js";
 import { syncDirectory, syncFile, syncPath } from "../file-sync.js";
@@ -2652,7 +2652,7 @@ export class JsonlSessionStore implements SessionStore {
 		);
 	}
 	async sweepLegacyBackground(options: LegacyBackgroundSweepOptions = {}): Promise<LegacySqlSweepResult> {
-		const signal = currentLegacyBackgroundSweepSignal();
+		const signal = storeBackgroundLegacySweepSignal(this);
 		if (this.closed || signal?.aborted) return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
 		if (loadNativeSessionLocks() === null) {
 			return {
