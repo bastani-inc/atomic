@@ -414,7 +414,11 @@ export class FileSettingsStorage implements SettingsStorage, AsyncSettingsStorag
 			holderWaitMs: SETTINGS_LOCK_WAIT_MS,
 			pollMinMs: SETTINGS_LOCK_POLL_MIN_MS,
 			pollMaxMs: SETTINGS_LOCK_POLL_MAX_MS,
-			retryable: (error) => (error as NodeJS.ErrnoException).code === "ELOCKED",
+			retryable: (error) => {
+				const code = (error as NodeJS.ErrnoException).code;
+				// Windows reports a lock folder another process is creating or removing as EPERM, as for trust.json and auth.json.
+				return code === "ELOCKED" || (code === "EPERM" && process.platform === "win32");
+			},
 			stuck: (error) => error as Error,
 			contended: (error, waitedMs) =>
 				Object.assign(
