@@ -8,10 +8,6 @@ import { IntercomClient } from "../../packages/intercom/broker/client.js";
 import { SUBAGENT_ENDED_OUTCOMES } from "../../packages/intercom/broker/recipient-gone-errors.js";
 import { ReleasedChildReservationError } from "../../packages/intercom/broker/released-child-errors.js";
 import {
-	IntercomBrokerTimeoutError,
-	IntercomClientDisconnectedError,
-} from "../../packages/intercom/recoverable-disconnect.js";
-import {
 	SUBAGENT_MARK_ENDED_CHILDREN_EVENT as INTERCOM_MARK_ENDED_CHILDREN_EVENT,
 	isMarkEndedChildrenRequest,
 } from "../../packages/intercom/session-recovery.js";
@@ -192,7 +188,7 @@ test("a failed report is logged once, and a report to a closed launching session
 	assert.equal(logged.mock.calls.length, 1);
 });
 
-test("a timed-out or disconnected end report logs outcome unknown instead of Session not found, while a broker refusal logs failed", async () => {
+test("a timed-out end report logs outcome unknown instead of Session not found, while a broker refusal logs failed", async () => {
 	const logged = vi.spyOn(console, "error").mockImplementation(() => {});
 	const mark = endedChildMark(record({ intercomTarget: "subagent-child-1" })) as EndedChildMark;
 	const pair = [mark, { ...mark, childName: "subagent-child-2" }];
@@ -228,29 +224,6 @@ test("a timed-out or disconnected end report logs outcome unknown instead of Ses
 		"Subagent end report outcome unknown (subagent-child-1); the broker may have applied it late: end report wrapper",
 	);
 
-	// Disconnect / unhealthy broker timeout (re-reported automatically on reconnect).
-	await markEndedChildren(
-		bus((data) => {
-			data.completion = Promise.reject(new IntercomBrokerTimeoutError("Restoring-recipient request timeout"));
-		}).events,
-		[mark],
-	);
-	assert.equal(
-		String(logged.mock.calls[2]?.[0]),
-		"Subagent end report outcome unknown (subagent-child-1); ended subagents are reported again on reconnect: Restoring-recipient request timeout",
-	);
-
-	await markEndedChildren(
-		bus((data) => {
-			data.completion = Promise.reject(new IntercomClientDisconnectedError());
-		}).events,
-		[mark],
-	);
-	assert.match(
-		String(logged.mock.calls[3]?.[0]),
-		/^Subagent end report outcome unknown \(subagent-child-1\); ended subagents are reported again on reconnect: /,
-	);
-
 	// Definite broker refusal still logs failure and Session not found.
 	const refusal = new ReleasedChildReservationError({ code: "not_owner", childName: mark.childName });
 	await markEndedChildren(
@@ -260,10 +233,10 @@ test("a timed-out or disconnected end report logs outcome unknown instead of Ses
 		[mark],
 	);
 	assert.equal(
-		String(logged.mock.calls[4]?.[0]),
+		String(logged.mock.calls[2]?.[0]),
 		`Subagent end report failed (subagent-child-1); sends to them answer Session not found: ${refusal.message}`,
 	);
-	assert.equal(logged.mock.calls.length, 5);
+	assert.equal(logged.mock.calls.length, 3);
 });
 
 test("markEndedChildren through IntercomClient stays quiet on a late ack and logs outcome unknown when only the health check answers", async () => {

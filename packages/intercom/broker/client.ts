@@ -2197,8 +2197,10 @@ export class IntercomClient extends EventEmitter {
       const timeout = setTimeout(() => {
         if (!this.pendingRestoringRecipientRequests.has(requestId)) return;
         timedOut = true;
-        // The broker answers this connection's frames in order, so a reply that arrived while either side was
-        // busy is read before the health check's answer and still settles the request.
+        // Keep the request pending during the liveness check: replies already buffered on the socket and
+        // synchronous broker replies (such as mark_ended_children) arrive ahead of list_groups and still settle
+        // the request. Async publication-deferred reservations (reserve_restoring_recipient,
+        // reserve_released_children) can still be overtaken by list_groups and reject as timed out.
         void this.requestTimeout(socket, new RestoringRecipientRequestTimeoutError()).then((error) => {
           if (this.pendingRestoringRecipientRequests.delete(requestId)) reject(error);
         });

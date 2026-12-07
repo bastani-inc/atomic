@@ -38,7 +38,10 @@ import {
 	SUBAGENT_RESULT_INTERCOM_EVENT,
 	SUBAGENT_SUPERVISOR_AUTHORIZATION_EVENT,
 } from "../../packages/intercom/intercom-utils.js";
-import { IntercomClientDisconnectedError } from "../../packages/intercom/recoverable-disconnect.js";
+import {
+	IntercomBrokerTimeoutError,
+	IntercomClientDisconnectedError,
+} from "../../packages/intercom/recoverable-disconnect.js";
 import {
 	INTERCOM_CONNECTED_EVENT,
 	SUBAGENT_ACKNOWLEDGE_RELEASED_CHILD_WAKE_EVENT,
@@ -555,13 +558,30 @@ describe("ended-subagent reports (#4639)", () => {
 		assert.deepEqual(markCalls, []);
 	});
 
-	test("a lost connection settles a report quietly; a broker refusal reaches the caller typed (#4639)", async () => {
+	test("a lost connection settles a report quietly; a broker refusal or live-connection timeout reaches the caller (#4639)", async () => {
 		const harness = await startLightweight();
 		await request(harness, SUBAGENT_RESERVE_RELEASED_CHILDREN_EVENT, { children: [] }).completion;
 		markOutcome = () => Promise.reject(new IntercomClientDisconnectedError());
 		assert.equal(
 			await request(harness, SUBAGENT_MARK_ENDED_CHILDREN_EVENT, { children: ENDED }).completion,
 			undefined,
+		);
+		markOutcome = () => Promise.reject(new IntercomBrokerTimeoutError("Restoring-recipient request timeout"));
+		assert.equal(
+			await request(harness, SUBAGENT_MARK_ENDED_CHILDREN_EVENT, { children: ENDED }).completion,
+			undefined,
+		);
+		markOutcome = () =>
+			Promise.reject(
+				Object.assign(new Error("Restoring-recipient request timeout"), {
+					name: "RestoringRecipientRequestTimeoutError",
+					code: "restoring_recipient_timeout",
+				}),
+			);
+		await assert.rejects(
+			request(harness, SUBAGENT_MARK_ENDED_CHILDREN_EVENT, { children: ENDED }).completion as Promise<unknown>,
+			(error: Error & { code?: unknown }) =>
+				error.name === "RestoringRecipientRequestTimeoutError" && error.code === "restoring_recipient_timeout",
 		);
 		markOutcome = () =>
 			Promise.reject(new ReleasedChildReservationError({ code: "not_owner", childName: "subagent-a" }));
