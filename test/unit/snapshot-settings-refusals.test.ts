@@ -736,7 +736,7 @@ describe("why there's no usable snapshot storage", () => {
 		);
 		assert.equal(
 			unusable.summary,
-			"Snapshots are turned on by --snapshots, but the snapshot storage from --snapshots-storage can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme",
+			"Snapshots are turned on by --snapshots, but the snapshot storage from --storage can't be used, so no snapshots are being saved: Unsupported snapshot storage URL scheme",
 		);
 		assert.equal(unusable.hint, `To turn snapshots off instead: leave out --snapshots. ${badUrl.storageError.hint}`);
 		assert.equal(unusable.cause, badUrl.storageError);

@@ -54,11 +54,6 @@ export interface Args {
 	sessionPrefix?: string;
 	storage?: StorageFlagArgument;
 	snapshotsEnabled?: boolean;
-	snapshotsStorage?: string;
-	snapshotsCredentialFile?: string;
-	snapshotsBaseStorage?: string;
-	snapshotsBaseCredentialFile?: string;
-	snapshotsChain?: string;
 	models?: string[];
 	/** `--fallback-models`: the only models this run may fall back to, in order. */
 	fallbackModels?: string[];
@@ -219,51 +214,6 @@ function parseArgumentList(args: string[], starts: number[]): Args {
 			result.snapshotsEnabled = true;
 		} else if (arg === "--no-snapshots") {
 			result.snapshotsEnabled = false;
-		} else if (arg === "--snapshots-storage") {
-			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
-				result.diagnostics.push({
-					type: "error",
-					message: "--snapshots-storage requires a storage URL (az://, s3://, gs://, or file://)",
-				});
-				continue;
-			}
-			result.snapshotsStorage = args[++i];
-		} else if (arg === "--snapshots-credential-file") {
-			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
-				result.diagnostics.push({
-					type: "error",
-					message: "--snapshots-credential-file requires a path to a JSON credential file",
-				});
-				continue;
-			}
-			result.snapshotsCredentialFile = args[++i];
-		} else if (arg === "--snapshots-base-storage") {
-			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
-				result.diagnostics.push({
-					type: "error",
-					message: "--snapshots-base-storage requires a storage URL (az://, s3://, gs://, or file://)",
-				});
-				continue;
-			}
-			result.snapshotsBaseStorage = args[++i];
-		} else if (arg === "--snapshots-base-credential-file") {
-			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
-				result.diagnostics.push({
-					type: "error",
-					message: "--snapshots-base-credential-file requires a path to a JSON credential file",
-				});
-				continue;
-			}
-			result.snapshotsBaseCredentialFile = args[++i];
-		} else if (arg === "--snapshots-chain") {
-			if (i + 1 === args.length || args[i + 1]?.startsWith("-")) {
-				result.diagnostics.push({
-					type: "error",
-					message: "--snapshots-chain requires a chain identifier",
-				});
-				continue;
-			}
-			result.snapshotsChain = args[++i];
 		} else if (arg === "--models" && i + 1 < args.length) {
 			result.models = args[++i]
 				.split(",")
@@ -487,13 +437,6 @@ ${chalk.bold("Options:")}
   --storage-file <path>          Read the --storage selection from a JSON file
   --snapshots                    Turn worktree snapshots on for this run (nothing is saved without snapshot storage)
   --no-snapshots                 Turn worktree snapshots off for this run
-  --snapshots-storage <url>      Snapshot storage URL (az://, abfss://, https://<acct>.blob.core.windows.net/..., s3://, gs://, file://)
-  --snapshots-credential-file <path>
-                                 Host-rotated JSON credential file for prefix-scoped snapshot storage access
-  --snapshots-base-storage <url> Separate snapshot storage URL for shared prepared bases
-  --snapshots-base-credential-file <path>
-                                 Credential file for --snapshots-base-storage
-  --snapshots-chain <chain-id>   Snapshot chain ID for worktrees shared across multiple sessions
   --name, -n <name>              Set session display name
   --models <patterns>            Comma-separated model patterns for ctrl+p cycling
                                  Supports globs (anthropic/*, *sonnet*) and fuzzy matching

@@ -138,21 +138,20 @@ describe("Snapshot storage configuration surfaces (settings, env, CLI, status, c
 		);
 	});
 
-	it("parses snapshot CLI flags cleanly without legacy aliases", () => {
-		const args = parseArgs([
-			"--snapshots",
-			"--snapshots-storage",
-			"az://acct/container/p1",
-			"--snapshots-credential-file",
-			"/run/secrets/snap.json",
-			"--snapshots-chain",
-			"doc-99",
-		]);
+	it("parses --snapshots and --no-snapshots, and leaves per-run storage, credential and chain to ATOMIC_SNAPSHOTS_*", () => {
+		const args = parseArgs(["--snapshots"]);
 		assert.equal(args.snapshotsEnabled, true);
-		assert.equal(args.snapshotsStorage, "az://acct/container/p1");
-		assert.equal(args.snapshotsCredentialFile, "/run/secrets/snap.json");
-		assert.equal(args.snapshotsChain, "doc-99");
 		assert.deepEqual(args.diagnostics, []);
+		for (const flag of [
+			"--snapshots-storage",
+			"--snapshots-credential-file",
+			"--snapshots-base-storage",
+			"--snapshots-base-credential-file",
+			"--snapshots-chain",
+		]) {
+			const parsed = parseArgs([flag, "value"]);
+			assert.ok(parsed.unknownFlags.has(flag.slice(2)), `${flag} is not an atomic flag`);
+		}
 
 		const disabled = parseArgs(["--no-snapshots"]);
 		assert.equal(disabled.snapshotsEnabled, false);

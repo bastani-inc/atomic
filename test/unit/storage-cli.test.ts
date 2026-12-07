@@ -161,20 +161,19 @@ describe("atomic storage and atomic intercom arguments", () => {
 		assert.throws(() => parseStorageCommand(["doctor"]), /Unknown storage command "doctor"/);
 	});
 
-	test("the removed snapshot storage commands say they were removed and what happens instead", () => {
+	test("the snapshot storage command and option that 0.11.0 removed are unknown, like any other", () => {
 		assert.throws(
 			() => parseStorageCommand(["move-snapshot-chunks", "/tmp/sessions.sqlite"]),
-			/"atomic storage move-snapshot-chunks" was removed in 0\.11\.0: worktree snapshots are no longer kept in the session database.*atomic snapshots on --storage <url>/,
+			/Unknown storage command "move-snapshot-chunks"\./,
 		);
-		for (const args of [
-			["migrate", "--snapshot-cleanup", "status"],
-			["migrate", "--snapshot-cleanup=enable"],
-		]) {
-			assert.throws(
-				() => parseStorageCommand(args),
-				/"--snapshot-cleanup" was removed in 0\.11\.0: .*cleared automatically.*Run "atomic storage migrate" without it\./,
-			);
-		}
+		assert.throws(
+			() => parseStorageCommand(["migrate", "--snapshot-cleanup", "status"]),
+			/Unknown option --snapshot-cleanup/,
+		);
+		assert.throws(
+			() => parseStorageCommand(["migrate", "--snapshot-cleanup=enable"]),
+			/Unknown option --snapshot-cleanup/,
+		);
 	});
 
 	test("join and migrate refuse every libSQL URL, saying libSQL was removed and how to move sessions off it", () => {

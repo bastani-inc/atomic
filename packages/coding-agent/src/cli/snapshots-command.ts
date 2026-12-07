@@ -171,8 +171,6 @@ Options:
                         restore, rollback and head.
   --json                Print one JSON document on stdout, errors included: {"error": {"code", "message"}}.
                         A usage mistake has code "usage".
-  --snapshots-<name>    --storage, --base-storage, --chain, --credential-file, --base-credential-file,
-                        and --mount-helper also take the --snapshots-<name> spelling of \`${APP_NAME}\` runs.
 
 Exit codes:
   0  Done, a dry run included.
@@ -671,12 +669,9 @@ const PATH_VALUED_OPTIONS: ReadonlySet<string> = new Set([
 	"--base-image",
 	"--into",
 	"--credential-file",
-	"--snapshots-credential-file",
 	"--base-credential-file",
-	"--snapshots-base-credential-file",
 	"--from-credential-file",
 	"--mount-helper",
-	"--snapshots-mount-helper",
 	"--mount-helper-image-dir",
 	"--mount-helper-slot-dir",
 	"--scan-secrets-file",
@@ -890,12 +885,6 @@ function commandLineText(message: string, typedArgs: readonly string[]): string 
 					.replace(/ ?Pass --force \(force: true\) to [^.]*\./gu, "")
 					// A restore the message gives in full is a command of its own, whatever command refused.
 					.replace(/(\x60atomic snapshots restore [^\x60]*\x60) \(force: true(?: in the SDK)?\)/gu, "$1");
-	// The engine names the storage flag as `atomic` takes it; these commands also take it as `--storage`. When both are
-	// given, the last one sets the storage, so that's the one to name.
-	const storageFlag = typedArgs.findLast((arg) => arg === "--storage" || arg === "--snapshots-storage");
-	if (storageFlag === "--storage") {
-		text = text.replaceAll("the snapshot storage from --snapshots-storage", "the snapshot storage from --storage");
-	}
 	if (subcommand === "restore" || subcommand === "rollback") {
 		const forced = typedArgs.includes("--force") ? typedArgs : [...typedArgs, "--force"];
 		const rerun = [
@@ -1244,22 +1233,22 @@ async function runSnapshotsSubcommand(
 			else if (arg === "--json") asJson = true;
 			else if (arg === "--snapshots") cliLayer.on = true;
 			else if (arg === "--no-snapshots") cliLayer.on = false;
-			else if (arg === "--storage" || arg === "--snapshots-storage") {
+			else if (arg === "--storage") {
 				cliLayer.storage = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+			} else if (arg === "--base-storage") {
 				cliLayer.baseStorage = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--chain" || arg === "--snapshots-chain") {
+			} else if (arg === "--chain") {
 				cliLayer.chain = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+			} else if (arg === "--credential-file") {
 				cliLayer.credentialFile = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+			} else if (arg === "--base-credential-file") {
 				cliLayer.baseCredentialFile = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+			} else if (arg === "--mount-helper") {
 				cliLayer.mountHelper = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
@@ -1474,7 +1463,7 @@ async function runSnapshotsSubcommand(
 		let scope: "global" | "project" = "global";
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
-			if (arg === "--storage" || arg === "--snapshots-storage") {
+			if (arg === "--storage") {
 				storageUrl = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--project") {
@@ -1717,16 +1706,16 @@ async function runSnapshotsSubcommand(
 				} else if (arg === "--env-hash") {
 					envHash = parseFlagValue(args, i, arg);
 					i += 1;
-				} else if (arg === "--storage" || arg === "--snapshots-storage") {
+				} else if (arg === "--storage") {
 					storageOverride = parseFlagValue(args, i, arg);
 					i += 1;
-				} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				} else if (arg === "--credential-file") {
 					credFileOverride = parseFlagValue(args, i, arg);
 					i += 1;
-				} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+				} else if (arg === "--base-storage") {
 					baseStorageOverride = parseFlagValue(args, i, arg);
 					i += 1;
-				} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+				} else if (arg === "--base-credential-file") {
 					baseCredFileOverride = parseFlagValue(args, i, arg);
 					i += 1;
 				} else if (arg === "--help" || arg === "-h") {
@@ -1857,16 +1846,16 @@ async function runSnapshotsSubcommand(
 				const arg = args[i]!;
 				if (arg === "--json") asJson = true;
 				else if (arg === "--verify-base" && action === "ensure") verifyBase = true;
-				else if (arg === "--storage" || arg === "--snapshots-storage") {
+				else if (arg === "--storage") {
 					storageOverride = parseFlagValue(args, i, arg);
 					i += 1;
-				} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+				} else if (arg === "--credential-file") {
 					credFileOverride = parseFlagValue(args, i, arg);
 					i += 1;
-				} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+				} else if (arg === "--base-storage") {
 					baseStorageOverride = parseFlagValue(args, i, arg);
 					i += 1;
-				} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+				} else if (arg === "--base-credential-file") {
 					baseCredFileOverride = parseFlagValue(args, i, arg);
 					i += 1;
 				} else if (arg === "--encryption-key-file") {
@@ -1975,16 +1964,12 @@ async function runSnapshotsSubcommand(
 				else if (arg === "--blueprint-hash" && action === "publish") metadata.blueprintHash = value();
 				else if (arg === "--compression" && action === "publish")
 					layer.compression = value() as SnapshotSdkOptions["compression"];
-				else if ((arg === "--mount-helper" || arg === "--snapshots-mount-helper") && talksToHelper)
-					layer.mountHelper = value();
+				else if (arg === "--mount-helper" && talksToHelper) layer.mountHelper = value();
 				else if (arg === "--mount-helper-image-dir" && action === "checkpoint") layer.mountHelperImageDir = value();
-				else if ((arg === "--storage" || arg === "--snapshots-storage") && usesStorage) layer.storage = value();
-				else if ((arg === "--credential-file" || arg === "--snapshots-credential-file") && usesStorage)
-					layer.credentialFile = value();
-				else if ((arg === "--base-storage" || arg === "--snapshots-base-storage") && usesStorage)
-					layer.baseStorage = value();
-				else if ((arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") && usesStorage)
-					layer.baseCredentialFile = value();
+				else if (arg === "--storage" && usesStorage) layer.storage = value();
+				else if (arg === "--credential-file" && usesStorage) layer.credentialFile = value();
+				else if (arg === "--base-storage" && usesStorage) layer.baseStorage = value();
+				else if (arg === "--base-credential-file" && usesStorage) layer.baseCredentialFile = value();
 				else if (arg === "--encryption-key-file" && usesStorage)
 					layer.encryption = encryptionKeyFileLayer(resolve(ranIn, value())).encryption;
 				else if (arg === "--base-encryption-key-file" && usesStorage)
@@ -2093,22 +2078,22 @@ async function runSnapshotsSubcommand(
 			else if (arg === "--base") {
 				baseId = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--chain" || arg === "--snapshots-chain") {
+			} else if (arg === "--chain") {
 				chainOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--image") {
 				imagePath = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+			} else if (arg === "--storage") {
 				storageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+			} else if (arg === "--credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+			} else if (arg === "--base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+			} else if (arg === "--base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--encryption-key-file") {
@@ -2130,7 +2115,7 @@ async function runSnapshotsSubcommand(
 				if (arg === "--expect-generation") expectGeneration = value;
 				else headMustBe = value;
 				i += 1;
-			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+			} else if (arg === "--mount-helper") {
 				mountHelperOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--mount-helper-image-dir" || arg === "--mount-helper-slot-dir") {
@@ -2229,7 +2214,7 @@ async function runSnapshotsSubcommand(
 				i += 1;
 			} else if (arg === "--new-chain") newChain = true;
 			else if (arg === "--force") force = true;
-			else if (arg === "--chain" || arg === "--snapshots-chain") {
+			else if (arg === "--chain") {
 				chainOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--base") {
@@ -2241,16 +2226,16 @@ async function runSnapshotsSubcommand(
 			} else if (arg === "--base-image") {
 				baseImagePath = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+			} else if (arg === "--storage") {
 				storageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+			} else if (arg === "--credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+			} else if (arg === "--base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+			} else if (arg === "--base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--encryption-key-file") {
@@ -2259,7 +2244,7 @@ async function runSnapshotsSubcommand(
 			} else if (arg === "--base-encryption-key-file") {
 				baseEncryptionKeyFile = resolve(ranIn, parseFlagValue(args, i, arg));
 				i += 1;
-			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+			} else if (arg === "--mount-helper") {
 				mountHelperOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--mount-helper-image-dir" || arg === "--mount-helper-slot-dir") {
@@ -2403,19 +2388,19 @@ async function runSnapshotsSubcommand(
 			if (arg === "--json") asJson = true;
 			else if (arg === "--snapshots") onOverride = true;
 			else if (arg === "--no-snapshots") onOverride = false;
-			else if (arg === "--chain" || arg === "--snapshots-chain") {
+			else if (arg === "--chain") {
 				chainOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+			} else if (arg === "--storage") {
 				storageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+			} else if (arg === "--credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+			} else if (arg === "--base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+			} else if (arg === "--base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
@@ -2488,19 +2473,19 @@ async function runSnapshotsSubcommand(
 		for (let i = 1; i < args.length; i++) {
 			const arg = args[i]!;
 			if (arg === "--json") asJson = true;
-			else if (arg === "--chain" || arg === "--snapshots-chain") {
+			else if (arg === "--chain") {
 				chainOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+			} else if (arg === "--storage") {
 				storageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+			} else if (arg === "--credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+			} else if (arg === "--base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+			} else if (arg === "--base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
@@ -2578,7 +2563,7 @@ async function runSnapshotsSubcommand(
 			else if (arg === "--no-snapshots") onOverride = false;
 			else if (arg === "--verify-base") verifyBase = true;
 			else if (arg === "--force") force = true;
-			else if (arg === "--chain" || arg === "--snapshots-chain") {
+			else if (arg === "--chain") {
 				chainOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--generation") {
@@ -2596,7 +2581,7 @@ async function runSnapshotsSubcommand(
 			} else if (arg === "--expect") {
 				expectValue = parseExpectArg(parseFlagValue(args, i, arg), ranIn);
 				i += 1;
-			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+			} else if (arg === "--mount-helper") {
 				mountHelperOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--mount-helper-image-dir" || arg === "--mount-helper-slot-dir") {
@@ -2605,16 +2590,16 @@ async function runSnapshotsSubcommand(
 					parseFlagValue(args, i, arg),
 				);
 				i += 1;
-			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+			} else if (arg === "--storage") {
 				storageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+			} else if (arg === "--credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+			} else if (arg === "--base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+			} else if (arg === "--base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--encryption-key-file") {
@@ -2742,7 +2727,7 @@ async function runSnapshotsSubcommand(
 			} else if (arg === "--snapshot") {
 				snapshotId = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--chain" || arg === "--snapshots-chain") {
+			} else if (arg === "--chain") {
 				targetChain = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--from-storage") {
@@ -2751,19 +2736,19 @@ async function runSnapshotsSubcommand(
 			} else if (arg === "--from-credential-file") {
 				fromCredFile = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+			} else if (arg === "--mount-helper") {
 				mountHelperOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+			} else if (arg === "--storage") {
 				storageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+			} else if (arg === "--credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+			} else if (arg === "--base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+			} else if (arg === "--base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--into") {
@@ -2907,7 +2892,7 @@ async function runSnapshotsSubcommand(
 			} else if (arg === "--snapshot") {
 				snapshotId = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--chain" || arg === "--snapshots-chain") {
+			} else if (arg === "--chain") {
 				chainOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--into") {
@@ -2919,7 +2904,7 @@ async function runSnapshotsSubcommand(
 			} else if (arg === "--expect") {
 				expectValue = parseExpectArg(parseFlagValue(args, i, arg), ranIn);
 				i += 1;
-			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+			} else if (arg === "--mount-helper") {
 				mountHelperOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--mount-helper-image-dir" || arg === "--mount-helper-slot-dir") {
@@ -2928,16 +2913,16 @@ async function runSnapshotsSubcommand(
 					parseFlagValue(args, i, arg),
 				);
 				i += 1;
-			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+			} else if (arg === "--storage") {
 				storageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+			} else if (arg === "--credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-storage" || arg === "--snapshots-base-storage") {
+			} else if (arg === "--base-storage") {
 				baseStorageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--base-credential-file" || arg === "--snapshots-base-credential-file") {
+			} else if (arg === "--base-credential-file") {
 				baseCredFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--encryption-key-file") {
@@ -3168,7 +3153,7 @@ async function runSnapshotsSubcommand(
 			else if (arg === "--image") {
 				imagePath = resolve(context.cwd, parseFlagValue(args, i, arg));
 				i += 1;
-			} else if (arg === "--mount-helper" || arg === "--snapshots-mount-helper") {
+			} else if (arg === "--mount-helper") {
 				layer.mountHelper = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--mount-helper-image-dir") {
@@ -3381,10 +3366,10 @@ async function runSnapshotsSubcommand(
 					);
 				}
 				graceSeconds = Number(raw);
-			} else if (arg === "--storage" || arg === "--snapshots-storage") {
+			} else if (arg === "--storage") {
 				storageOverride = parseFlagValue(args, i, arg);
 				i += 1;
-			} else if (arg === "--credential-file" || arg === "--snapshots-credential-file") {
+			} else if (arg === "--credential-file") {
 				credFileOverride = parseFlagValue(args, i, arg);
 				i += 1;
 			} else if (arg === "--help" || arg === "-h") {
