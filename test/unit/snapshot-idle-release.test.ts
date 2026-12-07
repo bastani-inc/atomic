@@ -24,6 +24,7 @@ import {
 	listSnapshots,
 	prepareSnapshotBase,
 	restoreSnapshot,
+	SnapshotError,
 	type SnapshotMountContext,
 	type SnapshotMountController,
 	saveSnapshot,
@@ -150,7 +151,7 @@ vi.mock("../../packages/coding-agent/src/core/snapshots/image-platform.js", asyn
 				};
 			},
 		}),
-		imageAttachedAnywhere: async (imagePath: string) => {
+		macImageAttached: async (imagePath: string) => {
 			image.onAttachedProbe?.(imagePath);
 			return image.attachedAnywhere;
 		},
@@ -774,6 +775,70 @@ describe("a restore whose read-only check of the placed image may leave it attac
 			assert.equal(w.mounted.has(w.cwd), false);
 		});
 	}
+
+	// macOS detaches whatever volume the worktree's folder shows: the detach names the folder, not the image.
+	test("whose worktree folder shows a volume macOS can't identify detaches nothing there, forced or not", async () => {
+		const { ReadOnlyCheckLeftAttached } = await import(
+			"../../packages/coding-agent/src/core/snapshots/image-platform.js"
+		);
+		const w = await savedWorktree();
+		w.edit(12288, 0xb0);
+		const second = await w.release();
+		assert.equal(second.saved && second.generation, 2, second.saved ? "" : second.error.message);
+		image.saved = image.writes;
+		await w.controller.mount({ imagePath: "", mountPoint: w.cwd, format: "apfs-sparseimage" });
+		image.onListingRead = (imagePath) => {
+			throw new ReadOnlyCheckLeftAttached(imagePath, "apfs-sparseimage", "FOLDER", new Error("busy"));
+		};
+		await assert.rejects(w.restore(1), (error: unknown) => (error as { code?: string }).code === "busy");
+		image.onListingRead = undefined;
+		const folder = dirname(w.imagePath);
+		const aside = () => readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-"));
+		const placed = readFileSync(w.imagePath);
+
+		// The folder shows a volume again, and macOS can't tell which one.
+		await w.controller.mount({ imagePath: "", mountPoint: w.cwd, format: "apfs-sparseimage" });
+		const events: string[] = [];
+		w.hooks.beforeDetach = () => events.push("detach");
+		w.controller.verifyMountIdentity = async ({ mountPoint }) => {
+			events.push("folder checked");
+			throw new SnapshotError({
+				code: "io",
+				message: `Atomic couldn't tell what "${mountPoint}" shows (hdiutil info failed), so it didn't detach or save anything there. Run the command again.`,
+				retryable: true,
+			});
+		};
+		for (const force of [undefined, true] as const) {
+			// Atomic's refusal when it can't tell what the folder shows may pass on a retry: the restore reports it and the
+			// conversation goes on.
+			const refused = await w.restore(1, force);
+			if (refused.status !== "conversation-only" || refused.why !== "error") {
+				assert.fail(
+					`the restore went ahead over a folder showing a volume macOS can't identify: ${JSON.stringify(refused)}`,
+				);
+			}
+			assert.equal(refused.error?.code, "io", refused.message);
+			assert.match(refused.message, /couldn't tell what ".*" shows/u);
+			assert.match(refused.message, /nothing was undone/u);
+		}
+		assert.deepEqual(events, ["folder checked", "folder checked"], "no detach ran");
+		assert.ok(w.mounted.has(w.cwd), "the folder still shows its volume");
+		assert.deepEqual(readFileSync(w.imagePath), placed, "the placed image is untouched");
+		assert.equal(aside().length, 1, "and so is the previous one");
+		assert.ok(readdirSync(join(w.stateDir())).includes("restore.json"), "the restore record stays");
+
+		// Once the folder shows the placed image's volume, it detaches after that check, and a forced restore replaces the
+		// image the detach wrote to.
+		w.controller.verifyMountIdentity = async () => {
+			events.push("folder checked");
+		};
+		const shelf = join(w.root, "shelf");
+		mkdirSync(shelf);
+		for (const name of readdirSync(w.cwd)) renameSync(join(w.cwd, name), join(shelf, name));
+		const again = await w.restore(1, true);
+		assert.equal(again.status, "restored", JSON.stringify(again));
+		assert.deepEqual(events.slice(2, 4), ["folder checked", "detach"]);
+	});
 });
 
 // On a macOS host the worktrees here are the host's own images, not Windows ones: these run on Linux and Windows.

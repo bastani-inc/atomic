@@ -41,10 +41,10 @@ import {
 	attachedDiskImages,
 	attachImageReadOnly,
 	type BuiltInCheckpointContext,
+	checkWindowsImageAttachmentState,
 	cloneImageReflinkOrCopy,
 	detachCopyCommand,
 	detachLeftoverReadOnlyCopy,
-	imageAttachedAnywhere,
 	inspectCopyCommand,
 	LeftoverCopyRefusal,
 	quoteShellWord,
@@ -1723,17 +1723,17 @@ describe("worktree images on Windows", () => {
 				join(process.env.SystemRoot ?? "C:\\Windows", "System32", "whoami.exe"),
 				join(bin, "powershell.exe"),
 			);
-			const asked = async (): Promise<boolean | undefined> => {
+			const asked = async (): Promise<"detached" | "attached" | "unknown"> => {
 				const previousPath = process.env.PATH;
 				process.env.PATH = `${bin}${delimiter}${previousPath ?? ""}`;
 				try {
-					return await imageAttachedAnywhere(init.imagePath, "vhdx-ntfs");
+					return await checkWindowsImageAttachmentState(init.imagePath);
 				} finally {
 					process.env.PATH = previousPath;
 				}
 			};
 
-			assert.equal(await asked(), true, "the worktree's image is attached at its folder");
+			assert.equal(await asked(), "attached", "the worktree's image is attached at its folder");
 			const released = await saveSnapshot({
 				cwd: worktree,
 				chain: "doc",
@@ -1743,7 +1743,7 @@ describe("worktree images on Windows", () => {
 				env,
 			});
 			assert.equal(released.saved, true, released.saved ? "" : released.error.message);
-			assert.equal(await asked(), false, "the release detached it");
+			assert.equal(await asked(), "detached", "the release detached it");
 		},
 	);
 

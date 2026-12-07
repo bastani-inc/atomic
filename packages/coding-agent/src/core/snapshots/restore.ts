@@ -94,12 +94,12 @@ import {
 	detachStaleLogReplayCopy,
 	getWindowsMountReceipt,
 	ImageAttachedElsewhere,
-	imageAttachedAnywhere,
 	imageExtensionForFormat,
 	isBuiltInWindowsController,
 	isMountHelperRefusal,
 	type MountHelperAttachedDisk,
 	type MountHelperDiskAttachments,
+	macImageAttached,
 	markImageClean,
 	mountHelperFoldersOf,
 	mountHelperImageId,
@@ -2092,25 +2092,36 @@ async function restoreSnapshotAttempt(
 					!config.mountHelper &&
 					localFormat === "apfs-sparseimage" &&
 					(ownReplacement || options.force === true);
+				const nothingUndone = (refusal: SnapshotError): SnapshotError =>
+					new SnapshotError({
+						code: refusal.code,
+						message:
+							`${refusal.message} An earlier restore into this worktree was interrupted, and nothing was undone: the ` +
+							`image it placed stays at "${targetImagePath}"${backupPath ? `, your previous image stays at "${backupPath}"` : ""}.`,
+						retryable: refusal.retryable,
+						cause: refusal,
+					});
 				if ((ownReplacement && installedStamp !== undefined) || fencedByAttach) {
 					// Unmounting can flush writes into the image, so it counts as untouched only if it still is after. A
 					// virtual machine's disk never gets here: the branch above refuses any interrupted restore that placed an
 					// image when this restore or the interrupted one attaches a disk, so this never detaches one by name.
+					// macOS's detach names the folder, not the image: it runs only while the folder shows this image's volume
+					// (each attempt checks again), and a folder that shows another volume, or one macOS can't identify, is left
+					// alone.
+					if (fencedByAttach && typeof controller.verifyMountIdentity === "function") {
+						await controller
+							.verifyMountIdentity({ imagePath: targetImagePath, mountPoint, format: localFormat })
+							.catch((error: unknown) => {
+								throw nothingUndone(toSnapshotError(error));
+							});
+					}
 					await controller.unmount({ imagePath: targetImagePath, mountPoint, format: localFormat });
 					if (ownReplacement && installedStamp !== undefined) {
 						ownReplacement = backingFileUnchanged(installedStamp, await readBackingFileStamp(targetImagePath));
 					}
 				}
-				if (fencedByAttach && (await imageAttachedAnywhere(targetImagePath, localFormat)) !== false) {
-					const attached = new ImageAttachedElsewhere(targetImagePath, localFormat);
-					throw new SnapshotError({
-						code: attached.code,
-						message:
-							`${attached.message} An earlier restore into it was interrupted, and nothing was undone: the image it ` +
-							`placed stays at "${targetImagePath}"${backupPath ? `, your previous image stays at "${backupPath}"` : ""}.`,
-						retryable: false,
-						cause: attached,
-					});
+				if (fencedByAttach && (await macImageAttached(targetImagePath)) !== false) {
+					throw nothingUndone(new ImageAttachedElsewhere(targetImagePath, localFormat));
 				}
 				if (ownReplacement && installedStamp !== undefined) {
 					// Deleted only once it is proven to be the untouched image: a write, or another file put there, while the

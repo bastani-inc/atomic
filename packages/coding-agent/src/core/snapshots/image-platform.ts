@@ -4032,21 +4032,6 @@ export class ImageAttachedElsewhere extends SnapshotError {
 	}
 }
 
-/**
- * Whether the macOS or Windows image at `imagePath` is attached anywhere, at a worktree or at a read-only check's
- * private folder: `false` only when the system confirms it isn't, `undefined` when that can't be told. On Windows this
- * is `checkWindowsImageAttachmentState`'s answer. `undefined` for other formats.
- */
-export async function imageAttachedAnywhere(
-	imagePath: string,
-	format: WorktreeImageFormat,
-): Promise<boolean | undefined> {
-	if (format === "apfs-sparseimage") return await macImageAttached(imagePath);
-	if (format !== "vhdx-ntfs") return undefined;
-	const state = await checkWindowsImageAttachmentState(imagePath).catch(() => "unknown" as const);
-	return state === "attached" ? true : state === "detached" ? false : undefined;
-}
-
 /** Detaches a macOS or Linux read-only check of `imagePath` at `folder`; throws unless the detach is confirmed. */
 export async function detachReadOnlyCheck(
 	imagePath: string,
