@@ -122,10 +122,18 @@ describe("the history search index of a SQLite store", () => {
 		});
 
 		it("no longer counts once its holder's lease runs out", async () => {
-			assert.equal(await index.claimBackfill!("a", 50), true);
+			assert.equal(await index.claimBackfill!("a", LEASE_MS), true);
 			await index.markBackfillPaused!("a", true, LEASE_MS);
 			assert.equal(await index.backfillPaused!(), true);
-			await sleep(80);
+			await raw.run("UPDATE session_search_lease SET expires_at = 0 WHERE name = 'backfill'");
+			assert.equal(await index.backfillPaused!(), false);
+		});
+
+		it("no longer counts once the pause record itself runs out", async () => {
+			assert.equal(await index.claimBackfill!("a", LEASE_MS), true);
+			await index.markBackfillPaused!("a", true, LEASE_MS);
+			assert.equal(await index.backfillPaused!(), true);
+			await raw.run("UPDATE session_search_lease SET expires_at = 0 WHERE name = 'backfill:paused'");
 			assert.equal(await index.backfillPaused!(), false);
 		});
 	});
