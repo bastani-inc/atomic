@@ -22,6 +22,7 @@ import { sleepFor } from "@bastani/atomic-timers";
 import {
 	dataObjectKey,
 	isSnapshotStoreError,
+	readWithoutKeyRefusal,
 	type SnapshotObjectMeta,
 	type SnapshotObjectStore,
 	sha256Bytes,
@@ -537,7 +538,7 @@ async function readBaseRefFromStore(
 		if (isSnapshotStoreError(error) && error.code === "corrupt" && error.operation === "decrypt") {
 			throw new SnapshotError({
 				code: "corrupt",
-				message: `Prepared base "${baseId}" can't be read with this snapshot encryption key: its record was written without client-side encryption, with another key, or is damaged. Prepare the base again with this key under a new storage prefix (\`atomic snapshots base create\` with a new snapshots.storage or snapshots.baseStorage path), or use a base store prepared with this key.`,
+				message: `Prepared base "${baseId}" can't be read with this snapshot encryption key: its record was written without client-side encryption, or is damaged. Prepare the base again with this key under a new storage prefix (\`atomic snapshots base create\` with a new snapshots.storage or snapshots.baseStorage path), or use a base store prepared with this key.`,
 				retryable: false,
 				cause: error,
 			});
@@ -545,6 +546,14 @@ async function readBaseRefFromStore(
 		throw error;
 	}
 	if (!raw) return undefined;
+	const withoutKey = readWithoutKeyRefusal(raw, store.url);
+	if (withoutKey !== undefined) {
+		throw new SnapshotError({
+			code: "invalid-setting",
+			message: `${withoutKey.summary}. ${withoutKey.hint}`,
+			retryable: false,
+		});
+	}
 	let parsed: Partial<BlockdiffImageBaseRef>;
 	try {
 		parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<BlockdiffImageBaseRef>;

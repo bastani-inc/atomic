@@ -32,6 +32,7 @@ import {
 	publishSnapshot,
 	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,
+	readWithoutKeyRefusal,
 	type SnapshotConfigResolutionInput,
 	type SnapshotObjectStore,
 	type SnapshotRemovedSettingNotice,
@@ -616,6 +617,20 @@ function corruptManifestError(
 	});
 }
 
+/**
+ * Refuses a manifest that client-side encryption wrote, read by a store opened without it: a setting to change, not
+ * damage. Names the key ID the manifest was written with when it says one.
+ */
+function refuseEncryptedManifest(raw: Uint8Array, storageUrl: string): void {
+	const refusal = readWithoutKeyRefusal(raw, storageUrl);
+	if (refusal === undefined) return;
+	throw new SnapshotError({
+		code: "invalid-setting",
+		message: `${refusal.summary}. ${refusal.hint}`,
+		retryable: false,
+	});
+}
+
 /** Loads and strictly validates a v3 chunked disk-image manifest from storage (verifying SHA-256, hashes, keys, and bounds). */
 export async function loadImageManifestV3(
 	store: SnapshotObjectStore,
@@ -645,6 +660,11 @@ export async function loadImageManifestV3(
 	} catch (error) {
 		if (error instanceof SnapshotError) throw error;
 		if (isSnapshotStoreError(error) && error.code === "corrupt") {
+			// Read without encryption, an encrypted manifest fails its checksum: say which setting to change instead.
+			const stored = await store
+				.get(manifestObjectKey(snapshotId), { expectedSha256: null, signal })
+				.catch(() => undefined);
+			if (stored !== undefined) refuseEncryptedManifest(stored, store.url);
 			throw corruptManifestError(
 				snapshotId,
 				context,
@@ -657,6 +677,7 @@ export async function loadImageManifestV3(
 	if (!raw) {
 		throw corruptManifestError(snapshotId, context, "its manifest is missing from storage");
 	}
+	refuseEncryptedManifest(raw, store.url);
 	let parsed: Partial<BlockdiffImageManifestV3>;
 	try {
 		parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<BlockdiffImageManifestV3>;

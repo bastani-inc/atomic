@@ -50,6 +50,7 @@ export {
 	EncryptedSnapshotObjectStore,
 	encryptSnapshotPayload,
 	loadSnapshotEncryptionKey,
+	readWithoutKeyRefusal,
 	SNAPSHOT_ENCRYPTION_KEY_ENV,
 } from "./encryption.js";
 export {

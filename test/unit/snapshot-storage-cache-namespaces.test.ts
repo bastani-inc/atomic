@@ -298,8 +298,10 @@ describe("snapshot read-through cache keys and per-location namespaces", () => {
 		await keyed.putIfAbsent(dataObjectKey(sha), plaintext, { sha256: sha, size: plaintext.byteLength });
 		assert.deepEqual(await keyed.get(dataObjectKey(sha)), plaintext);
 
-		await assert.rejects(() => keyless.get(dataObjectKey(sha)), isStoreError("corrupt"));
-		await assert.rejects(() => otherKey.get(dataObjectKey(sha)), isStoreError("corrupt"));
+		// Neither finds the object, whose stored name only the key holder can compute, and the shared cache answers
+		// neither with the plaintext it holds for the key holder.
+		assert.equal(await keyless.get(dataObjectKey(sha)), undefined);
+		assert.equal(await otherKey.get(dataObjectKey(sha)), undefined);
 	});
 
 	it("reads an object larger than cacheMaxBytes from the store after the cache evicts it", async () => {
