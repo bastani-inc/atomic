@@ -1168,6 +1168,12 @@ describe("a host fork into a folder Atomic mounts itself", () => {
 					);
 
 					assert.equal(refused.code, code, String(refused.message));
+					if (code === "chain-conflict") {
+						assert.match(
+							String(refused.message),
+							/^Something was mounted at ".+" while the fork read its image: unmount it, or fork into another folder\. /u,
+						);
+					}
 					assert.match(
 						String(refused.message),
 						/This fork didn't mount its image: Atomic left it at ".+" and wrote no record of the worktree\. Check that nothing else holds it before you delete it/u,

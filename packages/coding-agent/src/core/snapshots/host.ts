@@ -1226,7 +1226,7 @@ export async function hostForkSnapshot(options: HostForkOptions): Promise<HostFo
 				if (typeof controller.isMounted === "function" && (await controller.isMounted(mountPoint))) {
 					throw new SnapshotError({
 						code: "chain-conflict",
-						message: `Something was mounted at ${mountPoint} while the fork read its image.`,
+						message: `Something was mounted at "${mountPoint}" while the fork read its image: unmount it, or fork into another folder.`,
 						retryable: false,
 					});
 				}
