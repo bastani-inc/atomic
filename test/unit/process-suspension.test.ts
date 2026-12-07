@@ -87,10 +87,11 @@ test.runIf(process.platform === "win32")(
 			`fs.writeSync(1, Buffer.alloc(${payloadBytes}, 46));`,
 			'fs.writeFileSync(process.argv[1], "ran");',
 		].join(" ");
-		const suspender = await createProcessSuspender();
+		let suspender: Awaited<ReturnType<typeof createProcessSuspender>> | undefined;
 		let child: ReturnType<typeof spawn> | undefined;
 		let closed: Promise<{ kind: "close" | "error"; detail: string }> | undefined;
 		try {
+			suspender = await createProcessSuspender();
 			const spawned = spawn(process.execPath, ["-e", script, afterWriteFile], {
 				stdio: ["pipe", "pipe", "inherit"],
 			});
@@ -103,14 +104,27 @@ test.runIf(process.platform === "win32")(
 			});
 			const pid = spawned.pid;
 			assert.ok(pid !== undefined);
-			// Wait until the first chunk arrives without draining so the child is confirmed inside writeSync.
-			const ready = new Promise<"ready">((resolve) => spawned.stdout.once("readable", () => resolve("ready")));
+			// Wait until buffered bytes actually arrive (ignoring EOF readable events with readableLength === 0) so the
+			// child is confirmed inside writeSync and cannot have exited early before suspend(pid).
+			let onReadable: (() => void) | undefined;
+			const ready = new Promise<"ready">((resolve) => {
+				onReadable = () => {
+					if (spawned.stdout.readableLength > 0) {
+						spawned.stdout.off("readable", onReadable!);
+						resolve("ready");
+					}
+				};
+				spawned.stdout.on("readable", onReadable);
+				onReadable();
+			});
 			const startOutcome = await Promise.race([
 				ready,
 				closed.then((end) => `ended:${end.kind}:${end.detail}` as const),
 				sleep(5_000).then(() => "timeout" as const),
 			]);
+			if (onReadable !== undefined) spawned.stdout.off("readable", onReadable);
 			assert.equal(startOutcome, "ready", `child did not enter blocking pipe write (${startOutcome})`);
+			assert.ok(spawned.stdout.readableLength > 0, "stdout had no buffered bytes from the blocking write");
 
 			await suspender.suspend(pid);
 			assert.equal(await suspender.isSuspended(pid), true, "a suspended process is reported suspended");
@@ -146,7 +160,7 @@ test.runIf(process.platform === "win32")(
 				child.stdout?.destroy();
 				await closed;
 			}
-			await suspender.close();
+			if (suspender !== undefined) await suspender.close();
 			removeTempDirectory(directory);
 		}
 	},
