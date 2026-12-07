@@ -1,15 +1,20 @@
 /**
  * What clearing old snapshot entries from a JSONL store reports when it can't run or finds nothing to replace: without
  * the native session locks neither a session's clearing nor a background pass touches a file, and a pass whose only
- * file merely names the old entry type reports itself done once it has read it.
+ * file merely names the old entry type reports itself done once it has read it. A file it rewrites loses the index
+ * kept beside it, and a background pass rewrites a file under that file's own lock, not the one creating a session
+ * takes.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, test } from "vitest";
 import type { SessionEntry } from "../../packages/coding-agent/src/core/session-manager-types.js";
-import { setNativeSessionLocksForTesting } from "../../packages/coding-agent/src/core/storage/session/jsonl-session-lock.js";
+import {
+	loadNativeSessionLocks,
+	setNativeSessionLocksForTesting,
+} from "../../packages/coding-agent/src/core/storage/session/jsonl-session-lock.js";
 import { JsonlSessionStore } from "../../packages/coding-agent/src/core/storage/session/jsonl-session-store.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -84,5 +89,66 @@ describe("a background pass over a JSONL store", () => {
 		const later = await store.sweepLegacyBackground({ nowMs: t0 + DAY_MS, lookIntervalMs: 0 });
 		assert.deepEqual([later.tombstonedEntries, later.sessionsTouched, later.done], [0, 0, true]);
 		assert.deepEqual(files(directory), before);
+	});
+
+	test("rewrites a quiet file under that file's lock, not the lock creating a session takes", async () => {
+		const { store } = await openStore();
+		await store.create({ id: "s", version: 4, createdAt: at, cwd: "/repo" }, entries(true, "hello"));
+		const t0 = Date.now();
+		await store.sweepLegacyBackground({ nowMs: t0, lookIntervalMs: 0 });
+		const native = loadNativeSessionLocks();
+		assert.ok(native, "the native session locks");
+		const locked: string[] = [];
+		setNativeSessionLocksForTesting({
+			...native,
+			tryAdvisoryLockAsync: (path, waitMs) => {
+				locked.push(path);
+				return native.tryAdvisoryLockAsync(path, waitMs);
+			},
+		});
+
+		const pass = await store.sweepLegacyBackground({ nowMs: t0 + DAY_MS, lookIntervalMs: 0 });
+		assert.equal(pass.tombstonedEntries, 1);
+		assert.ok(
+			locked.some((path) => /\.stripe\.\d+$/u.test(path)),
+			`the file's own lock was taken: ${locked.join(", ")}`,
+		);
+		assert.deepEqual(
+			locked.filter((path) => path.endsWith(".create")),
+			[],
+			"a session can be created while the pass rewrites a file",
+		);
+	});
+});
+
+describe("clearing a JSONL session's old snapshot entries", () => {
+	/** The session file in `directory`, with an index beside it as the store keeps one for a large file. */
+	function sessionFileWithIndex(directory: string): { readonly file: string; readonly index: string } {
+		const [name] = readdirSync(directory).filter((entry) => entry.endsWith(".jsonl"));
+		assert.ok(name, "the session file");
+		const file = join(directory, name);
+		const index = `${file}.idx`;
+		if (!existsSync(index)) writeFileSync(index, "{}");
+		return { file, index };
+	}
+
+	test("removes the index kept beside the file it rewrote", async () => {
+		const { directory, store } = await openStore();
+		await store.create({ id: "s", version: 4, createdAt: at, cwd: "/repo" }, entries(true, "hello"));
+		const { index } = sessionFileWithIndex(directory);
+
+		assert.equal((await store.sweepLegacySession("s")).tombstonedEntries, 1);
+		assert.equal(existsSync(index), false);
+	});
+
+	test("in a background pass, removes the index kept beside the file it rewrote", async () => {
+		const { directory, store } = await openStore();
+		await store.create({ id: "s", version: 4, createdAt: at, cwd: "/repo" }, entries(true, "hello"));
+		const t0 = Date.now();
+		await store.sweepLegacyBackground({ nowMs: t0, lookIntervalMs: 0 });
+		const { index } = sessionFileWithIndex(directory);
+
+		assert.equal((await store.sweepLegacyBackground({ nowMs: t0 + DAY_MS, lookIntervalMs: 0 })).tombstonedEntries, 1);
+		assert.equal(existsSync(index), false);
 	});
 });
