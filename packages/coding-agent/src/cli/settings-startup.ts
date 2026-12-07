@@ -3,6 +3,7 @@ import { isDecisionConfigError } from "../core/decision/errors.js";
 import { SESSION_ALREADY_OPEN_EXIT_CODE, SessionAlreadyOpenError } from "../core/session-manager-errors.js";
 import { SessionConflictError } from "../core/storage/session/errors.js";
 import { isRpcTransportFailure } from "../modes/rpc/rpc-transport-error.ts";
+import { stateFolderRefusalMessage } from "./state-folder-refusal.ts";
 
 function isStorageConfigErrorLike(error: unknown): error is Error {
 	return error instanceof Error && error.name === "StorageConfigError";
@@ -17,6 +18,20 @@ const PROCESS_IO: StartupFailureIo = {
 	error: (text) => console.error(text),
 	exit: (code) => process.exit(code),
 };
+
+/**
+ * Handles a failed CLI or RPC startup: a file or folder of Atomic's state the account may not write, such as an
+ * unwritable `~/.atomic`, ends it with status 1 and a message naming it and the command that fixes it, instead of the
+ * runtime's stack trace; every other failure goes to {@link exitOnDecisionConfigError}.
+ */
+export async function exitOnStartupFailure(error: unknown, io: StartupFailureIo = PROCESS_IO): Promise<never> {
+	const refused = await stateFolderRefusalMessage(error);
+	if (refused !== undefined) {
+		io.error(chalk.red(refused));
+		return io.exit(1);
+	}
+	return exitOnDecisionConfigError(error, io);
+}
 
 /** What a run ended by another process's write to its session reports (#5135). */
 export function sessionConflictMessage(error: SessionConflictError): string {

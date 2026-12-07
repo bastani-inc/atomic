@@ -1,0 +1,113 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, it } from "vitest";
+import { exitOnStartupFailure, type StartupFailureIo } from "../src/cli/settings-startup.js";
+
+class Exited extends Error {
+	constructor(readonly code: number) {
+		super(`exited with ${code}`);
+	}
+}
+
+/** What a failed startup prints and the status it exits with. */
+async function startupFailure(error: unknown): Promise<{ printed: string[]; code: number }> {
+	const printed: string[] = [];
+	const io: StartupFailureIo = {
+		error: (text) => printed.push(text),
+		exit: (code) => {
+			throw new Exited(code);
+		},
+	};
+	try {
+		await exitOnStartupFailure(error, io);
+	} catch (exited) {
+		if (!(exited instanceof Exited)) throw exited;
+		return { printed, code: exited.code };
+	}
+	assert.fail("the startup failure did not exit");
+}
+
+/** The error the operating system gives for creating `path`, run the way Atomic's startup creates its folders. */
+function mkdirFailure(path: string): NodeJS.ErrnoException | undefined {
+	try {
+		mkdirSync(path, { recursive: true });
+		return undefined;
+	} catch (error) {
+		return error as NodeJS.ErrnoException;
+	}
+}
+
+/** Everything after "run: " on the printed line: the command the person is told to run. */
+function fixCommand(printed: readonly string[]): string {
+	const line = printed.join("\n");
+	const command = /To fix it, run: (.+)$/m.exec(line)?.[1];
+	assert.ok(command, `no command to run in ${JSON.stringify(line)}`);
+	return command;
+}
+
+// The operating system refuses these folders only to an account without root's rights, and only on POSIX file modes.
+describe.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+	"a startup that can't create Atomic's state folder",
+	() => {
+		let home: string;
+		let atomicHome: string;
+
+		beforeEach(() => {
+			// A space and an apostrophe, so the printed command must quote the folder to work.
+			home = mkdtempSync(join(tmpdir(), "atomic home it's "));
+			atomicHome = join(home, ".atomic");
+			mkdirSync(atomicHome);
+			chmodSync(atomicHome, 0o555);
+		});
+
+		afterEach(() => {
+			chmodSync(atomicHome, 0o755);
+			rmSync(home, { recursive: true, force: true });
+		});
+
+		it("prints the folder, the reason and a command that fixes it, then exits with status 1", async () => {
+			const agentDir = join(atomicHome, "agent");
+			const refusal = mkdirFailure(agentDir);
+			assert.equal(refusal?.code, "EACCES");
+
+			const { printed, code } = await startupFailure(refusal);
+
+			assert.equal(code, 1);
+			const text = printed.join("\n");
+			assert.ok(text.includes(`Atomic can't create ${agentDir}: permission denied`), text);
+			assert.ok(text.includes(atomicHome), text);
+			assert.doesNotMatch(text, /\n\s+at /, "the message carries a stack trace");
+			execFileSync("sh", ["-c", fixCommand(printed)]);
+			assert.equal(mkdirFailure(agentDir), undefined);
+		});
+
+		it("reads the folder through the storage layer's wrapper around the same refusal", async () => {
+			const workflows = join(atomicHome, "workflows");
+			const refusal = mkdirFailure(workflows);
+			assert.equal(refusal?.code, "EACCES");
+			const storage = Object.assign(
+				new Error(`Storage unavailable: node-sqlite at ${join(workflows, "journal.sqlite")}: ${refusal?.message}`, {
+					cause: refusal,
+				}),
+				{ name: "StorageUnavailableError" },
+			);
+
+			const { printed, code } = await startupFailure(storage);
+
+			assert.equal(code, 1);
+			assert.ok(printed.join("\n").includes(`Atomic can't create ${workflows}: permission denied`));
+			execFileSync("sh", ["-c", fixCommand(printed)]);
+			assert.equal(mkdirFailure(workflows), undefined);
+		});
+	},
+);
+
+describe("other startup failures", () => {
+	it("still rethrows an error that isn't a refused file or folder", async () => {
+		const unexpected = new Error("something else");
+		await assert.rejects(startupFailure(unexpected), unexpected);
+	});
+});
