@@ -402,6 +402,12 @@ function isAzureIncompatibleBlockListError(error: unknown): boolean {
 	return code === "InvalidBlobOrBlock" || code === "InvalidBlockId";
 }
 
+function trimTrailingSlashes(value: string): string {
+	let end = value.length;
+	while (end > 0 && value.charCodeAt(end - 1) === 0x2f) end -= 1;
+	return end === value.length ? value : value.slice(0, end);
+}
+
 export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 	readonly storageType = "azure" as const;
 	readonly url: string;
@@ -466,7 +472,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		}
 
 		// Only explicit options.azure.endpoint (or matching connection-string BlobEndpoint) overrides the URL endpoint.
-		const resolvedEndpoint = (explicitEndpoint || connEndpoint || parsed.endpoint).replace(/\/+$/u, "");
+		const resolvedEndpoint = trimTrailingSlashes(explicitEndpoint || connEndpoint || parsed.endpoint);
 		const proxy = resolveSnapshotProxy(resolvedEndpoint, { proxyUrl: options.proxyUrl, env });
 
 		this.authState = {
