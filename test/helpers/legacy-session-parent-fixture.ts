@@ -11,16 +11,20 @@ import {
 } from "../../packages/coding-agent/src/core/storage/session/sql-session-store.js";
 import { type ForkKind, sessionHeader, type Worlds } from "./lazy-fork-worlds.js";
 
-/** Seed rows an older writer could leave. The actual snapshot-index insert triggers still handle each raw row. */
+/**
+ * Seed rows an older writer could leave. The actual snapshot-index insert triggers still handle each raw row. With
+ * `ranges`, rows a donor stores one after another, at seqs one after another here too, share one fork segment, as a
+ * fork's segments name a run of rows; otherwise each shared row has a segment of its own.
+ */
 export async function seedLegacyHistory(
 	database: SqliteDatabase,
 	prefix: string,
 	store: SqlSessionStore,
 	id: string,
 	entries: readonly SessionEntry[],
-	options: { after?: number; donor?: string; shared?: boolean } = {},
+	options: { after?: number; donor?: string; shared?: boolean; ranges?: boolean } = {},
 ): Promise<void> {
-	const { after = 0, donor, shared = true } = options;
+	const { after = 0, donor, shared = true, ranges = false } = options;
 	if (after === 0) await store.create(sessionHeader(id), []);
 	const tables = renderStorageIdentifiers("sessions", SESSION_TABLES, prefix);
 	const { forkSegments, forkLineage } = sessionForkTables(prefix);
@@ -57,21 +61,22 @@ export async function seedLegacyHistory(
 				crypto.randomUUID(),
 			);
 		}
-		let segments = 0;
+		const segments: { source: string; from: number; to: number; base: number }[] = [];
 		for (const [index, entry] of entries.entries()) {
 			const seq = after + index + 1;
 			const body = JSON.stringify(entry);
 			const from = held.find((row) => row.body === body);
 			if (from !== undefined) {
-				await tx.run(
-					`INSERT INTO ${forkSegments} (session_id, idx, source_id, from_seq, to_seq, base_seq) VALUES (?, ?, ?, ?, ?, ?)`,
-					id,
-					segments++,
-					from.source,
-					from.seq,
-					from.seq,
-					seq - 1,
-				);
+				const last = segments.at(-1);
+				if (
+					ranges &&
+					last !== undefined &&
+					last.source === from.source &&
+					last.to + 1 === from.seq &&
+					last.base + last.to - last.from + 2 === seq
+				)
+					last.to = from.seq;
+				else segments.push({ source: from.source, from: from.seq, to: from.seq, base: seq - 1 });
 			} else {
 				await tx.run(
 					`INSERT INTO ${tables.entries} (session_id, seq, entry_id, entry_json, chunks) VALUES (?, ?, ?, ?, 0)`,
@@ -82,6 +87,23 @@ export async function seedLegacyHistory(
 				);
 			}
 		}
+		const existing =
+			segments.length === 0
+				? undefined
+				: await tx.get<SqliteRow & { n: number }>(
+						`SELECT count(*) AS n FROM ${forkSegments} WHERE session_id = ?`,
+						id,
+					);
+		for (const [index, segment] of segments.entries())
+			await tx.run(
+				`INSERT INTO ${forkSegments} (session_id, idx, source_id, from_seq, to_seq, base_seq) VALUES (?, ?, ?, ?, ?, ?)`,
+				id,
+				Number(existing?.n ?? 0) + index,
+				segment.source,
+				segment.from,
+				segment.to,
+				segment.base,
+			);
 		if (forked) await sessionEntryLinks(prefix, dialectOf(database), forkSegments).settle(tx, id, after + 1, []);
 		await tx.run(
 			`UPDATE ${tables.sessions} SET last_seq = ?, summary_state = ?, revision = ? WHERE id = ?`,
