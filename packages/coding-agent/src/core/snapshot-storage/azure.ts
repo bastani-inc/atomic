@@ -35,7 +35,9 @@ import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { type AmbientTokenFailure, AmbientTokenSource, transientTokenFailure } from "./ambient-token.js";
 import { HostCredentialManager } from "./credentials.js";
 import {
+	clockSkewError,
 	describeSnapshotStorageOperation,
+	isClockSkewError,
 	knownRejectionCode,
 	refusalCause,
 	SNAPSHOT_CLOUD_STORAGE_DOCS_URL,
@@ -335,6 +337,17 @@ function isExplicitlyExpiredAzureError(error: unknown): boolean {
 	);
 }
 
+/**
+ * Azure's answer to a request whose date is too far from the server's clock: a 403 `AuthenticationFailed` whose
+ * AuthenticationErrorDetail starts with "Request date header too old". The phrase elsewhere, such as in the string to
+ * sign that a signature refusal echoes, doesn't count.
+ */
+function isClockSkewAzureError(error: unknown): boolean {
+	const err = error as AzureHttpError | undefined;
+	if (err?.statusCode !== 403 || err.errorCode !== "AuthenticationFailed") return false;
+	return /^request date header too old(?::|$)/iu.test((azureAuthDetails.get(err) ?? "").trim());
+}
+
 /** Azure's answer to a SAS whose signature or fields are wrong, as opposed to an expired one. */
 function isInvalidSasAzureError(error: unknown): boolean {
 	const err = error as AzureHttpError | undefined;
@@ -347,6 +360,8 @@ function isExpiredAuthAzureError(error: unknown, credManager?: HostCredentialMan
 	const err = error as AzureHttpError | undefined;
 	const status = err?.statusCode;
 	if (status !== 401 && status !== 403) return false;
+	// A refusal for this machine's clock is not the credential's: reading the credential again can't help.
+	if (isClockSkewAzureError(error)) return false;
 	if (status === 401) return true;
 	if (isInvalidSasAzureError(error)) return false;
 	if (isExplicitlyExpiredAzureError(error)) return true;
@@ -800,6 +815,18 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 		const code = httpErr?.errorCode ?? "";
 		const rawMsg = error instanceof Error ? error.message : String(error);
 
+		// Azure refuses a request whose x-ms-date is too far from its own clock, whatever the credentials allow.
+		if (isClockSkewAzureError(error)) {
+			return clockSkewError({
+				service: "Azure Blob Storage",
+				storageUrl: this.url,
+				key,
+				operation,
+				statusCode: status,
+				errorCode: code,
+				doing,
+			});
+		}
 		if (this.hostCredentials !== undefined && isInvalidSasAzureError(error)) {
 			return new SnapshotStoreError({
 				code: "credentials-invalid",
@@ -1885,7 +1912,7 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 	 * A refused HEAD answer has no body, so an `AuthenticationFailed` refusal, or one with no code, can't say whether a
 	 * SAS was tampered with, expired, or lacks a permission. One ranged GET of the same blob, sent once and with its body
 	 * released, gets the answer with its body; its error replaces the HEAD's only when it names a credential or storage
-	 * cause, and the caller's cancellation stands. A refusal Azure already named, such as the firewall's
+	 * cause or this machine's clock, and the caller's cancellation stands. A refusal Azure already named, such as the firewall's
 	 * `AuthorizationFailure`, is never probed.
 	 */
 	private async explainHeadRefusal(
@@ -1910,7 +1937,10 @@ export class AzureSnapshotObjectStore implements SnapshotObjectStore {
 				{ headers: { "x-ms-range": "bytes=0-0" }, signal, singleAttempt: true },
 			);
 		} catch (explained) {
-			if (explained instanceof SnapshotStoreError && HEAD_REFUSAL_EXPLAINED_CODES.has(explained.code))
+			if (
+				explained instanceof SnapshotStoreError &&
+				(HEAD_REFUSAL_EXPLAINED_CODES.has(explained.code) || isClockSkewError(explained))
+			)
 				throw explained;
 		}
 		throw error;
