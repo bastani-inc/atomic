@@ -143,6 +143,21 @@ const FENCED_PATHS = {
 			"busy snapshot collection does not queue ahead of session writers, then deletes the orphaned blobs (#6831)",
 	},
 	/**
+	 * `SqlSessionOpenMarkers.put` and `remove` on PostgreSQL: `put` takes the session's open advisory lock shared in the
+	 * same single-statement transaction as its upsert so concurrent opens never wait on one another while an in-place
+	 * tool-output trim taking the exclusive lock either sees the marker or commits first; `remove` deletes one
+	 * `(session_id, token)` row. Both key their local queue by `(table, session_id, token)` so a marker's own put/remove
+	 * keep their order without head-of-line blocking other sessions or other holders.
+	 */
+	"session-open-marker": {
+		fences: [
+			"put: shared session open advisory lock, then single-row upsert on (session_id, token)",
+			"remove: single-row delete on (session_id, token)",
+		],
+		conformance:
+			"concurrent opens share the lock without blocking one another, wait only for an active trim of the same session, and trim sees markers committed before its exclusive lock",
+	},
+	/**
 	 * `SqlRateBuckets.acquire` and `cooldown`: one `UPDATE … RETURNING` (or upsert) of the scope's bucket row, which locks
 	 * no pool row, so it orders after none of them (#4768).
 	 */

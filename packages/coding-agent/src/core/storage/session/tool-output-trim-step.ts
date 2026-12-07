@@ -1,11 +1,13 @@
 import type { SessionEntry } from "../../session-manager-types.ts";
 import { sessionOpenMarkerRuns } from "../../session-open-markers.js";
-import type { SqliteDatabase, SqliteExecutor, SqliteRow } from "../database.js";
+import type { SqliteDatabase, SqliteExecutor, SqliteRow, SqliteTransactionOptions } from "../database.js";
 import { dialectOf, type StorageDialect } from "../dialect.js";
 import { renderStorageIdentifiers } from "../prefix.js";
 import type { StorageCleanupContext, StorageCleanupStep, StorageCleanupStepResult } from "../storage-cleanup.js";
 import { sessionForkTables } from "./fork-schema.js";
+import { inJsonList } from "./json-list.js";
 import { SESSION_SEARCH_TABLES, SqlSessionSearchIndex } from "./session-search-index.js";
+import { postgresSessionOpenExclusiveLock, sessionWriteTransaction } from "./session-transactions.js";
 import { SESSION_PRESENCE_TABLES, SESSION_TABLES, storedEntry } from "./sql-session-store.js";
 import { TRIM_MIN_CHARS, trimToolResultEntry } from "./tool-output-trim.js";
 
@@ -14,6 +16,10 @@ const DAY_MS = 24 * 60 * 60_000;
 const TRIM_BATCH_ENTRIES = 32;
 /** The most bytes of stored entries one transaction reads, so it holds the store's write lock briefly. */
 const TRIM_BATCH_BYTES = 16 * 1024 * 1024;
+/** How long one PostgreSQL trim batch waits for a session's locks, instead of inheriting VACUUM's multi-hour timeout. */
+const TRIM_LOCK_WAIT_MS = 30_000;
+/** How many times a batch retries when new sharing forks appear before its row lock settles. */
+const MAX_READER_RETRIES = 16;
 
 type Tables = ReturnType<typeof tablesOf>;
 /**
@@ -70,9 +76,11 @@ interface SessionTrim {
  * `olderThanDays` days to its first and last part (`trimToolResultEntry`), in place, in every session of the store's
  * that no running session can read. A session counts as in use while it, or any fork that reads its entries, has an
  * open marker whose process runs; each transaction checks that, then trims, so no session that opens meanwhile sees an
- * entry change. A transaction trims a bounded batch of one session's entries: a cleanup stopped at any point leaves
- * every entry whole or trimmed. The transaction that trims a session's entries also drops the session's history search
- * index, which the catch-up builds again from what the session now holds. SQLite stores only.
+ * entry change. On PostgreSQL, each batch locks the session and its sharing forks in strict order (search index,
+ * sessions rows `FOR UPDATE`, exclusive open-marker advisory locks matching `SqlSessionOpenMarkers.put`'s shared lock).
+ * A transaction trims a bounded batch of one session's entries: a cleanup stopped at any point leaves every entry whole
+ * or trimmed. The transaction that trims a session's entries also drops the session's history search index, which the
+ * catch-up builds again from what the session now holds.
  *
  * With `only`, it trims no entry outside it: the entries a dry run counted, by session, so that a trim someone agreed
  * to after a preview never reaches further than that preview. A dry run adds the entries it counts to `counted`.
@@ -85,11 +93,14 @@ export function toolOutputTrimStep(
 	const cutoff = new Date(cutoffMs).toISOString();
 	const totals = async (context: StorageCleanupContext, write: boolean): Promise<StorageCleanupStepResult> => {
 		const { database } = context;
+		const dialect = dialectOf(database);
 		const tables = tablesOf(context.prefix);
+		if (!(await tableExists(database, dialect, tables.sessions)))
+			return { count: 0, bytes: 0, sessions: 0, inUse: 0 };
 		const searchTables = renderStorageIdentifiers("sessions", SESSION_SEARCH_TABLES, context.prefix);
 		const place: TrimPlace = {
 			tables,
-			dialect: dialectOf(database),
+			dialect,
 			expected: new Map(
 				[...(options.only ?? new Map<string, { revision: string }>())].map(([id, { revision }]) => [id, revision]),
 			),
@@ -133,27 +144,34 @@ export function toolOutputTrimStep(
 }
 
 /** Whether `table` exists, read on `executor`, a database or one of its transactions. */
-async function tableExists(executor: SqliteExecutor, table: string): Promise<boolean> {
-	const probe = dialectOf(executor as SqliteDatabase).tableExists(table);
+async function tableExists(executor: SqliteExecutor, dialect: StorageDialect, table: string): Promise<boolean> {
+	const probe = dialect.tableExists(table);
 	return (await executor.get(probe.sql, ...probe.params)) !== undefined;
 }
 
+/** Forks whose segments read entries stored by `sessionId`, sorted by session id. */
+async function readForkReaders(tx: SqliteExecutor, place: TrimPlace, sessionId: string): Promise<string[]> {
+	if (!(await tableExists(tx, place.dialect, place.tables.forkSegments))) return [];
+	const rows = await tx.all<SqliteRow & { session_id: string }>(
+		`SELECT DISTINCT session_id FROM ${place.tables.forkSegments} WHERE source_id = ? AND session_id <> ? ORDER BY session_id`,
+		sessionId,
+		sessionId,
+	);
+	return rows.map((row) => String(row.session_id));
+}
+
 /**
- * Whether session `sessionId`, or a fork that reads its entries, is open in a process that runs. A store without the
- * table of open sessions can't tell, so every session in it counts as in use.
+ * Whether any session in `sessionIds` (the session itself and every fork reading its entries) is open in a process that
+ * runs. A store without the table of open sessions can't tell, so every session in it counts as in use.
  */
-async function readInUse(tx: SqliteExecutor, place: TrimPlace, sessionId: string): Promise<boolean> {
-	const { tables } = place;
+async function readInUse(tx: SqliteExecutor, place: TrimPlace, sessionIds: readonly string[]): Promise<boolean> {
+	const { tables, dialect } = place;
 	// Read in the transaction: a store's open can add these tables, and a fork, at any time.
-	if (!(await tableExists(tx, tables.open))) return true;
-	const forks = await tableExists(tx, tables.forkSegments);
-	const readers = forks
-		? `SELECT ? AS id UNION SELECT session_id FROM ${tables.forkSegments} WHERE source_id = ?`
-		: "SELECT ? AS id";
-	const now = place.dialect.nowMs;
+	if (!(await tableExists(tx, dialect, tables.open))) return true;
+	const now = dialect.nowMs;
 	const markers = await tx.all<SqliteRow & { token: string; pid: number; host: string; age_ms: number }>(
-		`SELECT token, pid, host, ${now} - heartbeat_at AS age_ms FROM ${tables.open} WHERE session_id IN (${readers})`,
-		...(forks ? [sessionId, sessionId] : [sessionId]),
+		`SELECT token, pid, host, ${now} - heartbeat_at AS age_ms FROM ${tables.open} WHERE ${inJsonList(dialect, "session_id")}`,
+		JSON.stringify(sessionIds),
 	);
 	for (const marker of markers) {
 		if (
@@ -169,6 +187,20 @@ async function readInUse(tx: SqliteExecutor, place: TrimPlace, sessionId: string
 	return false;
 }
 
+type RevisionUpdate = readonly [id: string, before: string, next: string];
+
+type BatchOutcome =
+	| { readonly kind: "in-use" }
+	| { readonly kind: "index" }
+	| { readonly kind: "retry-readers"; readonly readers: readonly string[] }
+	| {
+			readonly kind: "done";
+			readonly results: number;
+			readonly bytesFreed: number;
+			readonly throughSeq?: number;
+			readonly revisionUpdates: readonly RevisionUpdate[];
+	  };
+
 /**
  * Trims, or with `write` unset only counts, the tool results of session `sessionId` older than `cutoffMs`, a batch per
  * transaction. A batch whose check finds the session in use trims nothing more of it.
@@ -182,39 +214,110 @@ async function trimSession(
 	only: { readonly revision: string; readonly seqs: ReadonlySet<number> } | undefined,
 	counted: { revision: string; readonly seqs: Set<number> } | undefined,
 ): Promise<SessionTrim> {
+	const isPostgres = place.dialect.name === "postgres";
 	if (!write) {
-		// A preview reads the session in one snapshot, so what it counts belongs to one revision of it.
+		// A preview reads the session in one snapshot (REPEATABLE READ on PostgreSQL), so what it counts belongs to one
+		// revision of it.
 		const done = await database.transaction(
 			async (tx) => {
-				if (await readInUse(tx, place, sessionId)) return undefined;
+				const readers = await readForkReaders(tx, place, sessionId);
+				const affected = [...new Set([sessionId, ...readers])].sort();
+				if (await readInUse(tx, place, affected)) return undefined;
+				const localCounted = counted === undefined ? undefined : { revision: "", seqs: new Set<number>() };
 				let afterSeq = 0;
 				let results = 0;
 				let bytesFreed = 0;
 				for (;;) {
-					const batch = await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, false, undefined, counted);
+					const batch = await trimBatch(
+						tx,
+						place,
+						sessionId,
+						afterSeq,
+						cutoffMs,
+						false,
+						undefined,
+						localCounted,
+						affected,
+					);
 					results += batch.results;
 					bytesFreed += batch.bytesFreed;
-					if (batch.throughSeq === undefined) return { results, bytesFreed };
+					if (batch.throughSeq === undefined) return { results, bytesFreed, counted: localCounted };
 					afterSeq = batch.throughSeq;
 				}
 			},
-			{ readOnly: true },
+			{ readOnly: true, retryTransientFailures: true },
 		);
-		return done === undefined ? { results: 0, bytesFreed: 0, inUse: true } : { ...done, inUse: false };
+		if (done === undefined) return { results: 0, bytesFreed: 0, inUse: true };
+		if (counted !== undefined && done.counted !== undefined) {
+			counted.revision = done.counted.revision;
+			for (const seq of done.counted.seqs) counted.seqs.add(seq);
+		}
+		return { results: done.results, bytesFreed: done.bytesFreed, inUse: false };
 	}
+	let knownReaders: readonly string[] = isPostgres ? await readForkReaders(database, place, sessionId) : [];
+	let readerRetries = 0;
 	let afterSeq = 0;
 	let results = 0;
 	let bytesFreed = 0;
+	const writeOptions: SqliteTransactionOptions = isPostgres
+		? { ...sessionWriteTransaction(place.tables.sessions, sessionId), lockWaitMs: TRIM_LOCK_WAIT_MS }
+		: {};
 	for (;;) {
 		await openSearchIndexIfMade(database, place);
-		const done = await database.transaction(async (tx) => {
-			if (await readInUse(tx, place, sessionId)) return "in use" as const;
-			// An index made since the check above needs opening first: this batch waits for it.
-			if (place.searchIndex === undefined && (await tableExists(tx, place.searchState))) return "index" as const;
-			return await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, true, only, undefined);
-		});
-		if (done === "in use") return { results, bytesFreed, inUse: true };
-		if (done === "index") continue;
+		const done = await database.transaction<BatchOutcome>(async (tx) => {
+			if (!isPostgres) {
+				const readers = await readForkReaders(tx, place, sessionId);
+				const affected = [...new Set([sessionId, ...readers])].sort();
+				if (await readInUse(tx, place, affected)) return { kind: "in-use" };
+				// An index made since the check above needs opening first: this batch waits for it.
+				if (place.searchIndex === undefined && (await tableExists(tx, place.dialect, place.searchState)))
+					return { kind: "index" };
+				const batch = await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, true, only, undefined, affected);
+				return { kind: "done", ...batch };
+			}
+			// PostgreSQL strict lock hierarchy (no cycles with openMarkers.put, replace, delete, createFork, extend):
+			// 1. sessionWriteTransaction (domain sessions:sessionId) taken by begin
+			// 2. searchIndex.writeLock(id) in ascending id order
+			// 3. sessions rows FOR UPDATE in ascending id order (blocks concurrent createFork)
+			// 4. exclusive open-marker advisory locks in ascending id order (serializes with openMarkers.put)
+			const targets = [...new Set([sessionId, ...knownReaders])].sort();
+			const targetSet = new Set(targets);
+			if (place.searchIndex !== undefined) {
+				for (const id of targets) {
+					const lock = place.searchIndex.writeLock(id);
+					if (lock !== undefined) await tx.get(lock.sql, ...lock.params);
+				}
+			}
+			const lockedRows = await tx.all<SqliteRow & { id: string }>(
+				`SELECT id FROM ${place.tables.sessions} WHERE ${inJsonList(place.dialect, "id")} ORDER BY id${place.dialect.lockClause("update")}`,
+				JSON.stringify(targets),
+			);
+			if (!lockedRows.some((row) => String(row.id) === sessionId))
+				return { kind: "done", results: 0, bytesFreed: 0, revisionUpdates: [] };
+			// With sessionId locked FOR UPDATE, no new fork of sessionId can commit before this transaction ends.
+			const readers = await readForkReaders(tx, place, sessionId);
+			if (readers.some((reader) => !targetSet.has(reader))) return { kind: "retry-readers", readers };
+			const affected = [...new Set([sessionId, ...readers])].sort();
+			for (const id of affected) {
+				const lock = postgresSessionOpenExclusiveLock(place.tables.open, id);
+				await tx.get(lock.sql, ...lock.params);
+			}
+			if (await readInUse(tx, place, affected)) return { kind: "in-use" };
+			if (place.searchIndex === undefined && (await tableExists(tx, place.dialect, place.searchState)))
+				return { kind: "index" };
+			const batch = await trimBatch(tx, place, sessionId, afterSeq, cutoffMs, true, only, undefined, affected);
+			return { kind: "done", ...batch };
+		}, writeOptions);
+		if (done.kind === "in-use") return { results, bytesFreed, inUse: true };
+		if (done.kind === "index") continue;
+		if (done.kind === "retry-readers") {
+			knownReaders = done.readers;
+			if (++readerRetries > MAX_READER_RETRIES) return { results, bytesFreed, inUse: true };
+			continue;
+		}
+		for (const [id, before, next] of done.revisionUpdates) {
+			if (place.expected.get(id) === before) place.expected.set(id, next);
+		}
 		results += done.results;
 		bytesFreed += done.bytesFreed;
 		if (done.throughSeq === undefined) return { results, bytesFreed, inUse: false };
@@ -227,7 +330,7 @@ async function trimSession(
  * can't be opened stops the trim: trimming without dropping it would leave it wrong.
  */
 async function openSearchIndexIfMade(database: SqliteDatabase, place: TrimPlace): Promise<void> {
-	if (place.searchIndex !== undefined || !(await tableExists(database, place.searchState))) return;
+	if (place.searchIndex !== undefined || !(await tableExists(database, place.dialect, place.searchState))) return;
 	place.searchIndex = await SqlSessionSearchIndex.open(database, place.tables, place.prefix);
 	if (place.searchIndex === undefined)
 		throw new Error("This store's history search index can't be opened, so nothing more was trimmed.");
@@ -252,11 +355,12 @@ async function trimBatch(
 	write: boolean,
 	only: { readonly revision: string; readonly seqs: ReadonlySet<number> } | undefined,
 	counted: { revision: string; readonly seqs: Set<number> } | undefined,
+	affectedIds: readonly string[],
 ): Promise<{
 	readonly results: number;
 	readonly bytesFreed: number;
 	readonly throughSeq?: number;
-	readonly revision?: string;
+	readonly revisionUpdates: readonly RevisionUpdate[];
 }> {
 	const { tables, dialect } = place;
 	// A trim someone agreed to after a preview reaches only a session that hasn't changed since but by this trim: a
@@ -265,16 +369,21 @@ async function trimBatch(
 		await tx.get<SqliteRow & { revision: string }>(`SELECT revision FROM ${tables.sessions} WHERE id = ?`, sessionId)
 	)?.revision;
 	if (revision === undefined || (only !== undefined && revision !== place.expected.get(sessionId)))
-		return { results: 0, bytesFreed: 0 };
-	if (counted !== undefined) counted.revision = revision;
+		return { results: 0, bytesFreed: 0, revisionUpdates: [] };
+	if (counted !== undefined) {
+		if (counted.revision !== "" && counted.revision !== revision)
+			throw new Error(`Session ${sessionId} changed while previewing tool output to trim.`);
+		counted.revision = revision;
+	}
+	const entryBytes = dialect.textByteLength("entry_json");
 	// An inline entry that can't hold a text long enough to trim, or isn't a tool result, is never read: its UTF-8 bytes
 	// are at least its UTF-16 code units. A message stored in chunks is read whole, since only its JSON says its role.
 	const rows = await tx.all<CandidateRow>(
-		`SELECT seq, chunks, CASE WHEN chunks = 0 THEN length(CAST(entry_json AS BLOB)) ELSE
+		`SELECT seq, chunks, CASE WHEN chunks = 0 THEN ${entryBytes} ELSE
 				(SELECT sum(length(data)) FROM ${tables.entryChunks} c WHERE c.session_id = e.session_id AND c.seq = e.seq) END AS bytes
 			FROM ${tables.entries} e
 			WHERE session_id = ? AND seq > ? AND ${dialect.jsonText("entry_json", "type")} = 'message' AND (
-				(chunks = 0 AND length(CAST(entry_json AS BLOB)) > ? AND ${dialect.jsonText("entry_json", "message", "role")} = 'toolResult')
+				(chunks = 0 AND ${entryBytes} > ? AND ${dialect.jsonText("entry_json", "message", "role")} = 'toolResult')
 				OR chunks > 0)
 			ORDER BY seq LIMIT ?`,
 		sessionId,
@@ -308,33 +417,26 @@ async function trimBatch(
 		if (write) await writeEntry(tx, tables, sessionId, seq, stored);
 	}
 	if (!write || results === 0)
-		return { results, bytesFreed, ...(full && throughSeq !== undefined ? { throughSeq } : {}) };
+		return { results, bytesFreed, revisionUpdates: [], ...(full && throughSeq !== undefined ? { throughSeq } : {}) };
 	// The trimmed text is new text. The session, and every fork that reads its entries, gets a new revision, as any
 	// write gives it: an indexer that read their entries before this trim names the old revision when it writes, and is
 	// refused. Their history search index goes too, in the same transaction, so searches read them until the catch-up
 	// indexes them again, and find what they now hold.
-	const readers = (await tableExists(tx, tables.forkSegments))
-		? await tx.all<SqliteRow & { session_id: string }>(
-				`SELECT DISTINCT session_id FROM ${tables.forkSegments} WHERE source_id = ? AND session_id <> ?`,
-				sessionId,
-				sessionId,
-			)
-		: [];
-	const written = newRevision();
-	for (const id of [sessionId, ...readers.map((row) => row.session_id)]) {
+	const revisionUpdates: RevisionUpdate[] = [];
+	for (const id of affectedIds) {
 		await place.searchIndex?.forget(tx, id);
-		const next = id === sessionId ? written : newRevision();
+		const next = newRevision();
 		const before = (
 			await tx.get<SqliteRow & { revision: string }>(`SELECT revision FROM ${tables.sessions} WHERE id = ?`, id)
 		)?.revision;
 		await tx.run(`UPDATE ${tables.sessions} SET revision = ? WHERE id = ?`, next, id);
-		// A session this trim expected to find as it was: it still is, but for this write.
-		if (before !== undefined && place.expected.get(id) === before) place.expected.set(id, next);
+		// Record revision changes to apply only after commit (retries never observe uncommitted updates).
+		if (before !== undefined) revisionUpdates.push([id, before, next]);
 	}
 	return {
 		results,
 		bytesFreed,
-		revision: written,
+		revisionUpdates,
 		...(full && throughSeq !== undefined ? { throughSeq } : {}),
 	};
 }

@@ -171,7 +171,7 @@ Options:
   --trim-tool-output <days>
                         cleanup: also shorten tool results older than <days> days to their first and last
                         part; skips sessions in use and anything a live fork reads; can't be undone.
-                        SQLite stores only. Asks first on a terminal; elsewhere it needs --yes.
+                        SQLite and PostgreSQL stores. Asks first on a terminal; elsewhere it needs --yes.
   --yes                 cleanup --trim-tool-output: trim without asking
   --storage <json>      export, import, index, cleanup: use this storage instead of the one selected
                         here, given in the form of the \`storage\` setting, for example
@@ -1089,9 +1089,11 @@ async function cleanUpSessionStorage(
 	}
 	const trimDays = command.trimToolOutputDays;
 	const sqlite = !("load" in selection) && selection.kind === "sqlite" && selection.path !== ":memory:";
-	if (trimDays !== undefined && !sqlite) {
+	const postgres =
+		!("load" in selection) && selection.kind === "adapter" && selection.module === POSTGRES_ADAPTER_PACKAGE;
+	if (trimDays !== undefined && !sqlite && !postgres) {
 		output.diagnostic(
-			`--trim-tool-output works on a SQLite session store; sessions here use ${"load" in selection ? "a session store a program supplies" : describeStorageSelection(selection)}. Nothing changed.`,
+			`--trim-tool-output works on a SQLite or PostgreSQL session store; sessions here use ${"load" in selection ? "a session store a program supplies" : describeStorageSelection(selection)}. Nothing changed.`,
 		);
 		return output.finish(STORAGE_CLEANUP_EXIT_CODES.refused, { kind: "refused" });
 	}
@@ -1103,58 +1105,29 @@ async function cleanUpSessionStorage(
 	}
 	const storage = describeStorageSelection(selection);
 	if (selection.kind === "adapter" && selection.module === POSTGRES_ADAPTER_PACKAGE)
-		return await cleanUpPostgresSessions(selection, options, output);
+		return await cleanUpPostgresSessions(selection, command, options, output);
 	if (selection.kind !== "sqlite" || selection.path === ":memory:") {
 		output.report(`Sessions here use ${storage}, which keeps no free space to return; there is nothing to clean up.`);
 		return output.finish(STORAGE_CLEANUP_EXIT_CODES.done, { storage, kind: "nothing" });
 	}
 	const path = resolve(options.cwd, selection.path);
 	const { cleanUpSqliteStore, STORAGE_CLEANUP_STEPS } = await import("../core/storage/storage-cleanup.js");
-	let steps: readonly StorageCleanupStep[] | undefined;
-	if (trimDays !== undefined) {
-		const { toolOutputTrimStep } = await import("../core/storage/session/tool-output-trim-step.js");
-		type TrimSelection = import("../core/storage/session/tool-output-trim-step.js").TrimSelection;
-		const now = Date.now();
-		steps = [...STORAGE_CLEANUP_STEPS, toolOutputTrimStep(trimDays, { now })];
-		if (!command.dryRun && !command.yes) {
-			const confirm =
-				options.confirm ??
-				(process.stdin.isTTY && process.stdout.isTTY && !command.json
-					? async (question: string) => (await import("./snapshots-command.js")).confirmOnTerminal(question)
-					: undefined);
-			if (confirm === undefined) {
-				output.diagnostic(
-					`"${APP_NAME} storage cleanup --trim-tool-output" can't be undone and there is no terminal to confirm it on: run it with --dry-run to see what it trims, then with --yes. Nothing changed.`,
-				);
-				return output.finish(STORAGE_CLEANUP_EXIT_CODES.usage, { kind: "usage" });
-			}
-			// What the question covers: the trim then reaches no entry the preview didn't count.
-			const previewed: TrimSelection = new Map();
-			const planned = await cleanUpSqliteStore(path, {
-				dryRun: true,
-				steps: [toolOutputTrimStep(trimDays, { now, counted: previewed })],
-				...(selection.prefix === undefined ? {} : { prefix: selection.prefix }),
-			});
-			const [report] = planned.steps;
-			if (report === undefined || report.count === 0) {
-				output.report(
-					`No tool result older than ${trimDays} ${trimDays === 1 ? "day" : "days"} is long enough to trim.`,
-				);
-				steps = undefined;
-			} else {
-				output.report(trimLine(report, true));
-				if (
-					!(await confirm(
-						`Trim ${report.count.toLocaleString("en-US")} tool ${report.count === 1 ? "result" : "results"}? This can't be undone.`,
-					))
-				) {
-					output.diagnostic("Nothing changed.");
-					return output.finish(STORAGE_CLEANUP_EXIT_CODES.failed, { kind: "declined" });
-				}
-				steps = [...STORAGE_CLEANUP_STEPS, toolOutputTrimStep(trimDays, { now, only: previewed })];
-			}
-		}
-	}
+	const resolved = await resolveTrimSteps(
+		command,
+		options,
+		output,
+		STORAGE_CLEANUP_STEPS,
+		async (step) =>
+			(
+				await cleanUpSqliteStore(path, {
+					dryRun: true,
+					steps: [step],
+					...(selection.prefix === undefined ? {} : { prefix: selection.prefix }),
+				})
+			).steps,
+	);
+	if (resolved.kind === "exit") return resolved.code;
+	const { steps } = resolved;
 	let heartbeat: ReturnType<typeof setInterval> | undefined;
 	let lastProgress = Date.now();
 	let result: Awaited<ReturnType<typeof cleanUpSqliteStore>>;
@@ -1334,14 +1307,87 @@ export function describeSqliteCleanup(
 	return { report, diagnostics, exitCode: STORAGE_CLEANUP_EXIT_CODES.done, json: cleaned };
 }
 
-/** `storage cleanup` on PostgreSQL: plain VACUUM of Atomic's tables, never VACUUM FULL. */
+/** The confirmation prompt for `--trim-tool-output`, or undefined where there is no terminal to ask on. */
+function trimConfirmation(
+	command: Extract<StorageCommand, { kind: "cleanup" }>,
+	options: StorageCommandOptions,
+): ((question: string) => Promise<boolean>) | undefined {
+	return (
+		options.confirm ??
+		(process.stdin.isTTY && process.stdout.isTTY && !command.json
+			? async (question: string) => (await import("./snapshots-command.js")).confirmOnTerminal(question)
+			: undefined)
+	);
+}
+
+/**
+ * Resolves the cleanup steps for `--trim-tool-output`, running the pinned preview and terminal confirmation when needed
+ * before returning the steps to execute or an early exit code.
+ */
+async function resolveTrimSteps(
+	command: Extract<StorageCommand, { kind: "cleanup" }>,
+	options: StorageCommandOptions,
+	output: CleanupOutput,
+	baseSteps: readonly StorageCleanupStep[],
+	preview: (step: StorageCleanupStep) => Promise<readonly StorageCleanupStepReport[]>,
+): Promise<
+	| { readonly kind: "run"; readonly steps?: readonly StorageCleanupStep[] }
+	| { readonly kind: "exit"; readonly code: number }
+> {
+	const trimDays = command.trimToolOutputDays;
+	if (trimDays === undefined) return { kind: "run" };
+	const { toolOutputTrimStep } = await import("../core/storage/session/tool-output-trim-step.js");
+	type TrimSelection = import("../core/storage/session/tool-output-trim-step.js").TrimSelection;
+	const now = Date.now();
+	if (command.dryRun || command.yes)
+		return { kind: "run", steps: [...baseSteps, toolOutputTrimStep(trimDays, { now })] };
+	const confirm = trimConfirmation(command, options);
+	if (confirm === undefined) {
+		output.diagnostic(
+			`"${APP_NAME} storage cleanup --trim-tool-output" can't be undone and there is no terminal to confirm it on: run it with --dry-run to see what it trims, then with --yes. Nothing changed.`,
+		);
+		return { kind: "exit", code: output.finish(STORAGE_CLEANUP_EXIT_CODES.usage, { kind: "usage" }) };
+	}
+	// What the question covers: the trim then reaches no entry the preview didn't count.
+	const previewed: TrimSelection = new Map();
+	const [report] = await preview(toolOutputTrimStep(trimDays, { now, counted: previewed }));
+	if (report === undefined || report.count === 0) {
+		output.report(`No tool result older than ${trimDays} ${trimDays === 1 ? "day" : "days"} is long enough to trim.`);
+		return { kind: "run" };
+	}
+	output.report(trimLine(report, true));
+	if (
+		!(await confirm(
+			`Trim ${report.count.toLocaleString("en-US")} tool ${report.count === 1 ? "result" : "results"}? This can't be undone.`,
+		))
+	) {
+		output.diagnostic("Nothing changed.");
+		return { kind: "exit", code: output.finish(STORAGE_CLEANUP_EXIT_CODES.failed, { kind: "declined" }) };
+	}
+	return { kind: "run", steps: [...baseSteps, toolOutputTrimStep(trimDays, { now, only: previewed })] };
+}
+
+/** `storage cleanup` on PostgreSQL: optional tool-output trim, then plain VACUUM of Atomic's tables, never VACUUM FULL. */
 async function cleanUpPostgresSessions(
 	selection: AdapterSelection,
+	command: Extract<StorageCommand, { kind: "cleanup" }>,
 	options: StorageCommandOptions,
 	output: CleanupOutput,
 ): Promise<number> {
-	const { cleanUpPostgresStore } = await import("../core/storage/storage-cleanup.js");
 	const { dryRun } = output;
+	// Refuse missing confirmation before connecting to the server, matching SQLite's usage-error boundary.
+	if (
+		command.trimToolOutputDays !== undefined &&
+		!dryRun &&
+		!command.yes &&
+		trimConfirmation(command, options) === undefined
+	) {
+		output.diagnostic(
+			`"${APP_NAME} storage cleanup --trim-tool-output" can't be undone and there is no terminal to confirm it on: run it with --dry-run to see what it trims, then with --yes. Nothing changed.`,
+		);
+		return output.finish(STORAGE_CLEANUP_EXIT_CODES.usage, { kind: "usage" });
+	}
+	const { cleanUpPostgresStore, STORAGE_CLEANUP_STEPS } = await import("../core/storage/storage-cleanup.js");
 	// One VACUUM of a large table can run for a long time; the cleanup waits for it.
 	const opened = await openAdapterSelectionDatabase(
 		dryRun
@@ -1351,8 +1397,24 @@ async function cleanUpPostgresSessions(
 	);
 	let result: Awaited<ReturnType<typeof cleanUpPostgresStore>>;
 	try {
+		const resolved = await resolveTrimSteps(
+			command,
+			options,
+			output,
+			STORAGE_CLEANUP_STEPS,
+			async (step) =>
+				(
+					await cleanUpPostgresStore(opened, {
+						dryRun: true,
+						steps: [step],
+						...(selection.prefix === undefined ? {} : { prefix: selection.prefix }),
+					})
+				).steps,
+		);
+		if (resolved.kind === "exit") return resolved.code;
 		result = await cleanUpPostgresStore(opened, {
 			dryRun,
+			...(resolved.steps === undefined ? {} : { steps: resolved.steps }),
 			...(selection.prefix === undefined ? {} : { prefix: selection.prefix }),
 		});
 	} finally {
@@ -1368,7 +1430,12 @@ export function describePostgresCleanup(result: PostgresCleanup, storage: string
 	const report = stepLines(result.steps, dryRun);
 	if (result.tables.length === 0) {
 		report.push(`${storage} holds no ${APP_NAME} tables yet; there is nothing to clean up.`);
-		return { report, diagnostics: [], exitCode: STORAGE_CLEANUP_EXIT_CODES.done, json: { storage, kind: "nothing" } };
+		return {
+			report,
+			diagnostics: [],
+			exitCode: STORAGE_CLEANUP_EXIT_CODES.done,
+			json: { storage, kind: "nothing", ...trimmedToolOutputJson(result.steps) },
+		};
 	}
 	const vacuumed = result.tables.filter((table) => table.mayVacuum);
 	const skipped = result.tables.filter((table) => !table.mayVacuum);
@@ -1397,6 +1464,7 @@ export function describePostgresCleanup(result: PostgresCleanup, storage: string
 			kind: dryRun ? "planned" : "cleaned",
 			method: "vacuum",
 			...result,
+			...trimmedToolOutputJson(result.steps),
 			deadBytes,
 			...(dryRun ? {} : { freedBytes: freed }),
 		},

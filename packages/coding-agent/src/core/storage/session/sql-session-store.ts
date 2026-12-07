@@ -23,6 +23,7 @@ import type {
 } from "../database.js";
 import { dialectOf, postgresJsonb, type StorageDialect } from "../dialect.js";
 import { SessionBlobError, StorageError, StorageInvalidTextError, StorageSchemaVersionError } from "../errors.js";
+import { fencedPath } from "../fenced-paths.js";
 import * as migrations from "../migrations.js";
 import { ensureStorageSchema, withShortSchemaLockWaits } from "../migrations.js";
 import { renderStorageIdentifiers, storageMigrationTable, validateStoragePrefix } from "../prefix.js";
@@ -156,7 +157,11 @@ import {
 	type SessionSummaryState,
 	type SessionSummaryText,
 } from "./session-summary.js";
-import { sessionWriteTransaction } from "./session-transactions.js";
+import {
+	POSTGRES_SCOPED_LOCK_KEY_SQL,
+	sessionOpenLockDomain,
+	sessionWriteTransaction,
+} from "./session-transactions.js";
 import { sharedHistorySwitchHost } from "./shared-history-switch.js";
 import { snapshotEpochFunctionPrelude, snapshotReferenceTransaction } from "./snapshot-epoch.js";
 import { noteSnapshotGeneration, registerArchiveLoad } from "./snapshot-generation.ts";
@@ -8382,7 +8387,48 @@ class SqlSessionOpenMarkers implements SessionOpenMarkerStore {
 	async put(sessionId: string, marker: SessionOpenMarker): Promise<void> {
 		this.assertOpen();
 		// The database's clock, not this host's: hosts whose clocks differ read the same heartbeat age.
-		const now = dialectOf(this.database).nowMs;
+		const dialect = dialectOf(this.database);
+		const now = dialect.nowMs;
+		if (dialect.name === "postgres") {
+			// Take the session's open advisory lock shared in one pipelined transaction: concurrent opens never block
+			// one another locally or on the server, while an in-place tool-output trim taking it exclusively either sees
+			// this marker or commits first.
+			const domain = sessionOpenLockDomain(this.table, sessionId);
+			const statement: SqliteStatement = {
+				sql: `WITH gate AS MATERIALIZED (
+					SELECT pg_catalog.pg_advisory_xact_lock_shared(${POSTGRES_SCOPED_LOCK_KEY_SQL}) IS NULL AS locked
+				)
+				INSERT INTO ${this.table} (session_id, token, pid, host, heartbeat_at, schema_version, build)
+				SELECT CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS BIGINT), CAST(? AS TEXT), ${now}, CAST(? AS BIGINT), CAST(? AS TEXT) FROM gate
+				ON CONFLICT(session_id, token) DO UPDATE SET pid = excluded.pid, host = excluded.host,
+				heartbeat_at = excluded.heartbeat_at, schema_version = excluded.schema_version, build = excluded.build`,
+				params: [
+					domain,
+					sessionId,
+					marker.token,
+					marker.pid,
+					marker.host,
+					SESSION_SCHEMA_VERSION,
+					marker.build ?? null,
+				],
+			};
+			await this.database.transaction(
+				async (tx) => {
+					await tx.run(statement.sql, ...statement.params);
+				},
+				{
+					retryTransientFailures: true,
+					concurrency: {
+						kind: "fenced",
+						audit: fencedPath("session-open-marker"),
+						queueDomain: `${domain}:${marker.token}`,
+					},
+					leading: [statement],
+					leadingOnly: true,
+				},
+			);
+			return;
+		}
 		await this.database.run(
 			`INSERT INTO ${this.table} (session_id, token, pid, host, heartbeat_at, schema_version, build) VALUES (?, ?, ?, ?, ${now}, ?, ?)
 			 ON CONFLICT(session_id, token) DO UPDATE SET pid = excluded.pid, host = excluded.host,
@@ -8422,6 +8468,29 @@ class SqlSessionOpenMarkers implements SessionOpenMarkerStore {
 
 	async remove(sessionId: string, token: string): Promise<void> {
 		this.assertOpen();
+		if (dialectOf(this.database).name === "postgres") {
+			const domain = sessionOpenLockDomain(this.table, sessionId);
+			const statement: SqliteStatement = {
+				sql: `DELETE FROM ${this.table} WHERE session_id = ? AND token = ?`,
+				params: [sessionId, token],
+			};
+			await this.database.transaction(
+				async (tx) => {
+					await tx.run(statement.sql, ...statement.params);
+				},
+				{
+					retryTransientFailures: true,
+					concurrency: {
+						kind: "fenced",
+						audit: fencedPath("session-open-marker"),
+						queueDomain: `${domain}:${token}`,
+					},
+					leading: [statement],
+					leadingOnly: true,
+				},
+			);
+			return;
+		}
 		await this.database.run(`DELETE FROM ${this.table} WHERE session_id = ? AND token = ?`, sessionId, token);
 	}
 
