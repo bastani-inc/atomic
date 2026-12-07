@@ -675,6 +675,18 @@ export class RemoteCustomMessageComponent extends RemoteRenderer {
 		return rowsFrom(1, this.render(width).length);
 	}
 
+	prepareRowClick(row: number, width: number): (() => boolean | undefined) | null | undefined {
+		const role = this.noticeGroupRole;
+		if (role.kind === "standalone") return undefined;
+		const landedVersion = role.group.version;
+		const landedExpanded = role.group.groupExpanded;
+		return () => {
+			if (this.noticeGroupRole !== role) return undefined;
+			if (role.group.version !== landedVersion || role.group.groupExpanded !== landedExpanded) return undefined;
+			return this.toggleClickAtRow(row, width);
+		};
+	}
+
 	toggleClickAtRow(row: number, _width: number): boolean | undefined {
 		const role = this.noticeGroupRole;
 		if (role.kind === "standalone") return undefined;

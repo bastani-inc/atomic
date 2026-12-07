@@ -82,7 +82,7 @@ export interface ClickExpandableBlock extends Component {
 	 * to the expansion it had. Blocks drawn in place omit it: they are drawn in both states at once instead.
 	 */
 	expandByClick?(expanded: boolean, changed: () => void, width: number, signal?: AbortSignal): void;
-	toggleClickAtRow?(row: number, width: number, signal?: AbortSignal): boolean | undefined;
+	prepareRowClick?(row: number, width: number): (() => boolean | undefined) | null | undefined;
 	rendererClickTargetAtRow?(
 		row: number,
 		width: number,
@@ -262,7 +262,7 @@ export function observeClickExpansion(block: Component, observer: (expanded: boo
  */
 interface ResolvedClickUnit {
 	readonly blocks: () => readonly ClickExpandableBlock[] | undefined;
-	readonly rowToggle?: (width: number, signal?: AbortSignal) => boolean | undefined;
+	readonly rowAction?: () => boolean | undefined;
 }
 
 function isResolvedClickUnit(value: ResolvedClickUnit | ContainerMouseResult): value is ResolvedClickUnit {
@@ -303,13 +303,15 @@ function clickUnitAt(
 		if (!area || hit.row < area.start || hit.row >= area.end) return undefined;
 		const clickedComponent = hit.component;
 		const clickedRow = hit.row;
+		const prepared = clickedComponent.prepareRowClick?.(clickedRow, width);
+		if (prepared === null) return undefined;
 		return {
 			blocks: () => clickUnit(container.children, container.children.indexOf(clickedComponent)),
-			...(clickedComponent.toggleClickAtRow
+			...(prepared !== undefined
 				? {
-						rowToggle: (currentWidth: number, signal?: AbortSignal) => {
+						rowAction: () => {
 							if (!container.children.includes(clickedComponent)) return undefined;
-							const result = clickedComponent.toggleClickAtRow?.(clickedRow, currentWidth, signal);
+							const result = prepared();
 							if (result !== undefined) clickExpansionObservers.get(clickedComponent)?.(result);
 							return result;
 						},
@@ -323,10 +325,9 @@ function clickUnitAt(
 	if (!isResolvedClickUnit(unit)) return unit;
 	return {
 		blocks: () => (container.children.includes(nested) ? unit.blocks() : undefined),
-		...(unit.rowToggle
+		...(unit.rowAction !== undefined
 			? {
-					rowToggle: (currentWidth: number, signal?: AbortSignal) =>
-						container.children.includes(nested) ? unit.rowToggle?.(currentWidth, signal) : undefined,
+					rowAction: () => (container.children.includes(nested) ? unit.rowAction?.() : undefined),
 				}
 			: {}),
 	};
@@ -370,13 +371,13 @@ export function handleTranscriptBlockClick(
 		handled: true,
 		whenSingleClick: () => {
 			if (signal.aborted) return;
-			const width = currentWidth();
-			if (width === undefined) return;
-			const toggled = unit.rowToggle?.(width, signal);
-			if (toggled !== undefined) {
-				onToggled?.(toggled);
+			if (unit.rowAction !== undefined) {
+				const toggled = unit.rowAction();
+				if (toggled !== undefined) onToggled?.(toggled);
 				return;
 			}
+			const width = currentWidth();
+			if (width === undefined) return;
 			const blocks = unit.blocks();
 			if (blocks) toggleClickedBlocks(blocks, width, (expanded) => onToggled?.(expanded), signal);
 		},

@@ -999,6 +999,134 @@ describe("InteractiveMode collapsed burst notice groups", () => {
 		assert.ok(freshClick?.handled);
 		freshClick?.whenSingleClick?.();
 		assert.deepEqual(staleInvoked, ["stale-prepended"]);
+
+		// Deferred single-click pins clicked member identity across row shifts in both main and embedded transcripts
+		const shiftBox = new StartupChatContainer();
+		shiftBox.releaseStartupOutput();
+		const shiftMode = {
+			...makeMode(() => []),
+			chatContainer: shiftBox,
+			toolOutputExpanded: true,
+			session: {
+				extensionRunner: {
+					getMarkdownTransformers: () => [],
+					getMessageRenderer: () => (message: CustomMessage) =>
+						new Text(
+							`shift-row ${(message.details as { message?: { id?: string } } | undefined)?.message?.id ?? ""}`,
+							1,
+							0,
+						),
+					getEntryRenderer: () => undefined,
+				},
+				modelRuntime: { getModel: () => undefined },
+			},
+		};
+		for (const id of ["m0", "m1"]) {
+			shiftMode.addMessageToChat({
+				role: "custom",
+				customType: "intercom_message",
+				display: true,
+				content: id,
+				timestamp: 1,
+				details: { from: { id: "s", name: "peer" }, message: { id, timestamp: 1, content: { text: id } } },
+			});
+		}
+		const shiftLinesBefore = renderLines(shiftBox, 100);
+		const m0ShiftY = shiftLinesBefore.findIndex((line) => line.includes("shift-row m0"));
+		assert.ok(m0ShiftY >= 0, shiftLinesBefore.join("\n"));
+		const deferredMain = shiftBox.handleMouse({
+			type: "click",
+			button: "left",
+			clicks: 1,
+			x: 3,
+			y: m0ShiftY,
+			screenX: 3,
+			screenY: m0ShiftY,
+			width: 100,
+			height: shiftLinesBefore.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		});
+		assert.ok(deferredMain?.whenSingleClick);
+		// Shift member rows during the single-click delay by prepending a new notice + repainting
+		const shiftGroup = shiftBox.children[0] as NoticeGroupComponent;
+		shiftGroup.prependMember(makeStaleItem("inserted").component, makeStaleItem("inserted").summary);
+		renderLines(shiftBox, 100);
+		deferredMain.whenSingleClick();
+		const shiftLinesAfter = renderLines(shiftBox, 100);
+		assert.ok(
+			shiftLinesAfter.some((line) => line.includes("▾ 2 messages")),
+			shiftLinesAfter.join("\n"),
+		);
+		assert.ok(
+			shiftLinesAfter.some((line) => line.includes("stale-inserted")),
+			"inserted member must stay expanded",
+		);
+		assert.ok(
+			shiftLinesAfter.some((line) => line.includes("shift-row m1")),
+			"unclicked m1 must stay expanded",
+		);
+		assert.ok(!shiftLinesAfter.some((line) => line.includes("shift-row m0")), "originally clicked m0 must collapse");
+
+		// Embedded ChatSessionHost deferred single-click pins entry identity across row insertion during delay
+		const shiftHost = new ChatSessionHost({
+			style: themedChatHostStyle(),
+			editorTheme: getEditorTheme(),
+			getChatRenderSettings: () => ({
+				toolOutputExpanded: true,
+				getCustomMessageRenderer: () => (message: CustomMessage) =>
+					new Text(
+						`emb-shift ${(message.details as { message?: { id?: string } } | undefined)?.message?.id ?? ""}`,
+						1,
+						0,
+					),
+			}),
+		});
+		try {
+			for (const id of ["e0", "e1"]) {
+				shiftHost.applyAgentEvent({
+					type: "message_start",
+					message: {
+						role: "custom",
+						customType: "intercom_message",
+						display: true,
+						content: id,
+						timestamp: 1,
+						details: { from: { id: "s", name: "peer" }, message: { id, timestamp: 1, content: { text: id } } },
+					},
+				});
+			}
+			const embBefore = shiftHost.renderBody(100, 20).map((line) => stripTerminalSequences(line));
+			const e1Y = embBefore.findIndex((line) => line.includes("emb-shift e1"));
+			assert.ok(e1Y >= 0, embBefore.join("\n"));
+			const deferredEmb = shiftHost.handleBodyClick({
+				type: "click",
+				button: "left",
+				clicks: 1,
+				x: 3,
+				y: e1Y,
+				screenX: 3,
+				screenY: e1Y,
+				width: 100,
+				height: 20,
+				shift: false,
+				alt: false,
+				ctrl: false,
+			});
+			assert.ok(deferredEmb?.whenSingleClick);
+			shiftHost.prependMessages([{ role: "user", content: "earlier prompt shifting rows", timestamp: 0 }]);
+			shiftHost.renderBody(100, 20);
+			deferredEmb.whenSingleClick();
+			const embAfter = shiftHost.renderBody(100, 20).map((line) => stripTerminalSequences(line));
+			assert.ok(
+				embAfter.some((line) => line.includes("emb-shift e0")),
+				"unclicked e0 must stay expanded",
+			);
+			assert.ok(!embAfter.some((line) => line.includes("emb-shift e1")), "originally clicked e1 must collapse");
+		} finally {
+			shiftHost.dispose();
+		}
 	});
 });
 

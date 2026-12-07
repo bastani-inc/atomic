@@ -934,6 +934,27 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 		const generation = state.expansionGeneration;
 		const target = transcriptEntryName(state, clicked.target);
 		const clickedBodyRow = clicked.bodyRow;
+		const initialNoticeAction =
+			isChatMessageEntry(clicked.target) &&
+			clicked.target.kind === "custom" &&
+			clicked.target.noticeGroupRole &&
+			clicked.target.noticeGroupRole.kind !== "standalone"
+				? (() => {
+						const role = clicked.target.noticeGroupRole;
+						const { group } = role;
+						if (role.kind === "head") {
+							if (!group.groupExpanded)
+								return { kind: "expand-group" as const, collapseEpoch: group.collapseEpoch };
+							if (clickedBodyRow <= 1)
+								return { kind: "collapse-group" as const, collapseEpoch: group.collapseEpoch };
+						}
+						if (!group.groupExpanded) return undefined;
+						const sawExpanded =
+							expandedOverride(state, clicked.target) ??
+							state.getChatRenderSettings?.()?.toolOutputExpanded === true;
+						return { kind: "toggle-member" as const, collapseEpoch: group.collapseEpoch, sawExpanded };
+					})()
+				: undefined;
 		return {
 			handled: true,
 			whenSingleClick: () => {
@@ -952,44 +973,46 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 					entry.noticeGroupRole &&
 					entry.noticeGroupRole.kind !== "standalone"
 				) {
+					if (!initialNoticeAction) return;
 					const role = entry.noticeGroupRole;
 					const { group } = role;
-					if (role.kind === "head") {
-						if (!group.groupExpanded) {
-							group.groupExpanded = true;
-							group.version += 1;
-							const first = state.bodyViewport.firstVisibleRow();
-							if (state.bodyViewport.getScrollFromBottom() === 0 && first !== undefined) {
-								state.bodyViewport.scrollTo(first);
-							}
-							state.requestRender?.();
-							return;
+					if (group.collapseEpoch !== initialNoticeAction.collapseEpoch) return;
+					if (initialNoticeAction.kind === "expand-group") {
+						if (group.groupExpanded) return;
+						group.groupExpanded = true;
+						group.version += 1;
+						const first = state.bodyViewport.firstVisibleRow();
+						if (state.bodyViewport.getScrollFromBottom() === 0 && first !== undefined) {
+							state.bodyViewport.scrollTo(first);
 						}
-						if (clickedBodyRow <= 1) {
-							group.groupExpanded = false;
-							group.collapseEpoch += 1;
-							group.version += 1;
-							for (const candidate of state.transcript) {
-								if (
-									isChatMessageEntry(candidate) &&
-									candidate.kind === "custom" &&
-									candidate.noticeGroupRole &&
-									candidate.noticeGroupRole.kind !== "standalone" &&
-									candidate.noticeGroupRole.group === group
-								) {
-									setExpandedOverride(state, candidate, false);
-									state.entryRevisions.set(candidate, (state.entryRevisions.get(candidate) ?? 0) + 1);
-								}
+						state.requestRender?.();
+						return;
+					}
+					if (initialNoticeAction.kind === "collapse-group") {
+						if (!group.groupExpanded) return;
+						group.groupExpanded = false;
+						group.collapseEpoch += 1;
+						group.version += 1;
+						for (const candidate of state.transcript) {
+							if (
+								isChatMessageEntry(candidate) &&
+								candidate.kind === "custom" &&
+								candidate.noticeGroupRole &&
+								candidate.noticeGroupRole.kind !== "standalone" &&
+								candidate.noticeGroupRole.group === group
+							) {
+								setExpandedOverride(state, candidate, false);
+								state.entryRevisions.set(candidate, (state.entryRevisions.get(candidate) ?? 0) + 1);
 							}
-							state.requestRender?.();
-							return;
 						}
+						state.requestRender?.();
+						return;
 					}
 					if (!group.groupExpanded) return;
-					const nextExpanded = !(
-						expandedOverride(state, entry) ?? state.getChatRenderSettings?.()?.toolOutputExpanded === true
-					);
-					expandEntries([entry], nextExpanded);
+					const currentExpanded =
+						expandedOverride(state, entry) ?? state.getChatRenderSettings?.()?.toolOutputExpanded === true;
+					if (currentExpanded !== initialNoticeAction.sawExpanded) return;
+					expandEntries([entry], !currentExpanded);
 					return;
 				}
 				const width = state.bodyViewport.paintedContentWidth;

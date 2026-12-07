@@ -190,6 +190,19 @@ export class CustomMessageComponent extends Container {
 		return { component: this, row: row + 1, height: height + 1 };
 	}
 
+	prepareRowClick(row: number, width: number): (() => boolean | undefined) | null | undefined {
+		if (this.disposed) return null;
+		const role = this.noticeGroupRole;
+		if (role.kind === "standalone") return undefined;
+		const landedVersion = role.group.version;
+		const landedExpanded = role.group.groupExpanded;
+		return () => {
+			if (this.disposed || this.noticeGroupRole !== role) return undefined;
+			if (role.group.version !== landedVersion || role.group.groupExpanded !== landedExpanded) return undefined;
+			return this.toggleClickAtRow(row, width);
+		};
+	}
+
 	toggleClickAtRow(row: number, _width: number): boolean | undefined {
 		if (this.disposed) return undefined;
 		const role = this.noticeGroupRole;

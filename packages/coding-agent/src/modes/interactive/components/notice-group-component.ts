@@ -157,7 +157,7 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 	clickArea(width: number): RowRange | undefined {
 		if (this.disposed || width < 1) return undefined;
 		if (!this.group.groupExpanded) return rowsFrom(1, 2);
-		if (this.spansWidth !== width || this.spansRevision !== this.renderRevision) return undefined;
+		if (this.spansWidth !== width || this.spansRevision !== this.renderRevision) return rowsFrom(1, 2);
 		return rowsFrom(1, this.paintedRows);
 	}
 
@@ -195,48 +195,74 @@ export class NoticeGroupComponent implements ClickExpandableBlock {
 		});
 	}
 
-	toggleClickAtRow(row: number, width: number): boolean | undefined {
-		if (this.disposed) return undefined;
+	prepareRowClick(row: number, width: number): (() => boolean | undefined) | null {
+		if (this.disposed) return null;
 		if (!this.group.groupExpanded) {
-			this.group.groupExpanded = true;
-			this.expandMode = "compact";
-			this.group.version += 1;
-			this.renderRevision += 1;
-			this.requestRender();
-			return true;
+			return () => {
+				if (this.disposed || this.group.groupExpanded) return undefined;
+				this.group.groupExpanded = true;
+				this.expandMode = "compact";
+				this.group.version += 1;
+				this.renderRevision += 1;
+				this.requestRender();
+				return true;
+			};
 		}
+		const sawCollapseEpoch = this.group.collapseEpoch;
 		if (row <= 1) {
-			this.group.groupExpanded = false;
-			this.expandMode = "compact";
-			this.group.collapseEpoch += 1;
-			this.group.version += 1;
-			for (const member of this.members) {
-				member.expanded = false;
-				if (member.syncedExpanded) {
-					(member.component as ExpandableMember).setExpanded?.(false);
-					member.syncedExpanded = false;
+			return () => {
+				if (this.disposed || !this.group.groupExpanded || this.group.collapseEpoch !== sawCollapseEpoch) {
+					return undefined;
 				}
-			}
-			this.renderRevision += 1;
-			this.requestRender();
-			return false;
+				this.group.groupExpanded = false;
+				this.expandMode = "compact";
+				this.group.collapseEpoch += 1;
+				this.group.version += 1;
+				for (const member of this.members) {
+					member.expanded = false;
+					if (member.syncedExpanded) {
+						(member.component as ExpandableMember).setExpanded?.(false);
+						member.syncedExpanded = false;
+					}
+				}
+				this.renderRevision += 1;
+				this.requestRender();
+				return false;
+			};
 		}
 		if (this.spansWidth !== width || this.spansRevision !== this.renderRevision) {
-			return undefined;
+			return null;
 		}
 		const index = this.findMemberAtRow(row);
-		if (index < 0) return undefined;
+		if (index < 0) return null;
 		const member = this.members[index]!;
-		const currently = member.expanded && member.expandedEpoch === this.group.collapseEpoch;
-		const next = !currently;
-		member.expanded = next;
-		member.expandedEpoch = this.group.collapseEpoch;
-		(member.component as ExpandableMember).setOutputPad?.(this.outputPad);
-		(member.component as ExpandableMember).setExpanded?.(next);
-		member.syncedExpanded = next;
-		this.renderRevision += 1;
-		this.requestRender();
-		return next;
+		const sawMemberExpanded = member.expanded && member.expandedEpoch === sawCollapseEpoch;
+		return () => {
+			if (
+				this.disposed ||
+				!this.group.groupExpanded ||
+				this.group.collapseEpoch !== sawCollapseEpoch ||
+				!this.members.includes(member)
+			) {
+				return undefined;
+			}
+			const currently = member.expanded && member.expandedEpoch === this.group.collapseEpoch;
+			if (currently !== sawMemberExpanded) return undefined;
+			const next = !currently;
+			member.expanded = next;
+			member.expandedEpoch = this.group.collapseEpoch;
+			(member.component as ExpandableMember).setOutputPad?.(this.outputPad);
+			(member.component as ExpandableMember).setExpanded?.(next);
+			member.syncedExpanded = next;
+			this.renderRevision += 1;
+			this.requestRender();
+			return next;
+		};
+	}
+
+	toggleClickAtRow(row: number, width: number): boolean | undefined {
+		const action = this.prepareRowClick(row, width);
+		return action ? action() : undefined;
 	}
 
 	private findMemberAtRow(row: number): number {
