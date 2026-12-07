@@ -190,7 +190,12 @@ export class StartModelServer {
 			this.calls(response, model, [this.toolCall("subagent", { tasks, wait: { kind: "background" } })]);
 			return;
 		}
-		const probe = /SSP-PROBE (new|fork|resume) (\d+)(?: ([0-9a-f]{8}:\d+))?/.exec(lastUser);
+		// Steering that arrives while the request is prepared joins it after the probe, so the probe needn't be the last user
+		// message: take the first probe after the last assistant message that hasn't had its call yet.
+		const fresh = body.slice(Math.max(body.lastIndexOf('"role":"assistant"'), 0));
+		const probe = [...fresh.matchAll(/SSP-PROBE (new|fork|resume) (\d+)(?: ([0-9a-f]{8}:\d+))?/g)].find(
+			([, kind, k]) => !this.probeEmitted.has(`${kind}-${k}`),
+		);
 		if (probe) {
 			const [, kind, k, id] = probe;
 			const key = `${kind}-${k}`;
