@@ -3,6 +3,7 @@ import {
 	chmodSync,
 	closeSync,
 	fchmodSync,
+	fsyncSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
@@ -13,7 +14,8 @@ import {
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DELIVERED_MESSAGE_TTL_MS } from "../retry-policy.js";
-import { takeCommitFault } from "./crash-points.js";
+import { recordSyncDelayMs, recordSyncFails, takeCommitFault } from "./crash-points.js";
+import { type RecordSyncer, startRecordSyncer } from "./record-syncer.js";
 import { prepareStoreFiles, type StorePreparationOptions } from "./store-preparation.js";
 
 export const DELIVERED_MESSAGE_MAX_ENTRIES = 10_000;
@@ -497,6 +499,10 @@ export class DeliveredMessageCache {
 	 * other work is done. `durable` resolves when it commits; nothing a write decides goes out before then.
 	 */
 	private batch?: { readonly committed: Promise<void>; resolve(): void; reject(error: unknown): void; failing?: true };
+	/** The latest committed batch whose sync has not answered yet: every earlier one is synced when it is. */
+	private unsynced?: { readonly committed: Promise<void>; resolve(): void; reject(error: unknown): void };
+	/** Syncs what this cache commits off the caller's thread; undefined when it commits with a sync of its own. */
+	private syncer?: RecordSyncer;
 
 	constructor(
 		private readonly ttlMs = DELIVERED_MESSAGE_TTL_MS,
@@ -547,6 +553,27 @@ export class DeliveredMessageCache {
 			return;
 		}
 		this.database = database;
+		// From here on a commit writes the log without syncing it on this thread: a thread of its own syncs it (and copies it
+		// into the database once it has grown), and a batch counts as durable only once that sync answered.
+		let syncer: RecordSyncer | undefined;
+		try {
+			syncer = startRecordSyncer(storagePath, {
+				busyTimeoutMs: DATABASE_BUSY_TIMEOUT_MS,
+				delayMs: recordSyncDelayMs(),
+				fails: recordSyncFails(),
+			});
+			database.exec("PRAGMA synchronous = NORMAL");
+			database.exec("PRAGMA wal_autocheckpoint = 0");
+			this.syncer = syncer;
+		} catch {
+			// Without a thread to sync on, each commit syncs on this one, as before.
+			syncer?.stop();
+			try {
+				database.exec("PRAGMA synchronous = FULL");
+			} catch {
+				// The setting it had kept.
+			}
+		}
 	}
 
 	lookup(messageId: string, signature: string, now = Date.now()): DeliveredMessageMatch {
@@ -708,19 +735,38 @@ export class DeliveredMessageCache {
 	}
 
 	/**
-	 * Answers for what this cache can read: resolves once the open batch's writes are durable, or rejects when its commit
-	 * failed; undefined when no batch is open, since every record a lookup can find is then committed. A message
-	 * forwarded or confirmed on a decision this cache made waits for it first. A writer takes the answer in the same turn
-	 * as its write and may await it later. Asked after that write's batch ended, it answers for the batch open at that
-	 * moment, or is undefined when none is, whether or not the writer's batch failed; a lookup cannot tell the writer
-	 * either, as another write of the same message may have recorded it again.
+	 * Answers for what this cache can read: resolves once every write made so far is durable (committed and synced), or
+	 * rejects when its commit failed; undefined when no write is waiting to be committed or synced, since every record a
+	 * lookup can find is then durable. A message forwarded or confirmed on a decision this cache made waits for it first. A
+	 * batch that is committed but not yet synced is still waited for: its records are read, but a crash of the machine
+	 * could lose them. A writer takes the answer in the same turn as its write and may await it later. Asked after that
+	 * write's batch ended, it answers for the batch open or syncing at that moment, or is undefined when none is, whether
+	 * or not the writer's batch failed; a lookup cannot tell the writer either, as another write of the same message may
+	 * have recorded it again.
 	 */
 	durable(): Promise<void> | undefined {
-		return this.batch?.committed;
+		return this.batch?.committed ?? this.unsynced?.committed;
 	}
 
 	close(): void {
 		this.commitBatch();
+		// What was committed but not yet synced is synced here, on this thread, before the connection closes.
+		if (this.unsynced !== undefined && this.storagePath !== undefined) {
+			const waiting = this.unsynced;
+			try {
+				const wal = openSync(`${this.storagePath}-wal`, "r+");
+				try {
+					fsyncSync(wal);
+				} finally {
+					closeSync(wal);
+				}
+				waiting.resolve();
+			} catch (error) {
+				waiting.reject(error);
+			}
+			this.unsynced = undefined;
+		}
+		this.syncer?.stop();
 		this.restrictArtifacts();
 		this.database?.close();
 		this.restrictArtifacts();
@@ -742,7 +788,10 @@ export class DeliveredMessageCache {
 		setImmediate(() => this.commitBatch());
 	}
 
-	/** Commits the open batch: every write since it opened becomes durable at once, with one sync. */
+	/**
+	 * Commits the open batch: every write since it opened becomes durable at once, with one sync. With a syncer, the
+	 * commit only writes the log, and the sync runs on the syncer's thread; the batch waits for it.
+	 */
 	private commitBatch(): void {
 		const batch = this.batch;
 		if (batch === undefined || this.database === undefined) return;
@@ -760,7 +809,26 @@ export class DeliveredMessageCache {
 			return;
 		}
 		this.restrictArtifacts();
-		batch.resolve();
+		const syncer = this.syncer;
+		if (syncer === undefined) {
+			batch.resolve();
+			return;
+		}
+		// Syncs end in the order they were asked for, so the latest batch waiting for one stands for every earlier one.
+		this.unsynced = batch;
+		syncer.sync().then(
+			() => {
+				if (this.unsynced === batch) this.unsynced = undefined;
+				batch.resolve();
+			},
+			(error: unknown) => {
+				if (this.unsynced === batch) this.unsynced = undefined;
+				// What was committed may or may not be on the disk now: the cache answers for nothing from here on, so no send
+				// is forwarded or confirmed on a record that a crash could take back.
+				this.storageInvalid = true;
+				batch.reject(error);
+			},
+		);
 	}
 
 	private signatureAuthority(signature: string): string | undefined {

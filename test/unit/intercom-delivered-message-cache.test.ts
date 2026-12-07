@@ -13,7 +13,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, test } from "vitest";
-import { BROKER_COMMIT_FAILS_FOR_ENV } from "../../packages/intercom/broker/crash-points.js";
+import {
+	BROKER_COMMIT_FAILS_FOR_ENV,
+	BROKER_RECORD_SYNC_DELAY_ENV,
+	BROKER_RECORD_SYNC_FAILS_ENV,
+} from "../../packages/intercom/broker/crash-points.js";
 import {
 	afterDurable,
 	DELIVERED_MESSAGE_MAX_ENTRIES,
@@ -21,6 +25,103 @@ import {
 	FORGET_BUSY_TIMEOUT_MS,
 } from "../../packages/intercom/broker/delivered-message-cache.js";
 import { buildMessageSendSignature, buildSendSignature } from "../../packages/intercom/broker/send-signature.js";
+
+/** Runs `body` with `env` set, then puts each variable back as it was. */
+async function withEnv(env: Record<string, string>, body: () => Promise<void>): Promise<void> {
+	const previous = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]));
+	Object.assign(process.env, env);
+	try {
+		await body();
+	} finally {
+		for (const [name, value] of Object.entries(previous)) {
+			if (value === undefined) delete process.env[name];
+			else process.env[name] = value;
+		}
+	}
+}
+
+test("a slow sync of a commit holds no timer of the thread that wrote it, and its records count as durable only once it ends", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-sync-"));
+	const path = join(dir, "delivered.sqlite");
+	try {
+		await withEnv({ [BROKER_RECORD_SYNC_DELAY_ENV]: "1500" }, async () => {
+			const cache = new DeliveredMessageCache(undefined, undefined, path);
+			assert.equal(cache.reserve("slow", "signature-slow"), "recorded");
+			const durable = cache.durable();
+			assert.ok(durable !== undefined);
+			let synced = false;
+			void durable.then(() => {
+				synced = true;
+			});
+			const started = performance.now();
+			await new Promise((resolve) => setTimeout(resolve, 100));
+			const lateMs = performance.now() - started - 100;
+			assert.ok(lateMs < 500, `a 100 ms timer set as the batch committed fired ${Math.round(lateMs)} ms late`);
+			assert.equal(synced, false, "the batch is not durable while its sync runs");
+			assert.ok(
+				cache.durable() !== undefined,
+				"a wait asked for once the batch is committed but not yet synced still waits for the sync",
+			);
+			await durable;
+			assert.equal(cache.durable(), undefined, "nothing is left to wait for once the sync ended");
+			const outside = new DatabaseSync(path);
+			assert.equal(
+				Number(outside.prepare("SELECT count(*) AS n FROM delivered_messages").get()?.n),
+				1,
+				"another connection reads the record",
+			);
+			outside.close();
+			cache.close();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("a failed sync rejects the wait of every write in it, and the cache then answers for nothing", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-sync-fails-"));
+	try {
+		await withEnv({ [BROKER_RECORD_SYNC_FAILS_ENV]: "1" }, async () => {
+			const cache = new DeliveredMessageCache(undefined, undefined, join(dir, "delivered.sqlite"));
+			assert.equal(cache.reserve("unsynced", "signature-unsynced"), "recorded");
+			await assert.rejects(cache.durable() ?? Promise.resolve(), /disk I\/O error/);
+			assert.equal(
+				cache.lookup("unsynced", "signature-unsynced"),
+				"invalid",
+				"a record that may or may not be on the disk is never answered from",
+			);
+			assert.equal(cache.reserve("next", "signature-next"), "invalid", "and nothing new is reserved on it");
+			cache.close();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("closing the cache while a sync runs syncs what it committed before the connection closes", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "intercom-delivered-sync-close-"));
+	const path = join(dir, "delivered.sqlite");
+	try {
+		await withEnv({ [BROKER_RECORD_SYNC_DELAY_ENV]: "5000" }, async () => {
+			const cache = new DeliveredMessageCache(undefined, undefined, path);
+			assert.equal(cache.reserve("closing", "signature-closing"), "recorded");
+			const durable = cache.durable();
+			await new Promise((resolve) => setImmediate(resolve));
+			const started = performance.now();
+			cache.close();
+			await durable;
+			assert.ok(
+				performance.now() - started < 4_000,
+				"close synced the log itself, without waiting for the slow sync",
+			);
+			const outside = new DatabaseSync(path);
+			assert.equal(Number(outside.prepare("SELECT count(*) AS n FROM delivered_messages").get()?.n), 1);
+			outside.close();
+		});
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
 
 test("a delete blocked by another writer fails within its short busy timeout, and later deletes still land (#5096)", async () => {
 	const directory = mkdtempSync(join(tmpdir(), "intercom-forget-busy-"));
