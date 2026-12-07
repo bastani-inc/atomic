@@ -49,6 +49,8 @@ export async function readAccountModelListsAgain(session: AgentSession): Promise
 	const runtime = session._modelRuntime;
 	const model = session.model;
 	const noModel = model === undefined || isUnknownModel(model);
+	// A model that never resolved to a provider has no list to read; the turn's own check names it.
+	if (!noModel && typeof model.provider !== "string") return;
 	if (!noModel && refusedModels.get(session) === model) {
 		const refused = notOffered(runtime, model);
 		if (refused) throw refused;
