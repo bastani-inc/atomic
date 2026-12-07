@@ -80,7 +80,8 @@ readsStartsTest(
 );
 
 test("pids <= 1, > int32 max, non-integer pids, and self pid are refused before process.kill is ever called", async () => {
-	const killSpy = vi.spyOn(process, "kill");
+	// Never pass through to real process.kill: a regression must fail the assertion without sending a real OS signal.
+	const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
 	try {
 		for (const pid of [
 			0,
@@ -110,11 +111,7 @@ test("pids <= 1, > int32 max, non-integer pids, and self pid are refused before 
 			false,
 			"refuses to signal self group",
 		);
-		assert.equal(
-			killSpy.mock.calls.length,
-			0,
-			"process.kill must never be called for invalid pids or self signalling",
-		);
+		assert.deepEqual(killSpy.mock.calls, [], "process.kill must never be called for invalid pids or self signalling");
 	} finally {
 		killSpy.mockRestore();
 	}

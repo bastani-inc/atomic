@@ -528,7 +528,8 @@ test.runIf(process.platform === "win32")("the reader ends when its parent is kil
 });
 
 test("stale or invalid reader markers are refused loudly without signalling a live process", async () => {
-	const killSpy = vi.spyOn(process, "kill");
+	// Never pass through to real process.kill: a regression must fail the assertion without sending a real OS signal.
+	const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
 	try {
 		for (const bad of [
 			undefined,
@@ -558,6 +559,11 @@ test("stale or invalid reader markers are refused loudly without signalling a li
 		assert.deepEqual(nonProbeKills, [], "no termination signal was sent for stale or invalid markers");
 		const badPidKills = killSpy.mock.calls.filter(([pid]) => !Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff);
 		assert.deepEqual(badPidKills, [], "process.kill was never called with invalid pid");
+		assert.deepEqual(
+			killSpy.mock.calls,
+			READS_PROCESS_STARTS ? [[process.pid, 0]] : [],
+			"only the liveness probe (signal 0) for the stale marker's pid ran",
+		);
 	} finally {
 		killSpy.mockRestore();
 	}
