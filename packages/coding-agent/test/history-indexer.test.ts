@@ -1918,6 +1918,59 @@ describe("the history search indexer", () => {
 		}
 	});
 
+	it("doesn't rest after a write while 32 or more sessions wait for their turn, and rests once fewer do", async () => {
+		const next = random(89);
+		const index = store.searchIndex!;
+		// Each write of text takes at least WRITE_MS, as on a store busy with other writes.
+		const WRITE_MS = 100;
+		const writes: { start: number; end: number }[] = [];
+		const slowed: SessionStore = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex")
+					return new Proxy(index, {
+						get(inner, name) {
+							if (name === "extend")
+								return async (...args: Parameters<SessionSearchIndex["extend"]>) => {
+									const start = performance.now();
+									await sleep(WRITE_MS);
+									const written = await inner.extend(...args);
+									if (args[4].length > 0) writes.push({ start, end: performance.now() });
+									return written;
+								};
+							const value = Reflect.get(inner, name, inner);
+							return typeof value === "function" ? value.bind(inner) : value;
+						},
+					});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(slowed)!;
+		try {
+			// 40 sessions saved at once, as many subagents starting together: each waits for its first turn.
+			await Promise.all(
+				Array.from({ length: 40 }, (_, number) =>
+					store.create(header(`many-${number}`, BASE), randomSession(next, `many-${number}`, 3, BASE)),
+				),
+			);
+			const started = performance.now();
+			while (writes.length < 10) {
+				assert.ok(performance.now() - started < 30_000, `${writes.length} writes of text`);
+				await sleep(20);
+			}
+		} finally {
+			await indexing.stop();
+		}
+		const gaps = writes.slice(1).map((write, at) => write.start - writes[at]!.end);
+		// The first eight turns leave 39 down to 32 sessions waiting: no rest. The ninth leaves 31: it rests.
+		for (const [at, gap] of gaps.slice(0, 7).entries())
+			assert.ok(
+				gap < 3 * WRITE_MS,
+				`no rest after write ${at + 1}, with 32 or more sessions waiting: ${Math.round(gap)} ms`,
+			);
+		assert.ok(gaps[8]! >= 5 * WRITE_MS, `a rest after write 9, with 31 waiting: ${Math.round(gaps[8]!)} ms`);
+	}, 60_000);
+
 	it("indexes again from the start after the text format changes", async () => {
 		const next = random(41);
 		await store.create(header("format", BASE), randomSession(next, "format", 400, BASE));

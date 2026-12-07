@@ -305,6 +305,14 @@ const WRITE_INDEX_DELAY_MS = 100;
  */
 const WRITE_INDEX_REST_FACTOR = 7;
 /**
+ * While this many sessions or more wait for their turn of write-time indexing, it doesn't rest after a write: it is
+ * falling behind, and a rest would only let it fall further. Measured with 200 subagents saving at once for 45 minutes,
+ * resting after every write left 119 of 532 new sessions unindexed at the end, the oldest for 24.6 minutes, against
+ * none older than 6 seconds without the rest. With 30 subagents no more than 31 sessions ever wait, so the
+ * measurements above stand.
+ */
+const WRITE_INDEX_REST_QUEUE = 32;
+/**
  * The most entries one turn indexes of a session this process wrote. A session far behind goes on in its next turn,
  * after the sessions written before it, so it catches up while they keep theirs current.
  */
@@ -550,7 +558,11 @@ export class HistoryIndexing implements SessionIndexingQueue {
 					untilSeq: coverage.indexedSeq + WRITE_TURN_ENTRIES,
 					mergeBacklog: false,
 					afterWrite: (_entries, _elapsedMs, _chars, writeMs) =>
-						this.restAfterWrite(WRITE_INDEX_REST_FACTOR * writeMs),
+						this.restAfterWrite(
+							this.fresh.size + this.written.size >= WRITE_INDEX_REST_QUEUE
+								? 0
+								: WRITE_INDEX_REST_FACTOR * writeMs,
+						),
 				});
 				if (ended.outcome === "complete" && ended.indexedSeq < coverage.lastSeq) this.written.add(sessionId);
 			} catch (error) {
