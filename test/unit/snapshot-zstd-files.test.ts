@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import {
 	closeSync,
 	existsSync,
@@ -331,4 +332,46 @@ describe("zstd file compression", () => {
 		});
 		assert.deepEqual(readdirSync(outDir), ["raw.bin"]);
 	});
+
+	test.skipIf(process.platform === "win32")(
+		"stops a decompression that is still receiving its input as soon as it is stopped",
+		{ timeout: 30_000 },
+		async () => {
+			const dir = makeTempDir();
+			const compressed = join(dir, "raw.zst");
+			const raw = randomBytes(2 * 1024 * 1024);
+			writeFileSync(compressed, zstdCompressSync(raw));
+			// A named pipe fed 16 KiB every 50 ms, as a slow download would be: about six seconds in all.
+			const fifo = join(dir, "slow.zst");
+			execFileSync("mkfifo", [fifo]);
+			const feeder = spawn(
+				process.execPath,
+				[
+					"-e",
+					`const fs = require("node:fs"); const data = fs.readFileSync(${JSON.stringify(compressed)}); const fd = fs.openSync(${JSON.stringify(fifo)}, "w"); let at = 0; const timer = setInterval(() => { if (at >= data.length) { clearInterval(timer); fs.closeSync(fd); return; } fs.writeSync(fd, data.subarray(at, at + 16384)); at += 16384; }, 50);`,
+				],
+				{ stdio: "ignore" },
+			);
+			try {
+				const outDir = join(dir, "out");
+				mkdirSync(outDir);
+				const stop = new AbortController();
+				const reason = new Error("caller stopped");
+				setTimeout(() => stop.abort(reason), 300);
+				const started = performance.now();
+				await assert.rejects(
+					decompressFileZstd(fifo, join(outDir, "raw.bin"), {
+						maxOutputBytes: 4 * 1024 * 1024,
+						signal: stop.signal,
+					}),
+					(error) => error === reason,
+				);
+				const took = performance.now() - started;
+				assert.ok(took < 3_000, `the decompression went on for ${Math.round(took)} ms after it was stopped`);
+				assert.deepEqual(readdirSync(outDir), []);
+			} finally {
+				feeder.kill("SIGKILL");
+			}
+		},
+	);
 });
