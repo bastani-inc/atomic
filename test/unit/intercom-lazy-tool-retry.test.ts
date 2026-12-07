@@ -147,3 +147,62 @@ test("lazy retries cannot execute an old session's operation in a replacement li
 	await rejected;
 	assert.deepEqual(counts(), { loads: 1, starts: 1, executions: 0 });
 });
+
+function orderedToolFixture() {
+	const executed: string[] = [];
+	const tool: ToolDefinition = {
+		name: "intercom",
+		label: "Intercom",
+		description: "test",
+		parameters: Type.Object({}),
+		async execute(_id, params) {
+			executed.push((params as { message: string }).message);
+			return { content: [{ type: "text", text: "sent" }], details: {} };
+		},
+	};
+	const loaded = { heavy: { tools: new Map([["intercom", tool]]), commands: new Map() }, assertCurrent() {} };
+	let loads = 0;
+	// The first load fails, so the first call tries again after 1 s; every later load succeeds at once.
+	const loadHeavy = async () => {
+		loads += 1;
+		if (loads === 1) throw new IntercomClientDisconnectedError();
+		return loaded;
+	};
+	const call = (message: string, signal?: AbortSignal) =>
+		executeHeavyTool(loadHeavy, "intercom", [
+			message,
+			{ action: "send", to: "peer", message },
+			signal,
+			undefined,
+			context as never,
+		]);
+	return { call, executed };
+}
+
+test("a send whose loading succeeds first still enters the tool after an earlier send still retrying its load", async () => {
+	const { call, executed } = orderedToolFixture();
+	const first = call("first");
+	await sleep(0);
+	const second = call("second");
+	await Promise.all([first, second]);
+	assert.deepEqual(executed, ["first", "second"]);
+});
+
+test("a send cancelled while it waits to enter the tool does not let a later send go first", async () => {
+	const { call, executed } = orderedToolFixture();
+	const first = call("first");
+	await sleep(0);
+	const cancel = new AbortController();
+	const cancelled = call("cancelled", cancel.signal);
+	const third = call("third");
+	await sleep(0);
+	cancel.abort();
+	assert.deepEqual((await cancelled).details, {
+		error: true,
+		terminal: true,
+		automaticRetries: 0,
+		outcome: "not_sent",
+	});
+	await Promise.all([first, third]);
+	assert.deepEqual(executed, ["first", "third"]);
+});
