@@ -193,15 +193,19 @@ describe("the directory takeover mutex, without the native lock (#5161)", () => 
 			output += chunk.toString("utf8");
 		});
 		const exited = new Promise<number | null>((resolve) => reader.once("exit", resolve));
-		await new Promise((resolve) => setTimeout(resolve, 200));
 		let taken = 0;
-		for (const end = Date.now() + 2_000; Date.now() < end; ) {
-			const mutex = takeTakeoverMutex(lockPath);
-			if (mutex === undefined) continue;
-			taken++;
-			mutex.release();
+		try {
+			await new Promise((resolve) => setTimeout(resolve, 200));
+			for (const end = Date.now() + 2_000; Date.now() < end; ) {
+				const mutex = takeTakeoverMutex(lockPath);
+				if (mutex === undefined) continue;
+				taken++;
+				mutex.release();
+			}
+		} finally {
+			// The reader stops by itself once `stop` exists, also when the loop above throws.
+			writeFileSync(stop, "");
 		}
-		writeFileSync(stop, "");
 		assert.equal(await exited, 0);
 		const seen = JSON.parse(output) as { owners: number; torn: number };
 		assert.ok(taken > 100, `took the mutex ${taken} times`);
