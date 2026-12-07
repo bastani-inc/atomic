@@ -1333,7 +1333,7 @@ export interface PreparedSnapshotBase extends Omit<PrepareSnapshotBaseResult, "b
 export interface PrepareSnapshotBaseOptions {
 	/** Repository URL or local Git directory to clone into the fresh base image (optional if `setup` populates the image). */
 	readonly repoUrl?: string;
-	/** Optional Git ref/commit to check out inside the prepared base image. */
+	/** Branch, tag or commit to check out inside the prepared base image; without it, the repository's default branch. */
 	readonly ref?: string;
 	/** Optional callback invoked while the fresh base image is mounted at `mountPoint` (e.g. run blueprint/install). */
 	readonly setup?: (mountPoint: string) => Promise<void> | void;

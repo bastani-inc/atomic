@@ -21,6 +21,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { sleepFor } from "@bastani/atomic-timers";
+import type { SnapshotCallerSurface } from "../snapshot-storage/errors.js";
 import {
 	dataObjectKey,
 	isSnapshotStoreError,
@@ -1124,6 +1125,8 @@ export async function buildAndUploadSnapshotBase(
 		readonly compression: SnapshotCompressionMode;
 		readonly repoUrl?: string;
 		readonly ref?: string;
+		/** The surface whose name for `ref` the checkout's advice uses; the SDK's when unset. */
+		readonly surface?: SnapshotCallerSurface;
 		readonly setup?: (mountPoint: string) => Promise<void> | void;
 		readonly sourceImagePath?: string;
 		readonly envHash?: string;
@@ -1188,6 +1191,7 @@ export async function buildAndUploadSnapshotBase(
 						repoUrl: options.repoUrl,
 						originUrl: sanitizeBaseRepoUrl(options.repoUrl),
 						ref: options.ref,
+						surface: options.surface,
 						env: options.env,
 						signal: options.signal,
 					});

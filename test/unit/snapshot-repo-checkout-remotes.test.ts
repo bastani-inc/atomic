@@ -144,28 +144,26 @@ function gitFailingOn(env: NodeJS.ProcessEnv, failing: string, stderr: string): 
 }
 
 describe("which commit a base checkout takes from the remote", () => {
-	test("a remote whose HEAD names a branch it no longer has gets no checkout and no origin/HEAD, as git clone does, even with refs named 'undefined'", async () => {
+	test("a remote whose HEAD names a branch it no longer has is refused with nothing checked out, even with refs named 'undefined'", async () => {
 		const source = makeSourceRepo();
 		git(source.bare, source.env, ["update-ref", "refs/heads/undefined", source.firstCommit]);
 		git(source.bare, source.env, ["update-ref", "refs/tags/undefined", source.firstCommit]);
 		git(source.bare, source.env, ["symbolic-ref", "HEAD", "refs/heads/deleted"]);
-		const viaClone = join(source.root, "via-clone");
-		spawnSync("git", ["clone", "-q", source.url, viaClone], { env: source.env, encoding: "utf8" });
 		const dir = emptyMountedVolume();
 
-		const result = await checkoutBaseRepository({ dir, repoUrl: source.url, originUrl: source.url, env: source.env });
+		const error = await refusal(
+			checkoutBaseRepository({ dir, repoUrl: source.url, originUrl: source.url, env: source.env }),
+		);
 
-		assert.deepEqual(result, { head: undefined, branch: undefined });
+		assert.equal(error.code, "io");
+		assert.match(error.message, /names a branch it doesn't have.*such as "main"\.$/u);
 		assert.deepEqual(readdirSync(dir), [".git"]);
-		assert.deepEqual(readdirSync(viaClone), [".git"], "git clone checks nothing out either");
-		for (const repo of [dir, viaClone]) {
-			const originHead = spawnSync("git", ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], {
-				cwd: repo,
-				env: source.env,
-				encoding: "utf8",
-			});
-			assert.equal(originHead.status, 1, `${repo}: ${originHead.stdout}`);
-		}
+		const originHead = spawnSync("git", ["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], {
+			cwd: dir,
+			env: source.env,
+			encoding: "utf8",
+		});
+		assert.equal(originHead.status, 1, originHead.stdout);
 	});
 
 	test("a commit named by an abbreviated hash is checked out detached", async () => {

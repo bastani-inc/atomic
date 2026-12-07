@@ -1,17 +1,27 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	truncateSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
+import { prepareSnapshotBaseInternal } from "../../packages/coding-agent/src/core/snapshots/capture.js";
 import { createDefaultMountController } from "../../packages/coding-agent/src/core/snapshots/image-platform.js";
 import {
 	checkoutBaseRepository,
 	findPathCollisions,
 	volumeRootGitExcludes,
 } from "../../packages/coding-agent/src/core/snapshots/repo-checkout.js";
-import { SnapshotError } from "../../packages/coding-agent/src/core/snapshots/types.js";
+import { SnapshotError, type SnapshotMountController } from "../../packages/coding-agent/src/core/snapshots/types.js";
 
 /** This machine's own platform, before a test reports it as win32. */
 const host = vi.hoisted(() => ({ platform: process.platform }));
@@ -93,14 +103,19 @@ function makeSourceRepo(): SourceRepo {
 }
 
 /**
- * `env` with a `git` first on PATH that deletes `ref` from the `bare` repository before it fetches, the way a push
- * between listing the remote and fetching it would, then runs this host's git. The paths reach it as variables.
+ * `env` with a `git` first on PATH that, before the checkout's first fetch, runs `git <change>` in the `bare` repository
+ * the way a push between listing the remote and fetching it would, then runs this host's git. The values reach it as
+ * variables.
  */
-function withPushBeforeFetch(env: NodeJS.ProcessEnv, bare: string, ref: string): NodeJS.ProcessEnv {
+function withPushBeforeFetch(
+	env: NodeJS.ProcessEnv,
+	bare: string,
+	change: readonly [string, string, string],
+): NodeJS.ProcessEnv {
 	const folder = makeTempDir("atomic-git-push-between-");
 	writeFileSync(
 		join(folder, "git"),
-		'#!/bin/sh\nfor arg in "$@"; do\n\tif [ "$arg" = fetch ]; then\n\t\t"$STAND_IN_GIT" --git-dir="$STAND_IN_BARE" update-ref -d "$STAND_IN_REF" || exit 1\n\t\tbreak\n\tfi\ndone\nexec "$STAND_IN_GIT" "$@"\n',
+		'#!/bin/sh\nfor arg in "$@"; do\n\tif [ "$arg" = fetch ] && [ ! -e "$STAND_IN_PUSHED" ]; then\n\t\t: >"$STAND_IN_PUSHED"\n\t\t"$STAND_IN_GIT" --git-dir="$STAND_IN_BARE" "$STAND_IN_1" "$STAND_IN_2" "$STAND_IN_3" || exit 1\n\t\tbreak\n\tfi\ndone\nexec "$STAND_IN_GIT" "$@"\n',
 		{ mode: 0o755 },
 	);
 	return {
@@ -108,7 +123,100 @@ function withPushBeforeFetch(env: NodeJS.ProcessEnv, bare: string, ref: string):
 		PATH: `${folder}${delimiter}${env.PATH}`,
 		STAND_IN_GIT: spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim(),
 		STAND_IN_BARE: bare,
-		STAND_IN_REF: ref,
+		STAND_IN_PUSHED: join(folder, "pushed"),
+		STAND_IN_1: change[0],
+		STAND_IN_2: change[1],
+		STAND_IN_3: change[2],
+	};
+}
+
+/**
+ * `env` with a `git` first on PATH that fails each Git command naming `subcommand` (any command when it is empty) whose
+ * last argument is `last` (any, when empty), letting the first such command through when `skipFirst` is set, and runs
+ * this host's git for anything else.
+ */
+function withGitFailing(env: NodeJS.ProcessEnv, subcommand: string, last = "", skipFirst = false): NodeJS.ProcessEnv {
+	const folder = makeTempDir("atomic-git-failing-");
+	writeFileSync(
+		join(folder, "git"),
+		'#!/bin/sh\nhit=\n[ -z "$STAND_IN_FAIL" ] && hit=1\nfor arg in "$@"; do\n\t[ "$arg" = "$STAND_IN_FAIL" ] && hit=1\n\tlastArg=$arg\ndone\nif [ -n "$hit" ] && { [ -z "$STAND_IN_LAST" ] || [ "$lastArg" = "$STAND_IN_LAST" ]; }; then\n\tif [ -z "$STAND_IN_SKIP_FIRST" ] || [ -e "$STAND_IN_SKIPPED" ]; then\n\t\techo "fatal: stand-in failure" >&2\n\t\texit 128\n\tfi\n\t: >"$STAND_IN_SKIPPED"\nfi\nexec "$STAND_IN_GIT" "$@"\n',
+		{ mode: 0o755 },
+	);
+	return {
+		...env,
+		PATH: `${folder}${delimiter}${env.PATH}`,
+		STAND_IN_GIT: spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim(),
+		STAND_IN_FAIL: subcommand,
+		STAND_IN_LAST: last,
+		STAND_IN_SKIP_FIRST: skipFirst ? "1" : "",
+		STAND_IN_SKIPPED: join(folder, "skipped"),
+	};
+}
+
+/** `source` with one more commit, on main's, that only the branch `name` holds; its hash. */
+function commitOnlyOn(source: SourceRepo, name: string): string {
+	const tree = git(source.bare, source.env, ["rev-parse", "main^{tree}"]);
+	const parent = git(source.bare, source.env, ["rev-parse", "main"]);
+	const commit = git(source.bare, source.env, ["commit-tree", tree, "-p", parent, "-m", name]);
+	git(source.bare, source.env, ["update-ref", `refs/heads/${name}`, commit]);
+	return commit;
+}
+
+interface BaseBuild {
+	/** The base's commit, or the refusal. */
+	readonly done: Promise<string | undefined>;
+	/** What the image held when it was detached, apart from `.git`. */
+	readonly checkedOut: string[];
+	/** Every file the store holds. */
+	stored(): string[];
+}
+
+/**
+ * Prepares a base from `repoUrl` into a store folder of its own, with an image that is a plain file and a folder,
+ * as `atomic snapshots base create` does when `cli` is set and as the SDK does otherwise.
+ */
+function buildBase(
+	repoUrl: string,
+	env: NodeJS.ProcessEnv,
+	options: { readonly ref?: string; readonly cli?: boolean } = {},
+): BaseBuild {
+	const root = makeTempDir("atomic-checkout-base-");
+	const storeDir = join(root, "store");
+	mkdirSync(storeDir);
+	const checkedOut: string[] = [];
+	const controller: SnapshotMountController = {
+		async createImage({ imagePath, sizeBytes }) {
+			writeFileSync(imagePath, "");
+			truncateSync(imagePath, sizeBytes);
+		},
+		async mount({ mountPoint }) {
+			mkdirSync(mountPoint, { recursive: true });
+		},
+		async unmount({ mountPoint }) {
+			checkedOut.push(...readdirSync(mountPoint).filter((name) => name !== ".git"));
+		},
+	};
+	const done = prepareSnapshotBaseInternal({
+		repoUrl,
+		...(options.ref !== undefined ? { ref: options.ref } : {}),
+		imageSizeBytes: 4 * 1024 * 1024,
+		snapshots: {
+			on: true,
+			storage: pathToFileURL(storeDir).href,
+			baseCacheDir: join(root, "bases"),
+			imageDir: join(root, "images"),
+			mountController: controller,
+		},
+		env,
+		...(options.cli === true ? { cli: {} } : {}),
+	}).then((prepared) => prepared.base.head);
+	return {
+		done,
+		checkedOut,
+		stored: () =>
+			readdirSync(storeDir, { recursive: true, withFileTypes: true })
+				.filter((entry) => entry.isFile())
+				.map((entry) => entry.name),
 	};
 }
 
@@ -290,13 +398,255 @@ describe("which commit a base checkout picks", () => {
 				dir,
 				repoUrl: source.url,
 				originUrl: source.url,
-				env: withPushBeforeFetch(source.env, source.bare, defaultBranch),
+				env: withPushBeforeFetch(source.env, source.bare, ["update-ref", "-d", defaultBranch]),
 			});
 
 			assert.deepEqual(result, { head, branch: undefined });
 			const state = repoState(dir, source.env);
 			assert.deepEqual([state.head, state.branch, state.originHead], [head, "<exit 1>", "<exit 128>"]);
 			assert.equal(readFileSync(join(dir, "README.md"), "utf8"), "two\n");
+		},
+	);
+
+	test("a remote whose HEAD is detached at a commit no branch or tag holds is checked out, and its base built, at that commit", async () => {
+		const source = makeSourceRepo();
+		const lone = commitOnlyOn(source, "lone");
+		git(source.bare, source.env, ["update-ref", "--no-deref", "HEAD", lone]);
+		git(source.bare, source.env, ["update-ref", "-d", "refs/heads/lone"]);
+		const dir = emptyMountedVolume();
+
+		const result = await checkoutBaseRepository({ dir, repoUrl: source.url, originUrl: source.url, env: source.env });
+
+		assert.deepEqual(result, { head: lone, branch: undefined });
+		assert.equal(repoState(dir, source.env).branch, "<exit 1>");
+		assert.equal(readFileSync(join(dir, "README.md"), "utf8"), "two\n");
+		assert.equal(await buildBase(source.url, source.env).done, lone);
+	});
+
+	// A retry sees the remote as it is by then, so this refusal says to run the command again.
+	test.skipIf(process.platform === "win32")(
+		"a HEAD that changes between listing the remote and fetching it, leaving no commit to check out, refuses and stores no base",
+		async () => {
+			for (const [what, detached] of [
+				["default branch", false],
+				["HEAD", true],
+			] as const) {
+				const source = makeSourceRepo();
+				const lone = commitOnlyOn(source, "lone");
+				if (detached) {
+					git(source.bare, source.env, ["update-ref", "--no-deref", "HEAD", lone]);
+					git(source.bare, source.env, ["update-ref", "-d", "refs/heads/lone"]);
+				} else {
+					git(source.bare, source.env, ["symbolic-ref", "HEAD", "refs/heads/lone"]);
+				}
+				const push = detached
+					? (["symbolic-ref", "HEAD", "refs/heads/gone"] as const)
+					: (["update-ref", "-d", "refs/heads/lone"] as const);
+				const build = buildBase(source.url, withPushBeforeFetch(source.env, source.bare, push));
+
+				const error = await refusal(build.done);
+
+				assert.equal(error.code, "io", what);
+				assert.equal(error.retryable, true, what);
+				assert.equal(
+					error.message,
+					`The ${what} of "${source.url}" changed while Atomic fetched it. Nothing was checked out. Run the command again.`,
+				);
+				assert.deepEqual(build.checkedOut, [], what);
+				assert.deepEqual(build.stored(), [], what);
+			}
+		},
+	);
+
+	test("a remote whose HEAD names a branch it doesn't have refuses, naming the option and a branch to pass, and builds with it", async () => {
+		const source = makeSourceRepo();
+		git(source.bare, source.env, ["symbolic-ref", "HEAD", "refs/heads/master"]);
+		const build = buildBase(source.url, source.env);
+
+		const sdk = await refusal(build.done);
+
+		assert.equal(sdk.code, "io");
+		assert.equal(sdk.retryable, false);
+		assert.equal(
+			sdk.message,
+			`The base repository "${source.url}" has branches, but its default branch (HEAD) names a branch it doesn't have, so Atomic can't tell what to check out. Nothing was checked out. Pass the branch, tag or commit to check out as \`ref\`, such as "main".`,
+		);
+		assert.deepEqual(build.checkedOut, []);
+		assert.deepEqual(build.stored(), []);
+		const cli = await refusal(buildBase(source.url, source.env, { cli: true }).done);
+		assert.ok(
+			cli.message.endsWith(
+				"Nothing was checked out. Pass --ref with the branch, tag or commit to check out, such as --ref main.",
+			),
+			cli.message,
+		);
+		assert.equal(
+			await buildBase(source.url, source.env, { ref: "main", cli: true }).done,
+			git(source.bare, source.env, ["rev-parse", "main"]),
+		);
+	});
+
+	test("names the remote's first branch when it has no main, quoted for the shell, or its first tag when it has no branch", async () => {
+		const repo = makeBareRepoWithFiles(["a.txt"]);
+		const bare = fileURLToPath(repo.url);
+		const commit = git(bare, repo.env, ["rev-parse", "main"]);
+		for (const name of ["it's-done", "zz"]) git(bare, repo.env, ["update-ref", `refs/heads/${name}`, commit]);
+		git(bare, repo.env, ["update-ref", "-d", "refs/heads/main"]);
+		git(bare, repo.env, ["symbolic-ref", "HEAD", "refs/heads/master"]);
+		const refused = async (): Promise<string> =>
+			(
+				await refusal(
+					checkoutBaseRepository({
+						dir: emptyMountedVolume(),
+						repoUrl: repo.url,
+						originUrl: undefined,
+						surface: "cli",
+						env: repo.env,
+					}),
+				)
+			).message;
+		const quoted = process.platform === "win32" ? "'it''s-done'" : "'it'\\''s-done'";
+
+		assert.equal(
+			await refused(),
+			`The base repository has branches, but its default branch (HEAD) names a branch it doesn't have, so Atomic can't tell what to check out. Nothing was checked out. Pass --ref with the branch, tag or commit to check out, such as --ref ${quoted}.`,
+		);
+		git(bare, repo.env, ["update-ref", "refs/tags/v1", commit]);
+		for (const name of ["it's-done", "zz"]) git(bare, repo.env, ["update-ref", "-d", `refs/heads/${name}`]);
+		assert.equal(
+			await refused(),
+			"The base repository has tags, but its default branch (HEAD) names a branch it doesn't have, so Atomic can't tell what to check out. Nothing was checked out. Pass --ref with the branch, tag or commit to check out, such as --ref v1.",
+		);
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"these refusals show a repository URL without its credentials",
+		async () => {
+			const secretUrl = "https://user:s3cret-token@example.invalid/team/repo.git?sig=s3cret-sig";
+			const shown = "https://example.invalid/team/repo.git";
+			const source = makeSourceRepo();
+			const env = {
+				...source.env,
+				GIT_CONFIG_COUNT: "1",
+				GIT_CONFIG_KEY_0: `url.${source.url}.insteadOf`,
+				GIT_CONFIG_VALUE_0: secretUrl,
+			};
+			git(source.bare, source.env, ["symbolic-ref", "HEAD", "refs/heads/master"]);
+			const missing = await refusal(buildBase(secretUrl, env).done);
+			commitOnlyOn(source, "lone");
+			git(source.bare, source.env, ["symbolic-ref", "HEAD", "refs/heads/lone"]);
+			const changed = await refusal(
+				buildBase(secretUrl, withPushBeforeFetch(env, source.bare, ["update-ref", "-d", "refs/heads/lone"])).done,
+			);
+
+			assert.ok(missing.message.startsWith(`The base repository "${shown}" has branches, but`), missing.message);
+			assert.ok(changed.message.startsWith(`The default branch of "${shown}" changed`), changed.message);
+			for (const error of [missing, changed]) {
+				assert.doesNotMatch(`${error.message} ${JSON.stringify(error)}`, /s3cret/u);
+			}
+		},
+	);
+
+	// Only a HEAD that names another commit, or none, when the remote is listed again counts as changed.
+	test.skipIf(process.platform === "win32")(
+		"a HEAD the fetch can't get is a failed fetch, not a change, while the remote still names it or can't be listed again",
+		async () => {
+			for (const [failing, subcommand, skipFirst] of [
+				["the HEAD fetch", "fetch", false],
+				["everything after the first listing", "", true],
+			] as const) {
+				const source = makeSourceRepo();
+				const lone = commitOnlyOn(source, "lone");
+				git(source.bare, source.env, ["update-ref", "--no-deref", "HEAD", lone]);
+				git(source.bare, source.env, ["update-ref", "-d", "refs/heads/lone"]);
+				const dir = emptyMountedVolume();
+
+				const error = await refusal(
+					checkoutBaseRepository({
+						dir,
+						repoUrl: source.url,
+						originUrl: source.url,
+						env: withGitFailing(source.env, subcommand, "HEAD", skipFirst),
+					}),
+				);
+
+				assert.equal(error.code, "io", failing);
+				assert.equal(error.retryable, false, failing);
+				assert.equal(
+					error.message,
+					`Failed to fetch base repository "${source.url}": fatal: stand-in failure`,
+					failing,
+				);
+				assert.deepEqual(readdirSync(dir), [".git"], failing);
+			}
+		},
+	);
+
+	test("names as the example only a ref the caller can pass that checks out a commit, and none when there is none", async () => {
+		const repo = makeBareRepoWithFiles(["a.txt"]);
+		const bare = fileURLToPath(repo.url);
+		const commit = git(bare, repo.env, ["rev-parse", "main"]);
+		const blob = git(bare, repo.env, ["rev-parse", "main:a.txt"]);
+		git(bare, repo.env, ["update-ref", "refs/heads/-example", commit]);
+		// Git keeps a branch named HEAD but won't check it out as a branch, and `ref: "HEAD"` takes it before the tag.
+		git(bare, repo.env, ["update-ref", "refs/heads/HEAD", commit]);
+		git(bare, repo.env, ["update-ref", "refs/tags/HEAD", commit]);
+		// Git won't point a branch at a blob, but a remote's ref file can, and the fetch takes it.
+		writeFileSync(join(bare, "refs", "heads", "b-blob"), `${blob}\n`);
+		git(bare, repo.env, ["update-ref", "refs/tags/-v0", commit]);
+		git(bare, repo.env, ["update-ref", "refs/tags/a-blob", blob]);
+		// The ref "b-blob" reaches this tag: the branch of that name checks out no commit.
+		git(bare, repo.env, ["update-ref", "refs/tags/b-blob", commit]);
+		git(bare, repo.env, ["update-ref", "refs/tags/v1", commit]);
+		git(bare, repo.env, ["update-ref", "-d", "refs/heads/main"]);
+		git(bare, repo.env, ["symbolic-ref", "HEAD", "refs/heads/master"]);
+		const advice = async (): Promise<string> => {
+			const { message } = await refusal(
+				checkoutBaseRepository({
+					dir: emptyMountedVolume(),
+					repoUrl: repo.url,
+					originUrl: undefined,
+					surface: "cli",
+					env: repo.env,
+				}),
+			);
+			return message.slice(message.indexOf("Nothing was checked out."));
+		};
+
+		assert.equal(
+			await advice(),
+			"Nothing was checked out. Pass --ref with the branch, tag or commit to check out, such as --ref b-blob.",
+		);
+		git(bare, repo.env, ["update-ref", "-d", "refs/tags/b-blob"]);
+		assert.equal(
+			await advice(),
+			"Nothing was checked out. Pass --ref with the branch, tag or commit to check out, such as --ref v1.",
+		);
+		git(bare, repo.env, ["update-ref", "-d", "refs/tags/v1"]);
+		assert.equal(await advice(), "Nothing was checked out. Pass --ref with the branch, tag or commit to check out.");
+	});
+
+	test.skipIf(process.platform === "win32")(
+		"a failure listing what the fetch brought in is reported, never taken for an empty repository",
+		async () => {
+			const source = makeSourceRepo();
+			git(source.bare, source.env, ["symbolic-ref", "HEAD", "refs/heads/master"]);
+			const dir = emptyMountedVolume();
+
+			const error = await refusal(
+				checkoutBaseRepository({
+					dir,
+					repoUrl: source.url,
+					originUrl: source.url,
+					env: withGitFailing(source.env, "for-each-ref"),
+				}),
+			);
+
+			assert.equal(error.code, "io");
+			assert.equal(
+				error.message,
+				`Failed to list the branches and tags of the base repository in "${dir}": fatal: stand-in failure`,
+			);
 		},
 	);
 

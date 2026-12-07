@@ -1998,6 +1998,7 @@ export async function prepareSnapshotBaseInternal(
 			compression: config.compression,
 			repoUrl: options.repoUrl,
 			ref: options.ref,
+			surface: callerSurface(options),
 			setup: options.setup,
 			sourceImagePath: options.sourceImagePath,
 			envHash: options.envHash,
