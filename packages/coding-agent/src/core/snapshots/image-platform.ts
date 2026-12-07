@@ -2752,7 +2752,26 @@ function psEscapeSingle(value: string): string {
 	return `'${value.replace(/'/gu, "''")}'`;
 }
 
-/** PowerShell that creates a dynamic VHDX with one NTFS partition using only diskpart and the Storage module. */
+/**
+ * The diskpart failure another program causes by attaching or detaching a disk while diskpart starts, which a fresh
+ * run doesn't meet again: VDS_E_OBJECT_DELETED (0x8004240B, "The object has been deleted"), together with the line
+ * diskpart prints for it ("DiskPart encountered an error starting the disk management services"). diskpart has done
+ * nothing yet then. The line is diskpart's English one; on another display language the failure stops as before.
+ */
+const WINDOWS_DISKPART_DISKS_CHANGED: readonly { readonly exit: number; readonly says: readonly string[] }[] = [
+	{ exit: -2147212277, says: ["error starting the disk management services"] },
+];
+
+/** How many times the image script runs diskpart before it gives up on {@link WINDOWS_DISKPART_DISKS_CHANGED}. */
+const WINDOWS_DISKPART_TRIES = 3;
+
+/**
+ * PowerShell that creates a dynamic VHDX with one NTFS partition using only diskpart and the Storage module. diskpart
+ * runs again from the start, after anything left of the image is detached and removed, only when it couldn't start
+ * because another program changed the machine's disks meanwhile ({@link WINDOWS_DISKPART_DISKS_CHANGED}), up to
+ * {@link WINDOWS_DISKPART_TRIES} times in all. Any other failure stops the script with diskpart's exit code and its
+ * last two lines of output, which say what went wrong after its version banner.
+ */
 export function windowsCreateImageScript(imagePath: string, sizeBytes: number): string {
 	const maxMiB = Math.max(16, Math.ceil(sizeBytes / (1024 * 1024)));
 	return [
@@ -2764,8 +2783,15 @@ export function windowsCreateImageScript(imagePath: string, sizeBytes: number): 
 		`try {`,
 		`  $dpLines = @(('create vdisk file="' + $img + '" maximum=${maxMiB} type=expandable'), ('select vdisk file="' + $img + '"'), 'attach vdisk', 'convert gpt', 'create partition primary', 'format fs=ntfs quick label=AtomicWorktree', 'detach vdisk')`,
 		`  [System.IO.File]::WriteAllLines($dpFile, $dpLines, [System.Text.Encoding]::ASCII)`,
-		`  $dpOut = (& diskpart.exe /s $dpFile 2>&1 | Out-String)`,
-		`  if ($LASTEXITCODE -ne 0) { throw ("diskpart failed (exit " + $LASTEXITCODE + "): " + $dpOut.Trim()) }`,
+		`  for ($dpTry = 1; ; $dpTry++) {`,
+		`    $dpOut = (& diskpart.exe /s $dpFile 2>&1 | Out-String); $dpExit = $LASTEXITCODE`,
+		`    if ($dpExit -eq 0) { break }`,
+		`    $dpSays = @($dpOut -split "\\r?\\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })`,
+		`    $disksChanged = ${WINDOWS_DISKPART_DISKS_CHANGED.map(({ exit, says }) => `($dpExit -eq ${exit}${says.map((line) => ` -and ($dpSays -match ${psEscapeSingle(line)})`).join("")})`).join(" -or ")}`,
+		`    if (-not $disksChanged -or $dpTry -ge ${WINDOWS_DISKPART_TRIES}) { throw ("diskpart failed (exit " + $dpExit + "): " + ((@($dpSays) | Select-Object -Last 2) -join ' ')) }`,
+		`    try { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } catch { }`,
+		`    Remove-Item -LiteralPath $img -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds (500 * $dpTry)`,
+		`  }`,
 		`} finally {`,
 		// A cleanup that fails must not replace the error that stopped the script.
 		`  try { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } catch { }`,

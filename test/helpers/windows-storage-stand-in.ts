@@ -72,6 +72,8 @@ export interface WindowsStorageModel {
 	icaclsExit: number;
 	diskpartExit: number;
 	diskpartOutput: string;
+	/** Exit codes and output for the next diskpart runs, one each, before `diskpartExit` and `diskpartOutput` apply. */
+	diskpartQueue: { exit: number; output: string }[];
 }
 
 /** An image's disk: a reserved partition, then its data partition with a volume name and no folder. */
@@ -107,6 +109,7 @@ export function emptyModel(): WindowsStorageModel {
 		icaclsExit: 0,
 		diskpartExit: 0,
 		diskpartOutput: "",
+		diskpartQueue: [],
 	};
 }
 
@@ -252,6 +255,13 @@ function global:diskpart.exe {
   $s = Read-FakeState
   $file = $args[1]
   Write-FakeCall 'diskpart.exe' @((Get-Content -LiteralPath $file) -join ' | ')
+  if (@($s.diskpartQueue).Count -gt 0) {
+    $next = @($s.diskpartQueue)[0]
+    $s.diskpartQueue = @(@($s.diskpartQueue) | Select-Object -Skip 1)
+    Save-FakeState $s
+    $global:LASTEXITCODE = [int]$next.exit
+    return $next.output
+  }
   $global:LASTEXITCODE = $s.diskpartExit
   $s.diskpartOutput
 }

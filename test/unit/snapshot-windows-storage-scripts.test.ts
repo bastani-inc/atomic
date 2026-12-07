@@ -125,8 +125,78 @@ pwshTest("the Windows script that creates a worktree image", () => {
 		const res = standIn.run(windowsCreateImageScript(image, 1024), { TMPDIR: `${temp}/` });
 		assert.notEqual(res.exitCode, 0);
 		assert.match(res.stderr, /diskpart failed \(exit 2\): Virtual Disk Service error: the file exists\./u);
+		assert.equal(standIn.callsTo("diskpart.exe").length, 1, "a failure for any other reason is not tried again");
 		assert.deepEqual(readdirSync(temp), [], "the diskpart script file is deleted");
 		assert.deepEqual(standIn.callsTo("Dismount-DiskImage"), [[image]], "whatever diskpart attached is detached");
+	});
+
+	const banner = [
+		"",
+		"Microsoft DiskPart version 10.0.20348.1",
+		"",
+		"Copyright (C) Microsoft Corporation.",
+		"On computer: WIN-1",
+		"",
+	];
+	/** What diskpart prints when another program changed the machine's disks while it started (0x8004240B). */
+	const disksChanged = {
+		exit: -2147212277,
+		output: [...banner, "DiskPart encountered an error starting the disk management services.", ""].join("\r\n"),
+	};
+	test("diskpart that couldn't start because another program changed the machine's disks runs again from the start, after what was left is removed", () => {
+		const standIn = standInWith((model) => {
+			model.diskpartQueue = [disksChanged];
+		});
+		const image = join(standIn.dir, "wt.vhdx");
+		const res = standIn.run(windowsCreateImageScript(image, 1024));
+		assert.equal(res.exitCode, 0, res.stderr);
+		const order = standIn.calls().map(([name]) => name);
+		const runs = order.flatMap((name, i) => (name === "diskpart.exe" ? [i] : []));
+		assert.equal(runs.length, 2);
+		assert.ok(
+			order.slice(runs[0]! + 1, runs[1]).includes("Dismount-DiskImage"),
+			"whatever the first run attached is detached before diskpart starts again",
+		);
+	});
+
+	for (const [exit, said] of [
+		[-2147212277, ["Virtual Disk Service error:", "The object has been deleted."]],
+		[-2147024809, ["Virtual Disk Service error:", "The parameter is incorrect."]],
+		// After a disk change kept the attached image's disk from diskpart, running it again could pick another disk.
+		[
+			-2147024809,
+			[
+				"DiskPart successfully attached the virtual disk file.",
+				"There is no disk selected to convert.",
+				"Select a disk and try again.",
+			],
+		],
+	] as const) {
+		test(`diskpart failing with exit ${exit} and "${said.at(-1)}" is not run again, and the error names its last two lines`, () => {
+			const standIn = standInWith((model) => {
+				model.diskpartQueue = [
+					{ exit, output: [...banner, ...said, ""].join("\r\n") },
+					{ exit: 0, output: "" },
+				];
+			});
+			const res = standIn.run(windowsCreateImageScript(join(standIn.dir, "wt.vhdx"), 1024));
+			assert.notEqual(res.exitCode, 0);
+			assert.equal(standIn.callsTo("diskpart.exe").length, 1);
+			assert.ok(res.stderr.includes(`diskpart failed (exit ${exit}): ${said.slice(-2).join(" ")}`), res.stderr);
+		});
+	}
+
+	test("diskpart that keeps failing because the machine's disks change gives up after three runs, naming what it said last", () => {
+		const standIn = standInWith((model) => {
+			model.diskpartQueue = [disksChanged, disksChanged, disksChanged, { exit: 0, output: "" }];
+		});
+		const res = standIn.run(windowsCreateImageScript(join(standIn.dir, "wt.vhdx"), 1024));
+		assert.notEqual(res.exitCode, 0);
+		assert.equal(standIn.callsTo("diskpart.exe").length, 3);
+		assert.match(
+			res.stderr,
+			/diskpart failed \(exit -2147212277\): On computer: WIN-1 DiskPart encountered an error starting the disk management services\./u,
+		);
 	});
 });
 
