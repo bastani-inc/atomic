@@ -1,3 +1,5 @@
+import { setLongTimeout } from "@bastani/atomic-timers";
+
 /**
  * The most history searches one Atomic process runs at once (#7111). Every running search shares the process's turn
  * gate (`history-pacer.ts`), its pattern workers and its store connections. With a hundred subagents searching at once
@@ -112,15 +114,16 @@ export async function runAsHistorySearch<T>(
 		};
 		const onAbort = () => giveBackEarly(stop.reason ?? new Error("Operation aborted"));
 		stop.addEventListener("abort", onAbort, { once: true });
-		const overdue = setTimeout(() => giveBackEarly(new HistorySearchOverdueError(holdMs)), holdMs);
-		overdue.unref?.();
+		const overdue = setLongTimeout(() => giveBackEarly(new HistorySearchOverdueError(holdMs)), holdMs, {
+			ref: false,
+		});
 		const ran = (async () => {
 			stop.throwIfAborted();
 			return await run();
 		})();
 		// A search that already ended for its caller drops what it finds; otherwise its result or failure is the caller's.
 		ran.then(resolve, reject).finally(() => {
-			clearTimeout(overdue);
+			overdue.clear();
 			stop.removeEventListener("abort", onAbort);
 			if (endingEarly) ending--;
 			release();

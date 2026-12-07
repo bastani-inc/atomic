@@ -206,7 +206,7 @@ describe("history searches the process runs at once", () => {
 	});
 
 	it("frees the place of a search that doesn't end once its time limit is well past", async () => {
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 		try {
 			const { started, call } = harness();
 			for (let index = 0; index < HISTORY_SEARCHES_AT_ONCE; index++) await call(`stuck${index}`);
@@ -324,7 +324,7 @@ describe("history searches the process runs at once", () => {
 	});
 
 	it("ends a search for its caller when it gives its place back, and drops what it finds later", async () => {
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 		try {
 			const { started, call, notices } = harness();
 			const overdue = await call("stuck-overdue");
