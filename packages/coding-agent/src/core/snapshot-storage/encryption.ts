@@ -143,6 +143,12 @@ function startsWithBytes(bytes: Uint8Array, prefix: Uint8Array): boolean {
 	return true;
 }
 
+function trimTrailingEquals(value: string): string {
+	let end = value.length;
+	while (end > 0 && value.charCodeAt(end - 1) === 0x3d) end -= 1;
+	return end === value.length ? value : value.slice(0, end);
+}
+
 /**
  * The 32-byte key in `raw`: the bytes themselves, or 64 hex digits or base64. `inFile` says `field` names a file
  * holding the key, so a refusal asks for that file's path, never the key.
@@ -163,7 +169,7 @@ function parseKeyBytes(
 		return new Uint8Array(Buffer.from(trimmed, "hex"));
 	}
 	const decoded = Buffer.from(trimmed, "base64");
-	if (decoded.byteLength === 32 && decoded.toString("base64").replace(/=+$/u, "") === trimmed.replace(/=+$/u, "")) {
+	if (decoded.byteLength === 32 && trimTrailingEquals(decoded.toString("base64")) === trimTrailingEquals(trimmed)) {
 		return new Uint8Array(decoded.buffer, decoded.byteOffset, decoded.byteLength);
 	}
 	throw new SnapshotConfigError({
