@@ -1312,11 +1312,13 @@ export function createRpcCommandHandler({
 			case "rollback_snapshot": {
 				try {
 					const sdkOptions = (session as unknown as { _snapshotsOptions?: SnapshotSdkOptions })._snapshotsOptions;
-					// A release saves the session's own chain, in the storage the rollback reads too: only when the rollback
-					// reads that chain does releasing the worktree and rolling back again work.
-					const releaseChain = await sessionSaveChain(session);
-					const report = await withGitWatchingPaused(session, "restore", () =>
-						rollbackSnapshotInternal({
+					// The rollback takes its turn in the worktree's folder before it awaits anything, so a step back sent after
+					// it can't run first.
+					const report = await withGitWatchingPaused(session, "restore", async () => {
+						// A release saves the session's own chain, in the storage the rollback reads too: only when the rollback
+						// reads that chain does releasing the worktree and rolling back again work.
+						const releaseChain = await sessionSaveChain(session);
+						return rollbackSnapshotInternal({
 							cwd: runtimeHost.services.cwd,
 							chain: command.chain,
 							defaultChain: session.sessionId || undefined,
@@ -1331,8 +1333,8 @@ export function createRpcCommandHandler({
 							rpc: rpcSnapshotsOverride,
 							overRpc: true,
 							releaseSavesTarget: releaseChain !== undefined && (command.chain ?? releaseChain) === releaseChain,
-						}),
-					);
+						});
+					});
 					return createRpcSuccessResponse(id, "rollback_snapshot", report);
 				} catch (error) {
 					return createRpcErrorResponse(id, "rollback_snapshot", formatRpcErrorMessage(error), error);
