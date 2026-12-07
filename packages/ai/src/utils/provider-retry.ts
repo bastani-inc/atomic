@@ -1,5 +1,5 @@
 import type { RetryDeadline } from "../types.ts";
-import { formatDurationText } from "./duration-text.ts";
+import { formatDurationText } from "./durations/text.ts";
 import { normalizeProviderError } from "./error-body.ts";
 import { wrapFetchPreservingAdmission } from "./request-admission.ts";
 import { isProviderQuotaCode, isProviderQuotaExhaustionText } from "./responses-errors/codes.ts";

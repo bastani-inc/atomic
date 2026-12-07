@@ -58,7 +58,7 @@ import { appendAssistantMessageDiagnostic } from "../utils/diagnostics.ts";
 import { assertSupportedDocumentMimeType } from "../utils/document-input.ts";
 import { type InlineImageMimeType, inlineImageMimeType, unsupportedImagePlaceholder } from "../utils/inline-images.ts";
 import { normalizeProviderError } from "../utils/error-body.ts";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import {
 	recordProxyConnectionFailure,
 	recordTlsCertificateRefusal,

@@ -9,7 +9,7 @@ import { stream as streamGoogle } from "../src/api/google-generative-ai.ts";
 import { stream as streamVertex } from "../src/api/google-vertex.ts";
 import { getApiProvider, getApiProviders } from "../src/compat.ts";
 import type { AssistantMessage, AssistantMessageEventStream, KnownApi, Model, StreamOptions } from "../src/types.ts";
-import { isStreamDeadlineFailure, STREAM_DEADLINE_DIAGNOSTIC } from "../src/utils/stream-deadline-failure.ts";
+import { isStreamDeadlineFailure, STREAM_DEADLINE_DIAGNOSTIC } from "../src/utils/stream-deadline-failure/diagnostic.ts";
 import { normalizeContext } from "../src/utils/transcript.ts";
 
 /**

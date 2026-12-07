@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { formatDurationText } from "@bastani/atomic-ai/utils/duration-text";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 
 const DEFAULT_HUGGING_FACE_URL = "https://huggingface.co";
 const QUANTIZATION_PATTERN =

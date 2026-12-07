@@ -62,7 +62,7 @@ import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 import { type ServerSentEvent, ServerSentEventDecoder } from "../utils/sse.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { createStreamDeadline } from "../utils/stream-deadline.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { getSystemMessageText, renderSystemMessageUpdate } from "../utils/text.ts";

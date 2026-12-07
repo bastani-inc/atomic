@@ -16,7 +16,7 @@ import {
 	getTlsCertificateRefusal,
 } from "@bastani/atomic-ai";
 import { isProviderQuotaExhaustionText, responsesErrorKind } from "@bastani/atomic-ai/utils/responses-errors/codes";
-import { STREAM_DEADLINE_ERROR_CODE } from "@bastani/atomic-ai/utils/stream-deadline-failure";
+import { STREAM_DEADLINE_ERROR_CODE } from "@bastani/atomic-ai/utils/stream-deadline-failure/diagnostic";
 import { isExtensionStartupFailure } from "./extension-startup-failure.ts";
 
 const RETRYABLE_MODEL_FAILURE_PATTERNS: readonly RegExp[] = [

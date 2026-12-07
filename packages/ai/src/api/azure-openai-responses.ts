@@ -17,7 +17,7 @@ import { getProviderRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError } from "../utils/retry-sleep.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { sdkTimerBackstop } from "../utils/sdk-timeout.js";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { createStreamDeadline } from "../utils/stream-deadline.ts";
 import { recordThinkingOffFallback } from "../utils/thinking-off.ts";
 import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";

@@ -14,7 +14,7 @@ import {
 	recordStreamDeadlineFailure,
 	STREAM_DEADLINE_DIAGNOSTIC,
 	STREAM_DEADLINE_ERROR_CODE,
-} from "../src/utils/stream-deadline-failure.ts";
+} from "../src/utils/stream-deadline-failure/diagnostic.ts";
 
 /** The exact wrapper text GitHub Copilot reports on `transport: "auto"` (#2553). */
 const copilotZlibMessage = "Library error: zlib error: incorrect header check";
@@ -208,6 +208,12 @@ describe("stream deadline (#2553)", () => {
 		const aborted = fauxAssistantMessage("", { stopReason: "aborted" });
 		recordStreamDeadlineFailure(aborted, { abortedByDeadline: true, deadlineMs: 300_000 }, new Error("aborted"));
 		expect(aborted.diagnostics).toBeUndefined();
+
+		const silent = fauxAssistantMessage("", { stopReason: "error" });
+		expect(isRetryableAssistantError(silent)).toBe(false);
+		recordStreamDeadlineFailure(silent, { abortedByDeadline: true, deadlineMs: 300_000 }, undefined);
+		expect(silent.errorMessage ?? "").toBe("");
+		expect(isRetryableAssistantError(silent)).toBe(true);
 	});
 
 	it("closes the source iterator when the deadline fires so the underlying request is torn down", async () => {

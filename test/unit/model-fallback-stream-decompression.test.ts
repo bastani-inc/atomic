@@ -3,7 +3,7 @@ import { StreamDeadlineError } from "@bastani/atomic-ai";
 import {
 	STREAM_DEADLINE_DIAGNOSTIC,
 	STREAM_DEADLINE_ERROR_CODE,
-} from "@bastani/atomic-ai/utils/stream-deadline-failure";
+} from "@bastani/atomic-ai/utils/stream-deadline-failure/diagnostic";
 import { describe, test } from "vitest";
 import {
 	isRetryableModelFailure,

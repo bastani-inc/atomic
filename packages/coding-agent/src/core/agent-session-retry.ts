@@ -1,7 +1,7 @@
 import type { ThinkingLevel } from "@bastani/atomic-agent-core";
 import type { Api, AssistantMessage, Model } from "@bastani/atomic-ai/compat";
 import { clampThinkingLevel, isContextOverflow, modelsAreEqual } from "@bastani/atomic-ai/compat";
-import { formatDurationText } from "@bastani/atomic-ai/utils/duration-text";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { DEFAULT_MAX_RETRY_DELAY_MS } from "@bastani/atomic-ai/utils/provider-retry";
 import { withProviderTimeout } from "@bastani/atomic-ai/utils/provider-waits/timeout";
 import { sleep } from "../utils/sleep.ts";

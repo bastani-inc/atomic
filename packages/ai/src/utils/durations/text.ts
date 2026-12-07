@@ -1,3 +1,4 @@
+// Keep this cross-package entry in its own directory: Bun can cache the old contents of dist/utils during an update.
 export type DurationRounding = "nearest" | "up" | "down";
 
 const UNITS = [

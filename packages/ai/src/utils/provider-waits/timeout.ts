@@ -1,7 +1,7 @@
 // Keep this cross-package entry in its own directory: Bun can cache the old contents of dist/utils during an update.
 import { setLongTimeout } from "@bastani/atomic-timers";
 import { raceWithAbortSignal } from "../abort.ts";
-import { formatDurationText } from "../duration-text.ts";
+import { formatDurationText } from "../durations/text.ts";
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 600_000;
 const ERROR_BODY_WAIT_MS = 250;

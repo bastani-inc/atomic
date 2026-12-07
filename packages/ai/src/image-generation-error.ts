@@ -9,7 +9,7 @@
  * `stopReason: "aborted"` and no error.
  */
 
-import { formatDurationText } from "./utils/duration-text.ts";
+import { formatDurationText } from "./utils/durations/text.ts";
 
 export type ImageGenerationErrorFieldValue = string | number | boolean | readonly string[] | undefined;
 

@@ -20,7 +20,7 @@ import {
 	createAssistantMessageDiagnostic,
 	formatThrownValue,
 } from "../utils/diagnostics.ts";
-import { formatDurationText } from "../utils/duration-text.ts";
+import { formatDurationText } from "../utils/durations/text.ts";
 import {
 	appendProviderResponseFailureDiagnostic,
 	formatProviderError,
@@ -41,7 +41,7 @@ import {
 import { getProviderRetryAfterMs, getRetryAfterMs } from "../utils/retry-hints.ts";
 import { RetryDeadlineError, retryDeadlineReached, sleepForRetry } from "../utils/retry-sleep.ts";
 import { ServerSentEventDecoder } from "../utils/sse.ts";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { createStreamDeadline, StreamDeadlineError, type StreamDeadlineHandle } from "../utils/stream-deadline.ts";
 import { getSystemMessageText } from "../utils/text.ts";
 import { recordThinkingOffFallback } from "../utils/thinking-off.ts";

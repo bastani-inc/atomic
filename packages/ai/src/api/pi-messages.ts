@@ -33,7 +33,7 @@ import { ServerSentEventDecoder } from "../utils/sse.ts";
 import { admitFetch } from "../utils/request-admission.ts";
 import { withBoundedProviderHooks } from "../utils/provider-stream-hooks.ts";
 import { fetchWithResponseTimeout } from "../utils/provider-waits/timeout.ts";
-import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure.ts";
+import { recordStreamDeadlineFailure } from "../utils/stream-deadline-failure/diagnostic.ts";
 import { createStreamDeadline, type StreamDeadlineHandle } from "../utils/stream-deadline.ts";
 import { ToolCallArgumentsStream } from "../utils/streaming-json.ts";
 import { recordTlsCertificateRefusal, transportFetch } from "../utils/tls-certificate.ts";

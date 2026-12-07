@@ -1,6 +1,7 @@
-import type { AssistantMessage } from "../types.ts";
-import { appendAssistantMessageDiagnostic } from "./diagnostics.ts";
-import { StreamDeadlineError, type StreamDeadlineHandle, streamDeadlineErrorMessage } from "./stream-deadline.ts";
+// Keep this cross-package entry in its own directory: Bun can cache the old contents of dist/utils during an update.
+import type { AssistantMessage } from "../../types.ts";
+import { appendAssistantMessageDiagnostic } from "../diagnostics.ts";
+import { StreamDeadlineError, type StreamDeadlineHandle, streamDeadlineErrorMessage } from "../stream-deadline.ts";
 
 /** Diagnostic type on a failed assistant message whose provider stream went past its idle deadline. */
 export const STREAM_DEADLINE_DIAGNOSTIC = "provider_stream_deadline";

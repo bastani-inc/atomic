@@ -17,7 +17,7 @@
 import { setLongTimeout } from "@bastani/atomic-timers";
 import { raceWithAbortSignal } from "./abort.ts";
 import { type CombinedAbortSignal, combineAbortSignals } from "./abort-signals.ts";
-import { formatDurationText } from "./duration-text.ts";
+import { formatDurationText } from "./durations/text.ts";
 import type { AssistantMessageEventStream } from "./event-stream.ts";
 
 /**

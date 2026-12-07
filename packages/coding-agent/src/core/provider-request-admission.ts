@@ -1,5 +1,5 @@
 import type { Api, AssistantMessage, Model, RetryDeadline, StreamOptions } from "@bastani/atomic-ai";
-import { formatDurationText } from "@bastani/atomic-ai/utils/duration-text";
+import { formatDurationText } from "@bastani/atomic-ai/utils/durations/text";
 import { DEFAULT_MAX_RETRY_DELAY_MS, ProviderRetryTransport } from "@bastani/atomic-ai/utils/provider-retry";
 import {
 	readBoundedErrorBody,

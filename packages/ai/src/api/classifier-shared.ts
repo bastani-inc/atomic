@@ -8,7 +8,7 @@ import type {
 	ProviderHeaders,
 	Usage,
 } from "../types.ts";
-import { formatDurationText } from "../utils/duration-text.ts";
+import { formatDurationText } from "../utils/durations/text.ts";
 import { headersToRecord, providerHeadersToRecord } from "../utils/headers.ts";
 import { type ClientIdentity, getIdentityHeaders } from "../utils/identity.ts";
 import { ProviderRetryTransport, retryProviderRequest } from "../utils/provider-retry.ts";

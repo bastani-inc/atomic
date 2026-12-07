@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatDurationText } from "../src/utils/duration-text.ts";
+import { formatDurationText } from "../src/utils/durations/text.ts";
 
 describe("formatDurationText", () => {
 	it.each([
