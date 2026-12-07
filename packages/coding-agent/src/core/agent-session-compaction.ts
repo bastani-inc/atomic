@@ -7,6 +7,7 @@ import type {
 	SessionCompactOptions,
 	VerbatimCompactionApplyOptions,
 } from "./agent-session-methods.ts";
+import { deliverHeldOwnTaskCompletions } from "./agent-session-tasks.js";
 import { formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import {
 	buildBoundaryText,
@@ -508,6 +509,7 @@ export async function finishVerbatimCommit(
 			stack: error instanceof Error ? error.stack : undefined,
 		});
 	}
+	deliverHeldOwnTaskCompletions(this);
 	return result;
 }
 

@@ -34,6 +34,7 @@ import { sessionClosing } from "./agent-session-release.ts";
 import { ensureRetryPromise, rateLimitGuidance, retryIsCurrent } from "./agent-session-retry.ts";
 import { disposeShellStartupFiles } from "./agent-session-shell-startup.ts";
 import { recordExplicitToolDeactivations, recordToolOrigins } from "./agent-session-state.ts";
+import { deliverHeldOwnTaskCompletions } from "./agent-session-tasks.js";
 import {
 	consumeQueuedPreRequestMessage,
 	deferTurnPublicNotification,
@@ -525,6 +526,7 @@ export async function _processAgentEvent(
 	if (event.type === "turn_end") {
 		this._lastAssistantToolResults = event.toolResults;
 		await this._flushPendingCustomMessages(true);
+		if (event.toolResults.length > 0) deliverHeldOwnTaskCompletions(this);
 	}
 
 	// Handle session persistence

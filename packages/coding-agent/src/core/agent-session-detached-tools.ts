@@ -76,6 +76,13 @@ interface DetachableWork {
 }
 
 const states = new WeakMap<object, DetachmentState>();
+/** Sessions currently inside a detached-turn handback before the resumed turn settles. */
+const resumingDetachedTurns = new WeakSet<AgentSession>();
+
+/** Whether `session` is handing back detached tool results before the continued turn settles. */
+export function isResumingDetachedTurn(session: AgentSession): boolean {
+	return resumingDetachedTurns.has(session);
+}
 
 const DETACHED_PLACEHOLDER_TEXT =
 	"This tool call continues after the run ends; its result is recorded when it arrives.";
@@ -1168,11 +1175,19 @@ async function runResumeDetachedTurn(
 		onRecorded?.(recordedIds);
 		return;
 	}
-	await this._runAgentContinuation(async () => {
-		await recordAnswers(this, answers);
-		onRecorded?.(recordedIds);
-	});
-	deliverHeldTaskCompletions(this);
+	resumingDetachedTurns.add(this);
+	let continued = false;
+	try {
+		await this._runAgentContinuation(async () => {
+			await recordAnswers(this, answers);
+			onRecorded?.(recordedIds);
+		});
+		continued = true;
+	} finally {
+		resumingDetachedTurns.delete(this);
+		if (!continued) void deliverHeldTaskCompletions(this);
+	}
+	await deliverHeldTaskCompletions(this);
 }
 
 export const agentSessionDetachedToolMethods = {

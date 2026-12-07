@@ -3,6 +3,7 @@ import { getAgentDir } from "../config.js";
 import {
 	blocksTransientNoticeForDetachment,
 	hasToolDetachment,
+	isResumingDetachedTurn,
 	waitsOnDetachedResults,
 } from "./agent-session-detached-tools.ts";
 import { pendingCustomMessageSaved } from "./agent-session-message-queue.ts";
@@ -271,8 +272,8 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 			host.forgetSettlementReturned(envelope.completionId);
 			host.releaseTaskRecord(envelope.taskId);
 		},
-		// While the session reloads, its own notices wait: the reloaded session's extensions order them before it takes them.
-		() => !waitsOnDetachedResults(this) && !sessionGenerationClosing.has(this),
+		// While the session reloads or resumes a detached turn, its own notices wait until the boundary settles.
+		() => !waitsOnDetachedResults(this) && !isResumingDetachedTurn(this) && !sessionGenerationClosing.has(this),
 		(envelope) => {
 			settledShells.forget(envelope.completionId);
 			forgetChildDelivery(host, envelope.completionId);
@@ -425,14 +426,40 @@ function childNoticeRecords(session: AgentSession, host: AgentTaskHost, childId:
 }
 
 /**
- * Deliver the completion notices that waited while the transcript waited on a detached call's result, now that the
- * turn has resumed. Restored ones, from a release or an earlier process, reach the transcript without a turn.
+ * Deliver the completion notices that waited while the transcript waited on a detached call's result or while the
+ * session reloaded. Restored ones, from a release or an earlier process, reach the transcript without a turn.
  */
-export function deliverHeldTaskCompletions(session: AgentSession): void {
+export function deliverHeldTaskCompletions(session: AgentSession): Promise<void> {
 	const outbox = session._taskCompletionOutbox;
-	if (outbox === undefined || outbox.pending.length === 0 || waitsOnDetachedResults(session)) return;
+	if (
+		outbox === undefined ||
+		!outbox.hasPending() ||
+		waitsOnDetachedResults(session) ||
+		isResumingDetachedTurn(session)
+	) {
+		return Promise.resolve();
+	}
+	const own = outbox.hasPendingOwn() ? outbox.flushOwn() : Promise.resolve();
 	void outbox.flushRestored();
 	void outbox.flush();
+	return own;
+}
+
+/**
+ * Deliver this session's own completion notices that waited while an inline detachable tool ran or before compaction
+ * settled. Cheap when nothing is held: checks only this session's own bucket before inspecting the transcript.
+ */
+export function deliverHeldOwnTaskCompletions(session: AgentSession): void {
+	const outbox = session._taskCompletionOutbox;
+	if (
+		outbox === undefined ||
+		!outbox.hasPendingOwn() ||
+		waitsOnDetachedResults(session) ||
+		isResumingDetachedTurn(session)
+	) {
+		return;
+	}
+	void outbox.flushOwn();
 }
 
 /**
