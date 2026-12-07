@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+	closeSync,
 	copyFileSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	openSync,
 	readdirSync,
 	readFileSync,
 	rmSync,
@@ -13,6 +15,7 @@ import {
 	unlinkSync,
 	utimesSync,
 	writeFileSync,
+	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -484,7 +487,7 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.equal(refused.error.retryable, false);
 		assert.match(
 			refused.error.message,
-			/more than one save can record, so nothing was saved, and the last saved generation is unchanged/u,
+			/more than one save can record, so nothing was saved; the last saved generation and every one before it stay restorable/u,
 		);
 		assert.equal((await t.store.getHead("refused"))?.head.snapshotId, first.snapshotId, "the head didn't move");
 		assert.deepEqual(readdirSync(join(t.storeDir, "manifests")).sort(), manifests, "no manifest was stored");
@@ -502,6 +505,13 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		writeFileSync(join(wt, "a.txt"), "second\n");
 		const second = await t.a.save(wt, "back");
 		manifestWriteLimit.bytes = 1024;
+		const mountId = (): string | undefined =>
+			readFileSync("/proc/self/mountinfo", "utf8")
+				.split("\n")
+				.find((line) => line.split(" ")[4] === wt)
+				?.split(" ")[0];
+		const mountedBefore = mountId();
+		assert.ok(mountedBefore !== undefined, "the worktree is mounted");
 		const rolledBack = await restoreSnapshot({
 			cwd: wt,
 			chain: "back",
@@ -510,7 +520,11 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		});
 		assert.ok(rolledBack.status === "conversation-only" && rolledBack.why === "error", JSON.stringify(rolledBack));
 		assert.equal(rolledBack.error?.code, "image-too-large");
-		assert.match(rolledBack.message, /^Rolling back to generation 1 would record .*so the chain is unchanged/u);
+		assert.match(
+			rolledBack.message,
+			/^Rolling back to generation 1 would record .*so the chain and the worktree are unchanged/u,
+		);
+		assert.equal(mountId(), mountedBefore, "the worktree was never detached or mounted again");
 		assert.equal((await t.store.getHead("back"))?.head.snapshotId, second.snapshotId);
 		assert.equal(readFileSync(join(wt, "a.txt"), "utf8"), "second\n", "the worktree keeps its files");
 		const forked = await forkSnapshot({
@@ -524,6 +538,31 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		assert.equal(forked.code, "image-too-large");
 		assert.match(forked.message, /so nothing was forked/u);
 		assert.equal(await t.store.getHead("back-fork"), undefined);
+	}, 180_000);
+
+	test("a save of thousands of scattered block writes still stacks, and rebuilds byte for byte", async () => {
+		const t = await setUp("atomic-stack-scattered-xfs-");
+		const wt = t.mount("wt");
+		await t.init(wt, "scattered");
+		const file = join(wt, "table.db");
+		writeFileSync(file, Buffer.alloc(64 * 1024 * 1024, 0x20));
+		const ids = [(await t.a.save(wt, "scattered")).snapshotId];
+		// 8,000 single 4 KiB blocks across 16,384, no two adjacent: as many ranges as blocks.
+		const fd = openSync(file, "r+");
+		try {
+			for (let i = 0; i < 8000; i += 1) {
+				const block = ((i * 7919) % 8192) * 2;
+				writeSync(fd, Buffer.alloc(4096, (i % 250) + 1), 0, 4096, block * 4096);
+			}
+		} finally {
+			closeSync(fd);
+		}
+		const saved = await t.a.save(wt, "scattered");
+		ids.push(saved.snapshotId);
+		const layers = manifestLayers(await manifestOf(t.store, saved.snapshotId));
+		assert.equal(layers.length, 2, "one layer for the scattered writes");
+		assert.ok(layers[1]!.rangeCount >= 8000, `${layers[1]!.rangeCount} ranges`);
+		await assertGenerationsRebuild(t.store, ids, t.prepared.localBasePath, join(t.root, "rebuilt"));
 	}, 180_000);
 
 	test("a kept copy bound to another snapshot of the head's generation is never stacked on", async () => {

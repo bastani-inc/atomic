@@ -1383,15 +1383,24 @@ export function manifestTooLargeMessage(options: {
 }
 
 /**
- * At most how many bytes a stacked manifest grows by when a layer of `rangeCount` ranges holding `dataBytes` is added:
- * every range entry and chunk record twice (in the layer and in the manifest's own `diff`), every chunk's key in
- * `blobs`, and the generation's history record. A range splits once per bucket it crosses, and a layer has at most
- * one chunk per bucket it touches.
+ * At most how many bytes a stacked manifest grows by when a layer of `rangeCount` ranges holding `dataBytes` of an
+ * `imageBytes` image is added: every range entry and chunk record twice (in the layer and in the manifest's own `diff`),
+ * every chunk's key in `blobs`, and the generation's history record. A layer has at most one chunk per bucket of the
+ * image, and per bucket it touches (a range crosses into a new bucket at most once per bucket), and a range splits once
+ * per bucket boundary it crosses.
  */
-function stackedManifestGrowthBound(rangeCount: number, dataBytes: number, chunkSizeBytes: number): number {
-	const chunks = 2 * rangeCount + Math.ceil(dataBytes / chunkSizeBytes);
+function stackedManifestGrowthBound(
+	rangeCount: number,
+	dataBytes: number,
+	imageBytes: number,
+	chunkSizeBytes: number,
+): number {
+	const chunks = Math.min(
+		2 * rangeCount + Math.ceil(dataBytes / chunkSizeBytes),
+		Math.ceil(imageBytes / chunkSizeBytes),
+	);
 	const rangeEntries = rangeCount + chunks;
-	const rangeEntryBytes = 64; // {"offset":1099511627776,"length":8388608}, at most 42
+	const rangeEntryBytes = 48; // {"offset":1099511627776,"length":8388608}, at most 42 for an image up to 1 TiB
 	const chunkRecordBytes = 512; // a chunk's keys, two SHA-256s, its object key and sizes, at most about 340
 	const blobKeyBytes = 128; // "data/sha256/xx/<64 hex>", 81 quoted
 	return 2 * (rangeEntries * rangeEntryBytes + chunks * chunkRecordBytes + 1024) + chunks * blobKeyBytes + 4096;
@@ -3180,7 +3189,12 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				const stackManifestFits =
 					delta !== undefined &&
 					Buffer.byteLength(JSON.stringify(headManifest)) +
-						stackedManifestGrowthBound(delta.rangeCount, delta.diffDataBytes, config.chunkSizeBytes) <=
+						stackedManifestGrowthBound(
+							delta.rangeCount,
+							delta.diffDataBytes,
+							delta.targetSize,
+							config.chunkSizeBytes,
+						) <=
 						MAX_MANIFEST_WRITE_BYTES;
 				if (
 					delta !== undefined &&
@@ -3758,7 +3772,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 					bytes: manifestBytes.byteLength,
 					changedPlaces: ownDiff.rangeCount,
 					what: "This save",
-					outcome: "nothing was saved, and the last saved generation is unchanged",
+					outcome: "nothing was saved; the last saved generation and every one before it stay restorable",
 				}),
 				retryable: false,
 			});

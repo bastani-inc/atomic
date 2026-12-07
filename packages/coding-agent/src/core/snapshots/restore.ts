@@ -1649,6 +1649,45 @@ async function restoreSnapshotAttempt(
 		}
 
 		const restoreTimeIso = new Date().toISOString();
+		// A rollback publishes the older generation's layers as a new head with the chain's latest history, which can come
+		// to more than a reader accepts. Its manifest is built and checked here, before anything is staged or detached: a
+		// head no reader accepts would stop every later save and wake, so such a rollback changes nothing.
+		const rollbackPublish = isOlderThanHead
+			? (() => {
+					const newGen = headState.head.generation + 1;
+					const newSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`rollback\0${restoreTimeIso}\0${manifestToApply.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
+					const keptHistory =
+						config.keepGenerations !== undefined
+							? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
+							: fullHistory;
+					const rollbackManifest = {
+						...withoutLineage(manifestToApply),
+						chain,
+						snapshotId: newSnapshotId,
+						generation: newGen,
+						baseId: manifestToApply.base.baseId,
+						createdAt: restoreTimeIso,
+						rolledBackFromGeneration: targetGenNumber,
+						history: keptHistory,
+						blobs: hasExternalBaseStore ? layerChunkKeys(layers) : manifestToApply.blobs,
+					} as ImageManifest;
+					validateBuiltManifest(rollbackManifest, newSnapshotId);
+					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
+					if (rollbackManifestBytes.byteLength > MAX_MANIFEST_WRITE_BYTES) {
+						throw new SnapshotError({
+							code: "image-too-large",
+							message: manifestTooLargeMessage({
+								manifest: rollbackManifest,
+								bytes: rollbackManifestBytes.byteLength,
+								what: `Rolling back to generation ${targetGenNumber}`,
+								outcome: "the chain and the worktree are unchanged",
+							}),
+							retryable: false,
+						});
+					}
+					return { newGen, newSnapshotId, rollbackManifestBytes };
+				})()
+			: undefined;
 		const targetFinalGeneration = isOlderThanHead ? headState.head.generation + 1 : headState.head.generation;
 
 		let currentPhase: SnapshotRestorePhase = "base-download";
@@ -2194,40 +2233,7 @@ async function restoreSnapshotAttempt(
 				// publish `G`'s content as new head `head + 1` via `publishSnapshot` + CAS.
 				if (isOlderThanHead) {
 					const storeRef = store!;
-					const newGen = headState.head.generation + 1;
-					const newSnapshotId = `snap-${sha256Bytes(new TextEncoder().encode(`rollback\0${restoreTimeIso}\0${manifestToApply.snapshotId}\0${randomUUID()}`)).slice(0, 32)}`;
-					const keptHistory =
-						config.keepGenerations !== undefined
-							? fullHistory.slice(Math.max(0, fullHistory.length - Math.max(0, config.keepGenerations - 1)))
-							: fullHistory;
-
-					const rollbackManifest = {
-						...withoutLineage(manifestToApply),
-						chain,
-						snapshotId: newSnapshotId,
-						generation: newGen,
-						baseId: manifestToApply.base.baseId,
-						createdAt: restoreTimeIso,
-						rolledBackFromGeneration: targetGenNumber,
-						history: keptHistory,
-						blobs: hasExternalBaseStore ? layerChunkKeys(layers) : manifestToApply.blobs,
-					} as ImageManifest;
-					validateBuiltManifest(rollbackManifest, newSnapshotId);
-					const rollbackManifestBytes = new TextEncoder().encode(JSON.stringify(rollbackManifest));
-					// An older generation's layers with the chain's latest history can come to more than a reader accepts; a
-					// head no reader accepts would stop every later save and wake, so nothing is published with one.
-					if (rollbackManifestBytes.byteLength > MAX_MANIFEST_WRITE_BYTES) {
-						throw new SnapshotError({
-							code: "image-too-large",
-							message: manifestTooLargeMessage({
-								manifest: rollbackManifest,
-								bytes: rollbackManifestBytes.byteLength,
-								what: `Rolling back to generation ${targetGenNumber}`,
-								outcome: "the chain is unchanged",
-							}),
-							retryable: false,
-						});
-					}
+					const { newGen, newSnapshotId, rollbackManifestBytes } = rollbackPublish!;
 					const rollbackManifestKey = manifestObjectKey(newSnapshotId);
 					const halfGraceMs = Math.floor((DEFAULT_SNAPSHOT_GRACE_SECONDS * 1000) / 2);
 					let manifestTimeMs: number | undefined;
