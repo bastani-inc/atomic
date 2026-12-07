@@ -1,24 +1,128 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { zstdCompressSync } from "node:zlib";
 import { blockdiffCreate } from "@bastani/atomic-natives";
-import { afterEach, describe, test } from "vitest";
+import { afterEach, describe, test, vi } from "vitest";
 import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
-import type { SnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
+import {
+	dataObjectKey,
+	type SnapshotObjectStore,
+} from "../../packages/coding-agent/src/core/snapshot-storage/types.js";
 import {
 	applyBdiffInPlace,
 	reassembleBdiffsFromChunks,
 	runWithinBudget,
 	splitBdiffIntoAlignedChunks,
 } from "../../packages/coding-agent/src/core/snapshots/bdiff-chunks.js";
+import type { BlockdiffManifestChunk } from "../../packages/coding-agent/src/core/snapshots/types.js";
+
+/** The zstd decoders running now and at most, and a delay each one's first input waits, so decoders overlap. */
+const decoders = vi.hoisted(() => ({ running: 0, max: 0, firstInputDelayMs: 0 }));
+/** The name of a rebuilt diff whose file fails to close, after closing. */
+const closing = vi.hoisted(() => ({ failFor: undefined as string | undefined, closed: [] as string[] }));
+
+vi.mock("node:zlib", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:zlib")>();
+	const { Transform } = await import("node:stream");
+	// `compose` is in Node 16.9 and later, but not in the types this repository uses.
+	const { compose } = (await import("node:stream")) as unknown as {
+		compose: (...streams: NodeJS.ReadWriteStream[]) => import("node:stream").Duplex;
+	};
+	return {
+		...actual,
+		createZstdDecompress: (...args: Parameters<typeof actual.createZstdDecompress>) => {
+			decoders.running += 1;
+			decoders.max = Math.max(decoders.max, decoders.running);
+			let waited = false;
+			const delay = new Transform({
+				transform(piece, _encoding, done) {
+					if (waited || decoders.firstInputDelayMs === 0) return done(null, piece);
+					waited = true;
+					setTimeout(() => done(null, piece), decoders.firstInputDelayMs);
+				},
+			});
+			const stream = compose(delay, actual.createZstdDecompress(...args));
+			stream.once("close", () => {
+				decoders.running -= 1;
+			});
+			return stream;
+		},
+	};
+});
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("node:fs/promises")>();
+	return {
+		...actual,
+		open: async (...args: Parameters<typeof actual.open>) => {
+			const handle = await actual.open(...args);
+			const name = basename(String(args[0]));
+			if (args[1] !== "w" || !name.endsWith(".bdiff")) return handle;
+			return new Proxy(handle, {
+				get(target, property) {
+					if (property === "close") {
+						return async () => {
+							await target.close();
+							closing.closed.push(name);
+							if (name === closing.failFor) throw new Error(`can't close ${name}`);
+						};
+					}
+					const value = Reflect.get(target, property, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+		},
+	};
+});
 
 const KIB4 = 4096;
+const MIB = 1024 * 1024;
 const tempDirs: string[] = [];
 
 afterEach(() => {
+	decoders.running = 0;
+	decoders.max = 0;
+	decoders.firstInputDelayMs = 0;
+	closing.failFor = undefined;
+	closing.closed = [];
 	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+/**
+ * A store holding `count` chunks of `rawBytes` each, one per bucket of `chunkSizeBytes`, and the diff they rebuild. Each
+ * is a zstd frame that compresses its bytes to almost nothing.
+ */
+async function storedLayer(dir: string, count: number, rawBytes: number, chunkSizeBytes: number) {
+	const store = new LocalSnapshotObjectStore(join(dir, "store"));
+	const chunks: BlockdiffManifestChunk[] = [];
+	for (let bucket = 0; bucket < count; bucket += 1) {
+		const raw = Buffer.alloc(rawBytes, bucket + 1);
+		const stored = zstdCompressSync(raw);
+		const dataSha256 = createHash("sha256").update(stored).digest("hex");
+		await store.putIfAbsent(dataObjectKey(dataSha256), stored, { sha256: dataSha256, size: stored.byteLength });
+		chunks.push({
+			bucket,
+			ranges: [{ offset: bucket * chunkSizeBytes, length: rawBytes }],
+			dataKey: dataObjectKey(dataSha256),
+			dataSha256,
+			dataBytes: stored.byteLength,
+			encoding: "zstd",
+			rawSha256: createHash("sha256").update(raw).digest("hex"),
+			rawBytes,
+		});
+	}
+	const layer = (name: string) => ({
+		targetSize: count * chunkSizeBytes,
+		baseSize: count * chunkSizeBytes,
+		chunkSizeBytes,
+		chunks,
+		outBdiffPath: join(dir, name),
+	});
+	return { store, chunks, layer };
+}
 
 function tempDir(): string {
 	const dir = mkdtempSync(join(tmpdir(), "atomic-reassemble-pool-"));
@@ -222,5 +326,72 @@ describe("rebuilding a stack's layers from stored chunks", () => {
 		copyFileSync(images[0]!, rebuilt);
 		for (const bdiff of bdiffs) await applyBdiffInPlace(rebuilt, bdiff.outBdiffPath);
 		assert.ok(readFileSync(rebuilt).equals(readFileSync(images[2]!)));
+	});
+
+	test("a progress report that fails stops the downloads still running, and removes every file it was writing", async () => {
+		const dir = tempDir();
+		const { store, chunks, layer } = await storedLayer(dir, 16, KIB4, 16 * KIB4);
+		const stoppedEarly: boolean[] = [];
+		const held = new Proxy<SnapshotObjectStore>(store, {
+			get(target, property) {
+				if (property === "getToFile") {
+					return async (...args: Parameters<SnapshotObjectStore["getToFile"]>) => {
+						if (args[0] === chunks[0]!.dataKey) return target.getToFile(...args);
+						// Every other download waits for the first to be reported, or for a second at most.
+						const signal = args[2]!.signal!;
+						await new Promise((resolve) => {
+							signal.addEventListener("abort", resolve, { once: true });
+							setTimeout(resolve, 1000);
+						});
+						stoppedEarly.push(signal.aborted);
+						signal.throwIfAborted();
+						return target.getToFile(...args);
+					};
+				}
+				const value = Reflect.get(target, property, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const bdiffs = [layer("one.bdiff"), layer("two.bdiff")];
+		await assert.rejects(
+			reassembleBdiffsFromChunks(held, {
+				bdiffs,
+				concurrency: 4,
+				onChunkDone: () => {
+					throw new Error("progress went away");
+				},
+			}),
+			/progress went away/u,
+		);
+		assert.ok(stoppedEarly.length > 0 && stoppedEarly.every(Boolean), `stopped early: ${stoppedEarly.join(", ")}`);
+		for (const bdiff of bdiffs) assert.equal(existsSync(bdiff.outBdiffPath), false, bdiff.outBdiffPath);
+	});
+
+	test("a rebuilt file that fails to close still has every other file closed, and every file removed", async () => {
+		const dir = tempDir();
+		const { store, layer } = await storedLayer(dir, 4, KIB4, 16 * KIB4);
+		const bdiffs = [layer("one.bdiff"), layer("two.bdiff"), layer("three.bdiff")];
+		closing.failFor = "two.bdiff";
+		await assert.rejects(reassembleBdiffsFromChunks(store, { bdiffs }), /can't close two\.bdiff/u);
+		assert.deepEqual(closing.closed.sort(), ["one.bdiff", "three.bdiff", "two.bdiff"]);
+		for (const bdiff of bdiffs) assert.equal(existsSync(bdiff.outBdiffPath), false, bdiff.outBdiffPath);
+	});
+
+	test("decodes only as many chunks at once as their zstd windows fit in the decoding budget, and rebuilds them all", async () => {
+		const dir = tempDir();
+		// 2 MiB and a byte each, so each chunk's frames may ask for a 4 MiB window: 5.25 MiB with the decoder's buffers.
+		const { store, chunks, layer } = await storedLayer(dir, 16, 2 * MIB + 1, 4 * MIB);
+		decoders.firstInputDelayMs = 20;
+		const bdiff = layer("wide.bdiff");
+		await reassembleBdiffsFromChunks(store, { bdiffs: [bdiff] });
+		// 32 MiB of decoding budget holds 6 of them; the downloads, each a few hundred bytes, aren't held back by it.
+		assert.ok(decoders.max >= 2 && decoders.max <= 6, `${decoders.max} decoders at once`);
+		const rebuilt = readFileSync(bdiff.outBdiffPath);
+		assert.ok(
+			rebuilt
+				.subarray(rebuilt.byteLength - chunks.length * (2 * MIB + 1))
+				.equals(Buffer.concat(chunks.map((_, bucket) => Buffer.alloc(2 * MIB + 1, bucket + 1)))),
+			"every chunk's bytes are in place",
+		);
 	});
 });

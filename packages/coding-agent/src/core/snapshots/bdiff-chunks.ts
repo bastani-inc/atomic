@@ -19,7 +19,7 @@ import {
 	type SnapshotObjectStore,
 	sha256Bytes,
 } from "../snapshot-storage/index.js";
-import { streamChunkObject } from "./chunk-download.js";
+import { type ChunkDecodeLimit, streamChunkObject } from "./chunk-download.js";
 import { DEFAULT_ZSTD_LEVEL } from "./compression.js";
 import {
 	type BlockdiffChunkRange,
@@ -575,11 +575,52 @@ export async function materializeSingleChunkFromBdiff(
 export const REASSEMBLE_MAX_REQUESTS = 128;
 
 /**
- * Bytes the buckets in flight may hold in memory together. A stored object larger than the store's single-request limit
- * is downloaded in ranges held in memory, so each bucket counts as its stored size plus the most zstd adds to one.
+ * Bytes the downloads in flight may hold in memory together. A download holds at most twice its chunk's stored bytes
+ * (client-side encryption holds the envelope and the plaintext, and a body read into memory is joined from its pieces),
+ * plus {@link REQUEST_OVERHEAD_BYTES} for its connection.
  */
-const MAX_REASSEMBLE_IN_FLIGHT_BYTES = 256 * 1024 * 1024;
-const ZSTD_MARGIN_BYTES = 1024 * 1024;
+const MAX_REASSEMBLE_IN_FLIGHT_BYTES = 128 * 1024 * 1024;
+const REQUEST_OVERHEAD_BYTES = 256 * 1024;
+
+/**
+ * Bytes the chunks being decoded may hold together: each its zstd window and buffers, as {@link chunkDecodeBytes}
+ * counts them. Decoding starts only once a chunk is downloaded, so it has its own budget and doesn't hold back requests.
+ */
+const MAX_DECODE_IN_FLIGHT_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Admits work whose costs together stay within `maxCost`, in the order it asks; work that costs more than `maxCost` on
+ * its own runs alone.
+ */
+function costLimit(maxCost: number): ChunkDecodeLimit {
+	let inUse = 0;
+	let running = 0;
+	const waiting: { readonly cost: number; readonly start: () => void }[] = [];
+	const admit = (): void => {
+		while (waiting.length > 0) {
+			const next = waiting[0]!;
+			if (running > 0 && inUse + next.cost > maxCost) return;
+			waiting.shift();
+			inUse += next.cost;
+			running += 1;
+			next.start();
+		}
+	};
+	return async (bytes, run) => {
+		const cost = Math.min(Math.max(0, bytes), maxCost);
+		await new Promise<void>((start) => {
+			waiting.push({ cost, start });
+			admit();
+		});
+		try {
+			return await run();
+		} finally {
+			inUse -= cost;
+			running -= 1;
+			admit();
+		}
+	};
+}
 
 /**
  * Runs `fn` over `items`, in order, with at most `maxInFlight` running at once and the `cost` of those running at most
@@ -646,7 +687,12 @@ export async function writeBucket(
 	output: FileHandle,
 	destOffset: number,
 	bucket: BlockdiffManifestChunk,
-	context: { readonly store: SnapshotObjectStore; readonly scratchDir: string; readonly signal?: AbortSignal },
+	context: {
+		readonly store: SnapshotObjectStore;
+		readonly scratchDir: string;
+		readonly signal?: AbortSignal;
+		readonly decodeLimit?: ChunkDecodeLimit;
+	},
 ): Promise<void> {
 	const found = await streamChunkObject(
 		context.store,
@@ -654,6 +700,7 @@ export async function writeBucket(
 		context.scratchDir,
 		(bytes, rawOffset) => writeAllAt(output, bytes, destOffset + rawOffset),
 		context.signal,
+		context.decodeLimit,
 	);
 	if (!found) {
 		throw new SnapshotError({
@@ -834,6 +881,7 @@ export async function reassembleBdiffsFromChunks(
 
 		// The first failed bucket stops the downloads still running instead of letting them finish for nothing.
 		const stop = new AbortController();
+		const decodeLimit = costLimit(MAX_DECODE_IN_FLIGHT_BYTES);
 		const stopWithCaller = () => stop.abort(options.signal?.reason);
 		options.signal?.addEventListener("abort", stopWithCaller, { once: true });
 		if (options.signal?.aborted) stopWithCaller();
@@ -843,7 +891,7 @@ export async function reassembleBdiffsFromChunks(
 				{
 					maxInFlight: options.concurrency ?? REASSEMBLE_MAX_REQUESTS,
 					maxCost: MAX_REASSEMBLE_IN_FLIGHT_BYTES,
-					cost: (job) => job.chunk.dataBytes + ZSTD_MARGIN_BYTES,
+					cost: (job) => 2 * job.chunk.dataBytes + REQUEST_OVERHEAD_BYTES,
 				},
 				async (job): Promise<void> => {
 					try {
@@ -851,13 +899,14 @@ export async function reassembleBdiffsFromChunks(
 							store,
 							scratchDir: dirname(options.bdiffs[job.file]!.outBdiffPath),
 							signal: stop.signal,
+							decodeLimit,
 						});
+						downloadedStoredBytes += job.chunk.dataBytes;
+						options.onChunkDone?.(job.chunk, downloadedStoredBytes, totalStoredBytes);
 					} catch (error) {
 						stop.abort(error);
 						throw error;
 					}
-					downloadedStoredBytes += job.chunk.dataBytes;
-					options.onChunkDone?.(job.chunk, downloadedStoredBytes, totalStoredBytes);
 				},
 				stop.signal,
 			);
@@ -865,9 +914,27 @@ export async function reassembleBdiffsFromChunks(
 			options.signal?.removeEventListener("abort", stopWithCaller);
 		}
 	} catch (error) {
-		for (const handle of handles) await handle.close().catch(() => {});
+		await closeAll(handles);
 		for (const bdiff of options.bdiffs.slice(0, handles.length)) await unlink(bdiff.outBdiffPath).catch(() => {});
 		throw error;
 	}
-	for (const handle of handles) await handle.close();
+	try {
+		await closeAll(handles, true);
+	} catch (error) {
+		for (const bdiff of options.bdiffs) await unlink(bdiff.outBdiffPath).catch(() => {});
+		throw error;
+	}
+}
+
+/** Closes every handle, even after one fails to close; with `rethrow`, then throws the first failure. */
+async function closeAll(handles: readonly FileHandle[], rethrow = false): Promise<void> {
+	let failure: { readonly error: unknown } | undefined;
+	for (const handle of handles) {
+		try {
+			await handle.close();
+		} catch (error) {
+			failure ??= { error };
+		}
+	}
+	if (rethrow && failure !== undefined) throw failure.error;
 }
