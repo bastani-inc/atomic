@@ -16,6 +16,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, test, vi } from "vitest";
+import { LocalSnapshotObjectStore } from "../../packages/coding-agent/src/core/snapshot-storage/local.js";
 import {
 	initSnapshotWorktree,
 	listSnapshots,
@@ -35,6 +36,7 @@ const BLOCK = 4096;
 
 const roots: string[] = [];
 afterEach(() => {
+	vi.restoreAllMocks();
 	for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -251,6 +253,54 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 				"--new-chain` to save this worktree as generation 1 of a new chain, or move your local changes aside and run " +
 				"`atomic snapshots restore` to switch to generation 4.",
 		);
+	}, 120_000);
+
+	test("an older generation refused after another save moved the head names the next generation when the new head can't be read", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-generation-raced-unread-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const a = machineIn(root, store, "a");
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+		const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+		for (let generation = 1; generation <= 2; generation += 1) {
+			writeBlock(init.imagePath, generation, 0x10 + generation);
+			const saved = await saveSnapshot({ ...a, chain: "c1" });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		}
+
+		// While machine B mounts generation 1 to publish it as the head, machine A saves generation 3; after that,
+		// storage answers the next read of the head with an error.
+		const b = machineIn(root, store, "b");
+		const controller = b.snapshots.mountController;
+		const mount = controller.mount.bind(controller);
+		let raced = false;
+		controller.mount = async (request) => {
+			await mount(request);
+			if (raced) return;
+			raced = true;
+			writeBlock(init.imagePath, 3, 0x13);
+			const saved = await saveSnapshot({ ...a, chain: "c1" });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+			const getHead = LocalSnapshotObjectStore.prototype.getHead;
+			const unread = vi.spyOn(LocalSnapshotObjectStore.prototype, "getHead");
+			unread.mockImplementationOnce(async () => {
+				throw new Error("storage didn't answer");
+			});
+			unread.mockImplementation(async function (this: LocalSnapshotObjectStore, ...args) {
+				return await getHead.apply(this, args);
+			});
+		};
+		const error = await restoreSnapshot({ ...b, chain: "c1", generation: 1 }).then(
+			() => assert.fail("the restore published over the new head"),
+			(caught: unknown) => caught,
+		);
+		assert.ok(error instanceof SnapshotError, String(error));
+		assert.equal(error.code, "chain-conflict");
+		assert.equal(error.conflict, "head-advanced");
+		assert.deepEqual([error.headGeneration, error.expectedGeneration], [3, 2]);
+		assert.equal(error.headUpdatedAt, undefined);
+		assert.ok(error.message.startsWith('The head of chain "c1" is generation 3'), error.message);
 	}, 120_000);
 
 	test("a rollback raced by another save that can't undo its swap keeps both images and says why, naming the new head", async () => {
