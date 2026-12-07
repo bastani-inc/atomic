@@ -60,24 +60,27 @@ export function decide({ head, labels, reviews, files = [] }) {
 	// A change under .github/ changes what the repository's checks run, so it always needs a security review. When the
 	// changed files couldn't all be listed, one of them may be there.
 	const workflowFile = files?.find((file) => file.startsWith(".github/"));
-	const workflowChange =
+	const scopeReason =
 		files === null
-			? "has more changed files than GitHub lists, so a change under .github/ can't be ruled out"
-			: workflowFile && `changes ${workflowFile}`;
-	const securityScope = labels.includes(SECURITY_LABEL) || security !== undefined || workflowChange !== undefined;
+			? "has more changed files than GitHub lists (a change under .github/ can't be ruled out)"
+			: workflowFile
+				? `changes ${workflowFile}`
+				: labels.includes(SECURITY_LABEL)
+					? `is labelled ${SECURITY_LABEL}`
+					: undefined;
+	const securityScope = scopeReason !== undefined || security !== undefined;
 	if (securityScope) {
-		if (!security)
+		const failure = !security
+			? "it has no security verdict"
+			: verdict(security, SECURITY) !== "clean"
+				? `the latest security verdict is not clean: ${firstLine(security.body)}`
+				: notAtHead(security, head, "security verdict");
+		if (failure)
 			reasons.push(
-				workflowChange
-					? `${workflowChange} (CI configuration needs a clean security verdict on the exact head), but has no security verdict`
-					: `labelled ${SECURITY_LABEL} but has no security verdict`,
+				scopeReason
+					? `${scopeReason}, so it needs a clean security verdict on the exact head: ${failure}`
+					: failure,
 			);
-		else if (verdict(security, SECURITY) !== "clean")
-			reasons.push(`the latest security verdict is not clean: ${firstLine(security.body)}`);
-		else {
-			const why = notAtHead(security, head, "security verdict");
-			if (why) reasons.push(why);
-		}
 	}
 	return { ok: reasons.length === 0, reasons, securityScope };
 }

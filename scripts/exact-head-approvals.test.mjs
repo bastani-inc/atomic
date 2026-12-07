@@ -129,8 +129,26 @@ test("a pull request that changes a file under .github/ needs a clean security v
 	const workflow = ["docs/ci.md", ".github/workflows/test.yml"];
 	const missing = decide({ head: HEAD, labels: [], reviews: [approve()], files: workflow });
 	assert.equal(missing.ok, false);
-	assert.match(missing.reasons.join("\n"), /changes \.github\/workflows\/test\.yml .* no security verdict/u);
+	assert.match(missing.reasons.join("\n"), /changes \.github\/workflows\/test\.yml, .*no security verdict/u);
 	assert.equal(decide({ head: HEAD, labels: [], reviews: [approve(), clean], files: workflow }).ok, true);
+	const stale = decide({
+		head: HEAD,
+		labels: [],
+		reviews: [approve(), review(`Security review: **Clean** at \`${OLD}\`.`, OLD)],
+		files: workflow,
+	});
+	assert.match(
+		stale.reasons.join("\n"),
+		/changes \.github\/workflows\/test\.yml, .*posted on bbbbbbbbbb/u,
+		"a stale Clean",
+	);
+	const asked = decide({
+		head: HEAD,
+		labels: [],
+		reviews: [approve(), review(`Security review: **Changes requested** at \`${HEAD}\`.`)],
+		files: workflow,
+	});
+	assert.match(asked.reasons.join("\n"), /changes \.github\/workflows\/test\.yml, .*not clean/u, "changes requested");
 	assert.equal(
 		decide({ head: HEAD, labels: [], reviews: [approve()], files: ["docs/ci.md", "scripts/x.mjs"] }).securityScope,
 		false,
