@@ -131,12 +131,6 @@ To run Atomic in GitHub Actions, install Atomic with the native installer and ap
 jobs:
   agent:
     runs-on: ubuntu-latest
-    env:
-      ATOMIC_STORAGE: >-
-        {"adapter":"@bastani/atomic-storage-postgres",
-        "options":{"url":"${{ vars.ATOMIC_DB_URL }}"},
-        "secrets":{"password":{"env":"ATOMIC_DB_PASSWORD"}}}
-      ATOMIC_DB_PASSWORD: ${{ secrets.ATOMIC_DB_PASSWORD }}
     steps:
       - uses: actions/checkout@v5
       - name: Install Atomic
@@ -145,6 +139,12 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: atomic install npm:@bastani/atomic-storage-postgres
       - run: atomic -p "Fix the failing test in the checkout"
+        env:
+          ATOMIC_STORAGE: >-
+            {"adapter":"@bastani/atomic-storage-postgres",
+            "options":{"url":"${{ vars.ATOMIC_DB_URL }}"},
+            "secrets":{"password":{"env":"ATOMIC_DB_PASSWORD"}}}
+          ATOMIC_DB_PASSWORD: ${{ secrets.ATOMIC_DB_PASSWORD }}
 ```
 
 <Tip>

@@ -269,7 +269,7 @@ When a `history://` read or search runs longer than 10 seconds (for example agai
 
 - **Adaptive process concurrency:**
   - An Atomic process starts at **16** concurrent history searches across all sessions and subagents, scaling automatically up to **64** when searches stay fast and busy or down to **4** when they slow down. Extra searches queue in arrival order; reads never wait behind searches.
-  - A search stopped with `kill`—or still running 10 seconds past its 2-minute limit (such as against an unresponsive store)—immediately releases its caller and drops late output. Up to the current concurrency limit of stopping/overdue searches can drain asynchronously without blocking new searches.
+  - A search stopped with `kill`—or still running 10 seconds past its 2-minute limit (such as against an unresponsive store)—releases its caller early and drops late output while fewer such searches are still draining than the current concurrency limit; past that cap, it holds its slot until it finishes.
 - **Two-minute budget:**
   - Each background history task runs for at most **2 minutes** from when it's called (including any queue wait), shared across every `history://` URL in that call. When time runs out, Atomic returns what it found with a `continue with` URL for each unfinished URL, and marks unstarted URLs `the time budget ran out before this search started`.
   - Tasks end sooner on completion, hitting an output/scan cap, `kill`, or session close/reload.
@@ -322,7 +322,7 @@ On SQLite and PostgreSQL, `history://sessions` searches query the index first so
 - **Up to 2,048 sessions:** Reads newest-first order from the sessions table index and preserves that order across `&o=` continuation URLs.
 - **More than 2,048 sessions:** Pages directly through the index without listing the whole project. If a session's modification time changes between pages, it might be skipped or seen again; unchanged sessions are searched once.
 - **Fallback listing:** Stores with non-ISO timestamps, unimported legacy JSONL sessions, or custom adapters without `listPage` list the project's sessions while still filtering covered sessions through the index.
-- **Coverage line and one-time index setup:** Results include a coverage note (for example `searched sessions 1-180 of 6308 (172 ruled out by the search index, 3 not fully indexed)`). The first `history://sessions` search on a store adds three session-table indexes once (under a second to ~5 seconds on 75,000 sessions; on PostgreSQL, run `atomic storage migrate` as the owner role).
+- **Coverage line and one-time index setup:** Results include a coverage note (for example `searched sessions 1-180 of 6308 (172 ruled out by the search index, 3 not fully indexed)`). On writable SQLite stores and PostgreSQL owner connections, the first `history://sessions` read or search adds three session-table indexes once (under a second to ~5 seconds on 75,000 sessions); read-only stores and PostgreSQL non-owner roles use existing indexes if present or scan the sessions table without creating them until an owner runs `atomic storage migrate` or reads `history://sessions`.
 
 #### How the catch-up stays out of your way {#catch-up-pacing}
 
@@ -331,7 +331,7 @@ Background catch-up runs at low priority and throttles automatically when your s
 To monitor catch-up progress, run `atomic storage index status` periodically while coverage is below 100%:
 
 - **`Background indexing: an Atomic session is indexing the rest now.`** Catch-up is actively advancing (small histories finish in seconds).
-- **`Background indexing: paused`** The lease-holding session is actively saving entries and resumes catch-up once saves pause.
+- **`Background indexing: paused`** The lease-holding session is actively saving entries and resumes catch-up after saves pause.
 
 For the exact cost-based pacing constants and backoff schedule, see [`docs/history-search-design.md`](https://github.com/bastani-inc/atomic/blob/main/docs/history-search-design.md).
 
@@ -340,7 +340,7 @@ For the exact cost-based pacing constants and backoff schedule, see [`docs/histo
 A search adds one `:0:` note line when the index couldn't narrow results (omitted when no matches exist across full coverage, or when the byte budget is too small):
 
 - **Unindexed entries:** Appears when a search scans 256 or more unindexed entries (noting if the current session is being indexed now, or pointing to `atomic storage index` and `atomic storage index status`).
-- **Unindexable patterns:** Appears for patterns without a 3-character literal substring (such as `q\d{4}`), suggesting adding literal text so the index can narrow candidates.
+- **Unindexable patterns:** Appears when every match alternative doesn't require a literal substring of at least 3 characters (for example `q\d{4}` or `invoice|q\d{4}`, whereas `invoice|receipt` narrows), suggesting adding literal text so the index can narrow candidates.
 
 #### Check and complete the index {#check-the-index}
 
