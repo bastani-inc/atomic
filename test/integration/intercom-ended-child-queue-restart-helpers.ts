@@ -57,10 +57,16 @@ export const WAIT = { timeout: 20_000, interval: 25 } as const;
 /** Long enough for a frame that must not come (a second copy, a wake) to have arrived. */
 export const SETTLE_MS = 750;
 /**
- * A slow start: the shared database opens this long after the broker listens, so after the store's own open wait counted
- * from the first registration (which comes as the broker listens), and well within the broker's wait for routing.
+ * Open wait for the slow-start shared-database test: larger than 2 s so creating the 4 ended-queue tables and holder
+ * file after multi-node routing settles doesn't race a saturated Windows disk, while `SLOW_SHARED_OPEN_MS` still sits
+ * strictly past it to prove `decide()` waits for routing before counting the open wait.
  */
-export const SLOW_SHARED_OPEN_MS = ENDED_QUEUE_OPEN_WAIT_MS + 1_000;
+export const SLOW_SHARED_OPEN_WAIT_MS = 6_000;
+/**
+ * A slow start: the shared database opens this long after the broker reaches its open gate, strictly past
+ * `SLOW_SHARED_OPEN_WAIT_MS` and well within the configured total wait.
+ */
+export const SLOW_SHARED_OPEN_MS = SLOW_SHARED_OPEN_WAIT_MS + 1_000;
 /** How long loading the store's code takes in a broker standing in for a busy machine: longer than its usual wait. */
 export const SLOW_STORE_LOAD_MS = ENDED_QUEUE_OPEN_WAIT_MS + 1_000;
 export const SLOW_MODULE_LOAD_PRELOAD = join(repoRoot, "test/fixtures/intercom-slow-module-load-preload.cjs");
@@ -172,9 +178,11 @@ export class Host {
 		rmSync(`${gate}.waiting`, { force: true });
 		writeFileSync(gate, opening === "after a failed attempt" ? "fail" : "closed");
 		// These starts are about the broker's own wait for its store. A `{ afterMs }` start proves the broker waits past
-		// `ENDED_QUEUE_OPEN_WAIT_MS` while routing opens, without racing cold source-mode startup against the 5 s total cap.
+		// its configured open wait while routing opens, without racing cold source-mode startup or a busy Windows disk
+		// against the 2 s / 5 s defaults.
+		const openWaitMs = typeof opening === "object" ? SLOW_SHARED_OPEN_WAIT_MS : ENDED_QUEUE_OPEN_WAIT_MS;
 		const started = this.start({
-			[ENDED_QUEUE_OPEN_WAIT_ENV]: String(ENDED_QUEUE_OPEN_WAIT_MS),
+			[ENDED_QUEUE_OPEN_WAIT_ENV]: String(openWaitMs),
 			...(typeof opening === "object" ? { [ENDED_QUEUE_TOTAL_WAIT_ENV]: String(STORE_OPEN_WAIT_MS) } : {}),
 		});
 		const socketPath = getBrokerSocketPath(process.platform, this.agentDir);
