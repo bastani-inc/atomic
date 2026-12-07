@@ -8,7 +8,7 @@ import {
 import { createLegacySqlSweepAdapter } from "../../snapshots/legacy-sql-adapter.js";
 import {
 	cancelStoreBackgroundLegacySweep,
-	currentLegacyBackgroundSweepSignal,
+	storeBackgroundLegacySweepSignal,
 } from "../../snapshots/legacy-sweep-stores.js";
 import { ensureTableFillfactor, storageSchemaCurrent, transactionFinisher } from "../added-exports.js";
 import {
@@ -6555,12 +6555,12 @@ $grant$`);
 	}
 
 	async sweepLegacyBackground(options: LegacyBackgroundSweepOptions = {}): Promise<LegacySqlSweepResult> {
-		const signal = currentLegacyBackgroundSweepSignal();
+		const signal = storeBackgroundLegacySweepSignal(this);
 		if (this.closed || signal?.aborted || this.database.readOnly === true) {
 			return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0 };
 		}
 		const adapter = createLegacySqlSweepAdapter(this.database, { prefix: this.prefix });
-		const result = await sweepLegacySnapshotsBackgroundInSql(adapter, options);
+		const result = await sweepLegacySnapshotsBackgroundInSql(adapter, options, signal);
 		if (result.touchedSessionIds && result.touchedSessionIds.length > 0) {
 			this.invalidateSweptSessionCaches(result.touchedSessionIds);
 		}

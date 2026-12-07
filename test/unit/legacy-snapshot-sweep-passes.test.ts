@@ -12,9 +12,8 @@ import {
 	setLegacyBackgroundSweepTimingForTesting,
 } from "../../packages/coding-agent/src/core/snapshots/legacy-sweep-scheduler.js";
 import {
-	currentLegacyBackgroundSweepSignal,
 	existingStoreSweepState,
-	runWithLegacyBackgroundSweepSignal,
+	storeBackgroundLegacySweepSignal,
 } from "../../packages/coding-agent/src/core/snapshots/legacy-sweep-stores.js";
 import { LegacySessionStore } from "../../packages/coding-agent/src/core/storage/session/legacy-session-store.js";
 import { areaRecords, withDebugLog } from "../helpers/debug-mode.js";
@@ -335,10 +334,12 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 		};
 		const startedAt = performance.now();
 		setTimeout(() => controller.abort(), 60);
-		await runWithLegacyBackgroundSweepSignal(controller.signal, () =>
-			sweepLegacySnapshotsBackgroundInSql(adapter, {
+		await sweepLegacySnapshotsBackgroundInSql(
+			adapter,
+			{
 				pauseFactor: 400, // 25 ms * 400 = 10 s pause unless aborted
-			}),
+			},
+			controller.signal,
 		);
 		const elapsedMs = performance.now() - startedAt;
 		assert.ok(elapsedMs < 1_000, `expected abort to wake pause() promptly, took ${Math.round(elapsedMs)} ms`);
@@ -358,7 +359,7 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 		let receivedSignal: AbortSignal | undefined;
 		store.sweepLegacyBackground = async () => {
 			started += 1;
-			receivedSignal = currentLegacyBackgroundSweepSignal();
+			receivedSignal = storeBackgroundLegacySweepSignal(store);
 			await hold.opened;
 			finished += 1;
 			return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0, done: true };
@@ -399,8 +400,10 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 			return origInnerClose();
 		};
 		let started = 0;
+		let wrapperSignal: AbortSignal | undefined;
 		observed.store.sweepLegacyBackground = async () => {
 			started += 1;
+			wrapperSignal = storeBackgroundLegacySweepSignal(observed.store);
 			await hold.opened;
 			innerClosedAtPassEnd = innerClosed;
 			return { tombstonedEntries: 0, sessionsTouched: 0, deletedBlobs: 0, done: true };
@@ -414,6 +417,7 @@ describe("when pre-0.11 snapshot entries are cleared", () => {
 		const closed = settledFlag(closing);
 		await sleep(50);
 		assert.equal(closed.settled, false, "LegacySessionStore.close() must wait for the running background pass");
+		assert.equal(wrapperSignal?.aborted, true, "inner store must observe LegacySessionStore's aborted signal");
 
 		hold.open();
 		await closing;

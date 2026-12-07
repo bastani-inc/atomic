@@ -1,5 +1,4 @@
 import { sleepFor } from "@bastani/atomic-timers";
-import { currentLegacyBackgroundSweepSignal } from "./legacy-sweep-stores.js";
 
 /** The custom entry type that replaces a removed pre-0.11 snapshot entry in a session's history. */
 export const LEGACY_SNAPSHOT_TOMBSTONE_TYPE = "atomic.snapshot.removed";
@@ -247,6 +246,7 @@ export async function sweepLegacySessionInSql(
 export async function sweepLegacySnapshotsBackgroundInSql(
 	sql: LegacySweepSqlAdapter,
 	options: LegacyBackgroundSweepOptions = {},
+	signal?: AbortSignal,
 ): Promise<LegacySqlSweepResult> {
 	const quietWindowMs = options.quietWindowMs ?? LEGACY_SWEEP_QUIET_WINDOW_MS;
 	const graceSeconds = options.graceSeconds ?? LEGACY_BLOB_GRACE_SECONDS;
@@ -255,7 +255,6 @@ export async function sweepLegacySnapshotsBackgroundInSql(
 	const maxScanPages = options.maxScanPages ?? 64;
 	const maxEntries = options.maxEntriesPerTransaction ?? (sql.dialect === "sqlite" ? 8 : 32);
 	const pauseFactor = Math.max(0, options.pauseFactor ?? 1);
-	const signal = currentLegacyBackgroundSweepSignal();
 	const timed = async <T>(work: () => Promise<T>): Promise<T> => {
 		const started = performance.now();
 		const value = await work();
