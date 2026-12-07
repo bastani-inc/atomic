@@ -17,6 +17,8 @@ import {
 
 const { fixture, IntercomClient, supervisor, startChild } = await createSupervisorRefusalHarness("supervisor-refusal-");
 
+const RECEIPT_WAIT = { timeout: 20_000, interval: 50 } as const;
+
 beforeAll(async () => {
 	await fixture.startSourceBroker(20_000);
 });
@@ -37,10 +39,14 @@ test(
 		const back = await supervisor("refusal-supervisor-a", sup.atomicId, supId, sup.ownerToken);
 		await back.client.authorizeSupervisorChild(childName, authorization.capability);
 		const text = await child.contactSupervisor("A-progress");
-		await sleep(500);
-		assert.ok(
-			back.received.some((received) => received.includes("A-progress")),
-			`contact_supervisor: ${text}`,
+		// `progress_update` returns early after PROGRESS_UPDATE_ANSWER_WAIT_MS (1 s) while the broker finishes delivery.
+		await vi.waitFor(
+			() =>
+				assert.ok(
+					back.received.some((received) => received.includes("A-progress")),
+					`contact_supervisor: ${text}`,
+				),
+			RECEIPT_WAIT,
 		);
 	},
 	REAL_BROKER_REFUSAL_TIMEOUT_MS,
@@ -57,10 +63,13 @@ test(
 		const reported = await child.emit({ type: "session_start", reason: "startup" });
 		assert.deepEqual(reported, []);
 		const before = await child.contactSupervisor("B-before-restart");
-		await sleep(300);
-		assert.ok(
-			sup.received.some((received) => received.includes("B-before-restart")),
-			before,
+		await vi.waitFor(
+			() =>
+				assert.ok(
+					sup.received.some((received) => received.includes("B-before-restart")),
+					before,
+				),
+			RECEIPT_WAIT,
 		);
 
 		// Broker restart: the broker dies; the supervisor stays away until the child has reconnected.
@@ -80,12 +89,18 @@ test(
 		// Give the child's own reconnect backoff time to try again with its capability.
 		await sleep(15_000);
 		const after = await child.contactSupervisor("B-after-restart");
-		await sleep(500);
-		await probe.disconnect().catch(() => undefined);
-		assert.ok(
-			back.received.some((received) => received.includes("B-after-restart")),
-			`contact_supervisor: ${after}`,
-		);
+		try {
+			await vi.waitFor(
+				() =>
+					assert.ok(
+						back.received.some((received) => received.includes("B-after-restart")),
+						`contact_supervisor: ${after}`,
+					),
+				RECEIPT_WAIT,
+			);
+		} finally {
+			await probe.disconnect().catch(() => undefined);
+		}
 	},
 	REAL_BROKER_REFUSAL_TIMEOUT_MS,
 );
