@@ -146,15 +146,46 @@ describe("the history catch-up's idle time", () => {
 	 */
 	async function firstCatchUpSleep(writtenAgoMs: number | undefined): Promise<number> {
 		await store.create(header("older"), entries("older", 250));
-		const indexing = startHistoryIndexing(store, { backfill: true, backOffWhenBusy: false })!;
+		// Index writes this process has started and not seen the end of: a write ends for the indexing only once it has
+		// measured how long the write took, after the write commits.
+		let writing = 0;
+		const index = store.searchIndex!;
+		const watched = new Proxy(store, {
+			get(target, key) {
+				if (key === "searchIndex")
+					return new Proxy(index, {
+						get(inner, name) {
+							if (name === "extend")
+								return async (...args: Parameters<typeof index.extend>) => {
+									writing++;
+									try {
+										return await inner.extend(...args);
+									} finally {
+										writing--;
+									}
+								};
+							const value = Reflect.get(inner, name, inner);
+							return typeof value === "function" ? value.bind(inner) : value;
+						},
+					});
+				const value = Reflect.get(target, key, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+		const indexing = startHistoryIndexing(watched, { backfill: true, backOffWhenBusy: false })!;
 		try {
 			clock.now = Math.round(realNow());
 			if (writtenAgoMs !== undefined) {
 				await store.create(header("written"), entries("written", 5));
 				await until(
-					async () => (await store.searchIndex!.coverage("written", HISTORY_TEXT_FORMAT))?.indexedSeq === 5,
+					async () =>
+						(await store.searchIndex!.coverage("written", HISTORY_TEXT_FORMAT))?.indexedSeq === 5 &&
+						writing === 0,
 					"the session this process wrote is indexed",
 				);
+				// The index write that measures its own time, and rests in proportion, has done so before the clock moves:
+				// moved while it was under way, the write would have taken the whole jump, and rested seven times as long.
+				await new Promise((resolve) => setImmediate(resolve));
 				clock.now += writtenAgoMs;
 			}
 			clock.sleeps.length = 0;
