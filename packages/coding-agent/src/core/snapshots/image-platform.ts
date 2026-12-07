@@ -5874,7 +5874,7 @@ function macOsUnreadableError(
 	return new SnapshotError({ code: "io", message, retryable: false });
 }
 
-async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
+async function macOsFolderShows(mountPoint: string, signal?: AbortSignal): Promise<MacOsFolderShows> {
 	let target: string;
 	try {
 		target = await realpath(mountPoint);
@@ -5882,7 +5882,7 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 		target = resolve(mountPoint);
 	}
 	try {
-		const info = await runCommandAsync("hdiutil", ["info"]);
+		const info = await runCommandAsync("hdiutil", ["info"], signal ? { signal } : {});
 		if (info.exitCode === 0) {
 			let currentImagePath: string | undefined;
 			// The first device of an image's block is its whole disk; detaching it detaches the image.
@@ -5924,13 +5924,15 @@ async function macOsFolderShows(mountPoint: string): Promise<MacOsFolderShows> {
 				}
 			}
 		}
-	} catch {
-		// The mount table below answers instead.
+	} catch (error) {
+		// A stop ends the look; any other failure leaves it to the mount table below.
+		if (signal?.aborted) throw error;
 	}
 	let res: CommandResult;
 	try {
-		res = await runCommandAsync("mount", []);
+		res = await runCommandAsync("mount", [], signal ? { signal } : {});
 	} catch (error) {
+		if (signal?.aborted) throw error;
 		return { kind: "unknown", reason: error instanceof Error ? error.message : String(error) };
 	}
 	if (res.exitCode !== 0) return { kind: "unknown", reason: res.stderr.trim() || `mount exited ${res.exitCode}` };
@@ -6246,10 +6248,11 @@ function createMacOsMountController(): SnapshotMountController {
 
 		async unmount({ mountPoint, force, forceWhenOnlyHeldBy, signal }) {
 			signal?.throwIfAborted();
-			// A detach no save checked first (the release after a mounted save, a forced cleanup) still looks once: when the
-			// program serving the image has ended, macOS's detach commands can't remove it, so none is run.
+			// A detach no save checked first (the release after a mounted save, a forced cleanup) looks once, before its first
+			// attempt only: when the program serving the image has ended, macOS's detach commands can't remove it, so none is
+			// run. A server that ends while later attempts wait shows as those attempts failing.
 			if (!verifiedVolumeByMount.has(resolve(mountPoint))) {
-				const shows = await macOsFolderShows(mountPoint);
+				const shows = await macOsFolderShows(mountPoint, signal);
 				if (shows.kind === "unreadable" && shows.reason === "server-ended") {
 					throw macOsUnreadableError(mountPoint, shows);
 				}
@@ -6312,7 +6315,7 @@ function createMacOsMountController(): SnapshotMountController {
 			verifiedVolumeByMount.delete(mountKey);
 			const stillShowsVerified = async (): Promise<boolean> => {
 				if (!checked) return true;
-				const shows = await macOsFolderShows(mountPoint);
+				const shows = await macOsFolderShows(mountPoint, signal);
 				if (shows.kind === "nothing") return false;
 				if (shows.kind === "volume" && shows.volume === verified) return true;
 				restoreEscapedCwd();

@@ -349,6 +349,26 @@ posixDescribe("detaching a worktree image with the built-in macOS controller", (
 		return fakes.callsTo("hdiutil").filter(([op]) => op !== "info");
 	}
 
+	test("a stop while a detach no save checked looks at the folder ends the look, and no detach starts", {
+		timeout: 20_000,
+	}, async () => {
+		const dir = makeTempDir();
+		const stop = new AbortController();
+		fakes.queue("hdiutil", [{ sleepSeconds: 30 }]);
+		const unmounting = rejection(
+			createDefaultMountController("darwin").unmount({ ...context(dir), signal: stop.signal }),
+		);
+		// The fake records a run before it starts to wait.
+		await vi.waitFor(() => assert.deepEqual(fakes.callsTo("hdiutil"), [["info"]]), { timeout: 10_000, interval: 20 });
+		const stoppedAt = performance.now();
+		stop.abort(new Error("stopped by the test"));
+
+		assert.equal((await unmounting).message, "stopped by the test");
+		assert.ok(performance.now() - stoppedAt < 10_000);
+		assert.deepEqual(fakes.callsTo("hdiutil"), [["info"]]);
+		assert.deepEqual(fakes.callsTo("mount"), []);
+	});
+
 	test("a stopped detach runs nothing", async () => {
 		const dir = makeTempDir();
 
