@@ -7,13 +7,15 @@ import {
 	readFileSync,
 	realpathSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, test, vi } from "vitest";
 import {
+	createDefaultMountController,
 	resolveWorktreeStateDir,
 	snapshotStatus,
 	writeChainMarker,
@@ -70,7 +72,7 @@ beforeEach(() => {
 		[
 			"#!/bin/sh",
 			'd=$(dirname "$0")',
-			"if [ -f \"$d/mounted\" ]; then echo '    \\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\'; exit 0; fi",
+			'if [ -f "$d/mounted" ] || [ -f "$d/volume-shown" ]; then echo \'    \\\\?\\Volume{11111111-2222-3333-4444-555555555555}\\\'; exit 0; fi',
 			'echo "The file or directory is not a reparse point."; exit 1',
 			"",
 		].join("\n"),
@@ -168,5 +170,64 @@ describe.skipIf(process.platform === "win32")("atomic snapshots status on Window
 			times.map((line) => line.split(" ")[0]),
 			["start", "start", "end", "end"],
 		);
+	});
+});
+
+/** A folder on another volume than the folder above it, as a volume mounted at it is; `undefined` when none is found. */
+const folderOnAnotherVolume = ["/dev/shm", "/run", "/tmp", "/dev", "/proc"].find((folder) => {
+	try {
+		return statSync(folder).dev !== statSync(dirname(folder)).dev;
+	} catch {
+		return false;
+	}
+});
+
+describe.skipIf(process.platform === "win32")("what is mounted at a folder, told without PowerShell", () => {
+	test("nothing is mounted where mountvol reads no volume and the folder is on its parent's volume", async () => {
+		const folder = join(makeTempDir(), "repo");
+		mkdirSync(folder);
+		assert.equal(await createDefaultMountController("win32").mountedImagePath!(folder), undefined);
+		assert.equal(powershellStarts().length, 0);
+	});
+
+	test("a volume mountvol reads at the folder is asked about, even on the parent's volume", async () => {
+		const folder = join(makeTempDir(), "repo");
+		mkdirSync(folder);
+		writeFileSync(join(bin, "volume-shown"), "");
+		writeFileSync(join(bin, "mounted"), "D:\\images\\other.vhdx\n");
+		assert.equal(await createDefaultMountController("win32").mountedImagePath!(folder), "D:\\images\\other.vhdx");
+		assert.equal(powershellStarts().length, 1);
+	});
+
+	test.skipIf(folderOnAnotherVolume === undefined)(
+		"a folder on another volume than its parent is asked about, even when mountvol reads none there",
+		async () => {
+			// mountvol says no volume, but the folder's volume serial differs from its parent's: another volume is there.
+			writeFileSync(join(bin, "answer"), "D:\\images\\other.vhdx\n");
+			writeFileSync(
+				join(bin, "powershell.exe"),
+				[
+					"#!/bin/sh",
+					'd=$(dirname "$0")',
+					'printf "x\\n" >> "$d/powershell.log"',
+					'cat "$d/answer"',
+					"exit 0",
+					"",
+				].join("\n"),
+			);
+			assert.equal(
+				await createDefaultMountController("win32").mountedImagePath!(folderOnAnotherVolume!),
+				"D:\\images\\other.vhdx",
+			);
+			assert.equal(powershellStarts().length, 1);
+		},
+	);
+
+	test("a missing folder has nothing mounted at it; a drive's own folder is always asked about", async () => {
+		const missing = join(makeTempDir(), "gone");
+		assert.equal(await createDefaultMountController("win32").mountedImagePath!(missing), undefined);
+		assert.equal(powershellStarts().length, 0);
+		assert.equal(await createDefaultMountController("win32").mountedImagePath!("/"), undefined);
+		assert.equal(powershellStarts().length, 1, "the root folder has no folder above it to compare with");
 	});
 });
