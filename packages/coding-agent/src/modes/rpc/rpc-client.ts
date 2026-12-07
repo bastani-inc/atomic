@@ -1,6 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import type { ImageContent } from "@bastani/atomic-ai/compat";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
+import type { PromptDisposition } from "../../core/agent-session.js";
 import type { BashResult } from "../../core/bash-executor.ts";
 import { receiveChatReceipt } from "../../core/chat-receipts.js";
 import type { SessionTrustDecisions, StartupExtensionCheck } from "../../core/project-trust-state.ts";
@@ -40,7 +41,7 @@ import {
 	spawnRpcClientProcess,
 	terminateRpcClientProcess,
 } from "./rpc-client-process.js";
-import { collectRpcEvents, runUserBashWithUpdates, waitForRpcIdle } from "./rpc-client-waits.ts";
+import { collectRpcEvents, type RpcEventSource, runUserBashWithUpdates, waitForRpcIdle } from "./rpc-client-waits.ts";
 import { DEFAULT_REQUEST_TIMEOUT_MS, LONG_LIVED_COMMANDS, RESTART_CANCELLED_MESSAGE } from "./rpc-command-timeouts.ts";
 import { assertRpcSuccess } from "./rpc-error-decoding.ts";
 import { RpcEventBuffer } from "./rpc-event-buffer.ts";
@@ -146,6 +147,8 @@ export class RpcClient extends RpcClientApi {
 	private requestId = 0;
 	private stderr = "";
 	private exitError: Error | null = null;
+	private drainedFailure: { generation: number; error: Error } | undefined;
+	private readonly eventWaitRejectors = new Set<(error: Error) => void>();
 	/** The latest generation whose child's exit this client has handled. */
 	private exitedGeneration = 0;
 	private engineMonitor: InteractiveEngineMonitor | undefined;
@@ -289,6 +292,7 @@ export class RpcClient extends RpcClientApi {
 
 		const generation = ++this.generation;
 		this.exitError = null;
+		this.drainedFailure = undefined;
 		this.stderr = "";
 		this.activeActivityIds.clear();
 		this.enginePid = undefined;
@@ -492,7 +496,9 @@ export class RpcClient extends RpcClientApi {
 		this.stopReadingStdout?.();
 		this.stopReadingStdout = null;
 		this.generation += 1;
+		this.drainedFailure = undefined;
 		this.pendingRequests.rejectAll(stopError);
+		this.rejectEventWaits(stopError);
 		this.eventBuffer?.dispose();
 		this.eventBuffer = undefined;
 		this.activeActivityIds.clear();
@@ -678,22 +684,116 @@ export class RpcClient extends RpcClientApi {
 		return this.stderr;
 	}
 
+	private registerEventWaitFailure(reject: (error: Error) => void): () => void {
+		if (this.drainedFailure?.generation === this.generation) {
+			reject(this.drainedFailure.error);
+			return () => {};
+		}
+		this.eventWaitRejectors.add(reject);
+		if (this.exitError) void this.beginTerminalDrain(this.generation, this.exitError, true);
+		return () => {
+			this.eventWaitRejectors.delete(reject);
+		};
+	}
+	private rejectEventWaits(error: Error): void {
+		const rejectors = [...this.eventWaitRejectors];
+		this.eventWaitRejectors.clear();
+		for (const reject of rejectors) reject(error);
+	}
+	private eventWaitSource(): RpcEventSource {
+		return {
+			onEvent: (listener) => this.onEvent(listener),
+			getStderr: () => this.stderr,
+			onEventWaitFailure: (reject) => this.registerEventWaitFailure(reject),
+		};
+	}
+
+	/** Wait for the next `agent_settled` event, once no automatic retries or continuations remain. */
 	waitForIdle(timeout = 60000): Promise<void> {
-		return waitForRpcIdle(this, timeout);
+		return waitForRpcIdle(this.eventWaitSource(), timeout);
 	}
+	/** Collect all events up to and including the next `agent_settled` event. */
 	collectEvents(timeout = 60000): Promise<RpcEvent[]> {
-		return collectRpcEvents(this, timeout);
+		return collectRpcEvents(this.eventWaitSource(), timeout);
 	}
+	/**
+	 * Send a prompt and collect events until `agent_settled`.
+	 * Returns immediately with collected events when the prompt is handled without starting a turn.
+	 */
 	async promptAndWait(message: string, images?: ImageContent[], timeout = 60000): Promise<RpcEvent[]> {
-		const eventsPromise = this.collectEvents(timeout);
-		const accepted = this.prompt(message, images);
+		const events: RpcEvent[] = [];
+		let promptAccepted = false;
+		let settled = false;
+		let finishWait!: (result: { ok: true; events: RpcEvent[] } | { ok: false; error: Error }) => void;
+		const waitOutcome = new Promise<{ ok: true; events: RpcEvent[] } | { ok: false; error: Error }>((resolve) => {
+			finishWait = resolve;
+		});
+		let unsubscribe = () => {};
+		let unsubscribeFailure = () => {};
+		const stop = (result: { ok: true; events: RpcEvent[] } | { ok: false; error: Error }): void => {
+			if (settled) return;
+			settled = true;
+			timer.clear();
+			unsubscribe();
+			unsubscribeFailure();
+			finishWait(result);
+		};
+		const timer = setLongTimeout(() => {
+			stop({ ok: false, error: new Error(`Timeout collecting events. Stderr: ${this.stderr}`) });
+		}, timeout);
+		unsubscribe = this.onEvent((event) => {
+			if (!promptAccepted && event.type === "agent_settled") {
+				// Ignore a previous run's settlement that arrived before this prompt's response.
+				events.length = 0;
+				return;
+			}
+			events.push(event);
+			if (event.type !== "agent_settled") return;
+			stop({ ok: true, events });
+		});
+		unsubscribeFailure = this.registerEventWaitFailure((error) => stop({ ok: false, error }));
+		if (settled) {
+			const early = await waitOutcome;
+			if (!early.ok) throw early.error;
+			return early.events;
+		}
+		const command: RpcCommandBody = { type: "prompt", message, images };
+		const accepted = requestAnsweredInPlace<{ disposition?: PromptDisposition } | undefined>(
+			this,
+			command,
+			(response) => {
+				if (!response.success) return;
+				const disposition =
+					"data" in response &&
+					typeof response.data === "object" &&
+					response.data !== null &&
+					"disposition" in response.data
+						? response.data.disposition
+						: undefined;
+				if (disposition === "handled") {
+					stop({ ok: true, events });
+					return;
+				}
+				promptAccepted = true;
+			},
+		);
 		// A prompt has no request deadline, so `timeout` must also end the wait while
 		// the prompt is still unacknowledged. Whichever settles first decides; both are
 		// observed so the loser's later rejection is never an unhandled rejection.
-		eventsPromise.catch(() => {});
 		accepted.catch(() => {});
-		await Promise.race([accepted, eventsPromise]);
-		return eventsPromise;
+		const outcome = await Promise.race([
+			accepted.then(
+				() => waitOutcome,
+				(error: unknown) => {
+					const failure = error instanceof Error ? error : new Error(String(error));
+					stop({ ok: false, error: failure });
+					return { ok: false as const, error: failure };
+				},
+			),
+			waitOutcome,
+		]);
+		if (!outcome.ok) throw outcome.error;
+		return outcome.events;
 	}
 	private handleLine(line: string, generation: number): void {
 		// Ahead of the terminal drain, which a transport error during the stop can begin: it would swallow the
@@ -870,7 +970,7 @@ export class RpcClient extends RpcClientApi {
 			this.activeActivityIds.clear();
 			this.notifyActivity(false);
 		}
-		this.beginTerminalDrain(generation, error, this.pendingRequests.size > 0);
+		this.beginTerminalDrain(generation, error, this.pendingRequests.size > 0 || this.eventWaitRejectors.size > 0);
 		this.publishGenerationEnded(generation, error, kind, false);
 	}
 	/** Hold this generation's requests until its stdout drains (RpcTerminalDrain). */
@@ -880,7 +980,11 @@ export class RpcClient extends RpcClientApi {
 			this.stdoutDrained,
 			error,
 			(settled) => {
-				if (generation === this.generation) this.pendingRequests.rejectAll(settled);
+				if (generation === this.generation) {
+					this.drainedFailure = { generation, error: settled };
+					this.pendingRequests.rejectAll(settled);
+					this.rejectEventWaits(settled);
+				}
 			},
 			keepAlive,
 		);
