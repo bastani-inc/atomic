@@ -39,8 +39,11 @@ vi.mock("node:child_process", async (importOriginal) => {
 const READY_TIMEOUT_MS = 20_000;
 const ABORTED_WAIT_BOUND_MS = 2_000;
 
-/** Startup budget for a replacement broker that never listens: short, so the test reaches the timeout quickly. */
-const NEVER_READY_TIMEOUT_MS = 1_000;
+/**
+ * Startup budget for a replacement broker that never listens: long enough for the child Node process to boot and
+ * record its pid on a loaded Windows runner before timing out, while still finishing well inside the test timeout.
+ */
+const NEVER_READY_TIMEOUT_MS = 5_000;
 /** How long a killed broker may take to be gone before the test calls it still running. */
 const BROKER_GONE_WAIT_MS = 5_000;
 
@@ -67,18 +70,24 @@ afterEach(async () => {
  */
 async function recordedProcess(markerPath: string, settled: Promise<unknown>): Promise<RecordedProcess> {
 	let done = false;
+	let settledError: unknown;
 	settled.then(
 		() => {
 			done = true;
 		},
-		() => {
+		(error: unknown) => {
+			settledError = error;
 			done = true;
 		},
 	);
 	for (;;) {
 		const pid = existsSync(markerPath) ? Number(readFileSync(markerPath, "utf8")) : 0;
 		if (Number.isInteger(pid) && pid > 0) return recordProcess(pid);
-		if (done) throw new Error(`No broker recorded its pid in ${markerPath}`);
+		if (done)
+			throw new Error(
+				`No broker recorded its pid in ${markerPath}`,
+				settledError !== undefined ? { cause: settledError } : undefined,
+			);
 		await sleep(10);
 	}
 }
