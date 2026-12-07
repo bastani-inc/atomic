@@ -3041,7 +3041,7 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 				: undefined;
 		// On Windows, PowerShell and its Storage module load while the release reads the files and detaches the worktree.
 		if (idleCandidate !== undefined && format === "vhdx-ntfs") {
-			windowsCheck = WindowsReadOnlyCheckSession.start(imagePath);
+			windowsCheck = await WindowsReadOnlyCheckSession.start(imagePath);
 		}
 
 		const rawBdiffPath = join(tempDir, `diff-${randomUUID()}.bdiff`);

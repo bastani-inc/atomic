@@ -345,7 +345,7 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 			image.root,
 			windowsTools(image.root, "echo ATOMIC_CHECK_ATTACHED", "echo ATOMIC_CHECK_DETACHED"),
 			async () => {
-				const early = WindowsReadOnlyCheckSession.start(image.imagePath);
+				const early = await WindowsReadOnlyCheckSession.start(image.imagePath);
 				assert.equal(
 					await detachedImageShowsListing(
 						image.imagePath,
@@ -358,7 +358,7 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 					undefined,
 				);
 				// A session for a check that never attaches (here: no recorded files) ends with nothing attached.
-				const unused = WindowsReadOnlyCheckSession.start(image.imagePath);
+				const unused = await WindowsReadOnlyCheckSession.start(image.imagePath);
 				assert.equal(
 					await detachedImageShowsListing(image.imagePath, "vhdx-ntfs", undefined, image.stamp, undefined, unused),
 					undefined,
@@ -383,7 +383,7 @@ describe.skipIf(process.platform === "win32")("a read-only check of a detached i
 				script,
 				[
 					`import { WindowsReadOnlyCheckSession } from ${JSON.stringify(imagePlatformSource)};`,
-					`const session = WindowsReadOnlyCheckSession.start(${JSON.stringify(image.imagePath)});`,
+					`const session = await WindowsReadOnlyCheckSession.start(${JSON.stringify(image.imagePath)});`,
 					`console.log(await session.attach(${JSON.stringify(folder)}));`,
 					"await new Promise(() => {});",
 					"",

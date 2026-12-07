@@ -993,7 +993,7 @@ describe("worktree images on Windows", () => {
 				script,
 				[
 					`import { WindowsReadOnlyCheckSession } from ${JSON.stringify(pathToFileURL(join(process.cwd(), "packages/coding-agent/src/core/snapshots/image-platform.ts")).href)};`,
-					`const session = WindowsReadOnlyCheckSession.start(${JSON.stringify(imagePath)});`,
+					`const session = await WindowsReadOnlyCheckSession.start(${JSON.stringify(imagePath)});`,
 					`void session.attach(${JSON.stringify(folder)}).then((outcome) => console.log(outcome));`,
 					"setInterval(() => {}, 1000);",
 					"",

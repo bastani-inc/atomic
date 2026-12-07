@@ -51,7 +51,13 @@ import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { quoteShellWord } from "../../utils/shell-word.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { processStartTokenAsync } from "../process-start-token.js";
-import { findPrivilegedProgram, findProgram, missingToolsError } from "./host-tools.js";
+import {
+	findPrivilegedProgram,
+	findProgram,
+	missingToolsError,
+	windowsPowerShell,
+	windowsSystem32,
+} from "./host-tools.js";
 import {
 	isPathConfinedUnder,
 	MOUNT_HELPER_ID,
@@ -2889,10 +2895,17 @@ export class WindowsReadOnlyCheckSession {
 	private ended = false;
 	private stderr = "";
 	private stdinEnded = false;
-	private readonly child: ReturnType<typeof spawn>;
+	private readonly child: ReturnType<typeof spawn> | undefined;
 
-	private constructor(child: ReturnType<typeof spawn>) {
+	/** A session for `child`; without one, a session that has ended, with `unavailable` as its error output. */
+	private constructor(child: ReturnType<typeof spawn> | undefined, unavailable = "") {
 		this.child = child;
+		if (child === undefined) {
+			this.ended = true;
+			this.stdinEnded = true;
+			this.stderr = unavailable;
+			return;
+		}
 		let pending = "";
 		child.stdout?.setEncoding("utf8");
 		child.stdout?.on("data", (chunk: string) => {
@@ -2915,8 +2928,13 @@ export class WindowsReadOnlyCheckSession {
 		child.once("close", end);
 	}
 
-	/** Starts the session for the image at `imagePath`; it waits, without attaching anything, until `attach`. */
-	static start(imagePath: string): WindowsReadOnlyCheckSession {
+	/**
+	 * Starts the session for the image at `imagePath`; it waits, without attaching anything, until `attach`. On Windows
+	 * it runs Windows' own `cmd.exe` and PowerShell by their paths in Windows' folder (`windowsSystem32`), never a
+	 * program of that name on PATH or in the current folder; where that folder isn't known, the session ends at once
+	 * and the check doesn't run.
+	 */
+	static async start(imagePath: string): Promise<WindowsReadOnlyCheckSession> {
 		const options = {
 			env: { ...createChildProcessEnvironment(), ATOMIC_CHECK_IMAGE: imagePath },
 			stdio: ["pipe", "pipe", "pipe"] as ["pipe", "pipe", "pipe"],
@@ -2924,16 +2942,26 @@ export class WindowsReadOnlyCheckSession {
 		};
 		const script = windowsReadOnlyCheckSessionScript();
 		if (process.platform !== "win32") {
-			return new WindowsReadOnlyCheckSession(
-				spawn("powershell.exe", [...WINDOWS_CHECK_SESSION_FLAGS, "-Command", script], options),
-			);
+			// Elsewhere only a stand-in runs the session, found as any other program is (see `findProgram`).
+			const program = await findProgram("powershell.exe", options.env);
+			return program === undefined
+				? new WindowsReadOnlyCheckSession(undefined, "powershell.exe isn't installed.")
+				: new WindowsReadOnlyCheckSession(
+						spawn(program, [...WINDOWS_CHECK_SESSION_FLAGS, "-Command", script], options),
+					);
 		}
 		// The session must outlive Atomic long enough to read the end of its input and detach the image. Node and Bun
 		// put each process they start in a job object that ends it when Atomic ends, but not the processes that one
 		// starts: so `cmd.exe` starts the session. A session started detached instead gets no console, and
 		// `powershell.exe` then exits without running its script.
-		const system32 = join(process.env.SystemRoot || process.env.windir || "C:\\Windows", "System32");
-		const powershell = join(system32, "WindowsPowerShell", "v1.0", "powershell.exe");
+		const system32 = windowsSystem32();
+		const powershell = windowsPowerShell();
+		if (system32 === undefined || powershell === undefined) {
+			return new WindowsReadOnlyCheckSession(
+				undefined,
+				"Windows' own folder isn't known: SystemRoot isn't a full path on a drive.",
+			);
+		}
 		// cmd reads the line inside quotes as it is: the script has no double quote or percent sign, and the image
 		// path reaches it through the environment.
 		const line = `"${powershell}" ${WINDOWS_CHECK_SESSION_FLAGS.join(" ")} -Command "${script}"`;
@@ -2968,7 +2996,7 @@ export class WindowsReadOnlyCheckSession {
 
 	private send(line: string): void {
 		if (this.stdinEnded || this.ended) return;
-		this.child.stdin?.write(`${line}\n`);
+		this.child?.stdin?.write(`${line}\n`);
 	}
 
 	/** Attaches the image read-only at `folder`; resolves with the session's outcome line, `undefined` if it gave none. */
@@ -2992,7 +3020,7 @@ export class WindowsReadOnlyCheckSession {
 	close(): void {
 		if (this.stdinEnded) return;
 		this.stdinEnded = true;
-		this.child.stdin?.end();
+		this.child?.stdin?.end();
 	}
 }
 
@@ -3428,7 +3456,7 @@ export async function attachImageReadOnly(
 			windowsSession?.close();
 			signal.throwIfAborted();
 		}
-		const session = windowsSession ?? WindowsReadOnlyCheckSession.start(imagePath);
+		const session = windowsSession ?? (await WindowsReadOnlyCheckSession.start(imagePath));
 		const outcome = await session.attach(folder);
 		if (outcome !== "ATOMIC_CHECK_ATTACHED") {
 			session.close();
