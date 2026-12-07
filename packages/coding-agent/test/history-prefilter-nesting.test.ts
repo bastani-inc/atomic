@@ -205,63 +205,67 @@ describe("history search prefilter flattening and query-shape fallback", () => {
 		assert.equal(isSearchQueryShapeError(new Error("random failure")), false);
 	});
 
-	it("stops evaluating session predicates once limit + 1 sessions match in both probed and listed walks", () => {
-		const raw = new DatabaseSync(":memory:");
-		try {
-			const tables = { sessions: "sessions" };
-			raw.exec(
-				"CREATE TABLE sessions (id TEXT PRIMARY KEY, modified_at TEXT, created_at TEXT, cwd TEXT, last_seq INTEGER, internal INTEGER); CREATE TABLE search_state (session_id TEXT PRIMARY KEY);",
-			);
-			raw.exec(sessionPageIndexSql(sqliteDialect, tables, SESSION_PAGE_INDEXES));
-			raw.exec(
-				"WITH RECURSIVE cnt(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM cnt WHERE n < 300) INSERT INTO sessions SELECT 's-' || printf('%04d', n), strftime('%Y-%m-%dT%H:%M:%fZ', '2026-12-01', '+' || n || ' seconds'), strftime('%Y-%m-%dT%H:%M:%fZ', '2026-12-01', '+' || n || ' seconds'), '/p', 2, 0 FROM cnt;",
-			);
-			let probes = 0;
-			raw.function("count_probe", (id: unknown) => {
-				probes++;
-				return id !== null ? 1 : 0;
-			});
-			for (const listed of [false, true]) {
-				for (const limit of [1, 5]) {
-					const stmt = sessionMatchPageStatement(sqliteDialect, tables, {
-						scope: { cwds: ["/p"] },
-						limit,
-						otherTimesIndex: SESSION_PAGE_INDEXES.otherTimes,
-						filter: {
-							ctes: [],
-							covered: { sql: "1", params: [] },
-							keep: { sql: "count_probe(w.id) = 1", params: [] },
-							listed: { sql: listed ? "1 = 1" : "1 = 0", params: [] },
-							state: "search_state",
-						},
-					});
-					const plan = raw
-						.prepare(`EXPLAIN QUERY PLAN ${stmt.sql}`)
-						.all(...(stmt.params as never[]))
-						.map((row) => String((row as { detail?: unknown }).detail ?? ""));
-					const rangeScans = plan.filter((line) => /SEARCH w USING COVERING INDEX .*modified_at>\?/.test(line));
-					assert.equal(
-						rangeScans.length,
-						2,
-						`listed=${listed} limit=${limit}: both found and walk must use modified_at>? covering-index bounds:\n${plan.join("\n")}`,
-					);
-					probes = 0;
-					const rows = raw.prepare(stmt.sql).all(...(stmt.params as never[])) as { walked: number }[];
-					assert.equal(rows.length, limit + 1);
-					assert.equal(
-						probes,
-						limit + 1,
-						`listed=${listed} limit=${limit}: expected ${limit + 1} predicate evaluations, got ${probes}`,
-					);
-					assert.equal(
-						Number(rows[0]!.walked),
-						limit + 1,
-						`listed=${listed} limit=${limit}: expected ${limit + 1} walked rows, got ${rows[0]!.walked}`,
-					);
+	it("stops evaluating session predicates and walking once limit + 1 sessions match, including on timestamp ties", () => {
+		for (const tiedTimestamps of [false, true]) {
+			const raw = new DatabaseSync(":memory:");
+			try {
+				const tables = { sessions: "sessions" };
+				raw.exec(
+					"CREATE TABLE sessions (id TEXT PRIMARY KEY, modified_at TEXT, created_at TEXT, cwd TEXT, last_seq INTEGER, internal INTEGER); CREATE TABLE search_state (session_id TEXT PRIMARY KEY);",
+				);
+				raw.exec(sessionPageIndexSql(sqliteDialect, tables, SESSION_PAGE_INDEXES));
+				raw.exec(
+					tiedTimestamps
+						? "WITH RECURSIVE cnt(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM cnt WHERE n < 300) INSERT INTO sessions SELECT 's-' || printf('%04d', n), '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', '/p', 2, 0 FROM cnt;"
+						: "WITH RECURSIVE cnt(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM cnt WHERE n < 300) INSERT INTO sessions SELECT 's-' || printf('%04d', n), strftime('%Y-%m-%dT%H:%M:%fZ', '2026-12-01', '+' || n || ' seconds'), strftime('%Y-%m-%dT%H:%M:%fZ', '2026-12-01', '+' || n || ' seconds'), '/p', 2, 0 FROM cnt;",
+				);
+				let probes = 0;
+				raw.function("count_probe", (id: unknown) => {
+					probes++;
+					return id !== null ? 1 : 0;
+				});
+				for (const listed of [false, true]) {
+					for (const limit of [1, 5]) {
+						const stmt = sessionMatchPageStatement(sqliteDialect, tables, {
+							scope: { cwds: ["/p"] },
+							limit,
+							otherTimesIndex: SESSION_PAGE_INDEXES.otherTimes,
+							filter: {
+								ctes: [],
+								covered: { sql: "1", params: [] },
+								keep: { sql: "count_probe(w.id) = 1", params: [] },
+								listed: { sql: listed ? "1 = 1" : "1 = 0", params: [] },
+								state: "search_state",
+							},
+						});
+						const plan = raw
+							.prepare(`EXPLAIN QUERY PLAN ${stmt.sql}`)
+							.all(...(stmt.params as never[]))
+							.map((row) => String((row as { detail?: unknown }).detail ?? ""));
+						const rangeScans = plan.filter((line) => /SEARCH w USING COVERING INDEX .*modified_at>\?/.test(line));
+						assert.equal(
+							rangeScans.length,
+							2,
+							`tied=${tiedTimestamps} listed=${listed} limit=${limit}: both found and walk must use modified_at>? covering-index bounds:\n${plan.join("\n")}`,
+						);
+						probes = 0;
+						const rows = raw.prepare(stmt.sql).all(...(stmt.params as never[])) as { walked: number }[];
+						assert.equal(rows.length, limit + 1);
+						assert.equal(
+							probes,
+							limit + 1,
+							`tied=${tiedTimestamps} listed=${listed} limit=${limit}: expected ${limit + 1} predicate evaluations, got ${probes}`,
+						);
+						assert.equal(
+							Number(rows[0]!.walked),
+							limit + 1,
+							`tied=${tiedTimestamps} listed=${listed} limit=${limit}: expected ${limit + 1} walked rows, got ${rows[0]!.walked}`,
+						);
+					}
 				}
+			} finally {
+				raw.close();
 			}
-		} finally {
-			raw.close();
 		}
 	});
 
