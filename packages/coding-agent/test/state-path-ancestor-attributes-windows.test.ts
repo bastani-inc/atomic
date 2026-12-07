@@ -19,6 +19,7 @@ import { FileAuthStorageBackend } from "../src/core/auth-storage-backends.js";
 import { FileModelsStore } from "../src/core/models-store.js";
 import { claimSession } from "../src/core/session-claims.js";
 import { settingsFileTarget } from "../src/core/settings-storage.js";
+import { databaseRealPath, databaseRealPathSync } from "../src/core/storage/database-real-path.js";
 import { ProjectTrustStore } from "../src/core/trust-manager.js";
 
 /**
@@ -106,6 +107,14 @@ describe.skipIf(process.platform !== "win32")(
 			);
 
 			claimSession("session-1", { agentDir })();
+
+			// The session store's synchronous open resolves its database file the same way.
+			const database = join(agentDir, "sessions.db");
+			writeFileSync(database, "");
+			assert.equal(
+				statSync(databaseRealPathSync(database), { bigint: true }).ino,
+				statSync(database, { bigint: true }).ino,
+			);
 		});
 	},
 );
@@ -133,6 +142,17 @@ describe.skipIf(process.platform !== "win32")("auth.json named by its Windows sh
 		assert.ok(existsSync(short), `cmd answered ${JSON.stringify(short)}, which names no file`);
 		return short;
 	}
+
+	it("resolves a session store database named by its short name alike for synchronous and asynchronous opens", async (context) => {
+		const database = join(root, "account-sessions.db");
+		writeFileSync(database, "");
+		const short = shortPath(database);
+		if (basename(short).toLowerCase() === basename(database).toLowerCase())
+			context.skip("this volume gives the file no short name");
+
+		// Both open locks are `<resolved path>-open.lock`, so the two resolutions must name the file alike.
+		assert.equal(databaseRealPathSync(short), await databaseRealPath(short));
+	});
 
 	it("is locked under the name an Atomic that resolved by walking the path locks", async (context) => {
 		const authPath = join(root, "account-credentials.json");
