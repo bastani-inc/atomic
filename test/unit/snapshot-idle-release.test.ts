@@ -6,6 +6,7 @@ import {
 	mkdtempSync,
 	openSync,
 	readdirSync,
+	readSync,
 	rmSync,
 	writeFileSync,
 	writeSync,
@@ -17,6 +18,7 @@ import {
 	initSnapshotWorktree,
 	listSnapshots,
 	prepareSnapshotBase,
+	restoreSnapshot,
 	type SnapshotMountContext,
 	type SnapshotMountController,
 	saveSnapshot,
@@ -125,6 +127,8 @@ function detachingMounts() {
 			mounted.add(mountPoint);
 		},
 		async unmount({ imagePath, mountPoint }: SnapshotMountContext) {
+			// Nothing to detach at a folder that shows no image, such as a new folder a restore fills.
+			if (!mounted.has(mountPoint)) return;
 			hooks.beforeDetach?.();
 			image.atDetach = image.writes;
 			// Detaching rewrites the file system's own bookkeeping in the image, as NTFS and APFS do.
@@ -201,7 +205,20 @@ async function worktree(controller: SnapshotMountController, { host = false }: {
 		assert.ok(folder, "the worktree's state folder");
 		return join(snapshots.imageDir, folder);
 	};
-	return { cwd, edit, save, release, generations, stateDir };
+	/** The image of `generation` as a restore into another folder of the chain builds it. */
+	const restoredImage = async (generation: number) => {
+		const restored = await restoreSnapshot({
+			cwd: join(root, `restored-${generation}`),
+			chain: "doc",
+			generation,
+			snapshots,
+			agentDir,
+			env: {},
+		});
+		assert.equal(restored.status, "restored", "message" in restored ? restored.message : "");
+		return restored.status === "restored" ? restored.imagePath : "";
+	};
+	return { cwd, edit, save, release, generations, stateDir, restoredImage };
 }
 
 /** A worktree saved once, at generation 1, with its files recorded, and mounted. */
@@ -372,7 +389,15 @@ describe("a release save", () => {
 
 		assert.equal(released.saved, true, released.saved ? "" : released.error.message);
 		assert.equal(released.saved && released.unchanged, false);
-		assert.ok(released.saved && released.diffDataBytes >= 4096, "the write is in the new generation");
 		assert.deepEqual(await w.generations(), [1, 2]);
+		// The new generation, restored elsewhere, holds the write's bytes.
+		const restored = openSync(await w.restoredImage(2), "r");
+		const written = Buffer.alloc(4096);
+		try {
+			readSync(restored, written, 0, 4096, 16384);
+		} finally {
+			closeSync(restored);
+		}
+		assert.ok(written.equals(Buffer.alloc(4096, 0xac)), "the write is in the new generation");
 	});
 });
