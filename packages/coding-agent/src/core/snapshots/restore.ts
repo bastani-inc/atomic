@@ -1724,6 +1724,8 @@ async function restoreSnapshotAttempt(
 			await assignWorktreeImageIdentity({ imagePath: stagedImagePath, format: localFormat, chain });
 		}
 		emitProgress({ phase: "apply", bytesDone: layersDiffBytes, bytesTotal: layersDiffBytes });
+		// The last chance to stop before the worktree changes: everything up to here wrote only the staged image.
+		options.signal?.throwIfAborted();
 
 		// Step 4: serialize writes to this worktree slot, record a pre-swap `staged` marker,
 		// unmount and re-verify live target cleanliness, promote the marker to `swapping`, atomically

@@ -91,6 +91,7 @@ interface StackedChain {
 	readonly sandbox: SnapshotSandbox;
 	readonly store: SnapshotObjectStore;
 	readonly snapshots: ReturnType<typeof snapshotSettings>;
+	readonly mounted: ReadonlyMap<string, string>;
 	/** `images[k - 1]` holds generation k's image bytes. */
 	readonly images: readonly string[];
 	/** The stored chunk keys of each generation's own layer. */
@@ -102,7 +103,7 @@ interface StackedChain {
  * taken against the image before it. Generation 3 starts over with one diff against the base, as a save past the
  * stack bound does, so generations 1 and 3 are single-diff (version 3) and 2, 4 and 5 are stacks (version 4).
  */
-async function stackedChain(): Promise<StackedChain> {
+async function stackedChain(options: { readonly recordImageDigest?: boolean } = {}): Promise<StackedChain> {
 	const sandbox = createSnapshotSandbox("atomic-stacked-restore-");
 	const mock = createMockMount();
 	const snapshots = snapshotSettings(sandbox, mock.controller);
@@ -174,7 +175,7 @@ async function stackedChain(): Promise<StackedChain> {
 			storedBytes: split.totalStoredBytes,
 			rawBdiffSha256: created.bdiffSha256,
 			imageBytes: IMAGE_BYTES,
-			targetRawSha256: sha256File(image),
+			...(options.recordImageDigest === false ? {} : { targetRawSha256: sha256File(image) }),
 		};
 		layerChunkKeys.push(layer.chunks.map((chunk) => chunk.dataKey));
 		const stack = startsOver ? [layer] : [...layers.slice(layers.findLastIndex((l) => l.against === "base")), layer];
@@ -224,7 +225,7 @@ async function stackedChain(): Promise<StackedChain> {
 			createdAt: manifest.createdAt,
 		});
 	}
-	return { sandbox, store, snapshots, images, layerChunkKeys };
+	return { sandbox, store, snapshots, mounted: mock.mounted, images, layerChunkKeys };
 }
 
 function stagedLeftovers(folder: string): string[] {
@@ -291,7 +292,7 @@ describe("restoring a generation stacked from layers", () => {
 		assert.ok(readFileSync(again.imagePath).equals(readFileSync(chain.images[1]!)));
 	});
 
-	test("a stop partway through applying the layers leaves the worktree and the chain as they were", async () => {
+	test("a stop between layers, or as the last one finishes, leaves the worktree and the chain as they were", async () => {
 		const chain = await stackedChain();
 		const { sandbox, snapshots } = chain;
 		const worktree = sandbox.mount("stopped");
@@ -307,32 +308,45 @@ describe("restoring a generation stacked from layers", () => {
 		assert.ok(first.status === "restored" && first.generation === 6);
 		const before = readFileSync(first.imagePath);
 		const headBefore = await chain.store.getHead(STACK);
-		const stop = new AbortController();
-		let appliedBytesSeen = 0;
-		const stopped = await restoreSnapshot({
-			cwd: worktree,
-			chain: STACK,
-			generation: 5,
-			force: true,
-			snapshots,
-			agentDir: sandbox.agentDir,
-			env: {},
-			signal: stop.signal,
-			onProgress: (progress) => {
-				// Generation 5 stacks three layers: stop once the first is applied, before the others.
-				if (progress.phase === "apply" && progress.bytesDone > 0 && progress.bytesDone < progress.bytesTotal) {
-					appliedBytesSeen = progress.bytesDone;
-					stop.abort(new Error("stopped partway"));
-				}
-			},
-		});
-		// A stop is no reason to lose the conversation: the restore reports it and carries on without the worktree.
-		assert.equal(stopped.status, "conversation-only");
-		assert.equal(stopped.status === "conversation-only" && stopped.error?.message, "stopped partway");
-		assert.ok(appliedBytesSeen > 0, "the stop came between two layers");
-		assert.ok(readFileSync(first.imagePath).equals(before), "the worktree's image is untouched");
-		assert.deepEqual((await chain.store.getHead(STACK))?.head, headBefore?.head);
-		assert.deepEqual(stagedLeftovers(join(first.imagePath, "..")), []);
+		// Generation 5 stacks three layers.
+		for (const [label, stopsAt] of [
+			["after the first layer", (done: number, total: number) => done > 0 && done < total],
+			["as the last layer finishes", (done: number, total: number) => done > 0 && done === total],
+		] as const) {
+			const stop = new AbortController();
+			let stoppedAt = 0;
+			const stopped = await restoreSnapshot({
+				cwd: worktree,
+				chain: STACK,
+				generation: 5,
+				force: true,
+				snapshots,
+				agentDir: sandbox.agentDir,
+				env: {},
+				signal: stop.signal,
+				onProgress: (progress) => {
+					if (
+						progress.phase === "apply" &&
+						!stop.signal.aborted &&
+						stopsAt(progress.bytesDone, progress.bytesTotal)
+					) {
+						stoppedAt = progress.bytesDone;
+						stop.abort(new Error(`stopped ${label}`));
+					}
+				},
+			});
+			// A stop is no reason to lose the conversation: the restore reports it and carries on without the worktree.
+			assert.equal(stopped.status, "conversation-only", label);
+			assert.equal(stopped.status === "conversation-only" && stopped.error?.message, `stopped ${label}`);
+			assert.ok(stoppedAt > 0, label);
+			assert.ok(readFileSync(first.imagePath).equals(before), `${label}: the worktree's image is untouched`);
+			assert.deepEqual(
+				(await chain.store.getHead(STACK))?.head,
+				headBefore?.head,
+				`${label}: the chain is unchanged`,
+			);
+			assert.deepEqual(stagedLeftovers(join(first.imagePath, "..")), [], `${label}: nothing staged is left`);
+		}
 		const resumed = await restoreSnapshot({
 			cwd: worktree,
 			chain: STACK,
@@ -344,6 +358,42 @@ describe("restoring a generation stacked from layers", () => {
 		});
 		assert.ok(resumed.status === "restored" && resumed.generation === 7, JSON.stringify(resumed));
 		assert.ok(readFileSync(resumed.imagePath).equals(readFileSync(chain.images[4]!)));
+	});
+
+	test("a wake of a stacked head that stops as its last layer finishes installs and mounts nothing", async () => {
+		// Without a recorded image checksum, nothing reads the staged image after the last layer.
+		const chain = await stackedChain({ recordImageDigest: false });
+		const { sandbox, snapshots } = chain;
+		const worktree = sandbox.mount("cold");
+		const stop = new AbortController();
+		const stopped = await restoreSnapshot({
+			cwd: worktree,
+			chain: STACK,
+			snapshots,
+			agentDir: sandbox.agentDir,
+			env: {},
+			signal: stop.signal,
+			onProgress: (progress) => {
+				if (progress.phase === "apply" && progress.bytesTotal > 0 && progress.bytesDone === progress.bytesTotal) {
+					stop.abort(new Error("stopped as the last layer finished"));
+				}
+			},
+		});
+		assert.equal(stopped.status, "conversation-only");
+		assert.equal(
+			stopped.status === "conversation-only" && stopped.error?.message,
+			"stopped as the last layer finished",
+		);
+		assert.equal(chain.mounted.has(worktree), false, "nothing was mounted");
+		assert.deepEqual(stagedLeftovers(sandbox.imageDir), []);
+		const woken = await restoreSnapshot({
+			cwd: worktree,
+			chain: STACK,
+			snapshots,
+			agentDir: sandbox.agentDir,
+			env: {},
+		});
+		assert.ok(woken.status === "restored" && readFileSync(woken.imagePath).equals(readFileSync(chain.images[4]!)));
 	});
 
 	test("a stack with a lower layer missing or corrupt is refused before the worktree changes", async () => {
