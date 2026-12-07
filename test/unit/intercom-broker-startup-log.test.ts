@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 // helper equivalents, and the async ones that do exist would not make the
 // descriptor plumbing any safer.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
 	appendFileSync,
@@ -52,7 +53,9 @@ import { stopDetachedBroker } from "../helpers/detached-broker.js";
 import { keepProcessPidByStartTime, keptExitedPid } from "../helpers/exited-process.js";
 import {
 	currentProcessStart,
+	isGone,
 	READS_PROCESS_STARTS,
+	type RecordedProcess,
 	recordProcess,
 	signalRecordedProcess,
 } from "../helpers/recorded-process.js";
@@ -1323,28 +1326,32 @@ describe("a broker that is slow to start", () => {
 		"is waited for past the former five-second budget by default",
 		async () => {
 			const socketPath = pathsModule.getBrokerSocketPath();
-			const pidPath = join(pathsModule.getIntercomDirPath(), "slow-broker.pid");
-			const stopPath = join(pathsModule.getIntercomDirPath(), "slow-broker.stop");
-			removePathSync(stopPath, { force: true });
+			const runTag = randomUUID().slice(0, 8);
+			const pidPath = join(pathsModule.getIntercomDirPath(), `slow-broker-${runTag}.pid`);
+			const stopPath = join(pathsModule.getIntercomDirPath(), `slow-broker-${runTag}.stop`);
+			const donePath = join(pathsModule.getIntercomDirPath(), `slow-broker-${runTag}.done`);
 			// A stand-in that listens late, as the real broker does after transpiling its modules, and keeps no state
 			// the spawn logic could mistake for a crash. Written without `<`, `>`, `&` or `|` so every launcher passes it on.
 			const script = [
 				'const net = require("node:net"); const fs = require("node:fs"); let server;',
+				`function stop() { if (server) { try { server.close(); } catch {} } try { fs.writeFileSync(${JSON.stringify(donePath)}, "done"); } catch {} process.exit(0); }`,
+				"process.on('SIGTERM', stop);",
 				`fs.writeFileSync(${JSON.stringify(pidPath)}, String(process.pid));`,
-				`setInterval(function () { if (fs.existsSync(${JSON.stringify(stopPath)})) { if (server) server.close(); process.exit(0); } }, 50);`,
+				`setInterval(function () { if (fs.existsSync(${JSON.stringify(stopPath)})) stop(); }, 50);`,
 				"setTimeout(function () {",
+				`  if (fs.existsSync(${JSON.stringify(stopPath)})) stop();`,
 				"  server = net.createServer(function (socket) { socket.on('error', function () {}); });",
 				`  server.listen(${JSON.stringify(socketPath)});`,
-				"  process.on('SIGTERM', function () { server.close(); process.exit(0); });",
 				`}, ${SLOW_LISTEN_DELAY_MS});`,
 			].join(" ");
+			let standIn: RecordedProcess | undefined;
 			const started = Date.now();
 			const starting = spawnModule.spawnBrokerIfNeeded(process.execPath, ["-e", script]);
 			starting.catch(() => {});
-			// #6125: recorded as soon as it records its pid, while it waits to listen.
-			await eventually(() => existsSync(pidPath), REAL_BROKER_STARTUP_TIMEOUT_MS);
-			const standIn = await recordProcess(Number.parseInt(readFileSync(pidPath, "utf8"), 10));
 			try {
+				// #6125: recorded as soon as it records its pid, while it waits to listen.
+				await eventually(() => existsSync(pidPath), REAL_BROKER_STARTUP_TIMEOUT_MS);
+				standIn = await recordProcess(Number.parseInt(readFileSync(pidPath, "utf8"), 10));
 				await starting;
 
 				assert.ok(
@@ -1353,17 +1360,25 @@ describe("a broker that is slow to start", () => {
 				);
 				assert.equal(await connectable(socketPath), true);
 			} finally {
-				// Write the stop sentinel as well as signalling so the stand-in exits even if Windows process-start
-				// inspection fails under load and signalRecordedProcess refuses to signal an unverified pid.
+				// Keep the unique stop sentinel armed on disk until the stand-in confirms exit (or is observed gone),
+				// so a delayed child that has not bound yet never races past cleanup into the next test.
 				writeFileSync(stopPath, "stop");
-				await signalRecordedProcess(standIn, "SIGTERM");
-				for (let attempt = 0; attempt < 100 && (await connectable(socketPath)); attempt++) {
+				if (standIn !== undefined) await signalRecordedProcess(standIn, "SIGTERM");
+				let stopped = false;
+				for (let attempt = 0; attempt < 100; attempt++) {
+					const exited = existsSync(donePath) || (standIn !== undefined && (await isGone(standIn)));
+					if (exited && !(await connectable(socketPath))) {
+						stopped = true;
+						break;
+					}
 					await new Promise((resolve) => setTimeout(resolve, 50));
 				}
+				assert.equal(stopped, true, "stand-in did not exit cleanly after cleanup");
+				assert.equal(await connectable(socketPath), false, "stand-in listener stayed reachable after cleanup");
 				removePathSync(stopPath, { force: true });
+				removePathSync(donePath, { force: true });
 				removePathSync(pidPath, { force: true });
 				if (process.platform !== "win32") removePathSync(socketPath, { force: true });
-				assert.equal(await connectable(socketPath), false, "stand-in listener stayed reachable after cleanup");
 			}
 		},
 		SLOW_LISTEN_DELAY_MS + REAL_BROKER_STARTUP_TIMEOUT_MS,
