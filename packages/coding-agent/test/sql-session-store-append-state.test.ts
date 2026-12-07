@@ -24,7 +24,7 @@ afterEach(async () => {
 	while (cleanups.length > 0) await cleanups.pop()?.();
 });
 
-async function fixture() {
+async function fixture(children = CHILDREN) {
 	const directory = mkdtempSync(join(tmpdir(), "atomic-append-state-"));
 	const database = await openNodeSqliteDatabase(join(directory, "sessions.sqlite"));
 	const store = await SqlSessionStore.open(database);
@@ -69,7 +69,7 @@ async function fixture() {
 		const { lastSeq } = await into.append(sessionId, entries, { expectSeq: seq });
 		seq = lastSeq;
 	};
-	for (let n = 0; n < CHILDREN; n += 50)
+	for (let n = 0; n < children; n += 50)
 		await append(
 			store,
 			Array.from({ length: 50 }, (_, i) => child(n + i)),
@@ -128,6 +128,26 @@ test("an append to a session this store wrote last reads none of its saved state
 	assert.equal(await savedIndex(), index, "one append leaves the stored index as it was");
 	assert.equal(JSON.parse(await savedState()).messageCount, 2, "the append still counted its message");
 });
+
+test("an append to a long session reads none of its saved index back after writes to many short sessions in between (#7111)", async () => {
+	const { store, append, message, savedIndex } = await fixture(1_500);
+	const index = (await savedIndex())!;
+	assert.ok(index.length > 64 * 1024, `the resume index is ${index.length} bytes`);
+	// A hundred short sessions written in between, as a hundred subagents' own sessions are.
+	const at = new Date(0).toISOString();
+	for (let n = 0; n < 100; n++)
+		await store.create({ id: crypto.randomUUID(), cwd: "/repo", version: 4, createdAt: at } as never, [
+			{
+				type: "message",
+				id: `short-${n}`,
+				parentId: null,
+				timestamp: at,
+				message: { role: "user", content: [{ type: "text", text: "short" }], timestamp: 0 },
+			} as never,
+		]);
+	const parses = await largeParses(index.length / 2, () => append(store, [message("after the short sessions")]));
+	assert.equal(parses, 0, "the append parsed the long session's resume index");
+}, 60_000);
 
 test("an append after another store's write to the session builds on that write (#7111)", async () => {
 	const { database, store, append, message, savedState } = await fixture();
