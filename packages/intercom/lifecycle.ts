@@ -2,6 +2,7 @@ import { reportOwnedIntercomDiagnostic } from "./diagnostics.js";
 import type { ExtensionAPI, ExtensionContext } from "@bastani/atomic";
 import type { IntercomClient } from "./broker/client.js";
 import type { IntercomConfig } from "./config.js";
+import { watchExtensionContextQuit } from "./context-quit.js";
 import { buildPresenceIdentity } from "./intercom-utils.js";
 import type { InboundIdleQueue } from "./inbound-idle-queue.js";
 import type { ReplyTracker } from "./reply-tracker.js";
@@ -47,6 +48,8 @@ export function registerIntercomLifecycle(atomic: ExtensionAPI, deps: LifecycleD
   const activeReplyTracker = (): ReplyTracker =>
     typeof deps.replyTracker === "function" ? deps.replyTracker() : deps.replyTracker;
   let hasActiveSession = false;
+  /** Stops listening for the session's quit; set while a session is active. */
+  let stopWatchingQuit: (() => void) | undefined;
 
   async function cleanupRuntime(reason: string): Promise<void> {
     deps.setRuntimeStarted(false);
@@ -79,6 +82,24 @@ export function registerIntercomLifecycle(atomic: ExtensionAPI, deps: LifecycleD
     deps.setSessionStartedAt(null);
   }
 
+  /**
+   * As the session's quit begins, before it closes its tasks, the broker hears that the session confirms no more saves:
+   * a sender waiting on one, such as the session's own subagent asking it something, hears at once instead of after the
+   * whole wait. The connection stays for the session's shutdown handlers.
+   */
+  function announceLeavingWhenSessionQuits(ctx: ExtensionContext): void {
+    stopWatchingQuit?.();
+    stopWatchingQuit = undefined;
+    let watching = true;
+    const stop = watchExtensionContextQuit(ctx, () => {
+      watching = false;
+      stopWatchingQuit = undefined;
+      if (hasActiveSession) deps.client()?.announceLeaving?.();
+    });
+    // A host from before this watch doesn't offer it: its senders keep the whole wait, as before.
+    if (watching) stopWatchingQuit = stop;
+  }
+
   atomic.on("session_start", async (_event, ctx) => {
     if (hasActiveSession) await cleanupRuntime("Session replaced");
     hasActiveSession = true;
@@ -95,9 +116,12 @@ export function registerIntercomLifecycle(atomic: ExtensionAPI, deps: LifecycleD
     deps.activeTools.clear();
     await deps.setRuntimeContext(ctx);
     deps.bindReplyTracker?.(ctx);
+    announceLeavingWhenSessionQuits(ctx);
   });
 
   atomic.on("session_shutdown", async () => {
+    stopWatchingQuit?.();
+    stopWatchingQuit = undefined;
     if (!hasActiveSession) return;
     hasActiveSession = false;
     await cleanupRuntime("Session shutting down");

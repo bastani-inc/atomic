@@ -88,3 +88,31 @@ test(
 	},
 	REAL_BROKER_TEST_TIMEOUT_MS,
 );
+
+test(
+	"a recipient whose session is quitting answers its waiting senders at once, and later ones too, while its connection stays",
+	async () => {
+		const sender = await connect("leaving-sender", { returnAddress: randomUUID() });
+		const recipient = await connect("leaving-recipient", { returnAddress: randomUUID(), confirms: false });
+		const first = sender.client.send(idOf(recipient.client), { messageId: randomUUID(), text: "are you there?" });
+		await vi.waitFor(() => assert.equal(recipient.received.length, 1), WAIT);
+
+		const leaving = performance.now();
+		recipient.client.announceLeaving();
+		const answered = await first;
+		const second = await sender.client.send(idOf(recipient.client), {
+			messageId: randomUUID(),
+			text: "still there?",
+		});
+		const waited = performance.now() - leaving;
+
+		for (const result of [answered, second]) {
+			assert.equal(result.reasonCode, "outcome_unknown", JSON.stringify(result));
+			assert.match(result.reason ?? "", /shutting down and didn't confirm/);
+		}
+		assert.ok(waited < RECIPIENT_RECEIPT_TIMEOUT_MS / 2, `the sender waited ${Math.round(waited)} ms in all`);
+		// Its connection still works for the session's shutdown work.
+		assert.ok((await recipient.client.listSessions()).some((session) => session.id === idOf(sender.client)));
+	},
+	REAL_BROKER_TEST_TIMEOUT_MS,
+);

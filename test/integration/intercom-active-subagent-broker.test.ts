@@ -17,6 +17,7 @@ import type { AgentTaskHost } from "../../packages/coding-agent/src/core/tasks/a
 import type { ModelSingleResponse } from "../../packages/coding-agent/src/core/tasks/contracts.js";
 import { INTERCOM_DETACH_REQUEST_EVENT } from "../../packages/intercom/foreground-detach-handoff.js";
 import { INBOUND_FLUSH_DELAY_MS, INBOUND_IDLE_RETRY_MS } from "../../packages/intercom/intercom-utils.js";
+import { RECIPIENT_RECEIPT_TIMEOUT_MS } from "../../packages/intercom/retry-policy.js";
 import type { Attachment } from "../../packages/intercom/types.js";
 import { runSync } from "../../packages/subagents/src/runs/foreground/execution.js";
 import { runAgentTask, taskToolResult } from "../../packages/subagents/src/runs/foreground/task-execution.js";
@@ -1022,5 +1023,50 @@ test("simultaneous public parent send and child priority interrupt preserve the 
 		await turn;
 		await parent.host.close("session-close");
 		await Promise.all([child.close(), parent.close(), peer.close()]);
+	}
+});
+
+test("a session that starts to quit answers a sender at once while it closes its tasks, and keeps what it saved before", async () => {
+	const parent = await endpoint("quitting-parent");
+	const peer = await endpoint("quitting-peer");
+	const tasksClosing = Promise.withResolvers<void>();
+	const tasksHeld = Promise.withResolvers<void>();
+	let quitting: Promise<void> | undefined;
+	try {
+		const saved = await peer.execute({ action: "send", to: parent.id, message: "SAVED-BEFORE-QUIT" });
+		assert.notEqual(saved.isError, true, JSON.stringify(saved));
+		// The session stays in its tasks step, as a print run does while its own subagent's teardown waits.
+		const session = parent.session as unknown as { closeSessionTasks(): Promise<void> };
+		const closeTasks = session.closeSessionTasks.bind(session);
+		vi.spyOn(session, "closeSessionTasks").mockImplementation(async () => {
+			tasksClosing.resolve();
+			await tasksHeld.promise;
+			return closeTasks();
+		});
+		quitting = parent.session.dispose();
+		await tasksClosing.promise;
+
+		const sent = performance.now();
+		const late = await peer.execute({ action: "send", to: parent.id, message: "ARRIVED-WHILE-QUITTING" });
+		const waited = performance.now() - sent;
+
+		assert.equal(late.isError, true, JSON.stringify(late));
+		assert.match(getMessageText(late), /shutting down and didn't confirm/);
+		assert.ok(waited < RECIPIENT_RECEIPT_TIMEOUT_MS / 2, `the sender waited ${Math.round(waited)} ms`);
+		tasksHeld.resolve();
+		await quitting;
+		assert.deepEqual(
+			incomingCards(parent)
+				.map((card) => JSON.stringify(card))
+				.filter((card) => card.includes("SAVED-BEFORE-QUIT")).length,
+			1,
+			"the message it saved before it quit is still in its session",
+		);
+	} finally {
+		tasksHeld.resolve();
+		await quitting?.catch(() => {});
+		vi.restoreAllMocks();
+		await parent.cleanup();
+		await peer.close();
 	}
 });

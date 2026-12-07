@@ -597,7 +597,7 @@ test("an ask resolves with the answer when its recipient reconnects under a new 
 		// The connection dies, as a crash or a lost socket ends it: a recipient that leaves cleanly instead answers its
 		// sender at once that the outcome is unknown.
 		const disconnected = once(recipient, "disconnected");
-		(recipient as unknown as { socket: net.Socket }).socket.destroy();
+		recipient.dropConnection();
 		await disconnected;
 		await connect(recipient, "recipient");
 		assert.notEqual(recipient.sessionId, firstRecipientId);

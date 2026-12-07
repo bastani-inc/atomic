@@ -14,6 +14,18 @@ export const UNCERTAIN_RECEIPT_REASON =
 export const RECIPIENT_LEFT_RECEIPT_REASON =
 	"The recipient left before it confirmed that it saved the message, so whether it arrived is uncertain. Check with the recipient before sending it again, because a new send is a new message.";
 
+/** The sender is told this when the recipient's session is quitting and hadn't confirmed a save. */
+export const RECIPIENT_LEAVING_RECEIPT_REASON =
+	"The recipient is shutting down and didn't confirm that it saved the message, so whether it arrived is uncertain. Check with the recipient before sending it again, because a new send is a new message.";
+
+/** One hold {@link RecipientReceipts.await} made; each call does nothing once it was settled, dropped or replaced. */
+export interface ReceiptWait {
+	/** Ends its sender's wait now with `reason`, as {@link RecipientReceipts.endSenderWaitsFor} does. */
+	endSenderWait(reason: string): void;
+	/** Forgets the hold; returns whether it was still held. */
+	drop(): boolean;
+}
+
 export interface ReceiptSender {
 	readonly socket: net.Socket;
 	readonly attemptId?: string;
@@ -62,7 +74,8 @@ export class RecipientReceipts<Recipient> {
 		private readonly retentionMs = DELIVERED_MESSAGE_TTL_MS,
 	) {}
 
-	await(receipt: AwaitedReceipt<Recipient>, sender: ReceiptSender): void {
+	/** Holds `receipt` until its recipient confirms it; a retry of the same message replaces the hold. */
+	await(receipt: AwaitedReceipt<Recipient>, sender: ReceiptSender): ReceiptWait {
 		this.drop(receipt.messageId);
 		const entry: PendingReceipt<Recipient> = {
 			...receipt,
@@ -78,6 +91,17 @@ export class RecipientReceipts<Recipient> {
 		entry.retentionTimer.unref?.();
 		this.armSenderWait(entry, this.senderTimeoutMs);
 		this.pending.set(receipt.messageId, entry);
+		const held = (): boolean => this.pending.get(entry.messageId) === entry;
+		return {
+			endSenderWait: (reason) => {
+				if (held()) this.endSenderWaitOn(entry, reason);
+			},
+			drop: () => {
+				if (!held()) return false;
+				this.drop(entry.messageId);
+				return true;
+			},
+		};
 	}
 
 	private armSenderWait(entry: PendingReceipt<Recipient>, timeoutMs: number): void {
@@ -114,13 +138,17 @@ export class RecipientReceipts<Recipient> {
 	 */
 	endSenderWaitsFor(targetIdentity: string, reason: string): void {
 		for (const entry of this.pending.values()) {
-			if (entry.targetIdentity !== targetIdentity || entry.sender === undefined) continue;
-			if (entry.senderTimer !== undefined) clearTimeout(entry.senderTimer);
-			entry.senderTimer = undefined;
-			const waiting = entry.sender;
-			entry.sender = undefined;
-			entry.expire(waiting, reason);
+			if (entry.targetIdentity === targetIdentity) this.endSenderWaitOn(entry, reason);
 		}
+	}
+
+	private endSenderWaitOn(entry: PendingReceipt<Recipient>, reason: string): void {
+		if (entry.sender === undefined) return;
+		if (entry.senderTimer !== undefined) clearTimeout(entry.senderTimer);
+		entry.senderTimer = undefined;
+		const waiting = entry.sender;
+		entry.sender = undefined;
+		entry.expire(waiting, reason);
 	}
 
 	/** Settle a held message when the confirming recipient is the one it was written to. */

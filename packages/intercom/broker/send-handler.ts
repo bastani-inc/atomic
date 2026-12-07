@@ -15,7 +15,12 @@ import {
 	DELIVERY_NOT_RECORDED_REASON,
 	DeliveredMessageCache,
 } from "./delivered-message-cache.js";
-import { type ReceiptSender, type RecipientReceipts, UNCERTAIN_RECEIPT_REASON } from "./recipient-receipts.js";
+import {
+	type ReceiptSender,
+	type RecipientReceipts,
+	RECIPIENT_LEAVING_RECEIPT_REASON,
+	UNCERTAIN_RECEIPT_REASON,
+} from "./recipient-receipts.js";
 import { buildMessageSendSignature } from "./send-signature.js";
 import { SupervisorChannelCache } from "./supervisor-channel.js";
 import { isVerticalBypass } from "./group-isolation.js";
@@ -50,6 +55,8 @@ export interface BrokerConnectedSession {
 	readonly registrationReturnAddress?: string;
   /** When it reported that it can no longer reply, by `Date.now()`. */
   terminalAt?: number;
+  /** Its session is quitting: it confirms no more saves, so no sender waits for one (`leaving`). */
+  leaving?: true;
   /** Broker-bound supervisor relationship established by a capability. */
   supervisorId?: string;
   /** #4639: the supervisor's host session, as it registered: where its next session takes its subagents over. */
@@ -1317,7 +1324,7 @@ export function handleBrokerSend(
     };
     const senderWaiting: ReceiptSender = { socket, ...(attemptId === undefined ? {} : { attemptId }) };
     if (confirmsSaves && receipts !== undefined) {
-      receipts.await(
+      const wait = receipts.await(
         {
           messageId: message.id,
           targetIdentity,
@@ -1342,17 +1349,23 @@ export function handleBrokerSend(
         },
         senderWaiting,
       );
+      // A retry that replaced this hold before its write ended owns the message now: this write's failure isn't its own.
       const unwritten = (): void => {
-        receipts.drop(message.id);
-        failDelivery();
+        if (wait.drop()) failDelivery();
+      };
+      // A recipient whose session is quitting confirms no more saves: its sender hears at once, after the write.
+      const written = (): void => {
+        if (target.leaving === true) wait.endSenderWait(RECIPIENT_LEAVING_RECEIPT_REASON);
       };
       if (writeConfirmed !== undefined) {
-        writeConfirmed(target.socket, outbound, (written) => {
-          if (!written) unwritten();
+        writeConfirmed(target.socket, outbound, (ok) => {
+          if (!ok) unwritten();
+          else written();
         });
         return;
       }
       if (!write(target.socket, outbound)) unwritten();
+      else written();
       return;
     }
     if (writeConfirmed !== undefined) {

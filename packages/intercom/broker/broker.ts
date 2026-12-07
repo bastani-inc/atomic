@@ -204,7 +204,12 @@ import { type PendingQuestion, PendingQuestionIndex } from "./pending-question-i
 import { AwayAsks, awayQueueFullReason, prepareAwayAsksFile } from "./away-asks.js";
 import { STORE_PREPARATION_WAIT_MS, StoreFilesNotReadyInTime } from "./store-preparation.js";
 import { terminalChildAskRefusal } from "../recipient-purpose.js";
-import { RECIPIENT_LEFT_RECEIPT_REASON, RecipientReceipts, UNCERTAIN_RECEIPT_REASON } from "./recipient-receipts.js";
+import {
+  RECIPIENT_LEAVING_RECEIPT_REASON,
+  RECIPIENT_LEFT_RECEIPT_REASON,
+  RecipientReceipts,
+  UNCERTAIN_RECEIPT_REASON,
+} from "./recipient-receipts.js";
 import { deliverAskFailure, deliverHeldToAsker, failLostReply } from "./ask-failures.js";
 import { DELIVERED_MESSAGE_TTL_MS, RECIPIENT_RECEIPT_TIMEOUT_MS } from "../retry-policy.js";
 import { isAgentRecipient } from "../recipient-purpose.js";
@@ -1208,6 +1213,7 @@ class IntercomBroker {
             refusesPendingStageRoutesInPlace: true as const,
             brokerStatus: true as const,
             extendsSaves: true as const,
+            acceptsLeaving: true as const,
             marksEndedChildren: true as const,
             wakesEndedChildren: true as const,
             // #5999: a client that kept messages queued for subagents that ended learns when a new broker lost them: this
@@ -1615,18 +1621,20 @@ class IntercomBroker {
         break;
       }
 
-      case "unregister": {
-        // A recipient that leaves confirms nothing more on this connection: whoever waits for it to confirm a save hears
-        // now, unless another registration of the same identity that confirms saves is still here to confirm it.
+      case "leaving": {
+        // Its session is quitting: it confirms nothing more, though its connection stays for its shutdown work.
         const leaving = this.sessions.get(currentId!);
         if (leaving !== undefined) {
-          const identity = deliveryTargetIdentity(leaving);
-          const stillHere = [...this.sessions.values()].some(
-            (session) =>
-              session !== leaving && session.acknowledgesReceipt === true && deliveryTargetIdentity(session) === identity,
-          );
-          if (!stillHere) this.receipts.endSenderWaitsFor(identity, RECIPIENT_LEFT_RECEIPT_REASON);
+          leaving.leaving = true;
+          this.endReceiptWaitsOn(leaving, RECIPIENT_LEAVING_RECEIPT_REASON);
         }
+        break;
+      }
+
+      case "unregister": {
+        // A recipient that leaves confirms nothing more on this connection.
+        const leaving = this.sessions.get(currentId!);
+        if (leaving !== undefined) this.endReceiptWaitsOn(leaving, RECIPIENT_LEFT_RECEIPT_REASON);
         // #4751: a session that can be resumed is only away; one that cannot has ended.
         this.disconnectSession(currentId!, clientMessage.resumable !== true);
         setId(null);
@@ -3563,6 +3571,22 @@ class IntercomBroker {
       } else session.socket.destroy();
     }
     this.scheduleShutdownCheck();
+  }
+
+  /**
+   * `recipient` confirms no more saves: whoever waits for it to confirm one hears now, unless another registration of
+   * the same identity that confirms saves is still here to confirm it.
+   */
+  private endReceiptWaitsOn(recipient: ConnectedSession, reason: string): void {
+    const identity = deliveryTargetIdentity(recipient);
+    const stillHere = [...this.sessions.values()].some(
+      (session) =>
+        session !== recipient &&
+        session.acknowledgesReceipt === true &&
+        session.leaving !== true &&
+        deliveryTargetIdentity(session) === identity,
+    );
+    if (!stillHere) this.receipts.endSenderWaitsFor(identity, reason);
   }
 
   private disconnectSession(sessionId: string, ended = false): void {

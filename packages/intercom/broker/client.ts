@@ -507,6 +507,8 @@ export class IntercomClient extends EventEmitter {
 	private connectAttempt: AbortController | undefined;
 	/** #3983: the broker of the current registration accepts `saving`. */
 	private brokerExtendsSaves = false;
+	/** The broker of the current registration accepts `leaving`. */
+	private brokerAcceptsLeaving = false;
 	private brokerMarksEndedChildren = false;
 	/** #5999: the broker of the current registration wakes ended children and accepts `answer_ended_child_wake`. */
 	private brokerWakesEndedChildren = false;
@@ -834,6 +836,7 @@ export class IntercomClient extends EventEmitter {
         this._multiNodeRouting = undefined;
         this._brokerProtocol = LEGACY_BROKER_PROTOCOL;
         this.brokerExtendsSaves = false;
+        this.brokerAcceptsLeaving = false;
         this.brokerMarksEndedChildren = false;
         this.brokerWakesEndedChildren = false;
         this.brokerDropsEndedQueued = false;
@@ -983,6 +986,7 @@ export class IntercomClient extends EventEmitter {
             && brokerMessage.multiNodeRouting !== "starting" && brokerMessage.multiNodeRouting !== "on"
             && brokerMessage.multiNodeRouting !== "unavailable")
           || (brokerMessage.extendsSaves !== undefined && brokerMessage.extendsSaves !== true)
+          || (brokerMessage.acceptsLeaving !== undefined && brokerMessage.acceptsLeaving !== true)
           || (brokerMessage.marksEndedChildren !== undefined && brokerMessage.marksEndedChildren !== true)
           || (brokerMessage.wakesEndedChildren !== undefined && brokerMessage.wakesEndedChildren !== true)
           || (brokerMessage.instanceId !== undefined && typeof brokerMessage.instanceId !== "string")
@@ -1029,6 +1033,7 @@ export class IntercomClient extends EventEmitter {
         this.brokerAnswersStatus = brokerMessage.brokerStatus === true;
         this._multiNodeRouting = brokerMessage.multiNodeRouting as BrokerMultiNodeStatus["status"] | undefined;
         this.brokerExtendsSaves = this.brokerAcknowledgesReceipt && brokerMessage.extendsSaves === true;
+        this.brokerAcceptsLeaving = this.brokerAcknowledgesReceipt && brokerMessage.acceptsLeaving === true;
         this.brokerMarksEndedChildren = brokerMessage.marksEndedChildren === true;
         this.brokerWakesEndedChildren = this.brokerMarksEndedChildren && brokerMessage.wakesEndedChildren === true;
         this.noteBrokerInstance(typeof brokerMessage.instanceId === "string" ? brokerMessage.instanceId : undefined);
@@ -2231,6 +2236,16 @@ export class IntercomClient extends EventEmitter {
 		}
 		if (heard === "saved") this.acknowledgeReceived(message.id);
 		return true;
+	}
+
+	/**
+	 * Tell the broker this session is quitting and confirms no more saves, so whoever waits for it to confirm one hears
+	 * now. The connection stays for the session's shutdown work. A no-op on a broker that did not advertise
+	 * `acceptsLeaving`, or while disconnected.
+	 */
+	announceLeaving(): void {
+		if (!this.brokerAcceptsLeaving || !this.socket || this.socket.destroyed) return;
+		writeMessage(this.socket, { type: "leaving" });
 	}
 
 	/**

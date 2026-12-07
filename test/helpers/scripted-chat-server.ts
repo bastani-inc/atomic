@@ -84,8 +84,11 @@ async function stream(response: ServerResponse, reply: ScriptedReply): Promise<v
 	response.end("data: [DONE]\n\n");
 }
 
+type LabeledReply = ScriptedReply & { readonly label: string };
+
+/** `script` answers each request; a reply it returns as a promise is streamed once it settles. */
 export async function startScriptedChatServer(
-	script: (request: ChatRequest) => ScriptedReply & { readonly label: string },
+	script: (request: ChatRequest) => LabeledReply | Promise<LabeledReply>,
 ): Promise<ScriptedChatServer> {
 	const completed: string[] = [];
 	let streaming = 0;
@@ -93,7 +96,7 @@ export async function startScriptedChatServer(
 		streaming++;
 		void (async () => {
 			const parsed = JSON.parse(await readBody(request)) as ChatRequest;
-			const reply = script(parsed);
+			const reply = await script(parsed);
 			await stream(response, reply);
 			completed.push(reply.label);
 		})()

@@ -50,6 +50,7 @@ test.each(["its candidate failed to prepare", "an extension's start failed in th
 		vi.spyOn(IntercomClient.prototype, "isConnected").mockImplementation(() => registered > lostAt);
 		vi.spyOn(IntercomClient.prototype, "disconnect").mockResolvedValue();
 		vi.spyOn(IntercomClient.prototype, "listSessions").mockResolvedValue([]);
+		const leavings = vi.spyOn(IntercomClient.prototype, "announceLeaving").mockImplementation(() => {});
 
 		const lifecycle: string[] = [];
 		const recorder = (atomic: ExtensionAPI) => {
@@ -122,6 +123,9 @@ test.each(["its candidate failed to prepare", "an extension's start failed in th
 			);
 			assert.equal(registered, 2, `the session could not connect after the rejected reload: ${text.slice(0, 300)}`);
 			assert.equal(startSignals.at(-1)?.aborted, false, "its broker start follows the session's new lifetime");
+			assert.equal(leavings.mock.calls.length, 0);
+			await harness.session.dispose();
+			assert.equal(leavings.mock.calls.length, 1, "its quit still tells the broker it's leaving");
 		} finally {
 			await harness.session.dispose();
 			await harness.cleanup();

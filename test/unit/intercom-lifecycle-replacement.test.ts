@@ -8,11 +8,24 @@ interface TestContext {
 	sessionManager: { getSessionId(): string };
 	model: { id: string };
 }
+
+// As the host's runner context does: the private bridge a context's session quit is watched through.
+type QuitWatch = (watcher: () => void) => (() => void) | undefined;
+const QUIT_WATCHES_KEY = Symbol.for("atomic-coding-agent/extension-context-quit-watches@1");
+const quitWatchBag = globalThis as typeof globalThis & { [QUIT_WATCHES_KEY]?: WeakMap<object, QuitWatch> };
+quitWatchBag[QUIT_WATCHES_KEY] ??= new WeakMap();
+const quitWatches = quitWatchBag[QUIT_WATCHES_KEY];
 type Handler = (event: Record<string, never>, ctx: TestContext) => void | Promise<void>;
 
 function fixture(disconnectRejects = false) {
 	const handlers = new Map<string, Handler>();
-	const clients: Array<{ id: string; disconnects: number; disconnect(): Promise<void> }> = [];
+	const clients: Array<{
+		id: string;
+		disconnects: number;
+		leavings: number;
+		disconnect(): Promise<void>;
+		announceLeaving(): void;
+	}> = [];
 	let client: (typeof clients)[number] | null = null;
 	let generation = 0;
 	let live = false;
@@ -73,14 +86,26 @@ function fixture(disconnectRejects = false) {
 		},
 	};
 	registerIntercomLifecycle(pi as never, deps as never);
-	const ctx = (id: string) => ({ sessionManager: { getSessionId: () => id }, model: { id: "model" } });
+	const ctx = (id: string, quit?: AbortSignal): TestContext => {
+		const context = { sessionManager: { getSessionId: () => id }, model: { id: "model" } };
+		if (quit !== undefined)
+			quitWatches.set(context, (watcher) => {
+				quit.addEventListener("abort", watcher, { once: true });
+				return () => quit.removeEventListener("abort", watcher);
+			});
+		return context;
+	};
 	const connect = async () => {
 		const next = {
 			id: sessionId ?? "missing",
 			disconnects: 0,
+			leavings: 0,
 			async disconnect() {
 				this.disconnects++;
 				if (disconnectRejects) throw new Error("disconnect failed");
+			},
+			announceLeaving() {
+				this.leavings++;
 			},
 		};
 		clients.push(next);
@@ -137,6 +162,41 @@ describe("intercom lifecycle replacement", () => {
 		assert.equal(current.clients.length, 1);
 		assert.equal(current.sessionEnvRestores, 1);
 	});
+	test("a session that starts to quit tells the broker it's leaving, and disconnects only at shutdown", async () => {
+		const current = fixture();
+		const quit = new AbortController();
+		await emit(current, "session_start", current.ctx("A", quit.signal));
+		const client = await current.connect();
+
+		quit.abort();
+		assert.equal(client.leavings, 1, "the broker hears it as the quit begins");
+		assert.equal(client.disconnects, 0, "the connection stays for the shutdown handlers");
+		assert.equal(current.client, client);
+
+		await emit(current, "session_shutdown", current.ctx("A", quit.signal));
+		assert.equal(client.disconnects, 1);
+		assert.equal(client.leavings, 1);
+	});
+
+	test("a session that never quits never says it's leaving", async () => {
+		const current = fixture();
+		const quit = new AbortController();
+		await emit(current, "session_start", current.ctx("A", quit.signal));
+		const client = await current.connect();
+		await emit(current, "session_shutdown", current.ctx("A", quit.signal));
+		quit.abort();
+		assert.equal(client.leavings, 0);
+	});
+
+	test("on a host that offers no quit signal, the session leaves at shutdown as before", async () => {
+		const current = fixture();
+		await emit(current, "session_start", current.ctx("A"));
+		const client = await current.connect();
+		await emit(current, "session_shutdown", current.ctx("A"));
+		assert.equal(client.leavings, 0);
+		assert.equal(client.disconnects, 1);
+	});
+
 	test("idle lifecycle keeps the normal flush grace period for terminal barriers", async () => {
 		const current = fixture();
 		await emit(current, "session_start", current.ctx("A"));
