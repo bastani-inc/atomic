@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, it } from "vitest";
 import type { SessionEntry } from "../src/core/session-manager-types.js";
 import type { SqliteDatabase } from "../src/core/storage/database.js";
 import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
+import { SessionNotFoundError } from "../src/core/storage/session/errors.js";
 import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
 import {
 	SESSION_FORMAT_VERSION,
@@ -346,6 +347,42 @@ describe("indexing a session's history", () => {
 			addedEntries: 1_024,
 		});
 		assert.equal(await indexedSeq("interrupted"), 1_024);
+	});
+
+	it("stops between pages, keeping what it wrote, when its signal aborts after a write", async () => {
+		await create("paused", users(1_100));
+		const controller = new AbortController();
+		const recorded = recording(store);
+		const ended = await indexSessionHistory(recorded.store, "paused", {
+			signal: controller.signal,
+			afterWrite: () => controller.abort(new Error("stop")),
+		});
+		assert.deepEqual(ended, {
+			sessionId: "paused",
+			outcome: "stopped",
+			indexedSeq: 1_024,
+			lastSeq: 1_100,
+			addedEntries: 1_024,
+		});
+		assert.equal(recorded.reads.length, 1, "no page is read once the signal aborted");
+		assert.equal(await indexedSeq("paused"), 1_024);
+	});
+
+	it("finds a session gone when it is deleted before its entries are read", async () => {
+		await create("vanishing", users(2));
+		const deleting = recording(store, {
+			readEntryRange: async (_own, sessionId) => {
+				await store.delete(sessionId);
+				throw new SessionNotFoundError(sessionId);
+			},
+		});
+		assert.deepEqual(await indexSessionHistory(deleting.store, "vanishing"), {
+			sessionId: "vanishing",
+			outcome: "gone",
+			indexedSeq: 0,
+			lastSeq: 2,
+			addedEntries: 0,
+		});
 	});
 
 	it("indexes the entries of a store that returns them parsed instead of as stored JSON", async () => {

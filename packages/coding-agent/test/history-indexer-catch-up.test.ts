@@ -77,6 +77,10 @@ class FakeStore {
 	readonly backlogReads: number[] = [];
 	watcher: SessionSearchWriteWatcher | undefined;
 	unwatched = false;
+	/** What ending the watch of writes throws, if anything. */
+	unwatchFailure: Error | undefined;
+	/** Sessions whose index writes are always refused, as when other writers keep moving their index. */
+	readonly refused = new Set<string>();
 	/** What `claimBackfill` answers. */
 	claim: () => Promise<boolean> = async () => true;
 	renew: () => Promise<boolean> = async () => true;
@@ -115,7 +119,7 @@ class FakeStore {
 			},
 			extend: async (sessionId, _format, afterSeq, throughSeq, _texts, options?: SessionSearchExtendOptions) => {
 				const session = this.sessions.get(sessionId);
-				if (session === undefined || session.indexedSeq !== afterSeq) return false;
+				if (session === undefined || session.indexedSeq !== afterSeq || this.refused.has(sessionId)) return false;
 				session.indexedSeq = throughSeq;
 				if (throughSeq > afterSeq) this.onWrite?.();
 				if (throughSeq > afterSeq)
@@ -142,6 +146,7 @@ class FakeStore {
 			watchWrites: (watcher) => {
 				this.watcher = watcher;
 				return () => {
+					if (this.unwatchFailure) throw this.unwatchFailure;
 					this.unwatched = true;
 				};
 			},
@@ -525,6 +530,52 @@ describe("the catch-up of older sessions", () => {
 		]);
 	});
 
+	it("reports a lease it cannot give up once, and goes on catching up", async () => {
+		const fake = new FakeStore();
+		fake.add("a", 2);
+		fake.release = async () => {
+			throw new Error("the lease row is locked");
+		};
+		const errors: string[] = [];
+		start(fake, { backfill: true, onError: (error) => errors.push(error.message) });
+		await advance(30_000);
+		assert.equal(fake.releases.length, 1);
+		assert.deepEqual(
+			fake.writes.map((write) => write.sessionId),
+			["a"],
+		);
+		fake.add("b", 2);
+		await advance(10 * 60_000);
+		assert.equal(fake.releases.length, 2);
+		assert.deepEqual(
+			fake.writes.map((write) => write.sessionId),
+			["a", "b"],
+			"the next pass still catches up",
+		);
+		assert.deepEqual(errors, [
+			"History search indexing could not give up the catch-up lease: the lease row is locked",
+		]);
+	});
+
+	it("asks to renew its lease at once when the writes of a session are refused again and again", async () => {
+		const fake = new FakeStore();
+		fake.add("a", 2);
+		fake.add("b", 2);
+		fake.refused.add("a");
+		start(fake, { backfill: true });
+		await advance(10_000);
+		const firstReadOfB = fake.reads.find((read) => read.sessionId === "b")!.at;
+		assert.ok(fake.renewals.length > 0, "a renewal was asked for");
+		assert.ok(
+			fake.renewals[0]! <= firstReadOfB,
+			`the renewal (${fake.renewals[0]} ms) came before the next session (${firstReadOfB} ms), not 15 s into the pass`,
+		);
+		assert.deepEqual(
+			fake.writes.map((write) => write.sessionId),
+			["b"],
+		);
+	});
+
 	it("catches up quietly with an index that keeps no lease and records no pause", async () => {
 		const fake = new FakeStore();
 		fake.add("older", 2);
@@ -686,6 +737,53 @@ describe("the indexing of what this process saves", () => {
 			await indexing!.stop();
 			indexing = undefined;
 		}
+	});
+
+	it("skips a session deleted before its turn, reporting nothing", async () => {
+		const fake = new FakeStore();
+		fake.add("deleted", 2);
+		const errors: string[] = [];
+		start(fake, { onError: (error) => errors.push(error.message) });
+		fake.save("deleted", 2);
+		fake.sessions.delete("deleted");
+		await advance(1_000);
+		assert.deepEqual(fake.reads, []);
+		assert.deepEqual(errors, []);
+	});
+
+	it("says it stopped only once the indexing in progress has ended", async () => {
+		const fake = new FakeStore();
+		fake.add("live", 2);
+		const read = deferred<SessionEntriesPage>();
+		fake.read = () => read.promise;
+		const running = start(fake);
+		indexing = undefined;
+		fake.save("live", 2);
+		await advance(100);
+		assert.equal(fake.reads.length, 1);
+		let stopped = false;
+		void running.stop().then(() => {
+			stopped = true;
+		});
+		await advance(1_000);
+		assert.equal(stopped, false, "the read in progress has not ended");
+		read.resolve({ entries: [], throughSeq: 2, lastSeq: 2 });
+		await settle();
+		assert.equal(stopped, true);
+	});
+
+	it("reports a watch of the store's writes it cannot end, and still stops", async () => {
+		const fake = new FakeStore();
+		const errors: string[] = [];
+		const running = start(fake, { onError: (error) => errors.push(error.message) });
+		indexing = undefined;
+		fake.unwatchFailure = new Error("the list of watchers is locked");
+		const stopped = running.stop();
+		await settle();
+		await stopped;
+		assert.deepEqual(errors, [
+			"History search indexing could not stop following the store's writes: the list of watchers is locked",
+		]);
 	});
 });
 
