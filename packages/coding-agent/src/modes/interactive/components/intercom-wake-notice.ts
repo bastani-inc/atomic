@@ -27,7 +27,7 @@ function clean(value: unknown): string {
 	return typeof value === "string" ? singleLineDisplayText(value).trim() : "";
 }
 
-function shortParticipant(name: string): string {
+export function shortParticipant(name: string): string {
 	const alias = UNNAMED_CHAT_ALIAS.exec(name);
 	if (alias) return `session ${alias[1]!.toLowerCase()}`;
 	const child = SUBAGENT_TARGET.exec(name);

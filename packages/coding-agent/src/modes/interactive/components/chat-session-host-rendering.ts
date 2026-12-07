@@ -53,6 +53,7 @@ import type { ChatTranscriptEntryLike } from "./chat-transcript.js";
 import { FooterComponent, UsageMeterComponent } from "./footer.ts";
 import { keptTaskId } from "./kept-task.ts";
 import { clickableKeyTextHint } from "./nav-keys.ts";
+import { type NoticeGroupRole, noticeGroupRoleKey } from "./notice-group-tracker.ts";
 import { disposeRenderer } from "./renderer-disposal.js";
 import { retrySecondsLeft, retryWaitMessage } from "./retry-status-line.ts";
 import { taskDisplayText } from "./task-row.js";
@@ -683,10 +684,17 @@ export function redrawKeptChatSessionEntry<TExtraEntry extends ChatTranscriptEnt
 	if (!isChatMessageEntry(entry)) return;
 	const row = component as Partial<{
 		setExpanded(expanded: boolean): void;
+		applyInitialExpanded(expanded: boolean): void;
+		setNoticeGroupRole(role: NoticeGroupRole): void;
 		setShowImages(show: boolean): void;
 		setImageWidthCells(width: number): void;
 		setOutputPad(outputPad: number): void;
 	}>;
+	if (entry.kind === "custom" && entry.noticeGroupRole) {
+		row.setNoticeGroupRole?.(entry.noticeGroupRole);
+		row.applyInitialExpanded?.(drawnExpanded(state, entry));
+		return;
+	}
 	row.setExpanded?.(drawnExpanded(state, entry));
 	if (entry.kind !== "tool") return;
 	const options = chatMessageRenderOptions(state, false);
@@ -710,7 +718,13 @@ export function transcriptCacheKey<TExtraEntry extends ChatTranscriptEntryLike>(
 	const message = isChatMessageEntry(entry) ? entry : undefined;
 	const streaming =
 		message !== undefined && state.liveChat.isStreamingAssistantEntry(message) && isChatSessionStreaming(state);
-	if (!streaming && (message === undefined || (message.kind !== "bashExecution" && message.kind !== "tool"))) {
+	if (
+		!streaming &&
+		(message === undefined ||
+			(message.kind !== "bashExecution" &&
+				message.kind !== "tool" &&
+				!(message.kind === "custom" && message.noticeGroupRole !== undefined)))
+	) {
 		return replacedEntryKey(state, revision, message?.kind === "task" ? message : undefined);
 	}
 	return [
@@ -719,6 +733,7 @@ export function transcriptCacheKey<TExtraEntry extends ChatTranscriptEntryLike>(
 		streaming,
 		streaming && state.bodyViewport.getScrollFromBottom() === 0,
 		...(message === undefined ? [] : inPlaceKeyParts(message)),
+		message?.kind === "custom" && message.noticeGroupRole !== undefined && drawnExpanded(state, entry),
 		message?.kind === "tool" && drawnApart(state, message),
 		message?.kind === "tool" && keptTaskActionOf(state, message),
 		...(message?.kind === "tool" ? imageHoldKeyParts(syncToolImageHold(state, message)) : []),
@@ -911,6 +926,9 @@ function chatRenderSettingsCacheKey<TExtraEntry extends ChatTranscriptEntryLike>
 
 /** The fields of an entry it updates in place: a local shell entry's output, a tool entry's start and group. */
 function inPlaceKeyParts(entry: ChatMessageEntry): readonly unknown[] {
+	if (entry.kind === "custom") {
+		return entry.noticeGroupRole ? [noticeGroupRoleKey(entry.noticeGroupRole)] : [];
+	}
 	if (entry.kind === "tool") {
 		return [
 			entry.argsComplete === true,

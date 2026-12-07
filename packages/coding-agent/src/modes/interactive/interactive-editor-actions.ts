@@ -17,6 +17,7 @@ import {
 	theme,
 } from "./interactive-mode-deps.ts";
 import { ExpandableText, isExpandable } from "./interactive-mode-helpers.ts";
+import { setMainNoticeDefaultExpanded } from "./interactive-render-chat.ts";
 import { forgetChosenSavedExpansions } from "./interactive-saved-tool-calls.ts";
 
 InteractiveModeBase.prototype.refreshBuiltInHeader = function (this: InteractiveModeBase): void {
@@ -75,6 +76,7 @@ InteractiveModeBase.prototype.setToolsExpanded = function (this: InteractiveMode
 	supersedeBlockClicks(this.pendingMessagesContainer);
 	if (this.toolOutputExpanded === expanded) return;
 	this.toolOutputExpanded = expanded;
+	setMainNoticeDefaultExpanded(this, expanded);
 	forgetChosenSavedExpansions(this);
 	const activeHeader = this.customHeader ?? this.builtInHeader;
 	if (isExpandable(activeHeader)) {

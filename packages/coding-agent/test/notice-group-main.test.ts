@@ -1,0 +1,529 @@
+import assert from "node:assert/strict";
+import type { AgentMessage } from "@bastani/atomic-agent-core";
+import { fauxAssistantMessage, fauxText, fauxToolCall } from "@bastani/atomic-ai/compat";
+import { Container, ScrollView, stripTerminalSequences, Text, WindowedContainer } from "@bastani/atomic-tui";
+import { beforeAll, describe, test, vi } from "vitest";
+import type { CustomMessage } from "../src/core/messages.js";
+import type { SessionEntry } from "../src/core/session-manager.js";
+import {
+	chatEntriesFromAgentMessages,
+	LiveChatEntriesController,
+	renderChatMessageEntry,
+} from "../src/modes/interactive/components/chat-message-renderer.js";
+import { CustomMessageComponent } from "../src/modes/interactive/components/custom-message.js";
+import { handleTranscriptBlockClick } from "../src/modes/interactive/components/transcript-block-clicks.js";
+import { WorkingRunMeter } from "../src/modes/interactive/components/working-run-meter.js";
+import { InteractiveMode } from "../src/modes/interactive/interactive-mode.js";
+import { getMarkdownTheme, initTheme } from "../src/modes/interactive/theme/theme.js";
+
+beforeAll(() => initTheme("dark", false));
+
+function makeMode(entriesSource: () => SessionEntry[]) {
+	const chatContainer = new WindowedContainer();
+	const proto = (name: string) => Reflect.get(InteractiveMode.prototype, name);
+	return {
+		isInitialized: true,
+		programStatus: { handleEvent: vi.fn() },
+		resetTranscriptSelection: vi.fn(),
+		footer: { invalidate: vi.fn() },
+		statusContainer: new Container(),
+		pendingMessagesContainer: new Container(),
+		chatContainer,
+		resourceDisclosureContainer: new Container(),
+		startupNoticesContainer: new Container(),
+		pendingTools: new Map(),
+		workingRunMeter: new WorkingRunMeter(),
+		compactionQueuedMessages: [],
+		deferredRenderedUserInputs: [],
+		deferredRenderedUserInputComponents: new Map(),
+		toolOutputExpanded: false,
+		hideThinkingBlock: false,
+		hiddenThinkingLabel: "thinking",
+		outputPad: 1,
+		sessionManager: {
+			getCwd: () => "/workspace",
+			getEntries: entriesSource,
+			getLeafId: () => entriesSource().at(-1)?.id ?? null,
+			getBranch: entriesSource,
+		},
+		session: {
+			extensionRunner: {
+				getMarkdownTransformers: () => [],
+				getMessageRenderer: (customType: string) =>
+					customType === "intercom_message"
+						? (msg: CustomMessage) =>
+								new Text(`Message: ${typeof msg.content === "string" ? msg.content : ""}`, 1, 0)
+						: undefined,
+				getEntryRenderer: () => undefined,
+			},
+			modelRuntime: { getModel: () => undefined },
+		},
+		settingsManager: {
+			isProjectTrusted: () => true,
+			getShowTerminalProgress: () => false,
+			getShowCacheMissNotices: () => false,
+			getShowImages: () => false,
+			getImageWidthCells: () => 80,
+			getMermaidRenderingMode: () => "streaming",
+			getLatexRenderingEnabled: () => true,
+		},
+		mermaidMarkdownTransformer: (markdown: string) => markdown,
+		mermaidMarkdownTransformerMode: "streaming",
+		getMarkdownTransformers: proto("getMarkdownTransformers"),
+		getMarkdownThemeWithSettings: () => getMarkdownTheme(),
+		getRegisteredToolDefinition: () => undefined,
+		getUserMessageText: proto("getUserMessageText"),
+		maybeShowAssistantDiagnostics: vi.fn(),
+		maybeShowInstallChangeWarning: vi.fn(),
+		updatePendingMessagesDisplay: vi.fn(),
+		showSessionUserMessage: proto("showSessionUserMessage"),
+		consumeDeferredRenderedUserInput: proto("consumeDeferredRenderedUserInput"),
+		ui: { requestRender: vi.fn(), terminal: { setProgress: vi.fn() } },
+		attachStartupNoticesContainer: proto("attachStartupNoticesContainer"),
+		renderSessionEntries: proto("renderSessionEntries"),
+		addRenderedChatEntry: proto("addRenderedChatEntry"),
+		addMessageToChat: proto("addMessageToChat"),
+		chatMessageRenderOptions: proto("chatMessageRenderOptions"),
+		rebuildChatFromMessages: proto("rebuildChatFromMessages"),
+		toggleToolOutputExpansion: proto("toggleToolOutputExpansion"),
+		setToolsExpanded: proto("setToolsExpanded"),
+		showStatus: proto("showStatus"),
+		showError: proto("showError"),
+	};
+}
+
+type Mode = ReturnType<typeof makeMode>;
+
+async function emit(mode: Mode, event: object): Promise<void> {
+	const handleEvent = Reflect.get(InteractiveMode.prototype, "handleEvent") as (
+		this: Mode,
+		event: object,
+	) => Promise<void>;
+	await handleEvent.call(mode, event);
+}
+
+function wakeMsg(n: number): CustomMessage {
+	return {
+		role: "custom",
+		customType: "intercom_subagent_wake",
+		content: `Resuming subagent \`subagent-scout-12345678-${n}\` (12345678:${n}) for an Intercom message from peer-${n}.`,
+		display: true,
+		details: {
+			childName: `subagent-scout-12345678-${n}`,
+			childId: `12345678:${n}`,
+			from: { id: `id-${n}`, name: `peer-${n}` },
+		},
+		timestamp: 1000 + n,
+	};
+}
+
+function attemptMsg(n: number): CustomMessage {
+	return {
+		role: "custom",
+		customType: "subagent-attempt",
+		content: `Subagent worker runs again as task-1-0-${n}.`,
+		display: true,
+		details: {
+			attempts: [{ childId: `c:${n}`, agent: "worker", taskId: `task-1-0-${n}`, reason: "intercom-message" }],
+		},
+		timestamp: 2000 + n,
+	};
+}
+
+function doneMsg(n: number, preview: string, status: "completed" | "failed" = "completed"): CustomMessage {
+	return {
+		role: "custom",
+		customType: "task-completion",
+		content: `Subagent worker ${status}: task ${n}`,
+		display: true,
+		details: {
+			notification: {
+				title: `Subagent worker ${status}: task ${n}`,
+				preview,
+				status,
+				taskId: `task-done-${n}`,
+				taskKind: "agent",
+				agentName: "worker",
+				line: {
+					status: status === "completed" ? "success" : "failure",
+					label: "Agent",
+					outcome: status === "completed" ? "finished" : "failed",
+					elapsedMs: 2000,
+				},
+			},
+		},
+		timestamp: 3000 + n,
+	};
+}
+
+function peerMsg(fromName: string, text: string, expectsReply = false): CustomMessage {
+	return {
+		role: "custom",
+		customType: "intercom_message",
+		content: text,
+		display: true,
+		details: {
+			from: { id: `peer-${fromName}`, name: fromName, cwd: "/work" },
+			message: {
+				id: `msg-${fromName}-${text.length}`,
+				timestamp: 4000,
+				...(expectsReply ? { expectsReply: true } : {}),
+				content: { text },
+			},
+		},
+		timestamp: 4000,
+	};
+}
+
+function heartbeatMsg(count: number, attention?: string): CustomMessage {
+	return {
+		role: "custom",
+		customType: "task-heartbeat",
+		content: `♥ Task heartbeat (${count} tasks)`,
+		display: true,
+		details: {
+			scheduledAt: 5000,
+			tasks: [
+				{
+					taskId: "task-hb-1",
+					kind: "agent",
+					title: "long worker",
+					elapsedMs: 900_000,
+					intervalMs: 900_000,
+					...(attention ? { attention } : {}),
+				},
+			],
+			more: [],
+			moreCount: Math.max(0, count - 1),
+		},
+		timestamp: 5000,
+	};
+}
+
+function renderLines(container: Container, width = 140): string[] {
+	return container.render(width).map((line) => stripTerminalSequences(line).trimEnd());
+}
+
+function assertNoDoubleBlankRows(lines: readonly string[]): void {
+	for (let i = 1; i < lines.length; i += 1) {
+		assert.ok(lines[i] !== "" || lines[i - 1] !== "", `double blank row at ${i}:\n${lines.join("\n")}`);
+	}
+}
+
+describe("InteractiveMode collapsed burst notice groups", () => {
+	test("folds a live burst into one summary row updated in place, breaks on attention items and user/assistant boundaries", async () => {
+		const mode = makeMode(() => []);
+
+		// Burst 1: 4 routine notices + 1 hidden display:false reconciliation in the middle
+		await emit(mode, { type: "message_start", message: wakeMsg(1) });
+		await emit(mode, { type: "message_start", message: attemptMsg(1) });
+		await emit(mode, {
+			type: "message_start",
+			message: {
+				role: "custom",
+				customType: "atomic:protected-streaming-reconciliation",
+				content: "hidden model payload",
+				display: false,
+				timestamp: 1500,
+			},
+		});
+		await emit(mode, { type: "message_start", message: doneMsg(1, "Merged #1803") });
+		await emit(mode, { type: "message_start", message: peerMsg("build-runner", "Queued #1804") });
+
+		let lines = renderLines(mode.chatContainer, 140);
+		assert.equal(lines.filter((l) => l.includes("▸ 4 agent updates")).length, 1, lines.join("\n"));
+		assert.match(
+			lines.find((l) => l.includes("▸ 4 agent updates")) ?? "",
+			/▸ 4 agent updates · 1 finished · 2 resumed · 1 message — latest: build-runner: Queued #1804/,
+		);
+		assertNoDoubleBlankRows(lines);
+
+		// Attention item 1: failed subagent completion MUST stay visible standalone and break the group
+		await emit(mode, { type: "message_start", message: doneMsg(2, "Tests failed with exit 1", "failed") });
+		// Attention item 2: intercom ask (expectsReply: true) MUST stay visible standalone
+		await emit(mode, { type: "message_start", message: peerMsg("ops-worker", "Approve deploy?", true) });
+		// Attention item 3: heartbeat with attention string MUST stay visible standalone
+		await emit(mode, { type: "message_start", message: heartbeatMsg(2, "stalled 10m") });
+
+		// Burst 2: 2 routine notices after attention items form a separate group
+		await emit(mode, { type: "message_start", message: heartbeatMsg(3) });
+		await emit(mode, { type: "message_start", message: doneMsg(3, "All clean") });
+
+		lines = renderLines(mode.chatContainer, 140);
+		assert.equal(lines.filter((l) => l.includes("▸ 4 agent updates")).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((l) => l.includes("▸ 2 agent updates")).length, 1, lines.join("\n"));
+		assert.ok(
+			lines.some((l) => l.includes("failed") && l.includes("worker")),
+			lines.join("\n"),
+		);
+		assert.ok(
+			lines.some((l) => l.includes("Approve deploy?")),
+			lines.join("\n"),
+		);
+		assert.ok(
+			lines.some((l) => l.includes("Task heartbeat")),
+			lines.join("\n"),
+		);
+		assertNoDoubleBlankRows(lines);
+
+		// Ctrl+O expands all groups to show full bodies, then collapses back cleanly
+		mode.toggleToolOutputExpansion();
+		lines = renderLines(mode.chatContainer, 140);
+		assert.ok(
+			lines.some((l) => l.includes("▾ 4 agent updates")),
+			lines.join("\n"),
+		);
+		assert.ok(
+			lines.some((l) => l.includes("Merged #1803")),
+			lines.join("\n"),
+		);
+		assert.ok(
+			lines.some((l) => l.includes("Queued #1804")),
+			lines.join("\n"),
+		);
+		assert.ok(
+			lines.some((l) => l.includes("▾ 2 agent updates")),
+			lines.join("\n"),
+		);
+
+		mode.toggleToolOutputExpansion();
+		lines = renderLines(mode.chatContainer, 140);
+		assert.equal(lines.filter((l) => l.includes("▸ 4 agent updates")).length, 1, lines.join("\n"));
+		assert.equal(lines.filter((l) => l.includes("▸ 2 agent updates")).length, 1, lines.join("\n"));
+	});
+
+	test("notices arriving mid-stream before streamingComponent still fold into one group", async () => {
+		const mode = makeMode(() => []);
+		const assistant = fauxAssistantMessage([fauxText("Working on it...")]);
+		await emit(mode, { type: "message_start", message: { ...assistant, content: [] } });
+		await emit(mode, { type: "message_start", message: wakeMsg(1) });
+		await emit(mode, { type: "message_start", message: wakeMsg(2) });
+		await emit(mode, { type: "message_start", message: doneMsg(1, "Finished check") });
+		await emit(mode, {
+			type: "message_update",
+			message: assistant,
+			assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "Working on it..." },
+		});
+		await emit(mode, { type: "message_end", message: assistant });
+
+		const lines = renderLines(mode.chatContainer, 140);
+		assert.equal(lines.filter((l) => l.includes("▸ 3 agent updates")).length, 1, lines.join("\n"));
+		assert.ok(
+			lines.some((l) => l.includes("Working on it...")),
+			lines.join("\n"),
+		);
+		assertNoDoubleBlankRows(lines);
+	});
+
+	test("session reopen / rebuildChatFromMessages groups saved bursts identically and preserves model context byte-for-byte", async () => {
+		const rawMessages: CustomMessage[] = [
+			wakeMsg(1),
+			attemptMsg(1),
+			doneMsg(1, "First done"),
+			doneMsg(2, "Second failed", "failed"),
+			peerMsg("docs-worker", "Docs approved"),
+			doneMsg(3, "Third done"),
+		];
+		const snapshotBefore = JSON.stringify(rawMessages);
+
+		const savedEntries: SessionEntry[] = rawMessages.map((msg, index) => ({
+			type: "custom_message",
+			id: `e${index}`,
+			parentId: index === 0 ? null : `e${index - 1}`,
+			timestamp: new Date(1000 + index).toISOString(),
+			customType: msg.customType,
+			content: msg.content,
+			display: msg.display,
+			details: msg.details,
+		}));
+
+		const mode = makeMode(() => savedEntries);
+		mode.rebuildChatFromMessages();
+
+		let lines = renderLines(mode.chatContainer, 140);
+		assert.equal(
+			lines.filter((l) => l.includes("▸ 3 agent updates · 1 finished · 2 resumed")).length,
+			1,
+			lines.join("\n"),
+		);
+		assert.ok(
+			lines.some((l) => l.includes("Second failed")),
+			lines.join("\n"),
+		);
+		assert.equal(
+			lines.filter((l) => l.includes("▸ 2 agent updates · 1 finished · 1 message")).length,
+			1,
+			lines.join("\n"),
+		);
+		assertNoDoubleBlankRows(lines);
+
+		// A new live notice arriving right after reopen joins the reopened tail group in place!
+		await emit(mode, { type: "message_start", message: doneMsg(4, "Fourth done live") });
+		lines = renderLines(mode.chatContainer, 140);
+		assert.equal(
+			lines.filter((l) =>
+				l.includes("▸ 3 agent updates · 2 finished · 1 message — latest: worker: Fourth done live"),
+			).length,
+			1,
+			lines.join("\n"),
+		);
+
+		// Persisted / model messages are untouched byte-for-byte.
+		assert.equal(JSON.stringify(rawMessages), snapshotBefore);
+	});
+
+	test("click on collapsed group opens compact member list via handleTranscriptBlockClick without jumping scroll", async () => {
+		const mode = makeMode(() => []);
+		// Populate earlier transcript rows so we can scroll up
+		for (let i = 0; i < 15; i += 1) {
+			mode.chatContainer.addChild(new Text(`Earlier history line ${i}`, 1, 0));
+		}
+		await emit(mode, { type: "message_start", message: wakeMsg(1) });
+		await emit(mode, { type: "message_start", message: doneMsg(1, "Summary A\nFull detail A") });
+
+		// Scroll up and append 10 more burst notices: scrollTop must stay pinned with zero jump!
+		const scrollView = new ScrollView(mode.chatContainer, { followEnd: true });
+		const firstLayout = mode.chatContainer.layoutWindow({ width: 120, top: 0, height: 10, followEnd: true });
+		scrollView.updateLayout(firstLayout.length, 10, () => {}, firstLayout.top);
+		scrollView.scrollTo(2, { disableFollow: true });
+		assert.equal(scrollView.isFollowingEnd, false);
+		assert.equal(scrollView.scrollTop, 2);
+
+		for (let i = 2; i <= 11; i += 1) {
+			await emit(mode, { type: "message_start", message: doneMsg(i, `Summary ${i}`) });
+		}
+		const afterLayout = mode.chatContainer.layoutWindow({
+			width: 120,
+			top: scrollView.scrollTop,
+			height: 10,
+			followEnd: scrollView.isFollowingEnd,
+		});
+		scrollView.updateLayout(afterLayout.length, 10, () => {}, afterLayout.top);
+		assert.equal(
+			scrollView.scrollTop,
+			2,
+			"appending to a collapsed tail group must not shift scrollTop while scrolled up",
+		);
+
+		// Click the collapsed group summary row via handleTranscriptBlockClick
+		const renderedBefore = renderLines(mode.chatContainer, 120);
+		const summaryRowIndex = renderedBefore.findIndex((line) => line.includes("▸ 12 agent updates"));
+		assert.ok(summaryRowIndex >= 0, renderedBefore.join("\n"));
+
+		const mouseEvent = {
+			type: "click" as const,
+			button: "left" as const,
+			clicks: 1,
+			x: 5,
+			y: summaryRowIndex,
+			screenX: 5,
+			screenY: summaryRowIndex,
+			width: 120,
+			height: renderedBefore.length,
+			shift: false,
+			alt: false,
+			ctrl: false,
+		};
+		const res = handleTranscriptBlockClick(mode.chatContainer, mode.chatContainer, mouseEvent, () => 120);
+		assert.ok(res?.handled && res.whenSingleClick);
+		res.whenSingleClick();
+
+		const renderedAfter = renderLines(mode.chatContainer, 120);
+		assert.ok(
+			renderedAfter.some((line) => line.includes("▾ 12 agent updates")),
+			renderedAfter.join("\n"),
+		);
+		assert.ok(
+			renderedAfter.some((line) => line.includes("Woke subagent-scout-…-1")),
+			renderedAfter.join("\n"),
+		);
+		assert.ok(
+			renderedAfter.some((line) => line.includes("Summary 11")),
+			renderedAfter.join("\n"),
+		);
+		// Individual member full detail stays hidden until clicked
+		assert.ok(!renderedAfter.some((line) => line.includes("Full detail A")));
+	});
+});
+
+describe("ChatMessageEntry & LiveChatEntriesController notice grouping", () => {
+	test("groups consecutive burst custom messages identically in chatEntriesFromAgentMessages and LiveChatEntriesController", () => {
+		const messages: AgentMessage[] = [
+			wakeMsg(1),
+			doneMsg(1, "Subagent A done"),
+			peerMsg("release-bot", "Tagged 0.11.0"),
+			{ role: "user", content: "continue", timestamp: 6000 },
+			doneMsg(2, "Subagent B done"),
+			doneMsg(3, "Subagent C done"),
+		];
+		const entries = chatEntriesFromAgentMessages(messages);
+		assert.equal(entries.length, 6);
+		const e0 = entries[0]!;
+		const e1 = entries[1]!;
+		const e2 = entries[2]!;
+		const e4 = entries[4]!;
+		const e5 = entries[5]!;
+		assert.equal(e0.kind, "custom");
+		assert.equal(e1.kind, "custom");
+		assert.equal(e2.kind, "custom");
+		assert.equal(e4.kind, "custom");
+		assert.equal(e5.kind, "custom");
+		assert.equal(e0.noticeGroupRole?.kind, "head");
+		assert.equal(e1.noticeGroupRole?.kind, "hidden");
+		assert.equal(e2.noticeGroupRole?.kind, "hidden");
+		assert.equal(e4.noticeGroupRole?.kind, "head");
+		assert.equal(e5.noticeGroupRole?.kind, "hidden");
+
+		const headComp = renderChatMessageEntry(e0, {
+			ui: { requestRender: () => {} },
+			cwd: "/workspace",
+		});
+		assert.ok(headComp instanceof CustomMessageComponent);
+		const headLines = headComp.render(140).map((line) => stripTerminalSequences(line).trimEnd());
+		assert.match(headLines[1] ?? "", /▸ 3 agent updates · 1 finished · 1 resumed · 1 message/);
+
+		// LiveChatEntriesController matches batch grouping
+		const liveEntries: Array<{ role: string }> = [];
+		const controller = new LiveChatEntriesController(liveEntries);
+		for (const msg of messages) {
+			controller.applyEvent({ type: "message_start", message: msg });
+		}
+		assert.equal(liveEntries.length, 6);
+		const liveHead = liveEntries[0] as Extract<(typeof entries)[number], { kind: "custom" }>;
+		assert.equal(liveHead.noticeGroupRole?.kind, "head");
+		if (liveHead.noticeGroupRole?.kind === "head") {
+			assert.equal(liveHead.noticeGroupRole.group.total, 3);
+		}
+	});
+
+	test("tool calls and assistant text break notice groups in chatEntriesFromAgentMessages", () => {
+		const assistantWithTool = fauxAssistantMessage([fauxToolCall("read", { path: "a.ts" }, { id: "t1" })], {
+			stopReason: "toolUse",
+		});
+		const messages: AgentMessage[] = [
+			wakeMsg(1),
+			wakeMsg(2),
+			assistantWithTool,
+			{
+				role: "toolResult",
+				toolCallId: "t1",
+				toolName: "read",
+				content: [{ type: "text", text: "ok" }],
+				isError: false,
+				timestamp: 7000,
+			},
+			wakeMsg(3),
+			wakeMsg(4),
+		];
+		const entries = chatEntriesFromAgentMessages(messages);
+		const customEntries = entries.filter((e): e is Extract<typeof e, { kind: "custom" }> => e.kind === "custom");
+		assert.equal(customEntries.length, 4);
+		assert.equal(customEntries[0]?.noticeGroupRole?.kind, "head");
+		assert.equal(customEntries[1]?.noticeGroupRole?.kind, "hidden");
+		assert.equal(customEntries[2]?.noticeGroupRole?.kind, "head");
+		assert.equal(customEntries[3]?.noticeGroupRole?.kind, "hidden");
+		if (customEntries[0]?.noticeGroupRole?.kind === "head" && customEntries[2]?.noticeGroupRole?.kind === "head") {
+			assert.notEqual(customEntries[0].noticeGroupRole.group, customEntries[2].noticeGroupRole.group);
+		}
+	});
+});
