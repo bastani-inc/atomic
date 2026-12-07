@@ -9,7 +9,9 @@ import {
 	readdirSync,
 	readFileSync,
 	readSync,
+	renameSync,
 	rmSync,
+	utimesSync,
 	writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -360,7 +362,7 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 		assert.equal((await listSnapshots({ ...a, chain: "c1" })).head?.generation, 4);
 	}, 120_000);
 
-	test("a rollback raced by another save that can't undo its swap keeps both images and says why, naming the new head", async () => {
+	test("a rollback raced by another save, whose image was written while mounted, keeps that image aside, puts the previous one back, and names the new head", async () => {
 		const root = mkdtempSync(join(tmpdir(), "snap-generation-raced-kept-"));
 		roots.push(root);
 		const store = join(root, "store");
@@ -398,9 +400,9 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 		);
 		const listed = await listSnapshots({ ...a, chain: "c1" });
 		const folder = dirname(current.imagePath);
-		const [aside] = readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-"));
-		assert.ok(aside, "the image moved aside is kept");
-		const backup = join(folder, aside);
+		const [keptName] = readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-kept-"));
+		assert.ok(keptName, "the image written while mounted is kept");
+		const kept = join(folder, keptName);
 		assert.ok(error instanceof SnapshotError, String(error));
 		assert.equal(error.code, "chain-conflict");
 		assert.equal(error.conflict, "head-advanced");
@@ -410,13 +412,138 @@ describe("restoring or rolling back to one generation of a chain that keeps seve
 		assert.ok(
 			error.message.endsWith(
 				`\`atomic snapshots restore --chain c1 --into ${quoteShellWord(b.cwd)}\` to switch to generation 4. ` +
-					`The restored image stays at "${current.imagePath}" because it may have been written to while mounted; your ` +
-					`previous image is kept at "${backup}". Keep the one you want at "${current.imagePath}", delete the other, then retry.`,
+					`Your previous image is back at "${current.imagePath}"; the rolled-back image may have been written to while mounted, ` +
+					`so it is kept at "${kept}" for you to delete once you don't need it.`,
 			),
 			error.message,
 		);
-		assert.equal(blockBytes(current.imagePath, 7)[6], 0x66);
-		assert.equal(blockBytes(backup, 3)[2], 0x12);
+		assert.deepEqual(blockBytes(current.imagePath, 7), [0, 0x11, 0x12, 0, 0, 0, 0]);
+		assert.equal(blockBytes(kept, 7)[6], 0x66);
+		assert.deepEqual(
+			readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-")),
+			[],
+		);
+		assert.equal(await controller.isMounted?.(b.cwd), true);
+	}, 120_000);
+
+	test("a rollback whose publish fails after its mount rewrote the image's bookkeeping keeps that image aside, and mounts the previous one again", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-rollback-publish-failed-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const a = machineIn(root, store, "a");
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+		const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+		for (let generation = 1; generation <= 2; generation += 1) {
+			writeBlock(init.imagePath, generation, 0x10 + generation);
+			const saved = await saveSnapshot({ ...a, chain: "c1" });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		}
+		const b = machineIn(root, store, "b");
+		const current = await restoreSnapshot({ ...b, chain: "c1" });
+		assert.ok(current.status === "restored", JSON.stringify(current));
+
+		// As on Windows, mounting the rolled-back image rewrites its file's bookkeeping, and the clock can't tell whether
+		// anything was written meanwhile; then the store refuses the new manifest.
+		const controller = b.snapshots.mountController;
+		const mount = controller.mount.bind(controller);
+		let rewritten = false;
+		controller.mount = async (request) => {
+			await mount(request);
+			if (rewritten) return;
+			rewritten = true;
+			const later = new Date(Date.now() + 60_000);
+			utimesSync(request.imagePath, later, later);
+		};
+		const put = LocalSnapshotObjectStore.prototype.putIfAbsent;
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "putIfAbsent").mockImplementation(async function (
+			this: LocalSnapshotObjectStore,
+			...args
+		) {
+			if (args[0].startsWith("manifests/")) throw new Error("RequestTimeTooSkewed");
+			return await put.apply(this, args);
+		});
+
+		const outcome = await rollbackSnapshot({ ...b, chain: "c1", generation: 1, force: true });
+
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		const folder = dirname(current.imagePath);
+		const [kept] = readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-kept-"));
+		assert.ok(kept, `the rolled-back image is kept: ${outcome.message}`);
+		assert.equal(
+			outcome.message,
+			`RequestTimeTooSkewed Your previous image is back at "${current.imagePath}"; the rolled-back image may have been ` +
+				`written to while mounted, so it is kept at "${join(folder, kept)}" for you to delete once you don't need it.`,
+		);
+		assert.deepEqual(blockBytes(current.imagePath, 3), [0, 0x11, 0x12]);
+		assert.deepEqual(blockBytes(join(folder, kept), 3), [0, 0x11, 0]);
+		assert.deepEqual(
+			readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-")),
+			[],
+		);
+		assert.equal(await controller.isMounted?.(b.cwd), true);
+	}, 120_000);
+
+	test("a rollback whose publish fails after another file took the image's path leaves that file and the previous image where they are", async () => {
+		const root = mkdtempSync(join(tmpdir(), "snap-rollback-replaced-"));
+		roots.push(root);
+		const store = join(root, "store");
+		mkdirSync(store, { recursive: true });
+		const a = machineIn(root, store, "a");
+		const prepared = await prepareSnapshotBase({ imageSizeBytes: IMAGE, envHash: "sha256:test", ...a });
+		const init = await initSnapshotWorktree({ ...a, baseId: prepared.base.baseId, chain: "c1" });
+		for (let generation = 1; generation <= 2; generation += 1) {
+			writeBlock(init.imagePath, generation, 0x10 + generation);
+			const saved = await saveSnapshot({ ...a, chain: "c1" });
+			assert.ok(saved.saved, saved.saved ? "" : saved.error.message);
+		}
+		const b = machineIn(root, store, "b");
+		const current = await restoreSnapshot({ ...b, chain: "c1" });
+		assert.ok(current.status === "restored", JSON.stringify(current));
+
+		// While the rollback publishes, another program puts a file of its own at the image's path.
+		const controller = b.snapshots.mountController;
+		const mount = controller.mount.bind(controller);
+		let replaced = false;
+		controller.mount = async (request) => {
+			await mount(request);
+			if (replaced) return;
+			replaced = true;
+			const other = join(root, "other.img");
+			copyFileSync(request.imagePath, other);
+			writeBlock(other, 5, 0x55);
+			rmSync(request.imagePath);
+			renameSync(other, request.imagePath);
+		};
+		const put = LocalSnapshotObjectStore.prototype.putIfAbsent;
+		vi.spyOn(LocalSnapshotObjectStore.prototype, "putIfAbsent").mockImplementation(async function (
+			this: LocalSnapshotObjectStore,
+			...args
+		) {
+			if (args[0].startsWith("manifests/")) throw new Error("RequestTimeTooSkewed");
+			return await put.apply(this, args);
+		});
+
+		const outcome = await rollbackSnapshot({ ...b, chain: "c1", generation: 1, force: true });
+
+		assert.equal(outcome.status, "conversation-only");
+		if (outcome.status !== "conversation-only") throw new Error("unreachable");
+		const folder = dirname(current.imagePath);
+		const [prev] = readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-prev-"));
+		assert.ok(prev, outcome.message);
+		assert.equal(
+			outcome.message,
+			`RequestTimeTooSkewed The restored image stays at "${current.imagePath}" because it may have been written to while ` +
+				`mounted; your previous image is kept at "${join(folder, prev)}". Keep the one you want at "${current.imagePath}", ` +
+				"delete the other, then retry.",
+		);
+		assert.equal(blockBytes(current.imagePath, 6)[5], 0x55);
+		assert.deepEqual(blockBytes(join(folder, prev), 3), [0, 0x11, 0x12]);
+		assert.deepEqual(
+			readdirSync(folder).filter((name) => name.startsWith(".atomic-restore-kept-")),
+			[],
+		);
 	}, 120_000);
 
 	test("while it runs, a restore repeats its latest progress on a timer", async () => {

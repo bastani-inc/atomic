@@ -5005,6 +5005,23 @@ export async function checkWindowsImageAttachmentState(
 }
 
 /**
+ * Whether the built-in mount of this platform shows the image file `file` at `imagePath` attached nowhere: Windows says
+ * it is detached, or no macOS disk image is that file (by device and inode). `false` when that can't be shown, and on
+ * Linux, whose loop devices name their file only by a path another name of the same file wouldn't match.
+ */
+export async function builtInImageDetached(
+	imagePath: string,
+	format: WorktreeImageFormat,
+	file: Pick<BackingFileStatStamp, "dev" | "ino">,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	if (format === "vhdx-ntfs")
+		return (await checkWindowsImageAttachmentState(imagePath, signal, "win32")) === "detached";
+	if (format === "apfs-sparseimage") return (await macImageAttached(imagePath, file).catch(() => undefined)) === false;
+	return false;
+}
+
+/**
  * PowerShell that checks a folder shows the volume of the disk attached from `imagePath`, or no volume at all. When
  * it shows another disk's volume it prints `FOREIGN<tab><that disk's image or volume>` and exits with code 7.
  */

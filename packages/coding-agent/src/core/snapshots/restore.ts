@@ -83,6 +83,7 @@ import {
 	assignWorktreeImageIdentity,
 	type BackingFileStatStamp,
 	backingFileUnchanged,
+	builtInImageDetached,
 	checkWindowsImageAttachmentState,
 	defaultMountHelperImagePath,
 	detachStaleLogReplayCopy,
@@ -773,6 +774,63 @@ async function installFileNoClobber(
 }
 
 const RESTORE_BACKUP_PREFIX = ".atomic-restore-prev-";
+/** A restored image a failed restore set aside because it may hold writes: no clean-up or sweep removes it. */
+const RESTORE_KEPT_PREFIX = ".atomic-restore-kept-";
+
+/**
+ * The refusal for a restore record naming an image an earlier rollback into `targetImagePath` moved aside before it
+ * stopped, while that file is there: `undefined` only when the record names none, or the file is gone. A name Atomic
+ * doesn't keep images under, a file that can't be looked at, or one that isn't the image it recorded is refused with
+ * nothing to delete.
+ */
+async function keptImageRefusal(
+	marker: WorktreeRestoreMarker,
+	targetImagePath: string,
+	imageExtension: string,
+	record: string,
+): Promise<SnapshotError | undefined> {
+	const kept: unknown = marker.keptImagePath;
+	if (kept === undefined) return undefined;
+	const inspect = (why: string) =>
+		new SnapshotError({
+			code: "chain-conflict",
+			message:
+				`"${record}" names "${String(kept)}" as the image an earlier rollback into "${targetImagePath}" moved aside, but ${why}. ` +
+				`Nothing was moved or deleted; check that file and "${record}" before you change either.`,
+			retryable: false,
+		});
+	if (
+		typeof kept !== "string" ||
+		dirname(kept) !== dirname(targetImagePath) ||
+		!basename(kept).startsWith(RESTORE_KEPT_PREFIX) ||
+		!basename(kept).endsWith(imageExtension)
+	) {
+		return inspect("that isn't a name Atomic keeps an image under beside it");
+	}
+	let file: Awaited<ReturnType<typeof lstat>> & { dev: bigint; ino: bigint };
+	try {
+		file = await lstat(kept, { bigint: true });
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return undefined;
+		return inspect(`it can't be looked at (${error instanceof Error ? error.message : String(error)})`);
+	}
+	const recorded = marker.installedStamp;
+	if (
+		!file.isFile() ||
+		recorded === undefined ||
+		file.dev.toString() !== recorded.dev ||
+		file.ino.toString() !== recorded.ino
+	) {
+		return inspect("the file there isn't the image it moved");
+	}
+	return new SnapshotError({
+		code: "chain-conflict",
+		message:
+			`An earlier rollback into "${targetImagePath}" stopped after it moved the image it restored to "${kept}", ` +
+			"which may have been written to while mounted. Delete that file once you don't need it, then run the command again.",
+		retryable: false,
+	});
+}
 
 /** Refuses when the controller reports another image mounted at `mountPoint`: restoring would hide or detach it. */
 async function assertNoOtherImageMounted(
@@ -1713,6 +1771,19 @@ async function restoreSnapshotAttempt(
 		// anything there; what can't be settled is kept and named, and no marker stands in for the dirty guards below.
 		const boundMarker = boundRestoreMarker(pendingRestoreMarker, targetImagePath);
 		if (boundMarker) {
+			// An earlier rollback stopped while it put the previous image back, after it moved the image it restored aside.
+			const keptRefusal = await keptImageRefusal(
+				boundMarker,
+				targetImagePath,
+				imageExtensionForFormat(localFormat),
+				restoreMarkerPath(stateDir),
+			);
+			if (keptRefusal !== undefined) {
+				if (options.allowOverwrite === false) {
+					return { status: "conversation-only", why: "kept", message: keptRefusal.message };
+				}
+				throw keptRefusal;
+			}
 			const imageExtension = imageExtensionForFormat(localFormat);
 			const backup = await recordedBackup(boundMarker, targetImagePath, imageExtension);
 			if (backup.kind === "unsafe") {
@@ -2634,6 +2705,11 @@ async function restoreSnapshotAttempt(
 			// stays, the previous image stays aside, and restore.json keeps naming both). A read-only check it left
 			// attached is named in the error the restore fails with.
 			let rollbackLeftAttached: string | undefined;
+			// After its own mount went through, a restored image Atomic can't show untouched is kept here, under a name no
+			// clean-up removes, so that the previous image can go back and be mounted again; the error names it.
+			let keptRestoredPath: string | undefined;
+			// The previous image is back, but couldn't be mounted again where it was: restore.json stays.
+			let previousLeftUnmounted = false;
 			const rollbackLocalSwap = async (): Promise<boolean> => {
 				const installedStamp = installedMarker.installedStamp!;
 				try {
@@ -2670,29 +2746,76 @@ async function restoreSnapshotAttempt(
 									return undefined;
 								})
 							: undefined;
-						if (shown === undefined) return false;
-						checkedFile = shown;
+						if (shown === undefined) {
+							// Detached by this restore after its own mount, it may hold what was written meanwhile: kept aside
+							// instead of deleted. Otherwise, or when it can't be moved, it stays where it is.
+							if (usesMountHelper || !mountedHere || rollbackLeftAttached !== undefined || !backupImagePath) {
+								return false;
+							}
+							// Only the file this restore installed, which its platform shows attached nowhere.
+							const sameFile = (stamp: BackingFileStatStamp | undefined) =>
+								stamp !== undefined && stamp.dev === installedStamp.dev && stamp.ino === installedStamp.ino;
+							if (!sameFile(liveStamp)) return false;
+							if (
+								usesBuiltInMount &&
+								!(await builtInImageDetached(
+									targetImagePath,
+									localFormat,
+									installedStamp,
+									options.signal,
+								).catch(() => false))
+							) {
+								return false;
+							}
+							const keptPath = join(
+								dirname(targetImagePath),
+								`${RESTORE_KEPT_PREFIX}${process.pid}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
+							);
+							// Recorded before the move, so a later restore names the kept file if this one stops midway.
+							await writeRestoreMarker(stateDir, { ...installedMarker, keptImagePath: keptPath });
+							if (!(await moveNoReplace(targetImagePath, keptPath).catch(() => false))) return false;
+							if (!sameFile(await readBackingFileStamp(keptPath).catch(() => undefined))) {
+								// Not the file it checked: back where it was, or else named where it is now.
+								if (!(await moveNoReplace(keptPath, targetImagePath).catch(() => false)))
+									keptRestoredPath = keptPath;
+								return false;
+							}
+							keptRestoredPath = keptPath;
+						} else {
+							checkedFile = shown;
+						}
 					}
-					// Move it aside under a private name and delete it only once that name holds the checked file.
-					const discardPath = join(
-						dirname(targetImagePath),
-						`.atomic-restore-discard-${await tempOwnerName()}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
-					);
-					try {
-						await rename(targetImagePath, discardPath);
-					} catch {
-						return false;
+					if (keptRestoredPath === undefined) {
+						// Move it aside under a private name and delete it only once that name holds the checked file.
+						const discardPath = join(
+							dirname(targetImagePath),
+							`.atomic-restore-discard-${await tempOwnerName()}-${randomUUID()}${imageExtensionForFormat(localFormat)}`,
+						);
+						try {
+							await rename(targetImagePath, discardPath);
+						} catch {
+							return false;
+						}
+						const discarded = await readBackingFileStamp(discardPath).catch(() => undefined);
+						if (discarded === undefined || !sameBackingFile(checkedFile, discarded)) {
+							await moveNoReplace(discardPath, targetImagePath).catch(() => false);
+							return false;
+						}
+						await unlink(discardPath).catch(() => {});
 					}
-					const discarded = await readBackingFileStamp(discardPath).catch(() => undefined);
-					if (discarded === undefined || !sameBackingFile(checkedFile, discarded)) {
-						await moveNoReplace(discardPath, targetImagePath).catch(() => false);
-						return false;
-					}
-					await unlink(discardPath).catch(() => {});
 				}
 				if (!backupImagePath) return true;
 				// Mount the previous image only once the path holds it.
-				if (!(await putBackupBack())) return false;
+				if (!(await putBackupBack())) {
+					// The restored image goes back to the path the error names, when nothing took it meanwhile.
+					if (
+						keptRestoredPath !== undefined &&
+						(await moveNoReplace(keptRestoredPath, targetImagePath).catch(() => false))
+					) {
+						keptRestoredPath = undefined;
+					}
+					return false;
+				}
 				localMarker = await readoptCleanOriginal(stateDir, targetImagePath, installedMarker, localMarker).catch(
 					() => localMarker,
 				);
@@ -2712,6 +2835,7 @@ async function restoreSnapshotAttempt(
 				if (remountedPrev) {
 					await clearRestoreMarker(stateDir).catch(() => {});
 				}
+				previousLeftUnmounted = !remountedPrev;
 				return true;
 			};
 
@@ -2872,6 +2996,26 @@ async function restoreSnapshotAttempt(
 				}
 				const rolledBack = await rollbackLocalSwap();
 				const stillAttached = rollbackLeftAttached !== undefined ? ` ${rollbackLeftAttached}` : "";
+				if (keptRestoredPath !== undefined) {
+					const failure = toSnapshotError(mountOrCasErr);
+					throw new SnapshotError({
+						code: failure.code,
+						...(failure.conflict !== undefined ? { conflict: failure.conflict } : {}),
+						...(failure.headGeneration !== undefined ? { headGeneration: failure.headGeneration } : {}),
+						...(failure.expectedGeneration !== undefined
+							? { expectedGeneration: failure.expectedGeneration }
+							: {}),
+						...(failure.headUpdatedAt !== undefined ? { headUpdatedAt: failure.headUpdatedAt } : {}),
+						message: !rolledBack
+							? `${failure.message} The file that was at "${targetImagePath}" is now at "${keptRestoredPath}", and your previous image is at "${backupImagePath}"; ` +
+								`"${restoreMarkerPath(stateDir)}" records both. Nothing else was moved or deleted; check these files before you change any of them.`
+							: previousLeftUnmounted
+								? `${failure.message} Your previous image is back at "${targetImagePath}" but couldn't be mounted at "${mountPoint}" again; the rolled-back image may have been written to while mounted, so it is kept at "${keptRestoredPath}". Delete it once you don't need it, then run the command again.`
+								: `${failure.message} Your previous image is back at "${targetImagePath}"; the rolled-back image may have been written to while mounted, so it is kept at "${keptRestoredPath}" for you to delete once you don't need it.`,
+						retryable: false,
+						cause: mountOrCasErr,
+					});
+				}
 				if (!rolledBack && backupImagePath) {
 					const failure = toSnapshotError(mountOrCasErr);
 					throw new SnapshotError({
