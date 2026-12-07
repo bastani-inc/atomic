@@ -358,9 +358,12 @@ impl napi::Task for StartHostProcess {
 	ts_return_type = "Promise<HostProcess | HostProcessStartFailure>"
 )]
 pub fn start_host_process_async(
-	options: HostProcessOptions,
+	mut options: HostProcessOptions,
 	#[napi(ts_arg_type = "(event: HostProcessEvent) => void")] on_event: EventCallback,
 ) -> AsyncTask<StartHostProcess> {
+	// A `Buffer` from JavaScript is a view of the caller's bytes, which the JavaScript thread can change while the start
+	// runs on the pool: the start gets a copy of its own.
+	options.pipe_prefix = options.pipe_prefix.map(|prefix| Buffer::from(prefix.to_vec()));
 	AsyncTask::new(StartHostProcess { start: Some((options, on_event)) })
 }
 
