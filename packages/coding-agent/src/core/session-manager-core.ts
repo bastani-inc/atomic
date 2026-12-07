@@ -1187,7 +1187,7 @@ export class SessionManager {
 			admissionDigests: this.admissionKeys.serialize(),
 		});
 	}
-	/** @internal Body-free terminal child headings. A newer resident observation supersedes its archived heading. */
+	/** Body-free terminal child headings. A newer resident observation supersedes its archived heading. */
 	getArchivedChildCatalog() {
 		return this.childArchive.rows();
 	}
@@ -1198,7 +1198,7 @@ export class SessionManager {
 	getArchivedSubagentCaptures() {
 		return this.childArchive.archivedCaptures();
 	}
-	/** @internal An explicit terminal action obtains one logical child record, including legacy partial observations. */
+	/** An explicit terminal action obtains one logical child record, including legacy partial observations. */
 	async readArchivedChildRecord(entryId: string): Promise<SessionEntry | undefined> {
 		const seqs = this.childArchive.positions(entryId);
 		if (!seqs) return;
@@ -1272,12 +1272,12 @@ export class SessionManager {
 		}
 		return leafId === this.leafId;
 	}
-	/** @internal Whether a held entry is the saved intent of the completion `completionId`, without a history copy. */
+	/** Whether a held entry is the saved intent of the completion `completionId`, without a history copy. */
 	hasTaskCompletionIntent(completionId: string): boolean {
 		return this.historyIndex.hasCompletionIntent(this.fileEntries, completionId);
 	}
 	/**
-	 * @internal Whether a held custom message was admitted under `completionId` or is the task notice of that
+	 * Whether a held custom message was admitted under `completionId` or is the task notice of that
 	 * completion, without a history copy. Notices of earlier windows are in {@link getAdmissionKeys}.
 	 */
 	hasTaskCompletionNotice(completionId: string): boolean {
@@ -2904,7 +2904,7 @@ export class SessionManager {
 	}
 
 	/**
-	 * @internal Append `entries` as custom entries along the leaf, in order, in one store write: the session holds all of
+	 * Append `entries` as custom entries along the leaf, in order, in one store write: the session holds all of
 	 * them or none. Returns their ids. A caller with many small entries pays one write, not one per entry (#7111).
 	 * `holds`, when given, tells whether this manager still holds the session the entries are for, asked once the
 	 * mutations queued before the append ran, as a change of session among them: when it does not, nothing is written

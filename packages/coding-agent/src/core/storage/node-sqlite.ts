@@ -3056,12 +3056,12 @@ export async function openNodeSqliteDatabase(
 		lockWaitMs?: number;
 		readOnly?: boolean;
 		/**
-		 * @internal The file's open lock, which the caller holds exclusively (`takeExclusiveSqliteOpenLock`): this open
+		 * The file's open lock, which the caller holds exclusively (`takeExclusiveSqliteOpenLock`): this open
 		 * takes none of its own, fails unless the file it opens is the one that lock is for, and leaves the lock alone.
 		 */
 		openLockHeld?: ExclusiveSqliteOpenLock;
 		/**
-		 * @internal The file this open must reach: its path with links resolved (`target`) and its identity when the
+		 * The file this open must reach: its path with links resolved (`target`) and its identity when the
 		 * caller chose it (`file`, as `fileIdentity` gives it). The open configures nothing until it has confirmed that
 		 * file, and fails otherwise, as when another file was put at the path meanwhile.
 		 */

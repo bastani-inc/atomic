@@ -17,7 +17,7 @@ export function yieldSessionTurn(): Promise<void> {
 	});
 }
 
-/** @internal Platform-owned stores inject filesystem identity without coupling portable adapters to it. */
+/** Platform-owned stores inject filesystem identity without coupling portable adapters to it. */
 export type SessionCwdMatcher = (cwd: string) => (candidate: string | undefined) => boolean | Promise<boolean>;
 
 export interface StorageDescriptor {
