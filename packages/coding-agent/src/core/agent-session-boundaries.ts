@@ -27,10 +27,11 @@ import type { AgentActivityOutcome, BoundaryContextPreview, SessionBoundaryDraft
 import {
 	convertToLlm,
 	deferMessagesInterleavedWithToolBatch,
+	perMessageContextTransform,
 	repairOrphanToolResults,
 	type ToolPairing,
 } from "./messages.ts";
-import type { SessionEntry, SessionManager } from "./session-manager.ts";
+import type { ProjectedSessionEntry, SessionEntry, SessionManager } from "./session-manager.ts";
 
 type BoundaryKind = "turn_end" | "agent_before_settle";
 
@@ -42,7 +43,7 @@ type BoundaryKind = "turn_end" | "agent_before_settle";
  */
 export function _projectFinalizedMessages(this: AgentSession): AgentMessage[] {
 	const reuse =
-		this._requestContextProjectionTransform === undefined && this._contextProjectionTransform === undefined;
+		reusableWith(this._requestContextProjectionTransform) && reusableWith(this._contextProjectionTransform);
 	return finalizeProjectedMessages(
 		this,
 		projectSessionMessages(this, reuse),
@@ -52,18 +53,44 @@ export function _projectFinalizedMessages(this: AgentSession): AgentMessage[] {
 }
 
 /**
+ * Whether the session can reuse its request projection with `transform`: with none, or with one that has a per-message
+ * form, which changes no message and is applied to what was appended since the previous call.
+ */
+function reusableWith(transform: ((messages: AgentMessage[]) => AgentMessage[]) | undefined): boolean {
+	return transform === undefined || perMessageContextTransform(transform) !== undefined;
+}
+
+/**
  * The session's projected messages. With `reuse`, the request's own projection, whose cards and summaries stay the same
- * objects from one request to the next. A session that hands its context to a projection transform it was given reads
- * them anew: such a transform may change the messages it gets, and a change must not carry into the next request.
+ * objects from one request to the next, read without copying its entries. A session that hands its context to a
+ * projection transform it was given (one without a per-message form) reads them anew: such a transform may change the
+ * messages it gets, and a change must not carry into the next request.
  */
 function projectSessionMessages(session: AgentSession, reuse: boolean): AgentMessage[] {
 	const manager = session.sessionManager;
-	const projection = (reuse ? manager.buildRequestProjection?.() : undefined) ?? manager.buildSessionProjection();
-	for (const entry of projection.entries) {
+	const held = reuse ? manager.readRequestProjection?.() : undefined;
+	const projection =
+		held ?? (reuse ? manager.buildRequestProjection?.() : undefined) ?? manager.buildSessionProjection();
+	const { entries } = projection;
+	// An extended held projection keeps its earlier entries, the same objects: only the entries after them are new.
+	const mapped = held ? mappedHeldEntries.get(session) : undefined;
+	const from =
+		mapped !== undefined && mapped.count <= entries.length && entries[mapped.count - 1] === mapped.last
+			? mapped.count
+			: 0;
+	for (let index = from; index < entries.length; index++) {
+		const entry = entries[index]!;
 		for (const message of entry.messages) session._entryIdsByMessage.set(message, entry.sourceEntry.id);
 	}
-	return projection.messages;
+	const last = entries.at(-1);
+	if (held && last) mappedHeldEntries.set(session, { last, count: entries.length });
+	else mappedHeldEntries.delete(session);
+	// The held projection's list is the one the next request extends: the context gets a list of its own.
+	return held ? held.messages.slice() : projection.messages;
 }
+
+/** The last entry of the held projection each session mapped its messages from, and how many entries it had. */
+const mappedHeldEntries = new WeakMap<AgentSession, { readonly last: ProjectedSessionEntry; readonly count: number }>();
 
 export function repairUniquifiedMessages(session: AgentSession, messages: AgentMessage[]): AgentMessage[] {
 	// While a run is active the loop owns pairing for the in-flight tool batch.
@@ -80,10 +107,22 @@ export function finalizeProjectedMessages(
 	pairing?: ToolPairing,
 	settled?: number,
 ): AgentMessage[] {
+	// With a pairing the messages come from the reused projection: a transform with a per-message form is applied to what
+	// was appended since its previous call.
+	const each = pairing
+		? perMessageContextTransform(requestTransform ?? session._contextProjectionTransform)
+		: undefined;
 	return finalizeMessages(messages, {
 		repairTrailing: !session.isStreaming,
 		inFlightToolCallIds: session._reissuedToolCallIds,
-		transform: requestTransform ?? sessionProjectionTransform(session),
+		transform: each
+			? (repaired) =>
+					session._contextTransformRun.apply(
+						repaired,
+						each,
+						settled === undefined || settled >= messages.length ? undefined : new Set(messages.slice(settled)),
+					)
+			: (requestTransform ?? sessionProjectionTransform(session)),
 		pairing,
 		settled,
 	});
@@ -119,7 +158,7 @@ function finalizeMessages(messages: AgentMessage[], inputs: FinalizeInputs): Age
 /** Refresh the public finalized transcript from the canonical session projection. */
 export function _refreshFinalizedContext(this: AgentSession): void {
 	const unpersisted = this.agent.state.messages.filter((message) => this._messagesAwaitingPersistence.has(message));
-	const reuse = this._contextProjectionTransform === undefined;
+	const reuse = reusableWith(this._contextProjectionTransform);
 	const projected = projectSessionMessages(this, reuse);
 	this.agent.state.messages = finalizeProjectedMessages(
 		this,

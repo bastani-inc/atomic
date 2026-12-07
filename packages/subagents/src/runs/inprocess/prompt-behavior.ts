@@ -252,28 +252,31 @@ function stripAssistantSubagentToolCallBlocks<T>(message: T): T | undefined {
 	return { ...m, content: filteredContent } as T;
 }
 
+/** `message` without parent-only orchestration history, or `undefined` when nothing of it is left for the child. */
+function stripParentOnlySubagentMessage<T>(message: T, preserveFanoutToolHistory: boolean): T | undefined {
+	if (isParentOnlySubagentMessage(message) || (!preserveFanoutToolHistory && isSubagentToolResultMessage(message)))
+		return undefined;
+	return preserveFanoutToolHistory ? message : stripAssistantSubagentToolCallBlocks(message);
+}
+
 /** Remove parent-only orchestration history while preserving it for an authorized fanout child. */
 export function stripParentOnlySubagentMessages<T>(messages: T[], preserveFanoutToolHistory = false): T[] {
 	let changed = false;
 	const filtered: T[] = [];
 	for (const message of messages) {
-		if (
-			isParentOnlySubagentMessage(message) ||
-			(!preserveFanoutToolHistory && isSubagentToolResultMessage(message))
-		) {
-			changed = true;
-			continue;
-		}
-		const stripped = preserveFanoutToolHistory ? message : stripAssistantSubagentToolCallBlocks(message);
-		if (stripped === undefined) {
-			changed = true;
-			continue;
-		}
+		const stripped = stripParentOnlySubagentMessage(message, preserveFanoutToolHistory);
 		if (stripped !== message) changed = true;
-		filtered.push(stripped);
+		if (stripped !== undefined) filtered.push(stripped);
 	}
 	return changed ? filtered : messages;
 }
+
+/**
+ * The key of a context transform's per-message form, as the session reads it (`PER_MESSAGE_CONTEXT_TRANSFORM` in the
+ * coding agent): with it, the child's session reuses its context from one update to the next and applies the transform
+ * only to what was appended, instead of projecting and transforming its whole history again.
+ */
+const perMessageContextTransform = Symbol.for("atomic.context-transform/per-message@1");
 
 const forkReplayFilter = Symbol.for("atomic.subagents/fork-replay-filter@1");
 
@@ -426,7 +429,13 @@ export function createInProcessChildPromptBehavior(
 				},
 			},
 		};
-	const project = (messages: AgentMessage[]) => stripParentOnlySubagentMessages(messages, policy.fanoutAuthorized);
+	const project = Object.assign(
+		(messages: AgentMessage[]) => stripParentOnlySubagentMessages(messages, policy.fanoutAuthorized),
+		{
+			[perMessageContextTransform]: (message: AgentMessage) =>
+				stripParentOnlySubagentMessage(message, policy.fanoutAuthorized),
+		},
+	);
 	return {
 		systemPromptTransform,
 		systemPromptSections,

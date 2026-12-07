@@ -3240,9 +3240,26 @@ export class SessionManager {
 		return this.projectBranch("model", this.leafId, this.leafId !== null);
 	}
 
-	/** The projection of `leafId`; `held` reads and keeps the model projection the next request extends. */
-	private projectBranch(purpose: "model" | "transcript", leafId: string | null, held: boolean): SessionProjection {
-		const extended = held ? this.extendHeldModelProjection() : undefined;
+	/**
+	 * @internal {@link buildRequestProjection} without a copy for the caller: its lists, entries and messages are those of
+	 * the projection the next request extends, which never changes them (it extends copies), so a caller must not change
+	 * them either. A session reads it after every update it commits, where copying every entry grew with its history.
+	 */
+	readRequestProjection(): SessionProjection {
+		return this.projectBranch("model", this.leafId, this.leafId !== null, false);
+	}
+
+	/**
+	 * The projection of `leafId`; `held` reads and keeps the model projection the next request extends. `copy` false gives
+	 * an extended projection as it is held, for a caller that only reads it.
+	 */
+	private projectBranch(
+		purpose: "model" | "transcript",
+		leafId: string | null,
+		held: boolean,
+		copy = true,
+	): SessionProjection {
+		const extended = held ? this.extendHeldModelProjection(copy) : undefined;
 		if (extended) return extended;
 		let visible = false;
 		const projection = buildSessionProjection(
@@ -3280,7 +3297,7 @@ export class SessionManager {
 	 * other way (a reload, a released window, a move to another entry, a changed recovery record) or an appended entry
 	 * changes what earlier entries contribute.
 	 */
-	private extendHeldModelProjection(): SessionProjection | undefined {
+	private extendHeldModelProjection(copy: boolean): SessionProjection | undefined {
 		const entries = this.fileEntries;
 		const held = this.modelProjections.get(entries);
 		if (
@@ -3305,7 +3322,7 @@ export class SessionManager {
 		if (!projection) return undefined;
 		this.modelProjections.set(entries, { ...held, length: entries.length, leafId, projection });
 		this.projectedEdits = { leafId, visible: held.visible };
-		return copyProjection(projection);
+		return copy ? copyProjection(projection) : projection;
 	}
 
 	/**

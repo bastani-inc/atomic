@@ -219,6 +219,41 @@ describe("child context refresh (#5481)", () => {
 		assert.deepEqual([batch, batch].map(initialContextTransform), [[answer], [answer]]);
 	});
 
+	test("a child history filter's per-message form leaves out and strips each message as the filter does", () => {
+		const notify: AgentMessage = {
+			role: "custom",
+			customType: "subagent-notify",
+			content: "Finished.",
+			details: {},
+			display: true,
+			timestamp: 1,
+		};
+		const messages: AgentMessage[] = [
+			parentTurn([{ type: "text", text: "Done." }]),
+			notify,
+			parentTurn([
+				{ type: "text", text: "Launching." },
+				{ type: "toolCall", id: "fan", name: "subagent", arguments: {} },
+			]),
+			parentTurn([{ type: "toolCall", id: "only", name: "subagent", arguments: {} }]),
+			parentToolResult("fan", "subagent", "Parent-only result."),
+			parentToolResult("own", "read", "A file."),
+		];
+		for (const fanoutAuthorized of [false, true]) {
+			const { initialContextTransform } = createInProcessChildPromptBehavior(policy({ fanoutAuthorized }));
+			assert.ok(initialContextTransform);
+			const each = (
+				initialContextTransform as unknown as Record<symbol, (message: AgentMessage) => AgentMessage | undefined>
+			)[Symbol.for("atomic.context-transform/per-message@1")];
+			assert.equal(typeof each, "function");
+			assert.deepEqual(
+				messages.flatMap((message) => each!(message) ?? []),
+				initialContextTransform(messages),
+				`fanout ${fanoutAuthorized}`,
+			);
+		}
+	});
+
 	test("a fork does not enable a custom history filter's optional fanout argument (#5481)", async () => {
 		const parent = forkParent();
 		await parent.appendMessage(

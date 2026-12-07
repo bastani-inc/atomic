@@ -1,13 +1,18 @@
 import { isProxy } from "node:util/types";
 import type { AgentMessage } from "@bastani/atomic-agent-core";
 import type { Message } from "@bastani/atomic-ai/compat";
+import { fauxAssistantMessage, fauxToolCall } from "@bastani/atomic-ai/compat";
 import { describe, expect, it } from "vitest";
+import { finalizeProjectedMessages } from "../src/core/agent-session-boundaries.ts";
+import type { AgentSessionInternalSurface } from "../src/core/agent-session-methods.ts";
 import type { VerbatimCompactionDetails } from "../src/core/compaction/index.ts";
 import { uniquifyToolCallIds } from "../src/core/context-tool-pairing.ts";
 import {
 	convertToLlmWithForkBoundaries,
 	deferMessagesInterleavedWithToolBatch,
 	LlmConversion,
+	PER_MESSAGE_CONTEXT_TRANSFORM,
+	PerMessageTransformRun,
 	repairOrphanToolResults,
 	type ToolCallPairRepairOptions,
 	ToolPairing,
@@ -533,5 +538,172 @@ describe("a session whose context goes through a projection transform it was giv
 		} finally {
 			await harness.cleanup();
 		}
+	});
+});
+
+/** A transform with a per-message form, as a subagent's child session has: leaves out "parent-only" cards, takes `b` calls out of assistant turns. */
+function perMessageTransform(calls: { count: number }) {
+	const each = (message: AgentMessage): AgentMessage | undefined => {
+		calls.count++;
+		if (message.role === "custom" && message.customType === "parent-only") return undefined;
+		if (message.role !== "assistant" || !Array.isArray(message.content)) return message;
+		const content = message.content.filter((block) => !(block.type === "toolCall" && block.id === "b"));
+		if (content.length === message.content.length) return message;
+		return content.length === 0 ? undefined : { ...message, content };
+	};
+	const list = (messages: AgentMessage[]) =>
+		messages.flatMap((message) => {
+			const made = each(message);
+			return made === undefined ? [] : [made];
+		});
+	return Object.assign(list, { [PER_MESSAGE_CONTEXT_TRANSFORM]: each });
+}
+
+describe("a session whose context transform has a per-message form", () => {
+	it("refreshes its context exactly as projecting, pairing and transforming its whole branch again", async () => {
+		for (let seed = 1; seed <= 25; seed++) {
+			const next = random(seed * 7919);
+			let clock = 0;
+			const time = () => ++clock;
+			const calls = { count: 0 };
+			const transform = perMessageTransform(calls);
+			const harness = await createHarness({ initialContextTransform: transform });
+			try {
+				const manager = harness.sessionManager;
+				for (let step = 0; step < 40; step++) {
+					if (next() < 0.15)
+						await manager.appendCustomMessageEntry("parent-only", `for the parent ${time()}`, true);
+					else await randomOperation(next, manager, time);
+					harness.session.refreshContext();
+					const expected = transform(pairEverything(projectAgain(manager).messages, { repairTrailing: true }));
+					expect(JSON.stringify(harness.session.messages), `seed ${seed} step ${step}`).toBe(
+						JSON.stringify(expected),
+					);
+				}
+			} finally {
+				await harness.cleanup();
+			}
+		}
+	});
+
+	it("gives each request a list of its own, which its run adds to without changing what the next request extends", async () => {
+		for (const initialContextTransform of [undefined, perMessageTransform({ count: 0 })]) {
+			const harness = await createHarness({ initialContextTransform });
+			try {
+				const manager = harness.sessionManager;
+				for (const message of longConversation(3)) await manager.appendMessage(message as Message);
+				harness.setResponses([
+					fauxAssistantMessage([fauxToolCall("read", { path: "a" })], { stopReason: "toolUse" }),
+					fauxAssistantMessage("done"),
+				]);
+				await harness.session.prompt("go on");
+				expect(shape(manager.buildRequestProjection())).toBe(shape(projectAgain(manager)));
+			} finally {
+				await harness.cleanup();
+			}
+		}
+	});
+
+	it("transforms only the messages appended since the previous update, however long the conversation", async () => {
+		const calls = { count: 0 };
+		const harness = await createHarness({ initialContextTransform: perMessageTransform(calls) });
+		try {
+			const manager = harness.sessionManager;
+			for (const message of longConversation(300)) await manager.appendMessage(message as Message);
+			harness.session.refreshContext();
+			calls.count = 0;
+			for (const message of longConversation(1, 300)) await manager.appendMessage(message as Message);
+			await manager.appendCustomMessageEntry("parent-only", "for the parent", true);
+			harness.session.refreshContext();
+			// The latest turn, paired again with what follows it, and the appended turn and card.
+			expect(calls.count).toBeLessThanOrEqual(6);
+			expect(harness.session.messages.some((message) => message.role === "custom")).toBe(false);
+		} finally {
+			await harness.cleanup();
+		}
+	});
+});
+
+describe("a session's context with a message not saved yet", () => {
+	it("goes through the per-message transform anew, so a change made to the message in place shows", async () => {
+		const each = (message: AgentMessage): AgentMessage =>
+			message.role === "user" && typeof message.content === "string"
+				? { ...message, content: message.content.toUpperCase() }
+				: message;
+		const list = (messages: AgentMessage[]) => messages.map(each);
+		const harness = await createHarness({
+			initialContextTransform: Object.assign(list, { [PER_MESSAGE_CONTEXT_TRANSFORM]: each }),
+		});
+		try {
+			await harness.sessionManager.appendMessage({ role: "user", content: "saved", timestamp: 1 });
+			const session = harness.session as unknown as AgentSessionInternalSurface;
+			const projected = session._projectFinalizedMessages();
+			const pending = { role: "user" as const, content: "before", timestamp: 2 };
+			const finalize = () =>
+				finalizeProjectedMessages(
+					session,
+					[...projected, pending],
+					undefined,
+					session._requestToolPairing,
+					projected.length,
+				).map((message) => (message as { content: string }).content);
+			expect(finalize()).toEqual(["SAVED", "BEFORE"]);
+			pending.content = "after";
+			expect(finalize()).toEqual(["SAVED", "AFTER"]);
+			// Kept while a call said it was saved, then not saved again: made anew once more.
+			const finalizeSettled = (settled: number) =>
+				finalizeProjectedMessages(
+					session,
+					[...projected, pending],
+					undefined,
+					session._requestToolPairing,
+					settled,
+				).map((message) => (message as { content: string }).content);
+			expect(finalizeSettled(projected.length + 1)).toEqual(["SAVED", "AFTER"]);
+			pending.content = "again";
+			expect(finalizeSettled(projected.length)).toEqual(["SAVED", "AGAIN"]);
+		} finally {
+			await harness.cleanup();
+		}
+	});
+});
+
+describe("a per-message transform applied to one list after another", () => {
+	const user = (content: string): AgentMessage => ({ role: "user", content, timestamp: 0 });
+	const text = (messages: AgentMessage[]) => messages.map((message) => (message as { content: string }).content);
+	const shout = (message: AgentMessage): AgentMessage => ({
+		...message,
+		content: `${(message as { content: string }).content}!`,
+	});
+
+	it("keeps each message's result from one call to the next", () => {
+		const run = new PerMessageTransformRun();
+		const [a, b] = [user("a"), user("b")];
+		const first = run.apply([a], shout);
+		const second = run.apply([a, b], shout);
+		expect(text(second)).toEqual(["a!", "b!"]);
+		expect(second[0]).toBe(first[0]);
+	});
+
+	it("keeps nothing for a message the transform threw on, so the next call transforms it", () => {
+		const run = new PerMessageTransformRun();
+		const [a, b] = [user("a"), user("b")];
+		let fail = true;
+		const each = (message: AgentMessage) => {
+			if (message === b && fail) throw new Error("not now");
+			return shout(message);
+		};
+		expect(() => run.apply([a, b], each)).toThrow("not now");
+		fail = false;
+		expect(text(run.apply([a, b], each))).toEqual(["a!", "b!"]);
+	});
+
+	it("transforms a message not saved yet anew on every call, so a change made to it in place shows", () => {
+		const run = new PerMessageTransformRun();
+		const saved = user("saved");
+		const pending = user("pending") as { content: string } & AgentMessage;
+		run.apply([saved, pending], shout, new Set([pending]));
+		pending.content = "changed";
+		expect(text(run.apply([saved, pending], shout, new Set([pending])))).toEqual(["saved!", "changed!"]);
 	});
 });
