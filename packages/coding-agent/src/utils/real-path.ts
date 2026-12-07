@@ -14,51 +14,55 @@ function tooManySymlinks(path: string): NodeJS.ErrnoException {
 }
 
 /**
- * The folder a link's target names, as text the operating system resolves: kept as written, so a linked folder in it
- * is followed before a `..` after it, as opening the link would follow it.
+ * The last name of `path` when it names an entry by itself: not `.` or `..`, and with no separator after it, which
+ * would make the operating system require a folder there.
  */
-function targetFolder(folder: string, target: string): string {
-	return isAbsolute(target) ? dirname(target) : `${folder}${sep}${dirname(target)}`;
+function plainLastName(path: string): string | undefined {
+	if (path.endsWith(sep) || path.endsWith("/")) return undefined;
+	const name = basename(path);
+	return name === "" || name === "." || name === ".." ? undefined : name;
+}
+
+/** What a link at `file` names, as text the operating system resolves: a relative target kept as written. */
+function linkTarget(file: string, target: string): string {
+	return isAbsolute(target) ? target : `${dirname(file)}${sep}${target}`;
 }
 
 /**
- * The real path of `path`, every symbolic link and Windows junction in it followed. Each folder is resolved as the
- * operating system resolves it when it opens the folder (`fs.realpathSync.native`); the last name keeps the spelling
- * it is given, and when it is a link, the spelling the link gives its target's last name, as `fs.realpathSync` keeps
- * them.
+ * The real path of `path`, every symbolic link and Windows junction in it followed as the operating system follows
+ * them (`fs.realpathSync.native`), except that a plain last name keeps the spelling it is given, and the last name a
+ * link gives its target keeps the link's spelling, as `fs.realpathSync` keeps them.
  *
  * `fs.realpathSync` walks the whole path instead and reads the attributes of each folder on the way. On Windows that
  * needs the "Read attributes" permission on every folder above `path`, which an account running Atomic in a folder of
  * another account's profile may lack: the walk then fails with EPERM although the account can use the folder itself.
- * Opening a folder needs only what opening any file in it needs.
+ * Resolving the folders with the operating system's call needs only what opening a file in them needs.
  *
  * Keeping the last name's spelling keeps the names Atomic derives from it, such as the `<file>.lock` folder other
  * processes contend on, the same as an Atomic that resolved with the walk: the operating system would instead spell it
  * as the folder lists it, such as the long form of a Windows short name (`AUTH~1.JSO`), which names another lock.
  */
 export function realPathSync(path: string): string {
-	let folder = realpathSync.native(dirname(path));
-	let name = basename(path);
-	for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop += 1) {
-		const file = join(folder, name);
+	let pending = path;
+	for (let hop = 0; ; hop += 1) {
+		const name = plainLastName(pending);
+		if (name === undefined) return realpathSync.native(pending);
+		const file = join(realpathSync.native(dirname(pending)), name);
 		if (!lstatSync(file).isSymbolicLink()) return file;
-		const target = readlinkSync(file);
-		folder = realpathSync.native(targetFolder(folder, target));
-		name = basename(target);
+		if (hop === MAX_SYMLINK_HOPS) throw tooManySymlinks(path);
+		pending = linkTarget(file, readlinkSync(file));
 	}
-	throw tooManySymlinks(path);
 }
 
 /** The asynchronous {@link realPathSync}: `realpath` from `node:fs/promises` resolves as `fs.realpathSync.native` does. */
 export async function realPathAsync(path: string): Promise<string> {
-	let folder = await realpath(dirname(path));
-	let name = basename(path);
-	for (let hop = 0; hop <= MAX_SYMLINK_HOPS; hop += 1) {
-		const file = join(folder, name);
+	let pending = path;
+	for (let hop = 0; ; hop += 1) {
+		const name = plainLastName(pending);
+		if (name === undefined) return realpath(pending);
+		const file = join(await realpath(dirname(pending)), name);
 		if (!(await lstat(file)).isSymbolicLink()) return file;
-		const target = await readlink(file);
-		folder = await realpath(targetFolder(folder, target));
-		name = basename(target);
+		if (hop === MAX_SYMLINK_HOPS) throw tooManySymlinks(path);
+		pending = linkTarget(file, await readlink(file));
 	}
-	throw tooManySymlinks(path);
 }
