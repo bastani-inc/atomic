@@ -7,7 +7,7 @@ import {
 	type IntercomBrokerStateStore,
 	OUTBOX_CLAIM_STALE_AFTER_MS,
 } from "../../packages/intercom/broker/multinode-state-store.js";
-import { openIntercomBrokerState } from "../../packages/intercom/broker/open-broker-state.js";
+import { type OpenedBrokerState, openIntercomBrokerState } from "../../packages/intercom/broker/open-broker-state.js";
 import {
 	type PostgresScope,
 	postgresSkipReason,
@@ -115,19 +115,32 @@ async function outlivingLockTimeout<T>(
 
 /**
  * Runs `body` with two brokers on the scope's database: `state`, for the test's own setup, whose connections wait as long
- * as they need, and `timed`, for the call that must outlive a held lock, whose connections end a wait at
- * `statementTimeoutMs`. A database reports only its first rerun as a warning, the signal {@link outlivingLockTimeout}
- * waits for: a setup statement that ran into the timeout on a loaded machine would spend it before the call, so nothing
- * but the call runs under the timeout.
+ * as they need, and `timed`, for the call that must outlive a held lock (see {@link openTimedBroker}). `timedOpens` is how
+ * many times the timed broker was opened. With `ledgerBusyAsTimedOpens`, another session holds the migration ledger
+ * past the lock timeout as the timed broker first opens, until that open has run its read again.
  */
 async function withBroker<T>(
 	scope: PostgresScope,
-	body: (state: IntercomBrokerStateStore, timed: IntercomBrokerStateStore) => Promise<T>,
+	body: (state: IntercomBrokerStateStore, timed: IntercomBrokerStateStore, timedOpens: number) => Promise<T>,
 	statementTimeoutMs = LOCK_TIMEOUT_MS,
+	{ ledgerBusyAsTimedOpens = false } = {},
 ) {
 	const setUp = await openIntercomBrokerState({ openDatabase: () => scope.open() });
 	try {
-		const timed = await openIntercomBrokerState({ openDatabase: () => scope.open({ statementTimeoutMs }) });
+		const ledger = ledgerBusyAsTimedOpens ? await holder(scope) : undefined;
+		let ledgerFreed: Promise<unknown> = Promise.resolve();
+		if (ledger !== undefined) {
+			await ledger.hold("LOCK TABLE atomic.atomic_migrations IN ACCESS EXCLUSIVE MODE");
+			// Let go once the open has run its read again; an open that never waits on the ledger gets it after a while.
+			ledgerFreed = Promise.race([
+				nextTransientFailure(),
+				new Promise((resolve) => setTimeout(resolve, 10 * LOCK_TIMEOUT_MS)),
+			]).then(() => ledger.release());
+		}
+		const { opened: timed, opens } = await openTimedBroker(scope, statementTimeoutMs).finally(async () => {
+			await ledgerFreed;
+			await ledger?.end();
+		});
 		// A busy database, as on a loaded machine: as the test sets up, another session holds target-a's send lock past
 		// the lock timeout, so a setup write to target-a waits that long too.
 		const busy = await holder(scope);
@@ -136,16 +149,30 @@ async function withBroker<T>(
 			.then(() => busy.release())
 			.finally(() => busy.end());
 		try {
-			return await body(setUp.state, timed.state);
+			return await body(setUp.state, timed.state, opens);
 		} finally {
 			await idle;
-			await timed.bus.close();
-			await timed.state.close();
+			await closeBroker(timed);
 		}
 	} finally {
-		await setUp.bus.close();
-		await setUp.state.close();
+		await closeBroker(setUp);
 	}
+}
+
+async function closeBroker({ state, bus }: OpenedBrokerState): Promise<void> {
+	await bus.close();
+	await state.close();
+}
+
+/**
+ * A broker on the scope's database whose connections end a wait at `statementTimeoutMs`, for the call under test.
+ */
+async function openTimedBroker(
+	scope: PostgresScope,
+	statementTimeoutMs: number,
+): Promise<{ opened: OpenedBrokerState; opens: number }> {
+	const opened = await openIntercomBrokerState({ openDatabase: () => scope.open({ statementTimeoutMs }) });
+	return { opened, opens: 1 };
 }
 
 describe.skipIf(postgresSkipReason !== undefined)("Intercom on PostgreSQL outlives a lock timeout", () => {
@@ -172,6 +199,24 @@ describe.skipIf(postgresSkipReason !== undefined)("Intercom on PostgreSQL outliv
 				]);
 				assert.equal((await state.sentMessages.lookup({ messageId: "m-1", digest: "m-1" })).status, "match");
 			});
+		});
+	});
+
+	test("a send outlives a lock timeout though the open of its broker had to read the schema again", async () => {
+		await withPostgresDatabase(async (scope) => {
+			await withBroker(
+				scope,
+				async (_state, timed, timedOpens) => {
+					const { answer, failure } = await outlivingLockTimeout(scope, { sql: SEND_LOCK_SQL }, () =>
+						timed.reserveAndEnqueue!(...send("m-1")),
+					);
+					assert.deepEqual([failure.code, failure.outcome], ["lock-conflict", "not-applied"]);
+					assert.equal(answer.status, "inserted");
+					assert.ok(timedOpens > 1, `the first open read the schema again (${timedOpens} opens)`);
+				},
+				LOCK_TIMEOUT_MS,
+				{ ledgerBusyAsTimedOpens: true },
+			);
 		});
 	});
 
