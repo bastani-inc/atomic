@@ -79,6 +79,15 @@ export function storeOpenDelayMs(): number {
 	return Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+/** A test can lower how long the broker waits for those files to be made ready, from its default. */
+export const BROKER_STORE_PREPARATION_WAIT_ENV = "ATOMIC_INTERCOM_BROKER_STORE_PREPARATION_WAIT_MS";
+
+/** How long the broker waits for its files to be made ready: `fallback`, or a test's shorter wait. */
+export function storePreparationWaitMs(fallback: number): number {
+	const value = Number(process.env[BROKER_STORE_PREPARATION_WAIT_ENV]);
+	return Number.isFinite(value) && value > 0 && value < fallback ? value : fallback;
+}
+
 /** A test can lower how many bytes of frames the broker holds while it opens those files, from its default. */
 export const BROKER_HELD_INPUT_MAX_BYTES_ENV = "ATOMIC_INTERCOM_BROKER_HELD_INPUT_MAX_BYTES";
 

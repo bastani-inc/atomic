@@ -27,22 +27,44 @@ export interface StoreFilePreparation {
 const PREPARATION_SOURCE = `
 const builtin = typeof require === "function" ? require : (id) => process.getBuiltinModule(id);
 const { workerData, parentPort } = builtin("node:worker_threads");
-const { chmodSync } = builtin("node:fs");
+const { chmodSync, statSync } = builtin("node:fs");
 process.emitWarning = () => {};
 const { DatabaseSync } = builtin("node:sqlite");
+// Checked right before each step that can create or write a file in the directory, by the identity directory-hold.ts
+// gives the directory the broker holds: a directory made again at its path gets nothing.
+const directory = workerData.directory;
+const stillHeld = () => {
+  if (directory === undefined) return;
+  let identity;
+  try {
+    const stats = statSync(directory.path, { bigint: true });
+    if (stats.isDirectory())
+      identity = process.platform === "win32"
+        ? stats.dev + ":" + stats.ino + ":" + stats.birthtimeNs
+        : stats.dev + ":" + stats.ino;
+  } catch {}
+  if (identity !== directory.identity) throw new Error("its Intercom directory is no longer this broker's");
+};
 try {
   if (workerData.delayMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, workerData.delayMs);
   for (const file of workerData.files) {
+    stillHeld();
     const database = new DatabaseSync(file.path);
     try {
+      stillHeld();
       if (process.platform !== "win32") chmodSync(file.path, 0o600);
       database.exec("PRAGMA busy_timeout = " + file.busyTimeoutMs);
-      for (const setting of file.settings) database.exec(setting);
+      for (const setting of file.settings) {
+        stillHeld();
+        database.exec(setting);
+      }
       database.exec("BEGIN");
       try {
+        stillHeld();
         database.exec(file.schema);
         for (const added of file.addedColumns ?? []) {
           const columns = database.prepare("PRAGMA table_info(" + added.table + ")").all();
+          stillHeld();
           if (!columns.some((column) => column.name === added.column))
             database.exec("ALTER TABLE " + added.table + " ADD COLUMN " + added.column + " " + added.definition);
         }
@@ -61,18 +83,32 @@ try {
 }
 `;
 
-/** Preparation that outlasts this is given up: the files are then opened as before, on the broker's own thread. */
+/**
+ * Preparation that outlasts this is given up: its thread may still hold the files (a write it waits in cannot be
+ * stopped), so the broker keeps those stores in memory rather than open the files beside it.
+ */
 export const STORE_PREPARATION_WAIT_MS = 30_000;
+
+/** The files were not ready within the wait. The thread making them ready is told to end, and may hold them until it does. */
+export class StoreFilesNotReadyInTime extends Error {}
+
+export interface StorePreparationOptions {
+	/** How long a test makes the preparation take. */
+	readonly delayMs?: number;
+	/** How long to wait for it: {@link STORE_PREPARATION_WAIT_MS} unless a test says otherwise. */
+	readonly waitMs?: number;
+	/** The directory the broker holds, the files' own: nothing is opened or written once another is at its path. */
+	readonly directory?: { readonly path: string; readonly identity: string };
+}
 
 /**
  * Makes `files` ready on a thread of its own, one after another, so the broker's event loop never waits for their
- * schema's synced writes. Resolves once they are ready; rejects with why one could not be made ready, or once
- * `waitMs` passed, ending the thread first so it holds no lock on them. `delayMs`: how long a test makes it take.
+ * schema's synced writes. Resolves once they are ready; rejects with why one could not be made ready, or, with
+ * {@link StoreFilesNotReadyInTime}, once the wait passed: at once, whether or not the thread has ended by then.
  */
 export function prepareStoreFiles(
 	files: readonly StoreFilePreparation[],
-	delayMs = 0,
-	waitMs = STORE_PREPARATION_WAIT_MS,
+	{ delayMs = 0, waitMs = STORE_PREPARATION_WAIT_MS, directory }: StorePreparationOptions = {},
 ): Promise<void> {
 	return new Promise((resolve, reject) => {
 		let settled = false;
@@ -84,7 +120,7 @@ export function prepareStoreFiles(
 				// the source a module. Under Node's permission model a worker is restricted only by the flags it starts with,
 				// so there it keeps them.
 				execArgv: process.permission === undefined ? [] : undefined,
-				workerData: { files, delayMs },
+				workerData: { files, delayMs, directory },
 			});
 		} catch (error) {
 			reject(error);
@@ -98,7 +134,10 @@ export function prepareStoreFiles(
 			else reject(error);
 		};
 		const timer = setTimeout(() => {
-			void worker.terminate().finally(() => finish(new Error(`its files were not ready within ${waitMs} ms`)));
+			// Decided now: a thread held in a native call (a write waiting for another process's lock, a sync on a busy
+			// disk) ends only once that call returns.
+			finish(new StoreFilesNotReadyInTime(`its files were not ready within ${waitMs} ms`));
+			void worker.terminate().catch(() => {});
 		}, waitMs);
 		worker.once("message", (answer: { ok: boolean; message?: string }) =>
 			finish(answer.ok ? undefined : new Error(answer.message ?? "its files could not be made ready")),

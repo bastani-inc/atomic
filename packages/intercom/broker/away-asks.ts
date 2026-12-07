@@ -6,7 +6,7 @@ import { isMessage, isSessionInfo } from "./client-message-validation.js";
 import type { Message, SessionInfo } from "../types.js";
 import type { SavedHandoff } from "./multinode-router.js";
 import type { PendingQuestion } from "./pending-question-index.js";
-import { type AddedColumn, prepareStoreFiles } from "./store-preparation.js";
+import { type AddedColumn, prepareStoreFiles, type StorePreparationOptions } from "./store-preparation.js";
 
 /**
  * #4996: most asks kept for one away recipient. A further one is refused, and its connected asker told at once; nothing
@@ -112,9 +112,9 @@ const AWAY_ASKS_ADDED_COLUMNS: readonly AddedColumn[] = [
 
 /**
  * Writes the away-ask store's schema to `path` on a thread of its own, so the broker that then opens it writes nothing
- * to make it and never waits for the disk while its sessions wait for it. `delayMs`: how long a test makes it take.
+ * to make it and never waits for the disk while its sessions wait for it.
  */
-export function prepareAwayAsksFile(path: string, delayMs = 0): Promise<void> {
+export function prepareAwayAsksFile(path: string, options: StorePreparationOptions = {}): Promise<void> {
 	return prepareStoreFiles(
 		[
 			{
@@ -125,7 +125,7 @@ export function prepareAwayAsksFile(path: string, delayMs = 0): Promise<void> {
 				addedColumns: AWAY_ASKS_ADDED_COLUMNS,
 			},
 		],
-		delayMs,
+		options,
 	);
 }
 

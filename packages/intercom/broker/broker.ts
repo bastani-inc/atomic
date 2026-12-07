@@ -175,6 +175,7 @@ import {
   ENDED_QUEUE_RECEIVED,
   heldInputMaxBytes,
   storeOpenDelayMs,
+  storePreparationWaitMs,
 } from "./crash-points.js";
 import { releasedAskerReplyRefusal } from "./released-asker-remote-replies.js";
 import { normalizeGroup, normalizeGroups } from "../group.js";
@@ -200,6 +201,7 @@ import {
 } from "../reach-policy.js";
 import { type PendingQuestion, PendingQuestionIndex } from "./pending-question-index.js";
 import { AwayAsks, awayQueueFullReason, prepareAwayAsksFile } from "./away-asks.js";
+import { STORE_PREPARATION_WAIT_MS, StoreFilesNotReadyInTime } from "./store-preparation.js";
 import { terminalChildAskRefusal } from "../recipient-purpose.js";
 import { RecipientReceipts, UNCERTAIN_RECEIPT_REASON } from "./recipient-receipts.js";
 import { deliverAskFailure, deliverHeldToAsker, failLostReply } from "./ask-failures.js";
@@ -421,11 +423,12 @@ class IntercomBroker {
 
   private openDeliveredMessages(): DeliveredMessageCache {
     if (this.deliveredMessageCache !== undefined) return this.deliveredMessageCache;
-    // Kept in memory once the directory this broker created is gone: it never creates a removed directory again.
-    const durable = this.holdsIntercomDirectory();
+    // Kept in memory once the directory this broker created is gone: it never creates a removed directory again. Kept
+    // in memory too once making the files ready outlasted its wait: the thread doing it may hold them still.
+    const durable = this.holdsIntercomDirectory() && this.storeFilesNotReady === undefined;
     if (!durable)
       console.error(
-        "Intercom broker keeps delivered messages and away asks in memory only: its Intercom directory was removed",
+        `Intercom broker keeps delivered messages and away asks in memory only: ${this.storeFilesNotReady ?? "its Intercom directory was removed"}`,
       );
     // #4751: what waits for away sessions is kept with the same lifetime as the delivered-message authority.
     try {
@@ -452,6 +455,8 @@ class IntercomBroker {
 
   /** Settles once the files the first registration opens were made ready off the event loop, however that ended. */
   private storesPrepared: Promise<void> | undefined;
+  /** Why the files were not ready in time, once making them ready outlasted its wait: they are then never opened. */
+  private storeFilesNotReady: string | undefined;
   /** Whether those files are ready (or will be opened as before): frames that need them are handled at once. */
   private storesReady = false;
   /** Frames that arrived while the files were made ready: handled in arrival order once they are. */
@@ -466,23 +471,34 @@ class IntercomBroker {
 
   /**
    * Makes the files the broker keeps for sessions ready on threads of their own, before the first registration opens
-   * them: on a busy disk, writing their schema there would hold every client's request for seconds. A file that could
-   * not be made ready is opened as before, which makes it ready or keeps its store in memory.
+   * them: on a busy disk, writing their schema there would hold every client's request for seconds. The threads write
+   * only while the Intercom directory is still the one this broker holds. A file that could not be made ready is opened
+   * as before, which makes it ready or keeps its store in memory. Once the wait for them passed, the registrations held
+   * meanwhile go on at once, with both stores in memory: a thread that has not ended may hold the files still.
    */
   private prepareStores(): Promise<void> {
     if (this.storesPrepared !== undefined) return this.storesPrepared;
-    if (this.deliveredMessageCache !== undefined || !this.holdsIntercomDirectory()) {
+    const directory = this.intercomDirectory;
+    if (this.deliveredMessageCache !== undefined || directory === undefined || !this.holdsIntercomDirectory()) {
       this.storesPrepared = Promise.resolve();
       return this.storesPrepared;
     }
-    const delayMs = storeOpenDelayMs();
-    const report = (store: string) => (error: unknown) =>
-      console.error(
-        `Intercom broker could not make its ${store} file ready off its event loop, so it opens it there: ${error instanceof Error ? error.message : String(error)}`,
-      );
+    const options = {
+      delayMs: storeOpenDelayMs(),
+      waitMs: storePreparationWaitMs(STORE_PREPARATION_WAIT_MS),
+      directory: { path: directory.path, identity: directory.identity },
+    };
+    const report = (store: string) => (error: unknown) => {
+      const why = error instanceof Error ? error.message : String(error);
+      if (error instanceof StoreFilesNotReadyInTime) {
+        this.storeFilesNotReady ??= `its ${store} file was not ready within ${options.waitMs} ms, and the thread making it ready may still hold it`;
+        return;
+      }
+      console.error(`Intercom broker could not make its ${store} file ready off its event loop, so it opens it there: ${why}`);
+    };
     this.storesPrepared = Promise.all([
-      prepareAwayAsksFile(getBrokerAwayAsksPath(), delayMs).catch(report("away-ask")),
-      prepareDeliveredMessagesFile(getBrokerDeliveredMessagesPath(), true, delayMs).catch(report("delivery-record")),
+      prepareAwayAsksFile(getBrokerAwayAsksPath(), options).catch(report("away-ask")),
+      prepareDeliveredMessagesFile(getBrokerDeliveredMessagesPath(), true, options).catch(report("delivery-record")),
     ]).then(() => undefined);
     return this.storesPrepared;
   }

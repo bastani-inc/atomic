@@ -14,7 +14,7 @@ import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { DELIVERED_MESSAGE_TTL_MS } from "../retry-policy.js";
 import { takeCommitFault } from "./crash-points.js";
-import { prepareStoreFiles } from "./store-preparation.js";
+import { prepareStoreFiles, type StorePreparationOptions } from "./store-preparation.js";
 
 export const DELIVERED_MESSAGE_MAX_ENTRIES = 10_000;
 /** Upper bound for persisted authority bytes (signatures are fixed-size HMAC digests). */
@@ -279,12 +279,12 @@ const DELIVERED_MESSAGES_SCHEMA = `
  * Makes the delivery-record file at `storagePath` ready before a cache opens it: its key and file are made, or checked,
  * as the cache makes them, then its journal mode and schema are written on a thread of its own, so the cache that then
  * opens it writes nothing to make it and never waits for the disk to sync. A pair the cache would refuse is left as it
- * is, for the cache to refuse. `delayMs`: how long a test makes it take.
+ * is, for the cache to refuse.
  */
 export async function prepareDeliveredMessagesFile(
 	storagePath: string,
 	directoryExists = false,
-	delayMs = 0,
+	options: StorePreparationOptions = {},
 ): Promise<void> {
 	if (prepareDurableAuthority(storagePath, directoryExists) === undefined) return;
 	await prepareStoreFiles(
@@ -296,7 +296,7 @@ export async function prepareDeliveredMessagesFile(
 				schema: DELIVERED_MESSAGES_SCHEMA,
 			},
 		],
-		delayMs,
+		options,
 	);
 }
 

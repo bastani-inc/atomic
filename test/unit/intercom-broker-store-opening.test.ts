@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, test, vi } from "vitest";
 import {
 	BROKER_HELD_INPUT_MAX_BYTES_ENV,
 	BROKER_STORE_OPEN_DELAY_ENV,
+	BROKER_STORE_PREPARATION_WAIT_ENV,
 } from "../../packages/intercom/broker/crash-points.js";
 import { createMessageReader, writeMessage } from "../../packages/intercom/broker/framing.js";
 import { getBrokerAwayAsksPath, getBrokerSocketPath } from "../../packages/intercom/broker/paths.js";
@@ -82,11 +84,12 @@ async function healthAnswerMs(socket: net.Socket, seen: { readonly received: Fra
 
 async function startBroker(
 	extraEnv: Record<string, string> = {},
+	agentDirName = "agent",
 ): Promise<{ root: string; agentDir: string; socketPath: string; broker: ChildProcess }> {
 	// Short root: a Unix socket path must fit in about 104 bytes.
 	const root = mkdtempSync(join(tmpdir(), "icso-"));
 	roots.push(root);
-	const agentDir = join(root, "agent");
+	const agentDir = join(root, agentDirName);
 	mkdirSync(agentDir, { recursive: true });
 	const fixture = new IntercomBrokerFixture(agentDir);
 	fixtures.push(fixture);
@@ -317,6 +320,87 @@ test(
 			});
 		first.destroy();
 		last.destroy();
+	},
+	SCENARIO_TIMEOUT_MS,
+);
+
+test(
+	"a broker whose Intercom directory is removed and made again while the first registration's files are made ready writes nothing into the new one",
+	async () => {
+		// An agent directory whose path is too long for a Unix socket in it: the broker's socket is elsewhere (as a Windows
+		// pipe always is), so the broker still serves once its Intercom directory is gone.
+		const { root, agentDir, socketPath } = await startBroker({}, `agent-${"d".repeat(96)}`);
+		const first = await connected(socketPath);
+		const firstFrames = frames(first);
+		const now = Date.now();
+		writeMessage(first, {
+			type: "register",
+			session: {
+				name: "first",
+				cwd: root,
+				model: "test/model",
+				pid: process.pid,
+				startedAt: now,
+				lastActivity: now,
+			},
+		});
+		await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+		// While the files are made ready, the directory goes, and a later broker makes it again under the same path.
+		const directory = join(agentDir, "intercom");
+		rmSync(directory, { recursive: true, force: true });
+		mkdirSync(directory);
+
+		await vi.waitFor(() => assert.ok(firstFrames.received.some((frame) => frame.type === "registered")), {
+			timeout: BROKER_WAIT_MS,
+			interval: 20,
+		});
+		assert.deepEqual(readdirSync(directory), [], "the broker wrote into a directory it did not create");
+		first.destroy();
+	},
+	SCENARIO_TIMEOUT_MS,
+);
+
+test(
+	"a registration held while a file is made ready goes on once the wait for it passed, while the thread making it ready still waits on that file",
+	async () => {
+		const preparationWaitMs = 500;
+		const { root, agentDir, socketPath } = await startBroker({
+			[BROKER_STORE_OPEN_DELAY_ENV]: "0",
+			[BROKER_STORE_PREPARATION_WAIT_ENV]: String(preparationWaitMs),
+		});
+		// Another process holds the away-ask file, so the thread's schema write waits for it, in SQLite, for 2 s.
+		const other = new DatabaseSync(getBrokerAwayAsksPath(agentDir));
+		other.exec("BEGIN EXCLUSIVE");
+		try {
+			const first = await connected(socketPath);
+			const firstFrames = frames(first);
+			const now = Date.now();
+			const registering = performance.now();
+			writeMessage(first, {
+				type: "register",
+				session: {
+					name: "first",
+					cwd: root,
+					model: "test/model",
+					pid: process.pid,
+					startedAt: now,
+					lastActivity: now,
+				},
+			});
+			await vi.waitFor(() => assert.ok(firstFrames.received.some((frame) => frame.type === "registered")), {
+				timeout: BROKER_WAIT_MS,
+				interval: 5,
+			});
+			const registeredMs = performance.now() - registering;
+			assert.ok(
+				registeredMs < preparationWaitMs + 1_000,
+				`registered ${Math.round(registeredMs)} ms after it was sent, past the ${preparationWaitMs} ms wait`,
+			);
+			first.destroy();
+		} finally {
+			other.exec("ROLLBACK");
+			other.close();
+		}
 	},
 	SCENARIO_TIMEOUT_MS,
 );

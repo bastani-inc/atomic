@@ -2,6 +2,13 @@ import { type BigIntStats, closeSync, constants, fstatSync, openSync, statSync }
 
 /** A directory as it was when it was held, told apart from one created later at the same path. */
 export interface HeldDirectory {
+	/** The directory's path. */
+	readonly path: string;
+	/**
+	 * What tells the held directory apart from one made later at its path: `dev:ino` (with `:birthtimeNs` on Windows), as
+	 * `statSync(path, { bigint: true })` gives them. A thread of its own checks the directory by it.
+	 */
+	readonly identity: string;
 	/** Whether the directory at its path is still the one held: false once it was removed, or removed and made again. */
 	held(): boolean;
 	/** Let go of it; only for a holder that ends before its process does. */
@@ -47,6 +54,8 @@ export function holdDirectory(path: string): HeldDirectory | undefined {
 		return undefined;
 	}
 	return {
+		path,
+		identity,
 		held: () => {
 			try {
 				const stats = statSync(path, { bigint: true });
