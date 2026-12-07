@@ -33,6 +33,7 @@ import { boundCacheRoot } from "./cache-root.js";
 import { SnapshotStoreError } from "./errors.js";
 import {
 	iterateSourceChunks,
+	objectStored,
 	readFileRangeVerified,
 	sha256Bytes,
 	syncDirectoryBestEffort,
@@ -529,6 +530,11 @@ export class CachedSnapshotObjectStore implements SnapshotObjectStore {
 		if (result.kind === "missing") return false;
 		if (result.kind === "used") return result.value;
 		return this.inner.getToFile(key, destPath, options);
+	}
+
+	/** Asked of the storage, never of this cache: a copy kept here says nothing about whether the storage still holds it. */
+	exists(key: string, options?: { readonly signal?: AbortSignal }): Promise<boolean> {
+		return objectStored(this.inner, key, options);
 	}
 
 	head(key: string, options?: { readonly signal?: AbortSignal }): Promise<SnapshotObjectMeta | undefined> {
