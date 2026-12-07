@@ -32,9 +32,11 @@ import {
 	prepareSnapshotBase,
 	quoteShellWord,
 	type SnapshotMountController,
+	saveSnapshot,
 	snapshotStatus,
 	WORKTREE_NOT_SET_UP,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { createMockMount } from "../helpers/snapshot-image-fixtures.js";
 import { type StandInMountHelper, startStandInMountHelper } from "../helpers/stand-in-mount-helper.js";
 
 /**
@@ -2344,6 +2346,172 @@ describe("atomic snapshots flags reach the operation they name", () => {
 			out: ["head: unsaved (chain c1, store head gen 2)"],
 			err: [],
 		});
+
+		// A worktree saved while mounted (plain built-in marker with savedWhileMounted: true) and then unmounted outside a
+		// release save prints head: unknown with both recovery commands scoped to the target worktree, chain, and caller
+		// flags, even when run from an outside folder with no configured default storage and a path with spaces/apostrophe.
+		const unmountedWs = newWorkspace("atomic-cli-head-unmounted-");
+		const targetWorktree = join(unmountedWs.root, "work tree's dir");
+		mkdirSync(targetWorktree, { recursive: true });
+		const outsideDir = join(unmountedWs.root, "outside");
+		mkdirSync(outsideDir, { recursive: true });
+		const credFile = join(outsideDir, "creds.json");
+		const baseCredFile = join(outsideDir, "base-creds.json");
+		writeFileSync(credFile, "{}\n");
+		writeFileSync(baseCredFile, "{}\n");
+		const baseStoreDir = join(unmountedWs.root, "base-store");
+		mkdirSync(baseStoreDir, { recursive: true });
+		const baseStoreUrl = pathToFileURL(baseStoreDir).toString();
+		// Configure no default storage or snapshots.on in settings or env; every setting comes from CLI flags.
+		const bareEnv = {
+			...unmountedWs.env,
+			ATOMIC_SNAPSHOTS_IMAGE_DIR: unmountedWs.imageDir,
+			ATOMIC_SNAPSHOTS_BASE_CACHE_DIR: unmountedWs.baseCacheDir,
+		};
+		const u = await initWorktree(unmountedWs, targetWorktree, "lookup");
+		writeImageBlock(u.imagePath, 4096 * 2, 0x74);
+		const saved = await saveSnapshot({
+			cwd: targetWorktree,
+			chain: "lookup",
+			snapshots: {
+				on: true,
+				storage: unmountedWs.storageUrl,
+				baseCacheDir: unmountedWs.baseCacheDir,
+				imageDir: unmountedWs.imageDir,
+				mountController: createMockMount().controller,
+			},
+			agentDir: unmountedWs.agentDir,
+			env: {},
+		});
+		assert.equal(saved.saved, true);
+		writeImageBlock(u.imagePath, 4096 * 3, 0x75);
+
+		const headArgs = [
+			"head",
+			"--worktree",
+			targetWorktree,
+			"--snapshots",
+			"--chain",
+			"lookup",
+			"--storage",
+			unmountedWs.storageUrl,
+			"--credential-file",
+			"creds.json",
+			"--base-storage",
+			baseStoreUrl,
+			"--base-credential-file",
+			"base-creds.json",
+		];
+		const expectedShared = [
+			"--snapshots",
+			"--chain",
+			"lookup",
+			"--storage",
+			unmountedWs.storageUrl,
+			"--credential-file",
+			credFile,
+			"--base-storage",
+			baseStoreUrl,
+			"--base-credential-file",
+			baseCredFile,
+		];
+		const expectedRestore = `atomic snapshots restore ${[...expectedShared, "--into", targetWorktree]
+			.map((w) => quoteShellWord(w))
+			.join(" ")}`;
+		const expectedSave = `atomic snapshots save ${[...expectedShared, "--worktree", targetWorktree]
+			.map((w) => quoteShellWord(w))
+			.join(" ")}`;
+		const expectedMessage =
+			"The worktree image was unmounted since the last save (by `umount`, detaching, a restart, or a crash), which rewrites part of it, so Atomic can't tell whether its files changed. " +
+			`Mount it again with \`${expectedRestore}\` and run \`${expectedSave}\`, which stores only what changed.`;
+
+		const unmountedText = await cli(unmountedWs, headArgs, { cwd: outsideDir, env: bareEnv });
+		assert.equal(unmountedText.code, 1);
+		assert.equal(unmountedText.err.length, 0);
+		assert.equal(unmountedText.out[0], `head: unknown (chain lookup, store head gen 1): ${expectedMessage}`);
+
+		const unmountedJson = await cli(unmountedWs, [...headArgs, "--json"], { cwd: outsideDir, env: bareEnv });
+		assert.equal(unmountedJson.code, 1);
+		const parsedUnmounted = json<{
+			saved: boolean;
+			omitted: { reason: string; message?: string }[];
+			changedPaths: string[];
+			changedCount: number;
+		}>(unmountedJson);
+		assert.equal(parsedUnmounted.saved, false);
+		assert.deepEqual(parsedUnmounted.changedPaths, []);
+		assert.equal(parsedUnmounted.changedCount, 0);
+		assert.deepEqual(parsedUnmounted.omitted, [{ reason: "unverified", message: expectedMessage }]);
+
+		// When ATOMIC_SNAPSHOTS_SETTINGS_SOURCES excludes flags, ignored CLI overrides (including sensitive-looking
+		// URLs that were never validated) must never be echoed into text or JSON recovery commands.
+		const envOnlyEnv = {
+			...bareEnv,
+			ATOMIC_SNAPSHOTS_SETTINGS_SOURCES: "env",
+			ATOMIC_SNAPSHOTS: "1",
+			ATOMIC_SNAPSHOTS_STORAGE: unmountedWs.storageUrl,
+			ATOMIC_SNAPSHOTS_CHAIN: "lookup",
+		};
+		const ignoredUrl = "https://user:topsecret@example.com/store?sig=LEAKME";
+		const ignoredBaseUrl = "https://user:basesecret@example.com/bases?sig=BASELEAK";
+		const envOnlyArgs = [
+			"head",
+			"--worktree",
+			targetWorktree,
+			"--snapshots",
+			"--storage",
+			ignoredUrl,
+			"--credential-file",
+			"creds.json",
+			"--base-storage",
+			ignoredBaseUrl,
+			"--base-credential-file",
+			"base-creds.json",
+		];
+		const envOnlyText = await cli(unmountedWs, envOnlyArgs, { cwd: outsideDir, env: envOnlyEnv });
+		assert.equal(envOnlyText.code, 1);
+		assert.equal(envOnlyText.err.length, 0);
+		const envOnlyOut = envOnlyText.out.join("\n");
+		assert.match(
+			envOnlyOut,
+			/^head: unknown \(chain lookup, store head gen 1\): The worktree image was unmounted since the last save/u,
+		);
+		for (const secret of [
+			ignoredUrl,
+			ignoredBaseUrl,
+			"topsecret",
+			"basesecret",
+			"LEAKME",
+			"BASELEAK",
+			"--storage",
+			"--base-storage",
+			"--credential-file",
+			"--base-credential-file",
+			"--snapshots",
+		]) {
+			assert.ok(!envOnlyOut.includes(secret), `text leaked ${secret}: ${envOnlyOut}`);
+		}
+		const envOnlyJson = await cli(unmountedWs, [...envOnlyArgs, "--json"], { cwd: outsideDir, env: envOnlyEnv });
+		assert.equal(envOnlyJson.code, 1);
+		const envOnlyJsonRaw = envOnlyJson.out.join("\n");
+		for (const secret of [
+			ignoredUrl,
+			ignoredBaseUrl,
+			"topsecret",
+			"basesecret",
+			"LEAKME",
+			"BASELEAK",
+			"--storage",
+			"--base-storage",
+			"--credential-file",
+			"--base-credential-file",
+			"--snapshots",
+		]) {
+			assert.ok(!envOnlyJsonRaw.includes(secret), `json leaked ${secret}: ${envOnlyJsonRaw}`);
+		}
+		const parsedEnvOnly = json<{ saved: boolean; omitted: { reason: string; message?: string }[] }>(envOnlyJson);
+		assert.equal(parsedEnvOnly.saved, false);
+		assert.equal(parsedEnvOnly.omitted[0]?.reason, "unverified");
 	});
 
 	test("head never says saved for a folder that init, restore or a save didn't set up, and exits 1 with no chain", async () => {

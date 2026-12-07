@@ -95,6 +95,13 @@ export interface WorktreeChainMarker {
 	 * so it keeps the earlier value. Absent when unknown.
 	 */
 	readonly imageGeneration?: number;
+	/**
+	 * Whether the worktree was left mounted when this marker's stamp was recorded (`true` on init, restore, and
+	 * mounted saves; `false` on a release save that detached first or an explicit unmounted image save). When `true`
+	 * and the worktree is later unmounted with a moved image stamp, `snapshotHead` reports that it can't tell whether
+	 * files changed instead of claiming the image was edited.
+	 */
+	readonly savedWhileMounted?: boolean;
 	readonly updatedAt: string;
 }
 
@@ -401,7 +408,8 @@ export async function readChainMarker(stateDir: string): Promise<WorktreeChainMa
 			SHA256_HEX_PATTERN.test(parsed.baseRawSha256) &&
 			(parsed.manifestSha256 === "" ||
 				(typeof parsed.manifestSha256 === "string" && SHA256_HEX_PATTERN.test(parsed.manifestSha256))) &&
-			typeof parsed.imagePath === "string"
+			typeof parsed.imagePath === "string" &&
+			(parsed.savedWhileMounted === undefined || typeof parsed.savedWhileMounted === "boolean")
 		) {
 			return parsed as WorktreeChainMarker;
 		}
@@ -435,7 +443,8 @@ export async function readPendingSaveMarker(stateDir: string): Promise<WorktreeC
 			typeof parsed.baseId === "string" &&
 			typeof parsed.baseRawSha256 === "string" &&
 			SHA256_HEX_PATTERN.test(parsed.baseRawSha256) &&
-			typeof parsed.imagePath === "string"
+			typeof parsed.imagePath === "string" &&
+			(parsed.savedWhileMounted === undefined || typeof parsed.savedWhileMounted === "boolean")
 		) {
 			return parsed as WorktreeChainMarker;
 		}

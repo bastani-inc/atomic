@@ -68,7 +68,7 @@ import {
 	toSnapshotError,
 	unprotectedFolderNotice,
 	unprotectedWorktreeFolder,
-	WORKTREE_NOT_SET_UP,
+	WORKTREE_UNMOUNTED_SINCE_SAVE,
 	writtenWhileDetachedNotice,
 } from "../core/snapshots/index.js";
 import { MEMORY_SNAPSHOT_ID_PATTERN } from "../core/snapshots/memory-image.js";
@@ -2656,8 +2656,60 @@ async function runSnapshotsSubcommand(
 			return 1;
 		}
 		const unverified = report.saved ? undefined : report.omitted.find((omission) => omission.reason === "unverified");
+		const cliAllowed = allowedSources === undefined || allowedSources.has("cli");
+		const validatedCliStorage = (
+			raw: string | undefined,
+			field: "snapshots.storage" | "snapshots.baseStorage",
+		): string | undefined => {
+			if (!cliAllowed || raw === undefined) return undefined;
+			try {
+				return parseSnapshotStorageUrl(raw, "cli", field).canonicalUrl;
+			} catch {
+				return undefined;
+			}
+		};
+		let cliUnmountedMessage: string | undefined;
+		if (!report.saved && unverified?.message === WORKTREE_UNMOUNTED_SINCE_SAVE) {
+			const worktree = resolve(context.cwd);
+			const activeStorage = validatedCliStorage(storageOverride, "snapshots.storage");
+			const activeBaseStorage = validatedCliStorage(baseStorageOverride, "snapshots.baseStorage");
+			const sharedFlags = [
+				...(cliAllowed && onOverride === true ? ["--snapshots"] : []),
+				"--chain",
+				report.chain,
+				...(activeStorage !== undefined ? ["--storage", activeStorage] : []),
+				...(cliAllowed && credFileOverride !== undefined
+					? ["--credential-file", resolveSnapshotLocalPath(credFileOverride, ranIn)]
+					: []),
+				...(activeBaseStorage !== undefined ? ["--base-storage", activeBaseStorage] : []),
+				...(cliAllowed && baseCredFileOverride !== undefined
+					? ["--base-credential-file", resolveSnapshotLocalPath(baseCredFileOverride, ranIn)]
+					: []),
+			];
+			const rawRestore = `${APP_NAME} snapshots restore ${[...sharedFlags, "--into", worktree]
+				.map((word) => quoteShellWord(word))
+				.join(" ")}`;
+			const resolvedRanIn = resolve(ranIn);
+			const insideWorktree = resolvedRanIn === worktree || resolvedRanIn.startsWith(`${worktree}${sep}`);
+			const restoreCmd = insideWorktree ? commandInFolder(dirname(worktree), rawRestore) : rawRestore;
+			const saveCmd = `${APP_NAME} snapshots save ${[...sharedFlags, "--worktree", worktree]
+				.map((word) => quoteShellWord(word))
+				.join(" ")}`;
+			cliUnmountedMessage =
+				"The worktree image was unmounted since the last save (by `umount`, detaching, a restart, or a crash), which rewrites part of it, so Atomic can't tell whether its files changed. " +
+				`Mount it again with \`${restoreCmd}\` and run \`${saveCmd}\`, which stores only what changed.`;
+		}
+		const cliReport =
+			!report.saved && cliUnmountedMessage !== undefined
+				? {
+						...report,
+						omitted: report.omitted.map((omission) =>
+							omission === unverified ? { ...omission, message: cliUnmountedMessage } : omission,
+						),
+					}
+				: report;
 		if (asJson) {
-			out(cliJson(report));
+			out(cliJson(cliReport));
 		} else if (report.saved && report.snapshotId === null) {
 			out(
 				`head: nothing saved yet (chain ${report.chain}), and nothing to save: this worktree still holds base ${report.baseId ?? "its base"} as \`${APP_NAME} snapshots init\` set it up.`,
@@ -2669,9 +2721,11 @@ async function runSnapshotsSubcommand(
 		} else if (unverified !== undefined && report.error === undefined) {
 			const stored = report.head ? `store head gen ${report.head.generation}` : "nothing saved yet";
 			const why =
-				unverified.message === WORKTREE_NOT_SET_UP
-					? WORKTREE_NOT_SET_UP
-					: "Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed. Save it to be sure.";
+				cliUnmountedMessage ??
+				(unverified.message === undefined ||
+				unverified.message.startsWith("Atomic keeps no record of the files in a mount helper's slot")
+					? "Atomic keeps no record of the files in a mount helper's slot, so it can't tell whether this worktree changed. Save it to be sure."
+					: unverified.message);
 			out(`head: unknown (chain ${report.chain}, ${stored}): ${why}`);
 		} else if (report.snapshotId === null && report.head === undefined && report.error === undefined) {
 			out(
