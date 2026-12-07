@@ -157,6 +157,30 @@ function textOf(entry: SessionEntry): string {
 	return typeof message.content === "string" ? message.content : message.content.map((block) => block.text).join("");
 }
 
+/** Waits until a connection in `scope`'s database is blocked waiting for shared advisory lock `gateKey`. */
+async function waitForAdvisoryGateWaiter(scope: PostgresScope, gateKey: number): Promise<void> {
+	await vi.waitFor(
+		async () => {
+			const probe = rawClient(scope);
+			await probe.connect();
+			try {
+				const { rows } = await probe.query<{ waiting: string }>(
+					`SELECT count(*)::text AS waiting FROM pg_locks
+					 WHERE locktype = 'advisory'
+					   AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+					   AND classid = 0 AND objid = $1
+					   AND NOT granted AND mode = 'ShareLock'`,
+					[gateKey],
+				);
+				assert.ok(Number(rows[0]?.waiting ?? 0) >= 1);
+			} finally {
+				await probe.end();
+			}
+		},
+		{ timeout: 10_000, interval: 50 },
+	);
+}
+
 /** Whether `promise` settles within `ms`. */
 async function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -624,22 +648,7 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 				const trimDb = await scope.open();
 				const trim = toolOutputTrimStep(90).run({ database: trimDb, prefix: "" });
 				// Wait until the trim transaction actually reaches the UPDATE trigger (holding its row + open locks).
-				await vi.waitFor(
-					async () => {
-						const probe = rawClient(scope);
-						await probe.connect();
-						try {
-							const { rows } = await probe.query<{ waiting: string }>(
-								`SELECT count(*)::text AS waiting FROM pg_locks
-								 WHERE locktype = 'advisory' AND NOT granted AND mode = 'ShareLock'`,
-							);
-							assert.ok(Number(rows[0]?.waiting ?? 0) >= 1);
-						} finally {
-							await probe.end();
-						}
-					},
-					{ timeout: 10_000, interval: 50 },
-				);
+				await waitForAdvisoryGateWaiter(scope, gateKey);
 
 				// While trim holds locks on `trimmed`:
 				// 1. Writing to `unrelated` completes immediately (trim does NOT take the whole-database lock).
@@ -878,22 +887,7 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 
 				const trimDb = await scope.open();
 				const trim = toolOutputTrimStep(90).run({ database: trimDb, prefix: "" });
-				await vi.waitFor(
-					async () => {
-						const probe = rawClient(scope);
-						await probe.connect();
-						try {
-							const { rows } = await probe.query<{ waiting: string }>(
-								`SELECT count(*)::text AS waiting FROM pg_locks
-								 WHERE locktype = 'advisory' AND NOT granted AND mode = 'ShareLock'`,
-							);
-							assert.ok(Number(rows[0]?.waiting ?? 0) >= 1);
-						} finally {
-							await probe.end();
-						}
-					},
-					{ timeout: 10_000, interval: 50 },
-				);
+				await waitForAdvisoryGateWaiter(scope, gateKey);
 
 				// Both direct SessionManager.open on the trimmed session and on its sharing fork must wait for the trim
 				// batch to commit rather than loading pre-trim entries while the batch mutates them.
@@ -1154,22 +1148,7 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 				const trimDb = await scope.open();
 				const trim = toolOutputTrimStep(90).run({ database: trimDb, prefix: "" });
 				trim.catch(() => {});
-				await vi.waitFor(
-					async () => {
-						const probe = rawClient(scope);
-						await probe.connect();
-						try {
-							const { rows } = await probe.query<{ waiting: string }>(
-								`SELECT count(*)::text AS waiting FROM pg_locks
-								 WHERE locktype = 'advisory' AND NOT granted AND mode = 'ShareLock'`,
-							);
-							assert.ok(Number(rows[0]?.waiting ?? 0) >= 1);
-						} finally {
-							await probe.end();
-						}
-					},
-					{ timeout: 10_000, interval: 50 },
-				);
+				await waitForAdvisoryGateWaiter(scope, gateKey);
 
 				// Ordinary marker writes on unrelated sessions are not blocked by ROW EXCLUSIVE on session_open.
 				assert.equal(
@@ -1428,22 +1407,7 @@ describe.skipIf(postgresSkipReason !== undefined)("atomic storage cleanup --trim
 				await control.query(`SELECT pg_catalog.pg_advisory_xact_lock(${gateKey})`);
 
 				const running = cleanup(named, ["--trim-tool-output", "90", "--yes", "--json"]);
-				await vi.waitFor(
-					async () => {
-						const probe = rawClient(scope);
-						await probe.connect();
-						try {
-							const { rows } = await probe.query<{ waiting: string }>(
-								`SELECT count(*)::text AS waiting FROM pg_locks
-								 WHERE locktype = 'advisory' AND NOT granted AND mode = 'ShareLock'`,
-							);
-							assert.ok(Number(rows[0]?.waiting ?? 0) >= 1);
-						} finally {
-							await probe.end();
-						}
-					},
-					{ timeout: 10_000, interval: 50 },
-				);
+				await waitForAdvisoryGateWaiter(scope, gateKey);
 
 				// While `a-first` is mid-update, an older build opens an unrelated session and commits.
 				await lateOld.query(
