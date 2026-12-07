@@ -102,6 +102,16 @@ pub struct OutputRef {
 }
 #[napi(object)]
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpoolProvenance {
+	#[napi(ts_type = "string")]
+	pub spool_file: JsString,
+	#[napi(ts_type = "string")]
+	pub spool_dev: JsString,
+	#[napi(ts_type = "string")]
+	pub spool_ino: JsString,
+}
+#[napi(object)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndedProcesses {
 	pub count: u32,
 	#[napi(ts_type = "string[]")]

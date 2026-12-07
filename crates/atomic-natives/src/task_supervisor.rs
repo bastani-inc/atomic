@@ -443,6 +443,15 @@ impl NapiTaskSupervisor {
 	pub fn task_process_group(&self, env: Env, task: &TaskLease) -> DoorValue<Option<i32>> {
 		DoorValue(self.check(&env, "UnknownTask").and_then(|()| self.actor.process_group(task)))
 	}
+	/// Read-only identity of a Unix background command's own open output spool file.
+	#[napi(ts_return_type = "{ok:true,value:SpoolProvenance|null}|{ok:false,error:TaskFailure}")]
+	pub fn task_spool_provenance(
+		&self,
+		env: Env,
+		task: &TaskLease,
+	) -> DoorValue<Option<SpoolProvenance>> {
+		DoorValue(self.check(&env, "UnknownTask").and_then(|()| self.actor.spool_provenance(task)))
+	}
 	/// Read the retained terminal receipt without registering an observation or replaying execution.
 	#[napi(ts_return_type = "{ok:true,value:SettlementReceipt}|{ok:false,error:TaskFailure}")]
 	pub fn task_settlement(&self, env: Env, task: &TaskLease) -> DoorValue<SettlementReceipt> {

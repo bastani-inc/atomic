@@ -6,6 +6,9 @@ export const RESTORED_COMPLETION_MAX_DETAILED = 10;
 /** Maximum age (24 hours) for individual completion summaries on resume; older ones roll into the summary count. */
 export const RESTORED_COMPLETION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
+/** Up to this many omitted completion IDs are listed explicitly on the summary card; larger backlogs use watermark + exclusions. */
+export const RESTORED_SUMMARY_EXACT_OMITTED_LIMIT = 512;
+
 /** One pending completion intent candidate from session history, tagged with its append sequence. */
 export interface RestoredCompletionCandidate {
 	readonly seq: number;
@@ -13,6 +16,12 @@ export interface RestoredCompletionCandidate {
 	readonly envelope: TaskCompletionEnvelope;
 	/** Optional entry timestamp (ms since epoch) used only for the age cutoff, never for ordering. */
 	readonly entryTimestampMs?: number;
+}
+
+/** One earlier large-backlog summary card's covered sequence prefix minus intents excluded when that summary ran. */
+export interface OmittedCompletionRange {
+	readonly throughSeq: number;
+	readonly excludedIds: ReadonlySet<string>;
 }
 
 export interface SelectRestoredCompletionsInput {
@@ -26,8 +35,8 @@ export interface SelectRestoredCompletionsInput {
 	readonly returnedByToolIds: ReadonlySet<string>;
 	/** Interrupted-by-restart fallback IDs already superseded by the command's own completion intent. */
 	readonly replacedIds: ReadonlySet<string>;
-	/** Highest sequence already covered by an earlier resume summary's omitted range, if any. */
-	readonly omittedThroughSeq?: number;
+	/** Sequence ranges already covered by earlier large-backlog resume summaries, each with its own excluded IDs. */
+	readonly omittedRanges?: readonly OmittedCompletionRange[];
 	readonly maxDetailed?: number;
 	readonly maxAgeMs?: number;
 	readonly nowMs: number;
@@ -102,7 +111,10 @@ export function selectRestoredCompletions(input: SelectRestoredCompletionsInput)
 			input.alreadyShownIds.has(candidate.completionId) ||
 			input.returnedByToolIds.has(candidate.completionId) ||
 			input.replacedIds.has(candidate.completionId) ||
-			(input.omittedThroughSeq !== undefined && candidate.seq <= input.omittedThroughSeq)
+			(input.omittedRanges?.some(
+				(range) => candidate.seq <= range.throughSeq && !range.excludedIds.has(candidate.completionId),
+			) ??
+				false)
 		) {
 			silentAckIds.push(candidate.completionId);
 			continue;

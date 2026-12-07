@@ -3,7 +3,6 @@ import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { createModuleRequire } from "../../utils/module-require.js";
 import { getShellConfigAsync, getShellEnvAsync, type ShellConfig } from "../../utils/shell.ts";
 import { withoutAtomicCredentials } from "../shell-environment-policy.ts";
-import { RETURNED_SETTLEMENTS } from "../tasks/agent-adapter.js";
 import type { EndedProcesses, OperationId, TaskId, WaitOutcome, WaitPolicy } from "../tasks/contracts.js";
 import type { CommandLaunchOrigin, OwnerLease, TaskLease, TaskSupervisor, WaitLease } from "../tasks/supervisor.js";
 import { withEndedProcessesNote } from "./ended-processes-note.ts";
@@ -193,9 +192,8 @@ export async function waitForSupervisedCommand(
 		const queued = observed.value.kind === "yielded" ? context.supervisor.commandSlotPlace(task) : undefined;
 		// A command its timeout stopped did not finish: the wait that sees it reports an error (#4639).
 		const timedOut = terminal?.kind === "cancelled" && terminal.cause === "execution-timeout";
-		return {
+		const toolResult = {
 			...(timedOut ? { isError: true } : {}),
-			...(observed.value.kind === "settled" ? { [RETURNED_SETTLEMENTS]: [id] } : {}),
 			content: [
 				{
 					type: "text" as const,
@@ -221,6 +219,10 @@ export async function waitForSupervisedCommand(
 					: {}),
 			},
 		};
+		if (observed.value.kind === "settled") {
+			Object.assign(toolResult, { [Symbol.for("atomic.tool-result.returned-settlements.v1")]: [id] });
+		}
+		return toolResult;
 	} finally {
 		signal?.removeEventListener("abort", abort);
 		await output.closeTempFile();

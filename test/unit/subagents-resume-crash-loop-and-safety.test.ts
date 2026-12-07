@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { agentWakeDispatcher } from "@bastani/atomic";
+import { agentWakeDispatcher, createEventBus, type ExtensionAPI, type ExtensionContext } from "@bastani/atomic";
 import { test } from "vitest";
 import { SESSION_LIFECYCLE_ENTRY_TYPE } from "../../packages/coding-agent/src/core/session-crash-loop.ts";
 import { SessionManager } from "../../packages/coding-agent/src/core/session-manager.js";
 import { MemorySessionStore } from "../../packages/coding-agent/src/core/storage/session/memory-session-store.js";
+import registerSubagentsExtension from "../../packages/subagents/src/extension/index.js";
+import { SUBAGENT_ENDED_CHILD_WAKE_EVENT } from "../../packages/subagents/src/runs/foreground/ended-child-wakes.js";
+import { SUBAGENT_RELEASED_CHILD_WAKE_EVENT } from "../../packages/subagents/src/runs/foreground/released-child-wakes.js";
 import {
 	interruptedStillRunningResult,
 	reportInterruptedStillRunningCalls,
@@ -260,6 +263,117 @@ test("automatic restore refuses path-only records and pauses queued-unstarted re
 		assert.equal(latestQueued?.state, "terminal");
 		assert.equal(latestQueued?.terminalStatus, "paused");
 		assert.ok(latestQueued?.launch, "launch metadata preserved for explicit user resume");
+	} finally {
+		await resumedHost.close("session-close");
+		removeTempDirectory(cwd);
+	}
+});
+
+test("live wake events arriving during session_start before durable recovery-start commits block on the startup gate and fail closed on write failure or reload", async () => {
+	const cwd = makeTempDirectory("subagent-live-wake-gate-");
+	const resumedHost = taskHost("parent-live-wake-gate");
+	try {
+		const parent = parentSession(cwd);
+		const ownerId = parent.sessionManager.getSessionId();
+		await launchInterruptedChild(cwd, parent, "livewake");
+		await launchInterruptedChild(cwd, parent, "endedwake");
+		const records = readSubagentChildRecords(parent.sessionManager.getEntries(), ownerId);
+		const running = records.get("livewake:0")!;
+		const endedChild = records.get("endedwake:0")!;
+		// Record one child as released and one as ended from an earlier process so both live wake routes target them.
+		await parent.sessionManager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, {
+			...running,
+			state: "terminal",
+			terminalStatus: SUBAGENT_CHILD_RELEASED_STATUS,
+			ownerGeneration: "earlier-generation",
+			waitingOn: [
+				{
+					toolCallId: "ask-1",
+					toolName: "intercom",
+					replyWait: { questionId: "q-1", deadline: Date.now() + 60_000, from: "peer" },
+				},
+			],
+		} satisfies SubagentChildRecord);
+		await parent.sessionManager.appendCustomEntry(SUBAGENT_CHILD_RECORD_TYPE, {
+			...endedChild,
+			state: "terminal",
+			terminalStatus: "ok",
+			ownerGeneration: "earlier-generation",
+		} satisfies SubagentChildRecord);
+
+		// Gate the durable recovery-start write so it stays pending while live wakes fire after commit.
+		const writeGate = Promise.withResolvers<void>();
+		let lifecycleWrites = 0;
+		const origAppendCustom = parent.sessionManager.appendCustomEntry.bind(parent.sessionManager);
+		parent.sessionManager.appendCustomEntry = async (customType, data) => {
+			if (customType === SESSION_LIFECYCLE_ENTRY_TYPE) {
+				lifecycleWrites += 1;
+				await writeGate.promise;
+				throw new Error("simulated durable write failure");
+			}
+			return origAppendCustom(customType, data);
+		};
+
+		const events = createEventBus();
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown> | unknown>();
+		const atomic = {
+			registerTool: () => {},
+			registerCommand: () => {},
+			registerMessageRenderer: () => {},
+			sendMessage: () => {},
+			appendEntry: async (customType: string, data: unknown) =>
+				void (await parent.sessionManager.appendCustomEntry(customType, data)),
+			on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown> | unknown) =>
+				handlers.set(event, handler),
+			events,
+			getSessionName: () => "parent-session",
+		} as unknown as ExtensionAPI;
+
+		registerSubagentsExtension(atomic);
+		const onSessionStart = handlers.get("session_start");
+		assert.ok(onSessionStart, "session_start handler registered");
+
+		const ctx = parent.ctx(resumedHost);
+		const startPromise = Promise.resolve(onSessionStart({ type: "session_start", reason: "resume" }, ctx));
+
+		// Yield one macrotask so commit binds live wake routes while durable recovery-start is still awaiting writeGate.
+		await new Promise((resolve) => setTimeout(resolve, 25));
+		assert.equal(lifecycleWrites, 1, "durable start write is in flight");
+
+		// Fire BOTH a released-child wake and an ended-child broker wake while the durable write is still pending.
+		events.emit(SUBAGENT_RELEASED_CHILD_WAKE_EVENT, { childName: running.intercomTarget! });
+		const endedAnswer = Promise.withResolvers<{ accepted: boolean; reason?: string }>();
+		events.emit(SUBAGENT_ENDED_CHILD_WAKE_EVENT, {
+			childName: endedChild.intercomTarget!,
+			from: { id: "peer-1", name: "peer" },
+			answer: (accepted: boolean, reason?: string) => endedAnswer.resolve({ accepted, reason }),
+		});
+
+		// Neither wake may answer or relaunch before writeGate settles.
+		let endedSettledEarly = false;
+		void endedAnswer.promise.then(() => {
+			endedSettledEarly = true;
+		});
+		await new Promise((resolve) => setTimeout(resolve, 30));
+		assert.equal(endedSettledEarly, false, "ended-child wake stays blocked while startup gate is pending");
+
+		// Now fail the durable write -> gate fails closed (tripped=true) -> both wakes refuse cleanly.
+		writeGate.resolve();
+		await startPromise;
+		const endedResult = await endedAnswer.promise;
+		assert.equal(endedResult.accepted, false, "ended-child wake refused after fail-closed startup gate");
+		assert.match(endedResult.reason ?? "", /paused · awaiting resume/);
+
+		// A subsequent reload (non-open event) must retain the tripped refusal and NOT re-trigger automatic wakes.
+		await onSessionStart({ type: "session_start", reason: "reload" }, ctx);
+		const afterReloadAnswer = Promise.withResolvers<{ accepted: boolean; reason?: string }>();
+		events.emit(SUBAGENT_ENDED_CHILD_WAKE_EVENT, {
+			childName: endedChild.intercomTarget!,
+			from: { id: "peer-2", name: "peer2" },
+			answer: (accepted: boolean, reason?: string) => afterReloadAnswer.resolve({ accepted, reason }),
+		});
+		const reloadResult = await afterReloadAnswer.promise;
+		assert.equal(reloadResult.accepted, false, "reload retains fail-closed crash-loop refusal");
 	} finally {
 		await resumedHost.close("session-close");
 		removeTempDirectory(cwd);

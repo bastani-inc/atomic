@@ -174,12 +174,15 @@ export function formatBatchedRestoredCompletionMessage(options: {
 	readonly ownSessionId: string;
 	readonly detailed: readonly PreparedRestoredSummaryItem[];
 	readonly omittedCount: number;
+	readonly omittedIds?: readonly string[];
 	readonly omittedThroughSeq: number | undefined;
+	readonly omittedExcludedIds?: readonly string[];
+	readonly lastCoveredSeq?: number;
 }): TaskCompletionMessage {
-	const { ownSessionId, detailed, omittedCount, omittedThroughSeq } = options;
+	const { ownSessionId, detailed, omittedCount, omittedIds, omittedThroughSeq, omittedExcludedIds } = options;
 	const total = detailed.length + omittedCount;
 	const maxDetailedSeq = detailed.length > 0 ? detailed[detailed.length - 1]!.candidate.seq : 0;
-	const lastCoveredSeq = Math.max(maxDetailedSeq, omittedThroughSeq ?? 0);
+	const lastCoveredSeq = Math.max(maxDetailedSeq, omittedThroughSeq ?? 0, options.lastCoveredSeq ?? 0);
 	const batchKey = restoredBatchCompletionKey(ownSessionId, lastCoveredSeq);
 	const completionIds = detailed.map((item) => item.candidate.completionId);
 
@@ -224,7 +227,11 @@ export function formatBatchedRestoredCompletionMessage(options: {
 		details: {
 			completionId: batchKey,
 			completionIds,
-			...(omittedThroughSeq === undefined ? {} : { omittedThroughSeq }),
+			...(omittedIds !== undefined && omittedIds.length > 0 ? { omittedIds: [...omittedIds] } : {}),
+			...(omittedIds === undefined && omittedThroughSeq !== undefined ? { omittedThroughSeq } : {}),
+			...(omittedIds === undefined && omittedExcludedIds !== undefined && omittedExcludedIds.length > 0
+				? { omittedExcludedIds: [...omittedExcludedIds] }
+				: {}),
 			recipientSessionId: ownSessionId,
 			omittedCount,
 			notification,

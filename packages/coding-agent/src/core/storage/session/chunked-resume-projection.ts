@@ -77,6 +77,8 @@ const customFields: Fields = {
 	"workflow-stage-parked-tasks": { tasks: "tasks" },
 	"task-completion-intent": { completionId: true, ownerId: true, taskId: true },
 	"task-completion-ack": { completionId: true },
+	"atomic.returned-completions": { sessionId: true, completionIds: true },
+	"atomic.session-lifecycle": { sessionId: true, token: true, event: "short", attemptKind: "short" },
 };
 
 function field(fields: Fields, key: string): Shape | undefined {
@@ -327,6 +329,16 @@ function* project(
 				protectedReconciliationOf: true,
 				...(customType === "subagent-slash-result" ? { requestId: true } : {}),
 				...(customType === "intercom_message" ? { message: protocolMessage, historyOnly: true } : {}),
+				...(customType === "task-completion"
+					? {
+							completionId: true,
+							completionIds: true,
+							omittedIds: true,
+							omittedThroughSeq: "number",
+							omittedExcludedIds: true,
+							recipientSessionId: true,
+						}
+					: {}),
 			};
 			break;
 		case "thinking_level_change":
@@ -926,6 +938,8 @@ export async function chunkedResumeProjection(
 		for (const [field, v] of Object.entries(source)) {
 			if (!Object.hasOwn(projected, field)) continue;
 			if (key === "data" && ["version", "index", "timestamp", "ts"].includes(field))
+				projected[field] = typeof v === "number" ? v : null;
+			else if (key === "details" && field === "omittedThroughSeq")
 				projected[field] = typeof v === "number" ? v : null;
 			else if (key === "data" && ["queries", "urls"].includes(field))
 				projected[field] = Array.isArray(v) ? "[]" : null;

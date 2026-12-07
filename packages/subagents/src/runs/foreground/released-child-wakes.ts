@@ -11,7 +11,7 @@ import {
 } from "@bastani/atomic";
 import { type IntercomEventBus, resolveTopLevelParallelRunningCapacity } from "../../shared/types.js";
 import { deliverLocalCompletionNotification } from "./completion-notification.js";
-import { isSessionCrashLoopTripped } from "./crash-loop-guard.js";
+import { awaitAutomaticRecoveryGuard, isSessionCrashLoopTripped } from "./crash-loop-guard.js";
 import { bindEndedChildWakes } from "./ended-child-wakes.js";
 import { isReleasedChildError, ReleasedChildError } from "./released-child-errors.js";
 import { type HoldNoticeEpisode, holdNoticeEpisode } from "./released-child-receipts.js";
@@ -42,6 +42,7 @@ import {
 	holdToolResultsInRecord,
 	isRelaunchableChildRecord,
 	reportInterruptedStillRunningCalls,
+	SUBAGENT_OWNER_GENERATION,
 	SUBAGENT_RELEASED_WAKE_PROMPT,
 	subagentWakeKey,
 	subagentWakeNamespace,
@@ -263,6 +264,12 @@ export function bindReleasedChildWakes(
 				if (unsaved.length > 0) await holdResults(record, unsaved);
 				heldForWake(decision.toolResults);
 				if (refuseRelaunch(record)() !== undefined) return;
+				const { tripped } = await awaitAutomaticRecoveryGuard(
+					ctx.sessionManager,
+					deps.pi,
+					record.ownerGeneration !== SUBAGENT_OWNER_GENERATION,
+				);
+				if (tripped) return;
 				// #5551: only a released child is reserved; one that ended on its own and is woken for a late result is not.
 				const reservation = releasedChildReservation(record);
 				if (reservation?.wake === true)
@@ -291,6 +298,21 @@ export function bindReleasedChildWakes(
 				heldForWake(toolResults);
 			},
 			resume: async (record, request, onAdmitted) => {
+				if (request.explicitUserResume !== true) {
+					const { tripped } = await awaitAutomaticRecoveryGuard(
+						ctx.sessionManager,
+						deps.pi,
+						request.reason === "session-restore" || record.ownerGeneration !== SUBAGENT_OWNER_GENERATION,
+					);
+					if (tripped) {
+						return {
+							kind: "crash-loop-paused",
+							childId: record.childId,
+							record,
+							pauseReason: "crash-loop",
+						};
+					}
+				}
 				// Held first, as a wake holds them: a stop before the resumed run saves them leaves them for its resume (#5012).
 				if (request.toolResults?.length) {
 					await holdResults(record, request.toolResults);

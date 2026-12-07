@@ -85,7 +85,9 @@ describe("selectRestoredCompletions", () => {
 										alreadyShownIds: alreadyShown ? new Set([id]) : new Set(),
 										returnedByToolIds: returnedByTool ? new Set([id]) : new Set(),
 										replacedIds: replaced ? new Set([id]) : new Set(),
-										...(coveredByOmittedSeq ? { omittedThroughSeq: 10 } : {}),
+										...(coveredByOmittedSeq
+											? { omittedRanges: [{ throughSeq: 10, excludedIds: new Set<string>() }] }
+											: {}),
 										nowMs,
 									});
 

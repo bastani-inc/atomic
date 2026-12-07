@@ -31,7 +31,12 @@ import {
 	SUBAGENT_ATTEMPT_NOTICE_TYPE,
 	type SubagentAttemptEvent,
 } from "../runs/foreground/attempt-notice.js";
-import { beginSubagentRecoveryLifecycle, hasSubagentRecoveryWork } from "../runs/foreground/crash-loop-guard.js";
+import {
+	armSubagentStartupRecoveryGate,
+	beginSubagentRecoveryLifecycle,
+	hasSubagentRecoveryWork,
+	isSessionCrashLoopTripped,
+} from "../runs/foreground/crash-loop-guard.js";
 import { answerFinishedAskRequests, answerIntercomChildrenRequests } from "../runs/foreground/intercom-children.js";
 import {
 	renderLateToolResultNotice,
@@ -515,58 +520,72 @@ export default function registerSubagentExtension(atomic: ExtensionAPI): void {
 			if (!isSubagentChildSession(ctx) && ctx.isPresentationOnly !== true) {
 				let startWakes: ((crashLoopTripped?: boolean) => void) | undefined;
 				let ownerWriter: ReturnType<typeof subagentChildOwnerWriter> | undefined;
-				const committed = publishExtensionContextEffect(
-					ctx,
-					() => {
-						unbindChildOwner?.();
-						unbindChildOwner = bindSubagentChildOwner(atomic, ctx);
-						stopReleasedChildWakes = bindReleasedChildWakes(
-							executorDeps,
-							ctx,
-							atomic.events,
-							undefined,
-							(start) => {
-								startWakes = start;
+				let crashLoopTripped = isSessionCrashLoopTripped(ctx.sessionManager);
+				let gateResolved = false;
+				// Install the startup barrier synchronously BEFORE commit binds live wake routes so no incoming
+				// wake callback can reach automatic dispatch before the durable recovery-start write settles.
+				const releaseStartupGate = opened ? armSubagentStartupRecoveryGate(ctx.sessionManager) : undefined;
+				try {
+					const committed = publishExtensionContextEffect(
+						ctx,
+						() => {
+							unbindChildOwner?.();
+							unbindChildOwner = bindSubagentChildOwner(atomic, ctx);
+							stopReleasedChildWakes = bindReleasedChildWakes(
+								executorDeps,
+								ctx,
+								atomic.events,
+								undefined,
+								(start) => {
+									startWakes = start;
+								},
+							);
+						},
+						"commit",
+					);
+					const started = publishExtensionContextEffect(ctx, () => {
+						ownerWriter = subagentChildOwnerWriter(atomic, ctx.sessionManager);
+						void saveUnsavedSubagentChildRecords(ownerWriter, subagentChildOwner(ctx).sessionId);
+						// A finished child continues from its chat: the message the reader sends resumes it in its own session.
+						taskResumer?.dispose();
+						taskResumer = bindSubagentTaskResumer(executorDeps, ctx);
+					});
+					await Promise.all([committed, started]);
+					if (!lifecycle.isCurrent()) return;
+					const writer = ownerWriter ?? subagentChildOwnerWriter(atomic, ctx.sessionManager);
+					if (opened) {
+						const hasRecoveryWork = hasSubagentRecoveryWork(
+							ctx.sessionManager.getEntries(),
+							subagentChildOwner(ctx).sessionId,
+							{
+								includeAwaitingResume: !event.engineRestart && (config.resumeInFlight ?? "never") !== "never",
+								currentOwnerGeneration: SUBAGENT_OWNER_GENERATION,
 							},
 						);
-					},
-					"commit",
-				);
-				const started = publishExtensionContextEffect(ctx, () => {
-					ownerWriter = subagentChildOwnerWriter(atomic, ctx.sessionManager);
-					void saveUnsavedSubagentChildRecords(ownerWriter, subagentChildOwner(ctx).sessionId);
-					// A finished child continues from its chat: the message the reader sends resumes it in its own session.
-					taskResumer?.dispose();
-					taskResumer = bindSubagentTaskResumer(executorDeps, ctx);
-				});
-				await Promise.all([committed, started]);
-				if (!lifecycle.isCurrent()) return;
-				const writer = ownerWriter ?? subagentChildOwnerWriter(atomic, ctx.sessionManager);
-				let crashLoopTripped = false;
-				if (opened) {
-					const hasRecoveryWork = hasSubagentRecoveryWork(
-						ctx.sessionManager.getEntries(),
-						subagentChildOwner(ctx).sessionId,
-						{
-							includeAwaitingResume: !event.engineRestart && (config.resumeInFlight ?? "never") !== "never",
-							currentOwnerGeneration: SUBAGENT_OWNER_GENERATION,
-						},
-					);
-					// Persist and await the durable recovery-start entry BEFORE any automatic wake, hold, or resume.
-					const decision = await beginSubagentRecoveryLifecycle(ctx.sessionManager, writer, { hasRecoveryWork });
-					crashLoopTripped = decision.tripped;
-					if (!lifecycle.isCurrent()) return;
+						// Persist and await the durable recovery-start entry BEFORE any automatic wake, hold, or resume.
+						const decision = await beginSubagentRecoveryLifecycle(ctx.sessionManager, writer, {
+							hasRecoveryWork,
+						});
+						crashLoopTripped = decision.tripped;
+						gateResolved = true;
+						releaseStartupGate?.({ tripped: crashLoopTripped });
+						if (!lifecycle.isCurrent()) return;
+					}
+					startWakes?.(crashLoopTripped);
+					if (opened && !crashLoopTripped)
+						void holdRunningSubagentChildren(atomic.events, ctx).catch(() => undefined);
+					if (opened && !event.engineRestart && !crashLoopTripped)
+						void resumeAwaitingSubagentChildren(
+							executorDeps,
+							ctx,
+							config.resumeInFlight ?? "never",
+							lifecycle.isCurrent,
+						);
+				} finally {
+					if (releaseStartupGate !== undefined && !gateResolved) {
+						releaseStartupGate({ tripped: true });
+					}
 				}
-				startWakes?.(crashLoopTripped);
-				if (opened && !crashLoopTripped)
-					void holdRunningSubagentChildren(atomic.events, ctx).catch(() => undefined);
-				if (opened && !event.engineRestart && !crashLoopTripped)
-					void resumeAwaitingSubagentChildren(
-						executorDeps,
-						ctx,
-						config.resumeInFlight ?? "never",
-						lifecycle.isCurrent,
-					);
 			}
 		});
 		atomic.on("session_recovery_restore", async (_event, ctx) => {

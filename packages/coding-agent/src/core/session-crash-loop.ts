@@ -43,6 +43,7 @@ export interface SessionCrashLoopState {
 	readonly token: string;
 	startRecorded: boolean;
 	startPromise?: Promise<{ readonly tripped: boolean }>;
+	startupGate?: Promise<{ readonly tripped: boolean }>;
 	cleanClosed: boolean;
 	healthyTimer?: LongTimeout;
 }

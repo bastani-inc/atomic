@@ -580,11 +580,12 @@ class ResumeProtocols {
 		this.latest.delete(`pending:${key}`);
 		this.pending.delete(key);
 	}
-	private completion(entry: SessionEntry, seq: number, data: Record<string, unknown>): void {
+	private completion(entry: SessionEntry, seq: number, data: Record<string, unknown>, branchActive: boolean): void {
 		if (entry.type !== "custom") return;
 		if (entry.customType === RETURNED_COMPLETIONS_TYPE && Array.isArray(data.completionIds)) {
 			for (const id of data.completionIds) {
 				if (typeof id !== "string") continue;
+				if (branchActive && id.length > 0) this.admissions.add(id);
 				this.intents.delete(id);
 				this.settle(`notice:${id}`);
 			}
@@ -713,9 +714,19 @@ class ResumeProtocols {
 					if (typeof id === "string" && id.length > 0) this.admissions.add(id);
 				}
 			}
+			if (Array.isArray(data.omittedIds)) {
+				for (const id of data.omittedIds) {
+					if (typeof id === "string" && id.length > 0) this.admissions.add(id);
+				}
+			}
 			if (typeof data.omittedThroughSeq === "number" && Number.isFinite(data.omittedThroughSeq)) {
+				const excluded = new Set(
+					Array.isArray(data.omittedExcludedIds)
+						? data.omittedExcludedIds.filter((id): id is string => typeof id === "string")
+						: [],
+				);
 				for (const [intentId, intentSeq] of this.intents.values()) {
-					if (intentSeq <= data.omittedThroughSeq) this.admissions.add(intentId);
+					if (intentSeq <= data.omittedThroughSeq && !excluded.has(intentId)) this.admissions.add(intentId);
 				}
 			}
 		}
@@ -745,7 +756,7 @@ class ResumeProtocols {
 		);
 		if (branchActive && entry.type === "message" && entry.message?.role === "toolResult")
 			this.settle(`wait:${entry.message.toolCallId}`);
-		this.completion(entry, seq, data);
+		this.completion(entry, seq, data, branchActive);
 		if (entry.type === "label") this.keepLatest(`label:${entry.targetId}`, seq);
 		if (entry.type === "custom") this.custom(entry, seq, data, branchActive);
 		if (entry.type === "custom_message") this.card(entry, seq, data, branchActive);

@@ -82,7 +82,11 @@ test("a restored subagent waiting for its run's slot stays restored while its pa
 		assert.equal(await stopOwnerlessChild(launched.launchId, "paused"), true);
 		await launched.ended;
 		await recordChild.flushed?.();
-		const restored = await restoreSubagentChild(deps, ctx, childId, { prompt: "go on", message: "go on" });
+		const restored = await restoreSubagentChild(deps, ctx, childId, {
+			prompt: "go on",
+			message: "go on",
+			explicitUserResume: true,
+		});
 		assert.equal(restored.kind, "restored");
 		restoredTaskId = restored.kind === "restored" ? restored.taskId : undefined;
 		assert.ok(restoredTaskId && isQueuedOwnerlessChild(restoredTaskId), "it waits for its run's slot");

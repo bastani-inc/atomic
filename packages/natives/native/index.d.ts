@@ -164,6 +164,8 @@ export declare class TaskSupervisor {
   taskReference(task: TaskLease): {ok:true,value:NativeTaskRef}|{ok:false,error:TaskFailure}
   /** Read-only identity of a Unix command's process group. It grants no signal authority. */
   taskProcessGroup(task: TaskLease): {ok:true,value:number|null}|{ok:false,error:TaskFailure}
+  /** Read-only identity of a Unix background command's own open output spool file. */
+  taskSpoolProvenance(task: TaskLease): {ok:true,value:SpoolProvenance|null}|{ok:false,error:TaskFailure}
   /** Read the retained terminal receipt without registering an observation or replaying execution. */
   taskSettlement(task: TaskLease): {ok:true,value:SettlementReceipt}|{ok:false,error:TaskFailure}
   /**
@@ -1547,6 +1549,12 @@ export interface SettlementReceipt {
  * names no signal.
  */
 export declare function signalIgnored(signal: number): boolean | null
+
+export interface SpoolProvenance {
+  spoolFile: string
+  spoolDev: string
+  spoolIno: string
+}
 
 /**
  * Starts `options.file`, delivering its output, its end and its exit to `on_event` in the order they happened. A

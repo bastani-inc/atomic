@@ -6,12 +6,13 @@ import type { SessionManager } from "../session-manager.ts";
 import type { SessionOpenMarker } from "../storage/session/types.js";
 import { cancelReasonText, formatTimeoutSeconds } from "./cancel-reason.js";
 import { type OmissionSpan, taskOutcomeStatus } from "./command-output.js";
-import { findLiveSpoolProvenance } from "./completion-spool.js";
 import type { OwnerId, Sequence, SettlementReceipt, TaskId, TaskRecord, TaskResult } from "./contracts.js";
 import {
 	isOwnRestorableEnvelope,
+	type OmittedCompletionRange,
 	RESTORED_COMPLETION_MAX_AGE_MS,
 	RESTORED_COMPLETION_MAX_DETAILED,
+	RESTORED_SUMMARY_EXACT_OMITTED_LIMIT,
 	type RestoredCompletionCandidate,
 	selectRestoredCompletions,
 } from "./resume-selection.js";
@@ -702,7 +703,10 @@ export interface TaskCompletionOutboxOptions {
 	readonly admitRestoredSummary?: (selection: {
 		readonly detailed: readonly RestoredCompletionCandidate[];
 		readonly omittedCount: number;
+		readonly omittedIds?: readonly string[];
 		readonly omittedThroughSeq: number | undefined;
+		readonly omittedExcludedIds?: readonly string[];
+		readonly lastCoveredSeq?: number;
 	}) => Promise<AdmittedTaskCompletion>;
 	/** Maximum detailed items in a single resume completion summary (defaults to 10). */
 	readonly maxRestoredDetailed?: number;
@@ -1179,22 +1183,31 @@ export class TaskCompletionOutbox {
 	async saveInterruptedFallback(
 		ownerId: OwnerId,
 		taskId: TaskId,
-		command: { readonly title?: string; readonly launchedBy?: string; readonly settledCompletionId?: string },
+		command: {
+			readonly title?: string;
+			readonly launchedBy?: string;
+			readonly settledCompletionId?: string;
+			readonly spoolFile?: string;
+			readonly spoolDev?: string;
+			readonly spoolIno?: string;
+		},
 	): Promise<void> {
 		const launcher = this.launcher;
 		if (launcher === undefined) return;
 		const completionId = interruptedCommandCompletionId(launcher.token, ownerId, taskId);
 		// Fence against late fallback writes after the command's own settlement has already been recorded.
 		if (this.settledFallbackIds.has(completionId)) return;
-		const [records, spool] = await Promise.all([
-			this.records(command.launchedBy),
-			findLiveSpoolProvenance(launcher.pid, taskId),
-		]);
+		const records = await this.records(command.launchedBy);
 		if (this.settledFallbackIds.has(completionId)) return;
 		if (command.settledCompletionId !== undefined && records.hasTaskCompletionIntent(command.settledCompletionId))
 			return;
 		// Known before it is written: the command's own notice, acknowledged from now on, acknowledges it too.
 		this.fallbacks.set(commandKey(ownerId, taskId), completionId);
+		const hasSpoolProvenance =
+			typeof command.spoolFile === "string" &&
+			command.spoolFile.length > 0 &&
+			typeof command.spoolDev === "string" &&
+			typeof command.spoolIno === "string";
 		const envelope: TaskCompletionEnvelope = {
 			completionId,
 			ownerId,
@@ -1206,7 +1219,9 @@ export class TaskCompletionOutbox {
 			interruptedByRestart: true,
 			launcher,
 			recipientSessionId: command.launchedBy ?? this.session.getSessionId(),
-			...(spool === undefined ? {} : spool),
+			...(hasSpoolProvenance
+				? { spoolFile: command.spoolFile, spoolDev: command.spoolDev, spoolIno: command.spoolIno }
+				: {}),
 			...(command.title === undefined ? {} : { title: command.title.slice(0, 240) }),
 			...(command.launchedBy === undefined
 				? {}
@@ -1331,7 +1346,7 @@ export class TaskCompletionOutbox {
 			alreadyShownIds: witnesses.alreadyShownIds,
 			returnedByToolIds: witnesses.returnedByToolIds,
 			replacedIds: this.replacedIds,
-			...(witnesses.omittedThroughSeq === undefined ? {} : { omittedThroughSeq: witnesses.omittedThroughSeq }),
+			...(witnesses.omittedRanges.length > 0 ? { omittedRanges: witnesses.omittedRanges } : {}),
 			maxDetailed: this.maxRestoredDetailed,
 			maxAgeMs: this.maxRestoredAgeMs,
 			nowMs: this.now(),
@@ -1381,12 +1396,33 @@ export class TaskCompletionOutbox {
 		];
 
 		if (this.admitRestoredSummary !== undefined) {
+			const exactOmitted =
+				selection.omitted.length > 0 && selection.omitted.length <= RESTORED_SUMMARY_EXACT_OMITTED_LIMIT
+					? selection.omitted.map((item) => item.completionId)
+					: undefined;
+			const omittedThroughSeq = exactOmitted === undefined ? selection.omittedThroughSeq : undefined;
+			const omittedExcludedIds =
+				omittedThroughSeq === undefined
+					? undefined
+					: [...this.unconfirmed.values()]
+							.filter((envelope) => {
+								if (envelope.launchedBy !== undefined) return false;
+								const seq = this.restoredMeta.get(envelope.completionId)?.seq;
+								return seq === undefined || seq <= omittedThroughSeq;
+							})
+							.map((envelope) => envelope.completionId);
+			const maxDetailedSeq =
+				selection.detailed.length > 0 ? selection.detailed[selection.detailed.length - 1]!.seq : 0;
+			const lastCoveredSeq = Math.max(maxDetailedSeq, selection.omittedThroughSeq ?? 0);
 			let pending: AdmittedTaskCompletion;
 			try {
 				pending = await this.admitRestoredSummary({
 					detailed: selection.detailed,
 					omittedCount: selection.omitted.length,
-					omittedThroughSeq: selection.omittedThroughSeq,
+					...(exactOmitted === undefined ? {} : { omittedIds: exactOmitted }),
+					omittedThroughSeq,
+					...(omittedExcludedIds !== undefined && omittedExcludedIds.length > 0 ? { omittedExcludedIds } : {}),
+					lastCoveredSeq,
 				});
 			} catch {
 				this.retryLater(true);
@@ -1407,11 +1443,14 @@ export class TaskCompletionOutbox {
 			void pending.saved
 				.then(() => this.acknowledgeOwnChunked(coveredIds))
 				.catch(() => {
-					for (const id of coveredIds) this.restored.add(id);
+					for (const id of coveredIds) if (this.entries.has(id)) this.restored.add(id);
 					this.retryLater(true);
 				})
 				.finally(() => {
-					for (const id of coveredIds) this.saving.delete(id);
+					for (const id of coveredIds) {
+						if (this.entries.has(id)) this.restored.add(id);
+						this.saving.delete(id);
+					}
 				});
 			return resolvedSilent + totalNew;
 		}
@@ -1438,10 +1477,13 @@ export class TaskCompletionOutbox {
 			void pending.saved
 				.then(() => this.acknowledgeOwnChunked([completionId]))
 				.catch(() => {
-					this.restored.add(completionId);
+					if (this.entries.has(completionId)) this.restored.add(completionId);
 					this.retryLater(true);
 				})
-				.finally(() => this.saving.delete(completionId));
+				.finally(() => {
+					if (this.entries.has(completionId)) this.restored.add(completionId);
+					this.saving.delete(completionId);
+				});
 		}
 		if (admittedAny) {
 			for (const item of selection.omitted) ackNow.push(item.completionId);
@@ -1953,11 +1995,11 @@ function readRestoredSessionWitnesses(
 ): {
 	readonly alreadyShownIds: Set<string>;
 	readonly returnedByToolIds: Set<string>;
-	readonly omittedThroughSeq: number | undefined;
+	readonly omittedRanges: OmittedCompletionRange[];
 } {
 	const alreadyShownIds = new Set<string>();
 	const returnedByToolIds = new Set<string>();
-	let omittedThroughSeq: number | undefined;
+	const omittedRanges: OmittedCompletionRange[] = [];
 	const admissionKeys = session.getAdmissionKeys?.();
 	for (const entry of session.getEntries()) {
 		if (entry.type === "custom" && entry.customType === RETURNED_COMPLETIONS_ENTRY_TYPE) {
@@ -1976,13 +2018,18 @@ function readRestoredSessionWitnesses(
 					| {
 							completionId?: unknown;
 							completionIds?: unknown;
+							omittedIds?: unknown;
 							omittedThroughSeq?: unknown;
+							omittedExcludedIds?: unknown;
 							recipientSessionId?: unknown;
 					  }
 					| undefined;
 				if (typeof details?.completionId === "string") alreadyShownIds.add(details.completionId);
 				if (Array.isArray(details?.completionIds)) {
 					for (const id of details.completionIds) if (typeof id === "string") alreadyShownIds.add(id);
+				}
+				if (Array.isArray(details?.omittedIds)) {
+					for (const id of details.omittedIds) if (typeof id === "string") alreadyShownIds.add(id);
 				}
 				const cardBelongsHere =
 					typeof details?.recipientSessionId === "string"
@@ -1993,10 +2040,11 @@ function readRestoredSessionWitnesses(
 					typeof details?.omittedThroughSeq === "number" &&
 					Number.isFinite(details.omittedThroughSeq)
 				) {
-					omittedThroughSeq =
-						omittedThroughSeq === undefined
-							? details.omittedThroughSeq
-							: Math.max(omittedThroughSeq, details.omittedThroughSeq);
+					const excludedIds = new Set<string>();
+					if (Array.isArray(details.omittedExcludedIds)) {
+						for (const id of details.omittedExcludedIds) if (typeof id === "string") excludedIds.add(id);
+					}
+					omittedRanges.push({ throughSeq: details.omittedThroughSeq, excludedIds });
 				}
 			}
 		}
@@ -2005,11 +2053,13 @@ function readRestoredSessionWitnesses(
 	if (admissionKeys !== undefined) {
 		for (const entry of session.getEntries()) {
 			if (entry.type !== "custom" || entry.customType !== "task-completion-intent") continue;
-			const completionId = (entry.data as { completionId?: unknown } | undefined)?.completionId;
-			if (typeof completionId === "string" && admissionKeys.has(completionId)) alreadyShownIds.add(completionId);
+			const data = entry.data as { completionId?: unknown; launchedBy?: unknown } | undefined;
+			if (data?.launchedBy !== undefined) continue;
+			if (typeof data?.completionId === "string" && admissionKeys.has(data.completionId))
+				alreadyShownIds.add(data.completionId);
 		}
 	}
-	return { alreadyShownIds, returnedByToolIds, omittedThroughSeq };
+	return { alreadyShownIds, returnedByToolIds, omittedRanges };
 }
 
 /**

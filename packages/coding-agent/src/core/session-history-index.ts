@@ -132,10 +132,17 @@ export class SessionHistoryIndex {
 				else if (entry.type === "custom_message") {
 					scan.completionNotices.add(entry.stageAdmissionKey);
 					if (entry.customType === TASK_COMPLETION_MESSAGE_TYPE) {
-						const details = entry.details as { completionId?: unknown; completionIds?: unknown } | undefined;
+						const details = entry.details as
+							| { completionId?: unknown; completionIds?: unknown; omittedIds?: unknown }
+							| undefined;
 						scan.completionNotices.add(details?.completionId);
 						if (Array.isArray(details?.completionIds)) {
 							for (const id of details.completionIds) {
+								if (typeof id === "string") scan.completionNotices.add(id);
+							}
+						}
+						if (Array.isArray(details?.omittedIds)) {
+							for (const id of details.omittedIds) {
 								if (typeof id === "string") scan.completionNotices.add(id);
 							}
 						}

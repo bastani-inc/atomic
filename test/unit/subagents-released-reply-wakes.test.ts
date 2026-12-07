@@ -8,6 +8,7 @@ import {
 	type ReleasedChildReplyRequest,
 } from "../../packages/intercom/released-reply-wait.js";
 import { bindReleasedChildWakes } from "../../packages/subagents/src/runs/foreground/released-child-wakes.js";
+import { SUBAGENT_OWNER_GENERATION } from "../../packages/subagents/src/runs/foreground/released-children.js";
 import {
 	createSubagentChildRecordSink,
 	readSubagentChildRecords,
@@ -87,11 +88,12 @@ test("a reply to a released child's ask that no call waits for is delivered to t
 		state: "terminal" as const,
 		intercomTarget: "child",
 	};
-	// The child's `ask` returned before it was released, waiting on something else.
+	// The child's `ask` returned before it was released in this process, waiting on something else.
 	sink.record({
 		...released,
 		index: 0,
 		terminalStatus: SUBAGENT_CHILD_RELEASED_STATUS,
+		ownerGeneration: SUBAGENT_OWNER_GENERATION,
 		waitingOn: [{ toolCallId: "ci-1", toolName: "wait_for_ci" }],
 	});
 	// A child that ended: nothing is delivered to it.

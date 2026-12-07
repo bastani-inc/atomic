@@ -12,6 +12,7 @@ interface SharedCrashLoopState {
 	readonly token: string;
 	startRecorded: boolean;
 	startPromise?: Promise<{ readonly tripped: boolean }>;
+	startupGate?: Promise<{ readonly tripped: boolean }>;
 	cleanClosed: boolean;
 	healthyTimer?: LongTimeout;
 }
@@ -183,4 +184,52 @@ export async function beginSubagentRecoveryLifecycle(
 	})();
 	state.startPromise = promise;
 	return promise;
+}
+
+/**
+ * Installs a synchronous startup barrier on `sessionManager` BEFORE `session_start` commit binds live wake routes,
+ * so any incoming wake callback that fires before the durable recovery-start write completes must wait for the
+ * barrier's decision (and fails closed if startup exits or throws early).
+ */
+export function armSubagentStartupRecoveryGate(
+	sessionManager: CrashLoopSessionReader,
+): (decision: { readonly tripped: boolean }) => void {
+	const state = ensureState(sessionManager);
+	const gate = Promise.withResolvers<{ readonly tripped: boolean }>();
+	state.startupGate = gate.promise;
+	let released = false;
+	return (decision) => {
+		if (released) return;
+		released = true;
+		if (decision.tripped) state.tripped = true;
+		if (state.startupGate === gate.promise) state.startupGate = undefined;
+		gate.resolve({ tripped: decision.tripped || state.tripped });
+	};
+}
+
+/**
+ * Common gate for automatic subagent dispatch (restart restore, released-child wake, broker-driven ended-child wake,
+ * startup auto-resume). Always awaits any active startup barrier and any in-flight lifecycle start write so live
+ * callbacks can never overtake the guard decision, preserves any tripped verdict across reloads, and records a durable
+ * start entry before restart-triggered work.
+ */
+export async function awaitAutomaticRecoveryGuard(
+	sessionManager: CrashLoopSessionReader,
+	writer: Pick<ExtensionAPI, "appendEntry">,
+	isRestartRecovery: boolean,
+): Promise<{ readonly tripped: boolean }> {
+	const state = ensureState(sessionManager);
+	if (state.startupGate !== undefined) {
+		const gated = await state.startupGate;
+		if (gated.tripped || state.tripped) return { tripped: true };
+	}
+	if (state.startPromise !== undefined) {
+		const started = await state.startPromise;
+		if (started.tripped || state.tripped) return { tripped: true };
+	}
+	if (state.tripped) return { tripped: true };
+	if (isRestartRecovery) {
+		return beginSubagentRecoveryLifecycle(sessionManager, writer, { hasRecoveryWork: true });
+	}
+	return { tripped: false };
 }

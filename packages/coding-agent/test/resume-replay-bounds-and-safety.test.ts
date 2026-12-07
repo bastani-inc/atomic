@@ -16,8 +16,13 @@ import {
 } from "../src/core/session-crash-loop.ts";
 import { SessionManager } from "../src/core/session-manager.js";
 import { SettingsManager } from "../src/core/settings-manager.js";
+import { openNodeSqliteDatabase } from "../src/core/storage/node-sqlite.js";
+import { chunkedResumeProjection } from "../src/core/storage/session/chunked-resume-projection.js";
+import { entryProjector } from "../src/core/storage/session/jsonl-entry-projection.js";
+import { JsonlSessionStore } from "../src/core/storage/session/jsonl-session-store.js";
 import { MemorySessionStore } from "../src/core/storage/session/memory-session-store.js";
-import type { SessionOpenMarker } from "../src/core/storage/session/types.js";
+import { SqlSessionStore } from "../src/core/storage/session/sql-session-store.js";
+import type { SessionOpenMarker, SessionStore } from "../src/core/storage/session/types.js";
 import { RETURNED_SETTLEMENTS } from "../src/core/tasks/agent-adapter.js";
 import {
 	pendingTaskCompletionIntents,
@@ -25,6 +30,10 @@ import {
 	type TaskCompletionEnvelope,
 	TaskCompletionOutbox,
 } from "../src/core/tasks/completion.js";
+import { formatBatchedRestoredCompletionMessage } from "../src/core/tasks/completion-message.js";
+
+const RETURNED_COMPLETIONS_ENTRY_TYPE = "atomic.returned-completions";
+
 import type { Generation, OwnerId, Sequence, TaskId, TaskResult } from "../src/core/tasks/contracts.js";
 import {
 	RESTORED_COMPLETION_MAX_AGE_MS,
@@ -826,5 +835,335 @@ describe("crash-loop guard lifecycle", () => {
 		const tail = await SessionManager.open(store, id, undefined, { history: "tail" });
 		assert.equal(isCrashLoopFromEntries(tail.getEntries(), id), true);
 		assert.equal(isSessionCrashLoopTripped(tail), true);
+	});
+
+	test("earlier still-live command fallback skipped by an omitted summary stays deliverable after compaction (exact omittedIds and >512 omittedExcludedIds)", async () => {
+		for (const newerCount of [2, 520]) {
+			const store = new MemorySessionStore();
+			const original = await SessionManager.create(store, process.cwd());
+			const id = original.getSessionId();
+			const earlier: SessionOpenMarker = { token: "earlier-instance", pid: 9999999, host: "test-host" };
+			const pass: SessionOpenMarker = { token: "later-instance", pid: 9999998, host: "test-host" };
+			const notices: string[] = [];
+			const make = (manager: SessionManager, launcher: SessionOpenMarker, stillRunning: boolean) =>
+				new TaskCompletionOutbox(
+					manager,
+					() => true,
+					async (envelope) => {
+						notices.push(envelope.completionId);
+						return undefined;
+					},
+					() => {},
+					() => true,
+					() => {},
+					{
+						launcher,
+						launcherRuns: async (marker) => stillRunning && marker.token === earlier.token,
+						maxRestoredDetailed: 1,
+						admitRestoredSummary: async (opt) => {
+							const message = formatBatchedRestoredCompletionMessage({
+								ownSessionId: id,
+								detailed: opt.detailed.map((candidate) => ({ candidate })),
+								omittedCount: opt.omittedCount,
+								...(opt.omittedIds === undefined ? {} : { omittedIds: opt.omittedIds }),
+								omittedThroughSeq: opt.omittedThroughSeq,
+								...(opt.omittedExcludedIds === undefined ? {} : { omittedExcludedIds: opt.omittedExcludedIds }),
+								...(opt.lastCoveredSeq === undefined ? {} : { lastCoveredSeq: opt.lastCoveredSeq }),
+							});
+							await manager.appendCustomMessageEntry(
+								message.customType,
+								message.content,
+								message.display,
+								message.details,
+								true,
+								undefined,
+								message.details.completionId,
+							);
+							return undefined;
+						},
+					},
+				);
+
+			await original.appendMessage({ role: "user", content: "initial", timestamp: 1 });
+			await make(original, earlier, false).saveInterruptedFallback(OWNER, "task-1-0-1" as TaskId, {
+				title: "still-running command",
+			});
+			const skippedId = pendingTaskCompletionIntents(original)[0]!.completionId;
+			await original.appendCustomEntries(
+				Array.from({ length: newerCount }, (_, idx) => ({
+					customType: "task-completion-intent",
+					data: makeEnvelope(`completed-${idx + 2}`, `task-1-0-${idx + 2}`, { recipientSessionId: id }),
+				})),
+			);
+
+			const m1 = await SessionManager.open(store, id);
+			await make(m1, pass, true).flushRestored();
+			assert.deepEqual(
+				pendingTaskCompletionIntents(m1).map((x) => x.completionId),
+				[skippedId],
+				`newerCount=${newerCount}: still-running command stays pending`,
+			);
+			const summary = m1
+				.getEntries()
+				.find((e) => e.type === "custom_message" && e.customType === TASK_COMPLETION_MESSAGE_TYPE);
+			assert.ok(summary && summary.type === "custom_message");
+			const details = summary.details as {
+				omittedIds?: string[];
+				omittedThroughSeq?: number;
+				omittedExcludedIds?: string[];
+			};
+			if (newerCount <= 512) {
+				assert.ok(Array.isArray(details.omittedIds), "small backlog uses exact omittedIds");
+				assert.equal(details.omittedThroughSeq, undefined);
+			} else {
+				assert.equal(typeof details.omittedThroughSeq, "number", "large backlog uses watermark + exclusions");
+				assert.ok(details.omittedExcludedIds?.includes(skippedId), "skipped live fallback is excluded");
+			}
+
+			const keep = await m1.appendMessage({ role: "user", content: "retained turn", timestamp: 2 });
+			await m1.appendCompaction("compacted", keep, 100, {
+				strategy: "verbatim-lines",
+				form: "cleared",
+				promptVersion: 7,
+				parameters: { query: "clear" },
+				stats: {
+					linesBefore: 1,
+					linesDeleted: 1,
+					linesKept: 0,
+					rangeCount: 1,
+					tokensBefore: 100,
+					tokensAfter: 0,
+					percentReduction: 100,
+				},
+			});
+
+			const m2 = await SessionManager.open(store, id, undefined, { history: "tail" });
+			assert.equal(
+				m2.getAdmissionKeys().has(skippedId),
+				false,
+				`newerCount=${newerCount}: skipped fallback must not be marked admitted after compaction`,
+			);
+			await make(m2, pass, false).flushRestored();
+			assert.deepEqual(notices, [skippedId], `newerCount=${newerCount}: skipped fallback delivers once host dies`);
+			assert.deepEqual(pendingTaskCompletionIntents(m2), []);
+		}
+	});
+
+	test("SqlSessionStore, JsonlSessionStore, chunkedResumeProjection, and entryProjector preserve completion summary, returned-completions, and session-lifecycle fields across tail reopen", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "resume-storage-projections-"));
+		cleanups.push(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+
+		const stores: Array<{ readonly name: string; open(): Promise<{ store: SessionStore; close(): Promise<void> }> }> =
+			[
+				{
+					name: "SqlSessionStore",
+					open: async () => {
+						const db = await openNodeSqliteDatabase(join(dir, "sessions.sqlite"));
+						const store = await SqlSessionStore.open(db);
+						return {
+							store,
+							close: async () => {
+								await store.close();
+								await db.close();
+							},
+						};
+					},
+				},
+				{
+					name: "JsonlSessionStore",
+					open: async () => {
+						const store = await JsonlSessionStore.open(join(dir, "jsonl"), { exactDirectory: true });
+						return { store, close: () => store.close() };
+					},
+				},
+			];
+
+		for (const backend of stores) {
+			const { store, close } = await backend.open();
+			try {
+				const original = await SessionManager.create(store, dir);
+				const id = original.getSessionId();
+				await original.appendMessage({ role: "user", content: "start", timestamp: 1 });
+				// 1. Returned completion witness before compaction
+				await original.appendCustomEntries([
+					{
+						customType: "task-completion-intent",
+						data: makeEnvelope("ret-1", "t-ret-1", { recipientSessionId: id }),
+					},
+					{
+						customType: RETURNED_COMPLETIONS_ENTRY_TYPE,
+						data: { sessionId: id, completionIds: ["ret-1"] },
+					},
+				]);
+				// 2. Unacked batched summary (with omittedIds + completionIds) before compaction
+				await original.appendCustomEntries(
+					Array.from({ length: 12 }, (_, i) => ({
+						customType: "task-completion-intent",
+						data: makeEnvelope(`sum-${i}`, `t-sum-${i}`, { recipientSessionId: id }),
+					})),
+				);
+				await original.appendCustomMessageEntry(
+					TASK_COMPLETION_MESSAGE_TYPE,
+					"batched summary",
+					false,
+					{
+						completionId: `restored-completions:${id}:20`,
+						completionIds: Array.from({ length: 10 }, (_, i) => `sum-${i + 2}`),
+						omittedIds: ["sum-0", "sum-1"],
+						recipientSessionId: id,
+						omittedCount: 2,
+					},
+					true,
+					undefined,
+					`restored-completions:${id}:20`,
+				);
+				// 3. Recovery-start lifecycle entry before compaction
+				await original.appendCustomEntry(SESSION_LIFECYCLE_ENTRY_TYPE, {
+					event: "start",
+					sessionId: id,
+					token: "crashed-proc:999",
+					attemptKind: "recovery",
+				});
+				const keep = await original.appendMessage({ role: "user", content: "after", timestamp: 2 });
+				await original.appendCompaction("compacted", keep, 100, {
+					strategy: "verbatim-lines",
+					form: "cleared",
+					promptVersion: 7,
+					parameters: { query: "clear" },
+					stats: {
+						linesBefore: 1,
+						linesDeleted: 1,
+						linesKept: 0,
+						rangeCount: 1,
+						tokensBefore: 100,
+						tokensAfter: 0,
+						percentReduction: 100,
+					},
+				});
+
+				const tail = await SessionManager.open(store, id, undefined, { history: "tail" });
+				assert.equal(
+					isCrashLoopFromEntries(tail.getEntries(), id),
+					true,
+					`${backend.name}: session-lifecycle survives tail reopen`,
+				);
+				assert.equal(
+					isSessionCrashLoopTripped(tail),
+					true,
+					`${backend.name}: crash-loop verdict tripped after tail reopen`,
+				);
+				const admitted = tail.getAdmissionKeys();
+				assert.equal(admitted.has("ret-1"), true, `${backend.name}: returned completion stays admitted`);
+				for (let i = 0; i < 12; i++) {
+					assert.equal(admitted.has(`sum-${i}`), true, `${backend.name}: summary item sum-${i} stays admitted`);
+				}
+			} finally {
+				await close();
+			}
+		}
+
+		// Direct projector probes for oversized JSONL and chunked SQLite rows.
+		const encoder = new TextEncoder();
+		const toChunks = (entry: object) => {
+			const bytes = encoder.encode(JSON.stringify(entry));
+			return async function* () {
+				yield bytes.subarray(0, Math.floor(bytes.length / 2));
+				yield bytes.subarray(Math.floor(bytes.length / 2));
+			};
+		};
+		const cardEntry = {
+			type: "custom_message",
+			id: "m1",
+			parentId: null,
+			timestamp: "2026-12-07T00:00:00.000Z",
+			customType: TASK_COMPLETION_MESSAGE_TYPE,
+			content: "x".repeat(8192),
+			display: false,
+			stageAdmissionKey: "restored-completions:s1:99",
+			details: {
+				completionId: "restored-completions:s1:99",
+				completionIds: ["c-10", "c-11"],
+				omittedIds: ["c-1"],
+				omittedThroughSeq: 50,
+				omittedExcludedIds: ["c-live"],
+				recipientSessionId: "s1",
+			},
+		};
+		const returnedEntry = {
+			type: "custom",
+			id: "r1",
+			parentId: "m1",
+			timestamp: "2026-12-07T00:00:01.000Z",
+			customType: RETURNED_COMPLETIONS_ENTRY_TYPE,
+			data: { sessionId: "s1", completionIds: ["ret-a", "ret-b"] },
+		};
+		const lifecycleEntry = {
+			type: "custom",
+			id: "l1",
+			parentId: "r1",
+			timestamp: "2026-12-07T00:00:02.000Z",
+			customType: SESSION_LIFECYCLE_ENTRY_TYPE,
+			data: { sessionId: "s1", token: "tok-1", event: "start", attemptKind: "recovery" },
+		};
+
+		for (const sample of [cardEntry, returnedEntry, lifecycleEntry]) {
+			const proj = entryProjector();
+			proj.feed(encoder.encode(JSON.stringify(sample)));
+			const jsonlOut = proj.finish()?.entry as Record<string, unknown>;
+			assert.ok(jsonlOut);
+			const chunkedOut = (await chunkedResumeProjection(
+				{
+					seq: 1,
+					resume_id: sample.id,
+					resume_type: sample.type,
+					resume_customtype: sample.customType,
+					resume_data: JSON.stringify({
+						sessionId: null,
+						completionIds: null,
+						token: null,
+						event: null,
+						attemptKind: null,
+					}),
+					resume_details: JSON.stringify({
+						completionId: null,
+						completionIds: null,
+						omittedIds: null,
+						omittedThroughSeq: null,
+						omittedExcludedIds: null,
+						recipientSessionId: null,
+					}),
+				},
+				false,
+				toChunks(sample),
+			)) as Record<string, unknown>;
+			if (sample.type === "custom_message") {
+				const jd = jsonlOut.details as Record<string, unknown>;
+				const cd = JSON.parse(String(chunkedOut.resume_details)) as Record<string, unknown>;
+				assert.deepEqual(jd.completionIds, ["c-10", "c-11"]);
+				assert.deepEqual(jd.omittedIds, ["c-1"]);
+				assert.equal(jd.omittedThroughSeq, 50);
+				assert.deepEqual(jd.omittedExcludedIds, ["c-live"]);
+				assert.equal(jd.recipientSessionId, "s1");
+				assert.deepEqual(cd.completionIds, ["c-10", "c-11"]);
+				assert.deepEqual(cd.omittedIds, ["c-1"]);
+				assert.equal(cd.omittedThroughSeq, 50);
+				assert.deepEqual(cd.omittedExcludedIds, ["c-live"]);
+				assert.equal(cd.recipientSessionId, "s1");
+			} else if (sample.customType === RETURNED_COMPLETIONS_ENTRY_TYPE) {
+				const jd = jsonlOut.data as Record<string, unknown>;
+				const cd = JSON.parse(String(chunkedOut.resume_data)) as Record<string, unknown>;
+				assert.deepEqual(jd.completionIds, ["ret-a", "ret-b"]);
+				assert.deepEqual(cd.completionIds, ["ret-a", "ret-b"]);
+			} else {
+				const jd = jsonlOut.data as Record<string, unknown>;
+				const cd = JSON.parse(String(chunkedOut.resume_data)) as Record<string, unknown>;
+				assert.equal(jd.token, "tok-1");
+				assert.equal(jd.event, "start");
+				assert.equal(jd.attemptKind, "recovery");
+				assert.equal(cd.token, "tok-1");
+				assert.equal(cd.event, "start");
+				assert.equal(cd.attemptKind, "recovery");
+			}
+		}
 	});
 });

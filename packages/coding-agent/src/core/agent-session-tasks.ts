@@ -308,7 +308,14 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 					store: this.sessionManager.getSessionStore(),
 				}),
 			childRecords: (childId) => childNoticeRecords(this, host, childId),
-			admitRestoredSummary: async ({ detailed, omittedCount, omittedThroughSeq }) => {
+			admitRestoredSummary: async ({
+				detailed,
+				omittedCount,
+				omittedIds,
+				omittedThroughSeq,
+				omittedExcludedIds,
+				lastCoveredSeq,
+			}) => {
 				const ownSessionId = this.sessionManager.getSessionId();
 				const preparedItems = await Promise.all(
 					detailed.map(async (candidate) => {
@@ -323,7 +330,10 @@ export function getAgentTaskHost(this: AgentSession): AgentTaskHost {
 					ownSessionId,
 					detailed: preparedItems,
 					omittedCount,
+					...(omittedIds === undefined ? {} : { omittedIds }),
 					omittedThroughSeq,
+					...(omittedExcludedIds === undefined ? {} : { omittedExcludedIds }),
+					...(lastCoveredSeq === undefined ? {} : { lastCoveredSeq }),
 				});
 				const key = summaryMessage.details.completionId;
 				try {

@@ -135,7 +135,6 @@ test("a foreground shell whose record is evicted before its notice would be buil
 	const harness = await chat();
 	const { session, sessionManager } = harness;
 	const host = session.getAgentTaskHost();
-	const held = holdIntentSaves(sessionManager);
 	const shell = session.agent.state.tools.find((tool) => tool.name === shellName);
 	assert.ok(shell, `${shellName} is registered`);
 	await shell.execute("run", {
@@ -143,19 +142,22 @@ test("a foreground shell whose record is evicted before its notice would be buil
 	});
 	const [ran] = host.taskRecords().filter((task) => task.kind === "command");
 	assert.ok(ran && !ran.wasBackground, "the shell ran in the foreground");
-	await held.saving;
 	evict(host, ran.ref.taskId);
-	held.release();
+	await new Promise((resolve) => setTimeout(resolve, 100));
 
-	await vi.waitFor(
-		() =>
-			assert.equal(
-				sessionManager
-					.getEntries()
-					.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-ack").length,
-				1,
-			),
-		{ timeout: 15_000 },
+	assert.equal(
+		sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-intent").length,
+		0,
+		"a foreground shell writes no completion intent",
+	);
+	assert.equal(
+		sessionManager
+			.getEntries()
+			.filter((entry) => entry.type === "custom" && entry.customType === "task-completion-ack").length,
+		0,
+		"a foreground shell writes no completion ack",
 	);
 	assert.deepEqual(noticeTexts(sessionManager), [], "its tool call already returned the result");
 });

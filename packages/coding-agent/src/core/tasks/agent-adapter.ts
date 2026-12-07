@@ -27,6 +27,12 @@ export interface CommandInBackground {
 	readonly launchedBy?: string;
 	/** Its completion, when it settled already. */
 	readonly settledCompletionId?: string;
+	/** Exact open output spool basename bound from the command's own OutputStore handle on POSIX. */
+	readonly spoolFile?: string;
+	/** Device id of the bound output spool file on POSIX (decimal string). */
+	readonly spoolDev?: string;
+	/** Inode number of the bound output spool file on POSIX (decimal string). */
+	readonly spoolIno?: string;
 }
 
 export type AgentTaskHostBinding = Omit<TrustedTaskHost, "createRunner"> & {
@@ -240,10 +246,12 @@ export class AgentTaskHost {
 		const record = task.ok ? this.taskRecords(new Set([taskId]))[0] : undefined;
 		if (!task.ok || record?.kind !== "command") return;
 		const settledCompletionId = this.supervisor.taskCompletionId(task.value);
+		const spool = this.supervisor.taskSpoolProvenance(task.value);
 		await save(record.ref, {
 			...(record.title ? { title: record.title } : {}),
 			...(record.launchedBy === undefined ? {} : { launchedBy: record.launchedBy }),
 			...(settledCompletionId === undefined ? {} : { settledCompletionId }),
+			...(spool === undefined ? {} : spool),
 		});
 	}
 
