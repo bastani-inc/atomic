@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { writeFileWhole } from "../write-file-whole.ts";
 import { pathExists } from "./path-utils.ts";
 import { sortTodos } from "./todos-model.ts";
 import { getTodoPath } from "./todos-paths.ts";
@@ -140,7 +141,7 @@ export async function readTodoFile(filePath: string, idFallback: string): Promis
 }
 
 export async function writeTodoFile(filePath: string, todo: TodoRecord) {
-	await fs.writeFile(filePath, serializeTodo(todo), "utf8");
+	await writeFileWhole(filePath, serializeTodo(todo));
 }
 
 export async function generateTodoId(todosDir: string): Promise<string> {

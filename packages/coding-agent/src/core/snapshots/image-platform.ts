@@ -55,6 +55,7 @@ import { createChildProcessEnvironment } from "../../utils/child-process.ts";
 import { powershellLiteral, quoteShellWord } from "../../utils/shell-word.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { processStartTokenAsync } from "../process-start-token.js";
+import { writeFileWhole } from "../write-file-whole.ts";
 import {
 	findPrivilegedProgram,
 	findProgram,
@@ -7046,8 +7047,8 @@ function createWindowsMountController(): SnapshotMountController {
 			// The record names this process by its id and its start, so a later save can tell whether it still runs.
 			const started = await processStartTokenAsync(process.pid).catch(() => undefined);
 			const owner = { pid: process.pid, ...(started !== undefined ? { started } : {}) };
-			await writeFile(marker, JSON.stringify(owner));
 			// On the disk before the shadow copy exists, so a save cut off by a power loss leaves the record that deletes it.
+			await writeFileWhole(marker, JSON.stringify(owner), { durable: true });
 			await fdatasyncFile(marker).catch(() => {});
 			const res = await runPsRaw(
 				windowsCheckpointImageScript(imagePath, mountPoint, { markerPath: marker, owner }),
@@ -7075,7 +7076,7 @@ function createWindowsMountController(): SnapshotMountController {
 				});
 			}
 			const shadowId = shadow[1].trim();
-			await writeFile(marker, JSON.stringify({ ...owner, shadowId }));
+			await writeFileWhole(marker, JSON.stringify({ ...owner, shadowId }), { durable: true });
 			await fdatasyncFile(marker).catch(() => {});
 			return { clonePath: shadow[2].trim(), handle: { shadowId, marker } };
 		},

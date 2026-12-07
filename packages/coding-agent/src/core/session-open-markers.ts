@@ -10,7 +10,7 @@
 
 import { randomBytes } from "node:crypto";
 import { rmdirSync, rmSync } from "node:fs";
-import { mkdir, readdir, readFile, rm, rmdir, stat, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, rmdir, stat } from "node:fs/promises";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { getAgentDir, VERSION } from "../config.js";
@@ -27,6 +27,7 @@ import type {
 	SessionStore,
 } from "./storage/session/types.js";
 import { sharedClockNow } from "./storage/shared-clock.ts";
+import { writeFileWhole } from "./write-file-whole.ts";
 
 /** How often a held marker's heartbeat is refreshed. */
 const HEARTBEAT_MS = 15_000;
@@ -94,7 +95,7 @@ class FileOpenMarkers implements SessionOpenMarkerStore {
 		const path = join(this.directory(sessionId), `${marker.token}.json`);
 		return this.inOrder(path, async () => {
 			await mkdir(dirname(path), { recursive: true });
-			await writeFile(path, JSON.stringify({ pid: marker.pid, host: marker.host }));
+			await writeFileWhole(path, JSON.stringify({ pid: marker.pid, host: marker.host }));
 		});
 	}
 
@@ -133,6 +134,8 @@ class FileOpenMarkers implements SessionOpenMarkerStore {
 		const now = await sharedClockNow(dirname(directory));
 		const markers: SessionOpenMarkerAge[] = [];
 		for (const name of names) {
+			// A marker being written under a name of its own is not one yet.
+			if (!name.endsWith(".json")) continue;
 			const path = join(directory, name);
 			try {
 				const parsed = JSON.parse(await readFile(path, "utf8")) as { pid?: unknown; host?: unknown };
