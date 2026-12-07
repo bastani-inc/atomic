@@ -703,11 +703,12 @@ export const MAX_MANIFEST_WRITE_BYTES = MAX_MANIFEST_JSON_BYTES - 64 * 1024;
 
 /**
  * Most layers a save stacks before it writes one diff against the base again; builds read up to MAX_STACK_LAYERS, so
- * this can rise to it without breaking older readers. 4 while a wake applies each layer after the first through a copy
- * of the whole image it rebuilt so far, which makes a wake's apply grow with the square of the depth on XFS (1.0,
- * 3.9, 13.6 and 36 s at depths 1, 2, 4 and 8).
+ * this can rise to it without breaking older readers. With in-place layer apply, pooled downloads, HEAD-skip GETs for
+ * known-size chunks, and 64 MiB chunks for thinly scattered layers, a depth-12 wake stays faster than the previous
+ * depth-4 wake on both 32 MiB and 64 MiB per-save spreads (24.9 vs 42.9 s and 42.9 vs 51.4 s cold), while depth 16
+ * crosses over for heavy layers (56.2 s cold).
  */
-export const MAX_STACK_LAYERS_WRITTEN = 4;
+export const MAX_STACK_LAYERS_WRITTEN = 12;
 
 /**
  * Chunk size of a stacked save's own layer when its writes are scattered: the largest a reader accepts. A wake requests

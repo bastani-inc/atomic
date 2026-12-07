@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { copyFileSync, readFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { blockdiffCreate } from "@bastani/atomic-natives";
 import { afterEach, describe, test } from "vitest";
@@ -47,9 +47,11 @@ function sha256File(path: string): string {
 	return createHash("sha256").update(readFileSync(path)).digest("hex");
 }
 
-describe("stacks deeper than a save writes", () => {
-	test(`a build reads and restores stacks of ${MAX_STACK_LAYERS_WRITTEN + 1} to ${DEEPEST} layers`, async () => {
+describe("stack depth bounds", () => {
+	test(`a build reads and restores stacks up to ${DEEPEST} layers`, async () => {
 		assert.ok(MAX_STACK_LAYERS >= DEEPEST, "the read bound never shrinks");
+		assert.equal(MAX_STACK_LAYERS_WRITTEN, 12, "the write cap is 12 layers");
+		assert.ok(MAX_STACK_LAYERS_WRITTEN <= MAX_STACK_LAYERS, "the write cap stays within the read bound");
 		const sandbox = createSnapshotSandbox("atomic-deep-stack-");
 		const mock = createMockMount();
 		const snapshots = snapshotSettings(sandbox, mock.controller);
@@ -169,7 +171,7 @@ describe("stacks deeper than a save writes", () => {
 				diffDataBytes: layer.diffDataBytes,
 				createdAt: manifest.createdAt,
 			});
-			if (generation > MAX_STACK_LAYERS_WRITTEN) {
+			if (generation > 1) {
 				const read = await loadImageManifest(store, snapshotId, manifestSha256);
 				assert.equal(manifestLayers(read).length, generation, `a ${generation}-layer manifest reads`);
 			}
@@ -178,15 +180,85 @@ describe("stacks deeper than a save writes", () => {
 		const head = await restoreSnapshot({ cwd: sandbox.mount("head"), chain: CHAIN, ...common });
 		assert.ok(head.status === "restored", JSON.stringify(head));
 		assert.ok(readFileSync(head.imagePath).equals(readFileSync(images[DEEPEST - 1]!)));
-		const shallowest = MAX_STACK_LAYERS_WRITTEN + 1;
+		const intermediate = MAX_STACK_LAYERS_WRITTEN < DEEPEST ? MAX_STACK_LAYERS_WRITTEN + 1 : Math.floor(DEEPEST / 2);
 		const forked = await forkSnapshot({
 			fromChain: CHAIN,
-			generation: shallowest,
+			generation: intermediate,
 			chain: "deep-fork",
 			into: sandbox.mount("fork"),
 			...common,
 		});
 		assert.ok(forked.restored?.status === "restored", JSON.stringify(forked));
-		assert.ok(readFileSync(forked.restored.imagePath).equals(readFileSync(images[shallowest - 1]!)));
+		assert.ok(readFileSync(forked.restored.imagePath).equals(readFileSync(images[intermediate - 1]!)));
 	});
+
+	test.skipIf(process.platform === "win32")(
+		`saves stack up to ${MAX_STACK_LAYERS_WRITTEN} layers and start a fresh diff past it`,
+		async () => {
+			const sandbox = createSnapshotSandbox("atomic-write-cap-");
+			const mock = createMockMount();
+			const prepared = await prepareTestBase(sandbox, mock.controller);
+			const rawSettings = {
+				on: true,
+				storage: sandbox.storeUrl,
+				baseCacheDir: sandbox.baseCacheDir,
+				imageDir: sandbox.imageDir,
+				cacheDir: join(sandbox.root, "cache"),
+				cacheMaxBytes: 0,
+			};
+			mkdirSync(sandbox.imageDir, { recursive: true, mode: 0o700 });
+			const rawImage = join(sandbox.imageDir, "worktree.img");
+			copyFileSync(prepared.localBasePath, rawImage);
+			chmodSync(rawImage, 0o600);
+			const store = await openSnapshotObjectStore({ url: sandbox.storeUrl, cacheMaxBytes: 0 });
+			stores.push(store);
+
+			// Seed save 1 with 1 MiB (256 blocks) so the 2x full-diff byte cap stays well above the stack total
+			// through MAX_STACK_LAYERS_WRITTEN saves even on filesystems whose copy-on-write extent/page granularity
+			// is 16 KiB (such as APFS on Apple silicon), leaving only the layer-count cap to trigger the reset.
+			writeImageBlock(rawImage, 16 * BLOCK, 0x20, 256 * BLOCK);
+			const expectedImages: Buffer[] = [];
+			const depths: number[] = [];
+			const totalSaves = MAX_STACK_LAYERS_WRITTEN + 2;
+			for (let generation = 1; generation <= totalSaves; generation += 1) {
+				if (generation > 1) writeImageBlock(rawImage, (300 + generation * 4) * BLOCK, generation);
+				expectedImages.push(readFileSync(rawImage));
+				const saved = await saveSnapshot({
+					cwd: sandbox.root,
+					chain: "write-cap",
+					baseId: prepared.base.baseId,
+					imagePath: rawImage,
+					snapshots: rawSettings,
+					agentDir: sandbox.agentDir,
+					env: {},
+				});
+				if (!saved.saved) throw saved.error;
+				const manifest = await loadImageManifest(store, saved.snapshotId);
+				depths.push(manifestLayers(manifest).length);
+			}
+			const expectedDepths = [...Array.from({ length: MAX_STACK_LAYERS_WRITTEN }, (_, i) => i + 1), 1, 2];
+			assert.deepEqual(depths, expectedDepths);
+
+			// Restore the deepest stacked generation and the reset generation, verifying byte-for-byte fidelity.
+			const restoreCommon = {
+				snapshots: snapshotSettings(sandbox, mock.controller),
+				agentDir: sandbox.agentDir,
+				env: {},
+			};
+			for (const generation of [MAX_STACK_LAYERS_WRITTEN, MAX_STACK_LAYERS_WRITTEN + 1, totalSaves]) {
+				const restored = await restoreSnapshot({
+					cwd: sandbox.mount(`verify-${generation}`),
+					chain: "write-cap",
+					generation,
+					...restoreCommon,
+				});
+				assert.ok(restored.status === "restored", JSON.stringify(restored));
+				assert.ok(
+					readFileSync(restored.imagePath).equals(expectedImages[generation - 1]!),
+					`generation ${generation} rebuilt byte-for-byte`,
+				);
+			}
+		},
+		120_000,
+	);
 });

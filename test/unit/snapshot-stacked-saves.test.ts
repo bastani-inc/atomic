@@ -1132,7 +1132,9 @@ describe.skipIf(!canMountXfs)("saves that store only what changed since the last
 		await t.init(wt, "depth");
 		const ids: string[] = [];
 		for (let i = 1; i <= MAX_STACK_LAYERS_WRITTEN + 2; i += 1) {
-			writeFileSync(join(wt, `file-${i}.txt`), `generation ${i}\n`);
+			// Distinct blocks per save keep the stack's raw bytes well under 2x one diff against the base so only
+			// MAX_STACK_LAYERS_WRITTEN triggers the reset at generation MAX_STACK_LAYERS_WRITTEN + 1.
+			writeFileSync(join(wt, `file-${i}.bin`), Buffer.alloc(128 * 1024, i & 0xff));
 			ids.push((await t.a.save(wt, "depth")).snapshotId);
 		}
 		const depths = [];
