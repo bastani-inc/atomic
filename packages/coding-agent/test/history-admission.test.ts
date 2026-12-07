@@ -37,7 +37,7 @@ function harness() {
 	const started: Started[] = [];
 	const open = new Set<Started>();
 	let running = 0;
-	let mostRunning = 0;
+	const overLimit: string[] = [];
 	const registries: InstanceType<typeof HistoryTaskRegistry>[] = [];
 	const notices: string[] = [];
 	cleanups.push(() => {
@@ -67,8 +67,11 @@ function harness() {
 			signal: undefined,
 			run: (signal) =>
 				new Promise((resolve, reject) => {
-					running++;
-					mostRunning = Math.max(mostRunning, running);
+					if (kind === "search") {
+						running++;
+						const cap = historySearchPlaces();
+						if (running > cap) overLimit.push(`${name}: ${running} running > ${cap} places`);
+					}
 					const deadline = historyTaskDeadline.getStore() ?? Number.POSITIVE_INFINITY;
 					let settled = false;
 					const entry: Started = {
@@ -78,7 +81,7 @@ function harness() {
 							if (settled) return;
 							settled = true;
 							open.delete(entry);
-							running--;
+							if (kind === "search") running--;
 							if (failure) reject(failure);
 							else resolve({ content: [{ type: "text", text: name }], details: undefined });
 						},
@@ -95,7 +98,7 @@ function harness() {
 								if (settled) return;
 								settled = true;
 								open.delete(entry);
-								running--;
+								if (kind === "search") running--;
 								reject(signal.reason);
 							},
 							{ once: true },
@@ -105,7 +108,7 @@ function harness() {
 		taskId = (result.details as { historyTask: { taskId: string } }).historyTask.taskId;
 		return { stop, wait: () => registry.wait(taskId, 0, undefined) };
 	};
-	return { started, call, notices, mostRunning: () => mostRunning };
+	return { started, call, notices, overLimit };
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -127,26 +130,31 @@ describe("history searches the process runs at once", () => {
 		while (cleanups.length > 0) cleanups.pop()!();
 	});
 	it("starts at most the process's limit, then the rest in the order they came as earlier ones end", async () => {
-		const { started, call, mostRunning } = harness();
-		const places = historySearchPlaces();
-		const names = Array.from({ length: places + 4 }, (_, index) => `s${index}`);
-		for (const name of names) await call(name);
-		await settle();
-		assert.deepEqual(
-			started.map((each) => each.name),
-			names.slice(0, places),
-		);
-		for (let ended = 0; ended < 4; ended++) {
-			started[ended]!.finish();
-			await settle();
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+		try {
+			const { started, call, overLimit } = harness();
+			const places = historySearchPlaces();
+			const names = Array.from({ length: places + 4 }, (_, index) => `s${index}`);
+			for (const name of names) await call(name);
+			await vi.advanceTimersByTimeAsync(20);
+			assert.deepEqual(
+				started.map((each) => each.name),
+				names.slice(0, places),
+			);
+			for (let ended = 0; ended < 4; ended++) {
+				started[ended]!.finish();
+				await vi.advanceTimersByTimeAsync(20);
+			}
+			assert.deepEqual(
+				started.map((each) => each.name),
+				names,
+			);
+			assert.deepEqual(overLimit, [], "never more searches running at once than the limit at admission");
+			for (const each of started.slice(4)) each.finish();
+			await vi.advanceTimersByTimeAsync(20);
+		} finally {
+			vi.useRealTimers();
 		}
-		assert.deepEqual(
-			started.map((each) => each.name),
-			names,
-		);
-		assert.ok(mostRunning() <= historySearchPlaces(), `${mostRunning()} ran at once`);
-		for (const each of started.slice(4)) each.finish();
-		await settle();
 	});
 
 	it("gives a failed search's place back, and holds none for a search stopped while it waits", async () => {
