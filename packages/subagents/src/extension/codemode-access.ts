@@ -16,6 +16,7 @@ import {
 import { subagentChildCardRecord } from "../runs/foreground/subagent-child-card-state.js";
 import { subagentChildId, subagentChildOwner } from "../runs/foreground/subagent-child-records.js";
 import type { SubagentParamsLike } from "../runs/foreground/subagent-executor-types.js";
+import { subagentScriptChildren } from "../runs/foreground/subagent-run-control.js";
 import { readSettledOutput } from "../runs/foreground/task-execution.js";
 import type { SubagentToolResult } from "../shared/types.js";
 
@@ -71,6 +72,8 @@ Inspect definitions with list/get and the configured model catalog with models. 
 			taskId: string,
 			outcome: Type.Union([Type.Literal("running"), Type.Literal("settled"), Type.Literal("stopped-waiting")]),
 			childId: optionalString,
+			currentTaskId: optionalString,
+			currentState: optionalString,
 			resumeCall,
 			worktreeNote: optionalString,
 			result: Type.Optional(
@@ -152,6 +155,24 @@ function childForTask(host: AgentTaskHost, owner: string, taskId: TaskId) {
 	return lease.ok ? admittedSubagentChild(lease.value, owner) : undefined;
 }
 
+/**
+ * The task the child of `taskId` runs as now and its `status` state, when that is a newer task than `taskId` (#7375):
+ * a wait on `taskId` still reports only that attempt.
+ */
+export async function newerSubagentAttempt(
+	ctx: ExtensionContext,
+	host: AgentTaskHost,
+	taskId: TaskId,
+): Promise<{ readonly childId: string; readonly currentTaskId: string; readonly currentState: string } | undefined> {
+	const owned = childForTask(host, subagentChildOwner(ctx).sessionId, taskId);
+	if (owned === undefined) return undefined;
+	// Every child, not one by id: a child without saved records (an ownerless one) has no newer attempt, and no error.
+	const current = (await subagentScriptChildren(ctx)).find((child) => child.childId === owned.childId);
+	return current?.taskId !== undefined && current.taskId !== taskId
+		? { childId: owned.childId, currentTaskId: current.taskId, currentState: current.state }
+		: undefined;
+}
+
 export async function waitForScriptChild(ctx: ExtensionContext, params: SubagentParamsLike, signal: AbortSignal) {
 	const taskId = params.id as TaskId;
 	const host = ctx.getAgentTaskHost?.();
@@ -178,12 +199,14 @@ export async function waitForScriptChild(ctx: ExtensionContext, params: Subagent
 	const { result } = observed.value;
 	const output = await readSettledOutput(host, observed.value, host.taskRecords(new Set([taskId]))[0]);
 	const worktreeNote = note();
+	const newer = await newerSubagentAttempt(ctx, host, taskId);
 	return scriptResult({
 		action: "wait",
 		taskId,
 		outcome: "settled",
 		// A settled child that stays resumable names the call that continues it, in the shape `status` uses.
 		childId: owned.childId,
+		...(newer === undefined ? {} : { currentTaskId: newer.currentTaskId, currentState: newer.currentState }),
 		...(resumableSubagentResult(result) ? { resumeCall: { action: "resume", id: owned.childId } } : {}),
 		...(worktreeNote ? { worktreeNote } : {}),
 		result: {

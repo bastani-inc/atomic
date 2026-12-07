@@ -27,6 +27,7 @@ async function fixture(extensionFactories: InlineExtension[] = []) {
 		agentDir: join(cwd, "agent"),
 		settingsManager,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		noContextFiles: true,
 		extensionFactories,
 	});
@@ -238,6 +239,7 @@ test("review F transformed registrations bind the invoking sibling across awaits
 		...f.options,
 		eventBus,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		extensionFactories: [
 			(atomic) => {
 				capturedAPI = atomic;
@@ -422,6 +424,7 @@ test("review F factory rollback attempts every subscription release", async () =
 	const loader = new HostLoader({
 		...f.options,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		eventBus: {
 			emit() {},
 			on(channel) {
@@ -663,6 +666,7 @@ test("review F constructor failure retains setup and every cleanup cause", async
 	const loader = new HostLoader({
 		...f.options,
 		noExtensions: true,
+		noBuiltinExtensions: true,
 		eventBus: {
 			emit() {},
 			on(channel) {

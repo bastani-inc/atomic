@@ -257,15 +257,48 @@ export interface ForkLinkTables {
 	readonly forkSegments: string;
 }
 
+/** A row a fork stores whose parent is the row stored right before it. */
+export interface ForkLinkRow {
+	readonly seq: number;
+	readonly entryId: string;
+	readonly parentId: string;
+}
+
+/** The rows one statement of {@link ForkLinkWrites.chain} links at most. */
+export const FORK_LINK_CHAIN_ROWS = 256;
+
 export interface ForkLinkWrites {
 	entry(sessionId: string, seq: number): SqliteStatement;
+	/**
+	 * The links of `rows`, at most {@link FORK_LINK_CHAIN_ROWS}, as `entry` writes them one by one: the first row's
+	 * parent is the row at seq `head`, whose link `entry` wrote, and each next row's parent is the one before it. No ID
+	 * of them may name an earlier row of the session, so each row takes its parent's anchor and break, which are the
+	 * head's, with nothing to look up.
+	 */
+	chain(sessionId: string, head: number, rows: readonly ForkLinkRow[]): SqliteStatement;
 }
 
 export function forkLinkWrites(tables: ForkLinkTables, d: StorageDialect): ForkLinkWrites {
 	const complete = entriesIndexComplete(tables.sources);
 	const rows = `(SELECT session_id, seq, entry_id, entry_json, ${parentColumns(d, "entry_json")} FROM ${tables.entries} WHERE session_id = ? AND seq = ? AND ${complete})`;
 	const sql = forkSessionLink(tables.sessionLinks, tables.forkSegments, rows, d.literals.false);
-	return { entry: (sessionId, seq) => ({ sql, params: [sessionId, seq] }) };
+	const row = `(CAST(? AS ${d.types.int}), CAST(? AS text), CAST(? AS text))`;
+	return {
+		entry: (sessionId, seq) => ({ sql, params: [sessionId, seq] }),
+		chain: (sessionId, head, chained) => {
+			if (chained.length === 0 || chained.length > FORK_LINK_CHAIN_ROWS)
+				throw new RangeError(`A fork link chain holds 1 to ${FORK_LINK_CHAIN_ROWS} rows, not ${chained.length}`);
+			return {
+				sql: `INSERT INTO ${tables.sessionLinks} (session_id, seq, entry_id, parent_id, anchor_seq, children, broken)
+					SELECT h.session_id, v.column1, v.column2, v.column3, h.anchor_seq, 0, h.broken
+					FROM (SELECT session_id, anchor_seq, broken FROM ${tables.sessionLinks} WHERE session_id = ? AND seq = ?) AS h
+					CROSS JOIN (VALUES ${chained.map(() => row).join(", ")}) AS v
+					WHERE ${complete}
+					ON CONFLICT (session_id, seq) DO UPDATE SET anchor_seq = excluded.anchor_seq, broken = excluded.broken`,
+				params: [sessionId, head, ...chained.flatMap(({ seq, entryId, parentId }) => [seq, entryId, parentId])],
+			};
+		},
+	};
 }
 
 export interface SessionEntryLinks {

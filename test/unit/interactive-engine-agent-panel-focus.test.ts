@@ -20,6 +20,7 @@ function createClient(agentDir: string): RpcClient {
 		args: [
 			"--no-session",
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--extension",
 			join(moduleDir(import.meta.url), "fixtures", "agent-panel-row-extension.ts"),
 			"--no-skills",

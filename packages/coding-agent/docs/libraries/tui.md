@@ -280,6 +280,7 @@ interface Component {
   handleInput?(data: string): void;
   handleMouse?(event: TuiMouseEvent): TuiMouseEventResult | undefined;
   paintedRowKey?(row: number): string | undefined;
+  selectionRows?(): SelectionRows | undefined;
   readonly selectionTextMayChangeOnReplay?: boolean;
   readonly historyReplayable?: boolean;
   wantsKeyRelease?: boolean;
@@ -298,6 +299,7 @@ The following table describes each `Component` member:
 | `handleInput?(data)` | Receives raw keyboard input (including ANSI and Kitty escape sequences) while focused. |
 | `handleMouse?(event)` | Receives normalized pointer input targeted at the component in `TuiAltScreen`. |
 | `paintedRowKey?(row)` | Returns a stable identity for what the last render drew on `row`, so press and release count as a click only when both hit the same item across repaints. |
+| `selectionRows?()` | For a component that scrolls rows of its own instead of using a `ScrollView`: returns which document row each row of its last render drew. `TuiAltScreen` then holds a text selection over the component in document rows, so the highlight follows the text as the component scrolls and a copy includes rows scrolled out of view. See [Selection over a component that scrolls itself](#selection-over-a-component-that-scrolls-itself). |
 | `selectionTextMayChangeOnReplay` | If true on a `WindowedContainer` child whose text can't be recreated from saved input, keeps selected fragments in memory until dismissed. |
 | `historyReplayable` | If true, lets `WindowedContainer` evict the component offscreen and recreate it from saved input without losing state. |
 | `wantsKeyRelease` | If true, delivers Kitty key release events to `handleInput()`. Default: `false`. |
@@ -324,6 +326,79 @@ if (nextIndex !== undefined && items.length > 0) {
 ```
 
 The TUI appends a full Select Graphic Rendition (SGR) reset and OSC 8 reset at the end of every rendered line so styles never leak across lines; reapply styles per line or use `wrapTextWithAnsi()`.
+
+### Selection over a component that scrolls itself
+
+A component that keeps its own scroll position and draws only the rows in view hides those rows from `TuiAltScreen`, so a text selection over it would stay on the screen rows while other text scrolls beneath it. Implement `selectionRows()` to return a `SelectionRows` object for the last render:
+
+| Member | Description |
+| --- | --- |
+| `version` | The document's version in the last render. Rows of one version keep their numbers. |
+| `rows` | The document row each rendered row drew, or `undefined` for a row that drew none, such as a pinned header, a note, or a blank row. |
+| `x`, `width` | The columns of a rendered row that draw document text. Borders and a scrollbar outside them are never selected. |
+| `changes(version)` | How the document changed from `version` to this one, one list of `{ at, remove, insert }` changes per version, or `undefined` when the component can't say. A selection whose rows can't be mapped ends. |
+| `read(from, to)` | Document rows `from` through `to`, as the text columns draw them, for copying rows not drawn now. Returns the rows, a promise of them, or `undefined` when the component can't draw them. |
+
+The following helpers build and forward selection rows:
+
+| Helper | Description |
+| --- | --- |
+| `SelectionRowVersions` | Records each render's changes (`record()`, or `reset()` for a new document) and answers `changes()`. |
+| `segmentRowChanges(previous, next)` | Computes the changes between two lists of `{ id, rows }` items, such as transcript entries, so a selection keeps an item's rows when items are added or removed around it. |
+| `lineRowChanges(previous, next)` | Computes the changes between two lists of rendered lines from the lines both begin and end with. |
+| `mapSelectionRow(row, steps)` | Returns where `row` is after `steps`, or `undefined` when a change removed it. |
+| `mapSelectionRange(from, to, steps)` | Returns where rows `from` through `to` are after `steps`, or `undefined` when a change removed a row of the range or put rows inside it. |
+| `stackSelectionRows(inner, top, length, x)` and `placeSelectionRows(inner, length, innerRow, x)` | Report a child's selection rows from a component that draws the child among rows of its own. |
+
+The following example shows a log view that scrolls its own lines and reports them:
+
+```typescript
+import {
+  type Component,
+  lineRowChanges,
+  type SelectionRows,
+  SelectionRowVersions,
+  truncateToWidth,
+} from "@bastani/atomic-tui";
+
+class LogView implements Component {
+  private lines: string[] = [];
+  private top = 0;
+  private width = 1;
+  private readonly height = 10;
+  private readonly versions = new SelectionRowVersions();
+
+  setLines(next: string[]): void {
+    // Lines added at the end keep the numbers of the lines before them.
+    this.versions.record(lineRowChanges(this.lines, next));
+    this.lines = next;
+  }
+
+  scrollBy(rows: number): void {
+    this.top = Math.max(0, Math.min(this.lines.length - this.height, this.top + rows));
+  }
+
+  render(width: number): string[] {
+    this.width = width;
+    return this.lines.slice(this.top, this.top + this.height).map((line) => truncateToWidth(line, width));
+  }
+
+  selectionRows(): SelectionRows {
+    const lines = this.lines;
+    const shown = Math.min(this.height, lines.length - this.top);
+    return {
+      version: this.versions.version,
+      rows: Array.from({ length: shown }, (_, row) => this.top + row),
+      x: 0,
+      width: this.width,
+      changes: (version) => this.versions.changes(version),
+      read: (from, to) => lines.slice(from, to + 1).map((line) => truncateToWidth(line, this.width)),
+    };
+  }
+
+  invalidate(): void {}
+}
+```
 
 ### Handle mouse input
 

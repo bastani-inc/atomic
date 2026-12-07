@@ -323,6 +323,7 @@ async function cli(account: Account) {
 	const args = [
 		"--offline",
 		"--no-extensions",
+		"--no-builtin-extensions",
 		"--no-skills",
 		"--no-prompt-templates",
 		"--no-themes",

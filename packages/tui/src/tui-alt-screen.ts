@@ -4,7 +4,7 @@ import {
 	type AltScreenSearchMatch,
 	getAltScreenSearchMatchKey,
 } from "./alt-screen-search.ts";
-import { type HintAction, type HintSpan, hintActionAt, readHintSpans } from "./clickable-hints.ts";
+import { type HintAction, type HintSpan, hintActionAt, readHintSpans, stripHintMarkers } from "./clickable-hints.ts";
 import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
 import { ScrollView } from "./components/scroll-view.ts";
 import {
@@ -29,6 +29,7 @@ import {
 	type ScrollbarGeometry,
 } from "./layout.ts";
 import { getLayoutNode } from "./layout-node.ts";
+import { mapSelectionRow, type SelectionRows, selectionRowsOf } from "./selection-rows/index.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	deleteAllKittyImages,
@@ -106,6 +107,8 @@ function clickTime(): number {
 }
 
 const COPY_ERROR_FLASH_DURATION_MS = 5000;
+/** The most rows a copy of a selection over a component's own document takes. */
+const MAX_FRAME_COPY_ROWS = 1_000_000;
 
 /**
  * Which screen the renderer holds. Entering the alternate screen opens a synchronized update that lasts until the first
@@ -242,9 +245,37 @@ interface SelectionPoint {
 	row: number;
 	col: number;
 	scrollView?: ScrollView;
+	/**
+	 * The component whose document the point is in (see `Component.selectionRows`), and the document version `row` was
+	 * read at; `col` then counts from the document's first text column.
+	 */
+	frame?: SelectionFrame;
 	trackRow?: () => number | undefined;
 	/** Whether this point lies between terminal cells rather than on a cell. */
 	boundary?: boolean;
+}
+
+interface SelectionFrame {
+	readonly component: Component;
+	readonly version: number;
+}
+
+/** Where the last frame drew a component that reports selection rows, and the overlays drawn over it. */
+interface FramePlacement {
+	readonly rows: SelectionRows;
+	/** The screen row of its first rendered row, and the screen column of its first column. */
+	readonly y: number;
+	readonly x: number;
+	/** The screen rows and columns it showed. */
+	readonly clip: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+	readonly overlays: readonly OverlayRect[];
+}
+
+interface OverlayRect {
+	readonly row: number;
+	readonly col: number;
+	readonly width: number;
+	readonly height: number;
 }
 
 /** Selected cells of a painted renderer that cannot be replayed. The row is relative to the live row next to a saved
@@ -352,6 +383,16 @@ function sameDrawnAtPointer(a: PointerFrame | undefined, b: PointerFrame): boole
 /** The same geometry at the pointer, and the same painted row under it, drawn by the same components. */
 function samePointerFrame(a: PointerFrame | undefined, b: PointerFrame): boolean {
 	return a !== undefined && a.line === b.line && sameDrawnAtPointer(a, b);
+}
+
+/** The box `component` was laid out in, if the frame laid it out. */
+function findLayoutBox(box: LayoutBox, component: Component): LayoutBox | undefined {
+	if (box.component === component) return box;
+	for (const child of box.children) {
+		const found = findLayoutBox(child, component);
+		if (found) return found;
+	}
+	return undefined;
 }
 
 /** Bounds the walk into nested containers when recording what a frame drew at the pointer. */
@@ -1738,9 +1779,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		};
 	}
 
-	private getSelectionPoint(event: SgrMouseEvent, scrollView?: ScrollView): SelectionPoint {
-		if (scrollView) {
-			const point = this.getScrollSelectionPoint(scrollView, event.x, event.y);
+	/** The point at the pointer in the surface `on` names: the scroll view or document it is in, else screen cells. */
+	private getSelectionPoint(event: SgrMouseEvent, on?: Pick<SelectionPoint, "scrollView" | "frame">): SelectionPoint {
+		if (on?.frame) {
+			const point = this.framePoint(on.frame.component, event.x, event.y);
+			if (point) return point;
+		}
+		if (on?.scrollView) {
+			const point = this.getScrollSelectionPoint(on.scrollView, event.x, event.y);
 			if (point) return point;
 		}
 		return {
@@ -1749,7 +1795,115 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		};
 	}
 
+	/**
+	 * What a selection made at `x`, `y` holds rows of: the overlay drawn there when it reports selection rows (another
+	 * overlay leaves screen cells), or outside every overlay the innermost scroll view or layout box there that reports
+	 * selection rows. Undefined: screen cells.
+	 */
+	private selectionSurfaceAt(x: number, y: number): Pick<SelectionPoint, "scrollView" | "frame"> | undefined {
+		const overlay = this.overlayAt(x, y);
+		if (overlay)
+			return selectionRowsOf(overlay.component)
+				? { frame: { component: overlay.component, version: 0 } }
+				: undefined;
+		if (!this.currentLayout) return undefined;
+		for (const box of getLayoutBoxesAt(this.currentLayout, x, y)) {
+			if (box.scrollView) return { scrollView: box.scrollView };
+			if (selectionRowsOf(box.component)) return { frame: { component: box.component, version: 0 } };
+		}
+		return undefined;
+	}
+
+	/** Where the last frame drew `component`, with the selection rows it reports; undefined when it drew it nowhere. */
+	private framePlacement(component: Component): FramePlacement | undefined {
+		const rows = selectionRowsOf(component);
+		if (!rows) return undefined;
+		const overlays = this.drawnOverlays();
+		const index = overlays.findIndex((overlay) => overlay.component === component);
+		if (index >= 0) {
+			const { row, col, width, height } = overlays[index]!;
+			return { rows, y: row, x: col, clip: { x: col, y: row, width, height }, overlays: overlays.slice(index + 1) };
+		}
+		const box = this.currentLayout ? findLayoutBox(this.currentLayout.root, component) : undefined;
+		if (!box) return undefined;
+		return { rows, y: box.rect.y - (box.lineOffset ?? 0), x: box.rect.x, clip: box.clip, overlays };
+	}
+
+	/**
+	 * The document point of `component` at screen cell `x`, `y`. A row that draws no document row (a pinned prompt, a
+	 * note) gives the start of the next document row shown below it, or else the end of the one above it.
+	 */
+	private framePoint(component: Component, x: number, y: number): SelectionPoint | undefined {
+		const placed = this.framePlacement(component);
+		if (!placed) return undefined;
+		const { rows, clip } = placed;
+		const first = Math.max(0, clip.y - placed.y, -placed.y);
+		const last = Math.min(rows.rows.length, clip.y + clip.height - placed.y, this.terminal.rows - placed.y) - 1;
+		if (last < first) return undefined;
+		const at = Math.max(first, Math.min(last, y - placed.y));
+		const frame: SelectionFrame = { component, version: rows.version };
+		const here = rows.rows[at];
+		if (here !== undefined)
+			return { row: here, col: Math.max(0, Math.min(rows.width - 1, x - placed.x - rows.x)), frame };
+		for (let row = at + 1; row <= last; row++) {
+			const below = rows.rows[row];
+			if (below !== undefined) return { row: below, col: 0, frame };
+		}
+		for (let row = at - 1; row >= first; row--) {
+			const above = rows.rows[row];
+			if (above !== undefined) return { row: above, col: Math.max(0, rows.width), frame, boundary: true };
+		}
+		return undefined;
+	}
+
+	/** Move a point's row to the version its document has now; false when it cannot be, as its row was removed. */
+	private mapFramePoint(point: SelectionPoint): boolean {
+		const frame = point.frame;
+		if (!frame) return true;
+		const rows = selectionRowsOf(frame.component);
+		if (!rows) return false;
+		if (rows.version === frame.version) return true;
+		const steps = rows.changes(frame.version);
+		const row = steps === undefined ? undefined : mapSelectionRow(point.row, steps);
+		if (row === undefined) return false;
+		point.row = row;
+		point.frame = { component: frame.component, version: rows.version };
+		return true;
+	}
+
+	/**
+	 * Move the selection's points to their document's version now. An end whose row left the document (a page
+	 * released, the document replaced) ends the selection rather than have it mark other text.
+	 */
+	private mapFrameSelection(): boolean {
+		const initial = this.selectionInitialRange;
+		const points = [this.selectionAnchor, this.selectionFocus, initial?.start, initial?.end];
+		if (points.every((point) => point === undefined || this.mapFramePoint(point))) return true;
+		this.clearSelectionFragments();
+		this.selectionAnchor = undefined;
+		this.selectionFocus = undefined;
+		this.selectionInitialRange = undefined;
+		this.selectionGranularity = "character";
+		return false;
+	}
+
+	/** The text columns of document row `point.row` as drawn now, or as the component draws it on request. */
+	private frameLine(point: SelectionPoint): string {
+		const frame = point.frame;
+		if (!frame || !this.mapFramePoint(point)) return "";
+		const placed = this.framePlacement(frame.component);
+		const rows = placed?.rows ?? selectionRowsOf(frame.component);
+		if (!rows) return "";
+		const at = placed ? rows.rows.indexOf(point.row) : -1;
+		const line = placed && at >= 0 ? this.unselectedScreen[placed.y + at] : undefined;
+		if (placed && line !== undefined)
+			return stripHintMarkers(sliceByColumn(line, placed.x + rows.x, rows.width, true));
+		const read = rows.read(point.row, point.row);
+		return Array.isArray(read) ? (read[0] ?? "") : "";
+	}
+
 	private getSelectionSourceLine(point: SelectionPoint): string {
+		if (point.frame) return this.frameLine(point);
 		if (point.scrollView && this.currentLayout) {
 			const lines = getScrollContentRows(getScrollViewBox(this.currentLayout, point.scrollView));
 			if (lines) return lines.at(point.row) ?? "";
@@ -1932,8 +2086,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	): void {
 		const button = event.button & 3;
 		if (button !== 0 && !(event.release && button === 3)) return;
-		const anchorScrollView = this.selectionAnchor?.scrollView;
-		const point = this.getSelectionPoint(event, anchorScrollView);
+		const point = this.getSelectionPoint(event, this.selectionAnchor);
 		if (event.release) {
 			if (!this.selectionPressActive) return;
 			this.selectionPressActive = false;
@@ -1962,6 +2115,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.lastClick !== undefined &&
 				!this.selectionDragged &&
 				this.selectionAnchor.scrollView === point.scrollView &&
+				this.selectionAnchor.frame?.component === point.frame?.component &&
 				this.selectionAnchor.row === point.row &&
 				this.selectionAnchor.col === point.col;
 			// A click acts on what the screen showed when it was pressed: a repaint that changed what is under the
@@ -2028,11 +2182,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.stopSelectionAutoScroll();
 		this.clearSelectionFragments();
 		this.selectionPressActive = true;
-		const scrollView =
-			!this.hasOverlay() && this.currentLayout
-				? getScrollViewsAt(this.currentLayout, event.x, event.y)[0]
-				: undefined;
-		const anchor = this.getSelectionPoint(event, scrollView);
+		// What is drawn under the pointer decides: an overlay open elsewhere leaves the transcript here a transcript,
+		// and a component that scrolls its own rows holds the selection in its document's rows, as a scroll view does.
+		const anchor = this.getSelectionPoint(event, this.selectionSurfaceAt(event.x, event.y));
 		const word = this.getWordSelection(anchor);
 		const pressFrame = this.pointerFrame(event.x, event.y);
 		const col = Math.max(0, Math.min(this.terminal.columns - 1, event.x));
@@ -2079,6 +2231,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private getSelectionBounds(): { start: SelectionPoint; end: SelectionPoint } | undefined {
 		if (!this.selectionAnchor || !this.selectionFocus) return undefined;
 		if (this.selectionAnchor.scrollView !== this.selectionFocus.scrollView) return undefined;
+		if (this.selectionAnchor.frame?.component !== this.selectionFocus.frame?.component) return undefined;
+		if (this.selectionAnchor.frame && !this.mapFrameSelection()) return undefined;
 		this.selectionAnchor.row = this.selectionAnchor.trackRow?.() ?? this.selectionAnchor.row;
 		this.selectionFocus.row = this.selectionFocus.trackRow?.() ?? this.selectionFocus.row;
 		const order = this.compareSelectionPoints(this.selectionAnchor, this.selectionFocus);
@@ -2422,6 +2576,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.captureVolatileSelection();
 		const selection = this.getSelectionBounds();
 		if (!selection) return undefined;
+		if (selection.start.frame) return this.frameSelectionText(selection);
 		const { start, end } = selection;
 		let sourceLines: WindowRows = this.previousScreen;
 		if (start.scrollView) {
@@ -2469,6 +2624,70 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		};
 		const saved = span.empty ? [] : this.savedSelectionText(span, selection, anchor);
 		return Array.isArray(saved) ? join(saved) : saved.then(join);
+	}
+
+	/**
+	 * The selected text of a component's document, as the component draws its rows on request. Where it cannot, the
+	 * rows drawn now come from the screen, in the document's text columns; a row neither gives fails the copy rather
+	 * than leave a gap.
+	 */
+	private frameSelectionText(selection: SelectionRange): string | undefined | Promise<string | undefined> {
+		const { start, end } = selection;
+		const component = start.frame?.component;
+		const placed = component ? this.framePlacement(component) : undefined;
+		const rows = placed?.rows ?? (component ? selectionRowsOf(component) : undefined);
+		if (!rows) return undefined;
+		// Rows a component names are whole numbers, but a selection over more than a copy can hold fails at once.
+		const count = end.row - start.row + 1;
+		if (!Number.isSafeInteger(count) || count < 1 || count > MAX_FRAME_COPY_ROWS)
+			throw new Error("the selection is too long to copy; select fewer rows");
+		const compose = (lines: ReadonlyMap<number, string>): string | undefined => {
+			const selected: string[] = [];
+			for (let offset = 0; offset < count; offset++) {
+				const row = start.row + offset;
+				const line = lines.get(row);
+				if (line === undefined) throw new Error("the selected rows could not be read; select them again");
+				const columns = this.getSelectionColumns(line, row, selection);
+				selected.push(
+					stripTerminalSequences(
+						sliceByColumn(line, columns.start, Math.max(0, columns.end - columns.start), true),
+					).trimEnd(),
+				);
+			}
+			const text = selected.join("\n");
+			return text.length === 0 ? undefined : text;
+		};
+		const drawn = (): Map<number, string> => {
+			const lines = new Map<number, string>();
+			if (!placed) return lines;
+			const left = placed.x + rows.x;
+			for (let at = 0; at < rows.rows.length; at++) {
+				const row = rows.rows[at];
+				const screenRow = placed.y + at;
+				if (row === undefined || row < start.row || row > end.row) continue;
+				if (screenRow < placed.clip.y || screenRow >= placed.clip.y + placed.clip.height) continue;
+				const covered = placed.overlays.some(
+					(overlay) =>
+						screenRow >= overlay.row &&
+						screenRow < overlay.row + overlay.height &&
+						overlay.col < left + rows.width &&
+						overlay.col + overlay.width > left,
+				);
+				const line = covered ? undefined : this.unselectedScreen[screenRow];
+				if (line !== undefined) lines.set(row, stripHintMarkers(sliceByColumn(line, left, rows.width, true)));
+			}
+			return lines;
+		};
+		// The rows on screen now, taken with the geometry that says where they are: a read that fails later must not
+		// take text from a frame painted since.
+		const onScreen = drawn();
+		const fromRead = (read: readonly string[] | undefined): Map<number, string> => {
+			if (read === undefined || read.length !== count) return onScreen;
+			return new Map(read.map((line, offset) => [start.row + offset, line]));
+		};
+		const read = rows.read(start.row, end.row);
+		if (read instanceof Promise) return read.then(fromRead, () => onScreen).then(compose);
+		return compose(fromRead(read));
 	}
 
 	private async copyActiveSelection(): Promise<boolean> {
@@ -2628,6 +2847,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.highlightedRows.clear();
 		const selection = this.getSelectionBounds();
 		if (!selection) return screen;
+		if (selection.start.frame) return this.applyFrameSelection(screen, selection);
 		this.capturePaintedFragments(selection, layout);
 		let screenSelection = selection;
 		let minRow = 0;
@@ -2658,6 +2878,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 					return position?.source === span.source && !this.savedSelects(position, span);
 				};
 		}
+		// A selection in the transcript leaves the overlays drawn over it as they are.
+		const overlays = selection.start.scrollView ? this.drawnOverlays() : [];
 		return screen.map((line, row) => {
 			if (
 				row < minRow ||
@@ -2669,15 +2891,86 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			) {
 				return line;
 			}
-			const lineWidth = visibleWidth(line);
 			const columns = this.getSelectionColumns(line, row, screenSelection, minColumn, maxColumn);
-			if (columns.end <= columns.start) return line;
-			this.highlightedRows.add(row);
-			const before = sliceByColumn(line, 0, columns.start, true);
-			const selected = sliceByColumn(line, columns.start, columns.end - columns.start, true);
-			const after = sliceByColumn(line, columns.end, Math.max(0, lineWidth - columns.end), true);
-			return `${before}${this.applySelectionHighlight(selected)}${after}`;
+			return this.highlightColumns(line, row, columns.start, columns.end, overlays);
 		});
+	}
+
+	/**
+	 * Highlight the selected document rows a component that reports selection rows drew, in its text columns. A
+	 * selection whose component the frame no longer draws (its overlay closed) ends.
+	 */
+	private applyFrameSelection(screen: string[], selection: SelectionRange): string[] {
+		const { start, end } = selection;
+		const placed = start.frame ? this.framePlacement(start.frame.component) : undefined;
+		if (!placed) {
+			this.clearTextSelection();
+			return screen;
+		}
+		const { rows, clip } = placed;
+		const left = placed.x + rows.x;
+		const minColumn = Math.max(0, left, clip.x);
+		const maxColumn = Math.min(this.terminal.columns, left + rows.width, clip.x + clip.width);
+		const result = [...screen];
+		for (let at = 0; at < rows.rows.length; at++) {
+			const row = rows.rows[at];
+			const screenRow = placed.y + at;
+			if (row === undefined || row < start.row || row > end.row) continue;
+			if (screenRow < Math.max(0, clip.y) || screenRow >= Math.min(result.length, clip.y + clip.height)) continue;
+			const line = result[screenRow] ?? "";
+			if (isImageLine(line)) continue;
+			const columns = this.getSelectionColumns(
+				line,
+				screenRow,
+				{
+					start: { ...start, row: row === start.row ? screenRow : -1, col: left + start.col },
+					end: { ...end, row: row === end.row ? screenRow : -1, col: left + end.col },
+				},
+				minColumn,
+				maxColumn,
+			);
+			result[screenRow] = this.highlightColumns(line, screenRow, columns.start, columns.end, placed.overlays);
+		}
+		return result;
+	}
+
+	/** `line` with columns `start` to `end` highlighted, except where one of `overlays` is drawn over them. */
+	private highlightColumns(
+		line: string,
+		row: number,
+		start: number,
+		end: number,
+		overlays: readonly {
+			readonly row: number;
+			readonly col: number;
+			readonly width: number;
+			readonly height: number;
+		}[],
+	): string {
+		let runs: Array<[number, number]> = end > start ? [[start, end]] : [];
+		for (const overlay of overlays) {
+			if (row < overlay.row || row >= overlay.row + overlay.height) continue;
+			const left = overlay.col,
+				right = overlay.col + overlay.width;
+			runs = runs.flatMap(([from, to]): Array<[number, number]> => {
+				if (right <= from || left >= to) return [[from, to]];
+				const kept: Array<[number, number]> = [];
+				if (from < left) kept.push([from, left]);
+				if (right < to) kept.push([right, to]);
+				return kept;
+			});
+		}
+		if (runs.length === 0) return line;
+		this.highlightedRows.add(row);
+		const lineWidth = visibleWidth(line);
+		let result = line;
+		for (const [from, to] of runs.reverse()) {
+			const before = sliceByColumn(result, 0, from, true);
+			const selected = sliceByColumn(result, from, to - from, true);
+			const after = sliceByColumn(result, to, Math.max(0, lineWidth - to), true);
+			result = `${before}${this.applySelectionHighlight(selected)}${after}`;
+		}
+		return result;
 	}
 
 	private isMouseSequence(data: string): boolean {

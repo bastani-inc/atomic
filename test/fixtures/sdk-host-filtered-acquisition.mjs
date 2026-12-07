@@ -15,7 +15,7 @@ let calls = 0;
 let omittedCalls = 0;
 const writes = new Map();
 const resourceLoader = new DefaultResourceLoader({
-  cwd, agentDir: cwd, settingsManager, noExtensions: true,
+  cwd, agentDir: cwd, settingsManager, noExtensions: true, noBuiltinExtensions: true,
   extensionFactories: ["keep", "omit"].map(name => atomic => {
     active.set(name, setInterval(() => {}, 60_000));
     writes.set(name, () => atomic.setSessionName("omitted-write"));

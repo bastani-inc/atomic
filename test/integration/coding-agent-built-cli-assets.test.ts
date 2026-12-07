@@ -70,6 +70,7 @@ async function runCli(
 			"high",
 			"--no-session",
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--no-skills",
 			"--no-prompt-templates",
 			"--no-context-files",

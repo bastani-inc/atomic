@@ -38,6 +38,7 @@ try {
 			resourceLoaderOptions: {
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				additionalExtensionPaths: [...names, "llama.cpp"].map((name) => `builtin:${name}`),
 				extensionFactories: [
 					(atomic) => atomic.registerCommand("inspect", {

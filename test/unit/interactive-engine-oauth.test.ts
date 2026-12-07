@@ -23,6 +23,7 @@ test("real isolated child discovers and acquires engine-only custom OAuth", asyn
 			"--no-session",
 			"--approve", // Explicit consent for this repository's controlled fixture extension.
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--extension",
 			join(moduleDir(import.meta.url), "fixtures", "custom-oauth-extension.ts"),
 			"--no-skills",

@@ -44,12 +44,23 @@ let view: TaskViewSource | undefined;
 /** Each launched child's task id, by its task name. */
 const launches = new Map<string, string>();
 
+/**
+ * The text of the newest user message since the last answer that `pattern` matches, or "": a notice queued while the
+ * request was prepared joins that request after the prompt it answers.
+ */
+function newestPrompt(messages: Parameters<FauxResponseFactory>[0]["messages"], pattern: RegExp): string {
+	for (let index = messages.length - 1; index >= 0 && messages[index]!.role !== "assistant"; index--) {
+		const message = messages[index]!;
+		if (message.role === "user" && pattern.test(JSON.stringify(message.content)))
+			return JSON.stringify(message.content);
+	}
+	return "";
+}
+
 const respond: FauxResponseFactory = (context, _options, _state, model) => {
 	const messages = context.messages;
 	if (model.id === CHILD_MODEL) return fauxAssistantMessage("done");
-	const last = messages.at(-1);
-	const prompt = last?.role === "user" ? JSON.stringify(last.content) : "";
-	const launch = /LAUNCH ([\w-]+)/.exec(prompt);
+	const launch = /LAUNCH ([\w-]+)/.exec(newestPrompt(messages, /LAUNCH [\w-]+/));
 	if (launch)
 		return fauxAssistantMessage(
 			[fauxToolCall("subagent", { agent: "finisher", task: `Do ${launch[1]}`, wait: { kind: "background" } })],

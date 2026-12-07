@@ -34,6 +34,7 @@ describe("mandatory bundled Intercom extension", () => {
 			resourceLoaderOptions: {
 				builtinPackagePaths: mandatoryPaths.map((source) => ({ source, autoload: false, extensions: [] })),
 				noExtensions: true,
+				noBuiltinExtensions: true,
 			},
 		});
 

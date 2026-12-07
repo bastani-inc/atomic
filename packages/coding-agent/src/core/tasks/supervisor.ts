@@ -1925,7 +1925,7 @@ export class TaskSupervisor {
 			started = true;
 			claim.started = true;
 			// Its run, not its wait in the queue, is what its notice times.
-			if (state.launches.launchedAt.has(claim.operation)) state.launches.launchedAt.set(claim.operation, Date.now());
+			if (!state.closing.signal.aborted) state.launches.launchedAt.set(claim.operation, Date.now());
 			if (!held) return;
 			// From here the owner releases the permit at the command's cleanup.
 			const permit = held;
@@ -2045,10 +2045,11 @@ export class TaskSupervisor {
 					);
 			const { heartbeatMs, launchedBy, ...nativeIntent } = intent;
 			const cadence = heartbeatMs ?? state.host.binding.defaultHeartbeatMs?.();
-			// Named before the native start: the command can settle, and be reported, before that start resolves.
+			// Named before the native start: the command can settle, and be reported, before that start resolves. One that
+			// waits for a slot is timed from its start instead, so one that never starts has no run time.
 			if (!state.closing.signal.aborted) {
 				if (launchedBy !== undefined) state.launches.launchers.set(operation, launchedBy);
-				state.launches.launchedAt.set(operation, Date.now());
+				if (!deferred) state.launches.launchedAt.set(operation, Date.now());
 			}
 			provisional = rememberLaunchHeartbeat(state.launches, operation, cadence);
 			// A reload while it waited for its permit: it never starts. Otherwise its start is asked for in this same step.

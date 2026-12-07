@@ -27,6 +27,7 @@ for (const storage of [{ memory: true }, { path: "approved.sqlite", prefix: "app
 				args: [
 					"--offline",
 					"--no-extensions",
+					"--no-builtin-extensions",
 					"--no-mcp",
 					"--no-skills",
 					"--no-themes",

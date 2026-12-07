@@ -466,7 +466,13 @@ test("isolated session synchronization replaces each engine-selected session exa
 			cwd: options.cwd,
 			agentDir: options.agentDir,
 			modelRuntime: await ModelRuntime.create({ credentials: authStorage, modelsPath: null }),
-			resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true },
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noBuiltinExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+			},
 		});
 		return {
 			...(await createAgentSessionFromServices({

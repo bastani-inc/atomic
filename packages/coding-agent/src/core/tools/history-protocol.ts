@@ -26,6 +26,7 @@ import type {
 	SessionStore,
 	SessionSummary,
 } from "../storage/session/types.js";
+import { queueSessionIndexing } from "./history-indexing-queue.ts";
 import { indexLiterals, isMultilineSearchPattern, type LiteralQuery } from "./history-literals.js";
 import {
 	compareCreated,
@@ -65,6 +66,9 @@ import {
 	searchSession,
 	selectRegexEngine,
 	stopText,
+	UNINDEXED_NOTE_MIN_ENTRIES,
+	UNNARROWED_PATTERN_NOTE,
+	unindexedNote,
 } from "./history-session.js";
 import { entryLines, timestamp, transcriptHeaderLines } from "./history-transcript.js";
 import { mergeReadRanges, splitReadLineSelector } from "./read-selectors.ts";
@@ -78,6 +82,42 @@ import {
 import { splitLineRangeSelector } from "./search-line-ranges.ts";
 
 export type { HistoryBudget } from "./history-session.js";
+
+/**
+ * What a search on `store` says about its search index, if anything: that the index can't narrow the pattern, or how
+ * many entries it scanned because the index doesn't cover them yet. Each session it scanned many such entries of
+ * (`scanned`, by session id) is asked to be indexed next, and a search of one session says when this process is
+ * indexing it now.
+ */
+function searchIndexNote(
+	store: SessionStore | undefined,
+	prefilter: LiteralQuery | undefined,
+	multiline: boolean,
+	scanned: ReadonlyMap<string, number>,
+	one: boolean,
+): string | undefined {
+	if (store?.searchIndex === undefined || multiline) return undefined;
+	if (prefilter === undefined) return UNNARROWED_PATTERN_NOTE;
+	let entries = 0;
+	let sessions = 0;
+	let indexingNow = false;
+	for (const [sessionId, count] of scanned) {
+		if (count === 0) continue;
+		entries += count;
+		sessions++;
+		if (count >= UNINDEXED_NOTE_MIN_ENTRIES) indexingNow = queueSessionIndexing(store, sessionId) || indexingNow;
+	}
+	if (entries < UNINDEXED_NOTE_MIN_ENTRIES) return undefined;
+	return unindexedNote(entries, sessions, one && indexingNow);
+}
+
+/** The widest note {@link searchIndexNote} can return for a search of one session or of many. */
+function widestSearchIndexNote(prefilter: LiteralQuery | undefined, one: boolean): string {
+	if (prefilter === undefined) return UNNARROWED_PATTERN_NOTE;
+	const widest = Number.MAX_SAFE_INTEGER;
+	const notes = [unindexedNote(widest, one ? 1 : widest, false), ...(one ? [unindexedNote(widest, 1, true)] : [])];
+	return notes.reduce((a, b) => (lineBytes(a) >= lineBytes(b) ? a : b));
+}
 
 function charged(budget: HistoryCallBudget, line: string): string {
 	budget.spend(lineBytes(line));
@@ -196,6 +236,10 @@ export const HISTORY_HELP = [
 	"sessions the index shows cannot match are passed over without counting) and shows at most 10 matches per session,",
 	"or as many as fit when it searches one session; a read or search that stops early says what it covered and the",
 	"?cursor= URL that continues it.",
+	"Where the search index covers a session, a search reads only the entries that can match. A search that reads many",
+	"entries the index doesn't cover yet says so; a session it searches, or that is opened, is indexed next in the",
+	"background. With a shell, `atomic storage index` indexes the rest of the history now, and `atomic storage status`",
+	"shows coverage.",
 	"Sessions of other projects appear only with ?project=all or ?project=<dir>; use that only when the user asks.",
 ].join("\n");
 
@@ -346,6 +390,16 @@ function searchedEntriesText(from: number, resume: SearchResume, lastSeq: number
 		return `searched entries ${from}-${done}${total}${partial ? ` and part of entry ${resume.seq}` : ""}`;
 	if (partial) return `searched part of entry ${resume.seq}${total}`;
 	return `searched no entries from entry ${from}${total}`;
+}
+
+/** Whether a search stopped at `resume` has nothing left: it is past the session's last entry or the asked ranges. */
+function resumesPastEnd(resume: SearchResume, lastSeq: number, ranges: readonly SeqRange[] | undefined): boolean {
+	return (
+		(resume.lineOffset ?? 0) === 0 &&
+		resume.matchIndex === 0 &&
+		(resume.seq > lastSeq ||
+			(ranges !== undefined && !mergeSeqRanges(ranges).some((range) => range.end >= resume.seq)))
+	);
 }
 
 function linesBytes(lines: readonly string[]): number {
@@ -679,6 +733,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		ranges: readonly { readonly start: number; readonly end?: number }[] | undefined,
 		searchLabels = 0,
 		multiline = false,
+		indexNote?: string,
 	): number => {
 		const widest = Number.MAX_SAFE_INTEGER;
 		const selected = ranges?.map((range) => ({ start: range.start, end: range.end ?? widest })) ?? [
@@ -698,7 +753,8 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			(searchLabels > 0 ? lineBytes(label) : 0) +
 			(searchLabels > 1 ? lineBytes(sessionUrl(target.session ?? "", target)) : 0) +
 			(searchLabels === 1 && sessionId !== undefined ? moreInEntryReserve(sessionId, target) : 0) +
-			(multiline ? lineBytes(`${label}:0: [${MULTILINE_WINDOW_NOTE}]`) : 0)
+			(multiline ? lineBytes(`${label}:0: [${MULTILINE_WINDOW_NOTE}]`) : 0) +
+			(indexNote !== undefined && searchLabels > 0 ? lineBytes(`${label}:0: [${indexNote}]`) : 0)
 		);
 	};
 	const bounded = (text: string): string => {
@@ -1217,6 +1273,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 		budget: HistoryCallBudget,
 		positions?: HistorySearchPositions,
 	): Promise<(room: number) => string[]> {
+		const multiline = isMultilineSearchPattern(request.pattern, request.ignoreCase, request.literal);
 		if (target.id !== undefined) {
 			const fromSeq = Math.max(1, target.cursor?.first ?? 1);
 			const fromMatchIndex = target.cursor?.second ?? 0;
@@ -1255,10 +1312,28 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			);
 			const label = sessionUrl(id, target);
 			const windowNote = result.windowCut ? [charged(budget, `${label}:0: [${MULTILINE_WINDOW_NOTE}]`)] : [];
-			if (!result.stopped) {
-				const lines = [...windowNote, ...result.lines];
-				return () => lines;
-			}
+			const indexNote = searchIndexNote(
+				requireStore(id),
+				prefilter,
+				multiline,
+				new Map([[id, result.unindexedScanned]]),
+				true,
+			);
+			// The note about the search index goes after the other notes where it fits; a byte budget too small for it
+			// keeps what the search found instead. A search that covered everything and found nothing stays empty.
+			// `notes` go before what the search found, and `after` after it.
+			const withIndexNote = (notes: readonly string[], room: number, after: readonly string[] = []): string[] => {
+				const lines = [...notes, ...result.lines, ...after];
+				if (lines.length === 0) return [];
+				const noted = [
+					...notes,
+					...(indexNote === undefined ? [] : [`${label}:0: [${indexNote}]`]),
+					...result.lines,
+					...after,
+				];
+				return linesBytes(noted) - 1 <= room ? noted : lines;
+			};
+			if (!result.stopped) return (room) => withIndexNote(windowNote, room);
 			const resume = result.stopped.resume;
 			const remainingRanges =
 				request.ranges === undefined
@@ -1276,10 +1351,13 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			const cursor = formatSearchCursor(resume);
 			const searched = searchedEntriesText(result.coveredFromSeq, resume, result.lastSeq);
 			const reason = stopText(result.stopped.reason);
+			const continuation =
+				result.skipped !== undefined && resumesPastEnd(resume, result.lastSeq, request.ranges)
+					? ""
+					: `; continue with ${sessionUrl(id, target, cursor, remainingRanges)}`;
 			const stopLine = (room: number) =>
 				fittingLine(
-					(clause) =>
-						`${label}:0: [${searched}; ${reason}${clause}; continue with ${sessionUrl(id, target, cursor, remainingRanges)}]`,
+					(clause) => `${label}:0: [${searched}; ${reason}${clause}${continuation}]`,
 					skippedClauses(result.skipped),
 					room,
 				);
@@ -1288,8 +1366,8 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				const left = room - linesBytes([...windowNote, ...result.lines]);
 				// The note on an entry's other matching lines comes only where it fits beside the line that continues.
 				if (more !== undefined && lineBytes(stopLine(left - lineBytes(more))) + lineBytes(more) <= left)
-					return [stopLine(left - lineBytes(more)), ...windowNote, ...result.lines, more];
-				return [stopLine(left), ...windowNote, ...result.lines];
+					return withIndexNote([stopLine(left - lineBytes(more)), ...windowNote], room, [more]);
+				return withIndexNote([stopLine(left), ...windowNote], room);
 			};
 		}
 		const chosen = await chooseWindow(target, prefilter, budget);
@@ -1346,6 +1424,10 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			readonly complete: boolean;
 		}[] = [];
 		const totalText = (lastSeq: number) => (Number.isFinite(lastSeq) && lastSeq > 0 ? ` of ${lastSeq}` : "");
+		/**
+		 * The line that ends a search stopped in a session at `next`. A search that gave up on the session's last entry to
+		 * search names that entry, and continues only while sessions remain after it.
+		 */
 		const stopFooter = (
 			index: number,
 			id: string,
@@ -1354,6 +1436,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			reason: BudgetStop,
 			unreadableBefore: number,
 			clause = "",
+			gaveUpOnLast?: number,
 		) =>
 			stoppedCoverage(
 				scope,
@@ -1361,8 +1444,10 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 				window[index]!.place + 1 - scope.offset,
 				unreadableBefore,
 				reason,
-				pageUrl(scope, window[index]!.place, formatSearchCursor(next), request.ranges, id, positionOf(index)),
-				` at entry ${next.seq}${totalText(lastSeq)} in ${sessionUrl(id, target)}${clause}`,
+				gaveUpOnLast !== undefined && index + 1 >= window.length && chosen.end >= total
+					? undefined
+					: pageUrl(scope, window[index]!.place, formatSearchCursor(next), request.ranges, id, positionOf(index)),
+				` at entry ${gaveUpOnLast ?? next.seq}${totalText(lastSeq)} in ${sessionUrl(id, target)}${clause}`,
 				detail(index + 1, window[index]!.place + 1),
 			);
 		const nextSessionFooter = (index: number, reason: BudgetStop, unreadableAfter: number): string => {
@@ -1391,11 +1476,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 						detail(window.length, chosen.end),
 					)
 				: [nextSessionFooter(index, reason, unreadableAfter)];
-		const pastEnd = (next: SearchResume, lastSeq: number) =>
-			(next.lineOffset ?? 0) === 0 &&
-			next.matchIndex === 0 &&
-			(next.seq > lastSeq ||
-				(request.ranges !== undefined && !mergeSeqRanges(request.ranges).some((range) => range.end >= next.seq)));
+		const pastEnd = (next: SearchResume, lastSeq: number) => resumesPastEnd(next, lastSeq, request.ranges);
 		let ending: (room: number) => string[] = () => afterFooter(window.length - 1, "byte", unreadable);
 		for (const [index, session] of window.entries()) {
 			const spent = budget.spent();
@@ -1435,6 +1516,8 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 						pastEnd(stopped.resume, result.lastSeq));
 				searched.push({ index, session, start, unreadable: unreadableBefore, result, complete });
 				if (stopped && !complete) {
+					const gaveUpOnLast =
+						result.skipped !== undefined && pastEnd(stopped.resume, result.lastSeq) ? result.skipped : undefined;
 					ending = (room) => [
 						fittingLine(
 							(clause) =>
@@ -1446,6 +1529,7 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 									stopped.reason,
 									unreadableBefore,
 									clause,
+									gaveUpOnLast,
 								),
 							skippedClauses(result.skipped),
 							room - linesBytes(fixedLines()) - linesBytes(out),
@@ -1480,8 +1564,24 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			}
 			ending = () => afterFooter(window.length - 1, "byte", unreadable);
 		}
+		const indexNote =
+			searched.length === 0
+				? undefined
+				: searchIndexNote(
+						store,
+						prefilter,
+						multiline,
+						new Map(searched.map((session) => [session.session.id, session.result?.unindexedScanned ?? 0])),
+						false,
+					);
+		const indexNoteLine = indexNote === undefined ? undefined : `${pageUrl(scope, scope.offset)}:0: [${indexNote}]`;
+		let showIndexNote = false;
 		function fixedLines(): string[] {
-			return [...notes, ...(windowCut ? [windowNoteLine] : [])];
+			return [
+				...notes,
+				...(windowCut ? [windowNoteLine] : []),
+				...(showIndexNote && indexNoteLine !== undefined ? [indexNoteLine] : []),
+			];
 		}
 		const windowNoteLine = `${pageUrl(scope, scope.offset)}:0: [${MULTILINE_WINDOW_NOTE}]`;
 		const checkpointFooter = (session: (typeof searched)[number], next: SearchResume, cut = false): string[] => {
@@ -1525,12 +1625,21 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			if (textStart < 2 || Buffer.byteLength(row.slice(0, textStart + 1), "utf8") > roomForRow) return natural;
 			return page(footer, [cutTextToUtf8Bytes(row, roomForRow)]);
 		};
+		// The note about the search index goes in where the page fits with it; a byte budget too small for it keeps
+		// what the search found instead. A search that covered everything and found nothing stays empty.
+		const fitNotedPage = (room: number): string[] => {
+			showIndexNote = indexNoteLine !== undefined;
+			const lines = fitPage(room);
+			if (!showIndexNote || (lines.length > 1 && linesBytes(lines) - 1 <= room)) return lines;
+			showIndexNote = false;
+			return fitPage(room);
+		};
 		// An older URL keeps its original meaning through the rest of its chain. A window chosen without every key of
 		// the scope offers no position: its scope is too large for one to fit a URL.
 		const keys = chosen.keys;
-		if (!positions || keys === undefined || (!target.order && (target.after || target.session))) return fitPage;
+		if (!positions || keys === undefined || (!target.order && (target.after || target.session))) return fitNotedPage;
 		return (room) => {
-			const lines = fitPage(room);
+			const lines = fitNotedPage(room);
 			positions.offer(lines[0], (available) => target.order ?? sessionPosition(keys, available));
 			return lines;
 		};
@@ -1591,9 +1700,21 @@ export function createHistoryRouter(sources: HistorySources): InternalResourceRo
 			const positions =
 				target.id === undefined ? new HistorySearchPositions(historyNoteWindows.get(rawRequest)) : undefined;
 			const render = (lines: string[]) => bounded(positions ? positions.render(lines) : lines.join("\n"));
+			// Room for a note about the search index, which only storage with one adds (`searchIndexNote`), and only a
+			// search that reads entries.
+			const searched =
+				limits.rows === 0
+					? undefined
+					: target.id !== undefined && target.id === sources.currentSessionId
+						? sources.sessionStore()
+						: projectStore();
+			const widestIndexNote =
+				multiline || searched?.searchIndex === undefined
+					? undefined
+					: widestSearchIndexNote(prefilter, target.id !== undefined);
 			const budget = newBudget(
 				request.signal,
-				noteBytes(url, target, request.ranges, target.id === undefined ? 2 : 1, multiline),
+				noteBytes(url, target, request.ranges, target.id === undefined ? 2 : 1, multiline, widestIndexNote),
 			);
 			const stopNote = (why: string): string => {
 				const ranges =

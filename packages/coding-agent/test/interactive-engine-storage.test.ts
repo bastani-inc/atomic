@@ -38,6 +38,7 @@ test("memory and caller-owned databases keep the selected store in the host runt
 						settingsManager: SettingsManager.inMemory(),
 						resourceLoaderOptions: {
 							noExtensions: true,
+							noBuiltinExtensions: true,
 							noSkills: true,
 							noPromptTemplates: true,
 							noContextFiles: true,

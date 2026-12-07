@@ -1,0 +1,450 @@
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+
+/**
+ * A stand-in for the Windows storage commands the worktree snapshot scripts call (`Get-DiskImage`, `Mount-DiskImage`,
+ * `Get-Partition`, `Add-PartitionAccessPath`, `icacls.exe`, `diskpart.exe`, ...), run by PowerShell 7 (`pwsh`) on any
+ * operating system. The scripts run unchanged against a small JSON model of disks, partitions and attached images,
+ * so a test can check what a script decides (its exit code, what it prints) and what it asks Windows to do (every
+ * call is logged), without an Administrator shell or a real VHDX.
+ *
+ * Two .NET calls are replaced in the script text on every system: the Administrator check, which the model answers,
+ * and the current user's SID, which is `STAND_IN_SID`. A test then gets the same answers on Windows, elevated or not,
+ * as anywhere else.
+ */
+
+/** A partition of a disk in the model. */
+export interface FakePartition {
+	PartitionNumber: number;
+	Guid: string;
+	Type: string;
+	Size: number;
+	AccessPaths: string[];
+}
+
+/** A disk in the model: an attached image (its `Location` is the image path) or a disk of the machine. */
+export interface FakeDisk {
+	Number: number;
+	Guid: string;
+	Location: string;
+	IsOffline: boolean;
+	partitions: FakePartition[];
+}
+
+/** The whole model, kept in a JSON file between the PowerShell runs of one test. */
+export interface WindowsStorageModel {
+	/** Whether the script runs elevated. */
+	admin: boolean;
+	/** Image path → the disk number it shows as while attached. Disks whose number isn't here are always present. */
+	images: Record<string, number>;
+	/** Image paths that are attached. */
+	attached: string[];
+	disks: FakeDisk[];
+	/**
+	 * Folder (with a trailing backslash) → the target of a reparse point there: a volume mount point whose volume is
+	 * gone (`\\??\\Volume{…}\\`), or another kind of link. Windows shows the folder as a reparse point; Linux can't make
+	 * one, so the stand-in answers for it.
+	 */
+	staleMountPoints: Record<string, string>;
+	/** Processes `Get-CimInstance Win32_Process` lists. */
+	processes: { ProcessId: number; Name: string; ExecutablePath: string }[];
+	/** Volume name → how many lock attempts fail before `LockAndDismount` locks it; absent means it locks at once. */
+	lockFailures: Record<string, number>;
+	/** What Restart Manager reports as using files: `pid<TAB>name` lines. */
+	holders: string[];
+	/** What Restart Manager reports on its next asks, one list per ask, before it falls back to `holders`. */
+	holdersQueue: string[][];
+	/** Folder → the volume it shows once a path is added there (a mount point Windows resolves to another volume). */
+	shadowedAfterAdd: Record<string, string>;
+	/** Images `Dismount-DiskImage` leaves attached although it reports no error. */
+	stuckAttached: string[];
+	/** Command name → the message it fails with (after logging the call). */
+	fail: Record<string, string>;
+	/** Command name → the error id it fails with, such as `HRESULT 0x80070020` for a sharing violation. */
+	failId: Record<string, string>;
+	icaclsExit: number;
+	diskpartExit: number;
+	diskpartOutput: string;
+}
+
+/** An image's disk: a reserved partition, then its data partition with a volume name and no folder. */
+export function imageDisk(number: number, location: string, partitionGuid: string, volume: string): FakeDisk {
+	return {
+		Number: number,
+		Guid: `{D${number}}`,
+		Location: location,
+		IsOffline: false,
+		partitions: [
+			{ PartitionNumber: 1, Guid: `{R${number}}`, Type: "Reserved", Size: 16_777_216, AccessPaths: [] },
+			{ PartitionNumber: 2, Guid: partitionGuid, Type: "Basic", Size: 1_073_741_824, AccessPaths: [volume] },
+		],
+	};
+}
+
+export function emptyModel(): WindowsStorageModel {
+	return {
+		admin: true,
+		images: {},
+		attached: [],
+		disks: [],
+		staleMountPoints: {},
+		processes: [],
+		lockFailures: {},
+		holders: [],
+		holdersQueue: [],
+		stuckAttached: [],
+		shadowedAfterAdd: {},
+		fail: {},
+		failId: {},
+		icaclsExit: 0,
+		diskpartExit: 0,
+		diskpartOutput: "",
+	};
+}
+
+/** The PowerShell defined before each script: the commands above, reading and writing the model. */
+const PRELUDE = String.raw`
+$global:FakeStateFile = $env:ATOMIC_TEST_WINSTORE
+$global:FakeLogFile = $env:ATOMIC_TEST_WINSTORE_LOG
+function global:Read-FakeState { Get-Content -Raw -LiteralPath $global:FakeStateFile | ConvertFrom-Json -AsHashtable }
+function global:Save-FakeState($s) { $s | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $global:FakeStateFile }
+function global:Write-FakeCall([string]$name, [object[]]$parts) { $line = (@($name) + @($parts | ForEach-Object { [string]$_ })) -join [char]31; Add-Content -LiteralPath $global:FakeLogFile -Value $line }
+function global:Assert-FakeOk([string]$name, $cmdlet) {
+  $s = Read-FakeState
+  if (-not $s.fail.ContainsKey($name)) { return $false }
+  $id = if ($s.failId.ContainsKey($name)) { $s.failId[$name] } else { 'FakeFailure' }
+  $cmdlet.WriteError([System.Management.Automation.ErrorRecord]::new([Exception]::new($s.fail[$name]), $id, [System.Management.Automation.ErrorCategory]::NotSpecified, $null))
+  return $true
+}
+function global:Test-FakeDiskPresent($s, $disk) {
+  $image = $null
+  foreach ($k in $s.images.Keys) { if ($s.images[$k] -eq $disk.Number) { $image = $k } }
+  if ($null -eq $image) { return $true }
+  return [bool]($s.attached | Where-Object { $_ -eq $image })
+}
+function global:ConvertTo-FakePartition($disk, $p) {
+  [pscustomobject]@{ DiskNumber = $disk.Number; PartitionNumber = $p.PartitionNumber; Guid = $p.Guid; Type = $p.Type; Size = $p.Size; AccessPaths = @($p.AccessPaths) }
+}
+function global:ConvertTo-FakeDisk($d) {
+  [pscustomobject]@{ Number = $d.Number; Guid = $d.Guid; Location = $d.Location; IsOffline = $d.IsOffline }
+}
+function global:Get-DiskImage {
+  [CmdletBinding()] param([string]$ImagePath)
+  Write-FakeCall 'Get-DiskImage' @($ImagePath)
+  if (Assert-FakeOk 'Get-DiskImage' $PSCmdlet) { return }
+  $s = Read-FakeState
+  if (-not $s.images.ContainsKey($ImagePath)) { Write-Error -Message ('The system cannot find the file specified: ' + $ImagePath) -ErrorId 'HRESULT 0x80070002'; return }
+  [pscustomobject]@{ ImagePath = $ImagePath; Attached = [bool]($s.attached | Where-Object { $_ -eq $ImagePath }); FakeDiskNumber = $s.images[$ImagePath] }
+}
+function global:Mount-DiskImage {
+  [CmdletBinding()] param([string]$ImagePath, [switch]$NoDriveLetter, [string]$Access)
+  Write-FakeCall 'Mount-DiskImage' @($ImagePath, $(if ($Access) { 'Access=' + $Access } else { 'Access=ReadWrite' }))
+  if (Assert-FakeOk 'Mount-DiskImage' $PSCmdlet) { return }
+  $s = Read-FakeState
+  if (-not $s.images.ContainsKey($ImagePath)) { Write-Error -Message ('No such image ' + $ImagePath); return }
+  $s.attached = @(@($s.attached) + $ImagePath | Select-Object -Unique)
+  Save-FakeState $s
+}
+function global:Dismount-DiskImage {
+  [CmdletBinding()] param([string]$ImagePath)
+  Write-FakeCall 'Dismount-DiskImage' @($ImagePath)
+  if (Assert-FakeOk 'Dismount-DiskImage' $PSCmdlet) { return }
+  $s = Read-FakeState
+  if ($s.stuckAttached -contains $ImagePath) { return }
+  $s.attached = @($s.attached | Where-Object { $_ -ne $ImagePath })
+  if ($s.images.ContainsKey($ImagePath)) {
+    foreach ($d in $s.disks) { if ($d.Number -eq $s.images[$ImagePath]) { foreach ($p in $d.partitions) { $p.AccessPaths = @($p.AccessPaths | Where-Object { $_ -like '\\?\Volume{*' }) } } }
+  }
+  Save-FakeState $s
+}
+function global:Get-Disk {
+  [CmdletBinding()] param([Parameter(ValueFromPipeline = $true)]$InputObject, [object]$Number)
+  process {
+    $s = Read-FakeState
+    if ($InputObject -and $InputObject.PSObject.Properties['FakeDiskNumber']) {
+      if (-not $InputObject.Attached) { return }
+      $Number = $InputObject.FakeDiskNumber
+    }
+    foreach ($d in $s.disks) {
+      if (-not (Test-FakeDiskPresent $s $d)) { continue }
+      if ($null -ne $Number -and $d.Number -ne [int]$Number) { continue }
+      ConvertTo-FakeDisk $d
+    }
+  }
+}
+function global:Set-Disk {
+  [CmdletBinding()] param([int]$Number, [bool]$IsOffline)
+  Write-FakeCall 'Set-Disk' @($Number, ('IsOffline=' + $IsOffline))
+  $s = Read-FakeState
+  foreach ($d in $s.disks) { if ($d.Number -eq $Number) { $d.IsOffline = $IsOffline } }
+  Save-FakeState $s
+}
+function global:Get-Partition {
+  [CmdletBinding()] param([object]$DiskNumber, [object]$PartitionNumber)
+  if (Assert-FakeOk 'Get-Partition' $PSCmdlet) { return }
+  $s = Read-FakeState
+  foreach ($d in $s.disks) {
+    if (-not (Test-FakeDiskPresent $s $d)) { continue }
+    if ($null -ne $DiskNumber -and $d.Number -ne [int]$DiskNumber) { continue }
+    foreach ($p in $d.partitions) {
+      if ($null -ne $PartitionNumber -and $p.PartitionNumber -ne [int]$PartitionNumber) { continue }
+      ConvertTo-FakePartition $d $p
+    }
+  }
+}
+function global:Get-Volume {
+  [CmdletBinding()] param($Partition)
+  $path = @($Partition.AccessPaths | Where-Object { $_ -like '\\?\Volume{*' }) | Select-Object -First 1
+  if ($path) { [pscustomobject]@{ Path = $path } }
+}
+function global:Add-PartitionAccessPath {
+  [CmdletBinding()] param($InputObject, [string]$AccessPath)
+  Write-FakeCall 'Add-PartitionAccessPath' @($InputObject.DiskNumber, $InputObject.PartitionNumber, $AccessPath)
+  if (Assert-FakeOk 'Add-PartitionAccessPath' $PSCmdlet) { return }
+  $s = Read-FakeState
+  foreach ($d in $s.disks) { if ($d.Number -eq $InputObject.DiskNumber) { foreach ($p in $d.partitions) { if ($p.PartitionNumber -eq $InputObject.PartitionNumber) { $p.AccessPaths = @(@($p.AccessPaths) + $AccessPath) } } } }
+  if ($s.shadowedAfterAdd.ContainsKey($AccessPath)) { if (-not $s.ContainsKey('shadowed')) { $s.shadowed = @{} }; $s.shadowed[$AccessPath] = $s.shadowedAfterAdd[$AccessPath] }
+  Save-FakeState $s
+}
+function global:Remove-PartitionAccessPath {
+  [CmdletBinding()] param($InputObject, [string]$AccessPath)
+  Write-FakeCall 'Remove-PartitionAccessPath' @($InputObject.DiskNumber, $InputObject.PartitionNumber, $AccessPath)
+  if (Assert-FakeOk 'Remove-PartitionAccessPath' $PSCmdlet) { return }
+  $s = Read-FakeState
+  foreach ($d in $s.disks) { if ($d.Number -eq $InputObject.DiskNumber) { foreach ($p in $d.partitions) { if ($p.PartitionNumber -eq $InputObject.PartitionNumber) { $p.AccessPaths = @($p.AccessPaths | Where-Object { $_.TrimEnd('\') -ine $AccessPath.TrimEnd('\') }) } } } }
+  Save-FakeState $s
+}
+function global:Get-CimInstance {
+  [CmdletBinding()] param([string]$ClassName)
+  $s = Read-FakeState
+  foreach ($p in $s.processes) { [pscustomobject]$p }
+}
+function global:icacls.exe {
+  Write-FakeCall 'icacls.exe' $args
+  $s = Read-FakeState
+  $global:LASTEXITCODE = $s.icaclsExit
+  if ($s.icaclsExit -ne 0) { 'Access is denied.' }
+}
+function global:diskpart.exe {
+  $s = Read-FakeState
+  $file = $args[1]
+  Write-FakeCall 'diskpart.exe' @((Get-Content -LiteralPath $file) -join ' | ')
+  $global:LASTEXITCODE = $s.diskpartExit
+  $s.diskpartOutput
+}
+function global:Add-Type {
+  [CmdletBinding()] param([string]$TypeDefinition)
+  $class = [regex]::Match($TypeDefinition, 'public static class (\w+)').Groups[1].Value
+  Write-FakeCall 'Add-Type' @($class)
+}
+function global:Get-FakeAttributes([string]$path) {
+  $s = Read-FakeState
+  if ($s.staleMountPoints.ContainsKey($path + '\')) { return [System.IO.FileAttributes]::ReparsePoint -bor [System.IO.FileAttributes]::Directory }
+  return [System.IO.File]::GetAttributes($path)
+}
+function global:Start-Sleep { [CmdletBinding()] param([int]$Milliseconds, [int]$Seconds) }
+class AtomicMountPoint {
+  static [string] VolumeAt([string]$folder) {
+    $s = Get-Content -Raw -LiteralPath $global:FakeStateFile | ConvertFrom-Json -AsHashtable
+    if ($s.ContainsKey('shadowed') -and $s.shadowed.ContainsKey($folder)) { return $s.shadowed[$folder] }
+    $want = $folder.TrimEnd('\')
+    foreach ($d in $s.disks) {
+      if (-not (Test-FakeDiskPresent $s $d)) { continue }
+      foreach ($p in $d.partitions) {
+        if (@($p.AccessPaths | Where-Object { $_.TrimEnd('\') -ieq $want }).Count -gt 0) { return @($p.AccessPaths | Where-Object { $_ -like '\\?\Volume{*' })[0] }
+      }
+    }
+    return $null
+  }
+  static [bool] Remove([string]$folder) {
+    Write-FakeCall 'AtomicMountPoint.Remove' @($folder)
+    $s = Get-Content -Raw -LiteralPath $global:FakeStateFile | ConvertFrom-Json -AsHashtable
+    if ($s.fail.ContainsKey('AtomicMountPoint.Remove')) { return $false }
+    $s.staleMountPoints.Remove($folder)
+    Save-FakeState $s
+    return $true
+  }
+  static [string] ReparseTarget([string]$folder) {
+    $s = Get-Content -Raw -LiteralPath $global:FakeStateFile | ConvertFrom-Json -AsHashtable
+    if ($s.staleMountPoints.ContainsKey($folder)) { return $s.staleMountPoints[$folder] }
+    return $null
+  }
+}
+class AtomicWorktreeVolume {
+  static [object] LockAndDismount([string]$volume) {
+    Write-FakeCall 'AtomicWorktreeVolume.LockAndDismount' @($volume)
+    $s = Get-Content -Raw -LiteralPath $global:FakeStateFile | ConvertFrom-Json -AsHashtable
+    $left = 0
+    if ($s.lockFailures.ContainsKey($volume)) { $left = [int]$s.lockFailures[$volume] }
+    if ($left -gt 0) { $s.lockFailures[$volume] = $left - 1; Save-FakeState $s; return $null }
+    return [FakeVolumeLock]::new($volume)
+  }
+  static [string[]] RecentFiles([string]$root, [int]$limit) {
+    Write-FakeCall 'AtomicWorktreeVolume.RecentFiles' @($root, $limit)
+    return @(($root + '\recent.txt'))
+  }
+  static [string[]] Holders([string[]]$files) {
+    Write-FakeCall 'AtomicWorktreeVolume.Holders' @($files -join ',')
+    $s = Get-Content -Raw -LiteralPath $global:FakeStateFile | ConvertFrom-Json -AsHashtable
+    if (@($s.holdersQueue).Count -gt 0) {
+      $next = @($s.holdersQueue)[0]
+      $s.holdersQueue = @(@($s.holdersQueue) | Select-Object -Skip 1)
+      Save-FakeState $s
+      return @($next)
+    }
+    return @($s.holders)
+  }
+}
+class FakeVolumeLock {
+  [string]$Volume
+  FakeVolumeLock([string]$volume) { $this.Volume = $volume }
+  [void] Dispose() { Write-FakeCall 'FakeVolumeLock.Dispose' @($this.Volume) }
+}
+`;
+
+/** The Administrator check and SID lookup of the scripts, which the stand-in answers itself. */
+const ADMIN_CHECK =
+	"([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)";
+const CURRENT_SID = "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value";
+/** The SID the stand-in reports for the current user. */
+export const STAND_IN_SID = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+
+/** The PowerShell 7 executable on PATH, or `undefined` when there is none. */
+export const pwshExecutable: string | undefined = (() => {
+	for (const dir of (process.env.PATH ?? "").split(delimiter)) {
+		for (const name of process.platform === "win32" ? ["pwsh.exe"] : ["pwsh"]) {
+			const candidate = join(dir.trim(), name);
+			if (dir.trim() !== "" && existsSync(candidate)) return candidate;
+		}
+	}
+	return undefined;
+})();
+
+/** What the stand-in answers in place of Windows: the Administrator check, the SID, and a folder's attributes. */
+const SCRIPT_REWRITES: readonly (readonly [string, string])[] = [
+	[ADMIN_CHECK, "((Read-FakeState).admin)"],
+	[CURRENT_SID, `'${STAND_IN_SID}'`],
+	["[System.IO.File]::GetAttributes(", "(Get-FakeAttributes "],
+];
+
+/** Rewrites what the model answers in place of Windows (`SCRIPT_REWRITES`); the rest runs as written. */
+export function standInScript(script: string): string {
+	return SCRIPT_REWRITES.reduce((text, [from, to]) => text.replaceAll(from, to), script);
+}
+
+/** How long one PowerShell run of a script may take before the test fails, instead of waiting for its own deadline. */
+const POWERSHELL_RUN_TIMEOUT_MS = 60_000;
+
+/** A model on disk, the calls the stand-in logged against it, and how to run a script against it. */
+export interface WindowsStorageStandIn {
+	readonly dir: string;
+	readonly stateFile: string;
+	readonly logFile: string;
+	readonly preludeFile: string;
+	/** Environment variables a PowerShell process needs to use this model. */
+	readonly env: Record<string, string>;
+	read(): WindowsStorageModel;
+	write(model: WindowsStorageModel): void;
+	update(change: (model: WindowsStorageModel) => void): void;
+	/** Each call as its command name followed by its arguments. */
+	calls(): string[][];
+	/** The calls to one command, as their arguments. */
+	callsTo(name: string): string[][];
+	/** Runs `script` (as the snapshot code builds it) against the model. */
+	run(script: string, extraEnv?: Record<string, string>): { exitCode: number; stdout: string; stderr: string };
+	dispose(): void;
+}
+
+export function createWindowsStorageStandIn(model: WindowsStorageModel = emptyModel()): WindowsStorageStandIn {
+	const dir = mkdtempSync(join(tmpdir(), "atomic-win-storage-"));
+	const stateFile = join(dir, "state.json");
+	const logFile = join(dir, "calls.log");
+	const preludeFile = join(dir, "prelude.ps1");
+	writeFileSync(preludeFile, PRELUDE);
+	writeFileSync(logFile, "");
+	const env = {
+		ATOMIC_TEST_WINSTORE: stateFile,
+		ATOMIC_TEST_WINSTORE_LOG: logFile,
+		ATOMIC_TEST_WINSTORE_PRELUDE: preludeFile,
+		// PowerShell 7 colours its error messages unless the terminal is dumb.
+		TERM: "dumb",
+	};
+	const standIn: WindowsStorageStandIn = {
+		dir,
+		stateFile,
+		logFile,
+		preludeFile,
+		env,
+		read: () => JSON.parse(readFileSync(stateFile, "utf8")) as WindowsStorageModel,
+		write: (next) => writeFileSync(stateFile, JSON.stringify(next, null, 2)),
+		update: (change) => {
+			const next = standIn.read();
+			change(next);
+			standIn.write(next);
+		},
+		calls: () =>
+			readFileSync(logFile, "utf8")
+				.split(/\r?\n/u)
+				.filter((line) => line.length > 0)
+				.map((line) => line.split("\u001f")),
+		callsTo: (name) =>
+			standIn
+				.calls()
+				.filter(([command]) => command === name)
+				.map(([, ...args]) => args),
+		run: (script, extraEnv = {}) => {
+			if (pwshExecutable === undefined) throw new Error("PowerShell 7 (pwsh) is not on PATH");
+			const res = spawnSync(
+				pwshExecutable,
+				["-NoProfile", "-NonInteractive", "-Command", `. '${preludeFile}'; ${standInScript(script)}`],
+				{ encoding: "utf8", env: { ...process.env, ...env, ...extraEnv }, timeout: POWERSHELL_RUN_TIMEOUT_MS },
+			);
+			if (res.error !== undefined) {
+				throw new Error(
+					`PowerShell 7 didn't finish the script within ${POWERSHELL_RUN_TIMEOUT_MS / 1000} s or couldn't start: ${res.error.message}`,
+				);
+			}
+			return { exitCode: res.status ?? -1, stdout: res.stdout, stderr: res.stderr };
+		},
+		dispose: () => rmSync(dir, { recursive: true, force: true }),
+	};
+	standIn.write(model);
+	return standIn;
+}
+
+/**
+ * Puts a `powershell.exe` on PATH (off Windows) that runs the script the code passes to `-Command` with PowerShell 7
+ * against `standIn`'s model, and logs each run as a call to `powershell.exe`. Returns the function that takes it off
+ * PATH again.
+ */
+export function installPowerShellShim(standIn: WindowsStorageStandIn): () => void {
+	if (pwshExecutable === undefined) throw new Error("PowerShell 7 (pwsh) is not on PATH");
+	const shimDir = join(standIn.dir, "bin");
+	const shim = join(shimDir, "powershell.exe");
+	const shimScript = join(shimDir, "shim.mjs");
+	spawnSync("mkdir", ["-p", shimDir]);
+	writeFileSync(
+		shimScript,
+		[
+			'import { spawnSync } from "node:child_process";',
+			'import { appendFileSync } from "node:fs";',
+			"const args = process.argv.slice(2);",
+			`appendFileSync(${JSON.stringify(standIn.logFile)}, "powershell.exe\\n");`,
+			'const script = args[args.indexOf("-Command") + 1];',
+			`const rewrites = ${JSON.stringify(SCRIPT_REWRITES)};`,
+			"const patched = rewrites.reduce((text, [from, to]) => text.replaceAll(from, to), script);",
+			`const res = spawnSync(${JSON.stringify(pwshExecutable)}, ["-NoProfile", "-NonInteractive", "-Command", \`. '${standIn.preludeFile}'; \${patched}\`], { stdio: "inherit", env: { ...process.env, ...${JSON.stringify(standIn.env)} }, timeout: ${POWERSHELL_RUN_TIMEOUT_MS} });`,
+			`if (res.error) { process.stderr.write("PowerShell 7 didn't finish the script within ${POWERSHELL_RUN_TIMEOUT_MS / 1000} s or couldn't start: " + res.error.message + "\\n"); process.exit(1); }`,
+			"process.exit(res.status ?? 1);",
+		].join("\n"),
+	);
+	writeFileSync(shim, `#!/bin/sh\nexec node "${shimScript}" "$@"\n`);
+	chmodSync(shim, 0o755);
+	const savedPath = process.env.PATH;
+	process.env.PATH = `${shimDir}${delimiter}${savedPath ?? ""}`;
+	return () => {
+		process.env.PATH = savedPath;
+	};
+}

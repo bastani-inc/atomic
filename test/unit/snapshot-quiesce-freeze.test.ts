@@ -44,7 +44,7 @@ import {
 	turnEndSnapshotSupport,
 	withQuiescedImage,
 } from "../../packages/coding-agent/src/core/snapshots/index.js";
-import { tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
+import { sweepStaleImageTempFiles, tempOwnerTag } from "../../packages/coding-agent/src/core/snapshots/markers.js";
 
 const tempDirs: string[] = [];
 
@@ -701,6 +701,32 @@ describe("the built-in Linux checkpoint on a real XFS mount", () => {
 			} finally {
 				await controller.unmount({ imagePath, mountPoint, format: "xfs-raw" });
 			}
+		},
+	);
+});
+
+describe("cleaning up after a save that was killed while a copy was mounted", () => {
+	test.skipIf(!canMountXfs)(
+		"leaves a leftover folder that still holds a mount, and removes it once unmounted",
+		async () => {
+			const root = makeTempDir("atomic-sweep-mounted-", xfsRoot);
+			const tag = await tempOwnerTag();
+			const leftover = join(root, `.atomic-logclean-4194399-${tag}-x`);
+			const mountPoint = join(leftover, "mnt");
+			mkdirSync(mountPoint, { recursive: true });
+			assert.equal(
+				spawnSync("sudo", ["-n", "mount", "-t", "tmpfs", "-o", "size=1m", "tmpfs", mountPoint]).status,
+				0,
+			);
+			try {
+				writeFileSync(join(mountPoint, "inside-the-copy"), "x");
+				await sweepStaleImageTempFiles([root]);
+				assert.ok(existsSync(join(mountPoint, "inside-the-copy")), "nothing inside the mounted copy is removed");
+			} finally {
+				spawnSync("sudo", ["-n", "umount", mountPoint]);
+			}
+			await sweepStaleImageTempFiles([root]);
+			assert.equal(existsSync(leftover), false);
 		},
 	);
 });

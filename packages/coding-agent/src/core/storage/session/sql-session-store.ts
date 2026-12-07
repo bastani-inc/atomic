@@ -35,6 +35,8 @@ import { sha256Hex } from "./blob-hash.js";
 import { bindChatEpoch } from "./chat-records.js";
 import {
 	ensureSessionEntryLinksSchema,
+	FORK_LINK_CHAIN_ROWS,
+	type ForkLinkRow,
 	type ForkLinkWrites,
 	forkLinkWrites,
 	legacyForkLinksTriggerName,
@@ -2258,9 +2260,47 @@ export class SqlSessionStore implements SessionStore {
 		assertForkSegments(header.id, runs.segments, entries.length);
 		yield forkLineageWrite(lineage, header.id, { parentId: source.sessionId, cutSeq: donor.lastSeq });
 		// The links of the entries the child stores, behind every one of them, in seq order (see `forkLinks`).
-		if (runs.segments.length > 0)
-			for (const [index, place] of places.entries())
-				if (place === undefined) yield this.forkLinks().entry(header.id, index + 1);
+		if (runs.segments.length > 0) yield* this.storedForkLinks(header.id, entries, places);
+	}
+
+	/**
+	 * The links of the entries a fork stores, in seq order: the first of each run of stored rows as `entry` writes it,
+	 * and the rows after it that each name the row before as their parent, and whose IDs no earlier row holds, chained
+	 * to it a statement at a time. Any other row is linked on its own.
+	 */
+	private *storedForkLinks(
+		child: string,
+		entries: readonly SessionEntry[],
+		places: readonly (number | undefined)[],
+	): Generator<SqliteStatement> {
+		const links = this.forkLinks();
+		const seen = new Set<string>();
+		let head = 0;
+		let chained: ForkLinkRow[] = [];
+		const flush = function* (): Generator<SqliteStatement> {
+			if (chained.length > 0) yield links.chain(child, head, chained);
+			chained = [];
+		};
+		for (const [index, entry] of entries.entries()) {
+			const repeated = seen.has(entry.id);
+			seen.add(entry.id);
+			const seq = index + 1;
+			if (places[index] !== undefined) {
+				yield* flush();
+				head = 0;
+				continue;
+			}
+			const parent = entries[index - 1];
+			if (head > 0 && !repeated && parent !== undefined && entry.parentId === parent.id) {
+				chained.push({ seq, entryId: entry.id, parentId: entry.parentId });
+				if (chained.length === FORK_LINK_CHAIN_ROWS) yield* flush();
+				continue;
+			}
+			yield* flush();
+			yield links.entry(child, seq);
+			head = repeated ? 0 : seq;
+		}
+		yield* flush();
 	}
 
 	/**
@@ -6949,6 +6989,8 @@ $grant$`);
 		return this.resumeWindow(sessionId, leafId, throughSeq, options);
 	}
 	readResume(sessionId: string, leafId?: string, options?: { deferChildRecords: true }): Promise<SessionResume> {
+		// Opening a session to resume, continue or fork it: what keeps the search index current indexes it soon.
+		this.searchIndex?.noteOpened(sessionId);
 		return this.resumeWindow(sessionId, leafId, undefined, options);
 	}
 	private async resumeWindow(

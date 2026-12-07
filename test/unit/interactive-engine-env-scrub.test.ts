@@ -65,6 +65,7 @@ posixTest(
 		const driver = new DefaultMainDriver(
 			[
 				"--no-extensions",
+				"--no-builtin-extensions",
 				"--extension",
 				join(moduleDir(import.meta.url), "fixtures", "blocking-tool-extension.ts"),
 				"--extension",

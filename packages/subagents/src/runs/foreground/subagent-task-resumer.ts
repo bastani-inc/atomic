@@ -62,7 +62,12 @@ function resumer(deps: SubagentChildRestoreDeps, ctx: ExtensionContext): TaskRes
 			const child = childOf(taskId);
 			if (child === undefined) return { ok: false, reason: "this subagent is no longer kept" };
 			if (child.readOnlyReason !== undefined) return { ok: false, reason: child.readOnlyReason };
-			const result = await controlSubagentChildren(deps, ctx, { action: "resume", id: child.childId, message });
+			const result = await controlSubagentChildren(deps, ctx, {
+				action: "resume",
+				id: child.childId,
+				message,
+				reason: "resume",
+			});
 			if (!result.isError) return { ok: true };
 			return {
 				ok: false,

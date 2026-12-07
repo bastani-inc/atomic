@@ -157,6 +157,7 @@ function resume(sessionId: string, runAgentDir = agentDir): Run {
 		[
 			cliPath,
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--no-skills",
 			"--no-prompt-templates",
 			"--no-themes",
@@ -263,7 +264,7 @@ function rpcClient(): RpcClient {
 		cwd,
 		runtimeExecutable: bunExecutable(),
 		env: { ATOMIC_CODING_AGENT_DIR: agentDir, ATOMIC_OFFLINE: "1", ATOMIC_SKIP_VERSION_CHECK: "1" },
-		args: ["--session-store", storePath, "--no-extensions", "--no-tools"],
+		args: ["--session-store", storePath, "--no-extensions", "--no-builtin-extensions", "--no-tools"],
 	});
 }
 
@@ -273,6 +274,7 @@ function interactive(): PtyProgram {
 		args: [
 			cliPath,
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--no-skills",
 			"--no-prompt-templates",
 			"--no-themes",

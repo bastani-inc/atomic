@@ -115,7 +115,11 @@ function terminalTaskResult(
 			cause: "pause",
 			output,
 			released: {
-				waitingOn: (child.released?.waitingOn ?? []).map(({ toolCallId, toolName }) => ({ toolCallId, toolName })),
+				waitingOn: (child.released?.waitingOn ?? []).map(({ toolCallId, toolName, replyWait }) => ({
+					toolCallId,
+					toolName,
+					...(replyWait === undefined ? {} : { askId: replyWait.questionId }),
+				})),
 			},
 		};
 	if (child.interrupted) return { kind: "cancelled", cause, output };

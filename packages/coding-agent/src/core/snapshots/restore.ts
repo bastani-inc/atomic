@@ -1334,7 +1334,6 @@ async function restoreSnapshotAttempt(
 				chunks: manifestToApply.diff.chunks,
 				outBdiffPath: reassembledBdiffPath,
 				maxDiffBytes: config.maxDiffBytes,
-				concurrency: 16,
 				onChunkDone: (_chunk, done, total) =>
 					emitProgress({ phase: "diff-download", bytesDone: done, bytesTotal: total }),
 				signal: options.signal,

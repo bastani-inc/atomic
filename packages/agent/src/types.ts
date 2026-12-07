@@ -175,6 +175,11 @@ export interface PrepareRequestContext {
 	context: AgentContext;
 	model: Model<any>;
 	thinkingLevel: ThinkingLevel;
+	/**
+	 * True when this request was prepared already and is prepared again because steering queued meanwhile joined it
+	 * (see `AgentLoopConfig.getSteeringMessagesBeforeRequest`). It is still the same request.
+	 */
+	again?: boolean;
 }
 
 /** Replacement runtime state for the provider request being prepared. */
@@ -267,7 +272,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	/**
 	 * Called immediately before every conversational provider request, including the first.
 	 * Pending messages have already been appended. The returned context, model, and thinking level
-	 * replace the runtime values for this and later requests in the run. This hook does not poll queues.
+	 * replace the runtime values for this and later requests in the run. This hook does not poll queues. When steering
+	 * joins the request after it was prepared, it is called again for that request with `again: true`.
 	 */
 	prepareRequest?: PrepareRequest;
 
@@ -292,6 +298,17 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Contract: must not throw or reject. Return [] when no steering messages are available.
 	 */
 	getSteeringMessages?: () => Promise<AgentMessage[]>;
+
+	/**
+	 * Returns steering messages queued after the next request's context was built, just before it is sent: they join
+	 * that request, and the request is prepared again (`prepareRequest` with `again: true`), instead of waiting for the
+	 * next boundary. Called with how many steering or follow-up messages this boundary has taken so far, and again after
+	 * each preparation until it returns none, at most 3 times per request: steering queued after the last call waits for
+	 * the next boundary. When absent, steering queued while a request is prepared waits for the next boundary.
+	 *
+	 * Contract: must not throw or reject. Return [] when no steering messages are available.
+	 */
+	getSteeringMessagesBeforeRequest?: (taken: number) => Promise<AgentMessage[]>;
 
 	/**
 	 * Returns follow-up messages to process after the agent would otherwise stop.

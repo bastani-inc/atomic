@@ -85,7 +85,11 @@ export function frameHistoricalSupervisorUpdate(entry: InboundMessageEntry): Inb
 
 export function buildIncomingCustomMessage(entry: InboundMessageEntry) {
   const senderDisplay = entry.from.name || entry.from.id;
-  const replyInstruction = entry.replyCommand ? `\n\nTo reply, use the intercom tool: ${entry.replyCommand}` : "";
+  // #7375: the hint stays as simple as one pending ask needs; the ask's ID is what replyTo takes when there are more.
+  const askId = entry.replyCommand && entry.message.expectsReply
+    ? `\nPending ask ID: ${entry.message.id} (pass it as replyTo when more than one ask is pending; to names a session, not an ask).`
+    : "";
+  const replyInstruction = entry.replyCommand ? `\n\nTo reply, use the intercom tool: ${entry.replyCommand}${askId}` : "";
   const opening = entry.heading ?? `**📨 From ${senderDisplay}** (${entry.from.cwd})`;
   return {
     customType: "intercom_message" as const,

@@ -12,8 +12,9 @@
 import { createHash } from "node:crypto";
 import { lstat, opendir, readFile, readlink } from "node:fs/promises";
 import { uptime } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { sleepFor } from "@bastani/atomic-timers";
+import { createModuleRequire } from "../../utils/module-require.js";
 import { volumeRootGitExcludes } from "./repo-checkout.js";
 
 /**
@@ -37,12 +38,52 @@ export interface WorktreeListing {
 	readonly newestCtimeNs: bigint;
 }
 
+type NativeListingWalker = (
+	mountPoint: string,
+	skipAtTop: string[],
+) => Promise<{ readonly digest: string; readonly newestCtimeNs: string }>;
+
+let nativeListingWalker: NativeListingWalker | null | undefined;
+
+/** Atomic's native listing walk, which reads the same entries on many threads; Linux and macOS only. */
+function loadNativeListingWalker(): NativeListingWalker | undefined {
+	if (nativeListingWalker === undefined) {
+		nativeListingWalker = null;
+		if (process.platform === "linux" || process.platform === "darwin") {
+			try {
+				const binding = createModuleRequire(import.meta.url)("@bastani/atomic-natives") as {
+					worktreeListing?: NativeListingWalker;
+				};
+				if (typeof binding.worktreeListing === "function") nativeListingWalker = binding.worktreeListing;
+			} catch {
+				nativeListingWalker = null;
+			}
+		}
+	}
+	return nativeListingWalker ?? undefined;
+}
+
 /**
  * Walks the worktree mounted at `mountPoint` with `lstat` (never following symlinks or junctions),
  * skipping the operating system's volume folders at the top, and returns a digest of every entry,
- * including the top folder itself.
+ * including the top folder itself. On Linux and macOS the native walk reads the entries on many
+ * threads; it lists exactly what {@link readWorktreeListingInProcess} lists.
  */
 export async function readWorktreeListing(
+	mountPoint: string,
+	options: { readonly os?: NodeJS.Platform; readonly signal?: AbortSignal } = {},
+): Promise<WorktreeListing> {
+	const nativeWalker =
+		resolve(mountPoint) === mountPoint && dirname(mountPoint) !== mountPoint ? loadNativeListingWalker() : undefined;
+	if (nativeWalker === undefined) return await readWorktreeListingInProcess(mountPoint, options);
+	options.signal?.throwIfAborted();
+	const listing = await nativeWalker(mountPoint, [...volumeBookkeepingNames(options.os ?? process.platform)]);
+	options.signal?.throwIfAborted();
+	return { digest: listing.digest, newestCtimeNs: BigInt(listing.newestCtimeNs) };
+}
+
+/** {@link readWorktreeListing} walked on this thread, for platforms without the native walk. */
+export async function readWorktreeListingInProcess(
 	mountPoint: string,
 	options: { readonly os?: NodeJS.Platform; readonly signal?: AbortSignal } = {},
 ): Promise<WorktreeListing> {
@@ -57,7 +98,12 @@ export async function readWorktreeListing(
 	const visit = async (dirPath: string): Promise<void> => {
 		options.signal?.throwIfAborted();
 		const dir = await opendir(dirPath);
+		const names = new Set<string>();
 		for await (const entry of dir) {
+			// A name that isn't UTF-8 reads as one with U+FFFD in it, which can name another, valid entry. Two entries
+			// can't share a name, so a repeat means one of them isn't UTF-8; a lone one fails below as a missing entry.
+			if (names.has(entry.name)) throw new Error(`"${dirPath}" has a file name that isn't UTF-8`);
+			names.add(entry.name);
 			if (dirPath === mountPoint && skipAtTop.has(entry.name)) continue;
 			const entryPath = join(dirPath, entry.name);
 			const st = await lstat(entryPath, { bigint: true });

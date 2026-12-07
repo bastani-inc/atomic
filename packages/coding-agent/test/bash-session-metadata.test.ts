@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -27,6 +27,8 @@ function makeRoot(): { root: string; cwd: string; agentDir: string } {
 		agentDir = join(root, "custom-agent");
 	mkdirSync(cwd, { recursive: true });
 	mkdirSync(agentDir, { recursive: true });
+	// Commands' output here never depends on the runner's shell startup files or on how long its shell takes to start.
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ loadShellStartupFiles: false }));
 	roots.push(root);
 	return { root, cwd, agentDir };
 }

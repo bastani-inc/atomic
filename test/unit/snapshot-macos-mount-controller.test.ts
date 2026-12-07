@@ -1,0 +1,776 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, test, vi } from "vitest";
+import { attachImageReadOnly } from "../../packages/coding-agent/src/core/snapshots/image-platform.ts";
+import {
+	createDefaultMountController,
+	isSnapshotError,
+	quoteShellWord,
+} from "../../packages/coding-agent/src/core/snapshots/index.js";
+import { type FakeCommands, installFakeCommands } from "../helpers/fake-commands.ts";
+
+/**
+ * The waits of the controller, which these tests record instead of sitting through: `hang` makes a wait last until
+ * it is stopped, and `onWait` runs as each wait starts.
+ */
+const waits = vi.hoisted(() => ({
+	delays: [] as number[],
+	hang: false,
+	onWait: undefined as (() => void) | undefined,
+}));
+
+vi.mock("@bastani/atomic-timers", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@bastani/atomic-timers")>();
+	return {
+		...actual,
+		sleepFor: async (delayMs: number, options?: { readonly signal?: AbortSignal }) => {
+			waits.delays.push(delayMs);
+			waits.onWait?.();
+			options?.signal?.throwIfAborted();
+			if (!waits.hang) return;
+			await new Promise<void>((_, reject) => {
+				options?.signal?.addEventListener("abort", () => reject(options.signal?.reason), { once: true });
+			});
+		},
+	};
+});
+
+const BUSY = "hdiutil: couldn't unmount disk4 - Resource busy";
+
+/** The fake hdiutil, lsof and mount are shell scripts, which Windows can't run as commands. */
+function posixDescribe(title: string, body: () => void): void {
+	if (process.platform === "win32")
+		describe.skip(`${title} (skipped on Windows: the fake commands are shell scripts)`, body);
+	else describe(title, body);
+}
+
+let fakes: FakeCommands;
+const tempDirs: string[] = [];
+
+beforeEach(() => {
+	waits.delays = [];
+	waits.hang = false;
+	waits.onWait = undefined;
+	if (process.platform !== "win32") fakes = installFakeCommands(["hdiutil", "lsof", "mount"]);
+});
+
+afterEach(() => {
+	if (process.platform !== "win32") fakes.dispose();
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeTempDir(): string {
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "atomic-macos-controller-")));
+	tempDirs.push(dir);
+	return dir;
+}
+
+function context(dir: string) {
+	return {
+		imagePath: join(dir, "images", "wt.sparseimage"),
+		mountPoint: join(dir, "wt"),
+		format: "apfs-sparseimage" as const,
+	};
+}
+
+/** `lsof -F pc` output for these processes. */
+function lsofListing(processes: readonly (readonly [number, string])[]): string {
+	return processes.map(([pid, name]) => `p${pid}\nc${name}\n`).join("");
+}
+
+async function rejection(promise: Promise<unknown>): Promise<Error & { code?: string; retryable?: boolean }> {
+	try {
+		await promise;
+	} catch (error) {
+		assert.ok(error instanceof Error, String(error));
+		return error;
+	}
+	assert.fail("expected a rejection");
+}
+
+function stopped(): AbortSignal {
+	const stop = new AbortController();
+	stop.abort();
+	return stop.signal;
+}
+
+function advice(mountPoint: string): string {
+	return `Close shells or editors inside the worktree or run \`atomic snapshots save --worktree ${quoteShellWord(mountPoint)}\` from outside the worktree and retry; to detach anyway, run \`atomic snapshots save --force\` (those programs then lose their open files).`;
+}
+
+posixDescribe("creating a worktree image with the built-in macOS controller", () => {
+	test("asks hdiutil again while macOS reports the new disk busy, after 1 s and then 2 s", async () => {
+		const dir = makeTempDir();
+		const { imagePath } = context(dir);
+		fakes.queue("hdiutil", [
+			{ code: 1, stderr: "hdiutil: create failed - Resource busy\n" },
+			{ code: 1, stdout: "hdiutil: create failed - resource busy\n" },
+			{ code: 0 },
+		]);
+
+		await createDefaultMountController("darwin").createImage!({
+			imagePath,
+			sizeBytes: 4096,
+			format: "apfs-sparseimage",
+		});
+
+		assert.equal(fakes.callsTo("hdiutil").length, 3);
+		assert.deepEqual(waits.delays, [1000, 2000]);
+	});
+
+	test("reports what hdiutil said after three busy tries", async () => {
+		const dir = makeTempDir();
+		const { imagePath } = context(dir);
+		fakes.respond("hdiutil", { code: 1, stderr: "hdiutil: create failed - Resource busy\n" });
+
+		const error = await rejection(
+			createDefaultMountController("darwin").createImage!({
+				imagePath,
+				sizeBytes: 4096,
+				format: "apfs-sparseimage",
+			}),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.equal(error.retryable, false);
+		assert.equal(error.message, `hdiutil create failed for "${imagePath}": hdiutil: create failed - Resource busy`);
+		assert.equal(fakes.callsTo("hdiutil").length, 3);
+		assert.deepEqual(waits.delays, [1000, 2000]);
+	});
+
+	test("reports any other failure at once", async () => {
+		const dir = makeTempDir();
+		const { imagePath } = context(dir);
+		fakes.respond("hdiutil", { code: 1, stderr: "hdiutil: create failed - No space left on device\n" });
+
+		await rejection(
+			createDefaultMountController("darwin").createImage!({
+				imagePath,
+				sizeBytes: 4096,
+				format: "apfs-sparseimage",
+			}),
+		);
+
+		assert.equal(fakes.callsTo("hdiutil").length, 1);
+		assert.deepEqual(waits.delays, []);
+	});
+
+	test("refuses an image format macOS can't make, before running anything", async () => {
+		const dir = makeTempDir();
+
+		const error = await rejection(
+			createDefaultMountController("darwin").createImage!({
+				imagePath: join(dir, "wt.vhdx"),
+				sizeBytes: 4096,
+				format: "vhdx-ntfs",
+			}),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "os-mismatch");
+		assert.equal(error.message, `macOS cannot create image format "vhdx-ntfs" (expected "apfs-sparseimage").`);
+		assert.deepEqual(fakes.calls(), []);
+	});
+
+	test("a stopped create runs nothing", async () => {
+		const dir = makeTempDir();
+
+		await assert.rejects(
+			createDefaultMountController("darwin").createImage!({
+				imagePath: context(dir).imagePath,
+				sizeBytes: 4096,
+				format: "apfs-sparseimage",
+				signal: stopped(),
+			}),
+		);
+
+		assert.deepEqual(fakes.calls(), []);
+	});
+
+	test("stops waiting for a busy disk as soon as it is stopped", { timeout: 10_000 }, async () => {
+		const dir = makeTempDir();
+		const stop = new AbortController();
+		waits.hang = true;
+		waits.onWait = () => stop.abort();
+		fakes.respond("hdiutil", { code: 1, stderr: "hdiutil: create failed - Resource busy\n" });
+
+		await assert.rejects(
+			createDefaultMountController("darwin").createImage!({
+				imagePath: context(dir).imagePath,
+				sizeBytes: 4096,
+				format: "apfs-sparseimage",
+				signal: stop.signal,
+			}),
+		);
+
+		assert.equal(fakes.callsTo("hdiutil").length, 1);
+	});
+});
+
+posixDescribe("mounting a worktree image with the built-in macOS controller", () => {
+	test("a stopped mount attaches nothing", async () => {
+		const dir = makeTempDir();
+
+		await assert.rejects(createDefaultMountController("darwin").mount({ ...context(dir), signal: stopped() }));
+
+		assert.deepEqual(fakes.calls(), []);
+	});
+
+	test("adds the volume's own folders to a Git exclude that ends with a newline without a blank line", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		mkdirSync(join(mountPoint, ".git", "info"), { recursive: true });
+		writeFileSync(join(mountPoint, ".git", "info", "exclude"), "# local\n");
+
+		await createDefaultMountController("darwin").mount(context(dir));
+
+		assert.equal(
+			readFileSync(join(mountPoint, ".git", "info", "exclude"), "utf8"),
+			"# local\n/.fseventsd/\n/.Spotlight-V100/\n/.Trashes/\n/.TemporaryItems/\n",
+		);
+	});
+
+	test("turns off file event logging in a volume whose .fseventsd folder exists, keeping a no_log it finds", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		mkdirSync(join(mountPoint, ".git", "info"), { recursive: true });
+		writeFileSync(join(mountPoint, ".git", "info", "exclude"), "");
+		mkdirSync(join(mountPoint, ".fseventsd"));
+		const controller = createDefaultMountController("darwin");
+
+		await controller.mount(context(dir));
+		assert.equal(readFileSync(join(mountPoint, ".fseventsd", "no_log"), "utf8"), "");
+
+		writeFileSync(join(mountPoint, ".fseventsd", "no_log"), "kept");
+		await controller.mount(context(dir));
+		assert.equal(readFileSync(join(mountPoint, ".fseventsd", "no_log"), "utf8"), "kept");
+	});
+});
+
+posixDescribe("detaching a worktree image with the built-in macOS controller", () => {
+	test("a stopped detach runs nothing", async () => {
+		const dir = makeTempDir();
+
+		await assert.rejects(createDefaultMountController("darwin").unmount({ ...context(dir), signal: stopped() }));
+
+		assert.deepEqual(fakes.calls(), []);
+	});
+
+	test("with force, detaches a busy worktree at once and reports who used it", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		fakes.queue("hdiutil", [{ code: 16, stderr: BUSY }, { code: 0 }]);
+		fakes.respond("lsof", {
+			stdout: lsofListing([
+				[101, "zsh"],
+				[202, "vim"],
+			]),
+		});
+
+		const outcome = await createDefaultMountController("darwin").unmount({ ...context(dir), force: true });
+
+		assert.deepEqual(outcome, { forcedWhileInUse: ["zsh (pid 101)", "vim (pid 202)"] });
+		assert.deepEqual(fakes.callsTo("hdiutil"), [
+			["detach", mountPoint],
+			["detach", "-force", mountPoint],
+		]);
+		assert.deepEqual(waits.delays, []);
+	});
+
+	test("with force, reports nothing forced when no program is named", async () => {
+		const dir = makeTempDir();
+		fakes.queue("hdiutil", [{ code: 16, stderr: BUSY }, { code: 0 }]);
+		fakes.respond("lsof", { code: 1 });
+
+		assert.equal(await createDefaultMountController("darwin").unmount({ ...context(dir), force: true }), undefined);
+	});
+
+	test("with force, a detach that still fails busy is reported after one try", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+		fakes.respond("lsof", { stdout: lsofListing([[101, "zsh"]]) });
+
+		const error = await rejection(createDefaultMountController("darwin").unmount({ ...context(dir), force: true }));
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "busy");
+		assert.equal(
+			error.message,
+			`Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried 1 times over 0 seconds). Open processes: zsh (pid 101). ${advice(mountPoint)} (${BUSY})`,
+		);
+	});
+
+	test("with force, a forced detach that fails otherwise is reported with what hdiutil said", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		fakes.queue("hdiutil", [
+			{ code: 16, stderr: BUSY },
+			{ code: 1, stderr: "hdiutil: detach failed - unexpected" },
+		]);
+
+		const error = await rejection(createDefaultMountController("darwin").unmount({ ...context(dir), force: true }));
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.equal(error.message, `hdiutil detach failed for "${mountPoint}": hdiutil: detach failed - unexpected`);
+	});
+
+	test("keeps waiting while only Git holds the worktree, and detaches once it lets go", async () => {
+		const dir = makeTempDir();
+		fakes.queue("hdiutil", [
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 0 },
+		]);
+		fakes.respond("lsof", {
+			stdout: lsofListing([
+				[300, "git"],
+				[301, "git-remote-https"],
+			]),
+		});
+
+		assert.equal(await createDefaultMountController("darwin").unmount(context(dir)), undefined);
+
+		assert.equal(fakes.callsTo("hdiutil").length, 6);
+		assert.deepEqual(waits.delays, [1000, 2000, 4000, 2000, 2000]);
+	});
+
+	test("gives up on Git after two minutes and says how long it waited", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+		fakes.respond("lsof", { stdout: lsofListing([[300, "git-lfs"]]) });
+
+		const error = await rejection(createDefaultMountController("darwin").unmount(context(dir)));
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "busy");
+		assert.equal(error.retryable, true);
+		assert.equal(
+			error.message,
+			`Cannot detach macOS worktree image at "${mountPoint}" because Git is still running in it (git-lfs (pid 300)), often its automatic maintenance after a commit; Atomic waited 127 seconds. Wait for it to finish, then save again. (${BUSY})`,
+		);
+		assert.equal(waits.delays.filter((ms) => ms === 2000).length, 61);
+		assert.equal(fakes.callsTo("hdiutil").length, 64);
+	});
+
+	for (const [name, holder] of [
+		["a program whose name ends in git", "legit"],
+		["a program that only starts with git", "gitk"],
+		["a program that names itself after a git process", "git (pid 1) copy"],
+	] as const) {
+		test(`doesn't wait for ${name}`, async () => {
+			const dir = makeTempDir();
+			const { mountPoint } = context(dir);
+			fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+			fakes.respond("lsof", { stdout: lsofListing([[400, holder]]) });
+
+			const error = await rejection(createDefaultMountController("darwin").unmount(context(dir)));
+
+			assert.deepEqual(waits.delays, [1000, 2000, 4000]);
+			assert.equal(
+				error.message,
+				`Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried 4 times over 7 seconds). Open processes: ${holder} (pid 400). ${advice(mountPoint)} (${BUSY})`,
+			);
+		});
+	}
+
+	test("doesn't wait for Git when lsof names no program", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+		// What an lsof that fails prints isn't trusted to name the programs.
+		fakes.respond("lsof", { code: 1, stdout: lsofListing([[300, "git"]]) });
+
+		const error = await rejection(createDefaultMountController("darwin").unmount(context(dir)));
+
+		assert.deepEqual(waits.delays, [1000, 2000, 4000]);
+		assert.equal(
+			error.message,
+			`Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried 4 times over 7 seconds). ${advice(mountPoint)} (${BUSY})`,
+		);
+	});
+
+	test("with force, forces the detach only once, even when only the processes the caller lets go hold it", async () => {
+		const dir = makeTempDir();
+		fakes.queue("hdiutil", [{ code: 16, stderr: BUSY }, { code: 16, stderr: BUSY }, { code: 0 }]);
+		fakes.respond("lsof", { stdout: lsofListing([[101, "zsh"]]) });
+
+		const error = await rejection(
+			createDefaultMountController("darwin").unmount({ ...context(dir), force: true, forceWhenOnlyHeldBy: [101] }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "busy");
+		assert.equal(fakes.callsTo("hdiutil").filter((args) => args.includes("-force")).length, 1);
+	});
+
+	test("doesn't wait for Git when another program holds the worktree too", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+		fakes.respond("lsof", {
+			stdout: lsofListing([
+				[300, "git"],
+				[400, "vim"],
+			]),
+		});
+
+		const error = await rejection(createDefaultMountController("darwin").unmount(context(dir)));
+
+		assert.deepEqual(waits.delays, [1000, 2000, 4000]);
+		assert.equal(
+			error.message,
+			`Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried 4 times over 7 seconds). Open processes: git (pid 300), vim (pid 400). ${advice(mountPoint)} (${BUSY})`,
+		);
+	});
+
+	test("detaches anyway when only the processes the caller lets go hold it, and names every one of them", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		const shells = Array.from({ length: 8 }, (_, i) => [500 + i, `zsh${i}`] as const);
+		fakes.queue("hdiutil", [
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 0 },
+		]);
+		fakes.respond("lsof", { stdout: lsofListing(shells) });
+
+		const outcome = await createDefaultMountController("darwin").unmount({
+			...context(dir),
+			forceWhenOnlyHeldBy: shells.map(([pid]) => pid),
+		});
+
+		assert.deepEqual(outcome, { forcedWhileInUse: shells.map(([pid, name]) => `${name} (pid ${pid})`) });
+		assert.deepEqual(fakes.callsTo("hdiutil").at(-1), ["detach", "-force", mountPoint]);
+	});
+
+	test("a forced detach that finds the worktree detached already counts as done", async () => {
+		const dir = makeTempDir();
+		fakes.queue("hdiutil", [
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 1, stderr: "hdiutil: detach failed - disk is not mounted" },
+		]);
+		fakes.respond("lsof", { stdout: lsofListing([[101, "zsh"]]) });
+
+		const outcome = await createDefaultMountController("darwin").unmount({
+			...context(dir),
+			forceWhenOnlyHeldBy: [101],
+		});
+
+		assert.deepEqual(outcome, { forcedWhileInUse: ["zsh (pid 101)"] });
+	});
+
+	test("names at most six of the other programs when not only the ones the caller lets go hold it", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		const others = Array.from({ length: 8 }, (_, i) => [600 + i, `tool${i}`] as const);
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+		fakes.respond("lsof", { stdout: lsofListing([[101, "zsh"], ...others]) });
+
+		const error = await rejection(
+			createDefaultMountController("darwin").unmount({ ...context(dir), forceWhenOnlyHeldBy: [101] }),
+		);
+
+		assert.equal(
+			error.message,
+			`Cannot detach macOS worktree image at "${mountPoint}" because it is busy (tried 4 times over 7 seconds). Open processes: zsh (pid 101), tool0 (pid 600), tool1 (pid 601), tool2 (pid 602), tool3 (pid 603), tool4 (pid 604). Not Atomic or a shell that started it: tool0 (pid 600), tool1 (pid 601), tool2 (pid 602), tool3 (pid 603), tool4 (pid 604), tool5 (pid 605). ${advice(mountPoint)} (${BUSY})`,
+		);
+		assert.ok(!fakes.callsTo("hdiutil").some((args) => args.includes("-force")));
+	});
+
+	test("reports what the forced detach said when it fails too", async () => {
+		const dir = makeTempDir();
+		const { mountPoint } = context(dir);
+		fakes.queue("hdiutil", [
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 16, stderr: BUSY },
+			{ code: 1, stderr: "hdiutil: detach failed - unexpected" },
+		]);
+		fakes.respond("lsof", { stdout: lsofListing([[101, "zsh"]]) });
+
+		const error = await rejection(
+			createDefaultMountController("darwin").unmount({ ...context(dir), forceWhenOnlyHeldBy: [101] }),
+		);
+
+		assert.ok(isSnapshotError(error));
+		assert.equal(error.code, "io");
+		assert.equal(error.message, `hdiutil detach failed for "${mountPoint}": hdiutil: detach failed - unexpected`);
+	});
+
+	test("doesn't look for holders or force anything when the detach fails for another reason", async () => {
+		const dir = makeTempDir();
+		fakes.respond("hdiutil", { code: 1, stderr: "hdiutil: detach failed - unexpected" });
+
+		await rejection(createDefaultMountController("darwin").unmount({ ...context(dir), forceWhenOnlyHeldBy: [101] }));
+
+		assert.deepEqual(fakes.callsTo("lsof"), []);
+		assert.equal(fakes.callsTo("hdiutil").length, 1);
+	});
+
+	test("refuses without forcing when nobody the caller lets go is listed", async () => {
+		const dir = makeTempDir();
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+		fakes.respond("lsof", { stdout: lsofListing([[101, "zsh"]]) });
+
+		const error = await rejection(
+			createDefaultMountController("darwin").unmount({ ...context(dir), forceWhenOnlyHeldBy: [] }),
+		);
+
+		assert.ok(!error.message.includes("Not Atomic"), error.message);
+		assert.ok(!fakes.callsTo("hdiutil").some((args) => args.includes("-force")));
+	});
+
+	test("stops waiting for a busy worktree as soon as it is stopped", { timeout: 10_000 }, async () => {
+		const dir = makeTempDir();
+		const stop = new AbortController();
+		waits.hang = true;
+		waits.onWait = () => stop.abort();
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+
+		await assert.rejects(createDefaultMountController("darwin").unmount({ ...context(dir), signal: stop.signal }));
+
+		assert.equal(fakes.callsTo("hdiutil").length, 1);
+	});
+
+	test("stops waiting for Git as soon as it is stopped", { timeout: 10_000 }, async () => {
+		const dir = makeTempDir();
+		const stop = new AbortController();
+		waits.onWait = () => {
+			if (waits.delays.length === 4) {
+				waits.hang = true;
+				stop.abort();
+			}
+		};
+		fakes.respond("hdiutil", { code: 16, stderr: BUSY });
+		fakes.respond("lsof", { stdout: lsofListing([[300, "git"]]) });
+
+		await assert.rejects(createDefaultMountController("darwin").unmount({ ...context(dir), signal: stop.signal }));
+
+		assert.equal(fakes.callsTo("hdiutil").length, 4);
+	});
+});
+
+posixDescribe("what the built-in macOS controller says is mounted", () => {
+	/** `hdiutil info` as macOS prints it: a header, then one block per attached image. */
+	function hdiutilInfo(images: readonly { readonly path: string; readonly mountPoint?: string }[]): string {
+		const header = "framework       : 671.100.4\ndriver          : 671.100.4\n";
+		const blocks = images.map(
+			({ path, mountPoint }, i) =>
+				"================================================\n" +
+				`image-path      : ${path}\n` +
+				`image-alias     : ${path}\n` +
+				"shadow-path     : <none>\n" +
+				"image-type      : sparse disk image\n" +
+				"writeable       : TRUE\n" +
+				`/dev/disk${4 + 2 * i}\tGUID_partition_scheme\t\n` +
+				`/dev/disk${4 + 2 * i}s1\tApple_APFS\t\n` +
+				`/dev/disk${5 + 2 * i}\tEF57347C-0000-11AA-AA11-0030654\t\n` +
+				`/dev/disk${5 + 2 * i}s1\t41504653-0000-11AA-AA11-0030654\t${mountPoint ?? ""}\n`,
+		);
+		return header + blocks.join("");
+	}
+
+	test("names the image hdiutil lists at the folder", async () => {
+		const dir = makeTempDir();
+		const images = ["a", "b"].map((name) => {
+			const path = join(dir, `${name}.sparseimage`);
+			writeFileSync(path, "");
+			return path;
+		});
+		const folder = join(dir, "wt-b");
+		mkdirSync(folder);
+		fakes.respond("hdiutil", {
+			stdout: hdiutilInfo([{ path: images[0]! }, { path: images[1]!, mountPoint: folder }]),
+		});
+		const controller = createDefaultMountController("darwin");
+
+		assert.equal(await controller.mountedImagePath!(folder), images[1]);
+		assert.equal(await controller.mountedImagePath!(`${folder}/../wt-b`), images[1]);
+		assert.equal(await controller.isMounted!(folder), true);
+	});
+
+	test("doesn't name an image for a folder whose path only starts like its mount point", async () => {
+		const dir = makeTempDir();
+		const image = join(dir, "a.sparseimage");
+		writeFileSync(image, "");
+		const folder = join(dir, "wt");
+		mkdirSync(folder);
+		fakes.respond("hdiutil", { stdout: hdiutilInfo([{ path: image, mountPoint: `${folder}-other` }]) });
+		fakes.respond("mount", { stdout: "/dev/disk1s1 on / (apfs, local)\n" });
+
+		assert.equal(await createDefaultMountController("darwin").mountedImagePath!(folder), undefined);
+	});
+
+	test("finds a mounted volume in the mount table when hdiutil lists no image there", async () => {
+		const dir = makeTempDir();
+		const folder = join(dir, "wt");
+		mkdirSync(folder);
+		fakes.respond("hdiutil", { stdout: hdiutilInfo([]) });
+		fakes.respond("mount", {
+			stdout: `map auto_home on /System/Volumes/Data/home\n/dev/disk1s1 on / (apfs, local)\n/dev/disk9s1 on ${folder} (apfs, local, nodev, nosuid)\n`,
+		});
+
+		assert.equal(await createDefaultMountController("darwin").mountedImagePath!(folder), "/dev/disk9s1");
+	});
+
+	test("reads a mount table line only from its start, so a line holding a carriage return names no device", async () => {
+		const dir = makeTempDir();
+		const folder = join(dir, "wt");
+		mkdirSync(folder);
+		fakes.respond("hdiutil", { stdout: hdiutilInfo([]) });
+		fakes.respond("mount", { stdout: `/dev/\rdisk9s1 on ${folder} (apfs, local)\n` });
+
+		assert.equal(await createDefaultMountController("darwin").mountedImagePath!(folder), undefined);
+	});
+
+	test("trusts the mount table, not the listing, of an hdiutil info that failed", async () => {
+		const dir = makeTempDir();
+		const image = join(dir, "a.sparseimage");
+		writeFileSync(image, "");
+		const folder = join(dir, "wt");
+		mkdirSync(folder);
+		fakes.respond("hdiutil", { code: 1, stdout: hdiutilInfo([{ path: image, mountPoint: folder }]) });
+		fakes.respond("mount", { stdout: `/dev/disk9s1 on ${folder} (apfs, local)\n` });
+
+		assert.equal(await createDefaultMountController("darwin").mountedImagePath!(folder), "/dev/disk9s1");
+	});
+
+	test("an image's block ends where the next begins", async () => {
+		const dir = makeTempDir();
+		const image = join(dir, "a.sparseimage");
+		writeFileSync(image, "");
+		const folder = join(dir, "wt");
+		mkdirSync(folder);
+		fakes.respond("hdiutil", {
+			stdout: `${hdiutilInfo([{ path: image }])}================================================\n/dev/disk8s1\t41504653-0000-11AA-AA11-0030654\t${folder}\n`,
+		});
+		fakes.respond("mount", { stdout: `/dev/disk8s1 on ${folder} (apfs, local)\n` });
+
+		assert.equal(await createDefaultMountController("darwin").mountedImagePath!(folder), "/dev/disk8s1");
+	});
+
+	test("reads an image path only from the image-path line itself", async () => {
+		const dir = makeTempDir();
+		const image = join(dir, "a.sparseimage");
+		writeFileSync(image, "");
+		const folder = join(dir, "wt");
+		mkdirSync(folder);
+		const info = hdiutilInfo([{ path: image, mountPoint: folder }]).replace(
+			`image-alias     : ${image}\n`,
+			`image-alias     : ${image}\nimage-path-shadow : ${join(dir, "shadow")}\nimage-path      :\n`,
+		);
+		fakes.respond("hdiutil", { stdout: info });
+
+		assert.equal(await createDefaultMountController("darwin").mountedImagePath!(folder), image);
+	});
+
+	test("finds nothing when neither hdiutil nor the mount table lists the folder", async () => {
+		const dir = makeTempDir();
+		fakes.respond("hdiutil", { stdout: hdiutilInfo([]) });
+		fakes.respond("mount", { code: 1, stdout: `/dev/disk9s1 on ${dir} (apfs)\n` });
+
+		const controller = createDefaultMountController("darwin");
+		assert.equal(await controller.mountedImagePath!(dir), undefined);
+		assert.equal(await controller.isMounted!(dir), false);
+	});
+});
+
+posixDescribe("attaching a macOS worktree image read-only to check it", () => {
+	test("attaches the image read-only at the folder, and the returned function detaches it", async () => {
+		const dir = makeTempDir();
+		const image = join(dir, "wt.sparseimage");
+		const folder = join(dir, "check");
+
+		const detach = await attachImageReadOnly(image, "apfs-sparseimage", folder);
+		await detach();
+
+		assert.deepEqual(fakes.callsTo("hdiutil"), [
+			["attach", "-readonly", "-nobrowse", "-noverify", "-mountpoint", folder, image],
+			["detach", folder],
+		]);
+	});
+
+	test("detaches whatever a failed attach left, and reports what hdiutil said", async () => {
+		const dir = makeTempDir();
+		const image = join(dir, "wt.sparseimage");
+		const folder = join(dir, "check");
+		fakes.queue("hdiutil", [{ code: 1, stdout: "hdiutil: attach failed - image not recognized\n" }]);
+
+		const error = await rejection(attachImageReadOnly(image, "apfs-sparseimage", folder));
+
+		assert.equal(
+			error.message,
+			`hdiutil attach -readonly failed for "${image}": hdiutil: attach failed - image not recognized`,
+		);
+		assert.deepEqual(fakes.callsTo("hdiutil").at(-1), ["detach", "-force", folder]);
+	});
+
+	test("prefers what hdiutil wrote to its error output", async () => {
+		const dir = makeTempDir();
+		const image = join(dir, "wt.sparseimage");
+		fakes.queue("hdiutil", [{ code: 1, stdout: "attaching…\n", stderr: "hdiutil: attach failed - Resource busy\n" }]);
+
+		const error = await rejection(attachImageReadOnly(image, "apfs-sparseimage", join(dir, "check")));
+
+		assert.equal(
+			error.message,
+			`hdiutil attach -readonly failed for "${image}": hdiutil: attach failed - Resource busy`,
+		);
+	});
+
+	test("a stopped attach still detaches the folder", async () => {
+		const dir = makeTempDir();
+		const folder = join(dir, "check");
+
+		await assert.rejects(attachImageReadOnly(join(dir, "wt.sparseimage"), "apfs-sparseimage", folder, stopped()));
+
+		assert.deepEqual(fakes.callsTo("hdiutil"), [["detach", "-force", folder]]);
+	});
+
+	test("forces a detach hdiutil refuses, and reports one it can't force", async () => {
+		const dir = makeTempDir();
+		const image = join(dir, "wt.sparseimage");
+		const folder = join(dir, "check");
+		const detach = await attachImageReadOnly(image, "apfs-sparseimage", folder);
+		fakes.clearCalls();
+
+		fakes.queue("hdiutil", [{ code: 16, stderr: BUSY }, { code: 0 }]);
+		await detach();
+		assert.deepEqual(fakes.callsTo("hdiutil"), [
+			["detach", folder],
+			["detach", "-force", folder],
+		]);
+
+		fakes.queue("hdiutil", [
+			{ code: 16, stderr: BUSY },
+			{ code: 1, stdout: "hdiutil: detach failed - no such disk\n" },
+		]);
+		const error = await rejection(detach());
+		assert.equal(
+			error.message,
+			`hdiutil could not detach the read-only check of "${image}" at "${folder}": hdiutil: detach failed - no such disk`,
+		);
+
+		fakes.queue("hdiutil", [
+			{ code: 16, stderr: BUSY },
+			{ code: 1, stdout: "ignored\n", stderr: "hdiutil: detach failed - Resource busy\n" },
+		]);
+		const busy = await rejection(detach());
+		assert.ok(busy.message.endsWith(": hdiutil: detach failed - Resource busy"), busy.message);
+	});
+});

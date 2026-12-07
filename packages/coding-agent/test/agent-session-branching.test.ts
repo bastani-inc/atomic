@@ -56,6 +56,7 @@ describe.skipIf(!API_KEY)("AgentSession forking", () => {
 			authStorage,
 			resourceLoaderOptions: {
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,

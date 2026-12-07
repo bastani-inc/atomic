@@ -1,19 +1,7 @@
-import {
-	close,
-	existsSync,
-	type FSWatcher,
-	open,
-	readdirSync,
-	realpathSync,
-	statSync,
-	unlinkSync,
-	watch,
-	write,
-} from "node:fs";
+import { close, existsSync, type FSWatcher, open, readdirSync, statSync, unlinkSync, watch, write } from "node:fs";
 import {
 	lstat,
 	mkdir,
-	open as openFileHandle,
 	readdir,
 	readFile,
 	realpath,
@@ -42,6 +30,7 @@ import type {
 	SqliteValue,
 	StorageDescriptor,
 } from "./database.js";
+import { databaseRealPath, databaseRealPathSync } from "./database-real-path.js";
 import { sqliteDialect } from "./dialect.js";
 import {
 	payloadTooLargeKind,
@@ -834,51 +823,9 @@ function pathExists(path: string): Promise<boolean> {
 	);
 }
 
-/** The 16 bytes a SQLite database file starts with. */
-const SQLITE_FILE_HEADER = "SQLite format 3\0";
-
-/**
- * Creates the missing `-wal` of a WAL-mode database file before a read-only connection opens it, as SQLite creates it
- * for a writer. The last connection to close cleanly removes the `-wal` and `-shm`. Stock SQLite, which Node bundles,
- * creates both again for the next read-only connection; Apple's, which Bun uses on macOS, creates the `-shm` but not
- * the `-wal`, and fails the open with SQLITE_CANTOPEN (code 14), so `atomic storage status` reported a store that
- * `atomic storage import` had just written as unavailable. An empty `-wal` is a WAL without frames. Nothing is created
- * for a database in another journal mode, which would read a `-wal` as its WAL, nor when the file cannot be read: the
- * open then reports what it finds. The `-wal` takes the database file's permissions, as SQLite gives it.
- */
-async function prepareReadOnlyWal(filePath: string): Promise<void> {
-	try {
-		// SQLite keeps the WAL beside the file a symbolic link names.
-		const target = await realpath(filePath);
-		const wal = `${target}-wal`;
-		if (await pathExists(wal)) return;
-		const database = await openFileHandle(target, "r");
-		const header = Buffer.alloc(20);
-		let mode: number;
-		try {
-			await database.read(header, 0, header.length, 0);
-			mode = (await database.stat()).mode & 0o777;
-		} finally {
-			await database.close();
-		}
-		// Read and write format versions 2 mark a WAL-mode database.
-		if (header.toString("latin1", 0, 16) !== SQLITE_FILE_HEADER || header[18] !== 2 || header[19] !== 2) return;
-		// Appending creates the file without emptying one a writer made meanwhile.
-		const created = await openFileHandle(wal, "a", mode);
-		try {
-			const stats = await created.stat();
-			if (stats.size === 0 && (stats.mode & 0o777) !== mode) await created.chmod(mode);
-		} finally {
-			await created.close();
-		}
-	} catch {
-		// The open reports the file's state itself.
-	}
-}
-
 async function resolveOpenLockTarget(filePath: string, readOnly: boolean): Promise<string | undefined> {
 	try {
-		return await realpath(filePath);
+		return await databaseRealPath(filePath);
 	} catch {
 		if (readOnly) return undefined;
 		await mkdir(dirname(filePath), { recursive: true });
@@ -975,7 +922,7 @@ function acquireOpenLockSync(location: string): HeldOpenLock | undefined {
 	const locks = openLocks();
 	const filePath = sqliteTargetFilePath(location);
 	if (locks === null || filePath === undefined) return undefined;
-	const target = realpathSync(filePath);
+	const target = databaseRealPathSync(filePath);
 	const lockPath = sqliteFilePath(sqliteOpenLockPath(target));
 	let lock: { release(): void } | null;
 	try {
@@ -2987,8 +2934,13 @@ function openOnCallerThread(
 async function openOnOwnThread(
 	path: string,
 	readOnly: boolean,
+	busyTimeoutMs: number,
 ): Promise<{ readonly connection: ThreadConnection; readonly location: string | null }> {
-	const { connection, location } = await ThreadConnection.open(path, { readOnly, openAs: sqliteFilePath(path) });
+	const { connection, location } = await ThreadConnection.open(path, {
+		readOnly,
+		openAs: sqliteFilePath(path),
+		busyTimeoutMs,
+	});
 	return { connection, location: ordinarySqlitePath(location) };
 }
 
@@ -3034,12 +2986,11 @@ export async function openNodeSqliteDatabase(
 		const likely = readOnly || isInMemoryDatabase(path) ? undefined : heldOpenLock?.target;
 		const holders =
 			likely === undefined ? undefined : { target: likely, ready: prepareHolderDirectory(holderDirectory(likely)) };
-		if (readOnly && targetFile !== undefined && !isInMemoryDatabase(path)) await prepareReadOnlyWal(targetFile);
 		// A file-backed connection runs on a thread of its own, so opening it, waiting for its locks and its synced
 		// commits never hold this thread (#5376).
 		const opened = isInMemoryDatabase(path)
 			? openOnCallerThread(Database, path, readOnly)
-			: await openOnOwnThread(path, readOnly);
+			: await openOnOwnThread(path, readOnly, busyTimeoutMs);
 		const configured = opened.connection;
 		connection = configured;
 		const exec = (sql: string) => send(configured, { kind: "exec", sql });
@@ -3057,7 +3008,7 @@ export async function openNodeSqliteDatabase(
 				? connection
 				: heldOpenLock?.target !== undefined && location === targetFile
 					? heldOpenLock.target
-					: await realpath(location);
+					: await databaseRealPath(location);
 		if (typeof identity === "string" && heldOpenLock !== undefined && heldOpenLock.target !== identity) {
 			await releaseOpenLock(heldOpenLock);
 			heldOpenLock = await acquireOpenLock(identity, readOnly, busyTimeoutMs);

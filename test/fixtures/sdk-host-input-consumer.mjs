@@ -23,7 +23,7 @@ const host = {
 		return { cancelled: false, answers: [{ questionIndex: 0, question: params.questions[0].question, kind: "custom", answer: "  raw text\n" }] };
 	},
 };
-const loader = new DefaultResourceLoader({ cwd, agentDir: join(cwd, "agent"), settingsManager, noExtensions: true, noContextFiles: true,
+const loader = new DefaultResourceLoader({ cwd, agentDir: join(cwd, "agent"), settingsManager, noExtensions: true, noBuiltinExtensions: true, noContextFiles: true,
 	extensionFactories: [(atomic) => { atomic.on("session_start", (_event, ctx) => { context = ctx; }); }],
 });
 let session;

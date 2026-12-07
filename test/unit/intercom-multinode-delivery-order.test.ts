@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import type net from "node:net";
 import { join } from "node:path";
@@ -2140,4 +2141,160 @@ test("a plain local send behind a local requirePendingReply parked behind a hung
 		await vi.advanceTimersByTimeAsync(LOCAL_RETRY_LOOKUP_BOUND_MS);
 		await waitImmediate(() => assert.deepEqual(receivedTexts(localTarget), ["m2-plain-local"]));
 	});
+});
+
+/** Which send of a burst a shared-store call is made for, by the order the burst sent them. */
+const sendOfBurst = new AsyncLocalStorage<number>();
+
+/**
+ * Holds every shared-store call `node` makes on a send's path while an outage lasts, as a database the node cannot reach
+ * would. The outage begins once `beginAfter` of those calls have gone through. `end` lets the burst's latest send's
+ * calls through first, then each earlier one in turn, with `between` run before the next: the order a recovering
+ * connection pool may answer them in, at its worst for per-sender order.
+ */
+function storeOutage(
+	node: BrokerNode,
+	beginAfter: number,
+): {
+	readonly began: boolean;
+	readonly beganAt: number;
+	end(between: () => Promise<void>): Promise<void>;
+	remove(): void;
+} {
+	const state = node.opened.state as unknown as Record<string, unknown>;
+	const sendPath: Record<string, readonly string[]> = {
+		leases: ["listLive", "listLiveFor", "read"],
+		knownSessions: ["lookup", "binding"],
+		reservations: ["lookup", "read"],
+		heldSends: ["list"],
+		outbox: ["read", "enqueue", "listUndelivered", "undeliveredPosition"],
+		sentMessages: ["reserve", "accept"],
+		pendingAsks: ["matchesReply"],
+	};
+	let calls = 0;
+	let down = false;
+	let began = false;
+	let beganAt = 0;
+	const through = new Set<number | undefined>();
+	const held: Array<{ readonly send: number | undefined; readonly resume: () => void }> = [];
+	const letThrough = (send: number | undefined) => {
+		through.add(send);
+		for (const call of held.filter((waiting) => waiting.send === send)) {
+			held.splice(held.indexOf(call), 1);
+			call.resume();
+		}
+	};
+	const pass = <T>(call: () => Promise<T>): Promise<T> => {
+		if (!began && calls >= beginAfter) {
+			began = true;
+			beganAt = performance.now();
+			down = true;
+		}
+		calls++;
+		const send = sendOfBurst.getStore();
+		if (!down || through.has(send)) return call();
+		return new Promise<void>((resume) => held.push({ send, resume })).then(call);
+	};
+	const restores: Array<() => void> = [];
+	const wrap = (owner: Record<string, unknown>, name: string) => {
+		const original = owner[name];
+		if (typeof original !== "function") return;
+		const bound = (original as (...args: unknown[]) => Promise<unknown>).bind(owner);
+		owner[name] = (...args: unknown[]) => pass(() => bound(...args));
+		restores.push(() => {
+			owner[name] = original;
+		});
+	};
+	for (const [storeName, methods] of Object.entries(sendPath)) {
+		const store = state[storeName] as Record<string, unknown>;
+		for (const method of methods) wrap(store, method);
+	}
+	wrap(state, "reserveAndEnqueue");
+	const remove = () => {
+		for (const restore of restores.splice(0)) restore();
+		down = false;
+		for (const call of held.splice(0)) call.resume();
+	};
+	cleanups.push(async () => remove());
+	return {
+		get began() {
+			return began;
+		},
+		get beganAt() {
+			return beganAt;
+		},
+		async end(between) {
+			letThrough(undefined);
+			const sends = [...new Set(held.map((call) => call.send))].sort((x, y) => (y ?? 0) - (x ?? 0));
+			for (const send of sends) {
+				letThrough(send);
+				await between();
+			}
+			down = false;
+			for (const call of held.splice(0)) call.resume();
+		},
+		remove,
+	};
+}
+
+test("sends from one sender straight to a live child on another broker keep send order through a shared-store outage on the sender's node, wherever in the burst it begins", async () => {
+	const pause = (ms: number) => new Promise<void>((resume) => setTimeout(resume, ms));
+	const { nodes } = await cluster(2);
+	const [a, b] = [nodes[0]!, nodes[1]!];
+	let beginAfter = 0;
+	let recovered = 0;
+	for (let duringBurst = true; duringBurst; beginAfter++) {
+		const sender = await a.connect(`sender-${beginAfter}`);
+		const child = await b.connect(`child-${beginAfter}`);
+		const outage = storeOutage(a, beginAfter);
+		const messages = [1, 2, 3].map((index) => makeMessage(`direct-${index}`));
+		const saved = new Set<string>();
+		// The child confirms saving each message as it arrives, as a session does.
+		const saveArrivals = () => {
+			for (const frame of (child.socket as FakeSocket).frames) {
+				if (frame.type !== "message" || saved.has(frame.message.id)) continue;
+				saved.add(frame.message.id);
+				b.router.received(child, frame.message.id);
+			}
+		};
+		for (const [index, message] of messages.entries())
+			sendOfBurst.run(index, () => a.send(sender, `child-${beginAfter}`, message));
+		const answered = () => messages.every((message) => outcomeOf(sender, message.id) !== undefined);
+		const deadline = performance.now() + WAIT_MS;
+		let ended = false;
+		while (!answered() && performance.now() < deadline) {
+			saveArrivals();
+			if (outage.began && !ended && performance.now() - outage.beganAt >= 100) {
+				ended = true;
+				await outage.end(async () => {
+					saveArrivals();
+					await pause(BUS_POLL_INTERVAL_MS * 2);
+				});
+			}
+			await pause(5);
+		}
+		assert.ok(answered(), `every send is answered (outage after ${beginAfter} store calls)`);
+		duringBurst = ended;
+		if (ended) {
+			recovered++;
+			const arrivals = receivedTexts(child);
+			assert.equal(
+				new Set(arrivals).size,
+				arrivals.length,
+				`no send arrives twice (outage after ${beginAfter} store calls)`,
+			);
+			assert.deepEqual(
+				messages.map((message) => outcomeOf(sender, message.id)?.type),
+				["delivered", "delivered", "delivered"],
+				`every send is delivered once the store is back (outage after ${beginAfter} store calls)`,
+			);
+			assert.deepEqual(
+				arrivals,
+				messages.map((message) => message.content.text),
+				`sends arrive in send order (outage after ${beginAfter} store calls)`,
+			);
+		}
+		outage.remove();
+	}
+	assert.ok(recovered > 6, `the burst recovered from an outage beginning at ${recovered} points`);
 });

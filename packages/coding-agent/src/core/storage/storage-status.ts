@@ -69,6 +69,18 @@ export interface DomainStatus {
 	readonly multiNode?: string;
 	/** Intercom: host names of the brokers live in the shared database, when it could be read. */
 	readonly liveBrokers?: readonly string[];
+	/**
+	 * Sessions on SQLite or PostgreSQL: how much of the history the history search index covers, and whether a session
+	 * is catching up the rest now, when the database could be read and holds sessions.
+	 */
+	readonly searchIndex?: {
+		readonly sessions: number;
+		readonly completeSessions: number;
+		readonly entries: number;
+		readonly indexedEntries: number;
+		readonly percent: number;
+		readonly backgroundIndexing: "running" | "paused" | "idle";
+	};
 }
 
 export interface BrokerStatusSection {
@@ -508,13 +520,39 @@ export async function collectStorageStatus(options: StorageStatusOptions): Promi
 	try {
 		const selection = selectSessionStorageWithSettings(cwd, { agentDir, settings: merged }) as StorageSelection;
 		if (selection.kind === "sqlite" || selection.kind === "jsonl") usesLocalStorage = true;
-		const probe = await probeOnce("sessions", selection);
+		let searchIndex: DomainStatus["searchIndex"];
+		const probe = await probeOnce(
+			"sessions",
+			selection,
+			selection.kind === "sqlite" || selection.kind === "adapter"
+				? async (database) => {
+						const [{ readSearchIndexCoverage }, { HISTORY_TEXT_FORMAT }] = await Promise.all([
+							import("./session/session-search-index.js"),
+							import("../tools/history-session.js"),
+						]);
+						const coverage = await readSearchIndexCoverage(database, selection.prefix, HISTORY_TEXT_FORMAT);
+						if (coverage !== undefined)
+							searchIndex = {
+								sessions: coverage.sessions,
+								completeSessions: coverage.completeSessions,
+								entries: coverage.entries,
+								indexedEntries: coverage.indexedEntries,
+								percent:
+									coverage.entries === 0
+										? 100
+										: Math.floor((coverage.indexedEntries / coverage.entries) * 1000) / 10,
+								backgroundIndexing: coverage.backgroundIndexing,
+							};
+					}
+				: undefined,
+		);
 		domains.push({
 			domain: "sessions",
 			selection: describeStorageSelection(selection),
 			source: sessions.source,
 			overridden: sessions.overridden,
 			...(probe === undefined ? {} : { probe }),
+			...(searchIndex === undefined ? {} : { searchIndex }),
 		});
 	} catch (error) {
 		domains.push({

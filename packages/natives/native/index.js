@@ -939,6 +939,7 @@ module.exports.renameNoReplace = nativeBinding.renameNoReplace
 module.exports.renameNoReplaceAsync = nativeBinding.renameNoReplaceAsync
 module.exports.renameReplacingAsync = nativeBinding.renameReplacingAsync
 module.exports.search = nativeBinding.search
+module.exports.secretScanFind = nativeBinding.secretScanFind
 module.exports.setPanicOutput = nativeBinding.setPanicOutput
 module.exports.signalIgnored = nativeBinding.signalIgnored
 module.exports.startHostProcess = nativeBinding.startHostProcess
@@ -955,6 +956,7 @@ module.exports.watchSessionEnd = nativeBinding.watchSessionEnd
 module.exports.windowsClockTick = nativeBinding.windowsClockTick
 module.exports.windowsDirectorySecurity = nativeBinding.windowsDirectorySecurity
 module.exports.windowsDirectorySecurityAsync = nativeBinding.windowsDirectorySecurityAsync
+module.exports.worktreeListing = nativeBinding.worktreeListing
 module.exports.YieldReason = nativeBinding.YieldReason
 
 if (process.platform === 'win32' && module.exports.readWindowsClockProbe && module.exports.windowsClockTick && module.exports.pinWindowsFile) {

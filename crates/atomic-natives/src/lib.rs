@@ -16,6 +16,7 @@ pub mod process_exit;
 pub mod process_start;
 pub mod process_tree;
 pub mod pty;
+pub mod secret_scan;
 pub mod session_end;
 pub mod signal_disposition;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -25,6 +26,7 @@ pub mod subagent_control;
 pub mod task;
 pub mod task_supervisor;
 pub mod temporary_file;
+pub mod worktree_listing;
 
 #[macro_export]
 macro_rules! env_uint {

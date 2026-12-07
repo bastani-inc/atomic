@@ -167,6 +167,20 @@ export { oklabToOkhslLightness } from "./oklab.ts";
 export { normalizePastedText } from "./paste.ts";
 // Program status reporting (OSC 7501)
 export { formatProgramStatus, type ProgramStatus } from "./program-status.ts";
+export {
+	lineRowChanges,
+	mapSelectionRange,
+	mapSelectionRow,
+	nextSelectionVersion,
+	placeSelectionRows,
+	type SelectionRowChange,
+	type SelectionRowSegment,
+	type SelectionRows,
+	SelectionRowVersions,
+	segmentRowChanges,
+	selectionRowsOf,
+	stackSelectionRows,
+} from "./selection-rows/index.ts";
 // Input buffering for batch splitting
 export { StdinBuffer, type StdinBufferEventMap, type StdinBufferOptions } from "./stdin-buffer.ts";
 // Terminal interface and implementations

@@ -28,7 +28,7 @@ class Loader extends DefaultResourceLoader {
 }
 let session;
 const resourceLoader = new (acquisitions || mode === "self-ordinary" ? Loader : DefaultResourceLoader)({
-  cwd, agentDir: cwd, settingsManager, noExtensions: true,
+  cwd, agentDir: cwd, settingsManager, noExtensions: true, noBuiltinExtensions: true,
   extensionFactories: [atomic => {
     const id = ++next;
     if (acquisitions) active.add(id);

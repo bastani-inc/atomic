@@ -41,9 +41,9 @@ afterEach(async () => {
 const KEY = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
 const KEY_BASE64 = Buffer.from(KEY).toString("base64");
 const PLAINTEXT = Buffer.from("PLAINTEXT-MARKER-THAT-MUST-NEVER-REACH-THE-STORE:".repeat(80).slice(0, BLOCK));
-const CIPHERTEXT_HEADER = "ATENC1";
+const CIPHERTEXT_HEADER = "ATENC2";
 /** Objects whose content describes the user's work, and so must be ciphertext under client-side encryption. */
-const ENCRYPTED_OBJECT = /^(?:data\/sha256\/|manifests\/|bases\/[^/]+\.json$)/;
+const ENCRYPTED_OBJECT = /^(?:data\/|manifests\/|bases\/[^/]+\.json$)/;
 
 /** Every object file in the store, by path relative to it, with `/` separators. */
 function storedObjects(sandbox: SnapshotSandbox): Map<string, Buffer> {
@@ -60,7 +60,10 @@ function storedObjects(sandbox: SnapshotSandbox): Map<string, Buffer> {
 	return objects;
 }
 
-/** Ciphertext at rest: data, manifests and base records are ATENC1, and no object holds the worktree's plaintext. */
+/**
+ * Ciphertext at rest: data, manifests and base records are ATENC2, no object holds the worktree's plaintext, and data
+ * objects are stored under keyed names, never under their content's SHA-256.
+ */
 function assertCiphertextAtRest(sandbox: SnapshotSandbox): void {
 	const objects = storedObjects(sandbox);
 	assert.ok(
@@ -71,7 +74,12 @@ function assertCiphertextAtRest(sandbox: SnapshotSandbox): void {
 		[...objects.keys()].some((path) => path.startsWith("manifests/")),
 		"the store holds a manifest",
 	);
+	assert.ok(
+		[...objects.keys()].some((path) => path.startsWith("data/keyed/")),
+		"the store holds data objects under keyed names",
+	);
 	for (const [path, bytes] of objects) {
+		assert.equal(path.startsWith("data/sha256/"), false, `${path} names its content's SHA-256`);
 		assert.equal(bytes.indexOf(PLAINTEXT.subarray(0, 64)), -1, `${path} holds plaintext from the worktree`);
 		if (ENCRYPTED_OBJECT.test(path)) {
 			assert.equal(

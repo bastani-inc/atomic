@@ -202,7 +202,7 @@ describe("deferred startup reload", () => {
 		},
 	);
 
-	it("respects --no-extensions --no-mcp while preserving child builtins and uncovered SDK builtins", async () => {
+	it("respects --no-extensions --no-builtin-extensions --no-mcp while preserving child builtins and uncovered SDK builtins", async () => {
 		const { cwd, agentDir } = createFixture("no-ext-nomcp");
 		let childCtx: ExtensionContext | undefined;
 		const services = await createAgentSessionServices({
@@ -210,6 +210,7 @@ describe("deferred startup reload", () => {
 			agentDir,
 			resourceLoaderOptions: {
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				disabledBuiltinExtensions: ["mcp"],
 				extensionFactories: [
 					{
@@ -231,8 +232,16 @@ describe("deferred startup reload", () => {
 		try {
 			const toolNames = session.getActiveToolNames();
 			assert.ok(toolNames.includes("intercom"));
-			assert.equal(toolNames.includes("subagent"), false, "--no-extensions --no-mcp must not load subagent");
-			assert.equal(toolNames.includes("web_search"), false, "--no-extensions --no-mcp must not load web_search");
+			assert.equal(
+				toolNames.includes("subagent"),
+				false,
+				"--no-extensions --no-builtin-extensions --no-mcp must not load subagent",
+			);
+			assert.equal(
+				toolNames.includes("web_search"),
+				false,
+				"--no-extensions --no-builtin-extensions --no-mcp must not load web_search",
+			);
 			const childOptions = childCtx!.getChildSessionOptions!({ sessionManager: SessionManager.inMemory(cwd) });
 			assert.equal(childOptions.builtins?.mcp, false);
 		} finally {

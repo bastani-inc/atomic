@@ -183,7 +183,13 @@ describe("the API implementation a prewarm loads", () => {
 			agentDir: join(cwd, "agent"),
 			modelRuntime: runtime,
 			settingsManager: SettingsManager.inMemory(),
-			resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noContextFiles: true },
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noBuiltinExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noContextFiles: true,
+			},
 		});
 		const { session } = await createAgentSessionFromServices({
 			services,
@@ -216,7 +222,13 @@ describe("the API implementation a prewarm loads", () => {
 			agentDir: join(cwd, "agent"),
 			modelRuntime: runtime,
 			settingsManager: SettingsManager.inMemory(),
-			resourceLoaderOptions: { noExtensions: true, noSkills: true, noPromptTemplates: true, noContextFiles: true },
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noBuiltinExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noContextFiles: true,
+			},
 		});
 		const proxy = runtime.getModel("proxy", "proxy-model")!;
 		const anthropic = runtime.getModel("anthropic", "claude-haiku-4-5")!;
@@ -429,7 +441,7 @@ describe("the API implementation a prewarmed engine loads while it waits for its
 			["--fallback-models", "openai/gpt-4o"],
 			["--thinking", "high", "--tools", "read,bash", "--no-skills", "--no-themes", "--no-prompt-templates"],
 			["--approve", "-n", "review", "fix the failing test", "@src/a.ts"],
-			["--use-theme", "dark", "--no-extensions"],
+			["--use-theme", "dark", "--no-extensions", "--no-builtin-extensions"],
 		];
 		for (const args of keep) {
 			const before = loads.count;

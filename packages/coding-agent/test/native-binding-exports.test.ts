@@ -70,6 +70,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"processCreationTime",
 	"removeWindowsFileOlderThan",
 	"pinWindowsFile",
+	"secretScanFind",
 	"windowsClockTick",
 	"readWindowsClockProbe",
 	"renameNoReplace",
@@ -90,6 +91,7 @@ const EXPECTED_NATIVE_EXPORTS = [
 	"watchSessionEnd",
 	"windowsDirectorySecurity",
 	"windowsDirectorySecurityAsync",
+	"worktreeListing",
 ] as const;
 
 const requireNativeBinding = process.env.ATOMIC_REQUIRE_NATIVE_BINDING_SMOKE === "1";

@@ -16,7 +16,7 @@ const modelRuntime = await ModelRuntime.create({ authPath: join(root, "auth.json
 let active = false;
 let shutdowns = 0;
 const resourceLoader = new DefaultResourceLoader({
-	cwd: root, agentDir: root, settingsManager, noExtensions: true, noSkills: true, noThemes: true,
+	cwd: root, agentDir: root, settingsManager, noExtensions: true, noBuiltinExtensions: true, noSkills: true, noThemes: true,
 	noContextFiles: true, noPromptTemplates: true,
 	extensionFactories: [(atomic) => {
 		atomic.on("session_start", async () => {

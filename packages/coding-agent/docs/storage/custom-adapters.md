@@ -289,11 +289,12 @@ A `searchIndex` can also implement these optional methods. Together they let int
 | --- | --- | --- |
 | `backlog(format, page?)` | One page of the sessions whose index doesn't reach their last entry, in id order. | Nothing is caught up in the background, and `atomic storage index` and `atomic storage index status` say that the store keeps no search index. |
 | `summary(format)` | How many sessions and entries the index covers. | `atomic storage index` and `atomic storage index status` say that the store keeps no search index. |
-| `watchWrites(watcher)` | Tells the watcher of each committed write and of the store closing. | Entries aren't indexed as they're saved. |
+| `watchWrites(watcher)` | Tells the watcher of each committed write, of each session opened with `readResume`, and of the store closing. | Entries aren't indexed as they're saved. |
 | `claimBackfill(holder, ttlMs)`, `renewBackfill(holder, ttlMs)`, `releaseBackfill(holder)` | A lease that lets one process at a time, across every process sharing the store, catch up the index. Each index write checks the lease in its own transaction. | No background catch-up runs. |
 | `backfillLeased()` | Whether a process holds the lease now. | Status reports `backgroundIndexing: "unknown"`. |
 | `markBackfillPaused(holder, paused, ttlMs)` | Records, only while `holder` holds the live lease, that its catch-up waits for its session to stop saving, or with `paused` false removes its own record. | The catch-up still waits, but status reports it as `running`. |
 | `backfillPaused()` | Whether the holder of the live lease recorded a pause. | Status reports `running` for a held lease, never `paused`. |
+| `requestIndexing(sessionId, ttlMs)`, `indexingRequests(limit)`, `dropIndexingRequest(sessionId, version?)` | Requests to index a session next, which every process sharing the store sees: a search or an open makes one, the lease holder reads them oldest first, and withdraws only the one it read (by `version`) once the session is indexed. | Only the process that searched or opened the session takes it first, and only when it catches up itself. |
 
 #### Optional fast-path read hooks
 

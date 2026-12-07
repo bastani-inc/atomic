@@ -6,6 +6,7 @@ import { performance } from "node:perf_hooks";
 import { type LongTimeout, setLongTimeout } from "@bastani/atomic-timers";
 import { type HintAction, hintKeyInput, runAsHintActivation, stripHintMarkers } from "./clickable-hints.ts";
 import { isKeyRelease, matchesKey } from "./keys.ts";
+import type { SelectionRows } from "./selection-rows/index.ts";
 import type { Terminal } from "./terminal.ts";
 import {
 	parseOscColorResponse,
@@ -167,6 +168,12 @@ export interface Component {
 	 * another item with the same text is not clicked by mistake.
 	 */
 	paintedRowKey?(row: number): string | undefined;
+	/**
+	 * For a component that scrolls rows of its own: the document row each row of its last render drew, and how its
+	 * rows were renumbered since. A fullscreen text selection made over it then holds document rows, so it stays on the
+	 * selected text while the component scrolls (see {@link SelectionRows}).
+	 */
+	selectionRows?(): SelectionRows | undefined;
 	/** Its rendered text depends on private renderer state, so selected fragments cannot be recreated from history. */
 	readonly selectionTextMayChangeOnReplay?: boolean;
 	/** Set to true on a component returned by a chat renderer if recreating it from the saved input loses no state. */
@@ -1081,7 +1088,23 @@ export abstract class TuiBase extends Container implements TUI {
 		return component;
 	}
 
-	/** Dispatch to the visually topmost overlay under the pointer. */
+	/** The overlays the last frame drew, bottom first, each with the rectangle it was drawn in. */
+	protected drawnOverlays(): readonly {
+		readonly component: Component;
+		readonly row: number;
+		readonly col: number;
+		readonly width: number;
+		readonly height: number;
+	}[] {
+		return this.renderedOverlayLayouts.map(({ entry, row, col, width, height }) => ({
+			component: entry.component,
+			row,
+			col,
+			width,
+			height,
+		}));
+	}
+
 	/** The topmost overlay the last frame drew at screen cell `x`, `y`, and the rectangle it was drawn in. */
 	protected overlayAt(
 		x: number,

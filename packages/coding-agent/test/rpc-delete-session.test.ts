@@ -24,7 +24,7 @@ function startClient(dir: string, selection: string[]): RpcClient {
 		cwd: dir,
 		runtimeExecutable: bunExecutable(),
 		env: { ATOMIC_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_DIR: "" },
-		args: [...selection, "--no-extensions", "--no-tools"],
+		args: [...selection, "--no-extensions", "--no-builtin-extensions", "--no-tools"],
 	});
 }
 
@@ -108,12 +108,16 @@ async function sendRawCommands(
 	const agentDir = join(dir, "agent");
 	mkdirSync(agentDir, { recursive: true });
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ sessionSummary: { enabled: false } }));
-	const child = spawn(bunExecutable(), [cliPath, "--mode", "rpc", ...selection, "--no-extensions", "--no-tools"], {
-		cwd: dir,
-		env: { ...process.env, ATOMIC_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_DIR: "" },
-		stdio: "pipe",
-		windowsHide: true,
-	});
+	const child = spawn(
+		bunExecutable(),
+		[cliPath, "--mode", "rpc", ...selection, "--no-extensions", "--no-builtin-extensions", "--no-tools"],
+		{
+			cwd: dir,
+			env: { ...process.env, ATOMIC_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_DIR: "" },
+			stdio: "pipe",
+			windowsHide: true,
+		},
+	);
 	let stderr = "";
 	child.stderr.on("data", (chunk: Buffer) => {
 		stderr += chunk.toString("utf8");

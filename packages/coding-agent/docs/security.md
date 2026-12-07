@@ -88,6 +88,7 @@ When shell tools are enabled, model-supplied commands run through the configured
 To narrow which tools a session exposes, use one of these controls:
 
 - **CLI flags:** Pass `--tools` (`-t`) to set an allowlist or apply `+name`/`-name` modifiers, `--exclude-tools` (`-xt`) to remove specific tools, `--no-builtin-tools` (`-nbt`) to omit default coding tools, or `--no-tools` (`-nt`) to disable every tool (including extension tools such as `intercom`).
+- **Extension flags:** Pass `--no-extensions` (`-ne`) to load no extension from settings, packages, extensions folders, or legacy configuration, and to start none of the MCP servers that packages declare. Atomic still resolves the packages in your settings for their skills, prompt templates, and themes, and resolving a package that isn't installed yet can install it, which can run its npm install scripts. Atomic's own built-in extensions still load, including the MCP client, which still connects the servers in your `mcp.json` files; add `--no-mcp` to stop those connections. Add `--no-builtin-extensions` to leave out the optional built-in extensions as well; the mandatory Intercom extension loads with either flag (see [Resource options](/reference/cli#resource-options)).
 - **Settings:** Configure `defaultTools` in [Settings](/settings#tools) globally or in a trusted project.
 - **SDK:** Pass `tools`, `excludedTools`, or `noTools` when creating a session (see [SDK tools reference](/sdk/reference#tools)).
 
@@ -110,7 +111,7 @@ Whatever the policy says, a command never gets the credentials Atomic keeps in i
 - **MCP sign-in:** every variable an MCP server's `oauth.clientSecret` reads.
 - **Anthropic workload identity:** `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, and `ANTHROPIC_SERVICE_ACCOUNT_ID`.
 
-The same credentials stay out of every other program Atomic starts: tools such as `git`, `rg`, and `fd`, MCP servers that Atomic starts as local processes, your editor, and commands an extension runs through Atomic. A value that an MCP server's own `env` sets still reaches that server. Atomic's own processes, such as its interactive engine, keep them, because they open the same session storage. An extension that starts a program with Node's `child_process` directly passes Atomic's whole environment unless the extension removes them itself.
+The same credentials stay out of every other program Atomic starts: tools such as `git`, `rg`, and `fd`, MCP servers that Atomic starts as local processes, your editor, and commands an extension runs through Atomic. A value that an MCP server's own `env` sets still reaches that server, and `mcp.json`'s `environmentPolicy` can narrow what local servers inherit (see [Choose which variables local servers get](/mcp-servers#choose-which-variables-local-servers-get)). Atomic's own processes, such as its interactive engine, keep them, because they open the same session storage. An extension that starts a program with Node's `child_process` directly passes Atomic's whole environment unless the extension removes them itself.
 
 Credentials that your own tools also use, such as `OPENAI_API_KEY`, `AWS_WEB_IDENTITY_TOKEN_FILE`, or `GOOGLE_APPLICATION_CREDENTIALS`, are left to the policy, because commands such as `aws` and `gcloud` read them too.
 

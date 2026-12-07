@@ -40,7 +40,11 @@ describe("parseArgs", () => {
 				assert.match(help, /Intercom follows the allowlist and exclusions/);
 				assert.match(
 					help,
-					/--no-extensions, -ne\s+Disable optional extension discovery; mandatory bundled Intercom remains loaded/,
+					/--no-extensions, -ne\s+Load no extensions from settings, packages or extensions folders; built-ins and -e\s+still load/,
+				);
+				assert.match(
+					help,
+					/--no-builtin-extensions\s+Load none of Atomic's optional built-in extensions[^;]*; mandatory Intercom and -e builtin:<name> still load/,
 				);
 				assert.doesNotMatch(help, /mandatory intercom remains|intercom cannot be excluded/i);
 			} finally {
@@ -375,6 +379,16 @@ describe("parseArgs", () => {
 			const result = parseArgs(["--no-extensions", "-e", "foo.ts", "-e", "bar.ts"]);
 			expect(result.noExtensions).toBe(true);
 			expect(result.extensions).toEqual(["foo.ts", "bar.ts"]);
+		});
+	});
+
+	describe("--no-builtin-extensions flag (#7448)", () => {
+		test("parses --no-builtin-extensions apart from --no-extensions and --no-builtin-tools", () => {
+			const result = parseArgs(["--no-builtin-extensions", "-e", "builtin:codemode"]);
+			expect(result.noBuiltinExtensions).toBe(true);
+			expect(result.noExtensions).toBeUndefined();
+			expect(result.noBuiltinTools).toBeUndefined();
+			expect(result.extensions).toEqual(["builtin:codemode"]);
 		});
 	});
 

@@ -12,7 +12,7 @@ const modelRuntime = await ModelRuntime.create({ authPath: join(cwd, "auth"), mo
 let api, enter, release, shutdown = false;
 const entered = new Promise(resolve => { enter = resolve; });
 const gate = new Promise(resolve => { release = resolve; });
-const loader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, noExtensions: true,
+const loader = new DefaultResourceLoader({ cwd, agentDir: cwd, settingsManager, noExtensions: true, noBuiltinExtensions: true,
   extensionFactories: [atomic => {
     atomic.on("session_start", () => { api = atomic; });
     atomic.on("session_shutdown", async () => {

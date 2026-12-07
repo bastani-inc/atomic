@@ -133,10 +133,12 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		assert.equal(first.created, true);
 		assert.equal(first.bytes, plaintext.byteLength);
 
-		// Raw bytes stored in origin must NOT contain plaintext and must start with ATENC1\0\0
-		const rawOnDisk = await origin.get(key, { expectedSha256: null });
+		// Raw bytes stored in origin, under the object's keyed name, must NOT contain plaintext and must start with ATENC2\0\0
+		assert.equal(await origin.head(key), undefined, "nothing is stored under the content address");
+		const storedKey = encrypted.storedObjectKey(key);
+		const rawOnDisk = await origin.get(storedKey, { expectedSha256: null });
 		assert.ok(rawOnDisk);
-		assert.equal(new TextDecoder().decode(rawOnDisk.subarray(0, 6)), "ATENC1");
+		assert.equal(new TextDecoder().decode(rawOnDisk.subarray(0, 6)), "ATENC2");
 		assert.equal(Buffer.from(rawOnDisk).includes(Buffer.from("super sensitive")), false);
 
 		// Second putIfAbsent (different random IV!) verifies existing plaintext SHA-256 and returns created: false
@@ -157,11 +159,12 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		await encrypted.putIfAbsent(mKey, mBytes, { sha256: mHash, size: mBytes.byteLength });
 		assert.deepEqual(await encrypted.get(mKey, { expectedSha256: mHash }), mBytes);
 
-		// Wrong key fails with corrupt
+		// A wrong key finds no data object (it names objects differently) and is refused as a setting on a manifest
 		const wrongKey = new EncryptedSnapshotObjectStore(origin, new Uint8Array(randomBytes(32)));
+		assert.equal(await wrongKey.get(key, { expectedSha256: hash }), undefined);
 		await assert.rejects(
-			() => wrongKey.get(key, { expectedSha256: hash }),
-			(err: unknown) => err instanceof SnapshotStoreError && err.code === "corrupt",
+			() => wrongKey.get(mKey, { expectedSha256: mHash }),
+			(err: unknown) => err instanceof SnapshotStoreError && err.code === "invalid-setting",
 		);
 
 		// getToFile decrypts & verifies cleanly
@@ -169,22 +172,26 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		assert.equal(await encrypted.getToFile(key, outPath, { expectedSha256: hash }), true);
 		assert.deepEqual(new Uint8Array(await readFile(outPath)), plaintext);
 
-		// Corrupt ciphertext at a content-addressed key must be conditionally repaired via putConditional (zero DELETE calls).
+		// Bytes at a content-addressed key that name no key are never overwritten or deleted: whose they are can't be told.
 		let deleteCalls = 0;
 		const noDeleteOrigin: typeof origin = Object.assign(Object.create(Object.getPrototypeOf(origin)), origin, {
 			deleteMany: () => {
 				deleteCalls += 1;
-				throw new Error("deleteMany MUST NOT be called during encrypted CAS repair");
+				throw new Error("deleteMany MUST NOT be called for an object whose key can't be told");
 			},
 		});
 		const encNoDelete = new EncryptedSnapshotObjectStore(noDeleteOrigin, keyBytes);
 		const corruptBytes = new Uint8Array(64).fill(0x99);
-		await writeFile(join(tempDir, "origin", ...key.split("/")), corruptBytes);
+		const corruptPath = join(tempDir, "origin", ...storedKey.split("/"));
+		await writeFile(corruptPath, corruptBytes);
 
-		const repaired = await encNoDelete.putIfAbsent(key, plaintext, { sha256: hash, size: plaintext.byteLength });
-		assert.equal(repaired.created, true, "corrupt encrypted CAS key must be repaired via conditional overwrite");
-		assert.equal(deleteCalls, 0, "encrypted CAS repair must never call deleteMany");
-		assert.deepEqual(await encNoDelete.get(key, { expectedSha256: hash }), plaintext);
+		await assert.rejects(
+			() => encNoDelete.putIfAbsent(key, plaintext, { sha256: hash, size: plaintext.byteLength }),
+			(err: unknown) =>
+				err instanceof SnapshotStoreError && err.code === "corrupt" && /doesn't overwrite it/u.test(err.message),
+		);
+		assert.equal(deleteCalls, 0, "an object whose key can't be told is never deleted");
+		assert.deepEqual(new Uint8Array(await readFile(corruptPath)), corruptBytes);
 
 		// Conflicting manifest under encryption must STILL fail with corrupt without overwriting!
 		const m2Bytes = new TextEncoder().encode(JSON.stringify({ version: 2, blobs: [] }));
@@ -234,5 +241,57 @@ describe("CachedSnapshotObjectStore and EncryptedSnapshotObjectStore", () => {
 		}
 		const tightStats = await tight.cacheStats();
 		assert.ok(tightStats.bytes <= 1200, `expected tight cache <= 1200 bytes, got ${tightStats.bytes}`);
+	});
+	it("downloads an object larger than the cache can keep straight to its destination when the caller names its size", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const destinations: string[] = [];
+		const counted: SnapshotObjectStore = Object.assign(Object.create(raw) as SnapshotObjectStore, {
+			getToFile: (k: string, dest: string, o?: Parameters<SnapshotObjectStore["getToFile"]>[2]) => {
+				destinations.push(dest);
+				return raw.getToFile(k, dest, o);
+			},
+		});
+		const payload = randomBytes(4096);
+		const hash = sha256Bytes(payload);
+		const key = dataObjectKey(hash);
+		await raw.putIfAbsent(key, payload, { sha256: hash, size: payload.byteLength });
+		const cached = new CachedSnapshotObjectStore(counted, { cacheDir: join(tempDir, "cache"), cacheMaxBytes: 1024 });
+
+		const big = join(tempDir, "out", "big.bin");
+		assert.equal(await cached.getToFile(key, big, { expectedSha256: hash, sizeBytes: payload.byteLength }), true);
+		assert.deepEqual(destinations, [big]);
+		assert.deepEqual(await readFile(big), payload);
+
+		const viaCache = join(tempDir, "out", "via-cache.bin");
+		assert.equal(await cached.getToFile(key, viaCache, { expectedSha256: hash }), true);
+		assert.equal(destinations.length, 2);
+		assert.notEqual(destinations[1], viaCache, "without a size, the read goes through a staging file in the cache");
+		assert.deepEqual(await readFile(viaCache), payload);
+	});
+
+	it("keeps an object exactly as large as the cache's limit in the cache, and reads one without any options", async () => {
+		const raw = new LocalSnapshotObjectStore(join(tempDir, "origin"));
+		const destinations: string[] = [];
+		const counted: SnapshotObjectStore = Object.assign(Object.create(raw) as SnapshotObjectStore, {
+			getToFile: (k: string, dest: string, o?: Parameters<SnapshotObjectStore["getToFile"]>[2]) => {
+				destinations.push(dest);
+				return raw.getToFile(k, dest, o);
+			},
+		});
+		const payload = randomBytes(1024);
+		const hash = sha256Bytes(payload);
+		const key = dataObjectKey(hash);
+		await raw.putIfAbsent(key, payload, { sha256: hash, size: payload.byteLength });
+		const cached = new CachedSnapshotObjectStore(counted, { cacheDir: join(tempDir, "cache"), cacheMaxBytes: 1024 });
+
+		const atLimit = join(tempDir, "out", "at-limit.bin");
+		assert.equal(await cached.getToFile(key, atLimit, { expectedSha256: hash, sizeBytes: 1024 }), true);
+		assert.equal(destinations.length, 1);
+		assert.notEqual(destinations[0], atLimit, "an object the cache can keep goes through it");
+		assert.deepEqual(await readFile(atLimit), payload);
+
+		const noOptions = join(tempDir, "out", "no-options.bin");
+		assert.equal(await cached.getToFile(key, noOptions), true);
+		assert.deepEqual(await readFile(noOptions), payload);
 	});
 });

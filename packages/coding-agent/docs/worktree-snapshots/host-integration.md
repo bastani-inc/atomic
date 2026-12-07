@@ -166,7 +166,7 @@ It works on Linux only, and only on ext4, XFS, btrfs, or tmpfs, for the output f
 | `--expect-generation N` | `init`, `restore`, `rollback` | The generation the record names. Any other generation refuses with `chain-conflict` before anything is mounted. `init` accepts only `0`. |
 | `--expect-base BASE_ID --expect-raw-sha256 HEX [--expect-compact-sha256 HEX]` | `init`, `restore`, `rollback` | Refuses with `wrong-base` before any image is made unless the base (for `restore` and `rollback`, the base of the generation restored) is exactly this one. |
 | `--turn TURN_ID`, `--helper-base-id HELPER_BASE_ID` | `save` | Go into the helper's `checkpoint`: your host's ID for the turn, and the base ID the helper knows the worktree's base by. |
-| `--scan-secrets-file PATH` | `save` | Refuses with `secret-in-diff` before any upload when a listed value appears, in UTF-8, UTF-16LE or UTF-16BE, in a changed part of the image. See [Scan a save for secrets](#scan-a-save-for-secrets). |
+| `--scan-secrets-file PATH` | `save` | Refuses with `secret-in-diff` before any upload when a listed value appears in a changed part of the image, in any of the encodings in [Scan a save for secrets](#scan-a-save-for-secrets). See [Scan a save for secrets](#scan-a-save-for-secrets). |
 | `--json-events` | `save` | Prints one `{"type":"event","event":"checkpoint-captured",...}` line once the copy being saved exists, then one `{"type":"result",...}` line, which is always the last. |
 | `--mount-helper-image-dir DIR`, `--mount-helper-slot-dir DIR` | `init`, `save`, `restore`, `rollback` | The helper's folders. See [Mount helper slots](#mount-helper-slots). |
 
@@ -178,9 +178,15 @@ A usage mistake exits `2`. With `--json-events` alone it prints one line on stde
 
 ### Scan a save for secrets
 
-`--scan-secrets-file PATH` names a file holding `{"values": ["..."]}`. On Linux and macOS it must be a regular file with mode `0600`, owned by you, and not a link. On Windows, Atomic checks only that it is a regular file, not its permissions, its owner, or whether it is a link. Each value must be at least 8 bytes, since a shorter one would match ordinary data, and valid Unicode text, with no half of a surrogate pair (as `\ud800` alone in JSON). Otherwise the save refuses with `invalid-setting` before anything is paused.
+`--scan-secrets-file PATH` names a file holding `{"values": ["..."]}`. On Linux and macOS it must be a regular file with mode `0600`, owned by you, and not a link. On Windows, Atomic checks only that it is a regular file, not its permissions, its owner, or whether it is a link. Each value must be valid Unicode text, with no half of a surrogate pair (as `\ud800` alone in JSON), and at least 8 bytes in every form the scan looks for, since a shorter one would match ordinary data. Text outside ASCII can be shorter in UTF-16 than in UTF-8: three Chinese characters are 9 bytes in UTF-8 but 6 in UTF-16, and refuse. Otherwise the save refuses with `invalid-setting` before anything is paused. List whole credentials: long, random values (16 bytes or more) rarely appear in ordinary data, while an 8-byte value's base64 forms are only 8 characters long.
 
-The scan looks for each value in three encodings: UTF-8, UTF-16LE (how Windows stores most text) and UTF-16BE. Any other form of a value, such as base64, needs its own entry in the list.
+The scan looks for each value as:
+
+- text in UTF-8, UTF-16LE (how Windows stores most text) or UTF-16BE;
+- hex of its UTF-8 bytes, in lower or upper case;
+- base64 or base64url of its UTF-8, UTF-16LE or UTF-16BE bytes, as in HTTP Basic authentication, Docker and Kubernetes secrets, or JWTs.
+
+It finds base64 text whatever the value's byte offset in the encoded data, as long as the text isn't broken across lines (as in PEM or email). In base64, the first and last groups of four characters can also encode the bytes next to the value, so the scan matches the characters between them, and counts a match when it, or the four characters on either side of it, overlaps a changed byte. Any other form of a value, such as URL-encoding, needs its own entry in the list. One pass over each changed part of the image, on up to 8 threads, looks for every form of every value at once, so the changed data is read once however many values you list. Building the matcher, and going through the matches it finds, still take longer as the list grows.
 
 When a listed value appears in a changed part of the image, the save refuses with `secret-in-diff`, uploads nothing, and leaves the head where it was. The message names the value's position in the list, the encoding it was found in, and its byte offset, never the value.
 

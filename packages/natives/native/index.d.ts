@@ -485,7 +485,7 @@ export interface BlockdiffSegmentHashesResult {
 
 /**
  * Checks that SHA-256 of every byte of a file equals `expectedSha256`, hashing its `segmentBytes` segments on up
- * to `maxThreads` threads (at most 8, one 1 MiB buffer each) from the states [`blockdiff_hash_segments`] wrote
+ * to `maxThreads` threads (at most 16, one 1 MiB buffer each) from the states [`blockdiff_hash_segments`] wrote
  * down. The first segment starts from SHA-256's initial state and the last is padded with the file's true length,
  * so a wrong, missing, extra or reordered state is a mismatch, never a pass.
  */
@@ -1334,6 +1334,54 @@ export interface SearchResult {
 }
 
 /**
+ * Looks for every pattern in the `reads` parts of the image in one pass and returns the counted match that starts
+ * first (by offset, then by pattern index), or `null`. A part that ends past the image's end (checked before any
+ * read), a read that fails, and a scan whose `signal` aborts during the call reject. Once a counted match is known,
+ * windows that start after it aren't read.
+ */
+export declare function secretScanFind(options: SecretScanOptions): Promise<SecretScanMatch | undefined | null>
+
+/** The counted match that starts first: which pattern, and where it starts in the image. */
+export interface SecretScanMatch {
+  pattern: number
+  offset: number
+}
+
+/** What to scan and what to look for. */
+export interface SecretScanOptions {
+  /** The image to read, by path. Omit when passing `fd`. */
+  file?: string
+  /**
+   * An open descriptor of the image (a Windows `HANDLE` on Windows), read with positioned reads and never
+   * reopened. It is duplicated, so the caller keeps and closes its own.
+   */
+  fd?: number
+  /**
+   * The parts of the image to read. Each is checked against the image's size before anything is read, and one that
+   * ends past it rejects.
+   */
+  reads: Array<SecretScanRange>
+  /** The ranges that count as uploaded. A match counts only when it, widened by its pattern's edge, overlaps one. */
+  changed: Array<SecretScanRange>
+  /** Every byte pattern to look for. */
+  patterns: Array<Buffer>
+  /** How far each pattern's match is widened on both sides before the overlap check, by pattern index. */
+  edges: Array<number>
+  /**
+   * An `AbortSignal` that stops the scan when it aborts during the call; the scan then rejects. Only an abort after
+   * the call starts is seen, so check the signal before calling. The binding sets the signal's `onabort`, so pass a
+   * signal of the caller's own rather than one a caller handed in.
+   */
+  signal?: unknown
+}
+
+/** A byte range of the image, in image offsets. */
+export interface SecretScanRange {
+  offset: number
+  length: number
+}
+
+/**
  * Sends the messages this module's panic hook prints to standard error or to the buffer `takePanicMessages()` drains,
  * from now on. Messages already buffered stay there until taken. A panic on a JavaScript thread, which aborts the
  * process unless napi-rs catches it, prints in either mode, after the buffered messages. Until the first call, Rust's
@@ -1556,6 +1604,21 @@ export interface WindowsProcessExitStatus {
    * creation-time verification failed). Callers must treat this as an unknown exit status, never `0`.
    */
   unknown: boolean
+}
+
+/**
+ * Walks the worktree mounted at `mount_point`, skipping the top-level entries named in `skip_at_top`, and returns the
+ * digest of its listing. Each entry is read with `lstat`, so a link it lists is recorded, not followed. Like the
+ * in-process walk, it opens folders by path, so a folder replaced by a link while the walk runs is read through that
+ * link. Runs on worker threads. Throws when any entry can't be read or a name isn't UTF-8, and off Linux and macOS.
+ */
+export declare function worktreeListing(mountPoint: string, skipAtTop: Array<string>): Promise<WorktreeListing>
+
+export interface WorktreeListing {
+  /** SHA-256 of the sorted listing lines, lowercase hex. */
+  digest: string
+  /** The newest change time in the listing, in nanoseconds since the epoch, as a decimal string. */
+  newestCtimeNs: string
 }
 
 export type YieldReason = 'explicit' | 'default-background' | 'elapsed' | 'intercom-coordination' | 'input-needed'

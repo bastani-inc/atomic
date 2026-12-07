@@ -58,6 +58,7 @@ test.each(reloadModes)(
 			agentDir,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [factory],
 		});
 		await resourceLoader.reload();
@@ -131,6 +132,7 @@ test.each(reloadModes)(
 			agentDir,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [factory],
 		});
 		await resourceLoader.reload();

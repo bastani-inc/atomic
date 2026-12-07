@@ -15,7 +15,7 @@ afterEach(() => {
 const KEY = Uint8Array.from({ length: 32 }, (_, index) => index + 7);
 
 describe("the read-through cache never answers an encrypted store with plaintext cached without its key", () => {
-	test("plaintext read through the cache unencrypted is refused when the same store and cache are reopened with a key", async () => {
+	test("plaintext read through the cache unencrypted is never served when the same store and cache are reopened with a key", async () => {
 		const sandbox = createSnapshotSandbox("atomic-cache-plain-then-aes-");
 		const cacheDir = join(sandbox.root, "cache");
 		const bytes = new TextEncoder().encode("content written without client-side encryption");
@@ -32,10 +32,10 @@ describe("the read-through cache never answers an encrypted store with plaintext
 			encryption: { mode: "aes-256-gcm", key: KEY },
 			env: {},
 		});
-		await assert.rejects(
-			encrypted.get(key, { expectedSha256: sha256 }),
-			(error: unknown) => (error as { code?: string }).code === "corrupt",
-			"a cold encrypted read refuses the plaintext object, so a warm one must too",
+		assert.equal(
+			await encrypted.get(key, { expectedSha256: sha256 }),
+			undefined,
+			"an encrypted store never reads an object stored under its content address, so the warm cache must not answer for it",
 		);
 	});
 });

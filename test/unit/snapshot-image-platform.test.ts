@@ -1575,6 +1575,37 @@ describe("letting the shells that started Atomic go when a session's last save d
 		assert.equal(new Set(ancestors).size, ancestors.length);
 	});
 
+	(process.platform === "linux" ? test : test.skip)(
+		`the processes that started this one are each one's parent in turn, up to the first process of the system (at most 32)${process.platform === "linux" ? "" : " (skipped off Linux: it reads the parents from /proc)"}`,
+		async () => {
+			// The kernel's own record of each process's parent, read without `ps`.
+			const parentOf = (pid: number): number => {
+				const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+				return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+			};
+			const chain: number[] = [];
+			for (let pid = process.ppid; pid > 1 && chain.length < 32; pid = parentOf(pid)) chain.push(pid);
+			assert.ok(chain.length >= 2, "a test runner has a parent and a grandparent");
+
+			assert.deepEqual(await ancestorProcessIds(), chain);
+		},
+	);
+
+	(process.platform === "win32" ? test.skip : test)(
+		`finds the processes that started this one with a PATH that lists no folder${process.platform === "win32" ? " (skipped on Windows, where the process table comes from powershell.exe on PATH)" : ""}`,
+		async () => {
+			const savedPath = process.env.PATH;
+			process.env.PATH = "";
+			try {
+				const ancestors = await ancestorProcessIds();
+				assert.equal(ancestors[0], process.ppid);
+				assert.ok(ancestors.length >= 2, "more than the parent, which needs no process table");
+			} finally {
+				process.env.PATH = savedPath;
+			}
+		},
+	);
+
 	test("a shell that only holds its current folder lets the save go, a command the session started that writes there doesn't", async () => {
 		const dir = makeTempDir();
 		const writer = spawn(
@@ -1651,6 +1682,49 @@ describe("quick copy probe", () => {
 				"Use a folder on an APFS volume, such as the startup disk, for snapshots.imageDir: see https://docs.bastani.ai/worktree-snapshots#macos-turn-end-saves",
 		);
 	});
+
+	const onCloningFolder = process.env.ATOMIC_BLOCKDIFF_XFS_DIR;
+	const permissionsApply = typeof process.getuid === "function" && process.getuid() !== 0;
+	const onCloningFolderWithPermissions = onCloningFolder && permissionsApply ? test : test.skip;
+	const cloningTitle = (title: string): string =>
+		onCloningFolder && permissionsApply
+			? title
+			: `${title} (skipped: needs ATOMIC_BLOCKDIFF_XFS_DIR on a cloning file system, and a user file modes stop)`;
+
+	onCloningFolderWithPermissions(
+		cloningTitle("names the cloning file system, and keeps its answer for the folder once it has one"),
+		async () => {
+			const dir = mkdtempSync(join(onCloningFolder!, "probe-kept-"));
+			tempDirs.push(dir);
+			const probe = await probeQuickImageCopy(dir);
+			assert.deepEqual(probe, { supported: true, dir, fsType: "xfs" });
+
+			// A folder nobody can write could no longer be probed: the answer is the one kept.
+			chmodSync(dir, 0o500);
+			try {
+				assert.deepEqual(await probeQuickImageCopy(dir), probe);
+			} finally {
+				chmodSync(dir, 0o700);
+			}
+		},
+	);
+
+	onCloningFolderWithPermissions(
+		cloningTitle("doesn't keep an answer it couldn't get, and asks again next time"),
+		async () => {
+			const dir = mkdtempSync(join(onCloningFolder!, "probe-retry-"));
+			tempDirs.push(dir);
+			chmodSync(dir, 0o500);
+			try {
+				assert.equal((await probeQuickImageCopy(dir)).supported, false);
+			} finally {
+				chmodSync(dir, 0o700);
+			}
+
+			assert.equal((await probeQuickImageCopy(dir)).supported, true);
+			assert.deepEqual(readdirSync(dir), []);
+		},
+	);
 
 	test("explains how to get saves at any time", () => {
 		const fix = "set snapshots.imageDir to a folder on XFS (formatted with reflink=1) or btrfs";

@@ -71,6 +71,47 @@ For example, to turn off a global server in one project, add the following to `.
 
 Configure `command`, `args`, `env`, and `cwd`. `command` must be one executable, not a shell command string. A `command` with a path runs as written; Atomic searches a bare command name in the absolute directories on `PATH` from `env` (and on Windows first in `cwd` when `cwd` is outside the project folder; the project folder counts only if `PATH` lists it). On Windows, variables in `env` (such as `PATH`) replace inherited variables case-insensitively both when locating `command` and inside the spawned server. A missing executable fails with `spawn <command> ENOENT`. Relative `cwd` values resolve against the session directory.
 
+### Choose which variables local servers get
+
+A stdio server inherits your environment, as the shell you started Atomic from has it, including API keys and tokens such as `GITHUB_TOKEN`. Atomic's own credentials are always left out: its storage and snapshot credentials, its engine and Intercom values, Anthropic workload identity, and the variables a storage selection's `secrets` or a server's `oauth.clientSecret` read. The server's own `env` goes on top of what it inherits.
+
+To pass less, set the top-level `environmentPolicy` in `mcp.json`. It takes the same fields as the [`shellEnvironmentPolicy` setting](/security#shell-environment) and applies to every stdio server, including servers from packages and extensions. The following setting passes only the platform's core variables (`PATH`, `HOME`, `USER`, `SHELL`, `LANG`, `TMPDIR`, and the like, or their Windows counterparts) plus each server's own `env`:
+
+```json
+{
+  "environmentPolicy": { "inherit": "core" },
+  "mcpServers": {
+    "github": {
+      "command": "github-mcp-server",
+      "args": ["stdio"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
+    }
+  }
+}
+```
+
+A server that reads other variables from your environment needs them back: set them in its `env` (for example `"AWS_PROFILE": "${AWS_PROFILE}"`), or keep `inherit` at `"all"` and list every variable to pass in `includeOnly`, which keeps only names that match its patterns.
+
+A project's `environmentPolicy` can only narrow the global one. The project's file comes with the repository, which someone else may have written, so its policy can't let a server inherit a variable your own `~/.atomic/agent/mcp.json` keeps out. Atomic applies the global `environmentPolicy` first and the project's second, to what the global one passed, so a server inherits a variable only when both policies let it through. A project's `set` can still add fixed values. The policies cover only what a server inherits. A server's own `env` is added afterwards and reads your whole environment, so a server in a trusted project can still set a variable explicitly, such as `"GITHUB_TOKEN": "${GITHUB_TOKEN}"`. For example, with this global `~/.atomic/agent/mcp.json`:
+
+```json
+{
+  "environmentPolicy": { "exclude": ["*TOKEN*"] }
+}
+```
+
+and this project `.atomic/mcp.json`:
+
+```json
+{
+  "environmentPolicy": { "includeOnly": ["PATH", "GITHUB_TOKEN"] }
+}
+```
+
+a stdio server in that project inherits `PATH` but not `GITHUB_TOKEN`, because the global policy has already removed it. The server gets `GITHUB_TOKEN` only if its own `env` sets it.
+
+Atomic starts no stdio servers while either file's policy can't be known (its `environmentPolicy` has the wrong shape, or Atomic can't read the file, parse it, or find a JSON object in it), but a file whose only problem is its `mcpServers` list still applies its `environmentPolicy`. Either way `/mcp` names the file and the problem. A file in a folder Atomic isn't allowed to open counts as unreadable, and a missing file is skipped. Run `/reload` after changing `mcp.json`.
+
 ### Streamable HTTP servers
 
 Configure `url`, optional `headers`, and optional `oauth` or `auth`.
@@ -244,7 +285,7 @@ Both `codemode` and `deferred` tools can be reached through either discovery mec
 
 `--tools` keeps MCP tools unless an entry starts with `mcp__`. For example, `atomic --tools read,codemode` still lets codemode scripts call non-hidden `codemode` and `deferred` MCP tools, while unmatched `direct` tools stay registered but inactive. Include `tool_search` to load unmatched non-direct tools, or filter explicitly with patterns such as `atomic --tools read,codemode,'mcp__docs__*'`. `--exclude-tools` accepts the same `*` patterns and applies to MCP resource tools as well.
 
-To disable built-in MCP support for one run, pass `--no-mcp`: no built-in servers connect, no MCP tools load, and `/mcp` doesn't register (a custom replacement extension is unaffected).
+To disable built-in MCP support for one run, pass `--no-mcp`: no built-in servers connect, no MCP tools load, and `/mcp` doesn't register (a custom replacement extension is unaffected). `--no-extensions` keeps built-in MCP support: servers from your `mcp.json` files still connect, while packages that the flag leaves out contribute no servers. `--no-builtin-extensions` leaves built-in MCP support out too, unless `-e builtin:mcp` names it.
 
 For output handling, codemode scripts receive the complete untruncated MCP result (`content`, `structuredContent`, and `isError`, with `_meta` stripped). For direct model calls, Atomic middle-truncates text over 20 KiB (20,480 bytes), keeping the start and end and saving the full text to a temporary file whose path appears in the result. Every MCP call passes through Atomic's tool pipeline, including permission hooks.
 

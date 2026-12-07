@@ -191,6 +191,7 @@ it.each(["preset", "fallback"] as const)(
 			agentDir: cwd,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories:
 				choice === "preset"
 					? [

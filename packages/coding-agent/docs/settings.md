@@ -601,11 +601,13 @@ All five resource lists (`packages`, `extensions`, `skills`, `prompts`, and `the
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `packages` | array | `[]` | npm, git, or local packages (string or object filter form) |
-| `extensions` | string[] | `[]` | Local extension files or directories |
+| `extensions` | string[] | `[]` | Local extension files or directories, and `-builtin:NAME` or `+builtin:NAME` entries that turn a [built-in extension resource](/extensions#built-in-extension-resources) off or on |
 | `skills` | string[] | `[]` | Local skill files or directories (legacy `{ enableSkillCommands, customDirectories }` objects migrate automatically) |
 | `prompts` | string[] | `[]` | Local prompt template paths or directories |
 | `themes` | string[] | `[]` | Local theme files or directories |
 | `enableSkillCommands` | boolean | `true` | Register skills as `/skill:<name>` commands |
+
+For one run, `--no-extensions` loads none of these resources' extensions and keeps the built-in extensions, and `--no-builtin-extensions` does the reverse. A built-in extension resource that `extensions` turns on still stays out with `--no-builtin-extensions`. See [Resource options](/reference/cli#resource-options).
 
 Legacy `workflows` settings no longer run workflows. Atomic reads their paths only when you ask to [convert a workflow to a skill](/orchestration/migrating-workflows).
 

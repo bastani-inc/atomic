@@ -1,4 +1,4 @@
-import type { AgentTaskHost, ExtensionContext, TaskId } from "@bastani/atomic";
+import type { AgentTaskHost, ExtensionContext, SessionEntry, TaskId } from "@bastani/atomic";
 import type { PeerResumeOutcome, PeerResumeRequest } from "../../../../intercom/session-recovery.js";
 import {
 	isSubagentChildSession,
@@ -10,6 +10,7 @@ import {
 } from "../../shared/types.js";
 import { subagentChildIdOfPath } from "../inprocess/control-registry.js";
 import { inheritedIntercomGroup } from "../shared/intercom-group.js";
+import type { SubagentAttemptReason } from "./attempt-notice.js";
 import {
 	isLiveOwnerlessChild,
 	isQueuedOwnerlessChild,
@@ -55,6 +56,7 @@ import { subagentChildOwnerOperations } from "./subagent-child-owner.js";
 import {
 	currentWakeFailure,
 	findSubagentChildRecord,
+	foldSubagentChildRecord,
 	isSubagentChildRecord,
 	readSubagentChildRecords,
 	recordSubagentChildStatus,
@@ -96,6 +98,12 @@ export interface SubagentRunControlRequest {
 	readonly id?: string;
 	readonly message?: string;
 	readonly all?: boolean;
+	/**
+	 * Why a resumed child runs again, when no one who reads this call's result asked for it (a resume from the child's
+	 * chat, startup recovery, a message to an ended child): its owner is then told the task it runs as. Never set from
+	 * the tool's parameters: the model reads the new task in the result.
+	 */
+	readonly reason?: SubagentAttemptReason;
 }
 
 function controlResult(
@@ -177,7 +185,11 @@ interface OwnedRecordsRead {
 	readonly publicationRevision: number;
 	/** The session manager's change version, where it has one: it grows with every change, saved or kept in memory. */
 	readonly changeVersion: number | undefined;
+	/** The header object of the history read: appends keep it, and a history that replaces this one brings its own. */
+	readonly header: unknown;
 	readonly records: ReadonlyMap<string, OwnedChild>;
+	/** `records` as the fold of the session's entries alone, when no archived child joined them. */
+	readonly folded?: ReadonlyMap<string, SubagentChildRecord>;
 }
 
 const ownedRecordReads = new WeakMap<object, OwnedRecordsRead>();
@@ -216,11 +228,13 @@ function ownedRecords(ctx: ExtensionContext): ReadonlyMap<string, OwnedChild> {
 		fullHistory: manager.hasFullHistory(),
 		publicationRevision: worktreePublicationRevision(),
 		changeVersion: changeVersionOf(manager),
+		header: typeof manager.getHeader === "function" ? manager.getHeader() : undefined,
 	};
 	const read = ownedRecordReads.get(manager);
 	if (
 		read !== undefined &&
 		read.changeVersion === state.changeVersion &&
+		read.header === state.header &&
 		read.sessionId === state.sessionId &&
 		read.owner === state.owner &&
 		read.lastSeq === state.lastSeq &&
@@ -229,9 +243,70 @@ function ownedRecords(ctx: ExtensionContext): ReadonlyMap<string, OwnedChild> {
 		read.publicationRevision === state.publicationRevision
 	)
 		return read.records;
+	const appended =
+		read?.folded !== undefined &&
+		read.header === state.header &&
+		read.sessionId === state.sessionId &&
+		read.owner === state.owner &&
+		read.fullHistory &&
+		state.fullHistory &&
+		read.publicationRevision === state.publicationRevision &&
+		!hasArchivedChildren(manager, owner)
+			? entriesAppendedSince(manager, read.lastSeq, state.lastSeq, state.leafId)
+			: undefined;
+	if (read?.folded !== undefined && appended !== undefined) {
+		const folded = new Map(read.folded);
+		for (const entry of appended) foldSubagentChildRecord(folded, entry, owner);
+		// Without archived children, earlier tasks' children come from the entries alone, so they carry over too.
+		const earlier = ownedRecordIndexes.get(read.records)?.earlierChildren;
+		if (earlier !== undefined) {
+			const earlierChildren = new Map(earlier);
+			for (const entry of appended) nameEarlierTask(earlierChildren, entry, owner);
+			ownedRecordIndex(folded).earlierChildren = earlierChildren;
+		}
+		ownedRecordReads.set(manager, { ...state, records: folded, folded });
+		return folded;
+	}
 	const records = ownedChildren(manager, owner);
-	ownedRecordReads.set(manager, { ...state, records });
+	const folded = hasArchivedChildren(manager, owner)
+		? undefined
+		: (records as ReadonlyMap<string, SubagentChildRecord>);
+	ownedRecordReads.set(manager, { ...state, records, ...(folded === undefined ? {} : { folded }) });
 	return records;
+}
+
+function hasArchivedChildren(manager: ExtensionContext["sessionManager"], owner: string): boolean {
+	return (
+		typeof manager.getArchivedChildCatalog === "function" &&
+		manager.getArchivedChildCatalog().some((child) => child.ownerSessionId === owner)
+	);
+}
+
+/**
+ * The entries a whole-history session appended after `fromSeq` through `toSeq`, oldest first: found from the leaf back,
+ * and only when they are exactly the entries numbered in between, so none was appended off the leaf's branch. A leaf
+ * that moved while the watermark did not (a move, or entries a deleted session keeps only in memory) gives none: the
+ * caller folds every entry. The caller has checked that the history is the one the last read saw. A session with
+ * hundreds of subagents appends all the time, and folding its every entry again for each append grew with the session.
+ */
+function entriesAppendedSince(
+	manager: ExtensionContext["sessionManager"],
+	fromSeq: number,
+	toSeq: number,
+	leafId: string | null,
+): SessionEntry[] | undefined {
+	if (toSeq <= fromSeq || typeof manager.getEntry !== "function" || typeof manager.getEntrySeq !== "function")
+		return undefined;
+	const appended: SessionEntry[] = [];
+	for (let id = leafId; id !== null && appended.length < toSeq - fromSeq; ) {
+		const entry = manager.getEntry(id);
+		const seq = entry === undefined ? undefined : manager.getEntrySeq(id);
+		if (entry === undefined || seq === undefined || seq <= fromSeq || seq > toSeq) break;
+		appended.push(entry);
+		id = entry.parentId;
+	}
+	if (appended.length !== toSeq - fromSeq) return undefined;
+	return appended.reverse();
 }
 
 /** The children `owner` launched, as its entries and its catalog of children whose records left its window name them. */
@@ -347,11 +422,7 @@ function childrenOfEarlierTasks(
 		if (child.ownerSessionId === owner) for (const taskId of child.taskIds) name(taskId, child.childId);
 	for (const child of records.values())
 		if (isArchivedChild(child)) for (const taskId of child.taskIds) name(taskId, child.childId);
-	for (const entry of ctx.sessionManager.getEntries()) {
-		if (!isSubagentChildRecord(entry)) continue;
-		const data = entry.data as SubagentChildRecord;
-		if (data.owner?.sessionId === owner) name(data.taskId, data.childId);
-	}
+	for (const entry of ctx.sessionManager.getEntries()) nameEarlierTask(children, entry, owner);
 	return children;
 }
 
@@ -371,6 +442,14 @@ function* childIdsOfEarlierTask(ctx: ExtensionContext, taskId: string): Generato
 		const data = entry.data as SubagentChildRecord;
 		if (data.owner?.sessionId === owner && data.taskId === taskId) yield data.childId;
 	}
+}
+
+/** Names the child an entry's record of `owner` gives its task, unless an earlier record already named one. */
+function nameEarlierTask(children: Map<string, string>, entry: SessionEntry, owner: string): void {
+	if (!isSubagentChildRecord(entry)) return;
+	const data = entry.data as SubagentChildRecord;
+	if (data.owner?.sessionId !== owner || data.taskId === undefined || children.has(data.taskId)) return;
+	children.set(data.taskId, data.childId);
 }
 
 /** The records of one `ownedRecords` read by task and by child, and, once a question needs them, earlier tasks' children. */
@@ -1030,12 +1109,13 @@ async function resumeChild(
 		return interruptedResume(record, true, message);
 	}
 	const interrupted = record.state === "running" || INTERRUPTED_STATUSES.has(record.terminalStatus ?? "");
+	const reason = request.reason === undefined ? {} : { reason: request.reason };
 	const resumeRequest =
 		message && interrupted
-			? { prompt: message, continuation: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT, message }
+			? { prompt: message, continuation: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT, message, ...reason }
 			: message
-				? { prompt: message, message }
-				: { prompt: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT, continuationOnly: true as const };
+				? { prompt: message, message, ...reason }
+				: { prompt: SUBAGENT_RUN_CONTROL_CONTINUATION_PROMPT, continuationOnly: true as const, ...reason };
 	const queued =
 		waking || isReleased(record) || ((record.waitingOn?.length ?? 0) > 0 && stoppedAs(record))
 			? resumeReleasedChild(ownerSessionId, record.childId, resumeRequest, signal)
@@ -1070,11 +1150,14 @@ async function resumeChild(
 				: "";
 	const heldMessages =
 		record.heldMessages && record.heldMessages.taskId === record.taskId ? record.heldMessages.messages : [];
+	// The task it ran as until now, which a stored id may still name.
+	const replacing =
+		record.taskId !== undefined && record.taskId !== outcome.taskId ? `, replacing task ${record.taskId}` : "";
 	if (outcome.fresh) {
 		// It never started, so there is no session to resume: it starts on its launch, its task first (#4029).
 		const sent = heldMessages[0] === record.launch?.task ? heldMessages.slice(1) : heldMessages;
 		return controlResult(
-			`Started ${label(record)} fresh with its task as task ${outcome.taskId}, since it stopped before it began${message ? ", with your message added to its task" : ""}.${sent.length > 0 ? " The messages it was sent and had not yet read are delivered after its task, once." : ""}${intercom}`,
+			`Started ${label(record)} fresh with its task as task ${outcome.taskId}${replacing}, since it stopped before it began${message ? ", with your message added to its task" : ""}.${sent.length > 0 ? " The messages it was sent and had not yet read are delivered after its task, once." : ""}${intercom}`,
 			{
 				action,
 				children: [childDetails(record, "running", outcome.taskId)],
@@ -1087,7 +1170,7 @@ async function resumeChild(
 			? " The messages it had queued and not yet read when it stopped are delivered first, once."
 			: "";
 	return controlResult(
-		`Resumed ${label(record)} from its own session as task ${outcome.taskId}${message ? (interrupted ? ", with your message delivered before it continues its interrupted turn" : ", with your message as its new prompt") : ""}.${held}${intercom}`,
+		`Resumed ${label(record)} from its own session as task ${outcome.taskId}${replacing}${message ? (interrupted ? ", with your message delivered before it continues its interrupted turn" : ", with your message as its new prompt") : ""}.${held}${intercom}`,
 		{
 			action,
 			children: [childDetails(record, "running", outcome.taskId)],
@@ -1217,6 +1300,7 @@ export async function wakeSubagentChildForMessage(
 			action: "resume",
 			id: childId,
 			message: subagentMessageWakePrompt(waker),
+			reason: "intercom-message",
 		});
 		if (result.isError && !reopening())
 			answer(false, result.content.map((part) => (part.type === "text" ? part.text : "")).join(" "));
@@ -1360,7 +1444,11 @@ export async function resumeAwaitingSubagentChildren(
 			return;
 		for (const record of awaiting) {
 			if (!isCurrent()) return;
-			const result = await controlSubagentChildren(deps, ctx, { action: "resume", id: record.childId });
+			const result = await controlSubagentChildren(deps, ctx, {
+				action: "resume",
+				id: record.childId,
+				reason: "session-restore",
+			});
 			notify(
 				result.content.map((part) => (part.type === "text" ? part.text : "")).join("\n"),
 				result.isError ? "warning" : "info",

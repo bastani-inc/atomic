@@ -50,6 +50,7 @@ function createBlockingClient(): RpcClient {
 		args: [
 			"--no-session",
 			"--no-extensions",
+			"--no-builtin-extensions",
 			"--extension",
 			join(moduleDir(import.meta.url), "fixtures", "blocking-tool-extension.ts"),
 			"--no-skills",
@@ -157,6 +158,7 @@ posixTest(
 			args: [
 				"--no-session",
 				"--no-extensions",
+				"--no-builtin-extensions",
 				"--extension",
 				join(moduleDir(import.meta.url), "fixtures", "blocking-tool-extension.ts"),
 				"--no-skills",

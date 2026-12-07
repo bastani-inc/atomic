@@ -166,7 +166,7 @@ Input handling and rendering follow these contracts:
 - **Non-overlay mouse behavior:** Focused inline components leave mouse scrolling, scrollbar dragging, and text selection with `@bastani/atomic-tui`.
 - **Line resets:** The TUI appends full Select Graphic Rendition (SGR) and Operating System Command 8 (OSC 8) resets at the end of every rendered line; reapply styles per line or use `wrapTextWithAnsi()`.
 
-See [`@bastani/atomic-tui` Component interface](/libraries/tui#component-interface) for every base `Component` member (`render`, `renderSized`, `renderOffscreen`, `handleMouse`, `paintedRowKey`, `selectionTextMayChangeOnReplay`, `historyReplayable`, `wantsKeyRelease`, `capturesViewportInput`, `invalidate`).
+See [`@bastani/atomic-tui` Component interface](/libraries/tui#component-interface) for every base `Component` member (`render`, `renderSized`, `renderOffscreen`, `handleMouse`, `paintedRowKey`, `selectionRows`, `selectionTextMayChangeOnReplay`, `historyReplayable`, `wantsKeyRelease`, `capturesViewportInput`, `invalidate`).
 
 ## Focusable interface (IME support)
 

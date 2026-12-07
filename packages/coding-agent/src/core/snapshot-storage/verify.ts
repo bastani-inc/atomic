@@ -335,7 +335,9 @@ export async function verifySnapshotManifests(
 			if (bytes === undefined) continue;
 			const refs = extractManifestDataKeys(bytes, store.url, manifestMeta.key);
 			for (const ref of refs) referencedBlobs.add(ref);
-		} catch {
+		} catch (error) {
+			// Storage read without its key, or with another, is a setting to change, not damaged manifests.
+			if (error instanceof SnapshotStoreError && error.code === "invalid-setting") throw error;
 			corruptItems.push(manifestMeta.key);
 		}
 	}

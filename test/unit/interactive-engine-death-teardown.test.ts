@@ -26,6 +26,7 @@ const FORBIDDEN_TEXT = ["Engine terminated;", "result unknown; inspect side effe
 function fixtureArgs(temp: string): string[] {
 	return [
 		"--no-extensions",
+		"--no-builtin-extensions",
 		// The blocking-tool fixture supplies the offline provider/model; the
 		// engine-death fixture supplies the never-resolving custom UI commands.
 		"--extension",

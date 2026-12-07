@@ -71,6 +71,19 @@ function taskNumber(text: string): string | undefined {
 	return /TASK-(\d+)/.exec(text)?.[1];
 }
 
+/**
+ * The text of the newest user message since the last answer that `pattern` matches, or "": a notice queued while the
+ * request was prepared joins that request after the prompt it answers.
+ */
+function newestPrompt(messages: Parameters<FauxResponseFactory>[0]["messages"], pattern: RegExp): string {
+	for (let index = messages.length - 1; index >= 0 && messages[index]!.role !== "assistant"; index--) {
+		const message = messages[index]!;
+		if (message.role === "user" && pattern.test(JSON.stringify(message.content)))
+			return JSON.stringify(message.content);
+	}
+	return "";
+}
+
 const respond: FauxResponseFactory = (context, _options, _state, model) => {
 	const messages = context.messages;
 	if (model.id === CHILD_MODEL) {
@@ -89,8 +102,7 @@ const respond: FauxResponseFactory = (context, _options, _state, model) => {
 		finished.add(task);
 		return fauxAssistantMessage(`done ${task}`);
 	}
-	const last = messages.at(-1);
-	const launch = /LAUNCH (\d+) FROM (\d+)/.exec(last?.role === "user" ? JSON.stringify(last.content) : "");
+	const launch = /LAUNCH (\d+) FROM (\d+)/.exec(newestPrompt(messages, /LAUNCH \d+ FROM \d+/));
 	if (!launch) return fauxAssistantMessage("ok");
 	const [count, from] = [Number(launch[1]), Number(launch[2])];
 	return fauxAssistantMessage(

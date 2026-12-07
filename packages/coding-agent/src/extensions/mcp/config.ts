@@ -50,6 +50,7 @@ import {
 	writeSettingsFile,
 	writeSettingsFileAsync,
 } from "../../core/settings-storage.ts";
+import type { ShellEnvironmentPolicy } from "../../core/shell-environment-policy.ts";
 import { pathExists } from "../../core/tools/path-utils.ts";
 import { stripBom } from "../../utils/text.ts";
 
@@ -81,12 +82,27 @@ export interface McpServerEntry {
 	scope?: "global" | "project" | "extension";
 	/** Project `mcp.json` with an override of this global server's `enabled`, `exposure`, or `toolExposure`. */
 	override?: string;
+	/** What a local server inherits of Atomic's environment, from the `mcp.json` files' `environmentPolicy`. */
+	environment?: McpServerEnvironment;
 }
+
+/**
+ * The `environmentPolicy` of the global, then the project `mcp.json`, applied in that order so a project only narrows
+ * the global one; or the problem with one of them, which keeps local servers from starting.
+ */
+export type McpServerEnvironment =
+	| { readonly policies: readonly ShellEnvironmentPolicy[] }
+	| { readonly error: string };
 
 export interface LoadedMcpConfig {
 	servers: McpServerEntry[];
 	/** Activate the codemode tool when `codemode` servers connect. Default: true. */
 	autoEnableCodemode?: boolean;
+	/**
+	 * What local servers inherit of Atomic's environment, from the `environmentPolicy` of each `mcp.json`, shaped like
+	 * the `shellEnvironmentPolicy` setting. Default: all of it but Atomic's own credentials.
+	 */
+	environment?: McpServerEnvironment;
 	/**
 	 * The global file's servers each extension package may call with `atomic.callMcpTool()`, from the global
 	 * `mcp.json`'s `extensionAccess`, keyed by the package's entry in `packages` of the user's settings. None by default.
@@ -113,8 +129,42 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 interface McpConfigState {
 	servers: Map<string, McpServerEntry>;
 	autoEnableCodemode?: boolean;
+	environmentPolicies: ShellEnvironmentPolicy[];
+	environmentError?: string;
 	extensionAccess?: Record<string, string[]>;
 	errors: string[];
+}
+
+const isStringList = (value: unknown): value is string[] =>
+	Array.isArray(value) && value.every((item) => typeof item === "string");
+
+/** `value` as an environment policy, or what is wrong with it. */
+function environmentPolicyOf(value: unknown): ShellEnvironmentPolicy | string {
+	if (!isRecord(value)) return "environmentPolicy must be an object";
+	const { inherit, ignoreDefaultExcludes, exclude, set, includeOnly, ...rest } = value;
+	const unknown = Object.keys(rest)[0];
+	if (unknown !== undefined) return `environmentPolicy has an unknown key "${unknown}"`;
+	if (inherit !== undefined && inherit !== "all" && inherit !== "core" && inherit !== "none")
+		return 'environmentPolicy.inherit must be "all", "core" or "none"';
+	if (ignoreDefaultExcludes !== undefined && typeof ignoreDefaultExcludes !== "boolean")
+		return "environmentPolicy.ignoreDefaultExcludes must be a boolean";
+	if (exclude !== undefined && !isStringList(exclude)) return "environmentPolicy.exclude must be a list of patterns";
+	if (includeOnly !== undefined && !isStringList(includeOnly))
+		return "environmentPolicy.includeOnly must be a list of patterns";
+	if (set !== undefined && !(isRecord(set) && Object.values(set).every((item) => typeof item === "string")))
+		return "environmentPolicy.set must be an object of strings";
+	return value as ShellEnvironmentPolicy;
+}
+
+/**
+ * A file whose environment policy can't be known: a policy of the wrong shape, or a file Atomic can't read or parse.
+ * Local servers then don't start, rather than start with more of the environment than the file may allow; servers
+ * reached over HTTP are not affected.
+ */
+function policyUnknown(path: string, problem: string, state: McpConfigState): void {
+	const error = `${path}: ${problem}`;
+	state.errors.push(`${error}; local servers don't start until it is fixed`);
+	state.environmentError ??= error;
 }
 
 function applyParsedConfigFile(
@@ -124,12 +174,21 @@ function applyParsedConfigFile(
 	state: McpConfigState,
 ): void {
 	const { servers, errors } = state;
-	if (!isRecord(parsed) || (parsed.mcpServers !== undefined && !isRecord(parsed.mcpServers))) {
-		errors.push(`${path}: expected an object with an "mcpServers" object`);
+	if (!isRecord(parsed)) {
+		policyUnknown(path, 'expected an object with an "mcpServers" object', state);
 		return;
 	}
+	// The server list's own error leaves the file's other settings, its environment policy above all, in force.
+	const serverList = parsed.mcpServers === undefined || isRecord(parsed.mcpServers) ? parsed.mcpServers : undefined;
+	if (parsed.mcpServers !== undefined && serverList === undefined)
+		errors.push(`${path}: expected an object with an "mcpServers" object`);
 	if (typeof parsed.autoEnableCodemode === "boolean") state.autoEnableCodemode = parsed.autoEnableCodemode;
 	else if (parsed.autoEnableCodemode !== undefined) errors.push(`${path}: autoEnableCodemode must be a boolean`);
+	if (parsed.environmentPolicy !== undefined) {
+		const policy = environmentPolicyOf(parsed.environmentPolicy);
+		if (typeof policy === "string") policyUnknown(path, policy, state);
+		else state.environmentPolicies.push(policy);
+	}
 	if (parsed.extensionAccess !== undefined) {
 		const access = parsed.extensionAccess;
 		if (scope !== "global") {
@@ -147,7 +206,7 @@ function applyParsedConfigFile(
 			);
 		}
 	}
-	for (const [name, value] of Object.entries(parsed.mcpServers ?? {})) {
+	for (const [name, value] of Object.entries(serverList ?? {})) {
 		if (scope === "project" && isRecord(value) && isOverride(value)) {
 			const base = servers.get(name);
 			const extra = Object.keys(value).filter((key) => !OVERRIDE_KEYS.includes(key));
@@ -181,34 +240,48 @@ function applyParsedConfigFile(
 	}
 }
 
+/**
+ * Only a file that isn't there is absent. One Atomic can't look up (a folder it may not enter), read or parse has a
+ * policy it can't know.
+ */
+function configFileFailed(path: string, error: unknown, state: McpConfigState): void {
+	const code = (error as NodeJS.ErrnoException).code;
+	if (code !== "ENOENT" && code !== "ENOTDIR") policyUnknown(path, "failed to read or parse MCP configuration", state);
+}
+
 function readConfigFileSync(path: string, scope: "global" | "project", state: McpConfigState): void {
-	if (!existsSync(path)) return;
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(stripBom(readFileSync(path, "utf8")));
-	} catch {
-		state.errors.push(`${path}: failed to read or parse MCP configuration`);
+	} catch (error) {
+		configFileFailed(path, error, state);
 		return;
 	}
 	applyParsedConfigFile(path, parsed, scope, state);
 }
 
 async function readConfigFile(path: string, scope: "global" | "project", state: McpConfigState): Promise<void> {
-	if (!(await pathExists(path))) return;
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(stripBom(await fsPromises.readFile(path, "utf8")));
-	} catch {
-		state.errors.push(`${path}: failed to read or parse MCP configuration`);
+	} catch (error) {
+		configFileFailed(path, error, state);
 		return;
 	}
 	applyParsedConfigFile(path, parsed, scope, state);
 }
 
 function finalizeLoadedMcpConfig(state: McpConfigState, projectConfig: string | undefined): LoadedMcpConfig {
+	const environment: McpServerEnvironment | undefined =
+		state.environmentError !== undefined
+			? { error: state.environmentError }
+			: state.environmentPolicies.length > 0
+				? { policies: state.environmentPolicies }
+				: undefined;
 	return {
-		servers: [...state.servers.values()],
+		servers: [...state.servers.values()].map((entry) => (environment ? { ...entry, environment } : entry)),
 		...(state.autoEnableCodemode === undefined ? {} : { autoEnableCodemode: state.autoEnableCodemode }),
+		...(environment === undefined ? {} : { environment }),
 		...(state.extensionAccess === undefined ? {} : { extensionAccess: state.extensionAccess }),
 		errors: state.errors,
 		...(projectConfig ? { projectConfig } : {}),
@@ -227,6 +300,7 @@ function finalizeLoadedMcpConfig(state: McpConfigState, projectConfig: string | 
 export function contributedMcpServerEntries(
 	contributions: readonly McpServerContribution[],
 	configured: readonly McpServerEntry[],
+	environment?: McpServerEnvironment,
 ): {
 	servers: { entry: McpServerEntry; contribution: McpServerContribution }[];
 	overridden: string[];
@@ -264,7 +338,10 @@ export function contributedMcpServerEntries(
 			continue;
 		}
 		namespaceOwners.set(namespace, { name, origin: contribution.origin });
-		servers.push({ entry: { name, config, source, scope: "extension" }, contribution });
+		servers.push({
+			entry: { name, config, source, scope: "extension", ...(environment ? { environment } : {}) },
+			contribution,
+		});
 	}
 	return { servers, overridden, errors };
 }
@@ -274,7 +351,7 @@ export function contributedMcpServerEntries(
  * `enabled: false`, so they can be enabled again.
  */
 export function loadMcpConfig(options: { agentDir: string; cwd: string; projectTrusted: boolean }): LoadedMcpConfig {
-	const state: McpConfigState = { servers: new Map(), errors: [] };
+	const state: McpConfigState = { servers: new Map(), environmentPolicies: [], errors: [] };
 	readConfigFileSync(join(options.agentDir, "mcp.json"), "global", state);
 	const projectConfig = options.projectTrusted ? join(options.cwd, CONFIG_DIR_NAME, "mcp.json") : undefined;
 	if (projectConfig) readConfigFileSync(projectConfig, "project", state);
@@ -286,7 +363,7 @@ export async function loadMcpConfigAsync(options: {
 	cwd: string;
 	projectTrusted: boolean;
 }): Promise<LoadedMcpConfig> {
-	const state: McpConfigState = { servers: new Map(), errors: [] };
+	const state: McpConfigState = { servers: new Map(), environmentPolicies: [], errors: [] };
 	await readConfigFile(join(options.agentDir, "mcp.json"), "global", state);
 	const projectConfig = options.projectTrusted ? join(options.cwd, CONFIG_DIR_NAME, "mcp.json") : undefined;
 	if (projectConfig) await readConfigFile(projectConfig, "project", state);

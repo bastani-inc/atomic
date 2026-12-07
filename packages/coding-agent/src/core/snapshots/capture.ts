@@ -32,6 +32,7 @@ import {
 	publishSnapshot,
 	type RawSnapshotSettingsInput,
 	type ResolvedSnapshotStorageConfig,
+	readWithoutKeyRefusal,
 	type SnapshotConfigResolutionInput,
 	type SnapshotObjectStore,
 	type SnapshotRemovedSettingNotice,
@@ -617,6 +618,20 @@ function corruptManifestError(
 	});
 }
 
+/**
+ * Refuses a manifest that client-side encryption wrote, read by a store opened without it: a setting to change, not
+ * damage. Names the key ID the manifest was written with when it says one.
+ */
+function refuseEncryptedManifest(raw: Uint8Array, storageUrl: string): void {
+	const refusal = readWithoutKeyRefusal(raw, storageUrl);
+	if (refusal === undefined) return;
+	throw new SnapshotError({
+		code: "invalid-setting",
+		message: `${refusal.summary}. ${refusal.hint}`,
+		retryable: false,
+	});
+}
+
 /** Loads and strictly validates a v3 chunked disk-image manifest from storage (verifying SHA-256, hashes, keys, and bounds). */
 export async function loadImageManifestV3(
 	store: SnapshotObjectStore,
@@ -646,6 +661,11 @@ export async function loadImageManifestV3(
 	} catch (error) {
 		if (error instanceof SnapshotError) throw error;
 		if (isSnapshotStoreError(error) && error.code === "corrupt") {
+			// Read without encryption, an encrypted manifest fails its checksum: say which setting to change instead.
+			const stored = await store
+				.get(manifestObjectKey(snapshotId), { expectedSha256: null, signal })
+				.catch(() => undefined);
+			if (stored !== undefined) refuseEncryptedManifest(stored, store.url);
 			throw corruptManifestError(
 				snapshotId,
 				context,
@@ -658,6 +678,7 @@ export async function loadImageManifestV3(
 	if (!raw) {
 		throw corruptManifestError(snapshotId, context, "its manifest is missing from storage");
 	}
+	refuseEncryptedManifest(raw, store.url);
 	let parsed: Partial<BlockdiffImageManifestV3>;
 	try {
 		parsed = JSON.parse(new TextDecoder().decode(raw)) as Partial<BlockdiffImageManifestV3>;
@@ -1329,6 +1350,50 @@ function baseInEarlierStorageError(
 			"so saves read the base from there, or set snapshots.storage back to it.",
 		retryable: false,
 		cause: error,
+	});
+}
+
+/**
+ * The refusal for a worktree whose chain has no head in the snapshot storage now configured, after that storage changed
+ * since the worktree last saved: where it saved, and whether the base a new chain here needs is in the base storage now
+ * in use. It names only what the worktree's record and that one read show; the record doesn't say where the base was.
+ */
+async function storageChangedHeadMissing(where: {
+	readonly chain: string;
+	readonly generation: number;
+	readonly baseId: string;
+	readonly savedTo: string;
+	readonly storage: string;
+	readonly baseStorage: string;
+	readonly baseStore: SnapshotObjectStore;
+	readonly signal?: AbortSignal;
+}): Promise<SnapshotError> {
+	const baseFound = await (async (): Promise<boolean | undefined> => {
+		try {
+			const base = await loadBaseRefFromStore(where.baseStore, where.baseId, where.signal);
+			// The record alone doesn't show the base can be read: its data object has to be there too.
+			return (await where.baseStore.head(base.compactKey, { signal: where.signal })) !== undefined;
+		} catch (error) {
+			return isSnapshotError(error) && error.code === "base-unavailable" ? false : undefined;
+		}
+	})();
+	where.signal?.throwIfAborted();
+	const newChain = "`atomic snapshots save --new-chain` (or pass `newChain: true`)";
+	const startNew =
+		baseFound === true
+			? `To start a new chain in ${where.storage} from this worktree instead, run ${newChain}; its base "${where.baseId}" is in ${where.baseStorage}.`
+			: `To start a new chain in ${where.storage} from this worktree instead, Atomic needs its base "${where.baseId}", ` +
+				`which it ${baseFound === false ? "didn't find" : "couldn't check"} in ${where.baseStorage}: set snapshots.baseStorage ` +
+				`(or --base-storage) to the storage that held that base when this worktree last saved, then run ${newChain}.`;
+	return new SnapshotError({
+		code: "chain-conflict",
+		conflict: "head-missing",
+		expectedGeneration: where.generation,
+		message:
+			`Chain "${where.chain}" has no head in snapshot storage ${where.storage}, and this worktree last saved generation ` +
+			`${where.generation} of it to ${where.savedTo}. To keep saving to that chain, set snapshots.storage back to ` +
+			`${where.savedTo}, with the snapshots.baseStorage setting you used then, if any. ${startNew}`,
+		retryable: false,
 	});
 }
 
@@ -2223,6 +2288,21 @@ export async function saveSnapshotInternal(options: InternalSaveSnapshotOptions)
 			assertHeadMatchesManifest(chain, headState.head, headManifest);
 		} else if (localMarker && localMarker.chain === chain && localMarker.generation > 0) {
 			if (options.newChain !== true) {
+				const savedTo = localMarker.storageUrl;
+				if (savedTo !== undefined && config.storage !== undefined && savedTo !== config.storage) {
+					// Snapshot storage changed since this worktree last saved. Say where it saved, and whether the base a new
+					// chain here needs is in the base storage now in use; never where it might be, which the marker can't tell.
+					throw await storageChangedHeadMissing({
+						chain,
+						generation: localMarker.generation,
+						baseId: localMarker.baseId,
+						savedTo,
+						storage: config.storage,
+						baseStorage: config.baseStorage ?? config.storage,
+						baseStore,
+						signal: options.signal,
+					});
+				}
 				throw new SnapshotError({
 					code: "chain-conflict",
 					conflict: "head-missing",

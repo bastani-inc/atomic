@@ -75,6 +75,7 @@ import {
 	type McpExposure,
 	type McpServerConfigPatch,
 	type McpServerEntry,
+	type McpServerEnvironment,
 	mcpRequestTimeoutMs,
 	updateMcpServerConfigAsync,
 } from "./config.ts";
@@ -462,6 +463,8 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 		let servers: McpServer[] = [];
 		/** Servers from `mcp.json`, which take precedence over registered servers of the same name. */
 		let configuredEntries: McpServerEntry[] = [];
+		/** What `mcp.json`'s `environmentPolicy` lets local servers inherit, for servers extensions register too. */
+		let environment: McpServerEnvironment | undefined;
 		let configErrors: string[] = [];
 		/** The trusted project's `mcp.json`, where `/mcp` saves project overrides of global servers. */
 		let projectConfig: string | undefined;
@@ -526,7 +529,11 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 
 		/** Servers extensions registered, except names `mcp.json` defines, which take precedence. */
 		const registeredServers = (): { servers: McpServer[]; overridden: string[] } => {
-			const contributed = contributedMcpServerEntries(atomic.getMcpServerContributions?.() ?? [], configuredEntries);
+			const contributed = contributedMcpServerEntries(
+				atomic.getMcpServerContributions?.() ?? [],
+				configuredEntries,
+				environment,
+			);
 			configErrors.push(...contributed.errors);
 			return {
 				servers: contributed.servers.map(({ entry, contribution }) => ({
@@ -1778,6 +1785,7 @@ export function createMcpExtension(options: McpExtensionOptions = {}): Extension
 			session = new AbortController();
 			const { signal } = session;
 			configuredEntries = loaded.servers;
+			environment = loaded.environment;
 			const registered = registeredServers();
 			overridden = registered.overridden;
 			servers = [...loaded.servers.map((entry) => ({ entry })), ...registered.servers];

@@ -128,6 +128,7 @@ test(
 				"--model",
 				"scripted",
 				"--no-extensions",
+				"--no-builtin-extensions",
 				"--extension",
 				provider,
 				"--tools",

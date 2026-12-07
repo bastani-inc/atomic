@@ -327,6 +327,7 @@ describe("startup serial chains and CLI spare-DB helpers", () => {
 			settingsManager: SettingsManager.inMemory(),
 			builtinPackagePaths: [],
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			additionalSkillPaths: [missingSkill],
 			additionalPromptTemplatePaths: [missingPrompt],
 			additionalThemePaths: [missingTheme],
@@ -374,6 +375,7 @@ describe("startup serial chains and CLI spare-DB helpers", () => {
 			resourceLoaderOptions: {
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				noSkills: true,
 				noPromptTemplates: true,
 				noThemes: true,
@@ -478,6 +480,7 @@ describe("startup serial chains and CLI spare-DB helpers", () => {
 				settingsManager: sm,
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				skillsOverride: (b) => {
 					order.push("skills");
 					return b;
@@ -522,6 +525,7 @@ describe("startup serial chains and CLI spare-DB helpers", () => {
 				settingsManager: sm,
 				builtinPackagePaths: [],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 				skillsOverride: () => {
 					throw new Error("SKILLS_OVERRIDE_ERROR");
 				},
@@ -545,6 +549,7 @@ describe("startup serial chains and CLI spare-DB helpers", () => {
 			settingsManager: smReject,
 			builtinPackagePaths: [],
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			themesOverride: () => {
 				throw new Error("THEMES_FAIL_FAST");
 			},
@@ -582,6 +587,7 @@ describe("startup serial chains and CLI spare-DB helpers", () => {
 					settingsManager: smWarn,
 					builtinPackagePaths: [],
 					noExtensions: true,
+					noBuiltinExtensions: true,
 					noSkills: true,
 					noPromptTemplates: true,
 					noThemes: true,
@@ -623,6 +629,7 @@ describe("startup serial chains and CLI spare-DB helpers", () => {
 				builtinPackagePaths: [],
 				additionalExtensionPaths: [join(projectDir, "fake-ext.ts")],
 				noExtensions: true,
+				noBuiltinExtensions: true,
 			});
 			await assert.rejects(() => loaderPkg.reload(), /CONFIGURED_RESOLVE_ERROR/);
 			vi.restoreAllMocks();

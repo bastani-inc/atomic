@@ -39,6 +39,7 @@ import {
 	realpath,
 	rename,
 	rm,
+	rmdir,
 	stat,
 	statfs,
 	unlink,
@@ -50,6 +51,7 @@ import { basename, dirname, extname, join, parse, resolve } from "node:path";
 import { promisify } from "node:util";
 import { createTimeoutSignal, sleepFor } from "@bastani/atomic-timers";
 import { createChildProcessEnvironment } from "../../utils/child-process.ts";
+import { quoteShellWord } from "../../utils/shell-word.ts";
 import { removeAtomicCredentials } from "../atomic-credential-variables.ts";
 import { processStartTokenAsync } from "../process-start-token.js";
 import { missingToolsError } from "./host-tools.js";
@@ -59,6 +61,7 @@ import {
 	isPathConfinedUnder,
 	MOUNT_HELPER_ID,
 	mountHelperSlotIn,
+	readLinuxMountPoints,
 	tempOwnerName,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
@@ -73,6 +76,8 @@ import {
 	type WorktreeImageFormat,
 } from "./types.js";
 import { chainVhdxIdentity, randomVhdxIdentity, readVhdxIdentity, setVhdxIdentity } from "./vhdx-identity.js";
+
+export { quoteShellWord };
 
 const fstatAsync = promisify(fstatCallback);
 
@@ -1289,24 +1294,6 @@ async function linuxCommandFailure(action: string, detail: string, cause?: unkno
 }
 
 /**
- * `value` as one word for the shell a person pastes a command into on `platform`: bare when that is safe, otherwise
- * quoted so the shell takes it literally. Windows commands are for PowerShell (Windows PowerShell 5.1 and PowerShell 7),
- * where a single-quoted word is literal, `$` and backticks included, and a `'` inside it is doubled. Elsewhere it is a
- * POSIX shell's single-quoted word, literal in every shell, interactive Bash's `!` history expansion included, with a
- * `'` inside it written as `'\''`.
- */
-export function quoteShellWord(value: string, platform: NodeJS.Platform = process.platform): string {
-	if (platform === "win32") {
-		// PowerShell also reads the typographic single quotes U+2018 to U+201B as quote marks; each is doubled the same way.
-		// A flag stays bare: PowerShell passes `--grace` to a program as it is. `--%` alone would stop its parsing.
-		return /^[\w.\\/:-]+$/u.test(value) && value !== "--%"
-			? value
-			: `'${value.replace(/['\u2018-\u201b]/gu, "$&$&")}'`;
-	}
-	return /^[\w./:@=+-]+$/u.test(value) ? value : `'${value.replace(/'/gu, "'\\''")}'`;
-}
-
-/**
  * The command that makes `folder` the shell's current folder: `cd DIR`, or on Windows PowerShell's
  * `Set-Location -LiteralPath`, which also changes the drive and takes `[` and `]` in a name literally.
  */
@@ -1390,19 +1377,24 @@ export function holderName(raw: string): string {
 /**
  * Replays and cleanly seals the XFS log of an already-cloned private checkpoint image while the
  * live worktree is unfrozen and running, so stored snapshots always carry a clean filesystem log.
+ * The copy is mounted for an instant inside a private folder that only this account can open (the
+ * mount covers its own mount point, not that folder), without running programs from it. Its folders
+ * are removed one by one, never recursively, and only once the copy is no longer mounted; when that
+ * can't be confirmed they stay, and the error names them.
  */
 async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): Promise<void> {
-	const logCleanDir = await mkdtemp(join(dirname(clonePath), `.atomic-logclean-${await tempOwnerName()}-`));
-	let mounted = false;
+	const stagingDir = await mkdtemp(join(dirname(clonePath), `.atomic-logclean-${await tempOwnerName()}-`));
+	const logCleanDir = join(stagingDir, "mnt");
+	let failure: unknown;
 	try {
+		await mkdir(logCleanDir, { mode: 0o700 });
 		await runLinuxPrivileged(
 			"mount",
-			["-o", "loop,nouuid,nosuid,nodev,noatime", clonePath, logCleanDir],
+			["-o", "loop,nouuid,nosuid,nodev,noexec,noatime", clonePath, logCleanDir],
 			`replay XFS log on checkpoint "${clonePath}"`,
 			signal,
 			"/",
 		);
-		mounted = true;
 		await runLinuxPrivileged(
 			"umount",
 			[logCleanDir],
@@ -1410,20 +1402,42 @@ async function cleanClonedLinuxXfsLog(clonePath: string, signal?: AbortSignal): 
 			undefined,
 			"/",
 		);
-		mounted = false;
 		await fdatasyncFile(clonePath);
-	} finally {
-		if (mounted) {
-			await runLinuxPrivileged(
-				"umount",
-				[logCleanDir],
-				`unmount log-cleaned checkpoint "${clonePath}"`,
-				undefined,
-				"/",
-			).catch(() => {});
-		}
-		await rm(logCleanDir, { recursive: true, force: true }).catch(() => {});
+	} catch (error) {
+		failure = error ?? new Error("replaying the copy's log failed");
 	}
+	if (await mountMaybeAt(logCleanDir)) {
+		await runLinuxPrivileged(
+			"umount",
+			[logCleanDir],
+			`unmount log-cleaned checkpoint "${clonePath}"`,
+			undefined,
+			"/",
+		).catch(() => {});
+		if (await mountMaybeAt(logCleanDir)) {
+			throw new SnapshotError({
+				code: "io",
+				message:
+					`A private copy of the worktree image is still mounted at "${logCleanDir}", so this save was not ` +
+					`published. Unmount it with \`sudo umount ${quoteShellWord(logCleanDir)}\`, then remove the folder ` +
+					`"${stagingDir}" and save again.`,
+				retryable: false,
+				...(failure !== undefined ? { cause: failure } : {}),
+			});
+		}
+	}
+	await rmdir(logCleanDir).catch(() => {});
+	await rmdir(stagingDir).catch(() => {});
+	if (failure !== undefined) throw failure;
+}
+
+/** Whether something may be mounted at `folder`: true when it is, or when the list of mounts can't be read. */
+async function mountMaybeAt(folder: string): Promise<boolean> {
+	const target = await realpath(folder).catch(() => resolve(folder));
+	return await readLinuxMountPoints().then(
+		(mountPoints) => mountPoints.includes(target),
+		() => true,
+	);
 }
 
 /** Facts about this process that decide whether it can loop-mount a disk image. */

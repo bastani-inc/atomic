@@ -1,6 +1,6 @@
 /**
- * Lazy loader for `@bastani/atomic-natives` blockdiff, host mount-helper, volume-sync, file-clone and no-replace rename
- * bindings using `createModuleRequire` so the compiled CLI respects Atomic's binary-boundary import gates.
+ * Lazy loader for `@bastani/atomic-natives` blockdiff, secret-scan, host mount-helper, volume-sync, file-clone and no-replace
+ * rename bindings using `createModuleRequire` so the compiled CLI respects Atomic's binary-boundary import gates.
  */
 
 import type {
@@ -14,6 +14,8 @@ import type {
 	CloneFileOutcome,
 	MountHelperRequestOptions,
 	MountHelperResponse,
+	SecretScanMatch,
+	SecretScanOptions,
 } from "@bastani/atomic-natives";
 import { createModuleRequire } from "../../utils/module-require.js";
 
@@ -30,6 +32,7 @@ export interface NativeBlockdiffBinding {
 		segmentStates: string[],
 		maxThreads: number,
 	): Promise<BlockdiffSegmentCheckResult>;
+	secretScanFind(options: SecretScanOptions): Promise<SecretScanMatch | undefined | null>;
 	mountHelperRequest(options: MountHelperRequestOptions): Promise<MountHelperResponse>;
 	closeNativeFd(fd: number): void;
 	/** macOS: writes what is still in memory for the volume holding `path` to its disk, and waits until it is there. */
@@ -58,6 +61,7 @@ export function loadNativeBlockdiff(): NativeBlockdiffBinding {
 		typeof binding.blockdiffCloneFile !== "function" ||
 		typeof binding.blockdiffHashSegments !== "function" ||
 		typeof binding.blockdiffVerifySegmentHashes !== "function" ||
+		typeof binding.secretScanFind !== "function" ||
 		typeof binding.mountHelperRequest !== "function" ||
 		typeof binding.closeNativeFd !== "function" ||
 		typeof binding.syncVolume !== "function" ||

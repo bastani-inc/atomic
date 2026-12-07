@@ -162,6 +162,7 @@ try {
 			agentDir: root,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					atomic.on("session_shutdown", () => {
@@ -183,6 +184,7 @@ try {
 			agentDir: root,
 			settingsManager,
 			noExtensions: true,
+			noBuiltinExtensions: true,
 			extensionFactories: [
 				(atomic) => {
 					atomic.on("session_shutdown", () => {

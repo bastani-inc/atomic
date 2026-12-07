@@ -1,4 +1,4 @@
-import type { Component, Focusable, TuiMouseEvent, TuiMouseEventResult } from "@bastani/atomic-tui";
+import type { Component, Focusable, SelectionRows, TuiMouseEvent, TuiMouseEventResult } from "@bastani/atomic-tui";
 import type { AgentSessionEvent, CompactionReason } from "../../../core/agent-session.js";
 import { chatReceipt } from "../../../core/chat-receipts.js";
 import { hostNoticeForEvent } from "../../../core/host-notices.js";
@@ -727,6 +727,17 @@ export class ChatSessionHost<TExtraEntry extends ChatTranscriptEntryLike = never
 		const body = renderChatSessionBody(this.state, width, budget);
 		this.bodyLayout = { taskView: false, transcriptRows: body.length };
 		return body;
+	}
+
+	/**
+	 * The document rows the last `renderBody` drew, for a text selection: the transcript's rows, or a full-screen task
+	 * view's. Undefined while a host scrolls the transcript.
+	 */
+	bodySelectionRows(): SelectionRows | undefined {
+		const layout = this.bodyLayout;
+		if (layout?.taskView === true) return this.taskInspector?.selectionRows();
+		// A picker drawn below the transcript draws no transcript rows; a body it left no room drew none this frame.
+		return layout?.transcriptRows ? this.state.bodyViewport.selectionRows() : undefined;
 	}
 
 	/** Where the last `renderBody` drew the transcript's rows, when it drew only the transcript. */
