@@ -247,14 +247,18 @@ export class ModelRuntime implements Models {
 	private readonly credentialOperations = new Map<string, Promise<unknown>>();
 	private availabilityError: string | undefined;
 	private refreshSequence = 0;
-	private readonly registrationRefreshes = new Set<Promise<ModelsRefreshResult>>();
+	private fullRefreshSequence = 0;
+	private configSequence = 0;
+	private readonly scopedRefreshSequence = new Map<string, number>();
+	private activeCommitRefreshes = 0;
+	private readonly registrationRefreshes = new Set<Promise<void>>();
 	/** The registration passes running one after another, while registrations keep arriving. */
-	private registrationPasses: Promise<ModelsRefreshResult> | undefined;
+	private registrationPasses: Promise<void> | undefined;
 	/** A registration arrived while a pass ran: the passes run once more after it. */
 	private registrationPassOwed = false;
 	/**
 	 * The refresh sequence of the latest registration. A registration pass carries it, as each registration's own pass
-	 * did, so a refresh that starts after the registration still discards the pass instead of racing it.
+	 * did, so a newer foreground refresh still takes precedence over it for every provider that foreground refresh covers.
 	 */
 	private registrationSequence = 0;
 	private startupCatalogRestoredMark: { readonly inputs: number; readonly seq: number } | undefined;
@@ -1654,7 +1658,18 @@ export class ModelRuntime implements Models {
 		return this.modelNetworkEnabled;
 	}
 	async refresh(options: ModelsRefreshOptions = {}): Promise<ModelsRefreshResult> {
-		return this.runRefresh(options, ++this.refreshSequence);
+		const sequence = ++this.refreshSequence;
+		if (options.providers) {
+			if (this.registrationPasses !== undefined || this.activeCommitRefreshes > 0) {
+				for (const providerId of options.providers) {
+					this.scopedRefreshSequence.set(normalizeProviderId(providerId), sequence);
+				}
+			}
+		} else {
+			this.fullRefreshSequence = sequence;
+			this.scopedRefreshSequence.clear();
+		}
+		return this.runRefresh(options, sequence);
 	}
 
 	/**
@@ -1674,29 +1689,62 @@ export class ModelRuntime implements Models {
 			this.registrationPassOwed = true;
 			return;
 		}
-		const passes = this.runRegistrationPasses();
+		let finishPasses!: () => void;
+		const passes = new Promise<void>((resolve) => {
+			finishPasses = resolve;
+		});
+		// Publish the worker promise before runRegistrationPasses runs synchronously, so a re-entrant registration
+		// or waiter inside the first load sees this loop immediately.
 		this.registrationPasses = passes;
 		this.registrationRefreshes.add(passes);
-		void passes.finally(() => this.registrationRefreshes.delete(passes));
+		void this.runRegistrationPasses(passes, finishPasses);
 	}
 
 	/** Runs registration passes until one ends with no registration owed a pass of its own. */
-	private async runRegistrationPasses(): Promise<ModelsRefreshResult> {
-		for (;;) {
-			this.registrationPassOwed = false;
-			let result: ModelsRefreshResult | undefined;
-			let failure: unknown;
-			try {
-				result = await this.runRefresh({ allowNetwork: false }, this.registrationSequence, true);
-			} catch (error) {
-				failure = error;
+	private async runRegistrationPasses(passes: Promise<void>, finishPasses: () => void): Promise<void> {
+		try {
+			for (;;) {
+				this.registrationPassOwed = false;
+				try {
+					await this.runRefresh({ allowNetwork: false }, this.registrationSequence, true);
+				} catch {
+					// Registration refreshes run in the background; a failing pass does not stop an owed pass.
+				}
+				if (this.registrationPassOwed) continue;
+				return;
 			}
-			if (this.registrationPassOwed) continue;
-			// Cleared as the passes stop, in this same step: a registration after it starts passes of its own.
-			this.registrationPasses = undefined;
-			if (failure !== undefined) throw failure;
-			return result!;
+		} finally {
+			// Cleared in the same turn that stops the loop, so a registration after it starts passes of its own.
+			if (this.registrationPasses === passes) this.registrationPasses = undefined;
+			this.registrationRefreshes.delete(passes);
+			if (this.registrationPasses === undefined && this.activeCommitRefreshes === 0) {
+				this.scopedRefreshSequence.clear();
+			}
+			finishPasses();
 		}
+	}
+
+	private providersSupersededSince(sequence: number): Set<string> | undefined {
+		if (this.scopedRefreshSequence.size === 0) return undefined;
+		let excluded: Set<string> | undefined;
+		for (const [providerId, refreshSeq] of this.scopedRefreshSequence) {
+			if (refreshSeq > sequence) {
+				excluded ??= new Set();
+				excluded.add(providerId);
+			}
+		}
+		return excluded;
+	}
+
+	private remainingProviderIds(requested: readonly string[] | undefined, excluded: ReadonlySet<string>): string[] {
+		const ids = requested
+			? [...new Set(requested)]
+			: [...new Set([...this.providerIds(), ...this.models.getProviders().map((provider) => provider.id)])];
+		const remaining = ids.filter((id) => !excluded.has(id));
+		return [
+			...remaining.filter((id) => this.extensionProviders.get(id)?.aliasOf === undefined),
+			...remaining.filter((id) => this.extensionProviders.get(id)?.aliasOf !== undefined),
+		];
 	}
 
 	/**
@@ -1720,14 +1768,29 @@ export class ModelRuntime implements Models {
 				? options
 				: undefined;
 		if (receipt) creation!.copilotObservation = "restoring";
-		const config = await ModelConfig.load(this.modelsPath);
-		if (discardIfSuperseded && sequence !== this.refreshSequence) {
+		if (discardIfSuperseded && (sequence < this.fullRefreshSequence || sequence < this.registrationSequence)) {
 			return { aborted: true, errors: new Map<string, Error>() };
 		}
-		this.config = config;
-		this.rebuildBuiltinProviders();
+		const config = await ModelConfig.load(this.modelsPath);
+		if (discardIfSuperseded && (sequence < this.fullRefreshSequence || sequence < this.registrationSequence)) {
+			return { aborted: true, errors: new Map<string, Error>() };
+		}
+		const excluded = discardIfSuperseded ? this.providersSupersededSince(sequence) : undefined;
+		if (sequence > this.configSequence) {
+			this.config = config;
+			this.configSequence = sequence;
+			this.rebuildBuiltinProviders();
+		}
 		if (options.providers) options = { ...options, providers: options.providers.map(normalizeProviderId) };
-		if (options.providers) {
+		if (excluded && excluded.size > 0) {
+			const remaining = this.remainingProviderIds(options.providers, excluded);
+			if (remaining.length === 0) {
+				return { aborted: true, errors: new Map<string, Error>() };
+			}
+			for (const providerId of remaining) this.composeProvider(providerId);
+			this.updateModelSnapshot();
+			options = { ...options, providers: remaining };
+		} else if (options.providers) {
 			for (const providerId of new Set(options.providers)) this.recomposeProvider(providerId);
 			this.updateModelSnapshot();
 		} else this.rebuildProviders();
@@ -1754,6 +1817,11 @@ export class ModelRuntime implements Models {
 		if (options.providers) {
 			await Promise.all(
 				[...new Set(options.providers)].map(async (providerId) => {
+					if (
+						discardIfSuperseded &&
+						(sequence < this.fullRefreshSequence || (this.scopedRefreshSequence.get(providerId) ?? 0) > sequence)
+					)
+						return;
 					try {
 						await this.refreshProviderAvailability(providerId, operationSignal(options.signal));
 					} catch (error) {
@@ -1762,7 +1830,7 @@ export class ModelRuntime implements Models {
 					}
 				}),
 			);
-		} else {
+		} else if (!discardIfSuperseded || sequence >= this.fullRefreshSequence) {
 			try {
 				await this.queueAvailabilityRefresh(options.signal);
 			} catch {
@@ -1877,7 +1945,18 @@ export class ModelRuntime implements Models {
 						this.nativeExtensionProviders.set(providerId, provider);
 					this.rebuildProviders();
 					this.markCatalogInputsChanged();
-					await this.runRefresh({ allowNetwork: false }, ++this.refreshSequence, true);
+					const sequence = ++this.refreshSequence;
+					this.fullRefreshSequence = sequence;
+					this.scopedRefreshSequence.clear();
+					this.activeCommitRefreshes += 1;
+					try {
+						await this.runRefresh({ allowNetwork: false }, sequence, true);
+					} finally {
+						this.activeCommitRefreshes -= 1;
+						if (this.registrationPasses === undefined && this.activeCommitRefreshes === 0) {
+							this.scopedRefreshSequence.clear();
+						}
+					}
 				} catch (error) {
 					this.extensionProviders.clear();
 					for (const [providerId, config] of previous.extensionProviders)
