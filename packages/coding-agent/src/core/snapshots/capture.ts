@@ -1353,9 +1353,9 @@ function sameChunks(a: readonly BlockdiffManifestChunk[], b: readonly BlockdiffM
 }
 
 /**
- * Why a manifest is more than a save, rollback or fork writes (MAX_MANIFEST_WRITE_BYTES), and what helps: mostly the
- * list of the chain's earlier generations it carries, or the places its own diff changed (`changedPlaces`, when a save
- * wrote that diff). `what` names the operation; `outcome` says what it left unchanged.
+ * Why a manifest is more than a save, rollback or fork writes (MAX_MANIFEST_WRITE_BYTES), and what helps: the list of
+ * the chain's earlier generations it carries, or the places its own diff changed (`changedPlaces`, given by a save,
+ * which may also start a new chain). `what` names the operation; `outcome` says what it left unchanged.
  */
 export function manifestTooLargeMessage(options: {
 	readonly manifest: { readonly history?: readonly unknown[] };
@@ -1373,15 +1373,18 @@ export function manifestTooLargeMessage(options: {
 	if (options.changedPlaces === undefined || historyBytes * 2 > options.bytes) {
 		return (
 			`${tooMuch}, of which the list of the chain's ${history.length} earlier generations takes ` +
-			`${formatBytesHuman(historyBytes)}, so ${options.outcome}. Keep fewer generations with snapshots.keepGenerations, ` +
-			"or save the worktree as a new chain (`atomic snapshots save --new-chain`), then try again."
+			`${formatBytesHuman(historyBytes)}, so ${options.outcome}. Keep fewer generations with snapshots.keepGenerations` +
+			(options.changedPlaces === undefined
+				? ""
+				: ", or save the worktree as a new chain (`atomic snapshots save --new-chain`)") +
+			", then try again."
 		);
 	}
 	return (
 		`${options.what} changed the worktree image in ${options.changedPlaces} separate places, more than one save can ` +
 		`record, so ${options.outcome}. Files rewritten in many small places at once (a large database or cache, for ` +
-		"example) cause it: delete them only if they can be made again (a cache or build output), or write the file " +
-		"again in one piece (copy it, then replace it with the copy), then save again."
+		"example) cause it. Use the application's own compact or rewrite operation, or remove disposable files (such as " +
+		"caches or build output), then save again."
 	);
 }
 
