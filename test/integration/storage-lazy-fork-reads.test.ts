@@ -345,26 +345,33 @@ async function ownSeqs(scope: { connect(): Promise<SqliteDatabase> }, prefix: st
 }
 
 /**
- * Times `own` and then `fork`, one right after the other, in each of `rounds` rounds, and counts the rounds where the
- * fork's read took more than {@link FORK_READ_SLACK} times the read of the session of its own, plus 5 ms. The two
- * reads of a round run back to back, so a stretch of load on the host slows both of them; reads timed in separate
- * batches compare whichever batch the load fell on.
+ * Times `own` and `fork` back to back in each of `rounds` rounds, `own` first in even rounds and `fork` first in odd
+ * ones, and counts the rounds where the fork's read took more than {@link FORK_READ_SLACK} times the read of the
+ * session of its own, plus 5 ms. A stretch of load on the host longer than a round slows both of its reads; a shorter
+ * one can still fall on one read, which is why the caller fails only when more than half the rounds are slower. Reads
+ * timed in separate batches compared whichever batch the load fell on.
  */
 async function slowerForkRounds(
 	rounds: number,
 	own: () => Promise<unknown>,
 	fork: () => Promise<unknown>,
 ): Promise<{ slower: number; ownMs: number[]; forkMs: number[] }> {
+	const timed = async (read: () => Promise<unknown>) => {
+		const start = performance.now();
+		await read();
+		return performance.now() - start;
+	};
 	const ownMs: number[] = [];
 	const forkMs: number[] = [];
 	let slower = 0;
 	for (let round = 0; round < rounds; round++) {
-		let start = performance.now();
-		await own();
-		ownMs.push(performance.now() - start);
-		start = performance.now();
-		await fork();
-		forkMs.push(performance.now() - start);
+		if (round % 2 === 0) {
+			ownMs.push(await timed(own));
+			forkMs.push(await timed(fork));
+		} else {
+			forkMs.push(await timed(fork));
+			ownMs.push(await timed(own));
+		}
 		if (forkMs[round]! > ownMs[round]! * FORK_READ_SLACK + 5) slower++;
 	}
 	return { slower, ownMs, forkMs };
@@ -373,8 +380,11 @@ async function slowerForkRounds(
 const SEEDS = [11, 12, 13];
 /** How much slower than a session of its own a fork's read may be on a loaded test host. */
 const FORK_READ_SLACK = 1.5;
-/** Rounds of a session of its own's read and then the fork's: odd, so a majority of them is never a tie. */
-const FORK_READ_ROUNDS = 15;
+/**
+ * Rounds of a read of the session of its own and one of the fork: even, half with each read first, so that an effect
+ * of being read first or second alone ties at half the rounds, which passes.
+ */
+const FORK_READ_ROUNDS = 16;
 
 for (const backend of storageBackends) {
 	const name = backend.skipReason === undefined ? backend.name : `${backend.name} (skipped: ${backend.skipReason})`;
@@ -580,10 +590,10 @@ for (const backend of storageBackends) {
 						const report = `${backend.name}: load own ${ms(load.ownMs)} ms, fork ${ms(load.forkMs)} ms; tail own ${ms(tail.ownMs)} ms, fork ${ms(tail.forkMs)} ms`;
 						if (process.env.ATOMIC_TEST_LAZY_FORK_TIMINGS)
 							appendFileSync(process.env.ATOMIC_TEST_LAZY_FORK_TIMINGS, `${report}\n`);
-						// Measured within about 10% when the machine is idle. A fork that reads slower by its depth is slower in
-						// most rounds; load on the test host slows a round's two reads alike, and the bound leaves room for it.
-						assert.ok(load.slower * 2 < FORK_READ_ROUNDS, `${load.slower} rounds slower: ${report}`);
-						assert.ok(tail.slower * 2 < FORK_READ_ROUNDS, `${tail.slower} rounds slower: ${report}`);
+						// Measured within about 10% when the machine is idle. A fork whose reads are slower than the slack allows is
+						// slower in most rounds; load on the test host shorter than a round falls on a few rounds only.
+						assert.ok(load.slower * 2 <= FORK_READ_ROUNDS, `${load.slower} rounds slower: ${report}`);
+						assert.ok(tail.slower * 2 <= FORK_READ_ROUNDS, `${tail.slower} rounds slower: ${report}`);
 					}),
 				SERVER_TIMEOUT_MS,
 			);
