@@ -247,6 +247,7 @@ interface ReaderStart {
 }
 
 const marker = () => join(dir, "reader-started.json");
+const parentMarker = () => join(dir, "parent-started.json");
 const agentDir = () => join(dir, "agent");
 
 /**
@@ -255,8 +256,9 @@ const agentDir = () => join(dir, "agent");
  * (`stay`) keeps running.
  */
 function prefetchFixture(stay: boolean): string {
-	// A record an earlier start's reader left would end the parent's wait before this start's reader has recorded.
+	// Records from an earlier start would end the wait before this start's reader has recorded.
 	rmSync(marker(), { force: true });
+	rmSync(parentMarker(), { force: true });
 	const packageDir = join(dir, "package");
 	file(join(packageDir, "dist", "startup-files.json"), "{}");
 	file(
@@ -285,14 +287,14 @@ setTimeout(() => {}, 60_000);
 		`${NODE_TS_SOURCE_HOOK}
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { existsSync } from "node:fs";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
 let started = 0;
-let readerPid;
+let readerChild;
 const spawn = childProcess.spawn;
 childProcess.spawn = (...args) => {
 	started++;
 	const child = spawn(...args);
-	readerPid = child.pid;
+	readerChild = child;
 	return child;
 };
 syncBuiltinESMExports();
@@ -300,14 +302,20 @@ const { startStartupPrefetch } = await import(${JSON.stringify(prefetchModule)})
 startStartupPrefetch(${JSON.stringify(packageDir)});
 let reader;
 if (started > 0) {
-	while (!existsSync(${JSON.stringify(marker())})) await new Promise((resolve) => setTimeout(resolve, 10));
-	// Capture the reader's start token while this parent is still alive and holding its stdin open.
-	if (readerPid !== undefined) {
+	while (!existsSync(${JSON.stringify(marker())}) && readerChild?.exitCode === null && readerChild?.signalCode === null) {
+		await new Promise((resolve) => setTimeout(resolve, 10));
+	}
+	// Capture the reader's start token only while the owned child handle is still alive and held by this parent.
+	if (readerChild?.pid !== undefined && readerChild.exitCode === null && readerChild.signalCode === null) {
 		const { recordProcess } = await import(${JSON.stringify(recordedProcessModule)});
-		reader = await recordProcess(readerPid);
+		const captured = await recordProcess(readerChild.pid);
+		if (readerChild.exitCode === null && readerChild.signalCode === null) reader = captured;
 	}
 }
-console.log(JSON.stringify({ started, reader }));
+const payload = JSON.stringify({ started, reader });
+writeFileSync(${JSON.stringify(`${parentMarker()}.tmp`)}, payload);
+renameSync(${JSON.stringify(`${parentMarker()}.tmp`)}, ${JSON.stringify(parentMarker())});
+console.log(payload);
 ${stay ? "setTimeout(() => {}, 60_000);" : ""}
 `,
 	);
@@ -476,14 +484,19 @@ test.runIf(process.platform === "win32")("the reader ends when its parent is kil
 	const recordedParent = await recordProcess(parent.pid);
 	let recordedReader: RecordedProcess | undefined;
 	try {
-		// Until the reader records its start, or the parent ends without one.
+		// Until the parent records its live reader's identity, or ends without one.
 		const deadline = Date.now() + CHILD_TIMEOUT_MS;
-		while (!existsSync(marker()) && parent.exitCode === null && Date.now() < deadline)
+		while (!existsSync(parentMarker()) && parent.exitCode === null && Date.now() < deadline)
 			await new Promise((resolve) => setTimeout(resolve, 10));
-		assert.ok(existsSync(marker()), "the reader started");
-		const start = JSON.parse(readFileSync(marker(), "utf8")) as ReaderStart;
-		// Record the reader's start token while the parent is still alive holding its stdin open.
-		recordedReader = await recordProcess(start.pid);
+		assert.ok(existsSync(parentMarker()), "the parent recorded its reader");
+		assert.equal(parent.exitCode, null, "the parent stayed alive after starting its reader");
+		const { started, reader } = JSON.parse(readFileSync(parentMarker(), "utf8")) as {
+			started: number;
+			reader?: RecordedProcess;
+		};
+		assert.equal(started, 1, "one reader started");
+		assert.ok(reader?.started !== undefined, "reader process identity recorded while alive");
+		recordedReader = reader;
 		assert.equal(await signalRecordedProcess(recordedParent, "SIGKILL"), true, "killed the parent");
 		assert.equal(await waitUntilGone(recordedParent, READER_EXIT_TIMEOUT_MS), true, "the killed parent ended");
 		await Promise.race([parent.exited, sleep(1_000)]);
@@ -599,6 +612,10 @@ if (readerSpawned && !readerDone) {
 			resolve();
 		};
 	});
+}
+if (readerSpawned && !readerDone) {
+	console.error("reader did not exit before deadline");
+	process.exit(3);
 }
 `,
 		);
