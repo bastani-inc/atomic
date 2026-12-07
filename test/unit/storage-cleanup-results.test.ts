@@ -229,15 +229,19 @@ describe("the one-time rewrite of an older store", () => {
 		reader.prepare("SELECT count(*) AS n FROM kept").get();
 		// The reader ends a moment after the rewrite starts, well inside the second its checkpoint keeps trying.
 		let finish: ReturnType<typeof setTimeout> | undefined;
-		const result = await cleanUpSqliteStore(path, {
-			steps: [],
-			onRewrite: () => {
-				finish = setTimeout(() => reader.exec("COMMIT"), 300);
-			},
-		});
-		clearTimeout(finish);
-		if (reader.isTransaction) reader.exec("COMMIT");
-		reader.close();
+		let result: Awaited<ReturnType<typeof cleanUpSqliteStore>>;
+		try {
+			result = await cleanUpSqliteStore(path, {
+				steps: [],
+				onRewrite: () => {
+					finish = setTimeout(() => reader.exec("COMMIT"), 300);
+				},
+			});
+		} finally {
+			clearTimeout(finish);
+			if (reader.isTransaction) reader.exec("COMMIT");
+			reader.close();
+		}
 		assert.equal(result.kind, "cleaned");
 		if (result.kind !== "cleaned") return;
 		assert.equal(result.pendingBytes, 0);

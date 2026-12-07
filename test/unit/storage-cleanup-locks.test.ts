@@ -83,22 +83,24 @@ describe("the other processes a cleanup names as writing to the store", () => {
 		const live = [liveProcess(), liveProcess(), liveProcess(), liveProcess(), liveProcess()];
 		// A live pid with fewer digits whose record sorts after the others as text, though first as a number, so that only
 		// a numeric sort puts it first; Linux's kernel threads have such pids.
-		const smallest = `${Math.min(...live)}-1`;
-		for (let pid = 2; pid < 1000; pid += 1) {
-			if (`${pid}-1` > smallest && isAlive(pid)) {
+		const smallest = Math.min(...live);
+		for (let pid = 2; pid < smallest; pid += 1) {
+			const distinct = pid !== process.pid && !live.includes(pid);
+			if (distinct && `${pid}-1` > `${smallest}-1` && isAlive(pid)) {
 				live.push(pid);
 				break;
 			}
 		}
+		const sorted = [...live].sort((left, right) => left - right);
+		const asText = [...live].sort((left, right) => (`${left}-1` < `${right}-1` ? -1 : 1));
+		if (live.length === 6)
+			assert.notDeepEqual(asText, sorted, "the records list in an order only a numeric sort fixes");
 		// Written largest first, so a folder that lists entries in the order they were made lists them unsorted.
 		for (const pid of [...live].sort((left, right) => right - left)) writeFileSync(join(holders, `${pid}-1`), "");
 		writeFileSync(join(holders, `${process.pid}-1`), "");
 		writeFileSync(join(holders, "999999999-1"), "");
 		writeFileSync(join(holders, "not-a-record"), "");
-		assert.deepEqual(
-			await sqliteWriterProcesses(path),
-			[...live].sort((left, right) => left - right),
-		);
+		assert.deepEqual(await sqliteWriterProcesses(path), sorted);
 	});
 
 	test("are none for an in-memory store or a file that isn't there", async () => {

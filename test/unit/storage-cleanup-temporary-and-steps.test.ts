@@ -120,14 +120,15 @@ describe("online steps that return free pages", () => {
 		const path = join(root, "store.sqlite");
 		const database = await incrementalStore(path, 2);
 		const writer = new DatabaseSync(path);
+		let release: ReturnType<typeof setTimeout> | undefined;
 		try {
 			const total = await freePages(database);
 			writer.exec("BEGIN IMMEDIATE");
-			const release = setTimeout(() => writer.exec("ROLLBACK"), 400);
+			release = setTimeout(() => writer.exec("ROLLBACK"), 400);
 			const reclaim = await reclaimFreePagesIncrementally(database, { busyLimitMs: 5_000 });
-			clearTimeout(release);
 			assert.deepEqual([reclaim.freedPages, reclaim.stopped], [total, undefined]);
 		} finally {
+			clearTimeout(release);
 			if (writer.isTransaction) writer.exec("ROLLBACK");
 			writer.close();
 			await database.close();
