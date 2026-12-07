@@ -36,6 +36,7 @@ import {
 	readlink,
 	realpath,
 	rename,
+	rm,
 	rmdir,
 	stat,
 	statfs,
@@ -62,6 +63,7 @@ import {
 	tempOwnerName,
 } from "./markers.js";
 import { loadNativeBlockdiff } from "./native-blockdiff.js";
+import { assertPrivateStateFolder } from "./private-state.js";
 import {
 	type SnapshotCheckpointContext,
 	SnapshotError,
@@ -70,6 +72,7 @@ import {
 	type SnapshotMountContext,
 	type SnapshotMountController,
 	type SnapshotWrittenWhileDetached,
+	toSnapshotError,
 	type WorktreeImageFormat,
 } from "./types.js";
 import { chainVhdxIdentity, randomVhdxIdentity, readVhdxIdentity, setVhdxIdentity } from "./vhdx-identity.js";
@@ -2768,26 +2771,177 @@ function psEscapeSingle(value: string): string {
 	return `'${value.replace(/'/gu, "''")}'`;
 }
 
-/** PowerShell that creates a dynamic VHDX with one NTFS partition using only diskpart and the Storage module. */
-export function windowsCreateImageScript(imagePath: string, sizeBytes: number): string {
+/**
+ * The diskpart failure another program causes by attaching or detaching a disk while diskpart starts, which a fresh
+ * run doesn't meet again: VDS_E_OBJECT_DELETED (0x8004240B, "The object has been deleted"), together with the line
+ * diskpart prints for it ("DiskPart encountered an error starting the disk management services"). diskpart has done
+ * nothing yet then. The line is diskpart's English one; on another display language the failure stops as before.
+ */
+const WINDOWS_DISKPART_DISKS_CHANGED: readonly { readonly exit: number; readonly says: readonly string[] }[] = [
+	{ exit: -2147212277, says: ["error starting the disk management services"] },
+];
+
+/** How many times the image script runs diskpart before it gives up on {@link WINDOWS_DISKPART_DISKS_CHANGED}. */
+const WINDOWS_DISKPART_TRIES = 3;
+
+/**
+ * PowerShell function `AtomicAttached $path` answering `$true` or `$false` only when Windows returns exactly one disk
+ * image record for `$path` whose `Attached` is a boolean, and throwing otherwise: no record, several, or a record
+ * without that answer never pass for "detached".
+ */
+const WINDOWS_ATTACHED_FUNCTION =
+	"function AtomicAttached([string]$path) { $records = @(Get-DiskImage -ImagePath $path -ErrorAction Stop); if ($records.Count -ne 1 -or $records[0].Attached -isnot [bool]) { throw ('Windows did not say whether ' + $path + ' is attached') }; return $records[0].Attached }";
+
+/** Exit code of the image script when a file is already at the new name it would make the image under. */
+const WINDOWS_CREATE_STAGED_TAKEN = 8;
+
+/**
+ * The folder a Windows image is made in before it is moved into place: `<prefix><owner>-<random>` beside the image,
+ * made new by each creation, so whatever is in it is that creation's own. No sweep removes these: one left behind may
+ * hold an image that is still attached, and Atomic names it in the error instead.
+ */
+export const NEW_IMAGE_PREFIX = ".atomic-new-image-";
+
+/**
+ * Whether `folder` holds what a stopped Windows creation kept (see {@link NEW_IMAGE_PREFIX}), or may: a folder that
+ * can't be read counts as holding it, so it is kept.
+ */
+export async function holdsKeptNewImage(folder: string): Promise<boolean> {
+	try {
+		return (await readdir(folder)).some((name) => name.startsWith(NEW_IMAGE_PREFIX));
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code !== "ENOENT";
+	}
+}
+
+/**
+ * Removes a creation's own folder (see {@link NEW_IMAGE_PREFIX}): its new image, then the folder, which stays when
+ * anything else is in it. diskpart's command file is the script's own to remove: one it found already there (and
+ * refused to replace) or couldn't remove before it was stopped stays, and so does the folder.
+ */
+async function removeStaging(stagingDir: string, staged: string): Promise<void> {
+	await rm(staged, { force: true }).catch(() => {});
+	await rmdir(stagingDir).catch(() => {});
+}
+
+/** Whether something is at `path`: `unknown` when it can't be told, which counts as present. */
+async function presence(path: string): Promise<"present" | "absent" | "unknown"> {
+	try {
+		await lstat(path);
+		return "present";
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "unknown";
+	}
+}
+
+/** Seconds between two diskpart runs: Microsoft asks scripts to leave 15 s between one diskpart script and the next. */
+const WINDOWS_DISKPART_GAP_SECONDS = 15;
+
+/**
+ * C# that reads a file's identity from a handle: the volume serial number and the 128-bit file ID
+ * (`GetFileInformationByHandleEx` with `FileIdInfo`, which is unique on NTFS and ReFS alike). The handle is opened for
+ * attributes only and shares everything, so it never stands in the way of attaching the file.
+ */
+const WINDOWS_FILE_IDENTITY_SOURCE =
+	'using System; using System.ComponentModel; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles; public static class AtomicFileIdentity { [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template); [StructLayout(LayoutKind.Sequential)] struct FileIdInfo { public ulong VolumeSerialNumber; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 16)] public byte[] FileId; } [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass, out FileIdInfo info, uint size); public static SafeFileHandle Open(string path) { SafeFileHandle handle = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero); if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error()); return handle; } public static string Of(SafeFileHandle handle) { FileIdInfo info; if (!GetFileInformationByHandleEx(handle, 18, out info, (uint)Marshal.SizeOf(typeof(FileIdInfo)))) throw new Win32Exception(Marshal.GetLastWin32Error()); return info.VolumeSerialNumber.ToString("X16") + ":" + BitConverter.ToString(info.FileId); } }';
+
+/**
+ * PowerShell that creates a dynamic VHDX with one NTFS partition at `stagedPath`, a new name in the image's own folder,
+ * and leaves it there detached, with an image already at `imagePath` detached too: the caller renames the new image over
+ * `imagePath` once the script has ended. diskpart makes the file; the Storage module sets up the disk. A file already
+ * at `stagedPath` is left alone: the script exits with {@link WINDOWS_CREATE_STAGED_TAKEN} before running anything.
+ *
+ * diskpart only makes the file. Whatever it did to "the disk" after `attach vdisk` acted on the disk it had in focus,
+ * and a disk another program attached at that moment could take the focus: diskpart then converted, partitioned and
+ * formatted that disk instead. So the staged image is attached with `Mount-DiskImage`, and its disk is the one Windows
+ * shows for that file. It is set up only when the file behind that disk's location is the staged file itself (same
+ * volume and file ID as the handle the script holds on it) and the disk holds nothing yet; every step then acts on that
+ * checked disk object, never on a disk picked by number or by focus. A disk that can't be told, or isn't the staged
+ * file's own empty disk, stops the script before anything is written.
+ *
+ * diskpart runs from the system folder, reading its commands from a file the script creates new beside the image and
+ * keeps open so nobody can change it. It runs again, after {@link WINDOWS_DISKPART_GAP_SECONDS} seconds, only when it
+ * couldn't start because another program changed the machine's disks meanwhile ({@link WINDOWS_DISKPART_DISKS_CHANGED});
+ * it did nothing then, so nothing is cleaned up between the runs. Any other failure stops the script with diskpart's
+ * exit code and its last two lines of output, which say what went wrong after its version banner.
+ *
+ * The script detaches the staged image itself only after setting it up. When it stops part way, or is stopped, the
+ * caller detaches what it attached ({@link windowsSettleNewImageScript}).
+ */
+export function windowsCreateImageScript(imagePath: string, sizeBytes: number, stagedPath: string): string {
 	const maxMiB = Math.max(16, Math.ceil(sizeBytes / (1024 * 1024)));
 	return [
 		"$ErrorActionPreference = 'Stop'",
 		WINDOWS_ADMINISTRATOR_GUARD,
 		`$img = ${psEscapeSingle(imagePath)}`,
-		`if (Test-Path -LiteralPath $img) { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null; Remove-Item -LiteralPath $img -Force }`,
-		`$dpFile = Join-Path ([System.IO.Path]::GetTempPath()) ("atomic-dp-" + [Guid]::NewGuid().ToString("N") + ".txt")`,
-		`try {`,
-		`  $dpLines = @(('create vdisk file="' + $img + '" maximum=${maxMiB} type=expandable'), ('select vdisk file="' + $img + '"'), 'attach vdisk', 'convert gpt', 'create partition primary', 'format fs=ntfs quick label=AtomicWorktree', 'detach vdisk')`,
-		`  [System.IO.File]::WriteAllLines($dpFile, $dpLines, [System.Text.Encoding]::ASCII)`,
-		`  $dpOut = (& diskpart.exe /s $dpFile 2>&1 | Out-String)`,
-		`  if ($LASTEXITCODE -ne 0) { throw ("diskpart failed (exit " + $LASTEXITCODE + "): " + $dpOut.Trim()) }`,
-		`} finally {`,
-		// A cleanup that fails must not replace the error that stopped the script.
-		`  try { Dismount-DiskImage -ImagePath $img -ErrorAction SilentlyContinue | Out-Null } catch { }`,
-		`  Remove-Item -LiteralPath $dpFile -Force -ErrorAction SilentlyContinue`,
-		`}`,
+		`$new = ${psEscapeSingle(stagedPath)}`,
+		"$diskpart = (Join-Path ([Environment]::SystemDirectory) 'diskpart.exe')",
+		WINDOWS_ATTACHED_FUNCTION,
+		`Add-Type -TypeDefinition ${psEscapeSingle(WINDOWS_FILE_IDENTITY_SOURCE)}`,
+		`if (Test-Path -LiteralPath $new) { [Console]::Error.WriteLine('A file is already at the new image path ' + $new + '; nothing was created'); exit ${WINDOWS_CREATE_STAGED_TAKEN} }`,
+		"$dpFile = $new + '.diskpart'",
+		"$dpStream = [System.IO.File]::Open($dpFile, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)",
+		"try {",
+		`  $dpBytes = [System.Text.Encoding]::ASCII.GetBytes('create vdisk file="' + $new + '" maximum=${maxMiB} type=expandable' + [char]13 + [char]10)`,
+		"  $dpStream.Write($dpBytes, 0, $dpBytes.Length); $dpStream.Flush()",
+		"  for ($dpTry = 1; ; $dpTry++) {",
+		"    $dpOut = (& $diskpart /s $dpFile 2>&1 | Out-String); $dpExit = $LASTEXITCODE",
+		"    if ($dpExit -eq 0) { break }",
+		`    $dpSays = @($dpOut -split "\\r?\\n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })`,
+		`    $disksChanged = ${WINDOWS_DISKPART_DISKS_CHANGED.map(({ exit, says }) => `($dpExit -eq ${exit}${says.map((line) => ` -and ($dpSays -match ${psEscapeSingle(line)})`).join("")})`).join(" -or ")}`,
+		`    if (-not $disksChanged -or $dpTry -ge ${WINDOWS_DISKPART_TRIES}) { throw ("diskpart failed (exit " + $dpExit + "): " + ((@($dpSays) | Select-Object -Last 2) -join ' ')) }`,
+		`    Start-Sleep -Seconds ${WINDOWS_DISKPART_GAP_SECONDS}`,
+		"  }",
+		"} finally { $dpStream.Dispose(); Remove-Item -LiteralPath $dpFile -Force -ErrorAction SilentlyContinue }",
+		"$own = [AtomicFileIdentity]::Open($new)",
+		"try {",
+		"  $ownId = [AtomicFileIdentity]::Of($own)",
+		"  Mount-DiskImage -ImagePath $new -NoDriveLetter | Out-Null",
+		"  $disks = @(Get-DiskImage -ImagePath $new | Get-Disk)",
+		"  $shownId = ''",
+		"  if ($disks.Count -eq 1 -and $disks[0].Location) { try { $shown = [AtomicFileIdentity]::Open([string]$disks[0].Location); try { $shownId = [AtomicFileIdentity]::Of($shown) } finally { $shown.Dispose() } } catch { $shownId = '' } }",
+		"  if ($disks.Count -ne 1 -or $shownId -ne $ownId) { throw ('Windows shows ' + $(if ($disks.Count -eq 0) { 'no disk' } elseif ($disks.Count -gt 1) { [string]$disks.Count + ' disks' } else { 'the disk of ' + $(if ($disks[0].Location) { [string]$disks[0].Location } else { 'another device' }) }) + ' for the new image ' + $new + ', not its own disk; nothing was written to any disk') }",
+		"  $disk = $disks[0]",
+		"  if ([string]$disk.PartitionStyle -ne 'RAW') { throw ('The disk Windows shows for the new image ' + $new + ' is not empty (' + $disk.PartitionStyle + '); nothing was written to any disk') }",
+		"  if ($disk.IsOffline) { $disk | Set-Disk -IsOffline $false }",
+		"  $disk | Initialize-Disk -PartitionStyle GPT",
+		"  $part = $disk | New-Partition -UseMaximumSize",
+		"  $part | Format-Volume -FileSystem NTFS -NewFileSystemLabel AtomicWorktree -Confirm:$false | Out-Null",
+		"  Dismount-DiskImage -ImagePath $new | Out-Null",
+		"  if ((AtomicAttached $new) -ne $false) { throw ('The new image is still attached after Dismount-DiskImage: ' + $new) }",
+		"} finally { $own.Dispose() }",
+		// An image already at the path asked for is detached, so the caller can rename the new one over it: only when
+		// Windows confirms it is detached, never when it can't say.
+		"if (Test-Path -LiteralPath $img) { try { $oldAttached = AtomicAttached $img; if ($oldAttached -ne $false) { Dismount-DiskImage -ImagePath $img -ErrorAction Stop | Out-Null; $oldAttached = AtomicAttached $img } } catch { throw ('Windows cannot tell whether the image to replace is detached: ' + $img + ' (' + $_.Exception.Message + '); nothing was replaced') }; if ($oldAttached -ne $false) { throw ('The image to replace is still attached: ' + $img + '; nothing was replaced') } }",
 	].join("; ");
+}
+
+/**
+ * PowerShell that settles the staged image of a creation that stopped part way: it detaches the image at `stagedPath`
+ * when Windows shows it attached, and prints the state it is left in: `GONE` (no file there), `DETACHED`, `ATTACHED`
+ * (still attached after the detach), or `UNKNOWN` (Windows can't say). The staged name is new for each creation, so an
+ * attach of it is that creation's own.
+ */
+export function windowsSettleNewImageScript(stagedPath: string): string {
+	return [
+		"$ErrorActionPreference = 'Stop'",
+		`$new = ${psEscapeSingle(stagedPath)}`,
+		"if (-not (Test-Path -LiteralPath $new)) { 'GONE'; exit 0 }",
+		WINDOWS_ATTACHED_FUNCTION,
+		"try { $attached = AtomicAttached $new } catch { 'UNKNOWN'; exit 0 }",
+		"if ($attached) { try { Dismount-DiskImage -ImagePath $new | Out-Null } catch { }; try { $attached = AtomicAttached $new } catch { 'UNKNOWN'; exit 0 } }",
+		"if ($attached) { 'ATTACHED' } else { 'DETACHED' }",
+	].join("; ");
+}
+
+/** What a Windows image creation that stopped part way left attached, or may have: the staged image, kept as it is. */
+export class NewImageLeftAttached extends Error {
+	readonly imagePath: string;
+	constructor(imagePath: string) {
+		super(`The new image "${imagePath}" may still be attached`);
+		this.name = "NewImageLeftAttached";
+		this.imagePath = imagePath;
+	}
 }
 
 /** C# for the Windows detach check: an exclusive volume lock, and the programs Restart Manager finds using files. */
@@ -4064,8 +4218,76 @@ function createWindowsMountController(): SnapshotMountController {
 				});
 			}
 			await mkdir(dirname(imagePath), { recursive: true });
-			const script = windowsCreateImageScript(imagePath, sizeBytes);
-			await runPs(script, `create VHDX "${imagePath}"`, signal);
+			// The image is made under a new name in its own folder, and diskpart's commands are written there: only this
+			// account may change that folder, since the commands run elevated.
+			await assertPrivateStateFolder(dirname(imagePath));
+			// A folder only this creation makes and uses: whatever is in it is this creation's own, even when the script's
+			// answer is lost to a stop.
+			const stagingDir = await mkdtemp(join(dirname(imagePath), `${NEW_IMAGE_PREFIX}${await tempOwnerName()}-`));
+			const staged = join(stagingDir, "image.vhdx");
+			let failure: unknown;
+			let res: CommandResult | undefined;
+			try {
+				res = await runPsRaw(windowsCreateImageScript(imagePath, sizeBytes, staged), signal);
+			} catch (error) {
+				failure = error;
+			}
+			if (res?.exitCode === WINDOWS_CREATE_STAGED_TAKEN) {
+				// Something else put a file in this creation's own folder: the script ran nothing, and it is left alone.
+				throw windowsCommandFailure(`create VHDX "${imagePath}"`, res);
+			}
+			if (res?.exitCode === 0 && signal?.aborted) {
+				// Stopped once the new image was set up and detached, before it was put in place: nothing was replaced.
+				failure = signal.reason ?? new Error("Aborted");
+			} else if (res?.exitCode === 0) {
+				// The new image is set up and detached. Putting it in place is one rename, made here after the script ended
+				// and after the last look at the stop signal: from the rename on, the result is the rename's own.
+				try {
+					await rename(staged, imagePath);
+				} catch (error) {
+					failure = new SnapshotError({
+						code: "io",
+						message: `Could not move the new image "${staged}" to "${imagePath}": ${error instanceof Error ? error.message : String(error)}`,
+						retryable: false,
+						cause: error,
+					});
+				}
+				if (failure === undefined) {
+					await removeStaging(stagingDir, staged);
+					return;
+				}
+			} else if (res !== undefined) {
+				failure = windowsCommandFailure(`create VHDX "${imagePath}"`, res);
+			}
+			// The script stopped part way, or was stopped: here, where a stop can't cut it short, detach what it attached
+			// and confirm it, keeping the new image when it is or may still be attached.
+			let left: string;
+			const made = await presence(staged);
+			if (made === "absent") left = "GONE";
+			else if (made === "unknown") left = "UNKNOWN";
+			else {
+				left = await runPsRaw(windowsSettleNewImageScript(staged)).then(
+					(settled) =>
+						settled.exitCode === 0 ? (settled.stdout.trim().split(/\r?\n/u).at(-1) ?? "UNKNOWN") : "UNKNOWN",
+					() => "UNKNOWN",
+				);
+			}
+			// An attach still under way when the script was stopped can land after the check: a file Windows won't let go
+			// of is kept and named like one shown attached.
+			if (left === "DETACHED" || left === "GONE") {
+				await removeStaging(stagingDir, staged);
+				if ((await presence(staged)) !== "absent") left = "UNKNOWN";
+			}
+			if (left === "DETACHED" || left === "GONE") throw failure;
+			const reason = toSnapshotError(failure);
+			throw new SnapshotError({
+				code: "io",
+				retryable: false,
+				message:
+					`${reason.message} The new image "${staged}" ${left === "ATTACHED" ? "is still attached" : "may still be attached"}, so Atomic kept it: ` +
+					`detach it in an administrator PowerShell with \`Dismount-DiskImage -ImagePath ${psEscapeSingle(staged)}\`, then delete its folder "${stagingDir}".`,
+				cause: new NewImageLeftAttached(staged),
+			});
 		},
 
 		async mount({ imagePath, mountPoint, chain, signal }) {
